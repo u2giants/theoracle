@@ -66,3 +66,15 @@ def test_chat_applies_registry_only_on_openrouter(monkeypatch, caplog):
     assert sent[1][0].startswith(llm.OPENAI_BASE_URL)
     assert "provider" not in sent[1][1]
     assert sum('"provider.ignore": ["example/fp4"]' in rec.message for rec in caplog.records) == 1
+
+
+def test_vision_json_request_uses_both_policy_scopes(monkeypatch):
+    from brain.read import vision
+
+    def post(payload, **options):
+        assert options["task_scopes"] == ("vision_tagging", "structured_vision_tagging")
+        return {}
+
+    monkeypatch.setattr(vision, "stage_model", lambda *_: "anthropic/test")
+    monkeypatch.setattr(vision, "post_chat_with_rescue", post)
+    vision._post_chat([], Settings())
