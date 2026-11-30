@@ -112,3 +112,27 @@ def test_uses_shared_settings_connection_for_rules_and_observations(monkeypatch)
     assert observation == [
         ("shared-db-test", "anthropic/test", "example/fp4", "text", "timeout", None),
     ]
+
+
+def test_shared_settings_failure_does_not_retry_document_database(monkeypatch):
+    from brain import seats
+
+    def unavailable(*args):
+        raise ConnectionError("shared project unavailable")
+
+    def unexpected_http(*args):
+        pytest.fail("A routing failure must not retry against the document project")
+
+    monkeypatch.setattr(seats, "read_runtime_config", unavailable)
+    monkeypatch.setattr(seats, "_fetch_shared_ai_payload", unexpected_http)
+    monkeypatch.setattr(provider_registry, "append_provider_observation", unavailable)
+    monkeypatch.setattr(provider_registry, "urlopen", unexpected_http)
+    config = Settings(
+        shared_ai_database_url="shared-db-test",
+        supabase_url="https://oracle-storage.test",
+        supabase_service_role_key="oracle-storage-test",
+    )
+    assert seats.shared_provider_rules(config) == []
+    provider_registry._send_observation(
+        "anthropic/test", "example/fp4", "text", "timeout", None, config,
+    )
