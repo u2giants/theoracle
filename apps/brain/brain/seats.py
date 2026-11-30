@@ -8,9 +8,11 @@ table holds whatever the admin picked, and the env stays the fallback.
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
+import urllib.request
 from typing import Any
 
 import psycopg
@@ -18,6 +20,15 @@ from psycopg import errors as pg_errors
 
 from brain.config import Settings
 from brain.db import get_pool
+
+# Embedding dimensionality lock: pgvector columns / HNSW indexes require 1536 /
+# BRAIN_EMBED_DIMS = 1024; do not change the embed stage output dimension casually.
+_SHARED_CACHE_SECONDS = 3600.0
+_SHARED_ERROR_RETRY_SECONDS = 60.0
+_shared_cache: dict[str, str] = {}
+_shared_cache_at = 0.0
+_shared_next_attempt_at = 0.0
+_shared_lock = threading.Lock()
 
 STAGES = (
     "vision",
@@ -48,10 +59,77 @@ logger = logging.getLogger(__name__)
 
 def clear_cache() -> None:
     """Forget cached seats (after a change, and in tests)."""
-    global _cache_at
+    global _cache_at, _shared_cache_at, _shared_next_attempt_at
     with _lock:
         _cache.clear()
         _cache_at = 0.0
+    with _shared_lock:
+        _shared_cache.clear()
+        _shared_cache_at = 0.0
+        _shared_next_attempt_at = 0.0
+
+
+def _fetch_shared_ai_payload(supabase_url: str, service_role_key: str) -> dict[str, Any]:
+    url = f"{supabase_url.rstrip('/')}/rest/v1/rpc/get_app_ai_runtime_config"
+    body = json.dumps({"p_app_slug": "oracle"}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "apikey": service_role_key,
+            "Authorization": f"Bearer {service_role_key}",
+            "Accept-Profile": "core",
+            "Content-Profile": "core",
+            "Content-Type": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=5.0) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _shared_ai_seats(settings: Settings) -> dict[str, str]:
+    """Read Oracle model assignments from shared `core.get_app_ai_runtime_config('oracle')`."""
+    global _shared_cache_at, _shared_next_attempt_at
+    supa_url = (settings.supabase_url or "").strip()
+    supa_key = (settings.supabase_service_role_key or "").strip()
+    if not supa_url or not supa_key or supa_url.startswith("http://localhost"):
+        return {}
+    now = time.monotonic()
+    with _shared_lock:
+        if now < _shared_next_attempt_at and (now - _shared_cache_at < _SHARED_CACHE_SECONDS or _shared_next_attempt_at > 0):
+            return dict(_shared_cache)
+    try:
+        payload = _fetch_shared_ai_payload(supa_url, supa_key)
+        next_seats: dict[str, str] = {}
+        for row in payload.get("assignments") or []:
+            if not isinstance(row, dict):
+                continue
+            key = str(row.get("feature_key") or "").strip()
+            model = str(row.get("primary_model") or "").strip()
+            if key in STAGES and model:
+                next_seats[key] = model
+        with _shared_lock:
+            _shared_cache.clear()
+            _shared_cache.update(next_seats)
+            _shared_cache_at = time.monotonic()
+            _shared_next_attempt_at = _shared_cache_at + _SHARED_CACHE_SECONDS
+        return next_seats
+    except Exception as exc:  # noqa: BLE001 - keep last-good shared seats on transient failure
+        logger.warning("shared AI runtime config read failed; keeping last known seats: %s", exc)
+        with _shared_lock:
+            _shared_next_attempt_at = time.monotonic() + _SHARED_ERROR_RETRY_SECONDS
+            return dict(_shared_cache)
+
+
+def _effective_seats(settings: Settings) -> dict[str, str]:
+    seats = _db_seats()
+    shared = _shared_ai_seats(settings)
+    if not shared:
+        return seats
+    merged = dict(seats)
+    merged.update(shared)
+    return merged
 
 
 def _db_seats() -> dict[str, str]:
@@ -135,15 +213,15 @@ def _resolve_stage(
 
 
 def stage_model(settings: Settings, stage: str) -> str | None:
-    """The model a stage should call: the page's seat, else its env seat."""
-    model, _source = _resolve_stage(settings, stage, _db_seats())
+    """The model a stage should call: POP Admin shared seat, else local page seat, else env seat."""
+    model, _source = _resolve_stage(settings, stage, _effective_seats(settings))
     return model
 
 
 def message_relations_chosen(settings: Settings) -> bool:
     """Whether a dedicated message-relations seat or env model is configured (#607)."""
     return (
-        "relations_messages" in _db_seats()
+        "relations_messages" in _effective_seats(settings)
         or settings.brain_message_relations_model is not None
     )
 
@@ -151,15 +229,15 @@ def message_relations_chosen(settings: Settings) -> bool:
 def flat_model_chosen(settings: Settings) -> bool:
     """Whether a model (not ScaleDown /extract) picks up every chunk's entities.
 
-    Set by a page seat for the flat stage or by ``BRAIN_FLAT_MODEL``; without
+    Set by a POP Admin / page seat for the flat stage or by ``BRAIN_FLAT_MODEL``; without
     either, ScaleDown extracts and the frontier model is only the fallback.
     """
-    return "flat" in _db_seats() or settings.brain_flat_model is not None
+    return "flat" in _effective_seats(settings) or settings.brain_flat_model is not None
 
 
 def seat_report(settings: Settings) -> dict[str, dict[str, Any]]:
     """Every stage's live model and whether the page or the env set it."""
-    seats = _db_seats()
+    seats = _effective_seats(settings)
     report: dict[str, dict[str, Any]] = {}
     for stage in STAGES:
         model, source = _resolve_stage(settings, stage, seats)

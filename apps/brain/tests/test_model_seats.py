@@ -270,3 +270,60 @@ def test_intake_gate_seat_precedence_and_report_alignment(
     report = seat_report(settings)["intake_gate"]
     assert report["model"] == stage_model(settings, "intake_gate") == "test/gate-page"
     assert report["source"] == "page"
+
+
+def test_shared_ai_seats_override_page_and_env_seats(
+    env_seats: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from brain import seats as seats_mod
+
+    seats_mod.clear_cache()
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "test-service-role-key")
+    get_settings.cache_clear()
+
+    monkeypatch.setattr(seats_mod, "_db_seats", lambda: {"reports": "test/reports-page", "resolve": "test/resolve-page"})
+    monkeypatch.setattr(
+        seats_mod,
+        "_fetch_shared_ai_payload",
+        lambda url, key: {"assignments": [{"feature_key": "reports", "primary_model": "shared/reports"}]},
+    )
+    try:
+        settings = get_settings()
+        assert stage_model(settings, "reports") == "shared/reports"
+        assert stage_model(settings, "resolve") == "test/resolve-page"
+    finally:
+        seats_mod.clear_cache()
+
+
+def test_shared_ai_seats_keep_last_good_on_transient_failure(
+    env_seats: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from brain import seats as seats_mod
+
+    seats_mod.clear_cache()
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "test-service-role-key")
+    get_settings.cache_clear()
+
+    monkeypatch.setattr(
+        seats_mod,
+        "_fetch_shared_ai_payload",
+        lambda url, key: {"assignments": [{"feature_key": "reports", "primary_model": "shared/reports"}]},
+    )
+    settings = get_settings()
+    assert stage_model(settings, "reports") == "shared/reports"
+
+    monkeypatch.setattr(seats_mod, "_shared_next_attempt_at", 0.0)
+    monkeypatch.setattr(seats_mod, "_shared_cache_at", 0.0)
+
+    def _boom(url: str, key: str) -> dict[str, Any]:
+        raise RuntimeError("timeout")
+
+    monkeypatch.setattr(seats_mod, "_fetch_shared_ai_payload", _boom)
+    try:
+        assert stage_model(settings, "reports") == "shared/reports"
+    finally:
+        seats_mod.clear_cache()
