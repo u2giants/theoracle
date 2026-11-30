@@ -78,3 +78,37 @@ def test_vision_json_request_uses_both_policy_scopes(monkeypatch):
     monkeypatch.setattr(vision, "stage_model", lambda *_: "anthropic/test")
     monkeypatch.setattr(vision, "post_chat_with_rescue", post)
     vision._post_chat([], Settings())
+
+
+def test_uses_shared_settings_connection_for_rules_and_observations(monkeypatch):
+    from brain import seats
+
+    rule = {"model_id": "anthropic/test", "provider_slug": "example/fp4"}
+    observation = []
+
+    def unexpected_http(*args):
+        pytest.fail("Shared routing must not use Oracle's document storage credentials")
+
+    def read_shared(database_url):
+        assert database_url == "shared-db-test"
+        return {"provider_rules": [rule]}
+
+    monkeypatch.setattr(seats, "read_runtime_config", read_shared)
+    monkeypatch.setattr(seats, "_fetch_shared_ai_payload", unexpected_http)
+    monkeypatch.setattr(provider_registry, "urlopen", unexpected_http)
+    monkeypatch.setattr(
+        provider_registry, "append_provider_observation",
+        lambda *args: observation.append(args),
+    )
+    config = Settings(
+        shared_ai_database_url="shared-db-test",
+        supabase_url="https://oracle-storage.test",
+        supabase_service_role_key="oracle-storage-test",
+    )
+    assert seats.shared_provider_rules(config) == [rule]
+    provider_registry._send_observation(
+        "anthropic/test", "example/fp4", "text", "timeout", None, config,
+    )
+    assert observation == [
+        ("shared-db-test", "anthropic/test", "example/fp4", "text", "timeout", None),
+    ]

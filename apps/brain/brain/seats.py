@@ -20,6 +20,7 @@ from psycopg import errors as pg_errors
 
 from brain.config import Settings
 from brain.db import get_pool
+from brain.shared_ai_store import read_runtime_config
 
 # Embedding dimensionality lock: pgvector columns / HNSW indexes require 1536 /
 # BRAIN_EMBED_DIMS = 1024; do not change the embed stage output dimension casually.
@@ -95,14 +96,18 @@ def _shared_ai_seats(settings: Settings) -> dict[str, str]:
     global _shared_cache_at, _shared_next_attempt_at
     supa_url = (settings.supabase_url or "").strip()
     supa_key = (settings.supabase_service_role_key or "").strip()
-    if not supa_url or not supa_key or supa_url.startswith("http://localhost"):
+    shared_url = settings.shared_ai_database_url
+    if not shared_url and (not supa_url or not supa_key or supa_url.startswith("http://localhost")):
         return {}
     now = time.monotonic()
     with _shared_lock:
         if now < _shared_next_attempt_at and (now - _shared_cache_at < _SHARED_CACHE_SECONDS or _shared_next_attempt_at > 0):
             return dict(_shared_cache)
     try:
-        payload = _fetch_shared_ai_payload(supa_url, supa_key)
+        payload = (
+            read_runtime_config(shared_url) if shared_url
+            else _fetch_shared_ai_payload(supa_url, supa_key)
+        )
         next_seats: dict[str, str] = {}
         for row in payload.get("assignments") or []:
             if not isinstance(row, dict):
