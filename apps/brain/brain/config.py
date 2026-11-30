@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     direct_url: str | None = None
     supabase_url: str | None = None
     supabase_service_role_key: str | None = None
+    ai_key_encryption_secret: str | None = None
     falkordb_url: str = "redis://localhost:6379"
     openrouter_api_key: str | None = None
     # Straitly AI gateway key for non-OpenAI, non-Anthropic, non-ScaleDown models

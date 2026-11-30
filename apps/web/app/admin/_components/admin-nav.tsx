@@ -30,7 +30,20 @@ const GROUPS: NavGroup[] = [
   },
 ];
 
-const EXTERNAL_LINK = { href: '/map', label: '↗ Company Map' };
+const EXTERNAL_LINKS = [
+  {
+    href: 'https://admin.designflow.app/ai-settings?app=oracle',
+    label: '↗ AI Settings (POP Admin)',
+    external: true,
+    title: 'Manage The Oracle AI models and keys in POP Admin Portal',
+  },
+  {
+    href: '/map',
+    label: '↗ Company Map',
+    external: false,
+    title: 'Go to chat rooms (leaves admin)',
+  },
+] as const;
 
 function isActive(pathname: string, href: string): boolean {
   return pathname === href || pathname.startsWith(href + '/');
@@ -76,17 +89,33 @@ export function AdminNav() {
           </div>
         </div>
       ))}
-      <span
-        aria-hidden
-        className="self-center h-4 w-px bg-border/70"
-      />
-      <Link
-        href={EXTERNAL_LINK.href}
-        className="font-medium text-foreground hover:text-foreground/70"
-        title="Go to chat rooms (leaves admin)"
-      >
-        {EXTERNAL_LINK.label}
-      </Link>
+      {EXTERNAL_LINKS.map((link) => (
+        <span key={link.href} className="inline-flex items-baseline gap-3">
+          <span
+            aria-hidden
+            className="self-center h-4 w-px bg-border/70"
+          />
+          {link.external ? (
+            <a
+              href={link.href}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-medium text-foreground hover:text-foreground/70"
+              title={link.title}
+            >
+              {link.label}
+            </a>
+          ) : (
+            <Link
+              href={link.href}
+              className="font-medium text-foreground hover:text-foreground/70"
+              title={link.title}
+            >
+              {link.label}
+            </Link>
+          )}
+        </span>
+      ))}
     </nav>
   );
 }
