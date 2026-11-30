@@ -2,7 +2,6 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ExternalLink } from 'lucide-react';
-import { createSupabaseBrowserClient } from '@oracle/auth/client';
 
 const DEFAULT_POP_ADMIN_URL = 'https://admin.designflow.app';
 
@@ -42,54 +41,18 @@ export function PopAdminEmbed({
   }, [params, path, portalBase]);
 
   useEffect(() => {
-    let active = true;
-    let client: ReturnType<typeof createSupabaseBrowserClient> | null = null;
-    try {
-      client = createSupabaseBrowserClient();
-    } catch {
-      client = null;
-    }
-
-    const sendToken = async () => {
-      const targetWindow = iframeRef.current?.contentWindow;
-      if (!targetWindow || !client) return;
-      try {
-        const { data } = await client.auth.getSession();
-        const token = data.session?.access_token;
-        if (active && token) {
-          targetWindow.postMessage({ type: 'pop-admin:auth', accessToken: token }, portalOrigin);
-        }
-      } catch {
-        // Ignore session lookup errors; iframe provides standalone SSO fallback.
-      }
-    };
-
     const onMessage = (event: MessageEvent) => {
       if (event.origin !== portalOrigin || event.source !== iframeRef.current?.contentWindow) return;
       const msg = event.data as { type?: unknown; height?: unknown } | null;
-      if (!msg || typeof msg !== 'object') return;
-      if (msg.type === 'pop-admin:ready' || msg.type === 'pop-admin:auth-request') {
-        void sendToken();
-      } else if (msg.type === 'pop-admin:resize' && typeof msg.height === 'number' && Number.isFinite(msg.height)) {
+      if (msg && typeof msg === 'object' && msg.type === 'pop-admin:resize' && typeof msg.height === 'number' && Number.isFinite(msg.height)) {
         const next = Math.max(minHeight, Math.min(Math.ceil(msg.height) + 24, 4200));
         setHeight(next);
       }
     };
 
     window.addEventListener('message', onMessage);
-    const subscription = client
-      ? client.auth.onAuthStateChange((_event, nextSession) => {
-          const targetWindow = iframeRef.current?.contentWindow;
-          if (active && targetWindow && nextSession?.access_token) {
-            targetWindow.postMessage({ type: 'pop-admin:auth', accessToken: nextSession.access_token }, portalOrigin);
-          }
-        }).data.subscription
-      : null;
-
     return () => {
-      active = false;
       window.removeEventListener('message', onMessage);
-      subscription?.unsubscribe();
     };
   }, [minHeight, portalOrigin]);
 
