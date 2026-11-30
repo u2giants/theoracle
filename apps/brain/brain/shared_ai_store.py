@@ -1,8 +1,12 @@
 """The narrowly scoped connection to POP's shared AI settings database."""
 
+from pathlib import Path
 from typing import Any
 
 import psycopg
+
+# Public Supabase Root 2021 CA from popcre/shared-db/scripts/certs.
+_SUPABASE_ROOT_CA = Path(__file__).with_name("supabase-root-2021.crt")
 
 
 def _connect(database_url: str) -> psycopg.Connection:
@@ -10,7 +14,7 @@ def _connect(database_url: str) -> psycopg.Connection:
         database_url,
         connect_timeout=5,
         sslmode="verify-full",
-        sslrootcert="system",
+        sslrootcert=str(_SUPABASE_ROOT_CA),
         prepare_threshold=None,
     )
 
