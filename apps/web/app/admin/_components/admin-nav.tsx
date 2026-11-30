@@ -26,17 +26,18 @@ interface NavGroup {
 const GROUPS: NavGroup[] = [
   {
     label: 'People',
-    items: [{ href: '/admin/employees', label: 'Employees' }],
+    items: [
+      { href: '/admin/employees', label: 'Employees' },
+      { href: '/admin/users-roles', label: 'Users & Roles' },
+    ],
+  },
+  {
+    label: 'AI',
+    items: [{ href: '/admin/ai-settings', label: 'AI Settings' }],
   },
 ];
 
 const EXTERNAL_LINKS = [
-  {
-    href: 'https://admin.designflow.app/ai-settings?app=oracle',
-    label: '↗ AI Settings (POP Admin)',
-    external: true,
-    title: 'Manage The Oracle AI models and keys in POP Admin Portal',
-  },
   {
     href: '/map',
     label: '↗ Company Map',
