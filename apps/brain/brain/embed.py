@@ -18,6 +18,7 @@ import httpx
 from brain.config import Settings, get_settings
 from brain.db import get_pool
 from brain.llm import classify_call_error, log_openrouter_call
+from brain.provider_registry import apply_to_payload
 from brain.seats import stage_model
 
 logger = logging.getLogger(__name__)
@@ -70,6 +71,8 @@ def _post_embeddings_once(
             caller="embed",
             started=started,
             error_class=classify_call_error(exc, None),
+            base_url=OPENROUTER_BASE_URL,
+            task_scopes=("text",),
         )
         raise
     if response.status_code != 200:
@@ -79,6 +82,8 @@ def _post_embeddings_once(
             started=started,
             response=response,
             error_class=classify_call_error(None, response.status_code),
+            base_url=OPENROUTER_BASE_URL,
+            task_scopes=("text",),
         )
         raise EmbedError(
             f"embeddings call failed: {response.status_code} {response.text[:200]}"
@@ -92,6 +97,8 @@ def _post_embeddings_once(
             started=started,
             response=response,
             error_class="invalid_json",
+            base_url=OPENROUTER_BASE_URL,
+            task_scopes=("text",),
         )
         raise
     data = body.get("data") if isinstance(body, dict) else None
@@ -102,6 +109,8 @@ def _post_embeddings_once(
         response=response,
         data=body,
         error_class=None if isinstance(data, list) and data else "empty",
+        base_url=OPENROUTER_BASE_URL,
+        task_scopes=("text",),
     )
     return _parse_embeddings(body, texts)
 
@@ -110,16 +119,20 @@ def _embeddings_request(
     texts: list[str], settings: Settings, model: str
 ) -> httpx.Response:
     """POST one embeddings request to OpenRouter."""
-    return httpx.post(
-        f"{OPENROUTER_BASE_URL}/embeddings",
-        headers={"Authorization": f"Bearer {settings.openrouter_api_key}"},
-        json={
+    payload = apply_to_payload(
+        {
             "model": model,
             "input": texts,
             # text-embedding-3-large defaults to 3072 dims; the schema and
             # BRAIN_EMBED_DIMS contract is 1024, so it must be asked for.
             "dimensions": settings.brain_embed_dims,
         },
+        ("text",),
+    )
+    return httpx.post(
+        f"{OPENROUTER_BASE_URL}/embeddings",
+        headers={"Authorization": f"Bearer {settings.openrouter_api_key}"},
+        json=payload,
         timeout=120.0,
     )
 
