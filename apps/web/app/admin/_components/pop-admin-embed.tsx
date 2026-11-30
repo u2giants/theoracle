@@ -1,9 +1,18 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ExternalLink } from 'lucide-react';
+import { createSupabaseBrowserClient } from '@oracle/auth/client';
 
 const DEFAULT_POP_ADMIN_URL = 'https://admin.designflow.app';
+
+function getSafeSupabaseClient() {
+  try {
+    return createSupabaseBrowserClient();
+  } catch {
+    return null;
+  }
+}
 
 export function PopAdminEmbed({
   path,
@@ -40,21 +49,57 @@ export function PopAdminEmbed({
     return { embedUrl: embed.toString(), standaloneUrl: standalone.toString() };
   }, [params, path, portalBase]);
 
+  const supabase = useMemo(() => getSafeSupabaseClient(), []);
+
+  const sendToken = useCallback(async () => {
+    const targetWindow = iframeRef.current?.contentWindow;
+    if (!targetWindow || !supabase?.auth?.getSession) return;
+    try {
+      const { data } = await supabase.auth.getSession();
+      const token = data.session?.access_token;
+      if (token) {
+        targetWindow.postMessage({ type: 'pop-admin:auth', provider: 'oracle', accessToken: token }, portalOrigin);
+      }
+    } catch {
+      // Ignore session lookup errors; iframe provides standalone SSO fallback.
+    }
+  }, [portalOrigin, supabase]);
+
   useEffect(() => {
+    let active = true;
+
     const onMessage = (event: MessageEvent) => {
       if (event.origin !== portalOrigin || event.source !== iframeRef.current?.contentWindow) return;
       const msg = event.data as { type?: unknown; height?: unknown } | null;
-      if (msg && typeof msg === 'object' && msg.type === 'pop-admin:resize' && typeof msg.height === 'number' && Number.isFinite(msg.height)) {
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'pop-admin:ready' || msg.type === 'pop-admin:auth-request') {
+        void sendToken();
+      } else if (msg.type === 'pop-admin:resize' && typeof msg.height === 'number' && Number.isFinite(msg.height)) {
         const next = Math.max(minHeight, Math.min(Math.ceil(msg.height) + 24, 4200));
         setHeight(next);
       }
     };
 
     window.addEventListener('message', onMessage);
+    const subscription =
+      supabase && typeof supabase.auth?.onAuthStateChange === 'function'
+        ? supabase.auth.onAuthStateChange((_event, nextSession) => {
+            const targetWindow = iframeRef.current?.contentWindow;
+            if (active && targetWindow && nextSession?.access_token) {
+              targetWindow.postMessage(
+                { type: 'pop-admin:auth', provider: 'oracle', accessToken: nextSession.access_token },
+                portalOrigin,
+              );
+            }
+          }).data.subscription
+        : null;
+
     return () => {
+      active = false;
       window.removeEventListener('message', onMessage);
+      subscription?.unsubscribe();
     };
-  }, [minHeight, portalOrigin]);
+  }, [minHeight, portalOrigin, sendToken, supabase]);
 
   return (
     <div className="space-y-3">
@@ -73,6 +118,9 @@ export function PopAdminEmbed({
         ref={iframeRef}
         src={embedUrl}
         title={title}
+        onLoad={() => {
+          void sendToken();
+        }}
         className="w-full rounded-lg border bg-white"
         style={{ height: `${height}px`, minHeight: `${minHeight}px` }}
         allow="clipboard-write"
