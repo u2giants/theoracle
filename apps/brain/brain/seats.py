@@ -91,14 +91,22 @@ def _fetch_shared_ai_payload(supabase_url: str, service_role_key: str) -> dict[s
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _shared_ai_seats(settings: Settings) -> dict[str, str]:
-    """Read Oracle model assignments from shared `core.get_app_ai_runtime_config('oracle')`."""
-    global _shared_cache_at, _shared_next_attempt_at, _shared_provider_rules_cache
+def _shared_backend(settings: Settings) -> tuple[str | None, str, str] | None:
     supa_url = (settings.supabase_url or "").strip()
     supa_key = (settings.supabase_service_role_key or "").strip()
     shared_url = settings.shared_ai_database_url
     if not shared_url and (not supa_url or not supa_key or supa_url.startswith("http://localhost")):
+        return None
+    return shared_url, supa_url, supa_key
+
+
+def _shared_ai_seats(settings: Settings) -> dict[str, str]:
+    """Read Oracle model assignments from shared `core.get_app_ai_runtime_config('oracle')`."""
+    global _shared_cache_at, _shared_next_attempt_at, _shared_provider_rules_cache
+    backend = _shared_backend(settings)
+    if backend is None:
         return {}
+    shared_url, supa_url, supa_key = backend
     now = time.monotonic()
     with _shared_lock:
         if now < _shared_next_attempt_at and (now - _shared_cache_at < _SHARED_CACHE_SECONDS or _shared_next_attempt_at > 0):
@@ -131,7 +139,11 @@ def _shared_ai_seats(settings: Settings) -> dict[str, str]:
             if provider_rules is not None:
                 _shared_provider_rules_cache = provider_rules
             _shared_cache_at = time.monotonic()
-            refresh = _SHARED_CACHE_SECONDS if provider_rules is not None else _SHARED_ERROR_RETRY_SECONDS
+            refresh = (
+                _SHARED_CACHE_SECONDS
+                if isinstance(assignments, list) and provider_rules is not None
+                else _SHARED_ERROR_RETRY_SECONDS
+            )
             _shared_next_attempt_at = _shared_cache_at + refresh
             return dict(_shared_cache)
     except Exception as exc:  # noqa: BLE001 - keep last-good shared seats on transient failure
@@ -142,7 +154,9 @@ def _shared_ai_seats(settings: Settings) -> dict[str, str]:
 
 
 def shared_provider_rules(settings: Settings) -> list[dict[str, Any]] | None:
-    """Return last-good rules, or None until a valid rule snapshot has loaded."""
+    """Return last-good rules, [] without a backend, or None before the first valid read."""
+    if _shared_backend(settings) is None:
+        return []
     _shared_ai_seats(settings)
     with _shared_lock:
         if _shared_provider_rules_cache is None:

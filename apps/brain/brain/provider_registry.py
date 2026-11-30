@@ -200,30 +200,34 @@ def _apply_tips(payload: dict[str, Any], tips: dict[str, Any]) -> dict[str, Any]
 
 
 class ProviderRegistryUnavailable(RuntimeError):
-    """An OpenRouter request cannot be sent before loading provider rules."""
+    """An OpenRouter request cannot be sent because provider rules could not be applied."""
 
 
 def apply_to_payload(
     payload: dict[str, Any], task_scopes: Iterable[str]
 ) -> dict[str, Any]:
     """Apply the last validated rules before sending an OpenRouter request."""
-    model = str(payload.get("model") or "")
-    rules = shared_provider_rules(get_settings())
+    try:
+        rules = shared_provider_rules(get_settings())
+        if rules:
+            model = str(payload.get("model") or "")
+            caller_provider = payload.get("provider")
+            provider, tips = resolve_directive(
+                model,
+                task_scopes,
+                caller_provider if isinstance(caller_provider, dict) else None,
+                rules,
+                endpoint_tags(model),
+            )
+            out = _apply_tips(payload, tips)
+            if provider is not None:
+                out["provider"] = provider
+            return out
+    except Exception as exc:
+        raise ProviderRegistryUnavailable("OpenRouter provider rules could not be applied") from exc
     if rules is None:
         raise ProviderRegistryUnavailable("OpenRouter provider rules are temporarily unavailable")
-    if not rules:
-        return payload
-    provider, tips = resolve_directive(
-        model,
-        task_scopes,
-        payload.get("provider") if isinstance(payload.get("provider"), dict) else None,
-        rules,
-        endpoint_tags(model),
-    )
-    out = _apply_tips(payload, tips)
-    if provider is not None:
-        out["provider"] = provider
-    return out
+    return payload
 
 
 def _send_observation(
