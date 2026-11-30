@@ -104,6 +104,7 @@ def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
         timeout=120.0,
         error_cls=VisionError,
         label="vision",
+        task_scopes=("vision_tagging", "structured_vision_tagging"),
     )
 
 

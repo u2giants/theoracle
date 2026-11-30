@@ -38,6 +38,11 @@ from typing import Any
 import httpx
 
 from brain.config import Settings, openai_api_key, straitly_api_key
+from brain.provider_registry import (
+    apply_to_payload,
+    provider_ignore_tags,
+    report_observation,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -244,6 +249,9 @@ def log_openrouter_call(
     response: httpx.Response | None = None,
     data: Any = None,
     error_class: str | None = None,
+    base_url: str | None = None,
+    task_scopes: tuple[str, ...] = ("text",),
+    provider_options: Any = None,
 ) -> None:
     """Emit one structured ``openrouter-call`` JSON log line (#1493)."""
     host = "unknown"
@@ -259,10 +267,37 @@ def log_openrouter_call(
         "error_class": error_class,
         "caller": caller,
     }
+    if base_url == OPENROUTER_BASE_URL:
+        record["provider.ignore"] = provider_ignore_tags(provider_options)
     try:
         logger.info("openrouter-call %s", json.dumps(record, sort_keys=True))
     except Exception:  # noqa: BLE001 - logging must never break a call
         pass
+    if base_url == OPENROUTER_BASE_URL and error_class is not None:
+        outcome = "other"
+        if error_class == "timeout":
+            outcome = "timeout"
+        elif response is not None and response.status_code >= 400:
+            outcome = "http_error"
+        provider_slug = "unknown"
+        if isinstance(data, dict) and isinstance(data.get("provider"), str):
+            provider_slug = data["provider"]
+        if provider_slug == "unknown" and response is not None:
+            try:
+                error = response.json().get("error", {})
+                metadata = error.get("metadata", {}) if isinstance(error, dict) else {}
+                candidate = metadata.get("provider_name") or metadata.get("provider_slug")
+                if isinstance(candidate, str):
+                    provider_slug = candidate
+            except Exception:  # noqa: BLE001 - reporting is best effort
+                pass
+        report_observation(
+            model=model,
+            provider_slug=provider_slug,
+            task_scopes=task_scopes,
+            outcome=outcome,
+            detail=error_class,
+        )
 
 
 def post_chat_with_rescue(
@@ -272,6 +307,7 @@ def post_chat_with_rescue(
     timeout: float,
     error_cls: type[Exception],
     label: str,
+    task_scopes: tuple[str, ...] = ("text",),
 ) -> dict[str, Any]:
     """POST one chat-completions payload; retry once when content is empty."""
     model = str(payload.get("model") or "")
@@ -281,6 +317,8 @@ def post_chat_with_rescue(
         raise error_cls(f"{label}: no API key for provider {provider} model {model!r}")
     body = dict(payload)
     body["model"] = strip_provider_prefix(model, base_url)
+    if base_url == OPENROUTER_BASE_URL:
+        body = apply_to_payload(body, task_scopes)
     body = gate_payload_for_provider(body, base_url)
     for attempt in range(2):
         started = time.monotonic()
@@ -297,6 +335,9 @@ def post_chat_with_rescue(
                 caller=label,
                 started=started,
                 error_class=classify_call_error(exc, None),
+                base_url=base_url,
+                task_scopes=task_scopes,
+                provider_options=body.get("provider"),
             )
             raise
         if response.status_code != 200:
@@ -306,6 +347,9 @@ def post_chat_with_rescue(
                 started=started,
                 response=response,
                 error_class=classify_call_error(None, response.status_code),
+                base_url=base_url,
+                task_scopes=task_scopes,
+                provider_options=body.get("provider"),
             )
             raise error_cls(
                 f"{label} call failed: provider {provider} returned "
@@ -320,6 +364,9 @@ def post_chat_with_rescue(
                 started=started,
                 response=response,
                 error_class="invalid_json",
+                base_url=base_url,
+                task_scopes=task_scopes,
+                provider_options=body.get("provider"),
             )
             raise error_cls(
                 f"{label} response is not JSON: provider {provider} returned "
@@ -334,6 +381,9 @@ def post_chat_with_rescue(
             response=response,
             data=data,
             error_class=None if has_content else "empty",
+            base_url=base_url,
+            task_scopes=task_scopes,
+            provider_options=body.get("provider"),
         )
         if has_content:
             return data
@@ -346,6 +396,8 @@ def post_chat_with_rescue(
             # failed passage (seen in production 2026-11-11). The gate above
             # strips it again for Meta, keeping one seam for every parameter.
             rescue.setdefault("reasoning", dict(_RESCUE_REASONING))
+            if base_url == OPENROUTER_BASE_URL:
+                rescue = apply_to_payload(rescue, task_scopes)
             body = gate_payload_for_provider(rescue, base_url)
     raise error_cls(
         f"{label} response has no message content (provider {provider}, "
@@ -361,6 +413,7 @@ def post_chat_json_body(
     error_cls: type[Exception],
     label: str,
     parse: Callable[[str], Any],
+    task_scopes: tuple[str, ...] = ("text",),
 ) -> dict[str, Any]:
     """POST one chat-completions payload whose reply content must be JSON.
 
@@ -383,6 +436,7 @@ def post_chat_json_body(
         timeout=timeout,
         error_cls=error_cls,
         label=label,
+        task_scopes=task_scopes,
     )
     content = message_content(body)
     try:
@@ -410,6 +464,7 @@ def post_chat_json_body(
         timeout=timeout,
         error_cls=error_cls,
         label=label,
+        task_scopes=task_scopes,
     )
     retry_content = message_content(retry_body)
     try:

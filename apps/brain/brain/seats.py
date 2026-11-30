@@ -26,6 +26,7 @@ from brain.db import get_pool
 _SHARED_CACHE_SECONDS = 3600.0
 _SHARED_ERROR_RETRY_SECONDS = 60.0
 _shared_cache: dict[str, str] = {}
+_shared_provider_rules_cache: list[dict[str, Any]] = []
 _shared_cache_at = 0.0
 _shared_next_attempt_at = 0.0
 _shared_lock = threading.Lock()
@@ -65,6 +66,7 @@ def clear_cache() -> None:
         _cache_at = 0.0
     with _shared_lock:
         _shared_cache.clear()
+        _shared_provider_rules_cache.clear()
         _shared_cache_at = 0.0
         _shared_next_attempt_at = 0.0
 
@@ -109,9 +111,18 @@ def _shared_ai_seats(settings: Settings) -> dict[str, str]:
             model = str(row.get("primary_model") or "").strip()
             if key in STAGES and model:
                 next_seats[key] = model
+        rules_payload = payload.get("provider_rules")
+        provider_rules = (
+            [dict(row) for row in rules_payload if isinstance(row, dict)]
+            if isinstance(rules_payload, list)
+            else None
+        )
         with _shared_lock:
             _shared_cache.clear()
             _shared_cache.update(next_seats)
+            if provider_rules is not None:
+                _shared_provider_rules_cache.clear()
+                _shared_provider_rules_cache.extend(provider_rules)
             _shared_cache_at = time.monotonic()
             _shared_next_attempt_at = _shared_cache_at + _SHARED_CACHE_SECONDS
         return next_seats
@@ -120,6 +131,13 @@ def _shared_ai_seats(settings: Settings) -> dict[str, str]:
         with _shared_lock:
             _shared_next_attempt_at = time.monotonic() + _SHARED_ERROR_RETRY_SECONDS
             return dict(_shared_cache)
+
+
+def shared_provider_rules(settings: Settings) -> list[dict[str, Any]]:
+    """Return last-good shared provider rules from the runtime-config cache."""
+    _shared_ai_seats(settings)
+    with _shared_lock:
+        return [dict(row) for row in _shared_provider_rules_cache]
 
 
 def _effective_seats(settings: Settings) -> dict[str, str]:

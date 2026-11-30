@@ -1,0 +1,293 @@
+"""Shared OpenRouter provider directives and non-blocking observations."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import threading
+import time
+from collections.abc import Iterable
+from typing import Any
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+import httpx
+
+from brain.config import Settings, get_settings
+from brain.seats import shared_provider_rules
+
+logger = logging.getLogger(__name__)
+
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+_ENDPOINT_TAG_CACHE_SECONDS = 600.0
+_ENDPOINT_TIMEOUT_SECONDS = 5.0
+_SLUG = re.compile(r"[a-z0-9._-]+(?:/(?:[a-z0-9._-]+|\*))?")
+_STATUSES = frozenset({"allow", "block", "prefer"})
+_TIP_KEYS = frozenset({"image_as_base64", "no_strict_schema"})
+_ENDPOINT_LOCK = threading.Lock()
+_ENDPOINT_CACHE: dict[str, tuple[float, list[str]]] = {}
+
+
+def _valid_slug(slug: Any) -> bool:
+    return (
+        isinstance(slug, str)
+        and _SLUG.fullmatch(slug) is not None
+        and all(part.strip(".") for part in slug.split("/"))
+    )
+
+
+def provider_ignore_tags(options: Any) -> list[str]:
+    """Return only bounded provider tags for routing proof."""
+    ignore = options.get("ignore") if isinstance(options, dict) else None
+    if not isinstance(ignore, list):
+        return []
+    return [tag for tag in ignore[:20] if _valid_slug(tag) and len(tag) <= 100]
+
+
+def _model_key(model: Any) -> str:
+    return str(model or "").split(":", 1)[0].strip().lower()
+
+
+def _expand_rule(row: dict[str, Any], endpoint_tags: list[str]) -> list[str]:
+    slug = row["provider_slug"]
+    if not slug.endswith("/*"):
+        return [slug]
+    family = slug[:-2]
+    matches = [tag for tag in endpoint_tags if tag.startswith(family + "/")]
+    if matches or row["status"] != "block":
+        return matches
+    return [family]
+
+
+def resolve_directive(
+    model: str,
+    task_scopes: Iterable[str],
+    caller_provider: dict[str, Any] | None,
+    rules: list[dict[str, Any]],
+    endpoint_tags: list[str],
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Resolve central rules without I/O, returning provider settings and tips."""
+    model_key = _model_key(model)
+    scopes = (
+        {task_scopes}
+        if isinstance(task_scopes, str)
+        else {scope for scope in task_scopes if isinstance(scope, str)}
+    )
+    tags = [tag for tag in endpoint_tags if _valid_slug(tag)]
+    matched: list[tuple[dict[str, Any], list[str]]] = []
+    for row in rules:
+        if not isinstance(row, dict):
+            continue
+        scope = row.get("task_scope")
+        if (
+            _model_key(row.get("model_id")) != model_key
+            or row.get("status") not in _STATUSES
+            or not _valid_slug(row.get("provider_slug"))
+            or not isinstance(scope, str)
+            or (scope != "*" and scope not in scopes)
+        ):
+            continue
+        matched.append((row, _expand_rule(row, tags)))
+
+    provider = dict(caller_provider or {})
+    ignored = dict.fromkeys(
+        tag for tag in (provider.get("ignore") or []) if _valid_slug(tag)
+    )
+    for row, endpoints in matched:
+        if row["status"] == "block":
+            ignored.update(dict.fromkeys(endpoints))
+
+    preferred: dict[str, None] = {}
+    tips: dict[str, Any] = {}
+    for row, endpoints in matched:
+        if row["status"] == "block":
+            continue
+        eligible = [
+            tag
+            for tag in endpoints
+            if tag not in ignored and tag.split("/", 1)[0] not in ignored
+        ]
+        if not eligible:
+            continue
+        if row["status"] == "prefer":
+            preferred.update(dict.fromkeys(eligible))
+        request_tips = row.get("request_tips")
+        if not isinstance(request_tips, dict):
+            continue
+        for tip in _TIP_KEYS:
+            if request_tips.get(tip) is True:
+                tips[tip] = True
+        cap = request_tips.get("max_tokens_cap")
+        if type(cap) is int and 1 <= cap <= 1_000_000:
+            tips["max_tokens_cap"] = min(tips.get("max_tokens_cap", cap), cap)
+
+    if ignored:
+        provider["ignore"] = list(ignored)
+    hard_pin = provider.get("allow_fallbacks") is False and bool(
+        provider.get("only") or provider.get("order")
+    )
+    if preferred and not hard_pin:
+        provider["order"] = list(
+            dict.fromkeys([*preferred, *(provider.get("order") or [])])
+        )
+        if provider.get("allow_fallbacks") is None:
+            provider["allow_fallbacks"] = True
+    return (provider or caller_provider), tips
+
+
+def endpoint_tags(model: str) -> list[str]:
+    """Read OpenRouter endpoint tags with a ten-minute last-good cache."""
+    key = _model_key(model)
+    now = time.monotonic()
+    with _ENDPOINT_LOCK:
+        cached = _ENDPOINT_CACHE.get(key)
+        if cached and now - cached[0] < _ENDPOINT_TAG_CACHE_SECONDS:
+            return list(cached[1])
+    parts = key.split("/", 1)
+    if len(parts) != 2 or not all(parts):
+        return []
+    path_model = "/".join(quote(part, safe="") for part in parts)
+    try:
+        response = httpx.get(
+            f"{OPENROUTER_BASE_URL}/models/{path_model}/endpoints",
+            timeout=_ENDPOINT_TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+        body = response.json()
+        data = body.get("data") if isinstance(body, dict) else None
+        endpoints = data.get("endpoints") if isinstance(data, dict) else None
+        tags: list[str] = []
+        for endpoint in endpoints or []:
+            if not isinstance(endpoint, dict):
+                continue
+            tag = endpoint.get("tag") or endpoint.get("provider_slug")
+            if _valid_slug(tag):
+                tags.append(tag)
+        tags = list(dict.fromkeys(tags))
+        with _ENDPOINT_LOCK:
+            _ENDPOINT_CACHE[key] = (time.monotonic(), tags)
+        return list(tags)
+    except Exception as exc:  # noqa: BLE001 - this must never break a business call
+        logger.debug("OpenRouter endpoint tags unavailable for model %s: %s", key, type(exc).__name__)
+        with _ENDPOINT_LOCK:
+            tags = _ENDPOINT_CACHE.get(key, (0.0, []))[1]
+            _ENDPOINT_CACHE[key] = (time.monotonic(), tags)
+        return list(tags)
+
+
+def _apply_tips(payload: dict[str, Any], tips: dict[str, Any]) -> dict[str, Any]:
+    out = dict(payload)
+    cap = tips.get("max_tokens_cap")
+    if type(cap) is int and 1 <= cap <= 1_000_000:
+        current = out.get("max_tokens")
+        if type(current) is int and current > cap:
+            out["max_tokens"] = cap
+    if tips.get("no_strict_schema") is True:
+        response_format = out.get("response_format")
+        if isinstance(response_format, dict) and response_format.get("type") == "json_schema":
+            schema = response_format.get("json_schema")
+            if isinstance(schema, dict) and schema.get("strict") is True:
+                schema_copy = dict(schema)
+                schema_copy["strict"] = False
+                format_copy = dict(response_format)
+                format_copy["json_schema"] = schema_copy
+                out["response_format"] = format_copy
+    # Oracle's current vision caller already sends data URLs. Keep this tip
+    # additive and avoid fetching arbitrary URLs inside the shared call path.
+    return out
+
+
+def apply_to_payload(
+    payload: dict[str, Any], task_scopes: Iterable[str]
+) -> dict[str, Any]:
+    """Apply rules and request tips to one OpenRouter payload; fail open on reads."""
+    try:
+        settings = get_settings()
+        model = str(payload.get("model") or "")
+        rules = shared_provider_rules(settings)
+        if not rules:
+            return payload
+        provider, tips = resolve_directive(
+            model,
+            task_scopes,
+            payload.get("provider") if isinstance(payload.get("provider"), dict) else None,
+            rules,
+            endpoint_tags(model),
+        )
+        out = _apply_tips(payload, tips)
+        if provider is not None:
+            out["provider"] = provider
+        return out
+    except Exception as exc:  # noqa: BLE001 - registry data never blocks inference
+        logger.warning("OpenRouter provider directives unavailable: %s", type(exc).__name__)
+        return payload
+
+
+def _send_observation(
+    model: str,
+    provider_slug: str,
+    task_scope: str,
+    outcome: str,
+    detail: str | None,
+    settings: Settings,
+) -> None:
+    url = (settings.supabase_url or "").strip()
+    key = (settings.supabase_service_role_key or "").strip()
+    if not url or not key or url.startswith("http://localhost"):
+        return
+    body = json.dumps(
+        {
+            "p_model_id": model[:200],
+            "p_provider_slug": provider_slug[:200],
+            "p_task_scope": task_scope[:100],
+            "p_reporting_app": "oracle",
+            "p_outcome": outcome,
+            "p_detail": detail[:500] if detail else None,
+        }
+    ).encode("utf-8")
+    request = Request(
+        f"{url.rstrip('/')}/rest/v1/rpc/report_ai_provider_observation",
+        data=body,
+        method="POST",
+        headers={
+            "apikey": key,
+            "Authorization": f"Bearer {key}",
+            "Content-Profile": "core",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urlopen(request, timeout=5.0):
+            pass
+    except Exception as exc:  # noqa: BLE001 - observation failures are non-blocking
+        logger.debug("OpenRouter provider observation failed: %s", type(exc).__name__)
+
+
+def report_observation(
+    model: str,
+    provider_slug: str,
+    task_scopes: Iterable[str],
+    outcome: str,
+    detail: str | None = None,
+) -> None:
+    """Report sanitized outcomes asynchronously; inference never waits for it."""
+    if not _valid_slug(provider_slug):
+        provider_slug = "unknown"
+    allowed_outcomes = {"ok", "schema_invalid", "no_image_support", "http_error", "timeout", "other"}
+    if outcome not in allowed_outcomes:
+        outcome = "other"
+    safe_detail = detail if detail in {None, "timeout", "http_error", "invalid_json", "empty"} else "other"
+    try:
+        settings = get_settings()
+    except Exception:  # noqa: BLE001 - this is a best-effort side channel
+        return
+    scopes = (task_scopes,) if isinstance(task_scopes, str) else task_scopes
+    for scope in dict.fromkeys(s for s in scopes if isinstance(s, str)):
+        thread = threading.Thread(
+            target=_send_observation,
+            args=(model, provider_slug, scope, outcome, safe_detail, settings),
+            name="oracle-provider-observation",
+            daemon=True,
+        )
+        thread.start()
