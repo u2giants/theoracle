@@ -39,6 +39,7 @@ import httpx
 
 from brain.config import Settings, openai_api_key, straitly_api_key
 from brain.provider_registry import (
+    ProviderRegistryUnavailable,
     apply_to_payload,
     provider_ignore_tags,
     report_observation,
@@ -318,7 +319,10 @@ def post_chat_with_rescue(
     body = dict(payload)
     body["model"] = strip_provider_prefix(model, base_url)
     if base_url == OPENROUTER_BASE_URL:
-        body = apply_to_payload(body, task_scopes)
+        try:
+            body = apply_to_payload(body, task_scopes)
+        except ProviderRegistryUnavailable as exc:
+            raise error_cls(str(exc)) from exc
     body = gate_payload_for_provider(body, base_url)
     for attempt in range(2):
         started = time.monotonic()
@@ -397,7 +401,10 @@ def post_chat_with_rescue(
             # strips it again for Meta, keeping one seam for every parameter.
             rescue.setdefault("reasoning", dict(_RESCUE_REASONING))
             if base_url == OPENROUTER_BASE_URL:
-                rescue = apply_to_payload(rescue, task_scopes)
+                try:
+                    rescue = apply_to_payload(rescue, task_scopes)
+                except ProviderRegistryUnavailable as exc:
+                    raise error_cls(str(exc)) from exc
             body = gate_payload_for_provider(rescue, base_url)
     raise error_cls(
         f"{label} response has no message content (provider {provider}, "

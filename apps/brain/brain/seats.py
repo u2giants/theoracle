@@ -27,7 +27,7 @@ from brain.shared_ai_store import read_runtime_config
 _SHARED_CACHE_SECONDS = 3600.0
 _SHARED_ERROR_RETRY_SECONDS = 60.0
 _shared_cache: dict[str, str] = {}
-_shared_provider_rules_cache: list[dict[str, Any]] = []
+_shared_provider_rules_cache: list[dict[str, Any]] | None = None
 _shared_cache_at = 0.0
 _shared_next_attempt_at = 0.0
 _shared_lock = threading.Lock()
@@ -61,13 +61,13 @@ logger = logging.getLogger(__name__)
 
 def clear_cache() -> None:
     """Forget cached seats (after a change, and in tests)."""
-    global _cache_at, _shared_cache_at, _shared_next_attempt_at
+    global _cache_at, _shared_cache_at, _shared_next_attempt_at, _shared_provider_rules_cache
     with _lock:
         _cache.clear()
         _cache_at = 0.0
     with _shared_lock:
         _shared_cache.clear()
-        _shared_provider_rules_cache.clear()
+        _shared_provider_rules_cache = None
         _shared_cache_at = 0.0
         _shared_next_attempt_at = 0.0
 
@@ -93,7 +93,7 @@ def _fetch_shared_ai_payload(supabase_url: str, service_role_key: str) -> dict[s
 
 def _shared_ai_seats(settings: Settings) -> dict[str, str]:
     """Read Oracle model assignments from shared `core.get_app_ai_runtime_config('oracle')`."""
-    global _shared_cache_at, _shared_next_attempt_at
+    global _shared_cache_at, _shared_next_attempt_at, _shared_provider_rules_cache
     supa_url = (settings.supabase_url or "").strip()
     supa_key = (settings.supabase_service_role_key or "").strip()
     shared_url = settings.shared_ai_database_url
@@ -108,14 +108,16 @@ def _shared_ai_seats(settings: Settings) -> dict[str, str]:
             read_runtime_config(shared_url) if shared_url
             else _fetch_shared_ai_payload(supa_url, supa_key)
         )
+        assignments = payload.get("assignments")
         next_seats: dict[str, str] = {}
-        for row in payload.get("assignments") or []:
-            if not isinstance(row, dict):
-                continue
-            key = str(row.get("feature_key") or "").strip()
-            model = str(row.get("primary_model") or "").strip()
-            if key in STAGES and model:
-                next_seats[key] = model
+        if isinstance(assignments, list):
+            for row in assignments:
+                if not isinstance(row, dict):
+                    continue
+                key = str(row.get("feature_key") or "").strip()
+                model = str(row.get("primary_model") or "").strip()
+                if key in STAGES and model:
+                    next_seats[key] = model
         rules_payload = payload.get("provider_rules")
         provider_rules = (
             [dict(row) for row in rules_payload if isinstance(row, dict)]
@@ -123,14 +125,15 @@ def _shared_ai_seats(settings: Settings) -> dict[str, str]:
             else None
         )
         with _shared_lock:
-            _shared_cache.clear()
-            _shared_cache.update(next_seats)
+            if isinstance(assignments, list):
+                _shared_cache.clear()
+                _shared_cache.update(next_seats)
             if provider_rules is not None:
-                _shared_provider_rules_cache.clear()
-                _shared_provider_rules_cache.extend(provider_rules)
+                _shared_provider_rules_cache = provider_rules
             _shared_cache_at = time.monotonic()
-            _shared_next_attempt_at = _shared_cache_at + _SHARED_CACHE_SECONDS
-        return next_seats
+            refresh = _SHARED_CACHE_SECONDS if provider_rules is not None else _SHARED_ERROR_RETRY_SECONDS
+            _shared_next_attempt_at = _shared_cache_at + refresh
+            return dict(_shared_cache)
     except Exception as exc:  # noqa: BLE001 - keep last-good shared seats on transient failure
         logger.warning("shared AI runtime config read failed; keeping last known seats: %s", exc)
         with _shared_lock:
@@ -138,10 +141,12 @@ def _shared_ai_seats(settings: Settings) -> dict[str, str]:
             return dict(_shared_cache)
 
 
-def shared_provider_rules(settings: Settings) -> list[dict[str, Any]]:
-    """Return last-good shared provider rules from the runtime-config cache."""
+def shared_provider_rules(settings: Settings) -> list[dict[str, Any]] | None:
+    """Return last-good rules, or None until a valid rule snapshot has loaded."""
     _shared_ai_seats(settings)
     with _shared_lock:
+        if _shared_provider_rules_cache is None:
+            return None
         return [dict(row) for row in _shared_provider_rules_cache]
 
 
