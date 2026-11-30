@@ -68,6 +68,51 @@ def test_chat_applies_registry_only_on_openrouter(monkeypatch, caplog):
     assert sum('"provider.ignore": ["example/fp4"]' in rec.message for rec in caplog.records) == 1
 
 
+@pytest.mark.parametrize(
+    ("model", "routing_key", "expected"),
+    [
+        ("anthropic/test", "test", None),
+        ("openai/test", "test", None),
+        ("openai/test", None, llm.OPENAI_BASE_URL),
+        ("openai-api/test", "test", llm.OPENAI_BASE_URL),
+        ("meta-model-api/test", "test", llm.META_BASE_URL),
+        ("z-ai/test", "test", llm.STRAITLY_BASE_URL),
+    ],
+)
+def test_chat_cold_start_only_defers_openrouter(monkeypatch, model, routing_key, expected):
+    sent = []
+
+    def post(url, **kwargs):
+        sent.append(url)
+        return llm.httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _settings: None)
+    monkeypatch.setattr(llm.httpx, "post", post)
+    settings = Settings(
+        openrouter_api_key=routing_key, brain_openai_api_key="test",
+        brain_meta_api_key="test", brain_straitly_api_key="test",
+    )
+    payload = {"model": model, "messages": []}
+    options = {"settings": settings, "timeout": 1, "error_cls": ValueError, "label": "test"}
+    if expected is None:
+        with pytest.raises(ValueError, match="temporarily unavailable"):
+            llm.post_chat_with_rescue(payload, **options)
+        assert sent == []
+    else:
+        llm.post_chat_with_rescue(payload, **options)
+        assert sent == [f"{expected}/chat/completions"]
+
+
+def test_embeddings_cold_start_returns_the_native_error_without_network(monkeypatch):
+    from brain import embed
+
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _settings: None)
+    monkeypatch.setattr(embed, "stage_model", lambda *_: "openai/text-embedding-3-large")
+    monkeypatch.setattr(embed.httpx, "post", lambda *args, **kwargs: pytest.fail("network call was sent"))
+    with pytest.raises(embed.EmbedError, match="temporarily unavailable"):
+        embed._post_embeddings(["test"], Settings(openrouter_api_key="test"))
+
+
 def test_vision_json_request_uses_both_policy_scopes(monkeypatch):
     from brain.read import vision
 
@@ -132,7 +177,34 @@ def test_shared_settings_failure_does_not_retry_document_database(monkeypatch):
         supabase_url="https://oracle-storage.test",
         supabase_service_role_key="oracle-storage-test",
     )
-    assert seats.shared_provider_rules(config) == []
+    assert seats.shared_provider_rules(config) is None
+    monkeypatch.setattr(provider_registry, "get_settings", lambda: config)
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", seats.shared_provider_rules)
+    with pytest.raises(provider_registry.ProviderRegistryUnavailable, match="temporarily unavailable"):
+        provider_registry.apply_to_payload({"model": "anthropic/test"}, ["text"])
     provider_registry._send_observation(
         "anthropic/test", "example/fp4", "text", "timeout", None, config,
     )
+
+
+def test_shared_rules_keep_last_good_on_partial_refresh_and_accept_an_empty_snapshot(monkeypatch):
+    from brain import seats
+
+    rule = {
+        "model_id": "anthropic/test", "provider_slug": "example/fp4",
+        "task_scope": "text", "status": "block",
+    }
+    assignment = {"feature_key": "answer", "primary_model": "anthropic/test"}
+    responses = iter([{"assignments": [assignment], "provider_rules": [rule]}, {}, {"provider_rules": []}])
+    monkeypatch.setattr(seats, "read_runtime_config", lambda _url: next(responses))
+    config = Settings(shared_ai_database_url="shared-db-test")
+    monkeypatch.setattr(provider_registry, "get_settings", lambda: config)
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", seats.shared_provider_rules)
+    monkeypatch.setattr(provider_registry, "endpoint_tags", lambda _model: [])
+    payload = {"model": "anthropic/test"}
+    assert provider_registry.apply_to_payload(payload, ["text"])["provider"]["ignore"] == ["example/fp4"]
+    monkeypatch.setattr(seats, "_shared_next_attempt_at", 0)
+    assert provider_registry.apply_to_payload(payload, ["text"])["provider"]["ignore"] == ["example/fp4"]
+    assert seats._shared_ai_seats(config) == {"answer": "anthropic/test"}
+    monkeypatch.setattr(seats, "_shared_next_attempt_at", 0)
+    assert provider_registry.apply_to_payload(payload, ["text"]) == payload

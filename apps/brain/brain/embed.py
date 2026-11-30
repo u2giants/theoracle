@@ -18,7 +18,7 @@ import httpx
 from brain.config import Settings, get_settings
 from brain.db import get_pool
 from brain.llm import classify_call_error, log_openrouter_call
-from brain.provider_registry import apply_to_payload
+from brain.provider_registry import ProviderRegistryUnavailable, apply_to_payload
 from brain.seats import stage_model
 
 logger = logging.getLogger(__name__)
@@ -46,6 +46,8 @@ def _post_embeddings(
     for _attempt in range(EMBED_ATTEMPTS):
         try:
             return _post_embeddings_once(texts, settings)
+        except ProviderRegistryUnavailable as exc:
+            raise EmbedError(str(exc)) from exc
         except (EmbedError, httpx.HTTPError) as exc:
             logger.warning("embeddings call failed: %s", exc)
             last_error = exc

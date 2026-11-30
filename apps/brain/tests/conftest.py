@@ -117,6 +117,14 @@ def _clean_cmap() -> None:
     clear_seat_cache()
 
 
+@pytest.fixture(autouse=True)
+def _mock_provider_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use an empty rule snapshot when a test is not exercising the shared registry."""
+    from brain import provider_registry
+
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _settings: [])
+
+
 @pytest.fixture()
 def db() -> Iterator[psycopg.Connection]:
     """Yield a psycopg connection to the test database."""
