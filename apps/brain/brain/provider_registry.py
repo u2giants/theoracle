@@ -16,6 +16,7 @@ import httpx
 
 from brain.config import Settings, get_settings
 from brain.seats import shared_provider_rules
+from brain.shared_ai_store import append_provider_observation
 
 logger = logging.getLogger(__name__)
 
@@ -232,6 +233,15 @@ def _send_observation(
     detail: str | None,
     settings: Settings,
 ) -> None:
+    if settings.shared_ai_database_url:
+        try:
+            append_provider_observation(
+                settings.shared_ai_database_url, model[:200], provider_slug[:200],
+                task_scope[:100], outcome, detail[:500] if detail else None,
+            )
+        except Exception as exc:  # noqa: BLE001 - observation failures are non-blocking
+            logger.debug("OpenRouter provider observation failed: %s", type(exc).__name__)
+        return
     url = (settings.supabase_url or "").strip()
     key = (settings.supabase_service_role_key or "").strip()
     if not url or not key or url.startswith("http://localhost"):
