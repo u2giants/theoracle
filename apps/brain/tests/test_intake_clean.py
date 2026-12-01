@@ -436,3 +436,24 @@ def test_teams_team_add_loop_mention_ooo_and_partner_protection() -> None:
     )
     assert clean_item(factory_reply, seen).drop_reason is None
     assert clean.portal_template_domain(["mail.popcre.com", "us.designflow.app"]) == "designflow.app"
+    assert clean.portal_template_domain(["designflow.app"]) == "designflow.app"
+
+
+def test_designflow_sender_is_portal_not_internal_human() -> None:
+    """#700 finding 6: bare @designflow.app portal senders must not count as internal humans."""
+    assert clean._is_internal_human("eparkin@popcre.com") is True
+    assert clean._is_internal_human("ops@popcreations.com") is True
+    assert clean._is_internal_human("ops@spruceline.com") is True
+    assert clean._is_internal_human("feedback@designflow.app") is False
+
+    seen: set[str] = set()
+    dflow_alert = item(
+        "DesignFlow Licensing Feedback for SKU D3652.\nUnsubscribe from these alerts.",
+        raw={
+            "from": {"emailAddress": {"address": "feedback@designflow.app"}},
+            "internetMessageHeaders": [
+                {"name": "Auto-Submitted", "value": "auto-generated"}
+            ],
+        },
+    )
+    assert clean_item(dflow_alert, seen).drop_reason is None

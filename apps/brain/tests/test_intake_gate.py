@@ -96,6 +96,80 @@ def test_metadata_header_and_prompt_contract() -> None:
     assert "OPA submission approved." in prompt
 
 
+def test_designflow_portal_thread_metadata_and_employee_reply() -> None:
+    """#700 finding 6: bare @designflow.app portal alerts are external portal mail, not employee replies."""
+    portal_only = [
+        {
+            "author_ref": "feedback@designflow.app",
+            "body_text": "Concept stage feedback for SKU D3652.",
+            "raw": {"from": {"emailAddress": {"address": "feedback@designflow.app"}}},
+        },
+        {
+            "author_ref": "licensing@designflow.app",
+            "body_text": "Pre-production stage update for SKU D3652.",
+            "raw": {"from": {"emailAddress": {"address": "licensing@designflow.app"}}},
+        },
+    ]
+    hdr = gate.thread_metadata_header("email", "DesignFlow Licensing Feedback", portal_only)
+    assert hdr["sender_mix"] == "external_multi"
+    assert hdr["employee_replied"] is False
+    assert hdr["external_domains"] == ["designflow.app"]
+    assert hdr["portal_template_domain"] == "designflow.app"
+
+    with_employee = [
+        portal_only[0],
+        {
+            "author_ref": "eparkin@popcre.com",
+            "body_text": "New company rule: always copy QA on licensor portal rejections.",
+            "raw": {"from": {"emailAddress": {"address": "eparkin@popcre.com"}}},
+        },
+    ]
+    hdr_reply = gate.thread_metadata_header(
+        "email", "RE: DesignFlow Licensing Feedback", with_employee
+    )
+    assert hdr_reply["sender_mix"] == "mixed_internal_external"
+    assert hdr_reply["employee_replied"] is True
+    assert hdr_reply["portal_template_domain"] == "designflow.app"
+
+
+def test_build_gate_prompt_single_pass_substitution() -> None:
+    """#700 finding 7: literal tokens in untrusted title or body are not re-substituted."""
+    hdr = {
+        "origin": "email",
+        "title": "Subject containing {{thread_text}} token",
+        "item_count": 1,
+        "sender_mix": "external_1msg",
+        "employee_replied": False,
+        "external_domains": ["example.test"],
+        "portal_template_domain": None,
+        "has_automated_headers": False,
+    }
+    body = r"Body mentions {{metadata_json}} and \1 regex escape."
+    prompt = gate.build_gate_prompt(hdr, [body])
+    assert '"title": "Subject containing {{thread_text}} token"' in prompt
+    assert prompt.count(body) == 1
+
+
+def test_main_run_enforces_spend_cap_before_gating(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#700 finding 4: --run must enforce intake_spend_cap before calling gate_pending_threads."""
+    from brain.config import get_settings
+
+    monkeypatch.delenv("BRAIN_INTAKE_MAX_USD", raising=False)
+    get_settings.cache_clear()
+    monkeypatch.setattr(
+        gate,
+        "gate_pending_threads",
+        lambda *a, **k: pytest.fail("gate_pending_threads must not run without spend cap"),
+    )
+    try:
+        with pytest.raises(RuntimeError, match="BRAIN_INTAKE_MAX_USD"):
+            gate.main(["--run"])
+    finally:
+        get_settings.cache_clear()
+
+
 def test_parse_and_decide_thread_verdict_guards() -> None:
     parsed = gate.parse_gate_response(
         '```json\n{"category":"drop_marketing_auto","has_process_rule_or_role":false,'
@@ -205,3 +279,113 @@ def test_gate_pending_threads_batch_and_db_persistence(
         "th-02": "dropped:drop_marketing_auto",
         "th-03": "dropped:drop_irrelevant_internal",
     }
+
+
+def test_recheck_excludes_deterministic_too_short_drops(db: Any) -> None:
+    """#700 finding 1: --recheck must not re-gate threads dropped by clean.py as too_short."""
+    from brain.migrate import migrate
+
+    migrate()
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread")
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, title, verdict, gate_scores, gate_prompt_hash) "
+        "VALUES "
+        "('email', 'th-short', 'Short', 'dropped', '{\"rule\": \"too_short\"}'::jsonb, NULL), "
+        "('email', 'th-stale', 'Stale', 'dropped', '{\"category\": \"drop_irrelevant_internal\"}'::jsonb, 'old-hash')"
+    )
+    for ext, key, body in (
+        ("m-short", "th-short", "ok"),
+        ("m-stale", "th-stale", "Updated workflow rule for factory packaging sign-off."),
+    ):
+        db.execute(
+            "INSERT INTO cmap.intake_item (origin, external_id, thread_key, author_ref, "
+            "sent_at, body_text, raw, content_hash) "
+            "VALUES ('email', %s, %s, 'eparkin@popcre.com', now(), %s, '{}'::jsonb, 'h')",
+            (ext, key, body),
+        )
+    db.commit()
+
+    candidates = gate._load_gate_candidates(
+        db, recheck_prompt=True, prompt_hash=gate.gate_prompt_hash()
+    )
+    assert [c["thread_key"] for c in candidates] == ["th-stale"]
+
+
+def test_gate_pending_threads_sync_fallback_error_counting(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#700 finding 5: count errors only when sync fallback also fails, never double-count."""
+    from brain.config import get_settings
+    from brain.llm_batch import BatchResult
+    from brain.migrate import migrate
+
+    migrate()
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread")
+    for idx in range(20):
+        key = f"err-{idx:02d}"
+        db.execute(
+            "INSERT INTO cmap.intake_thread (origin, thread_key, title) "
+            "VALUES ('email', %s, %s)",
+            (key, f"Subject {idx}"),
+        )
+        db.execute(
+            "INSERT INTO cmap.intake_item (origin, external_id, thread_key, author_ref, "
+            "sent_at, body_text, raw, content_hash) "
+            "VALUES ('email', %s, %s, 'eparkin@popcre.com', now(), %s, "
+            '\'{"from": {"emailAddress": {"address": "eparkin@popcre.com"}}}\'::jsonb, \'h\')',
+            (f"em-{idx}", key, "Production team confirmed licensor approval rule."),
+        )
+    db.commit()
+
+    ok_payload = {
+        "category": "knowledge",
+        "has_process_rule_or_role": True,
+        "has_operational_problem_or_decision": False,
+        "is_automated_or_bulk_template": False,
+        "employee_substantively_engaged": True,
+        "confidence": 0.95,
+        "reason": "knowledge",
+    }
+
+    def _fake_batch(model: str, items: Any, **kwargs: Any) -> dict[str, BatchResult]:
+        del model, kwargs
+        out: dict[str, BatchResult] = {}
+        for pos, it in enumerate(items):
+            if pos in (0, 1):
+                out[it.custom_id] = BatchResult(
+                    custom_id=it.custom_id,
+                    status="error",
+                    payload=None,
+                    error="batch item failed",
+                )
+            else:
+                out[it.custom_id] = BatchResult(
+                    custom_id=it.custom_id, status="ok", payload=ok_payload
+                )
+        return out
+
+    def _fake_sync(cid: str, prompt: str, model: str, settings: Any) -> tuple[str, dict[str, Any]]:
+        del prompt, model, settings
+        if cid == "t1":
+            raise gate.IntakeGateError("sync retry also failed")
+        return cid, ok_payload
+
+    monkeypatch.setattr(gate, "submit_and_wait_batch", _fake_batch)
+    monkeypatch.setattr(gate, "_gate_sync_one", _fake_sync)
+    monkeypatch.setenv("BRAIN_INTAKE_GATE_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    get_settings.cache_clear()
+    try:
+        stats = gate.gate_pending_threads(db, get_settings())
+    finally:
+        get_settings.cache_clear()
+
+    assert stats["judged"] == 19
+    assert stats["errors"] == 1
+    verdicts = dict(
+        db.execute(
+            "SELECT thread_key, verdict FROM cmap.intake_thread "
+            "WHERE thread_key IN ('err-00', 'err-01')"
+        ).fetchall()
+    )
+    assert verdicts == {"err-00": "kept", "err-01": "pending"}
