@@ -1712,6 +1712,31 @@ def _report_summary(report_md: str) -> str:
     return text.split("\n## Findings", 1)[0].strip()
 
 
+def _parse_uuid(value: Any) -> str | None:
+    """Return canonical UUID string when ``value`` parses as a UUID, else None."""
+    try:
+        return str(uuid.UUID(str(value).strip()))
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def _valid_report_entity_ids(reports: list[dict[str, Any]]) -> list[str]:
+    """Return deduplicated valid UUID strings referenced by report findings."""
+    seen: dict[str, None] = {}
+    for report in reports:
+        for finding in report.get("findings") or []:
+            if not isinstance(finding, dict):
+                continue
+            raw_ids = finding.get("entity_ids")
+            if not isinstance(raw_ids, (list, tuple, set)):
+                continue
+            for item in raw_ids:
+                parsed = _parse_uuid(item)
+                if parsed is not None:
+                    seen.setdefault(parsed, None)
+    return list(seen)
+
+
 def _apply_report_corrections(
     reports: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -1720,14 +1745,7 @@ def _apply_report_corrections(
     A finding that touches a rejected entity never reaches the answer; a
     finding on a confirmed entity ranks first inside its report.
     """
-    entity_ids: set[str] = set()
-    for report in reports:
-        for finding in report["findings"]:
-            for item in finding.get("entity_ids") or []:
-                try:
-                    entity_ids.add(str(uuid.UUID(str(item))))
-                except (ValueError, AttributeError, TypeError):
-                    continue
+    entity_ids = _valid_report_entity_ids(reports)
     if not entity_ids:
         return reports
     with get_pool().connection() as conn:
@@ -1740,10 +1758,10 @@ def _apply_report_corrections(
             rejected = False
             is_confirmed = False
             for item in finding.get("entity_ids") or []:
-                try:
-                    keys = key_sets.get(str(uuid.UUID(str(item))), set())
-                except (ValueError, AttributeError, TypeError):
+                parsed = _parse_uuid(item)
+                if parsed is None:
                     continue
+                keys = key_sets.get(parsed, set())
                 verdict = corrections.verdict_for(keys) if keys else None
                 if verdict is not None and verdict.action == "reject":
                     rejected = True
@@ -1972,13 +1990,7 @@ def _global_answer(
         if index in points_kept and item is not None
     ]
     context = "\n\n".join(text for text in rendered.values() if text)
-    report_entity_ids = [
-        str(entity_id)
-        for report in reports
-        for finding in report["findings"]
-        for entity_id in (finding.get("entity_ids") or [])
-        if str(entity_id).strip()
-    ]
+    report_entity_ids = _valid_report_entity_ids(reports)
     with get_pool().connection() as conn:
         disagreements = disagreement_lines(conn, report_entity_ids)
     if disagreements:

@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import logging
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -254,14 +255,17 @@ def _pair_key(rel_a: dict[str, Any], rel_b: dict[str, Any]) -> tuple[str, str]:
 
 
 def candidate_pairs(
-    relations: list[dict[str, Any]], source_id: str | None = None
+    relations: list[dict[str, Any]],
+    source_id: str | None = None,
+    seen_pairs: set[tuple[str, str]] | None = None,
 ) -> list[tuple[dict[str, Any], dict[str, Any], str]]:
     """Cross-source conflict-prone pairs, deduped, with the group that found them.
 
     Groups: same (from, to, rel_type) of kind OWNS/RESPONSIBLE_FOR/PRECEDES/
     APPROVES; statements about the same Rule/Metric entity; policy-vs-practice
     stance pairs on the same (from, to). A scoped run keeps only pairs that
-    touch ``source_id``.
+    touch ``source_id``. Already-classified pairs in ``seen_pairs`` are skipped
+    before counting against ``MAX_PAIRS_PER_GROUP``.
     """
     groups: list[tuple[str, list[dict[str, Any]]]] = []
     by_triple: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
@@ -302,7 +306,7 @@ def candidate_pairs(
                 ):
                     continue
                 key = _pair_key(rel_a, rel_b)
-                if key in pairs:
+                if key in pairs or (seen_pairs is not None and key in seen_pairs):
                     continue
                 pairs[key] = (rel_a, rel_b, group_kind)
                 picked += 1
@@ -311,6 +315,17 @@ def candidate_pairs(
             if picked >= MAX_PAIRS_PER_GROUP:
                 break
     return sorted(pairs.values(), key=lambda item: _pair_key(item[0], item[1]))
+
+
+def _load_seen_pairs(conn: Any) -> set[tuple[str, str]]:
+    """Canonical ``(min_id, max_id)`` keys already stored in ``cmap.contradiction``."""
+    rows = conn.execute(
+        "SELECT relation_a::text, relation_b::text FROM cmap.contradiction"
+    ).fetchall()
+    return {
+        tuple(sorted((str(row[0]), str(row[1]))))  # type: ignore[misc]
+        for row in rows
+    }
 
 
 def _already_seen(conn: Any, rel_a_id: str, rel_b_id: str) -> bool:
@@ -459,9 +474,14 @@ def _write_gap(
     Shape written (F1 owns the full gap machinery later): question, why
     ("Sources disagree: ..."), entity_ids, state='open', priority NULL (not
     vetted — F1 vets), department = the function name, suggested_person =
-    the function's most relevant role (job_title), target_employee_id = that
-    role's employee when one is known. Returns True if a new row was inserted.
+    the function's most relevant role (job_title), target_employee_id = NULL
+    so unvetted gaps are vetted by F1 instead of auto-sent by interview/tick.
+    Returns True if a new row was inserted.
     """
+    conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtext('open_question'), hashtext(%s))",
+        (question.strip().lower(),),
+    )
     existing = conn.execute(
         "SELECT 1 FROM cmap.open_question "
         "WHERE state IN ('open', 'asked') "
@@ -470,20 +490,19 @@ def _write_gap(
     ).fetchone()
     if existing is not None:
         return False
-    department, suggested_person, target_employee_id = gap_target(
+    department, suggested_person, _ = gap_target(
         conn, entity_ids, source_ids
     )
     conn.execute(
         "INSERT INTO cmap.open_question "
         "(question, why, entity_ids, state, department, suggested_person, target_employee_id) "
-        "VALUES (%s, %s, %s, 'open', %s, %s, %s::uuid)",
+        "VALUES (%s, %s, %s, 'open', %s, %s, NULL)",
         (
             question,
             f"Sources disagree: {summary}",
             entity_ids,
             department,
             suggested_person,
-            target_employee_id,
         ),
     )
     return True
@@ -501,63 +520,54 @@ def _gap_question(kind: str, rel_a: dict[str, Any], rel_b: dict[str, Any]) -> st
     )
 
 
-def _store_conflict(
+def _store_verdict(
     conn: Any,
     rel_a: dict[str, Any],
     rel_b: dict[str, Any],
     kind: str,
     summary: str,
-) -> bool:
+) -> tuple[bool, bool]:
+    """Atomically store one pair verdict if not already seen.
+
+    Serializes concurrent workers on a transaction-scoped advisory lock keyed
+    by the canonical relation pair, then re-checks ``_already_seen`` before
+    inserting. Returns ``(stored, wrote_gap)``.
+    """
+    first_id, second_id = _pair_key(rel_a, rel_b)
     conn.execute(
-        "INSERT INTO cmap.contradiction "
-        "(relation_a, relation_b, kind, summary, status) "
-        "VALUES (%s::uuid, %s::uuid, %s, %s, 'open')",
-        (rel_a["id"], rel_b["id"], kind, summary),
+        "SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))",
+        (first_id, second_id),
     )
-    return _write_gap(
-        conn,
-        _gap_question(kind, rel_a, rel_b),
-        summary,
-        _entity_ids_for(rel_a, rel_b),
-        [rel_a["source_id"], rel_b["source_id"]],
+    if _already_seen(conn, first_id, second_id):
+        return False, False
+    if kind in (KIND_TRUE, KIND_POLICY_PRACTICE):
+        conn.execute(
+            "INSERT INTO cmap.contradiction "
+            "(relation_a, relation_b, kind, summary, status) "
+            "VALUES (%s::uuid, %s::uuid, %s, %s, 'open')",
+            (rel_a["id"], rel_b["id"], kind, summary),
+        )
+        wrote_gap = _write_gap(
+            conn,
+            _gap_question(kind, rel_a, rel_b),
+            summary,
+            _entity_ids_for(rel_a, rel_b),
+            [rel_a["source_id"], rel_b["source_id"]],
+        )
+        return True, wrote_gap
+    resolution = (
+        "dates differ — timeline change, not a conflict; "
+        "supersedes-over-time signal for D2"
+        if kind == KIND_CHANGED
+        else "record only — not a conflict"
     )
-
-
-def _store_changed(
-    conn: Any, rel_a: dict[str, Any], rel_b: dict[str, Any], summary: str
-) -> None:
-    """Record a timeline change for D2 — not a conflict, never a gap."""
     conn.execute(
         "INSERT INTO cmap.contradiction "
         "(relation_a, relation_b, kind, summary, status, resolution) "
         "VALUES (%s::uuid, %s::uuid, %s, %s, 'explained', %s)",
-        (
-            rel_a["id"],
-            rel_b["id"],
-            KIND_CHANGED,
-            summary,
-            "dates differ — timeline change, not a conflict; "
-            "supersedes-over-time signal for D2",
-        ),
+        (rel_a["id"], rel_b["id"], kind, summary, resolution),
     )
-
-
-def _store_record(
-    conn: Any, rel_a: dict[str, Any], rel_b: dict[str, Any], kind: str, summary: str
-) -> None:
-    """Record a same/refinement verdict — the pair's incremental marker."""
-    conn.execute(
-        "INSERT INTO cmap.contradiction "
-        "(relation_a, relation_b, kind, summary, status, resolution) "
-        "VALUES (%s::uuid, %s::uuid, %s, %s, 'explained', %s)",
-        (
-            rel_a["id"],
-            rel_b["id"],
-            kind,
-            summary,
-            "record only — not a conflict",
-        ),
-    )
+    return True, False
 
 
 # --------------------------------------------------------------------- job
@@ -586,17 +596,14 @@ def run_contradictions(
         run_resolve(cfg)
     with get_pool().connection() as conn:
         relations = _load_relations(conn)
-        pairs = candidate_pairs(relations, source_id=source_id)
-        pending: list[tuple[dict[str, Any], dict[str, Any], str]] = []
-        for rel_a, rel_b, group_kind in pairs:
-            first, second = sorted((rel_a, rel_b), key=lambda rel: rel["id"])
-            if _already_seen(conn, first["id"], second["id"]):
-                continue
-            pending.append((rel_a, rel_b, group_kind))
+        seen_pairs = _load_seen_pairs(conn)
+        pending = candidate_pairs(
+            relations, source_id=source_id, seen_pairs=seen_pairs
+        )
         conn.commit()
 
     stats = {
-        "pairs_seen": len(pairs),
+        "pairs_seen": len(pending),
         "compared": 0,
         "conflicts": 0,
         "changed_over_time": 0,
@@ -608,17 +615,18 @@ def run_contradictions(
         classification, summary = classify_pair(rel_a, rel_b, cfg)
         kind = _CLASS_TO_KIND[classification]
         with get_pool().connection() as conn:
-            if kind in (KIND_TRUE, KIND_POLICY_PRACTICE):
-                if _store_conflict(conn, rel_a, rel_b, kind, summary):
-                    stats["gaps"] += 1
-                stats["conflicts"] += 1
-            elif kind == KIND_CHANGED:
-                _store_changed(conn, rel_a, rel_b, summary)
-                stats["changed_over_time"] += 1
-            else:
-                _store_record(conn, rel_a, rel_b, kind, summary)
-                stats["same_or_refinement"] += 1
+            stored, wrote_gap = _store_verdict(conn, rel_a, rel_b, kind, summary)
             conn.commit()
+        if not stored:
+            continue
+        if kind in (KIND_TRUE, KIND_POLICY_PRACTICE):
+            if wrote_gap:
+                stats["gaps"] += 1
+            stats["conflicts"] += 1
+        elif kind == KIND_CHANGED:
+            stats["changed_over_time"] += 1
+        else:
+            stats["same_or_refinement"] += 1
         stats["compared"] += 1
         logger.info(
             "contradiction pair %s/%s (%s): %s",
@@ -645,16 +653,21 @@ def run_contradictions(
                 ),
             ).fetchall()
         }
+        rel_by_id = {rel["id"]: rel for rel in relations}
         for cycle in precedes_cycles(relations):
             rel_a_id, rel_b_id, summary, names_label = _cycle_record(cycle, names)
+            if rel_a_id not in rel_by_id or rel_b_id not in rel_by_id:
+                continue
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('precedes_cycle'), hashtext(%s))",
+                (summary,),
+            )
             exists = conn.execute(
                 "SELECT 1 FROM cmap.contradiction WHERE kind = %s AND summary = %s LIMIT 1",
                 (KIND_CYCLE, summary),
             ).fetchone()
             if exists is not None:
-                continue
-            rel_by_id = {rel["id"]: rel for rel in relations}
-            if rel_a_id not in rel_by_id or rel_b_id not in rel_by_id:
+                conn.commit()
                 continue
             conn.execute(
                 "INSERT INTO cmap.contradiction "
@@ -746,10 +759,28 @@ def after_source_relations(source_id: str) -> None:
 # ------------------------------------------------------------------ surfacing
 
 
+def _valid_uuids(values: Any) -> list[str]:
+    """Return deduplicated canonical UUID strings, skipping malformed values."""
+    if isinstance(values, (str, bytes)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in values:
+        try:
+            normalized = str(uuid.UUID(str(item).strip()))
+        except (ValueError, AttributeError, TypeError):
+            continue
+        if normalized not in seen:
+            seen.add(normalized)
+            out.append(normalized)
+    return out
+
+
 def _disagreement_rows(
     conn: Any, entity_ids: Any | None = None
 ) -> list[dict[str, Any]]:
     """Open conflict rows with both quoted statements and their source titles."""
+    scoped_ids = _valid_uuids(entity_ids) if entity_ids is not None else None
     rows = conn.execute(
         "SELECT ct.id::text, ct.kind, ct.summary, "
         "ra.quote, ra.description, ra.rel_type, ra.stance, sa.title, sa.effective_date, "
@@ -768,7 +799,7 @@ def _disagreement_rows(
         "  WHERE r.id IN (ct.relation_a, ct.relation_b) "
         "  AND m.entity_id = ANY(%s::uuid[]))) "
         "ORDER BY ct.kind, sa.title",
-        (list(CONFLICT_KINDS), entity_ids, entity_ids),
+        (list(CONFLICT_KINDS), scoped_ids, scoped_ids),
     ).fetchall()
     return [
         {

@@ -403,7 +403,7 @@ def test_precedes_cycle_flagged(
 def test_gap_addresses_the_function_most_relevant_role(
     db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The F1 gap row routes to the function's most relevant role."""
+    """The F1 gap row hints the function's role without bypassing vetting."""
     person = _seed_entity(db, "Jessica")
     project = _seed_entity(db, "Licensing approval")
     first = _seed_source(db, "Ownership policy", "2026-03-01")
@@ -453,7 +453,13 @@ def test_gap_addresses_the_function_most_relevant_role(
     _, _, _, department, suggested_person, target = gaps[0]
     assert str(department) == "Licensing"
     assert str(suggested_person) == "Licensing Manager"
-    assert str(target) == "00000000-0000-4000-8000-0000000000a1"
+    assert target is None
+    # Unvetted contradiction gaps must stay out of interview/tick selection until F1 vets.
+    tick_ready = db.execute(
+        "SELECT 1 FROM cmap.open_question WHERE state = 'open' "
+        "AND (priority IS NOT NULL OR target_employee_id IS NOT NULL)"
+    ).fetchall()
+    assert tick_ready == []
 
 
 def test_same_pair_recorded_once_and_never_reclassified(
@@ -719,3 +725,234 @@ def test_self_loop_cycle_does_not_create_gap(
     assert stats["cycles"] == 1
     assert stats["gaps"] == 0
     assert _gap_rows(db) == []
+
+
+# ------------------------------------------- issue #570 regression tests
+
+
+def test_valid_report_entity_ids_filters_malformed_values() -> None:
+    """#570: _valid_report_entity_ids discards junk values before SQL uuid[] binding."""
+    from brain.answer.answer import _valid_report_entity_ids
+
+    valid = "00000000-0000-4000-8000-000000000011"
+    reports = [
+        {
+            "findings": [
+                {"entity_ids": ["Jessica", "1234", None, "", f"  {valid}  ", valid]},
+                {"entity_ids": "not-a-list"},
+                {"entity_ids": None},
+            ]
+        }
+    ]
+    assert _valid_report_entity_ids(reports) == [valid]
+
+
+def test_global_answer_ignores_malformed_entity_ids(
+    db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#570: malformed finding entity_ids do not crash _global_answer with 500."""
+    from brain.answer import answer as answer_mod
+
+    person = _seed_entity(db, "Jessica")
+    project = _seed_entity(db, "Licensing approval")
+    first = _seed_source(db, "Ownership policy", "2026-03-01")
+    second = _seed_source(db, "Team notes", "2026-03-01")
+    _seed_relation(
+        db,
+        first,
+        person,
+        project,
+        "Jessica owns sign-off.",
+        "Jessica owns sign-off.",
+        rel_type="OWNS",
+        stance="practice",
+    )
+    _seed_relation(
+        db,
+        second,
+        person,
+        project,
+        "Ilona owns sign-off.",
+        "Ilona owns sign-off.",
+        rel_type="OWNS",
+        stance="practice",
+    )
+    _fake_classifier(monkeypatch, "true contradiction")
+    cx.run_contradictions()
+
+    # Mix malformed model-output entity_ids with one valid conflicting entity UUID.
+    db.execute(
+        "INSERT INTO cmap.community (level, parent_id, title, report_md, "
+        "findings, entity_ids, graph_version) "
+        "VALUES (2, NULL, 'Company', '# Company\n\nSummary.', %s::jsonb, '{}'::uuid[], 0)",
+        (
+            json.dumps(
+                [
+                    {
+                        "text": "Sign-off ownership is disputed.",
+                        "kind": "conflict",
+                        "stance": "report",
+                        "source_ids": [first, second],
+                        "entity_ids": ["Jessica", "not-a-uuid", None, "", person],
+                    }
+                ]
+            ),
+        ),
+    )
+    db.commit()
+
+    prompts: list[str] = []
+
+    def fake_ask(prompt: str, settings: Any, usage: dict[str, int]) -> dict[str, Any]:
+        del settings, usage
+        prompts.append(prompt)
+        return {"answer_md": "Sign-off is disputed.", "citations": [], "unknowns": []}
+
+    monkeypatch.setattr(answer_mod, "_ask", fake_ask)
+    monkeypatch.setattr(
+        answer_mod, "_finalize_global", lambda md, raw, ev: (md, [])
+    )
+
+    result = answer_mod._global_answer("Who owns sign-off?", [], get_settings(), {})
+    assert result["mode_used"] == "global"
+    assert len(prompts) == 1
+    assert "SOURCES DISAGREE:" in prompts[0]
+    assert "sources disagree: sources make opposing claims" in prompts[0]
+
+    # Also verify disagreement_lines directly tolerates invalid UUIDs.
+    assert cx.disagreement_lines(db, ["not-a-uuid", "Jessica"]) == []
+    assert len(cx.disagreement_lines(db, ["not-a-uuid", person])) == 1
+
+
+def test_candidate_pairs_skips_seen_before_group_cap() -> None:
+    """#570: already-seen pairs do not consume MAX_PAIRS_PER_GROUP budget."""
+    from uuid import uuid4
+
+    from_ent = str(uuid4())
+    to_ent = str(uuid4())
+    relations = [
+        {
+            "id": f"00000000-0000-4000-8000-{i:012d}",
+            "rel_type": "OWNS",
+            "stance": "practice",
+            "description": f"desc {i}",
+            "quote": f"quote {i}",
+            "chunk_id": str(uuid4()),
+            "from_entity": from_ent,
+            "to_entity": to_ent,
+            "from_type": "Process",
+            "to_type": "Process",
+            "source_id": f"10000000-0000-4000-8000-{i:012d}",
+            "source_title": f"Source {i}",
+            "effective_date": None,
+        }
+        for i in range(6)  # 6*5/2 = 15 pairs total (> MAX_PAIRS_PER_GROUP=12)
+    ]
+    first_batch = cx.candidate_pairs(relations)
+    assert len(first_batch) == cx.MAX_PAIRS_PER_GROUP
+    seen = {cx._pair_key(a, b) for a, b, _ in first_batch}
+    second_batch = cx.candidate_pairs(relations, seen_pairs=seen)
+    assert len(second_batch) == 3
+    assert {cx._pair_key(a, b) for a, b, _ in second_batch}.isdisjoint(seen)
+
+
+def test_run_contradictions_reaches_pairs_past_group_cap(
+    db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#570: subsequent runs classify pairs past the first 12 seen verdicts."""
+    person = _seed_entity(db, "Jessica")
+    project = _seed_entity(db, "Licensing approval")
+    for idx in range(7):  # 7*6/2 = 21 cross-source pairs in one group
+        src = _seed_source(db, f"Source {idx}", "2026-03-01")
+        _seed_relation(
+            db,
+            src,
+            person,
+            project,
+            f"Claim {idx}",
+            f"Quote {idx}",
+            rel_type="OWNS",
+            stance="practice",
+        )
+    fake = _fake_classifier(monkeypatch, "same")
+    first_stats = cx.run_contradictions()
+    assert first_stats["compared"] == cx.MAX_PAIRS_PER_GROUP
+    assert len(fake.prompts) == cx.MAX_PAIRS_PER_GROUP
+
+    second_stats = cx.run_contradictions()
+    assert second_stats["compared"] == 21 - cx.MAX_PAIRS_PER_GROUP
+    assert len(fake.prompts) == 21
+
+
+def test_store_verdict_is_idempotent_on_concurrent_insert(
+    db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#570: concurrent runs racing on the same pair never write duplicate verdicts."""
+    person = _seed_entity(db, "Jessica")
+    project = _seed_entity(db, "Licensing approval")
+    first = _seed_source(db, "Ownership policy", "2026-03-01")
+    second = _seed_source(db, "Team notes", "2026-03-01")
+    rel_a_id = _seed_relation(
+        db,
+        first,
+        person,
+        project,
+        "Jessica owns sign-off.",
+        "Jessica owns sign-off.",
+        rel_type="OWNS",
+        stance="practice",
+    )
+    rel_b_id = _seed_relation(
+        db,
+        second,
+        person,
+        project,
+        "Ilona owns sign-off.",
+        "Ilona owns sign-off.",
+        rel_type="OWNS",
+        stance="practice",
+    )
+
+    rel_a = {
+        "id": rel_a_id,
+        "from_entity": person,
+        "to_entity": project,
+        "source_id": first,
+        "description": "Jessica owns sign-off.",
+    }
+    rel_b = {
+        "id": rel_b_id,
+        "from_entity": person,
+        "to_entity": project,
+        "source_id": second,
+        "description": "Ilona owns sign-off.",
+    }
+
+    # Simulate another worker storing the pair while classify_pair is in flight.
+    def racing_classify(
+        ra: dict[str, Any], rb: dict[str, Any], settings: Any
+    ) -> tuple[str, str]:
+        del ra, rb, settings
+        stored, wrote_gap = cx._store_verdict(
+            db, rel_b, rel_a, cx.KIND_TRUE, "sources make opposing claims"
+        )
+        db.commit()
+        assert (stored, wrote_gap) == (True, True)
+        return cx.CLASS_TRUE, "sources make opposing claims"
+
+    monkeypatch.setattr(cx, "classify_pair", racing_classify)
+    stats = cx.run_contradictions()
+    assert stats["compared"] == 0
+    assert stats["conflicts"] == 0
+    assert stats["gaps"] == 0
+    assert len(_contradictions(db)) == 1
+    assert len(_gap_rows(db)) == 1
+
+    # Direct call in reversed order also stays idempotent.
+    stored2, gap2 = cx._store_verdict(
+        db, rel_a, rel_b, cx.KIND_TRUE, "sources make opposing claims"
+    )
+    db.commit()
+    assert (stored2, gap2) == (False, False)
+    assert len(_contradictions(db)) == 1
+    assert len(_gap_rows(db)) == 1
