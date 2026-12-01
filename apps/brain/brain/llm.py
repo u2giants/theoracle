@@ -34,6 +34,7 @@ import re
 import time
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -242,6 +243,116 @@ def classify_call_error(exc: BaseException | None, status: int | None) -> str | 
     return None
 
 
+def _extract_response_header(response: Any, header_name: str) -> str | None:
+    """Return a non-empty response header value matched case-insensitively."""
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    items_fn = getattr(headers, "items", None)
+    if callable(items_fn):
+        try:
+            target = header_name.lower()
+            for key, value in items_fn():
+                if (
+                    isinstance(key, str)
+                    and key.lower() == target
+                    and isinstance(value, str)
+                    and value.strip()
+                ):
+                    return value.strip()
+        except Exception:  # noqa: BLE001 - best-effort header inspection
+            return None
+    get_fn = getattr(headers, "get", None)
+    if callable(get_fn):
+        try:
+            value = get_fn(header_name)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        except Exception:  # noqa: BLE001 - best-effort header inspection
+            return None
+    return None
+
+
+def _url_host_label(url: str | None) -> str | None:
+    """Return the provider label for a known base URL, or the URL's host."""
+    if not isinstance(url, str):
+        return None
+    stripped = url.strip()
+    if not stripped:
+        return None
+    normalized = stripped.rstrip("/")
+    for known_base, label in _PROVIDER_NAMES.items():
+        if normalized == known_base or normalized.startswith(known_base + "/"):
+            return label
+    parsed = urlparse(stripped)
+    if parsed.netloc:
+        return parsed.netloc
+    return stripped
+
+
+def _response_url(response: Any) -> str | None:
+    """Safely read a response's URL without failing on detached ``httpx.Response``."""
+    if response is None:
+        return None
+    try:
+        value = getattr(response, "url", None)
+        if value is not None:
+            return str(value)
+    except Exception:  # noqa: BLE001 - httpx.Response.url raises when request is unset
+        pass
+    try:
+        req = getattr(response, "request", None)
+        if req is not None:
+            url = getattr(req, "url", None)
+            if url is not None:
+                return str(url)
+    except Exception:  # noqa: BLE001 - httpx.Response.request raises when unset
+        pass
+    return None
+
+
+def _safe_http_status(response: Any) -> int | None:
+    """Return an integer HTTP status code when present, else ``None``."""
+    if response is None:
+        return None
+    raw_status = getattr(response, "status_code", None)
+    if isinstance(raw_status, int) and not isinstance(raw_status, bool):
+        return raw_status
+    return None
+
+
+def _resolve_call_host(
+    *,
+    data: Any = None,
+    response: Any = None,
+    base_url: str | None = None,
+    request_url: str | None = None,
+) -> str:
+    """Resolve the ``host`` field for an ``openrouter-call`` log line.
+
+    ``host`` records the serving upstream provider when reported by OpenRouter
+    (``data["provider"]`` or ``X-OpenRouter-Provider`` / ``OpenRouter-Provider``
+    response header), otherwise falls back to the target provider label
+    (``provider_name(base_url)`` or URL host from ``base_url``, ``request_url``,
+    or ``response.url``), and ``"unknown"`` only when no provider or destination
+    is known.
+    """
+    if isinstance(data, dict) and isinstance(data.get("provider"), str):
+        provider = data["provider"].strip()
+        if provider:
+            return provider
+    if response is not None:
+        for header_name in ("x-openrouter-provider", "openrouter-provider"):
+            header_val = _extract_response_header(response, header_name)
+            if header_val:
+                return header_val
+    for candidate_url in (base_url, request_url, _response_url(response)):
+        label = _url_host_label(candidate_url)
+        if label:
+            return label
+    return "unknown"
+
+
 def log_openrouter_call(
     *,
     model: str,
@@ -251,26 +362,37 @@ def log_openrouter_call(
     data: Any = None,
     error_class: str | None = None,
     base_url: str | None = None,
+    request_url: str | None = None,
     task_scopes: tuple[str, ...] = ("text",),
     provider_options: Any = None,
 ) -> None:
-    """Emit one structured ``openrouter-call`` JSON log line (#1493)."""
-    host = "unknown"
-    if isinstance(data, dict) and isinstance(data.get("provider"), str):
-        host = data["provider"] or "unknown"
-    record = {
-        "event": "openrouter-call",
-        "model": model,
-        "host": host,
-        "ok": error_class is None,
-        "latency_ms": int((time.monotonic() - started) * 1000),
-        "http_status": response.status_code if response is not None else None,
-        "error_class": error_class,
-        "caller": caller,
-    }
-    if base_url == OPENROUTER_BASE_URL:
-        record["provider.ignore"] = provider_ignore_tags(provider_options)
+    """Emit one structured ``openrouter-call`` JSON log line (#1493).
+
+    ``host`` records the upstream provider that served the call when OpenRouter
+    identifies it (response body ``provider`` or ``X-OpenRouter-Provider`` header),
+    falling back to ``provider_name(base_url)`` or the target URL host when
+    ``base_url`` / ``request_url`` is known, and ``"unknown"`` otherwise.
+    """
+    http_status = _safe_http_status(response)
     try:
+        host = _resolve_call_host(
+            data=data,
+            response=response,
+            base_url=base_url,
+            request_url=request_url,
+        )
+        record = {
+            "event": "openrouter-call",
+            "model": model,
+            "host": host,
+            "ok": error_class is None,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+            "http_status": http_status,
+            "error_class": error_class,
+            "caller": caller,
+        }
+        if base_url == OPENROUTER_BASE_URL:
+            record["provider.ignore"] = provider_ignore_tags(provider_options)
         logger.info("openrouter-call %s", json.dumps(record, sort_keys=True))
     except Exception:  # noqa: BLE001 - logging must never break a call
         pass
@@ -278,18 +400,25 @@ def log_openrouter_call(
         outcome = "other"
         if error_class == "timeout":
             outcome = "timeout"
-        elif response is not None and response.status_code >= 400:
+        elif http_status is not None and http_status >= 400:
             outcome = "http_error"
         provider_slug = "unknown"
         if isinstance(data, dict) and isinstance(data.get("provider"), str):
-            provider_slug = data["provider"]
+            provider_slug = data["provider"].strip() or "unknown"
+        if provider_slug == "unknown" and response is not None:
+            header_provider = _extract_response_header(
+                response, "x-openrouter-provider"
+            ) or _extract_response_header(response, "openrouter-provider")
+            if header_provider:
+                provider_slug = header_provider
         if provider_slug == "unknown" and response is not None:
             try:
-                error = response.json().get("error", {})
+                err_body = response.json()
+                error = err_body.get("error", {}) if isinstance(err_body, dict) else {}
                 metadata = error.get("metadata", {}) if isinstance(error, dict) else {}
                 candidate = metadata.get("provider_name") or metadata.get("provider_slug")
-                if isinstance(candidate, str):
-                    provider_slug = candidate
+                if isinstance(candidate, str) and candidate.strip():
+                    provider_slug = candidate.strip()
             except Exception:  # noqa: BLE001 - reporting is best effort
                 pass
         report_observation(
@@ -324,11 +453,12 @@ def post_chat_with_rescue(
         except ProviderRegistryUnavailable as exc:
             raise error_cls(str(exc)) from exc
     body = gate_payload_for_provider(body, base_url)
+    request_url = f"{base_url}/chat/completions"
     for attempt in range(2):
         started = time.monotonic()
         try:
             response = httpx.post(
-                f"{base_url}/chat/completions",
+                request_url,
                 headers={"Authorization": f"Bearer {api_key}"},
                 json=body,
                 timeout=timeout,
@@ -340,6 +470,7 @@ def post_chat_with_rescue(
                 started=started,
                 error_class=classify_call_error(exc, None),
                 base_url=base_url,
+                request_url=request_url,
                 task_scopes=task_scopes,
                 provider_options=body.get("provider"),
             )
@@ -352,6 +483,7 @@ def post_chat_with_rescue(
                 response=response,
                 error_class=classify_call_error(None, response.status_code),
                 base_url=base_url,
+                request_url=request_url,
                 task_scopes=task_scopes,
                 provider_options=body.get("provider"),
             )
@@ -369,6 +501,7 @@ def post_chat_with_rescue(
                 response=response,
                 error_class="invalid_json",
                 base_url=base_url,
+                request_url=request_url,
                 task_scopes=task_scopes,
                 provider_options=body.get("provider"),
             )
@@ -386,6 +519,7 @@ def post_chat_with_rescue(
             data=data,
             error_class=None if has_content else "empty",
             base_url=base_url,
+            request_url=request_url,
             task_scopes=task_scopes,
             provider_options=body.get("provider"),
         )

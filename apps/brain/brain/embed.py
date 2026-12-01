@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Sequence
+from typing import Any
 
 import httpx
 
@@ -65,6 +66,7 @@ def _post_embeddings_once(
     if model is None:
         raise EmbedError("BRAIN_EMBED_MODEL is not set")
     started = time.monotonic()
+    request_url = f"{OPENROUTER_BASE_URL}/embeddings"
     try:
         response = _embeddings_request(texts, settings, model)
     except httpx.HTTPError as exc:
@@ -74,6 +76,7 @@ def _post_embeddings_once(
             started=started,
             error_class=classify_call_error(exc, None),
             base_url=OPENROUTER_BASE_URL,
+            request_url=request_url,
             task_scopes=("text",),
         )
         raise
@@ -85,6 +88,7 @@ def _post_embeddings_once(
             response=response,
             error_class=classify_call_error(None, response.status_code),
             base_url=OPENROUTER_BASE_URL,
+            request_url=request_url,
             task_scopes=("text",),
         )
         raise EmbedError(
@@ -100,21 +104,39 @@ def _post_embeddings_once(
             response=response,
             error_class="invalid_json",
             base_url=OPENROUTER_BASE_URL,
+            request_url=request_url,
             task_scopes=("text",),
         )
         raise
-    data = body.get("data") if isinstance(body, dict) else None
+    try:
+        parsed = _parse_embeddings(body, texts)
+    except EmbedError:
+        data = body.get("data") if isinstance(body, dict) else None
+        error_class = "empty" if not (isinstance(data, list) and data) else "other"
+        log_openrouter_call(
+            model=model,
+            caller="embed",
+            started=started,
+            response=response,
+            data=body,
+            error_class=error_class,
+            base_url=OPENROUTER_BASE_URL,
+            request_url=request_url,
+            task_scopes=("text",),
+        )
+        raise
     log_openrouter_call(
         model=model,
         caller="embed",
         started=started,
         response=response,
         data=body,
-        error_class=None if isinstance(data, list) and data else "empty",
+        error_class=None,
         base_url=OPENROUTER_BASE_URL,
+        request_url=request_url,
         task_scopes=("text",),
     )
-    return _parse_embeddings(body, texts)
+    return parsed
 
 
 def _embeddings_request(
@@ -140,23 +162,41 @@ def _embeddings_request(
 
 
 def _parse_embeddings(
-    body: dict, texts: list[str]
+    body: Any, texts: list[str]
 ) -> tuple[list[list[float]], dict[str, int]]:
     """Vectors and token usage from an embeddings response body."""
+    if not isinstance(body, dict):
+        raise EmbedError("embeddings response is not a JSON object")
     data = body.get("data")
     if not isinstance(data, list) or len(data) != len(texts):
         raise EmbedError("embeddings response does not cover every input")
-    ordered = sorted(data, key=lambda item: item.get("index", 0))
+    for item in data:
+        if not isinstance(item, dict):
+            raise EmbedError("embeddings response item is not a JSON object")
+    ordered = sorted(
+        data,
+        key=lambda item: (
+            item["index"]
+            if isinstance(item.get("index"), (int, float))
+            and not isinstance(item.get("index"), bool)
+            else 0
+        ),
+    )
     vectors: list[list[float]] = []
     for item in ordered:
         vector = item.get("embedding")
         if not isinstance(vector, list) or not vector:
             raise EmbedError("embeddings response item has no vector")
-        vectors.append([float(value) for value in vector])
-    reported = body.get("usage") or {}
-    tokens = reported.get("total_tokens")
+        try:
+            vectors.append([float(value) for value in vector])
+        except (TypeError, ValueError) as exc:
+            raise EmbedError(
+                "embeddings response vector contains non-numeric value"
+            ) from exc
+    reported = body.get("usage")
+    tokens = reported.get("total_tokens") if isinstance(reported, dict) else None
     usage: dict[str, int] = {}
-    if isinstance(tokens, int):
+    if isinstance(tokens, int) and not isinstance(tokens, bool):
         usage["embedding_tokens"] = tokens
     return vectors, usage
 
