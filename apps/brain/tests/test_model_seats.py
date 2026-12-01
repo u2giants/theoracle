@@ -327,3 +327,56 @@ def test_shared_ai_seats_keep_last_good_on_transient_failure(
         assert stage_model(settings, "reports") == "shared/reports"
     finally:
         seats_mod.clear_cache()
+
+
+def test_shared_ai_partial_snapshot_uses_retry_ttl(
+    env_seats: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Partial shared snapshots retry in 60s rather than freezing stale state for 3600s."""
+    from brain import seats as seats_mod
+
+    seats_mod.clear_cache()
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "test-service-role-key")
+    get_settings.cache_clear()
+
+    clock = [1000.0]
+    monkeypatch.setattr(seats_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(seats_mod, "_db_seats", lambda: {})
+
+    rule_v1 = {"model_id": "anthropic/test", "provider_slug": "p1", "task_scope": "text", "status": "block"}
+    rule_v2 = {"model_id": "anthropic/test", "provider_slug": "p2", "task_scope": "text", "status": "block"}
+    responses = iter(
+        [
+            {"assignments": [{"feature_key": "reports", "primary_model": "shared/v1"}], "provider_rules": [rule_v1]},
+            {"provider_rules": []},
+            {"assignments": [{"feature_key": "reports", "primary_model": "shared/v2"}]},
+            {"assignments": [{"feature_key": "reports", "primary_model": "shared/v2"}], "provider_rules": [rule_v2]},
+        ]
+    )
+    monkeypatch.setattr(seats_mod, "_fetch_shared_ai_payload", lambda url, key: next(responses))
+    settings = get_settings()
+    try:
+        assert stage_model(settings, "reports") == "shared/v1"
+        assert seats_mod._shared_next_attempt_at == pytest.approx(1000.0 + seats_mod._SHARED_CACHE_SECONDS)
+
+        # After full TTL expires, a rules-only snapshot keeps shared/v1 but only caches for 60s.
+        clock[0] += seats_mod._SHARED_CACHE_SECONDS + 1.0
+        assert stage_model(settings, "reports") == "shared/v1"
+        assert seats_mod.shared_provider_rules(settings) == []
+        assert seats_mod._shared_next_attempt_at == pytest.approx(clock[0] + seats_mod._SHARED_ERROR_RETRY_SECONDS)
+
+        # Within 60s it stays cached; after 61s it retries and picks up shared/v2 (assignments-only).
+        clock[0] += 30.0
+        assert stage_model(settings, "reports") == "shared/v1"
+        clock[0] += 31.0
+        assert stage_model(settings, "reports") == "shared/v2"
+        assert seats_mod._shared_next_attempt_at == pytest.approx(clock[0] + seats_mod._SHARED_ERROR_RETRY_SECONDS)
+
+        # After another 61s it retries and picks up the complete snapshot with rule_v2 for 3600s.
+        clock[0] += 61.0
+        assert seats_mod.shared_provider_rules(settings) == [rule_v2]
+        assert seats_mod._shared_next_attempt_at == pytest.approx(clock[0] + seats_mod._SHARED_CACHE_SECONDS)
+    finally:
+        seats_mod.clear_cache()

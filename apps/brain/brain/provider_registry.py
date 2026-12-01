@@ -207,23 +207,32 @@ def apply_to_payload(
     payload: dict[str, Any], task_scopes: Iterable[str]
 ) -> dict[str, Any]:
     """Apply the last validated rules before sending an OpenRouter request."""
-    model = str(payload.get("model") or "")
-    rules = shared_provider_rules(get_settings())
-    if rules is None:
-        raise ProviderRegistryUnavailable("OpenRouter provider rules are temporarily unavailable")
-    if not rules:
+    try:
+        model = str(payload.get("model") or "")
+        rules = shared_provider_rules(get_settings())
+        if rules is None:
+            raise ProviderRegistryUnavailable("OpenRouter provider rules are temporarily unavailable")
+        if not rules:
+            return payload
+        provider, tips = resolve_directive(
+            model,
+            task_scopes,
+            payload.get("provider") if isinstance(payload.get("provider"), dict) else None,
+            rules,
+            endpoint_tags(model),
+        )
+        out = _apply_tips(payload, tips)
+        if provider is not None:
+            out["provider"] = provider
+        return out
+    except ProviderRegistryUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001 - unexpected registry bugs must not break inference
+        logger.warning(
+            "OpenRouter provider directives unavailable; continuing without directives: %s",
+            type(exc).__name__,
+        )
         return payload
-    provider, tips = resolve_directive(
-        model,
-        task_scopes,
-        payload.get("provider") if isinstance(payload.get("provider"), dict) else None,
-        rules,
-        endpoint_tags(model),
-    )
-    out = _apply_tips(payload, tips)
-    if provider is not None:
-        out["provider"] = provider
-    return out
 
 
 def _send_observation(

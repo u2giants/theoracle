@@ -91,6 +91,8 @@ class FakeStorage:
 def _brain_env() -> None:
     """Set the shared token, apply migrations and install employee stubs."""
     os.environ["BRAIN_SHARED_TOKEN"] = TEST_TOKEN
+    for var in ("SHARED_AI_DATABASE_URL", "SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"):
+        os.environ.pop(var, None)
     get_settings.cache_clear()
     from brain.migrate import migrate
 
@@ -104,6 +106,7 @@ def _brain_env() -> None:
 @pytest.fixture(autouse=True)
 def _clean_cmap() -> None:
     """Empty the intake tables so every test starts from zero sources."""
+    get_settings.cache_clear()
     settings = get_settings()
     with psycopg.connect(settings.database_url, connect_timeout=5) as conn:
         conn.execute(
@@ -121,14 +124,6 @@ def _clean_cmap() -> None:
         )
         conn.commit()
     clear_seat_cache()
-
-
-@pytest.fixture(autouse=True)
-def _mock_provider_rules(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Use an empty rule snapshot when a test is not exercising the shared registry."""
-    from brain import provider_registry
-
-    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _settings: [])
 
 
 @pytest.fixture()
