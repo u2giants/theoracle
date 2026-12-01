@@ -5,12 +5,19 @@ from pathlib import Path
 
 import pytest
 
-from brain import llm, provider_registry
+from brain import llm, provider_registry, seats
 from brain.config import Settings
 
 _CASES = json.loads(
     (Path(__file__).parent / "fixtures/ai-provider-registry-test-vectors.json").read_text()
 )["cases"]
+
+
+@pytest.fixture(autouse=True)
+def _reset_seat_cache():
+    seats.clear_cache()
+    yield
+    seats.clear_cache()
 
 
 @pytest.mark.parametrize("case", _CASES, ids=[case["name"] for case in _CASES])
@@ -188,8 +195,6 @@ def test_shared_settings_failure_does_not_retry_document_database(monkeypatch):
 
 
 def test_shared_rules_keep_last_good_on_partial_refresh_and_accept_an_empty_snapshot(monkeypatch):
-    from brain import seats
-
     rule = {
         "model_id": "anthropic/test", "provider_slug": "example/fp4",
         "task_scope": "text", "status": "block",
@@ -203,8 +208,101 @@ def test_shared_rules_keep_last_good_on_partial_refresh_and_accept_an_empty_snap
     monkeypatch.setattr(provider_registry, "endpoint_tags", lambda _model: [])
     payload = {"model": "anthropic/test"}
     assert provider_registry.apply_to_payload(payload, ["text"])["provider"]["ignore"] == ["example/fp4"]
+    assert seats._shared_next_attempt_at - seats._shared_cache_at == pytest.approx(seats._SHARED_CACHE_SECONDS)
     monkeypatch.setattr(seats, "_shared_next_attempt_at", 0)
     assert provider_registry.apply_to_payload(payload, ["text"])["provider"]["ignore"] == ["example/fp4"]
+    assert seats._shared_next_attempt_at - seats._shared_cache_at == pytest.approx(seats._SHARED_ERROR_RETRY_SECONDS)
     assert seats._shared_ai_seats(config) == {"answer": "anthropic/test"}
     monkeypatch.setattr(seats, "_shared_next_attempt_at", 0)
     assert provider_registry.apply_to_payload(payload, ["text"]) == payload
+    assert seats._shared_next_attempt_at - seats._shared_cache_at == pytest.approx(seats._SHARED_ERROR_RETRY_SECONDS)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        Settings(),
+        Settings(supabase_url="http://localhost:54321", supabase_service_role_key="local-key"),
+    ],
+)
+def test_unconfigured_shared_backend_fails_open_with_empty_rules(monkeypatch, config):
+    def unexpected(*_args):
+        pytest.fail("Unconfigured local/dev instance must not query shared backend")
+
+    monkeypatch.setattr(seats, "read_runtime_config", unexpected)
+    monkeypatch.setattr(seats, "_fetch_shared_ai_payload", unexpected)
+    monkeypatch.setattr(provider_registry, "get_settings", lambda: config)
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", seats.shared_provider_rules)
+
+    assert seats.shared_provider_rules(config) == []
+    payload = {"model": "anthropic/test", "messages": []}
+    assert provider_registry.apply_to_payload(payload, ["text"]) == payload
+
+
+def test_configured_supabase_cold_start_failure_raises_unavailable(monkeypatch):
+    def unavailable(*_args):
+        raise ConnectionError("supabase unreachable")
+
+    monkeypatch.setattr(seats, "_fetch_shared_ai_payload", unavailable)
+    config = Settings(
+        supabase_url="https://shared.supabase.test",
+        supabase_service_role_key="shared-key",
+    )
+    monkeypatch.setattr(provider_registry, "get_settings", lambda: config)
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", seats.shared_provider_rules)
+
+    assert seats.shared_provider_rules(config) is None
+    with pytest.raises(provider_registry.ProviderRegistryUnavailable, match="temporarily unavailable"):
+        provider_registry.apply_to_payload({"model": "anthropic/test"}, ["text"])
+
+
+@pytest.mark.parametrize(
+    "failing_attr",
+    ["get_settings", "endpoint_tags", "resolve_directive", "_apply_tips"],
+)
+def test_apply_to_payload_fails_open_on_unexpected_directive_error(monkeypatch, caplog, failing_attr):
+    caplog.set_level("WARNING", logger="brain.provider_registry")
+    rule = {
+        "model_id": "anthropic/test", "provider_slug": "example/fp4",
+        "task_scope": "text", "status": "block",
+    }
+    monkeypatch.setattr(provider_registry, "get_settings", Settings)
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _settings: [rule])
+    monkeypatch.setattr(provider_registry, "endpoint_tags", lambda _model: [])
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("unexpected registry bug")
+
+    monkeypatch.setattr(provider_registry, failing_attr, boom)
+    payload = {"model": "anthropic/test", "messages": []}
+    assert provider_registry.apply_to_payload(payload, ["text"]) == payload
+    assert any("continuing without directives" in rec.message for rec in caplog.records)
+
+
+def test_chat_proceeds_when_apply_to_payload_hits_unexpected_directive_bug(monkeypatch):
+    sent = []
+
+    def post(url, **kwargs):
+        sent.append((url, kwargs["json"]))
+        return llm.httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    rule = {
+        "model_id": "anthropic/test", "provider_slug": "example/fp4",
+        "task_scope": "text", "status": "block",
+    }
+    monkeypatch.setattr(provider_registry, "get_settings", Settings)
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _settings: [rule])
+    monkeypatch.setattr(provider_registry, "resolve_directive", lambda *_args: (_ for _ in ()).throw(KeyError("bad")))
+    monkeypatch.setattr(llm, "report_observation", lambda **kwargs: None)
+    monkeypatch.setattr(llm.httpx, "post", post)
+
+    settings = Settings(openrouter_api_key="test")
+    llm.post_chat_with_rescue(
+        {"model": "anthropic/test", "messages": []},
+        settings=settings,
+        timeout=1,
+        error_cls=ValueError,
+        label="test",
+    )
+    assert len(sent) == 1
+    assert "provider" not in sent[0][1]
