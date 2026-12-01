@@ -54,20 +54,40 @@ Verified pin procedure (2026-11-12): the image tag is the **bare full commit sha
 /applications/<uuid>/envs` with only `key`/`value`/`is_preview`/`is_multiline`/`is_literal` (the API
 rejects `uuid`, `is_secret`, `is_build_time`), then `POST /deploy?uuid=<uuid>`.
 
-Release steps (updated 2026-11-30 with the durable worker drain switch in `cmap.worker_setting`):
+Release steps (updated 2026-12-01 with the durable worker drain switch in `cmap.worker_setting`):
 
-1. **Drain:** `PUT /worker/drain` (`x-brain-token`) with `{"draining": true, "reason": "<release reason>"}`.
-   This pauses the main-lane scheduler and stops claiming queued jobs on every lane while letting any
-   already-running job finish.
-2. **Confirm empty:** poll `GET /worker/drain` (or `cmap.job`) until `queued` and `running` are both zero
-   (`active_total == 0`). Never redeploy while `cmap.job` has queued/running rows.
+> **Auth note for `/worker/drain`:** `GET` and `PUT /worker/drain` use `admin_or_service`. Direct calls to
+> the Brain service (`https://oracle-brain.designflow.app/worker/drain`) accept `x-brain-token` alone
+> (service auth, `updated_by: "service"`) or `x-brain-token` plus an admin's `x-user-id`. Calls sent
+> through the Next.js proxy (`https://oracle.designflow.app/api/brain/worker/drain`) always inject the
+> signed-in user's `x-user-id`, so the proxy path requires an active admin employee (`is_admin = true`)
+> and rejects non-admins (`403`); token-only service calls cannot go through `/api/brain/*`.
+
+1. **Drain (`PUT /worker/drain`):** send `PUT https://oracle-brain.designflow.app/worker/drain` with
+   `x-brain-token` and `{"draining": true, "reason": "<release reason>"}` (or call `/api/brain/worker/drain`
+   as a signed-in admin). Confirm `200` with `"draining": true`. This pauses the main-lane scheduler and
+   stops `run_worker` from claiming `queued` jobs on every lane while letting any already-running job finish.
+   External enqueuers and failed-job retries can still write `queued` rows while drained; they wait safely
+   in `cmap.job`.
+2. **Confirm no in-flight jobs (`GET /worker/drain`):** poll `GET https://oracle-brain.designflow.app/worker/drain`
+   (`x-brain-token`) until `running == 0` (no `cmap.job` rows are actively executing in the live container).
+   **Do not gate on `queued == 0` / `active_total == 0`**: new uploads, Teams/interview messages, manual
+   rebuilds, and retries can keep `queued` > 0 even when workers are idle. If a previous crash left a stale
+   `running` row, `requeue_orphans` clears rows from before container boot after `ORPHAN_GRACE_SECONDS`
+   (180 s, which still runs while drained), or verify directly in `cmap.job` that no live worker has an
+   in-flight job before proceeding. Never redeploy while a live worker still has a `running` job in flight.
 3. **Pin `BRAIN_IMAGE_TAG`:** `PATCH /applications/<uuid>/envs` on the private Coolify control plane
    (`http://100.66.37.58:8000/api/v1`) with `is_preview: false` and the bare full commit SHA.
 4. **Deploy:** `POST /deploy?uuid=<uuid>` and wait for the deployment to finish healthy.
-5. **Health:** verify `GET /health` returns `{"ok":true,"db":true,"graph":true}` and a route added by
-   the release answers (`GET /worker/drain` returns `200` with `draining: true`; `404` means old code).
-6. **Undrain:** `PUT /worker/drain` with `{"draining": false}`.
-7. **Confirm resumed:** verify waiting/scheduled jobs start claiming and running in `GET /worker/drain` / `cmap.job`.
+5. **Verify new deployment before undraining:** check `GET https://oracle-brain.designflow.app/health`
+   returns `{"ok":true,"db":true,"graph":true}` (`ok` and `db` must be `true`; `graph` is advisory) AND
+   verify `GET https://oracle-brain.designflow.app/worker/drain` (`x-brain-token`) returns `200` with
+   `"draining": true` (drain persists across restarts in `cmap.worker_setting`; `404` means old code is
+   still serving) alongside any route or behavior added by the release.
+6. **Undrain (`PUT /worker/drain`):** only after Step 5 passes, send `PUT https://oracle-brain.designflow.app/worker/drain`
+   (`x-brain-token`) with `{"draining": false}` and confirm the response shows `"draining": false`.
+7. **Confirm resumed:** poll `GET /worker/drain` (or `cmap.job`) to verify queued and scheduled jobs
+   resume claiming and running.
 
 ### Database
 
