@@ -299,6 +299,15 @@ def test_correction_note_queues_ai_triage_and_supports_practice_apply(
     assert "day-to-day" in matched["ai_reason"]
     assert matched["ai_triaged_at"] is not None
 
+    # Non-admin GET /corrections/notes strips all internal ai_* triage fields.
+    notes_user = client.get("/corrections/notes", headers=user_headers).json()["notes"]
+    matched_user = next(n for n in notes_user if n["id"] == note["id"])
+    assert matched_user["ai_summary"] is None
+    assert matched_user["ai_suggested_action"] is None
+    assert matched_user["ai_reason"] is None
+    assert matched_user["ai_triaged_at"] is None
+    assert matched_user["ai_triage_error"] is None
+
     # Non-admin cannot manually trigger triage; admin can.
     assert (
         client.post(f"/corrections/notes/{note['id']}/triage", headers=user_headers).status_code
@@ -395,3 +404,130 @@ def test_correction_triage_falls_back_when_primary_provider_fails(
         "apply_ideal_policy",
         None,
     )
+
+
+def test_apply_source_role_validation_and_whitespace_default(
+    client: TestClient,
+    db: Any,
+    admin_headers: dict[str, str],
+    user_headers: dict[str, str],
+) -> None:
+    client.put(
+        f"/corrections/permissions/{EMPLOYEE_ID}",
+        headers=admin_headers,
+        json={"can_correct": True},
+    )
+    empty_note = client.post(
+        "/corrections/notes",
+        headers=user_headers,
+        json={
+            "what_is_wrong": "Empty role test",
+            "correction_text": "Default source role should be ideal_policy.",
+        },
+    ).json()["note"]
+    ws_note = client.post(
+        "/corrections/notes",
+        headers=user_headers,
+        json={
+            "what_is_wrong": "Whitespace role test",
+            "correction_text": "Whitespace source role should also default to ideal_policy.",
+        },
+    ).json()["note"]
+
+    bad = client.post(
+        f"/corrections/notes/{empty_note['id']}/apply",
+        headers=admin_headers,
+        json={"source_role": "invalid_role"},
+    )
+    assert bad.status_code == 400
+
+    for note_id, raw_role in ((empty_note["id"], ""), (ws_note["id"], "   ")):
+        applied = client.post(
+            f"/corrections/notes/{note_id}/apply",
+            headers=admin_headers,
+            json={"source_role": raw_role},
+        )
+        assert applied.status_code == 200
+        src_row = db.execute(
+            "SELECT source_role FROM cmap.source WHERE id = %s::uuid",
+            (applied.json()["source_id"],),
+        ).fetchone()
+        assert src_row == ("ideal_policy",)
+
+
+def test_retriage_failure_returns_502_persists_error_and_hides_from_non_admin(
+    client: TestClient,
+    db: Any,
+    admin_headers: dict[str, str],
+    user_headers: dict[str, str],
+    monkeypatch: Any,
+) -> None:
+    from brain import correction_triage
+    from brain.seats import clear_cache as clear_seat_cache
+
+    db.execute(
+        "INSERT INTO cmap.model_seat (stage, model) VALUES ('intake_gate', 'openai/gpt-6-luna') "
+        "ON CONFLICT (stage) DO UPDATE SET model = EXCLUDED.model"
+    )
+    db.commit()
+    clear_seat_cache()
+
+    client.put(
+        f"/corrections/permissions/{EMPLOYEE_ID}",
+        headers=admin_headers,
+        json={"can_correct": True},
+    )
+    note_id = client.post(
+        "/corrections/notes",
+        headers=user_headers,
+        json={
+            "what_is_wrong": "Missing packaging approval step",
+            "correction_text": "PD reviews packaging proofs before artwork sign-off.",
+        },
+    ).json()["note"]["id"]
+
+    def failing_chat_json(_payload: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            '{"summary": "PD reviews packaging proofs.", '
+                            '"suggested_action": "not_a_valid_action", '
+                            '"reason": "Invalid action should fail validation."}'
+                        )
+                    }
+                }
+            ]
+        }
+
+    monkeypatch.setattr(correction_triage, "post_chat_json_body", failing_chat_json)
+    resp = client.post(f"/corrections/notes/{note_id}/triage", headers=admin_headers)
+    assert resp.status_code == 502
+    assert "invalid suggested_action" in resp.json()["detail"]
+
+    row = db.execute(
+        "SELECT ai_triaged_at, ai_triage_error FROM cmap.correction_note WHERE id = %s::uuid",
+        (note_id,),
+    ).fetchone()
+    assert row[0] is None
+    assert row[1] is not None
+    assert "invalid suggested_action" in row[1]
+
+    admin_note = next(
+        n
+        for n in client.get("/corrections/notes", headers=admin_headers).json()["notes"]
+        if n["id"] == note_id
+    )
+    assert admin_note["ai_triage_error"] is not None
+
+    user_note = next(
+        n
+        for n in client.get("/corrections/notes", headers=user_headers).json()["notes"]
+        if n["id"] == note_id
+    )
+    assert user_note["ai_summary"] is None
+    assert user_note["ai_suggested_action"] is None
+    assert user_note["ai_reason"] is None
+    assert user_note["ai_triaged_at"] is None
+    assert user_note["ai_triage_error"] is None
