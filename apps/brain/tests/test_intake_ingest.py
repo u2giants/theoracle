@@ -525,3 +525,73 @@ def test_ingest_gates_pending_threads_and_routes_rag_only(
     assert ("function_assign", None) in [(k, s) for k, s in jobs]
     assert ("classify_extract", know_id) in [(k, s) for k, s in jobs]
     assert ("classify_extract", rag_id) not in [(k, s) for k, s in jobs]
+
+
+def test_rag_only_upgrade_to_full_on_unchanged_content_queues_classify_extract(
+    db: Any, storage: Any, capped: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#700 finding 2: promoting an ingested rag_only thread to full queues extraction."""
+    fake_embeddings(monkeypatch)
+    _seed(
+        db,
+        "promote-rag",
+        ["Production Director confirmed final licensor sign-off rule."],
+        verdict="kept",
+        tier="transactional_routine",
+    )
+    out = ingest.run(capped, run_gate=False)
+    assert out["created"] == 1
+
+    rag_id = db.execute(
+        "SELECT id::text FROM cmap.source WHERE external_ref = 'promote-rag'"
+    ).fetchone()[0]
+    db.execute("DELETE FROM cmap.job")
+    db.commit()
+    handle_read_source({"id": None, "payload": {"source_id": rag_id}})
+    assert (
+        db.execute(
+            "SELECT read_state FROM cmap.source WHERE id = %s", (rag_id,)
+        ).fetchone()[0]
+        == "read"
+    )
+
+    # Re-gate to knowledge without adding new messages.
+    db.execute("DELETE FROM cmap.job")
+    db.execute(
+        "UPDATE cmap.intake_thread SET tier = 'knowledge' WHERE thread_key = 'promote-rag'"
+    )
+    db.commit()
+
+    # Cap too tight to afford full extraction must stop cleanly before promoting.
+    monkeypatch.setenv("BRAIN_INTAKE_MAX_USD", "0.0005")
+    get_settings.cache_clear()
+    try:
+        capped_out = ingest.run(get_settings(), run_gate=False)
+    finally:
+        get_settings.cache_clear()
+    assert capped_out.get("stopped_at_cap") is True
+    assert db.execute(
+        "SELECT ingest_tier, map_eligible, read_state FROM cmap.source WHERE id = %s",
+        (rag_id,),
+    ).fetchone() == ("rag_only", False, "read")
+
+    # With budget available, source is promoted and classify_extract (not read_source) is queued.
+    promoted_out = ingest.run(capped, run_gate=False)
+    assert promoted_out["unchanged"] == 1
+    assert promoted_out.get("created", 0) == 0
+    assert promoted_out["estimated_usd"] > 0
+    assert db.execute(
+        "SELECT ingest_tier, map_eligible, read_state FROM cmap.source WHERE id = %s",
+        (rag_id,),
+    ).fetchone() == ("full", True, "extracting")
+    queued_jobs = db.execute(
+        "SELECT kind, payload->>'source_id' FROM cmap.job WHERE state = 'queued' ORDER BY id"
+    ).fetchall()
+    assert queued_jobs == [("classify_extract", rag_id)]
+
+    # Re-running does not duplicate classify_extract.
+    out_repeat = ingest.run(capped, run_gate=False)
+    assert out_repeat["unchanged"] == 1
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'classify_extract' AND state = 'queued'"
+    ).fetchone()[0] == 1

@@ -76,6 +76,7 @@ _AUTOMATED_HEADER_NAMES = frozenset(
     }
 )
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$")
+_PLACEHOLDER_RE = re.compile(r"\{\{(metadata_json|thread_text)\}\}")
 
 
 class IntakeGateError(RuntimeError):
@@ -201,13 +202,11 @@ def build_gate_prompt(header: dict[str, Any], sliced_texts: Sequence[str]) -> st
     """Fill ``prompts/intake_gate.md`` with metadata JSON and thread text slices."""
     template = load_gate_prompt()
     body = "\n\n---\n\n".join(s for s in sliced_texts if s.strip())
-    return (
-        template.replace(
-            "{{metadata_json}}",
-            json.dumps(header, ensure_ascii=False, indent=2),
-        )
-        .replace("{{thread_text}}", body)
-    )
+    replacements = {
+        "metadata_json": json.dumps(header, ensure_ascii=False, indent=2),
+        "thread_text": body,
+    }
+    return _PLACEHOLDER_RE.sub(lambda m: replacements[m.group(1)], template)
 
 
 def _as_bool(val: Any) -> bool:
@@ -314,7 +313,10 @@ def _load_gate_candidates(
     prompt_hash: str = "",
 ) -> list[dict[str, Any]]:
     where = (
-        ["(verdict = 'pending' OR gate_prompt_hash IS DISTINCT FROM %(prompt_hash)s)"]
+        [
+            "(verdict = 'pending' OR gate_prompt_hash IS DISTINCT FROM %(prompt_hash)s)",
+            "(gate_scores->>'rule') IS DISTINCT FROM 'too_short'",
+        ]
         if recheck_prompt
         else ["verdict = 'pending'"]
     )
@@ -450,7 +452,6 @@ def gate_pending_threads(
                 if res.status == "ok" and res.payload is not None:
                     parsed_by_cid[cid] = res.payload
                 else:
-                    stats["errors"] += 1
                     logger.warning(
                         "intake_gate batch item %s %s: %s", cid, res.status, res.error
                     )
@@ -622,6 +623,7 @@ def main(argv: list[str] | None = None) -> None:
     a = ap.parse_args(argv)
     settings = get_settings()
     if a.run:
+        intake_spend_cap(settings)  # refuses to run without a cap
         with psycopg.connect(settings.database_url) as conn:
             stats = gate_pending_threads(
                 conn,

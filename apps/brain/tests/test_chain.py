@@ -187,3 +187,41 @@ def test_rag_only_source_queues_function_assign_and_never_classify_extract(
     assert kinds == ["function_assign"]
     # Second pass while function_assign is queued does not duplicate it.
     assert run_ensure_chain()["function_assign"] == 0
+
+
+def test_rag_only_source_with_empty_function_extraction_stops_requeue(
+    db: Any,
+) -> None:
+    """#700 finding 3: rag_only chunk classified with zero matching functions must not loop."""
+    from brain.function_assign import function_assign_prompt_hash
+
+    source_id = _seed_text(db, "Routine status ping with no function match.", "rag-only-empty-fa")
+    db.execute(
+        "UPDATE cmap.source SET read_state = 'read', ingest_tier = 'rag_only', "
+        "map_eligible = false WHERE id = %s",
+        (source_id,),
+    )
+    vec = "[" + ",".join(["0.0"] * 1024) + "]"
+    db.execute(
+        "UPDATE cmap.chunk SET embedding = %s::vector WHERE source_id = %s",
+        (vec, source_id),
+    )
+    chunk_id = db.execute(
+        "SELECT id::text FROM cmap.chunk WHERE source_id = %s LIMIT 1",
+        (source_id,),
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload) "
+        "VALUES (%s, 'function', %s, 'test-model', '{\"functions\": []}'::jsonb)",
+        (chunk_id, function_assign_prompt_hash()),
+    )
+    db.commit()
+
+    stats = run_ensure_chain()
+    assert stats["function_assign"] == 0
+    assert (
+        db.execute(
+            "SELECT count(*) FROM cmap.job WHERE kind = 'function_assign' AND state = 'queued'"
+        ).fetchone()[0]
+        == 0
+    )

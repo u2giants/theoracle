@@ -174,20 +174,52 @@ def ingest_thread(
     sha = hashlib.sha256(data).hexdigest()
     ingest_tier, map_eligible = _source_routing_for_tier(tier)
     existing = conn.execute(
-        "SELECT id::text FROM cmap.source WHERE sha256 = %s", (sha,)
+        "SELECT id::text, ingest_tier, map_eligible, read_state "
+        "FROM cmap.source WHERE sha256 = %s",
+        (sha,),
     ).fetchone()
     if existing is not None:
-        conn.execute(
-            "UPDATE cmap.source SET ingest_tier = %s, map_eligible = %s "
-            "WHERE id = %s AND (ingest_tier IS DISTINCT FROM %s OR map_eligible IS DISTINCT FROM %s)",
-            (ingest_tier, map_eligible, existing[0], ingest_tier, map_eligible),
+        existing_id, existing_tier, existing_map, existing_read_state = existing
+        promoting_to_full = (
+            (existing_tier != "full" or not existing_map)
+            and ingest_tier == "full"
+            and map_eligible
         )
+        needs_extract = promoting_to_full and existing_read_state == "read"
+        passages = 0
+        if needs_extract:
+            text_tokens = sum(count_tokens(r["body_text"] or "") for r in rows)
+            passages = estimate_passages(text_tokens)
+            if can_afford is not None and not can_afford(passages):
+                return "capped", passages
+            conn.execute(
+                "UPDATE cmap.source SET ingest_tier = %s, map_eligible = %s, "
+                "read_state = 'extracting', read_error = NULL WHERE id = %s",
+                (ingest_tier, map_eligible, existing_id),
+            )
+            conn.execute(
+                "INSERT INTO cmap.job (kind, payload) "
+                "SELECT 'classify_extract', jsonb_build_object('source_id', %s::text) "
+                "WHERE NOT EXISTS ("
+                "  SELECT 1 FROM cmap.job "
+                "  WHERE kind IN ('classify_extract', 'relations') "
+                "    AND payload->>'source_id' = %s "
+                "    AND state IN ('queued', 'running')"
+                ")",
+                (existing_id, existing_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE cmap.source SET ingest_tier = %s, map_eligible = %s "
+                "WHERE id = %s AND (ingest_tier IS DISTINCT FROM %s OR map_eligible IS DISTINCT FROM %s)",
+                (ingest_tier, map_eligible, existing_id, ingest_tier, map_eligible),
+            )
         conn.execute(
             "UPDATE cmap.intake_thread SET verdict = 'kept', source_id = %s, updated_at = now() "
             "WHERE origin = %s AND thread_key = %s",
-            (existing[0], origin, key),
+            (existing_id, origin, key),
         )
-        return "unchanged", 0
+        return "unchanged", passages
     text_tokens = sum(count_tokens(r["body_text"] or "") for r in rows)
     passages = estimate_passages(text_tokens)
     if can_afford is not None and not can_afford(passages):
@@ -290,6 +322,8 @@ def run(
                     (th_origin, key),
                 ).fetchone()[0]
                 queued.append(sid)
+            elif passages > 0:
+                counts["estimated_usd"] += cost
             conn.commit()
             counts[outcome] = counts.get(outcome, 0) + 1
     for sid in queued:
