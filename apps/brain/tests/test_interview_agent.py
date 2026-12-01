@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from test_interview import (  # noqa: F401 - shared fixtures and helpers
     EMPLOYEE_ID,
+    EMPLOYEE_NAME,
     _clean_interviews,
     _connect,
     _office_hours,
@@ -289,6 +290,8 @@ def test_invented_name_in_prior_bot_turn_is_not_replayed(
     first = run_interview_reply(cid)
     assert first["action"] == "next_question"
     assert "Marcus" in sent[-1]["text"]
+    db.execute("DELETE FROM cmap.job WHERE kind = 'interview_reply'")
+    db.commit()
 
     _say("It depends on the buyer.")
     _finish_chain(db)
@@ -305,7 +308,7 @@ def test_vetted_question_name_still_allowed_without_employee_repeating_it(
     model: list[dict[str, Any]], no_ingest: list[dict[str, Any]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    person = _person(db, "Elizabeth")
+    person = _person(db, EMPLOYEE_NAME)
     _question(db, "Does Elizabeth sign off step 0?", [person], priority=9)
     _question(db, "Who signs off step 1?", [person], priority=8)
     _connect()

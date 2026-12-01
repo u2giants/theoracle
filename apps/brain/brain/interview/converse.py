@@ -303,7 +303,7 @@ def compose_next(
     )
     current_qid = discussed_question(tlist)
     vetted_questions = [f"{stored} {loc}" for _, stored, loc in queue]
-    if current_qid:
+    if conn is not None and current_qid:
         current_text = conv_mod.question_text(conn, current_qid)
         if current_text:
             vetted_questions.append(current_text)
@@ -767,7 +767,7 @@ def _referable_question(
     conn: Any, question_id: str | None, employee_id: str
 ) -> bool:
     """True when ``question_id`` is still in flight for ``employee_id``."""
-    if not question_id:
+    if conn is None or not question_id:
         return False
     row = conn.execute(
         f"SELECT 1 FROM cmap.open_question WHERE {_REFERABLE_WHERE}",
