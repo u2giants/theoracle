@@ -427,13 +427,18 @@ def validate_steps(
             model_ordinal = int(model_ordinal)
         except (TypeError, ValueError):
             model_ordinal = position + 1
-        evidence_ids: list[str] = []
+        relation_ids: list[str] = []
+        mention_ids: list[str] = []
         for key in raw.get("evidence") or []:
             item = evidence_by_key.get(str(key).strip())
             if item is None:
                 drops["unknown_evidence"] += 1
                 continue
-            evidence_ids.append(item.ref_id)
+            if item.kind == "relation":
+                relation_ids.append(item.ref_id)
+            else:
+                mention_ids.append(item.ref_id)
+        evidence_ids = [*relation_ids, *mention_ids]
         if not evidence_ids:
             drops["ungrounded_step"] += 1
             continue
@@ -557,11 +562,40 @@ class MergeConflict:
     summary: str
 
 
-def _first_evidence(step: Any) -> str | None:
+def _first_evidence(
+    step: Any, valid_relations: set[str] | None = None
+) -> str | None:
+    """First relation id (skipping mention-only ids when ``valid_relations`` is known)."""
     ids = getattr(step, "evidence_ids", None)
     if ids is None:
         ids = step.get("evidence_relation_ids") or []
-    return str(ids[0]) if ids else None
+    if valid_relations is None:
+        return str(ids[0]) if ids else None
+    for value in ids:
+        ref_id = str(value)
+        if ref_id in valid_relations:
+            return ref_id
+    return None
+
+
+def _existing_relation_ids(
+    conn: Any, existing: list[dict[str, Any]], new: list[FlowStepDraft]
+) -> set[str]:
+    """Return the subset of step evidence ids that exist in ``cmap.relation``."""
+    ids = {
+        str(value)
+        for row in existing
+        for value in row.get("evidence_relation_ids") or []
+        if value
+    }
+    ids.update(value for step in new for value in step.evidence_ids if value)
+    if not ids:
+        return set()
+    rows = conn.execute(
+        "SELECT id::text FROM cmap.relation WHERE id = ANY(%s::uuid[])",
+        (sorted(ids),),
+    ).fetchall()
+    return {str(row[0]) for row in rows}
 
 
 def _entity_names(
@@ -584,6 +618,7 @@ def _merge_steps(
     existing: list[dict[str, Any]],
     new: list[FlowStepDraft],
     names: dict[str, str] | None = None,
+    valid_relations: set[str] | None = None,
 ) -> tuple[list[FlowStepDraft], list[MergeConflict]]:
     """Merge one source's steps into the flow already on disk.
 
@@ -620,8 +655,8 @@ def _merge_steps(
                 continue
             first = (row_a, draft_a) if existing_order else (row_b, draft_b)
             second = (row_b, draft_b) if existing_order else (row_a, draft_a)
-            relation_a = _first_evidence(first[0])
-            relation_b = _first_evidence(second[1])
+            relation_a = _first_evidence(first[0], valid_relations)
+            relation_b = _first_evidence(second[1], valid_relations)
             if relation_a and relation_b:
                 conflicts.append(
                     MergeConflict(
@@ -635,6 +670,13 @@ def _merge_steps(
                         ),
                     )
                 )
+            else:
+                logger.info(
+                    "process_pass merge order conflict skipped (missing relation evidence): "
+                    "step_a=%s step_b=%s",
+                    first[1].step_entity_id,
+                    second[1].step_entity_id,
+                )
     # Performer / system disagreements on a shared step.
     for row, draft in matched.values():
         for field_name, label in (
@@ -644,8 +686,8 @@ def _merge_steps(
             stored = str(row.get(field_name) or "")
             incoming = getattr(draft, field_name) or ""
             if stored and incoming and stored != incoming:
-                relation_a = _first_evidence(row)
-                relation_b = _first_evidence(draft)
+                relation_a = _first_evidence(row, valid_relations)
+                relation_b = _first_evidence(draft, valid_relations)
                 if relation_a and relation_b:
                     conflicts.append(
                         MergeConflict(
@@ -656,6 +698,12 @@ def _merge_steps(
                                 f"'{_label(draft.step_entity_id)}'."
                             ),
                         )
+                    )
+                else:
+                    logger.info(
+                        "process_pass merge %s conflict skipped (missing relation evidence): step=%s",
+                        label,
+                        draft.step_entity_id,
                     )
     # Placement: keep the stored order, anchor new steps between shared ones.
     merged: list[FlowStepDraft] = [
@@ -738,10 +786,21 @@ def _record_conflicts(conn: Any, conflicts: list[MergeConflict]) -> int:
     D3 seam: ``cmap.contradiction`` is D3's table (sql/032 shape, provisioned
     by sql/033 until D3 lands). ``kind`` uses D3's vocabulary: a cross-source
     flow disagreement is a true contradiction. An identical (or mirrored) pair
-    is never recorded twice.
+    is never recorded twice. Both endpoints must exist in ``cmap.relation``
+    (``flow_step.evidence_relation_ids`` also holds ``cmap.mention`` ids).
     """
+    if not conflicts:
+        return 0
     written = 0
     for conflict in conflicts:
+        if not conflict.relation_a or not conflict.relation_b:
+            logger.warning(
+                "process_pass skipping conflict with empty relation id: "
+                "relation_a=%r relation_b=%r",
+                conflict.relation_a,
+                conflict.relation_b,
+            )
+            continue
         existing = conn.execute(
             "SELECT 1 FROM cmap.contradiction WHERE kind = %s AND "
             "((relation_a = %s AND relation_b = %s) OR (relation_a = %s AND relation_b = %s)) "
@@ -756,17 +815,30 @@ def _record_conflicts(conn: Any, conflicts: list[MergeConflict]) -> int:
         ).fetchone()
         if existing is not None:
             continue
-        conn.execute(
+        cur = conn.execute(
             "INSERT INTO cmap.contradiction "
-            "(relation_a, relation_b, kind, summary, status) VALUES (%s, %s, %s, %s, 'open')",
+            "(relation_a, relation_b, kind, summary, status) "
+            "SELECT %s::uuid, %s::uuid, %s::text, %s::text, 'open' "
+            "WHERE EXISTS (SELECT 1 FROM cmap.relation WHERE id = %s::uuid) "
+            "AND EXISTS (SELECT 1 FROM cmap.relation WHERE id = %s::uuid)",
             (
                 conflict.relation_a,
                 conflict.relation_b,
                 FLOW_KIND_LABEL,
                 conflict.summary,
+                conflict.relation_a,
+                conflict.relation_b,
             ),
         )
-        written += 1
+        if cur.rowcount == 0:
+            logger.warning(
+                "process_pass skipping conflict without cmap.relation grounding: "
+                "relation_a=%s relation_b=%s",
+                conflict.relation_a,
+                conflict.relation_b,
+            )
+            continue
+        written += cur.rowcount
     return written
 
 
@@ -869,7 +941,10 @@ def _write_flow(
         ).fetchall()
     ]
     merged, conflicts = _merge_steps(
-        existing, steps, _entity_names(conn, existing, steps)
+        existing,
+        steps,
+        _entity_names(conn, existing, steps),
+        valid_relations=_existing_relation_ids(conn, existing, steps),
     )
     written_conflicts = _record_conflicts(conn, conflicts)
     conn.execute("DELETE FROM cmap.flow_step WHERE flow_id = %s", (flow_id,))
