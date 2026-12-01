@@ -12,8 +12,12 @@ from typing import Any
 import pytest
 from test_interview import (  # noqa: F401 - shared fixtures and helpers
     EMPLOYEE_ID,
+    EMPLOYEE_NAME,
     _clean_interviews,
+    _connect,
     _office_hours,
+    _person,
+    _question,
     _states,
     enabled,
 )
@@ -28,6 +32,8 @@ from test_interview_conversation import (  # noqa: F401
     sent,
 )
 
+from brain.config import get_settings
+from brain.interview import conversation as conv_mod
 from brain.interview import converse
 from brain.interview.converse import find_person, run_interview_reply
 from brain.interview.strings import strings
@@ -86,8 +92,10 @@ def test_agent_looks_up_then_refers(
     target, skipped, why = _target(db, ids[0])
     assert target == JEN_B and EMPLOYEE_ID in skipped and "[referred by" in why
     assert _states(db)[ids[0]] == "open"
-    assert sent[-1]["text"].startswith("Thanks, I'll ask Jen Chaffier.")
-    assert "Who signs off step 1?" in sent[-1]["text"]
+    assert sent[-1]["text"] == (
+        f"Thanks, I'll ask Jen Chaffier. "
+        f"{strings('en').next_question.format(question='Who signs off step 1?')}"
+    )
 
 
 def test_refer_reopens_a_question_already_marked_answered(
@@ -115,6 +123,10 @@ def test_refer_reopens_a_question_already_marked_answered(
     target, skipped, why = _target(db, ids[0])
     assert target == JEN_A and skipped.count(EMPLOYEE_ID) == 1 and "[referred by" in why
     assert _states(db)[ids[0]] == "open"
+    assert sent[-1]["text"] == (
+        f"Thanks, I'll ask Jennifer Chaffier. "
+        f"{strings('en').next_question.format(question='Who signs off step 1?')}"
+    )
 
 
 def test_refer_to_unlooked_up_id_is_rejected(
@@ -131,6 +143,8 @@ def test_refer_to_unlooked_up_id_is_rejected(
     result = run_interview_reply(_conv(db)[0])
     assert result["path"] == "fallback"
     assert _target(db, ids[0])[0] != JEN_A
+    assert "Jen" not in sent[-1]["text"]
+    assert "Who signs off step 1?" in sent[-1]["text"]
 
 
 def test_dont_know_naming_a_colleague_refers(
@@ -145,9 +159,14 @@ def test_dont_know_naming_a_colleague_refers(
         {"reflect": "", "action": "refer", "employee_id": JEN_A,
          "text": "Thanks, I'll ask Jennifer Chaffier."},
     ])
-    run_interview_reply(reply["conversation_id"])
+    result = run_interview_reply(reply["conversation_id"])
+    assert result["action"] == "refer"
     assert _target(db, ids[0])[0] == JEN_A
-    assert sent[-1]["text"] != strings("en").who_would_know
+    assert _states(db)[ids[0]] == "open"
+    assert sent[-1]["text"] == (
+        f"Thanks, I'll ask Jennifer Chaffier. "
+        f"{strings('en').next_question.format(question='Who signs off step 1?')}"
+    )
 
 
 def test_dont_know_without_a_name_still_asks_who_would_know(
@@ -180,5 +199,129 @@ def test_referred_question_opens_with_referrer(
     run_interview_tick()
     to_jen = [c for c in sent if c["employee_id"] == JEN_B]
     assert to_jen, sent
-    assert to_jen[0]["text"].endswith("") and "suggested you would know" in to_jen[0]["text"]
-    assert "Who signs off step 0?" in to_jen[0]["text"]
+    expected = (
+        f"{strings('en').referred_intro.format(name='Test Employee')} "
+        f"{strings('en').message_template.format(question='Who signs off step 0?')}"
+    )
+    assert to_jen[0]["text"] == expected
+
+
+def test_refer_rejected_when_question_not_referable(
+    db: Any, enabled: None, jens: None, sent: list[dict[str, Any]],
+    model: list[dict[str, Any]], no_ingest: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ids = _open(db, sent)
+    _kind(monkeypatch, "answer")
+    _say("Ask Jen.")
+    _finish_chain(db)
+    db.execute("UPDATE cmap.open_question SET state = 'dismissed' WHERE id = %s", (ids[0],))
+    db.commit()
+    refer = {"reflect": "", "action": "refer", "employee_id": JEN_B, "text": "I'll ask Jen Chaffier."}
+    model.extend([
+        {"tool": "find_person", "query": "Jen"},
+        refer,
+        refer,
+    ])
+    result = run_interview_reply(_conv(db)[0])
+    assert result["path"] == "fallback"
+    assert result["action"] == "next_question"
+    assert _states(db)[ids[0]] == "dismissed"
+    assert _target(db, ids[0])[0] != JEN_B
+    assert "Jen Chaffier" not in sent[-1]["text"]
+    assert "Who signs off step 1?" in sent[-1]["text"]
+
+
+def test_refer_noop_update_does_not_promise_colleague(
+    db: Any, enabled: None, jens: None, sent: list[dict[str, Any]],
+    no_ingest: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ids = _open(db, sent)
+    _kind(monkeypatch, "answer")
+    _say("Ask Jen.")
+    _finish_chain(db)
+    # Question was already reassigned to another colleague before _refer runs.
+    db.execute(
+        "UPDATE cmap.open_question SET state = 'asked', target_employee_id = %s WHERE id = %s",
+        (JEN_A, ids[0]),
+    )
+    db.commit()
+    conv = conv_mod.get_conversation(db, _conv(db)[0])
+    assert conv is not None
+    result = converse._refer(
+        db,
+        conv,
+        get_settings(),
+        {
+            "path": "model",
+            "reflect": "",
+            "text": "Thanks, I'll ask Jen Chaffier.",
+            "referred_to": {"employee_id": JEN_B, "name": "Jen Chaffier"},
+        },
+        ids[0],
+    )
+    assert result["action"] == "next_question"
+    assert result["path"] == "refer_stale"
+    assert "Jen Chaffier" not in sent[-1]["text"]
+    assert "Who signs off step 1?" in sent[-1]["text"]
+    target, skipped, why = _target(db, ids[0])
+    assert target == JEN_A
+    assert EMPLOYEE_ID not in skipped
+    assert "[referred by" not in why
+    assert _states(db)[ids[0]] == "asked"
+
+
+def test_invented_name_in_prior_bot_turn_is_not_replayed(
+    db: Any, enabled: None, sent: list[dict[str, Any]],
+    model: list[dict[str, Any]], no_ingest: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _open(db, sent)
+    _kind(monkeypatch, "answer")
+    _say("Maria signs step 0.")
+    _finish_chain(db)
+    cid = _conv(db)[0]
+    model.append({
+        "reflect": "Maria signs step 0.",
+        "action": "next_question",
+        "text": "Got it, I will check with Marcus. Who signs off step 1?",
+        "question_index": 1,
+    })
+    first = run_interview_reply(cid)
+    assert first["action"] == "next_question"
+    assert "Marcus" in sent[-1]["text"]
+    db.execute("DELETE FROM cmap.job WHERE kind = 'interview_reply'")
+    db.commit()
+
+    _say("It depends on the buyer.")
+    _finish_chain(db)
+    bad = {"reflect": "Got it.", "action": "followup", "text": "Does Marcus approve it too?"}
+    model.extend([bad, bad])
+    second = run_interview_reply(cid)
+    assert second["path"] == "fallback"
+    assert "Marcus" not in sent[-1]["text"]
+    assert "Who signs off step 2?" in sent[-1]["text"]
+
+
+def test_vetted_question_name_still_allowed_without_employee_repeating_it(
+    db: Any, enabled: None, sent: list[dict[str, Any]],
+    model: list[dict[str, Any]], no_ingest: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    person = _person(db, EMPLOYEE_NAME)
+    _question(db, "Does Elizabeth sign off step 0?", [person], priority=9)
+    _question(db, "Who signs off step 1?", [person], priority=8)
+    _connect()
+    assert run_interview_tick()["asked"] == 1
+    _kind(monkeypatch, "answer")
+    _say("Yes, after the artwork check.")
+    _finish_chain(db)
+    model.append({
+        "reflect": "So Elizabeth signs off after the artwork check.",
+        "action": "followup",
+        "text": "Which system does she record it in?",
+    })
+    result = run_interview_reply(_conv(db)[0])
+    assert result["action"] == "followup"
+    assert result["path"] == "model"
+    assert "Elizabeth" in sent[-1]["text"]
