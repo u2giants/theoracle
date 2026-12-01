@@ -614,3 +614,170 @@ def test_process_pass_persistent_non_json_fails_naming_provider(
             [{"role": "user", "content": "extract the flow"}], settings
         )
     assert len(calls) == 2, "bounded: first call plus one repair re-ask"
+
+
+# ----------------------------------------- contradiction FK guard (#752)
+
+
+def test_merge_conflict_prefers_relation_over_leading_mention(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#752: stored or incoming steps with a leading mention id still record conflicts."""
+    monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier-model")
+    get_settings.cache_clear()
+    process_name = "Tech pack handoff"
+    step_names = ["Send tech pack", "Confirm receipt"]
+    first = _seed_flow_source(db, "fk-a", process_name, step_names)
+    second = _seed_flow_source(
+        db,
+        "fk-b",
+        process_name,
+        step_names,
+        entity_ids=first["entity_ids"],
+    )
+
+    def builder_for(order: list[str]) -> Callable[[list[dict], list[dict], str], dict]:
+        def builder(
+            entities: list[dict], evidence: list[dict], prompt: str
+        ) -> dict[str, Any]:
+            del prompt
+            mention_key = next(
+                item["key"] for item in evidence if item["kind"] == "mention"
+            )
+            relation_key = next(
+                item["key"] for item in evidence if item["kind"] == "relation"
+            )
+            return {
+                "title": process_name,
+                "trigger": "tech pack ready",
+                "outcome": "receipt confirmed",
+                "process_key": _pick(entities, process_name)["key"],
+                "steps": [
+                    dict(
+                        _grounded_step(_pick(entities, name), evidence, ordinal),
+                        evidence=[mention_key, relation_key],
+                    )
+                    for ordinal, name in enumerate(order, start=1)
+                ],
+            }
+
+        return builder
+
+    fake_process_pass(monkeypatch, builder_for(["Send tech pack", "Confirm receipt"]))
+    handle_process_pass({"payload": {"source_id": first["source_id"]}})
+    # Simulate an existing pre-fix row in prod whose evidence_relation_ids starts
+    # with a cmap.mention id before its cmap.relation id.
+    first_mention_id = str(
+        db.execute(
+            "SELECT m.id FROM cmap.mention m "
+            "JOIN cmap.chunk c ON c.id = m.chunk_id "
+            "WHERE c.source_id = %s LIMIT 1",
+            (first["source_id"],),
+        ).fetchone()[0]
+    )
+    db.execute(
+        "UPDATE cmap.flow_step SET evidence_relation_ids = ARRAY[%s::uuid, %s::uuid]",
+        (first_mention_id, first["relation_ids"][0]),
+    )
+    db.commit()
+
+    fake_process_pass(monkeypatch, builder_for(["Confirm receipt", "Send tech pack"]))
+    handle_process_pass({"payload": {"source_id": second["source_id"]}})
+
+    conflicts = db.execute(
+        "SELECT relation_a::text, relation_b::text, kind, status FROM cmap.contradiction",
+        (),
+    ).fetchall()
+    assert len(conflicts) == 1
+    rel_a, rel_b, kind, status = conflicts[0]
+    assert rel_a == first["relation_ids"][0]
+    assert rel_b == second["relation_ids"][0]
+    assert kind == "true_contradiction"
+    assert status == "open"
+
+
+def test_merge_conflict_skips_mention_only_and_missing_relation(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#752: mention-only steps or missing relations never crash _record_conflicts."""
+    monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier-model")
+    get_settings.cache_clear()
+    process_name = "Trim approval"
+    step_names = ["Submit trim", "Approve trim"]
+    first = _seed_flow_source(db, "fk-only-m-a", process_name, step_names)
+    second = _seed_flow_source(
+        db,
+        "fk-only-m-b",
+        process_name,
+        step_names,
+        entity_ids=first["entity_ids"],
+    )
+
+    def builder_for(
+        order: list[str], *, mention_only: bool
+    ) -> Callable[[list[dict], list[dict], str], dict]:
+        def builder(
+            entities: list[dict], evidence: list[dict], prompt: str
+        ) -> dict[str, Any]:
+            del prompt
+            kind = "mention" if mention_only else "relation"
+            cite_key = next(
+                item["key"] for item in evidence if item["kind"] == kind
+            )
+            return {
+                "title": process_name,
+                "trigger": "trim arrives",
+                "outcome": "trim approved",
+                "process_key": _pick(entities, process_name)["key"],
+                "steps": [
+                    dict(
+                        _grounded_step(_pick(entities, name), evidence, ordinal),
+                        evidence=[cite_key],
+                    )
+                    for ordinal, name in enumerate(order, start=1)
+                ],
+            }
+
+        return builder
+
+    fake_process_pass(
+        monkeypatch, builder_for(["Submit trim", "Approve trim"], mention_only=True)
+    )
+    handle_process_pass({"payload": {"source_id": first["source_id"]}})
+
+    fake_process_pass(
+        monkeypatch, builder_for(["Approve trim", "Submit trim"], mention_only=False)
+    )
+    handle_process_pass({"payload": {"source_id": second["source_id"]}})
+
+    notes = db.execute(
+        "SELECT read_notes FROM cmap.source WHERE id = %s", (second["source_id"],)
+    ).fetchone()[0]
+    assert notes["process_pass"]["status"] == "done"
+    assert db.execute("SELECT count(*) FROM cmap.contradiction", ()).fetchone()[0] == 0
+
+    # Direct _record_conflicts guard: mention id or unknown uuid must not raise.
+    mention_id = str(
+        db.execute(
+            "SELECT m.id FROM cmap.mention m "
+            "JOIN cmap.chunk c ON c.id = m.chunk_id "
+            "WHERE c.source_id = %s LIMIT 1",
+            (first["source_id"],),
+        ).fetchone()[0]
+    )
+    written = process_pass_mod._record_conflicts(
+        db,
+        [
+            process_pass_mod.MergeConflict(
+                relation_a=mention_id,
+                relation_b=second["relation_ids"][0],
+                summary="bad relation_a",
+            ),
+            process_pass_mod.MergeConflict(
+                relation_a=first["relation_ids"][0],
+                relation_b="00000000-0000-4000-8000-999999999999",
+                summary="missing relation_b",
+            ),
+        ],
+    )
+    assert written == 0
