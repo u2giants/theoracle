@@ -353,7 +353,10 @@ def test_gate_pending_threads_sync_fallback_error_counting(
         for pos, it in enumerate(items):
             if pos in (0, 1):
                 out[it.custom_id] = BatchResult(
-                    custom_id=it.custom_id, status="error", error="batch item failed"
+                    custom_id=it.custom_id,
+                    status="error",
+                    payload=None,
+                    error="batch item failed",
                 )
             else:
                 out[it.custom_id] = BatchResult(
