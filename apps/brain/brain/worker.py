@@ -66,14 +66,86 @@ HANDLERS: dict[str, Handler] = {
 CHAIN_KINDS = frozenset({"read_source", "classify_extract", "relations"})
 
 
+def is_draining() -> bool:
+    """Return True when the durable worker drain switch is enabled."""
+    with get_pool().connection() as conn:
+        row = conn.execute("SELECT draining FROM cmap.worker_setting WHERE id").fetchone()
+    return bool(row[0]) if row else False
+
+
+def get_drain_state() -> dict[str, Any]:
+    """Return the durable drain switch state and active ``cmap.job`` counts."""
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            "SELECT draining, reason, updated_by, updated_at "
+            "FROM cmap.worker_setting WHERE id"
+        ).fetchone()
+        counts = conn.execute(
+            "SELECT lane, state, count(*) FROM cmap.job "
+            "WHERE state IN ('queued', 'running') GROUP BY lane, state"
+        ).fetchall()
+    draining, reason, updated_by, updated_at = (
+        row if row is not None else (False, None, None, None)
+    )
+    lanes: dict[str, dict[str, int]] = {}
+    total_queued = 0
+    total_running = 0
+    for lane, state, count in counts:
+        lane_key = str(lane)
+        entry = lanes.setdefault(lane_key, {"queued": 0, "running": 0})
+        n = int(count)
+        if state == "queued":
+            entry["queued"] += n
+            total_queued += n
+        elif state == "running":
+            entry["running"] += n
+            total_running += n
+    return {
+        "draining": bool(draining),
+        "reason": reason,
+        "updated_by": updated_by,
+        "updated_at": updated_at.isoformat() if updated_at is not None else None,
+        "queued": total_queued,
+        "running": total_running,
+        "active_total": total_queued + total_running,
+        "lanes": lanes,
+    }
+
+
+def set_draining(
+    draining: bool,
+    *,
+    reason: str | None = None,
+    updated_by: str | None = None,
+) -> dict[str, Any]:
+    """Enable or disable the durable worker drain switch and return its state."""
+    clean_reason = reason.strip() if isinstance(reason, str) else None
+    if clean_reason == "":
+        clean_reason = None
+    with get_pool().connection() as conn:
+        conn.execute(
+            "INSERT INTO cmap.worker_setting (id, draining, reason, updated_by, updated_at) "
+            "VALUES (true, %s, %s, %s, now()) "
+            "ON CONFLICT (id) DO UPDATE SET "
+            "draining = EXCLUDED.draining, "
+            "reason = EXCLUDED.reason, "
+            "updated_by = EXCLUDED.updated_by, "
+            "updated_at = now()",
+            (draining, clean_reason, updated_by),
+        )
+        conn.commit()
+    return get_drain_state()
+
+
 def claim_next_job(lane: str = MAIN_LANE) -> dict[str, Any] | None:
-    """Take the oldest queued job of ``lane``, or None when it is empty."""
+    """Take the oldest queued job of ``lane``, or None when empty or draining."""
     pool = get_pool()
     with pool.connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT id, kind, payload, attempts FROM cmap.job "
                 "WHERE state = 'queued' AND run_after <= now() AND lane = %s "
+                "AND NOT COALESCE((SELECT draining FROM cmap.worker_setting WHERE id), false) "
                 "ORDER BY created_at "
                 "FOR UPDATE SKIP LOCKED "
                 "LIMIT 1",
@@ -241,6 +313,15 @@ def run_worker(stop: threading.Event, lane: str = MAIN_LANE) -> None:
                     orphans_swept = True
             except Exception as exc:
                 logger.warning("orphaned job sweep failed: %s", exc)
+        try:
+            draining = is_draining()
+        except Exception as exc:
+            logger.warning("drain state check failed: %s", exc)
+            stop.wait(POLL_SECONDS)
+            continue
+        if draining:
+            stop.wait(POLL_SECONDS)
+            continue
         if main and now - last_schedule_check >= SCHEDULE_CHECK_SECONDS:
             last_schedule_check = now
             try:

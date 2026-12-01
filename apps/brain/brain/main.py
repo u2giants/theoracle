@@ -19,6 +19,7 @@ from brain.api.meetings import router as meetings_router
 from brain.api.models import router as models_router
 from brain.api.recommend import router as recommend_router
 from brain.api.sources import router as sources_router
+from brain.api.worker import router as worker_router
 from brain.config import Settings, get_settings
 from brain.db import check_database
 
@@ -37,6 +38,7 @@ app.include_router(intake_router)
 app.include_router(interview_router)
 app.include_router(models_router)
 app.include_router(recommend_router)
+app.include_router(worker_router)
 
 
 def check_graph(settings: Settings | None = None) -> bool:
