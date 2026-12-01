@@ -137,15 +137,28 @@ def set_draining(
     return get_drain_state()
 
 
-def claim_next_job(lane: str = MAIN_LANE) -> dict[str, Any] | None:
-    """Take the oldest queued job of ``lane``, or None when empty or draining."""
+def claim_next_job(
+    lane: str = MAIN_LANE, *, respect_drain: bool = False
+) -> dict[str, Any] | None:
+    """Take the oldest queued job of ``lane``, or None when empty.
+
+    Pass ``respect_drain=True`` (used by ``run_worker``) to return ``None``
+    atomically while ``cmap.worker_setting.draining`` is enabled. Leaving the
+    default ``False`` keeps direct/in-process callers and non-drain tests
+    isolated from global drain state.
+    """
+    drain_clause = (
+        "AND NOT COALESCE((SELECT draining FROM cmap.worker_setting WHERE id), false) "
+        if respect_drain
+        else ""
+    )
     pool = get_pool()
     with pool.connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT id, kind, payload, attempts FROM cmap.job "
                 "WHERE state = 'queued' AND run_after <= now() AND lane = %s "
-                "AND NOT COALESCE((SELECT draining FROM cmap.worker_setting WHERE id), false) "
+                f"{drain_clause}"
                 "ORDER BY created_at "
                 "FOR UPDATE SKIP LOCKED "
                 "LIMIT 1",
@@ -353,7 +366,7 @@ def run_worker(stop: threading.Event, lane: str = MAIN_LANE) -> None:
             except Exception as exc:
                 logger.warning("interview conversation sweep failed: %s", exc)
         try:
-            job = claim_next_job(lane)
+            job = claim_next_job(lane, respect_drain=True)
         except Exception as exc:
             logger.warning("job claim failed: %s", exc)
             stop.wait(POLL_SECONDS)

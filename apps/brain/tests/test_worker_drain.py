@@ -8,7 +8,7 @@ from typing import Any
 
 from brain import worker
 from brain.db import INTERVIEW_LANE, MAIN_LANE
-from tests.conftest import TEST_TOKEN
+from tests.conftest import ADMIN_AUTH_USER_ID, TEST_TOKEN
 
 
 def _wait_until(predicate: Any, timeout: float = 5.0) -> None:
@@ -21,7 +21,7 @@ def _wait_until(predicate: Any, timeout: float = 5.0) -> None:
 
 
 def test_drain_blocks_claim_on_every_lane(db: Any) -> None:
-    """When drain is on, no lane claims queued jobs; turning it off resumes both."""
+    """When drain is on, ``respect_drain=True`` blocks every lane; turning it off resumes both."""
     main_id = db.execute(
         "INSERT INTO cmap.job (kind, payload, lane) "
         "VALUES ('evaluate', '{}', %s) RETURNING id::text",
@@ -34,23 +34,59 @@ def test_drain_blocks_claim_on_every_lane(db: Any) -> None:
     ).fetchone()[0]
     db.commit()
 
-    state = worker.set_draining(True, reason="release test", updated_by="tester")
-    assert state["draining"] is True
-    assert state["reason"] == "release test"
-    assert state["queued"] == 2
-    assert state["running"] == 0
+    try:
+        state = worker.set_draining(True, reason="release test", updated_by="tester")
+        assert state["draining"] is True
+        assert state["reason"] == "release test"
+        assert state["queued"] == 2
+        assert state["running"] == 0
 
-    assert worker.claim_next_job(MAIN_LANE) is None
-    assert worker.claim_next_job(INTERVIEW_LANE) is None
+        assert worker.claim_next_job(MAIN_LANE, respect_drain=True) is None
+        assert worker.claim_next_job(INTERVIEW_LANE, respect_drain=True) is None
 
-    resumed = worker.set_draining(False)
-    assert resumed["draining"] is False
-    assert resumed["reason"] is None
+        resumed = worker.set_draining(False)
+        assert resumed["draining"] is False
+        assert resumed["reason"] is None
 
-    claimed_main = worker.claim_next_job(MAIN_LANE)
-    claimed_interview = worker.claim_next_job(INTERVIEW_LANE)
-    assert claimed_main is not None and str(claimed_main["id"]) == main_id
-    assert claimed_interview is not None and str(claimed_interview["id"]) == interview_id
+        claimed_main = worker.claim_next_job(MAIN_LANE, respect_drain=True)
+        claimed_interview = worker.claim_next_job(INTERVIEW_LANE, respect_drain=True)
+        assert claimed_main is not None and str(claimed_main["id"]) == main_id
+        assert (
+            claimed_interview is not None
+            and str(claimed_interview["id"]) == interview_id
+        )
+    finally:
+        worker.set_draining(False)
+
+
+def test_claim_next_job_default_bypasses_drain(db: Any) -> None:
+    """Direct/in-process callers of ``claim_next_job()`` ignore global drain state."""
+    main_id = db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane) "
+        "VALUES ('evaluate', '{}', %s) RETURNING id::text",
+        (MAIN_LANE,),
+    ).fetchone()[0]
+    interview_id = db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane) "
+        "VALUES ('interview_reply', '{}', %s) RETURNING id::text",
+        (INTERVIEW_LANE,),
+    ).fetchone()[0]
+    db.commit()
+
+    try:
+        worker.set_draining(True, reason="release drain", updated_by="ops")
+        assert worker.claim_next_job(MAIN_LANE, respect_drain=True) is None
+        assert worker.claim_next_job(INTERVIEW_LANE, respect_drain=True) is None
+
+        claimed_main = worker.claim_next_job(MAIN_LANE)
+        claimed_interview = worker.claim_next_job(INTERVIEW_LANE)
+        assert claimed_main is not None and str(claimed_main["id"]) == main_id
+        assert (
+            claimed_interview is not None
+            and str(claimed_interview["id"]) == interview_id
+        )
+    finally:
+        worker.set_draining(False)
 
 
 def test_drain_stops_scheduler_lets_running_job_finish_and_resumes(
@@ -161,14 +197,51 @@ def test_drain_stops_scheduler_lets_running_job_finish_and_resumes(
         main_thread.join(timeout=5.0)
         if interview_thread is not None:
             interview_thread.join(timeout=5.0)
+        worker.set_draining(False)
 
 
 def test_worker_drain_api_auth_and_toggle(
     db: Any, client: Any, admin_headers: dict[str, str], user_headers: dict[str, str]
 ) -> None:
-    """/worker/drain enforces admin-or-service auth and persists drain state."""
+    """/worker/drain enforces admin_or_service for direct token and proxied user calls."""
+    service_headers = {"x-brain-token": TEST_TOKEN}
+    wrong_token = {"x-brain-token": "wrong"}
+    wrong_admin = {"x-brain-token": "wrong", "x-user-id": ADMIN_AUTH_USER_ID}
+    bad_user_id = {"x-brain-token": TEST_TOKEN, "x-user-id": "not-a-uuid"}
+    unknown_user_id = {
+        "x-brain-token": TEST_TOKEN,
+        "x-user-id": "00000000-0000-4000-8000-00000000dead",
+    }
+
     assert client.get("/worker/drain").status_code == 401
     assert client.put("/worker/drain", json={"draining": True}).status_code == 401
+    assert client.get("/worker/drain", headers=wrong_token).status_code == 401
+    assert (
+        client.put(
+            "/worker/drain", json={"draining": True}, headers=wrong_token
+        ).status_code
+        == 401
+    )
+    assert (
+        client.put(
+            "/worker/drain", json={"draining": True}, headers=wrong_admin
+        ).status_code
+        == 401
+    )
+    assert client.get("/worker/drain", headers=bad_user_id).status_code == 401
+    assert (
+        client.put(
+            "/worker/drain", json={"draining": True}, headers=bad_user_id
+        ).status_code
+        == 401
+    )
+    assert client.get("/worker/drain", headers=unknown_user_id).status_code == 403
+    assert (
+        client.put(
+            "/worker/drain", json={"draining": True}, headers=unknown_user_id
+        ).status_code
+        == 403
+    )
     assert client.get("/worker/drain", headers=user_headers).status_code == 403
     assert (
         client.put(
@@ -184,7 +257,6 @@ def test_worker_drain_api_auth_and_toggle(
     )
     db.commit()
 
-    service_headers = {"x-brain-token": TEST_TOKEN}
     initial = client.get("/worker/drain", headers=service_headers)
     assert initial.status_code == 200
     body = initial.json()
@@ -194,22 +266,41 @@ def test_worker_drain_api_auth_and_toggle(
     assert body["active_total"] == 2
     assert body["lanes"][MAIN_LANE] == {"queued": 1, "running": 1}
 
-    on_resp = client.put(
-        "/worker/drain",
-        json={"draining": True, "reason": "deploying sha"},
-        headers=admin_headers,
-    )
-    assert on_resp.status_code == 200
-    assert on_resp.json()["draining"] is True
-    assert on_resp.json()["reason"] == "deploying sha"
-    assert worker.is_draining() is True
+    admin_read = client.get("/worker/drain", headers=admin_headers)
+    assert admin_read.status_code == 200
+    assert admin_read.json()["draining"] is False
 
-    off_resp = client.put(
-        "/worker/drain",
-        json={"draining": False},
-        headers=service_headers,
-    )
-    assert off_resp.status_code == 200
-    assert off_resp.json()["draining"] is False
-    assert off_resp.json()["reason"] is None
-    assert worker.is_draining() is False
+    try:
+        on_resp = client.put(
+            "/worker/drain",
+            json={"draining": True, "reason": "deploying sha"},
+            headers=admin_headers,
+        )
+        assert on_resp.status_code == 200
+        assert on_resp.json()["draining"] is True
+        assert on_resp.json()["reason"] == "deploying sha"
+        assert on_resp.json()["updated_by"] == ADMIN_AUTH_USER_ID
+        assert worker.is_draining() is True
+
+        service_on = client.put(
+            "/worker/drain",
+            json={"draining": True, "reason": "service override"},
+            headers=service_headers,
+        )
+        assert service_on.status_code == 200
+        assert service_on.json()["draining"] is True
+        assert service_on.json()["reason"] == "service override"
+        assert service_on.json()["updated_by"] == "service"
+
+        off_resp = client.put(
+            "/worker/drain",
+            json={"draining": False},
+            headers=service_headers,
+        )
+        assert off_resp.status_code == 200
+        assert off_resp.json()["draining"] is False
+        assert off_resp.json()["reason"] is None
+        assert off_resp.json()["updated_by"] == "service"
+        assert worker.is_draining() is False
+    finally:
+        worker.set_draining(False)

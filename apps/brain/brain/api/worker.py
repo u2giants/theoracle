@@ -1,4 +1,10 @@
-"""Worker drain control endpoints for safe Brain deploys (#734)."""
+"""Worker drain control endpoints for safe Brain deploys (#734).
+
+Uses ``admin_or_service``: direct Brain calls carrying only ``x-brain-token``
+authenticate as ``"service"``, while calls forwarded through the Next.js
+``/api/brain/*`` proxy always include ``x-user-id`` and require an active admin
+employee.
+"""
 
 from __future__ import annotations
 
