@@ -6,9 +6,18 @@ import logging
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from brain.config import Settings, get_settings
 from brain.db import get_pool
-from brain.llm import message_content, parse_json_reply, post_chat_json_body
+from brain.llm import (
+    message_content,
+    parse_json_reply,
+    post_chat_json_body,
+    resolve_provider,
+    strip_provider_prefix,
+)
+from brain.provider_registry import ProviderRegistryUnavailable
 from brain.seats import stage_model
 
 logger = logging.getLogger(__name__)
@@ -27,6 +36,8 @@ VALID_SUGGESTED_ACTIONS = frozenset(
 MAX_SUMMARY_CHARS = 500
 MAX_REASON_CHARS = 500
 MAX_CONTEXT_CHARS = 1500
+MAX_TRIAGE_ERROR_CHARS = 500
+MAX_ATTEMPT_ERROR_CHARS = 160
 TRIAGE_FALLBACK_STAGES = ("intake_gate", "flat", "relations")
 
 
@@ -34,15 +45,56 @@ class CorrectionTriageError(RuntimeError):
     """Raised when AI triage cannot produce a valid summary and action."""
 
 
+_FALLBACK_EXCEPTIONS = (
+    CorrectionTriageError,
+    httpx.HTTPError,
+    ProviderRegistryUnavailable,
+)
+
+
 def _candidate_models(cfg: Settings) -> list[str]:
+    """Return ordered, deduplicated candidate models across fallback stages.
+
+    Each stage resolves through ``stage_model`` (admin-inspectable page /
+    shared / env seats). Candidates that resolve to the exact same
+    ``(provider_base_url, stripped_model)`` target are skipped so stages
+    pointing at the same upstream endpoint and model are only attempted once.
+    """
     models: list[str] = []
+    seen_targets: set[tuple[str, str]] = set()
     for stage in TRIAGE_FALLBACK_STAGES:
-        model = stage_model(cfg, stage)
-        if model and model not in models:
+        raw = stage_model(cfg, stage)
+        model = raw.strip() if isinstance(raw, str) else ""
+        if not model:
+            continue
+        base_url, _api_key = resolve_provider(model, cfg)
+        target = (base_url, strip_provider_prefix(model, base_url))
+        if target not in seen_targets:
+            seen_targets.add(target)
             models.append(model)
     if not models:
         raise CorrectionTriageError("no model configured for correction triage")
     return models
+
+
+def _format_failure(model: str, exc: BaseException) -> str:
+    detail = str(exc).strip()
+    if isinstance(exc, _FALLBACK_EXCEPTIONS):
+        summary = detail or type(exc).__name__
+    else:
+        summary = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+    return f"{model}: {summary[:MAX_ATTEMPT_ERROR_CHARS]}"
+
+
+def _record_triage_error(note_id: str, err_msg: str) -> None:
+    with get_pool().connection() as conn:
+        conn.execute(
+            "UPDATE cmap.correction_note "
+            "SET ai_triage_error = %s "
+            "WHERE id = %s::uuid",
+            (err_msg[:MAX_TRIAGE_ERROR_CHARS], note_id),
+        )
+        conn.commit()
 
 
 def _parse_triage(raw: str) -> dict[str, str]:
@@ -116,17 +168,30 @@ def triage_correction_note(
         _cid, function_id, function_name, page_ref, what_is_wrong, correction_text = row
         existing_context = _load_function_context(conn, function_id)
 
-    template = PROMPT_PATH.read_text(encoding="utf-8")
-    prompt = (
-        template.replace("{{department}}", str(function_name or "Company-wide"))
-        .replace("{{page_ref}}", str(page_ref or "(none)"))
-        .replace("{{what_is_wrong}}", str(what_is_wrong or ""))
-        .replace("{{correction_text}}", str(correction_text or ""))
-        .replace("{{existing_context}}", existing_context)
-    )
-    models = _candidate_models(cfg)
+    try:
+        template = PROMPT_PATH.read_text(encoding="utf-8")
+        prompt = (
+            template.replace("{{department}}", str(function_name or "Company-wide"))
+            .replace("{{page_ref}}", str(page_ref or "(none)"))
+            .replace("{{what_is_wrong}}", str(what_is_wrong or ""))
+            .replace("{{correction_text}}", str(correction_text or ""))
+            .replace("{{existing_context}}", existing_context)
+        )
+        models = _candidate_models(cfg)
+    except CorrectionTriageError as exc:
+        err_msg = (str(exc).strip() or type(exc).__name__)[:MAX_TRIAGE_ERROR_CHARS]
+        logger.warning("correction triage failed for %s: %s", note_id, err_msg)
+        _record_triage_error(note_id, err_msg)
+        raise
+    except Exception as exc:
+        err_msg = f"{type(exc).__name__}: {str(exc).strip()}"[:MAX_TRIAGE_ERROR_CHARS]
+        logger.exception("unexpected correction triage setup failure for %s", note_id)
+        _record_triage_error(note_id, err_msg)
+        raise
+
     triage: dict[str, str] | None = None
     last_exc: Exception | None = None
+    failures: list[str] = []
     for model in models:
         payload = {
             "model": model,
@@ -145,27 +210,29 @@ def triage_correction_note(
             )
             triage = _parse_triage(message_content(body))
             break
-        except Exception as exc:
+        except _FALLBACK_EXCEPTIONS as exc:
             last_exc = exc
+            failures.append(_format_failure(model, exc))
             logger.warning(
                 "correction triage candidate model %r failed for %s: %s",
                 model,
                 note_id,
                 str(exc)[:300],
             )
-    if triage is None:
-        err_msg = str(last_exc)[:500] if last_exc is not None else "triage failed"
-        logger.warning("correction triage failed for %s: %s", note_id, err_msg)
-        with get_pool().connection() as conn:
-            conn.execute(
-                "UPDATE cmap.correction_note "
-                "SET ai_triage_error = %s "
-                "WHERE id = %s::uuid",
-                (err_msg, note_id),
+        except Exception as exc:
+            failures.append(_format_failure(model, exc))
+            err_msg = "; ".join(failures)[:MAX_TRIAGE_ERROR_CHARS]
+            logger.exception(
+                "unexpected correction triage failure for %s on model %r",
+                note_id,
+                model,
             )
-            conn.commit()
-        if isinstance(last_exc, CorrectionTriageError):
-            raise last_exc
+            _record_triage_error(note_id, err_msg)
+            raise
+    if triage is None:
+        err_msg = ("; ".join(failures) or "triage failed")[:MAX_TRIAGE_ERROR_CHARS]
+        logger.warning("correction triage failed for %s: %s", note_id, err_msg)
+        _record_triage_error(note_id, err_msg)
         raise CorrectionTriageError(err_msg) from last_exc
 
     with get_pool().connection() as conn:
