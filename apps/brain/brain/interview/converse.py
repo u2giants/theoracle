@@ -302,6 +302,20 @@ def compose_next(
         )
     )
     current_qid = discussed_question(tlist)
+    vetted_questions = [f"{stored} {loc}" for _, stored, loc in queue]
+    if current_qid:
+        current_text = conv_mod.question_text(conn, current_qid)
+        if current_text:
+            vetted_questions.append(current_text)
+            if lang == "zh-CN":
+                from brain.interview import tick  # noqa: PLC0415 - tick imports inbound
+
+                vetted_questions.append(
+                    tick._localized_question(
+                        conn, current_qid, current_text, lang, settings
+                    )
+                )
+    can_refer = _referable_question(conn, current_qid, conv["employee_id"])
     people: dict[str, dict[str, Any]] = {}
     tool_log: list[str] = []
     for attempt, max_tokens in enumerate(
@@ -336,14 +350,18 @@ def compose_next(
                     or "no one in the staff directory matches"
                 )
             )
-        # The Oracle's own earlier messages were vetted when sent, so their
-        # terms (stored question wording, names) may be repeated.
-        oracle_text = " ".join(str(t["text"]) for t in tlist if t["direction"] == "out")
+        # Never seed allowed_names from The Oracle's earlier outgoing messages:
+        # an unvetted name in a prior reply must not self-reinforce on later turns.
         allowed_names = "\n".join(
-            [employee_text, oracle_text, employee_name, *(p["name"] for p in people.values())]
+            [
+                employee_text,
+                employee_name,
+                *vetted_questions,
+                *(p["name"] for p in people.values()),
+            ]
         )
         checked = _check(
-            out, queue, allowed_names, followups_used, people, current_qid is not None
+            out, queue, allowed_names, followups_used, people, can_refer
         )
         if checked is not None:
             checked["path"] = "model" if attempt == 0 else "model_retry"
@@ -737,6 +755,27 @@ def run_interview_reply(
         return {"sent": True, "action": nxt["action"], "path": nxt["path"]}
 
 
+_REFERABLE_WHERE = (
+    "id = %s AND ("
+    "  (state IN ('asked', 'answered') AND target_employee_id = %s::uuid)"
+    "  OR (state = 'open' AND (target_employee_id IS NULL OR target_employee_id = %s::uuid))"
+    ")"
+)
+
+
+def _referable_question(
+    conn: Any, question_id: str | None, employee_id: str
+) -> bool:
+    """True when ``question_id`` is still in flight for ``employee_id``."""
+    if not question_id:
+        return False
+    row = conn.execute(
+        f"SELECT 1 FROM cmap.open_question WHERE {_REFERABLE_WHERE}",
+        (question_id, employee_id, employee_id),
+    ).fetchone()
+    return row is not None
+
+
 def _refer(
     conn: Any,
     conv: dict[str, Any],
@@ -748,23 +787,35 @@ def _refer(
     s = strings(conv["lang"] or "en")
     person = nxt["referred_to"]
     referrer, _ = _employee(conn, conv["employee_id"])
-    conv_mod.release_question(conn, question_id, conv["employee_id"], skipped=True)
     # A partial answer ("the salesman... not sure, ask Adam") may already have
-    # marked the question answered; the pointer still sends it on, so reopen it.
-    conn.execute(
+    # marked the question answered; the pointer still sends it on, so reopen it
+    # only if this employee still owns it (never clobber a dismissed or
+    # reassigned question).
+    cur = conn.execute(
         "UPDATE cmap.open_question SET state = 'open', asked_at = NULL, "
         "target_employee_id = %s, why = COALESCE(why, '') || %s, "
         "skipped_by = CASE WHEN %s::uuid = ANY(skipped_by) THEN skipped_by "
         "  ELSE array_append(skipped_by, %s::uuid) END "
-        "WHERE id = %s AND state IN ('open', 'answered')",
+        f"WHERE {_REFERABLE_WHERE}",
         (
             person["employee_id"],
             f" {REFERRED_MARK}{referrer or 'a colleague'}]",
             conv["employee_id"],
             conv["employee_id"],
             question_id,
+            conv["employee_id"],
+            conv["employee_id"],
         ),
     )
+    if cur.rowcount == 0:
+        conn.rollback()
+        logger.warning(
+            "interview refer skipped: question %s is no longer referable by %s",
+            question_id,
+            conv["employee_id"],
+        )
+        tlist = conv_mod.turns(conn, conv["id"])
+        return _move_on(conn, conv, tlist, settings, "", "refer_stale")
     conn.commit()
     meta = {
         "path": nxt["path"],
