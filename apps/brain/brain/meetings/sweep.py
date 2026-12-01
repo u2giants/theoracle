@@ -187,6 +187,8 @@ def run_sweep(settings: Settings | None = None) -> dict[str, int]:
                 continue
             counts["users"] += 1
             for ref in transcript_refs(client, user["id"]):
+                if counts["new"] >= MAX_NEW_PER_RUN:
+                    break
                 counts["seen"] += 1
                 ext = ref.get("id")
                 url = ref.get("transcriptContentUrl")
