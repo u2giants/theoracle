@@ -113,6 +113,12 @@ def _clean_cmap() -> None:
             "cmap.process_flow, cmap.contradiction, cmap.employee_flags, "
             "cmap.correction_note, cmap.interview_conversation, cmap.colab_lease CASCADE"
         )
+        conn.execute(
+            "INSERT INTO cmap.worker_setting (id, draining, reason, updated_by) "
+            "VALUES (true, false, NULL, NULL) "
+            "ON CONFLICT (id) DO UPDATE SET draining = false, reason = NULL, "
+            "updated_by = NULL, updated_at = now()"
+        )
         conn.commit()
     clear_seat_cache()
 

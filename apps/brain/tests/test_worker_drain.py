@@ -1,0 +1,215 @@
+"""Durable Brain worker drain switch tests (#734)."""
+
+from __future__ import annotations
+
+import threading
+import time
+from typing import Any
+
+from brain import worker
+from brain.db import INTERVIEW_LANE, MAIN_LANE
+from tests.conftest import TEST_TOKEN
+
+
+def _wait_until(predicate: Any, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.02)
+    raise AssertionError("timed out waiting for worker condition")
+
+
+def test_drain_blocks_claim_on_every_lane(db: Any) -> None:
+    """When drain is on, no lane claims queued jobs; turning it off resumes both."""
+    main_id = db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane) "
+        "VALUES ('evaluate', '{}', %s) RETURNING id::text",
+        (MAIN_LANE,),
+    ).fetchone()[0]
+    interview_id = db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane) "
+        "VALUES ('interview_reply', '{}', %s) RETURNING id::text",
+        (INTERVIEW_LANE,),
+    ).fetchone()[0]
+    db.commit()
+
+    state = worker.set_draining(True, reason="release test", updated_by="tester")
+    assert state["draining"] is True
+    assert state["reason"] == "release test"
+    assert state["queued"] == 2
+    assert state["running"] == 0
+
+    assert worker.claim_next_job(MAIN_LANE) is None
+    assert worker.claim_next_job(INTERVIEW_LANE) is None
+
+    resumed = worker.set_draining(False)
+    assert resumed["draining"] is False
+    assert resumed["reason"] is None
+
+    claimed_main = worker.claim_next_job(MAIN_LANE)
+    claimed_interview = worker.claim_next_job(INTERVIEW_LANE)
+    assert claimed_main is not None and str(claimed_main["id"]) == main_id
+    assert claimed_interview is not None and str(claimed_interview["id"]) == interview_id
+
+
+def test_drain_stops_scheduler_lets_running_job_finish_and_resumes(
+    db: Any, monkeypatch: Any
+) -> None:
+    """Drain lets an in-flight job finish, pauses scheduling/claiming across
+    restarts and lanes, and resumes queued work when turned off."""
+    monkeypatch.setattr(worker, "POLL_SECONDS", 0.05)
+    monkeypatch.setattr(worker, "SCHEDULE_CHECK_SECONDS", 0.05)
+
+    scheduler_calls = 0
+
+    def _spy(*_args: Any, **_kwargs: Any) -> None:
+        nonlocal scheduler_calls
+        scheduler_calls += 1
+
+    for attr in (
+        "maybe_queue_interview_tick",
+        "maybe_queue_directory_sync",
+        "maybe_queue_intake",
+        "maybe_queue_meeting_sweep",
+        "maybe_queue_ensure_chain",
+        "close_stale_threads",
+    ):
+        monkeypatch.setattr(worker, attr, _spy)
+    monkeypatch.setattr(worker.conversation_mod, "sweep_conversations", _spy)
+
+    started_evt = threading.Event()
+    release_evt = threading.Event()
+    finished: list[str] = []
+
+    def _blocking_handler(job: dict[str, Any]) -> None:
+        tag = str((job.get("payload") or {}).get("tag") or "")
+        if tag == "first":
+            started_evt.set()
+            assert release_evt.wait(timeout=5.0)
+        finished.append(tag)
+
+    monkeypatch.setitem(worker.HANDLERS, "evaluate", _blocking_handler)
+    monkeypatch.setitem(worker.HANDLERS, "interview_reply", _blocking_handler)
+
+    job1 = db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane) "
+        "VALUES ('evaluate', '{\"tag\":\"first\"}', %s) RETURNING id::text",
+        (MAIN_LANE,),
+    ).fetchone()[0]
+    db.commit()
+
+    stop = threading.Event()
+    main_thread = threading.Thread(
+        target=worker.run_worker, args=(stop, MAIN_LANE), daemon=True
+    )
+    main_thread.start()
+
+    interview_thread: threading.Thread | None = None
+    try:
+        assert started_evt.wait(timeout=5.0)
+
+        # Turn drain on while job1 is running; queue new jobs on both lanes.
+        worker.set_draining(True, reason="planned deploy", updated_by="ops")
+        scheduler_calls = 0
+
+        job2 = db.execute(
+            "INSERT INTO cmap.job (kind, payload, lane) "
+            "VALUES ('evaluate', '{\"tag\":\"second\"}', %s) RETURNING id::text",
+            (MAIN_LANE,),
+        ).fetchone()[0]
+        job3 = db.execute(
+            "INSERT INTO cmap.job (kind, payload, lane) "
+            "VALUES ('interview_reply', '{\"tag\":\"third\"}', %s) RETURNING id::text",
+            (INTERVIEW_LANE,),
+        ).fetchone()[0]
+        db.commit()
+
+        # Release the in-flight job; it must finish cleanly to 'done'.
+        release_evt.set()
+
+        def _job_state(jid: str) -> str:
+            db.commit()
+            return str(
+                db.execute(
+                    "SELECT state FROM cmap.job WHERE id = %s", (jid,)
+                ).fetchone()[0]
+            )
+
+        _wait_until(lambda: _job_state(job1) == "done")
+
+        # Start an interview-lane worker (simulating restart/second lane) while still drained.
+        interview_thread = threading.Thread(
+            target=worker.run_worker, args=(stop, INTERVIEW_LANE), daemon=True
+        )
+        interview_thread.start()
+
+        # Wait past multiple poll/schedule intervals: schedulers stay silent and queued jobs wait.
+        time.sleep(0.25)
+        assert scheduler_calls == 0
+        assert _job_state(job2) == "queued"
+        assert _job_state(job3) == "queued"
+        assert finished == ["first"]
+
+        # Undrain: queued jobs across both lanes and main-lane schedulers resume.
+        worker.set_draining(False)
+        _wait_until(lambda: _job_state(job2) == "done" and _job_state(job3) == "done")
+        _wait_until(lambda: scheduler_calls > 0)
+        assert sorted(finished) == ["first", "second", "third"]
+    finally:
+        stop.set()
+        main_thread.join(timeout=5.0)
+        if interview_thread is not None:
+            interview_thread.join(timeout=5.0)
+
+
+def test_worker_drain_api_auth_and_toggle(
+    db: Any, client: Any, admin_headers: dict[str, str], user_headers: dict[str, str]
+) -> None:
+    """/worker/drain enforces admin-or-service auth and persists drain state."""
+    assert client.get("/worker/drain").status_code == 401
+    assert client.put("/worker/drain", json={"draining": True}).status_code == 401
+    assert client.get("/worker/drain", headers=user_headers).status_code == 403
+    assert (
+        client.put(
+            "/worker/drain", json={"draining": True}, headers=user_headers
+        ).status_code
+        == 403
+    )
+
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane, state) "
+        "VALUES ('evaluate', '{}', %s, 'queued'), ('communities', '{}', %s, 'running')",
+        (MAIN_LANE, MAIN_LANE),
+    )
+    db.commit()
+
+    service_headers = {"x-brain-token": TEST_TOKEN}
+    initial = client.get("/worker/drain", headers=service_headers)
+    assert initial.status_code == 200
+    body = initial.json()
+    assert body["draining"] is False
+    assert body["queued"] == 1
+    assert body["running"] == 1
+    assert body["active_total"] == 2
+    assert body["lanes"][MAIN_LANE] == {"queued": 1, "running": 1}
+
+    on_resp = client.put(
+        "/worker/drain",
+        json={"draining": True, "reason": "deploying sha"},
+        headers=admin_headers,
+    )
+    assert on_resp.status_code == 200
+    assert on_resp.json()["draining"] is True
+    assert on_resp.json()["reason"] == "deploying sha"
+    assert worker.is_draining() is True
+
+    off_resp = client.put(
+        "/worker/drain",
+        json={"draining": False},
+        headers=service_headers,
+    )
+    assert off_resp.status_code == 200
+    assert off_resp.json()["draining"] is False
+    assert off_resp.json()["reason"] is None
+    assert worker.is_draining() is False

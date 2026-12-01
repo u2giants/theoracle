@@ -50,6 +50,7 @@ EXPECTED_TABLES = {
     "transcript_candidate",  # sql/042_meeting_transcript.sql
     "colab_lease",  # added by #664 (sql/039_colab_leases.sql)
     "colab_lease_item",  # added by #664 (sql/039_colab_leases.sql)
+    "worker_setting",  # added by #734 (sql/045_worker_drain.sql)
 }
 
 

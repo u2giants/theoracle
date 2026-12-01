@@ -52,9 +52,22 @@ Verified pin procedure (2026-11-12): the image tag is the **bare full commit sha
 `ghcr.io/u2giants/theoracle-brain:${{ github.sha }}`, no `sha-` prefix). Pin with the scoped deploy key
 (vault item `Coolify API token - Oracle deploy - release sessions only (theoracle)`): `PATCH
 /applications/<uuid>/envs` with only `key`/`value`/`is_preview`/`is_multiline`/`is_literal` (the API
-rejects `uuid`, `is_secret`, `is_build_time`), then `POST /deploy?uuid=<uuid>`. The deploy is not done
-until `GET /health` returns `{"ok":true,"db":true,"graph":true}` and a route added by the release
-answers (404 means old code). Never redeploy while `cmap.job` has queued/running rows.
+rejects `uuid`, `is_secret`, `is_build_time`), then `POST /deploy?uuid=<uuid>`.
+
+Release steps (updated 2026-11-30 with the durable worker drain switch in `cmap.worker_setting`):
+
+1. **Drain:** `PUT /worker/drain` (`x-brain-token`) with `{"draining": true, "reason": "<release reason>"}`.
+   This pauses the main-lane scheduler and stops claiming queued jobs on every lane while letting any
+   already-running job finish.
+2. **Confirm empty:** poll `GET /worker/drain` (or `cmap.job`) until `queued` and `running` are both zero
+   (`active_total == 0`). Never redeploy while `cmap.job` has queued/running rows.
+3. **Pin `BRAIN_IMAGE_TAG`:** `PATCH /applications/<uuid>/envs` on the private Coolify control plane
+   (`http://100.66.37.58:8000/api/v1`) with `is_preview: false` and the bare full commit SHA.
+4. **Deploy:** `POST /deploy?uuid=<uuid>` and wait for the deployment to finish healthy.
+5. **Health:** verify `GET /health` returns `{"ok":true,"db":true,"graph":true}` and a route added by
+   the release answers (`GET /worker/drain` returns `200` with `draining: true`; `404` means old code).
+6. **Undrain:** `PUT /worker/drain` with `{"draining": false}`.
+7. **Confirm resumed:** verify waiting/scheduled jobs start claiming and running in `GET /worker/drain` / `cmap.job`.
 
 ### Database
 
