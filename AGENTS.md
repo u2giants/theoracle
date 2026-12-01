@@ -30,6 +30,8 @@ Claude Code uses .claudeignore. Other tools follow **What to ignore** in this fi
 
 **Google Colab GPU batch offload and fine-tuning (2026-11-21):** read [plan_colab_gpu_offload.md](plan_colab_gpu_offload.md) STATUS first; do not re-derive or re-plan. Offloads bulk relations extraction, open-weight vLLM bake-offs, and QLoRA tuning onto prepaid Colab Compute Units via pull leases; issue #664.
 
+**Context layer & messy-stream company brain upgrades (2026-12-01):** read [plan_context_layer_and_messy_stream_brain.md](plan_context_layer_and_messy_stream_brain.md) STATUS first; do not re-derive or re-plan. Continuous messy-stream connectors, structured mapping, Person-to-Role lifting, authority rules, decision precedents, hybrid lexical+vector retrieval, constitution/glossary/lenses, read-only MCP, and opt-in proactive loops (zero hand-kept wiki); issue #768.
+
 ## 3. Task router — where each section now lives
 
 `AGENTS.md` is kept small because it loads into every AI session. The full text of
