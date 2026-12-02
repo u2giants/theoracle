@@ -76,17 +76,17 @@ def test_chat_applies_registry_only_on_openrouter(monkeypatch, caplog):
 
 
 @pytest.mark.parametrize(
-    ("model", "routing_key", "expected"),
+    ("model", "routing_key", "openai_key", "expected"),
     [
-        ("anthropic/test", "test", None),
-        ("openai/test", "test", None),
-        ("openai/test", None, llm.OPENAI_BASE_URL),
-        ("openai-api/test", "test", llm.OPENAI_BASE_URL),
-        ("meta-model-api/test", "test", llm.META_BASE_URL),
-        ("z-ai/test", "test", llm.STRAITLY_BASE_URL),
+        ("anthropic/test", "test", "test", None),
+        ("openai/test", "test", "test", llm.OPENAI_BASE_URL),
+        ("openai/test", "test", None, None),
+        ("openai-api/test", "test", "test", llm.OPENAI_BASE_URL),
+        ("meta-model-api/test", "test", "test", llm.META_BASE_URL),
+        ("z-ai/test", "test", "test", llm.STRAITLY_BASE_URL),
     ],
 )
-def test_chat_cold_start_only_defers_openrouter(monkeypatch, model, routing_key, expected):
+def test_chat_cold_start_only_defers_openrouter(monkeypatch, model, routing_key, openai_key, expected):
     sent = []
 
     def post(url, **kwargs):
@@ -96,7 +96,7 @@ def test_chat_cold_start_only_defers_openrouter(monkeypatch, model, routing_key,
     monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _settings: None)
     monkeypatch.setattr(llm.httpx, "post", post)
     settings = Settings(
-        openrouter_api_key=routing_key, brain_openai_api_key="test",
+        openrouter_api_key=routing_key, brain_openai_api_key=openai_key,
         brain_meta_api_key="test", brain_straitly_api_key="test",
     )
     payload = {"model": model, "messages": []}

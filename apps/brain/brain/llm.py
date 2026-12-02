@@ -9,8 +9,7 @@ response raises the caller's error class.
 
 Provider routing (issue #426):
 - ``meta-model-api/*`` goes to Meta's direct API with ``BRAIN_META_API_KEY``.
-- ``openai-api/*`` goes to OpenAI's direct API with ``BRAIN_OPENAI_API_KEY`` / ``OPENAI_API_KEY``.
-- ``openai/*`` goes to OpenRouter with ``OPENROUTER_API_KEY``, falling back to OpenAI direct.
+- ``openai-api/*`` and ``openai/*`` go to OpenAI's direct API when ``BRAIN_OPENAI_API_KEY`` / ``OPENAI_API_KEY`` is set, with ``openai/*`` falling back to OpenRouter only when no OpenAI key is configured.
 - ``anthropic/*`` and ``claude-*`` (plus ``scaledown/*`` or unset) go to OpenRouter with ``OPENROUTER_API_KEY``.
 - Everything else (GLM, DeepSeek, Qwen, Gemini, etc.) goes to Straitly with ``BRAIN_STRAITLY_API_KEY`` / ``STRAITLY_API_KEY``.
 
@@ -86,12 +85,13 @@ _META_ALLOWED_PARAMS = frozenset(
 )
 _OPENAI_ALLOWED_PARAMS = frozenset(
     {
-        *_META_ALLOWED_PARAMS,
+        *(_META_ALLOWED_PARAMS - {"max_tokens"}),
         "max_completion_tokens",
         "reasoning_effort",
         "store",
     }
 )
+_OPENAI_REASONING_PREFIXES = ("gpt-5", "gpt-6", "o1", "o3", "o4")
 
 # Sent only on the rescue retry, so first-attempt behaviour — including the
 # frozen eval grader — is never changed by this module.
@@ -113,15 +113,13 @@ _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$")
 def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | None]:
     """Return ``(base_url, api_key)`` for the model's provider.
 
-    Routing order:
-    - ``meta-model-api/*`` routes directly to ``META_BASE_URL``.
+    Dual routing rule for OpenAI models:
     - ``openai-api/*`` always routes directly to ``OPENAI_BASE_URL`` with
       ``openai_api_key(settings)``.
-    - ``openai/*`` routes to ``OPENROUTER_BASE_URL`` whenever
-      ``settings.openrouter_api_key`` is set (matching ``plan_pm_message_intake.md``
-      step 2.4). When ``settings.openrouter_api_key`` is unset and
-      ``openai_api_key(settings)`` is set, it falls back directly to
-      ``OPENAI_BASE_URL`` with ``openai/`` stripped by ``strip_provider_prefix``.
+    - ``openai/*`` routes directly to ``OPENAI_BASE_URL`` whenever
+      ``openai_api_key(settings)`` is set (stripping ``openai/`` via
+      ``strip_provider_prefix``). When no direct OpenAI key is configured, it
+      falls back to ``OPENROUTER_BASE_URL`` with ``settings.openrouter_api_key``.
     - ``anthropic/*``, ``claude-*``, ``scaledown/*``, and empty/``None`` models
       route to ``OPENROUTER_BASE_URL``.
     - All other models (e.g. ``z-ai/*``, ``deepseek/*``, ``qwen/*``,
@@ -133,7 +131,7 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
     if model and model.startswith(_OPENAI_PROVIDER_PREFIX):
         return OPENAI_BASE_URL, openai_api_key(settings)
     if model and model.startswith(_OPENAI_OPENROUTER_PREFIX):
-        if not settings.openrouter_api_key and (direct_key := openai_api_key(settings)):
+        if direct_key := openai_api_key(settings):
             return OPENAI_BASE_URL, direct_key
         return OPENROUTER_BASE_URL, settings.openrouter_api_key
     if (
@@ -166,27 +164,51 @@ def provider_name(base_url: str) -> str:
     return _PROVIDER_NAMES.get(base_url, base_url)
 
 
+def _is_openai_reasoning_model(model: str) -> bool:
+    """True for OpenAI reasoning families (gpt-5*/gpt-6*/o1*/o3*/o4*) rejecting temp != 1."""
+    bare = strip_provider_prefix(model, OPENAI_BASE_URL).strip().lower()
+    return bare.startswith(_OPENAI_REASONING_PREFIXES)
+
+
 def gate_payload_for_provider(payload: dict[str, Any], base_url: str) -> dict[str, Any]:
-    """Drop request parameters the provider does not understand.
+    """Translate OpenRouter conventions and drop parameters the active provider rejects.
 
     Only parameters the active provider understands are sent: OpenRouter
     payloads pass through untouched (its extension parameters stay), while
-    direct Meta and OpenAI payloads are filtered against their allowlists.
+    direct Meta and OpenAI payloads translate compatible parameters and filter
+    against their allowlists.
     """
     if base_url == META_BASE_URL:
         allowed = _META_ALLOWED_PARAMS
+        normalized = payload
     elif base_url == OPENAI_BASE_URL:
         allowed = _OPENAI_ALLOWED_PARAMS
+        normalized = dict(payload)
+        if "max_tokens" in normalized:
+            mt = normalized.pop("max_tokens")
+            if mt is not None:
+                normalized.setdefault("max_completion_tokens", mt)
+        if "reasoning" in normalized:
+            r = normalized.pop("reasoning")
+            if isinstance(r, dict):
+                effort = r.get("effort")
+                if isinstance(effort, str) and effort.strip():
+                    normalized.setdefault("reasoning_effort", effort.strip())
+        if _is_openai_reasoning_model(str(normalized.get("model") or "")):
+            if "temperature" in normalized and normalized["temperature"] not in (None, 1, 1.0):
+                normalized.pop("temperature")
+            if "top_p" in normalized and normalized["top_p"] not in (None, 1, 1.0):
+                normalized.pop("top_p")
     else:
         return payload
-    dropped = sorted(key for key in payload if key not in allowed)
+    dropped = sorted(key for key in normalized if key not in allowed)
     if dropped:
         logger.warning(
             "dropping request parameters %s's API does not accept: %s",
             provider_name(base_url),
             dropped,
         )
-    return {key: value for key, value in payload.items() if key in allowed}
+    return {key: value for key, value in normalized.items() if key in allowed}
 
 
 def message_content(body: dict[str, Any]) -> str:
@@ -527,7 +549,8 @@ def post_chat_with_rescue(
             return data
         if attempt == 0:
             rescue = dict(body)
-            budget = int(body.get("max_tokens") or 0) * 2
+            budget = int(body.get("max_completion_tokens") or body.get("max_tokens") or 0) * 2
+            rescue.pop("max_completion_tokens", None)
             rescue["max_tokens"] = max(budget, _MIN_RESCUE_MAX_TOKENS)
             # ``reasoning`` is an OpenRouter parameter; Meta's direct API
             # rejects it with a 400, which turned every empty reply into a
@@ -596,8 +619,9 @@ def post_chat_json_body(
         {"role": "assistant", "content": content[:2000]},
         {"role": "user", "content": _JSON_ONLY_INSTRUCTION},
     ]
-    budget = int(payload.get("max_tokens") or 0) * 2
+    budget = int(payload.get("max_completion_tokens") or payload.get("max_tokens") or 0) * 2
     if budget:
+        repair.pop("max_completion_tokens", None)
         repair["max_tokens"] = budget
     retry_body = post_chat_with_rescue(
         repair,
