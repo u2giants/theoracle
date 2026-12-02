@@ -111,6 +111,7 @@ AUTHORITY_ROUTES = [
     ("put", f"/authority-rules/{uuid4()}"),
     ("delete", f"/authority-rules/{uuid4()}"),
     ("patch", f"/flows/{uuid4()}/lifecycle"),
+    ("get", "/relations/quality"),
 ]
 
 
