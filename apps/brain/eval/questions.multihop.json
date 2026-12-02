@@ -1,0 +1,79 @@
+{
+  "_comment": "#768 Step 5.3 multi-hop diagnostic questions over the synthetic licensing fixture corpus. Each hop names the evidence titles it needs. Used only to measure whether missing hops cause errors; there is no runtime query decomposer. Loaded as unapproved drafts by `python -m brain.eval.run --seed`.",
+  "questions": [
+    {
+      "question": "Who records the licensor sign-off, and what can the buyer do only after it is recorded?",
+      "expected_points": [
+        "Jessica, the Licensing Manager, records the sign-off in the Artwork Log",
+        "The buyer can cut the purchase order only after the sign-off is in the log"
+      ],
+      "expected_source_titles": ["licensing-approval-procedure.pdf", "teams-approval-2026-03-14.txt"],
+      "hops": [
+        {"hop": "who records the sign-off", "required_source_titles": ["licensing-approval-procedure.pdf"]},
+        {"hop": "what the buyer waits for", "required_source_titles": ["teams-approval-2026-03-14.txt"]}
+      ]
+    },
+    {
+      "question": "How many business days does the procedure allow for sign-off, and how long did the Meadow Lane set actually wait?",
+      "expected_points": [
+        "The procedure allows five business days",
+        "Meadow Lane had waited ten business days"
+      ],
+      "expected_source_titles": ["licensing-approval-procedure.pdf", "teams-approval-2026-03-14.txt"],
+      "hops": [
+        {"hop": "documented target", "required_source_titles": ["licensing-approval-procedure.pdf"]},
+        {"hop": "observed wait", "required_source_titles": ["teams-approval-2026-03-14.txt"]}
+      ]
+    },
+    {
+      "question": "When the licensor rejects a package, which step does the flowchart send it back to, and how much delay does each bounce add in practice?",
+      "expected_points": [
+        "A rejection loops the package back for rework",
+        "Each bounce adds about three weeks"
+      ],
+      "expected_source_titles": ["licensing-approval-flowchart.png", "teams-approval-2026-03-14.txt"],
+      "hops": [
+        {"hop": "rework loop in the flow", "required_source_titles": ["licensing-approval-flowchart.png"]},
+        {"hop": "delay per bounce", "required_source_titles": ["teams-approval-2026-03-14.txt"]}
+      ]
+    },
+    {
+      "question": "On which day should the Licensing Manager escalate a late sign-off, and had that escalation happened for Meadow Lane?",
+      "expected_points": [
+        "The procedure says to escalate on day six",
+        "It was not known whether the escalation happened"
+      ],
+      "expected_source_titles": ["licensing-approval-procedure.pdf", "teams-approval-2026-03-14.txt"],
+      "hops": [
+        {"hop": "escalation rule", "required_source_titles": ["licensing-approval-procedure.pdf"]},
+        {"hop": "escalation in practice", "required_source_titles": ["teams-approval-2026-03-14.txt"]}
+      ]
+    },
+    {
+      "question": "Which step in the flowchart comes right before the purchase order, and who is waiting on it in the Teams chat?",
+      "expected_points": [
+        "Licensor sign-off comes before the purchase order",
+        "The buyer is waiting on the sign-off to cut the PO"
+      ],
+      "expected_source_titles": ["licensing-approval-flowchart.png", "teams-approval-2026-03-14.txt"],
+      "hops": [
+        {"hop": "step before the PO", "required_source_titles": ["licensing-approval-flowchart.png"]},
+        {"hop": "who is waiting", "required_source_titles": ["teams-approval-2026-03-14.txt"]}
+      ]
+    },
+    {
+      "question": "Across the procedure, the flowchart and the Teams chat, where does a package go after a rejection, who reviews it again, and how long does that take?",
+      "expected_points": [
+        "A rejected package goes back for rework",
+        "The Licensing Manager reviews the corrected package again",
+        "Each round adds weeks of delay"
+      ],
+      "expected_source_titles": ["licensing-approval-flowchart.png", "licensing-approval-procedure.pdf", "teams-approval-2026-03-14.txt"],
+      "hops": [
+        {"hop": "where it goes", "required_source_titles": ["licensing-approval-flowchart.png"]},
+        {"hop": "who reviews again", "required_source_titles": ["licensing-approval-procedure.pdf"]},
+        {"hop": "how long it takes", "required_source_titles": ["teams-approval-2026-03-14.txt"]}
+      ]
+    }
+  ]
+}

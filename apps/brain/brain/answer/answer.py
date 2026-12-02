@@ -2726,6 +2726,13 @@ def _record_trace(
         logger.warning("answer trace queue failed: %s", type(exc).__name__)
     result["trace_id"] = trace_id
     result["strategies_fired"] = strategies
+    if row["surface"] == "eval":
+        # #768 Step 5.3: the eval harness scores retrieval and budget survival
+        # from the same ids/titles the trace row stores (never chunk text).
+        result["retrieval_trace"] = {
+            "candidates_retrieved": row["candidates_retrieved"],
+            "items_kept_in_budget": row["items_kept_in_budget"],
+        }
     return result
 
 
