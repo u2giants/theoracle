@@ -56,6 +56,7 @@ EXPECTED_TABLES = {
     "structured_mapping",  # by context-layer Step 2.2 (sql/047_structured_mappings.sql)
     "person_role_map",  # added by #768 Step 3.1 (sql/048_role_lifting_and_authority_rules.sql)
     "authority_rule",  # added by #768 Step 3.2 (sql/048_role_lifting_and_authority_rules.sql)
+    "decision_record",  # added by #768 Step 4.1 (sql/049_decision_precedents.sql)
 }
 
 

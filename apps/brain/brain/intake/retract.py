@@ -31,7 +31,8 @@ _LATER_INVALIDATIONS: tuple[tuple[str, str], ...] = (
     ),
     (
         "cmap.decision_record",
-        "DELETE FROM cmap.decision_record WHERE source_id = ANY(%(ids)s::uuid[])",
+        "UPDATE cmap.decision_record SET retracted_at = COALESCE(retracted_at, now()), "
+        "embedding = NULL WHERE source_id = ANY(%(ids)s::uuid[])",
     ),
     (
         "cmap.proactive_run",

@@ -240,6 +240,16 @@ def _heal_graph(conn: Any, stats: dict[str, int]) -> None:
         conn.commit()
 
 
+def _heal_decisions(conn: Any, stats: dict[str, int]) -> None:
+    """Queue decision extraction for recent sources whose hook was lost (#768 4.1)."""
+    from brain.extract.decisions import pending_sources, queue_for_source  # noqa: PLC0415
+
+    for source_id in pending_sources(conn):
+        queue_for_source(conn, source_id)
+        stats["decisions"] += 1
+    conn.commit()
+
+
 def run_ensure_chain() -> dict[str, int]:
     """Queue whatever step of the chain was left behind; return the counts."""
     stats = {
@@ -252,10 +262,12 @@ def run_ensure_chain() -> dict[str, int]:
         "process_pass": 0,
         "contradictions": 0,
         "communities": 0,
+        "decisions": 0,
     }
     with get_pool().connection() as conn:
         _heal_sources(conn, stats)
         _heal_graph(conn, stats)
+        _heal_decisions(conn, stats)
         conn.commit()
     return stats
 
