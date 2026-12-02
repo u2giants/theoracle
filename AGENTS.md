@@ -20,6 +20,8 @@ Claude Code uses .claudeignore. Other tools follow **What to ignore** in this fi
 
 **Repair and consultant-grade upgrade (2026-11-11):** read [plan_oracle_repair_and_consultant_upgrade.md](plan_oracle_repair_and_consultant_upgrade.md) STATUS first; do not re-derive or re-plan. It owns every defect in [`docs/audit-2026-11-11-oracle-goals.md`](docs/audit-2026-11-11-oracle-goals.md) (answer quality, data domains, dates, relationships, interviews, corrections, consultant features).
 
+**Retry-failed duplicate fix (2026-12-02):** read [plan_retry_failed_dedupe.md](plan_retry_failed_dedupe.md) STATUS first; it stops the "Retry failed jobs" button from requeuing many copies of whole-company jobs (#801 follow-up).
+
 **Chinese (Mandarin) integration (2026-11-08):** read [plan_chinese_integration.md](plan_chinese_integration.md) STATUS first; do not re-derive or re-plan. `china_imp.md` is prior art for the retired claims system.
 
 **Interview bot conversation rebuild (2026-11-18):** read [plan_interview_conversation_rebuild.md](plan_interview_conversation_rebuild.md) STATUS first; do not re-derive or re-plan (issue #604).
