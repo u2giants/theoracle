@@ -22,3 +22,9 @@ Issue #768, plan Step 5.4. Synthetic fixtures only.
 `::test_parallel_map_points_merges_usage_validates_batch_sources_and_preserves_ties`, plus two adversarial cases,
 `::test_trimmed_chunk_never_falls_back_to_source_citation` and `::test_parallel_map_respects_frontier_cap_before_calling`.
 All four fail on the old code and pass on the new. `tests/test_answer.py`, `tests/test_answer_language.py` and the full brain suite are green locally and in CI.
+
+## Production (2026-12-02 4:03 AM EST)
+
+- Merged as `e296bfe4` (PR #837). Brain CI `46842696962` green; image build `46846582936` green.
+- Released with the drain steps in `docs/deployment.md`: drained 4:00 AM EST, waited for 0 running jobs, pinned `BRAIN_IMAGE_TAG=e296bfe4`, Coolify deployment `lle7ouqrtft14srmrioxaqbp` finished, `/health` ok (db and graph true), undrained 4:02 AM EST, jobs running again. The same release carries Step 8.2 (`11ca020f`).
+- Pending on #801: a live answer that shows the binding on real data. The provider's account guardrail blocks every model right now, so no live answer can run. The code path is proven by the gate tests above.
