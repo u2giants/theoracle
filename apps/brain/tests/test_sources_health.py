@@ -135,3 +135,40 @@ def test_health_reports_states_failed_extractions_build_and_spend(
     assert spend["calls"] == 2
     assert spend["usage"]["frontier_tokens"] == 100
     assert spend["usage"]["nodes"] == 4
+
+
+def test_health_lists_every_connector_with_lag(
+    client: TestClient, admin_headers: dict[str, str], db: Any
+) -> None:
+    """#768 Step 1.3: one row per ``cmap.connector_state`` origin."""
+    db.execute(
+        "UPDATE cmap.connector_state SET status = 'auth_expired', "
+        "watermark_at = now() - interval '90 minutes', last_error = 'HTTP 401', "
+        "consecutive_failures = 2 WHERE origin = 'email'"
+    )
+    db.commit()
+    try:
+        body = client.get("/sources/health", headers=admin_headers).json()
+        by = {c["origin"]: c for c in body["connectors"]}
+        assert set(by) == {"clickup", "teams_chat", "email"}
+        email = by["email"]
+        assert email["status"] == "auth_expired"
+        assert email["last_error"] == "HTTP 401"
+        assert email["consecutive_failures"] == 2
+        assert 89 <= email["lag_minutes"] <= 91
+        assert set(email) == {
+            "origin",
+            "status",
+            "watermark_at",
+            "last_success_at",
+            "last_error",
+            "consecutive_failures",
+            "backoff_until",
+            "lag_minutes",
+        }
+    finally:
+        db.execute(
+            "UPDATE cmap.connector_state SET status = 'healthy', watermark_at = NULL, "
+            "last_error = NULL, consecutive_failures = 0"
+        )
+        db.commit()

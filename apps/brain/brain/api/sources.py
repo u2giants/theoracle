@@ -972,6 +972,27 @@ def sources_health(user: Annotated[User, Depends(require_admin)]) -> dict[str, A
                 ),
             }
 
+        connector_rows = conn.execute(
+            "SELECT origin, status, watermark_at, last_success_at, last_error, "
+            "consecutive_failures, backoff_until, "
+            "CASE WHEN watermark_at IS NULL THEN NULL ELSE "
+            "floor(extract(epoch FROM now() - watermark_at) / 60)::int END "
+            "FROM cmap.connector_state ORDER BY origin"
+        ).fetchall()
+        connectors = [
+            {
+                "origin": r[0],
+                "status": r[1],
+                "watermark_at": r[2].isoformat() if r[2] else None,
+                "last_success_at": r[3].isoformat() if r[3] else None,
+                "last_error": r[4],
+                "consecutive_failures": int(r[5]),
+                "backoff_until": r[6].isoformat() if r[6] else None,
+                "lag_minutes": r[7],
+            }
+            for r in connector_rows
+        ]
+
         day_row = conn.execute(
             "SELECT (now() AT TIME ZONE 'America/New_York')::date::text"
         ).fetchone()
@@ -999,6 +1020,7 @@ def sources_health(user: Annotated[User, Depends(require_admin)]) -> dict[str, A
         "jobs": {"failed": failed_jobs, "retrying": retrying_jobs},
         "failed_extractions": failed_extractions,
         "last_build": last_build,
+        "connectors": connectors,
         "spend_today": {
             "day": str(day_row[0]),
             "timezone": "America/New_York",

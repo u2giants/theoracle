@@ -424,3 +424,105 @@ def test_stream_watermark_never_wipes_prior_history(
     ).fetchone()[0]
     assert n == 2
     db.commit()
+
+
+# --- review-finding #795 regressions -------------------------------------------
+
+
+def test_later_message_retraction_reassembles_earlier_siblings(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _roster(db, EMP_A, ["teams_chat"])
+    _cursor(db, "teams_chat", **{EMP_A: T0})
+    key = "chat2:m1"
+    _item(db, "teams_chat", "a1", key, "earlier surviving note", T0)
+    outcome, _ = ingest.ingest_thread(db, "teams_chat", key, "t", None, T0)
+    db.commit()
+    assert outcome == "created"
+    s0 = db.execute(
+        "SELECT source_id::text FROM cmap.intake_thread WHERE thread_key = %s", (key,)
+    ).fetchone()[0]
+    _item(db, "teams_chat", "a2", key, "later deleted note", T0 + timedelta(minutes=1))
+    outcome, _ = ingest.ingest_thread(db, "teams_chat", key, "t", s0, T0)
+    db.commit()
+    assert outcome == "versioned"
+    s1 = db.execute(
+        "SELECT source_id::text FROM cmap.intake_thread WHERE thread_key = %s", (key,)
+    ).fetchone()[0]
+
+    _fetchers(monkeypatch, teams_chat=PartitionResult(deleted=["a2"]))
+    collect.run_collect(_settings())
+    outcome, _ = ingest.ingest_thread(db, "teams_chat", key, "t", s1, T0)
+    db.commit()
+    assert outcome in ("created", "versioned")
+    path = db.execute(
+        "SELECT s.storage_path FROM cmap.intake_thread t JOIN cmap.source s "
+        "ON s.id = t.source_id WHERE t.thread_key = %s AND s.retracted_at IS NULL",
+        (key,),
+    ).fetchone()[0]
+    text = storage.download(path).decode()
+    assert "earlier surviving note" in text and "later deleted note" not in text
+
+
+def test_hard_deleted_source_refs_are_dropped(db: Any) -> None:
+    src, ent = _seed_graph(db)
+    edge = {"from": ent, "to": ent, "source_refs": [{"source_id": src}]}
+    retract_or_delete_source_data(db, [src], hard_delete=True)
+    db.commit()
+    assert drop_retracted_refs([edge]) == []
+
+
+def test_flow_backed_only_by_retracted_sources_is_forgotten(db: Any) -> None:
+    src, ent = _seed_graph(db)
+    other, _ = _seed_graph(db)
+    only = db.execute(
+        "INSERT INTO cmap.process_flow (process_entity_id, title, sources) "
+        "VALUES (%s, 'only', ARRAY[%s::uuid]) RETURNING id::text",
+        (ent, src),
+    ).fetchone()[0]
+    mixed = db.execute(
+        "INSERT INTO cmap.process_flow (process_entity_id, title, sources) "
+        "VALUES (%s, 'mixed', ARRAY[%s::uuid, %s::uuid]) RETURNING id::text",
+        (ent, src, other),
+    ).fetchone()[0]
+    retract_or_delete_source_data(db, [src])
+    db.commit()
+    left = {
+        r[0]: r[1]
+        for r in db.execute(
+            "SELECT id::text, sources::text[] FROM cmap.process_flow WHERE id = ANY(%s::uuid[])",
+            ([only, mixed],),
+        ).fetchall()
+    }
+    assert only not in left and left[mixed] == [other]
+    db.execute("DELETE FROM cmap.process_flow")
+    db.commit()
+
+
+def test_backfill_not_queued_when_every_origin_is_blocked(db: Any) -> None:
+    _roster(db, EMP_B, ["email"], backfilled=False)
+    db.execute(
+        "UPDATE cmap.connector_state SET status = 'paused' WHERE origin = 'email'"
+    )
+    db.commit()
+    collect.maybe_queue_intake_collect(_settings())
+    n = db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'intake_collect' "
+        "AND payload->>'mode' = 'backfill'"
+    ).fetchone()[0]
+    assert n == 0
+
+
+def test_backoff_survives_very_long_outage(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _roster(db, EMP_A, ["email"])
+    _cursor(db, "email", **{EMP_A: T0})
+    db.execute(
+        "UPDATE cmap.connector_state SET consecutive_failures = 5000 WHERE origin = 'email'"
+    )
+    db.commit()
+    _fetchers(monkeypatch, email=_http_error(503))
+    collect.run_collect(_settings())
+    st = _state(db, "email")
+    assert st["failures"] == 5001 and st["backoff_until"] is not None

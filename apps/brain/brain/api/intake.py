@@ -7,11 +7,16 @@ message text.
 from __future__ import annotations
 
 from typing import Annotated, Any
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from psycopg.types.json import Json
+from pydantic import BaseModel, Field
 
 from brain.api.deps import User, require_admin
+from brain.config import get_settings
 from brain.db import get_pool
+from brain.intake.collect import ORIGINS
 
 router = APIRouter()
 
@@ -48,3 +53,143 @@ def list_threads(
         "summary",
     )
     return [dict(zip(keys, r, strict=True)) for r in rows]
+
+
+# --- #768 Step 1.3: monitored-staff roster and connector pause/resume ---------
+
+_ROSTER_KEYS = (
+    "employee_id",
+    "display_name",
+    "origins",
+    "active",
+    "backfill_days",
+    "backfill_done_at",
+    "updated_at",
+)
+
+
+class RosterUpdate(BaseModel):
+    active: bool | None = None
+    origins: list[str] | None = None
+    backfill_days: int | None = Field(default=None, ge=1, le=365)
+
+
+def _roster_rows(conn: Any, employee_id: str | None = None) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT employee_id::text, display_name, origins, active, backfill_days, "
+        "backfill_done_at, updated_at FROM cmap.intake_roster "
+        "WHERE %(e)s::uuid IS NULL OR employee_id = %(e)s::uuid "
+        "ORDER BY display_name, employee_id",
+        {"e": employee_id},
+    ).fetchall()
+    return [dict(zip(_ROSTER_KEYS, r, strict=True)) for r in rows]
+
+
+@router.get("/intake/roster")
+def get_roster(user: Annotated[User, Depends(require_admin)]) -> list[dict[str, Any]]:
+    """Monitored staff. Names only; emails never leave the database."""
+    with get_pool().connection() as conn:
+        return _roster_rows(conn)
+
+
+@router.put("/intake/roster/{employee_id}")
+def put_roster(
+    employee_id: str,
+    body: RosterUpdate,
+    user: Annotated[User, Depends(require_admin)],
+) -> dict[str, Any]:
+    """Add or change one monitored employee (must exist in ``public.employees``).
+
+    Turning ``active`` on for someone not yet backfilled queues their own
+    ``intake_collect`` backfill job when collection is enabled.
+    """
+    if body.origins is not None:
+        bad = sorted(set(body.origins) - set(ORIGINS))
+        if bad or not body.origins:
+            raise HTTPException(
+                status_code=422,
+                detail="origins must be a non-empty subset of clickup, teams_chat, email",
+            )
+    try:
+        UUID(employee_id)
+    except ValueError:
+        raise HTTPException(
+            status_code=422, detail="employee_id must be a uuid"
+        ) from None
+    with get_pool().connection() as conn:
+        emp = conn.execute(
+            "SELECT id, email, COALESCE(name, '') FROM public.employees WHERE id = %s::uuid",
+            (employee_id,),
+        ).fetchone()
+        if emp is None:
+            raise HTTPException(status_code=404, detail="employee not found")
+        conn.execute(
+            "INSERT INTO cmap.intake_roster (employee_id, email, display_name, origins, "
+            "active, backfill_days) VALUES (%(e)s, %(m)s, %(n)s, "
+            "COALESCE(%(o)s::text[], ARRAY['clickup', 'teams_chat', 'email']::text[]), "
+            "COALESCE(%(a)s, true), COALESCE(%(b)s, 90)) "
+            "ON CONFLICT (employee_id) DO UPDATE SET "
+            "origins = COALESCE(%(o)s::text[], cmap.intake_roster.origins), "
+            "active = COALESCE(%(a)s, cmap.intake_roster.active), "
+            "backfill_days = COALESCE(%(b)s, cmap.intake_roster.backfill_days), "
+            "updated_at = now()",
+            {
+                "e": employee_id,
+                "m": emp[1],
+                "n": emp[2],
+                "o": body.origins,
+                "a": body.active,
+                "b": body.backfill_days,
+            },
+        )
+        row = _roster_rows(conn, employee_id)[0]
+        backfill_queued = False
+        if (
+            row["active"]
+            and row["backfill_done_at"] is None
+            and get_settings().brain_intake_collect_enabled
+        ):
+            backfill_queued = (
+                conn.execute(
+                    "INSERT INTO cmap.job (kind, payload) SELECT 'intake_collect', %s "
+                    "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'intake_collect' "
+                    "AND payload->>'mode' = 'backfill' AND payload->>'employee_id' = %s "
+                    "AND state IN ('queued', 'running')) RETURNING id",
+                    (
+                        Json({"mode": "backfill", "employee_id": employee_id}),
+                        employee_id,
+                    ),
+                ).fetchone()
+                is not None
+            )
+        conn.commit()
+    return {**row, "backfill_queued": backfill_queued}
+
+
+def _set_connector(origin: str, status: str) -> dict[str, Any]:
+    if origin not in ORIGINS:
+        raise HTTPException(status_code=404, detail="unknown connector")
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            "UPDATE cmap.connector_state SET status = %s, backoff_until = NULL, "
+            "updated_at = now() WHERE origin = %s RETURNING origin, status",
+            (status, origin),
+        ).fetchone()
+        conn.commit()
+    if row is None:
+        raise HTTPException(status_code=404, detail="unknown connector")
+    return {"origin": row[0], "status": row[1]}
+
+
+@router.post("/intake/connectors/{origin}/pause")
+def pause_connector(
+    origin: str, user: Annotated[User, Depends(require_admin)]
+) -> dict[str, Any]:
+    return _set_connector(origin, "paused")
+
+
+@router.post("/intake/connectors/{origin}/resume")
+def resume_connector(
+    origin: str, user: Annotated[User, Depends(require_admin)]
+) -> dict[str, Any]:
+    return _set_connector(origin, "healthy")

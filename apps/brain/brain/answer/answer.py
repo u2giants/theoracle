@@ -1174,10 +1174,11 @@ def drop_retracted_refs(edges: list[dict[str, Any]]) -> list[dict[str, Any]]:
     with get_pool().connection() as conn:
         rows = conn.execute(
             "SELECT id::text FROM cmap.source WHERE id::text = ANY(%s) "
-            "AND retracted_at IS NOT NULL",
+            "AND retracted_at IS NULL",
             (ids,),
         ).fetchall()
-    retracted = {r[0] for r in rows}
+    # Retracted or hard-deleted (row gone) both count as not live.
+    retracted = set(ids) - {r[0] for r in rows}
     if not retracted:
         return edges
     kept: list[dict[str, Any]] = []
@@ -1513,7 +1514,9 @@ def _render_graph(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> s
         descriptions = "; ".join(edge["descriptions"])
         auth_tag = " [AUTHORITATIVE]" if edge.get("authority_sources") else ""
         score_val = edge.get("score")
-        score_part = f" score={score_val:.2f}" if isinstance(score_val, (int, float)) else ""
+        score_part = (
+            f" score={score_val:.2f}" if isinstance(score_val, (int, float)) else ""
+        )
         lines.append(
             f"- {names.get(edge['from'], edge['from'])} -[{edge['rel_type']}]-> "
             f"{names.get(edge['to'], edge['to'])} weight={edge['weight']}{score_part} "

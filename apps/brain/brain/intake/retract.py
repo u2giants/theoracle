@@ -129,12 +129,19 @@ def retract_or_delete_source_data(
         "AND ch.source_id = ANY(%(ids)s::uuid[]))",
         p,
     )
-    conn.execute(
+    flows = conn.execute(
         "UPDATE cmap.process_flow SET sources = "
         "ARRAY(SELECT x FROM unnest(sources) x WHERE x <> ALL(%(ids)s::uuid[])) "
-        "WHERE sources && %(ids)s::uuid[]",
+        "WHERE sources && %(ids)s::uuid[] RETURNING id",
         p,
-    )
+    ).fetchall()
+    if flows:
+        # A flow backed only by forgotten sources is forgotten too (steps cascade).
+        conn.execute(
+            "DELETE FROM cmap.process_flow WHERE id = ANY(%s::uuid[]) "
+            "AND cardinality(sources) = 0",
+            ([r[0] for r in flows],),
+        )
     for regclass, sql in _LATER_INVALIDATIONS:
         if _exists(conn, regclass):
             conn.execute(sql, p)

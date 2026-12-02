@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from pathlib import Path
 
 import psycopg
 
@@ -162,6 +163,18 @@ def test_046_connectors_seeded_roster_empty_and_retraction_columns() -> None:
                 "WHERE table_schema = 'cmap' AND column_name IN ('retracted_at', 'suppress_recollect')"
             ).fetchall()
         }
+        default = conn.execute(
+            "SELECT is_nullable, column_default FROM information_schema.columns "
+            "WHERE table_schema = 'cmap' AND table_name = 'intake_item' "
+            "AND column_name = 'suppress_recollect'"
+        ).fetchone()
+    assert default == ("NO", "false")
+    sql = (
+        next((Path(__file__).resolve().parents[1] / "brain" / "sql").glob("046_*.sql"))
+        .read_text()
+        .lower()
+    )
+    assert "insert into cmap.intake_roster" not in sql
     assert {"clickup", "teams_chat", "email"} <= origins
     assert {
         ("source", "retracted_at"),
