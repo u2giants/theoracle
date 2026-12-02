@@ -342,8 +342,8 @@ def seed_eval(db: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         broken.setattr(
             answer_mod,
             "_finalize_local",
-            lambda answer_md, raw, chunks, evidence=None: real_finalize(
-                answer_md, raw, [], evidence
+            lambda answer_md, raw, chunks, evidence=None, prompt_text=None: (
+                real_finalize(answer_md, raw, [], evidence, prompt_text)
             ),
         )
         first = eval_mod.run_eval()
