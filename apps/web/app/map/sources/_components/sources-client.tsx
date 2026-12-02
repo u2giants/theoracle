@@ -28,7 +28,7 @@ type SourceRow = {
   effective_date: string | null;
   source_role?: SourceRole;
   authority_tier?: AuthorityTier;
-  read_state: 'queued' | 'reading' | 'extracting' | 'read' | 'partial' | 'failed';
+  read_state: 'queued' | 'reading' | 'extracting' | 'read' | 'partial' | 'failed' | 'skipped';
   read_error: string | null;
   created_at: string | null;
   superseded_by: VersionLink[];
@@ -50,6 +50,7 @@ const READ_STATE_STYLES: Record<SourceRow['read_state'], string> = {
   partial: 'bg-orange-100 text-orange-900',
   read: 'bg-emerald-100 text-emerald-900',
   failed: 'bg-red-100 text-red-900',
+  skipped: 'bg-gray-100 text-gray-700',
 };
 
 function formatBytes(value: number): string {

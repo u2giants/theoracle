@@ -395,3 +395,11 @@ def fake_relations(
     fake = FakeRelations(name)
     monkeypatch.setattr(relations, "_post_chat", fake)
     return fake
+
+
+@pytest.fixture(autouse=True)
+def _no_embed_backoff(monkeypatch):
+    """Embedding retries wait in production; tests must not."""
+    import brain.embed as _embed  # noqa: PLC0415
+
+    monkeypatch.setattr(_embed, "EMBED_BACKOFF_SECONDS", 0.0)

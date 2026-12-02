@@ -86,7 +86,7 @@ def _speaker_of(item: dict[str, Any]) -> str | None:
     return None
 
 
-def _turn_from_object(item: dict[str, Any]) -> Turn:
+def _turn_from_object(item: dict[str, Any]) -> Turn | None:
     """Build one turn from a Recall.ai or Teams-style JSON object."""
     speaker = _speaker_of(item)
     text = ""
@@ -110,10 +110,12 @@ def _turn_from_object(item: dict[str, Any]) -> Turn:
             if item.get(key) is not None:
                 t0_raw = item[key]
                 break
+    if not text:
+        # An empty message (a deleted chat line, a reaction) carries nothing
+        # to read; skip it instead of failing the whole conversation.
+        return None
     if speaker is None:
         raise TranscriptError("transcript JSON turn has no speaker")
-    if not text:
-        raise TranscriptError("transcript JSON turn has no text")
     return Turn(speaker=speaker, t0=_format_t0(t0_raw), text=text)
 
 
@@ -133,7 +135,9 @@ def _turns_from_json(value: Any) -> list[Turn]:
     for item in value:
         if not isinstance(item, dict):
             raise TranscriptError("transcript JSON turn must be an object")
-        turns.append(_turn_from_object(item))
+        turn = _turn_from_object(item)
+        if turn is not None:
+            turns.append(turn)
     return turns
 
 

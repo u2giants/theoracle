@@ -26,7 +26,10 @@ logger = logging.getLogger(__name__)
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 EMBED_BATCH = 64
-EMBED_ATTEMPTS = 3
+EMBED_ATTEMPTS = 5
+# Waits between tries, in seconds. A provider blip (the 2026-12-02 07:00 and
+# 10:00 UTC bursts failed ~2,500 sources) used to burn all tries in a second.
+EMBED_BACKOFF_SECONDS = 2.0
 
 
 class EmbedError(RuntimeError):
@@ -44,7 +47,9 @@ def _post_embeddings(
 ) -> tuple[list[list[float]], dict[str, int]]:
     """POST one embeddings batch, retrying transient provider failures."""
     last_error: Exception | None = None
-    for _attempt in range(EMBED_ATTEMPTS):
+    for attempt in range(EMBED_ATTEMPTS):
+        if attempt:
+            time.sleep(EMBED_BACKOFF_SECONDS * 2 ** (attempt - 1))
         try:
             return _post_embeddings_once(texts, settings)
         except ProviderRegistryUnavailable as exc:

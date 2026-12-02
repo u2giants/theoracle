@@ -33,6 +33,7 @@ def test_sources_health_reports_zeroes_when_empty(
         "read": 0,
         "partial": 0,
         "failed": 0,
+        "skipped": 0,
     }
     assert body["jobs"] == {"failed": [], "retrying": []}
     assert body["failed_extractions"] == []
