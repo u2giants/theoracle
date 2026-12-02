@@ -290,6 +290,7 @@ def run_directory_sync(settings: Settings | None = None) -> dict[str, Any]:
         "skipped": 0,
         "entities_created": 0,
         "aliases_added": 0,
+        "roles_lifted": 0,
     }
     if not cfg.dflow_directory_sync_enabled:
         logger.info("directory_sync skipped: DFLOW_DIRECTORY_SYNC_ENABLED is not on")
@@ -304,6 +305,12 @@ def run_directory_sync(settings: Settings | None = None) -> dict[str, Any]:
     with pool.connection() as conn:
         counts = apply_directory(conn, rows)
         counts.update(seed_directory_entities(conn, rows))
+        # #768 Step 3.1: the directory is role lifting's primary source, so
+        # re-lift right after it changes (also runs at the end of resolve).
+        from brain.resolve.roles import lift_person_roles
+
+        lifted = lift_person_roles(conn)
+        counts["roles_lifted"] = lifted["inserted"] + lifted["changed"]
         conn.commit()
     result.update(counts)
     return result

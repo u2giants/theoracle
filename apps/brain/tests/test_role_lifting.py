@@ -447,3 +447,48 @@ def test_accountable_role_view_is_deterministic(db: Any) -> None:
     assert db.execute(query, (function_id,)).fetchall() == [
         (roles["Zeta Artist"], "Zeta Artist", 2)
     ]
+
+
+def test_directory_sync_lifts_roles(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The 15-minute directory sync re-lifts roles even when resolve cannot run."""
+    import contextlib
+
+    from brain import directory_sync as ds
+    from brain.config import Settings
+
+    rows = [
+        {
+            "email": f"{uuid4().hex[:10]}@test.invalid",
+            "name": "Sky",
+            "lastname": "Synthetic",
+            "status": "active",
+            "roles": [],
+            "title": "Art Director",
+            "department": "Design",
+        }
+    ]
+    monkeypatch.setattr(ds, "fetch_directory_rows", lambda conn: rows)
+    monkeypatch.setattr(
+        ds.psycopg, "connect", lambda *a, **k: contextlib.nullcontext(None)
+    )
+    cfg = Settings(
+        dflow_directory_sync_enabled=True,
+        dflow_directory_database_url="postgresql://unused.invalid/db",
+        database_url=get_settings().database_url,
+    )
+    try:
+        result = ds.run_directory_sync(cfg)
+        assert result["roles_lifted"] == 1
+        person = db.execute(
+            "SELECT entity_id::text FROM cmap.entity_alias "
+            "WHERE entity_type = 'Person' AND normalized_name = %s",
+            (normalize_name("Sky Synthetic", "Person"),),
+        ).fetchone()[0]
+        assert db.execute(
+            "SELECT role_entity_id::text, origin FROM cmap.person_role_map "
+            "WHERE person_entity_id = %s",
+            (person,),
+        ).fetchone() == (_role_id(db, "Art Director"), "directory")
+    finally:
+        db.execute("DELETE FROM public.employees WHERE email = %s", (rows[0]["email"],))
+        db.commit()
