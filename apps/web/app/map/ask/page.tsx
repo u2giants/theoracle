@@ -4,6 +4,6 @@ import { AskClient } from '../_components/ask-client';
 export const dynamic = 'force-dynamic';
 
 export default async function AskPage() {
-  await requireEmployee();
-  return <AskClient />;
+  const me = await requireEmployee();
+  return <AskClient isAdmin={me.isAdmin} />;
 }

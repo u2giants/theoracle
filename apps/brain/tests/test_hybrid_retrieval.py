@@ -357,3 +357,94 @@ def test_cjk_simple_fts_matches_entity_and_chunk(db: Any) -> None:
     entities = answer_mod._select_entities(question, _q(), False, None, strategies)
     assert entity_id in [item["id"] for item in entities]
     assert "entity_lexical" in strategies
+
+
+def test_answer_trace_records_kept_and_dropped_items(
+    answer_env: None,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    db: Any,
+    client: Any,
+    admin_headers: dict[str, str],
+) -> None:
+    """One trace row per answer: strategies, kept and dropped items, no text."""
+    monkeypatch.setenv("BRAIN_ANSWER_CONTEXT_TOKENS", "300")
+    from brain.config import get_settings
+
+    get_settings.cache_clear()
+    fake_embeds(monkeypatch, {})
+    ids = _seed_functions(db)
+    for index in range(8):
+        _chunk(
+            db,
+            _source(db, f"budget{index}"),
+            (
+                f"Procedure step {index}: the licensing desk records the batch "
+                f"total and forwards the file for counter-signature. "
+            )
+            * 4,
+            theta=0.05 * index,
+            function_id=ids["licensing"],
+        )
+    fake = fake_answer(monkeypatch)
+    fake.route_functions = [{"key": "licensing", "weight": 0.9}]
+    question = "How does the licensing desk record batches?"
+    result = answer_mod.answer_question(
+        question, "auto", [], surface="eval", employee_id=None
+    )
+    answer_mod.flush_traces()
+    assert "vector" in result["strategies_fired"]
+    assert "lexical_en" in result["strategies_fired"]
+    row = db.execute(
+        "SELECT surface, question_hash, candidates_retrieved, items_kept_in_budget, "
+        "items_dropped_by_budget, context_tokens, strategies_fired "
+        "FROM cmap.answer_trace WHERE id = %s",
+        (result["trace_id"],),
+    ).fetchone()
+    assert row is not None
+    surface, qhash, candidates, kept, dropped, tokens, fired = row
+    assert surface == "eval"
+    assert qhash == hashlib.sha256(question.encode()).hexdigest()
+    assert len(candidates) == 8
+    assert kept and dropped
+    assert len(kept) + len(dropped) == len(candidates)
+    assert tokens == result["context_tokens"] <= 300
+    assert list(fired) == result["strategies_fired"]
+    blob = str(candidates) + str(kept) + str(dropped)
+    assert "Procedure step" not in blob and question not in blob
+    listing = client.get("/answer/traces", headers=admin_headers).json()["traces"]
+    assert listing[0]["id"] == result["trace_id"]
+    assert listing[0]["kept_count"] == len(kept)
+    detail = client.get(f"/answer/traces/{result['trace_id']}", headers=admin_headers)
+    assert detail.json()["items_dropped_by_budget"] == dropped
+
+
+def test_trace_write_failure_never_fails_answer(
+    answer_env: None,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    db: Any,
+) -> None:
+    """A broken trace insert is logged and the answer still returns."""
+    fake_embeds(monkeypatch, {})
+    ids = _seed_functions(db)
+    _chunk(
+        db, _source(db, "t"), "The licensing desk signs.", function_id=ids["licensing"]
+    )
+    fake = fake_answer(monkeypatch)
+    fake.route_functions = [{"key": "licensing", "weight": 0.9}]
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(answer_mod, "get_pool", _boom, raising=True)
+    monkeypatch.setattr(
+        answer_mod,
+        "_answer_question_inner",
+        lambda *a, **k: {
+            "answer_md": "ok",
+            "mode_used": "local",
+            "context_tokens": 0,
+        },
+    )
+    result = answer_mod.answer_question("Who signs?", "auto", [])
+    answer_mod.flush_traces()
+    assert result["answer_md"] == "ok" and result["trace_id"]

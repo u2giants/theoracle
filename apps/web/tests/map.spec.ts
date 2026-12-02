@@ -966,3 +966,82 @@ test('ask page shows the onboarding starting point with three starter prompts', 
   await page.getByRole('button', { name: 'Hide' }).click();
   await expect(card).toBeHidden();
 });
+
+// #768 Step 5.2: the admin-only "Retrieval trace" drawer under an answer.
+// The answer call is stubbed (no model call); the trace row is a real
+// cmap.answer_trace row read back through the admin trace API.
+const TRACE_ID = '00000000-0000-4000-8000-0000000052d1';
+
+async function seedAnswerTrace(present: boolean): Promise<void> {
+  const { execFileSync } = await import('node:child_process');
+  const brainDir = resolve(WEB_DIR, '..', 'brain');
+  const item = (id: string, title: string, arms: string) =>
+    `{"id": "${id}", "kind": "chunk", "title": "${title}", "arms": [${arms}]}`;
+  const kept = `[${item('c1', 'Synthetic licensing procedure', '"vector", "lexical"')}, ${item('c2', 'Synthetic PO-4471 email', '"lexical"')}]`;
+  const dropped = `[${item('c3', 'Synthetic older memo', '"vector"')}]`;
+  const sql = present
+    ? `INSERT INTO cmap.answer_trace (id, surface, question_hash, mode_used, strategies_fired, ` +
+      `candidates_retrieved, items_kept_in_budget, items_dropped_by_budget, context_tokens, latency_ms) ` +
+      `VALUES ('${TRACE_ID}', 'web', 'synthetic', 'local', ARRAY['vector','lexical_en','lexical_simple'], ` +
+      `%s::jsonb, %s::jsonb, %s::jsonb, 1234, 2100) ON CONFLICT (id) DO NOTHING`
+    : `DELETE FROM cmap.answer_trace WHERE id = '${TRACE_ID}'`;
+  const params = present ? `, (${JSON.stringify(kept.slice(0, -1) + ', ' + dropped.slice(1))}, ${JSON.stringify(kept)}, ${JSON.stringify(dropped)})` : '';
+  const script =
+    "import os, psycopg; conn = psycopg.connect(os.environ['DATABASE_URL']); " +
+    `conn.execute(${JSON.stringify(sql)}${params}); conn.commit(); conn.close()`;
+  execFileSync('uv', ['run', 'python', '-c', script], {
+    cwd: brainDir,
+    env: { ...process.env, DATABASE_URL: e2eEnv.databaseUrl, FALKORDB_URL: e2eEnv.falkordbUrl },
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+}
+
+test('admin sees the collapsed retrieval trace drawer under an answer', async ({
+  page,
+  context,
+}) => {
+  await seedAnswerTrace(true);
+  try {
+    await signIn(context);
+    await page.route('**/api/brain/answer', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          answer_md: 'Licensing signs off after the label proof.',
+          citations: [],
+          mode_used: 'local',
+          entities: [],
+          communities: [],
+          unknowns: [],
+          functions_consulted: [{ name: 'Licensing' }],
+          context_tokens: 1234,
+          trace_id: TRACE_ID,
+          strategies_fired: ['vector', 'lexical_en', 'lexical_simple'],
+        }),
+      }),
+    );
+    await page.goto('/map/ask');
+    await page.getByLabel('Question').fill('Who signs off PO-4471?');
+    await page.getByRole('button', { name: 'Ask' }).click();
+    const drawer = page.getByTestId('retrieval-trace');
+    await expect(drawer).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByTestId('trace-kept')).toHaveCount(0); // collapsed by default
+    await drawer.getByRole('button', { name: /Retrieval trace/ }).click();
+    await expect(page.getByTestId('trace-strategies')).toContainText('lexical_simple');
+    await expect(page.getByTestId('trace-retrieved')).toContainText('Retrieved: 3');
+    await expect(page.getByTestId('trace-kept')).toContainText('Kept in budget: 2');
+    await expect(page.getByTestId('trace-dropped')).toContainText('Synthetic older memo');
+    await page.screenshot({ path: resolve(SHOTS, '30-retrieval-trace.png'), fullPage: true });
+    await setE2eEmployeeAdmin(false);
+    await page.reload();
+    await page.getByLabel('Question').fill('Who signs off PO-4471?');
+    await page.getByRole('button', { name: 'Ask' }).click();
+    await expect(page.getByTestId('answer')).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByTestId('retrieval-trace')).toHaveCount(0);
+  } finally {
+    await setE2eEmployeeAdmin(true);
+    await seedAnswerTrace(false);
+  }
+});
