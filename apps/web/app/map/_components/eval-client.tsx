@@ -5,6 +5,13 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Button } from '@/components/ui/button';
 import { LoadState } from './bits';
 import { brainGet, brainPost, brainPut } from './brain';
+import {
+  approverName,
+  questionRouting,
+  type ApproverEntry,
+  type ApproverLoad,
+  type Approvers,
+} from './eval-routing';
 
 // Evaluation page (plan step 11): admins write the cross-source questions;
 // everyone sees runs over time, the per-question table and the change
@@ -28,18 +35,6 @@ type Question = {
 };
 
 type Department = { function_id: string; name: string; has_approver: boolean };
-
-type ApproverEntry = {
-  division: string | null;
-  employee_id: string;
-  is_default: boolean;
-  name?: string;
-};
-
-type Approvers = {
-  departments: { function_id: string; key: string; name: string; approvers: ApproverEntry[] }[];
-  employees: { id: string; name: string }[];
-};
 
 type Me = {
   employee_id: string;
@@ -446,20 +441,12 @@ function RunTable({ run }: { run: Run }) {
 }
 
 /** #768 Step 5.5: who approves eval questions for each department (admin only). */
-function ApproverTable({ onSaved }: { onSaved: () => void }) {
-  const [data, setData] = useState<Approvers | null>(null);
+function ApproverTable({ data, onSaved }: { data: Approvers; onSaved: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
   const [rows, setRows] = useState<ApproverEntry[]>([]);
-  const [tick, setTick] = useState(0);
-  useEffect(() => {
-    brainGet<Approvers>('eval/approvers')
-      .then(setData)
-      .catch((err: unknown) => setError(err instanceof Error ? err.message : 'could not load'));
-  }, [tick]);
   if (error) return <p className="text-sm text-muted-foreground">Approvers: {error}</p>;
-  if (!data) return null;
-  const nameOf = (id: string) => data.employees.find((e) => e.id === id)?.name ?? id;
+  const nameOf = (row: ApproverEntry) => approverName(row, data.employees) || row.employee_id;
 
   async function save(functionId: string) {
     try {
@@ -468,7 +455,6 @@ function ApproverTable({ onSaved }: { onSaved: () => void }) {
         rows: rows.map((row) => ({ ...row, division: row.division?.trim() || null })),
       });
       setEditing(null);
-      setTick((value) => value + 1);
       onSaved();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'save failed');
@@ -480,8 +466,13 @@ function ApproverTable({ onSaved }: { onSaved: () => void }) {
       <h2 className="text-lg font-semibold">Question approvers</h2>
       <p className="text-sm text-muted-foreground">
         Each department&apos;s questions are approved by its designated approver. A division row
-        covers that division; the default covers questions with no division or several.
+        covers that division. The default covers questions without a division-specific approver.
       </p>
+      {!data.employees && (
+        <p className="text-sm text-muted-foreground">
+          Employee list unavailable. Reload to edit approvers.
+        </p>
+      )}
       <table className="w-full text-left text-sm">
         <thead>
           <tr className="border-b">
@@ -527,7 +518,7 @@ function ApproverTable({ onSaved }: { onSaved: () => void }) {
                             }
                           >
                             <option value="">choose…</option>
-                            {data.employees.map((e) => (
+                            {data.employees?.map((e) => (
                               <option key={e.id} value={e.id}>
                                 {e.name}
                               </option>
@@ -571,14 +562,14 @@ function ApproverTable({ onSaved }: { onSaved: () => void }) {
                   ) : (
                     divisions.map((a) => (
                       <div key={a.division ?? ''}>
-                        {a.division}: {a.name || nameOf(a.employee_id)}
+                        {a.division}: {nameOf(a)}
                       </div>
                     ))
                   )}
                 </td>
                 <td className="py-1 pr-2">
                   {fallback ? (
-                    fallback.name || nameOf(fallback.employee_id)
+                    nameOf(fallback)
                   ) : (
                     <span className="text-muted-foreground">no approver set</span>
                   )}
@@ -605,6 +596,7 @@ function ApproverTable({ onSaved }: { onSaved: () => void }) {
                     <button
                       type="button"
                       className="text-xs underline"
+                      disabled={!data.employees}
                       onClick={() => {
                         setRows(
                           dept.approvers.map(({ division, employee_id, is_default }) => ({
@@ -771,6 +763,24 @@ function ApproverGuide({ waiting }: { waiting: number }) {
   );
 }
 
+function QuestionRouting({
+  item,
+  adminRouting,
+  assignedDraft,
+}: {
+  item: Question;
+  adminRouting: ApproverLoad | null;
+  assignedDraft: boolean;
+}) {
+  const label = questionRouting(item.function_id, item.division, adminRouting, assignedDraft);
+  if (!label) return null;
+  return (
+    <div className="text-xs font-medium text-blue-800" data-testid="question-send-to">
+      {label}
+    </div>
+  );
+}
+
 export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
   const [questions, setQuestions] = useState<Question[]>([]);
   const [runs, setRuns] = useState<Runs | null>(null);
@@ -780,28 +790,37 @@ export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
   const [message, setMessage] = useState<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
   const [departments, setDepartments] = useState<Department[]>([]);
-  const [approvers, setApprovers] = useState<Approvers | null>(null);
+  const [approvers, setApprovers] = useState<ApproverLoad>({ status: 'loading' });
+  const [approverTick, setApproverTick] = useState(0);
   useEffect(() => {
     if (!isAdmin) return;
+    let cancelled = false;
     brainGet<Approvers>('eval/approvers')
-      .then(setApprovers)
-      .catch(() => setApprovers(null));
-  }, [isAdmin]);
-  // Mirrors the brain's approver_for: division row wins, else the department default.
-  const sendTo = (functionId: string | null, division: string | null) => {
-    if (!approvers || !functionId) return null;
-    const dept = approvers.departments.find((d) => d.function_id === functionId);
-    if (!dept) return null;
-    const row =
-      (division ? dept.approvers.find((r) => r.division === division) : undefined) ??
-      dept.approvers.find((r) => r.is_default);
-    if (!row) return null;
-    return row.name || approvers.employees.find((e) => e.id === row.employee_id)?.name || null;
-  };
+      .then((data) => {
+        if (!cancelled) setApprovers({ status: 'ready', data });
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setApprovers({
+            status: 'error',
+            message: err instanceof Error ? err.message : 'could not load',
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdmin, approverTick]);
   const [me, setMe] = useState<Me | null>(null);
 
   const [tick, setTick] = useState(0);
   const load = useCallback(() => setTick((value) => value + 1), []);
+
+  function approversSaved() {
+    setApprovers({ status: 'loading' });
+    setApproverTick((value) => value + 1);
+    load();
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -904,7 +923,12 @@ export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
       />
       <LoadState error={error} loading={loading} />
       {isAdmin && <RelationQualityTable />}
-      {isAdmin && <ApproverTable onSaved={load} />}
+      {isAdmin && approvers.status === 'ready' && (
+        <ApproverTable data={approvers.data} onSaved={approversSaved} />
+      )}
+      {isAdmin && approvers.status === 'error' && (
+        <p className="text-sm text-muted-foreground">Could not load approvers: {approvers.message}</p>
+      )}
 
       <section className="space-y-2">
         <div className="flex flex-wrap items-center gap-3">
@@ -1041,16 +1065,17 @@ export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
                 )}
               </div>
               <QuestionStatus item={item} />
-              {isAdmin && (
-                <div className="text-xs font-medium text-blue-800" data-testid="question-send-to">
-                  Goes to:{' '}
-                  {sendTo(item.function_id, item.division) ?? 'nobody yet — no approver set'}
-                </div>
-              )}
+              <QuestionRouting
+                item={item}
+                adminRouting={isAdmin ? approvers : null}
+                assignedDraft={mine.has(item.id) && !item.approved_at && !item.retired_at}
+              />
               <div className="text-xs text-muted-foreground" data-testid="question-department">
                 {item.function_id
                   ? `${deptName(item.function_id)}${item.division ? ` / ${item.division}` : ''}${
-                      hasApprover(item.function_id) ? '' : ' — no approver set'
+                      isAdmin || mine.has(item.id) || hasApprover(item.function_id)
+                        ? ''
+                        : ' — no approver set'
                     }`
                   : 'No department — split into one question per department before approval'}
               </div>
