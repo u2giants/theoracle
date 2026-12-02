@@ -731,8 +731,12 @@ def handle_classify_extract(job: dict[str, Any]) -> None:
 
     if header is not None:
         _map_clickup_header(source_id, header[0], header[2])
-    with get_pool().connection() as conn:
-        tabular = map_tabular_source(conn, source_id)
+    try:
+        with get_pool().connection() as conn:
+            tabular = map_tabular_source(conn, source_id)
+    except Exception as exc:  # noqa: BLE001 - mapping never strands the source
+        logger.warning("structured mapping source=%s failed: %s", source_id, exc)
+        tabular = {"chunks": 0}
     if tabular["chunks"]:
         logger.info("structured mapping source=%s: %s", source_id, tabular)
     _record_usage(job.get("id"), counters.usage)
