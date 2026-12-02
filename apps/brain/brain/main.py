@@ -6,6 +6,7 @@ from falkordb import FalkorDB
 from fastapi import FastAPI
 
 from brain.api.answer import router as answer_router
+from brain.api.authority import router as authority_router
 from brain.api.colab import router as colab_router
 from brain.api.correction_notes import router as correction_notes_router
 from brain.api.entities import router as entities_router
@@ -36,6 +37,7 @@ app.include_router(meetings_router)
 app.include_router(entities_router)
 app.include_router(eval_router)
 app.include_router(functions_router)
+app.include_router(authority_router)
 app.include_router(intake_router)
 app.include_router(interview_router)
 app.include_router(models_router)

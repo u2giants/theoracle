@@ -23,6 +23,7 @@ Tier rules (choose the highest-signal tier justified by the thread):
    - Multi-step approval handoffs, external retailer pre-production sample (PPS) sign-offs, and compliance-gating SKU approval records distributed to operations ("save for your records").
    - Systemic, recurring, or cross-order operational problems, delays, factory failures, blockers, or policy exceptions (distinct from routine one-SKU artwork tweaks).
    - Forwarded external emails where an internal employee added substantive business process guidance.
+   - Precedents: cross-SKU or policy exceptions, management overrides, and precedent-setting approvals (a manager knowingly allowing something the normal rule forbids, reversing a colleague's call, or signing off a case that will guide future ones). These always belong in `knowledge`, never `transactional_routine` — they are distinct from routine single-SKU licensor artwork tweaks.
 
 2. `transactional_routine` — Keep searchable ONLY, EXCLUDE from Company Map:
    - Normal everyday execution that carries no company workflow, policy rule, role ownership assignment, or systemic breakdown:

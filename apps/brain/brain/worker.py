@@ -14,6 +14,7 @@ from brain.correction_triage import handle_triage_correction_note
 from brain.db import MAIN_LANE, current_lane, get_pool
 from brain.directory_sync import handle_directory_sync, maybe_queue_directory_sync
 from brain.eval.run import handle_evaluate
+from brain.extract.decisions import handle_decisions
 from brain.extract.flat import handle_classify_extract
 from brain.extract.relations import handle_relations
 from brain.extract.structured import (
@@ -50,6 +51,7 @@ HANDLERS: dict[str, Handler] = {
     "backfill_dates": handle_backfill_dates,
     "classify_extract": handle_classify_extract,
     "relations": handle_relations,
+    "decisions": handle_decisions,
     "resolve": handle_resolve,
     "function_assign": handle_function_assign,
     "process_pass": handle_process_pass,

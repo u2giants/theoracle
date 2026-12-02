@@ -1793,6 +1793,7 @@ def handle_relations(job: dict[str, Any]) -> None:
                     if sib_state != "failed":
                         any_sibling_succeeded = True
                         after_source_relations(sib_sid)
+                        _after_decisions(sib_sid)
                     _finish_sibling_job(sib_jid, requeue=False)
                     unsettled_siblings.pop(str(sib_jid), None)
             finally:
@@ -1873,6 +1874,16 @@ def handle_relations(job: dict[str, Any]) -> None:
         _enqueue_resolve()
     if state != "failed":
         after_source_relations(source_id)
+        _after_decisions(source_id)
+
+
+def _after_decisions(source_id: str) -> None:
+    """Queue decision extraction (#768 Step 4.1); imported late to avoid a cycle."""
+    from brain.extract.decisions import (  # noqa: PLC0415
+        after_source_relations as queue_decisions,
+    )
+
+    queue_decisions(source_id)
 
 
 def _enqueue_resolve() -> None:
