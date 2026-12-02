@@ -500,7 +500,7 @@ def test_stage_json_repair_persistent_failure_is_bounded_and_names_provider(
 def test_openai_direct_provider_resolution_and_parameter_gate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """openai-api/* models route to OpenAI directly and drop OpenRouter-only keys."""
+    """openai-api/* models route to OpenAI directly and translate OpenRouter params."""
     s = Settings(openrouter_api_key="or-k", openai_api_key="oa-k")
     base, key = llm.resolve_provider("openai-api/gpt-6-luna", s)
     assert base == llm.OPENAI_BASE_URL
@@ -518,9 +518,11 @@ def test_openai_direct_provider_resolution_and_parameter_gate(
         {
             "model": "openai-api/gpt-6-luna",
             "messages": [{"role": "user", "content": "Return JSON."}],
+            "temperature": 0,
+            "top_p": 0.9,
             "max_tokens": 2000,
             "provider": {"only": ["openai"]},
-            "reasoning": {"effort": "low"},
+            "reasoning": {"effort": "low", "exclude": True},
         },
         settings=s,
         timeout=5.0,
@@ -529,28 +531,41 @@ def test_openai_direct_provider_resolution_and_parameter_gate(
     )
     assert seen[0]["url"] == f"{llm.OPENAI_BASE_URL}/chat/completions"
     assert seen[0]["json"]["model"] == "gpt-6-luna"
+    assert seen[0]["json"]["max_completion_tokens"] == 2000
+    assert seen[0]["json"]["reasoning_effort"] == "low"
+    assert "max_tokens" not in seen[0]["json"]
+    assert "temperature" not in seen[0]["json"]
+    assert "top_p" not in seen[0]["json"]
     assert "provider" not in seen[0]["json"]
     assert "reasoning" not in seen[0]["json"]
+
+    # Non-reasoning OpenAI models preserve temperature while still using max_completion_tokens.
+    llm.post_chat_with_rescue(
+        {
+            "model": "openai-api/gpt-4.1",
+            "messages": [{"role": "user", "content": "Return JSON."}],
+            "temperature": 0,
+            "max_tokens": 500,
+        },
+        settings=s,
+        timeout=5.0,
+        error_cls=_Boom,
+        label="openai direct gpt-4.1",
+    )
+    assert seen[1]["json"]["model"] == "gpt-4.1"
+    assert seen[1]["json"]["temperature"] == 0
+    assert seen[1]["json"]["max_completion_tokens"] == 500
+    assert "max_tokens" not in seen[1]["json"]
 
 
 def test_openai_slash_dual_routing_and_direct_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#680 (c): openai/* uses OpenRouter when keyed, else falls back to OpenAI direct."""
-    # When openrouter_api_key is set, openai/* stays on OpenRouter with prefix kept.
-    s_or = Settings(openrouter_api_key="or-k", openai_api_key="oa-k")
-    base, key = llm.resolve_provider("openai/gpt-6-luna", s_or)
-    assert base == llm.OPENROUTER_BASE_URL
-    assert key == "or-k"
-    assert (
-        llm.strip_provider_prefix("openai/gpt-6-luna", llm.OPENROUTER_BASE_URL)
-        == "openai/gpt-6-luna"
-    )
-
-    # When openrouter_api_key is None and openai_api_key is set, openai/* falls back
-    # to direct OpenAI and strips the openai/ prefix + OpenRouter-only params.
-    s_direct = Settings(openrouter_api_key=None, openai_api_key="oa-k")
-    base, key = llm.resolve_provider("openai/gpt-6-luna", s_direct)
+    """openai/* uses OpenAI direct whenever keyed, else falls back to OpenRouter."""
+    # When openai_api_key is set (even alongside openrouter_api_key), openai/* goes
+    # directly to OpenAI with prefix stripped and OpenRouter params translated.
+    s_both = Settings(openrouter_api_key="or-k", openai_api_key="oa-k")
+    base, key = llm.resolve_provider("openai/gpt-6-luna", s_both)
     assert base == llm.OPENAI_BASE_URL
     assert key == "oa-k"
     assert (
@@ -558,10 +573,25 @@ def test_openai_slash_dual_routing_and_direct_fallback(
         == "gpt-6-luna"
     )
 
+    # Without a direct OpenAI key, openai/* falls back to OpenRouter with prefix kept.
+    s_or_only = Settings(openrouter_api_key="or-k", openai_api_key=None)
+    base, key = llm.resolve_provider("openai/gpt-6-luna", s_or_only)
+    assert base == llm.OPENROUTER_BASE_URL
+    assert key == "or-k"
+    assert (
+        llm.strip_provider_prefix("openai/gpt-6-luna", llm.OPENROUTER_BASE_URL)
+        == "openai/gpt-6-luna"
+    )
+
     seen: list[dict[str, Any]] = []
+    attempt = 0
 
     def fake_post(url: str, **kw: Any) -> _Resp:
+        nonlocal attempt
+        attempt += 1
         seen.append({"url": url, "json": kw["json"]})
+        if attempt == 1:
+            return _Resp({"choices": [{"message": {"content": None}}]})
         return _Resp(_body('{"ok": true}'))
 
     monkeypatch.setattr(llm.httpx, "post", fake_post)
@@ -569,19 +599,29 @@ def test_openai_slash_dual_routing_and_direct_fallback(
         {
             "model": "openai/gpt-6-luna",
             "messages": [{"role": "user", "content": "Return JSON."}],
+            "temperature": 0,
             "max_tokens": 1000,
             "provider": {"only": ["openai"]},
             "reasoning": {"effort": "low"},
         },
-        settings=s_direct,
+        settings=s_both,
         timeout=5.0,
         error_cls=_Boom,
-        label="openai fallback",
+        label="openai direct",
     )
+    assert len(seen) == 2
     assert seen[0]["url"] == f"{llm.OPENAI_BASE_URL}/chat/completions"
     assert seen[0]["json"]["model"] == "gpt-6-luna"
+    assert seen[0]["json"]["max_completion_tokens"] == 1000
+    assert seen[0]["json"]["reasoning_effort"] == "low"
+    assert "temperature" not in seen[0]["json"]
     assert "provider" not in seen[0]["json"]
     assert "reasoning" not in seen[0]["json"]
+    # Rescue retry doubles max_completion_tokens to >= 4000 and keeps reasoning_effort.
+    assert seen[1]["url"] == f"{llm.OPENAI_BASE_URL}/chat/completions"
+    assert seen[1]["json"]["max_completion_tokens"] == 4000
+    assert seen[1]["json"]["reasoning_effort"] == "low"
+    assert "max_tokens" not in seen[1]["json"]
 
 
 def test_straitly_missing_key_fails_loud_and_posts_to_straitly(

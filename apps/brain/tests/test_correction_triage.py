@@ -99,7 +99,7 @@ def test_candidate_models_deduplicates_equivalent_provider_and_model_targets(
     default_cfg = Settings(brain_frontier_model="anthropic/claude-sonnet-4")
     assert _candidate_models(default_cfg) == ["anthropic/claude-sonnet-4"]
 
-    # When openrouter_api_key is unset and openai_api_key is set, both
+    # When openai_api_key IS set (even alongside openrouter_api_key), both
     # openai/<id> and openai-api/<id> resolve to (OPENAI_BASE_URL, <id>).
     monkeypatch.setattr(
         seats_mod,
@@ -110,22 +110,22 @@ def test_candidate_models_deduplicates_equivalent_provider_and_model_targets(
             "relations": "z-ai/glm-5.3-flash",
         },
     )
-    direct_only_cfg = Settings(
-        openrouter_api_key=None,
+    direct_cfg = Settings(
+        openrouter_api_key="or-key",
         openai_api_key="sk-direct",
     )
-    assert _candidate_models(direct_only_cfg) == [
+    assert _candidate_models(direct_cfg) == [
         "openai/gpt-5-mini",
         "z-ai/glm-5.3-flash",
     ]
 
-    # When openrouter_api_key IS set, openai/gpt-5-mini goes to OpenRouter while
-    # openai-api/gpt-5-mini goes to OpenAI direct, so both are distinct targets.
-    both_providers_cfg = Settings(
+    # When only openrouter_api_key is set (no direct OpenAI key), openai/gpt-5-mini
+    # falls back to OpenRouter while openai-api/gpt-5-mini targets OpenAI direct.
+    or_fallback_cfg = Settings(
         openrouter_api_key="or-key",
-        openai_api_key="sk-direct",
+        openai_api_key=None,
     )
-    assert _candidate_models(both_providers_cfg) == [
+    assert _candidate_models(or_fallback_cfg) == [
         "openai/gpt-5-mini",
         "openai-api/gpt-5-mini",
         "z-ai/glm-5.3-flash",
