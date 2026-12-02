@@ -30,6 +30,9 @@ from brain.read.cleanup import drop_orphaned
 logger = logging.getLogger(__name__)
 
 MODEL = "deterministic/structured"
+# Step 2.3: header chunks mapped before the event log existed are revisited
+# once so their OCEL events are written (see _PENDING_HEADERS_SQL).
+EVENTS_VERSION = "events:v1"
 CLICKUP_HEADER_VERSION = "clickup_header:v1"
 CLICKUP_SYSTEM_NAME = "ClickUp"
 HEADER_LABELS = ("Task name", "List", "Status", "Assignee", "Due date", "Dependencies")
@@ -269,11 +272,21 @@ def extract_clickup_header(
         (chunk_id, prompt_hash),
     ).fetchone()
     if existing is not None and not force:
-        ids = [str(x) for x in (existing[0] or {}).get("mention_ids") or []]
+        payload = existing[0] or {}
+        ids = [str(x) for x in payload.get("mention_ids") or []]
+        rel_ids = [str(x) for x in payload.get("relation_ids") or []]
         still = conn.execute(
-            "SELECT count(*) FROM cmap.mention WHERE id = ANY(%s::uuid[])", (ids,)
-        ).fetchone()[0]
-        if still == len(ids):
+            "SELECT (SELECT count(*) FROM cmap.mention WHERE id = ANY(%s::uuid[])), "
+            "(SELECT count(*) FROM cmap.relation WHERE id = ANY(%s::uuid[]))",
+            (ids, rel_ids),
+        ).fetchone()
+        if tuple(still) == (len(ids), len(rel_ids)):
+            _clickup_events(conn, source_id, chunk_id, chunk_text)
+            conn.execute(
+                "UPDATE cmap.extraction SET payload = payload || %s::jsonb WHERE chunk_id = %s "
+                "AND stage = 'flat' AND prompt_hash = %s",
+                (Json({"events_version": EVENTS_VERSION}), chunk_id, prompt_hash),
+            )
             return {"skipped": True, **(existing[0] or {}).get("counts", {})}
     _delete_previous(conn, chunk_id, prompt_hash)
     mention_ids: dict[str, str] = {}
@@ -314,6 +327,7 @@ def extract_clickup_header(
         relation_ids.append(str(row[0]))
         rel_counts[r.rel_type] = rel_counts.get(r.rel_type, 0) + 1
     counts = {"mentions": len(mention_ids), "relations": rel_counts}
+    counts["events"] = _clickup_events(conn, source_id, chunk_id, chunk_text)
     conn.execute(
         "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload) "
         "VALUES (%s, 'flat', %s, %s, %s)",
@@ -324,6 +338,7 @@ def extract_clickup_header(
             Json(
                 {
                     "parser": CLICKUP_HEADER_VERSION,
+                    "events_version": EVENTS_VERSION,
                     "mention_ids": list(mention_ids.values()),
                     "relation_ids": relation_ids,
                     "counts": counts,
@@ -332,6 +347,19 @@ def extract_clickup_header(
         ),
     )
     return counts
+
+
+def _clickup_events(conn: Any, source_id: str, chunk_id: str, text: str) -> int:
+    """Step 2.3 OCEL events for this header; a bad event never blocks the mapping."""
+    from brain.extract.events import EventError, clickup_events  # noqa: PLC0415
+
+    try:
+        with conn.transaction():
+            result = clickup_events(conn, source_id, chunk_id, text)
+    except EventError as exc:
+        logger.warning("ClickUp event skipped for chunk %s: %s", chunk_id, exc)
+        return 0
+    return int((result or {}).get("events", 0))
 
 
 def deterministic_relation_ids_sql() -> str:
@@ -348,9 +376,11 @@ BACKFILL_BATCH = 500
 _PENDING_HEADERS_SQL = (
     "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
     "WHERE s.origin = 'clickup' AND c.ordinal = 0 AND s.read_state = 'read' "
+    "AND s.map_eligible AND s.retracted_at IS NULL "
     "AND c.text LIKE '%%Task name:%%' "
     "AND NOT EXISTS (SELECT 1 FROM cmap.extraction e WHERE e.chunk_id = c.id "
-    "AND e.stage = 'flat' AND e.prompt_hash = %(h)s)"
+    "AND e.stage = 'flat' AND e.prompt_hash = %(h)s AND (e.payload ? 'no_header' "
+    "OR e.payload ? 'failed' OR e.payload->>'events_version' = %(ev)s))"
 )
 
 
@@ -368,12 +398,29 @@ def backfill_clickup_headers(limit: int = BACKFILL_BATCH) -> dict[str, Any]:
         rows = conn.execute(
             f"SELECT c.source_id::text, c.id::text, c.text {_PENDING_HEADERS_SQL} "
             "ORDER BY c.id LIMIT %(n)s",
-            {"h": prompt_hash, "n": limit},
+            {"h": prompt_hash, "ev": EVENTS_VERSION, "n": limit},
         ).fetchall()
         conn.commit()
         for source_id, chunk_id, text in rows:
             stats["chunks"] += 1
-            counts = extract_clickup_header(conn, source_id, chunk_id, text)
+            try:
+                counts = extract_clickup_header(conn, source_id, chunk_id, text)
+            except Exception as exc:  # noqa: BLE001 - one bad chunk never blocks the rest
+                conn.rollback()
+                logger.warning("structured_backfill chunk %s failed: %s", chunk_id, exc)
+                stats["failed"] = stats.get("failed", 0) + 1
+                conn.execute(
+                    "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload) "
+                    "VALUES (%s, 'flat', %s, %s, %s) ON CONFLICT DO NOTHING",
+                    (
+                        chunk_id,
+                        prompt_hash,
+                        MODEL,
+                        Json({"failed": type(exc).__name__}),
+                    ),
+                )
+                conn.commit()
+                continue
             if counts is None:
                 # No parseable header: record that, so it is not retried forever.
                 conn.execute(
@@ -381,6 +428,8 @@ def backfill_clickup_headers(limit: int = BACKFILL_BATCH) -> dict[str, Any]:
                     "VALUES (%s, 'flat', %s, %s, %s) ON CONFLICT DO NOTHING",
                     (chunk_id, prompt_hash, MODEL, Json({"no_header": True})),
                 )
+            elif counts.get("skipped"):
+                stats["events_only"] = stats.get("events_only", 0) + 1
             else:
                 stats["mapped"] += 1
                 for rel_type, n in (counts.get("relations") or {}).items():
@@ -409,9 +458,10 @@ def maybe_queue_structured_backfill() -> bool:
         row = conn.execute(
             "INSERT INTO cmap.job (kind, payload) SELECT 'structured_backfill', '{}'::jsonb "
             "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'structured_backfill' "
-            "AND state IN ('queued', 'running')) "
+            "AND (state IN ('queued', 'running') OR (state = 'failed' "
+            "AND COALESCE(finished_at, created_at) > now() - interval '30 minutes'))) "
             f"AND EXISTS (SELECT 1 {_PENDING_HEADERS_SQL}) RETURNING id",
-            {"h": clickup_header_prompt_hash()},
+            {"h": clickup_header_prompt_hash(), "ev": EVENTS_VERSION},
         ).fetchone()
         conn.commit()
     return row is not None
@@ -440,6 +490,8 @@ def tabular_prompt_hash(mapping: dict[str, Any]) -> str:
             "primary_entity_type",
             "key_col",
             "column_map",
+            "event_col_map",
+            "function_id",
         )
     }
     raw = f"{MODEL}:{TABULAR_VERSION}:{json.dumps(spec, sort_keys=True)}"
@@ -468,6 +520,12 @@ def validate_mapping(mapping: dict[str, Any]) -> None:
             raise MappingError(f"column_map[{col!r}].rel_type is unknown")
         if rule.get("direction", "from_primary") not in ("from_primary", "to_primary"):
             raise MappingError(f"column_map[{col!r}].direction is invalid")
+    from brain.extract.events import EventError, validate_event_col_map  # noqa: PLC0415
+
+    try:
+        validate_event_col_map(mapping.get("event_col_map") or {})
+    except EventError as exc:
+        raise MappingError(str(exc)) from exc
 
 
 def mapping_matches(mapping: dict[str, Any], filename: str) -> bool:
@@ -503,7 +561,9 @@ def parse_markdown_table(
             ):
                 header = cells
             continue
-        if cells is not None and cells and set("".join(cells)) <= {"-", ":"}:
+        if cells is None:
+            continue  # prose around the table is not a row
+        if cells and set("".join(cells)) <= {"-", ":"}:
             continue
         rows.append((line, cells))
     return header, rows
@@ -543,6 +603,26 @@ def _record_row_errors(
     )
 
 
+def delete_mapping_rows(conn: Any, name: str, chunk_id: str | None = None) -> int:
+    """Remove every row any version of mapping ``name`` wrote (one chunk or all).
+
+    Used when a mapping changes (its old-version rows must not survive beside
+    the new ones) and when it is deleted. Does not commit; returns chunks cleared.
+    """
+    rows = conn.execute(
+        "SELECT chunk_id::text, prompt_hash FROM cmap.extraction WHERE stage = 'flat' "
+        "AND model = %s AND payload->>'mapping' = %s "
+        "AND (%s::uuid IS NULL OR chunk_id = %s::uuid)",
+        (MODEL, name, chunk_id, chunk_id),
+    ).fetchall()
+    from brain.extract.events import clear_mapping_rows  # noqa: PLC0415
+
+    for cid, prompt_hash in rows:
+        _delete_previous(conn, cid, prompt_hash)
+        clear_mapping_rows(conn, cid, name)
+    return len(rows)
+
+
 def map_tabular_chunk(
     conn: Any, source: dict[str, Any], chunk: dict[str, Any], mapping: dict[str, Any]
 ) -> dict[str, Any] | None:
@@ -561,9 +641,25 @@ def map_tabular_chunk(
         return None
     text = str(chunk["text"])
     header, rows = parse_markdown_table(text)
-    if mapping["key_col"] not in header:
-        return None
     chunk_id, source_id = str(chunk["id"]), str(source["id"])
+    if not header:
+        return None
+    if mapping["key_col"] not in header:
+        _record_row_errors(
+            conn,
+            source_id,
+            chunk_id,
+            mapping["name"],
+            [
+                {
+                    "mapping": mapping["name"],
+                    "chunk_id": chunk_id,
+                    "row": "",
+                    "reason": f"header has no key column {mapping['key_col']!r}",
+                }
+            ],
+        )
+        return None
     prompt_hash = tabular_prompt_hash(mapping)
     if conn.execute(
         "SELECT 1 FROM cmap.extraction WHERE chunk_id = %s AND stage = 'flat' "
@@ -572,14 +668,32 @@ def map_tabular_chunk(
     ).fetchone():
         return {"skipped": True}
     _delete_previous(conn, chunk_id, prompt_hash)
+    delete_mapping_rows(conn, mapping["name"], chunk_id)
+    from brain.extract.events import (  # noqa: PLC0415
+        EventError,
+        clear_mapping_rows,
+        tabular_events,
+    )
+
+    clear_mapping_rows(conn, chunk_id, mapping["name"])
     col = {name: i for i, name in enumerate(header)}
     column_map: dict[str, dict] = mapping.get("column_map") or {}
     type_col = mapping.get("entity_type_col")
     mention_ids: list[str] = []
     relation_ids: list[str] = []
     rel_counts: dict[str, int] = {}
-    errors: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = [
+        {
+            "mapping": mapping["name"],
+            "chunk_id": chunk_id,
+            "row": "",
+            "reason": f"column_map column {name!r} is not in the header",
+        }
+        for name in column_map
+        if name not in col
+    ]
     good_rows: list[dict[str, str]] = []
+    event_rows: list[tuple[str, dict[str, str]]] = []
 
     def mention(entity_type: str, name: str, quote: str, description: str) -> str:
         row = conn.execute(
@@ -622,6 +736,7 @@ def map_tabular_chunk(
         assert cells is not None and line in text
         values = dict(zip(header, cells, strict=True))
         good_rows.append(values)
+        event_rows.append((line, values))
         key = values[mapping["key_col"]]
         primary = mention(
             primary_type, key, line, f"Row of mapped table {mapping['name']}."
@@ -648,10 +763,29 @@ def map_tabular_chunk(
             ).fetchone()
             relation_ids.append(str(rel[0]))
             rel_counts[rule["rel_type"]] = rel_counts.get(rule["rel_type"], 0) + 1
+    event_counts: dict[str, Any] = {"events": 0, "links": 0}
+    if mapping.get("event_col_map"):
+        try:
+            with conn.transaction():
+                event_counts = tabular_events(
+                    conn, mapping, source_id, chunk_id, event_rows
+                )
+        except EventError as exc:
+            errors.append(
+                {
+                    "mapping": mapping["name"],
+                    "chunk_id": chunk_id,
+                    "row": "",
+                    "reason": f"event log: {exc}",
+                }
+            )
+        errors.extend(event_counts.pop("errors", []))
     counts = {
         "mentions": len(mention_ids),
         "relations": rel_counts,
         "errors": len(errors),
+        "events": event_counts["events"],
+        "object_links": event_counts["links"],
     }
     conn.execute(
         "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload) "
@@ -679,7 +813,8 @@ def map_tabular_chunk(
 def active_mappings(conn: Any) -> list[dict[str, Any]]:
     cur = conn.execute(
         "SELECT id::text, name, match_filename_pattern, entity_type_col, primary_entity_type, "
-        "key_col, column_map, function_id::text FROM cmap.structured_mapping WHERE active "
+        "key_col, column_map, event_col_map, function_id::text "
+        "FROM cmap.structured_mapping WHERE active "
         "ORDER BY name"
     )
     names = [d.name for d in cur.description]
@@ -695,7 +830,13 @@ def map_tabular_source(conn: Any, source_id: str) -> dict[str, Any]:
         "SELECT COALESCE(original_filename, title) FROM cmap.source WHERE id = %s",
         (source_id,),
     ).fetchone()
-    totals: dict[str, Any] = {"chunks": 0, "relations": {}, "errors": 0}
+    totals: dict[str, Any] = {
+        "chunks": 0,
+        "relations": {},
+        "errors": 0,
+        "events": 0,
+        "object_links": 0,
+    }
     if row is None:
         return totals
     source = {"id": source_id, "filename": str(row[0] or "")}
@@ -711,14 +852,39 @@ def map_tabular_source(conn: Any, source_id: str) -> dict[str, Any]:
     ).fetchall()
     for chunk_id, text in chunks:
         for mapping in mappings:
-            counts = map_tabular_chunk(
-                conn, source, {"id": chunk_id, "text": text}, mapping
-            )
-            conn.commit()
+            try:
+                counts = map_tabular_chunk(
+                    conn, source, {"id": chunk_id, "text": text}, mapping
+                )
+                conn.commit()
+            except Exception as exc:  # noqa: BLE001 - one chunk never fails the source
+                conn.rollback()
+                logger.warning(
+                    "mapping %s failed on chunk %s: %s", mapping["name"], chunk_id, exc
+                )
+                _record_row_errors(
+                    conn,
+                    source_id,
+                    chunk_id,
+                    mapping["name"],
+                    [
+                        {
+                            "mapping": mapping["name"],
+                            "chunk_id": chunk_id,
+                            "row": "",
+                            "reason": f"mapping failed: {type(exc).__name__}",
+                        }
+                    ],
+                )
+                conn.commit()
+                totals["errors"] += 1
+                continue
             if not counts or counts.get("skipped"):
                 continue
             totals["chunks"] += 1
             totals["errors"] += counts["errors"]
+            totals["events"] += counts.get("events", 0)
+            totals["object_links"] += counts.get("object_links", 0)
             for rt, n in counts["relations"].items():
                 totals["relations"][rt] = totals["relations"].get(rt, 0) + n
     return totals

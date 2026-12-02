@@ -456,6 +456,10 @@ def test_run_project_creates_indexes_before_nodes_and_edges(monkeypatch: Any) ->
     monkeypatch.setattr(
         project_mod, "_load_edges", lambda conn: [{"from": "e1", "to": "e1"}]
     )
+    monkeypatch.setattr(project_mod, "_load_object_links", lambda conn: [])
+    monkeypatch.setattr(
+        project_mod, "_create_object_links", lambda graph, links: calls.append("links")
+    )
     monkeypatch.setattr(project_mod, "_client", lambda cfg: object())
     monkeypatch.setattr(
         project_mod,
@@ -480,8 +484,8 @@ def test_run_project_creates_indexes_before_nodes_and_edges(monkeypatch: Any) ->
     monkeypatch.setattr(project_mod, "_record_version", lambda conn, n, e: 52)
 
     stats = run_project()
-    assert stats == {"nodes": 1, "edges": 1, "version": 52}
-    assert calls == ["drop", "indexes", "nodes", "edges"]
+    assert stats == {"nodes": 1, "edges": 1, "object_links": 0, "version": 52}
+    assert calls == ["drop", "indexes", "nodes", "edges", "links"]
 
 
 def test_map_eligible_false_excluded_from_projection(db: Any) -> None:

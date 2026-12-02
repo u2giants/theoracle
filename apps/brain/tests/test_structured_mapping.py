@@ -265,7 +265,7 @@ def test_directory_sync_seeds_person_role_entities(db: Any):
     # Re-running is idempotent.
     again = seed_directory_entities(db, rows)
     db.commit()
-    assert again == {"entities_created": 0, "aliases_added": 0}
+    assert again == {"entities_created": 0, "aliases_added": 0, "aliases_removed": 0}
     assert db.execute("SELECT count(*) FROM cmap.entity").fetchone()[0] == 6
 
     # A chat mention "Zed" resolves through the directory alias.
@@ -478,3 +478,171 @@ def test_metric_hook_runs_only_when_metric_def_exists(
     finally:
         db.execute("DROP TABLE cmap.metric_def")
         db.commit()
+
+
+# ------------------------------------------------- review findings #789/#793
+
+
+def test_backfill_skips_rag_only_and_survives_a_bad_chunk(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+):
+    from brain.extract import structured
+
+    source_id, (header_id, *_rest) = _seed_clickup_source(db, [])
+    db.execute(
+        "UPDATE cmap.source SET read_state = 'read', map_eligible = false WHERE id = %s",
+        (source_id,),
+    )
+    db.commit()
+    assert structured.maybe_queue_structured_backfill() is False  # rag_only
+    assert structured.backfill_clickup_headers()["chunks"] == 0
+    db.execute("UPDATE cmap.source SET map_eligible = true WHERE id = %s", (source_id,))
+    db.commit()
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("synthetic failure")
+
+    monkeypatch.setattr(structured, "extract_clickup_header", boom)
+    stats = structured.backfill_clickup_headers()
+    assert stats["failed"] == 1
+    assert structured.backfill_clickup_headers()["chunks"] == 0  # never loops
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, state, finished_at) "
+        "VALUES ('structured_backfill', '{}', 'failed', now())"
+    )
+    db.execute("DELETE FROM cmap.extraction WHERE chunk_id = %s", (header_id,))
+    db.commit()
+    assert structured.maybe_queue_structured_backfill() is False  # cooldown
+
+
+def test_deleted_header_relations_are_restored_on_rerun(db: Any):
+    source_id, (header_id, *_rest) = _seed_clickup_source(db, [])
+    text = db.execute(
+        "SELECT text FROM cmap.chunk WHERE id = %s", (header_id,)
+    ).fetchone()[0]
+    extract_clickup_header(db, source_id, header_id, text)
+    db.commit()
+    total = db.execute("SELECT count(*) FROM cmap.relation").fetchone()[0]
+    db.execute("DELETE FROM cmap.relation")
+    db.commit()
+    assert extract_clickup_header(db, source_id, header_id, text).get("skipped") is None
+    db.commit()
+    assert db.execute("SELECT count(*) FROM cmap.relation").fetchone()[0] == total
+
+
+def test_directory_seed_skips_legacy_twin_and_drops_ambiguous_alias(db: Any):
+    rows = [
+        _dir_row("pat.synth@popcre.com", "Patsynth", "One", title="-"),
+        _dir_row("pat.synth@edgeho.me", "Patsynth", "Legacy"),
+    ]
+    seed_directory_entities(db, rows)
+    db.commit()
+    people = db.execute(
+        "SELECT canonical_name FROM cmap.entity WHERE entity_type = 'Person'"
+    ).fetchall()
+    assert people == [("Patsynth One",)]  # the legacy twin is not seeded
+    assert (
+        db.execute(
+            "SELECT count(*) FROM cmap.entity_alias WHERE normalized_name = ''"
+        ).fetchone()[0]
+        == 0
+    )
+    assert (
+        db.execute(
+            "SELECT count(*) FROM cmap.entity_alias WHERE normalized_name = 'patsynth'"
+        ).fetchone()[0]
+        == 1
+    )
+    # A second active person with the same first name: the alias is withdrawn.
+    rows.append(_dir_row("pat.two@popcre.com", "Patsynth", "Two"))
+    counts = seed_directory_entities(db, rows)
+    db.commit()
+    assert counts["aliases_removed"] == 1
+    assert (
+        db.execute(
+            "SELECT count(*) FROM cmap.entity_alias WHERE normalized_name = 'patsynth'"
+        ).fetchone()[0]
+        == 0
+    )
+
+
+def test_mapping_change_and_delete_leave_no_stale_rows(
+    db: Any, client: Any, admin_headers: dict[str, str]
+):
+    from brain.extract.structured import map_tabular_chunk, map_tabular_source
+
+    _add_mapping(client, admin_headers, MAPPING)
+    source_id = _seed_csv(db)
+    map_tabular_source(db, source_id)
+    assert db.execute("SELECT count(*) FROM cmap.relation").fetchone()[0] == 3
+    changed = json_copy(MAPPING)
+    del changed["column_map"]["Owner"]
+    _add_mapping(client, admin_headers, changed)
+    map_tabular_source(db, source_id)
+    # Only the new version's relations remain (no OWNS beside PRODUCES).
+    assert db.execute(
+        "SELECT rel_type, count(*) FROM cmap.relation GROUP BY 1"
+    ).fetchall() == [("PRODUCES", 2)]
+    mapping_id = client.get("/structured-mappings", headers=admin_headers).json()[
+        "mappings"
+    ][0]["id"]
+    client.delete(f"/structured-mappings/{mapping_id}", headers=admin_headers)
+    assert db.execute("SELECT count(*) FROM cmap.relation").fetchone()[0] == 0
+    assert (
+        db.execute(
+            "SELECT count(*) FROM cmap.extraction WHERE model = %s", (MODEL,)
+        ).fetchone()[0]
+        == 0
+    )
+    assert (
+        client.delete(
+            f"/structured-mappings/{mapping_id}", headers=admin_headers
+        ).status_code
+        == 404
+    )
+
+    # Missing key column and prose lines: noted, never bogus row errors.
+    chunk = {
+        "id": db.execute(
+            "SELECT id::text FROM cmap.chunk WHERE source_id = %s", (source_id,)
+        ).fetchone()[0],
+        "text": "Summary line\n| A | B |\n| --- | --- |\n| 1 | 2 |\nfooter",
+    }
+    assert (
+        map_tabular_chunk(
+            db,
+            {"id": source_id, "filename": "items.csv"},
+            chunk,
+            dict(MAPPING, name="k"),
+        )
+        is None
+    )
+    notes = db.execute(
+        "SELECT read_notes->'structured_mapping'->'errors' FROM cmap.source WHERE id = %s",
+        (source_id,),
+    ).fetchone()[0]
+    assert [e["reason"] for e in notes if e["mapping"] == "k"] == [
+        "header has no key column 'Item'"
+    ]
+
+
+def test_mapping_api_rejects_unknown_function_and_strips_name(
+    client: Any, admin_headers: dict[str, str]
+):
+    body = dict(MAPPING, function_id="00000000-0000-0000-0000-000000000001")
+    assert _add_mapping(client, admin_headers, body).status_code == 422
+    _add_mapping(client, admin_headers, dict(MAPPING, name=" synthetic-items "))
+    _add_mapping(client, admin_headers, MAPPING)
+    names = [
+        m["name"]
+        for m in client.get("/structured-mappings", headers=admin_headers).json()[
+            "mappings"
+        ]
+    ]
+    assert names == ["synthetic-items"]
+
+
+def json_copy(value: Any) -> Any:
+    import json
+
+    return json.loads(json.dumps(value))
