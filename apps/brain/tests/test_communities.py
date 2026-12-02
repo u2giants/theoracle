@@ -1563,3 +1563,26 @@ def test_area_people_filters_lane_headers_and_resolves_employees(db: Any) -> Non
         )
         db.commit()
 
+
+def test_cap_defers_level0_but_writes_company_report(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """Near the per-job cap, level 0 stops early and the company report still lands."""
+    from brain.graph import communities as communities_mod
+
+    _seed_approval_map(db)
+    _seed_second_cluster(db)
+    run_project()
+    _fake(monkeypatch)
+    monkeypatch.setenv("BRAIN_MAX_FRONTIER_CALLS_PER_JOB", "50")
+    get_settings.cache_clear()
+    monkeypatch.setattr(communities_mod, "L0_CALLS_PER_REPORT", 1000)
+    monkeypatch.setattr(communities_mod, "TOP_LEVEL_RESERVE", 10)
+    stats = run_communities()
+    get_settings.cache_clear()
+    assert stats["l0_deferred"] > 0
+    assert stats.get("frontier_calls", 0) <= 50
+    company = db.execute(
+        "SELECT count(*) FROM cmap.community WHERE level = 2 AND incomplete"
+    ).fetchone()[0]
+    assert company == 1

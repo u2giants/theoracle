@@ -191,6 +191,14 @@ class _Frontier:
             self.name_vectors.update(zip(missing, vectors, strict=True))
         return [self.name_vectors[n] for n in names]
 
+    def calls_left(self) -> int:
+        """Frontier calls still allowed under the per-job cap."""
+        cap = self.settings.brain_max_frontier_calls_per_job
+        if cap is None:
+            cap = DEFAULT_MAX_FRONTIER_CALLS
+        with self._lock:
+            return max(cap - self.usage.get("frontier_calls", 0), 0)
+
     def ask(self, prompt: str) -> dict[str, Any]:
         """One JSON answer, retrying transient provider failures."""
         last_error: ResolveError | None = None
