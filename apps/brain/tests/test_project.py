@@ -453,7 +453,9 @@ def test_run_project_creates_indexes_before_nodes_and_edges(monkeypatch: Any) ->
     monkeypatch.setattr(project_mod, "apply_renames", lambda conn, c: None)
     monkeypatch.setattr(project_mod, "apply_entity_edits", lambda conn, c: None)
     monkeypatch.setattr(project_mod, "_load_entities", lambda conn: [{"id": "e1"}])
-    monkeypatch.setattr(project_mod, "_load_edges", lambda conn: [{"from": "e1", "to": "e1"}])
+    monkeypatch.setattr(
+        project_mod, "_load_edges", lambda conn: [{"from": "e1", "to": "e1"}]
+    )
     monkeypatch.setattr(project_mod, "_client", lambda cfg: object())
     monkeypatch.setattr(
         project_mod,
@@ -505,3 +507,33 @@ def test_map_eligible_false_excluded_from_projection(db: Any) -> None:
     assert e_keep in nodes
     assert e_rag not in nodes
     assert [e["descriptions"] for e in edges] == [["kept edge"]]
+
+
+def test_cypher_control_chars_and_injection_sanitized(db: Any) -> None:
+    """Context-layer Step 2.2: control bytes stripped; Cypher text stays data."""
+    from brain.graph.project import _sanitize_cypher_str
+
+    assert _sanitize_cypher_str("a\x00b\x07c\nd\te\x1f") == "abc\nd\te"
+    source = _seed_text(db, "Sample Vendor ships the order.", "cy")
+    hostile = "Sample\x01 Vendor'}) DETACH DELETE n //\x1b"
+    vendor = _entity(db, "Vendor", hostile)
+    order = _entity(db, "Artifact", "order\x0b sheet")
+    _relation(
+        db,
+        source,
+        _mention(db, source, "Vendor", "Sample Vendor", vendor),
+        _mention(db, source, "Artifact", "order", order),
+        "PRODUCES",
+        "ships\x02 the order",
+    )
+    db.commit()
+    result = run_project()
+    assert result["nodes"] == 2 and result["edges"] == 1
+    graph = project_mod.connect(get_settings())
+    names = sorted(
+        row[0] for row in graph.query("MATCH (n:Entity) RETURN n.name").result_set
+    )
+    assert names == ["Sample Vendor'}) DETACH DELETE n //", "order sheet"]
+    descriptions = graph.query("MATCH ()-[r]->() RETURN r.descriptions").result_set
+    flat_desc = [d for row in descriptions for d in (row[0] or [])]
+    assert flat_desc and not any("\x02" in d for d in flat_desc)

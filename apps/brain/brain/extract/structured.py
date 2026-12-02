@@ -12,9 +12,12 @@ replaces exactly what an earlier run wrote and nothing else.
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
+import json
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -412,3 +415,310 @@ def maybe_queue_structured_backfill() -> bool:
         ).fetchone()
         conn.commit()
     return row is not None
+
+
+# ------------------------------------------------------- CSV/XLSX (Step 2.2)
+
+TABULAR_VERSION = "tabular:v1"
+# Entity and relation vocabularies the rest of the map understands.
+_TABLE_CELL_SPLIT = re.compile(r"(?<!\\)\|")
+_METRIC_HOOKS: list[Callable[..., None]] = []
+
+
+class MappingError(ValueError):
+    """A structured mapping definition is invalid."""
+
+
+def tabular_prompt_hash(mapping: dict[str, Any]) -> str:
+    """Per-mapping version hash: a changed definition re-maps its chunks."""
+    spec = {
+        k: mapping.get(k)
+        for k in (
+            "name",
+            "match_filename_pattern",
+            "entity_type_col",
+            "primary_entity_type",
+            "key_col",
+            "column_map",
+        )
+    }
+    raw = f"{MODEL}:{TABULAR_VERSION}:{json.dumps(spec, sort_keys=True)}"
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def validate_mapping(mapping: dict[str, Any]) -> None:
+    """Reject a mapping whose types the map cannot hold."""
+    from brain.extract.flat import ENTITY_TYPES  # noqa: PLC0415
+    from brain.extract.relations import REL_TYPES  # noqa: PLC0415
+
+    for key in ("name", "match_filename_pattern", "primary_entity_type", "key_col"):
+        if not str(mapping.get(key) or "").strip():
+            raise MappingError(f"{key} is required")
+    if mapping["primary_entity_type"] not in ENTITY_TYPES:
+        raise MappingError(f"unknown entity type {mapping['primary_entity_type']!r}")
+    column_map = mapping.get("column_map") or {}
+    if not isinstance(column_map, dict):
+        raise MappingError("column_map must be an object")
+    for col, rule in column_map.items():
+        if not isinstance(rule, dict):
+            raise MappingError(f"column_map[{col!r}] must be an object")
+        if rule.get("entity_type") not in ENTITY_TYPES:
+            raise MappingError(f"column_map[{col!r}].entity_type is unknown")
+        if rule.get("rel_type") not in REL_TYPES:
+            raise MappingError(f"column_map[{col!r}].rel_type is unknown")
+        if rule.get("direction", "from_primary") not in ("from_primary", "to_primary"):
+            raise MappingError(f"column_map[{col!r}].direction is invalid")
+
+
+def mapping_matches(mapping: dict[str, Any], filename: str) -> bool:
+    """Case-insensitive glob match of the source filename."""
+    return fnmatch.fnmatch(
+        filename.casefold(), str(mapping["match_filename_pattern"]).casefold()
+    )
+
+
+def _cells(line: str) -> list[str] | None:
+    stripped = line.strip()
+    if not (stripped.startswith("|") and stripped.endswith("|")) or len(stripped) < 2:
+        return None
+    return [
+        c.strip().replace("\\|", "|") for c in _TABLE_CELL_SPLIT.split(stripped[1:-1])
+    ]
+
+
+def parse_markdown_table(
+    text: str,
+) -> tuple[list[str], list[tuple[str, list[str] | None]]]:
+    """A5 Markdown-table chunk → ``(header, [(exact row line, cells or None)])``."""
+    lines = [ln for ln in text.split("\n") if ln.strip()]
+    header: list[str] = []
+    rows: list[tuple[str, list[str] | None]] = []
+    for index, line in enumerate(lines):
+        cells = _cells(line)
+        if not header:
+            if (
+                cells
+                and index + 1 < len(lines)
+                and set("".join(_cells(lines[index + 1]) or ["x"])) <= {"-", ":"}
+            ):
+                header = cells
+            continue
+        if cells is not None and cells and set("".join(cells)) <= {"-", ":"}:
+            continue
+        rows.append((line, cells))
+    return header, rows
+
+
+def register_metric_hook(hook: Callable[..., None]) -> None:
+    """Register ``hook(conn, source, chunk, mapping, rows)`` for mapped tables.
+
+    Hooks run only while ``cmap.metric_def`` exists (#520 Step J1); until then
+    they are never called, so there is no compile or SQL dependency on J1.
+    """
+    _METRIC_HOOKS.append(hook)
+
+
+def _run_metric_hooks(conn: Any, *args: Any) -> int:
+    if not _METRIC_HOOKS:
+        return 0
+    if conn.execute("SELECT to_regclass('cmap.metric_def')").fetchone()[0] is None:
+        return 0
+    for hook in _METRIC_HOOKS:
+        hook(conn, *args)
+    return len(_METRIC_HOOKS)
+
+
+def _record_row_errors(
+    conn: Any, source_id: str, chunk_id: str, name: str, errors: list[dict]
+) -> None:
+    conn.execute(
+        "UPDATE cmap.source SET read_notes = jsonb_set(read_notes, '{structured_mapping}', "
+        "COALESCE(read_notes->'structured_mapping', '{}'::jsonb) || "
+        "jsonb_build_object('errors', COALESCE("
+        "(SELECT jsonb_agg(e) FROM jsonb_array_elements("
+        "COALESCE(read_notes->'structured_mapping'->'errors', '[]'::jsonb)) e "
+        "WHERE e->>'mapping' <> %s OR e->>'chunk_id' <> %s), '[]'::jsonb) || %s::jsonb), true) "
+        "WHERE id = %s",
+        (name, chunk_id, Json(errors), source_id),
+    )
+
+
+def map_tabular_chunk(
+    conn: Any, source: dict[str, Any], chunk: dict[str, Any], mapping: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Map one A5 Markdown-table chunk with a structured mapping, zero LLM calls.
+
+    ``source`` needs ``id`` and ``filename``; ``chunk`` needs ``id`` and
+    ``text``. Every mention and relation quotes its exact row line. Malformed
+    rows (wrong cell count, empty key, unknown row entity type) are skipped
+    and listed under ``cmap.source.read_notes['structured_mapping']['errors']``;
+    the source never fails. Idempotent per mapping version. Does not commit.
+    Returns counts, or ``None`` when the filename or header does not match.
+    """
+    from brain.extract.flat import ENTITY_TYPES  # noqa: PLC0415
+
+    if not mapping_matches(mapping, str(source.get("filename") or "")):
+        return None
+    text = str(chunk["text"])
+    header, rows = parse_markdown_table(text)
+    if mapping["key_col"] not in header:
+        return None
+    chunk_id, source_id = str(chunk["id"]), str(source["id"])
+    prompt_hash = tabular_prompt_hash(mapping)
+    if conn.execute(
+        "SELECT 1 FROM cmap.extraction WHERE chunk_id = %s AND stage = 'flat' "
+        "AND prompt_hash = %s",
+        (chunk_id, prompt_hash),
+    ).fetchone():
+        return {"skipped": True}
+    _delete_previous(conn, chunk_id, prompt_hash)
+    col = {name: i for i, name in enumerate(header)}
+    column_map: dict[str, dict] = mapping.get("column_map") or {}
+    type_col = mapping.get("entity_type_col")
+    mention_ids: list[str] = []
+    relation_ids: list[str] = []
+    rel_counts: dict[str, int] = {}
+    errors: list[dict[str, Any]] = []
+    good_rows: list[dict[str, str]] = []
+
+    def mention(entity_type: str, name: str, quote: str, description: str) -> str:
+        row = conn.execute(
+            "INSERT INTO cmap.mention "
+            "(chunk_id, entity_type, surface_name, normalized_name, description, quote) "
+            "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+            (
+                chunk_id,
+                entity_type,
+                name,
+                normalize_name(name, entity_type),
+                description,
+                quote,
+            ),
+        ).fetchone()
+        mention_ids.append(str(row[0]))
+        return str(row[0])
+
+    for line, cells in rows:
+        reason = None
+        if cells is None or len(cells) != len(header):
+            reason = "cell count does not match the header"
+        elif not cells[col[mapping["key_col"]]]:
+            reason = f"empty key column {mapping['key_col']!r}"
+        primary_type = mapping["primary_entity_type"]
+        if reason is None and type_col and type_col in col and cells[col[type_col]]:
+            primary_type = cells[col[type_col]]
+            if primary_type not in ENTITY_TYPES:
+                reason = f"unknown entity type {primary_type!r}"
+        if reason is not None:
+            errors.append(
+                {
+                    "mapping": mapping["name"],
+                    "chunk_id": chunk_id,
+                    "row": line[:500],
+                    "reason": reason,
+                }
+            )
+            continue
+        assert cells is not None and line in text
+        values = dict(zip(header, cells, strict=True))
+        good_rows.append(values)
+        key = values[mapping["key_col"]]
+        primary = mention(
+            primary_type, key, line, f"Row of mapped table {mapping['name']}."
+        )
+        for column, rule in column_map.items():
+            value = values.get(column, "")
+            if not value:
+                continue
+            other = mention(rule["entity_type"], value, line, f"{column} of {key}.")
+            forward = rule.get("direction", "from_primary") == "from_primary"
+            frm, to = (primary, other) if forward else (other, primary)
+            rel = conn.execute(
+                "INSERT INTO cmap.relation (chunk_id, from_mention_id, to_mention_id, "
+                "rel_type, description, stance, confidence, quote) "
+                "VALUES (%s, %s, %s, %s, %s, 'report', 1.0, %s) RETURNING id",
+                (
+                    chunk_id,
+                    frm,
+                    to,
+                    rule["rel_type"],
+                    f"{key} — {column}: {value}",
+                    line,
+                ),
+            ).fetchone()
+            relation_ids.append(str(rel[0]))
+            rel_counts[rule["rel_type"]] = rel_counts.get(rule["rel_type"], 0) + 1
+    counts = {
+        "mentions": len(mention_ids),
+        "relations": rel_counts,
+        "errors": len(errors),
+    }
+    conn.execute(
+        "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload) "
+        "VALUES (%s, 'flat', %s, %s, %s)",
+        (
+            chunk_id,
+            prompt_hash,
+            MODEL,
+            Json(
+                {
+                    "parser": TABULAR_VERSION,
+                    "mapping": mapping["name"],
+                    "mention_ids": mention_ids,
+                    "relation_ids": relation_ids,
+                    "counts": counts,
+                }
+            ),
+        ),
+    )
+    _record_row_errors(conn, source_id, chunk_id, mapping["name"], errors)
+    counts["metric_hooks"] = _run_metric_hooks(conn, source, chunk, mapping, good_rows)
+    return counts
+
+
+def active_mappings(conn: Any) -> list[dict[str, Any]]:
+    cur = conn.execute(
+        "SELECT id::text, name, match_filename_pattern, entity_type_col, primary_entity_type, "
+        "key_col, column_map, function_id::text FROM cmap.structured_mapping WHERE active "
+        "ORDER BY name"
+    )
+    names = [d.name for d in cur.description]
+    return [dict(zip(names, row, strict=True)) for row in cur.fetchall()]
+
+
+def map_tabular_source(conn: Any, source_id: str) -> dict[str, Any]:
+    """Apply every active matching mapping to every chunk of one source.
+
+    Each chunk commits on its own; returns summed counts.
+    """
+    row = conn.execute(
+        "SELECT COALESCE(original_filename, title) FROM cmap.source WHERE id = %s",
+        (source_id,),
+    ).fetchone()
+    totals: dict[str, Any] = {"chunks": 0, "relations": {}, "errors": 0}
+    if row is None:
+        return totals
+    source = {"id": source_id, "filename": str(row[0] or "")}
+    mappings = [
+        m for m in active_mappings(conn) if mapping_matches(m, source["filename"])
+    ]
+    conn.commit()
+    if not mappings:
+        return totals
+    chunks = conn.execute(
+        "SELECT id::text, text FROM cmap.chunk WHERE source_id = %s ORDER BY ordinal",
+        (source_id,),
+    ).fetchall()
+    for chunk_id, text in chunks:
+        for mapping in mappings:
+            counts = map_tabular_chunk(
+                conn, source, {"id": chunk_id, "text": text}, mapping
+            )
+            conn.commit()
+            if not counts or counts.get("skipped"):
+                continue
+            totals["chunks"] += 1
+            totals["errors"] += counts["errors"]
+            for rt, n in counts["relations"].items():
+                totals["relations"][rt] = totals["relations"].get(rt, 0) + n
+    return totals

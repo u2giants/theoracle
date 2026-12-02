@@ -318,3 +318,163 @@ def test_backfill_maps_headers_read_before_step_2_1(
     db.commit()
     assert structured.maybe_queue_structured_backfill() is False
     assert calls == []
+
+
+# ------------------------------------------------------------ Step 2.2
+
+CSV_TEXT = (
+    "Item,Type,Vendor,Owner\n"
+    "Lamp Base A1,Product,Sample Vendor Co,Zed Example\n"
+    "Shade B2,,Other Supply Ltd,\n"
+    ",Product,Missing Key Inc,Quinn Sample\n"
+    "Plug C3,Gadget,Sample Vendor Co,Zed Example\n"
+)
+MAPPING = {
+    "name": "synthetic-items",
+    "match_filename_pattern": "*items*.csv",
+    "entity_type_col": "Type",
+    "primary_entity_type": "Product",
+    "key_col": "Item",
+    "column_map": {
+        "Vendor": {
+            "entity_type": "Vendor",
+            "rel_type": "PRODUCES",
+            "direction": "to_primary",
+        },
+        "Owner": {
+            "entity_type": "Person",
+            "rel_type": "OWNS",
+            "direction": "to_primary",
+        },
+    },
+}
+
+
+def _seed_csv(
+    db: Any, text: str = CSV_TEXT, filename: str = "Synthetic Items 2026.csv"
+) -> str:
+    from brain.read.office import read_delimited
+
+    data = text.encode()
+    source_id = str(
+        db.execute(
+            "INSERT INTO cmap.source (kind, title, original_filename, storage_path, sha256, bytes) "
+            "VALUES ('text', %s, %s, 'test/items.csv', %s, %s) RETURNING id",
+            (filename, filename, hashlib.sha256(data).hexdigest(), len(data)),
+        ).fetchone()[0]
+    )
+    for ordinal, chunk in enumerate(read_delimited(text, "csv")):
+        db.execute(
+            "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+            "VALUES (%s, %s, %s, %s, %s)",
+            (source_id, ordinal, Json(chunk.locator), chunk.text, chunk.token_count),
+        )
+    db.commit()
+    return source_id
+
+
+def _add_mapping(client: Any, admin_headers: dict[str, str], body: dict) -> Any:
+    return client.post("/structured-mappings", json=body, headers=admin_headers)
+
+
+def test_csv_mapping_creates_entities_and_rejects_bad_rows(
+    db: Any, client: Any, admin_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
+):
+    from brain.extract.structured import map_tabular_source
+
+    assert _add_mapping(client, admin_headers, MAPPING).status_code == 200
+    listed = client.get("/structured-mappings", headers=admin_headers).json()
+    assert [m["name"] for m in listed["mappings"]] == ["synthetic-items"]
+    source_id = _seed_csv(db)
+    calls = _no_llm(monkeypatch)
+    totals = map_tabular_source(db, source_id)
+    assert calls == []
+    assert totals["relations"] == {"PRODUCES": 2, "OWNS": 1}
+    assert totals["errors"] == 2
+
+    text = db.execute(
+        "SELECT string_agg(text, E'\\n') FROM cmap.chunk WHERE source_id = %s",
+        (source_id,),
+    ).fetchone()[0]
+    mentions = db.execute(
+        "SELECT m.entity_type, m.surface_name, m.quote FROM cmap.mention m "
+        "JOIN cmap.chunk c ON c.id = m.chunk_id WHERE c.source_id = %s ORDER BY 1, 2",
+        (source_id,),
+    ).fetchall()
+    assert {(t, n) for t, n, _q in mentions} == {
+        ("Product", "Lamp Base A1"),
+        ("Product", "Shade B2"),
+        ("Vendor", "Sample Vendor Co"),
+        ("Vendor", "Other Supply Ltd"),
+        ("Person", "Zed Example"),
+    }
+    assert all(q in text.split("\n") for _t, _n, q in mentions)
+    rels = db.execute(
+        "SELECT r.rel_type, fm.surface_name, tm.surface_name, r.quote, r.stance FROM cmap.relation r "
+        "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
+        "JOIN cmap.mention tm ON tm.id = r.to_mention_id ORDER BY 1, 2"
+    ).fetchall()
+    assert [(r[0], r[1], r[2]) for r in rels] == [
+        ("OWNS", "Zed Example", "Lamp Base A1"),
+        ("PRODUCES", "Other Supply Ltd", "Shade B2"),
+        ("PRODUCES", "Sample Vendor Co", "Lamp Base A1"),
+    ]
+    assert all(r[3] in text and r[4] == "report" for r in rels)
+
+    # Idempotent; a non-matching filename is untouched.
+    assert map_tabular_source(db, source_id)["chunks"] == 0
+    assert db.execute("SELECT count(*) FROM cmap.relation").fetchone()[0] == 3
+    other = _seed_csv(db, CSV_TEXT + "Extra,Product,X,Y\n", "budget.csv")
+    assert map_tabular_source(db, other)["chunks"] == 0
+
+    # Delete through the admin route.
+    mapping_id = listed["mappings"][0]["id"]
+    assert client.delete(
+        f"/structured-mappings/{mapping_id}", headers=admin_headers
+    ).json() == {"deleted": mapping_id}
+    bad = dict(MAPPING, primary_entity_type="Spaceship")
+    assert _add_mapping(client, admin_headers, bad).status_code == 422
+
+
+def test_bad_csv_rows_rejected_cleanly(
+    db: Any, client: Any, admin_headers: dict[str, str]
+):
+    from brain.extract.structured import map_tabular_source
+
+    _add_mapping(client, admin_headers, MAPPING)
+    source_id = _seed_csv(db)
+    map_tabular_source(db, source_id)
+    state, notes = db.execute(
+        "SELECT read_state, read_notes FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone()
+    assert state == "queued"  # the source itself never fails
+    errors = notes["structured_mapping"]["errors"]
+    assert sorted(e["reason"] for e in errors) == [
+        "empty key column 'Item'",
+        "unknown entity type 'Gadget'",
+    ]
+    assert all(e["mapping"] == "synthetic-items" for e in errors)
+
+
+def test_metric_hook_runs_only_when_metric_def_exists(
+    db: Any, client: Any, admin_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
+):
+    from brain.extract import structured
+
+    seen: list[int] = []
+    monkeypatch.setattr(structured, "_METRIC_HOOKS", [])
+    structured.register_metric_hook(lambda conn, s, c, m, rows: seen.append(len(rows)))
+    _add_mapping(client, admin_headers, MAPPING)
+    source_id = _seed_csv(db)
+    assert db.execute("SELECT to_regclass('cmap.metric_def')").fetchone()[0] is None
+    structured.map_tabular_source(db, source_id)
+    assert seen == []
+    db.execute("CREATE TABLE cmap.metric_def (id int)")
+    db.execute("DELETE FROM cmap.extraction")
+    db.commit()
+    try:
+        structured.map_tabular_source(db, source_id)
+        assert seen == [2]
+    finally:
+        db.execute("DROP TABLE cmap.metric_def")
+        db.commit()

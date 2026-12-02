@@ -12,6 +12,7 @@ from __future__ import annotations
 import functools
 import json
 import logging
+import re
 from typing import Any
 
 import psycopg
@@ -290,6 +291,34 @@ def _load_edges(
     return edges
 
 
+_CYPHER_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f]")
+
+
+def _sanitize_cypher_str(value: str) -> str:
+    """Strip ASCII control characters (keeping newline and tab) before upsert.
+
+    Context-layer Step 2.2: noisy PDF/CSV text can carry NULs and other
+    control bytes that break FalkorDB parsing. Values always travel as query
+    parameters, never spliced into Cypher text, so quotes and braces stay data.
+    """
+    return _CYPHER_CONTROL.sub("", value)
+
+
+def _sanitize_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _sanitize_cypher_str(value)
+    if isinstance(value, list):
+        return [_sanitize_value(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _sanitize_value(v) for k, v in value.items()}
+    return value
+
+
+def _sanitize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sanitize every string id and property of node/edge rows."""
+    return [{k: _sanitize_value(v) for k, v in row.items()} for row in rows]
+
+
 def _create_nodes(graph: Graph, nodes: list[dict[str, Any]]) -> None:
     """MERGE every node on ``id``, then add the per-type secondary label."""
     query = (
@@ -376,8 +405,8 @@ def run_project(settings: Settings | None = None) -> dict[str, int]:
         edges = _load_edges(conn)
     graph = _drop(_client(cfg))
     _create_indexes(graph)
-    _create_nodes(graph, nodes)
-    _create_edges(graph, edges)
+    _create_nodes(graph, _sanitize_rows(nodes))
+    _create_edges(graph, _sanitize_rows(edges))
     with get_pool().connection() as conn:
         version = _record_version(conn, len(nodes), len(edges))
     return {"nodes": len(nodes), "edges": len(edges), "version": version}

@@ -19,12 +19,14 @@ from brain.api.meetings import router as meetings_router
 from brain.api.models import router as models_router
 from brain.api.recommend import router as recommend_router
 from brain.api.sources import router as sources_router
+from brain.api.structured import router as structured_router
 from brain.api.worker import router as worker_router
 from brain.config import Settings, get_settings
 from brain.db import check_database
 
 app = FastAPI(title="brain")
 app.include_router(sources_router)
+app.include_router(structured_router)
 app.include_router(colab_router)
 app.include_router(flags_router)
 app.include_router(correction_notes_router)

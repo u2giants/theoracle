@@ -53,6 +53,7 @@ EXPECTED_TABLES = {
     "worker_setting",  # added by #734 (sql/045_worker_drain.sql)
     "connector_state",  # added by #768 step 1.1 (sql/046_continuous_intake_connectors.sql)
     "intake_roster",  # added by #768 step 1.1 (sql/046_continuous_intake_connectors.sql)
+    "structured_mapping",  # by context-layer Step 2.2 (sql/047_structured_mappings.sql)
 }
 
 
