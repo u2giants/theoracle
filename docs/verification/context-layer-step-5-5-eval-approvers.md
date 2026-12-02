@@ -1,7 +1,7 @@
 ---
 summary: "Step 5.5 proof: eval gate recall thresholds, eval drafts from applied correction notes, department-scoped approvers (050); tests, migration counts, live state."
 kind: proof
-status: in-progress
+status: done
 read-when: continuing plan_context_layer_and_messy_stream_brain.md after Step 5.5, or changing eval approval, the eval gate, or eval drafting
 ---
 
@@ -27,6 +27,16 @@ Issue #768, plan Step 5.5. Synthetic fixtures only. No approver names are in the
 
 45 questions, 0 approved, 0 with exactly one legacy department. So the reset touches 0 rows and the backfill scopes 0 rows. Every existing question must get its department set on `/map/eval` before an approver can approve it.
 
-## Live proof
+## Release (2026-12-02)
 
-See the signed #768 comment for the release, the migration check and the approver-entry counts.
+- CI: PR #855 merged as `799f2ee8`. Brain tests and the browser test passed in run `46848479404`. The image build for `799f2ee8` passed.
+- Before release: no Coolify deployment was in progress. Workers were drained at 4:45 AM EST. The one running job (`meeting_sweep`) was allowed to finish, and the release waited for 0 running jobs.
+- Release: set `BRAIN_IMAGE_TAG=799f2ee8c7b6db704f926ee8003f75e45074c3e8`. Coolify deployment `uyfronw84jfacq9czwu2roix` finished. Health returned `ok`, `db` and `graph` all true. The drain was still on after restart and was turned off at 4:58 AM EST.
+- Migration is live in production: `cmap.eval_approver` exists and `eval_question` has all 5 new columns. 0 questions were approved before release, so the reset changed 0 rows. 0 questions were scoped by the backfill, because none had exactly one legacy department.
+- Approvers were entered through the admin route `PUT /eval/approvers` (as an admin user, not SQL). All 13 departments now have a default approver: 15 rows covering 9 people, with one department split into two divisions. No names are recorded here.
+
+## Live scoring proof: pending
+
+The plan's live proof is a `Brain quality` run with scores per department. It cannot run yet, for two reasons:
+1. No eval question has a department yet (0 of 45). Questions must get a department on `/map/eval` before an approver can approve them.
+2. Issue #801: the AI provider account blocks every model, so live answers fail.
