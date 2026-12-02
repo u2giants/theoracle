@@ -87,6 +87,14 @@ class Settings(BaseSettings):
     # refuses to start without a spend cap (step 0.1 gate).
     brain_intake_enabled: bool = False
     brain_intake_max_usd: float | None = None
+    # Continuous incremental collection (#768 Step 1.2). The interval is a
+    # cadence, capped at 1800 s in code so configuration can never create a
+    # hold over 30 minutes. The initial roster is a comma-separated list of
+    # employee emails/ids resolved against public.employees at runtime, only
+    # while cmap.intake_roster is empty (no staff emails live in SQL).
+    brain_intake_collect_enabled: bool = False
+    brain_intake_collect_interval_seconds: int = 1800
+    brain_intake_initial_roster: str | None = None
     clickup_api_token: str | None = None
     # DesignFlow people/roles directory sync (DECISIONS.md
     # D-dflow-directory-source-of-truth). Off until both the flag and the

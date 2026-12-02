@@ -867,14 +867,21 @@ def _select_entities(
     D2: an entity whose only mentions sit in superseded sources is history and
     is left out unless the question is about the past.
     """
+    # #768 1.2: an entity backed only by retracted sources is never retrieved,
+    # even for history questions.
     live = (
-        ""
-        if include_history
-        else " AND EXISTS (SELECT 1 FROM cmap.mention m "
+        " AND EXISTS (SELECT 1 FROM cmap.mention m "
         "JOIN cmap.chunk ch ON ch.id = m.chunk_id "
-        "WHERE m.entity_id = e.id AND ch.source_id NOT IN "
-        "(SELECT supersedes_source_id FROM cmap.source_version "
-        "WHERE decided_at IS NOT NULL))"
+        "JOIN cmap.source rs ON rs.id = ch.source_id "
+        "WHERE m.entity_id = e.id AND rs.retracted_at IS NULL"
+        + (
+            ""
+            if include_history
+            else " AND ch.source_id NOT IN "
+            "(SELECT supersedes_source_id FROM cmap.source_version "
+            "WHERE decided_at IS NOT NULL)"
+        )
+        + ")"
     )
     scope = ""
     params: list[Any] = [vector_literal(vector), SIMILARITY_FLOOR]
@@ -1145,9 +1152,42 @@ def _graph_context(
                 ],
             }
         )
+    edges = drop_retracted_refs(edges)
     edges.sort(key=edge_rank, reverse=True)
     edges = edges[:GRAPH_EDGE_CAP]
     return _apply_fact_corrections(nodes[:GRAPH_NODE_CAP], edges)
+
+
+def drop_retracted_refs(edges: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """#768 1.2 commit-time forgetting: until the graph is rebuilt, strip every
+    projected citation whose source is retracted and drop edges left with none."""
+    ids = sorted(
+        {
+            ref["source_id"]
+            for edge in edges
+            for ref in edge.get("source_refs") or []
+            if ref.get("source_id")
+        }
+    )
+    if not ids:
+        return edges
+    with get_pool().connection() as conn:
+        rows = conn.execute(
+            "SELECT id::text FROM cmap.source WHERE id::text = ANY(%s) "
+            "AND retracted_at IS NOT NULL",
+            (ids,),
+        ).fetchall()
+    retracted = {r[0] for r in rows}
+    if not retracted:
+        return edges
+    kept: list[dict[str, Any]] = []
+    for edge in edges:
+        refs = edge.get("source_refs") or []
+        live = [r for r in refs if r.get("source_id") not in retracted]
+        if refs and not live:
+            continue
+        kept.append({**edge, "source_refs": live})
+    return kept
 
 
 def _select_chunks(
@@ -1189,7 +1229,7 @@ def _select_chunks(
                 f"{superseded_sql} AS is_superseded, "
                 "s.source_role, s.authority_tier, s.effective_date "
                 "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
-                "WHERE c.embedding IS NOT NULL "
+                "WHERE c.embedding IS NOT NULL AND s.retracted_at IS NULL "
                 "AND s.authority_tier = 'authoritative'"
                 + history_filter
                 + function_filter
@@ -1211,7 +1251,8 @@ def _select_chunks(
                     f"{superseded_sql} AS is_superseded, "
                     "s.source_role, s.authority_tier, s.effective_date "
                     "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
-                    "WHERE c.embedding IS NOT NULL AND c.source_id = ANY(%s::uuid[])"
+                    "WHERE c.embedding IS NOT NULL AND s.retracted_at IS NULL "
+                    "AND c.source_id = ANY(%s::uuid[])"
                     + history_filter
                     + function_filter
                     + floor_sql
@@ -1232,7 +1273,7 @@ def _select_chunks(
                 f"{superseded_sql} AS is_superseded, "
                 "s.source_role, s.authority_tier, s.effective_date "
                 "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
-                "WHERE c.embedding IS NOT NULL"
+                "WHERE c.embedding IS NOT NULL AND s.retracted_at IS NULL"
                 + history_filter
                 + function_filter
                 + floor_sql

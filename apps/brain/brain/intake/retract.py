@@ -1,0 +1,209 @@
+"""Commit-time forgetting (#768 Step 1.2).
+
+``retract_or_delete_source_data`` is the one shared, atomic helper every
+retraction path uses: message-level retraction from the collectors and the
+admin whole-source delete. It runs inside the caller's transaction, so the
+derived artifacts are suppressed at the same commit that retracts the source,
+and the graph rebuild is queued in that same transaction (``project`` already
+queues ``communities``; never enqueue both).
+
+``retract_intake_item`` retracts one message/task: it marks only that
+``cmap.intake_item`` (``suppress_recollect`` keeps retries and re-collection
+from restoring it), preserves sibling items, retracts every stored version of
+the thread's source and queues a clean re-assembly of the surviving siblings.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from psycopg.types.json import Json
+
+logger = logging.getLogger(__name__)
+
+# Later-phase tables (047-053, #520 J1). Guarded with to_regclass so this
+# helper works before those migrations exist; each is invalidated when present.
+_LATER_INVALIDATIONS: tuple[tuple[str, str], ...] = (
+    (
+        "cmap.process_event",
+        "DELETE FROM cmap.process_event WHERE source_id = ANY(%(ids)s::uuid[])",
+    ),
+    (
+        "cmap.decision_record",
+        "DELETE FROM cmap.decision_record WHERE source_id = ANY(%(ids)s::uuid[])",
+    ),
+    (
+        "cmap.proactive_run",
+        "UPDATE cmap.proactive_run SET invalidated_at = now() "
+        "WHERE invalidated_at IS NULL",
+    ),
+    (
+        "cmap.process_reality_snapshot",
+        "UPDATE cmap.process_reality_snapshot SET invalidated_at = now() "
+        "WHERE invalidated_at IS NULL",
+    ),
+    (
+        "cmap.answer_trace",
+        "DELETE FROM cmap.answer_trace WHERE source_ids && %(ids)s::uuid[]",
+    ),
+    (
+        "cmap.business_term",
+        "UPDATE cmap.business_term SET evidence_source_ids = "
+        "ARRAY(SELECT x FROM unnest(evidence_source_ids) x "
+        "WHERE x <> ALL(%(ids)s::uuid[])) "
+        "WHERE evidence_source_ids && %(ids)s::uuid[]",
+    ),
+    (
+        "cmap.metric_def",
+        "UPDATE cmap.metric_def SET invalidated_at = now() "
+        "WHERE source_id = ANY(%(ids)s::uuid[])",
+    ),
+)
+
+
+def _exists(conn: Any, regclass: str) -> bool:
+    return bool(
+        conn.execute("SELECT to_regclass(%s) IS NOT NULL", (regclass,)).fetchone()[0]
+    )
+
+
+def _queue_project(conn: Any, payload: dict[str, Any]) -> None:
+    """One ``project`` rebuild in this transaction, unless one already waits."""
+    conn.execute(
+        "INSERT INTO cmap.job (kind, payload) SELECT 'project', %s "
+        "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'project' "
+        "AND state = 'queued')",
+        (Json(payload),),
+    )
+
+
+def retract_or_delete_source_data(
+    conn: Any, source_ids: list[str], *, hard_delete: bool = False
+) -> list[str]:
+    """Suppress everything derived from ``source_ids`` inside the caller's transaction.
+
+    Returns the storage paths of hard-deleted sources; the caller deletes those
+    objects only after its commit. The caller commits.
+    """
+    ids = [str(s) for s in dict.fromkeys(source_ids) if s]
+    if not ids:
+        return []
+    p = {"ids": ids}
+    conn.execute(
+        "UPDATE cmap.source SET retracted_at = COALESCE(retracted_at, now()) "
+        "WHERE id = ANY(%(ids)s::uuid[])",
+        p,
+    )
+    # Retrieval: chunks of a retracted source leave every vector query at once.
+    conn.execute(
+        "UPDATE cmap.chunk SET embedding = NULL WHERE source_id = ANY(%(ids)s::uuid[])",
+        p,
+    )
+    # Entities left with no live mention lose their generated text and translations.
+    orphan_rows = conn.execute(
+        "SELECT DISTINCT m.entity_id::text FROM cmap.mention m "
+        "JOIN cmap.chunk c ON c.id = m.chunk_id "
+        "WHERE c.source_id = ANY(%(ids)s::uuid[]) AND m.entity_id IS NOT NULL "
+        "AND NOT EXISTS (SELECT 1 FROM cmap.mention m2 "
+        "  JOIN cmap.chunk c2 ON c2.id = m2.chunk_id "
+        "  JOIN cmap.source s2 ON s2.id = c2.source_id "
+        "  WHERE m2.entity_id = m.entity_id AND s2.retracted_at IS NULL)",
+        p,
+    ).fetchall()
+    orphans = [r[0] for r in orphan_rows]
+    if orphans:
+        conn.execute(
+            "UPDATE cmap.entity SET description = NULL WHERE id = ANY(%s::uuid[])",
+            (orphans,),
+        )
+        conn.execute(
+            "DELETE FROM cmap.translation WHERE kind = 'entity' "
+            "AND ref_id = ANY(%s::uuid[])",
+            (orphans,),
+        )
+    conn.execute(
+        "DELETE FROM cmap.contradiction c WHERE EXISTS ("
+        "SELECT 1 FROM cmap.relation r JOIN cmap.chunk ch ON ch.id = r.chunk_id "
+        "WHERE r.id IN (c.relation_a, c.relation_b) "
+        "AND ch.source_id = ANY(%(ids)s::uuid[]))",
+        p,
+    )
+    conn.execute(
+        "UPDATE cmap.process_flow SET sources = "
+        "ARRAY(SELECT x FROM unnest(sources) x WHERE x <> ALL(%(ids)s::uuid[])) "
+        "WHERE sources && %(ids)s::uuid[]",
+        p,
+    )
+    for regclass, sql in _LATER_INVALIDATIONS:
+        if _exists(conn, regclass):
+            conn.execute(sql, p)
+    paths: list[str] = []
+    if hard_delete:
+        rows = conn.execute(
+            "DELETE FROM cmap.source WHERE id = ANY(%(ids)s::uuid[]) "
+            "RETURNING storage_path",
+            p,
+        ).fetchall()
+        paths = [r[0] for r in rows if r[0]]
+    payload: dict[str, Any] = {"retracted_source_ids": ids}
+    if len(ids) == 1:
+        payload["removed_source_id"] = ids[0]
+    _queue_project(conn, payload)
+    return paths
+
+
+def thread_source_ids(conn: Any, origin: str, thread_key: str) -> list[str]:
+    """Every stored version of one thread's source (current plus superseded)."""
+    rows = conn.execute(
+        "WITH RECURSIVE v(id) AS ("
+        "  SELECT source_id FROM cmap.intake_thread "
+        "  WHERE origin = %s AND thread_key = %s AND source_id IS NOT NULL "
+        "  UNION SELECT sv.supersedes_source_id FROM cmap.source_version sv "
+        "  JOIN v ON sv.source_id = v.id"
+        ") SELECT id::text FROM v WHERE id IS NOT NULL",
+        (origin, thread_key),
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
+def retract_intake_item(conn: Any, origin: str, external_id: str) -> bool:
+    """Retract one collected message/task; siblings survive and are re-assembled.
+
+    Returns False when the item is unknown or was already retracted. The
+    caller commits.
+    """
+    row = conn.execute(
+        "UPDATE cmap.intake_item SET retracted_at = now(), suppress_recollect = true "
+        "WHERE origin = %s AND external_id = %s AND retracted_at IS NULL "
+        "RETURNING thread_key",
+        (origin, external_id),
+    ).fetchone()
+    if row is None:
+        return False
+    thread_key = row[0]
+    retract_or_delete_source_data(conn, thread_source_ids(conn, origin, thread_key))
+    live = conn.execute(
+        "SELECT count(*) FROM cmap.intake_item WHERE origin = %s AND thread_key = %s "
+        "AND retracted_at IS NULL",
+        (origin, thread_key),
+    ).fetchone()[0]
+    conn.execute(
+        "UPDATE cmap.intake_thread SET item_count = %s, updated_at = now() "
+        "WHERE origin = %s AND thread_key = %s",
+        (live, origin, thread_key),
+    )
+    if live:
+        # Clean re-assembly of the surviving siblings as a new source version.
+        conn.execute(
+            "INSERT INTO cmap.job (kind, payload) SELECT 'intake_ingest', %s "
+            "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'intake_ingest' "
+            "AND state = 'queued' AND payload->>'thread_prefix' = %s "
+            "AND payload->>'origin' = %s)",
+            (
+                Json({"origin": origin, "thread_prefix": thread_key}),
+                thread_key,
+                origin,
+            ),
+        )
+    return True

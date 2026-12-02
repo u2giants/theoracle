@@ -70,6 +70,8 @@ class Stats:
     messages_kept: int = 0
     threads: int = 0
     tokens: int = 0
+    # #768 1.2: ids Graph reports as deleted (deletedDateTime); retracted by the caller.
+    deleted: list[str] = field(default_factory=list)
 
     def skip(self, reason: str) -> None:
         self.skipped[reason] = self.skipped.get(reason, 0) + 1
@@ -103,6 +105,8 @@ def window_messages(
         if _parse(m["createdDateTime"]) < since:
             break
         reason = _skip_reason(m)
+        if reason == "deleted":
+            stats.deleted.append(str(m["id"]))
         if reason:
             stats.skip(reason)
             continue
@@ -191,6 +195,8 @@ ON CONFLICT (origin, external_id) DO UPDATE SET
   collected_at = now()
 -- A row blanked by the secret rule (step 1.4) is never written back.
 WHERE cmap.intake_item.drop_reason IS DISTINCT FROM 'secret'
+-- #768 1.2: a retracted item is never restored by re-collection.
+  AND NOT cmap.intake_item.suppress_recollect
 """
 
 _THREAD_SQL = """

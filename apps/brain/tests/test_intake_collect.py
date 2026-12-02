@@ -1,0 +1,426 @@
+"""#768 Step 1.2: continuous incremental ``intake_collect`` and commit-time forgetting."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import httpx
+import pytest
+
+from brain.answer.answer import drop_retracted_refs
+from brain.config import get_settings
+from brain.graph.project import _load_edges, _load_entities
+from brain.intake import collect, graph_chats, ingest
+from brain.intake.collect import PartitionResult
+from brain.intake.retract import retract_or_delete_source_data
+
+EMP_A = "00000000-0000-4000-8000-0000000000a1"
+EMP_B = "00000000-0000-4000-8000-0000000000b1"
+T0 = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def _reset(db: Any) -> None:
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread, cmap.intake_roster")
+    db.execute(
+        "UPDATE cmap.connector_state SET status = 'healthy', cursor = '{}'::jsonb, "
+        "watermark_at = NULL, last_error = NULL, last_error_at = NULL, "
+        "consecutive_failures = 0, backoff_until = NULL"
+    )
+    db.commit()
+
+
+def _settings(**over: Any) -> Any:
+    base = {
+        "brain_intake_collect_enabled": True,
+        "brain_intake_max_usd": 5.0,
+        "brain_intake_initial_roster": None,
+    }
+    base.update(over)
+    return get_settings().model_copy(update=base)
+
+
+def _roster(db: Any, emp: str, origins: list[str], *, backfilled: bool = True) -> None:
+    db.execute(
+        "INSERT INTO cmap.intake_roster (employee_id, email, display_name, origins, "
+        "backfill_done_at) VALUES (%s, %s, 'x', %s, %s)",
+        (emp, f"{emp[-2:]}@test.invalid", origins, T0 if backfilled else None),
+    )
+    db.commit()
+
+
+def _cursor(db: Any, origin: str, **marks: datetime) -> None:
+    db.execute(
+        "UPDATE cmap.connector_state SET cursor = %s::jsonb WHERE origin = %s",
+        (
+            __import__("json").dumps({k: v.isoformat() for k, v in marks.items()}),
+            origin,
+        ),
+    )
+    db.commit()
+
+
+def _state(db: Any, origin: str) -> dict[str, Any]:
+    row = db.execute(
+        "SELECT status, cursor, watermark_at, consecutive_failures, backoff_until, "
+        "last_error FROM cmap.connector_state WHERE origin = %s",
+        (origin,),
+    ).fetchone()
+    db.commit()
+    keys = ("status", "cursor", "watermark_at", "failures", "backoff_until", "error")
+    return dict(zip(keys, row, strict=True))
+
+
+def _http_error(code: int) -> httpx.HTTPStatusError:
+    req = httpx.Request("GET", "https://example.invalid/users/someone@x/chats")
+    return httpx.HTTPStatusError(
+        "boom", request=req, response=httpx.Response(code, request=req)
+    )
+
+
+def _fetchers(monkeypatch: pytest.MonkeyPatch, **by_origin: Any) -> dict[str, int]:
+    calls = {o: 0 for o in collect.ORIGINS}
+
+    def make(origin: str) -> Any:
+        def fetch(conn: Any, person: Any, since: datetime) -> PartitionResult:
+            calls[origin] += 1
+            behaviour = by_origin.get(origin, PartitionResult())
+            if callable(behaviour):
+                return behaviour(conn, person, since)
+            if isinstance(behaviour, Exception):
+                raise behaviour
+            return behaviour
+
+        return fetch
+
+    monkeypatch.setattr(collect, "FETCHERS", {o: make(o) for o in collect.ORIGINS})
+    return calls
+
+
+def _item(db: Any, origin: str, ext: str, key: str, body: str, sent: datetime) -> None:
+    db.execute(
+        "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, "
+        "body_text, content_hash) VALUES (%s, %s, %s, %s, %s, md5(%s))",
+        (origin, ext, key, sent, body, body),
+    )
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+        "VALUES (%s, %s, 'kept', 1) ON CONFLICT (origin, thread_key) DO UPDATE "
+        "SET item_count = cmap.intake_thread.item_count + 1",
+        (origin, key),
+    )
+    db.commit()
+
+
+def test_collect_disabled_queues_nothing(db: Any) -> None:
+    _roster(db, EMP_A, ["email"], backfilled=False)
+    assert not collect.maybe_queue_intake_collect(
+        _settings(brain_intake_collect_enabled=False)
+    )
+    assert not collect.maybe_queue_intake_collect(_settings(brain_intake_max_usd=None))
+    assert not collect.maybe_queue_intake_collect(_settings(brain_intake_max_usd=0.0))
+    n = db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'intake_collect'"
+    ).fetchone()[0]
+    assert n == 0
+
+
+def test_delta_and_backfill_do_not_starve_each_other(db: Any) -> None:
+    _roster(db, EMP_A, ["email"], backfilled=True)
+    _roster(db, EMP_B, ["email"], backfilled=False)
+    # A long backfill is running: the delta still queues.
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, state) VALUES ('intake_collect', "
+        "jsonb_build_object('mode', 'backfill', 'employee_id', %s::text), 'running')",
+        (EMP_B,),
+    )
+    db.commit()
+    assert collect.maybe_queue_intake_collect(_settings())
+    rows = db.execute(
+        "SELECT payload->>'mode', state FROM cmap.job WHERE kind = 'intake_collect' "
+        "ORDER BY payload->>'mode'"
+    ).fetchall()
+    assert ("delta", "queued") in rows
+    # A running delta never blocks a new employee's backfill either.
+    db.execute("TRUNCATE cmap.job")
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, state) VALUES "
+        "('intake_collect', '{\"mode\": \"delta\"}'::jsonb, 'running')"
+    )
+    db.commit()
+    assert collect.maybe_queue_intake_collect(_settings())
+    backfills = db.execute(
+        "SELECT payload->>'employee_id' FROM cmap.job WHERE kind = 'intake_collect' "
+        "AND payload->>'mode' = 'backfill' AND state = 'queued'"
+    ).fetchall()
+    assert backfills == [(EMP_B,)]
+    db.commit()
+
+
+def test_partial_partition_failure_does_not_advance_shared_watermark(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _roster(db, EMP_A, ["teams_chat"])
+    _roster(db, EMP_B, ["teams_chat"])
+    _cursor(db, "teams_chat", **{EMP_A: T0, EMP_B: T0})
+
+    def fetch(conn: Any, person: Any, since: datetime) -> PartitionResult:
+        assert since == T0 - timedelta(minutes=15)  # clock-skew overlap
+        if person.employee_id == EMP_B:
+            raise _http_error(503)
+        return PartitionResult(threads_written=1)
+
+    _fetchers(monkeypatch, teams_chat=fetch)
+    report = collect.run_collect(_settings())
+    st = _state(db, "teams_chat")
+    assert report["partitions_ok"] == 1 and report["partitions_failed"] == 1
+    assert datetime.fromisoformat(st["cursor"][EMP_A]) > T0
+    assert datetime.fromisoformat(st["cursor"][EMP_B]) == T0
+    assert (
+        st["watermark_at"] == T0
+    )  # the shared watermark waits for the failed partition
+    assert st["status"] == "degraded" and st["error"] == "HTTP 503"
+
+
+def test_auth_expired_pauses_without_advancing_watermark(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _roster(db, EMP_A, ["clickup"])
+    _cursor(db, "clickup", **{EMP_A: T0})
+    calls = _fetchers(monkeypatch, clickup=_http_error(401))
+    collect.run_collect(_settings())
+    st = _state(db, "clickup")
+    assert st["status"] == "auth_expired" and st["backoff_until"] is None
+    assert datetime.fromisoformat(st["cursor"][EMP_A]) == T0
+    assert "@" not in (st["error"] or "")
+    # No retry until Resume: the next run skips the origin and nothing is queued.
+    report = collect.run_collect(_settings())
+    assert calls["clickup"] == 1
+    assert report["skipped_origins"] == {"clickup": "auth_expired"}
+    assert not collect.maybe_queue_intake_collect(_settings())
+
+
+def test_one_auth_expired_origin_does_not_block_healthy_origins(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _roster(db, EMP_A, ["clickup", "teams_chat", "email"])
+    for origin in collect.ORIGINS:
+        _cursor(db, origin, **{EMP_A: T0})
+    _fetchers(monkeypatch, clickup=_http_error(403))
+    report = collect.run_collect(_settings())
+    assert report["partitions_ok"] == 2
+    assert _state(db, "clickup")["status"] == "auth_expired"
+    for origin in ("teams_chat", "email"):
+        st = _state(db, origin)
+        assert st["status"] == "healthy"
+        assert datetime.fromisoformat(st["cursor"][EMP_A]) > T0
+    assert collect.maybe_queue_intake_collect(_settings())
+
+
+def test_rate_limit_backoff_capped_at_30m(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert collect.backoff_seconds(0) == 300
+    assert all(collect.backoff_seconds(n) <= 1800 for n in range(0, 40))
+    _roster(db, EMP_A, ["email"])
+    _cursor(db, "email", **{EMP_A: T0})
+    db.execute(
+        "UPDATE cmap.connector_state SET consecutive_failures = 12 WHERE origin = 'email'"
+    )
+    db.commit()
+    _fetchers(monkeypatch, email=_http_error(429))
+    before = datetime.now(UTC)
+    collect.run_collect(_settings())
+    st = _state(db, "email")
+    assert st["status"] == "rate_limited"
+    assert st["backoff_until"] is not None
+    assert st["backoff_until"] - before <= timedelta(seconds=1800 + 5)
+    assert datetime.fromisoformat(st["cursor"][EMP_A]) == T0
+
+
+def test_clickup_deleted_task_tombstoned(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _roster(db, EMP_A, ["clickup"])
+    _cursor(db, "clickup", **{EMP_A: T0})
+    _item(db, "clickup", "gone:header", "gone", "task header", T0)
+    _item(db, "clickup", "gone:c1", "gone", "a comment", T0)
+    _item(db, "clickup", "kept:header", "kept", "other task", T0)
+    _item(db, "clickup", "quiet:header", "quiet", "unchanged task", T0)
+    probed: list[str] = []
+
+    def probe(task_id: str) -> bool:
+        probed.append(task_id)
+        return task_id == "gone"
+
+    monkeypatch.setattr(collect, "PROBES", {"clickup": probe})
+    # A failed pass never tombstones anything.
+    _fetchers(monkeypatch, clickup=_http_error(500))
+    collect.run_collect(_settings())
+    assert probed == []
+    db.execute(
+        "UPDATE cmap.connector_state SET status = 'healthy', backoff_until = NULL"
+    )
+    db.commit()
+    # A clean full pass probes only missing tasks and retracts only the 404/archived one.
+    _fetchers(monkeypatch, clickup=PartitionResult(seen={"kept"}))
+    report = collect.run_collect(_settings())
+    assert sorted(probed) == ["gone", "quiet"]
+    assert report["retracted"] == 2
+    rows = dict(
+        db.execute(
+            "SELECT external_id, retracted_at IS NOT NULL AND suppress_recollect "
+            "FROM cmap.intake_item"
+        ).fetchall()
+    )
+    assert rows == {
+        "gone:header": True,
+        "gone:c1": True,
+        "kept:header": False,
+        "quiet:header": False,
+    }
+
+
+def test_single_message_retraction_preserves_siblings_and_suppresses_recollect(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _roster(db, EMP_A, ["teams_chat"])
+    _cursor(db, "teams_chat", **{EMP_A: T0})
+    key = "chat1:m1"
+    _item(db, "teams_chat", "m1", key, "first secret plan", T0)
+    _item(db, "teams_chat", "m2", key, "second sibling note", T0 + timedelta(minutes=1))
+    outcome, _ = ingest.ingest_thread(db, "teams_chat", key, "t", None, T0)
+    db.commit()
+    assert outcome == "created"
+    first_source = db.execute(
+        "SELECT source_id::text FROM cmap.intake_thread WHERE thread_key = %s", (key,)
+    ).fetchone()[0]
+
+    _fetchers(monkeypatch, teams_chat=PartitionResult(deleted=["m1"]))
+    report = collect.run_collect(_settings())
+    assert report["retracted"] == 1
+    items = {
+        ext: (gone, suppressed)
+        for ext, gone, suppressed in db.execute(
+            "SELECT external_id, retracted_at IS NOT NULL, suppress_recollect "
+            "FROM cmap.intake_item"
+        ).fetchall()
+    }
+    assert items["m1"] == (True, True) and items["m2"] == (False, False)
+    retracted = db.execute(
+        "SELECT retracted_at IS NOT NULL FROM cmap.source WHERE id = %s",
+        (first_source,),
+    ).fetchone()[0]
+    assert retracted
+    reassembly = db.execute(
+        "SELECT payload FROM cmap.job WHERE kind = 'intake_ingest' AND state = 'queued'"
+    ).fetchone()[0]
+    assert reassembly == {"origin": "teams_chat", "thread_prefix": key}
+
+    # Re-collection (a retry, or Graph returning the message again) never restores it.
+    th = graph_chats.Thread(thread_key=key, title="t")
+    th.items.append(graph_chats.Item("m1", key, None, T0, "first secret plan", {}, "h"))
+    graph_chats.store(db, [th])
+    still = db.execute(
+        "SELECT retracted_at IS NOT NULL AND suppress_recollect FROM cmap.intake_item "
+        "WHERE external_id = 'm1'"
+    ).fetchone()[0]
+    assert still
+
+    # Clean re-assembly: a new version with only the surviving sibling.
+    outcome, _ = ingest.ingest_thread(db, "teams_chat", key, "t", first_source, T0)
+    db.commit()
+    assert outcome == "versioned"
+    new_path = db.execute(
+        "SELECT s.storage_path FROM cmap.intake_thread t JOIN cmap.source s "
+        "ON s.id = t.source_id WHERE t.thread_key = %s",
+        (key,),
+    ).fetchone()[0]
+    text = storage.download(new_path).decode()
+    assert "second sibling note" in text and "first secret plan" not in text
+
+
+def _seed_graph(db: Any) -> tuple[str, str]:
+    src = db.execute(
+        "INSERT INTO cmap.source (kind, title, original_filename, storage_path, sha256, "
+        "bytes, read_state) VALUES ('transcript', 's', 's.json', 'cmap/s.json', "
+        "md5(random()::text), 1, 'read') RETURNING id::text"
+    ).fetchone()[0]
+    vec = "[" + ",".join(["0.1"] * 1024) + "]"
+    chunk = db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count, embedding) "
+        "VALUES (%s, 0, '{}'::jsonb, 'retracted fact', 2, %s::vector) RETURNING id::text",
+        (src, vec),
+    ).fetchone()[0]
+    ent = db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name, description, mention_count, "
+        "source_count) VALUES ('Person', 'Forgotten', 'from the retracted message', 1, 1) "
+        "RETURNING id::text"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, "
+        "quote, entity_id) VALUES (%s, 'Person', 'Forgotten', 'forgotten', 'q', %s)",
+        (chunk, ent),
+    )
+    db.commit()
+    return src, ent
+
+
+def test_retraction_suppresses_derived_answers_before_and_after_rebuild(
+    db: Any,
+) -> None:
+    src, ent = _seed_graph(db)
+    assert ent in {n["id"] for n in _load_entities(db)}
+    edge = {
+        "from": ent,
+        "to": ent,
+        "source_refs": [{"source_id": src, "chunk_id": "c", "quote": "q"}],
+    }
+    assert drop_retracted_refs([edge]) == [edge]
+
+    retract_or_delete_source_data(db, [src])
+    db.commit()
+    # Before the rebuild: retrieval, the stale projected graph and entity text are suppressed.
+    assert (
+        db.execute(
+            "SELECT count(*) FROM cmap.chunk WHERE source_id = %s AND embedding IS NOT NULL",
+            (src,),
+        ).fetchone()[0]
+        == 0
+    )
+    assert drop_retracted_refs([edge]) == []
+    assert (
+        db.execute(
+            "SELECT description FROM cmap.entity WHERE id = %s", (ent,)
+        ).fetchone()[0]
+        is None
+    )
+    # The rebuild was queued in the same transaction.
+    payload = db.execute(
+        "SELECT payload FROM cmap.job WHERE kind = 'project' AND state = 'queued'"
+    ).fetchone()[0]
+    assert payload["retracted_source_ids"] == [src]
+    # After the rebuild: the projection's own inputs exclude the retracted source.
+    assert ent not in {n["id"] for n in _load_entities(db)}
+    assert all(e.get("source_id") != src for e in _load_edges(db))
+    db.commit()
+
+
+def test_stream_watermark_never_wipes_prior_history(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _roster(db, EMP_A, ["teams_chat", "email"])
+    for origin in ("teams_chat", "email"):
+        _cursor(db, origin, **{EMP_A: T0})
+    old = T0 - timedelta(days=30)
+    _item(db, "teams_chat", "old-chat", "c:old", "older history", old)
+    _item(db, "email", "old-mail", "conv-old", "older mail", old)
+    _fetchers(monkeypatch)  # nothing new; nothing reported deleted
+    report = collect.run_collect(_settings())
+    assert report["retracted"] == 0
+    n = db.execute(
+        "SELECT count(*) FROM cmap.intake_item WHERE retracted_at IS NULL"
+    ).fetchone()[0]
+    assert n == 2
+    db.commit()

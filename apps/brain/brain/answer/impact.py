@@ -58,7 +58,8 @@ def _named_subject(conn: Any, subject: str) -> tuple[str, str] | None:
         "FROM cmap.entity e LEFT JOIN cmap.entity_alias a ON a.entity_id = e.id "
         "WHERE e.entity_type = ANY(%s) AND EXISTS ("
         "SELECT 1 FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
-        "WHERE m.entity_id = e.id AND NOT EXISTS (SELECT 1 FROM cmap.source_version sv "
+        "JOIN cmap.source rs ON rs.id = c.source_id "
+        "WHERE m.entity_id = e.id AND rs.retracted_at IS NULL AND NOT EXISTS (SELECT 1 FROM cmap.source_version sv "
         "WHERE sv.supersedes_source_id = c.source_id AND sv.decided_at IS NOT NULL))",
         (list(TYPES),),
     ).fetchall()
@@ -85,7 +86,7 @@ def _live_quotes(conn: Any, refs: list[tuple[str, str]]) -> list[dict[str, Any]]
     rows = conn.execute(
         "SELECT c.id::text, c.source_id::text, s.title, c.locator, c.text "
         "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
-        "WHERE c.id = ANY(%s::uuid[]) AND NOT EXISTS (SELECT 1 FROM cmap.source_version sv "
+        "WHERE c.id = ANY(%s::uuid[]) AND s.retracted_at IS NULL AND NOT EXISTS (SELECT 1 FROM cmap.source_version sv "
         "WHERE sv.supersedes_source_id = c.source_id AND sv.decided_at IS NOT NULL)",
         (list({chunk_id for chunk_id, _ in refs}),),
     ).fetchall()

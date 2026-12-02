@@ -187,6 +187,8 @@ ON CONFLICT (origin, external_id) DO UPDATE SET
   raw = EXCLUDED.raw,
   content_hash = EXCLUDED.content_hash,
   collected_at = now()
+-- #768 1.2: a retracted item is never restored by re-collection.
+WHERE NOT cmap.intake_item.suppress_recollect
 """
 
 _UPSERT_THREAD = """

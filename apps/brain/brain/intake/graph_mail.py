@@ -74,6 +74,8 @@ class Stats:
     messages_kept: int = 0
     threads: int = 0
     tokens: int = 0
+    # #768 1.2: ids moved to Deleted Items / Junk Email; retracted by the caller.
+    deleted: list[str] = field(default_factory=list)
 
     def skip(self, reason: str) -> None:
         self.skipped[reason] = self.skipped.get(reason, 0) + 1
@@ -147,6 +149,7 @@ def mailbox_messages(
             for m in kept:
                 if str(m.get("parentFolderId") or "") in excluded_folders:
                     stats.skip("junk_or_deleted")
+                    stats.deleted.append(str(m.get("internetMessageId") or m["id"]))
                     continue
                 filtered.append(m)
             kept = filtered
@@ -195,6 +198,8 @@ ON CONFLICT (origin, external_id) DO UPDATE SET
   collected_at = now()
 -- A row blanked by the secret rule (step 1.4) is never written back.
 WHERE cmap.intake_item.drop_reason IS DISTINCT FROM 'secret'
+-- #768 1.2: a retracted item is never restored by re-collection.
+  AND NOT cmap.intake_item.suppress_recollect
 """
 
 _THREAD_SQL = """

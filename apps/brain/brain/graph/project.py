@@ -129,6 +129,7 @@ def _load_entities(conn: psycopg.Connection) -> list[dict[str, Any]]:
         "JOIN cmap.chunk ch ON ch.id = m.chunk_id "
         "JOIN cmap.source s ON s.id = ch.source_id "
         "WHERE m.entity_id = e.id AND s.map_eligible = true "
+        "AND s.retracted_at IS NULL "
         "AND ch.source_id NOT IN "
         "(SELECT supersedes_source_id FROM cmap.source_version "
         "WHERE decided_at IS NOT NULL))"
@@ -173,7 +174,7 @@ def _load_edges(
         "JOIN cmap.chunk ch ON ch.id = r.chunk_id "
         "JOIN cmap.source s ON s.id = ch.source_id "
         "WHERE fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
-        "AND s.map_eligible = true"
+        "AND s.map_eligible = true AND s.retracted_at IS NULL"
         # D2: superseded facts are excluded from projection weights (and so
         # from the map, reports and answers built on it). A fact that also
         # lives in a live source keeps status 'current' and stays.

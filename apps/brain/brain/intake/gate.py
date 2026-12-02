@@ -450,7 +450,7 @@ def _load_gate_candidates(
         item_rows = conn.execute(
             "SELECT author_ref, body_text, raw FROM cmap.intake_item "
             "WHERE origin = %s AND thread_key = %s "
-            "AND drop_reason IS NULL AND body_text <> '' "
+            "AND drop_reason IS NULL AND body_text <> '' AND retracted_at IS NULL "
             "ORDER BY sent_at NULLS LAST, id",
             (th_origin, th_key),
         ).fetchall()
@@ -725,6 +725,7 @@ def _load(conn: Any) -> list[dict[str, Any]]:
         "SELECT t.origin, t.thread_key, i.body_text FROM cmap.intake_thread t "
         "JOIN cmap.intake_item i ON i.origin = t.origin AND i.thread_key = t.thread_key "
         "WHERE t.verdict = 'pending' AND i.drop_reason IS NULL AND i.body_text <> '' "
+        "AND i.retracted_at IS NULL "
         "ORDER BY t.origin, t.thread_key, i.sent_at, i.id"
     ).fetchall()
     by: dict[tuple[str, str], dict[str, Any]] = {}
