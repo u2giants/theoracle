@@ -120,10 +120,12 @@ def build_journey(conn: Any | None = None) -> dict[str, Any]:
     for index, stage in enumerate(STAGES):
         rows = _stage_rows(conn, stage)
         sources: list[str] = []
+        seen_sources: set[str] = set()
         roles: dict[str, int] = {}
         for _fid, _title, _n, row_sources, row_roles in rows:
             for source_id in row_sources or []:
-                if source_id not in sources:
+                if source_id not in seen_sources:
+                    seen_sources.add(source_id)
                     sources.append(source_id)
             for role in row_roles or []:
                 roles[role] = roles.get(role, 0) + 1
