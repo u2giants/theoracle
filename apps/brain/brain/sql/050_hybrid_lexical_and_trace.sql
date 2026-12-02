@@ -38,3 +38,7 @@ CREATE TABLE IF NOT EXISTS cmap.answer_trace (
   latency_ms int NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS answer_trace_created_idx ON cmap.answer_trace (created_at DESC);
+-- Every source the trace names, so the shared forgetting helper
+-- (brain/intake/retract.py) can delete traces of a retracted source.
+ALTER TABLE cmap.answer_trace ADD COLUMN IF NOT EXISTS source_ids uuid[] NOT NULL DEFAULT '{}';
+CREATE INDEX IF NOT EXISTS answer_trace_source_ids_idx ON cmap.answer_trace USING gin (source_ids);
