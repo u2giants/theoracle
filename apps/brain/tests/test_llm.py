@@ -792,3 +792,16 @@ def test_has_provider_key_checks_resolved_provider() -> None:
     assert not llm.has_provider_key("", s)
     assert not llm.has_provider_key("qwen/qwen3.8-flash", Settings(openrouter_api_key="or-k"))
     assert not llm.has_provider_key("anthropic/claude-sonnet-5-5", Settings(straitly_api_key="sk"))
+
+
+def test_anthropic_drops_json_object_but_keeps_json_schema() -> None:
+    plain = llm.gate_payload_for_provider(
+        {"model": "m", "messages": [], "response_format": {"type": "json_object"}},
+        llm.ANTHROPIC_BASE_URL,
+    )
+    assert "response_format" not in plain
+    schema = {"type": "json_schema", "json_schema": {"name": "x", "schema": {}}}
+    kept = llm.gate_payload_for_provider(
+        {"model": "m", "messages": [], "response_format": schema}, llm.ANTHROPIC_BASE_URL
+    )
+    assert kept["response_format"] == schema

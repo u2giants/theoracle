@@ -232,6 +232,15 @@ def gate_payload_for_provider(payload: dict[str, Any], base_url: str) -> dict[st
     if base_url in (META_BASE_URL, ANTHROPIC_BASE_URL, GLM_BASE_URL):
         allowed = _META_ALLOWED_PARAMS
         normalized = payload
+        response_format = payload.get("response_format")
+        if (
+            base_url == ANTHROPIC_BASE_URL
+            and isinstance(response_format, dict)
+            and response_format.get("type") != "json_schema"
+        ):
+            # Anthropic's compatible endpoint accepts only json_schema; the
+            # prompt already asks for JSON and callers parse/repair it (#801).
+            normalized = {k: v for k, v in payload.items() if k != "response_format"}
     elif base_url == OPENAI_BASE_URL:
         allowed = _OPENAI_ALLOWED_PARAMS
         normalized = dict(payload)
