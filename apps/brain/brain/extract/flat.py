@@ -32,7 +32,11 @@ from brain.db import enqueue_job, get_pool, lock_entity_writes
 from brain.decisions import decision_model, decisions_available, post_decision
 from brain.embed import embed_texts, vector_literal
 from brain.extract.normalize import normalize_name
-from brain.extract.structured import extract_clickup_header, parse_clickup_header
+from brain.extract.structured import (
+    extract_clickup_header,
+    map_tabular_source,
+    parse_clickup_header,
+)
 from brain.llm import post_chat_with_rescue
 from brain.read.cleanup import drop_orphaned
 from brain.read.state import clear_chunk_failure, record_chunk_failure, with_retries
@@ -727,6 +731,10 @@ def handle_classify_extract(job: dict[str, Any]) -> None:
 
     if header is not None:
         _map_clickup_header(source_id, header[0], header[2])
+    with get_pool().connection() as conn:
+        tabular = map_tabular_source(conn, source_id)
+    if tabular["chunks"]:
+        logger.info("structured mapping source=%s: %s", source_id, tabular)
     _record_usage(job.get("id"), counters.usage)
     logger.info(
         "classify_extract source=%s chunks=%d mentions=%d failed=%d usage=%s",

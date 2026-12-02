@@ -66,3 +66,20 @@ def test_reread_actions_queue_once(
         ).fetchone()[0]
         == 2
     )
+
+
+STRUCTURED_ROUTES = [
+    ("get", "/structured-mappings"),
+    ("post", "/structured-mappings"),
+    ("delete", f"/structured-mappings/{uuid4()}"),
+]
+
+
+@pytest.mark.parametrize(("method", "path"), STRUCTURED_ROUTES)
+def test_structured_mapping_routes_are_admin_only(
+    method: str, path: str, client: Any, user_headers: dict[str, str]
+) -> None:
+    call = getattr(client, method)
+    assert call(path).status_code == 401
+    assert call(path, headers={"x-brain-token": "wrong"}).status_code == 401
+    assert call(path, headers=user_headers).status_code == 403
