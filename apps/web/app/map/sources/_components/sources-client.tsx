@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
+import { ProactiveFeed } from './proactive-feed';
 
 type VersionLink = {
   source_id: string;
@@ -287,6 +288,7 @@ export function SourcesClient({ isAdmin }: { isAdmin: boolean }) {
 
   return (
     <div className="space-y-6">
+      {isAdmin && <ProactiveFeed />}
       <Card>
         <CardHeader>
           <CardTitle>Upload documents and diagrams</CardTitle>

@@ -1,7 +1,7 @@
 ---
 summary: "Step 4.2 proof and precision gate for decision precedents in answers: single-function pilot, 50-record blind sample, >= 90% required before BRAIN_DECISIONS_IN_ANSWERS_ENABLED is turned on."
 kind: proof
-status: in-progress
+status: open
 read-when: deciding whether to turn on BRAIN_DECISIONS_IN_ANSWERS_ENABLED, or re-sampling decision extractor precision
 ---
 
