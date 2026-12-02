@@ -114,7 +114,8 @@ def _clean_cmap() -> None:
             "cmap.graph_version, cmap.eval_question, cmap.eval_run, cmap.model_seat, "
             "cmap.teams_intake, cmap.review_flag, cmap.correction, cmap.function, "
             "cmap.process_flow, cmap.contradiction, cmap.employee_flags, "
-            "cmap.correction_note, cmap.interview_conversation, cmap.colab_lease CASCADE"
+            "cmap.correction_note, cmap.interview_conversation, cmap.colab_lease, "
+            "cmap.authority_rule CASCADE"
         )
         conn.execute(
             "INSERT INTO cmap.worker_setting (id, draining, reason, updated_by) "

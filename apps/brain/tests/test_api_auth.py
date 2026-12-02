@@ -83,3 +83,23 @@ def test_structured_mapping_routes_are_admin_only(
     assert call(path).status_code == 401
     assert call(path, headers={"x-brain-token": "wrong"}).status_code == 401
     assert call(path, headers=user_headers).status_code == 403
+
+
+AUTHORITY_ROUTES = [
+    ("get", "/authority-rules"),
+    ("post", "/authority-rules"),
+    ("put", f"/authority-rules/{uuid4()}"),
+    ("delete", f"/authority-rules/{uuid4()}"),
+    ("patch", f"/flows/{uuid4()}/lifecycle"),
+]
+
+
+@pytest.mark.parametrize(("method", "path"), AUTHORITY_ROUTES)
+def test_authority_rule_routes_are_admin_only(
+    method: str, path: str, client: Any, user_headers: dict[str, str]
+) -> None:
+    """#768 Step 3.2: authority rules and flow lifecycle are admin-only."""
+    call = getattr(client, method)
+    assert call(path).status_code == 401
+    assert call(path, headers={"x-brain-token": "wrong"}).status_code == 401
+    assert call(path, headers=user_headers).status_code == 403

@@ -1,0 +1,221 @@
+"""#768 Step 3.2 gate: concept-level authority rules and flow lifecycle states.
+
+Synthetic data only.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from test_flat import _seed_text
+from test_project import _entity, _mention, _relation
+
+from brain.answer import answer as answer_mod
+from brain.graph import project as project_mod
+from brain.scoring import (
+    authority_multiplier,
+    effective_authority_multiplier,
+)
+
+
+def _rule(db: Any, scope_kind: str, scope_key: str, **fields: Any) -> None:
+    db.execute(
+        "INSERT INTO cmap.authority_rule (scope_kind, scope_key, authoritative_origin, "
+        "authoritative_system, authoritative_role, weight_multiplier, active) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+        (
+            scope_kind,
+            scope_key,
+            fields.get("origin"),
+            fields.get("system"),
+            fields.get("role"),
+            fields.get("multiplier", 4.0),
+            fields.get("active", True),
+        ),
+    )
+    db.commit()
+
+
+def test_effective_authority_multiplier_is_pure_and_bounded() -> None:
+    rule = {"authoritative_origin": "clickup", "weight_multiplier": 6.0}
+    weak = {"authoritative_role": "ideal_policy", "weight_multiplier": 2.0}
+    assert effective_authority_multiplier("standard", "email", None, [rule]) == 1.0
+    assert effective_authority_multiplier("standard", "ClickUp", None, [rule]) == 6.0
+    # Rules do not stack: the strongest satisfied rule applies.
+    assert (
+        effective_authority_multiplier(
+            "standard", "clickup", "ideal_policy", [rule, weak]
+        )
+        == 6.0
+    )
+    # On top of the 043 tier multiplier.
+    assert (
+        effective_authority_multiplier("authoritative", "clickup", None, [rule])
+        == authority_multiplier("authoritative") * 6.0
+    )
+    assert (
+        effective_authority_multiplier(
+            "standard", "clickup", None, [{**rule, "active": False}]
+        )
+        == 1.0
+    )
+
+
+def test_concept_authority_rule_boosts_designated_origin(db: Any) -> None:
+    """A concept rule trusting ClickUp boosts ClickUp evidence over email evidence."""
+    email_src = _seed_text(db, "The sample status is approved.", "auth-email")
+    clickup_src = _seed_text(db, "The sample status is pending.", "auth-clickup")
+    db.execute("UPDATE cmap.source SET origin = 'email' WHERE id = %s", (email_src,))
+    db.execute(
+        "UPDATE cmap.source SET origin = 'clickup' WHERE id = %s", (clickup_src,)
+    )
+    db.commit()
+    status = _entity(db, "Concept", "Sample status")
+    approved = _entity(db, "Artifact", "Approved")
+    pending = _entity(db, "Artifact", "Pending")
+    _relation(
+        db,
+        email_src,
+        _mention(db, email_src, "Concept", "sample status", status),
+        _mention(db, email_src, "Artifact", "approved", approved),
+        "APPLIES_TO",
+        "email says approved",
+    )
+    _relation(
+        db,
+        clickup_src,
+        _mention(db, clickup_src, "Concept", "sample status", status),
+        _mention(db, clickup_src, "Artifact", "pending", pending),
+        "APPLIES_TO",
+        "clickup says pending",
+    )
+
+    def scores() -> dict[str, float]:
+        return {
+            edge["descriptions"][0]: edge["score"]
+            for edge in project_mod._load_edges(db)
+        }
+
+    before = scores()
+    assert before["email says approved"] == before["clickup says pending"]
+    _rule(db, "concept", "Sample Status", system="clickup", multiplier=5.0)
+    after = scores()
+    assert after["clickup says pending"] == round(before["clickup says pending"] * 5, 4)
+    assert after["email says approved"] == before["email says approved"]
+    # Answer-side: the designated system's passages are ordered first.
+    chunks = [
+        {
+            "id": "a",
+            "origin": "email",
+            "source_role": None,
+            "authority_tier": "standard",
+        },
+        {
+            "id": "b",
+            "origin": "clickup",
+            "source_role": None,
+            "authority_tier": "standard",
+        },
+    ]
+    rules = [{"authoritative_system": "clickup", "weight_multiplier": 5.0}]
+    assert [c["id"] for c in answer_mod.order_by_authority_rules(chunks, rules)] == [
+        "b",
+        "a",
+    ]
+    assert [c["id"] for c in answer_mod.order_by_authority_rules(chunks, [])] == [
+        "a",
+        "b",
+    ]
+
+
+def test_deprecated_flow_excluded_unless_history_question(db: Any) -> None:
+    """Deprecated/superseded flows leave current answers; history keeps them, labelled."""
+    titles = {
+        "active": "Current intake",
+        "deprecated": "Old intake",
+        "superseded": "Replaced intake",
+        "provisional": "Draft intake",
+    }
+    for state, title in titles.items():
+        process = _entity(db, "Process", title)
+        db.execute(
+            "INSERT INTO cmap.process_flow (process_entity_id, title, sources, "
+            "lifecycle_state) VALUES (%s, %s, '{}', %s)",
+            (process, title, state),
+        )
+    db.commit()
+    current = "\n".join(answer_mod._flow_items(None))
+    assert "Current intake" in current and "Draft intake" in current
+    assert "Old intake" not in current and "Replaced intake" not in current
+    history = "\n".join(answer_mod._flow_items(None, include_history=True))
+    assert "[DEPRECATED FLOW] FLOW Old intake" in history
+    assert "[SUPERSEDED FLOW] FLOW Replaced intake" in history
+    assert answer_mod.is_history_question("How did intake used to work?")
+
+
+def test_authority_rule_crud_and_lifecycle_patch(
+    db: Any, client: Any, admin_headers: dict[str, str]
+) -> None:
+    body = {
+        "scope_kind": "entity_type",
+        "scope_key": "System",
+        "authoritative_origin": "document",
+        "weight_multiplier": 3.0,
+        "rationale": "synthetic",
+    }
+    created = client.post("/authority-rules", json=body, headers=admin_headers)
+    assert created.status_code == 200, created.text
+    rule_id = created.json()["id"]
+    assert (
+        client.post("/authority-rules", json=body, headers=admin_headers).status_code
+        == 409
+    )
+    bad = {**body, "scope_key": "Other", "authoritative_origin": None}
+    assert (
+        client.post("/authority-rules", json=bad, headers=admin_headers).status_code
+        == 400
+    )
+    too_big = {**body, "scope_key": "Other", "weight_multiplier": 50}
+    assert (
+        client.post("/authority-rules", json=too_big, headers=admin_headers).status_code
+        == 422
+    )
+    edited = client.put(
+        f"/authority-rules/{rule_id}",
+        json={**body, "weight_multiplier": 7.0},
+        headers=admin_headers,
+    )
+    assert edited.json()["weight_multiplier"] == 7.0
+    listed = client.get("/authority-rules", headers=admin_headers).json()["rules"]
+    assert [r["id"] for r in listed] == [rule_id]
+    assert client.delete(
+        f"/authority-rules/{rule_id}", headers=admin_headers
+    ).json() == {"deleted": rule_id}
+    assert (
+        client.delete(f"/authority-rules/{rule_id}", headers=admin_headers).status_code
+        == 404
+    )
+
+    process = _entity(db, "Process", "Flow to retire")
+    flow_id = str(
+        db.execute(
+            "INSERT INTO cmap.process_flow (process_entity_id, title, sources) "
+            "VALUES (%s, 'Flow to retire', '{}') RETURNING id",
+            (process,),
+        ).fetchone()[0]
+    )
+    db.commit()
+    patched = client.patch(
+        f"/flows/{flow_id}/lifecycle",
+        json={"lifecycle_state": "deprecated"},
+        headers=admin_headers,
+    )
+    assert patched.json() == {"id": flow_id, "lifecycle_state": "deprecated"}
+    assert (
+        client.patch(
+            f"/flows/{flow_id}/lifecycle",
+            json={"lifecycle_state": "gone"},
+            headers=admin_headers,
+        ).status_code
+        == 422
+    )

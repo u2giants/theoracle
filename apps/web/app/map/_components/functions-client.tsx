@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Button } from '@/components/ui/button';
+import { AuthorityRules } from './authority-rules';
 import { LoadState } from './bits';
 import { brainGet, brainPost } from './brain';
 
@@ -389,6 +390,7 @@ export function FunctionsClient({ isAdmin }: { isAdmin: boolean }) {
         </ul>
         {isAdmin && <AddFunctionForm onAdded={load} />}
       </section>
+      {isAdmin && <AuthorityRules />}
     </main>
   );
 }
