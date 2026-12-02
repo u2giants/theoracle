@@ -872,3 +872,45 @@ def test_worker_marks_background_jobs_but_not_live_replies(
     worker.run_handler({"kind": "process_pass"})
     worker.run_handler({"kind": "interview_reply"})
     assert seen == {"bg": True, "live": False}
+
+
+def test_background_anthropic_calls_use_message_batches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from brain import anthropic_batch
+
+    seen: list[dict[str, Any]] = []
+
+    def fake_run_one(body: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        seen.append(body)
+        return _body("batched")
+
+    sync_calls: list[str] = []
+    monkeypatch.setattr(anthropic_batch, "run_one", fake_run_one)
+    monkeypatch.setattr(
+        llm.httpx, "post", lambda url, **kw: (sync_calls.append(url), _Resp(_body("sync")))[1]
+    )
+    payload = {"model": "anthropic/claude-haiku-5.5", "messages": [{"role": "user", "content": "hi"}]}
+    kw = dict(settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t")
+    assert llm.message_content(llm.post_chat_with_rescue(payload, **kw)) == "sync"
+    with llm.background_pricing():
+        assert llm.message_content(llm.post_chat_with_rescue(payload, **kw)) == "batched"
+    assert len(seen) == 1 and len(sync_calls) == 1
+
+
+def test_anthropic_batch_failure_falls_back_to_normal_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from brain import anthropic_batch
+
+    def boom(body: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        raise anthropic_batch.AnthropicBatchError("down")
+
+    monkeypatch.setattr(anthropic_batch, "run_one", boom)
+    monkeypatch.setattr(llm.httpx, "post", lambda url, **kw: _Resp(_body("sync")))
+    with llm.background_pricing():
+        out = llm.post_chat_with_rescue(
+            {"model": "anthropic/claude-haiku-5.5", "messages": [{"role": "user", "content": "x"}]},
+            settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
+        )
+    assert llm.message_content(out) == "sync"

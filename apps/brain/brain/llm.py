@@ -41,6 +41,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from brain import anthropic_batch
 from brain.config import (
     Settings,
     anthropic_api_key,
@@ -629,6 +630,32 @@ def _post_chat_to(
     body = gate_payload_for_provider(body, base_url)
     if base_url == OPENAI_BASE_URL and is_background():
         body.setdefault("service_tier", _FLEX_TIER)
+    if (
+        base_url == ANTHROPIC_BASE_URL
+        and is_background()
+        and getattr(settings, "brain_anthropic_batch_enabled", True)
+    ):
+        started = time.monotonic()
+        try:
+            data = anthropic_batch.run_one(body, api_key=api_key, timeout=max(timeout, 60.0))
+        except (httpx.HTTPError, anthropic_batch.AnthropicBatchError, ValueError) as exc:
+            logger.warning(
+                "%s: Anthropic batch failed; falling back to a normal call: %s",
+                label,
+                str(exc)[:200],
+            )
+        else:
+            log_openrouter_call(
+                model=model,
+                caller=f"{label} (batch)",
+                started=started,
+                data=data,
+                error_class=None if message_content(data) else "empty",
+                base_url=base_url,
+                task_scopes=task_scopes,
+            )
+            if message_content(data):
+                return data
     request_url = f"{base_url}/chat/completions"
     for attempt in range(2):
         started = time.monotonic()
