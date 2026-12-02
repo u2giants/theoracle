@@ -144,14 +144,20 @@ def test_decision_lifecycle_patch_is_admin_only(
 
 @pytest.mark.parametrize(
     ("method", "path"),
-    [("get", "/proactive/runs"), ("put", "/proactive/jobs/doctor_remediate")],
+    [
+        ("get", "/proactive/runs"),
+        ("put", "/proactive/jobs/doctor_remediate"),
+        ("get", "/learnings"),
+        ("patch", f"/learnings/{uuid4()}"),
+    ],
 )
 def test_proactive_routes_are_admin_only(
     method: str, path: str, client: Any, user_headers: dict[str, str]
 ) -> None:
     """#768 Step 8.1: the admin feed and job switches are admin-only."""
     call = getattr(client, method)
-    kwargs = {"json": {"enabled": False}} if method == "put" else {}
+    bodies = {"put": {"enabled": False}, "patch": {"status": "rejected"}}
+    kwargs = {"json": bodies[method]} if method in bodies else {}
     assert call(path, **kwargs).status_code == 401
     assert call(path, headers={"x-brain-token": "wrong"}, **kwargs).status_code == 401
     assert call(path, headers=user_headers, **kwargs).status_code == 403

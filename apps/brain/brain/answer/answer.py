@@ -90,6 +90,7 @@ from brain.function_assign import (
 from brain.graph.communities import EDGE_KIND_WEIGHTS, _tokens, edge_rank
 from brain.graph.project import connect as connect_graph
 from brain.graph.version import current_graph_version
+from brain.learnings import apply_learning_tiebreaker
 from brain.llm import post_chat_with_rescue
 from brain.scoring import (
     effective_authority_multiplier,
@@ -1473,7 +1474,9 @@ def _select_chunks(
         strategies.extend(name for name in fired if name not in strategies)
     if not question:
         return order_by_authority_rules(vector_hits, matching_rules)
-    return _fuse(vector_hits, lexical_hits, matching_rules)
+    fused = _fuse(vector_hits, lexical_hits, matching_rules)
+    # #768 Step 8.2: bounded usage-learning tie-breaker (no-op while off).
+    return apply_learning_tiebreaker(question, fused)
 
 
 def _matching_rules(conn: Any, function_ids: list[str] | None) -> list[dict[str, Any]]:
