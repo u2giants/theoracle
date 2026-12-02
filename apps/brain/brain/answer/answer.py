@@ -61,6 +61,7 @@ from typing import Any
 
 import httpx
 
+from brain.answer import lexical
 from brain.answer.impact import scenario_subject, trace_impact
 from brain.answer.lenses import apply_prior, lens_block, lens_keys
 from brain.authority import load_active_rules, rules_for
@@ -89,7 +90,11 @@ from brain.graph.communities import EDGE_KIND_WEIGHTS, _tokens, edge_rank
 from brain.graph.project import connect as connect_graph
 from brain.graph.version import current_graph_version
 from brain.llm import post_chat_with_rescue
-from brain.scoring import effective_authority_multiplier, format_source_tag
+from brain.scoring import (
+    effective_authority_multiplier,
+    format_source_tag,
+    source_weight,
+)
 from brain.seats import stage_model
 from brain.text_util import fold_key, sentence_slices
 from brain.versions import superseded_source_ids
@@ -863,8 +868,9 @@ def _select_entities(
     vector: list[float],
     include_history: bool = False,
     universe_ids: list[str] | None = None,
+    strategies: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Top-8 entities by embedding cosine above the floor, plus alias matches.
+    """Top-8 entities by embedding cosine above the floor, plus lexical and alias matches.
 
     C4: candidates are limited to ``universe_ids`` (the routed functions'
     entities plus their one-hop hand-off neighbours) when given; a candidate
@@ -905,6 +911,33 @@ def _select_entities(
             "ORDER BY e.embedding <=> %s::vector LIMIT %s",
             params,
         ).fetchall()
+        # #768 5.1: lexical arm on entity names/descriptions ('simple' config,
+        # so codes and CJK names match exactly); no cosine floor.
+        lexical_rows: list[Any] = []
+        entity_query = lexical.entity_query_sql(question)
+        if entity_query is not None:
+            lex_params: list[Any] = list(entity_query[1])
+            if universe_ids is not None:
+                lex_params.append(universe_ids)
+            lex_params.append(TOP_ENTITIES)
+            try:
+                lexical_rows = conn.execute(
+                    "SELECT e.id::text, e.entity_type, e.canonical_name, e.description, "
+                    "e.mention_count, e.source_count "
+                    "FROM cmap.entity e CROSS JOIN (SELECT "
+                    + entity_query[0]
+                    + " AS query) q WHERE e.fts_simple @@ q.query "
+                    "AND ts_rank_cd(e.fts_simple, q.query) > 0"
+                    + live
+                    + scope
+                    + " ORDER BY ts_rank_cd(e.fts_simple, q.query) DESC, e.id LIMIT %s",
+                    lex_params,
+                ).fetchall()
+            except Exception:  # noqa: BLE001 — lexical is additive, never fatal
+                conn.rollback()
+                logger.warning("entity lexical arm failed; continuing with vector only")
+        if strategies is not None and lexical_rows:
+            strategies.append("entity_lexical")
         alias_sql = (
             "SELECT DISTINCT e.id::text, e.entity_type, e.canonical_name, "
             "e.description, e.mention_count, e.source_count, a.normalized_name "
@@ -919,7 +952,9 @@ def _select_entities(
             alias_params.append(universe_ids)
         alias_rows = conn.execute(alias_sql, alias_params).fetchall()
     seen: dict[str, dict[str, Any]] = {}
-    for row in list(rows):
+    for row in list(rows) + list(lexical_rows):
+        if str(row[0]) in seen:
+            continue
         entity_id = str(row[0])
         seen[entity_id] = {
             "id": entity_id,
@@ -1196,136 +1231,400 @@ def drop_retracted_refs(edges: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return kept
 
 
+OPERATIONAL_PREFIX = "[OPERATIONAL RECORD — NOT PROCESS RULE]"
+OPERATIONAL_CAP = 5
+THREAD_ORIGINS = frozenset({"clickup", "teams_chat", "email"})
+EXPAND_TOP_HITS = 5
+EVIDENCE_RESERVE_SHARE = 0.35
+NEIGHBOR_SHARE_OF_RESERVE = 0.25
+
+_CHUNK_COLUMNS = (
+    "SELECT c.id::text, c.source_id::text, s.title, c.locator, c.text, "
+    "{superseded} AS is_superseded, "
+    "s.source_role, s.authority_tier, s.effective_date, "
+    "s.ingest_tier, s.origin, s.kind, c.ordinal "
+    "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
+)
+
+
+def _chunk_row(row: Any) -> dict[str, Any]:
+    """One chunk row (``_CHUNK_COLUMNS`` order) as the retrieval dict."""
+    rag_only = str(row[9] or "full") == "rag_only"
+    return {
+        "id": str(row[0]),
+        "source_id": str(row[1]),
+        "title": str(row[2]),
+        "locator": row[3],
+        "text": str(row[4]),
+        "superseded": bool(row[5]),
+        "source_role": str(row[6]) if row[6] else "observed_practice",
+        "authority_tier": str(row[7]) if row[7] else "standard",
+        "effective_date": row[8],
+        "rag_only": rag_only,
+        "origin": str(row[10]) if row[10] else None,
+        "kind": str(row[11]) if row[11] else None,
+        "ordinal": int(row[12]) if row[12] is not None else None,
+    }
+
+
+def _retrieval_filters(
+    include_history: bool, function_ids: list[str] | None
+) -> tuple[str, str, list[Any]]:
+    """Shared SQL pieces: superseded flag, WHERE filters and their params.
+
+    Every arm keeps the same C4 function scope (weight ≥ the floor), the D2
+    supersession rule and the #768 1.2 retraction rule.
+    """
+    superseded_sql = (
+        "c.source_id IN (SELECT supersedes_source_id FROM cmap.source_version "
+        "WHERE decided_at IS NOT NULL)"
+    )
+    where = " AND s.retracted_at IS NULL"
+    if not include_history:
+        where += f" AND NOT ({superseded_sql})"
+    params: list[Any] = []
+    if function_ids is not None:
+        where += (
+            " AND EXISTS (SELECT 1 FROM cmap.chunk_function cf "
+            "WHERE cf.chunk_id = c.id AND cf.function_id = ANY(%s::uuid[]) "
+            "AND cf.weight >= %s)"
+        )
+        params = [function_ids, FUNCTION_WEIGHT_FLOOR]
+    return superseded_sql, where, params
+
+
+def _lexical_arms(
+    conn: Any,
+    question: str,
+    superseded_sql: str,
+    where: str,
+    params: list[Any],
+    extra_where: str = "",
+    limit: int = lexical.LEXICAL_TOP_N,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Ranked lexical hits: OR-query on ``fts_en`` and codes/CJK on ``fts_simple``.
+
+    Returns hits in fused lexical order (best rank across the two arms) and
+    the names of the arms that matched anything. Only rows with
+    ``ts_rank_cd > 0`` are verified lexical hits.
+    """
+    columns = _CHUNK_COLUMNS.format(superseded=superseded_sql)
+    select_rest = columns.removeprefix("SELECT ")
+    ranks: dict[str, int] = {}
+    rows_by_id: dict[str, dict[str, Any]] = {}
+    fired: list[str] = []
+    arms: list[tuple[str, str, str, list[Any]]] = []
+    english = lexical.english_query(question)
+    if english:
+        arms.append(("lexical_en", "c.fts_en", "to_tsquery('english', %s)", [english]))
+    simple = lexical.simple_query_sql(question)
+    if simple is not None:
+        arms.append(("lexical_simple", "c.fts_simple", simple[0], simple[1]))
+    for name, column, query_sql, query_params in arms:
+        rank_sql = f"ts_rank_cd({column}, q.query)"
+        sql = (
+            f"SELECT {rank_sql} AS lex_rank, {select_rest}"
+            f"CROSS JOIN (SELECT {query_sql} AS query) q "
+            f"WHERE {column} @@ q.query AND {rank_sql} > 0"
+            + where
+            + extra_where
+            + " ORDER BY lex_rank DESC, c.id LIMIT %s"
+        )
+        try:
+            found = conn.execute(sql, query_params + params + [limit]).fetchall()
+        except Exception:  # noqa: BLE001 — a malformed tsquery must not fail an answer
+            conn.rollback()
+            logger.warning("lexical arm %s failed; continuing with vector only", name)
+            continue
+        if found:
+            fired.append(name)
+        for position, row in enumerate(found, start=1):
+            item = _chunk_row(row[1:])
+            item["lexical_rank"] = float(row[0])
+            chunk_id = item["id"]
+            if chunk_id not in ranks or position < ranks[chunk_id]:
+                ranks[chunk_id] = position
+            rows_by_id.setdefault(chunk_id, item)
+    ordered = sorted(
+        rows_by_id.values(), key=lambda item: (ranks[item["id"]], item["id"])
+    )
+    return ordered, fired
+
+
+def _fuse(
+    vector_hits: list[dict[str, Any]],
+    lexical_hits: list[dict[str, Any]],
+    matching_rules: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Reciprocal Rank Fusion scaled by ``scoring.source_weight``.
+
+    ``rrf = 1/(60 + rank_vec) + 1/(60 + rank_lex)``; a chunk found only by a
+    verified lexical hit survives even below the cosine floor. Operational
+    (``rag_only``) records always rank after process sources so they never
+    override an authoritative rule. Ties break on chunk id (deterministic).
+    """
+    vec_rank = {item["id"]: index for index, item in enumerate(vector_hits, start=1)}
+    lex_rank = {item["id"]: index for index, item in enumerate(lexical_hits, start=1)}
+    merged: dict[str, dict[str, Any]] = {}
+    for item in vector_hits + lexical_hits:
+        merged.setdefault(item["id"], item)
+    for chunk_id, item in merged.items():
+        arms = []
+        if chunk_id in vec_rank:
+            arms.append("vector")
+        if chunk_id in lex_rank:
+            arms.append("lexical")
+        item["arms"] = arms
+        # Step 3.2: an active authority rule the source satisfies multiplies
+        # the score (rules never stack; the strongest applies).
+        rule_boost = effective_authority_multiplier(
+            item.get("authority_tier"),
+            item.get("origin"),
+            item.get("source_role"),
+            matching_rules,
+        ) / effective_authority_multiplier(item.get("authority_tier"), None, None, None)
+        item["score"] = (
+            lexical.rrf([vec_rank.get(chunk_id), lex_rank.get(chunk_id)])
+            * source_weight(item.get("authority_tier"), item.get("effective_date"))
+            * rule_boost
+        )
+    return sorted(
+        merged.values(),
+        key=lambda item: (bool(item.get("rag_only")), -item["score"], item["id"]),
+    )
+
+
 def _select_chunks(
     vector: list[float],
     source_ids: list[str],
     include_history: bool = False,
     function_ids: list[str] | None = None,
+    question: str | None = None,
+    strategies: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Top chunks from the edge sources, plus the open-corpus top.
+    """Hybrid lexical + vector chunk retrieval, fused by RRF (#768 Step 5.1).
 
-    C4: both queries are restricted to chunks assigned to the routed
-    functions at weight ≥ the floor when ``function_ids`` is given, and every
-    candidate must clear ``SIMILARITY_FLOOR`` — the nearest of nothing is
-    never used. D2: chunks of superseded sources are excluded unless
-    ``include_history``; every returned chunk is flagged ``superseded`` so the
-    caller can label it.
+    Vector arm (unchanged): authoritative top, the edge sources' top and the
+    open-corpus top, each above ``SIMILARITY_FLOOR``. Lexical arm (when a
+    ``question`` is given): OR-combined English words on ``fts_en`` and codes /
+    CJK on ``fts_simple``, no cosine floor. C4: every arm is restricted to the
+    routed functions at weight ≥ the floor. D2: superseded sources are left
+    out unless ``include_history``; every chunk is flagged ``superseded``.
+    Retracted sources never appear. Fired arm names are appended to
+    ``strategies`` when given.
     """
-    selected: list[dict[str, Any]] = []
+    vector_hits: list[dict[str, Any]] = []
     seen: set[str] = set()
+    superseded_sql, where, function_params = _retrieval_filters(
+        include_history, function_ids
+    )
+    columns = _CHUNK_COLUMNS.format(superseded=superseded_sql)
+    floor_sql = " AND 1 - (c.embedding <=> %s::vector) >= %s"
+    tail = " ORDER BY c.embedding <=> %s::vector LIMIT %s"
+    vec = vector_literal(vector)
+    queries: list[tuple[str, list[Any]]] = [
+        (
+            columns
+            + "WHERE c.embedding IS NOT NULL AND s.authority_tier = 'authoritative'"
+            + where
+            + floor_sql
+            + tail,
+            function_params + [vec, SIMILARITY_FLOOR, vec, 10],
+        )
+    ]
+    if source_ids:
+        queries.append(
+            (
+                columns
+                + "WHERE c.embedding IS NOT NULL AND c.source_id = ANY(%s::uuid[])"
+                + where
+                + floor_sql
+                + tail,
+                [source_ids]
+                + function_params
+                + [vec, SIMILARITY_FLOOR, vec, CHUNKS_RESTRICTED],
+            )
+        )
+    queries.append(
+        (
+            columns + "WHERE c.embedding IS NOT NULL" + where + floor_sql + tail,
+            function_params + [vec, SIMILARITY_FLOOR, vec, CHUNKS_UNRESTRICTED],
+        )
+    )
+    with get_pool().connection() as conn:
+        for sql, params in queries:
+            for row in conn.execute(sql, params).fetchall():
+                item = _chunk_row(row)
+                if item["id"] in seen:
+                    continue
+                seen.add(item["id"])
+                vector_hits.append(item)
+        lexical_hits: list[dict[str, Any]] = []
+        fired: list[str] = []
+        if question:
+            lexical_hits, fired = _lexical_arms(
+                conn, question, superseded_sql, where, function_params
+            )
+        matching_rules = _matching_rules(conn, function_ids)
+    if strategies is not None:
+        if vector_hits:
+            strategies.append("vector")
+        strategies.extend(name for name in fired if name not in strategies)
+    if not question:
+        return order_by_authority_rules(vector_hits, matching_rules)
+    return _fuse(vector_hits, lexical_hits, matching_rules)
+
+
+def _matching_rules(conn: Any, function_ids: list[str] | None) -> list[dict[str, Any]]:
+    """Active Step 3.2 authority rules that apply to the routed functions."""
+    rules = load_active_rules(conn)
+    if not rules or not function_ids:
+        return []
+    keys = {
+        str(r[0])
+        for r in conn.execute(
+            "SELECT key FROM cmap.function WHERE id = ANY(%s::uuid[])",
+            (function_ids,),
+        ).fetchall()
+    }
+    return rules_for(rules, function_keys=keys)
+
+
+def _is_operational_lookup(question: str, full_chunks: int) -> bool:
+    """True when the question names an exact code/SKU/PO/date, or < 2 process chunks survived."""
+    return lexical.has_code_or_date(question) or full_chunks < 2
+
+
+def _select_operational(
+    question: str,
+    vector: list[float],
+    function_ids: list[str] | None,
+    include_history: bool,
+    exclude_ids: set[str],
+) -> list[dict[str, Any]]:
+    """Targeted ``rag_only`` lookup: at most ``OPERATIONAL_CAP`` operational records.
+
+    One bounded lexical + vector query over non-retracted ``rag_only`` chunks
+    in the routed function scope. The records are prefixed
+    ``OPERATIONAL_PREFIX`` by the caller so they can be cited as execution
+    records but never read as a process rule (and never reach FalkorDB:
+    retrieval writes nothing).
+    """
+    superseded_sql, where, function_params = _retrieval_filters(
+        include_history, function_ids
+    )
+    tier = " AND s.ingest_tier = 'rag_only'"
+    columns = _CHUNK_COLUMNS.format(superseded=superseded_sql)
+    vec = vector_literal(vector)
+    with get_pool().connection() as conn:
+        rows = conn.execute(
+            columns
+            + "WHERE c.embedding IS NOT NULL"
+            + where
+            + tier
+            + " AND 1 - (c.embedding <=> %s::vector) >= %s"
+            + " ORDER BY c.embedding <=> %s::vector LIMIT %s",
+            function_params + [vec, SIMILARITY_FLOOR, vec, OPERATIONAL_CAP],
+        ).fetchall()
+        vector_hits = [_chunk_row(row) for row in rows]
+        lexical_hits, _ = _lexical_arms(
+            conn,
+            question,
+            superseded_sql,
+            where,
+            function_params,
+            extra_where=tier,
+            limit=OPERATIONAL_CAP,
+        )
+    fused = [
+        item
+        for item in _fuse(vector_hits, lexical_hits)
+        if item["id"] not in exclude_ids
+    ]
+    for item in fused:
+        item["operational"] = True
+    return fused[:OPERATIONAL_CAP]
+
+
+def _cap_operational(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep at most ``OPERATIONAL_CAP`` ``rag_only`` records, in rank order."""
+    kept: list[dict[str, Any]] = []
+    operational = 0
+    for chunk in chunks:
+        if chunk.get("rag_only"):
+            if operational >= OPERATIONAL_CAP:
+                continue
+            operational += 1
+        kept.append(chunk)
+    return kept
+
+
+def _is_thread_source(chunk: dict[str, Any]) -> bool:
+    """Sequential thread sources: ClickUp, Teams chat, email and transcripts."""
+    return chunk.get("origin") in THREAD_ORIGINS or chunk.get("kind") == "transcript"
+
+
+def _expand_parent_threads(
+    chunks: list[dict[str, Any]], conn: Any, reserve_tokens: int
+) -> list[dict[str, Any]]:
+    """Small-to-big: the ``ordinal ± 1`` siblings of top thread hits.
+
+    Charged against the direct-evidence reserve: neighbours together cost at
+    most ``NEIGHBOR_SHARE_OF_RESERVE`` of ``reserve_tokens``, and they are
+    placed after every direct hit, so they can never evict one. Each
+    neighbour keeps its own chunk id and source id (provenance) and the
+    ``rag_only`` tag of its source; retracted sources never expand.
+    """
+    budget = int(reserve_tokens * NEIGHBOR_SHARE_OF_RESERVE)
+    if budget <= 0:
+        return []
+    have = {chunk["id"] for chunk in chunks}
+    wanted: list[tuple[str, int, str]] = []
+    for chunk in chunks[:EXPAND_TOP_HITS]:
+        if not _is_thread_source(chunk) or chunk.get("ordinal") is None:
+            continue
+        for ordinal in (chunk["ordinal"] - 1, chunk["ordinal"] + 1):
+            if ordinal >= 0:
+                wanted.append((chunk["source_id"], ordinal, chunk["id"]))
+    if not wanted:
+        return []
     superseded_sql = (
         "c.source_id IN (SELECT supersedes_source_id FROM cmap.source_version "
         "WHERE decided_at IS NOT NULL)"
     )
-    history_filter = "" if include_history else f" AND NOT ({superseded_sql})"
-    function_filter = ""
-    function_params: list[Any] = []
-    if function_ids is not None:
-        function_filter = (
-            " AND EXISTS (SELECT 1 FROM cmap.chunk_function cf "
-            "WHERE cf.chunk_id = c.id AND cf.function_id = ANY(%s::uuid[]) "
-            "AND cf.weight >= %s)"
-        )
-        function_params = [function_ids, FUNCTION_WEIGHT_FLOOR]
-    floor_sql = " AND 1 - (c.embedding <=> %s::vector) >= %s"
-    with get_pool().connection() as conn:
-        queries: list[tuple[str, list[Any]]] = [
-            (
-                "SELECT c.id::text, c.source_id::text, s.title, c.locator, c.text, "
-                f"{superseded_sql} AS is_superseded, "
-                "s.source_role, s.authority_tier, s.effective_date, s.origin "
-                "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
-                "WHERE c.embedding IS NOT NULL AND s.retracted_at IS NULL "
-                "AND s.authority_tier = 'authoritative'"
-                + history_filter
-                + function_filter
-                + floor_sql
-                + " ORDER BY c.embedding <=> %s::vector LIMIT %s",
-                function_params
-                + [
-                    vector_literal(vector),
-                    SIMILARITY_FLOOR,
-                    vector_literal(vector),
-                    10,
-                ],
-            )
-        ]
-        if source_ids:
-            queries.append(
-                (
-                    "SELECT c.id::text, c.source_id::text, s.title, c.locator, c.text, "
-                    f"{superseded_sql} AS is_superseded, "
-                    "s.source_role, s.authority_tier, s.effective_date, s.origin "
-                    "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
-                    "WHERE c.embedding IS NOT NULL AND s.retracted_at IS NULL "
-                    "AND c.source_id = ANY(%s::uuid[])"
-                    + history_filter
-                    + function_filter
-                    + floor_sql
-                    + " ORDER BY c.embedding <=> %s::vector LIMIT %s",
-                    [source_ids]
-                    + function_params
-                    + [
-                        vector_literal(vector),
-                        SIMILARITY_FLOOR,
-                        vector_literal(vector),
-                        CHUNKS_RESTRICTED,
-                    ],
-                )
-            )
-        queries.append(
-            (
-                "SELECT c.id::text, c.source_id::text, s.title, c.locator, c.text, "
-                f"{superseded_sql} AS is_superseded, "
-                "s.source_role, s.authority_tier, s.effective_date, s.origin "
-                "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
-                "WHERE c.embedding IS NOT NULL AND s.retracted_at IS NULL"
-                + history_filter
-                + function_filter
-                + floor_sql
-                + " ORDER BY c.embedding <=> %s::vector LIMIT %s",
-                function_params
-                + [
-                    vector_literal(vector),
-                    SIMILARITY_FLOOR,
-                    vector_literal(vector),
-                    CHUNKS_UNRESTRICTED,
-                ],
-            )
-        )
-        for sql, params in queries:
-            for row in conn.execute(sql, params).fetchall():
-                chunk_id = str(row[0])
-                if chunk_id in seen:
-                    continue
-                seen.add(chunk_id)
-                selected.append(
-                    {
-                        "id": chunk_id,
-                        "source_id": str(row[1]),
-                        "title": str(row[2]),
-                        "locator": row[3],
-                        "text": str(row[4]),
-                        "superseded": bool(row[5]),
-                        "source_role": str(row[6]) if row[6] else "observed_practice",
-                        "authority_tier": str(row[7]) if row[7] else "standard",
-                        "effective_date": row[8],
-                        "origin": row[9],
-                    }
-                )
-        rules = load_active_rules(conn)
-        if rules and function_ids:
-            keys = {
-                str(r[0])
-                for r in conn.execute(
-                    "SELECT key FROM cmap.function WHERE id = ANY(%s::uuid[])",
-                    (function_ids,),
-                ).fetchall()
-            }
-            selected = order_by_authority_rules(
-                selected, rules_for(rules, function_keys=keys)
-            )
-    return selected
+    columns = _CHUNK_COLUMNS.format(superseded=superseded_sql)
+    out: list[dict[str, Any]] = []
+    used = 0
+    for source_id, ordinal, parent_id in wanted:
+        row = conn.execute(
+            columns
+            + "WHERE c.source_id = %s AND c.ordinal = %s AND s.retracted_at IS NULL",
+            (source_id, ordinal),
+        ).fetchone()
+        if row is None:
+            continue
+        item = _chunk_row(row)
+        if item["id"] in have:
+            continue
+        cost = _tokens(item["text"]) + 3
+        if used + cost > budget:
+            continue
+        used += cost
+        have.add(item["id"])
+        item["neighbor_of"] = parent_id
+        out.append(item)
+    return out
+
+
+def _passage_text(chunk: dict[str, Any]) -> str:
+    """One passage as shown to the model: source tag, labels, verbatim text."""
+    operational = f"{OPERATIONAL_PREFIX} " if chunk.get("rag_only") else ""
+    return (
+        f"{operational}"
+        f"{format_source_tag(chunk.get('source_role'), chunk.get('authority_tier'), chunk.get('effective_date'))} "
+        f"{_HISTORY_PREFIX if chunk.get('superseded') else ''}"
+        f"{chunk['text']}"
+    )
 
 
 def order_by_authority_rules(
@@ -1806,7 +2105,10 @@ def _local_answer(
         universe_ids = (
             None if function_ids is None else _function_entity_ids(conn, function_ids)
         )
-    entities = _select_entities(question, vector, include_history, universe_ids)
+    strategies: list[str] = []
+    entities = _select_entities(
+        question, vector, include_history, universe_ids, strategies
+    )
     nodes, edges = _graph_context(entities, settings, vector, universe_ids)
     edge_sources = sorted(
         {
@@ -1816,16 +2118,30 @@ def _local_answer(
             if ref["source_id"]
         }
     )
-    chunks = _select_chunks(vector, edge_sources, include_history, function_ids)
-    quotes = _quotes_for(chunks, include_history)
-    texts = [
-        (
-            f"{format_source_tag(chunk.get('source_role'), chunk.get('authority_tier'), chunk.get('effective_date'))} "
-            f"{_HISTORY_PREFIX if chunk.get('superseded') else ''}"
-            f"{chunk['text']}"
+    chunks = _select_chunks(
+        vector, edge_sources, include_history, function_ids, question, strategies
+    )
+    # #768 5.1: targeted operational lookup — exact code/date, or too little
+    # process evidence. Capped, tagged, ranked after every process chunk.
+    full_count = sum(1 for chunk in chunks if not chunk.get("rag_only"))
+    if _is_operational_lookup(question, full_count):
+        operational = _select_operational(
+            question, vector, function_ids, include_history, {c["id"] for c in chunks}
         )
-        for chunk in chunks
-    ]
+        if operational:
+            strategies.append("rag_only_lookup")
+            chunks = chunks + operational
+    chunks = _cap_operational(chunks)
+    ceiling = settings.brain_answer_context_tokens
+    with get_pool().connection() as conn:
+        neighbours = _expand_parent_threads(
+            chunks, conn, int(ceiling * EVIDENCE_RESERVE_SHARE)
+        )
+    if neighbours:
+        strategies.append("parent_thread_expansion")
+        chunks = chunks + neighbours
+    quotes = _quotes_for(chunks, include_history)
+    texts = [_passage_text(chunk) for chunk in chunks]
     graph_block = _render_graph(nodes, edges)
     with get_pool().connection() as conn:
         disagreements = disagreement_lines(conn, [node["id"] for node in nodes])
@@ -1847,7 +2163,6 @@ def _local_answer(
     decision_lines, decision_rows = _select_decisions(
         vector, function_ids, include_history, settings
     )
-    ceiling = settings.brain_answer_context_tokens
     # Priority (plan C4 step 4): function report → company report (hybrid
     # only) → ordered flow → relations → quotes → passages. Reserve 35% of the
     # context budget for direct quotes and passages when evidence exists.
@@ -1855,7 +2170,7 @@ def _local_answer(
     evidence_reserve_cap = (
         (
             {"function_reports", "company", "flow", "decisions", "graph"},
-            int(ceiling * 0.65),
+            int(ceiling * (1 - EVIDENCE_RESERVE_SHARE)),
         )
         if (quote_items or texts)
         else None
@@ -1893,7 +2208,8 @@ def _local_answer(
         )
     template = LOCAL_PROMPT_PATH.read_text(encoding="utf-8")
     prompt = (
-        (lens_block(_LENS.get()) + template).replace("{{framing}}", framing_block(question))
+        (lens_block(_LENS.get()) + template)
+        .replace("{{framing}}", framing_block(question))
         .replace("{{history}}", _render_history(history))
         .replace("{{question}}", question)
         .replace("{{function_reports}}", rendered["function_reports"] or "(none)")
@@ -2241,7 +2557,8 @@ def _global_answer(
         )
     template = GLOBAL_PROMPT_PATH.read_text(encoding="utf-8")
     prompt = (
-        (lens_block(_LENS.get()) + template).replace("{{framing}}", framing_block(question))
+        (lens_block(_LENS.get()) + template)
+        .replace("{{framing}}", framing_block(question))
         .replace("{{history}}", _render_history(history))
         .replace("{{question}}", question)
         .replace("{{reports}}", context)
@@ -2367,7 +2684,9 @@ def _answer_core(
     return _with_trace(_verify_support(result, cfg, counters), lens_trace)
 
 
-def _with_trace(result: dict[str, Any], lens_trace: dict[str, Any] | None) -> dict[str, Any]:
+def _with_trace(
+    result: dict[str, Any], lens_trace: dict[str, Any] | None
+) -> dict[str, Any]:
     if lens_trace is not None:
         result["lens_trace"] = lens_trace
     return result
