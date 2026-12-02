@@ -70,8 +70,6 @@ def test_resolve_provider_routes_openrouter_for_anthropic_and_none() -> None:
 def test_resolve_provider_routes_other_models_to_straitly() -> None:
     s = _settings()
     for model in (
-        "z-ai/glm-5.3-flash",
-        "z-ai/glm-5.3",
         "deepseek/deepseek-v4-1-flash",
         "qwen/qwen3.8-flash",
         "google/gemini-3.8-flash",
@@ -83,7 +81,7 @@ def test_resolve_provider_routes_other_models_to_straitly() -> None:
         assert llm.strip_provider_prefix(model, base) == model
 
     s_override = Settings(straitly_api_key="sk", brain_straitly_api_key="bsk")
-    base, key = llm.resolve_provider("z-ai/glm-5.3-flash", s_override)
+    base, key = llm.resolve_provider("qwen/qwen3.8-flash", s_override)
     assert base == llm.STRAITLY_BASE_URL
     assert key == "bsk"
 
@@ -93,6 +91,123 @@ def test_strip_provider_prefix() -> None:
         llm.strip_provider_prefix("meta-model-api/muse-spark-1.3") == "muse-spark-1.3"
     )
     assert llm.strip_provider_prefix("z-ai/glm-5.3") == "z-ai/glm-5.3"
+
+
+# --- #801: direct Anthropic, GLM subscription first, OpenRouter fallback ---
+
+
+def _direct_settings() -> Settings:
+    return Settings(
+        openrouter_api_key="k",
+        straitly_api_key="sk",
+        openai_api_key="ok",
+        anthropic_api_key="ak",
+        glm_api_key="gk",
+    )
+
+
+def test_resolve_provider_routes_by_provider_with_direct_keys() -> None:
+    s = _direct_settings()
+    assert llm.resolve_provider("anthropic/claude-haiku-5.5", s) == (llm.ANTHROPIC_BASE_URL, "ak")
+    assert llm.resolve_provider("claude-sonnet-5-5", s) == (llm.ANTHROPIC_BASE_URL, "ak")
+    assert llm.resolve_provider("openai/gpt-6-luna", s) == (llm.OPENAI_BASE_URL, "ok")
+    assert llm.resolve_provider("z-ai/glm-5.3-flash", s) == (llm.GLM_BASE_URL, "gk")
+    assert llm.resolve_provider("qwen/qwen3.8-flash", s) == (llm.STRAITLY_BASE_URL, "sk")
+
+
+def test_strip_prefix_for_direct_anthropic_and_glm() -> None:
+    assert llm.strip_provider_prefix("anthropic/claude-haiku-5.5", llm.ANTHROPIC_BASE_URL) == "claude-haiku-5-5"
+    assert llm.strip_provider_prefix("claude-sonnet-5-5", llm.ANTHROPIC_BASE_URL) == "claude-sonnet-5-5"
+    assert llm.strip_provider_prefix("z-ai/glm-5.3-flash", llm.GLM_BASE_URL) == "glm-5.3-flash"
+    assert llm.strip_provider_prefix("z-ai/glm-5.3-flash", llm.OPENROUTER_BASE_URL) == "z-ai/glm-5.3-flash"
+
+
+def test_provider_chain_only_glm_has_openrouter_fallback() -> None:
+    s = _direct_settings()
+    assert llm.provider_chain("z-ai/glm-5.3-flash", s) == [
+        (llm.GLM_BASE_URL, "gk"),
+        (llm.OPENROUTER_BASE_URL, "k"),
+    ]
+    assert llm.provider_chain("anthropic/claude-haiku-5.5", s) == [(llm.ANTHROPIC_BASE_URL, "ak")]
+    assert llm.provider_chain("openai/gpt-6-luna", s) == [(llm.OPENAI_BASE_URL, "ok")]
+
+
+def test_anthropic_direct_call_sends_bare_dashed_model_and_no_reasoning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_post(url: str, **kw: Any) -> _Resp:
+        calls.append((url, kw["json"]))
+        return _Resp(_body("ok"))
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    llm.post_chat_with_rescue(
+        {"model": "anthropic/claude-haiku-5.5", "messages": [], "reasoning": {"effort": "low"}},
+        settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
+    )
+    url, body = calls[0]
+    assert url == f"{llm.ANTHROPIC_BASE_URL}/chat/completions"
+    assert body["model"] == "claude-haiku-5-5"
+    assert "reasoning" not in body
+
+
+def test_glm_falls_back_to_cheapest_openrouter_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_post(url: str, **kw: Any) -> _Resp:
+        calls.append((url, kw["json"]))
+        if url.startswith(llm.GLM_BASE_URL):
+            return _Resp({"error": "quota"}, status_code=429)
+        return _Resp(_body("ok"))
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    monkeypatch.setattr(llm, "apply_to_payload", lambda body, scopes: body)
+    out = llm.post_chat_with_rescue(
+        {"model": "z-ai/glm-5.3-flash", "messages": []},
+        settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
+    )
+    assert llm.message_content(out) == "ok"
+    assert [u for u, _ in calls] == [
+        f"{llm.GLM_BASE_URL}/chat/completions",
+        f"{llm.OPENROUTER_BASE_URL}/chat/completions",
+    ]
+    assert calls[0][1]["model"] == "glm-5.3-flash"
+    assert calls[1][1]["model"] == "z-ai/glm-5.3-flash"
+    assert calls[1][1]["provider"]["sort"] == "price"
+
+
+def test_glm_success_never_touches_openrouter(monkeypatch: pytest.MonkeyPatch) -> None:
+    urls: list[str] = []
+
+    def fake_post(url: str, **kw: Any) -> _Resp:
+        urls.append(url)
+        return _Resp(_body("ok"))
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    llm.post_chat_with_rescue(
+        {"model": "z-ai/glm-5.3-flash", "messages": []},
+        settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
+    )
+    assert urls == [f"{llm.GLM_BASE_URL}/chat/completions"]
+
+
+def test_non_glm_failure_does_not_fall_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    urls: list[str] = []
+
+    def fake_post(url: str, **kw: Any) -> _Resp:
+        urls.append(url)
+        return _Resp({"error": "x"}, status_code=500)
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    with pytest.raises(_Boom):
+        llm.post_chat_with_rescue(
+            {"model": "anthropic/claude-haiku-5.5", "messages": []},
+            settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
+        )
+    assert urls == [f"{llm.ANTHROPIC_BASE_URL}/chat/completions"]
 
 
 def test_first_attempt_untouched_when_content_present(
@@ -627,9 +742,9 @@ def test_straitly_missing_key_fails_loud_and_posts_to_straitly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     s_no_straitly = Settings(openrouter_api_key="or-k")
-    with pytest.raises(_Boom, match=r"provider straitly model 'z-ai/glm-5\.3-flash'"):
+    with pytest.raises(_Boom, match=r"provider straitly model 'qwen/qwen3\.8-flash'"):
         llm.post_chat_with_rescue(
-            {"model": "z-ai/glm-5.3-flash", "messages": [], "max_tokens": 100},
+            {"model": "qwen/qwen3.8-flash", "messages": [], "max_tokens": 100},
             settings=s_no_straitly,
             timeout=5.0,
             error_cls=_Boom,
@@ -645,7 +760,7 @@ def test_straitly_missing_key_fails_loud_and_posts_to_straitly(
     monkeypatch.setattr(llm.httpx, "post", fake_post)
     llm.post_chat_with_rescue(
         {
-            "model": "z-ai/glm-5.3-flash",
+            "model": "qwen/qwen3.8-flash",
             "messages": [{"role": "user", "content": "hi"}],
             "max_tokens": 256,
             "reasoning": {"effort": "low", "exclude": True},
@@ -657,7 +772,7 @@ def test_straitly_missing_key_fails_loud_and_posts_to_straitly(
     )
     assert seen[0]["url"] == f"{llm.STRAITLY_BASE_URL}/chat/completions"
     assert seen[0]["headers"]["Authorization"] == "Bearer sk"
-    assert seen[0]["json"]["model"] == "z-ai/glm-5.3-flash"
+    assert seen[0]["json"]["model"] == "qwen/qwen3.8-flash"
     assert seen[0]["json"]["reasoning"] == {"effort": "low", "exclude": True}
 
 
@@ -668,12 +783,12 @@ def test_has_provider_key_checks_resolved_provider() -> None:
         openai_api_key="oa-k",
         brain_meta_api_key="mk",
     )
-    assert llm.has_provider_key("z-ai/glm-5.3-flash", s)
+    assert llm.has_provider_key("qwen/qwen3.8-flash", s)
     assert llm.has_provider_key("anthropic/claude-sonnet-5-5", s)
     assert llm.has_provider_key("openai/gpt-6-luna", s)
     assert llm.has_provider_key("openai-api/gpt-6-luna", s)
     assert llm.has_provider_key("meta-model-api/muse-spark-1.3", s)
     assert not llm.has_provider_key(None, s)
     assert not llm.has_provider_key("", s)
-    assert not llm.has_provider_key("z-ai/glm-5.3-flash", Settings(openrouter_api_key="or-k"))
+    assert not llm.has_provider_key("qwen/qwen3.8-flash", Settings(openrouter_api_key="or-k"))
     assert not llm.has_provider_key("anthropic/claude-sonnet-5-5", Settings(straitly_api_key="sk"))

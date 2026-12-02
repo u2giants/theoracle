@@ -10,8 +10,10 @@ response raises the caller's error class.
 Provider routing (issue #426):
 - ``meta-model-api/*`` goes to Meta's direct API with ``BRAIN_META_API_KEY``.
 - ``openai-api/*`` and ``openai/*`` go to OpenAI's direct API when ``BRAIN_OPENAI_API_KEY`` / ``OPENAI_API_KEY`` is set, with ``openai/*`` falling back to OpenRouter only when no OpenAI key is configured.
-- ``anthropic/*`` and ``claude-*`` (or unset) go to OpenRouter with ``OPENROUTER_API_KEY``.
-- Everything else (GLM, DeepSeek, Qwen, Gemini, etc.) goes to Straitly with ``BRAIN_STRAITLY_API_KEY`` / ``STRAITLY_API_KEY``.
+- ``anthropic/*`` and ``claude-*`` go to Anthropic's direct API when ``BRAIN_ANTHROPIC_API_KEY`` / ``ANTHROPIC_API_KEY`` is set (else OpenRouter).
+- ``z-ai/*`` (GLM) goes to the GLM subscription first (``BRAIN_GLM_API_KEY`` / ``GLM_API_KEY``) and falls back to the cheapest OpenRouter provider only when that call fails (owner ruling 2026-12-02, #801).
+- An unset model goes to OpenRouter.
+- Everything else (DeepSeek, Qwen, Gemini, etc.) goes to Straitly with ``BRAIN_STRAITLY_API_KEY`` / ``STRAITLY_API_KEY``.
 
 Per-provider parameter gating (issues #590, #592): every payload passes
 ``gate_payload_for_provider`` before it is sent, so only request parameters
@@ -37,7 +39,13 @@ from urllib.parse import urlparse
 
 import httpx
 
-from brain.config import Settings, openai_api_key, straitly_api_key
+from brain.config import (
+    Settings,
+    anthropic_api_key,
+    glm_api_key,
+    openai_api_key,
+    straitly_api_key,
+)
 from brain.provider_registry import (
     ProviderRegistryUnavailable,
     apply_to_payload,
@@ -51,6 +59,15 @@ OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 META_BASE_URL = "https://api.meta.ai/v1"
 OPENAI_BASE_URL = "https://api.openai.com/v1"
 STRAITLY_BASE_URL = "https://api.straitly.ai/v1"
+ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
+GLM_BASE_URL = "https://api.z.ai/api/coding/paas/v4"
+_GLM_PREFIX = "z-ai/"
+_ANTHROPIC_OPENROUTER_PREFIX = "anthropic/"
+# OpenRouter writes Claude versions with dots (claude-haiku-5.5); Anthropic's
+# API writes them with dashes (claude-haiku-5-5).
+_CLAUDE_VERSION_DOT = re.compile(r"(?<=\d)\.(?=\d)")
+# The GLM fallback asks OpenRouter for its cheapest provider.
+_CHEAPEST_PROVIDER: dict[str, Any] = {"sort": "price"}
 _META_PROVIDER_PREFIX = "meta-model-api/"
 _OPENAI_PROVIDER_PREFIX = "openai-api/"
 _OPENAI_OPENROUTER_PREFIX = "openai/"
@@ -61,6 +78,8 @@ _PROVIDER_NAMES: dict[str, str] = {
     META_BASE_URL: "meta",
     OPENAI_BASE_URL: "openai",
     STRAITLY_BASE_URL: "straitly",
+    ANTHROPIC_BASE_URL: "anthropic",
+    GLM_BASE_URL: "glm",
 }
 
 # Body keys Meta's and OpenAI's direct APIs understand. OpenRouter accepts the
@@ -119,9 +138,12 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
       ``openai_api_key(settings)`` is set (stripping ``openai/`` via
       ``strip_provider_prefix``). When no direct OpenAI key is configured, it
       falls back to ``OPENROUTER_BASE_URL`` with ``settings.openrouter_api_key``.
-    - ``anthropic/*``, ``claude-*``, and empty/``None`` models
-      route to ``OPENROUTER_BASE_URL``.
-    - All other models (e.g. ``z-ai/*``, ``deepseek/*``, ``qwen/*``,
+    - ``anthropic/*`` and ``claude-*`` route to ``ANTHROPIC_BASE_URL`` when
+      ``anthropic_api_key(settings)`` is set, else ``OPENROUTER_BASE_URL``.
+    - ``z-ai/*`` routes to ``GLM_BASE_URL`` when ``glm_api_key(settings)`` is
+      set, else ``OPENROUTER_BASE_URL`` (see ``provider_chain`` for fallback).
+    - Empty/``None`` models route to ``OPENROUTER_BASE_URL``.
+    - All other models (e.g. ``deepseek/*``, ``qwen/*``,
       ``google/*``, ``meta-llama/*``) route to ``STRAITLY_BASE_URL`` with
       ``straitly_api_key(settings)``.
     """
@@ -133,9 +155,36 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
         if direct_key := openai_api_key(settings):
             return OPENAI_BASE_URL, direct_key
         return OPENROUTER_BASE_URL, settings.openrouter_api_key
-    if not model or model.startswith(_ANTHROPIC_PREFIXES):
+    if model and model.startswith(_ANTHROPIC_PREFIXES):
+        if direct_key := anthropic_api_key(settings):
+            return ANTHROPIC_BASE_URL, direct_key
+        return OPENROUTER_BASE_URL, settings.openrouter_api_key
+    if model and model.startswith(_GLM_PREFIX):
+        if glm_key := glm_api_key(settings):
+            return GLM_BASE_URL, glm_key
+        return OPENROUTER_BASE_URL, settings.openrouter_api_key
+    if not model:
         return OPENROUTER_BASE_URL, settings.openrouter_api_key
     return STRAITLY_BASE_URL, straitly_api_key(settings)
+
+
+def provider_chain(model: str | None, settings: Settings) -> list[tuple[str, str | None]]:
+    """Every ``(base_url, api_key)`` to try for ``model``, in order.
+
+    GLM models try the GLM subscription first, then OpenRouter (cheapest
+    provider) only when the subscription call fails. Every other model has
+    exactly one target.
+    """
+    first = resolve_provider(model, settings)
+    chain = [first]
+    if (
+        model
+        and model.startswith(_GLM_PREFIX)
+        and first[0] == GLM_BASE_URL
+        and settings.openrouter_api_key
+    ):
+        chain.append((OPENROUTER_BASE_URL, settings.openrouter_api_key))
+    return chain
 
 
 def has_provider_key(model: str | None, settings: Settings) -> bool:
@@ -151,6 +200,13 @@ def strip_provider_prefix(model: str, base_url: str | None = None) -> str:
         return model[len(_OPENAI_PROVIDER_PREFIX) :]
     if base_url == OPENAI_BASE_URL and model.startswith(_OPENAI_OPENROUTER_PREFIX):
         return model[len(_OPENAI_OPENROUTER_PREFIX) :]
+    if base_url == ANTHROPIC_BASE_URL:
+        bare = model[len(_ANTHROPIC_OPENROUTER_PREFIX) :] if model.startswith(
+            _ANTHROPIC_OPENROUTER_PREFIX
+        ) else model
+        return _CLAUDE_VERSION_DOT.sub("-", bare)
+    if base_url == GLM_BASE_URL and model.startswith(_GLM_PREFIX):
+        return model[len(_GLM_PREFIX) :]
     return model
 
 
@@ -173,7 +229,7 @@ def gate_payload_for_provider(payload: dict[str, Any], base_url: str) -> dict[st
     direct Meta and OpenAI payloads translate compatible parameters and filter
     against their allowlists.
     """
-    if base_url == META_BASE_URL:
+    if base_url in (META_BASE_URL, ANTHROPIC_BASE_URL, GLM_BASE_URL):
         allowed = _META_ALLOWED_PARAMS
         normalized = payload
     elif base_url == OPENAI_BASE_URL:
@@ -456,9 +512,60 @@ def post_chat_with_rescue(
     label: str,
     task_scopes: tuple[str, ...] = ("text",),
 ) -> dict[str, Any]:
-    """POST one chat-completions payload; retry once when content is empty."""
+    """POST one chat-completions payload; retry once when content is empty.
+
+    GLM models fall back to OpenRouter's cheapest provider only when the GLM
+    subscription call fails (``provider_chain``).
+    """
     model = str(payload.get("model") or "")
-    base_url, api_key = resolve_provider(model, settings)
+    chain = provider_chain(model, settings)
+    for index, (base_url, api_key) in enumerate(chain):
+        is_last = index == len(chain) - 1
+        attempt_payload = payload
+        if index > 0 and base_url == OPENROUTER_BASE_URL:
+            attempt_payload = dict(payload)
+            provider_opts = dict(attempt_payload.get("provider") or {})
+            for key, value in _CHEAPEST_PROVIDER.items():
+                provider_opts.setdefault(key, value)
+            attempt_payload["provider"] = provider_opts
+        try:
+            return _post_chat_to(
+                attempt_payload,
+                base_url=base_url,
+                api_key=api_key,
+                settings=settings,
+                timeout=timeout,
+                error_cls=error_cls,
+                label=label,
+                task_scopes=task_scopes,
+            )
+        except (httpx.HTTPError, error_cls) as exc:
+            if is_last:
+                raise
+            logger.warning(
+                "%s: provider %s failed for model %s; falling back to %s: %s",
+                label,
+                provider_name(base_url),
+                model,
+                provider_name(chain[index + 1][0]),
+                str(exc)[:200],
+            )
+    raise error_cls(f"{label}: no provider for model {model!r}")
+
+
+def _post_chat_to(
+    payload: dict[str, Any],
+    *,
+    base_url: str,
+    api_key: str | None,
+    settings: Settings,
+    timeout: float,
+    error_cls: type[Exception],
+    label: str,
+    task_scopes: tuple[str, ...],
+) -> dict[str, Any]:
+    """POST to one provider; retry once when content is empty."""
+    model = str(payload.get("model") or "")
     provider = provider_name(base_url)
     if api_key is None:
         raise error_cls(f"{label}: no API key for provider {provider} model {model!r}")

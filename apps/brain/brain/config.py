@@ -38,6 +38,14 @@ class Settings(BaseSettings):
     # to the OpenRouter path with a warning.
     openai_api_key: str | None = None
     brain_openai_api_key: str | None = None
+    # Direct Anthropic API key (#801): anthropic/* and claude-* models go here.
+    # BRAIN_ANTHROPIC_API_KEY overrides ANTHROPIC_API_KEY.
+    anthropic_api_key: str | None = None
+    brain_anthropic_api_key: str | None = None
+    # GLM subscription key (#801): z-ai/* models go here first, then OpenRouter.
+    # BRAIN_GLM_API_KEY overrides GLM_API_KEY.
+    glm_api_key: str | None = None
+    brain_glm_api_key: str | None = None
     brain_relations_batch_enabled: bool = True
     # #768 Step 3.3: append existing map relations to relation-extraction
     # prompts as reference context. Default OFF; do not enable in production
@@ -182,3 +190,13 @@ def openai_api_key(settings: Settings) -> str | None:
 def straitly_api_key(settings: Settings) -> str | None:
     """Straitly API key: BRAIN_STRAITLY_API_KEY, else STRAITLY_API_KEY."""
     return settings.brain_straitly_api_key or settings.straitly_api_key
+
+
+def anthropic_api_key(settings: Settings) -> str | None:
+    """Direct Anthropic API key: BRAIN_ANTHROPIC_API_KEY, else ANTHROPIC_API_KEY."""
+    return settings.brain_anthropic_api_key or settings.anthropic_api_key
+
+
+def glm_api_key(settings: Settings) -> str | None:
+    """GLM subscription key: BRAIN_GLM_API_KEY, else GLM_API_KEY."""
+    return settings.brain_glm_api_key or settings.glm_api_key
