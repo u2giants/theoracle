@@ -57,8 +57,10 @@ def test_only_approved_count(
     del eval_env
     seen: list[str] = []
 
-    def fake_evaluate(item: dict[str, Any], settings: Any, usage: dict[str, int]):
-        del settings, usage
+    def fake_evaluate(
+        item: dict[str, Any], settings: Any, usage: dict[str, int], **kwargs: Any
+    ):
+        del settings, usage, kwargs
         seen.append(item["question"])
         return {
             "question_id": item["id"],

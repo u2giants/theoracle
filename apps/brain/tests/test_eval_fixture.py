@@ -273,6 +273,61 @@ def test_eval_detects_broken_citations(
     assert any("(uncited)" in item["answer_md"] for item in run["results"])
 
 
+def test_eval_records_retrieval_and_budget_survival_recall(
+    eval_env: None, monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#768 Step 5.3: each question and the run carry retrieval_recall and
+    budget_survival_recall from the eval-surface trace; multi-hop fixtures
+    record per-hop recall; mean_score keeps its B2 formula."""
+    _fixture_corpus(db, monkeypatch)
+    assert load_seed(eval_mod.MULTIHOP_PATH) == 6
+    approve_all_questions(db)
+    _replay(monkeypatch)
+
+    def fake_grade(messages: list[dict[str, Any]], settings: Any) -> dict[str, Any]:
+        del messages, settings
+        return _wrap({"covered": [], "missing": [], "contradicted": []})
+
+    monkeypatch.setattr(eval_mod, "_post_chat", fake_grade)
+    run = run_eval()
+    assert len(run["results"]) == 6
+    for item in run["results"]:
+        assert item["error"] is None
+        assert 0.0 <= item["budget_survival_recall"] <= item["retrieval_recall"] <= 1.0
+        # multi-hop per-hop fixture assertion: every hop names its evidence
+        # and reports what was retrieved and what survived the budget
+        assert len(item["hops"]) >= 2
+        for hop in item["hops"]:
+            assert hop["hop"] and hop["required"]
+            assert set(hop["kept"]) <= set(hop["retrieved"]) <= set(hop["required"])
+            assert hop["retrieval_recall"] == pytest.approx(
+                len(hop["retrieved"]) / len(hop["required"])
+            )
+    # the fixture corpus holds every required title, so retrieval finds them
+    assert run["retrieval_recall"] == pytest.approx(1.0)
+    assert run["budget_survival_recall"] is not None
+    stored = db.execute("SELECT results, mean_score FROM cmap.eval_run").fetchone()
+    assert stored[1] == pytest.approx(run["mean_score"])
+    assert {item["retrieval_recall"] for item in stored[0]} == {1.0}
+    traces = db.execute(
+        "SELECT count(*) FROM cmap.answer_trace WHERE surface = 'eval'"
+    ).fetchone()
+    assert traces is not None
+
+
+def test_recall_helpers() -> None:
+    assert eval_mod.recall_share([], ["a"]) is None
+    assert eval_mod.recall_share(["a.pdf", "b.txt"], ["x a.pdf"]) == 0.5
+    results = [
+        {"error": None, "retrieval_recall": 1.0},
+        {"error": None, "retrieval_recall": 0.5},
+        {"error": "boom", "retrieval_recall": 0.0},
+        {"error": None, "retrieval_recall": None},
+    ]
+    assert eval_mod.run_mean(results, "retrieval_recall") == 0.75
+    assert eval_mod.run_mean([], "retrieval_recall") is None
+
+
 # ------------------------------------------------------------- unit rules
 
 

@@ -48,6 +48,8 @@ type Run = {
   graph_version: number;
   mean_score: number;
   mean_score_legacy: number | null;
+  retrieval_recall?: number | null;
+  budget_survival_recall?: number | null;
   previous_mean: number | null;
   mean_delta: number | null;
   results: Result[];
@@ -470,6 +472,8 @@ export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
               <tr className="border-b">
                 <th className="py-1 pr-2">When (EST/EDT)</th>
                 <th className="py-1 pr-2">Mean score</th>
+                <th className="py-1 pr-2">Retrieval recall</th>
+                <th className="py-1 pr-2">Budget survival</th>
                 <th className="py-1 pr-2">vs previous</th>
                 <th className="py-1 pr-2">Graph version</th>
                 <th className="py-1">Questions</th>
@@ -493,6 +497,12 @@ export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
                         legacy {pct(run.mean_score_legacy)}
                       </span>
                     )}
+                  </td>
+                  <td className="py-1 pr-2" data-testid="eval-retrieval-recall">
+                    {run.retrieval_recall == null ? '—' : pct(run.retrieval_recall)}
+                  </td>
+                  <td className="py-1 pr-2" data-testid="eval-budget-survival">
+                    {run.budget_survival_recall == null ? '—' : pct(run.budget_survival_recall)}
                   </td>
                   <td className="py-1 pr-2">
                     <Delta value={run.mean_delta} />

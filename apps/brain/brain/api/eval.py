@@ -28,6 +28,7 @@ from brain.api.deps import (
     require_admin,
 )
 from brain.db import get_pool
+from brain.eval.run import run_mean
 
 router = APIRouter()
 
@@ -323,6 +324,8 @@ def list_runs(
                 "mean_score": mean,
                 "mean_score_legacy": None if row[7] is None else float(row[7]),
                 "accepted": bool(row[8]),
+                "retrieval_recall": run_mean(results, "retrieval_recall"),
+                "budget_survival_recall": run_mean(results, "budget_survival_recall"),
                 "previous_mean": previous_mean,
                 "mean_delta": None
                 if previous_mean is None

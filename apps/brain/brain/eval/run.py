@@ -57,6 +57,7 @@ HASHED_PROMPTS = (
 )
 SEED_PATH = Path(__file__).resolve().parents[2] / "eval" / "questions.seed.json"
 B1_SEED_PATH = Path(__file__).resolve().parents[2] / "eval" / "questions.b1.json"
+MULTIHOP_PATH = Path(__file__).resolve().parents[2] / "eval" / "questions.multihop.json"
 SEED_AUTHOR = "seed"
 CONTRADICTION_PENALTY = 0.2
 POINTS_WEIGHT = 0.6
@@ -294,6 +295,71 @@ def cited_expected(expected_titles: list[str], cited_titles: list[str]) -> list[
     return hits
 
 
+def _titles(items: Any) -> list[str]:
+    """Distinct non-empty titles of retrieval-trace items, in order."""
+    if not isinstance(items, list):
+        return []
+    titles = [str(item.get("title") or "") for item in items if isinstance(item, dict)]
+    return [title for title in dict.fromkeys(titles) if title.strip()]
+
+
+def recall_share(expected_titles: list[str], found_titles: list[str]) -> float | None:
+    """Share of expected source titles found among trace titles.
+
+    ``None`` when nothing is expected (the question does not count toward the
+    run mean, unlike ``sources_share`` which scores it 1.0).
+    """
+    if not expected_titles:
+        return None
+    hits = cited_expected(expected_titles, found_titles)
+    return round(len(hits) / len(expected_titles), 4)
+
+
+def run_mean(results: list[dict[str, Any]], key: str) -> float | None:
+    """Mean of one per-question recall over scored questions that have it."""
+    values = [
+        float(item[key])
+        for item in results
+        if item.get("error") is None and item.get(key) is not None
+    ]
+    if not values:
+        return None
+    return round(sum(values) / len(values), 4)
+
+
+def load_hops(path: Path = MULTIHOP_PATH) -> dict[str, list[dict[str, Any]]]:
+    """Per-hop required evidence titles of the multi-hop diagnostic fixtures,
+    keyed by question text (#768 Step 5.3; no runtime decomposer)."""
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return {
+        item["question"]: list(item["hops"])
+        for item in data["questions"]
+        if item.get("hops")
+    }
+
+
+def hop_recall(
+    hops: list[dict[str, Any]], retrieved: list[str], kept: list[str]
+) -> list[dict[str, Any]]:
+    """For each hop: which required titles were retrieved and which survived."""
+    out: list[dict[str, Any]] = []
+    for hop in hops:
+        required = [str(title) for title in hop.get("required_source_titles") or []]
+        out.append(
+            {
+                "hop": str(hop.get("hop") or ""),
+                "required": required,
+                "retrieved": cited_expected(required, retrieved),
+                "kept": cited_expected(required, kept),
+                "retrieval_recall": recall_share(required, retrieved),
+                "budget_survival_recall": recall_share(required, kept),
+            }
+        )
+    return out
+
+
 # ---------------------------------------------------------------------- run
 
 
@@ -358,7 +424,10 @@ def _graph_version() -> int:
 
 
 def evaluate_question(
-    item: dict[str, Any], settings: Settings, usage: dict[str, int]
+    item: dict[str, Any],
+    settings: Settings,
+    usage: dict[str, int],
+    hops: dict[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Answer and grade one question; a failure records ``error`` (the run fails)."""
     points = list(item["expected_points"])
@@ -376,16 +445,29 @@ def evaluate_question(
         "cited_sources": [],
         "expected_sources_cited": [],
         "supported_share": 0.0,
+        "retrieval_recall": None,
+        "budget_survival_recall": None,
+        "hops": [],
         "declined": None,
         "mode_used": None,
         "answer_md": "",
         "error": None,
     }
     try:
-        answer = answer_question(item["question"], "auto", [], settings, usage)
+        answer = answer_question(
+            item["question"], "auto", [], settings, usage, surface="eval"
+        )
     except AnswerError as exc:
         result["error"] = f"answer failed: {exc}"
         return result
+    trace = answer.get("retrieval_trace") or {}
+    retrieved = _titles(trace.get("candidates_retrieved"))
+    kept = _titles(trace.get("items_kept_in_budget"))
+    result["retrieval_recall"] = recall_share(result["expected_sources"], retrieved)
+    result["budget_survival_recall"] = recall_share(result["expected_sources"], kept)
+    item_hops = (hops or {}).get(item["question"])
+    if item_hops:
+        result["hops"] = hop_recall(item_hops, retrieved, kept)
     titles = [str(cite.get("title") or "") for cite in answer["citations"]]
     result["answer_md"] = answer["answer_md"]
     result["mode_used"] = answer["mode_used"]
@@ -440,7 +522,8 @@ def run_eval(settings: Settings | None = None) -> dict[str, Any]:
             "no eval questions: add some on the eval page (or load the seed)"
         )
     usage: dict[str, int] = {}
-    results = [evaluate_question(item, cfg, usage) for item in questions]
+    hops = load_hops()
+    results = [evaluate_question(item, cfg, usage, hops=hops) for item in questions]
     errors = [item for item in results if item["error"] is not None]
     scored = [item for item in results if item["error"] is None]
     mean = (
@@ -484,6 +567,8 @@ def run_eval(settings: Settings | None = None) -> dict[str, Any]:
         "graph_version": version,
         "mean_score": mean,
         "mean_score_legacy": mean_legacy,
+        "retrieval_recall": run_mean(results, "retrieval_recall"),
+        "budget_survival_recall": run_mean(results, "budget_survival_recall"),
         "models": models,
         "results": results,
         "usage": usage,
@@ -499,6 +584,8 @@ def handle_evaluate(job: dict[str, Any]) -> None:
             "eval_run_id": run["id"],
             "mean_score": run["mean_score"],
             "mean_score_legacy": run["mean_score_legacy"],
+            "retrieval_recall": run["retrieval_recall"],
+            "budget_survival_recall": run["budget_survival_recall"],
             **run["usage"],
         }
         with get_pool().connection() as conn:
@@ -521,6 +608,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.seed:
         print(f"seed questions added: {load_seed()}")
         print(f"B1 draft questions added: {load_seed(B1_SEED_PATH)}")
+        print(f"multi-hop draft questions added: {load_seed(MULTIHOP_PATH)}")
     try:
         run = run_eval()
     except EvalError as exc:
@@ -537,7 +625,9 @@ def main(argv: list[str] | None = None) -> int:
         print(line)
     print(
         f"eval run {run['id']} graph_version={run['graph_version']} "
-        f"mean={run['mean_score']} mean_legacy={run['mean_score_legacy']}"
+        f"mean={run['mean_score']} mean_legacy={run['mean_score_legacy']} "
+        f"retrieval_recall={run['retrieval_recall']} "
+        f"budget_survival_recall={run['budget_survival_recall']}"
     )
     print(f"models: {run['models']}")
     print(f"usage: {run['usage']}")
