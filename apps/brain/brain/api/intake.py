@@ -183,6 +183,24 @@ def _set_connector(origin: str, status: str) -> dict[str, Any]:
     return {"origin": row[0], "status": row[1]}
 
 
+@router.post("/intake/clickup/workspace-backfill")
+def clickup_workspace_backfill(
+    user: Annotated[User, Depends(require_admin)],
+) -> dict[str, Any]:
+    """Queue one job that reads every ClickUp task in the workspace (#768)."""
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            "INSERT INTO cmap.job (kind, payload, lane) "
+            "SELECT 'intake_collect', %s, %s WHERE NOT EXISTS ("
+            "  SELECT 1 FROM cmap.job WHERE kind = 'intake_collect' "
+            "  AND payload->>'mode' = 'clickup_workspace' "
+            "  AND state IN ('queued', 'running')) RETURNING id::text",
+            (Json({"mode": "clickup_workspace"}), INTAKE_BACKFILL_LANE),
+        ).fetchone()
+        conn.commit()
+    return {"queued": row is not None, "job_id": row[0] if row else None}
+
+
 @router.post("/intake/connectors/{origin}/pause")
 def pause_connector(
     origin: str, user: Annotated[User, Depends(require_admin)]
