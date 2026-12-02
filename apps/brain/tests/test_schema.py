@@ -141,31 +141,55 @@ def test_service_start_applies_schema_before_worker(monkeypatch) -> None:
     assert order == []
 
 
-def test_046_connectors_seeded_roster_empty_and_retraction_columns() -> None:
-    """046 seeds the three connector origins, ships no roster rows, and adds retraction columns."""
-    run_migrate()
-    run_migrate()
-    settings = get_settings()
-    with psycopg.connect(settings.database_url, connect_timeout=5) as conn:
-        origins = {
-            r[0]
-            for r in conn.execute(
-                "SELECT origin FROM cmap.connector_state WHERE status = 'healthy'"
-            ).fetchall()
-        }
-        cols = {
-            (t, c)
-            for t, c in conn.execute(
-                "SELECT table_name, column_name FROM information_schema.columns "
-                "WHERE table_schema = 'cmap' AND column_name IN ('retracted_at', 'suppress_recollect')"
-            ).fetchall()
-        }
-    assert {"clickup", "teams_chat", "email"} <= origins
-    assert {
-        ("source", "retracted_at"),
-        ("intake_item", "retracted_at"),
-        ("intake_item", "suppress_recollect"),
-    } <= cols
+def test_046_connectors_seeded_roster_empty_and_retraction_columns(db) -> None:
+    """Fresh defaults and status, cursor, and roster data survive a replay."""
+    from pathlib import Path
+
+    import pytest
+
+    migration = Path(__file__).resolve().parents[1] / "brain/sql/046_continuous_intake_connectors.sql"
+    origins = dict(db.execute("SELECT origin, status FROM cmap.connector_state"))
+    assert origins == dict.fromkeys(("clickup", "teams_chat", "email"), "healthy")
+    assert db.execute("SELECT count(*) FROM cmap.intake_roster").fetchone() == (0,)
+
+    first = "00000000-0000-4000-8000-000000000001"
+    second = "00000000-0000-4000-8000-000000000002"
+    insert = "INSERT INTO cmap.intake_roster (employee_id, email) VALUES (%s, %s)"
+    db.execute(insert, (first, "Staff@example.invalid"))
+    with pytest.raises(psycopg.errors.UniqueViolation), db.transaction():
+        db.execute(insert, (second, " staff@example.invalid "))
+    with pytest.raises(psycopg.errors.CheckViolation), db.transaction():
+        db.execute("UPDATE cmap.intake_roster SET origins = ARRAY['slack']")
+
+    advance = "SELECT cmap.advance_connector_watermark('email', %s, %s)"
+    db.execute(advance, (first, "2026-01-03"))
+    db.execute(advance, (second, "2026-01-02"))
+    db.execute(advance, (first, "2026-01-01"))
+    db.execute("UPDATE cmap.connector_state SET status = 'paused' WHERE origin = 'email'")
+    # Replay in the same transaction so the fixture rolls back all sample data.
+    db.execute(migration.read_text())
+    assert db.execute(
+        "SELECT status, watermark_at = '2026-01-03'::timestamptz, "
+        "(cursor ->> %s)::timestamptz = '2026-01-03'::timestamptz, "
+        "(cursor ->> %s)::timestamptz = '2026-01-02'::timestamptz "
+        "FROM cmap.connector_state WHERE origin = 'email'",
+        (first, second),
+    ).fetchone() == ("paused", True, True, True)
+    assert db.execute("SELECT employee_id::text FROM cmap.intake_roster").fetchall() == [(first,)]
+    index = db.execute(
+        "SELECT to_regclass('cmap.intake_roster_active_employee_idx') IS NOT NULL"
+    ).fetchone()
+    assert index == (True,)
+    cols = set(db.execute(
+        "SELECT table_name, column_name, data_type, is_nullable, column_default "
+        "FROM information_schema.columns WHERE table_schema = 'cmap' "
+        "AND table_name IN ('source', 'intake_item') AND column_name IN ('retracted_at', 'suppress_recollect')"
+    ))
+    assert cols == {
+        ("source", "retracted_at", "timestamp with time zone", "YES", None),
+        ("intake_item", "retracted_at", "timestamp with time zone", "YES", None),
+        ("intake_item", "suppress_recollect", "boolean", "NO", "false"),
+    }
 
 
 def test_046_sql_carries_no_email_literals() -> None:
