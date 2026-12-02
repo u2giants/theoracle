@@ -1,7 +1,7 @@
 ---
 summary: "Step 4.1 proof: decision, approval and exception precedent ledger (049), point-in-time snapshots, extractor, tests, deploy and production state (counts only)."
 kind: proof
-status: in-progress
+status: done
 read-when: continuing plan_context_layer_and_messy_stream_brain.md Steps 4.2, 8.1 or 8.3, or checking what the decision ledger stores
 ---
 
@@ -33,4 +33,6 @@ Issue #768, plan `plan_context_layer_and_messy_stream_brain.md` Step 4.1. Counts
 
 ## Production
 
-_Filled in after deploy._
+- PR #811 merge `deb036aeefe84431b5d67ed96d5976f69ab630dc`. Its post-merge brain tests failed once (`test_chain_debounce` did not expect the new `decisions` job); fixed in PR #812.
+- Released with Step 4.2: brain image `fc5dd662`, Coolify deployment `ns66d4dde1jspqtu4ihfsq4s`, drained → pinned → deployed → health ok → undrained (2026-12-02 1:02 AM EST). Release notes: the first pin to test-only commit `f067ad5a` failed (no image for a web-only commit); repinned to `fc5dd662`.
+- Production, read-only check 2026-12-02 1:02 AM EST: `cmap.decision_record` exists with 29 columns and 5 indexes; `chunk_id_source_unique` present; 0 records and 0 `decisions` jobs so far (sources finishing relations queue them from now on; no bulk backfill by design).
