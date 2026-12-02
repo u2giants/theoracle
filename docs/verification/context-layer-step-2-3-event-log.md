@@ -17,7 +17,8 @@ Aggregate counts only; no records, names, SKUs or customer/vendor identifiers.
 - Migration `047` applied: all five `cmap.process_*` tables exist in production.
 - Production rows: `process_event` 0, `process_event_object` 0, `process_object_link` 0, `process_coverage` 0.
 - Why zero: the one-time `structured_backfill` job that writes events for existing ClickUp tasks is queued
-  (since 1:03 AM EST) behind 348 queued main-lane jobs (mostly `read_source`, enqueued 1:39 AM EST).
+  (since 1:03 AM EST). The single main-lane worker ran a `meeting_sweep` until 1:31 AM EST, then a `communities` rebuild
+  (from 1:39 AM EST); 348 jobs were queued at 1:42 AM EST.
 
 ## Coverage ledger (production, today)
 | object_type × function slice | complete cases | Phase 9 gate (≥30 and ≥14 days or full export) |
