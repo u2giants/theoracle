@@ -33,3 +33,10 @@ no order, order-line, shipment or SKU export.
 Not reconstructable today. Missing evidence: an authorized order-line / fulfillment export with explicit order,
 line, SKU (with revision), shipment and customer/vendor identifiers, plus a structured mapping (`event_col_map`)
 for it. ClickUp headers carry no order, SKU or shipment field, so they cannot link a task to a product.
+
+## Update 2026-12-02 4:55 AM EST — backfill ran
+The one-time `structured_backfill` ran at 2:08 AM EST (state done, 1 attempt, no error). Production now:
+`process_event` 50 (all ClickUp, from 33 task threads), `process_coverage` 33 cases (object type `task`, all with a
+function, all `partial_snapshot`, spanning about 675 days), `process_object_link` 0. Complete cases per slice: 0.
+Phase 9 gate: not met. A single snapshot is not a complete case; repeated polls or a full export are needed.
+Product journey: still not reconstructable, for the missing evidence listed above.
