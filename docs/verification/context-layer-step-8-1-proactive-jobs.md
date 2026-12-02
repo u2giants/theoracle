@@ -1,7 +1,7 @@
 ---
 summary: "Step 8.1 proof: opt-in proactive jobs (052 first part), admin feed, kill switches, spend caps, tests, deploy and production state (counts only)."
 kind: proof
-status: open
+status: done
 read-when: continuing plan_context_layer_and_messy_stream_brain.md Steps 8.2 or 9.1, turning a proactive job on, or checking what the admin feed shows
 ---
 
@@ -34,4 +34,6 @@ Issue #768, plan `plan_context_layer_and_messy_stream_brain.md` Step 8.1. Counts
 
 ## Production
 
-_Filled in after deploy._
+- PR #828, merge `f4223145a30be1aac49ffc344614838a72fadfe6`. CI run `46828137276`: brain tests and company map browser test green. Brain image run `46828149176` green.
+- Released inside the Step 8.3 release: production runs brain image `64ef4215` (contains `f4223145`), Coolify deployment `j6fwhtmdyrhaaqjjmcgceduo`, health ok, undrained 2:23 AM EST.
+- Production, read-only check 2026-12-02 2:24 AM EST: `cmap.proactive_job` has 4 jobs, 0 enabled, all `admin_feed`; `cmap.proactive_run` has 0 rows; 0 `proactive_tick` jobs ever queued (master switch `BRAIN_PROACTIVE_JOBS_ENABLED` is off); `contradiction.detected_at` exists; `GET /proactive/runs` answers 401 without an admin (was 404 before).
