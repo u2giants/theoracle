@@ -92,6 +92,20 @@ ROLLUP_GROUP_SIZE = 10
 MAX_L2_FINDINGS_PER_FUNCTION = 3
 REPORT_WORKERS = 32
 L0_ASK_CHUNK = 64
+# Per-job frontier budget planning. Production showed about six calls per
+# level-0 report (context summaries, the report, retries, question rewrite and
+# vetting); eight leaves headroom. The reserve covers every function report,
+# the company report and the open-question refresh, so the cap can never
+# stop the job before the company-wide (level 2) report is written.
+L0_CALLS_PER_REPORT = 8
+TOP_LEVEL_RESERVE = 400
+
+
+def _l0_chunk_budget(size: int) -> int:
+    """Frontier calls one level-0 chunk of ``size`` reports may use."""
+    return size * L0_CALLS_PER_REPORT
+
+
 # Repair C3: a level-0 cluster continues the previous build's cluster with the
 # highest Jaccard overlap at or above this threshold (same function only).
 CLUSTER_MATCH_MIN_JACCARD = 0.5
@@ -2590,8 +2604,23 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
 
         ask_items = [cluster for cluster in clusters if not cluster["reuse"]]
         total_ask = len(ask_items)
+        stats["l0_deferred"] = 0
         for start in range(0, total_ask, L0_ASK_CHUNK):
             chunk = ask_items[start : start + L0_ASK_CHUNK]
+            if frontier.calls_left() < _l0_chunk_budget(len(chunk)) + TOP_LEVEL_RESERVE:
+                # Keep enough of the per-job cap for the function and company
+                # reports. Finished level-0 rows are committed and reused by
+                # content hash, so a follow-up job picks up where this stopped.
+                for cluster in ask_items[start:]:
+                    cluster["failed"] = True
+                    stats["reports_failed"] += 1
+                stats["l0_deferred"] = total_ask - start
+                logger.warning(
+                    "communities: frontier cap nearly spent; deferring %d level-0 "
+                    "reports to a follow-up job",
+                    stats["l0_deferred"],
+                )
+                break
             chunk_eids = sorted(
                 {eid for cluster in chunk for eid in cluster["member_ids"]}
             )
@@ -2898,9 +2927,13 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 (company_row, list(level1_rows.values())),
             )
         conn.commit()
-        stats["open_questions_retired"] = _refresh_open_questions(
-            conn, run_started, kept_sets, frontier, cfg, departments=departments
-        )
+        try:
+            stats["open_questions_retired"] = _refresh_open_questions(
+                conn, run_started, kept_sets, frontier, cfg, departments=departments
+            )
+        except FrontierCapReached as exc:
+            conn.rollback()
+            logger.warning("communities: open-question refresh skipped: %s", exc)
         if cfg.brain_community_prune_enabled:
             selected = [
                 cluster["row_id"]
@@ -2977,5 +3010,9 @@ def handle_communities(job: dict[str, Any]) -> None:
             )
             conn.commit()
     logger.info("communities stats=%s", stats)
+    if stats.get("l0_deferred"):
+        # The frontier cap stopped level 0 early; finished reports are kept,
+        # so a follow-up job only asks for the rest.
+        enqueue_job("communities", {"continuation": True})
     # Step 13: recommendations run after every communities pass.
     enqueue_job("recommend", {})
