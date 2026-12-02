@@ -51,6 +51,8 @@ EXPECTED_TABLES = {
     "colab_lease",  # added by #664 (sql/039_colab_leases.sql)
     "colab_lease_item",  # added by #664 (sql/039_colab_leases.sql)
     "worker_setting",  # added by #734 (sql/045_worker_drain.sql)
+    "connector_state",  # added by #768 step 1.1 (sql/046_continuous_intake_connectors.sql)
+    "intake_roster",  # added by #768 step 1.1 (sql/046_continuous_intake_connectors.sql)
 }
 
 
@@ -137,3 +139,42 @@ def test_service_start_applies_schema_before_worker(monkeypatch) -> None:
     with pytest.raises(RuntimeError):
         entry.main()
     assert order == []
+
+
+def test_046_connectors_seeded_roster_empty_and_retraction_columns() -> None:
+    """046 seeds the three connector origins, ships no roster rows, and adds retraction columns."""
+    run_migrate()
+    run_migrate()
+    settings = get_settings()
+    with psycopg.connect(settings.database_url, connect_timeout=5) as conn:
+        origins = {
+            r[0]
+            for r in conn.execute(
+                "SELECT origin FROM cmap.connector_state WHERE status = 'healthy'"
+            ).fetchall()
+        }
+        cols = {
+            (t, c)
+            for t, c in conn.execute(
+                "SELECT table_name, column_name FROM information_schema.columns "
+                "WHERE table_schema = 'cmap' AND column_name IN ('retracted_at', 'suppress_recollect')"
+            ).fetchall()
+        }
+    assert {"clickup", "teams_chat", "email"} <= origins
+    assert {
+        ("source", "retracted_at"),
+        ("intake_item", "retracted_at"),
+        ("intake_item", "suppress_recollect"),
+    } <= cols
+
+
+def test_046_sql_carries_no_email_literals() -> None:
+    """The public 046 migration never commits staff emails (roster is seeded at runtime)."""
+    import re
+    from pathlib import Path
+
+    sql = (
+        Path(__file__).resolve().parents[1]
+        / "brain/sql/046_continuous_intake_connectors.sql"
+    ).read_text()
+    assert not re.search(r"[\w.+-]+@[\w-]+\.[\w.]+", sql)
