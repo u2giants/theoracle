@@ -71,7 +71,7 @@ A row is `✅ done` only when its verification gate passed and the evidence cell
 | 1.1 | Connector state, source/item retraction & intake roster tables (`046`) | — | `helper-ok` | ⬜ open | | |
 | 1.2 | Continuous incremental `intake_collect` job & commit-time forgetting | 1.1 | `lead-only` | ⬜ open | | |
 | 1.3 | Connector health & roster API/UI on Sources page | 1.1, 1.2 | `helper-ok` | ⬜ open | | |
-| 2.1 | Deterministic ClickUp-header & directory structured mapping | — | `lead-only` | ⬜ open | | |
+| 2.1 | Deterministic ClickUp-header & directory structured mapping | — | `lead-only` | ✅ done | [PR #788](https://github.com/u2giants/theoracle/pull/788), `658fe0b0`, Brain CI `46801823205`, Coolify `jwbjp65p81g3xt6dzkcd6flt`; prod +138 structural relations ([proof](docs/verification/context-layer-step-2-1-structured-mapping.md)) | 2026-12-01 10:26 PM |
 | 2.2 | Configurable CSV/XLSX mapping (`047`) & Cypher sanitizer | 2.1 | `helper-ok` | ⬜ open | | |
 | 2.3 | Object-centric event log, qualified object links, OCEL exchange & coverage ledger (`047`) | 1.2, 2.1, 2.2 | `lead-only` | ⬜ open | | |
 | 3.1 | Automatic Person-to-Role lifting (`048`) | — | `lead-only` | ⬜ open | | |
