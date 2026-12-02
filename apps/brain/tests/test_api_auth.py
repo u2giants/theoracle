@@ -103,3 +103,19 @@ def test_authority_rule_routes_are_admin_only(
     assert call(path).status_code == 401
     assert call(path, headers={"x-brain-token": "wrong"}).status_code == 401
     assert call(path, headers=user_headers).status_code == 403
+
+
+def test_decision_lifecycle_patch_is_admin_only(
+    client: Any, user_headers: dict[str, str]
+) -> None:
+    """#768 Step 4.2: listing needs a signed-in user; PATCH needs an admin."""
+    path = f"/decisions/{uuid4()}"
+    body = {"lifecycle_state": "reverted"}
+    assert client.get("/decisions").status_code == 401
+    assert client.get("/decisions", headers=user_headers).status_code == 200
+    assert client.patch(path, json=body).status_code == 401
+    assert (
+        client.patch(path, json=body, headers={"x-brain-token": "wrong"}).status_code
+        == 401
+    )
+    assert client.patch(path, json=body, headers=user_headers).status_code == 403

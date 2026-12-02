@@ -107,6 +107,9 @@ export function MapHome({ isAdmin }: { isAdmin: boolean }) {
           >
             Contradictions
           </Link>
+          <Link className="underline" href="/map/decisions" data-testid="decisions-link">
+            Decisions
+          </Link>
           {canCorrect && (
             <Link className="underline" href="/map/corrections" data-testid="corrections-link">
               Submit a correction

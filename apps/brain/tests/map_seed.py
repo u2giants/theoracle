@@ -627,6 +627,38 @@ def seed_contradictions(db: Any) -> dict[str, Any]:
     }
 
 
+DECISION_TITLE = "Late sample accepted for the spring reset"
+DECISION_QUOTE = "we will accept the late sample for the spring reset this one time"
+
+
+def seed_decisions(db: Any) -> dict[str, Any]:
+    """#768 Step 4.2 page seed: one active exception whose policy changed since."""
+    old_policy = _contradiction_source(db, "Sample policy v1", "2026-01-05")
+    new_policy = _contradiction_source(db, "Sample policy v2", "2026-06-01")
+    db.execute(
+        "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, "
+        "decided_at) VALUES (%s, %s, 'admin', now())",
+        (new_policy, old_policy),
+    )
+    source = _contradiction_source(db, "Spring reset thread", "2026-03-10")
+    text = f"Manager: {DECISION_QUOTE}, because the ship window moved."
+    chunk = db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 0, '{}'::jsonb, %s, 20) RETURNING id::text",
+        (source, text),
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.decision_record (kind, title, summary, rationale_text, "
+        "source_id, chunk_id, quote, confidence, decided_at, decided_at_precision, "
+        "policy_source_id) VALUES ('exception', %s, "
+        "'A late pre-production sample was accepted once.', 'the ship window moved', "
+        "%s, %s, %s, 0.9, '2026-03-10', 'date_only', %s)",
+        (DECISION_TITLE, source, chunk, DECISION_QUOTE, old_policy),
+    )
+    db.commit()
+    return {"decision_title": DECISION_TITLE, "decision_quote": DECISION_QUOTE}
+
+
 REC_LICENSING = "Licensor sign-off stalls artwork release."
 REC_SMALL = "Sample room bookings clash."
 EVAL_DRAFT = "How long does the internal artwork review take in the procedure?"
@@ -682,6 +714,7 @@ def main() -> None:
         ids.update(seed_interviews(db, ids["jessica_id"]))
         ids.update(seed_recommendations(db))
         ids.update(seed_contradictions(db))
+        ids.update(seed_decisions(db))
         ids.update(seed_translations(db, ids))
     print(json.dumps(ids))
 
