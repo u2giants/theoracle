@@ -1,0 +1,320 @@
+"""Deterministic structured-to-graph mapping (plan_context_layer Step 2.1).
+
+All names below are synthetic; no real staff, customers or vendors.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from typing import Any
+
+import pytest
+from psycopg.types.json import Json
+
+from brain.directory_sync import apply_directory, seed_directory_entities
+from brain.extract import flat
+from brain.extract.structured import (
+    MODEL,
+    STRUCTURAL_REL_TYPES,
+    extract_clickup_header,
+    parse_clickup_header,
+)
+from brain.intake.clickup import header_text
+from brain.read.transcript import Turn, pack_turns
+
+TASK = {
+    "id": "tsk100",
+    "name": "Approve sample lamp artwork",
+    "list": {"name": "Licensing Approvals"},
+    "status": {"status": "in review"},
+    "assignees": [{"username": "Zed Example"}, {"username": "Quinn Sample"}],
+    "due_date": "1767225600000",
+    "dependencies": [
+        {"task_id": "tsk100", "depends_on": "tsk099"},
+        {"task_id": "tsk101", "depends_on": "tsk100"},
+    ],
+}
+
+
+def _seed_clickup_source(db: Any, extra_turns: list[Turn]) -> tuple[str, list[str]]:
+    """A ClickUp thread source chunked exactly as intake does; returns ids."""
+    turns = [Turn(speaker="ClickUp", t0=None, text=header_text(TASK)), *extra_turns]
+    chunks = pack_turns(turns)
+    digest = hashlib.sha256(repr([c.text for c in chunks]).encode()).hexdigest()
+    source_id = str(
+        db.execute(
+            "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin) "
+            "VALUES ('transcript', 'ClickUp: synthetic', 'test/clickup', %s, 1, 'clickup') "
+            "RETURNING id",
+            (digest,),
+        ).fetchone()[0]
+    )
+    db.execute(
+        "DELETE FROM cmap.intake_thread WHERE origin = 'clickup' AND thread_key = 'tsk100'"
+    )
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, title, source_id) "
+        "VALUES ('clickup', 'tsk100', 'synthetic', %s)",
+        (source_id,),
+    )
+    ids = []
+    for ordinal, chunk in enumerate(chunks):
+        ids.append(
+            str(
+                db.execute(
+                    "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+                    "VALUES (%s, %s, %s, %s, %s) RETURNING id",
+                    (
+                        source_id,
+                        ordinal,
+                        Json(chunk.locator),
+                        chunk.text,
+                        chunk.token_count,
+                    ),
+                ).fetchone()[0]
+            )
+        )
+    db.commit()
+    return source_id, ids
+
+
+def _no_llm(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    calls: list[str] = []
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        calls.append("llm")
+        raise AssertionError("a model was called")
+
+    for name in (
+        "_process_chunk",
+        "_post_chat",
+        "_frontier_flat",
+        "_call_decision_classify",
+    ):
+        monkeypatch.setattr(flat, name, boom)
+    monkeypatch.setattr(flat, "embed_texts", boom)
+    monkeypatch.setattr(flat, "post_chat_with_rescue", boom)
+    return calls
+
+
+def _rows(db: Any, chunk_id: str) -> tuple[list[tuple], list[tuple], str]:
+    mentions = db.execute(
+        "SELECT entity_type, surface_name, quote FROM cmap.mention WHERE chunk_id = %s "
+        "ORDER BY entity_type, surface_name",
+        (chunk_id,),
+    ).fetchall()
+    relations = db.execute(
+        "SELECT r.rel_type, fm.surface_name, tm.surface_name, r.quote, r.stance, r.confidence "
+        "FROM cmap.relation r JOIN cmap.mention fm ON fm.id = r.from_mention_id "
+        "JOIN cmap.mention tm ON tm.id = r.to_mention_id WHERE r.chunk_id = %s "
+        "ORDER BY 1, 2, 3",
+        (chunk_id,),
+    ).fetchall()
+    text = db.execute(
+        "SELECT text FROM cmap.chunk WHERE id = %s", (chunk_id,)
+    ).fetchone()[0]
+    return mentions, relations, text
+
+
+def test_parse_header_finds_prefixed_block_and_residual():
+    text = (
+        "ClickUp: " + header_text(TASK) + "\nZed Example: please check the base colour"
+    )
+    parsed = parse_clickup_header(text, "tsk100")
+    assert parsed is not None
+    assert parsed.fields["List"] == "Licensing Approvals"
+    assert parsed.residual == "Zed Example: please check the base colour"
+    assert parse_clickup_header("Zed Example: hello\nList: nope") is None
+
+
+def test_clickup_header_extracted_without_llm(db: Any, monkeypatch: pytest.MonkeyPatch):
+    calls = _no_llm(monkeypatch)
+    source_id, (header_id, *_rest) = _seed_clickup_source(db, [])
+    flat.handle_classify_extract({"payload": {"source_id": source_id}})
+    assert calls == []
+
+    mentions, relations, text = _rows(db, header_id)
+    assert {(t, n) for t, n, _q in mentions} == {
+        ("Artifact", "Approve sample lamp artwork"),
+        ("Artifact", "tsk099"),
+        ("Artifact", "tsk101"),
+        ("Process", "Licensing Approvals"),
+        ("Person", "Zed Example"),
+        ("Person", "Quinn Sample"),
+        ("System", "ClickUp"),
+    }
+    assert sorted((r[0], r[1], r[2]) for r in relations) == [
+        ("DEPENDS_ON", "Approve sample lamp artwork", "tsk099"),
+        ("DEPENDS_ON", "tsk101", "Approve sample lamp artwork"),
+        ("PART_OF", "Approve sample lamp artwork", "Licensing Approvals"),
+        ("PERFORMS", "Quinn Sample", "Approve sample lamp artwork"),
+        ("PERFORMS", "Zed Example", "Approve sample lamp artwork"),
+        ("USES", "Approve sample lamp artwork", "ClickUp"),
+    ]
+    lines = text.split("\n")
+    for _t, _n, quote in mentions:
+        assert quote in text and quote in lines
+    for _rt, _f, _to, quote, stance, confidence in relations:
+        assert quote in text and quote in lines
+        assert stance == "report" and confidence == pytest.approx(1.0)
+    ext = db.execute(
+        "SELECT model, stage FROM cmap.extraction WHERE chunk_id = %s", (header_id,)
+    ).fetchall()
+    assert ext == [(MODEL, "flat")]
+
+    # Idempotent: a second run writes nothing new and keeps the same rows.
+    before = _rows(db, header_id)
+    flat.handle_classify_extract({"payload": {"source_id": source_id}})
+    with db.transaction():
+        assert extract_clickup_header(db, source_id, header_id, text, force=True)
+    assert _rows(db, header_id) == before
+    assert calls == []
+    structural = db.execute(
+        "SELECT count(*) FROM cmap.relation WHERE chunk_id = %s AND rel_type = ANY(%s)",
+        (header_id, list(STRUCTURAL_REL_TYPES)),
+    ).fetchone()[0]
+    assert structural == 5
+
+
+def test_residual_text_goes_to_flat_and_relations_rerun_keeps_structured(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+):
+    seen: list[str] = []
+
+    def fake_process(
+        chunk_id: str, text: str, counters: Any, classify_done: Any
+    ) -> Any:
+        seen.append(text)
+        return flat.ChunkOutcome(chunk_id=chunk_id)
+
+    monkeypatch.setattr(flat, "_process_chunk", fake_process)
+    comment = Turn(
+        speaker="Quinn Sample", t0=None, text="Sent the revised artwork today."
+    )
+    source_id, (header_id, *_rest) = _seed_clickup_source(db, [comment])
+    flat.handle_classify_extract({"payload": {"source_id": source_id}})
+    assert seen == ["Quinn Sample: Sent the revised artwork today."]
+    assert all("Task name:" not in t for t in seen)
+
+    from brain.extract.relations import _clear_relations
+
+    _clear_relations(source_id)
+    _mentions, relations, _text = _rows(db, header_id)
+    assert len(relations) == 6
+
+
+def _dir_row(email: str, name: str, last: str, **extra: Any) -> dict[str, Any]:
+    row = {
+        "user_id": 1,
+        "email": email,
+        "name": name,
+        "lastname": last,
+        "status": "active",
+        "level": None,
+        "office_location": None,
+        "roles": [],
+    }
+    row.update(extra)
+    return row
+
+
+def test_directory_sync_seeds_person_role_entities(db: Any):
+    db.execute(
+        "DELETE FROM public.employees WHERE email LIKE %s", ("%@example.invalid",)
+    )
+    rows = [
+        _dir_row(
+            "zed@example.invalid",
+            "Zed",
+            "Example",
+            roles=["Art Director"],
+            department="Licensing",
+            title="Senior Designer",
+        ),
+        _dir_row("quinn@example.invalid", "Quinn", "Sample", roles=["Art Director"]),
+        _dir_row("quinn2@example.invalid", "Quinn", "Other"),
+        _dir_row("gone@example.invalid", "Gone", "Person", status="inactive"),
+    ]
+    apply_directory(db, rows)
+    first = seed_directory_entities(db, rows)
+    db.commit()
+    ents = db.execute(
+        "SELECT entity_type, canonical_name FROM cmap.entity ORDER BY 1, 2"
+    ).fetchall()
+    assert ents == [
+        ("Department", "Licensing"),
+        ("Person", "Quinn Other"),
+        ("Person", "Quinn Sample"),
+        ("Person", "Zed Example"),
+        ("Role", "Art Director"),
+        ("Role", "Senior Designer"),
+    ]
+    assert first["entities_created"] == 6
+    aliases = dict(
+        db.execute(
+            "SELECT a.normalized_name, e.canonical_name FROM cmap.entity_alias a "
+            "JOIN cmap.entity e ON e.id = a.entity_id "
+            "WHERE a.entity_type = 'Person' AND a.source = 'directory'"
+        ).fetchall()
+    )
+    # A unique first name resolves onto the exact directory person; an
+    # ambiguous one ("quinn") is never aliased.
+    assert aliases["zed"] == "Zed Example"
+    assert "quinn" not in aliases
+
+    # Re-running is idempotent.
+    again = seed_directory_entities(db, rows)
+    db.commit()
+    assert again == {"entities_created": 0, "aliases_added": 0}
+    assert db.execute("SELECT count(*) FROM cmap.entity").fetchone()[0] == 6
+
+    # A chat mention "Zed" resolves through the directory alias.
+
+    zed = db.execute(
+        "SELECT entity_id FROM cmap.entity_alias WHERE entity_type='Person' "
+        "AND normalized_name='zed'"
+    ).fetchone()[0]
+    person = db.execute(
+        "SELECT entity_id FROM cmap.entity_alias WHERE entity_type='Person' "
+        "AND normalized_name='zed example'"
+    ).fetchone()[0]
+    assert zed == person
+
+    # Directory entities survive orphan cleanup although no mention names them.
+    from brain.read.cleanup import drop_orphaned
+
+    drop_orphaned(db, {str(person)})
+    db.commit()
+    assert db.execute("SELECT count(*) FROM cmap.entity").fetchone()[0] == 6
+    db.execute(
+        "DELETE FROM public.employee_directory_roles WHERE employee_id IN "
+        "(SELECT id FROM public.employees WHERE email LIKE '%@example.invalid')"
+    )
+    db.execute("DELETE FROM public.employees WHERE email LIKE '%@example.invalid'")
+    db.commit()
+
+
+def test_backfill_maps_headers_read_before_step_2_1(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+):
+    from brain.extract import structured
+
+    calls = _no_llm(monkeypatch)
+    source_id, (header_id, *_rest) = _seed_clickup_source(db, [])
+    db.execute("UPDATE cmap.source SET read_state = 'read' WHERE id = %s", (source_id,))
+    db.commit()
+    assert structured.maybe_queue_structured_backfill() is True
+    assert structured.maybe_queue_structured_backfill() is False  # one at a time
+    stats = structured.backfill_clickup_headers()
+    assert stats["mapped"] == 1
+    assert stats["relations"] == {
+        "USES": 1,
+        "PART_OF": 1,
+        "PERFORMS": 2,
+        "DEPENDS_ON": 2,
+    }
+    assert structured.backfill_clickup_headers()["chunks"] == 0  # nothing left
+    db.execute("DELETE FROM cmap.job WHERE kind = 'structured_backfill'")
+    db.commit()
+    assert structured.maybe_queue_structured_backfill() is False
+    assert calls == []

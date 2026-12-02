@@ -42,7 +42,10 @@ def drop_orphaned(conn: Any, touched: set[str]) -> dict[str, int]:
     ids = sorted(touched)
     removed = conn.execute(
         "DELETE FROM cmap.entity e WHERE e.id = ANY(%s::uuid[]) "
-        "AND NOT EXISTS (SELECT 1 FROM cmap.mention m WHERE m.entity_id = e.id)",
+        "AND NOT EXISTS (SELECT 1 FROM cmap.mention m WHERE m.entity_id = e.id) "
+        # Directory-seeded people/roles/departments exist without any mention.
+        "AND NOT EXISTS (SELECT 1 FROM cmap.entity_alias da "
+        "WHERE da.entity_id = e.id AND da.source = 'directory')",
         (ids,),
     ).rowcount
     unsupported = conn.execute(

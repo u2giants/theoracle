@@ -32,6 +32,7 @@ from brain.db import enqueue_job, get_pool, lock_entity_writes
 from brain.decisions import decision_model, decisions_available, post_decision
 from brain.embed import embed_texts, vector_literal
 from brain.extract.normalize import normalize_name
+from brain.extract.structured import extract_clickup_header, parse_clickup_header
 from brain.llm import post_chat_with_rescue
 from brain.read.cleanup import drop_orphaned
 from brain.read.state import clear_chunk_failure, record_chunk_failure, with_retries
@@ -631,6 +632,34 @@ def _record_usage(job_id: Any, usage: dict[str, int]) -> None:
         conn.commit()
 
 
+def _clickup_header_chunk(source_id: str) -> tuple[str, str, str] | None:
+    """``(chunk_id, residual text, full text)`` of a ClickUp source's header chunk.
+
+    ``None`` unless the source came from ClickUp intake and its first chunk
+    (``ordinal = 0``) carries the structured header lines (Step 2.1).
+    """
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            "SELECT c.id, c.text FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
+            "WHERE c.source_id = %s AND s.origin = 'clickup' AND c.ordinal = 0",
+            (source_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    parsed = parse_clickup_header(str(row[1]))
+    if parsed is None:
+        return None
+    return str(row[0]), parsed.residual, str(row[1])
+
+
+def _map_clickup_header(source_id: str, chunk_id: str, text: str) -> None:
+    """Write the deterministic header mentions/relations in one transaction."""
+    with get_pool().connection() as conn:
+        counts = extract_clickup_header(conn, source_id, chunk_id, text)
+        conn.commit()
+    logger.info("clickup header source=%s chunk=%s: %s", source_id, chunk_id, counts)
+
+
 def handle_classify_extract(job: dict[str, Any]) -> None:
     """Classify every chunk of one source and extract its flat mentions."""
     payload = job.get("payload") or {}
@@ -642,10 +671,17 @@ def handle_classify_extract(job: dict[str, Any]) -> None:
     done_ids, classify_payloads = _load_done_state(source_id)
     counters = _CallCounters(settings)
 
+    header = _clickup_header_chunk(source_id)
     pending: list[tuple[str, str, dict[str, Any] | None]] = []
     for chunk_id, text in chunks:
         if chunk_id in done_ids:
             continue
+        if header is not None and chunk_id == header[0]:
+            # Step 2.1: the structured header lines are mapped without a model;
+            # only the rest of the passage (description/comments) goes to flat.
+            if not header[1]:
+                continue
+            text = header[1]
         classify_done = classify_payloads.get(chunk_id)
         if classify_done is not None:
             top_label, scores = _classify_half(classify_done)
@@ -689,6 +725,8 @@ def handle_classify_extract(job: dict[str, Any]) -> None:
                 )
                 record_chunk_failure(futures[future], "flat", str(exc))
 
+    if header is not None:
+        _map_clickup_header(source_id, header[0], header[2])
     _record_usage(job.get("id"), counters.usage)
     logger.info(
         "classify_extract source=%s chunks=%d mentions=%d failed=%d usage=%s",

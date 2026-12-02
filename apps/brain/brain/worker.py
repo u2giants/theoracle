@@ -16,6 +16,10 @@ from brain.directory_sync import handle_directory_sync, maybe_queue_directory_sy
 from brain.eval.run import handle_evaluate
 from brain.extract.flat import handle_classify_extract
 from brain.extract.relations import handle_relations
+from brain.extract.structured import (
+    handle_structured_backfill,
+    maybe_queue_structured_backfill,
+)
 from brain.function_assign import handle_function_assign
 from brain.graph.communities import handle_communities
 from brain.graph.project import handle_project
@@ -55,6 +59,7 @@ HANDLERS: dict[str, Handler] = {
     "interview_tick": handle_interview_tick,
     "reembed": handle_reembed,
     "directory_sync": handle_directory_sync,
+    "structured_backfill": handle_structured_backfill,
     "ensure_chain": handle_ensure_chain,
     "interview_reply": handle_interview_reply,
     "intake_ingest": handle_intake_ingest,
@@ -345,6 +350,10 @@ def run_worker(stop: threading.Event, lane: str = MAIN_LANE) -> None:
                 maybe_queue_directory_sync()
             except Exception as exc:
                 logger.warning("directory sync scheduling failed: %s", exc)
+            try:
+                maybe_queue_structured_backfill()
+            except Exception as exc:
+                logger.warning("structured backfill scheduling failed: %s", exc)
             try:
                 maybe_queue_intake()
             except Exception as exc:
