@@ -839,18 +839,64 @@ def backfill_dates(user: Annotated[User, Depends(require_admin)]) -> dict[str, A
 def retry_failed_jobs(
     user: Annotated[User, Depends(require_admin)],
 ) -> dict[str, Any]:
-    """Put every failed job back on the queue with its retries restored."""
+    """Put failed jobs back on the queue, at most one copy of each piece of work.
+
+    Two jobs are the same work when their kind and payload are equal (jsonb
+    ``=``), so per-source jobs (different ``source_id``) all come back while
+    old copies of a whole-company job (payload ``{}``) collapse to one. For
+    each (kind, payload) group of failed rows, only the newest is requeued,
+    and none if the same work is already queued or running. The others stay
+    ``failed`` with ``error`` starting ``superseded``; later clicks skip them.
+    Returns ``requeued``, ``by_kind`` (requeued per kind) and ``superseded``.
+    """
     del user
     with get_pool().connection() as conn:
-        rows = conn.execute(
-            "UPDATE cmap.job SET state = 'queued', attempts = 0, run_after = now(), "
-            "started_at = NULL, finished_at = NULL WHERE state = 'failed' RETURNING kind"
+        # Lock the candidate rows so two clicks at once cannot both requeue.
+        candidates = conn.execute(
+            "WITH failed AS ("
+            "  SELECT id, kind, payload, created_at FROM cmap.job "
+            "  WHERE state = 'failed' AND (error IS NULL OR error NOT LIKE 'superseded%') "
+            "  FOR UPDATE"
+            ") "
+            "SELECT f.id, f.kind, "
+            "  first_value(f.id) OVER (PARTITION BY f.kind, f.payload "
+            "    ORDER BY f.created_at DESC, f.id DESC) AS keeper, "
+            "  EXISTS (SELECT 1 FROM cmap.job a WHERE a.kind = f.kind "
+            "    AND a.payload = f.payload AND a.state IN ('queued', 'running')) AS active "
+            "FROM failed f"
         ).fetchall()
+        requeue: list[Any] = []
+        kinds: dict[str, int] = {}
+        superseded_ids: list[Any] = []
+        notes: list[str] = []
+        for job_id, kind, keeper, active in candidates:
+            if active:
+                superseded_ids.append(job_id)
+                notes.append("superseded: already queued or running")
+            elif job_id == keeper:
+                requeue.append(job_id)
+                kinds[str(kind)] = kinds.get(str(kind), 0) + 1
+            else:
+                superseded_ids.append(job_id)
+                notes.append(f"superseded by retry of {keeper}")
+        if requeue:
+            conn.execute(
+                "UPDATE cmap.job SET state = 'queued', attempts = 0, run_after = now(), "
+                "started_at = NULL, finished_at = NULL WHERE id = ANY(%s)",
+                (requeue,),
+            )
+        if superseded_ids:
+            conn.execute(
+                "UPDATE cmap.job j SET error = v.note "
+                "FROM unnest(%s::uuid[], %s::text[]) AS v(id, note) WHERE j.id = v.id",
+                (superseded_ids, notes),
+            )
         conn.commit()
-    kinds: dict[str, int] = {}
-    for (kind,) in rows:
-        kinds[str(kind)] = kinds.get(str(kind), 0) + 1
-    return {"requeued": len(rows), "by_kind": kinds}
+    return {
+        "requeued": len(requeue),
+        "by_kind": kinds,
+        "superseded": len(superseded_ids),
+    }
 
 
 _SOURCE_STATES = ("queued", "reading", "extracting", "read", "partial", "failed")

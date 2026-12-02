@@ -7,13 +7,13 @@ Issue: follow-up to u2giants/theoracle#801 (record progress there).
 
 | Step | State | Evidence |
 |---|---|---|
-| 1. Change `retry_failed_jobs` | ⬜ open (2026-12-02) | — |
-| 2. Tests | ⬜ open | — |
-| 3. Web button message | ⬜ open | — |
+| 1. Change `retry_failed_jobs` | ✅ done (2026-12-02) | route groups failed rows by (kind, payload), requeues newest only, marks rest `superseded…` |
+| 2. Tests | ✅ done (2026-12-02) | new `tests/test_retry_failed_dedupe.py` (7 cases) + `test_api_auth.py`: 32 passed locally |
+| 3. Web button message | ✅ no change needed | `postAction` only logs "<label>: queued", never prints the response |
 | 4. PR, CI, merge | ⬜ open | — |
 | 5. Release and live proof | ⬜ open | — |
 
-A fresh session starts at Step 1.
+A fresh session starts at Step 4.
 
 ---
 

@@ -59,7 +59,7 @@ def test_reread_actions_queue_once(
     db.execute("UPDATE cmap.job SET state = 'failed', attempts = 3, error = 'boom'")
     db.commit()
     body = client.post("/jobs/retry-failed", headers=admin_headers).json()
-    assert body == {"requeued": 2, "by_kind": {"read_source": 2}}
+    assert body == {"requeued": 2, "by_kind": {"read_source": 2}, "superseded": 0}
     db.commit()
     assert (
         db.execute(
