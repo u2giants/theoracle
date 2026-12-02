@@ -31,6 +31,7 @@ from brain import storage as storage_mod
 from brain.config import Settings, get_settings, intake_spend_cap, openai_api_key
 from brain.db import enqueue_job, get_pool
 from brain.intake.gate import gate_pending_threads
+from brain.intake.retract import retract_or_delete_source_data
 from brain.read.chunk import WINDOW_TOKENS, count_tokens
 from brain.seats import message_relations_chosen
 
@@ -181,8 +182,18 @@ def ingest_thread(
         (sha,),
     ).fetchone()
     if existing is not None and existing[4]:
-        # #768 1.2: hash-based reuse never restores a retracted source.
-        return "retracted", 0
+        # #768 1.2: hash-based reuse never restores a retracted source. The
+        # rendering holds only live items, so an identical retracted row is an
+        # older version swept up by a later item's retraction: forget it for
+        # good and store the surviving siblings as a fresh source below.
+        for path in retract_or_delete_source_data(
+            conn, [existing[0]], hard_delete=True
+        ):
+            try:
+                storage_mod.get_storage().delete(path)
+            except Exception:  # noqa: BLE001 - the row is gone; a stray blob is inert
+                pass
+        existing = None
     if existing is not None:
         existing_id, existing_tier, existing_map, existing_read_state, _ = existing
         promoting_to_full = (

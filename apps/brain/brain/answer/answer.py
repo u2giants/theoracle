@@ -1179,10 +1179,11 @@ def drop_retracted_refs(edges: list[dict[str, Any]]) -> list[dict[str, Any]]:
     with get_pool().connection() as conn:
         rows = conn.execute(
             "SELECT id::text FROM cmap.source WHERE id::text = ANY(%s) "
-            "AND retracted_at IS NOT NULL",
+            "AND retracted_at IS NULL",
             (ids,),
         ).fetchall()
-    retracted = {r[0] for r in rows}
+    # Retracted or hard-deleted (row gone) both count as not live.
+    retracted = set(ids) - {r[0] for r in rows}
     if not retracted:
         return edges
     kept: list[dict[str, Any]] = []

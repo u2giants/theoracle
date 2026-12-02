@@ -466,6 +466,54 @@ test('health panel shows the seeded failed job with its error text', async ({ pa
   }
 });
 
+// #768 Step 1.3: a seeded auth_expired connector appears on /map/sources with
+// its recorded error and a Resume/Pause control.
+const S13_SEED_ERROR = 'HTTP 401 auth expired (Step 1.3 seed)';
+
+async function s13SeedConnector(seed: boolean): Promise<void> {
+  const { execFileSync } = await import('node:child_process');
+  const brainDir = resolve(WEB_DIR, '..', 'brain');
+  const sql = seed
+    ? "UPDATE cmap.connector_state SET status = 'auth_expired', " +
+      "watermark_at = now() - interval '2 hours', consecutive_failures = 3, " +
+      `last_error = '${S13_SEED_ERROR}' WHERE origin = 'email'`
+    : "UPDATE cmap.connector_state SET status = 'healthy', watermark_at = NULL, " +
+      "consecutive_failures = 0, last_error = NULL WHERE origin = 'email'";
+  const script =
+    "import os, psycopg; conn = psycopg.connect(os.environ['DATABASE_URL']); " +
+    `conn.execute("${sql}"); conn.commit(); conn.close()`;
+  execFileSync('uv', ['run', 'python', '-c', script], {
+    cwd: brainDir,
+    env: {
+      ...process.env,
+      DATABASE_URL: e2eEnv.databaseUrl,
+      FALKORDB_URL: e2eEnv.falkordbUrl,
+    },
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+}
+
+test('health panel shows the seeded auth_expired connector', async ({ page, context }) => {
+  await s13SeedConnector(true);
+  try {
+    await signIn(context);
+    await page.goto('/map/sources');
+    await expect(page.getByTestId('health-panel')).toBeVisible({ timeout: 60_000 });
+    const email = page.locator('[data-testid="health-connector"][data-origin="email"]');
+    await expect(email).toHaveAttribute('data-status', 'auth_expired');
+    await expect(email.getByTestId('health-connector-error')).toContainText(S13_SEED_ERROR);
+    await expect(email.getByRole('button', { name: 'Pause' })).toBeVisible();
+    await expect(page.getByTestId('health-connector')).toHaveCount(3);
+    await expect(page.getByTestId('health-roster')).toBeVisible();
+    await page.getByTestId('health-connectors').screenshot({
+      path: resolve(SHOTS, '23-health-connectors.png'),
+    });
+  } finally {
+    await s13SeedConnector(false);
+  }
+});
+
 // Repair plan C1: the curated business-function list. The page renders the
 // 13 seeded functions with their aliases and the admin rename/merge/add/
 // retire controls. Times shown to humans are New York (EST/EDT); this page

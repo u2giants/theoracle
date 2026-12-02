@@ -76,6 +76,25 @@ STRUCTURED_ROUTES = [
 ]
 
 
+INTAKE_ADMIN_ROUTES = [
+    ("get", "/intake/roster"),
+    ("put", f"/intake/roster/{uuid4()}"),
+    ("post", "/intake/connectors/email/pause"),
+    ("post", "/intake/connectors/email/resume"),
+]
+
+
+@pytest.mark.parametrize(("method", "path"), INTAKE_ADMIN_ROUTES)
+def test_intake_roster_and_connector_routes_are_admin_only(
+    method: str, path: str, client: Any, user_headers: dict[str, str]
+) -> None:
+    """#768 Step 1.3."""
+    call = getattr(client, method)
+    assert call(path).status_code == 401
+    assert call(path, headers={"x-brain-token": "wrong"}).status_code == 401
+    assert call(path, headers=user_headers).status_code == 403
+
+
 @pytest.mark.parametrize(("method", "path"), STRUCTURED_ROUTES)
 def test_structured_mapping_routes_are_admin_only(
     method: str, path: str, client: Any, user_headers: dict[str, str]

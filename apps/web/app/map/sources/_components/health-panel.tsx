@@ -44,6 +44,7 @@ type Health = {
     edge_count: number | null;
     map_version: number | null;
   } | null;
+  connectors?: Connector[];
   spend_today: {
     day: string;
     timezone: string;
@@ -52,6 +53,219 @@ type Health = {
     usage: Record<string, number>;
   };
 };
+
+type Connector = {
+  origin: string;
+  status: string;
+  watermark_at: string | null;
+  last_success_at: string | null;
+  last_error: string | null;
+  consecutive_failures: number;
+  backoff_until: string | null;
+  lag_minutes: number | null;
+};
+
+type RosterMember = {
+  employee_id: string;
+  display_name: string;
+  origins: string[];
+  active: boolean;
+  backfill_days: number;
+  backfill_done_at: string | null;
+  updated_at: string | null;
+};
+
+const ORIGIN_LABELS: Record<string, string> = {
+  clickup: 'ClickUp',
+  teams_chat: 'Teams chat',
+  email: 'Email',
+};
+
+const CONNECTOR_STYLES: Record<string, string> = {
+  healthy: 'bg-emerald-100 text-emerald-900',
+  degraded: 'bg-orange-100 text-orange-900',
+  rate_limited: 'bg-amber-100 text-amber-900',
+  auth_expired: 'bg-red-100 text-red-900',
+  paused: 'bg-gray-200 text-gray-900',
+};
+
+function formatLag(minutes: number | null): string {
+  if (minutes === null) return 'not collected yet';
+  if (minutes < 60) return `${minutes} min behind`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 48) return `${hours} h behind`;
+  return `${Math.floor(hours / 24)} days behind`;
+}
+
+async function sendJson(url: string, method: string, body?: unknown): Promise<unknown> {
+  const response = await fetch(url, {
+    method,
+    headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const parsed = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(parsed.detail ?? parsed.error ?? `request failed (${response.status})`);
+  }
+  return parsed;
+}
+
+// #768 Step 1.3: continuous-intake connectors with pause/resume.
+function ConnectorStrip({
+  connectors,
+  onChanged,
+}: {
+  connectors: Connector[];
+  onChanged: () => void;
+}) {
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  async function toggle(c: Connector) {
+    setBusy(c.origin);
+    setError(null);
+    try {
+      const action = c.status === 'paused' ? 'resume' : 'pause';
+      await sendJson(`/api/brain/intake/connectors/${c.origin}/${action}`, 'POST');
+      onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'request failed');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <div data-testid="health-connectors">
+      <h4 className="text-sm font-medium">Stream connectors</h4>
+      {error && <p className="mt-1 text-xs text-red-700">{error}</p>}
+      <ul className="mt-2 grid gap-2 sm:grid-cols-3">
+        {connectors.map((c) => (
+          <li
+            key={c.origin}
+            className="rounded-md border p-2 text-sm"
+            data-testid="health-connector"
+            data-origin={c.origin}
+            data-status={c.status}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium">{ORIGIN_LABELS[c.origin] ?? c.origin}</span>
+              <span
+                className={cn(
+                  'rounded-full px-2 py-0.5 text-xs font-medium',
+                  CONNECTOR_STYLES[c.status] ?? 'bg-gray-100 text-gray-900',
+                )}
+              >
+                {c.status.replace('_', ' ')}
+              </span>
+            </div>
+            <p className="mt-1 text-xs text-muted-foreground">
+              {formatLag(c.lag_minutes)} · last success {formatNy(c.last_success_at)}
+            </p>
+            {c.backoff_until && (
+              <p className="text-xs text-muted-foreground">
+                retries after {formatNy(c.backoff_until)}
+              </p>
+            )}
+            {c.last_error && (
+              <p className="mt-1 text-xs text-red-700" data-testid="health-connector-error">
+                {c.last_error}
+                {c.consecutive_failures > 1 && ` (${c.consecutive_failures} times in a row)`}
+              </p>
+            )}
+            <Button
+              variant="outline"
+              size="sm"
+              className="mt-2"
+              disabled={busy === c.origin}
+              onClick={() => void toggle(c)}
+            >
+              {c.status === 'paused' ? 'Resume' : 'Pause'}
+            </Button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+// #768 Step 1.3: who continuous intake reads. Names only; never emails.
+function RosterList() {
+  const [open, setOpen] = useState(false);
+  const [roster, setRoster] = useState<RosterMember[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      setRoster((await sendJson('/api/brain/intake/roster', 'GET')) as RosterMember[]);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'load failed');
+    }
+  }, []);
+
+  async function toggle(member: RosterMember) {
+    setBusy(member.employee_id);
+    try {
+      await sendJson(`/api/brain/intake/roster/${member.employee_id}`, 'PUT', {
+        active: !member.active,
+      });
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'request failed');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <details
+      data-testid="health-roster"
+      onToggle={(e) => {
+        const isOpen = (e.target as HTMLDetailsElement).open;
+        setOpen(isOpen);
+        if (isOpen && roster === null) void load();
+      }}
+    >
+      <summary className="cursor-pointer text-sm font-medium">Monitored staff roster</summary>
+      {error && <p className="mt-1 text-xs text-red-700">{error}</p>}
+      {open && roster === null && !error && (
+        <p className="mt-1 text-sm text-muted-foreground">Loading…</p>
+      )}
+      {roster && roster.length === 0 && (
+        <p className="mt-1 text-sm text-muted-foreground">Nobody is monitored yet.</p>
+      )}
+      {roster && roster.length > 0 && (
+        <ul className="mt-2 space-y-1">
+          {roster.map((m) => (
+            <li
+              key={m.employee_id}
+              className="flex flex-wrap items-center gap-2 text-sm"
+              data-testid="health-roster-member"
+            >
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={m.active}
+                  disabled={busy === m.employee_id}
+                  onChange={() => void toggle(m)}
+                />
+                <span className="font-medium">{m.display_name || 'Unnamed'}</span>
+              </label>
+              <span className="text-xs text-muted-foreground">
+                {m.origins.map((o) => ORIGIN_LABELS[o] ?? o).join(', ')} ·{' '}
+                {m.backfill_done_at
+                  ? `history loaded ${formatNy(m.backfill_done_at)}`
+                  : `loading last ${m.backfill_days} days`}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </details>
+  );
+}
 
 const STATE_STYLES: Record<string, string> = {
   queued: 'bg-amber-100 text-amber-900',
@@ -195,6 +409,11 @@ export function HealthPanel() {
                 ))}
               </div>
             </div>
+
+            {health.connectors && health.connectors.length > 0 && (
+              <ConnectorStrip connectors={health.connectors} onChanged={() => void refresh()} />
+            )}
+            <RosterList />
 
             <div data-testid="health-last-build">
               <h4 className="text-sm font-medium">Last successful build</h4>

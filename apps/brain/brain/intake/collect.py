@@ -35,7 +35,7 @@ import httpx
 from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
-from brain.db import get_pool
+from brain.db import INTAKE_BACKFILL_LANE, INTAKE_LANE, get_pool
 from brain.intake.retract import retract_intake_item
 
 logger = logging.getLogger(__name__)
@@ -248,7 +248,7 @@ def _record_failure(conn: Any, origin: str, status: str, error: str) -> None:
         "last_error = %(e)s, last_error_at = now(), "
         "backoff_until = CASE WHEN %(s)s = 'auth_expired' THEN NULL "
         "  ELSE now() + make_interval(secs => LEAST(%(max)s, "
-        "    %(base)s * power(2, consecutive_failures))) END, "
+        "    %(base)s * power(2, LEAST(consecutive_failures, 20)))) END, "
         "consecutive_failures = consecutive_failures + 1, updated_at = now() "
         "WHERE origin = %(o)s AND status <> 'paused'",
         {
@@ -452,29 +452,39 @@ def maybe_queue_intake_collect(settings: Settings | None = None) -> bool:
         ).fetchone()[0]
         if collectable:
             row = conn.execute(
-                "INSERT INTO cmap.job (kind, payload) "
-                "SELECT 'intake_collect', %s WHERE NOT EXISTS ("
+                "INSERT INTO cmap.job (kind, payload, lane) "
+                "SELECT 'intake_collect', %s, %s WHERE NOT EXISTS ("
                 "  SELECT 1 FROM cmap.job WHERE kind = 'intake_collect' "
                 "  AND payload->>'mode' = 'delta' "
                 "  AND (state IN ('queued', 'running') "
                 "       OR finished_at > now() - make_interval(secs => %s))"
                 ") RETURNING id",
-                (Json({"mode": "delta"}), interval),
+                (Json({"mode": "delta"}), INTAKE_LANE, interval),
             ).fetchone()
             queued = queued or row is not None
         for (emp,) in conn.execute(
-            "SELECT employee_id::text FROM cmap.intake_roster "
-            "WHERE active AND backfill_done_at IS NULL ORDER BY employee_id"
+            "SELECT r.employee_id::text FROM cmap.intake_roster r "
+            "WHERE r.active AND r.backfill_done_at IS NULL AND EXISTS ("
+            "  SELECT 1 FROM cmap.connector_state cs "
+            "  WHERE cs.origin = ANY(r.origins) "
+            "  AND cs.status NOT IN ('paused', 'auth_expired') "
+            "  AND (cs.backoff_until IS NULL OR cs.backoff_until <= now())) "
+            "ORDER BY r.employee_id"
         ).fetchall():
             row = conn.execute(
-                "INSERT INTO cmap.job (kind, payload) "
-                "SELECT 'intake_collect', %s WHERE NOT EXISTS ("
+                "INSERT INTO cmap.job (kind, payload, lane) "
+                "SELECT 'intake_collect', %s, %s WHERE NOT EXISTS ("
                 "  SELECT 1 FROM cmap.job WHERE kind = 'intake_collect' "
                 "  AND payload->>'mode' = 'backfill' AND payload->>'employee_id' = %s "
                 "  AND (state IN ('queued', 'running') "
                 "       OR finished_at > now() - make_interval(secs => %s))"
                 ") RETURNING id",
-                (Json({"mode": "backfill", "employee_id": emp}), emp, interval),
+                (
+                    Json({"mode": "backfill", "employee_id": emp}),
+                    INTAKE_BACKFILL_LANE,
+                    emp,
+                    interval,
+                ),
             ).fetchone()
             queued = queued or row is not None
         conn.commit()

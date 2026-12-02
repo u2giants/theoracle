@@ -61,6 +61,12 @@ def run_sql(path: str | Path, settings: Settings | None = None) -> None:
 # always go to the main lane.
 MAIN_LANE = "main"
 INTERVIEW_LANE = "interview"
+# #768 1.2/1.3: continuous intake runs on its own two lanes so a 90-day
+# onboarding backfill never delays the 30-minute delta, and neither waits
+# behind (or blocks) main-lane rebuilds. Ingest/project work they queue
+# still goes to the main lane.
+INTAKE_LANE = "intake"
+INTAKE_BACKFILL_LANE = "intake_backfill"
 LANE_KINDS = frozenset(
     {"read_source", "classify_extract", "relations", "interview_reply"}
 )
