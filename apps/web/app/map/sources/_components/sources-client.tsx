@@ -28,7 +28,7 @@ type SourceRow = {
   effective_date: string | null;
   source_role?: SourceRole;
   authority_tier?: AuthorityTier;
-  read_state: 'queued' | 'reading' | 'extracting' | 'read' | 'partial' | 'failed';
+  read_state: 'queued' | 'reading' | 'extracting' | 'read' | 'partial' | 'failed' | 'skipped';
   read_error: string | null;
   created_at: string | null;
   superseded_by: VersionLink[];

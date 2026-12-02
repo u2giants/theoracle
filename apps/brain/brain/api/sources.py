@@ -899,7 +899,15 @@ def retry_failed_jobs(
     }
 
 
-_SOURCE_STATES = ("queued", "reading", "extracting", "read", "partial", "failed")
+_SOURCE_STATES = (
+    "queued",
+    "reading",
+    "extracting",
+    "read",
+    "partial",
+    "failed",
+    "skipped",
+)
 _HEALTH_LIST_CAP = 200
 _NY_DAY_START_SQL = (
     "((now() AT TIME ZONE 'America/New_York')::date) AT TIME ZONE 'America/New_York'"
