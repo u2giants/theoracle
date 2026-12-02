@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Button } from '@/components/ui/button';
 import { LoadState } from './bits';
-import { brainGet, brainPost } from './brain';
+import { brainGet, brainPost, brainPut } from './brain';
 
 // Evaluation page (plan step 11): admins write the cross-source questions;
 // everyone sees runs over time, the per-question table and the change
@@ -21,6 +21,31 @@ type Question = {
   abstention: boolean;
   recommendation: string | null;
   function: string[];
+  function_id: string | null;
+  division: string | null;
+  approved_by: string | null;
+  draft_origin: string | null;
+};
+
+type Department = { function_id: string; name: string; has_approver: boolean };
+
+type ApproverEntry = {
+  division: string | null;
+  employee_id: string;
+  is_default: boolean;
+  name?: string;
+};
+
+type Approvers = {
+  departments: { function_id: string; key: string; name: string; approvers: ApproverEntry[] }[];
+  employees: { id: string; name: string }[];
+};
+
+type Me = {
+  employee_id: string;
+  is_admin: boolean;
+  function_ids: string[];
+  question_ids: string[];
 };
 
 type Result = {
@@ -50,6 +75,8 @@ type Run = {
   mean_score_legacy: number | null;
   retrieval_recall?: number | null;
   budget_survival_recall?: number | null;
+  department_scores?: Record<string, number> | null;
+  stopped_reason?: string | null;
   previous_mean: number | null;
   mean_delta: number | null;
   results: Result[];
@@ -101,7 +128,15 @@ function commaList(text: string): string[] {
     .filter(Boolean);
 }
 
-function QuestionForm({ onAdded }: { onAdded: () => void }) {
+function QuestionForm({
+  onAdded,
+  departments,
+}: {
+  onAdded: () => void;
+  departments: Department[];
+}) {
+  const [functionId, setFunctionId] = useState('');
+  const [division, setDivision] = useState('');
   const [question, setQuestion] = useState('');
   const [points, setPoints] = useState('');
   const [titles, setTitles] = useState('');
@@ -117,6 +152,8 @@ function QuestionForm({ onAdded }: { onAdded: () => void }) {
         expected_points: lines(points),
         expected_source_titles: lines(titles),
         function: commaList(functions),
+        function_id: functionId || null,
+        division: division.trim() || null,
       });
       setQuestion('');
       setPoints('');
@@ -169,6 +206,30 @@ function QuestionForm({ onAdded }: { onAdded: () => void }) {
           data-testid="question-functions"
         />
       </label>
+      <label className="block text-sm">
+        Department (one per question; split a question that spans several)
+        <select
+          className="mt-1 w-full rounded border px-2 py-1"
+          value={functionId}
+          onChange={(event) => setFunctionId(event.target.value)}
+          data-testid="question-department-select"
+        >
+          <option value="">no department</option>
+          {departments.map((dept) => (
+            <option key={dept.function_id} value={dept.function_id}>
+              {dept.name}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label className="block text-sm">
+        Division (blank when the question covers the whole department)
+        <input
+          className="mt-1 w-full rounded border px-2 py-1"
+          value={division}
+          onChange={(event) => setDivision(event.target.value)}
+        />
+      </label>
       <div className="flex items-center gap-3">
         <Button type="submit">Add question</Button>
         {message && <span className="text-sm text-muted-foreground">{message}</span>}
@@ -181,11 +242,15 @@ function QuestionEditForm({
   item,
   onSaved,
   onCancel,
+  departments,
 }: {
   item: Question;
   onSaved: () => void;
   onCancel: () => void;
+  departments: Department[];
 }) {
+  const [functionId, setFunctionId] = useState(item.function_id ?? '');
+  const [division, setDivision] = useState(item.division ?? '');
   const [question, setQuestion] = useState(item.question);
   const [points, setPoints] = useState(item.expected_points.join('\n'));
   const [titles, setTitles] = useState(item.expected_source_titles.join('\n'));
@@ -206,6 +271,8 @@ function QuestionEditForm({
           abstention: item.abstention,
           recommendation: item.recommendation,
           function: commaList(functions),
+          function_id: functionId || null,
+          division: division.trim(),
         }),
       });
       if (!response.ok) {
@@ -259,6 +326,30 @@ function QuestionEditForm({
           value={functions}
           onChange={(event) => setFunctions(event.target.value)}
           data-testid="question-functions"
+        />
+      </label>
+      <label className="block text-sm">
+        Department (one per question; split a question that spans several)
+        <select
+          className="mt-1 w-full rounded border px-2 py-1"
+          value={functionId}
+          onChange={(event) => setFunctionId(event.target.value)}
+          data-testid="question-department-select"
+        >
+          <option value="">no department</option>
+          {departments.map((dept) => (
+            <option key={dept.function_id} value={dept.function_id}>
+              {dept.name}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label className="block text-sm">
+        Division (blank when the question covers the whole department)
+        <input
+          className="mt-1 w-full rounded border px-2 py-1"
+          value={division}
+          onChange={(event) => setDivision(event.target.value)}
         />
       </label>
       <div className="flex items-center gap-3">
@@ -354,6 +445,212 @@ function RunTable({ run }: { run: Run }) {
   );
 }
 
+/** #768 Step 5.5: who approves eval questions for each department (admin only). */
+function ApproverTable({ onSaved }: { onSaved: () => void }) {
+  const [data, setData] = useState<Approvers | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [rows, setRows] = useState<ApproverEntry[]>([]);
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    brainGet<Approvers>('eval/approvers')
+      .then(setData)
+      .catch((err: unknown) => setError(err instanceof Error ? err.message : 'could not load'));
+  }, [tick]);
+  if (error) return <p className="text-sm text-muted-foreground">Approvers: {error}</p>;
+  if (!data) return null;
+  const nameOf = (id: string) => data.employees.find((e) => e.id === id)?.name ?? id;
+
+  async function save(functionId: string) {
+    try {
+      await brainPut('eval/approvers', {
+        function_id: functionId,
+        rows: rows.map((row) => ({ ...row, division: row.division?.trim() || null })),
+      });
+      setEditing(null);
+      setTick((value) => value + 1);
+      onSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'save failed');
+    }
+  }
+
+  return (
+    <section className="space-y-2" data-testid="eval-approvers">
+      <h2 className="text-lg font-semibold">Question approvers</h2>
+      <p className="text-sm text-muted-foreground">
+        Each department&apos;s questions are approved by its designated approver. A division row
+        covers that division; the default covers questions with no division or several.
+      </p>
+      <table className="w-full text-left text-sm">
+        <thead>
+          <tr className="border-b">
+            <th className="py-1 pr-2">Department</th>
+            <th className="py-1 pr-2">Division approvers</th>
+            <th className="py-1 pr-2">Default approver</th>
+            <th className="py-1" />
+          </tr>
+        </thead>
+        <tbody>
+          {data.departments.map((dept) => {
+            const fallback = dept.approvers.find((a) => a.is_default);
+            const divisions = dept.approvers.filter((a) => !a.is_default);
+            return (
+              <tr key={dept.function_id} className="border-b align-top" data-testid="approver-row">
+                <td className="py-1 pr-2">{dept.name}</td>
+                <td className="py-1 pr-2">
+                  {editing === dept.function_id ? (
+                    <div className="space-y-1">
+                      {rows.map((row, index) => (
+                        <div key={index} className="flex flex-wrap items-center gap-1">
+                          <input
+                            className="w-28 rounded border px-1"
+                            placeholder="division"
+                            value={row.division ?? ''}
+                            onChange={(e) =>
+                              setRows(
+                                rows.map((r, i) =>
+                                  i === index ? { ...r, division: e.target.value } : r,
+                                ),
+                              )
+                            }
+                          />
+                          <select
+                            className="rounded border px-1"
+                            value={row.employee_id}
+                            onChange={(e) =>
+                              setRows(
+                                rows.map((r, i) =>
+                                  i === index ? { ...r, employee_id: e.target.value } : r,
+                                ),
+                              )
+                            }
+                          >
+                            <option value="">choose…</option>
+                            {data.employees.map((e) => (
+                              <option key={e.id} value={e.id}>
+                                {e.name}
+                              </option>
+                            ))}
+                          </select>
+                          <label className="text-xs">
+                            <input
+                              type="radio"
+                              name={`default-${dept.function_id}`}
+                              checked={row.is_default}
+                              onChange={() =>
+                                setRows(rows.map((r, i) => ({ ...r, is_default: i === index })))
+                              }
+                            />{' '}
+                            default
+                          </label>
+                          <button
+                            type="button"
+                            className="text-xs text-red-700 underline"
+                            onClick={() => setRows(rows.filter((_, i) => i !== index))}
+                          >
+                            remove
+                          </button>
+                        </div>
+                      ))}
+                      <button
+                        type="button"
+                        className="text-xs underline"
+                        onClick={() =>
+                          setRows([
+                            ...rows,
+                            { division: null, employee_id: '', is_default: rows.length === 0 },
+                          ])
+                        }
+                      >
+                        Add row
+                      </button>
+                    </div>
+                  ) : divisions.length === 0 ? (
+                    '—'
+                  ) : (
+                    divisions.map((a) => (
+                      <div key={a.division ?? ''}>
+                        {a.division}: {a.name || nameOf(a.employee_id)}
+                      </div>
+                    ))
+                  )}
+                </td>
+                <td className="py-1 pr-2">
+                  {fallback ? (
+                    fallback.name || nameOf(fallback.employee_id)
+                  ) : (
+                    <span className="text-muted-foreground">no approver set</span>
+                  )}
+                </td>
+                <td className="py-1 text-right">
+                  {editing === dept.function_id ? (
+                    <span className="flex gap-2">
+                      <button
+                        type="button"
+                        className="text-xs underline"
+                        onClick={() => save(dept.function_id)}
+                      >
+                        Save
+                      </button>
+                      <button
+                        type="button"
+                        className="text-xs underline"
+                        onClick={() => setEditing(null)}
+                      >
+                        Cancel
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="text-xs underline"
+                      onClick={() => {
+                        setRows(
+                          dept.approvers.map(({ division, employee_id, is_default }) => ({
+                            division,
+                            employee_id,
+                            is_default,
+                          })),
+                        );
+                        setEditing(dept.function_id);
+                      }}
+                    >
+                      Edit
+                    </button>
+                  )}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </section>
+  );
+}
+
+function DepartmentScores({ run }: { run: Run }) {
+  const scores = run.department_scores ?? {};
+  const names = Object.keys(scores);
+  if (names.length === 0 && !run.stopped_reason) return null;
+  return (
+    <div className="text-sm" data-testid="eval-department-scores">
+      {run.stopped_reason && <p className="text-red-700">Run stopped: {run.stopped_reason}</p>}
+      {names.length > 0 && (
+        <p>
+          By department:{' '}
+          {names.map((name, index) => (
+            <span key={name}>
+              {index > 0 && ', '}
+              {name} {pct(scores[name] ?? 0)}
+            </span>
+          ))}
+        </p>
+      )}
+    </div>
+  );
+}
+
 type MixRow = {
   total: number;
   catch_all: number;
@@ -420,6 +717,8 @@ export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
+  const [departments, setDepartments] = useState<Department[]>([]);
+  const [me, setMe] = useState<Me | null>(null);
 
   const [tick, setTick] = useState(0);
   const load = useCallback(() => setTick((value) => value + 1), []);
@@ -427,12 +726,15 @@ export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
   useEffect(() => {
     let cancelled = false;
     Promise.all([
-      brainGet<{ questions: Question[] }>('eval/questions'),
+      brainGet<{ questions: Question[]; departments?: Department[] }>('eval/questions'),
       brainGet<Runs>('eval/runs'),
+      brainGet<Me>('eval/me').catch(() => null),
     ])
-      .then(([qs, rs]) => {
+      .then(([qs, rs, who]) => {
         if (cancelled) return;
         setQuestions(qs.questions);
+        setDepartments(qs.departments ?? []);
+        setMe(who);
         setRuns(rs);
         setError(null);
       })
@@ -491,6 +793,16 @@ export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
   }
 
   const list = runs?.runs ?? [];
+  // Step 5.5: approval belongs to the department's designated approver, not
+  // to admins. The API enforces it; the page only shows the matching buttons.
+  const mine = new Set(me?.question_ids ?? []);
+  const deptName = (id: string | null) =>
+    id ? (departments.find((d) => d.function_id === id)?.name ?? 'Unknown department') : null;
+  const hasApprover = (id: string | null) =>
+    id ? (departments.find((d) => d.function_id === id)?.has_approver ?? false) : false;
+  const visible = questions.filter(
+    (item) => isAdmin || mine.has(item.id) || item.approved_at || item.retired_at,
+  );
   const current = list.find((run) => run.id === selected) ?? list[0] ?? null;
 
   return (
@@ -509,6 +821,7 @@ export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
       </header>
       <LoadState error={error} loading={loading} />
       {isAdmin && <RelationQualityTable />}
+      {isAdmin && <ApproverTable onSaved={load} />}
 
       <section className="space-y-2">
         <div className="flex flex-wrap items-center gap-3">
@@ -582,14 +895,15 @@ export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
       {current && (
         <section className="space-y-2">
           <h2 className="text-lg font-semibold">Run of {when(current.created_at)}</h2>
+          <DepartmentScores run={current} />
           <RunTable run={current} />
         </section>
       )}
 
       <section className="space-y-2">
-        <h2 className="text-lg font-semibold">Questions ({questions.length})</h2>
+        <h2 className="text-lg font-semibold">Questions ({visible.length})</h2>
         <ul className="space-y-2 text-sm">
-          {questions.map((item) => (
+          {visible.map((item) => (
             <li
               key={item.id}
               className={`rounded border p-3 ${item.retired_at ? 'opacity-60' : ''}`}
@@ -599,9 +913,9 @@ export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
             >
               <div className="flex items-start justify-between gap-2">
                 <span className="font-medium">{item.question}</span>
-                {isAdmin && (
+                {(isAdmin || mine.has(item.id)) && (
                   <span className="flex shrink-0 items-center gap-2">
-                    {!item.approved_at && !item.retired_at && (
+                    {mine.has(item.id) && !item.approved_at && !item.retired_at && (
                       <button
                         type="button"
                         className="text-xs text-green-700 underline"
@@ -611,15 +925,17 @@ export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
                         Approve
                       </button>
                     )}
-                    <button
-                      type="button"
-                      className="text-xs underline"
-                      data-testid="question-edit"
-                      onClick={() => setEditing(editing === item.id ? null : item.id)}
-                    >
-                      Edit
-                    </button>
-                    {!item.retired_at && (
+                    {(mine.has(item.id) || !item.approved_at) && (
+                      <button
+                        type="button"
+                        className="text-xs underline"
+                        data-testid="question-edit"
+                        onClick={() => setEditing(editing === item.id ? null : item.id)}
+                      >
+                        Edit
+                      </button>
+                    )}
+                    {mine.has(item.id) && !item.retired_at && (
                       <button
                         type="button"
                         className="text-xs text-red-700 underline"
@@ -642,6 +958,13 @@ export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
                 )}
               </div>
               <QuestionStatus item={item} />
+              <div className="text-xs text-muted-foreground" data-testid="question-department">
+                {item.function_id
+                  ? `${deptName(item.function_id)}${item.division ? ` / ${item.division}` : ''}${
+                      hasApprover(item.function_id) ? '' : ' — no approver set'
+                    }`
+                  : 'No department — split into one question per department before approval'}
+              </div>
               {isAdmin && item.recommendation && (
                 <div
                   className="mt-1 rounded bg-muted px-2 py-1 text-xs"
@@ -658,9 +981,10 @@ export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
                   The documents do not say — the correct answer admits ignorance.
                 </div>
               )}
-              {editing === item.id && isAdmin ? (
+              {editing === item.id && (isAdmin || mine.has(item.id)) ? (
                 <QuestionEditForm
                   item={item}
+                  departments={departments}
                   onSaved={() => {
                     setEditing(null);
                     load();
@@ -684,7 +1008,7 @@ export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
             </li>
           ))}
         </ul>
-        {isAdmin && <QuestionForm onAdded={load} />}
+        {isAdmin && <QuestionForm onAdded={load} departments={departments} />}
       </section>
     </main>
   );

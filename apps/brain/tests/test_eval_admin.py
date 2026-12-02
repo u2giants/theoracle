@@ -104,9 +104,21 @@ def test_admin_approve_edit_retire_actions(
     user_headers: dict[str, str],
 ) -> None:
     """Approve stamps approved_at, edit rewrites the wording, retire stamps
-    retired_at and drops the question from the scored set."""
-    del eval_env, db
+    retired_at and drops the question from the scored set. Since #768 Step
+    5.5 the admin acts here as the department's designated approver."""
+    del eval_env
+    dept = db.execute(
+        "INSERT INTO cmap.function (key, name) VALUES ('dept-admin', 'Dept Admin') "
+        "RETURNING id::text"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.eval_approver (function_id, employee_id, is_default) "
+        "VALUES (%s, '00000000-0000-4000-8000-0000000000a1', true)",
+        (dept,),
+    )
+    db.commit()
     body = {
+        "function_id": dept,
         "question": "Who signs the artwork log?",
         "expected_points": [
             "The licensing manager",
