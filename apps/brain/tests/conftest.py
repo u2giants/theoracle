@@ -125,9 +125,6 @@ def _clean_cmap() -> None:
         )
         conn.commit()
     clear_seat_cache()
-    from brain.constitution import clear_cache as _clear_constitution_cache
-
-    _clear_constitution_cache()
 
 
 @pytest.fixture()

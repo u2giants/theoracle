@@ -110,6 +110,28 @@ def test_framing_block_is_sanitized_and_marked_non_citable() -> None:
     assert "PO: Purchase order." in block
 
 
+@pytest.mark.parametrize("heading", ["## FINDINGS", "##   findings", "### Findings"])
+def test_draft_excludes_findings(heading: str) -> None:
+    assert con.draft_from_company_report(f"Intro\n{heading}\nPrivate detail") == "Intro"
+
+
+def test_framing_preserves_long_valid_constitution() -> None:
+    body = " operations" * 800 + " end"
+    assert len(body) > 4000 and con.count_tokens(body) <= con.MAX_TOKENS
+    assert body.strip() in con.render_framing({"version": 1, "body_md": body}, [])
+
+
+def test_framing_failure_is_logged(monkeypatch: pytest.MonkeyPatch, caplog: Any) -> None:
+    def unavailable() -> None:
+        raise RuntimeError("pool unavailable")
+
+    monkeypatch.setattr("brain.db.get_pool", unavailable)
+    with caplog.at_level("DEBUG", logger=con.__name__):
+        assert con.framing_block() == ""
+    assert "Could not build company framing" in caplog.text
+    assert "pool unavailable" in caplog.text
+
+
 def test_matching_terms_whole_phrase_and_cap() -> None:
     terms = [
         {"term": "PO", "definition": "d", "aliases": ["purchase order"]},
@@ -222,11 +244,12 @@ def test_glossary_drift_proposes_without_overwriting_canonical(
     assert rows["fob"] == ("canonical", "Admin definition.")
     assert rows["eol"] == ("deprecated", "Old meaning.")
     assert rows["cfa"][0] == "proposed"
-    # A re-run updates the proposed row only; it is never auto-promoted.
-    gl.run_glossary_drift()
+    # An identical re-run leaves the proposed row untouched.
+    stats = gl.run_glossary_drift()
+    assert stats["updated"] == 0 and stats["skipped"] == 4
     assert db.execute(
         "SELECT status, version FROM cmap.business_term WHERE normalized_term = 'cfa'"
-    ).fetchone() == ("proposed", 2)
+    ).fetchone() == ("proposed", 1)
     # Retraction removes the evidence id in the same transaction.
     retract_or_delete_source_data(db, [src])
     db.commit()
@@ -245,6 +268,12 @@ def test_glossary_drift_registered_and_scheduled_weekly(monkeypatch: pytest.Monk
     get_settings.cache_clear()
     assert gl.maybe_queue_glossary_drift() is True
     assert gl.maybe_queue_glossary_drift() is False
+    db.execute("UPDATE cmap.job SET state = 'failed', finished_at = now()")
+    db.commit()
+    assert gl.maybe_queue_glossary_drift() is True
+    db.execute("UPDATE cmap.job SET state = 'done', finished_at = now() WHERE state = 'queued'")
+    db.commit()
+    assert gl.maybe_queue_glossary_drift() is False
     get_settings.cache_clear()
 
 
@@ -257,6 +286,10 @@ def test_retracted_evidence_hides_canonical_term(db: Any) -> None:
     )
     db.commit()
     assert [t["term"] for t in con.canonical_terms(db)] == ["PO"]
+    db.execute("UPDATE cmap.business_term SET status = 'deprecated'")
+    assert con.canonical_terms(db) == []
+    db.execute("UPDATE cmap.business_term SET status = 'canonical', definition = 'Edited'")
+    assert con.canonical_terms(db)[0]["definition"] == "Edited"
     db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (src,))
     db.commit()
     assert con.canonical_terms(db) == []

@@ -13,8 +13,8 @@ answer model can never turn it into a citation, and it says so in words.
 
 from __future__ import annotations
 
+import logging
 import re
-import threading
 import unicodedata
 from typing import Any
 
@@ -43,8 +43,7 @@ _INSTRUCTION = re.compile(
 )
 _CITE_MARKER = re.compile(r"\[(?:\d+|src:[^\]]*)\]")
 
-_cache_lock = threading.Lock()
-_cache: dict[str, Any] = {}
+logger = logging.getLogger(__name__)
 
 
 def count_tokens(text: str) -> int:
@@ -52,7 +51,7 @@ def count_tokens(text: str) -> int:
     return len(_ENCODER.encode(text, disallowed_special=()))
 
 
-def sanitize(text: str, max_chars: int = 4000) -> str:
+def sanitize(text: str, max_chars: int | None = 4000) -> str:
     """Strip control/bidi characters, DATA fences, citation markers and
     instruction-shaped phrases from stored prose before it reaches a prompt."""
     cleaned = unicodedata.normalize("NFKC", text or "")
@@ -80,11 +79,6 @@ def trim_to_tokens(text: str, limit: int = MAX_TOKENS) -> str:
     return cut
 
 
-def clear_cache() -> None:
-    with _cache_lock:
-        _cache.clear()
-
-
 # ------------------------------------------------------------- constitution
 
 
@@ -104,7 +98,7 @@ def _company_report(conn: Any) -> str | None:
 
 def draft_from_company_report(report_md: str) -> str:
     """The v1 draft: the company report's prose, minus findings/source ids."""
-    body = report_md.split("## Findings", 1)[0]
+    body = re.split(r"(?im)^[ \t]*#{1,6}[ \t]+findings\b", report_md, maxsplit=1)[0]
     body = sanitize(body, max_chars=20000)
     return trim_to_tokens(body, MAX_TOKENS)
 
@@ -183,7 +177,6 @@ def save_constitution(conn: Any, body_md: str, updated_by: str) -> dict[str, Any
         "RETURNING version, body_md, token_count, updated_by, updated_at",
         (next_version, body, tokens, updated_by),
     ).fetchone()
-    clear_cache()
     return _row(row)
 
 
@@ -196,29 +189,17 @@ def _fold(text: str) -> str:
 
 def canonical_terms(conn: Any) -> list[dict[str, Any]]:
     """Canonical terms with at least one live (non-retracted) evidence source,
-    or none recorded (admin-written). Cached per graph version."""
-    version = current_graph_version(conn)
-    retracted = conn.execute(
-        "SELECT max(retracted_at) FROM cmap.source"
-    ).fetchone()[0]
-    key = f"{version}:{retracted}"
-    with _cache_lock:
-        if _cache.get("terms_key") == key:
-            return list(_cache["terms"])
+    or none recorded (admin-written). Read current approvals on each request."""
     rows = conn.execute(
         "SELECT t.term, t.definition, t.aliases FROM cmap.business_term t "
         "WHERE t.status = 'canonical' AND (cardinality(t.evidence_source_ids) = 0 "
         "OR EXISTS (SELECT 1 FROM cmap.source s WHERE s.id = ANY(t.evidence_source_ids) "
         "AND s.retracted_at IS NULL)) ORDER BY t.normalized_term"
     ).fetchall()
-    terms = [
+    return [
         {"term": str(r[0]), "definition": str(r[1]), "aliases": list(r[2] or [])}
         for r in rows
     ]
-    with _cache_lock:
-        _cache["terms_key"] = key
-        _cache["terms"] = terms
-    return list(terms)
 
 
 def matching_terms(terms: list[dict[str, Any]], text: str) -> list[dict[str, Any]]:
@@ -245,7 +226,7 @@ def render_framing(
     lines = [f"FRAMING ({FRAMING_NOTICE}):", "<<<"]
     if constitution is not None:
         lines.append(f"[COMPANY CONSTITUTION v{constitution['version']}]")
-        lines.append(sanitize(constitution["body_md"]))
+        lines.append(sanitize(constitution["body_md"], max_chars=None))
     if terms:
         lines.append("[GLOSSARY]")
         for term in terms[:MAX_FRAMING_TERMS]:
@@ -269,6 +250,7 @@ def framing_block(text: str = "") -> str:
             constitution = active_constitution(conn)
             terms = matching_terms(canonical_terms(conn), text) if text else []
             conn.commit()
+        return render_framing(constitution, terms)
     except Exception:  # framing is optional context; never block an answer
+        logger.debug("Could not build company framing", exc_info=True)
         return ""
-    return render_framing(constitution, terms)

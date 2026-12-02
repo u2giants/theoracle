@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from brain.config import Settings, get_settings
-from brain.constitution import clear_cache, sanitize
+from brain.constitution import sanitize
 from brain.db import get_pool
 from brain.llm import message_content, parse_json_reply, post_chat_json_body
 from brain.seats import stage_model
@@ -180,11 +180,14 @@ def store_proposals(
             "ON CONFLICT (normalized_term) DO UPDATE SET "
             "definition = EXCLUDED.definition, "
             "aliases = ARRAY(SELECT DISTINCT unnest(cmap.business_term.aliases "
-            "  || EXCLUDED.aliases)), "
+            "  || EXCLUDED.aliases) ORDER BY 1), "
             "evidence_source_ids = ARRAY(SELECT DISTINCT unnest("
-            "  cmap.business_term.evidence_source_ids || EXCLUDED.evidence_source_ids)), "
+            "  cmap.business_term.evidence_source_ids || EXCLUDED.evidence_source_ids) ORDER BY 1), "
             "version = cmap.business_term.version + 1, updated_at = now() "
-            "WHERE cmap.business_term.status = 'proposed' "
+            "WHERE cmap.business_term.status = 'proposed' AND ("
+            "cmap.business_term.definition IS DISTINCT FROM EXCLUDED.definition "
+            "OR NOT (cmap.business_term.aliases @> EXCLUDED.aliases) "
+            "OR NOT (cmap.business_term.evidence_source_ids @> EXCLUDED.evidence_source_ids)) "
             "RETURNING (xmax = 0)",
             (term, norm, definition, aliases, sources),
         ).fetchone()
@@ -217,7 +220,6 @@ def run_glossary_drift(settings: Settings | None = None) -> dict[str, Any]:
     with get_pool(cfg).connection() as conn:
         stats = store_proposals(conn, proposals, allowed)
         conn.commit()
-    clear_cache()
     return {"model": model, "passages": len(passages), **stats}
 
 
@@ -236,7 +238,7 @@ def maybe_queue_glossary_drift(settings: Settings | None = None) -> bool:
             "INSERT INTO cmap.job (kind, payload) SELECT 'glossary_drift', '{}'::jsonb "
             "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'glossary_drift' "
             "AND (state IN ('queued', 'running') "
-            "OR finished_at > now() - make_interval(secs => %s))) RETURNING id",
+            "OR (state = 'done' AND finished_at > now() - make_interval(secs => %s)))) RETURNING id",
             (GLOSSARY_INTERVAL_SECONDS,),
         ).fetchone()
         conn.commit()
