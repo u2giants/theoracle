@@ -20,7 +20,9 @@ Links are only drawn from explicit identifiers on the same row:
   production order number itself (``prod_reference_no``) and that number is
   unique among live production orders. A customer PO plus SKU match is never
   enough: two orders can share a PO and SKU without sharing an allocation.
-* customer ``placed`` order (same row).
+* customer ``placed`` order (same row);
+* production order ``made_by`` vendor (the factory id on that production
+  order; an id only, never a name).
 
 Production-order milestones are events on the production order; they never
 cross into another order through a shared vendor or SKU.
@@ -76,7 +78,7 @@ INVOICES_SQL = (
     "AND invoice_date IS NOT NULL AND date_alignment_proven"
 )
 PRODUCTION_SQL = """
-SELECT po.production_order_number, po.sent_po_date, po.etd, po.eta,
+SELECT po.production_order_number, po.factory_id::text, po.sent_po_date, po.etd, po.eta,
   po.warehouse_date, po.actual_ship_date
 FROM plm.production_order po
 WHERE po.voided_at IS NULL AND po.production_order_number = ANY(%(nums)s)
@@ -157,7 +159,9 @@ def fetch_orders(
         for row in src.execute(PRODUCTION_SQL, {"nums": sorted(nums)}).fetchall():
             production[row[0]] = dict(
                 zip(
-                    ("number", *[c for _, c in PRODUCTION_MILESTONES]), row, strict=True
+                    ("number", "factory", *[c for _, c in PRODUCTION_MILESTONES]),
+                    row,
+                    strict=True,
                 )
             )
     return list(orders.values()), production
@@ -190,6 +194,8 @@ def order_document(order: Order, production: dict[str, dict[str, Any]]) -> str:
         {ln["prod_ref"] for ln in order.lines if ln["prod_ref"] in production}
     ):
         po = production[num]
+        if po.get("factory"):
+            out.append(f"Production order {num} made by factory {po['factory']}")
         for activity, col in PRODUCTION_MILESTONES:
             if _at(po.get(col)) is not None:
                 out.append(f"Production order {num}: {activity} on {po[col]:%Y-%m-%d}")
@@ -345,6 +351,16 @@ def ingest_order(
                 created,
             )
             po = production[num]
+            if po.get("factory"):
+                fq = f"Production order {num} made by factory {po['factory']}"
+                link(
+                    ("other", f"production_order:{num}", f"Production order {num}"),
+                    ("vendor", f"factory:{po['factory']}", f"factory {po['factory']}"),
+                    "made_by",
+                    f"{line_key}:factory",
+                    fq,
+                    created,
+                )
             for activity, col in PRODUCTION_MILESTONES:
                 when = _at(po.get(col))
                 if when is None:

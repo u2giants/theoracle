@@ -44,6 +44,7 @@ def _order(
 PRODUCTION = {
     "PX1": {
         "number": "PX1",
+        "factory": "fac-1",
         "sent_po_date": date(2026, 3, 5),
         "etd": date(2026, 4, 1),
         "eta": None,
@@ -69,6 +70,7 @@ def test_order_events_links_and_split_shipment(db: Any) -> None:
     assert _links(db, "fulfills") == [("pick:T1", "01-100#1"), ("pick:T2", "01-100#1")]
     assert _links(db, "allocated_to") == [("01-100#1", "production_order:PX1")]
     assert _links(db, "bills") == [("invoice:INV1", "01-100#1")]
+    assert _links(db, "made_by") == [("production_order:PX1", "factory:fac-1")]
     j = journey(db, SCOPE, "01-100")
     assert {ln["order_line"] for ln in j["lines"]} == {"01-100#1", "01-100#2"}
     # every quote is the exact stored row text
