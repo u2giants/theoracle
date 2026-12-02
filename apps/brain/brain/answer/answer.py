@@ -49,6 +49,7 @@ evidence text from that prompt, never the nearest chunk.
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import logging
@@ -717,6 +718,8 @@ def _finalize_citations(
     raw_citations: list[dict[str, Any]],
     chunks: list[dict[str, Any]],
     evidence: list[dict[str, Any]] | None = None,
+    *,
+    prompt_text: str | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Validate citations against what the prompt showed; renumber markers.
 
@@ -745,6 +748,10 @@ def _finalize_citations(
             if chunk_id:
                 chunk = by_id.get(chunk_id)
                 if chunk is None or not quote or quote not in chunk["text"]:
+                    continue
+                # #768 5.4: the quote must also be in the final prompt text. A
+                # bad chunk citation never falls back to a source-level one.
+                if prompt_text is not None and quote not in prompt_text:
                     continue
                 kept.append(
                     {
@@ -796,9 +803,18 @@ def _finalize_local(
     raw_citations: list[dict[str, Any]],
     chunks: list[dict[str, Any]],
     evidence: list[dict[str, Any]] | None = None,
+    prompt_text: str | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Scoped/hybrid finalize: verbatim chunk quotes plus prompt-backed reports."""
-    return _finalize_citations(answer_md, raw_citations, chunks, evidence)
+    """Scoped/hybrid finalize: verbatim chunk quotes plus prompt-backed reports.
+
+    #768 Step 5.4: ``chunks`` must be only the chunks that survived into the
+    final prompt, and when ``prompt_text`` (the surviving evidence exactly as
+    rendered, after trimming and any compression) is given, a chunk quote must
+    appear verbatim in it as well as in the stored chunk text.
+    """
+    return _finalize_citations(
+        answer_md, raw_citations, chunks, evidence, prompt_text=prompt_text
+    )
 
 
 def _supporting_text(paragraph: str, candidates: list[str]) -> str:
@@ -2243,12 +2259,23 @@ def _local_answer(
     decision_chunks = _decision_chunks(
         [row for i, row in enumerate(decision_rows) if i in decisions_kept]
     )
-    final_md, citations = _finalize_local(
-        answer_md, raw_citations, chunks + decision_chunks, evidence
-    )
     kept_chunk_ids = {chunks[index]["id"] for index in kept[6]} | {
         quotes[index]["chunk_id"] for index in kept[5]
     }
+    # #768 5.4: only chunks that survived the budget trim may be cited, and
+    # each quote must appear in the evidence text the model actually saw.
+    surviving_chunks = [chunk for chunk in chunks if chunk["id"] in kept_chunk_ids]
+    prompt_evidence = "\n".join(
+        [passages_text or "", rendered["decisions"] or ""]
+        + [str(quotes[index]["quote"]) for index in kept[5]]
+    )
+    final_md, citations = _finalize_local(
+        answer_md,
+        raw_citations,
+        surviving_chunks + decision_chunks,
+        evidence,
+        prompt_text=prompt_evidence,
+    )
     candidates = [_trace_item(chunk) for chunk in chunks]
     return {
         "_trace": {
@@ -2443,40 +2470,112 @@ def _reports_context(reports: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+MAP_WORKERS = 4
+
+
+def _map_batch(
+    template: str,
+    question: str,
+    batch: list[dict[str, Any]],
+    batch_idx: int,
+    settings: Settings,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """One map call for one batch, with its own private usage counter."""
+    usage: dict[str, int] = {}
+    prompt = template.replace("{{question}}", question).replace(
+        "{{reports}}", _reports_context(batch)
+    )
+    raw = _ask(prompt, settings, usage)
+    shown = {
+        str(source_id)
+        for report in batch
+        for finding in report.get("findings") or []
+        for source_id in (finding.get("source_ids") or [])
+    }
+    points: list[dict[str, Any]] = []
+    for point_idx, item in enumerate(raw.get("points") or []):
+        if not isinstance(item, dict):
+            continue
+        try:
+            relevance = float(item.get("relevance") or 0)
+        except (TypeError, ValueError):
+            relevance = 0.0
+        # #768 5.4: a point may name only sources of the reports in its batch.
+        source_ids = [
+            str(source_id)
+            for source_id in (item.get("source_ids") or [])
+            if str(source_id).strip() and str(source_id) in shown
+        ]
+        points.append(
+            {
+                "text": str(item.get("text") or ""),
+                "source_ids": source_ids,
+                "relevance": relevance,
+                "_order": (batch_idx, point_idx),
+            }
+        )
+    return points, usage
+
+
+def _usage_add(total: dict[str, int], part: dict[str, int]) -> None:
+    """Add one worker's private usage counters into the shared total."""
+    for key, value in part.items():
+        total[key] = total.get(key, 0) + value
+
+
 def _map_points(
     question: str,
     reports: list[dict[str, Any]],
     settings: Settings,
     usage: dict[str, int],
 ) -> list[dict[str, Any]]:
-    """Map step: one frontier call per 10 reports, keeping relevant points."""
+    """Map step: one frontier call per 10 reports, up to 4 batches at once.
+
+    #768 Step 5.4: each worker gets a private usage dict, merged afterwards;
+    the frontier-call cap is checked up front so parallel calls cannot overrun
+    it; ties keep a fixed order (relevance desc, batch asc, point asc).
+    """
     template = MAP_PROMPT_PATH.read_text(encoding="utf-8")
-    points: list[dict[str, Any]] = []
-    for start in range(0, len(reports), MAP_BATCH):
-        batch = reports[start : start + MAP_BATCH]
-        prompt = template.replace("{{question}}", question).replace(
-            "{{reports}}", _reports_context(batch)
+    batches = [
+        reports[start : start + MAP_BATCH]
+        for start in range(0, len(reports), MAP_BATCH)
+    ]
+    if not batches:
+        return []
+    cap = settings.brain_max_frontier_calls_per_job
+    if cap is None:
+        cap = DEFAULT_MAX_FRONTIER_CALLS
+    if usage.get("frontier_calls", 0) + len(batches) > cap:
+        raise AnswerCapReached(
+            f"BRAIN_MAX_FRONTIER_CALLS_PER_JOB cap of {cap} reached while answering"
         )
-        raw = _ask(prompt, settings, usage)
-        for item in raw.get("points") or []:
-            if not isinstance(item, dict):
-                continue
-            try:
-                relevance = float(item.get("relevance") or 0)
-            except (TypeError, ValueError):
-                relevance = 0.0
-            points.append(
-                {
-                    "text": str(item.get("text") or ""),
-                    "source_ids": [
-                        str(source_id)
-                        for source_id in (item.get("source_ids") or [])
-                        if str(source_id).strip()
-                    ],
-                    "relevance": relevance,
-                }
-            )
-    points.sort(key=lambda point: point["relevance"], reverse=True)
+    results: list[tuple[list[dict[str, Any]], dict[str, int]] | None] = [None] * len(
+        batches
+    )
+    with ThreadPoolExecutor(max_workers=min(MAP_WORKERS, len(batches))) as pool:
+        futures = {
+            pool.submit(
+                contextvars.copy_context().run,
+                _map_batch,
+                template,
+                question,
+                batch,
+                batch_idx,
+                settings,
+            ): batch_idx
+            for batch_idx, batch in enumerate(batches)
+        }
+        for future in as_completed(futures):
+            results[futures[future]] = future.result()
+    points: list[dict[str, Any]] = []
+    for result in results:
+        assert result is not None
+        batch_points, batch_usage = result
+        _usage_add(usage, batch_usage)
+        points.extend(batch_points)
+    points.sort(key=lambda point: (-point["relevance"], point["_order"]))
+    for point in points:
+        del point["_order"]
     return points
 
 
@@ -2590,9 +2689,15 @@ def _global_answer(
         {"id": str(report["id"]), "kind": "report", "title": str(report["title"])}
         for report in company_reports
     ]
-    kept_reports = [item for index, item in enumerate(report_items) if index in company_kept]
+    kept_reports = [
+        item for index, item in enumerate(report_items) if index in company_kept
+    ]
     point_trace = [
-        {"id": f"point:{index}", "kind": "point", "title": str(point.get("text") or "")[:160]}
+        {
+            "id": f"point:{index}",
+            "kind": "point",
+            "title": str(point.get("text") or "")[:160],
+        }
         for index, point in enumerate(points)
     ]
     return {
@@ -2602,9 +2707,15 @@ def _global_answer(
             "items_kept_in_budget": kept_reports
             + [item for index, item in enumerate(point_trace) if index in points_kept],
             "items_dropped_by_budget": [
-                item for index, item in enumerate(report_items) if index not in company_kept
+                item
+                for index, item in enumerate(report_items)
+                if index not in company_kept
             ]
-            + [item for index, item in enumerate(point_trace) if index not in points_kept],
+            + [
+                item
+                for index, item in enumerate(point_trace)
+                if index not in points_kept
+            ],
         },
         "answer_md": final_md,
         "citations": citations,
@@ -2710,7 +2821,11 @@ def _record_trace(
         "mode_used": str(result.get("mode_used") or ""),
         "lens": result.get("lens"),
         "functions_consulted": [
-            {key: item.get(key) for key in ("id", "key", "name", "weight") if key in item}
+            {
+                key: item.get(key)
+                for key in ("id", "key", "name", "weight")
+                if key in item
+            }
             for item in result.get("functions_consulted") or []
             if isinstance(item, dict)
         ],

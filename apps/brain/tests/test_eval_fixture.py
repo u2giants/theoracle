@@ -261,11 +261,12 @@ def test_eval_detects_broken_citations(
         raw_citations: list[dict[str, Any]],
         chunks: list[dict[str, Any]],
         evidence: list[dict[str, Any]] | None = None,
+        prompt_text: str | None = None,
     ) -> tuple[str, list[dict[str, Any]]]:
         # A regression: quotes are checked against the wrong chunk (the first
         # retrieved one), so nearly every valid citation is thrown away.
         wrong = [dict(chunk, id=chunks[0]["id"]) for chunk in chunks[:1]]
-        return real_finalize(answer_md, raw_citations, wrong, evidence)
+        return real_finalize(answer_md, raw_citations, wrong, evidence, prompt_text)
 
     monkeypatch.setattr(answer_mod, "_finalize_local", broken_finalize)
     run = run_eval()
