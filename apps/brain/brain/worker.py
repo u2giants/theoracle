@@ -37,6 +37,7 @@ from brain.interview.converse import handle_interview_reply
 from brain.interview.intake import close_stale_threads
 from brain.interview.tick import handle_interview_tick, maybe_queue_interview_tick
 from brain.learnings import handle_curate_learnings, maybe_queue_curate_learnings
+from brain.llm import background_pricing
 from brain.meetings.sweep import handle_meeting_sweep, maybe_queue_meeting_sweep
 from brain.proactive import handle_proactive_tick, maybe_queue_proactive_tick
 from brain.process_mining import handle_process_mining, maybe_queue_process_mining
@@ -219,12 +220,20 @@ def claim_next_job(
     return job
 
 
+# Jobs that answer a person who is waiting right now keep standard pricing.
+LIVE_KINDS = frozenset({"interview_reply"})
+
+
 def run_handler(job: dict[str, Any]) -> None:
     """Run the handler registered for this job kind."""
     handler = HANDLERS.get(job["kind"])
     if handler is None:
         raise ValueError(f"no handler for job kind {job['kind']!r}")
-    handler(job)
+    if job["kind"] in LIVE_KINDS:
+        handler(job)
+        return
+    with background_pricing():
+        handler(job)
 
 
 MAX_ATTEMPTS = 3
