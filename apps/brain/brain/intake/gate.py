@@ -1,11 +1,12 @@
-"""Thread relevance gate: deterministic metadata, GPT-6 Luna batch gate,
-verdict rules, and the Step 1.5 ScaleDown probe (#607).
+"""Thread relevance gate: deterministic metadata, OpenRouter Decisions / LLM gate,
+and verdict rules (#607).
 
 Maintains all pure Step 1.5 helpers (`slices`, `thread_verdict`, `sample`,
-`predicted_drop_share`, `run_probe`) while adding the Phase 1 4-way pre-ingest
+`predicted_drop_share`, `run_probe`) while running the Phase 1 4-way pre-ingest
 thread classifier (`knowledge`, `transactional_routine`,
-`drop_marketing_auto`, `drop_irrelevant_internal`) backed by the ``intake_gate``
-model seat and OpenAI Batch (with sync fallback).
+`drop_marketing_auto`, `drop_irrelevant_internal`) via the configured Decisions
+model (``BRAIN_DECISION_MODEL``, e.g. ``liquid/d1.3-ultra``) when available, else
+falling back to the ``intake_gate`` chat/batch model seat.
 """
 
 from __future__ import annotations
@@ -24,6 +25,12 @@ from typing import Any
 from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings, intake_spend_cap
+from brain.decisions import (
+    decision_model,
+    decisions_available,
+    is_decision_model,
+    post_decision,
+)
 from brain.intake.clean import (
     _is_internal_human,
     portal_template_domain,
@@ -280,6 +287,102 @@ def decide_thread_verdict(
     raise IntakeGateError(f"unhandled gate category {category!r}")
 
 
+GATE_DECISION_CRITERIA: dict[str, str] = {
+    "knowledge": (
+        "Company workflow, policy, compliance rule, licensor portal rule change, "
+        "role ownership handoff, multi-step approval, or recurring operational issue."
+    ),
+    "transactional_routine": (
+        "Normal everyday single-SKU execution, automated DesignFlow/Disney/GoFreight/OOCL "
+        "status notification, routine artwork note, or informal chat with no general rule."
+    ),
+    "drop_marketing_auto": (
+        "Mass marketing newsletter, promo, cold pitch, automated M365 Teams "
+        "add-to-team alert, or automated SharePoint/Loop link notification."
+    ),
+    "drop_irrelevant_internal": (
+        "Non-work chatter, casual greeting, social link, or empty forwarded email "
+        "with no business content."
+    ),
+}
+
+
+def _gate_decision_questions() -> dict[str, Any]:
+    return {
+        "category": {
+            "type": "choice",
+            "instructions": "Classify this workplace message thread.",
+            "criteria": GATE_DECISION_CRITERIA,
+        },
+        "has_process_rule_or_role": {
+            "type": "noul",
+            "instructions": "Does it state a workflow, policy rule, or role handoff?",
+        },
+        "has_operational_problem_or_decision": {
+            "type": "noul",
+            "instructions": "Does it state an operational breakdown, blocker, exception, or decision?",
+        },
+        "is_automated_or_bulk_template": {
+            "type": "noul",
+            "instructions": "Is this an automated notification or bulk marketing template?",
+        },
+        "employee_substantively_engaged": {
+            "type": "noul",
+            "instructions": "Did an employee write a substantive business reply or instruction?",
+        },
+    }
+
+
+def _gate_decision_one(
+    cid: str,
+    header: dict[str, Any],
+    sliced: Sequence[str],
+    model: str,
+    settings: Settings,
+) -> tuple[str, dict[str, Any]]:
+    body = "\n\n---\n\n".join(s for s in sliced if s.strip())
+    state = (
+        f"ORIGIN: {header.get('origin')} | MIX: {header.get('sender_mix')} | "
+        f"TITLE: {header.get('title') or ''}\n\n{body}"
+    )
+    raw = post_decision(
+        state,
+        _gate_decision_questions(),
+        settings=settings,
+        timeout=30.0,
+        error_cls=IntakeGateError,
+        label="intake gate decision",
+        model=model,
+    )
+    ans = raw.get("answers") or {}
+    cat_ans = ans.get("category") or {}
+    category = str(cat_ans.get("choice") or "").strip()
+    if category not in VALID_CATEGORIES:
+        raise IntakeGateError(f"invalid decision gate category {category!r}")
+    try:
+        conf = max(0.0, min(1.0, float(cat_ans.get("confidence", 0.5))))
+    except (TypeError, ValueError):
+        conf = 0.5
+
+    def _flag(key: str) -> bool:
+        try:
+            return float((ans.get(key) or {}).get("noul") or 0.0) >= 0.5
+        except (TypeError, ValueError):
+            return False
+
+    return cid, {
+        "category": category,
+        "has_process_rule_or_role": _flag("has_process_rule_or_role"),
+        "has_operational_problem_or_decision": _flag(
+            "has_operational_problem_or_decision"
+        ),
+        "is_automated_or_bulk_template": _flag("is_automated_or_bulk_template"),
+        "employee_substantively_engaged": _flag("employee_substantively_engaged"),
+        "confidence": conf,
+        "reason": "decision-model",
+    }
+
+
 def _gate_sync_one(
     cid: str, prompt: str, model: str, settings: Settings
 ) -> tuple[str, dict[str, Any]]:
@@ -406,68 +509,41 @@ def gate_pending_threads(
     if not candidates:
         return stats
 
-    model = stage_model(settings, "intake_gate")
-    if not model:
+    seat_model = stage_model(settings, "intake_gate")
+    dec_model = decision_model(settings) if decisions_available(settings) else None
+    use_decisions = dec_model is not None or is_decision_model(seat_model, settings)
+    effective_model = (dec_model if dec_model is not None else seat_model) or ""
+    if not effective_model:
         raise RuntimeError(
             "intake_gate stage has no model configured "
-            "(set BRAIN_INTAKE_GATE_MODEL, BRAIN_FRONTIER_MODEL, or seat in /models)"
+            "(set BRAIN_DECISION_MODEL, BRAIN_INTAKE_GATE_MODEL, BRAIN_FRONTIER_MODEL, or seat in /models)"
         )
 
-    prepared: list[tuple[str, dict[str, Any], dict[str, Any], str]] = []
+    prepared: list[tuple[str, dict[str, Any], dict[str, Any], list[str], str]] = []
     for idx, cand in enumerate(candidates):
         cid = f"t{idx}"
         header = thread_metadata_header(
             cand["origin"], cand["title"], cand["items"]
         )
         sliced = gate_slices([str(it["body_text"]) for it in cand["items"]])
-        prompt = build_gate_prompt(header, sliced)
-        prepared.append((cid, cand, header, prompt))
+        prompt = "" if use_decisions else build_gate_prompt(header, sliced)
+        prepared.append((cid, cand, header, sliced, prompt))
 
     parsed_by_cid: dict[str, dict[str, Any]] = {}
-    use_batch = (
-        settings.brain_intake_gate_batch_enabled
-        and is_openai_batch_model(model)
-        and openai_batch_key(settings) is not None
-        and len(prepared) >= BATCH_MIN_THREADS
-    )
-    if use_batch:
-        batch_items = [
-            BatchItem(
-                custom_id=cid,
-                prompt=prompt,
-                max_output_tokens=GATE_MAX_OUTPUT_TOKENS,
-                reasoning_effort="low",
-            )
-            for cid, _cand, _hdr, prompt in prepared
-        ]
-        try:
-            batch_results = submit_and_wait_batch(
-                model,
-                batch_items,
-                settings=settings,
-                parse=parse_gate_response,
-                salvage_with_flex=True,
-            )
-            for cid, res in batch_results.items():
-                if res.status == "ok" and res.payload is not None:
-                    parsed_by_cid[cid] = res.payload
-                else:
-                    logger.warning(
-                        "intake_gate batch item %s %s: %s", cid, res.status, res.error
-                    )
-        except BatchError as exc:
-            logger.warning(
-                "intake_gate batch failed (%s); falling back to sync calls", exc
-            )
-
-    missing = [item for item in prepared if item[0] not in parsed_by_cid]
-    if missing:
+    if use_decisions:
         with ThreadPoolExecutor(
-            max_workers=min(SYNC_GATE_WORKERS, len(missing))
+            max_workers=min(SYNC_GATE_WORKERS, len(prepared))
         ) as pool:
             futs = {
-                pool.submit(_gate_sync_one, cid, prompt, model, settings): cid
-                for cid, _cand, _hdr, prompt in missing
+                pool.submit(
+                    _gate_decision_one,
+                    cid,
+                    header,
+                    sliced,
+                    effective_model,
+                    settings,
+                ): cid
+                for cid, _cand, header, sliced, _prompt in prepared
             }
             for fut in as_completed(futs):
                 cid = futs[fut]
@@ -477,8 +553,62 @@ def gate_pending_threads(
                 except Exception as exc:  # noqa: BLE001 - leave pending on failure
                     stats["errors"] += 1
                     logger.warning("intake_gate thread %s failed: %s", cid, exc)
+    else:
+        use_batch = (
+            settings.brain_intake_gate_batch_enabled
+            and is_openai_batch_model(effective_model)
+            and openai_batch_key(settings) is not None
+            and len(prepared) >= BATCH_MIN_THREADS
+        )
+        if use_batch:
+            batch_items = [
+                BatchItem(
+                    custom_id=cid,
+                    prompt=prompt,
+                    max_output_tokens=GATE_MAX_OUTPUT_TOKENS,
+                    reasoning_effort="low",
+                )
+                for cid, _cand, _hdr, _sliced, prompt in prepared
+            ]
+            try:
+                batch_results = submit_and_wait_batch(
+                    effective_model,
+                    batch_items,
+                    settings=settings,
+                    parse=parse_gate_response,
+                    salvage_with_flex=True,
+                )
+                for cid, res in batch_results.items():
+                    if res.status == "ok" and res.payload is not None:
+                        parsed_by_cid[cid] = res.payload
+                    else:
+                        logger.warning(
+                            "intake_gate batch item %s %s: %s", cid, res.status, res.error
+                        )
+            except BatchError as exc:
+                logger.warning(
+                    "intake_gate batch failed (%s); falling back to sync calls", exc
+                )
 
-    for cid, cand, header, _prompt in prepared:
+        missing = [item for item in prepared if item[0] not in parsed_by_cid]
+        if missing:
+            with ThreadPoolExecutor(
+                max_workers=min(SYNC_GATE_WORKERS, len(missing))
+            ) as pool:
+                futs = {
+                    pool.submit(_gate_sync_one, cid, prompt, effective_model, settings): cid
+                    for cid, _cand, _hdr, _sliced, prompt in missing
+                }
+                for fut in as_completed(futs):
+                    cid = futs[fut]
+                    try:
+                        _cid, parsed = fut.result()
+                        parsed_by_cid[cid] = parsed
+                    except Exception as exc:  # noqa: BLE001 - leave pending on failure
+                        stats["errors"] += 1
+                        logger.warning("intake_gate thread %s failed: %s", cid, exc)
+
+    for cid, cand, header, _sliced, _prompt in prepared:
         parsed = parsed_by_cid.get(cid)
         if parsed is None:
             continue
@@ -508,7 +638,7 @@ def gate_pending_threads(
                 Json(scores_payload),
                 prompt_hash,
                 parsed["reason"],
-                model,
+                effective_model,
                 cand["origin"],
                 cand["thread_key"],
             ),
@@ -611,7 +741,7 @@ def _load(conn: Any) -> list[dict[str, Any]]:
 def main(argv: list[str] | None = None) -> None:
     import psycopg
 
-    from brain.extract.flat import _classify_half, _post_scaledown, classify_body
+    from brain.extract.flat import classify_questions
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--probe", type=int, default=200)
@@ -636,6 +766,8 @@ def main(argv: list[str] | None = None) -> None:
         return
     if a.max_calls <= 0:
         raise SystemExit("--max-calls is required with --probe")
+    if not decisions_available(settings):
+        raise SystemExit("--probe requires BRAIN_DECISION_MODEL and OPENROUTER_API_KEY")
     intake_spend_cap(settings)  # refuses to run without a cap
     with psycopg.connect(settings.database_url) as conn:
         threads = _load(conn)
@@ -643,13 +775,15 @@ def main(argv: list[str] | None = None) -> None:
     for t in threads:
         origin_tokens[t["origin"]] = origin_tokens.get(t["origin"], 0) + t["tokens"]
     picked = sample(threads, a.probe)
+    questions = classify_questions()
 
     def classify(text: str) -> tuple[str | None, dict[str, float]]:
-        body = dict(classify_body(text), reasoning=False)
-        return _classify_half(_post_scaledown("/classify", body, settings))
+        ans = (post_decision(text, questions, settings=settings).get("answers") or {}).get("passage_kind") or {}
+        probs = ans.get("probabilities") or {}
+        return ans.get("choice"), {str(k): float(v) for k, v in probs.items()}
 
     probed, calls = run_probe(picked, classify, a.max_calls)
-    print(f"# gate probe: {len(probed)} threads, {calls} ScaleDown calls")
+    print(f"# gate probe: {len(probed)} threads, {calls} decision calls")
     print("pending threads", len(threads), "tokens by origin", origin_tokens)
     for thr in (0.9, 0.95):
         share, per = predicted_drop_share(probed, origin_tokens, thr)

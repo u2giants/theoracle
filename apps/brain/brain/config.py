@@ -17,7 +17,8 @@ class Settings(BaseSettings):
     """One settings object per process, filled from the environment."""
 
     # Compose passes unset variables as empty strings; treat them as unset.
-    model_config = SettingsConfigDict(env_ignore_empty=True)
+    # Ignore legacy removed env vars (e.g. ScaleDown) during rolling deploys.
+    model_config = SettingsConfigDict(env_ignore_empty=True, extra="ignore")
 
     database_url: str | None = None
     direct_url: str | None = None
@@ -27,14 +28,14 @@ class Settings(BaseSettings):
     ai_key_encryption_secret: str | None = None
     falkordb_url: str = "redis://localhost:6379"
     openrouter_api_key: str | None = None
-    # Straitly AI gateway key for non-OpenAI, non-Anthropic, non-ScaleDown models
+    # Straitly AI gateway key for non-OpenAI, non-Anthropic models
     # (GLM, DeepSeek, Qwen, Gemini, etc.). BRAIN_STRAITLY_API_KEY overrides
     # STRAITLY_API_KEY when set.
     straitly_api_key: str | None = None
     brain_straitly_api_key: str | None = None
     # Direct OpenAI API key (#607 step 2.4 native /v1/batches + openai-api/* routes).
     # BRAIN_OPENAI_API_KEY overrides OPENAI_API_KEY when set; missing key falls back
-    # to the synchronous OpenRouter path with a warning.
+    # to the OpenRouter path with a warning.
     openai_api_key: str | None = None
     brain_openai_api_key: str | None = None
     brain_relations_batch_enabled: bool = True
@@ -46,11 +47,8 @@ class Settings(BaseSettings):
     brain_chat_model: str | None = None
     # Eval grader; keep it fixed across runs so scores stay comparable.
     brain_eval_model: str | None = None
-    # Flat entity pickup. When set, it extracts every chunk (ScaleDown still
-    # classifies); unset keeps ScaleDown /extract with the frontier fallback.
-    # Flat extraction model. When set it extracts every non-chatter chunk (ScaleDown
-    # still classifies), and each call counts against BRAIN_MAX_FRONTIER_CALLS_PER_JOB,
-    # so size that cap to at least the chunk count of the largest job.
+    # Flat extraction model. When set it extracts mentions/entities; OpenRouter
+    # Decisions handles fast passage classification when BRAIN_DECISION_MODEL is set.
     brain_flat_model: str | None = None
     # Contradiction classifier (repair D3). Falls back to the frontier model.
     brain_contradictions_model: str | None = None
@@ -63,20 +61,14 @@ class Settings(BaseSettings):
     brain_vision_model: str | None = None
     brain_embed_model: str | None = None
     brain_embed_dims: int = 1024
-    scaledown_api_key: str | None = None
-    brain_scaledown_enabled: bool = False
-    # Business-area sorting on message-intake passages (#607 step 2.5).
-    # Default off: ScaleDown /classify missed the step 2.5 precision/recall gates, so
-    # message sources default to the step 2.3 winner (relations_messages) rather than
-    # ScaleDown or any frontier model (L9).
-    brain_scaledown_function_assign_enabled: bool = False
-    brain_scaledown_function_threshold: float = 0.1
-    brain_scaledown_function_multi_label: bool = False
+    # OpenRouter Decisions API model (e.g. liquid/d1.3-ultra) for high-volume
+    # triage, classification, and date pre-screening.
+    brain_decision_model: str | None = None
+    brain_decision_function_threshold: float = 0.1
     brain_message_function_model: str | None = None
     brain_shared_token: str | None = None
     brain_max_frontier_calls_per_job: int | None = None
     # Hard token ceiling for one answer's assembled context (repair C4).
-    # The answer never exceeds it; ScaleDown compression is optional only.
     brain_answer_context_tokens: int = 12000
     # Delete reports superseded more than one build ago at the end of each
     # successful community build (repair plan A1). Off keeps every old report.

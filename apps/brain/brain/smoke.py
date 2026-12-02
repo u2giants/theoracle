@@ -1,7 +1,7 @@
 """Live smoke test over the fixture set (plan §10; never run in CI).
 
 ``uv run python -m brain.smoke --live`` ingests the five invented fixtures with
-real ScaleDown and OpenRouter calls and prints chunk, mention, edge and
+live provider calls and prints chunk, mention, edge and
 community counts plus the token cost. From step 4 on it runs before every
 step's PR and the counts go into the PR body.
 
@@ -272,7 +272,7 @@ def main() -> int:
     parser.add_argument(
         "--live",
         action="store_true",
-        help="actually call ScaleDown and OpenRouter (required; this test is never CI)",
+        help="actually call live model providers (required; this test is never CI)",
     )
     args = parser.parse_args()
     if not args.live:
@@ -283,10 +283,10 @@ def main() -> int:
     if missing:
         print(f"missing env: {', '.join(missing)}", file=sys.stderr)
         return 2
-    if settings.brain_scaledown_enabled and settings.scaledown_api_key:
-        path = "scaledown classify/extract"
+    if settings.brain_decision_model and settings.openrouter_api_key:
+        path = f"decision classify ({settings.brain_decision_model}) + flat extract"
     else:
-        path = "frontier fallback (BRAIN_SCALEDOWN_ENABLED=false or no key)"
+        path = "flat fallback (BRAIN_DECISION_MODEL unset)"
     print(f"extraction path: {path}")
     print(f"frontier model: {settings.brain_frontier_model}")
     migrate()
@@ -371,7 +371,7 @@ def main() -> int:
         print(
             "per chunk: "
             f"frontier_tokens={usage_total.get('frontier_tokens', 0) / grand['chunks']:.0f} "
-            f"scaledown_calls={(usage_total.get('scaledown_classify_calls', 0) + usage_total.get('scaledown_extract_calls', 0)) / grand['chunks']:.2f}"
+            f"decision_calls={usage_total.get('decision_classify_calls', 0) / grand['chunks']:.2f}"
         )
     return 0
 

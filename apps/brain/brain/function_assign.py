@@ -30,11 +30,11 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
-import httpx
 from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
 from brain.db import get_pool
+from brain.decisions import decision_model, decisions_available, post_decision
 from brain.llm import message_content, post_chat_with_rescue
 from brain.seats import message_relations_chosen, stage_model
 
@@ -42,8 +42,6 @@ logger = logging.getLogger(__name__)
 
 PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "function_assign.md"
 B1_SEED_PATH = Path(__file__).resolve().parents[1] / "eval" / "questions.b1.json"
-SCALEDOWN_BASE_URL = "https://api.scaledown.xyz"
-SCALE_DOWN_ATTEMPTS = 3
 _ACTIVE_FUNCTION_MODEL: ContextVar[str | None] = ContextVar(
     "active_function_model", default=None
 )
@@ -182,11 +180,9 @@ def _post_chat(
     )
 
 
-def scaledown_function_labels(
-    functions: list[dict[str, Any]],
-) -> list[dict[str, str]]:
-    """Build ScaleDown ``/classify`` labels from active ``cmap.function`` rows (#607 2.5)."""
-    labels: list[dict[str, str]] = []
+def decision_function_criteria(functions: list[dict[str, Any]]) -> dict[str, str]:
+    """Build OpenRouter Decisions ``criteria`` map from active ``cmap.function`` rows."""
+    criteria: dict[str, str] = {}
     for item in functions:
         desc = str(item.get("description") or "").strip()
         name = str(item.get("name") or "").strip()
@@ -198,25 +194,8 @@ def scaledown_function_labels(
         rubric = f"{name}: {desc}" if name and desc else (desc or name)
         if aliases:
             rubric = f"{rubric} Aliases: {', '.join(aliases)}."
-        labels.append({"name": str(item["key"]), "rubric": rubric})
-    return labels
-
-
-def scaledown_classify_body(
-    chunk_text: str,
-    functions: list[dict[str, Any]],
-    *,
-    multi_label: bool = False,
-) -> dict[str, Any]:
-    """Return the ScaleDown ``/classify`` body for function sorting (#607 2.5)."""
-    body: dict[str, Any] = {
-        "text": chunk_text,
-        "labels": scaledown_function_labels(functions),
-        "reasoning": False,
-    }
-    if multi_label:
-        body["multi_label"] = True
-    return body
+        criteria[str(item["key"])] = rubric
+    return criteria
 
 
 def scores_to_weights(
@@ -225,7 +204,7 @@ def scores_to_weights(
     *,
     threshold: float,
 ) -> dict[str, float]:
-    """Convert ScaleDown ``scores`` into at most the 3 strongest function weights."""
+    """Convert probability scores into at most the 3 strongest function weights."""
     picked: dict[str, float] = {}
     for key, raw in (scores or {}).items():
         skey = str(key).strip()
@@ -239,61 +218,40 @@ def scores_to_weights(
     return picked
 
 
-def _post_scaledown(
-    path: str, body: dict[str, Any], settings: Settings
-) -> dict[str, Any]:
-    """POST one ScaleDown ``/classify`` call and return its JSON object."""
-    if settings.scaledown_api_key is None:
-        raise FunctionAssignError("SCALEDOWN_API_KEY is not set")
-    response = httpx.post(
-        f"{SCALEDOWN_BASE_URL}{path}",
-        headers={"x-api-key": settings.scaledown_api_key},
-        json=body,
-        timeout=120.0,
-    )
-    if response.status_code != 200:
-        raise FunctionAssignError(
-            f"scaledown {path} failed: {response.status_code} {response.text[:200]}"
-        )
-    try:
-        payload = response.json()
-    except ValueError as exc:
-        raise FunctionAssignError(f"scaledown {path} response is not JSON") from exc
-    if not isinstance(payload, dict):
-        raise FunctionAssignError(
-            f"scaledown {path} response is not a JSON object"
-        )
-    return payload
-
-
-def _scaledown_function_available(settings: Settings) -> bool:
-    return (
-        settings.brain_scaledown_enabled
-        and settings.brain_scaledown_function_assign_enabled
-        and settings.scaledown_api_key is not None
-    )
-
-
-def _call_scaledown_classify(
+def _call_decision_classify(
     chunk_text: str, functions: list[dict[str, Any]], settings: Settings
-) -> dict[str, Any] | None:
-    """Try ScaleDown ``/classify`` up to 3 times; return None to fall back to the model."""
-    if not _scaledown_function_available(settings):
+) -> tuple[dict[str, Any], str] | None:
+    """Classify chunk functions via OpenRouter Decisions; return None to fall back."""
+    if not decisions_available(settings):
         return None
-    body = scaledown_classify_body(
-        chunk_text,
-        functions,
-        multi_label=settings.brain_scaledown_function_multi_label,
+    criteria = decision_function_criteria(functions)
+    questions = {
+        "primary_function": {
+            "type": "choice",
+            "instructions": "Pick the business function most relevant to this passage.",
+            "criteria": criteria,
+        }
+    }
+    try:
+        raw = post_decision(
+            chunk_text,
+            questions,
+            settings=settings,
+            error_cls=FunctionAssignError,
+            label="function assign",
+        )
+    except FunctionAssignError as exc:
+        logger.warning(
+            "decision function assign failed (%s); falling back to chat model",
+            exc,
+        )
+        return None
+    probs = ((raw.get("answers") or {}).get("primary_function") or {}).get(
+        "probabilities"
     )
-    for _ in range(SCALE_DOWN_ATTEMPTS):
-        try:
-            return _post_scaledown("/classify", body, settings)
-        except (FunctionAssignError, httpx.HTTPError) as exc:
-            logger.warning(
-                "scaledown function /classify failed (%s); retrying before fallback",
-                exc,
-            )
-    return None
+    if not isinstance(probs, dict):
+        return None
+    return probs, (decision_model(settings) or "decision")
 
 
 def _weight(value: Any) -> float | None:
@@ -361,7 +319,7 @@ def classify_chunk(
     *,
     origin: str | None = None,
 ) -> dict[str, float]:
-    """One chunk's function weights: ScaleDown or model evidence merged with priors."""
+    """One chunk's function weights: Decision or chat model evidence merged with priors."""
     weights, _used_model = _classify_chunk_with_model(
         chunk_text, functions, priors, settings, origin=origin
     )
@@ -379,16 +337,15 @@ def _classify_chunk_with_model(
     known = {item["key"]: item["id"] for item in functions}
     if not known:
         raise FunctionAssignError("no active functions to classify against")
-    if origin:
-        sd_payload = _call_scaledown_classify(chunk_text, functions, settings)
-        if sd_payload is not None:
-            scores = sd_payload.get("scores")
-            evidence = scores_to_weights(
-                scores if isinstance(scores, dict) else {},
-                known,
-                threshold=settings.brain_scaledown_function_threshold,
-            )
-            return merge_priors(evidence, priors), "scaledown/classify"
+    decision_res = _call_decision_classify(chunk_text, functions, settings)
+    if decision_res is not None:
+        scores, used_model = decision_res
+        evidence = scores_to_weights(
+            scores,
+            known,
+            threshold=settings.brain_decision_function_threshold,
+        )
+        return merge_priors(evidence, priors), used_model
 
     chosen_model = (
         message_function_model(settings) if origin else stage_model(settings, "flat")
@@ -608,9 +565,9 @@ def run_function_assign(settings: Settings | None = None) -> dict[str, int]:
         conn.commit()
 
     default_model = stage_model(cfg, "flat") or message_function_model(cfg)
-    if default_model is None and not _scaledown_function_available(cfg):
+    if default_model is None and not decisions_available(cfg):
         raise FunctionAssignError(
-            "no model on the flat seat (BRAIN_FLAT_MODEL / BRAIN_FRONTIER_MODEL)"
+            "no model on the flat seat or decision model (BRAIN_DECISION_MODEL / BRAIN_FLAT_MODEL / BRAIN_FRONTIER_MODEL)"
         )
     classified = 0
     with get_pool().connection() as conn:

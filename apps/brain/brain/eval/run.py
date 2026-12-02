@@ -117,7 +117,7 @@ def model_manifest(settings: Settings) -> dict[str, Any]:
         "frontier": settings.brain_frontier_model,
         "vision": settings.brain_vision_model,
         "embed": settings.brain_embed_model,
-        "scaledown_enabled": settings.brain_scaledown_enabled,
+        "decision_model": settings.brain_decision_model,
     }
 
 

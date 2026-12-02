@@ -39,9 +39,10 @@ def _zh_text() -> str:
 
 @pytest.fixture()
 def scaledown_on(monkeypatch: pytest.MonkeyPatch):
-    """Route the flat stage to ScaleDown (as a deployed run would)."""
-    monkeypatch.setenv("BRAIN_SCALEDOWN_ENABLED", "true")
-    monkeypatch.setenv("SCALEDOWN_API_KEY", "test-scaledown-key")
+    """Route the flat classify stage to OpenRouter Decisions (as a deployed run would)."""
+    monkeypatch.setenv("BRAIN_DECISION_MODEL", "liquid/d1.3-ultra")
+    monkeypatch.setenv("BRAIN_FLAT_MODEL", "test/flat")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
@@ -75,8 +76,9 @@ def test_frontier_fallback_catches_zh_names(
 ) -> None:
     text = _zh_text()
     fake_embeddings(monkeypatch)
-    monkeypatch.setenv("BRAIN_SCALEDOWN_ENABLED", "false")
-    monkeypatch.setenv("SCALEDOWN_API_KEY", "")
+    monkeypatch.setenv("BRAIN_DECISION_MODEL", "")
+    monkeypatch.setenv("BRAIN_FLAT_MODEL", "")
+    monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier-model")
     get_settings.cache_clear()
     fake_frontier(monkeypatch, "zh_frontier.json")
     source_id = _seed_text(db, text, "zh-frontier")

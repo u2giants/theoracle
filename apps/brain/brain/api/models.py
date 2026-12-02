@@ -40,7 +40,7 @@ def get_models() -> dict[str, Any]:
             "answer": seats["answer"]["model"],
             "recommend": seats["recommend"]["model"],
             "grade": seats["grade"]["model"],
-            "scaledown_enabled": settings.brain_scaledown_enabled,
+            "decision_model": settings.brain_decision_model,
         },
         "seats": seats,
     }

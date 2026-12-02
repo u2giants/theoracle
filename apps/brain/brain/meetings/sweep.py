@@ -2,8 +2,9 @@
 
 Lists each enabled user, asks Graph for the transcripts of meetings and ad-hoc
 calls that user organized, stores each new transcript once (keyed by its Graph
-id) and adds a one-paragraph ScaleDown summary. Nothing here ingests a
-transcript into the Company Map (Albert, 2026-11-24: list and summarize only).
+id) and adds a one-paragraph summary via the configured ``flat`` seat. Nothing
+here ingests a transcript into the Company Map (Albert, 2026-11-24: list and
+summarize only).
 """
 
 from __future__ import annotations
@@ -19,6 +20,8 @@ import httpx
 from brain.config import Settings, get_settings
 from brain.db import get_pool
 from brain.graph_ms import GRAPH, get_retry, graph_pages, graph_token
+from brain.llm import message_content, post_chat_with_rescue
+from brain.seats import stage_model
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +29,6 @@ SWEEP_INTERVAL_SECONDS = 3600
 MAX_NEW_PER_RUN = 200
 MAX_SUMMARIES_PER_RUN = 40
 SUMMARY_INPUT_CHARS = 60_000
-SCALEDOWN_CHAT_URL = "https://api.scaledown.xyz/v1/chat/completions"
 SUMMARY_INSTRUCTIONS = (
     "Write one plain-English paragraph (3-5 sentences) summarizing this meeting "
     "transcript: who took part, what was discussed, and any decisions or next "
@@ -113,32 +115,32 @@ def transcript_refs(client: httpx.Client, user_id: str) -> list[dict[str, Any]]:
 
 
 def summarize(text: str, settings: Settings) -> str:
-    """One-paragraph summary from ScaleDown's summarize model."""
-    if settings.scaledown_api_key is None:
-        raise RuntimeError("SCALEDOWN_API_KEY is not set")
-    r = httpx.post(
-        SCALEDOWN_CHAT_URL,
-        headers={"x-api-key": settings.scaledown_api_key},
-        json={
-            "model": "summarize",
-            "reasoning": False,
+    """One-paragraph summary via the ``flat`` seat."""
+    model = stage_model(settings, "flat")
+    if not model:
+        raise RuntimeError("no flat model seat is configured for meeting summaries")
+    body = post_chat_with_rescue(
+        {
+            "model": model,
+            "temperature": 0,
             "max_tokens": 600,
             "messages": [
                 {"role": "system", "content": SUMMARY_INSTRUCTIONS},
                 {"role": "user", "content": text[:SUMMARY_INPUT_CHARS]},
             ],
         },
-        timeout=180,
+        settings=settings,
+        timeout=180.0,
+        error_cls=RuntimeError,
+        label="meeting summary",
     )
-    if r.status_code != 200:
-        raise RuntimeError(f"scaledown summarize {r.status_code}: {r.text[:200]}")
-    content = r.json()["choices"][0]["message"]["content"]
+    content = message_content(body)
     try:
         summary = json.loads(content).get("summary")
     except (ValueError, AttributeError):
         summary = content
     if not isinstance(summary, str) or len(summary.strip()) < 20:
-        raise RuntimeError("scaledown summarize returned no usable summary")
+        raise RuntimeError("meeting summary returned no usable summary")
     return summary.strip()
 
 

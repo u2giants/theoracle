@@ -64,6 +64,8 @@ A row is `✅ done` only when its verification gate passed and the evidence cell
 
 | Step | Title | Needs | Role | State | Evidence / blocker | Updated (EST) |
 |---|---|---|---|---|---|---|
+| 0.1 | Direct OpenAI routing for `openai/*` (`gpt-6-luna`) + reasoning param translation | — | `lead-only` | ✅ done | [PR #772](https://github.com/u2giants/theoracle/pull/772), `0b881a56`, CI `46780189344`, Coolify `hj0qf9i4xvvyc631sr5mlgq1` (`running:healthy`) | 2026-12-01 7:40 PM |
+| 0.2 | Consolidate high-volume triage on `liquid/d1.3-ultra` (`BRAIN_DECISION_MODEL`) & retire `scaledown.ai` | 0.1 | `lead-only` | 🟡 in progress | PR implementing `decisions.py`, 6-module wiring, ScaleDown removal & Coolify env cutover (verify `#768`) | 2026-12-01 7:55 PM |
 | 1.1 | Connector state, source/item retraction & intake roster tables (`046`) | — | `helper-ok` | ⬜ open | | |
 | 1.2 | Continuous incremental `intake_collect` job & commit-time forgetting | 1.1 | `lead-only` | ⬜ open | | |
 | 1.3 | Connector health & roster API/UI on Sources page | 1.1, 1.2 | `helper-ok` | ⬜ open | | |
@@ -89,7 +91,9 @@ A row is `✅ done` only when its verification gate passed and the evidence cell
 | 9.1 | Conditional process reality discovery & declarative conformance engine (`053`) | 2.3, 3.1, 3.2 | `lead-only` | ⬜ open | | |
 | 9.2 | Process reality API, MCP capability #10 & zoomable `/map/flows` view | 9.1, 7.2 | `helper-ok` | ⬜ open | | |
 
-**Drift log:** _(2026-12-01 post-Codex & Muse Round 2 debates: Codex consensus removed active Dreaming `playbook_candidate`/`dream_run` in favor of `#520` `I6` + Step `8.2`, dropped premature runtime `decompose.py` while keeping multi-hop eval fixtures in `5.3`, and tightened `046`–`053` provenance/coverage; Muse Round 2 consensus [`VERDICT: APPROVE`] removed staff emails from `046` public SQL, added concrete `_local_answer`/`_compress_passages` `kept[4]`/`kept[5]` citation binding + `±1` reserve accounting, decoupled unbuilt `#520` hooks via `to_regclass(...)` checks, moved `glossary_drift` off `flat` to non-frontier `contradictions`/`intake_gate`, added Sudano sanitization & cache/version pinning across atomic `retract_or_delete_source_data`, added `scope_key`/`event_log_assumptions`/`attribute_threshold`/`allowed_role`, required PR-by-PR `EXPECTED_TABLES` + populated `045->053` replay proof, and locked Phase 9 behind a hard pre-coding `>= 30`-case coverage gate; execution not yet started.)_
+**Drift log:**
+- _(2026-12-01 post-Codex & Muse Round 2 debates: Codex consensus removed active Dreaming `playbook_candidate`/`dream_run` in favor of `#520` `I6` + Step `8.2`, dropped premature runtime `decompose.py` while keeping multi-hop eval fixtures in `5.3`, and tightened `046`–`053` provenance/coverage; Muse Round 2 consensus [`VERDICT: APPROVE`] removed staff emails from `046` public SQL, added concrete `_local_answer`/`_compress_passages` `kept[4]`/`kept[5]` citation binding + `±1` reserve accounting, decoupled unbuilt `#520` hooks via `to_regclass(...)` checks, moved `glossary_drift` off `flat` to non-frontier `contradictions`/`intake_gate`, added Sudano sanitization & cache/version pinning across atomic `retract_or_delete_source_data`, added `scope_key`/`event_log_assumptions`/`attribute_threshold`/`allowed_role`, required PR-by-PR `EXPECTED_TABLES` + populated `045->053` replay proof, and locked Phase 9 behind a hard pre-coding `>= 30`-case coverage gate; execution not yet started.)_
+- _(2026-12-01 evening, owner-approved decision-model consolidation & ScaleDown retirement): Live 189-call head-to-head benchmark on frozen POP Creations Oracle data showed OpenRouter `liquid/d1.3-ultra` outperformed `scaledown.ai` on accuracy (`77.5%` top-1 / `97.5%` top-3 function assign; `84.9%` intake gate with `0/10` knowledge drops; `16/16` Teams reply/intent/profile check; `12/12` `noul` document-date pre-screen), speed (`175–269 ms` p50 vs `409–17,615 ms`), reliability (`0` errors vs `ReadTimeout`/`429`/`504`), and price (`~$0.01–$0.03/1k` vs `$0.02–$0.09/1k` OpenRouter ScaleDown). Neither decision model was safe for `contradictions` (`3/16`–`5/16` conflict recall), blind entity merging (`15–25%` critical false merges), or answer `H1` grounding (`5/8`–`6/8`). Added Phase 0 (`0.1` direct OpenAI `gpt-6-luna` routing via `PR #772`; `0.2` wiring `BRAIN_DECISION_MODEL=liquid/d1.3-ultra` across `flat` classify, `function_assign`, `intake_gate`, Teams `inbound`/`profile`, and `dates.py` pre-screen while completely retiring `scaledown.ai` — moving `meetings/sweep.py` summaries to the `flat` seat and making `_compress_passages()` in `answer.py` a verbatim passthrough)._
 
 ---
 
@@ -253,6 +257,19 @@ Everything below is verified directly in the repository at `e3ef5584`. Do **not*
 # Part 3 — How to build it
 
 ## 9. The plan — numbered, ordered, executable steps
+
+### Phase 0 — Direct OpenAI & `liquid/d1.3-ultra` Consolidation + ScaleDown Retirement
+
+#### Step 0.1 — Direct OpenAI routing for `openai/*` (`gpt-6-luna`) & parameter translation
+- **Role:** `lead-only` (`✅ done` in [PR #772](https://github.com/u2giants/theoracle/pull/772), `0b881a56`, Coolify deployment `hj0qf9i4xvvyc631sr5mlgq1`).
+- **What changed:** `apps/brain/brain/llm.py` now routes `openai/*` directly to `https://api.openai.com/v1` whenever `OPENAI_API_KEY` or `BRAIN_OPENAI_API_KEY` is configured (removing `GPT-6 Luna` from Oracle's \$30/day OpenRouter cap), translates `max_tokens` → `max_completion_tokens` and `reasoning.effort` → `reasoning_effort`, and strips unsupported non-default `temperature`/`top_p` on reasoning models (`gpt-5*`, `gpt-6*`, `o1*`, `o3*`, `o4*`).
+
+#### Step 0.2 — Consolidate triage/classification on `liquid/d1.3-ultra` (`BRAIN_DECISION_MODEL`) & drop `scaledown.ai`
+- **Role:** `lead-only` (authorized by Albert on 2026-12-01 after head-to-head benchmark comparison).
+- **Decision rules (enforced):**
+  - **Wired to OpenRouter `/api/alpha/decisions` (`BRAIN_DECISION_MODEL`, configured in Coolify as `liquid/d1.3-ultra`, never hard-coded):** `extract/flat.py` passage classification, `function_assign.py` 13-function assignment (`>= brain_decision_function_threshold`, default `0.10`), `intake/gate.py` 4-way gate + 4 `noul` safety guardrails, `interview/inbound.py` (`classify_reply`, `_judge_intent`), `interview/profile.py` (`is_profile_answer`), and `read/dates.py` `noul` printed-date pre-screen (`< 0.35` skips flat-seat chat call; `>= 0.35` falls through to `flat` seat `z-ai/glm-5.3-flash`).
+  - **Explicitly excluded from decision models:** `contradictions.py` (3–5/16 conflict recall in testing), `resolve/resolve.py` (15–25% false merges in testing), and `answer.py` `H1` grounding verification (5–6/8 accuracy in testing).
+  - **Retire `scaledown.ai` completely:** Remove `SCALEDOWN_API_KEY`, `BRAIN_SCALEDOWN_*`, and all `api.scaledown.xyz` calls from `apps/brain` and Coolify (`answer.py` `_compress_passages()` becomes a verbatim passthrough; `meetings/sweep.py` `summarize()` uses the `flat` seat via `post_chat_with_rescue()`; `/models` and `eval/run.py` report `decision_model` instead of `scaledown_enabled`; `SettingsConfigDict` ignores removed legacy env keys cleanly during rollout).
 
 ### Phase 1 — Continuous Messy-Stream Reconciliation & Connector Health
 
@@ -529,7 +546,7 @@ Everything below is verified directly in the repository at `e3ef5584`. Do **not*
 - **What to change:**
   1. **Final-prompt citation binding (`apps/brain/brain/answer/answer.py:743-802, :1339-1366, :1441-1495, :1631-1688`):**
      - In `_local_answer`, filter `chunks` passed to `_finalize_local` strictly to chunks surviving `_assemble_context` (`kept[4]` `quotes` and `kept[5]` `passages` — fixing `:1688`, which currently passes all unfiltered `chunks`).
-     - Because `_compress_passages()` (`:1339-1366`) currently concatenates `"\n\n".join(texts)` into a single `/compress/raw/` call returning an opaque string with zero chunk IDs, wrap each passage chunk in explicit `[CHUNK:<uuid>]...[/CHUNK]` markers parsed after compression (dropping any chunk whose marker was stripped/mangled) OR compress per-chunk / bypass ScaleDown compression for citable `passages_text`. Validate every emitted chunk citation verbatim against BOTH persisted `cmap.chunk.text` AND the **surviving final rendered prompt text** (`rendered["quotes"]` / `passages_text`), ensuring source-level community report citations never satisfy chunk-quote requirements for events or decisions.
+     - ScaleDown `/compress/raw/` was already retired in Step `0.2` (`_compress_passages()` is now a verbatim passthrough under `BRAIN_ANSWER_CONTEXT_TOKENS`, eliminating midpoint text mangling); validate every emitted chunk citation verbatim against BOTH persisted `cmap.chunk.text` AND the **surviving final rendered prompt text** (`rendered["quotes"]` / `passages_text`), ensuring source-level community report citations never satisfy chunk-quote requirements for events or decisions.
   2. **Bounded parallel `_map_points()` (`apps/brain/brain/answer/answer.py:1872-1906`):**
      - Execute `MAP_BATCH = 10` batches concurrently with `ThreadPoolExecutor(max_workers=4)`, giving each worker a **private per-batch usage dict** merged cleanly afterward (`_usage_add`), preserving deterministic tie order `(relevance DESC, batch_idx ASC, point_idx ASC)`, and validating that each point's `source_ids` are a subset of the reports actually passed to that batch.
 - **Dependencies:** Steps 5.1, 5.2 (`050`).

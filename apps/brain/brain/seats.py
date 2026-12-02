@@ -269,11 +269,7 @@ def message_relations_chosen(settings: Settings) -> bool:
 
 
 def flat_model_chosen(settings: Settings) -> bool:
-    """Whether a model (not ScaleDown /extract) picks up every chunk's entities.
-
-    Set by a POP Admin / page seat for the flat stage or by ``BRAIN_FLAT_MODEL``; without
-    either, ScaleDown extracts and the frontier model is only the fallback.
-    """
+    """Whether a POP Admin / page seat or ``BRAIN_FLAT_MODEL`` configures the flat model."""
     return "flat" in _effective_seats(settings) or settings.brain_flat_model is not None
 
 

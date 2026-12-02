@@ -27,8 +27,7 @@
 Both modes assemble their context under a hard token ceiling
 (``BRAIN_ANSWER_CONTEXT_TOKENS``, default 12,000) in priority order — function
 report → ordered process flow (E2) → relations → quotes → passages — and never
-exceed it; ScaleDown compression is an optimisation only. Every answer
-returns ``functions_consulted`` and ``context_tokens``.
+exceed it. Every answer returns ``functions_consulted`` and ``context_tokens``.
 
 Citations are validated: a quote must be a substring of its chunk or the
 citation is dropped (a report citation may name only sources present in the
@@ -72,7 +71,6 @@ from brain.corrections import (
 )
 from brain.db import get_pool
 from brain.embed import embed_texts, vector_literal
-from brain.extract import flat as flat_mod
 from brain.extract.relations import DEFAULT_MAX_FRONTIER_CALLS, _complete_items
 from brain.function_assign import (
     build_prompt as build_function_prompt,
@@ -230,31 +228,6 @@ def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
         error_cls=AnswerError,
         label="frontier answer",
     )
-
-
-def _post_scaledown(
-    path: str, body: dict[str, Any], settings: Settings
-) -> dict[str, Any]:
-    """POST one ScaleDown call (classify or compress) and return its JSON body."""
-    if settings.scaledown_api_key is None:
-        raise AnswerError("SCALEDOWN_API_KEY is not set")
-    response = httpx.post(
-        f"{flat_mod.SCALEDOWN_BASE_URL}{path}",
-        headers={"x-api-key": settings.scaledown_api_key},
-        json=body,
-        timeout=120.0,
-    )
-    if response.status_code != 200:
-        raise AnswerError(
-            f"scaledown {path} failed: {response.status_code} {response.text[:200]}"
-        )
-    try:
-        payload = response.json()
-    except ValueError as exc:
-        raise AnswerError(f"scaledown {path} response is not JSON") from exc
-    if not isinstance(payload, dict):
-        raise AnswerError(f"scaledown {path} response is not a JSON object")
-    return payload
 
 
 def parse_model_json(content: str, list_fields: tuple[str, ...]) -> dict[str, Any]:
@@ -1339,31 +1312,9 @@ def _quotes_for(chunks: list[dict[str, Any]]) -> list[dict[str, str]]:
 def _compress_passages(
     texts: list[str], question: str, settings: Settings, usage: dict[str, int]
 ) -> str:
-    """Join the chunk texts, compressing through ScaleDown past the threshold."""
-    raw = "\n\n".join(texts)
-    if _tokens(raw) <= COMPRESS_MIN_TOKENS:
-        return raw
-    if not settings.brain_scaledown_enabled or settings.scaledown_api_key is None:
-        return raw
-    usage["scaledown_compress_calls"] = usage.get("scaledown_compress_calls", 0) + 1
-    try:
-        payload = _post_scaledown(
-            "/compress/raw/",
-            {"context": raw, "prompt": question, "scaledown": {"rate": "auto"}},
-            settings,
-        )
-    except AnswerError as exc:
-        logger.warning("compress failed (%s); sending uncompressed passages", exc)
-        return raw
-    inner = payload.get("results")
-    if not isinstance(inner, dict):
-        inner = payload
-    if inner.get("success") is False:
-        return raw
-    compressed = inner.get("compressed_prompt")
-    if not isinstance(compressed, str) or not compressed.strip():
-        return raw
-    return compressed
+    """Join passage texts verbatim (token budget enforced by ``_assemble_context``)."""
+    del question, settings, usage
+    return "\n\n".join(texts)
 
 
 def _flow_items(function_ids: list[str] | None) -> list[str]:

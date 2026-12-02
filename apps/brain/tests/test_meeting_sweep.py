@@ -72,36 +72,33 @@ class _Resp:
         return self._body
 
 
-class _Cfg:
-    scaledown_api_key = "k"
-
-
-def test_summarize_parses_scaledown_json(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_summarize_parses_flat_seat_json(monkeypatch: pytest.MonkeyPatch) -> None:
     content = json.dumps({"summary": "The team agreed who approves designs and when."})
     sent: dict = {}
 
-    def fake_post(url: str, **kw: object) -> _Resp:
-        sent.update(kw)
-        return _Resp(200, {"choices": [{"message": {"content": content}}]})
+    def fake_post(payload: dict, **_kw: object) -> dict:
+        sent.update(payload)
+        return {"choices": [{"message": {"content": content}}]}
 
-    monkeypatch.setattr(sweep.httpx, "post", fake_post)
-    assert sweep.summarize("x" * 100_000, _Cfg()) == (  # type: ignore[arg-type]
+    monkeypatch.setattr(sweep, "stage_model", lambda *_a: "z-ai/glm-5.3-flash")
+    monkeypatch.setattr(sweep, "post_chat_with_rescue", fake_post)
+    assert sweep.summarize("x" * 100_000, get_settings()) == (
         "The team agreed who approves designs and when."
     )
-    body = sent["json"]
-    assert body["model"] == "summarize"
-    assert len(body["messages"][1]["content"]) == sweep.SUMMARY_INPUT_CHARS
+    assert sent["model"] == "z-ai/glm-5.3-flash"
+    assert len(sent["messages"][1]["content"]) == sweep.SUMMARY_INPUT_CHARS
 
 
 def test_summarize_rejects_empty(monkeypatch: pytest.MonkeyPatch) -> None:
     content = json.dumps({"summary": ""})
+    monkeypatch.setattr(sweep, "stage_model", lambda *_a: "z-ai/glm-5.3-flash")
     monkeypatch.setattr(
-        sweep.httpx,
-        "post",
-        lambda url, **kw: _Resp(200, {"choices": [{"message": {"content": content}}]}),
+        sweep,
+        "post_chat_with_rescue",
+        lambda *_a, **_kw: {"choices": [{"message": {"content": content}}]},
     )
     with pytest.raises(RuntimeError):
-        sweep.summarize("text", _Cfg())  # type: ignore[arg-type]
+        sweep.summarize("text", get_settings())
 
 
 def test_meetings_api_admin_only_and_hides_text(client, db, admin_headers, user_headers) -> None:  # type: ignore[no-untyped-def]

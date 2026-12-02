@@ -10,7 +10,7 @@ response raises the caller's error class.
 Provider routing (issue #426):
 - ``meta-model-api/*`` goes to Meta's direct API with ``BRAIN_META_API_KEY``.
 - ``openai-api/*`` and ``openai/*`` go to OpenAI's direct API when ``BRAIN_OPENAI_API_KEY`` / ``OPENAI_API_KEY`` is set, with ``openai/*`` falling back to OpenRouter only when no OpenAI key is configured.
-- ``anthropic/*`` and ``claude-*`` (plus ``scaledown/*`` or unset) go to OpenRouter with ``OPENROUTER_API_KEY``.
+- ``anthropic/*`` and ``claude-*`` (or unset) go to OpenRouter with ``OPENROUTER_API_KEY``.
 - Everything else (GLM, DeepSeek, Qwen, Gemini, etc.) goes to Straitly with ``BRAIN_STRAITLY_API_KEY`` / ``STRAITLY_API_KEY``.
 
 Per-provider parameter gating (issues #590, #592): every payload passes
@@ -55,7 +55,6 @@ _META_PROVIDER_PREFIX = "meta-model-api/"
 _OPENAI_PROVIDER_PREFIX = "openai-api/"
 _OPENAI_OPENROUTER_PREFIX = "openai/"
 _ANTHROPIC_PREFIXES = ("anthropic/", "claude-")
-_SCALEDOWN_PREFIX = "scaledown/"
 
 _PROVIDER_NAMES: dict[str, str] = {
     OPENROUTER_BASE_URL: "openrouter",
@@ -120,7 +119,7 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
       ``openai_api_key(settings)`` is set (stripping ``openai/`` via
       ``strip_provider_prefix``). When no direct OpenAI key is configured, it
       falls back to ``OPENROUTER_BASE_URL`` with ``settings.openrouter_api_key``.
-    - ``anthropic/*``, ``claude-*``, ``scaledown/*``, and empty/``None`` models
+    - ``anthropic/*``, ``claude-*``, and empty/``None`` models
       route to ``OPENROUTER_BASE_URL``.
     - All other models (e.g. ``z-ai/*``, ``deepseek/*``, ``qwen/*``,
       ``google/*``, ``meta-llama/*``) route to ``STRAITLY_BASE_URL`` with
@@ -134,11 +133,7 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
         if direct_key := openai_api_key(settings):
             return OPENAI_BASE_URL, direct_key
         return OPENROUTER_BASE_URL, settings.openrouter_api_key
-    if (
-        not model
-        or model.startswith(_ANTHROPIC_PREFIXES)
-        or model.startswith(_SCALEDOWN_PREFIX)
-    ):
+    if not model or model.startswith(_ANTHROPIC_PREFIXES):
         return OPENROUTER_BASE_URL, settings.openrouter_api_key
     return STRAITLY_BASE_URL, straitly_api_key(settings)
 

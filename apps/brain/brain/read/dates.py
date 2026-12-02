@@ -32,6 +32,7 @@ import pypdfium2 as pdfium
 from brain import storage as storage_mod
 from brain.config import Settings, get_settings
 from brain.db import get_pool
+from brain.decisions import decisions_available, post_decision
 from brain.llm import message_content, post_chat_with_rescue
 from brain.read.detect import (
     KIND_DOCX,
@@ -217,6 +218,9 @@ def _parse_date_payload(content: str) -> date | None:
     return parse_date_value(value.get("date"))
 
 
+_DATE_PRESCREEN_THRESHOLD = 0.35
+
+
 def document_text_date(
     first_page: str,
     last_page: str,
@@ -225,11 +229,41 @@ def document_text_date(
 ) -> date | None:
     """Ask the flat seat for a date printed in the document's header/footer.
 
-    Returns None when the pages carry no such date. A failed call raises
+    When ``BRAIN_DECISION_MODEL`` is configured, a fast ``noul`` pre-screen runs
+    first to skip undated documents without burning a flat-seat chat call.
+    Returns None when the pages carry no such date. A failed chat call raises
     :class:`DateError` for the caller to log.
     """
     if not first_page.strip() and not last_page.strip():
         return None
+    if decisions_available(settings):
+        if usage is not None:
+            usage["date_prescreen_calls"] = usage.get("date_prescreen_calls", 0) + 1
+        try:
+            prescreen = post_decision(
+                f"FIRST PAGE:\n{first_page[:4000]}\n\nLAST PAGE:\n{last_page[:4000]}",
+                {
+                    "has_printed_date": {
+                        "type": "noul",
+                        "instructions": (
+                            "Is there a printed header, footer, letterhead, or "
+                            "revision-table date stating when this document was "
+                            "written or revised?"
+                        ),
+                    }
+                },
+                settings=settings,
+                timeout=20.0,
+                error_cls=DateError,
+                label="source date prescreen",
+            )
+            prob = (
+                (prescreen.get("answers") or {}).get("has_printed_date") or {}
+            ).get("noul")
+            if prob is not None and float(prob) < _DATE_PRESCREEN_THRESHOLD:
+                return None
+        except Exception as exc:  # noqa: BLE001 - fall through to flat seat on prescreen failure
+            logger.warning("source date prescreen failed (%s); checking flat seat", exc)
     prompt = (
         load_date_prompt()
         .replace("{{first_page}}", first_page)
