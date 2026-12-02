@@ -83,7 +83,7 @@ def test_chat_applies_registry_only_on_openrouter(monkeypatch, caplog):
         ("openai/test", "test", None, None),
         ("openai-api/test", "test", "test", llm.OPENAI_BASE_URL),
         ("meta-model-api/test", "test", "test", llm.META_BASE_URL),
-        ("z-ai/test", "test", "test", llm.STRAITLY_BASE_URL),
+        ("qwen/test", "test", "test", llm.STRAITLY_BASE_URL),
     ],
 )
 def test_chat_cold_start_only_defers_openrouter(monkeypatch, model, routing_key, openai_key, expected):
