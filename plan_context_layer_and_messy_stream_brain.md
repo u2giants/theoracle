@@ -9,7 +9,7 @@ read-when: working on continuous messy-stream connectors, structured/OCEL 2.0 ev
 
 Written `2026-12-01 4:10 PM EST` (updated `2026-12-01 5:25 PM EST` after 2-round Codex `gpt-6.2-astra` `medium` and 2-round Muse Spark `muse-spark-1.3-contributor` debates) by Antigravity on `edge-dev` for Albert Hazan.
 Tracking issue: [u2giants/theoracle#768](https://github.com/u2giants/theoracle/issues/768) (checklist tracks Phases 1–9 and live proof).
-Registered handoff: [HANDOFF.d/2026-12-01T2109Z-edge-dev-antigravity-context-layer-messy-stream-plan.md](HANDOFF.d/2026-12-01T2109Z-edge-dev-antigravity-context-layer-messy-stream-plan.md).
+Registered handoff: [HANDOFF.d/2026-12-02T0131Z-edge-dev-antigravity-context-layer-phase0-done.md](HANDOFF.d/2026-12-02T0131Z-edge-dev-antigravity-context-layer-phase0-done.md).
 
 **Sibling plans (read their STATUS first when touching adjacent subsystems; never duplicate):**
 - [plan_oracle_company_map.md](plan_oracle_company_map.md) (`#240`) — Company Map v3 foundation.
@@ -65,7 +65,7 @@ A row is `✅ done` only when its verification gate passed and the evidence cell
 | Step | Title | Needs | Role | State | Evidence / blocker | Updated (EST) |
 |---|---|---|---|---|---|---|
 | 0.1 | Direct OpenAI routing for `openai/*` (`gpt-6-luna`) + reasoning param translation | — | `lead-only` | ✅ done | [PR #772](https://github.com/u2giants/theoracle/pull/772), `0b881a56`, CI `46780189344`, Coolify `hj0qf9i4xvvyc631sr5mlgq1` (`running:healthy`) | 2026-12-01 7:40 PM |
-| 0.2 | Consolidate high-volume triage on `liquid/d1.3-ultra` (`BRAIN_DECISION_MODEL`) & retire `scaledown.ai` | 0.1 | `lead-only` | 🟡 in progress | PR implementing `decisions.py`, 6-module wiring, ScaleDown removal & Coolify env cutover (verify `#768`) | 2026-12-01 7:55 PM |
+| 0.2 | Consolidate high-volume triage on `liquid/d1.3-ultra` (`BRAIN_DECISION_MODEL`) & retire `scaledown.ai` | 0.1 | `lead-only` | ✅ done | [PR #774](https://github.com/u2giants/theoracle/pull/774), `41712719`, Brain CI `46784011913`, Brain image `46784745860`, Coolify `dvppoiy1zyevczz36lydssno` (`running:healthy`), `/models` `decision_model=liquid/d1.3-ultra` | 2026-12-01 8:10 PM |
 | 1.1 | Connector state, source/item retraction & intake roster tables (`046`) | — | `helper-ok` | ⬜ open | | |
 | 1.2 | Continuous incremental `intake_collect` job & commit-time forgetting | 1.1 | `lead-only` | ⬜ open | | |
 | 1.3 | Connector health & roster API/UI on Sources page | 1.1, 1.2 | `helper-ok` | ⬜ open | | |
@@ -858,7 +858,7 @@ Follow the delegation rules at https://github.com/popcre/ai-devops/blob/main/tem
 
 Before editing any file:
 1. Work in a fresh git worktree off `origin/main` (keep the canonical checkout landing-only) and run `ai-task-gates start --class code` (redeclare `--class deployment` before Coolify deploys).
-2. Read `AGENTS.md`, then `plan_context_layer_and_messy_stream_brain.md` (STATUS table first — start at the first ⬜ open row, in order), and the registering handoff `HANDOFF.d/2026-12-01T2109Z-edge-dev-antigravity-context-layer-messy-stream-plan.md`.
+2. Read `AGENTS.md`, then `plan_context_layer_and_messy_stream_brain.md` (STATUS table first — start at the first ⬜ open row, in order), and the registering handoff `HANDOFF.d/2026-12-02T0131Z-edge-dev-antigravity-context-layer-phase0-done.md`.
 3. Do NOT duplicate work owned by `#520` (`plan_oracle_repair_and_consultant_upgrade.md`), `#604`, `#607`, or `#664`, NEVER build a hand-kept wiki or Dreaming/runtime query decomposition, and NEVER push directly to `main`.
 
 Step assignment:
