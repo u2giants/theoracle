@@ -420,8 +420,56 @@ def run_collect(
     return report
 
 
+def run_clickup_workspace(settings: Settings) -> dict[str, Any]:
+    """Collect every ClickUp task in the workspace, any person, any age (#768).
+
+    Open, closed and archived tasks with all comments. Tasks already stored
+    with the same ``date_updated`` are skipped, so the job resumes cheaply.
+    Commits every task. Counts only in the report.
+    """
+    from brain.intake import clickup
+
+    if not settings.clickup_api_token:
+        raise RuntimeError("CLICKUP_API_TOKEN is not set")
+    counts = clickup.Counts()
+    written = 0
+    with get_pool(settings).connection() as conn:
+        known = {
+            k: v or ""
+            for k, v in conn.execute(
+                "SELECT thread_key, raw->>'date_updated' FROM cmap.intake_item "
+                "WHERE origin = 'clickup' AND external_id LIKE 'task:%%:header'"
+            ).fetchall()
+        }
+        with httpx.Client(
+            headers={"Authorization": settings.clickup_api_token}, timeout=60
+        ) as c:
+            for task, items in clickup.collect_workspace(c, known, counts):
+                clickup.store_task(conn, task, items)
+                conn.commit()
+                written += 1
+    report = {
+        "mode": "workspace",
+        "tasks_seen": counts.tasks,
+        "threads_written": written,
+        "comment_errors": counts.comment_errors,
+    }
+    if written and settings.brain_intake_enabled and settings.brain_intake_max_usd:
+        with get_pool(settings).connection() as conn:
+            conn.execute(
+                "INSERT INTO cmap.job (kind, payload) SELECT 'intake_ingest', '{}'::jsonb "
+                "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'intake_ingest' "
+                "AND state = 'queued' AND payload = '{}'::jsonb)"
+            )
+            conn.commit()
+    return report
+
+
 def handle_intake_collect(job: dict[str, Any]) -> None:
     payload = job.get("payload") or {}
+    if payload.get("mode") == "clickup_workspace":
+        logger.info("intake_collect: %s", run_clickup_workspace(get_settings()))
+        return
     report = run_collect(
         get_settings(), payload.get("mode") or "delta", payload.get("employee_id")
     )

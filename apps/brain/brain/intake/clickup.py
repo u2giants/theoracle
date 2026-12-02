@@ -224,6 +224,59 @@ def store_task(conn: psycopg.Connection, task: dict, items: list[dict]) -> None:
     )
 
 
+def workspace_tasks(c: httpx.Client, team_id: str) -> Iterator[dict]:
+    """Every task of one team, open, closed and archived, all pages, no date floor."""
+    for archived in ("false", "true"):
+        page = 0
+        while True:
+            body = get_retry(
+                c,
+                f"{CLICKUP}/team/{team_id}/task",
+                params={
+                    "include_closed": "true",
+                    "subtasks": "true",
+                    "archived": archived,
+                    "page": page,
+                },
+            ).json()
+            tasks = body.get("tasks", [])
+            yield from tasks
+            if len(tasks) < 100 or body.get("last_page"):
+                break
+            page += 1
+
+
+def collect_workspace(
+    c: httpx.Client, known: dict[str, str], counts: Counts | None = None
+) -> Iterator[tuple[dict, list[dict]]]:
+    """Yield (task, items) for every task in every team, whoever is on it (#768).
+
+    ``known`` maps task id to the ``date_updated`` already stored; a task whose
+    ``date_updated`` is unchanged is skipped without fetching its comments, so a
+    re-run after an interruption resumes cheaply.
+    """
+    seen: set[str] = set()
+    for team in get_retry(c, f"{CLICKUP}/team").json()["teams"]:
+        for task in workspace_tasks(c, team["id"]):
+            tid = str(task["id"])
+            if tid in seen:
+                continue
+            seen.add(tid)
+            if counts is not None:
+                counts.tasks += 1
+            if known.get(tid) == str(task.get("date_updated") or ""):
+                continue
+            try:
+                comments = task_comments(c, tid)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in (403, 404):
+                    raise
+                if counts is not None:
+                    counts.comment_errors += 1
+                comments = []
+            yield task, task_items(task, comments)
+
+
 @dataclass
 class Counts:
     tasks: int = 0

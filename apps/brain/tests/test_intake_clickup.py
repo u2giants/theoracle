@@ -193,9 +193,7 @@ def test_only_tasks_involving_the_person_and_each_task_once():
         got = [t["id"] for t, _ in clickup.collect(client, PEOPLE, SINCE)]
     assert got == ["t1"]
     assert [
-        int(r.url.params["page"])
-        for r in seen
-        if r.url.path == "/api/v2/team/T1/task"
+        int(r.url.params["page"]) for r in seen if r.url.path == "/api/v2/team/T1/task"
     ] == [0, 1]
 
 
@@ -407,3 +405,46 @@ def test_collect_skips_unrelated_team_when_members_matched_elsewhere() -> None:
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         got = [t["id"] for t, _ in clickup.collect(client, PEOPLE, SINCE)]
     assert got == ["t_matched"]
+
+
+# --- whole-workspace collection (#768) ---------------------------------------
+
+
+def test_workspace_reads_everyone_open_and_archived_and_skips_unchanged():
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        path = request.url.path
+        if path == "/api/v2/team":
+            return httpx.Response(200, json={"teams": [TEAM]})
+        if path == "/api/v2/team/T1/task":
+            arch = request.url.params["archived"]
+            page = int(request.url.params["page"])
+            if arch == "false" and page == 0:
+                tasks = [
+                    make_task(f"a{i}", assignees=(202,), date_updated="5")
+                    for i in range(100)
+                ]
+            elif arch == "false" and page == 1:
+                tasks = [
+                    make_task("a0", date_updated="5"),
+                    make_task("b1", date_updated="7"),
+                ]
+            elif arch == "true" and page == 0:
+                tasks = [make_task("z1", date_updated="9")]
+            else:
+                tasks = []
+            assert "date_updated_gt" not in request.url.params
+            return httpx.Response(200, json={"tasks": tasks})
+        if path.endswith("/comment"):
+            return httpx.Response(200, json={"comments": []})
+        return httpx.Response(404, json={})
+
+    counts = clickup.Counts()
+    with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+        got = [t["id"] for t, _ in clickup.collect_workspace(c, {"a5": "5"}, counts)]
+    assert counts.tasks == 102
+    assert "a5" not in got and "a6" in got and "b1" in got and "z1" in got
+    assert len(got) == 101
+    assert not any(r.url.path == "/api/v2/task/a5/comment" for r in seen)
