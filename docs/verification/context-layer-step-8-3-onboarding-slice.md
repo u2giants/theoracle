@@ -1,7 +1,7 @@
 ---
 summary: "Step 8.3 proof: zero-wiki onboarding slice API and the 'Your Company Map Starting Point' card on /map/ask; tests, screenshot, deploy."
 kind: proof
-status: in-progress
+status: done
 read-when: continuing plan_context_layer_and_messy_stream_brain.md after Step 8.3, or changing the onboarding slice or the /map/ask starting-point card
 ---
 
@@ -24,3 +24,10 @@ Issue #768, plan Step 8.3. Synthetic fixtures only.
 ## Tests (gate)
 
 `apps/brain/tests/test_onboarding_slice.py::test_slice_preloads_accounts_and_three_starter_flows`, `::test_slice_without_any_data_still_gives_three_prompts`, `::test_slice_routes_respect_auth`; `tests/test_api_auth.py` green. `pnpm lint && pnpm typecheck` clean. Playwright `tests/map.spec.ts` "ask page shows the onboarding starting point with three starter prompts" passed locally; screenshot `apps/web/tests/__screenshots__/map/28-onboarding-card.png`.
+
+## Production (2026-12-02 2:23 AM EST)
+
+- Live in brain version `64ef4215` (Coolify deployment `j6fwhtmdyrhaaqjjmcgceduo`, which also carries Step 8.1). Health ok; background work resumed at 2:23 AM EST.
+- `GET /onboarding/slice/me` as a regular employee: role and function found, 5 recent threads, 5 accounts, 5 flows, 0 decisions, 3 open questions, and the 3 starter prompts (summary, gap, correction).
+- `GET /onboarding/slice/{another employee}` as a regular employee: 403.
+- Speed: the slice took 7.6 s. The card loads after the page, so the question box is not delayed, but the card appears late. The likely cause is matching message authors by email across about 42,000 messages without an index. Follow-up: add an index on lower(author_ref) or keep a per-employee thread list.
