@@ -78,8 +78,8 @@ A row is `✅ done` only when its verification gate passed and the evidence cell
 | 3.2 | Concept-level authority rules & lifecycle states (`048`) | 3.1 | `lead-only` | ✅ done | [PR #803](https://github.com/u2giants/theoracle/pull/803) `5f6ddc63`, Brain CI `46816305868`, Coolify `jnxr3bjry8kmo3db16dwup8q`; live admin routes 200/400/404, 370 flows `active`, 0 rules (owner enters them) ([proof](docs/verification/context-layer-step-3-2-authority-rules.md)) | 2026-12-02 12:44 AM |
 | 3.3 | Deterministic bi-temporal expiration & gated prior-context audit (`048`) | 3.1 | `lead-only` | ⬜ open | | |
 | 3.4 | Relation-quality baseline, catch-all re-typing audit & offline Splink comparison | 2.1, 2.3, 3.1 | `lead-only` | ⬜ open | | |
-| 4.1 | Decision, approval & exception precedent ledger (`049`) + point-in-time snapshots | — | `lead-only` | ⬜ open | | |
-| 4.2 | Decision retrieval tier, API & `/map/decisions` page | 4.1 | `helper-ok` | ⬜ open | | |
+| 4.1 | Decision, approval & exception precedent ledger (`049`) + point-in-time snapshots | — | `lead-only` | ✅ done | [PR #811](https://github.com/u2giants/theoracle/pull/811) `deb036ae`; Coolify `ns66d4dde1jspqtu4ihfsq4s` (image `fc5dd662`); prod `cmap.decision_record` live, 0 records yet ([proof](docs/verification/context-layer-step-4-1-decision-ledger.md)) | 2026-12-02 1:02 AM EST |
+| 4.2 | Decision retrieval tier, API & `/map/decisions` page | 4.1 | `helper-ok` | ✅ done | [PR #812](https://github.com/u2giants/theoracle/pull/812) `fc5dd662`, [PR #813](https://github.com/u2giants/theoracle/pull/813) `f067ad5a`, CI `46819970645`; `/decisions` live; answers flag OFF until the 50-record sample passes ([proof](docs/verification/context-layer-decisions-precision.md)) | 2026-12-02 1:02 AM EST |
 | 5.1 | Hybrid lexical+vector retrieval, parent-thread expansion & targeted `rag_only` (`050`) | — | `lead-only` | ⬜ open | | |
 | 5.2 | Answer retrieval trace table, API & admin drawer (`050`) | 5.1 | `helper-ok` | ⬜ open | | |
 | 5.3 | Eval `retrieval_recall`, `budget_survival_recall` & multi-hop fixtures | 5.1, 5.2 | `helper-ok` | ⬜ open | | |
