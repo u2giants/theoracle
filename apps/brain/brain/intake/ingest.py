@@ -88,7 +88,13 @@ def safe_time(
     return min(t, now)
 
 
-def render_thread(rows: list[dict[str, Any]], origin: str, now: datetime) -> str:
+def render_thread(
+    rows: list[dict[str, Any]],
+    origin: str,
+    now: datetime,
+    *,
+    thread_key: str | None = None,
+) -> str:
     """JSON turn list; a secret-dropped message stays as a marker turn."""
     turns = []
     for r in rows:
@@ -100,6 +106,20 @@ def render_thread(rows: list[dict[str, Any]], origin: str, now: datetime) -> str
                 "text": text,
                 "timestamp": when.astimezone(UTC).isoformat(),
             }
+        )
+    # A clean reassembly can have the exact turns of a tombstoned version.
+    # Include its thread and revision in the stored JSON so retries deduplicate
+    # and sha256 remains the digest of the actual uploaded bytes.
+    if rows and rows[0].get("retraction_count"):
+        return json.dumps(
+            {
+                "origin": origin,
+                "thread_key": thread_key,
+                "retraction_count": rows[0]["retraction_count"],
+                "turns": turns,
+            },
+            ensure_ascii=False,
+            indent=0,
         )
     return json.dumps(turns, ensure_ascii=False, indent=0)
 
@@ -135,15 +155,20 @@ def _threads(
 
 def _items(conn: Any, origin: str, key: str) -> list[dict[str, Any]]:
     rows = conn.execute(
-        "SELECT author_ref, sent_at, body_text, raw, drop_reason, collected_at "
+        "SELECT author_ref, sent_at, body_text, raw, drop_reason, collected_at, "
+        "(SELECT count(*) FROM cmap.intake_item WHERE origin = %s AND thread_key = %s "
+        "AND retracted_at IS NOT NULL) "
         "FROM cmap.intake_item WHERE origin = %s AND thread_key = %s "
         "AND (drop_reason IS NULL OR drop_reason = 'secret') "
         # #768 1.2: a retracted message never re-enters a re-assembled thread.
         "AND retracted_at IS NULL "
         "ORDER BY sent_at NULLS LAST, id",
-        (origin, key),
+        (origin, key, origin, key),
     ).fetchall()
-    cols = ("author_ref", "sent_at", "body_text", "raw", "drop_reason", "collected_at")
+    cols = (
+        "author_ref", "sent_at", "body_text", "raw", "drop_reason",
+        "collected_at", "retraction_count",
+    )
     return [dict(zip(cols, r, strict=True)) for r in rows]
 
 
@@ -171,7 +196,7 @@ def ingest_thread(
     rows = _items(conn, origin, key)
     if not any(r["drop_reason"] is None for r in rows):
         return "empty", 0
-    rendered = render_thread(rows, origin, now)
+    rendered = render_thread(rows, origin, now, thread_key=key)
     data = rendered.encode("utf-8")
     sha = hashlib.sha256(data).hexdigest()
     ingest_tier, map_eligible = _source_routing_for_tier(tier)

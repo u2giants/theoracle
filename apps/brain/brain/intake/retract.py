@@ -129,6 +129,12 @@ def retract_or_delete_source_data(
         "AND ch.source_id = ANY(%(ids)s::uuid[]))",
         p,
     )
+    # Deleting the flow also removes its steps when all its evidence is gone.
+    conn.execute(
+        "DELETE FROM cmap.process_flow WHERE cardinality(sources) > 0 "
+        "AND sources <@ %(ids)s::uuid[]",
+        p,
+    )
     conn.execute(
         "UPDATE cmap.process_flow SET sources = "
         "ARRAY(SELECT x FROM unnest(sources) x WHERE x <> ALL(%(ids)s::uuid[])) "

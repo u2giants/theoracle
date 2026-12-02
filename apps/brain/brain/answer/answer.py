@@ -1169,21 +1169,19 @@ def drop_retracted_refs(edges: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if ref.get("source_id")
         }
     )
-    if not ids:
-        return edges
-    with get_pool().connection() as conn:
-        rows = conn.execute(
-            "SELECT id::text FROM cmap.source WHERE id::text = ANY(%s) "
-            "AND retracted_at IS NOT NULL",
-            (ids,),
-        ).fetchall()
-    retracted = {r[0] for r in rows}
-    if not retracted:
-        return edges
+    live_ids = set()
+    if ids:
+        with get_pool().connection() as conn:
+            rows = conn.execute(
+                "SELECT id::text FROM cmap.source WHERE id::text = ANY(%s) "
+                "AND retracted_at IS NULL",
+                (ids,),
+            ).fetchall()
+        live_ids = {r[0] for r in rows}
     kept: list[dict[str, Any]] = []
     for edge in edges:
         refs = edge.get("source_refs") or []
-        live = [r for r in refs if r.get("source_id") not in retracted]
+        live = [r for r in refs if r.get("source_id") in live_ids]
         if refs and not live:
             continue
         kept.append({**edge, "source_refs": live})

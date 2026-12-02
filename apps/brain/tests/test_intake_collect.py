@@ -126,6 +126,24 @@ def test_collect_disabled_queues_nothing(db: Any) -> None:
     assert n == 0
 
 
+@pytest.mark.parametrize("status", ["paused", "auth_expired", "rate_limited"])
+def test_backfill_only_queues_employees_with_a_collectable_origin(db: Any, status: str) -> None:
+    _roster(db, EMP_A, ["email"], backfilled=False)
+    _roster(db, EMP_B, ["email", "teams_chat"], backfilled=False)
+    db.execute(
+        "UPDATE cmap.connector_state SET status = %s, backoff_until = "
+        "CASE WHEN %s::text = 'rate_limited' THEN now() + interval '5 minutes' END "
+        "WHERE origin = 'email'",
+        (status, status),
+    )
+    db.commit()
+    assert collect.maybe_queue_intake_collect(_settings())
+    assert db.execute(
+        "SELECT payload->>'employee_id' FROM cmap.job WHERE kind = 'intake_collect' "
+        "AND payload->>'mode' = 'backfill'"
+    ).fetchall() == [(EMP_B,)]
+
+
 def test_delta_and_backfill_do_not_starve_each_other(db: Any) -> None:
     _roster(db, EMP_A, ["email"], backfilled=True)
     _roster(db, EMP_B, ["email"], backfilled=False)
@@ -226,7 +244,7 @@ def test_rate_limit_backoff_capped_at_30m(
     _roster(db, EMP_A, ["email"])
     _cursor(db, "email", **{EMP_A: T0})
     db.execute(
-        "UPDATE cmap.connector_state SET consecutive_failures = 12 WHERE origin = 'email'"
+        "UPDATE cmap.connector_state SET consecutive_failures = 1024 WHERE origin = 'email'"
     )
     db.commit()
     _fetchers(monkeypatch, email=_http_error(429))
@@ -288,16 +306,19 @@ def test_single_message_retraction_preserves_siblings_and_suppresses_recollect(
     _roster(db, EMP_A, ["teams_chat"])
     _cursor(db, "teams_chat", **{EMP_A: T0})
     key = "chat1:m1"
-    _item(db, "teams_chat", "m1", key, "first secret plan", T0)
-    _item(db, "teams_chat", "m2", key, "second sibling note", T0 + timedelta(minutes=1))
+    _item(db, "teams_chat", "m1", key, "surviving note", T0)
     outcome, _ = ingest.ingest_thread(db, "teams_chat", key, "t", None, T0)
-    db.commit()
     assert outcome == "created"
-    first_source = db.execute(
+    original = db.execute("SELECT id::text FROM cmap.source").fetchone()[0]
+    _item(db, "teams_chat", "m2", key, "deleted plan", T0 + timedelta(minutes=1))
+    outcome, _ = ingest.ingest_thread(db, "teams_chat", key, "t", original, T0)
+    db.commit()
+    assert outcome == "versioned"
+    updated_source = db.execute(
         "SELECT source_id::text FROM cmap.intake_thread WHERE thread_key = %s", (key,)
     ).fetchone()[0]
 
-    _fetchers(monkeypatch, teams_chat=PartitionResult(deleted=["m1"]))
+    _fetchers(monkeypatch, teams_chat=PartitionResult(deleted=["m2"]))
     report = collect.run_collect(_settings())
     assert report["retracted"] == 1
     items = {
@@ -307,10 +328,10 @@ def test_single_message_retraction_preserves_siblings_and_suppresses_recollect(
             "FROM cmap.intake_item"
         ).fetchall()
     }
-    assert items["m1"] == (True, True) and items["m2"] == (False, False)
+    assert items["m2"] == (True, True) and items["m1"] == (False, False)
     retracted = db.execute(
         "SELECT retracted_at IS NOT NULL FROM cmap.source WHERE id = %s",
-        (first_source,),
+        (updated_source,),
     ).fetchone()[0]
     assert retracted
     reassembly = db.execute(
@@ -320,16 +341,16 @@ def test_single_message_retraction_preserves_siblings_and_suppresses_recollect(
 
     # Re-collection (a retry, or Graph returning the message again) never restores it.
     th = graph_chats.Thread(thread_key=key, title="t")
-    th.items.append(graph_chats.Item("m1", key, None, T0, "first secret plan", {}, "h"))
+    th.items.append(graph_chats.Item("m2", key, None, T0, "deleted plan", {}, "h"))
     graph_chats.store(db, [th])
     still = db.execute(
         "SELECT retracted_at IS NOT NULL AND suppress_recollect FROM cmap.intake_item "
-        "WHERE external_id = 'm1'"
+        "WHERE external_id = 'm2'"
     ).fetchone()[0]
     assert still
 
     # Clean re-assembly: a new version with only the surviving sibling.
-    outcome, _ = ingest.ingest_thread(db, "teams_chat", key, "t", first_source, T0)
+    outcome, _ = ingest.ingest_thread(db, "teams_chat", key, "t", updated_source, T0)
     db.commit()
     assert outcome == "versioned"
     new_path = db.execute(
@@ -338,7 +359,10 @@ def test_single_message_retraction_preserves_siblings_and_suppresses_recollect(
         (key,),
     ).fetchone()[0]
     text = storage.download(new_path).decode()
-    assert "second sibling note" in text and "first secret plan" not in text
+    assert "surviving note" in text and "deleted plan" not in text
+    current = db.execute("SELECT id::text FROM cmap.source WHERE retracted_at IS NULL").fetchall()
+    assert len(current) == 1 and current[0][0] not in (original, updated_source)
+    assert ingest.ingest_thread(db, "teams_chat", key, "t", current[0][0], T0) == ("unchanged", 0)
 
 
 def _seed_graph(db: Any) -> tuple[str, str]:
@@ -367,8 +391,9 @@ def _seed_graph(db: Any) -> tuple[str, str]:
     return src, ent
 
 
+@pytest.mark.parametrize("hard_delete", [False, True])
 def test_retraction_suppresses_derived_answers_before_and_after_rebuild(
-    db: Any,
+    db: Any, hard_delete: bool,
 ) -> None:
     src, ent = _seed_graph(db)
     assert ent in {n["id"] for n in _load_entities(db)}
@@ -379,7 +404,13 @@ def test_retraction_suppresses_derived_answers_before_and_after_rebuild(
     }
     assert drop_retracted_refs([edge]) == [edge]
 
-    retract_or_delete_source_data(db, [src])
+    db.execute(
+        "INSERT INTO cmap.process_flow (process_entity_id, title, sources) "
+        "VALUES (%s, 'forgotten flow', ARRAY[%s]::uuid[])",
+        (ent, src),
+    )
+    retract_or_delete_source_data(db, [src], hard_delete=hard_delete)
+    assert db.execute("SELECT count(*) FROM cmap.process_flow").fetchone()[0] == 0
     db.commit()
     # Before the rebuild: retrieval, the stale projected graph and entity text are suppressed.
     assert (

@@ -248,7 +248,7 @@ def _record_failure(conn: Any, origin: str, status: str, error: str) -> None:
         "last_error = %(e)s, last_error_at = now(), "
         "backoff_until = CASE WHEN %(s)s = 'auth_expired' THEN NULL "
         "  ELSE now() + make_interval(secs => LEAST(%(max)s, "
-        "    %(base)s * power(2, consecutive_failures))) END, "
+        "    %(base)s * power(2, LEAST(consecutive_failures, 20)))) END, "
         "consecutive_failures = consecutive_failures + 1, updated_at = now() "
         "WHERE origin = %(o)s AND status <> 'paused'",
         {
@@ -463,8 +463,12 @@ def maybe_queue_intake_collect(settings: Settings | None = None) -> bool:
             ).fetchone()
             queued = queued or row is not None
         for (emp,) in conn.execute(
-            "SELECT employee_id::text FROM cmap.intake_roster "
-            "WHERE active AND backfill_done_at IS NULL ORDER BY employee_id"
+            "SELECT employee_id::text FROM cmap.intake_roster r "
+            "WHERE active AND backfill_done_at IS NULL AND EXISTS ("
+            "  SELECT 1 FROM cmap.connector_state cs WHERE cs.origin = ANY(r.origins) "
+            "  AND cs.status NOT IN ('paused', 'auth_expired') "
+            "  AND (cs.backoff_until IS NULL OR cs.backoff_until <= now())"
+            ") ORDER BY employee_id"
         ).fetchall():
             row = conn.execute(
                 "INSERT INTO cmap.job (kind, payload) "

@@ -50,6 +50,16 @@ def test_rendered_thread_round_trips_parse_turns() -> None:
     assert turns[0].t0 == rows[0]["sent_at"].isoformat()
 
 
+def test_reassembled_thread_has_distinct_bytes_and_identical_surviving_turns() -> None:
+    message = row("surviving note", 0)
+    original = ingest.render_thread([message], "teams_chat", NOW)
+    survivors = [{**message, "retraction_count": 1}]
+    rebuilt = ingest.render_thread(survivors, "teams_chat", NOW, thread_key="thread")
+    assert rebuilt != original
+    assert parse_turns(rebuilt) == parse_turns(original)
+    assert ingest.render_thread(survivors, "teams_chat", NOW, thread_key="thread") == rebuilt
+
+
 def test_short_messages_packed_into_full_passages() -> None:
     rows = [
         row(f"short note number {i} about the order", i % 50, who="AB"[i % 2])
