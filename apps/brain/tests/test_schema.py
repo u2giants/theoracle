@@ -54,6 +54,7 @@ EXPECTED_TABLES = {
     "connector_state",  # added by #768 step 1.1 (sql/046_continuous_intake_connectors.sql)
     "intake_roster",  # added by #768 step 1.1 (sql/046_continuous_intake_connectors.sql)
     "structured_mapping",  # by context-layer Step 2.2 (sql/047_structured_mappings.sql)
+    "person_role_map",  # added by #768 Step 3.1 (sql/048_role_lifting_and_authority_rules.sql)
 }
 
 

@@ -57,7 +57,16 @@ DROP_REASONS: tuple[str, ...] = (
     "unknown_entity",
 )
 # Entity types the pass reads as flow material (plan E2 input contract).
-INVENTORY_TYPES: tuple[str, ...] = ("Process", "Step", "Decision", "Role", "System")
+# Person is in the inventory so a messy thread's "Carlos sends the artwork"
+# can name Carlos; the step is then lifted onto Carlos's Role (#768 Step 3.1).
+INVENTORY_TYPES: tuple[str, ...] = (
+    "Process",
+    "Step",
+    "Decision",
+    "Role",
+    "System",
+    "Person",
+)
 PROCESS_TYPE = "Process"
 FLOW_KIND_LABEL = "true_contradiction"
 
@@ -196,6 +205,8 @@ class FlowStepDraft:
     branch_of: int | None
     typical_duration: str
     evidence_ids: list[str]
+    performer_role_entity_id: str | None = None
+    observed_person_entity_ids: list[str] = field(default_factory=list)
 
 
 DIAGRAM_HEAD = re.compile(r"^(FLOWCHART|ORG_CHART|TABLE|FORM|OTHER)\b")
@@ -685,6 +696,12 @@ def _merge_steps(
         ):
             stored = str(row.get(field_name) or "")
             incoming = getattr(draft, field_name) or ""
+            if field_name == "performer_entity_id":
+                # Two people in the same lifted Role agree (#768 Step 3.1).
+                stored_role = str(row.get("performer_role_entity_id") or "")
+                incoming_role = draft.performer_role_entity_id or ""
+                if stored_role and incoming_role:
+                    stored, incoming = stored_role, incoming_role
             if stored and incoming and stored != incoming:
                 relation_a = _first_evidence(row, valid_relations)
                 relation_b = _first_evidence(draft, valid_relations)
@@ -729,6 +746,14 @@ def _merge_steps(
             evidence_ids=[
                 str(value) for value in row.get("evidence_relation_ids") or []
             ],
+            performer_role_entity_id=(
+                str(row["performer_role_entity_id"])
+                if row.get("performer_role_entity_id")
+                else None
+            ),
+            observed_person_entity_ids=[
+                str(value) for value in row.get("observed_person_entity_ids") or []
+            ],
         )
         for index, row in enumerate(
             sorted(existing, key=lambda item: int(item["ordinal"]))
@@ -743,6 +768,16 @@ def _merge_steps(
             target.evidence_ids = list(
                 dict.fromkeys([*target.evidence_ids, *draft.evidence_ids])
             )
+            target.observed_person_entity_ids = list(
+                dict.fromkeys(
+                    [
+                        *target.observed_person_entity_ids,
+                        *draft.observed_person_entity_ids,
+                    ]
+                )
+            )
+            if target.performer_role_entity_id is None:
+                target.performer_role_entity_id = draft.performer_role_entity_id
     for draft in new:
         if draft.step_entity_id is not None and draft.step_entity_id in matched:
             continue
@@ -876,6 +911,7 @@ def _write_flow(
     Re-running a source replaces its own contribution first, so the write
     stays idempotent under a prompt change.
     """
+    lift_step_performers(conn, steps)
     row = conn.execute(
         "SELECT id::text, title, trigger, outcome, version, sources "
         "FROM cmap.process_flow WHERE process_entity_id = %s",
@@ -932,10 +968,13 @@ def _write_flow(
             "branch_of": int(item[7]) if item[7] else None,
             "typical_duration": str(item[8] or ""),
             "evidence_relation_ids": [str(value) for value in item[9] or []],
+            "performer_role_entity_id": str(item[10]) if item[10] else None,
+            "observed_person_entity_ids": [str(value) for value in item[11] or []],
         }
         for item in conn.execute(
             "SELECT ordinal, step_entity_id, performer_entity_id, system_entity_id, "
-            "input, output, decision, branch_of, typical_duration, evidence_relation_ids "
+            "input, output, decision, branch_of, typical_duration, evidence_relation_ids, "
+            "performer_role_entity_id, observed_person_entity_ids "
             "FROM cmap.flow_step WHERE flow_id = %s ORDER BY ordinal",
             (flow_id,),
         ).fetchall()
@@ -963,12 +1002,44 @@ def _write_flow(
     return 1, written_conflicts
 
 
+def lift_step_performers(conn: Any, steps: list[FlowStepDraft]) -> None:
+    """Resolve each step's performer onto its durable Role (#768 Step 3.1).
+
+    A Person performer keeps ``performer_entity_id`` (backward compatible),
+    is recorded in ``observed_person_entity_ids``, and the step's
+    ``performer_role_entity_id`` is that person's lifted Role. A Role
+    performer is its own role.
+    """
+    ids = sorted({s.performer_entity_id for s in steps if s.performer_entity_id})
+    if not ids:
+        return
+    rows = conn.execute(
+        "SELECT e.id::text, e.entity_type, prm.role_entity_id::text "
+        "FROM cmap.entity e "
+        "LEFT JOIN cmap.person_role_map prm ON prm.person_entity_id = e.id "
+        "WHERE e.id = ANY(%s::uuid[])",
+        (ids,),
+    ).fetchall()
+    info = {str(r[0]): (str(r[1]), str(r[2]) if r[2] else None) for r in rows}
+    for step in steps:
+        if not step.performer_entity_id:
+            continue
+        entity_type, role = info.get(step.performer_entity_id, ("", None))
+        if entity_type == "Role":
+            step.performer_role_entity_id = step.performer_entity_id
+        elif entity_type == "Person":
+            step.performer_role_entity_id = role
+            if step.performer_entity_id not in step.observed_person_entity_ids:
+                step.observed_person_entity_ids.append(step.performer_entity_id)
+
+
 def _insert_step(conn: Any, flow_id: str, step: FlowStepDraft) -> None:
     conn.execute(
         "INSERT INTO cmap.flow_step "
         "(flow_id, ordinal, step_entity_id, performer_entity_id, system_entity_id, "
-        "input, output, decision, branch_of, typical_duration, evidence_relation_ids) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::uuid[])",
+        "input, output, decision, branch_of, typical_duration, evidence_relation_ids, "
+        "performer_role_entity_id, observed_person_entity_ids) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::uuid[], %s, %s::uuid[])",
         (
             flow_id,
             step.ordinal,
@@ -981,6 +1052,8 @@ def _insert_step(conn: Any, flow_id: str, step: FlowStepDraft) -> None:
             step.branch_of,
             step.typical_duration,
             step.evidence_ids,
+            step.performer_role_entity_id,
+            step.observed_person_entity_ids,
         ),
     )
 

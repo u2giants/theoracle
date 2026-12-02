@@ -452,7 +452,8 @@ def test_gap_addresses_the_function_most_relevant_role(
     assert len(gaps) == 1
     _, _, _, department, suggested_person, target = gaps[0]
     assert str(department) == "Licensing"
-    assert str(suggested_person) == "Licensing Manager"
+    # #768 Step 3.1: no job title; nobody contributed evidence -> department only.
+    assert suggested_person is None
     assert target is None
     # Unvetted contradiction gaps must stay out of interview/tick selection until F1 vets.
     tick_ready = db.execute(
@@ -669,9 +670,22 @@ def test_gap_target_skips_paused_employees(db: Any) -> None:
             )
         db.commit()
 
+        db.execute(
+            "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, quote, entity_id) "
+            "VALUES (%s::uuid, 'Process', 'Licensing package', 'licensing package', 'Licensing package', %s::uuid)",
+            (chunk_id, project),
+        )
+        for emp in (paused_id, active_id):
+            db.execute(
+                "INSERT INTO cmap.teams_intake (employee_id, source_id, state) "
+                "VALUES (%s::uuid, %s::uuid, 'closed')",
+                (emp, source),
+            )
+        db.commit()
+
         dept, role, target = cx.gap_target(db, [project], [source])
         assert dept == "Licensing"
-        assert role == "Active Role"
+        assert role == "Active Person"  # #768 Step 3.1: a directory name, never a title
         assert target == active_id
 
         db.execute(
@@ -681,7 +695,7 @@ def test_gap_target_skips_paused_employees(db: Any) -> None:
         db.commit()
         dept2, role2, target2 = cx.gap_target(db, [project], [source])
         assert dept2 == "Licensing"
-        assert role2 == "Licensing"
+        assert role2 is None
         assert target2 is None
     finally:
         db.execute(
