@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 
 from brain.answer.answer import parse_model_json
 from brain.config import Settings, get_settings
+from brain.constitution import framing_block
 from brain.db import INTERVIEW_LANE, current_lane, get_pool
 from brain.interview import conversation as conv_mod
 from brain.interview import followup, profile
@@ -287,6 +288,7 @@ def compose_next(
     context = followup.map_context(conn, employee_text)
     prompt = (
         CONVERSE_PROMPT.read_text(encoding="utf-8")
+        .replace("{{framing}}", framing_block(employee_text))
         .replace("{{language}}", _lang_name(lang))
         .replace("{{employee}}", employee_name)
         .replace("{{exchanges_used}}", str(exchanges_used))

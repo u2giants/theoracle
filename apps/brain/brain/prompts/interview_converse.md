@@ -20,6 +20,8 @@ Rules:
 
 Return JSON only, either a tool call {"tool": "find_person", "query": "..."} or the decision: {"reflect": "...", "action": "followup"|"next_question"|"refer"|"close", "text": "...", "question_index": 1|2|3|null, "employee_id": "<id from TOOL RESULTS>"|null}
 
+{{framing}}
+
 EMPLOYEE: {{employee}}
 EXCHANGES SO FAR: {{exchanges_used}} (there is no limit; close only when nothing worthwhile is left to ask)
 FOLLOWUPS USED: {{followups_used}} of FOLLOWUPS ALLOWED: {{followups_allowed}}

@@ -62,6 +62,7 @@ import httpx
 
 from brain.answer.impact import scenario_subject, trace_impact
 from brain.config import Settings, get_settings
+from brain.constitution import framing_block
 from brain.contradictions import disagreement_lines
 from brain.corrections import (
     apply_edge_edit,
@@ -1651,7 +1652,8 @@ def _local_answer(
         )
     template = LOCAL_PROMPT_PATH.read_text(encoding="utf-8")
     prompt = (
-        template.replace("{{history}}", _render_history(history))
+        template.replace("{{framing}}", framing_block(question))
+        .replace("{{history}}", _render_history(history))
         .replace("{{question}}", question)
         .replace("{{function_reports}}", rendered["function_reports"] or "(none)")
         .replace("{{company}}", rendered["company"] or "(none)")
@@ -1991,7 +1993,8 @@ def _global_answer(
         )
     template = GLOBAL_PROMPT_PATH.read_text(encoding="utf-8")
     prompt = (
-        template.replace("{{history}}", _render_history(history))
+        template.replace("{{framing}}", framing_block(question))
+        .replace("{{history}}", _render_history(history))
         .replace("{{question}}", question)
         .replace("{{reports}}", context)
     )

@@ -114,7 +114,8 @@ def _clean_cmap() -> None:
             "cmap.graph_version, cmap.eval_question, cmap.eval_run, cmap.model_seat, "
             "cmap.teams_intake, cmap.review_flag, cmap.correction, cmap.function, "
             "cmap.process_flow, cmap.contradiction, cmap.employee_flags, "
-            "cmap.correction_note, cmap.interview_conversation, cmap.colab_lease CASCADE"
+            "cmap.correction_note, cmap.interview_conversation, cmap.colab_lease, "
+            "cmap.company_constitution, cmap.business_term CASCADE"
         )
         conn.execute(
             "INSERT INTO cmap.worker_setting (id, draining, reason, updated_by) "
@@ -124,6 +125,9 @@ def _clean_cmap() -> None:
         )
         conn.commit()
     clear_seat_cache()
+    from brain.constitution import clear_cache as _clear_constitution_cache
+
+    _clear_constitution_cache()
 
 
 @pytest.fixture()

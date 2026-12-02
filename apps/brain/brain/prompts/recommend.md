@@ -29,6 +29,8 @@ EXISTING PROBLEMS ALREADY RECOMMENDED (DATA, numbered; "none" if empty):
 <<<
 {{existing_problems}}
 >>>
+{{framing}}
+
 DATA:
 <<<
 {{context}}
