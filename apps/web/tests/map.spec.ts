@@ -423,6 +423,51 @@ test('admin approves a draft eval question and it counts', async ({ page, contex
   await approvers.screenshot({ path: resolve(SHOTS, '15b-eval-approvers.png') });
 });
 
+test('saving a default approver updates question routing without reloading the page', async ({
+  page,
+  context,
+}) => {
+  await signIn(context);
+  const functionId = seed().licensing_function_id;
+  const employees = [
+    { id: 'first', name: 'First approver' },
+    { id: 'second', name: 'Second approver' },
+  ];
+  let employeeId = employees[0].id;
+  await page.route('**/api/brain/eval/approvers', async (route) => {
+    if (route.request().method() === 'PUT') {
+      employeeId = route.request().postDataJSON().rows[0].employee_id;
+      await route.fulfill({ json: { ok: true } });
+      return;
+    }
+    await route.fulfill({
+      json: {
+        departments: [
+          {
+            function_id: functionId,
+            key: 'licensing',
+            name: 'Licensing',
+            approvers: [{ division: null, employee_id: employeeId, is_default: true }],
+          },
+        ],
+        employees,
+      },
+    });
+  });
+  await page.goto('/map/eval');
+  const question = page
+    .getByTestId('eval-question')
+    .filter({ hasText: 'How long does the internal artwork review take in the procedure?' });
+  const routing = question.getByTestId('question-send-to');
+  await expect(routing).toHaveText('Goes to: First approver');
+  const row = page.getByTestId('approver-row');
+  await row.getByRole('button', { name: 'Edit' }).click();
+  await row.getByRole('combobox').selectOption('second');
+  await row.getByRole('button', { name: 'Save' }).click();
+  await expect(row).toContainText('Second approver');
+  await expect(routing).toHaveText('Goes to: Second approver');
+});
+
 // Repair plan B4: the admin health panel on /map/sources surfaces a seeded
 // failed job with its error text (nothing falls back silently).
 const B4_SEED_ERROR = 'B4 seeded failure: provider returned 503';
