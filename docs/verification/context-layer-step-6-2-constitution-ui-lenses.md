@@ -1,7 +1,7 @@
 ---
 summary: "Step 6.2 proof: constitution/glossary API, /map/constitution page and advisor role lenses on /answer; tests, screenshots, deploy."
 kind: proof
-status: in-progress
+status: done
 read-when: continuing plan_context_layer_and_messy_stream_brain.md Steps 7.1, 8.1 or 8.3, or changing the constitution page, glossary review or answer lenses
 ---
 
@@ -19,3 +19,7 @@ Issue #768, plan Step 6.2. Synthetic fixtures only.
 ## Tests (gate)
 
 `apps/brain/tests/test_constitution.py::test_lens_none_preserves_routing`, `::test_lens_applies_prior_and_records_in_trace`, `::test_lens_rejects_unknown_and_injected_values`, `::test_constitution_writes_are_admin_only`, `::test_constitution_and_glossary_api_round_trip`; `tests/test_api_auth.py`, `tests/test_answer.py` green. `pnpm lint && pnpm typecheck` clean. Playwright `tests/map.spec.ts` "constitution page shows draft, token counter and glossary review" passed locally; screenshots `apps/web/tests/__screenshots__/map/25-constitution-page.png`, `26-glossary-approved.png`, `27-ask-lens.png`.
+
+## Production (2026-12-02 1:34 AM EST, version `b85fd3a8`)
+
+As a regular (non-admin) employee: `GET /constitution` 200 with 6 lenses (no summary yet, see Step 6.1 proof); `GET /glossary` 200; `PUT /constitution` 403; `POST /answer` with an unknown lens 400.

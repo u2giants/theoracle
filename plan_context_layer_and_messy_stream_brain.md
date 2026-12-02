@@ -85,8 +85,8 @@ A row is `✅ done` only when its verification gate passed and the evidence cell
 | 5.3 | Eval `retrieval_recall`, `budget_survival_recall` & multi-hop fixtures | 5.1, 5.2 | `helper-ok` | ⬜ open | | |
 | 5.4 | Final-prompt citation binding & bounded parallel global map-reduce | 5.1, 5.2 | `lead-only` | ⬜ open | | |
 | 5.5 | Eval gate recall thresholds, correction-note question drafts & department approvers (`050`) | 5.3 | `lead-only` | ⬜ open | | |
-| 6.1 | Living Company Constitution & auto-discovered glossary (`051`) | — | `lead-only` | ⬜ open | | |
-| 6.2 | Constitution/glossary UI, API & advisor role lenses | 6.1 | `helper-ok` | ⬜ open | | |
+| 6.1 | Living Company Constitution & auto-discovered glossary (`051`) | — | `lead-only` | ✅ done | [PR #805](https://github.com/u2giants/theoracle/pull/805) `6ea594eb`, Brain CI `46822337650`; live in Coolify `dd5l6651dccecbpbc6cqwmie` (`b85fd3a8`); prod has both `051` tables, first `glossary_drift` queued ([proof](docs/verification/context-layer-step-6-1-constitution-glossary.md)) | 2026-12-02 1:40 AM EST |
+| 6.2 | Constitution/glossary UI, API & advisor role lenses | 6.1 | `helper-ok` | ✅ done | [PR #821](https://github.com/u2giants/theoracle/pull/821) `e3190f21`, Brain CI `46822764864`; live in `b85fd3a8`; prod `/constitution` 200 (6 lenses), non-admin `PUT` 403, unknown lens 400; screenshots `apps/web/tests/__screenshots__/map/25-27` ([proof](docs/verification/context-layer-step-6-2-constitution-ui-lenses.md)) | 2026-12-02 1:40 AM EST |
 | 7.1 | Read-only Company Map MCP server & lazy 5-tool proxy | 5.1, 6.1 | `lead-only` | ⬜ open | | |
 | 7.2 | Register read-only MCP capabilities & `test_mcp.py` | 7.1 | `helper-ok` | ⬜ open | | |
 | 8.1 | Opt-in proactive hygiene, self-healing & offboarding loops (`052`) | 1.2, 4.1, 6.1 | `lead-only` | ⬜ open | | |
