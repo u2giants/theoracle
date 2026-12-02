@@ -780,6 +780,24 @@ export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
   const [message, setMessage] = useState<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
   const [departments, setDepartments] = useState<Department[]>([]);
+  const [approvers, setApprovers] = useState<Approvers | null>(null);
+  useEffect(() => {
+    if (!isAdmin) return;
+    brainGet<Approvers>('eval/approvers')
+      .then(setApprovers)
+      .catch(() => setApprovers(null));
+  }, [isAdmin]);
+  // Mirrors the brain's approver_for: division row wins, else the department default.
+  const sendTo = (functionId: string | null, division: string | null) => {
+    if (!approvers || !functionId) return null;
+    const dept = approvers.departments.find((d) => d.function_id === functionId);
+    if (!dept) return null;
+    const row =
+      (division ? dept.approvers.find((r) => r.division === division) : undefined) ??
+      dept.approvers.find((r) => r.is_default);
+    if (!row) return null;
+    return row.name || approvers.employees.find((e) => e.id === row.employee_id)?.name || null;
+  };
   const [me, setMe] = useState<Me | null>(null);
 
   const [tick, setTick] = useState(0);
@@ -1023,6 +1041,12 @@ export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
                 )}
               </div>
               <QuestionStatus item={item} />
+              {isAdmin && (
+                <div className="text-xs font-medium text-blue-800" data-testid="question-send-to">
+                  Goes to:{' '}
+                  {sendTo(item.function_id, item.division) ?? 'nobody yet — no approver set'}
+                </div>
+              )}
               <div className="text-xs text-muted-foreground" data-testid="question-department">
                 {item.function_id
                   ? `${deptName(item.function_id)}${item.division ? ` / ${item.division}` : ''}${
