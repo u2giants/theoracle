@@ -91,6 +91,7 @@ from brain.function_assign import (
 from brain.graph.communities import EDGE_KIND_WEIGHTS, _tokens, edge_rank
 from brain.graph.project import connect as connect_graph
 from brain.graph.version import current_graph_version
+from brain.item_journey import is_journey_question, journey_items
 from brain.learnings import apply_learning_tiebreaker
 from brain.llm import post_chat_with_rescue
 from brain.scoring import (
@@ -2178,12 +2179,17 @@ def _local_answer(
         function_ids, include_history, level=1
     )
     company_lines: list[str] = []
-    company_evidence: list[dict[str, Any]] = []
+    company_evidence: list[Any] = []
     if with_company_report:
         company_lines, company_rows, company_evidence = _function_report_items(
             None, include_history, level=2
         )
         report_rows = report_rows + company_rows
+    if is_journey_question(question):
+        # #768 Task C: the end-to-end item journey leads the company tier.
+        journey_lines, journey_evidence = journey_items()
+        company_lines = journey_lines + company_lines
+        company_evidence = journey_evidence + company_evidence
     flow_lines = _flow_items(function_ids, include_history)
     decision_lines, decision_rows = _select_decisions(
         vector, function_ids, include_history, settings
@@ -2631,6 +2637,11 @@ def _global_answer(
         else []
     )
     company_lines, company_evidence = _report_items(company_reports)
+    if is_journey_question(question):
+        # #768 Task C: the end-to-end item journey leads the company tier.
+        journey_lines, journey_evidence = journey_items()
+        company_lines = journey_lines + company_lines
+        company_evidence = journey_evidence + company_evidence
     point_items = [
         f"- [{point.get('relevance', '')}] {point.get('text', '')} "
         f"(sources: {', '.join(point['source_ids'])})"

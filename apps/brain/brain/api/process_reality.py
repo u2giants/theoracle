@@ -213,3 +213,11 @@ def delete_rule(
             raise HTTPException(status_code=404, detail="rule not found")
         conn.commit()
     return {"deleted": row[0]}
+
+
+@router.get("/item-journey")
+def get_item_journey(user: Annotated[User, Depends(current_user)]) -> dict[str, Any]:
+    """#768 Task C: the end-to-end idea-to-customer-handover journey."""
+    from brain.item_journey import build_journey  # noqa: PLC0415
+
+    return build_journey()
