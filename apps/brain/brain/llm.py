@@ -241,6 +241,11 @@ def gate_payload_for_provider(payload: dict[str, Any], base_url: str) -> dict[st
             # Anthropic's compatible endpoint accepts only json_schema; the
             # prompt already asks for JSON and callers parse/repair it (#801).
             normalized = {k: v for k, v in payload.items() if k != "response_format"}
+        if base_url == ANTHROPIC_BASE_URL:
+            # Current Claude models reject temperature/top_p with a 400 (#801).
+            normalized = {
+                k: v for k, v in normalized.items() if k not in ("temperature", "top_p")
+            }
     elif base_url == OPENAI_BASE_URL:
         allowed = _OPENAI_ALLOWED_PARAMS
         normalized = dict(payload)
