@@ -118,6 +118,11 @@ class Settings(BaseSettings):
     brain_colab_lease_enabled: bool = False
     brain_colab_lease_ttl_seconds: int = 900
     brain_colab_max_batch_size: int = 64
+    # #768 Step 7.1: read-only Company Map MCP endpoint. Dedicated bearer
+    # token; never reuse brain_shared_token. Unset means /mcp answers 503.
+    oracle_mcp_token: str | None = None
+    oracle_mcp_max_calls_per_day: int = 500
+    oracle_mcp_max_usd_per_day: float = 5.00
 
     @field_validator("brain_colab_lease_ttl_seconds")
     @classmethod

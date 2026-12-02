@@ -18,6 +18,7 @@ from brain.api.functions import router as functions_router
 from brain.api.intake import router as intake_router
 from brain.api.interview import router as interview_router
 from brain.api.map import router as map_router
+from brain.api.mcp import router as mcp_router
 from brain.api.meetings import router as meetings_router
 from brain.api.models import router as models_router
 from brain.api.onboarding import router as onboarding_router
@@ -39,6 +40,7 @@ app.include_router(answer_router)
 app.include_router(constitution_router)
 app.include_router(onboarding_router)
 app.include_router(map_router)
+app.include_router(mcp_router)
 app.include_router(meetings_router)
 app.include_router(entities_router)
 app.include_router(eval_router)

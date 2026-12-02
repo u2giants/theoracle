@@ -67,6 +67,7 @@ EXPECTED_TABLES = {
     "proactive_run",  # added by #768 Step 8.1 (sql/052_proactive_and_usage_learnings.sql)
     "company_constitution",  # added by #768 Step 6.1 (sql/051_constitution_and_glossary.sql)
     "business_term",  # added by #768 Step 6.1 (sql/051_constitution_and_glossary.sql)
+    "mcp_usage",  # added by #768 Step 7.1 (sql/051_constitution_and_glossary.sql)
     "relation_cardinality",  # added by #768 Step 3.3 (sql/048_role_lifting_and_authority_rules.sql)
     "answer_trace",  # added by #768 Step 5.1/5.2 (sql/050_hybrid_lexical_and_trace.sql)
 }
