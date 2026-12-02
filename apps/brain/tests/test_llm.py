@@ -805,3 +805,15 @@ def test_anthropic_drops_json_object_but_keeps_json_schema() -> None:
         {"model": "m", "messages": [], "response_format": schema}, llm.ANTHROPIC_BASE_URL
     )
     assert kept["response_format"] == schema
+
+
+def test_anthropic_drops_temperature_and_top_p() -> None:
+    out = llm.gate_payload_for_provider(
+        {"model": "m", "messages": [], "temperature": 0.2, "top_p": 0.9, "seed": 1},
+        llm.ANTHROPIC_BASE_URL,
+    )
+    assert "temperature" not in out and "top_p" not in out and out["seed"] == 1
+    meta = llm.gate_payload_for_provider(
+        {"model": "m", "messages": [], "temperature": 0.2}, llm.META_BASE_URL
+    )
+    assert meta["temperature"] == 0.2
