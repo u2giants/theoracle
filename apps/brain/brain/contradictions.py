@@ -411,13 +411,16 @@ def _entity_ids_for(rel_a: dict[str, Any], rel_b: dict[str, Any]) -> list[str]:
 def gap_target(
     conn: Any, entity_ids: list[str], source_ids: list[str]
 ) -> tuple[str | None, str | None, str | None]:
-    """The function's most relevant role for one conflict.
+    """Who should settle one conflict: ``(department, suggested_person, employee_id)``.
 
-    Returns ``(department, suggested_person, target_employee_id)``: the
-    highest-weight function over the entities is the department; the role is
-    the ``job_title`` of that function's employee with the most mentions in the
-    involved sources (matched through the C1 aliases via ``employee_flags.department``).
+    The department is the highest-weight function over the entities. The
+    person is the member of that function who contributed the most evidence
+    about the topic (the interview tick's evidence-contributor ranking over
+    their own sources), never the person mentioned most in the disputed
+    sources (#474, #520 F3) and never a job title. When no member qualifies
+    the person is left empty and only the department is set.
     """
+    del source_ids  # mention counts in the disputed sources are not a signal
     if not entity_ids:
         return None, None, None
     row = conn.execute(
@@ -430,36 +433,27 @@ def gap_target(
     if row is None:
         return None, None, None
     function_key, function_name = str(row[0]), str(row[1])
-    employees = conn.execute(
-        "SELECT e.id::text, e.name, f.department, f.job_title, "
-        "EXISTS (SELECT 1 FROM cmap.teams_conversation tc WHERE tc.employee_id = e.id) AS in_teams "
+    members: dict[str, str] = {}
+    for emp_id, name, department in conn.execute(
+        "SELECT e.id::text, e.name, f.department "
         "FROM public.employees e "
         "JOIN cmap.employee_flags f ON f.employee_id = e.id "
         "WHERE e.disabled_at IS NULL "
         "AND NOT COALESCE(f.interviews_paused, false) "
-        "ORDER BY in_teams DESC, e.name, e.id"
-    ).fetchall()
-    best: tuple[str | None, str | None] | None = None
-    best_hits = -1
-    for emp_id, name, department, job_title, _in_teams in employees:
+        "ORDER BY e.name, e.id"
+    ).fetchall():
         function = function_for_label(conn, str(department or ""))
-        if function is None or function["key"] != function_key:
-            continue
-        hits = int(
-            conn.execute(
-                "SELECT count(*) FROM cmap.mention m "
-                "JOIN cmap.chunk c ON c.id = m.chunk_id "
-                "WHERE c.source_id = ANY(%s::uuid[]) "
-                "AND lower(btrim(m.surface_name)) = lower(btrim(%s))",
-                (source_ids, name),
-            ).fetchone()[0]
-        )
-        if hits > best_hits:
-            best = (emp_id, str(job_title or name))
-            best_hits = hits
-    if best is None:
-        return function_name, function_name, None
-    return function_name, best[1], best[0]
+        if function is not None and function["key"] == function_key and name:
+            members[str(emp_id)] = str(name)
+    if members:
+        from brain.interview.tick import _own_evidence_rows
+
+        for employee_id, _sources, _entities in _own_evidence_rows(
+            conn, {"entity_ids": entity_ids, "question": ""}
+        ):
+            if employee_id in members:
+                return function_name, members[employee_id], employee_id
+    return function_name, None, None
 
 
 def _write_gap(

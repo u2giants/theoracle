@@ -905,6 +905,12 @@ def run_resolve(settings: Settings | None = None) -> dict[str, int]:
             stats["renamed"] = apply_renames(conn, corrections)
             # G2: entity-level edits (type change, alias add/remove) win the same way.
             stats["entity_edited"] = apply_entity_edits(conn, corrections)
+            # #768 Step 3.1: lift Person entities onto durable Roles (zero LLM).
+            from brain.resolve.roles import lift_person_roles
+
+            lifted = lift_person_roles(conn)
+            stats["roles_lifted"] = lifted["inserted"] + lifted["changed"]
+            stats["role_steps_relifted"] = lifted["steps_relifted"]
             conn.commit()
         finally:
             release_entity_write_lock(conn)
