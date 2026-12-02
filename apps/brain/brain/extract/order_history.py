@@ -1,0 +1,483 @@
+"""Order history → OCEL events and qualified object links (#768 Step 2.3 data).
+
+Reads, read-only, the shared company database tables Oracle was granted on
+2026-12-02 (popcre/shared-db#7378): sales order history lines and their
+pick-ticket / invoice references, production orders and their lines,
+milestone schedules and licensing status. Writes nothing there.
+
+Every source row becomes one line of text in a stored ``cmap.source`` per
+sales order, so each event and link carries a verbatim quote inside a real
+``(chunk_id, source_id)`` pair. No LLM calls.
+
+Links are only drawn from explicit identifiers on the same row:
+
+* order line ``part_of`` order (same row);
+* order line ``requests`` SKU (same row);
+* shipment (pick ticket) ``fulfills`` order line (pick-ticket ref row points at
+  exactly that line);
+* invoice ``bills`` order line (invoice ref row points at that line);
+* order line ``allocated_to`` production order, only when the line names the
+  production order number itself (``prod_reference_no``) and that number is
+  unique among live production orders. A customer PO plus SKU match is never
+  enough: two orders can share a PO and SKU without sharing an allocation.
+* customer ``placed`` order (same row).
+
+Production-order milestones are events on the production order; they never
+cross into another order through a shared vendor or SKU.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, time
+from typing import Any
+
+import psycopg
+from psycopg.types.json import Json
+
+from brain.config import Settings, get_settings
+from brain.db import get_pool
+from brain.extract.events import (
+    EVENTS_VERSION,
+    add_object_link,
+    refresh_coverage,
+    upsert_event,
+)
+
+logger = logging.getLogger(__name__)
+
+ORIGIN = "order_history"
+SCOPE = "pop-erp"
+FAMILY = "order_fulfillment"
+MAPPING_VERSION = "order_history:v1"
+WINDOW_DAYS = 365
+SYNC_INTERVAL_SECONDS = 6 * 3600
+
+# Read only the latest snapshot of each sales order line (the source keeps one
+# row per sync run).
+LINES_SQL = """
+SELECT DISTINCT ON (company_code, sales_order_no, sales_order_line_no)
+  id::text, company_code, sales_order_no, sales_order_line_no, master_item_no,
+  customer_code, po_number, created_time, line_qty, prod_reference_no
+FROM coldlion.order_history_line
+WHERE created_time > now() - make_interval(days => %(days)s)
+ORDER BY company_code, sales_order_no, sales_order_line_no, fetched_at DESC
+"""
+PICKS_SQL = (
+    "SELECT line_id::text, pick_ticket_no FROM coldlion.order_history_pick_ticket_ref "
+    "WHERE line_id = ANY(%(ids)s::uuid[]) AND btrim(pick_ticket_no) <> ''"
+)
+INVOICES_SQL = (
+    "SELECT line_id::text, invoice_no, invoice_date FROM coldlion.order_history_invoice_ref "
+    "WHERE line_id = ANY(%(ids)s::uuid[]) AND btrim(invoice_no) <> '' "
+    "AND invoice_date IS NOT NULL AND date_alignment_proven"
+)
+PRODUCTION_SQL = """
+SELECT po.production_order_number, po.sent_po_date, po.etd, po.eta,
+  po.warehouse_date, po.actual_ship_date
+FROM plm.production_order po
+WHERE po.voided_at IS NULL AND po.production_order_number = ANY(%(nums)s)
+  AND (SELECT count(*) FROM plm.production_order p2
+       WHERE p2.voided_at IS NULL
+         AND p2.production_order_number = po.production_order_number) = 1
+"""
+
+# (activity, column) for production-order milestones with real dates.
+PRODUCTION_MILESTONES = (
+    ("PO sent to factory", "sent_po_date"),
+    ("Left factory port (ETD)", "etd"),
+    ("Arrived port (ETA)", "eta"),
+    ("Arrived warehouse", "warehouse_date"),
+    ("Shipped", "actual_ship_date"),
+)
+
+
+def _at(value: Any) -> datetime | None:
+    """A UTC instant for a source date; None when missing or implausible."""
+    if value is None or not (2000 <= getattr(value, "year", 0) <= 2100):
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=UTC)
+    if isinstance(value, date):
+        return datetime.combine(value, time(12), tzinfo=UTC)
+    return None
+
+
+@dataclass
+class Order:
+    """One sales order with its lines and the facts tied to each line."""
+
+    key: str
+    customer: str
+    lines: list[dict[str, Any]] = field(default_factory=list)
+    picks: dict[str, list[str]] = field(default_factory=lambda: defaultdict(list))
+    invoices: dict[str, list[tuple[str, Any]]] = field(
+        default_factory=lambda: defaultdict(list)
+    )
+
+
+def fetch_orders(
+    src: psycopg.Connection, days: int = WINDOW_DAYS
+) -> tuple[list[Order], dict[str, dict[str, Any]]]:
+    """Read the granted tables and group them by sales order."""
+    rows = src.execute(LINES_SQL, {"days": days}).fetchall()
+    orders: dict[str, Order] = {}
+    by_id: dict[str, tuple[Order, dict[str, Any]]] = {}
+    nums: set[str] = set()
+    for rid, company, so, ln, sku, cust, po, created, qty, prod_ref in rows:
+        key = f"{company}-{so}"
+        order = orders.setdefault(key, Order(key=key, customer=str(cust or "").strip()))
+        line = {
+            "id": rid,
+            "line_no": int(ln),
+            "sku": str(sku or "").strip(),
+            "po": str(po or "").strip(),
+            "created": created,
+            "qty": qty,
+            "prod_ref": str(prod_ref or "").strip(),
+        }
+        order.lines.append(line)
+        by_id[rid] = (order, line)
+        if line["prod_ref"]:
+            nums.add(line["prod_ref"])
+    ids = list(by_id)
+    for rid, ticket in src.execute(PICKS_SQL, {"ids": ids}).fetchall():
+        order, line = by_id[rid]
+        order.picks[rid].append(str(ticket).strip())
+    for rid, inv, when in src.execute(INVOICES_SQL, {"ids": ids}).fetchall():
+        if _at(when) is None:  # implausible ERP date: leave it out, never guess
+            continue
+        order, line = by_id[rid]
+        order.invoices[rid].append((str(inv).strip(), when))
+    production: dict[str, dict[str, Any]] = {}
+    if nums:
+        for row in src.execute(PRODUCTION_SQL, {"nums": sorted(nums)}).fetchall():
+            production[row[0]] = dict(
+                zip(
+                    ("number", *[c for _, c in PRODUCTION_MILESTONES]), row, strict=True
+                )
+            )
+    return list(orders.values()), production
+
+
+def _line_text(order: Order, line: dict[str, Any]) -> str:
+    return (
+        f"Sales order {order.key} line {line['line_no']}: item {line['sku'] or '-'}, "
+        f"customer {order.customer or '-'}, customer PO {line['po'] or '-'}, "
+        f"qty {line['qty']}, entered {line['created']:%Y-%m-%d}, "
+        f"production order {line['prod_ref'] or '-'}"
+    )
+
+
+def order_document(order: Order, production: dict[str, dict[str, Any]]) -> str:
+    """The exact text Oracle stores for one sales order (one row per line)."""
+    out: list[str] = []
+    for line in sorted(order.lines, key=lambda ln: ln["line_no"]):
+        out.append(_line_text(order, line))
+        for ticket in sorted(order.picks.get(line["id"], [])):
+            out.append(
+                f"Pick ticket {ticket} for sales order {order.key} line {line['line_no']}"
+            )
+        for inv, when in sorted(order.invoices.get(line["id"], []), key=str):
+            out.append(
+                f"Invoice {inv} dated {when:%Y-%m-%d} for sales order {order.key} "
+                f"line {line['line_no']}"
+            )
+    for num in sorted(
+        {ln["prod_ref"] for ln in order.lines if ln["prod_ref"] in production}
+    ):
+        po = production[num]
+        for activity, col in PRODUCTION_MILESTONES:
+            if _at(po.get(col)) is not None:
+                out.append(f"Production order {num}: {activity} on {po[col]:%Y-%m-%d}")
+    return "\n".join(out)
+
+
+def _store(conn: Any, order: Order, text: str) -> tuple[str, str] | None:
+    """Store (or reuse) the order's source and single chunk; None if unchanged."""
+    data = text.encode()
+    digest = hashlib.sha256(data).hexdigest()
+    existing = conn.execute(
+        "SELECT s.id::text, c.id::text FROM cmap.source s JOIN cmap.chunk c "
+        "ON c.source_id = s.id WHERE s.sha256 = %s",
+        (digest,),
+    ).fetchone()
+    if existing:
+        return None
+    old = conn.execute(
+        "SELECT id::text FROM cmap.source WHERE origin = %s AND external_ref = %s "
+        "AND retracted_at IS NULL",
+        (ORIGIN, order.key),
+    ).fetchall()
+    if old:
+        from brain.intake.retract import retract_or_delete_source_data  # noqa: PLC0415
+
+        retract_or_delete_source_data(conn, [r[0] for r in old])
+    source_id = conn.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, "
+        "external_ref, read_state, ingest_tier, map_eligible, source_role, date_origin) "
+        "VALUES ('text', %s, %s, %s, %s, %s, %s, 'read', 'rag_only', false, "
+        "'observed_practice', 'message_record') RETURNING id::text",
+        (
+            f"Sales order {order.key}",
+            f"db/{ORIGIN}/{order.key}",
+            digest,
+            len(data),
+            ORIGIN,
+            order.key,
+        ),
+    ).fetchone()[0]
+    chunk_id = conn.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 0, %s, %s, %s) RETURNING id::text",
+        (source_id, Json({"origin": ORIGIN, "order": order.key}), text, len(text) // 4),
+    ).fetchone()[0]
+    return source_id, chunk_id
+
+
+def ingest_order(
+    conn: Any,
+    order: Order,
+    production: dict[str, dict[str, Any]],
+    function_id: str | None = None,
+) -> dict[str, int]:
+    """Write one order's events, links and coverage. Does not commit."""
+    counts = {"events": 0, "links": 0, "skipped": 0}
+    text = order_document(order, production)
+    stored = _store(conn, order, text)
+    if stored is None:
+        counts["skipped"] = 1
+        return counts
+    source_id, chunk_id = stored
+    touched: set[tuple[str, str]] = set()
+
+    def event(
+        key: str,
+        activity: str,
+        when: datetime,
+        quote: str,
+        objects: list[tuple[str, str, str]],
+    ) -> None:
+        upsert_event(
+            conn,
+            origin=ORIGIN,
+            scope=SCOPE,
+            external_event_key=key,
+            activity=activity,
+            occurred_at=when,
+            source_id=source_id,
+            chunk_id=chunk_id,
+            quote=quote,
+            objects=objects,
+            attributes={"mapping": MAPPING_VERSION, "timestamp_semantics": "date"},
+            function_id=function_id,
+        )
+        counts["events"] += 1
+        touched.update((t, k) for t, k, _ in objects)
+
+    def link(
+        frm: tuple[str, str, str],
+        to: tuple[str, str, str],
+        qualifier: str,
+        row_key: str,
+        quote: str,
+        when: datetime | None,
+    ) -> None:
+        if add_object_link(
+            conn,
+            scope=SCOPE,
+            from_type=frm[0],
+            from_key=frm[1],
+            from_raw=frm[2],
+            to_type=to[0],
+            to_key=to[1],
+            to_raw=to[2],
+            qualifier=qualifier,
+            source_row_key=f"{MAPPING_VERSION}:{row_key}",
+            source_id=source_id,
+            chunk_id=chunk_id,
+            quote=quote,
+            valid_from=when,
+        ):
+            counts["links"] += 1
+
+    order_obj = ("order", order.key, order.key)
+    for line in sorted(order.lines, key=lambda ln: ln["line_no"]):
+        ln = line["line_no"]
+        line_key = f"{order.key}#{ln}"
+        line_obj = ("order_line", line_key, f"{order.key} line {ln}")
+        quote = _line_text(order, line)
+        created = _at(line["created"])
+        objs = [("order", order.key, "subject"), ("order_line", line_key, "subject")]
+        if line["sku"]:
+            objs.append(("sku", line["sku"], "requested"))
+        event(f"{line_key}:entered", "Sales order line entered", created, quote, objs)
+        link(line_obj, order_obj, "part_of", f"{line_key}:order", quote, created)
+        if line["sku"]:
+            link(
+                line_obj,
+                ("sku", line["sku"], f"item {line['sku']}"),
+                "requests",
+                f"{line_key}:sku",
+                quote,
+                created,
+            )
+        if order.customer:
+            link(
+                ("customer", order.customer, f"customer {order.customer}"),
+                order_obj,
+                "placed",
+                f"{line_key}:customer",
+                quote,
+                created,
+            )
+        if line["prod_ref"] in production:
+            num = line["prod_ref"]
+            link(
+                line_obj,
+                ("other", f"production_order:{num}", f"production order {num}"),
+                "allocated_to",
+                f"{line_key}:production",
+                quote,
+                created,
+            )
+            po = production[num]
+            for activity, col in PRODUCTION_MILESTONES:
+                when = _at(po.get(col))
+                if when is None:
+                    continue
+                pq = f"Production order {num}: {activity} on {po[col]:%Y-%m-%d}"
+                event(
+                    f"{line_key}:po:{col}",
+                    activity,
+                    when,
+                    pq,
+                    [
+                        ("order_line", line_key, "subject"),
+                        ("other", f"production_order:{num}", "production_order"),
+                    ],
+                )
+        for ticket in sorted(order.picks.get(line["id"], [])):
+            tq = f"Pick ticket {ticket} for sales order {order.key} line {ln}"
+            link(
+                ("shipment", f"pick:{ticket}", f"Pick ticket {ticket}"),
+                line_obj,
+                "fulfills",
+                f"{line_key}:pick:{ticket}",
+                tq,
+                None,
+            )
+        for inv, when in sorted(order.invoices.get(line["id"], []), key=str):
+            iq = (
+                f"Invoice {inv} dated {when:%Y-%m-%d} for sales order {order.key} "
+                f"line {ln}"
+            )
+            event(
+                f"{line_key}:invoice:{inv}",
+                "Invoiced",
+                _at(when),
+                iq,
+                [
+                    ("order", order.key, "subject"),
+                    ("order_line", line_key, "subject"),
+                    ("other", f"invoice:{inv}", "invoice"),
+                ],
+            )
+            link(
+                ("other", f"invoice:{inv}", f"Invoice {inv}"),
+                line_obj,
+                "bills",
+                f"{line_key}:invoice:{inv}",
+                iq,
+                _at(when),
+            )
+    assumptions = {
+        "event_log_assumptions": {
+            "version": EVENTS_VERSION,
+            "mapping": MAPPING_VERSION,
+            "preprocessing_window": f"sales order lines entered in the last {WINDOW_DAYS} days",
+            "id_normalization": (
+                "latest sync snapshot per (company, order, line); order lines keyed "
+                "within their order; production order joined only by the number the "
+                "line itself names, and only when that number is unique"
+            ),
+            "timestamp_semantics": "calendar dates from the ERP and PLM (noon UTC)",
+        }
+    }
+    for object_type, key in sorted(touched):
+        if object_type not in ("order", "order_line"):
+            continue
+        refresh_coverage(
+            conn,
+            scope=SCOPE,
+            object_type=object_type,
+            object_key=key,
+            activity_family=FAMILY,
+            origin=ORIGIN,
+            completeness_kind="full_export",
+            function_id=function_id,
+            assumptions=assumptions,
+        )
+    return counts
+
+
+def _function_id(conn: Any, name: str = "Sales & Customer Accounts") -> str | None:
+    row = conn.execute(
+        "SELECT id::text FROM cmap.function WHERE name = %s", (name,)
+    ).fetchone()
+    return row[0] if row else None
+
+
+def run_order_history_sync(settings: Settings | None = None) -> dict[str, Any]:
+    """Read the granted tables and write the order process log; return counts."""
+    cfg = settings if settings is not None else get_settings()
+    result: dict[str, Any] = {
+        "enabled": False,
+        "orders": 0,
+        "events": 0,
+        "links": 0,
+        "unchanged": 0,
+    }
+    url = cfg.order_history_database_url or cfg.dflow_directory_database_url
+    if not cfg.order_history_sync_enabled or not url:
+        logger.info("order_history_sync skipped: not enabled or no database URL")
+        return result
+    result["enabled"] = True
+    with psycopg.connect(url, connect_timeout=10) as src:
+        src.read_only = True
+        orders, production = fetch_orders(src)
+    with get_pool(cfg).connection() as conn:
+        fn = _function_id(conn)
+        for order in orders:
+            counts = ingest_order(conn, order, production, fn)
+            result["orders"] += 1
+            result["events"] += counts["events"]
+            result["links"] += counts["links"]
+            result["unchanged"] += counts["skipped"]
+            conn.commit()
+    return result
+
+
+def handle_order_history_sync(job: dict[str, Any]) -> None:
+    """Worker handler for ``order_history_sync`` jobs (counts only in logs)."""
+    logger.info("order_history_sync %s: %s", job.get("id"), run_order_history_sync())
+
+
+def maybe_queue_order_history_sync(settings: Settings | None = None) -> bool:
+    """Queue one sync when the last finished over six hours ago."""
+    cfg = settings if settings is not None else get_settings()
+    if not cfg.order_history_sync_enabled:
+        return False
+    with get_pool(cfg).connection() as conn:
+        row = conn.execute(
+            "INSERT INTO cmap.job (kind, payload) SELECT 'order_history_sync', '{}'::jsonb "
+            "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'order_history_sync' "
+            "AND (state IN ('queued', 'running') "
+            "OR finished_at > now() - make_interval(secs => %s))) RETURNING id",
+            (SYNC_INTERVAL_SECONDS,),
+        ).fetchone()
+        conn.commit()
+    return row is not None
