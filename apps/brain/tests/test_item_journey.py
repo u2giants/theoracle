@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
-from brain.item_journey import STAGES, build_journey, is_journey_question
+from contextlib import nullcontext
+from types import SimpleNamespace
+
+import pytest
+
+from brain import item_journey
+from brain.item_journey import STAGES, _stage_rows, build_journey, is_journey_question
 
 
 class _Conn:
@@ -30,3 +36,123 @@ def test_stages_in_order_with_gaps():
     assert any("Idea and concept" in g for g in journey["gaps"])
     assert any("DesignFlow" in g for g in journey["gaps"])
     assert any("Licensor" in g for g in journey["gaps"])
+
+
+def test_journey_items_preserve_source_order_and_citation_alignment(monkeypatch):
+    design = next(s for s in STAGES if s.key == "design")
+    source_ids = [f"s{i}" for i in range(10)]
+    conn = _Conn({
+        design.pattern: [
+            ("f1", "Creative Design Process", 6, source_ids[:6], ["Designer"]),
+            ("f2", "Artwork review", 5, [source_ids[2], *source_ids[6:]], None),
+        ],
+    })
+    monkeypatch.setattr(
+        item_journey, "get_pool", lambda: SimpleNamespace(connection=lambda: nullcontext(conn))
+    )
+
+    assert build_journey()["stages"][1]["source_count"] == 10
+    lines, evidence = item_journey.journey_items()
+    assert len(lines) == len(evidence) == len(STAGES) + 2
+    assert lines[0].startswith("## Item journey:")
+    assert lines[-1].startswith("MISSING EVIDENCE:")
+    (design_evidence,) = [item for item in evidence if item is not None]
+    assert evidence[2] == design_evidence
+    assert design_evidence["source_ids"] == source_ids[:8]
+    assert "Creative Design Process; Artwork review" in design_evidence["text"]
+    assert lines[2] == f"- {design_evidence['text']} (sources: {', '.join(source_ids[:8])})"
+    assert "NO EVIDENCE" in lines[1]
+
+
+@pytest.fixture
+def journey_source(db):
+    source_id = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes) "
+        "VALUES ('text', 'Order instructions', 'test/item-journey', %s, 0) "
+        "RETURNING id::text",
+        ("0" * 64,),
+    ).fetchone()[0]
+    entities = dict(
+        db.execute(
+            "INSERT INTO cmap.entity (entity_type, canonical_name) "
+            "VALUES ('Process', 'Order intake'), ('Role', 'Buyer'), ('Person', 'Alex') "
+            "RETURNING entity_type, id"
+        ).fetchall()
+    )
+    for title, state in [
+        ("Review PO", "active"),
+        ("Order intake", "provisional"),
+        ("Review PO archived", "deprecated"),
+        ("Review PO replaced", "superseded"),
+        ("Review XPO2", "active"),
+    ]:
+        flow_id = db.execute(
+            "INSERT INTO cmap.process_flow (process_entity_id, title, lifecycle_state, sources) "
+            "VALUES (%s, %s, %s, %s::uuid[]) RETURNING id",
+            (entities["Process"], title, state, [source_id] if title == "Review PO" else []),
+        ).fetchone()[0]
+        if title == "Order intake":
+            db.execute(
+                "INSERT INTO cmap.flow_step "
+                "(flow_id, ordinal, output, performer_entity_id, performer_role_entity_id) "
+                "VALUES (%s, 1, 'Send (po) to factory', %s, %s)",
+                (flow_id, entities["Person"], entities["Role"]),
+            )
+    db.commit()
+    return source_id
+
+
+def test_stage_query_filters_and_joins_flows(db, journey_source):
+    purchase_order = next(stage for stage in STAGES if stage.key == "purchase_order")
+    assert [row[1:] for row in _stage_rows(db, purchase_order)] == [
+        ("Review PO", 1, [journey_source], None),
+        ("Order intake", 0, None, ["Buyer"]),
+    ]
+
+
+def test_item_journey_endpoint_requires_employee_and_returns_journey(
+    client, user_headers, journey_source
+):
+    assert client.get("/item-journey").status_code == 401
+    assert client.get(
+        "/item-journey", headers={"x-brain-token": user_headers["x-brain-token"]}
+    ).status_code == 401
+
+    response = client.get("/item-journey", headers=user_headers)
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["title"] == item_journey.JOURNEY_TITLE
+    assert payload["stage_total"] == len(payload["stages"]) == len(STAGES)
+    order_stage = next(stage for stage in payload["stages"] if stage["key"] == "purchase_order")
+    assert order_stage["source_ids"] == [journey_source]
+    assert order_stage["roles"] == ["Buyer"]
+    assert [flow["title"] for flow in order_stage["flows"]] == ["Review PO", "Order intake"]
+
+
+@pytest.mark.parametrize("mode", ["local", "global"])
+def test_journey_answer_includes_and_cites_stage(monkeypatch, journey_source, mode):
+    from brain.answer import answer as answer_mod
+
+    def ask(prompt, _settings, _usage):
+        assert item_journey.JOURNEY_TITLE in prompt
+        assert f"Review PO; Order intake (sources: {journey_source})" in prompt
+        return {
+            "answer_md": "The buyer handles the purchase order. [1]",
+            "citations": [{"source_id": journey_source}],
+        }
+
+    monkeypatch.setattr(answer_mod, "_ask", ask)
+    monkeypatch.setattr(
+        answer_mod, "_run_checks", lambda planned, _: ({index: "supported" for index, *_ in planned}, 0)
+    )
+    if mode == "local":
+        monkeypatch.setattr(
+            answer_mod, "embed_texts", lambda _texts, settings, _usage: [[1.0] * settings.brain_embed_dims]
+        )
+        monkeypatch.setattr(answer_mod, "_graph_context", lambda *_: ([], []))
+
+    result = answer_mod.answer_question("How does an item go from idea to customer?", mode=mode)
+    assert result["mode_used"] == mode
+    (citation,) = result["citations"]
+    assert citation["source_id"] == journey_source
+    assert "Customer purchase order — done by: Buyer" in citation["quote"]

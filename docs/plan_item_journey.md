@@ -1,3 +1,10 @@
+---
+summary: "Item journey coverage, sources, and gaps from idea to customer handover (#768 Task C)."
+kind: plan
+status: open
+read-when: working on item journey stages, evidence, handoffs, or coverage gaps
+---
+
 # Item journey: idea to customer handover (#768 Task C)
 
 Owner decision (2026-12-02): focus fully on how an item moves from idea to
