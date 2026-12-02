@@ -39,6 +39,7 @@ from brain.config import Settings, get_settings
 from brain.db import get_pool
 from brain.eval.gate import run_gate
 from brain.llm import post_chat_with_rescue
+from brain.relation_quality import relation_mix
 from brain.seats import seat_report, stage_model
 
 logger = logging.getLogger(__name__)
@@ -453,6 +454,13 @@ def run_eval(settings: Settings | None = None) -> dict[str, Any]:
     models = model_manifest(cfg)
     models["extraction_models"] = _extraction_models()
     with get_pool().connection() as conn:
+        # Step 3.4: keep the relation mix beside the score. Reported only,
+        # never a gate failure.
+        try:
+            models["relation_quality"] = relation_mix(conn)
+        except Exception:  # noqa: BLE001 - a metric must never fail the run
+            logger.exception("relation_mix failed")
+            conn.rollback()
         row = conn.execute(
             "INSERT INTO cmap.eval_run "
             "(graph_version, prompt_hashes, results, mean_score, models, "

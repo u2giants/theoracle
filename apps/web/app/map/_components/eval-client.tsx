@@ -217,7 +217,11 @@ function QuestionEditForm({
   }
 
   return (
-    <form onSubmit={submit} className="space-y-2 rounded border p-2" data-testid="question-edit-form">
+    <form
+      onSubmit={submit}
+      className="space-y-2 rounded border p-2"
+      data-testid="question-edit-form"
+    >
       <label className="block text-sm">
         Question
         <input
@@ -348,6 +352,64 @@ function RunTable({ run }: { run: Run }) {
   );
 }
 
+type MixRow = {
+  total: number;
+  catch_all: number;
+  catch_all_share: number;
+  who_does_what: number;
+  step_to_step: number;
+};
+type RelationQuality = {
+  overall: MixRow;
+  person_role_links: number;
+  functions: (MixRow & { id: string; name: string })[];
+};
+
+/** #768 Step 3.4: how much of the map is the vague APPLIES_TO catch-all. */
+function RelationQualityTable() {
+  const [data, setData] = useState<RelationQuality | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    brainGet<RelationQuality>('relations/quality')
+      .then(setData)
+      .catch((err: unknown) => setError(err instanceof Error ? err.message : 'could not load'));
+  }, []);
+  if (error) return <p className="text-sm text-muted-foreground">Relation quality: {error}</p>;
+  if (!data) return null;
+  const rows = [{ id: 'all', name: 'All functions', ...data.overall }, ...data.functions];
+  return (
+    <section className="space-y-2" data-testid="relation-quality">
+      <h2 className="text-lg font-semibold">Relation quality</h2>
+      <p className="text-sm text-muted-foreground">
+        Catch-all share is the part of current relations typed only as APPLIES_TO (baseline 91%).
+        Person-to-role links: {data.person_role_links}.
+      </p>
+      <table className="w-full text-left text-sm">
+        <thead>
+          <tr>
+            <th className="py-1">Function</th>
+            <th className="py-1">Relations</th>
+            <th className="py-1">Catch-all share</th>
+            <th className="py-1">Who does what</th>
+            <th className="py-1">Step to step</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row) => (
+            <tr key={row.id}>
+              <td className="py-1">{row.name}</td>
+              <td className="py-1">{row.total}</td>
+              <td className="py-1">{(row.catch_all_share * 100).toFixed(1)}%</td>
+              <td className="py-1">{row.who_does_what}</td>
+              <td className="py-1">{row.step_to_step}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </section>
+  );
+}
+
 export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
   const [questions, setQuestions] = useState<Question[]>([]);
   const [runs, setRuns] = useState<Runs | null>(null);
@@ -444,6 +506,7 @@ export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
         </Link>
       </header>
       <LoadState error={error} loading={loading} />
+      {isAdmin && <RelationQualityTable />}
 
       <section className="space-y-2">
         <div className="flex flex-wrap items-center gap-3">
