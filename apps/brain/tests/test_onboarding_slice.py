@@ -156,3 +156,19 @@ def test_slice_routes_respect_auth(
     assert client.get(other, headers=admin_headers).json()["employee"]["id"] == EMPLOYEE_ID
     missing = client.get(f"/onboarding/slice/{uuid4()}", headers=admin_headers)
     assert missing.status_code == 404
+
+
+def test_slice_indexes_exist(db: Any) -> None:
+    """The slice's three lookups each have an index (production took 7.6 s without)."""
+    names = {
+        r[0]
+        for r in db.execute(
+            "SELECT indexname FROM pg_indexes WHERE schemaname = 'cmap'"
+        ).fetchall()
+    }
+    assert {
+        "mention_chunk_idx",
+        "intake_item_author_lower_idx",
+        "open_question_target_employee_idx",
+        "open_question_entity_ids_gin_idx",
+    } <= names

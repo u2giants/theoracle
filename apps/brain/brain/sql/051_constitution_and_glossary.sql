@@ -30,3 +30,14 @@ CREATE TABLE IF NOT EXISTS cmap.business_term (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS business_term_status_idx ON cmap.business_term (status);
+
+-- #768 Step 8.3 follow-up: indexes for the onboarding slice (/onboarding/slice/me).
+-- Without them the slice scanned every account mention, every open question and
+-- every collected message (about 7.6 s in production on 2026-12-02).
+CREATE INDEX IF NOT EXISTS mention_chunk_idx ON cmap.mention (chunk_id);
+CREATE INDEX IF NOT EXISTS intake_item_author_lower_idx
+  ON cmap.intake_item (lower(author_ref)) WHERE author_ref IS NOT NULL;
+CREATE INDEX IF NOT EXISTS open_question_target_employee_idx
+  ON cmap.open_question (target_employee_id) WHERE state IN ('open', 'asked');
+CREATE INDEX IF NOT EXISTS open_question_entity_ids_gin_idx
+  ON cmap.open_question USING gin (entity_ids) WHERE state IN ('open', 'asked');
