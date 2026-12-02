@@ -4,6 +4,12 @@
 
 Read the summary; open a document only when it matches your task.
 
+## decision
+
+| File | Status | Summary | Read when |
+|---|---|---|---|
+| [docs/decisions/2026-12-01-consolidate-d13-ultra-retire-scaledown.md](decisions/2026-12-01-consolidate-d13-ultra-retire-scaledown.md) | current | 2026-12-01 owner ruling: route openai/* via direct OpenAI key (PR #772), consolidate triage on OpenRouter liquid/d1.3-ultra (PR #774), and retire scaledown.ai. | configuring Brain decision/routing models, touching OpenRouter Decisions vs chat seats, or auditing why scaledown.ai was removed |
+
 ## living
 
 | File | Status | Summary | Read when |
