@@ -305,3 +305,31 @@ def test_worker_drain_api_auth_and_toggle(
         assert worker.is_draining() is False
     finally:
         worker.set_draining(False)
+
+
+def test_priority_kinds_claimed_before_older_backlog(db: Any) -> None:
+    """#768: order import and process mining jump an older bulk backlog."""
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane, created_at) "
+        "VALUES ('read_source', '{}', %s, now() - interval '7 days')",
+        (MAIN_LANE,),
+    )
+    mining_id = db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane, created_at) "
+        "VALUES ('process_mining', '{}', %s, now()) RETURNING id::text",
+        (MAIN_LANE,),
+    ).fetchone()[0]
+    sync_id = db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane, created_at) "
+        "VALUES ('order_history_sync', '{}', %s, now() - interval '1 minute') "
+        "RETURNING id::text",
+        (MAIN_LANE,),
+    ).fetchone()[0]
+    db.commit()
+
+    first = worker.claim_next_job(MAIN_LANE)
+    second = worker.claim_next_job(MAIN_LANE)
+    third = worker.claim_next_job(MAIN_LANE)
+    assert first is not None and str(first["id"]) == sync_id
+    assert second is not None and str(second["id"]) == mining_id
+    assert third is not None and third["kind"] == "read_source"

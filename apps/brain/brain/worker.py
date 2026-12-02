@@ -163,10 +163,18 @@ def set_draining(
     return get_drain_state()
 
 
+# Job kinds the worker claims before any other queued job in the same lane
+# (#768): a single scheduled run must not wait behind a bulk backlog of
+# per-source jobs. Within each group the order stays oldest first.
+PRIORITY_KINDS: tuple[str, ...] = ("order_history_sync", "process_mining")
+
+
 def claim_next_job(
     lane: str = MAIN_LANE, *, respect_drain: bool = False
 ) -> dict[str, Any] | None:
-    """Take the oldest queued job of ``lane``, or None when empty.
+    """Take the next queued job of ``lane``, or None when empty.
+
+    Kinds in ``PRIORITY_KINDS`` go first; otherwise oldest first.
 
     Pass ``respect_drain=True`` (used by ``run_worker``) to return ``None``
     atomically while ``cmap.worker_setting.draining`` is enabled. Leaving the
@@ -185,10 +193,10 @@ def claim_next_job(
                 "SELECT id, kind, payload, attempts FROM cmap.job "
                 "WHERE state = 'queued' AND run_after <= now() AND lane = %s "
                 f"{drain_clause}"
-                "ORDER BY created_at "
+                "ORDER BY (kind = ANY(%s)) DESC, created_at "
                 "FOR UPDATE SKIP LOCKED "
                 "LIMIT 1",
-                (lane,),
+                (lane, list(PRIORITY_KINDS)),
             )
             row = cur.fetchone()
             if row is None:
