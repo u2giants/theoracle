@@ -41,3 +41,12 @@ CREATE INDEX IF NOT EXISTS open_question_target_employee_idx
   ON cmap.open_question (target_employee_id) WHERE state IN ('open', 'asked');
 CREATE INDEX IF NOT EXISTS open_question_entity_ids_gin_idx
   ON cmap.open_question USING gin (entity_ids) WHERE state IN ('open', 'asked');
+
+-- #768 Step 7.1: daily call and spend counter for the read-only MCP endpoint.
+-- One shared MCP token serves several outside assistants, so this per-UTC-day
+-- row is the only cost brake. Holds counts only, never question text.
+CREATE TABLE IF NOT EXISTS cmap.mcp_usage (
+  day date PRIMARY KEY,
+  calls int NOT NULL DEFAULT 0,
+  estimated_usd real NOT NULL DEFAULT 0
+);

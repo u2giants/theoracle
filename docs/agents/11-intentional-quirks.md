@@ -465,19 +465,18 @@ Reverting to strict-only re-breaks transcript extraction. If tightening is wante
 ### The Oracle MCP server is lazy-loaded on purpose — `tools/list` stays at five tools
 
 Looks like:
-`apps/web/lib/mcp/capabilities.ts` defines real operations (search claims, list domains, read Brain sections) but none are registered as MCP tools. Only five generic tools appear in `tools/list` (`health`, `list_capabilities`, `tool_search`, `get_capability_details`, `invoke_tool`). It looks like indirection that could be simplified by registering each operation directly as its own MCP tool.
+`apps/brain/brain/api/mcp.py` keeps its real read-only operations in a hidden `CAPABILITIES` registry, and `tools/list` shows only five generic tools (`health`, `list_capabilities`, `tool_search`, `get_capability_details`, `invoke_tool`). It looks like indirection that could be simplified by registering each operation as its own MCP tool.
 
 Actually:
-This is a deliberate lazy-loaded capability registry. Real operations live in a hidden registry and are reached via `invoke_tool` after discovery through `tool_search` / `get_capability_details`. Keeping `tools/list` tiny means MCP clients that cache the initial list never miss capabilities — we intentionally do **not** rely on `tools/list_changed`. The `verify:mcp` guard (`apps/web/lib/mcp/__verify__/mcp-registry.ts`, wired into the Vercel build gate + `pr-check.yml`) asserts `tools/list` is exactly those five.
+This is the house lazy-loaded registry. Operations are found with `tool_search` / `get_capability_details` and run through `invoke_tool`. Keeping `tools/list` tiny means MCP clients that cache the first list never miss a capability; we do **not** rely on `tools/list_changed`. `apps/brain/tests/test_mcp.py::test_mcp_tools_list_exact_five_readonly` asserts the five. (The older Next.js `mcp-handler` server in `apps/web/lib/mcp/` was removed in #398; #768 Step 7.1 rebuilt it in the brain.)
 
 Why:
-The endpoint is for external AI agents building software for us; the design follows the house lazy-registry standard (same shape as the `devops-mcp` / `synology-monitor` servers). It is read-only and only surfaces approved knowledge (`searchWithRetrievalPlan` filters `status = 'approved'`; Brain tools require `review_status = 'approved'`).
+The endpoint serves outside AI assistants and follows the house standard (same shape as `devops-mcp` / `synology-monitor`). It is strictly read-only and has its own token, `ORACLE_MCP_TOKEN`; `BRAIN_SHARED_TOKEN` is refused. A per-UTC-day call and spend ceiling (`cmap.mcp_usage`) stops answer-generating capabilities once hit; cheap lookups keep working.
 
 Do not change because:
-- Registering capabilities directly as MCP tools reintroduces the exact anti-pattern the design avoids and breaks `verify:mcp` (build fails).
-- The live endpoint is `/api/mcp/mcp`. The doubled segment is correct, not a typo: `mcp-handler` requires a `[transport]` route segment and `basePath: '/api/mcp'` derives the Streamable-HTTP endpoint as `<basePath>/mcp`.
-- New write (tier-2+) capabilities MUST go through the `invoke_tool` preview/confirm gate; never let a write run without `args.confirmed === true`.
-- Full design + "how to add a capability" lives in `apps/web/lib/mcp/README.md` — read it before changing the MCP surface.
+- Registering capabilities directly as MCP tools reintroduces the anti-pattern and breaks the test.
+- The live endpoint is `/api/mcp/mcp`. The doubled segment is correct: `apps/web/app/api/mcp/[transport]/route.ts` is a thin pass-through to brain `/mcp` and accepts only `transport = mcp`.
+- There are no write capabilities. Adding one needs a new plan step with a preview/confirm gate (`args.confirmed === true`).
 
 ### Uploaded images become knowledge via a two-pass vision→text→extract flow
 
