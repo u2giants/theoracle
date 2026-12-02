@@ -638,10 +638,18 @@ test('sources page shows a newer-version proposal and the one-click confirm', as
     await expect(proposal).toHaveCount(1, { timeout: 60_000 });
     await expect(proposal).toContainText('Widget Policy (D2)');
     await proposal.getByTestId('source-version-confirm').click();
-    const decided = page.getByTestId('source-version').filter({ hasText: 'Superseded by' });
+    // Filter to this test's documents: other seeds (e.g. the #768 decisions
+    // policy pair) also carry a decided version.
+    const decided = page
+      .getByTestId('source-version')
+      .filter({ hasText: 'Superseded by' })
+      .filter({ hasText: 'Widget Policy (D2)' });
     await expect(decided).toHaveCount(1, { timeout: 60_000 });
     await expect(
-      page.getByTestId('source-supersedes').filter({ hasText: 'Supersedes' }),
+      page
+        .getByTestId('source-supersedes')
+        .filter({ hasText: 'Supersedes' })
+        .filter({ hasText: 'Widget Policy (D2)' }),
     ).toHaveCount(1);
     await page.screenshot({ path: resolve(SHOTS, '19-source-versions.png'), fullPage: true });
   } finally {
