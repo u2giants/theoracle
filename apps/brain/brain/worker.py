@@ -17,6 +17,10 @@ from brain.eval.draft import handle_eval_draft, maybe_queue_eval_draft
 from brain.eval.run import handle_evaluate
 from brain.extract.decisions import handle_decisions
 from brain.extract.flat import handle_classify_extract
+from brain.extract.order_history import (
+    handle_order_history_sync,
+    maybe_queue_order_history_sync,
+)
 from brain.extract.relations import handle_relations
 from brain.extract.structured import (
     handle_structured_backfill,
@@ -68,6 +72,7 @@ HANDLERS: dict[str, Handler] = {
     "interview_tick": handle_interview_tick,
     "reembed": handle_reembed,
     "directory_sync": handle_directory_sync,
+    "order_history_sync": handle_order_history_sync,
     "structured_backfill": handle_structured_backfill,
     "ensure_chain": handle_ensure_chain,
     "interview_reply": handle_interview_reply,
@@ -86,7 +91,9 @@ CHAIN_KINDS = frozenset({"read_source", "classify_extract", "relations"})
 def is_draining() -> bool:
     """Return True when the durable worker drain switch is enabled."""
     with get_pool().connection() as conn:
-        row = conn.execute("SELECT draining FROM cmap.worker_setting WHERE id").fetchone()
+        row = conn.execute(
+            "SELECT draining FROM cmap.worker_setting WHERE id"
+        ).fetchone()
     return bool(row[0]) if row else False
 
 
@@ -371,6 +378,10 @@ def run_worker(stop: threading.Event, lane: str = MAIN_LANE) -> None:
                 maybe_queue_directory_sync()
             except Exception as exc:
                 logger.warning("directory sync scheduling failed: %s", exc)
+            try:
+                maybe_queue_order_history_sync()
+            except Exception as exc:
+                logger.warning("order history sync scheduling failed: %s", exc)
             try:
                 maybe_queue_structured_backfill()
             except Exception as exc:

@@ -125,3 +125,16 @@ CREATE TABLE IF NOT EXISTS cmap.process_coverage (
   UNIQUE (scope_key, object_type, object_key, activity_family, origin),
   CHECK (observed_from <= observed_to)
 );
+
+-- #768 Step 2.3 data: order history from the shared company database
+-- (popcre/shared-db#7378) writes origin 'order_history'.
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                 WHERE conrelid = 'cmap.process_event'::regclass
+                   AND conname = 'process_event_origin_check'
+                   AND pg_get_constraintdef(oid) LIKE '%order_history%') THEN
+    ALTER TABLE cmap.process_event DROP CONSTRAINT IF EXISTS process_event_origin_check;
+    ALTER TABLE cmap.process_event ADD CONSTRAINT process_event_origin_check
+      CHECK (origin IN ('clickup','csv_export','order_history'));
+  END IF;
+END $$;
