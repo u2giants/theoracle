@@ -1347,7 +1347,9 @@ def order_by_authority_rules(
     )
 
 
-def _quotes_for(chunks: list[dict[str, Any]]) -> list[dict[str, str]]:
+def _quotes_for(
+    chunks: list[dict[str, Any]], include_history: bool = False
+) -> list[dict[str, str]]:
     """Sentence-level quotes of the selected chunks, one entry per quote."""
     chunk_ids = [chunk["id"] for chunk in chunks]
     if not chunk_ids:
@@ -1363,7 +1365,14 @@ def _quotes_for(chunks: list[dict[str, Any]]) -> list[dict[str, str]]:
         ).fetchall()
         relation_rows = conn.execute(
             "SELECT chunk_id::text, quote FROM cmap.relation "
-            "WHERE chunk_id = ANY(%s::uuid[]) ORDER BY quote, id",
+            "WHERE chunk_id = ANY(%s::uuid[])"
+            # #768 Step 3.3: expired/retracted facts only for history questions.
+            + (
+                ""
+                if include_history
+                else " AND valid_to IS NULL AND retracted_at IS NULL"
+            )
+            + " ORDER BY quote, id",
             (chunk_ids,),
         ).fetchall()
     per_chunk: dict[str, list[str]] = {}
@@ -1803,7 +1812,7 @@ def _local_answer(
         }
     )
     chunks = _select_chunks(vector, edge_sources, include_history, function_ids)
-    quotes = _quotes_for(chunks)
+    quotes = _quotes_for(chunks, include_history)
     texts = [
         (
             f"{format_source_tag(chunk.get('source_role'), chunk.get('authority_tier'), chunk.get('effective_date'))} "

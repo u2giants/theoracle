@@ -313,10 +313,57 @@ def message_windows(
     return pending
 
 
+PRIOR_CONTEXT_HEADER = (
+    "EXISTING MAP CONTEXT (reference only — NEVER copy or quote this block)"
+)
+PRIOR_CONTEXT_MAX_LINES = 30
+
+
+def _prior_block(prior_context: str) -> str:
+    """The end-of-turn reference block; empty when there is no prior context."""
+    if not prior_context.strip():
+        return ""
+    return f"\n\n{PRIOR_CONTEXT_HEADER}\n{prior_context.strip()}\n"
+
+
+def prior_map_context(known: list[KnownMention], settings: Any = None) -> str:
+    """Existing current relations among the window's entities (#768 Step 3.3).
+
+    Empty unless ``BRAIN_RELATIONS_PRIOR_CONTEXT_ENABLED`` is on. Reference
+    only: quotes are still validated against the window text alone, so a
+    line copied from this block never becomes a stored relation.
+    """
+    cfg = settings if settings is not None else get_settings()
+    if not cfg.brain_relations_prior_context_enabled:
+        return ""
+    mention_ids = [item.mention_id for item in known if item.mention_id]
+    if not mention_ids:
+        return ""
+    with get_pool().connection() as conn:
+        rows = conn.execute(
+            "WITH ents AS (SELECT DISTINCT entity_id FROM cmap.mention "
+            "WHERE id = ANY(%s::uuid[]) AND entity_id IS NOT NULL) "
+            "SELECT DISTINCT fe.canonical_name, r.rel_type, te.canonical_name "
+            "FROM cmap.relation r "
+            "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
+            "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
+            "JOIN cmap.entity fe ON fe.id = fm.entity_id "
+            "JOIN cmap.entity te ON te.id = tm.entity_id "
+            "WHERE fm.entity_id IN (SELECT entity_id FROM ents) "
+            "AND tm.entity_id IN (SELECT entity_id FROM ents) "
+            "AND r.status = 'current' AND r.valid_to IS NULL "
+            "AND r.retracted_at IS NULL "
+            "ORDER BY 1, 2, 3 LIMIT %s",
+            (mention_ids, PRIOR_CONTEXT_MAX_LINES),
+        ).fetchall()
+    return "\n".join(f"- {a} {rel} {b}" for a, rel, b in rows)
+
+
 def build_prompt(
     chunk_text: str,
     known: list[KnownMention],
     previous_context: str,
+    prior_context: str = "",
 ) -> str:
     """Fill ``prompts/relations.md`` for one window's anchor passage."""
     mentions_json = json.dumps(
@@ -331,13 +378,14 @@ def build_prompt(
         .replace("{{mentions_json}}", mentions_json)
         .replace("{{previous_context}}", previous_context)
         .replace("{{chunk_text}}", chunk_text)
-    )
+    ) + _prior_block(prior_context)
 
 
 def build_message_prompt(
     chunk_text: str,
     known: list[KnownMention],
     previous_context: str,
+    prior_context: str = "",
 ) -> str:
     """Fill ``prompts/relations_messages.md`` for a message-source window (#607)."""
     mentions_json = json.dumps(
@@ -352,7 +400,7 @@ def build_message_prompt(
         .replace("{{mentions_json}}", mentions_json)
         .replace("{{previous_context}}", previous_context)
         .replace("{{chunk_text}}", chunk_text)
-    )
+    ) + _prior_block(prior_context)
 
 
 def build_message_audit_prompt(
@@ -1202,7 +1250,9 @@ def _process_window(
     if message_mode:
         anchor_text = "\n\n".join(text for _cid, text, _mentions in window)
         previous_context = ""
-        prompt = build_message_prompt(anchor_text, known, previous_context)
+        prompt = build_message_prompt(
+            anchor_text, known, previous_context, prior_map_context(known)
+        )
         first_payload = _call_with_retries(prompt, chunk_id, counters)
         audit_prompt = build_message_audit_prompt(
             anchor_text, previous_context, first_payload
@@ -1238,7 +1288,9 @@ def _process_window(
     else:
         anchor_text = window[-1][1]
         previous_context = "\n\n".join(text for _cid, text, _mentions in window[:-1])
-        prompt = build_prompt(anchor_text, known, previous_context)
+        prompt = build_prompt(
+            anchor_text, known, previous_context, prior_map_context(known)
+        )
         payload = _call_with_retries(prompt, chunk_id, counters)
         covered = (chunk_id,)
     relations, new_mentions, drops = validate_response(
@@ -1300,12 +1352,14 @@ def _run_message_batch(
         return [], 0, 0, 0, cap_error
 
     prep: dict[str, tuple[str, list[KnownMention], list[tuple[str, str]], dict[str, KnownMention]]] = {}
+    prep_prior: dict[str, str] = {}
     for cid in active_ids:
         win = window_map[cid]
         anchor_text = "\n\n".join(text for _c, text, _m in win)
         known = known_mentions(win)
         pairs = [(c, text) for c, text, _m in win]
         prep[cid] = (anchor_text, known, pairs, {item.key: item for item in known})
+        prep_prior[cid] = prior_map_context(known, settings)
 
     token = _ACTIVE_RELATIONS_STAGE.set("relations_messages")
     failed_ids: set[str] = set()
@@ -1316,7 +1370,7 @@ def _run_message_batch(
         p1_items = [
             BatchItem(
                 custom_id=cid,
-                prompt=build_message_prompt(prep[cid][0], prep[cid][1], ""),
+                prompt=build_message_prompt(prep[cid][0], prep[cid][1], "", prep_prior[cid]),
                 max_output_tokens=TRUNCATION_RETRY_MAX_TOKENS,
             )
             for cid in active_ids
@@ -1347,7 +1401,7 @@ def _run_message_batch(
                 continue
             try:
                 p1_payloads[cid] = _call_with_retries(
-                    build_message_prompt(prep[cid][0], prep[cid][1], ""),
+                    build_message_prompt(prep[cid][0], prep[cid][1], "", prep_prior[cid]),
                     cid,
                     counters,
                 )

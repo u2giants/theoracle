@@ -39,6 +39,10 @@ class Settings(BaseSettings):
     openai_api_key: str | None = None
     brain_openai_api_key: str | None = None
     brain_relations_batch_enabled: bool = True
+    # #768 Step 3.3: append existing map relations to relation-extraction
+    # prompts as reference context. Default OFF; do not enable in production
+    # until the offline #607 precision audit passes.
+    brain_relations_prior_context_enabled: bool = False
     # Direct Meta (Muse) API key. Model ids starting with ``meta-model-api/``
     # route here instead of OpenRouter (issue #426).
     brain_meta_api_key: str | None = None

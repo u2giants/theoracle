@@ -160,6 +160,10 @@ def retract_or_delete_source_data(
             p,
         ).fetchall()
         paths = [r[0] for r in rows if r[0]]
+    # #768 Step 3.3: restore predecessors whose superseding edge was retracted.
+    from brain.resolve.bitemporal import expire_exclusive_relations
+
+    expire_exclusive_relations(conn)
     payload: dict[str, Any] = {"retracted_source_ids": ids}
     if len(ids) == 1:
         payload["removed_source_id"] = ids[0]
