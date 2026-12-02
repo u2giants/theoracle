@@ -359,6 +359,17 @@ def test_cjk_simple_fts_matches_entity_and_chunk(db: Any) -> None:
     assert "entity_lexical" in strategies
 
 
+def test_trace_source_ids() -> None:
+    first = "0b0b97dc-aaba-4370-ad89-5a949e300787"
+    second = "6791d7aa-42b6-44b1-931c-e9eaaea419da"
+    assert answer_mod._trace_source_ids([
+        None,
+        {"source_id": first},
+        {"source_ids": [first.upper(), second, "invalid"]},
+        {"source_ids": None},
+    ]) == [first, second]
+
+
 def test_answer_trace_records_kept_and_dropped_items(
     answer_env: None,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,

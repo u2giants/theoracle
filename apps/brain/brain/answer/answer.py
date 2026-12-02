@@ -2250,6 +2250,9 @@ def _local_answer(
     return {
         "_trace": {
             "strategies_fired": strategies,
+            "source_ids": _trace_source_ids(
+                [*chunks, *decision_rows, *report_evidence, *company_evidence]
+            ),
             "candidates_retrieved": candidates,
             "items_kept_in_budget": [
                 item for item in candidates if item["id"] in kept_chunk_ids
@@ -2584,17 +2587,30 @@ def _global_answer(
     unknowns = [str(item) for item in (raw.get("unknowns") or []) if str(item).strip()]
     final_md, citations = _finalize_global(answer_md, raw_citations, evidence)
     report_items = [
-        {"id": str(report["id"]), "kind": "report", "title": str(report["title"])}
+        {
+            "id": str(report["id"]),
+            "kind": "report",
+            "title": str(report["title"]),
+            "source_ids": _trace_source_ids(report["findings"]),
+        }
         for report in company_reports
     ]
     kept_reports = [item for index, item in enumerate(report_items) if index in company_kept]
     point_trace = [
-        {"id": f"point:{index}", "kind": "point", "title": str(point.get("text") or "")[:160]}
+        {
+            "id": f"point:{index}",
+            "kind": "point",
+            "title": f"Mapped point {index + 1}",
+            "source_ids": _trace_source_ids([point]),
+        }
         for index, point in enumerate(points)
     ]
     return {
         "_trace": {
             "strategies_fired": ["global_map_reduce"],
+            "source_ids": _trace_source_ids(
+                [finding for report in reports for finding in report["findings"]] + points
+            ),
             "candidates_retrieved": report_items + point_trace,
             "items_kept_in_budget": kept_reports
             + [item for index, item in enumerate(point_trace) if index in points_kept],
@@ -2622,6 +2638,21 @@ _TRACE_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="answer-trace
 _trace_futures: list[Any] = []
 
 
+def _trace_source_ids(rows: list[Any]) -> list[str]:
+    """Collect valid source UUIDs from chunks, decisions, findings and mapped points."""
+    ids: set[str] = set()
+    for row in rows:
+        if row is None:  # report heading or summary
+            continue
+        multiple = row.get("source_ids")
+        raw_ids = multiple if isinstance(multiple, (list, tuple)) else []
+        for raw_id in [row.get("source_id"), *raw_ids]:
+            parsed = _parse_uuid(raw_id)
+            if parsed is not None:
+                ids.add(parsed)
+    return sorted(ids)
+
+
 def _trace_item(chunk: dict[str, Any]) -> dict[str, Any]:
     """Ids, title and retrieval labels of one chunk — never its text."""
     item: dict[str, Any] = {
@@ -2642,6 +2673,16 @@ def _write_trace(row: dict[str, Any]) -> None:
     """Insert one ``cmap.answer_trace`` row; failures are logged, never raised."""
     try:
         with get_pool().connection() as conn:
+            # A retraction may commit between retrieval and this background write.
+            # Lock live sources until insert commits so either transaction order forgets.
+            if row["source_ids"]:
+                live = conn.execute(
+                    "SELECT id FROM cmap.source WHERE id = ANY(%s::uuid[]) "
+                    "AND retracted_at IS NULL ORDER BY id FOR SHARE",
+                    (row["source_ids"],),
+                ).fetchall()
+                if len(live) != len(row["source_ids"]):
+                    return
             conn.execute(
                 "INSERT INTO cmap.answer_trace (id, surface, employee_id, question_hash, "
                 "mode_used, lens, functions_consulted, strategies_fired, "
@@ -2664,13 +2705,7 @@ def _write_trace(row: dict[str, Any]) -> None:
                     row["context_tokens"],
                     row["supported_share"],
                     row["latency_ms"],
-                    sorted(
-                        {
-                            str(item["source_id"])
-                            for item in row["candidates_retrieved"]
-                            if item.get("source_id")
-                        }
-                    ),
+                    row["source_ids"],
                 ),
             )
             conn.commit()
@@ -2712,6 +2747,7 @@ def _record_trace(
             if isinstance(item, dict)
         ],
         "strategies_fired": strategies,
+        "source_ids": trace.get("source_ids") or [],
         "candidates_retrieved": trace.get("candidates_retrieved") or [],
         "items_kept_in_budget": trace.get("items_kept_in_budget") or [],
         "items_dropped_by_budget": trace.get("items_dropped_by_budget") or [],

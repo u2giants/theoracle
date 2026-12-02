@@ -528,6 +528,17 @@ def test_global_answer_ranks_licensing_delay_top(
     # map step runs even under the old one-call token budget.
     assert fake.calls == ["map", "global"]
 
+    from brain.intake.retract import retract_or_delete_source_data
+
+    answer_mod.flush_traces()
+    trace_query = "SELECT source_ids, candidates_retrieved FROM cmap.answer_trace WHERE id = %s"
+    trace_params = (result["trace_id"],)
+    sources, candidates = db.execute(trace_query, trace_params).fetchone()
+    assert {str(source) for source in sources} == {proc, tx, flow}
+    assert "Licensing delay" not in json.dumps(candidates)
+    retract_or_delete_source_data(db, [flow])
+    assert db.execute(trace_query, trace_params).fetchone() is None
+
 
 def test_invalid_citation_dropped(
     answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any

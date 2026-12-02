@@ -382,7 +382,7 @@ def evaluate_question(
         "error": None,
     }
     try:
-        answer = answer_question(item["question"], "auto", [], settings, usage)
+        answer = answer_question(item["question"], "auto", [], settings, usage, surface="eval")
     except AnswerError as exc:
         result["error"] = f"answer failed: {exc}"
         return result

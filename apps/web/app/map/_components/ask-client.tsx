@@ -118,14 +118,20 @@ function RetrievalTrace({ traceId }: { traceId: string }) {
   const [trace, setTrace] = useState<Trace | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const [loading, setLoading] = useState(false);
+
   async function toggle() {
     const next = !open;
     setOpen(next);
-    if (next && !trace && !error) {
+    if (next && !trace && !loading) {
+      setError(null);
+      setLoading(true);
       try {
         setTrace(await brainGet<Trace>(`answer/traces/${traceId}`));
       } catch (err) {
         setError(err instanceof Error ? err.message : 'trace failed');
+      } finally {
+        setLoading(false);
       }
     }
   }
@@ -233,7 +239,7 @@ function AnswerView({ answer, isAdmin }: { answer: Answer; isAdmin: boolean }) {
           <p data-testid="context-tokens">Context tokens: {answer.context_tokens}</p>
         )}
       </div>
-      {isAdmin && answer.trace_id && <RetrievalTrace traceId={answer.trace_id} />}
+      {isAdmin && answer.trace_id && <RetrievalTrace key={answer.trace_id} traceId={answer.trace_id} />}
     </div>
   );
 }

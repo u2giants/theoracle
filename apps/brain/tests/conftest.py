@@ -105,7 +105,10 @@ def _brain_env() -> None:
 
 @pytest.fixture(autouse=True)
 def _clean_cmap() -> None:
-    """Empty the intake tables so every test starts from zero sources."""
+    """Finish pending trace writes before resetting the tables for the next test."""
+    from brain.answer.answer import flush_traces
+
+    flush_traces()
     get_settings.cache_clear()
     settings = get_settings()
     with psycopg.connect(settings.database_url, connect_timeout=5) as conn:
@@ -115,7 +118,8 @@ def _clean_cmap() -> None:
             "cmap.teams_intake, cmap.review_flag, cmap.correction, cmap.function, "
             "cmap.process_flow, cmap.contradiction, cmap.employee_flags, "
             "cmap.correction_note, cmap.interview_conversation, cmap.colab_lease, "
-            "cmap.authority_rule, cmap.company_constitution, cmap.business_term CASCADE"
+            "cmap.authority_rule, cmap.company_constitution, cmap.business_term, "
+            "cmap.answer_trace CASCADE"
         )
         conn.execute(
             "INSERT INTO cmap.worker_setting (id, draining, reason, updated_by) "

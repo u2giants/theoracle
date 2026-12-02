@@ -42,3 +42,11 @@ CREATE INDEX IF NOT EXISTS answer_trace_created_idx ON cmap.answer_trace (create
 -- (brain/intake/retract.py) can delete traces of a retracted source.
 ALTER TABLE cmap.answer_trace ADD COLUMN IF NOT EXISTS source_ids uuid[] NOT NULL DEFAULT '{}';
 CREATE INDEX IF NOT EXISTS answer_trace_source_ids_idx ON cmap.answer_trace USING gin (source_ids);
+
+-- Early global traces stored mapped text without provenance. Their originating
+-- findings cannot be reconstructed. Current report and point items carry source_ids.
+DELETE FROM cmap.answer_trace
+WHERE mode_used = 'global' AND source_ids = '{}' AND EXISTS (
+    SELECT 1 FROM jsonb_array_elements(candidates_retrieved) item
+    WHERE item->>'kind' IN ('point', 'report') AND NOT (item ? 'source_ids')
+);
