@@ -817,3 +817,58 @@ def test_anthropic_drops_temperature_and_top_p() -> None:
         {"model": "m", "messages": [], "temperature": 0.2}, llm.META_BASE_URL
     )
     assert meta["temperature"] == 0.2
+
+
+def test_background_openai_calls_use_flex_and_live_calls_do_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    def fake_post(url: str, **kw: Any) -> _Resp:
+        calls.append(kw["json"])
+        return _Resp(_body("ok"))
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    payload = {"model": "openai/gpt-6-luna", "messages": []}
+    kw = dict(settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t")
+    llm.post_chat_with_rescue(payload, **kw)
+    with llm.background_pricing():
+        llm.post_chat_with_rescue(payload, **kw)
+        llm.post_chat_with_rescue({"model": "anthropic/claude-haiku-5.5", "messages": []}, **kw)
+    assert "service_tier" not in calls[0]
+    assert calls[1]["service_tier"] == "flex"
+    assert "service_tier" not in calls[2]
+
+
+def test_flex_capacity_error_retries_at_standard_tier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    def fake_post(url: str, **kw: Any) -> _Resp:
+        calls.append(kw["json"])
+        if kw["json"].get("service_tier") == "flex":
+            return _Resp({"error": "capacity"}, status_code=429)
+        return _Resp(_body("ok"))
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    with llm.background_pricing():
+        out = llm.post_chat_with_rescue(
+            {"model": "openai/gpt-6-luna", "messages": []},
+            settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
+        )
+    assert llm.message_content(out) == "ok"
+    assert [c.get("service_tier") for c in calls] == ["flex", None]
+
+
+def test_worker_marks_background_jobs_but_not_live_replies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from brain import worker
+
+    seen: dict[str, bool] = {}
+    monkeypatch.setitem(worker.HANDLERS, "process_pass", lambda job: seen.__setitem__("bg", llm.is_background()))
+    monkeypatch.setitem(worker.HANDLERS, "interview_reply", lambda job: seen.__setitem__("live", llm.is_background()))
+    worker.run_handler({"kind": "process_pass"})
+    worker.run_handler({"kind": "interview_reply"})
+    assert seen == {"bg": True, "live": False}

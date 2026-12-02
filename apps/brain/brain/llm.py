@@ -33,7 +33,9 @@ import json
 import logging
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 from urllib.parse import urlparse
 
@@ -107,8 +109,32 @@ _OPENAI_ALLOWED_PARAMS = frozenset(
         "max_completion_tokens",
         "reasoning_effort",
         "store",
+        "service_tier",
     }
 )
+
+# Background (non-live) work runs at OpenAI's discounted "flex" tier, which is
+# priced like the Batch API (#884, owner direction 2026-12-02). Live paths
+# (answers, live Teams replies) never set this flag and keep the standard tier.
+_BACKGROUND: ContextVar[bool] = ContextVar("brain_llm_background", default=False)
+_FLEX_TIER = "flex"
+
+
+@contextmanager
+def background_pricing() -> Iterator[None]:
+    """Mark every OpenAI call inside this block as background work (flex tier)."""
+    token = _BACKGROUND.set(True)
+    try:
+        yield
+    finally:
+        _BACKGROUND.reset(token)
+
+
+def is_background() -> bool:
+    """True inside ``background_pricing()``."""
+    return _BACKGROUND.get()
+
+
 _OPENAI_REASONING_PREFIXES = ("gpt-5", "gpt-6", "o1", "o3", "o4")
 
 # Sent only on the rescue retry, so first-attempt behaviour — including the
@@ -168,7 +194,9 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
     return STRAITLY_BASE_URL, straitly_api_key(settings)
 
 
-def provider_chain(model: str | None, settings: Settings) -> list[tuple[str, str | None]]:
+def provider_chain(
+    model: str | None, settings: Settings
+) -> list[tuple[str, str | None]]:
     """Every ``(base_url, api_key)`` to try for ``model``, in order.
 
     GLM models try the GLM subscription first, then OpenRouter (cheapest
@@ -201,9 +229,11 @@ def strip_provider_prefix(model: str, base_url: str | None = None) -> str:
     if base_url == OPENAI_BASE_URL and model.startswith(_OPENAI_OPENROUTER_PREFIX):
         return model[len(_OPENAI_OPENROUTER_PREFIX) :]
     if base_url == ANTHROPIC_BASE_URL:
-        bare = model[len(_ANTHROPIC_OPENROUTER_PREFIX) :] if model.startswith(
-            _ANTHROPIC_OPENROUTER_PREFIX
-        ) else model
+        bare = (
+            model[len(_ANTHROPIC_OPENROUTER_PREFIX) :]
+            if model.startswith(_ANTHROPIC_OPENROUTER_PREFIX)
+            else model
+        )
         return _CLAUDE_VERSION_DOT.sub("-", bare)
     if base_url == GLM_BASE_URL and model.startswith(_GLM_PREFIX):
         return model[len(_GLM_PREFIX) :]
@@ -260,7 +290,11 @@ def gate_payload_for_provider(payload: dict[str, Any], base_url: str) -> dict[st
                 if isinstance(effort, str) and effort.strip():
                     normalized.setdefault("reasoning_effort", effort.strip())
         if _is_openai_reasoning_model(str(normalized.get("model") or "")):
-            if "temperature" in normalized and normalized["temperature"] not in (None, 1, 1.0):
+            if "temperature" in normalized and normalized["temperature"] not in (
+                None,
+                1,
+                1.0,
+            ):
                 normalized.pop("temperature")
             if "top_p" in normalized and normalized["top_p"] not in (None, 1, 1.0):
                 normalized.pop("top_p")
@@ -503,7 +537,9 @@ def log_openrouter_call(
                 err_body = response.json()
                 error = err_body.get("error", {}) if isinstance(err_body, dict) else {}
                 metadata = error.get("metadata", {}) if isinstance(error, dict) else {}
-                candidate = metadata.get("provider_name") or metadata.get("provider_slug")
+                candidate = metadata.get("provider_name") or metadata.get(
+                    "provider_slug"
+                )
                 if isinstance(candidate, str) and candidate.strip():
                     provider_slug = candidate.strip()
             except Exception:  # noqa: BLE001 - reporting is best effort
@@ -591,6 +627,8 @@ def _post_chat_to(
         except ProviderRegistryUnavailable as exc:
             raise error_cls(str(exc)) from exc
     body = gate_payload_for_provider(body, base_url)
+    if base_url == OPENAI_BASE_URL and is_background():
+        body.setdefault("service_tier", _FLEX_TIER)
     request_url = f"{base_url}/chat/completions"
     for attempt in range(2):
         started = time.monotonic()
@@ -613,6 +651,19 @@ def _post_chat_to(
                 provider_options=body.get("provider"),
             )
             raise
+        if response.status_code == 429 and body.get("service_tier") == _FLEX_TIER:
+            # Flex capacity is not guaranteed; finish the call at the standard
+            # tier rather than failing the job.
+            logger.warning(
+                "%s: flex tier unavailable (429); retrying at standard tier", label
+            )
+            body = {k: v for k, v in body.items() if k != "service_tier"}
+            response = httpx.post(
+                request_url,
+                headers={"Authorization": f"Bearer {api_key}"},
+                json=body,
+                timeout=timeout,
+            )
         if response.status_code != 200:
             log_openrouter_call(
                 model=model,
@@ -665,7 +716,10 @@ def _post_chat_to(
             return data
         if attempt == 0:
             rescue = dict(body)
-            budget = int(body.get("max_completion_tokens") or body.get("max_tokens") or 0) * 2
+            budget = (
+                int(body.get("max_completion_tokens") or body.get("max_tokens") or 0)
+                * 2
+            )
             rescue.pop("max_completion_tokens", None)
             rescue["max_tokens"] = max(budget, _MIN_RESCUE_MAX_TOKENS)
             # ``reasoning`` is an OpenRouter parameter; Meta's direct API
@@ -735,7 +789,9 @@ def post_chat_json_body(
         {"role": "assistant", "content": content[:2000]},
         {"role": "user", "content": _JSON_ONLY_INSTRUCTION},
     ]
-    budget = int(payload.get("max_completion_tokens") or payload.get("max_tokens") or 0) * 2
+    budget = (
+        int(payload.get("max_completion_tokens") or payload.get("max_tokens") or 0) * 2
+    )
     if budget:
         repair.pop("max_completion_tokens", None)
         repair["max_tokens"] = budget
