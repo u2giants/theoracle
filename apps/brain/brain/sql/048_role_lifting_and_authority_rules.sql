@@ -88,3 +88,36 @@ CREATE TABLE IF NOT EXISTS cmap.authority_rule (
 ALTER TABLE cmap.process_flow
   ADD COLUMN IF NOT EXISTS lifecycle_state text NOT NULL DEFAULT 'active'
     CHECK (lifecycle_state IN ('active', 'provisional', 'deprecated', 'superseded'));
+-- ---------------------------------------------------------------- Step 3.3
+-- Deterministic bi-temporal relation expiry. retracted_at is independent of
+-- relation.status, which 028 reinstalls on every migrate.
+ALTER TABLE cmap.relation
+  ADD COLUMN IF NOT EXISTS observed_at timestamptz NOT NULL DEFAULT now(),
+  ADD COLUMN IF NOT EXISTS valid_from date,
+  ADD COLUMN IF NOT EXISTS valid_to date,
+  ADD COLUMN IF NOT EXISTS superseded_by_relation_id uuid REFERENCES cmap.relation(id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS retracted_at timestamptz;
+
+CREATE INDEX IF NOT EXISTS relation_active_idx
+  ON cmap.relation (rel_type) WHERE valid_to IS NULL AND retracted_at IS NULL;
+
+-- Per-predicate cardinality, admin-editable. Pre-coding audit (2026-12-02,
+-- production): every rel_type in use has subjects with several current
+-- targets (e.g. PART_OF 66 of 572 subjects, OWNS 17 of 53) and no single-owner
+-- or reporting predicate exists yet, so all are seeded non_exclusive; a type
+-- marked exclusive_per_subject later is expired deterministically by resolve
+-- and project.
+CREATE TABLE IF NOT EXISTS cmap.relation_cardinality (
+  rel_type text PRIMARY KEY,
+  cardinality text NOT NULL
+    CHECK (cardinality IN ('non_exclusive', 'exclusive_per_subject', 'exclusive_per_pair')),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+INSERT INTO cmap.relation_cardinality (rel_type, cardinality)
+SELECT t, 'non_exclusive' FROM unnest(ARRAY[
+  'PERFORMS', 'OWNS', 'PART_OF', 'DEPENDS_ON', 'USES', 'PRODUCES', 'APPLIES_TO',
+  'EXCEPT_WHEN', 'CAUSES', 'BLOCKED_BY', 'CONTRADICTS', 'MENTIONS',
+  'HANDS_OFF_TO', 'PRECEDES'
+]) AS t
+ON CONFLICT (rel_type) DO NOTHING;

@@ -911,6 +911,10 @@ def run_resolve(settings: Settings | None = None) -> dict[str, int]:
             lifted = lift_person_roles(conn)
             stats["roles_lifted"] = lifted["inserted"] + lifted["changed"]
             stats["role_steps_relifted"] = lifted["steps_relifted"]
+            # #768 Step 3.3: deterministic bi-temporal expiry (zero LLM).
+            from brain.resolve.bitemporal import expire_exclusive_relations
+
+            stats["relations_expired"] = expire_exclusive_relations(conn)["expired"]
             conn.commit()
         finally:
             release_entity_write_lock(conn)

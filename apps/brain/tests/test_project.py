@@ -452,6 +452,7 @@ def test_run_project_creates_indexes_before_nodes_and_edges(monkeypatch: Any) ->
     monkeypatch.setattr(project_mod, "load_corrections", lambda conn: None)
     monkeypatch.setattr(project_mod, "apply_renames", lambda conn, c: None)
     monkeypatch.setattr(project_mod, "apply_entity_edits", lambda conn, c: None)
+    monkeypatch.setattr(project_mod, "expire_exclusive_relations", lambda conn: {})
     monkeypatch.setattr(project_mod, "_load_entities", lambda conn: [{"id": "e1"}])
     monkeypatch.setattr(
         project_mod, "_load_edges", lambda conn: [{"from": "e1", "to": "e1"}]

@@ -29,6 +29,7 @@ from brain.corrections import (
     load_corrections,
 )
 from brain.db import get_pool
+from brain.resolve.bitemporal import expire_exclusive_relations
 from brain.scoring import (
     authority_multiplier,
     effective_authority_multiplier,
@@ -214,7 +215,9 @@ def _load_edges(
         # D2: superseded facts are excluded from projection weights (and so
         # from the map, reports and answers built on it). A fact that also
         # lives in a live source keeps status 'current' and stays.
-        " AND r.status = 'current'" + scope,
+        " AND r.status = 'current'"
+        # #768 Step 3.3: expired or retracted edges are history, not current.
+        " AND r.valid_to IS NULL AND r.retracted_at IS NULL" + scope,
         params,
     ).fetchall()
     groups: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -458,6 +461,8 @@ def run_project(settings: Settings | None = None) -> dict[str, int]:
         corrections = load_corrections(conn)
         apply_renames(conn, corrections)
         apply_entity_edits(conn, corrections)
+        # #768 Step 3.3: expire replaced exclusive edges before projecting.
+        expire_exclusive_relations(conn)
         conn.commit()
         nodes = _load_entities(conn)
         edges = _load_edges(conn)
