@@ -9,6 +9,7 @@ from brain.api.answer import router as answer_router
 from brain.api.authority import router as authority_router
 from brain.api.colab import router as colab_router
 from brain.api.correction_notes import router as correction_notes_router
+from brain.api.decisions import router as decisions_router
 from brain.api.entities import router as entities_router
 from brain.api.eval import router as eval_router
 from brain.api.flags import router as flags_router
@@ -38,6 +39,7 @@ app.include_router(entities_router)
 app.include_router(eval_router)
 app.include_router(functions_router)
 app.include_router(authority_router)
+app.include_router(decisions_router)
 app.include_router(intake_router)
 app.include_router(interview_router)
 app.include_router(models_router)

@@ -358,3 +358,216 @@ def test_composite_chunk_source_fk_and_retraction_enforced(
     assert _records(db) == []
     # A retracted source is never re-extracted.
     assert dec.extract_source(a) == {"skipped": True}
+
+
+# ---------------------------------------------------------------- Step 4.2
+
+
+def _record(
+    db: Any,
+    source_id: str,
+    chunk_id: str,
+    *,
+    title: str = "Late PPS accepted",
+    decided_at: str = "2026-03-10T10:00:00+00:00",
+    precision: str = "timestamp",
+    state: str = "active",
+    function_id: str | None = None,
+    subject_id: str | None = None,
+    policy_source_id: str | None = None,
+    vector: float = 0.001,
+) -> str:
+    row = db.execute(
+        "INSERT INTO cmap.decision_record (kind, title, summary, source_id, chunk_id, "
+        "quote, confidence, decided_at, decided_at_precision, lifecycle_state, "
+        "function_id, subject_entity_id, policy_source_id, embedding) "
+        "VALUES ('exception', %s, 'A late sample was accepted once.', %s, %s, %s, 0.9, "
+        "%s, %s, %s, %s, %s, %s, %s::vector) RETURNING id::text",
+        (
+            title,
+            source_id,
+            chunk_id,
+            EXCEPTION_QUOTE,
+            decided_at,
+            precision,
+            state,
+            function_id,
+            subject_id,
+            policy_source_id,
+            "[" + ",".join([str(vector)] * 1024) + "]",
+        ),
+    ).fetchone()
+    db.commit()
+    return str(row[0])
+
+
+@pytest.fixture()
+def flag_on(monkeypatch: pytest.MonkeyPatch) -> Any:
+    monkeypatch.setenv("BRAIN_DECISIONS_IN_ANSWERS_ENABLED", "true")
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+def _vec() -> list[float]:
+    return [0.001] * 1024
+
+
+def test_decisions_absent_from_answers_when_flag_off(models, db) -> None:
+    from brain.answer.answer import _select_decisions
+
+    sid = _source(db, "doc-flag")
+    _record(db, sid, _chunk(db, sid, EXCEPTION_TEXT))
+    assert get_settings().brain_decisions_in_answers_enabled is False
+    assert _select_decisions(_vec(), None, False) == ([], [])
+
+
+def test_decision_precedent_surfaced_in_answer_with_tag(
+    models, flag_on, db, monkeypatch
+) -> None:
+    from brain.answer import answer as answer_mod
+
+    sid = _source(db, "doc-tag")
+    cid = _chunk(db, sid, EXCEPTION_TEXT)
+    _record(db, sid, cid)
+    lines, rows = answer_mod._select_decisions(_vec(), None, False)
+    assert lines[0].startswith("[ACTIVE PRECEDENT — EXCEPTION — 2026-03-10]")
+    assert EXCEPTION_QUOTE in lines[0] and rows[0]["chunk_id"] == cid
+
+    prompts: list[str] = []
+
+    def fake_ask(prompt: str, settings: Any, usage: Any) -> dict[str, Any]:
+        prompts.append(prompt)
+        return {
+            "answer_md": "The late sample was accepted once [1].",
+            "citations": [{"chunk_id": cid, "quote": EXCEPTION_QUOTE}],
+        }
+
+    monkeypatch.setattr(answer_mod, "_ask", fake_ask)
+    result = answer_mod._local_answer(
+        "Did we ever accept a late sample?", [], get_settings(), {}
+    )
+    assert "PRECEDENTS & DECISIONS" in prompts[0]
+    assert "[ACTIVE PRECEDENT — EXCEPTION — 2026-03-10]" in prompts[0]
+    assert result["citations"] and result["citations"][0]["source_id"] == sid
+
+
+def test_reverted_decision_excluded_unless_history(models, flag_on, db) -> None:
+    from brain.answer.answer import _select_decisions
+
+    sid = _source(db, "doc-revert")
+    _record(db, sid, _chunk(db, sid, EXCEPTION_TEXT), state="reverted")
+    assert _select_decisions(_vec(), None, False) == ([], [])
+    lines, _rows = _select_decisions(_vec(), None, True)
+    assert lines and lines[0].startswith("[REVERTED PRECEDENT")
+
+
+def test_related_precedents_share_subject_or_function_and_are_not_later(
+    models, flag_on, db
+) -> None:
+    from brain.answer.answer import _select_decisions
+
+    fn = db.execute(
+        "INSERT INTO cmap.function (key, name) VALUES ('fn-rel', 'Rel') RETURNING id::text"
+    ).fetchone()[0]
+    other_fn = db.execute(
+        "INSERT INTO cmap.function (key, name) VALUES ('fn-oth', 'Oth') RETURNING id::text"
+    ).fetchone()[0]
+    db.commit()
+    sid = _source(db, "doc-rel")
+    cid = _chunk(db, sid, EXCEPTION_TEXT)
+    # The selected record (close vector), plus candidates with far vectors.
+    _record(db, sid, cid, title="Main", function_id=fn)
+    _record(
+        db,
+        sid,
+        cid,
+        title="Earlier",
+        decided_at="2026-02-01T00:00:00+00:00",
+        function_id=fn,
+        vector=-0.001,
+    )
+    _record(
+        db,
+        sid,
+        cid,
+        title="Later",
+        decided_at="2026-05-01T00:00:00+00:00",
+        function_id=fn,
+        vector=-0.001,
+    )
+    _record(
+        db,
+        sid,
+        cid,
+        title="Unrelated",
+        decided_at="2026-01-01T00:00:00+00:00",
+        function_id=other_fn,
+        vector=-0.001,
+    )
+    _record(
+        db,
+        sid,
+        cid,
+        title="SameDay",
+        decided_at="2026-03-10T00:00:00+00:00",
+        precision="date_only",
+        function_id=fn,
+        vector=-0.001,
+    )
+    lines, _rows = _select_decisions(_vec(), [fn], False)
+    text = "\n".join(lines)
+    assert "Main:" in text
+    assert "[RELATED PRECEDENT — EXCEPTION] Earlier:" in text
+    assert "[RELATED PRECEDENT — same day — EXCEPTION] SameDay:" in text
+    assert "Later:" not in text and "Unrelated:" not in text
+    # Newest first: the same-day record comes before the February one.
+    assert text.index("SameDay:") < text.index("Earlier:")
+
+
+def test_policy_stale_flag_when_policy_source_superseded(
+    models, db, client, user_headers
+) -> None:
+    from brain.api.decisions import stale_precedent_count
+
+    p1 = _source(db, "pol-old", source_role="ideal_policy")
+    sid = _source(db, "doc-stale")
+    rid = _record(db, sid, _chunk(db, sid, EXCEPTION_TEXT), policy_source_id=p1)
+    body = client.get("/decisions", headers=user_headers).json()
+    assert body["decisions"][0]["policy_stale"] is False
+    assert body["stale_precedents"] == 0
+    p2 = _source(db, "pol-new", source_role="ideal_policy")
+    db.execute(
+        "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, "
+        "decided_at) VALUES (%s, %s, 'admin', now())",
+        (p2, p1),
+    )
+    db.commit()
+    body = client.get("/decisions", headers=user_headers).json()
+    assert body["decisions"][0]["id"] == rid
+    assert body["decisions"][0]["policy_stale"] is True
+    assert body["stale_precedents"] == 1 == stale_precedent_count(db)
+
+
+def test_decision_lifecycle_patch_supersedes(models, db, client, admin_headers) -> None:
+    sid = _source(db, "doc-patch")
+    cid = _chunk(db, sid, EXCEPTION_TEXT)
+    old = _record(db, sid, cid)
+    new = _record(db, sid, cid, title="Newer")
+    res = client.patch(
+        f"/decisions/{old}",
+        headers=admin_headers,
+        json={"lifecycle_state": "superseded", "superseded_by": new},
+    )
+    assert res.status_code == 200, res.text
+    assert res.json() == {
+        "id": old,
+        "lifecycle_state": "superseded",
+        "superseded_by": new,
+    }
+    bad = client.patch(
+        f"/decisions/{old}",
+        headers=admin_headers,
+        json={"lifecycle_state": "reverted", "superseded_by": new},
+    )
+    assert bad.status_code == 400
