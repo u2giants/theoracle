@@ -1,0 +1,135 @@
+"""Lexical query building and rank fusion for hybrid retrieval (#768 Step 5.1).
+
+The lexical arm never requires every question word: ``websearch_to_tsquery``
+and ``plainto_tsquery`` AND all terms, so a normal-length question would match
+nothing. Instead the question's distinct non-stopword words are OR-combined
+for the ``english`` columns, and code-like tokens (SKU / PO / licensor /
+ticket numbers, anything with a digit) plus CJK bigrams are OR-combined for
+the ``simple`` columns, which keep codes and Chinese text unstemmed.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+RRF_K = 60
+LEXICAL_TOP_N = 10
+MAX_TERMS = 24
+MAX_CODES = 8
+MAX_CJK_GRAMS = 16
+
+_STOPWORDS = frozenset(
+    """
+    a about above after again against all am an and any are as at be because
+    been before being below between both but by can could did do does doing
+    down during each few for from further had has have having he her here hers
+    herself him himself his how i if in into is it its itself just me more most
+    my myself no nor not now of off on once only or other our ours ourselves out
+    over own same she should so some such than that the their theirs them
+    themselves then there these they this those through to too under until up
+    very was we were what when where which while who whom why will with would
+    you your yours yourself yourselves tell show give get got know please also
+    our us one there's what's who's whats does did done doing make made
+    """.split()
+)
+
+_WORD = re.compile(r"[A-Za-z][A-Za-z']*[A-Za-z]")
+# Any token with a digit, or a typical code shape (PO-1234, SKU#55, ABC-12).
+_CODE = re.compile(r"(?<![\w-])[A-Za-z0-9][A-Za-z0-9_\-/#.]*[A-Za-z0-9](?![\w-])")
+_DATE = re.compile(r"\b(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}/\d{2,4})\b")
+_CJK_RUN = re.compile(r"[㐀-䶿一-鿿豈-﫿]+")
+_CJK_STOP = frozenset("的是在了吗呢吧啊谁什么怎么为何哪里如何和与或及")
+
+
+def question_terms(question: str) -> list[str]:
+    """Distinct lower-case non-stopword English words (letters only, len ≥ 3)."""
+    terms: list[str] = []
+    for match in _WORD.finditer(question):
+        word = match.group(0).lower().replace("'", "")
+        if len(word) < 3 or word in _STOPWORDS or word in terms:
+            continue
+        terms.append(word)
+    return terms[:MAX_TERMS]
+
+
+def code_tokens(question: str) -> list[str]:
+    """Code-like tokens: any token containing a digit (SKU, PO, ticket, date)."""
+    codes: list[str] = []
+    for match in _CODE.finditer(question):
+        token = match.group(0).strip(".#/")
+        if not any(ch.isdigit() for ch in token):
+            continue
+        if token.lower() not in codes:
+            codes.append(token.lower())
+    return codes[:MAX_CODES]
+
+
+def cjk_bigrams(question: str) -> list[str]:
+    """Distinct CJK bigrams of the question, skipping grammar characters."""
+    grams: list[str] = []
+    for run in _CJK_RUN.findall(question):
+        chars = [ch for ch in run if ch not in _CJK_STOP] if len(run) > 2 else list(run)
+        if len(chars) == 1:
+            candidates = chars
+        else:
+            candidates = ["".join(chars[i : i + 2]) for i in range(len(chars) - 1)]
+        for gram in candidates:
+            if gram not in grams:
+                grams.append(gram)
+    return grams[:MAX_CJK_GRAMS]
+
+
+def has_code_or_date(question: str) -> bool:
+    """True when the question names an exact code, SKU, PO number or date."""
+    return bool(code_tokens(question)) or bool(_DATE.search(question))
+
+
+def english_query(question: str) -> str | None:
+    """``to_tsquery('english', …)`` text OR-combining the question's words."""
+    terms = question_terms(question)
+    return " | ".join(terms) if terms else None
+
+
+def simple_query_sql(question: str) -> tuple[str, list[Any]] | None:
+    """SQL expression (and params) for the ``simple`` arm, OR-combined.
+
+    Codes go through ``plainto_tsquery('simple', …)`` so they are split exactly
+    like the stored ``fts_simple`` column (``PO-4471`` → ``po & -4471``); CJK
+    bigrams and the plain words are prefix terms (the ``simple`` parser keeps a
+    whole CJK run as one token, so a prefix is how a run is matched).
+    """
+    parts: list[str] = []
+    params: list[Any] = []
+    for code in code_tokens(question):
+        parts.append("plainto_tsquery('simple', %s)")
+        params.append(code)
+    prefix = [f"{gram}:*" for gram in cjk_bigrams(question)]
+    if prefix:
+        parts.append("to_tsquery('simple', %s)")
+        params.append(" | ".join(prefix))
+    if not parts:
+        return None
+    return "(" + " || ".join(parts) + ")", params
+
+
+def entity_query_sql(question: str) -> tuple[str, list[Any]] | None:
+    """The ``simple`` query for entity names: codes, CJK bigrams and words."""
+    base = simple_query_sql(question)
+    words = question_terms(question)
+    parts: list[str] = []
+    params: list[Any] = []
+    if base is not None:
+        parts.append(base[0])
+        params.extend(base[1])
+    if words:
+        parts.append("to_tsquery('simple', %s)")
+        params.append(" | ".join(words))
+    if not parts:
+        return None
+    return "(" + " || ".join(parts) + ")", params
+
+
+def rrf(ranks: list[int | None]) -> float:
+    """Reciprocal Rank Fusion over 1-based ranks; a missing rank adds nothing."""
+    return sum(1.0 / (RRF_K + rank) for rank in ranks if rank is not None)

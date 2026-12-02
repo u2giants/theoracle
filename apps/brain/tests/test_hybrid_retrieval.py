@@ -1,0 +1,359 @@
+"""Hybrid lexical + vector retrieval (#768 Step 5.1).
+
+Synthetic fixtures only. Embeddings are pinned with ``_direction`` so the
+cosine to the question is exactly ``cos(theta)``; a theta of 1.4 puts a chunk
+far below the 0.25 similarity floor, so only the lexical arm can find it.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from typing import Any
+
+import pytest
+from test_answer import (
+    _direction,
+    _seed_functions,
+    answer_env,  # noqa: F401,F811 — fixture
+    fake_answer,
+    fake_embeds,
+)
+
+from brain.answer import answer as answer_mod
+from brain.answer import lexical
+from brain.answer.answer import answer_question
+from brain.embed import vector_literal
+
+FAR = 1.4  # cos(1.4) ≈ 0.17 < SIMILARITY_FLOOR
+
+
+def _source(
+    db: Any,
+    tag: str,
+    *,
+    kind: str = "text",
+    origin: str | None = None,
+    tier: str = "full",
+    authority: str = "standard",
+) -> str:
+    row = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, read_state, "
+        "origin, ingest_tier, map_eligible, authority_tier) "
+        "VALUES (%s, %s, %s, %s, 10, 'read', %s, %s, %s, %s) RETURNING id::text",
+        (
+            kind,
+            f"synthetic {tag}",
+            f"test/hybrid-{tag}.txt",
+            hashlib.sha256(tag.encode()).hexdigest(),
+            origin,
+            tier,
+            tier == "full",
+            authority,
+        ),
+    ).fetchone()
+    db.commit()
+    return str(row[0])
+
+
+def _chunk(
+    db: Any,
+    source_id: str,
+    text: str,
+    *,
+    ordinal: int = 0,
+    theta: float = 0.0,
+    function_id: str | None = None,
+    weight: float = 0.9,
+) -> str:
+    row = db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count, embedding) "
+        "VALUES (%s, %s, '{}'::jsonb, %s, 10, %s::vector) RETURNING id::text",
+        (source_id, ordinal, text, vector_literal(_direction(theta))),
+    ).fetchone()
+    chunk_id = str(row[0])
+    if function_id is not None:
+        db.execute(
+            "INSERT INTO cmap.chunk_function (chunk_id, function_id, weight, origin) "
+            "VALUES (%s, %s, %s, 'auto')",
+            (chunk_id, function_id, weight),
+        )
+    db.commit()
+    return chunk_id
+
+
+def _q() -> list[float]:
+    return _direction(0.0)
+
+
+# ---------------------------------------------------------------- query build
+
+
+def test_long_question_still_gets_lexical_hits(db: Any) -> None:
+    """An OR query: one matching word in a long question is enough."""
+    ids = _seed_functions(db)
+    src = _source(db, "long")
+    target = _chunk(
+        db,
+        src,
+        "Countersignature happens in the licensing portal.",
+        theta=FAR,
+        function_id=ids["licensing"],
+    )
+    question = (
+        "Could you please explain to me in detail who exactly handles the "
+        "countersignature step for our seasonal programs this year and why?"
+    )
+    assert lexical.english_query(question) is not None
+    strategies: list[str] = []
+    hits = answer_mod._select_chunks(
+        _q(), [], False, [ids["licensing"]], question, strategies
+    )
+    assert [hit["id"] for hit in hits] == [target]
+    assert "lexical_en" in strategies
+
+
+def test_code_token_matched_on_simple_config_inside_long_question(db: Any) -> None:
+    """A PO number buried in a long question matches the ``simple`` column."""
+    ids = _seed_functions(db)
+    src = _source(db, "code")
+    target = _chunk(
+        db,
+        src,
+        "Shipment for PO-4471 left the warehouse on Tuesday.",
+        theta=FAR,
+        function_id=ids["logistics"],
+    )
+    assert lexical.code_tokens("Where is po-4471 now?") == ["po-4471"]
+    strategies: list[str] = []
+    hits = answer_mod._select_chunks(
+        _q(),
+        [],
+        False,
+        [ids["logistics"]],
+        "I keep hearing different stories, so where did the container for "
+        "PO-4471 actually end up after it was released by the factory?",
+        strategies,
+    )
+    assert target in [hit["id"] for hit in hits]
+    assert "lexical_simple" in strategies
+
+
+# ------------------------------------------------------------ the named gate
+
+
+def test_exact_sku_code_found_by_lexical_when_cosine_low(db: Any) -> None:
+    """A SKU chunk below the cosine floor survives fusion via its lexical hit."""
+    ids = _seed_functions(db)
+    src = _source(db, "sku")
+    sku_chunk = _chunk(
+        db,
+        src,
+        "SKU VDC83DYMM14 is a retail routine replenishment item.",
+        theta=FAR,
+        function_id=ids["licensing"],
+    )
+    near = _chunk(
+        db,
+        _source(db, "near"),
+        "General product catalogue overview.",
+        theta=0.1,
+        function_id=ids["licensing"],
+    )
+    vector_only = answer_mod._select_chunks(_q(), [], False, [ids["licensing"]])
+    assert sku_chunk not in [hit["id"] for hit in vector_only]
+    hits = answer_mod._select_chunks(
+        _q(), [], False, [ids["licensing"]], "What is VDC83DYMM14?"
+    )
+    found = {hit["id"]: hit for hit in hits}
+    assert sku_chunk in found and near in found
+    assert found[sku_chunk]["arms"] == ["lexical"]
+
+
+def test_rrf_respects_function_scope_and_supersession(db: Any) -> None:
+    """Lexical hits obey the function scope, weight floor, supersession and retraction."""
+    ids = _seed_functions(db)
+    word = "zebrastripe"
+    in_scope = _chunk(
+        db,
+        _source(db, "in"),
+        f"The {word} label is approved.",
+        theta=FAR,
+        function_id=ids["licensing"],
+    )
+    _chunk(
+        db,
+        _source(db, "other"),
+        f"The {word} pallet is shipped.",
+        theta=FAR,
+        function_id=ids["logistics"],
+    )
+    _chunk(
+        db,
+        _source(db, "weak"),
+        f"The {word} weak link.",
+        theta=FAR,
+        function_id=ids["licensing"],
+        weight=0.1,
+    )
+    old_src = _source(db, "old")
+    _chunk(
+        db, old_src, f"The {word} old rule.", theta=FAR, function_id=ids["licensing"]
+    )
+    new_src = _source(db, "new")
+    db.execute(
+        "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, decided_at) "
+        "VALUES (%s, %s, 'admin', now())",
+        (new_src, old_src),
+    )
+    gone = _source(db, "gone")
+    _chunk(
+        db, gone, f"The {word} retracted note.", theta=FAR, function_id=ids["licensing"]
+    )
+    db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (gone,))
+    db.commit()
+    hits = answer_mod._select_chunks(
+        _q(), [], False, [ids["licensing"]], f"Tell me about {word}"
+    )
+    assert [hit["id"] for hit in hits] == [in_scope]
+    history = answer_mod._select_chunks(
+        _q(), [], True, [ids["licensing"]], f"Tell me about {word}"
+    )
+    assert len(history) == 2  # superseded comes back only for history; retracted never
+    # RRF: a chunk found by both arms outranks one found by only one arm.
+    both = _chunk(
+        db,
+        _source(db, "both"),
+        f"The {word} rule in full.",
+        theta=0.0,
+        function_id=ids["licensing"],
+    )
+    vec_only = _chunk(
+        db,
+        _source(db, "veconly"),
+        "Unrelated near text.",
+        theta=0.05,
+        function_id=ids["licensing"],
+    )
+    fused = answer_mod._select_chunks(
+        _q(), [], False, [ids["licensing"]], f"Tell me about {word}"
+    )
+    order = [hit["id"] for hit in fused]
+    assert order.index(both) < order.index(vec_only)
+    assert lexical.rrf([1, 1]) == pytest.approx(2 / 61)
+
+
+def test_parent_thread_expansion_preserves_adjacent_caveat(db: Any) -> None:
+    """The next message in a Teams thread (a caveat) is pulled in with provenance."""
+    src = _source(db, "thread", kind="transcript", origin="teams_chat", tier="rag_only")
+    first = _chunk(db, src, "Ship the samples on Friday.", ordinal=0)
+    hit = _chunk(db, src, "Approved to ship the Ross samples.", ordinal=1)
+    caveat = _chunk(
+        db, src, "But only after the licensor signs the label proof.", ordinal=2
+    )
+    other = _source(db, "doc")
+    _chunk(db, other, "Policy doc paragraph two.", ordinal=1)
+    chunks = answer_mod._select_chunks(_q(), [], False, None)
+    hit_row = next(c for c in chunks if c["id"] == hit)
+    with answer_mod.get_pool().connection() as conn:
+        out = answer_mod._expand_parent_threads([hit_row], conn, reserve_tokens=1000)
+    by_id = {item["id"]: item for item in out}
+    assert set(by_id) == {first, caveat}
+    assert by_id[caveat]["source_id"] == src
+    assert by_id[caveat]["neighbor_of"] == hit
+    assert by_id[caveat]["rag_only"] is True
+    with answer_mod.get_pool().connection() as conn:
+        assert (
+            answer_mod._expand_parent_threads([hit_row], conn, reserve_tokens=0) == []
+        )
+        # Budget: neighbours cost at most 25% of the reserve.
+        tight = answer_mod._expand_parent_threads([hit_row], conn, reserve_tokens=60)
+    assert sum(answer_mod._tokens(i["text"]) + 3 for i in tight) <= 15
+    # A non-thread document never expands.
+    doc_row = {
+        "id": "x",
+        "source_id": other,
+        "ordinal": 0,
+        "origin": None,
+        "kind": "text",
+    }
+    with answer_mod.get_pool().connection() as conn:
+        assert answer_mod._expand_parent_threads([doc_row], conn, 1000) == []
+
+
+def test_rag_only_tagged_and_never_overrides_authoritative_policy(
+    answer_env: None,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    db: Any,
+) -> None:
+    """Operational records are capped at 5, tagged, and ranked after process rules."""
+    fake_embeds(monkeypatch, {})
+    ids = _seed_functions(db)
+    policy = _chunk(
+        db,
+        _source(db, "policy", authority="authoritative"),
+        "Every PO-9001 style order needs licensor sign-off before shipping.",
+        theta=0.3,
+        function_id=ids["licensing"],
+    )
+    records = []
+    for index in range(7):
+        src = _source(db, f"op{index}", origin="email", tier="rag_only")
+        records.append(
+            _chunk(
+                db,
+                src,
+                f"Email {index}: PO-9001 shipped without sign-off.",
+                theta=0.0,
+                function_id=ids["licensing"],
+            )
+        )
+    assert answer_mod._is_operational_lookup("Status of PO-9001?", 5)
+    assert answer_mod._is_operational_lookup("Who approves labels?", 1)
+    assert not answer_mod._is_operational_lookup("Who approves labels?", 2)
+    operational = answer_mod._select_operational(
+        "Status of PO-9001?", _q(), [ids["licensing"]], False, set()
+    )
+    assert len(operational) == answer_mod.OPERATIONAL_CAP
+    assert all(item["rag_only"] for item in operational)
+    fused = answer_mod._select_chunks(
+        _q(), [], False, [ids["licensing"]], "Status of PO-9001?"
+    )
+    assert fused[0]["id"] == policy  # rag_only never outranks a process source
+    fake = fake_answer(monkeypatch)
+    fake.route_functions = [{"key": "licensing", "weight": 0.9}]
+    answer_question("What is the status of PO-9001?", "auto", [])
+    prompt = fake.prompts[-1]
+    assert prompt.count(answer_mod.OPERATIONAL_PREFIX) >= 1
+    tagged = [
+        line for line in prompt.split("\n\n") if "shipped without sign-off" in line
+    ]
+    assert tagged and all(answer_mod.OPERATIONAL_PREFIX in line for line in tagged)
+    assert "sign-off before shipping" in prompt
+    assert len(tagged) <= answer_mod.OPERATIONAL_CAP
+
+
+def test_cjk_simple_fts_matches_entity_and_chunk(db: Any) -> None:
+    """Chinese text is matched on the ``simple`` columns (chunks and entity names)."""
+    src = _source(db, "cjk")
+    target = _chunk(db, src, "授权审批由法务部负责签字。", theta=FAR)
+    row = db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name, description, "
+        "mention_count, source_count, embedding) VALUES ('Process', '授权审批', '', 1, 1, %s::vector) "
+        "RETURNING id::text",
+        (vector_literal(_direction(FAR)),),
+    ).fetchone()
+    entity_id = str(row[0])
+    db.execute(
+        "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, quote, entity_id) "
+        "VALUES (%s, 'Process', '授权审批', '授权审批', '授权审批由法务部负责签字。', %s)",
+        (target, entity_id),
+    )
+    db.commit()
+    question = "授权审批谁负责？"
+    strategies: list[str] = []
+    hits = answer_mod._select_chunks(_q(), [], False, None, question, strategies)
+    assert target in [hit["id"] for hit in hits]
+    assert "lexical_simple" in strategies
+    entities = answer_mod._select_entities(question, _q(), False, None, strategies)
+    assert entity_id in [item["id"] for item in entities]
+    assert "entity_lexical" in strategies
