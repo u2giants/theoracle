@@ -66,6 +66,11 @@ SOURCES_WEIGHT = 0.2
 SUPPORT_WEIGHT = 0.2
 GRADE_ATTEMPTS = 3
 MAX_TOKENS = 800
+# Spend estimate for the per-run cap (#768 Step 5.5): model tokens at a
+# conservative blended price, plus a floor per question so a provider that
+# reports no usage still counts against the cap.
+EST_USD_PER_1K_TOKENS = 0.01
+EST_USD_PER_QUESTION = 0.02
 
 
 class EvalError(RuntimeError):
@@ -328,6 +333,31 @@ def run_mean(results: list[dict[str, Any]], key: str) -> float | None:
     return round(sum(values) / len(values), 4)
 
 
+def department_means(results: list[dict[str, Any]]) -> dict[str, float]:
+    """Mean score per department over scored questions (#768 Step 5.5)."""
+    groups: dict[str, list[float]] = {}
+    for item in results:
+        if item.get("error") is not None:
+            continue
+        name = str(item.get("department") or "Unscoped")
+        groups.setdefault(name, []).append(float(item.get("score") or 0.0))
+    return {
+        name: round(sum(values) / len(values), 4)
+        for name, values in sorted(groups.items())
+    }
+
+
+def estimated_usd(usage: dict[str, int], questions_done: int) -> float:
+    """Estimated spend of a run so far: tokens used plus a per-question floor."""
+    tokens = sum(
+        int(value) for key, value in usage.items() if key.endswith("_tokens")
+    )
+    return round(
+        tokens / 1000 * EST_USD_PER_1K_TOKENS + questions_done * EST_USD_PER_QUESTION,
+        4,
+    )
+
+
 def load_hops(path: Path = MULTIHOP_PATH) -> dict[str, list[dict[str, Any]]]:
     """Per-hop required evidence titles of the multi-hop diagnostic fixtures,
     keyed by question text (#768 Step 5.3; no runtime decomposer)."""
@@ -369,11 +399,12 @@ def load_questions() -> list[dict[str, Any]]:
     only owner-approved questions count toward the eval bar)."""
     with get_pool().connection() as conn:
         rows = conn.execute(
-            "SELECT id::text, question, expected_points, expected_source_titles, "
-            "author, abstention "
-            "FROM cmap.eval_question "
-            "WHERE approved_at IS NOT NULL AND retired_at IS NULL "
-            "ORDER BY question"
+            "SELECT q.id::text, q.question, q.expected_points, "
+            "q.expected_source_titles, q.author, q.abstention, f.name "
+            "FROM cmap.eval_question q "
+            "LEFT JOIN cmap.function f ON f.id = q.function_id "
+            "WHERE q.approved_at IS NOT NULL AND q.retired_at IS NULL "
+            "ORDER BY q.question"
         ).fetchall()
     return [
         {
@@ -383,6 +414,7 @@ def load_questions() -> list[dict[str, Any]]:
             "expected_source_titles": list(row[3]),
             "author": row[4],
             "abstention": bool(row[5]),
+            "department": row[6],
         }
         for row in rows
     ]
@@ -438,6 +470,7 @@ def evaluate_question(
         "expected_points": points,
         "expected_sources": list(item["expected_source_titles"]),
         "abstention": bool(item["abstention"]),
+        "department": item.get("department"),
         "score": 0.0,
         "score_legacy": 0.0,
         "covered": [],
@@ -524,7 +557,19 @@ def run_eval(settings: Settings | None = None) -> dict[str, Any]:
         )
     usage: dict[str, int] = {}
     hops = load_hops()
-    results = [evaluate_question(item, cfg, usage, hops=hops) for item in questions]
+    cap = cfg.brain_eval_max_usd_per_run
+    results: list[dict[str, Any]] = []
+    stopped_reason: str | None = None
+    for item in questions:
+        # Stop before a question that would push the estimate past the cap:
+        # the run is stored as failed with its reason, never a partial pass.
+        if estimated_usd(usage, len(results) + 1) > cap:
+            stopped_reason = (
+                f"spend cap reached: estimated ${estimated_usd(usage, len(results))} "
+                f"of ${cap} after {len(results)} of {len(questions)} questions"
+            )
+            break
+        results.append(evaluate_question(item, cfg, usage, hops=hops))
     errors = [item for item in results if item["error"] is not None]
     scored = [item for item in results if item["error"] is None]
     mean = (
@@ -532,10 +577,18 @@ def run_eval(settings: Settings | None = None) -> dict[str, Any]:
     )
     # The legacy mean keeps the old formula's arithmetic exactly: every
     # question counts, a failure being its forced 0 (three runs of continuity).
-    mean_legacy = round(sum(item["score_legacy"] for item in results) / len(results), 4)
+    mean_legacy = (
+        round(sum(item["score_legacy"] for item in results) / len(results), 4)
+        if results
+        else 0.0
+    )
     version = _graph_version()
     models = model_manifest(cfg)
     models["extraction_models"] = _extraction_models()
+    models["department_scores"] = department_means(results)
+    models["estimated_usd"] = estimated_usd(usage, len(results))
+    if stopped_reason is not None:
+        models["stopped_reason"] = stopped_reason
     with get_pool().connection() as conn:
         # Step 3.4: keep the relation mix beside the score. Reported only,
         # never a gate failure.
@@ -559,6 +612,8 @@ def run_eval(settings: Settings | None = None) -> dict[str, Any]:
             ),
         ).fetchone()
         conn.commit()
+    if stopped_reason is not None:
+        raise EvalError(f"eval run failed: {stopped_reason}")
     if errors:
         raise EvalError(
             f"eval run failed: {len(errors)} of {len(results)} questions errored"
@@ -577,6 +632,7 @@ def run_eval(settings: Settings | None = None) -> dict[str, Any]:
         "mean_score_legacy": mean_legacy,
         "retrieval_recall": run_mean(results, "retrieval_recall"),
         "budget_survival_recall": run_mean(results, "budget_survival_recall"),
+        "department_scores": models["department_scores"],
         "models": models,
         "results": results,
         "usage": usage,
@@ -594,6 +650,7 @@ def handle_evaluate(job: dict[str, Any]) -> None:
             "mean_score_legacy": run["mean_score_legacy"],
             "retrieval_recall": run["retrieval_recall"],
             "budget_survival_recall": run["budget_survival_recall"],
+            "department_scores": run["department_scores"],
             **run["usage"],
         }
         with get_pool().connection() as conn:
@@ -637,6 +694,7 @@ def main(argv: list[str] | None = None) -> int:
         f"retrieval_recall={run['retrieval_recall']} "
         f"budget_survival_recall={run['budget_survival_recall']}"
     )
+    print(f"department scores: {run['department_scores']}")
     print(f"models: {run['models']}")
     print(f"usage: {run['usage']}")
     return 0

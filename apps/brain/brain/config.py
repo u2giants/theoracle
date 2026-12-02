@@ -125,6 +125,8 @@ class Settings(BaseSettings):
     oracle_mcp_token: str | None = None
     oracle_mcp_max_calls_per_day: int = 500
     oracle_mcp_max_usd_per_day: float = 5.00
+    # #768 Step 5.5: estimated spend cap on one eval (quality gate) run.
+    brain_eval_max_usd_per_run: float = 2.00
 
     @field_validator("brain_colab_lease_ttl_seconds")
     @classmethod

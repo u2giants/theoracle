@@ -415,6 +415,15 @@ test('admin approves a draft eval question and it counts', async ({ page, contex
     'The documents do not say',
   );
   await page.screenshot({ path: resolve(SHOTS, '15-eval-approved-question.png'), fullPage: true });
+
+  // #768 Step 5.5: the approver table lists every department, its default
+  // approver, and "no approver set" where none is configured.
+  const approvers = page.getByTestId('eval-approvers');
+  await expect(approvers).toBeVisible();
+  await expect(approvers.getByTestId('approver-row').first()).toBeVisible();
+  await expect(approvers).toContainText('Map Test Admin');
+  await approvers.scrollIntoViewIfNeeded();
+  await approvers.screenshot({ path: resolve(SHOTS, '15b-eval-approvers.png') });
 });
 
 // Repair plan B4: the admin health panel on /map/sources surfaces a seeded

@@ -13,6 +13,7 @@ from brain.contradictions import handle_contradictions
 from brain.correction_triage import handle_triage_correction_note
 from brain.db import MAIN_LANE, current_lane, get_pool
 from brain.directory_sync import handle_directory_sync, maybe_queue_directory_sync
+from brain.eval.draft import handle_eval_draft, maybe_queue_eval_draft
 from brain.eval.run import handle_evaluate
 from brain.extract.decisions import handle_decisions
 from brain.extract.flat import handle_classify_extract
@@ -75,6 +76,7 @@ HANDLERS: dict[str, Handler] = {
     "meeting_sweep": handle_meeting_sweep,
     "triage_correction_note": handle_triage_correction_note,
     "glossary_drift": handle_glossary_drift,
+    "eval_draft": handle_eval_draft,
 }
 
 # Kinds whose permanent failure must still get the employee a reply (#604).
@@ -393,6 +395,10 @@ def run_worker(stop: threading.Event, lane: str = MAIN_LANE) -> None:
                 maybe_queue_glossary_drift()
             except Exception as exc:
                 logger.warning("glossary drift scheduling failed: %s", exc)
+            try:
+                maybe_queue_eval_draft()
+            except Exception as exc:
+                logger.warning("eval draft scheduling failed: %s", exc)
             try:
                 maybe_queue_proactive_tick()
             except Exception as exc:

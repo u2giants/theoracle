@@ -185,6 +185,14 @@ def daily_stream_anomalies(
     if row is not None:
         if row[0] is False:
             findings.append({"type": "eval_gate_failed", "mean_score": row[1]})
+        # #768 Step 5.5: the latest gate result always reaches the admin feed.
+        findings.append(
+            {
+                "type": "eval_gate_result",
+                "accepted": bool(row[0]),
+                "mean_score": row[1],
+            }
+        )
         quality = row[2].get("relation_quality") if isinstance(row[2], dict) else None
         if isinstance(quality, dict) and quality.get("catch_all_share") is not None:
             findings.append(

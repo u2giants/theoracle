@@ -1,7 +1,8 @@
 """Live quality gate for eval runs (repair plan §9 Phase B, step B3).
 
 ``decide()`` compares one eval run with the last accepted one and fails when
-the mean drops more than 0.05 or any question errored. A passing run is
+the mean drops more than 0.05 or any question errored, and (#768 Step 5.5)
+when run-mean retrieval or budget-survival recall drops more than 0.10. A passing run is
 marked ``accepted`` in ``cmap.eval_run`` and becomes the baseline for the
 next run; with no previous accepted run the drop check is skipped. No model
 calls happen here — ``brain.eval.run`` produces the run, this module only
@@ -35,6 +36,8 @@ from brain.db import get_pool
 logger = logging.getLogger(__name__)
 
 GATE_DROP = 0.05
+RECALL_DROP = 0.10
+RECALL_KEYS = ("retrieval_recall", "budget_survival_recall")
 LIVE_ATTEMPTS = 60
 LIVE_INTERVAL_SECONDS = 20.0
 HTTP_TIMEOUT_SECONDS = 30.0
@@ -51,6 +54,8 @@ class GateDecision:
     previous_mean: float | None = None
     drop: float | None = None
     error_count: int = 0
+    recall: dict[str, float | None] | None = None
+    department_scores: dict[str, float] | None = None
 
 
 def _question_errors(run: Mapping[str, Any]) -> list[str]:
@@ -60,10 +65,31 @@ def _question_errors(run: Mapping[str, Any]) -> list[str]:
     ]
 
 
+def run_recall(run: Mapping[str, Any], key: str) -> float | None:
+    """Run-mean of one recall metric (same rule as ``brain.eval.run.run_mean``:
+    scored questions that have the value; ``None`` when none do)."""
+    values = [
+        float(item[key])
+        for item in run.get("results") or []
+        if item.get("error") is None and item.get(key) is not None
+    ]
+    if not values:
+        return None
+    return round(sum(values) / len(values), 4)
+
+
+def _models(run: Mapping[str, Any]) -> Mapping[str, Any]:
+    models = run.get("models")
+    return models if isinstance(models, Mapping) else {}
+
+
 def decide(
     latest: Mapping[str, Any], last_accepted: Mapping[str, Any] | None
 ) -> GateDecision:
-    """FAIL when the mean drops more than 0.05 or any question errored."""
+    """FAIL when the mean drops more than 0.05, any question errored, the run
+    stopped at its spend cap, or a run-mean recall (#768 Step 5.5) dropped more
+    than 0.10 against the last accepted run. With no recall baseline the recall
+    rule passes and this run becomes the baseline once accepted."""
     mean = float(latest.get("mean_score") or 0.0)
     errors = _question_errors(latest)
     run_id = str(latest.get("id") or "") or None
@@ -71,46 +97,62 @@ def decide(
         None if last_accepted is None else float(last_accepted.get("mean_score") or 0.0)
     )
     drop = None if previous_mean is None else round(previous_mean - mean, 4)
+    recall = {key: run_recall(latest, key) for key in RECALL_KEYS}
+    departments = _models(latest).get("department_scores")
+    base = {
+        "run_id": run_id,
+        "mean_score": mean,
+        "previous_mean": previous_mean,
+        "drop": drop,
+        "recall": recall,
+        "department_scores": dict(departments) if isinstance(departments, Mapping) else None,
+    }
+    stopped = _models(latest).get("stopped_reason")
+    if stopped:
+        return GateDecision(passed=False, reason=f"run stopped: {stopped}", **base)
     if errors:
         return GateDecision(
             passed=False,
             reason=f"{len(errors)} question error(s): {'; '.join(errors)}",
-            run_id=run_id,
-            mean_score=mean,
-            previous_mean=previous_mean,
-            drop=drop,
             error_count=len(errors),
+            **base,
         )
     if drop is not None and drop > GATE_DROP:
         return GateDecision(
-            passed=False,
-            reason=f"mean dropped {drop}, more than {GATE_DROP}",
-            run_id=run_id,
-            mean_score=mean,
-            previous_mean=previous_mean,
-            drop=drop,
+            passed=False, reason=f"mean dropped {drop}, more than {GATE_DROP}", **base
         )
+    if last_accepted is not None:
+        for key in RECALL_KEYS:
+            before = run_recall(last_accepted, key)
+            now = recall[key]
+            if before is None or now is None:
+                continue
+            fall = round(before - now, 4)
+            if fall > RECALL_DROP:
+                return GateDecision(
+                    passed=False,
+                    reason=f"{key} dropped {fall}, more than {RECALL_DROP}",
+                    **base,
+                )
     reason = "first run, no accepted baseline" if drop is None else "mean held"
-    return GateDecision(
-        passed=True,
-        reason=reason,
-        run_id=run_id,
-        mean_score=mean,
-        previous_mean=previous_mean,
-        drop=drop,
-    )
+    return GateDecision(passed=True, reason=reason, **base)
 
 
 def run_gate() -> GateDecision:
     """Gate the newest stored run and mark it accepted when it passes."""
     with get_pool().connection() as conn:
         row = conn.execute(
-            "SELECT id::text, created_at, mean_score, results "
+            "SELECT id::text, created_at, mean_score, results, models "
             "FROM cmap.eval_run ORDER BY created_at DESC, id DESC LIMIT 1"
         ).fetchone()
         if row is None:
             return GateDecision(passed=False, reason="no eval run to gate")
-        latest = {"id": row[0], "mean_score": row[2], "results": row[3]}
+        latest = {
+            "id": row[0],
+            "mean_score": row[2],
+            "results": row[3],
+            "models": row[4],
+        }
         prior = conn.execute(
             "SELECT id::text, mean_score, results FROM cmap.eval_run "
             "WHERE accepted AND (created_at, id) < (%s::timestamptz, %s::uuid) "
@@ -233,6 +275,17 @@ def _summary(decision: GateDecision) -> str:
     if decision.previous_mean is not None:
         parts.append(
             f"last accepted mean {decision.previous_mean} (drop {decision.drop})"
+        )
+    if decision.recall:
+        parts.append(
+            ", ".join(f"{key} {value}" for key, value in decision.recall.items())
+        )
+    if decision.department_scores:
+        parts.append(
+            "per department: "
+            + ", ".join(
+                f"{name} {score}" for name, score in decision.department_scores.items()
+            )
         )
     return " | ".join(parts)
 

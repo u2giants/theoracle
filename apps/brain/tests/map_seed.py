@@ -374,6 +374,19 @@ def seed_eval(db: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             "Approve - abstention question.",
         ),
     ).fetchone()
+    # #768 Step 5.5: the drafts belong to the licensing department, whose
+    # designated (and default) approver is the e2e employee.
+    db.execute(
+        "UPDATE cmap.eval_question SET function_id = "
+        "(SELECT id FROM cmap.function WHERE key = 'licensing') "
+        "WHERE id IN (%s, %s)",
+        (draft_row[0], abstention_row[0]),
+    )
+    db.execute(
+        "INSERT INTO cmap.eval_approver (function_id, employee_id, is_default) "
+        "SELECT id, '00000000-0000-4000-8000-0000000000e1', true "
+        "FROM cmap.function WHERE key = 'licensing' ON CONFLICT DO NOTHING"
+    )
     db.commit()
     return {
         "eval_first_mean": first["mean_score"],
