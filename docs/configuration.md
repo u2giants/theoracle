@@ -192,6 +192,9 @@ Read by `apps/brain/brain/config.py`, passed through `apps/brain/deploy/compose.
 | `BRAIN_SCALEDOWN_FUNCTION_THRESHOLD` | `0.1` | Message intake (`plan_pm_message_intake.md` step 2.5, `#607`). Minimum ScaleDown `/classify` score kept as a function weight (top 3 max) when `BRAIN_SCALEDOWN_FUNCTION_ASSIGN_ENABLED=true`. |
 | `BRAIN_SCALEDOWN_FUNCTION_MULTI_LABEL` | `false` | Message intake (`plan_pm_message_intake.md` step 2.5, `#607`). Passes `multi_label=true` to ScaleDown `/classify` when enabled. |
 | `BRAIN_MESSAGE_FUNCTION_MODEL` | unset | Message intake (`plan_pm_message_intake.md` step 2.5, `#607`). Optional explicit model override for message-source `function_assign`; defaults to `relations_messages` when configured so message sources never fall back to a frontier model (`L9`). |
+| `ORDER_HISTORY_SYNC_ENABLED` | `false` | #768. Every 6 hours, reads sales orders, production orders, pick tickets and invoices (read-only, popcre/shared-db#7378) into the order process log. |
+| `ORDER_HISTORY_DATABASE_URL` | unset | #768. Read-only login for the shared company database. Falls back to `DFLOW_DIRECTORY_DATABASE_URL` (same `oracle_directory_reader` login). |
+| `BRAIN_PROCESS_MINING_ENABLED` | `false` | #768 Step 9.1. Builds the "how work really flows" view for each slice that has at least 30 complete cases. At most once per slice per 30 minutes, only when new records arrived. |
 
 Admin actions added by Phase A (brain API, reached through the web proxy and the sources page):
 `POST /sources/reread-all`, `POST /sources/{id}/reread`, `POST /jobs/retry-failed`.

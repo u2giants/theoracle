@@ -712,6 +712,60 @@ def _reset(db: Any) -> None:
     db.commit()
 
 
+REALITY_QUOTE = "Invoice SYN-9 dated 2026-03-01 for sales order Z-1 line 1 <b>&amp;"
+
+
+def seed_process_reality(db: Any) -> dict[str, Any]:
+    """#768 Step 9.2 page seed: one qualified order slice with an adversarial label."""
+    source = _contradiction_source(db, "Sales order Z-1", "2026-03-01")
+    chunk = db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 0, '{}'::jsonb, %s, 20) RETURNING id::text",
+        (source, REALITY_QUOTE),
+    ).fetchone()[0]
+    event = db.execute(
+        "INSERT INTO cmap.process_event (activity, occurred_at, origin, scope_key, "
+        "source_id, chunk_id, external_event_key, quote) VALUES ('Invoiced', "
+        "'2026-03-01', 'order_history', 'synthetic', %s, %s, 'seed-e1', %s) "
+        "RETURNING id::text",
+        (source, chunk, REALITY_QUOTE),
+    ).fetchone()[0]
+    variants = [
+        {"path": ["Order entered", "PO sent", "Invoiced"], "cases": 24,
+         "cumulative_share": 0.8},
+        {"path": ["Order entered", "<script>x</script> & Co", "Invoiced"], "cases": 6,
+         "cumulative_share": 1.0},
+    ]
+    edges = [
+        {"from": "Order entered", "to": "PO sent", "cases": 24, "occurrences": 24,
+         "median_hours": 96.0, "p90_hours": 200.0},
+        {"from": "PO sent", "to": "Invoiced", "cases": 24, "occurrences": 24,
+         "median_hours": 700.0, "p90_hours": 900.0},
+        {"from": "Order entered", "to": "<script>x</script> & Co", "cases": 6,
+         "occurrences": 6, "median_hours": None},
+        {"from": "<script>x</script> & Co", "to": "Invoiced", "cases": 6,
+         "occurrences": 6, "median_hours": None},
+    ]
+    db.execute(
+        "INSERT INTO cmap.process_reality_snapshot (object_type, qualifying_case_count, "
+        "excluded_unknown_count, coverage_qualified, case_count, variant_count, "
+        "top_variants, dfg_edges, rework_loops, violations, rule_outcomes) VALUES "
+        "('order', 30, 4, true, 34, 2, %s, %s, %s, %s, %s)",
+        (
+            json.dumps(variants),
+            json.dumps(edges),
+            json.dumps([{"activity": "Invoiced", "cases": 2, "median_hours": 72.0}]),
+            json.dumps([{"rule": "PO before invoice", "status": "violated",
+                         "object_key": "Z-1", "denominator": 30,
+                         "evidence": [{"event_id": event, "quote": REALITY_QUOTE}]}]),
+            json.dumps([{"rule": "PO before invoice", "denominator": 30, "passing": 27,
+                         "violated": 1, "unknown": 2, "pending": 0}]),
+        ),
+    )
+    db.commit()
+    return {"reality_quote": REALITY_QUOTE}
+
+
 def main() -> None:
     """Seed the database in ``DATABASE_URL`` (never the shared test DB)."""
     import psycopg
@@ -738,6 +792,7 @@ def main() -> None:
         ids.update(seed_recommendations(db))
         ids.update(seed_contradictions(db))
         ids.update(seed_decisions(db))
+        ids.update(seed_process_reality(db))
         ids.update(seed_translations(db, ids))
     print(json.dumps(ids))
 

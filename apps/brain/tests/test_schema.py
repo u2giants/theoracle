@@ -11,6 +11,8 @@ import psycopg
 from brain.config import get_settings
 
 EXPECTED_TABLES = {
+    "conformance_rule",
+    "process_reality_snapshot",
     "source",
     "chunk",
     "extraction",

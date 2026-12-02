@@ -1,0 +1,290 @@
+"""Process reality and conformance (#768 Step 9.1). Synthetic data only."""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
+
+import pytest
+
+from brain.config import get_settings
+from brain.extract.events import refresh_coverage, upsert_event
+from brain.extract.order_history import Order, ingest_order
+from brain.intake.retract import retract_or_delete_source_data
+from brain.process_mining import (
+    compute_slice,
+    discover,
+    due_slices,
+    evaluate_rule,
+    mark_regressions,
+    reality_items,
+    variants_for_zoom,
+)
+
+T0 = datetime(2026, 1, 5, tzinfo=UTC)
+
+
+def _ev(
+    i: int, act: str, h: float, *, bounded=False, actor=None, role=None, attrs=None
+):
+    return {
+        "id": f"e{i}",
+        "activity": act,
+        "at": T0 + timedelta(hours=h),
+        "bounded": bounded,
+        "actor": actor,
+        "role": role,
+        "attributes": attrs or {},
+        "quote": f"q{i}",
+        "source_id": "s",
+    }
+
+
+def _orders(db: Any, n: int, *, rework_every: int = 0) -> None:
+    """``n`` synthetic orders with production milestones and invoices."""
+    for i in range(n):
+        o = Order(key=f"9-{i}", customer="C")
+        o.lines.append(
+            {
+                "id": f"l{i}",
+                "line_no": 1,
+                "sku": "S",
+                "po": "P",
+                "created": T0 + timedelta(days=i % 20),
+                "qty": 1,
+                "prod_ref": f"PO{i}",
+            }
+        )
+        o.invoices[f"l{i}"].append((f"I{i}", date(2026, 3, 1) + timedelta(days=i % 20)))
+        if rework_every and i % rework_every == 0:
+            o.invoices[f"l{i}"].append(
+                (f"J{i}", date(2026, 3, 5) + timedelta(days=i % 20))
+            )
+        prod = {
+            f"PO{i}": {
+                "number": f"PO{i}",
+                "sent_po_date": date(2026, 2, 1),
+                "etd": None,
+                "eta": None,
+                "warehouse_date": None,
+                "actual_ship_date": None,
+            }
+        }
+        ingest_order(db, o, prod)
+    db.commit()
+
+
+def test_slice_requires_30_complete_cases_and_marks_unknowns(db: Any) -> None:
+    _orders(db, 29)
+    snap = compute_slice(db, "order", None)
+    assert not snap["coverage_qualified"]
+    assert snap["dfg_edges"] == [] and snap["top_variants"] == []
+    _orders(db, 31)
+    snap = compute_slice(db, "order", None)
+    assert snap["coverage_qualified"] and snap["qualifying_case_count"] >= 30
+
+
+def test_dfg_variants_80_pct_and_rework_loop_detected() -> None:
+    cases = {}
+    for i in range(10):
+        evs = [_ev(1, "A", 0), _ev(2, "B", 5)]
+        if i < 2:
+            evs += [_ev(3, "C", 6), _ev(4, "B", 9)]
+        cases[("s", str(i))] = evs
+    found = discover(cases, list(cases))
+    assert found["top_variants"][0]["path"] == ["A", "B"]
+    assert len(variants_for_zoom(found["top_variants"], 0.8)) == 1
+    assert len(variants_for_zoom(found["top_variants"], 1.0)) == 2
+    assert found["rework_loops"][0]["activity"] == "B"
+    edge = next(e for e in found["dfg_edges"] if (e["from"], e["to"]) == ("A", "B"))
+    assert edge["cases"] == 10 and edge["median_hours"] == 5.0
+
+
+def test_declarative_rules_distinguish_violation_unknown_pending_and_actor_gap() -> (
+    None
+):
+    prec = {"rule_kind": "precedence", "activity_a": "A", "activity_b": "B"}
+    assert evaluate_rule(prec, [_ev(1, "B", 1)], "full_export", False)[0] == "violated"
+    assert (
+        evaluate_rule(prec, [_ev(1, "B", 1)], "partial_snapshot", True)[0] == "unknown"
+    )
+    assert (
+        evaluate_rule(prec, [_ev(1, "A", 1), _ev(2, "B", 1)], "full_export", False)[0]
+        == "unknown"
+    )  # tied times
+    resp = {"rule_kind": "response", "activity_a": "A", "activity_b": "B"}
+    assert (
+        evaluate_rule(resp, [_ev(1, "A", 1)], "prospective_poll", True)[0] == "pending"
+    )
+    pair = {"rule_kind": "forbidden_actor_pair", "activity_a": "A", "activity_b": "B"}
+    assert (
+        evaluate_rule(pair, [_ev(1, "A", 1), _ev(2, "B", 2)], "full_export", False)[0]
+        == "unknown"
+    )
+    assert (
+        evaluate_rule(
+            pair,
+            [_ev(1, "A", 1, actor="x"), _ev(2, "B", 2, actor="x")],
+            "full_export",
+            False,
+        )[0]
+        == "violated"
+    )
+    thr = {
+        "rule_kind": "attribute_threshold",
+        "activity_a": "A",
+        "filter_json": {
+            "attr": "usd",
+            "op": ">=",
+            "value": 100,
+            "require_approval_activity": "Approve",
+        },
+    }
+    assert evaluate_rule(thr, [_ev(1, "A", 1)], "full_export", False)[0] == "unknown"
+    assert (
+        evaluate_rule(thr, [_ev(1, "A", 1, attrs={"usd": 500})], "full_export", False)[
+            0
+        ]
+        == "violated"
+    )
+    role = {
+        "rule_kind": "allowed_role",
+        "activity_a": "A",
+        "filter_json": {"allowed_roles": ["r1"]},
+    }
+    assert evaluate_rule(role, [_ev(1, "A", 1)], "full_export", False)[0] == "unknown"
+
+
+def test_poll_bounds_never_fabricate_durations_and_retraction_invalidates_snapshot_and_j1(
+    db: Any,
+) -> None:
+    cases = {("s", "1"): [_ev(1, "A", 0, bounded=True), _ev(2, "B", 4)]}
+    edge = discover(cases, list(cases))["dfg_edges"][0]
+    assert edge["median_hours"] is None
+    mx = {
+        "rule_kind": "max_duration",
+        "activity_a": "A",
+        "activity_b": "B",
+        "max_hours": 1,
+    }
+    assert evaluate_rule(mx, cases[("s", "1")], "full_export", False)[0] == "unknown"
+    _orders(db, 31)
+    compute_slice(db, "order", None)
+    db.commit()
+    ids = [r[0] for r in db.execute("SELECT id::text FROM cmap.source").fetchall()]
+    retract_or_delete_source_data(db, ids[:1])
+    db.commit()
+    assert (
+        db.execute(
+            "SELECT count(*) FROM cmap.process_reality_snapshot WHERE invalidated_at IS NULL"
+        ).fetchone()[0]
+        == 0
+    )
+
+
+def test_process_reality_surfaces_only_when_qualified(db: Any) -> None:
+    _orders(db, 10)
+    compute_slice(db, "order", None)
+    db.commit()
+    assert reality_items() == []
+    _orders(db, 31)
+    compute_slice(db, "order", None)
+    db.commit()
+    items = reality_items()
+    assert items and items[0].startswith(
+        "[OBSERVED PROCESS REALITY — qualifying cases: "
+    )
+
+
+def test_mining_triggers_once_per_slice_on_new_events_only(db: Any) -> None:
+    _orders(db, 31)
+    assert ("order", None) in due_slices(db)
+    compute_slice(db, "order", None)
+    db.commit()
+    assert ("order", None) not in due_slices(db)  # just computed, nothing new
+    db.execute(
+        "UPDATE cmap.process_reality_snapshot SET computed_at = now() - interval '1 hour'"
+    )
+    assert ("order", None) not in due_slices(db)  # old, but no new events
+    _orders(db, 33)
+    assert ("order", None) in due_slices(db)
+
+
+def test_coverage_regression_flags_snapshot_and_hides_it(db: Any) -> None:
+    _orders(db, 31)
+    compute_slice(db, "order", None)
+    db.commit()
+    db.execute(
+        "UPDATE cmap.process_event SET retracted_at = now() WHERE id IN (SELECT id "
+        "FROM cmap.process_event WHERE activity = 'Invoiced' LIMIT 5)"
+    )
+    from brain.extract.events import prune_coverage
+
+    prune_coverage(db)
+    assert mark_regressions(db) == 1
+    db.commit()
+    assert reality_items() == []
+
+
+def test_rules_report_passing_and_runs_are_diffable(db: Any) -> None:
+    db.execute(
+        "INSERT INTO cmap.conformance_rule (name, object_type, rule_kind, activity_a, "
+        "activity_b) VALUES ('invoice after PO', 'order_line', 'precedence', "
+        "'PO sent to factory', 'Invoiced')"
+    )
+    _orders(db, 31, rework_every=10)
+    first = compute_slice(db, "order_line", None)
+    second = compute_slice(db, "order_line", None)
+    o = first["rule_outcomes"][0]
+    assert o["passing"] == o["denominator"] and o["violated"] == 0
+    assert first["top_variants"] == second["top_variants"]
+    assert first["rework_loops"] == second["rework_loops"]
+    assert first["rework_loops"][0]["activity"] == "Invoiced"
+
+
+def test_process_mining_disabled_by_default() -> None:
+    assert get_settings().brain_process_mining_enabled is False
+
+
+_ = (pytest, upsert_event, refresh_coverage)
+
+
+def test_replay_counts_and_order_line_membership(db: Any) -> None:
+    """The miner's counts on the replay fixture equal the recorded PM4Py output,
+    and every order-line case holds only its own order's events (as OCPA found)."""
+    import importlib.util
+    from pathlib import Path
+
+    from brain.process_mining import discover, load_cases
+
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "eval/process_tools/replay/export_fixture.py"
+    )
+    spec = importlib.util.spec_from_file_location("export_fixture", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.build(db)
+    cases, _ = load_cases(db, "order_line", None)
+    counts = {
+        f"{e['from']}|{e['to']}": e["occurrences"]
+        for e in discover(cases, list(cases))["dfg_edges"]
+    }
+    # Recorded from pm4py_dfg.py on this fixture (PM4Py 2.7.23.16).
+    assert counts == {
+        "Invoiced|Invoiced": 1,
+        "Left factory port (ETD)|Invoiced": 4,
+        "PO sent to factory|Left factory port (ETD)": 5,
+        "Sales order line entered|Invoiced": 2,
+        "Sales order line entered|PO sent to factory": 5,
+    }
+    # Membership: each line's events come only from its own order's source.
+    for (_, key), evs in cases.items():
+        order = key.split("#")[0]
+        titles = {
+            db.execute(
+                "SELECT title FROM cmap.source WHERE id = %s", (e["source_id"],)
+            ).fetchone()[0]
+            for e in evs
+        }
+        assert titles == {f"Sales order {order}"}

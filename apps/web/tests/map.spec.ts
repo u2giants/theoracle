@@ -329,9 +329,7 @@ test('non-admin employee can mark a community wrong', async ({ page, context }) 
     await page.goto(`/map/community/${ids.licensing_community_id}`);
     await expect(page.getByTestId('community-title')).toBeVisible({ timeout: 60_000 });
 
-    const communityFlag = page.locator(
-      '[data-testid="mark-wrong"][data-item-type="community"]',
-    );
+    const communityFlag = page.locator('[data-testid="mark-wrong"][data-item-type="community"]');
     await expect(communityFlag.getByTestId('mark-wrong-button')).toBeVisible();
     await communityFlag.getByTestId('mark-wrong-button').click();
     await communityFlag.getByTestId('mark-wrong-note').fill('Not our department any more');
@@ -339,7 +337,10 @@ test('non-admin employee can mark a community wrong', async ({ page, context }) 
     await expect(communityFlag.getByTestId('mark-wrong-flagged')).toContainText(
       'Not our department any more',
     );
-    await page.screenshot({ path: resolve(SHOTS, '22-nonadmin-community-flag.png'), fullPage: true });
+    await page.screenshot({
+      path: resolve(SHOTS, '22-nonadmin-community-flag.png'),
+      fullPage: true,
+    });
   } finally {
     await setE2eEmployeeAdmin(true);
   }
@@ -393,17 +394,13 @@ test('admin approves a draft eval question and it counts', async ({ page, contex
   await expect(draft.getByTestId('question-status')).toContainText(
     'does not count toward the eval bar yet',
   );
-  await expect(draft.getByTestId('question-recommendation')).toContainText(
-    'Approve as written.',
-  );
+  await expect(draft.getByTestId('question-recommendation')).toContainText('Approve as written.');
   await page.screenshot({ path: resolve(SHOTS, '14-eval-draft-question.png'), fullPage: true });
 
   await draft.getByTestId('question-approve').click();
   await expect(draft).toHaveAttribute('data-status', 'approved');
   await expect(draft.getByTestId('question-status')).toContainText('EST');
-  await expect(draft.getByTestId('question-status')).toContainText(
-    'counts toward the eval bar',
-  );
+  await expect(draft.getByTestId('question-status')).toContainText('counts toward the eval bar');
   await expect(draft.getByTestId('question-approve')).toHaveCount(0);
 
   const abstention = page
@@ -435,12 +432,12 @@ async function b4SeedFailedJob(seed: boolean): Promise<void> {
   const brainDir = resolve(WEB_DIR, '..', 'brain');
   const script = seed
     ? "import os, psycopg; conn = psycopg.connect(os.environ['DATABASE_URL']); " +
-      "conn.execute(\"DELETE FROM cmap.job WHERE error LIKE 'B4 seeded%'\"); " +
+      'conn.execute("DELETE FROM cmap.job WHERE error LIKE \'B4 seeded%\'"); ' +
       `conn.execute("INSERT INTO cmap.job (kind, payload, state, attempts, error) VALUES ` +
       `('read_source', '{\\"source_id\\": \\"99999999-9999-4999-8999-999999999999\\"}'::jsonb, ` +
       `'failed', 3, '${B4_SEED_ERROR}')"); conn.commit(); conn.close()`
     : "import os, psycopg; conn = psycopg.connect(os.environ['DATABASE_URL']); " +
-      "conn.execute(\"DELETE FROM cmap.job WHERE error LIKE 'B4 seeded%'\"); " +
+      'conn.execute("DELETE FROM cmap.job WHERE error LIKE \'B4 seeded%\'"); ' +
       'conn.commit(); conn.close()';
   execFileSync('uv', ['run', 'python', '-c', script], {
     cwd: brainDir,
@@ -464,9 +461,7 @@ test('health panel shows the seeded failed job with its error text', async ({ pa
     await expect(page.getByTestId('health-sources-by-state')).toBeVisible();
     await expect(page.getByTestId('health-last-build')).toBeVisible();
     await expect(page.getByTestId('health-spend-today')).toBeVisible();
-    const failedJob = page
-      .getByTestId('health-job')
-      .filter({ hasText: B4_SEED_ERROR });
+    const failedJob = page.getByTestId('health-job').filter({ hasText: B4_SEED_ERROR });
     await expect(failedJob).toHaveCount(1);
     await expect(failedJob.getByTestId('health-job-error')).toHaveText(B4_SEED_ERROR);
     await expect(page.getByTestId('health-failed-extractions')).toBeVisible();
@@ -533,12 +528,20 @@ test('functions page renders the curated function list', async ({ page, context 
   await page.goto('/map/functions');
   const rows = page.getByTestId('function-row');
   await expect(rows).toHaveCount(13, { timeout: 60_000 });
-  const sales = rows.filter({ has: page.getByTestId('function-key').filter({ hasText: 'sales-customer-accounts' }) });
+  const sales = rows.filter({
+    has: page.getByTestId('function-key').filter({ hasText: 'sales-customer-accounts' }),
+  });
   await expect(sales.getByTestId('function-name')).toHaveText('Sales & Customer Accounts');
   await expect(sales.getByTestId('function-aliases')).toContainText('Sales Team');
-  const licensing = rows.filter({ has: page.getByTestId('function-key').filter({ hasText: /^licensing$/ }) });
+  const licensing = rows.filter({
+    has: page.getByTestId('function-key').filter({ hasText: /^licensing$/ }),
+  });
   await expect(licensing.getByTestId('function-aliases')).toContainText('Licensing Team');
-  await expect(rows.filter({ has: page.getByTestId('function-key').filter({ hasText: 'sampling' }) }).getByTestId('function-name')).toHaveText('Sampling');
+  await expect(
+    rows
+      .filter({ has: page.getByTestId('function-key').filter({ hasText: 'sampling' }) })
+      .getByTestId('function-name'),
+  ).toHaveText('Sampling');
   // Admin (the e2e employee) sees the edit, merge, retire and add controls.
   await expect(page.getByTestId('function-edit')).toHaveCount(13);
   await expect(page.getByTestId('function-retire')).toHaveCount(13);
@@ -613,9 +616,7 @@ test('entity and source pages show function assignments and the admin sets one',
       .filter({ hasText: 'Licensing' });
     await expect(licensingRow).toHaveCount(1);
     await expect(licensingRow.getByTestId('function-assign-origin')).toHaveText('admin');
-    const samplingRow = control
-      .getByTestId('function-assign-row')
-      .filter({ hasText: 'Sampling' });
+    const samplingRow = control.getByTestId('function-assign-row').filter({ hasText: 'Sampling' });
     await expect(samplingRow).toHaveCount(1);
     await expect(samplingRow.getByTestId('function-assign-origin')).toHaveText('auto');
 
@@ -731,7 +732,7 @@ async function g2SeedMerge(seed: boolean): Promise<void> {
   const wipe =
     `conn.execute("DELETE FROM cmap.source WHERE id = '${G2_SRC_ID}'"); ` +
     `conn.execute("DELETE FROM cmap.entity WHERE id IN ('${G2_A_ID}', '${G2_B_ID}')"); ` +
-    "conn.execute(\"DELETE FROM cmap.correction WHERE target_key LIKE '%tester%'\"); ";
+    'conn.execute("DELETE FROM cmap.correction WHERE target_key LIKE \'%tester%\'"); ';
   const script = seed
     ? "import os, psycopg; conn = psycopg.connect(os.environ['DATABASE_URL']); " +
       wipe +
@@ -765,10 +766,7 @@ async function g2SeedMerge(seed: boolean): Promise<void> {
   });
 }
 
-test('entity page admin merge flow merges one entity into another', async ({
-  page,
-  context,
-}) => {
+test('entity page admin merge flow merges one entity into another', async ({ page, context }) => {
   await g2SeedMerge(true);
   try {
     await signIn(context);
@@ -782,24 +780,20 @@ test('entity page admin merge flow merges one entity into another', async ({
     await admin.getByTestId('entity-admin-merge-open').click();
     const picker = admin.getByTestId('entity-admin-merge-picker');
     await picker.getByTestId('entity-picker-input').fill('Tester');
-    const option = picker
-      .getByTestId('entity-picker-option')
-      .filter({ hasText: 'W. Tester' });
+    const option = picker.getByTestId('entity-picker-option').filter({ hasText: 'W. Tester' });
     await expect(option).toHaveCount(1, { timeout: 30_000 });
     await option.click();
     await admin.getByTestId('entity-admin-merge-confirm').click();
-    await expect(admin.getByTestId('entity-admin-message')).toContainText(
-      'Merged into W. Tester',
-      { timeout: 30_000 },
-    );
+    await expect(admin.getByTestId('entity-admin-message')).toContainText('Merged into W. Tester', {
+      timeout: 30_000,
+    });
     await page.screenshot({ path: resolve(SHOTS, '20-entity-merge.png'), fullPage: true });
 
     await page.goto(`/map/entity/${G2_B_ID}`);
     await expect(page.getByTestId('entity-name')).toHaveText('W. Tester');
-    await expect(page.getByTestId('entity-panel')).toContainText(
-      'Widget Tester was mentioned',
-      { timeout: 30_000 },
-    );
+    await expect(page.getByTestId('entity-panel')).toContainText('Widget Tester was mentioned', {
+      timeout: 30_000,
+    });
   } finally {
     await g2SeedMerge(false);
   }
@@ -846,9 +840,7 @@ test('contradictions page and entity section show the sources disagree', async (
   await expect(page.getByTestId('contradictions-page')).toBeVisible({ timeout: 60_000 });
   await expect(page.getByTestId('contradiction-row')).toHaveCount(2);
   await expect(
-    page
-      .getByTestId('contradiction-summary')
-      .filter({ hasText: seed().contradiction_summary }),
+    page.getByTestId('contradiction-summary').filter({ hasText: seed().contradiction_summary }),
   ).toBeVisible();
   await expect(page.getByText(seed().contradiction_timeline_summary)).toBeVisible();
   await page.screenshot({ path: resolve(SHOTS, '21-contradictions.png'), fullPage: true });
@@ -901,9 +893,7 @@ test('company map → function page → process → source', async ({ page, cont
   );
   await expect(process).toBeVisible();
   await expect(process.getByTestId('source-chip').first()).toBeVisible();
-  await expect(process.getByTestId('function-process-name')).toHaveText(
-    ids.licensing_process_name,
-  );
+  await expect(process.getByTestId('function-process-name')).toHaveText(ids.licensing_process_name);
   await process.getByTestId('function-process-name').click();
   await expect(page).toHaveURL(new RegExp(`/map/entity/${ids.licensing_process_id}`));
   await expect(page.getByTestId('entity-panel')).toBeVisible({ timeout: 60_000 });
@@ -925,7 +915,7 @@ test('constitution page shows draft, token counter and glossary review', async (
   const brainDir = resolve(WEB_DIR, '..', 'brain');
   const script =
     "import os, psycopg; conn = psycopg.connect(os.environ['DATABASE_URL']); " +
-    "conn.execute(\"INSERT INTO cmap.business_term (term, normalized_term, definition) " +
+    'conn.execute("INSERT INTO cmap.business_term (term, normalized_term, definition) ' +
     "VALUES ('CFA', 'cfa', 'Credit for artwork (synthetic test term).') " +
     "ON CONFLICT (normalized_term) DO UPDATE SET status = 'proposed'\"); " +
     'conn.commit(); conn.close()';
@@ -994,7 +984,9 @@ async function seedAnswerTrace(present: boolean): Promise<void> {
       `VALUES ('${TRACE_ID}', 'web', 'synthetic', 'local', ARRAY['vector','lexical_en','lexical_simple'], ` +
       `%s::jsonb, %s::jsonb, %s::jsonb, 1234, 2100) ON CONFLICT (id) DO NOTHING`
     : `DELETE FROM cmap.answer_trace WHERE id = '${TRACE_ID}'`;
-  const params = present ? `, (${JSON.stringify(kept.slice(0, -1) + ', ' + dropped.slice(1))}, ${JSON.stringify(kept)}, ${JSON.stringify(dropped)})` : '';
+  const params = present
+    ? `, (${JSON.stringify(kept.slice(0, -1) + ', ' + dropped.slice(1))}, ${JSON.stringify(kept)}, ${JSON.stringify(dropped)})`
+    : '';
   const script =
     "import os, psycopg; conn = psycopg.connect(os.environ['DATABASE_URL']); " +
     `conn.execute(${JSON.stringify(sql)}${params}); conn.commit(); conn.close()`;
@@ -1053,4 +1045,42 @@ test('admin sees the collapsed retrieval trace drawer under an answer', async ({
     await setE2eEmployeeAdmin(true);
     await seedAnswerTrace(false);
   }
+});
+
+// #768 Step 9.2: the observed-reality view. The diagram and the accessible
+// list draw the same steps; an adversarial label stays plain text.
+test('map.spec.ts: journey diagram agrees with accessible evidence list', async ({
+  page,
+  context,
+}) => {
+  await signIn(context);
+  await page.goto('/map');
+  await expect(page.getByTestId('flows-link')).toBeVisible({ timeout: 60_000 });
+  await page.goto('/map/flows');
+  await expect(page.getByTestId('flows-page')).toBeVisible({ timeout: 60_000 });
+  const slice = page.getByTestId('reality-slice').first();
+  await expect(slice.getByTestId('reality-counts')).toContainText('30 complete cases');
+  await expect(slice.getByTestId('reality-counts')).toContainText('4');
+  // 80% zoom: only the main road.
+  await expect(slice.getByTestId('journey-step')).toHaveCount(2);
+  await expect(slice.getByTestId('journey-diagram')).toBeVisible();
+  await expect(
+    slice.locator('[data-testid="journey-diagram"] [data-element-id^="Task_"]'),
+  ).toHaveCount(3);
+  // 100%: every side road, including the adversarial label as text.
+  await page.getByTestId('coverage-slider').fill('2');
+  await expect(page.getByTestId('coverage-label')).toContainText('100%');
+  await expect(slice.getByTestId('journey-step')).toHaveCount(4);
+  await expect(slice.getByText('<script>x</script> & Co').first()).toBeVisible();
+  await expect(
+    slice.locator('[data-testid="journey-diagram"] [data-element-id^="Task_"]'),
+  ).toHaveCount(4);
+  expect(await slice.locator('[data-testid="journey-diagram"] script').count()).toBe(0);
+  await expect(slice.getByTestId('rules-table')).toContainText('PO before invoice');
+  await expect(slice.getByTestId('violation-quote').first()).toContainText('Invoice SYN-9');
+  // Toggle hides the reality view.
+  await page.getByTestId('reality-toggle').uncheck();
+  await expect(page.getByTestId('reality-slice')).toHaveCount(0);
+  await page.getByTestId('reality-toggle').check();
+  await page.screenshot({ path: resolve(SHOTS, '30-flows-reality.png'), fullPage: true });
 });
