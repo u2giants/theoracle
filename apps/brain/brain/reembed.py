@@ -73,11 +73,23 @@ WHERE e.id = m.entity_id AND e.described_at_count IS NULL
 
 Cursor = dict[str, str]
 
+# #768 Step 8.1 doctor_remediate: only chunks of live sources that lost (or
+# never got) a vector. Never re-embeds the whole corpus.
+MISSING_ONLY = (
+    (
+        "chunk",
+        "SELECT c.id::text, c.text FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
+        "WHERE c.embedding IS NULL AND c.text <> '' AND s.retracted_at IS NULL "
+        "AND c.id > %s::uuid ORDER BY c.id LIMIT %s",
+    ),
+)
+
 
 def run_reembed(
     settings: Settings | None = None,
     cursor: Cursor | None = None,
     save_cursor: Any = None,
+    missing_only: bool = False,
 ) -> dict[str, int]:
     """Rewrite every embedding with the seated model; return counts and usage.
 
@@ -88,11 +100,12 @@ def run_reembed(
     usage: dict[str, int] = {}
     counts: dict[str, int] = {}
     pool = get_pool()
-    names = [table for table, _ in TABLES]
+    tables = MISSING_ONLY if missing_only else TABLES
+    names = [table for table, _ in tables]
     start_index = (
         names.index(cursor["table"]) if cursor and cursor.get("table") in names else 0
     )
-    for index, (table, select) in enumerate(TABLES):
+    for index, (table, select) in enumerate(tables):
         if index < start_index:
             continue
         after = cursor["after"] if cursor and index == start_index else NIL_ID
@@ -116,6 +129,8 @@ def run_reembed(
                 save_cursor({"table": table, "after": after})
         counts[table] = done
         logger.info("reembed: %s %d rows", table, done)
+    if missing_only:
+        return {**counts, **usage}
     with pool.connection() as conn:
         copied = conn.execute(COPY_UNDESCRIBED).rowcount
         conn.commit()
@@ -152,7 +167,9 @@ def handle_reembed(job: dict[str, Any]) -> None:
         _merge_payload(job["id"], {"cursor": next_cursor})
 
     try:
-        stats = run_reembed(settings, cursor, save)
+        stats = run_reembed(
+            settings, cursor, save, missing_only=bool(payload.get("missing_only"))
+        )
     except Exception:
         attempt = int(payload.get("attempt") or 1)
         if attempt < MAX_ATTEMPTS:

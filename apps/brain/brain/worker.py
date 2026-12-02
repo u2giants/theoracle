@@ -32,6 +32,7 @@ from brain.interview.converse import handle_interview_reply
 from brain.interview.intake import close_stale_threads
 from brain.interview.tick import handle_interview_tick, maybe_queue_interview_tick
 from brain.meetings.sweep import handle_meeting_sweep, maybe_queue_meeting_sweep
+from brain.proactive import handle_proactive_tick, maybe_queue_proactive_tick
 from brain.process_pass import handle_process_pass
 from brain.read.dates import handle_backfill_dates
 from brain.read.pipeline import handle_read_source
@@ -52,6 +53,7 @@ HANDLERS: dict[str, Handler] = {
     "classify_extract": handle_classify_extract,
     "relations": handle_relations,
     "decisions": handle_decisions,
+    "proactive_tick": handle_proactive_tick,
     "resolve": handle_resolve,
     "function_assign": handle_function_assign,
     "process_pass": handle_process_pass,
@@ -389,6 +391,10 @@ def run_worker(stop: threading.Event, lane: str = MAIN_LANE) -> None:
                 maybe_queue_glossary_drift()
             except Exception as exc:
                 logger.warning("glossary drift scheduling failed: %s", exc)
+            try:
+                maybe_queue_proactive_tick()
+            except Exception as exc:
+                logger.warning("proactive tick scheduling failed: %s", exc)
             try:
                 close_stale_threads()
             except Exception as exc:

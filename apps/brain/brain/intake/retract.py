@@ -50,7 +50,7 @@ _LATER_INVALIDATIONS: tuple[tuple[str, str], ...] = (
     (
         "cmap.proactive_run",
         "UPDATE cmap.proactive_run SET invalidated_at = now() "
-        "WHERE invalidated_at IS NULL",
+        "WHERE invalidated_at IS NULL AND source_ids && %(ids)s::uuid[]",
     ),
     (
         "cmap.process_reality_snapshot",

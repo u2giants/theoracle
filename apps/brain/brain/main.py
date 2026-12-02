@@ -20,6 +20,7 @@ from brain.api.interview import router as interview_router
 from brain.api.map import router as map_router
 from brain.api.meetings import router as meetings_router
 from brain.api.models import router as models_router
+from brain.api.proactive import router as proactive_router
 from brain.api.recommend import router as recommend_router
 from brain.api.sources import router as sources_router
 from brain.api.structured import router as structured_router
@@ -42,6 +43,7 @@ app.include_router(eval_router)
 app.include_router(functions_router)
 app.include_router(authority_router)
 app.include_router(decisions_router)
+app.include_router(proactive_router)
 app.include_router(intake_router)
 app.include_router(interview_router)
 app.include_router(models_router)
