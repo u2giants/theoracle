@@ -526,3 +526,18 @@ def test_backoff_survives_very_long_outage(
     collect.run_collect(_settings())
     st = _state(db, "email")
     assert st["failures"] == 5001 and st["backoff_until"] is not None
+
+
+def test_delta_and_backfill_run_on_their_own_lanes(db: Any) -> None:
+    """A long backfill never occupies the main lane or the delta lane."""
+    _roster(db, EMP_A, ["email"], backfilled=True)
+    _roster(db, EMP_B, ["email"], backfilled=False)
+    db.execute("TRUNCATE cmap.job")
+    db.commit()
+    collect.maybe_queue_intake_collect(_settings())
+    lanes = dict(
+        db.execute(
+            "SELECT payload->>'mode', lane FROM cmap.job WHERE kind = 'intake_collect'"
+        ).fetchall()
+    )
+    assert lanes == {"delta": "intake", "backfill": "intake_backfill"}

@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from brain.api.deps import User, require_admin
 from brain.config import get_settings
-from brain.db import get_pool
+from brain.db import INTAKE_BACKFILL_LANE, get_pool
 from brain.intake.collect import ORIGINS
 
 router = APIRouter()
@@ -151,12 +151,14 @@ def put_roster(
         ):
             backfill_queued = (
                 conn.execute(
-                    "INSERT INTO cmap.job (kind, payload) SELECT 'intake_collect', %s "
+                    "INSERT INTO cmap.job (kind, payload, lane) "
+                    "SELECT 'intake_collect', %s, %s "
                     "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'intake_collect' "
                     "AND payload->>'mode' = 'backfill' AND payload->>'employee_id' = %s "
                     "AND state IN ('queued', 'running')) RETURNING id",
                     (
                         Json({"mode": "backfill", "employee_id": employee_id}),
+                        INTAKE_BACKFILL_LANE,
                         employee_id,
                     ),
                 ).fetchone()

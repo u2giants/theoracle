@@ -35,7 +35,7 @@ import httpx
 from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
-from brain.db import get_pool
+from brain.db import INTAKE_BACKFILL_LANE, INTAKE_LANE, get_pool
 from brain.intake.retract import retract_intake_item
 
 logger = logging.getLogger(__name__)
@@ -452,14 +452,14 @@ def maybe_queue_intake_collect(settings: Settings | None = None) -> bool:
         ).fetchone()[0]
         if collectable:
             row = conn.execute(
-                "INSERT INTO cmap.job (kind, payload) "
-                "SELECT 'intake_collect', %s WHERE NOT EXISTS ("
+                "INSERT INTO cmap.job (kind, payload, lane) "
+                "SELECT 'intake_collect', %s, %s WHERE NOT EXISTS ("
                 "  SELECT 1 FROM cmap.job WHERE kind = 'intake_collect' "
                 "  AND payload->>'mode' = 'delta' "
                 "  AND (state IN ('queued', 'running') "
                 "       OR finished_at > now() - make_interval(secs => %s))"
                 ") RETURNING id",
-                (Json({"mode": "delta"}), interval),
+                (Json({"mode": "delta"}), INTAKE_LANE, interval),
             ).fetchone()
             queued = queued or row is not None
         for (emp,) in conn.execute(
@@ -472,14 +472,19 @@ def maybe_queue_intake_collect(settings: Settings | None = None) -> bool:
             "ORDER BY r.employee_id"
         ).fetchall():
             row = conn.execute(
-                "INSERT INTO cmap.job (kind, payload) "
-                "SELECT 'intake_collect', %s WHERE NOT EXISTS ("
+                "INSERT INTO cmap.job (kind, payload, lane) "
+                "SELECT 'intake_collect', %s, %s WHERE NOT EXISTS ("
                 "  SELECT 1 FROM cmap.job WHERE kind = 'intake_collect' "
                 "  AND payload->>'mode' = 'backfill' AND payload->>'employee_id' = %s "
                 "  AND (state IN ('queued', 'running') "
                 "       OR finished_at > now() - make_interval(secs => %s))"
                 ") RETURNING id",
-                (Json({"mode": "backfill", "employee_id": emp}), emp, interval),
+                (
+                    Json({"mode": "backfill", "employee_id": emp}),
+                    INTAKE_BACKFILL_LANE,
+                    emp,
+                    interval,
+                ),
             ).fetchone()
             queued = queued or row is not None
         conn.commit()

@@ -8,7 +8,7 @@ import threading
 import uvicorn
 
 from brain.config import get_settings
-from brain.db import INTERVIEW_LANE, MAIN_LANE
+from brain.db import INTAKE_BACKFILL_LANE, INTAKE_LANE, INTERVIEW_LANE, MAIN_LANE
 from brain.main import app
 from brain.migrate import migrate
 from brain.worker import run_worker
@@ -32,6 +32,13 @@ def main() -> None:
     stop = threading.Event()
     # Two workers: the main lane, and the interview fast lane that processes
     # one employee answer at a time without waiting behind rebuilds (#604).
+    # Continuous intake (#768) adds its delta and backfill lanes when enabled.
+    settings = get_settings()
+    lanes = [MAIN_LANE]
+    if settings.brain_interview_lane_enabled:
+        lanes.append(INTERVIEW_LANE)
+    if settings.brain_intake_collect_enabled:
+        lanes += [INTAKE_LANE, INTAKE_BACKFILL_LANE]
     workers = [
         threading.Thread(
             target=run_worker,
@@ -39,11 +46,7 @@ def main() -> None:
             name=f"brain-worker-{lane}",
             daemon=True,
         )
-        for lane in (
-            (MAIN_LANE, INTERVIEW_LANE)
-            if get_settings().brain_interview_lane_enabled
-            else (MAIN_LANE,)
-        )
+        for lane in lanes
     ]
     for worker in workers:
         worker.start()
