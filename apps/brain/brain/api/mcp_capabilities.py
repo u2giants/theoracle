@@ -558,6 +558,43 @@ def list_open_contradictions(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------- 10 get_process_reality_and_conformance
+
+
+def get_process_reality_and_conformance(args: dict[str, Any]) -> dict[str, Any]:
+    """Observed paths per slice with denominators; quotes resolved on read."""
+    from brain.api.process_reality import reality  # noqa: PLC0415
+
+    pct = float(args.get("coverage_pct") or 0.8)
+    data = reality(args.get("object_type"), None, min(1.0, max(0.5, pct)))
+    refs: list[tuple[str, Any, str]] = []
+    with get_pool().connection() as conn:
+        cv = constitution_version(conn)
+        for sl in data["slices"]:
+            for v in sl.get("violations", [])[:10]:
+                for ev in v.get("evidence", [])[:2]:
+                    row = conn.execute(
+                        "SELECT source_id::text FROM cmap.process_event WHERE id = %s "
+                        "AND retracted_at IS NULL",
+                        (ev["event_id"],),
+                    ).fetchone()
+                    if row:
+                        refs.append((row[0], ev["quote"], "current"))
+                ev_list = v.get("evidence", [])
+                v["evidence"] = [
+                    {"event_id": e["event_id"], "quote": untrusted(e["quote"])}
+                    for e in ev_list
+                ]
+        prov = provenance(conn, refs, cv, cap=20)
+    return {
+        "slices": data["slices"],
+        "note": "Paths and rule outcomes appear only for qualified slices "
+        "(>= 30 complete cases). Unknown counts are not violations.",
+        "constitution_version": cv,
+        "provenance": prov,
+    }
+
+
 # ---------------------------------------------------------------- registry
 
 _LIMIT = {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT}
@@ -643,4 +680,17 @@ register(Capability(
     _schema({"limit": _LIMIT}),
     list_open_contradictions,
     keywords=("contradiction", "conflict", "disagree", "inconsistent"),
+))
+register(Capability(
+    "get_process_reality_and_conformance",
+    "How work really flows: observed paths, rework and rule outcomes per object type, "
+    "with qualifying and unknown case counts.",
+    _schema({
+        "object_type": {"type": "string", "enum": ["order", "order_line", "sku", "sample",
+                                                   "task", "shipment", "other"]},
+        "coverage_pct": {"type": "number", "minimum": 0.5, "maximum": 1.0},
+    }),
+    get_process_reality_and_conformance,
+    keywords=("process", "reality", "actual", "variants", "conformance", "rework",
+              "journey", "order"),
 ))

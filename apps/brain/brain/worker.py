@@ -39,6 +39,7 @@ from brain.interview.tick import handle_interview_tick, maybe_queue_interview_ti
 from brain.learnings import handle_curate_learnings, maybe_queue_curate_learnings
 from brain.meetings.sweep import handle_meeting_sweep, maybe_queue_meeting_sweep
 from brain.proactive import handle_proactive_tick, maybe_queue_proactive_tick
+from brain.process_mining import handle_process_mining, maybe_queue_process_mining
 from brain.process_pass import handle_process_pass
 from brain.read.dates import handle_backfill_dates
 from brain.read.pipeline import handle_read_source
@@ -73,6 +74,7 @@ HANDLERS: dict[str, Handler] = {
     "reembed": handle_reembed,
     "directory_sync": handle_directory_sync,
     "order_history_sync": handle_order_history_sync,
+    "process_mining": handle_process_mining,
     "structured_backfill": handle_structured_backfill,
     "ensure_chain": handle_ensure_chain,
     "interview_reply": handle_interview_reply,
@@ -382,6 +384,10 @@ def run_worker(stop: threading.Event, lane: str = MAIN_LANE) -> None:
                 maybe_queue_order_history_sync()
             except Exception as exc:
                 logger.warning("order history sync scheduling failed: %s", exc)
+            try:
+                maybe_queue_process_mining()
+            except Exception as exc:
+                logger.warning("process mining scheduling failed: %s", exc)
             try:
                 maybe_queue_structured_backfill()
             except Exception as exc:

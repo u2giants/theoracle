@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from psycopg.types.json import Json
 
 from brain.api import mcp as mcp_mod
 from brain.config import get_settings
@@ -184,6 +185,7 @@ CAPABILITY_NAMES = {
     "search_decisions_and_precedents",
     "get_company_constitution_and_glossary",
     "list_open_contradictions",
+    "get_process_reality_and_conformance",
 }
 
 
@@ -278,6 +280,22 @@ def seed_synthetic_map(db: Any) -> dict[str, str]:
         "(%s, %s, 'true_contradiction', %s), (%s, %s, 'true_contradiction', %s)",
         (rels[0], rels[1], INJECTION, rels[0], rels[2], INJECTION),
     )
+    # Capability #10: one event quoting the live chunk, cited by a qualified
+    # snapshot's rule outcome.
+    live_sid, live_cid = sources[0]
+    event = _one(
+        db,
+        "INSERT INTO cmap.process_event (activity, occurred_at, origin, scope_key, "
+        "source_id, chunk_id, external_event_key, quote) VALUES ('Invoiced', now(), "
+        "'order_history', 'synthetic', %s, %s, 'mcp-e1', %s) RETURNING id",
+        (live_sid, live_cid, INJECTION),
+    )
+    db.execute(
+        "INSERT INTO cmap.process_reality_snapshot (object_type, qualifying_case_count, "
+        "coverage_qualified, case_count, violations) VALUES ('order', 30, true, 30, %s)",
+        (Json([{"rule": "r", "status": "violated", "object_key": "o1", "denominator": 30,
+                "evidence": [{"event_id": event, "quote": INJECTION}]}]),),
+    )
     db.commit()
     return {
         "function": fid,
@@ -358,10 +376,11 @@ def _cases(ids: dict[str, str]) -> dict[str, dict[str, Any]]:
         "search_decisions_and_precedents": {"query": "exception"},
         "get_company_constitution_and_glossary": {},
         "list_open_contradictions": {},
+        "get_process_reality_and_conformance": {"object_type": "order"},
     }
 
 
-def test_registry_holds_nine_hidden_readonly_capabilities(
+def test_registry_holds_ten_hidden_readonly_capabilities(
     client: Any, mcp_env: dict[str, str]
 ) -> None:
     assert set(mcp_mod.CAPABILITIES) == CAPABILITY_NAMES

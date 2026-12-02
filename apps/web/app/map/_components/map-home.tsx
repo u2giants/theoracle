@@ -113,6 +113,9 @@ export function MapHome({ isAdmin }: { isAdmin: boolean }) {
           <Link className="underline" href="/map/decisions" data-testid="decisions-link">
             Decisions
           </Link>
+          <Link className="underline" href="/map/flows" data-testid="flows-link">
+            How work really flows
+          </Link>
           {canCorrect && (
             <Link className="underline" href="/map/corrections" data-testid="corrections-link">
               Submit a correction

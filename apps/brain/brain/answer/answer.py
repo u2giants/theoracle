@@ -1940,6 +1940,11 @@ def _flow_items(
                 if decision:
                     line += f" decision: {decision}"
                 items.append(line)
+    # #768 Step 9.1: observed reality beside the ideal flows, only for
+    # qualified, current, non-regressed snapshots.
+    from brain.process_mining import reality_items  # noqa: PLC0415
+
+    items.extend(reality_items())
     return items
 
 

@@ -125,6 +125,8 @@ class Settings(BaseSettings):
     # #768: read-only order history from the shared company database
     # (popcre/shared-db#7378). Falls back to the directory URL (same role).
     order_history_sync_enabled: bool = False
+    # #768 Step 9.1: per-slice process reality; never global, default off.
+    brain_process_mining_enabled: bool = False
     order_history_database_url: str | None = None
     # Google Colab batch offload (plan_colab_gpu_offload.md Step 0.2).
     # Dedicated bearer token for /colab/*; never reuse brain_shared_token.

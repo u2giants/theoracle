@@ -24,6 +24,7 @@ from brain.api.meetings import router as meetings_router
 from brain.api.models import router as models_router
 from brain.api.onboarding import router as onboarding_router
 from brain.api.proactive import router as proactive_router
+from brain.api.process_reality import router as process_reality_router
 from brain.api.recommend import router as recommend_router
 from brain.api.relation_quality import router as relation_quality_router
 from brain.api.sources import router as sources_router
@@ -56,6 +57,7 @@ app.include_router(interview_router)
 app.include_router(models_router)
 app.include_router(recommend_router)
 app.include_router(relation_quality_router)
+app.include_router(process_reality_router)
 app.include_router(worker_router)
 
 
