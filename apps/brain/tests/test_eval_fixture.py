@@ -128,8 +128,8 @@ class KeywordGrader:
 
 @pytest.fixture()
 def eval_env(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("BRAIN_SCALEDOWN_ENABLED", "true")
-    monkeypatch.setenv("SCALEDOWN_API_KEY", "test-scaledown-key")
+    monkeypatch.setenv("BRAIN_DECISION_MODEL", "liquid/d1.3-ultra")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier-model")
     monkeypatch.setenv("BRAIN_CHAT_MODEL", "test/chat-model")
     monkeypatch.setenv("BRAIN_EVAL_MODEL", "test/eval-model")
@@ -241,7 +241,7 @@ def test_eval_fixture_mean_at_least_08(
     assert models["chat"] == "test/chat-model"
     assert models["eval"] == "test/eval-model"
     assert models["frontier"] == "test/frontier-model"
-    assert models["scaledown_enabled"] is True
+    assert models["decision_model"] == "liquid/d1.3-ultra"
     assert isinstance(models["extraction_models"], dict)
     assert models["extraction_models"]
 
