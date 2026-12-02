@@ -709,6 +709,68 @@ function RelationQualityTable() {
   );
 }
 
+function ApproverGuide({ waiting }: { waiting: number }) {
+  return (
+    <section
+      className="space-y-3 rounded border bg-muted/40 p-4 text-sm"
+      data-testid="approver-guide"
+    >
+      <h2 className="text-lg font-semibold">If you were asked to review questions, start here</h2>
+      <p>
+        Oracle is POP Creations&apos; internal question-and-answer assistant. Staff type a question
+        in plain English, and Oracle answers from company records (orders, emails, files and the ERP
+        and PLM systems). To check that Oracle gives the right answers, we keep a short list of test
+        questions. Each one has the facts a correct answer must contain. Oracle is tested against
+        this list again and again. Only you know your department well enough to say whether a
+        question and its facts are right.
+      </p>
+      <p className="font-medium">
+        {waiting > 0
+          ? `You have ${waiting} question${waiting === 1 ? '' : 's'} waiting for you below.`
+          : 'Nothing is waiting for you right now. Questions you approved or retired stay listed below.'}
+      </p>
+      <p className="font-medium">
+        What we need from you, for each question marked &quot;Draft&quot;:
+      </p>
+      <ol className="list-decimal space-y-1 pl-5">
+        <li>Read the question. Would someone in your department really ask this?</li>
+        <li>
+          Read the &quot;points a good answer must contain&quot;. Are they correct and complete?
+        </li>
+        <li>
+          If both are right, click <strong>Approve</strong>. Approved questions are used to test
+          Oracle.
+        </li>
+        <li>
+          If something is wrong or missing, click <strong>Edit</strong>, fix the wording or the
+          points, save, then click <strong>Approve</strong>.
+        </li>
+        <li>
+          If the question is not useful for your department, click <strong>Retire</strong>. It will
+          no longer be used.
+        </li>
+      </ol>
+      <div>
+        <p className="font-medium">Example of good answer points</p>
+        <p className="text-muted-foreground">
+          Question: &quot;Who approves a new licensed design before it goes to the factory?&quot;
+          <br />
+          Good points: &quot;The licensor must approve the artwork&quot;; &quot;Approval is tracked
+          in the PLM&quot;; &quot;The factory may not start production before approval&quot;.
+          <br />
+          Each point is one short fact that is true today. Avoid vague points like &quot;explains
+          the process&quot;.
+        </p>
+      </div>
+      <p>
+        When every question under your name says Approved or Retired, you are done. There is nothing
+        to send back. Most people finish in 10 to 15 minutes. Ignore the score tables on this page;
+        they are for the Oracle team.
+      </p>
+    </section>
+  );
+}
+
 export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
   const [questions, setQuestions] = useState<Question[]>([]);
   const [runs, setRuns] = useState<Runs | null>(null);
@@ -819,6 +881,9 @@ export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
           Back to the map
         </Link>
       </header>
+      <ApproverGuide
+        waiting={questions.filter((q) => mine.has(q.id) && !q.approved_at && !q.retired_at).length}
+      />
       <LoadState error={error} loading={loading} />
       {isAdmin && <RelationQualityTable />}
       {isAdmin && <ApproverTable onSaved={load} />}
@@ -993,6 +1058,7 @@ export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
                 />
               ) : (
                 <>
+                  <div className="mt-1 text-xs font-medium">Points a good answer must contain:</div>
                   <ul className="list-disc pl-5 text-xs">
                     {item.expected_points.map((point) => (
                       <li key={point}>{point}</li>
