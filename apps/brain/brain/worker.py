@@ -22,6 +22,7 @@ from brain.extract.structured import (
     maybe_queue_structured_backfill,
 )
 from brain.function_assign import handle_function_assign
+from brain.glossary import handle_glossary_drift, maybe_queue_glossary_drift
 from brain.graph.communities import handle_communities
 from brain.graph.project import handle_project
 from brain.intake.collect import handle_intake_collect, maybe_queue_intake_collect
@@ -69,6 +70,7 @@ HANDLERS: dict[str, Handler] = {
     "intake_collect": handle_intake_collect,
     "meeting_sweep": handle_meeting_sweep,
     "triage_correction_note": handle_triage_correction_note,
+    "glossary_drift": handle_glossary_drift,
 }
 
 # Kinds whose permanent failure must still get the employee a reply (#604).
@@ -383,6 +385,10 @@ def run_worker(stop: threading.Event, lane: str = MAIN_LANE) -> None:
                 maybe_queue_ensure_chain()
             except Exception as exc:
                 logger.warning("chain healing scheduling failed: %s", exc)
+            try:
+                maybe_queue_glossary_drift()
+            except Exception as exc:
+                logger.warning("glossary drift scheduling failed: %s", exc)
             try:
                 close_stale_threads()
             except Exception as exc:

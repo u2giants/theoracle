@@ -20,6 +20,7 @@ from typing import Any
 import psycopg
 
 from brain.config import Settings, get_settings
+from brain.constitution import framing_block
 from brain.db import get_pool
 from brain.embed import embed_texts
 from brain.graph.communities import _cosine, _fit
@@ -375,6 +376,9 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
             evidence.extend(item["quote"] for item in quotes)
             try:
                 prompt = template.replace(
+                    "{{framing}}",
+                    framing_block(str(candidate["finding"].get("text") or "")),
+                ).replace(
                     "{{context}}", _context(candidate, quotes, titles, frontier)
                 ).replace("{{existing_problems}}", _existing_block(existing_problems))
                 result = frontier.ask(prompt)
