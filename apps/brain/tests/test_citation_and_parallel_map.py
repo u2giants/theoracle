@@ -50,11 +50,10 @@ def test_trimmed_and_compressed_chunks_rejected_from_citations(
         _seed_function_chunk(db, ids["licensing"], text, f"c{index}")
         for index, text in enumerate(texts)
     ]
-    # A "compressor" that drops the last sentence of every passage it is given.
-    dropped_tail = "on page"
 
+    # A "compressor" that cuts each passage just before " and forwards".
     def lossy(passages: list[str], *_args: Any) -> str:
-        return "\n\n".join(p.rsplit(dropped_tail, 1)[0] for p in passages)
+        return "\n\n".join(p.split(" and forwards", 1)[0] for p in passages)
 
     monkeypatch.setattr(answer_mod, "COMPRESS_MIN_TOKENS", 0)
     monkeypatch.setattr(answer_mod, "_compress_passages", lossy)
@@ -63,8 +62,9 @@ def test_trimmed_and_compressed_chunks_rejected_from_citations(
     citations: list[dict[str, Any]] = []
     for chunk_id, text in zip(chunk_ids, texts, strict=True):
         citations.append({"chunk_id": chunk_id, "quote": text[:40]})
-    # Compressed away: verbatim in the stored chunk, missing from the prompt.
-    citations.append({"chunk_id": chunk_ids[0], "quote": "on page 0."})
+    # Compressed away: in every stored chunk, but cut from the prompt.
+    for chunk_id, text in zip(chunk_ids, texts, strict=True):
+        citations.append({"chunk_id": chunk_id, "quote": text[60:110]})
     fake.override = {
         "answer_md": " ".join(
             f"Claim {n} [{n}]." for n in range(1, len(citations) + 1)
@@ -74,12 +74,14 @@ def test_trimmed_and_compressed_chunks_rejected_from_citations(
     result = answer_question("How does the licensing desk record batches?", "auto", [])
     prompt = fake.prompts[-1]
     shown = {
-        cid for cid, text in zip(chunk_ids, texts, strict=True) if text[:40] in prompt
+        cid
+        for cid, text in zip(chunk_ids, texts, strict=True)
+        if text[:40] in prompt and text[60:110] not in prompt
     }
     assert shown and len(shown) < len(chunk_ids)  # the budget really trimmed
     cited = [item["chunk_id"] for item in result["citations"]]
     assert set(cited) == shown  # trimmed chunks never cited
-    assert all(item["quote"] != "on page 0." for item in result["citations"])
+    assert all(len(item["quote"]) == 40 for item in result["citations"])
     assert "(uncited)" in result["answer_md"]
 
 
