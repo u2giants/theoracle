@@ -32,3 +32,22 @@ Issue #768, plan `plan_context_layer_and_messy_stream_brain.md` Step 3.2. Counts
 
 - `scoring.effective_authority_multiplier(tier, origin, role, rules)` = tier multiplier × strongest satisfied rule (no stacking). Origin/system match `cmap.source.origin`; role matches `source_role`.
 - Projection applies rules per edge (function keys, entity types, normalised canonical names of both ends); answers apply function-scoped rules by ordering passages.
+
+## Owner rule set entered (2026-12-02 12:50 PM EST)
+
+Albert, 2026-12-02 12:30 PM EST: ERP (Coldlion) is authoritative for invoices, sales orders, purchase/production orders and shipments; DesignFlow PLM is authoritative for design and licensing "most of the time".
+
+Entered through `POST /authority-rules` as an admin user (no SQL). `GET /authority-rules` → 9 rules:
+
+| scope | key | authoritative origin | multiplier |
+|---|---|---|---|
+| concept | invoice, sales order, purchase order, production order, shipment | `order_history` (Coldlion ERP import) | 8.0 |
+| function | finance-accounting, logistics-shipping | `order_history` | 8.0 |
+| function | product-design-development, licensing | `designflow` | 3.0 |
+
+- "Most of the time" has no soft-preference field. It is expressed as a lower boost (3× instead of 8×), so strong contrary evidence can still outrank it, and each rule is editable/deactivatable on `/map/functions`.
+- Left without a rule (fit neither system): sourcing-vendor-management, sampling, production-quality, compliance-testing, it-systems, hr-administration, china-office-operations, sales-customer-accounts, executive-company-wide.
+
+## Live conflict check
+
+No conflict can show a preference yet: production has 0 sources with origin `order_history` (the ERP order import has not loaded rows yet) and 0 with origin `designflow` (no DesignFlow PLM document connector exists; current origins are email, teams_chat, clickup). The rules take effect automatically when those sources arrive. Re-check: a concept such as `sales order` with evidence from both `order_history` and `email`.
