@@ -2632,6 +2632,9 @@ def _global_answer(
         {"text": str(point.get("text") or ""), "source_ids": list(point["source_ids"])}
         for point in points
     ]
+    report_entity_ids = _valid_report_entity_ids(reports)
+    with get_pool().connection() as conn:
+        disagreements = disagreement_lines(conn, report_entity_ids)
     ceiling = settings.brain_answer_context_tokens
     rendered, context_tokens, kept = _assemble_context(
         [
@@ -2644,6 +2647,11 @@ def _global_answer(
                 "points",
                 point_items,
                 lambda items: ("MAPPED POINTS:\n" + "\n".join(items)) if items else "",
+            ),
+            (
+                "disagreements",
+                [f"- {line}" for line in disagreements],
+                lambda items: ("SOURCES DISAGREE:\n" + "\n".join(items)) if items else "",
             ),
         ],
         ceiling,
@@ -2660,13 +2668,6 @@ def _global_answer(
         if index in points_kept and item is not None
     ]
     context = "\n\n".join(text for text in rendered.values() if text)
-    report_entity_ids = _valid_report_entity_ids(reports)
-    with get_pool().connection() as conn:
-        disagreements = disagreement_lines(conn, report_entity_ids)
-    if disagreements:
-        context += "\n\nSOURCES DISAGREE:\n" + "\n".join(
-            f"- {line}" for line in disagreements
-        )
     template = GLOBAL_PROMPT_PATH.read_text(encoding="utf-8")
     prompt = (
         (lens_block(_LENS.get()) + template)
