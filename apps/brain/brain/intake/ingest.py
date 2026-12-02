@@ -138,6 +138,8 @@ def _items(conn: Any, origin: str, key: str) -> list[dict[str, Any]]:
         "SELECT author_ref, sent_at, body_text, raw, drop_reason, collected_at "
         "FROM cmap.intake_item WHERE origin = %s AND thread_key = %s "
         "AND (drop_reason IS NULL OR drop_reason = 'secret') "
+        # #768 1.2: a retracted message never re-enters a re-assembled thread.
+        "AND retracted_at IS NULL "
         "ORDER BY sent_at NULLS LAST, id",
         (origin, key),
     ).fetchall()
@@ -164,7 +166,7 @@ def ingest_thread(
 ) -> tuple[str, int]:
     """Store one thread as a source. Returns (outcome, estimated passages).
 
-    outcome: 'created', 'versioned', 'unchanged', 'empty' or 'capped'.
+    outcome: 'created', 'versioned', 'unchanged', 'empty', 'retracted' or 'capped'.
     """
     rows = _items(conn, origin, key)
     if not any(r["drop_reason"] is None for r in rows):
@@ -174,12 +176,15 @@ def ingest_thread(
     sha = hashlib.sha256(data).hexdigest()
     ingest_tier, map_eligible = _source_routing_for_tier(tier)
     existing = conn.execute(
-        "SELECT id::text, ingest_tier, map_eligible, read_state "
-        "FROM cmap.source WHERE sha256 = %s",
+        "SELECT id::text, ingest_tier, map_eligible, read_state, "
+        "retracted_at IS NOT NULL FROM cmap.source WHERE sha256 = %s",
         (sha,),
     ).fetchone()
+    if existing is not None and existing[4]:
+        # #768 1.2: hash-based reuse never restores a retracted source.
+        return "retracted", 0
     if existing is not None:
-        existing_id, existing_tier, existing_map, existing_read_state = existing
+        existing_id, existing_tier, existing_map, existing_read_state, _ = existing
         promoting_to_full = (
             (existing_tier != "full" or not existing_map)
             and ingest_tier == "full"

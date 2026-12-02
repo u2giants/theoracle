@@ -23,6 +23,7 @@ from brain.extract.structured import (
 from brain.function_assign import handle_function_assign
 from brain.graph.communities import handle_communities
 from brain.graph.project import handle_project
+from brain.intake.collect import handle_intake_collect, maybe_queue_intake_collect
 from brain.intake.ingest import handle_intake_ingest, maybe_queue_intake
 from brain.interview import conversation as conversation_mod
 from brain.interview.converse import handle_interview_reply
@@ -63,6 +64,7 @@ HANDLERS: dict[str, Handler] = {
     "ensure_chain": handle_ensure_chain,
     "interview_reply": handle_interview_reply,
     "intake_ingest": handle_intake_ingest,
+    "intake_collect": handle_intake_collect,
     "meeting_sweep": handle_meeting_sweep,
     "triage_correction_note": handle_triage_correction_note,
 }
@@ -200,6 +202,14 @@ def run_handler(job: dict[str, Any]) -> None:
 
 MAX_ATTEMPTS = 3
 RETRY_BASE_SECONDS = 300.0
+# Hard ceiling on any retry hold (#768 Step 1.2): no later change to
+# MAX_ATTEMPTS or the base can create a wait over 30 minutes.
+RETRY_MAX_SECONDS = 1800.0
+
+
+def retry_delay_seconds(attempts: int) -> float:
+    """Backoff before the next try: 5 min x 4^(attempts-1), never over 30 min."""
+    return min(RETRY_BASE_SECONDS * 4 ** (max(attempts, 1) - 1), RETRY_MAX_SECONDS)
 
 
 def finish_job(job_id: Any, error: str | None) -> str:
@@ -224,7 +234,7 @@ def finish_job(job_id: Any, error: str | None) -> str:
             "UPDATE cmap.job SET "
             "state = CASE WHEN attempts < %s THEN 'queued' ELSE 'failed' END, "
             "run_after = CASE WHEN attempts < %s "
-            "  THEN now() + make_interval(secs => %s * power(4, GREATEST(attempts, 1) - 1)) "
+            "  THEN now() + make_interval(secs => LEAST(%s * power(4, GREATEST(attempts, 1) - 1), %s)) "
             "  ELSE run_after END, "
             "started_at = CASE WHEN attempts < %s THEN NULL ELSE started_at END, "
             "finished_at = CASE WHEN attempts < %s THEN NULL ELSE now() END, "
@@ -233,6 +243,7 @@ def finish_job(job_id: Any, error: str | None) -> str:
                 MAX_ATTEMPTS,
                 MAX_ATTEMPTS,
                 RETRY_BASE_SECONDS,
+                RETRY_MAX_SECONDS,
                 MAX_ATTEMPTS,
                 MAX_ATTEMPTS,
                 error,
@@ -358,6 +369,10 @@ def run_worker(stop: threading.Event, lane: str = MAIN_LANE) -> None:
                 maybe_queue_intake()
             except Exception as exc:
                 logger.warning("message intake scheduling failed: %s", exc)
+            try:
+                maybe_queue_intake_collect()
+            except Exception as exc:
+                logger.warning("intake collection scheduling failed: %s", exc)
             try:
                 maybe_queue_meeting_sweep()
             except Exception as exc:

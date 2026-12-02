@@ -1,0 +1,481 @@
+"""Continuous incremental message collection: the ``intake_collect`` job (#768 Step 1.2).
+
+Collects ClickUp, Teams chat and Exchange mail for every active
+``cmap.intake_roster`` employee, one ``(origin, employee_id)`` partition at a
+time, with its own watermark in ``cmap.connector_state.cursor``:
+
+* ``since = max(partition_watermark - 15 min, now - backfill_days)``; a
+  partition's watermark advances only when that partition succeeded
+  completely, and ``watermark_at`` is the oldest partition watermark, so a
+  failed partition never lets the shared origin watermark move past it.
+* Per-origin error state: 401/403 -> ``auth_expired`` (no retry until Resume),
+  429 -> ``rate_limited`` and other failures -> ``degraded``, each with a
+  backoff of ``min(30 min, 5 min x 2^failures)``. A paused, expired or
+  backing-off origin is skipped and reported; every healthy origin still
+  collects in the same job.
+* ``mode="backfill"`` jobs (one employee, ``backfill_days``) are queued and
+  run separately, so onboarding never blocks the delta cadence.
+* Deletions: Teams ``deletedDateTime`` and mail moved to Deleted Items/Junk
+  retract that one item; ClickUp tasks missing after a clean full pass are
+  probed and retracted only on 404 or ``archived``. Older stream history
+  below a watermark is never tombstoned.
+
+Logs and job results carry counts only: no names, addresses or message text.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import httpx
+from psycopg.types.json import Json
+
+from brain.config import Settings, get_settings
+from brain.db import get_pool
+from brain.intake.retract import retract_intake_item
+
+logger = logging.getLogger(__name__)
+
+ORIGINS = ("clickup", "teams_chat", "email")
+CLOCK_SKEW_OVERLAP = timedelta(minutes=15)
+MAX_BACKOFF_SECONDS = 1800  # the 30-minute rule: no hold may exceed this
+BASE_BACKOFF_SECONDS = 300
+MAX_INTERVAL_SECONDS = 1800
+CLICKUP_PROBE_LIMIT = 25
+
+
+@dataclass
+class Person:
+    employee_id: str
+    email: str | None
+    display_name: str
+    origins: list[str]
+    backfill_days: int
+    backfill_done_at: datetime | None
+
+
+@dataclass
+class PartitionResult:
+    threads_written: int = 0
+    deleted: list[str] = field(default_factory=list)  # external ids to retract
+    seen: set[str] = field(default_factory=set)  # ClickUp task ids in the pass
+
+
+Fetcher = Callable[[Any, Person, datetime], PartitionResult]
+
+
+def backoff_seconds(failures: int) -> int:
+    """``min(30 min, 5 min x 2^failures)`` for the failure count before this one."""
+    return int(min(MAX_BACKOFF_SECONDS, BASE_BACKOFF_SECONDS * 2 ** max(failures, 0)))
+
+
+def classify_error(exc: BaseException) -> tuple[str, str]:
+    """(status, short error) for one partition failure; never echoes URLs or addresses."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        if code in (401, 403):
+            return "auth_expired", f"HTTP {code}"
+        if code == 429:
+            return "rate_limited", "HTTP 429"
+        return "degraded", f"HTTP {code}"
+    if isinstance(exc, httpx.TimeoutException):
+        return "degraded", "timeout"
+    return "degraded", type(exc).__name__
+
+
+# --- real fetchers (tests replace FETCHERS / PROBES) -------------------------
+
+
+def _people(person: Person) -> list[tuple[str, str]]:
+    if not person.email:
+        raise ValueError("roster employee has no email")
+    return [(person.email, person.display_name)]
+
+
+def _fetch_clickup(conn: Any, person: Person, since: datetime) -> PartitionResult:
+    from brain.intake import clickup
+
+    settings = get_settings()
+    if not settings.clickup_api_token:
+        raise RuntimeError("CLICKUP_API_TOKEN is not set")
+    out = PartitionResult()
+    with httpx.Client(
+        headers={"Authorization": settings.clickup_api_token}, timeout=60
+    ) as c:
+        for task, items in clickup.collect(c, _people(person), since):
+            clickup.store_task(conn, task, items)
+            out.seen.add(str(task["id"]))
+            out.threads_written += 1
+    return out
+
+
+def _fetch_teams(conn: Any, person: Person, since: datetime) -> PartitionResult:
+    from brain.graph_ms import graph_token
+    from brain.intake import graph_chats
+
+    stats = graph_chats.Stats()
+    with httpx.Client(
+        headers={"Authorization": f"Bearer {graph_token()}"}, timeout=60
+    ) as client:
+        threads = graph_chats.collect(client, _people(person), since, stats)
+    graph_chats.store(conn, threads)
+    return PartitionResult(threads_written=len(threads), deleted=list(stats.deleted))
+
+
+def _fetch_mail(conn: Any, person: Person, since: datetime) -> PartitionResult:
+    from brain.graph_ms import graph_token
+    from brain.intake import graph_mail
+
+    stats = graph_mail.Stats()
+    with httpx.Client(
+        headers={"Authorization": f"Bearer {graph_token()}", **graph_mail.TEXT_BODY},
+        timeout=60,
+    ) as client:
+        threads = graph_mail.collect(client, _people(person), since, stats)
+    graph_mail.store(conn, threads)
+    return PartitionResult(threads_written=len(threads), deleted=list(stats.deleted))
+
+
+def _probe_clickup_task(task_id: str) -> bool:
+    """True only when ClickUp says the task is gone (404) or archived."""
+    from brain.intake.sizing import CLICKUP
+
+    settings = get_settings()
+    with httpx.Client(
+        headers={"Authorization": settings.clickup_api_token or ""}, timeout=30
+    ) as c:
+        r = c.get(f"{CLICKUP}/task/{task_id}")
+    if r.status_code == 404:
+        return True
+    r.raise_for_status()
+    return bool(r.json().get("archived"))
+
+
+FETCHERS: dict[str, Fetcher] = {
+    "clickup": _fetch_clickup,
+    "teams_chat": _fetch_teams,
+    "email": _fetch_mail,
+}
+PROBES: dict[str, Callable[[str], bool]] = {"clickup": _probe_clickup_task}
+
+
+# --- roster -------------------------------------------------------------------
+
+
+def seed_roster_if_empty(conn: Any, settings: Settings) -> int:
+    """Seed ``cmap.intake_roster`` from BRAIN_INTAKE_INITIAL_ROSTER only while it is empty."""
+    raw = (settings.brain_intake_initial_roster or "").strip()
+    if not raw:
+        return 0
+    if conn.execute("SELECT EXISTS (SELECT 1 FROM cmap.intake_roster)").fetchone()[0]:
+        return 0
+    wanted = [w.strip().lower() for w in raw.split(",") if w.strip()]
+    rows = conn.execute(
+        "INSERT INTO cmap.intake_roster (employee_id, email, display_name) "
+        "SELECT e.id, e.email, COALESCE(e.name, '') FROM public.employees e "
+        "WHERE lower(e.email) = ANY(%s) OR e.id::text = ANY(%s) "
+        "ON CONFLICT (employee_id) DO NOTHING RETURNING employee_id",
+        (wanted, wanted),
+    ).fetchall()
+    conn.commit()
+    return len(rows)
+
+
+def _roster(conn: Any, employee_id: str | None = None) -> list[Person]:
+    rows = conn.execute(
+        "SELECT employee_id::text, email, display_name, origins, backfill_days, "
+        "backfill_done_at FROM cmap.intake_roster WHERE active "
+        + ("AND employee_id = %s " if employee_id else "")
+        + "ORDER BY employee_id",
+        (employee_id,) if employee_id else (),
+    ).fetchall()
+    return [Person(*r) for r in rows]
+
+
+def _collectable(state: dict[str, Any], now: datetime) -> str | None:
+    """None when the origin may collect now, else the reason it is skipped."""
+    if state["status"] in ("paused", "auth_expired"):
+        return state["status"]
+    if state["backoff_until"] is not None and state["backoff_until"] > now:
+        return "backoff"
+    return None
+
+
+def _states(conn: Any) -> dict[str, dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT origin, status, cursor, consecutive_failures, backoff_until "
+        "FROM cmap.connector_state"
+    ).fetchall()
+    return {
+        r[0]: {
+            "status": r[1],
+            "cursor": dict(r[2] or {}),
+            "failures": r[3],
+            "backoff_until": r[4],
+        }
+        for r in rows
+    }
+
+
+def _iso(ts: datetime) -> str:
+    return ts.astimezone(UTC).isoformat()
+
+
+def _parse(ts: str) -> datetime:
+    return datetime.fromisoformat(ts)
+
+
+def _advance_partition(conn: Any, origin: str, employee_id: str, ts: datetime) -> None:
+    """Move one partition's watermark forward (never backward), then commit."""
+    conn.execute(
+        "UPDATE cmap.connector_state SET cursor = cursor || jsonb_build_object("
+        "  %(k)s::text, CASE WHEN cursor->>%(k)s IS NULL "
+        "    OR (cursor->>%(k)s)::timestamptz < %(ts)s::timestamptz "
+        "  THEN %(ts)s::text ELSE cursor->>%(k)s END), updated_at = now() "
+        "WHERE origin = %(o)s",
+        {"k": employee_id, "ts": _iso(ts), "o": origin},
+    )
+    conn.commit()
+
+
+def _record_failure(conn: Any, origin: str, status: str, error: str) -> None:
+    conn.execute(
+        "UPDATE cmap.connector_state SET status = %(s)s, "
+        "last_error = %(e)s, last_error_at = now(), "
+        "backoff_until = CASE WHEN %(s)s = 'auth_expired' THEN NULL "
+        "  ELSE now() + make_interval(secs => LEAST(%(max)s, "
+        "    %(base)s * power(2, consecutive_failures))) END, "
+        "consecutive_failures = consecutive_failures + 1, updated_at = now() "
+        "WHERE origin = %(o)s AND status <> 'paused'",
+        {
+            "s": status,
+            "e": error,
+            "o": origin,
+            "max": MAX_BACKOFF_SECONDS,
+            "base": BASE_BACKOFF_SECONDS,
+        },
+    )
+    conn.commit()
+
+
+def _record_success(conn: Any, origin: str) -> None:
+    conn.execute(
+        "UPDATE cmap.connector_state SET status = 'healthy', last_success_at = now(), "
+        "consecutive_failures = 0, last_error = NULL, backoff_until = NULL, "
+        "updated_at = now() WHERE origin = %s AND status <> 'paused'",
+        (origin,),
+    )
+    conn.commit()
+
+
+def _refresh_watermark(conn: Any, origin: str) -> None:
+    """watermark_at = the OLDEST active partition watermark (a failed one holds it back)."""
+    conn.execute(
+        "UPDATE cmap.connector_state cs SET watermark_at = ("
+        "  SELECT min((cs.cursor->>r.employee_id::text)::timestamptz) "
+        "  FROM cmap.intake_roster r WHERE r.active AND cs.origin = ANY(r.origins) "
+        "  AND cs.cursor ? r.employee_id::text"
+        ") WHERE cs.origin = %s",
+        (origin,),
+    )
+    conn.commit()
+
+
+def _clickup_tombstones(conn: Any, seen: set[str], report: dict[str, Any]) -> None:
+    """After a clean full ClickUp pass, retract known tasks ClickUp says are gone."""
+    rows = conn.execute(
+        "SELECT DISTINCT thread_key FROM cmap.intake_item "
+        "WHERE origin = 'clickup' AND retracted_at IS NULL "
+        "AND NOT (thread_key = ANY(%s)) ORDER BY thread_key",
+        (list(seen),),
+    ).fetchall()
+    candidates = [r[0] for r in rows]
+    if len(candidates) > CLICKUP_PROBE_LIMIT:
+        import random
+
+        candidates = random.sample(candidates, CLICKUP_PROBE_LIMIT)
+    for task_id in candidates:
+        try:
+            gone = PROBES["clickup"](task_id)
+        except Exception as exc:  # noqa: BLE001 - a failed probe never deletes
+            logger.warning("clickup probe stopped: %s", classify_error(exc)[1])
+            return
+        if not gone:
+            continue
+        items = conn.execute(
+            "SELECT external_id FROM cmap.intake_item WHERE origin = 'clickup' "
+            "AND thread_key = %s AND retracted_at IS NULL",
+            (task_id,),
+        ).fetchall()
+        for (ext,) in items:
+            if retract_intake_item(conn, "clickup", ext):
+                report["retracted"] += 1
+        conn.commit()
+
+
+def run_collect(
+    settings: Settings, mode: str = "delta", employee_id: str | None = None
+) -> dict[str, Any]:
+    """Collect every collectable partition once; returns a counts-only report."""
+    if mode not in ("delta", "backfill"):
+        raise ValueError("mode must be 'delta' or 'backfill'")
+    if mode == "backfill" and not employee_id:
+        raise ValueError("a backfill needs an employee_id")
+    report: dict[str, Any] = {
+        "mode": mode,
+        "partitions_ok": 0,
+        "partitions_failed": 0,
+        "awaiting_backfill": 0,
+        "skipped_origins": {},
+        "threads_written": 0,
+        "retracted": 0,
+    }
+    with get_pool(settings).connection() as conn:
+        seed_roster_if_empty(conn, settings)
+        roster = _roster(conn, employee_id if mode == "backfill" else None)
+        states = _states(conn)
+        now = datetime.now(UTC)
+        backfill_complete = bool(roster)
+        for origin in ORIGINS:
+            state = states.get(origin)
+            people = [p for p in roster if origin in (p.origins or [])]
+            if state is None or not people:
+                continue
+            reason = _collectable(state, now)
+            if reason is not None:
+                report["skipped_origins"][origin] = reason
+                backfill_complete = False
+                continue
+            ok = 0
+            failed = 0
+            full_pass = True
+            seen: set[str] = set()
+            for person in people:
+                floor = now - timedelta(days=person.backfill_days)
+                wm_raw = state["cursor"].get(person.employee_id)
+                if mode == "backfill":
+                    since = floor
+                elif wm_raw is None:
+                    # Never collected: the dedicated backfill job owns this partition.
+                    report["awaiting_backfill"] += 1
+                    full_pass = False
+                    continue
+                else:
+                    since = max(_parse(wm_raw) - CLOCK_SKEW_OVERLAP, floor)
+                try:
+                    res = FETCHERS[origin](conn, person, since)
+                    conn.commit()
+                except Exception as exc:  # noqa: BLE001 - one partition never stops others
+                    conn.rollback()
+                    status, error = classify_error(exc)
+                    logger.warning(
+                        "intake_collect %s partition failed: %s", origin, error
+                    )
+                    _record_failure(conn, origin, status, error)
+                    failed += 1
+                    full_pass = False
+                    if status in ("auth_expired", "rate_limited"):
+                        break  # the whole origin is unavailable; others still run
+                    continue
+                for ext in res.deleted:
+                    if retract_intake_item(conn, origin, ext):
+                        report["retracted"] += 1
+                conn.commit()
+                seen |= res.seen
+                report["threads_written"] += res.threads_written
+                _advance_partition(conn, origin, person.employee_id, now)
+                ok += 1
+            report["partitions_ok"] += ok
+            report["partitions_failed"] += failed
+            if failed:
+                backfill_complete = False
+            elif ok:
+                _record_success(conn, origin)
+                if origin == "clickup" and mode == "delta" and full_pass:
+                    _clickup_tombstones(conn, seen, report)
+            _refresh_watermark(conn, origin)
+        if mode == "backfill" and backfill_complete:
+            conn.execute(
+                "UPDATE cmap.intake_roster SET backfill_done_at = now(), updated_at = now() "
+                "WHERE employee_id = %s",
+                (employee_id,),
+            )
+            conn.commit()
+        if (
+            mode == "delta"
+            and report["threads_written"] >= 1
+            and settings.brain_intake_enabled
+            and settings.brain_intake_max_usd
+        ):
+            conn.execute(
+                "INSERT INTO cmap.job (kind, payload) SELECT 'intake_ingest', '{}'::jsonb "
+                "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'intake_ingest' "
+                "AND state = 'queued' AND payload = '{}'::jsonb)"
+            )
+            conn.commit()
+    return report
+
+
+def handle_intake_collect(job: dict[str, Any]) -> None:
+    payload = job.get("payload") or {}
+    report = run_collect(
+        get_settings(), payload.get("mode") or "delta", payload.get("employee_id")
+    )
+    logger.info("intake_collect: %s", report)
+
+
+def maybe_queue_intake_collect(settings: Settings | None = None) -> bool:
+    """Queue the delta job on its cadence and one backfill per newly enabled employee.
+
+    No-op unless BRAIN_INTAKE_COLLECT_ENABLED and BRAIN_INTAKE_MAX_USD > 0.
+    Delta and backfill jobs have independent existence checks, so neither
+    ever waits on the other. Returns True when anything was queued.
+    """
+    cfg = settings if settings is not None else get_settings()
+    if not cfg.brain_intake_collect_enabled or not (cfg.brain_intake_max_usd or 0) > 0:
+        return False
+    interval = max(
+        60, min(int(cfg.brain_intake_collect_interval_seconds), MAX_INTERVAL_SECONDS)
+    )
+    queued = False
+    with get_pool(cfg).connection() as conn:
+        seed_roster_if_empty(conn, cfg)
+        collectable = conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM cmap.connector_state cs "
+            "JOIN cmap.intake_roster r ON r.active AND cs.origin = ANY(r.origins) "
+            "WHERE cs.status NOT IN ('paused', 'auth_expired') "
+            "AND (cs.backoff_until IS NULL OR cs.backoff_until <= now()))"
+        ).fetchone()[0]
+        if collectable:
+            row = conn.execute(
+                "INSERT INTO cmap.job (kind, payload) "
+                "SELECT 'intake_collect', %s WHERE NOT EXISTS ("
+                "  SELECT 1 FROM cmap.job WHERE kind = 'intake_collect' "
+                "  AND payload->>'mode' = 'delta' "
+                "  AND (state IN ('queued', 'running') "
+                "       OR finished_at > now() - make_interval(secs => %s))"
+                ") RETURNING id",
+                (Json({"mode": "delta"}), interval),
+            ).fetchone()
+            queued = queued or row is not None
+        for (emp,) in conn.execute(
+            "SELECT employee_id::text FROM cmap.intake_roster "
+            "WHERE active AND backfill_done_at IS NULL ORDER BY employee_id"
+        ).fetchall():
+            row = conn.execute(
+                "INSERT INTO cmap.job (kind, payload) "
+                "SELECT 'intake_collect', %s WHERE NOT EXISTS ("
+                "  SELECT 1 FROM cmap.job WHERE kind = 'intake_collect' "
+                "  AND payload->>'mode' = 'backfill' AND payload->>'employee_id' = %s "
+                "  AND (state IN ('queued', 'running') "
+                "       OR finished_at > now() - make_interval(secs => %s))"
+                ") RETURNING id",
+                (Json({"mode": "backfill", "employee_id": emp}), emp, interval),
+            ).fetchone()
+            queued = queued or row is not None
+        conn.commit()
+    return queued

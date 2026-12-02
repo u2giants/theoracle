@@ -33,6 +33,7 @@ from brain import versions as versions_mod
 from brain.api.deps import User, admin_or_service, current_user, require_admin
 from brain.config import get_settings
 from brain.db import enqueue_job, get_pool, lock_entity_writes
+from brain.intake.retract import retract_or_delete_source_data
 from brain.read.cleanup import drop_orphaned, touched_entities
 from brain.read.dates import (
     DATE_ORIGINS,
@@ -623,16 +624,18 @@ def delete_source(
         touched = touched_entities(conn, str(source_id))
         if touched:
             lock_entity_writes(conn)  # before the deletes: no deadlock with resolve
-        conn.execute("DELETE FROM cmap.source WHERE id = %s", (str(source_id),))
+        # #768 1.2: the shared commit-time forgetting helper invalidates derived
+        # artifacts, deletes the row and queues the rebuild in ONE transaction.
+        retract_or_delete_source_data(conn, [str(source_id)], hard_delete=True)
         # Scoped to this source's entities on purpose: mention-less orphans from
         # earlier deletions stay until the owner's keep-vs-hide decision (#255).
         drop_orphaned(conn, touched)
         conn.commit()
+    # Storage objects go only after the commit that invalidated everything.
     try:
         storage_mod.get_storage().delete(storage_path)
     except storage_mod.StorageError:
         pass
-    enqueue_job("project", {"removed_source_id": str(source_id)})
     return {"id": str(source_id), "deleted": True}
 
 
