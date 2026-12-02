@@ -627,6 +627,7 @@ def seed_contradictions(db: Any) -> dict[str, Any]:
     }
 
 
+PROACTIVE_SUMMARY = "- 1 active decision relies on a policy that has since changed"
 DECISION_TITLE = "Late sample accepted for the spring reset"
 DECISION_QUOTE = "we will accept the late sample for the spring reset this one time"
 
@@ -655,8 +656,17 @@ def seed_decisions(db: Any) -> dict[str, Any]:
         "%s, %s, %s, 0.9, '2026-03-10', 'date_only', %s)",
         (DECISION_TITLE, source, chunk, DECISION_QUOTE, old_policy),
     )
+    db.execute(
+        "INSERT INTO cmap.proactive_run (job_key, status, summary_md, findings) "
+        "VALUES ('daily_stream_anomalies', 'done', %s, '[{\"type\": \"stale_precedents\"}]')",
+        (PROACTIVE_SUMMARY,),
+    )
     db.commit()
-    return {"decision_title": DECISION_TITLE, "decision_quote": DECISION_QUOTE}
+    return {
+        "decision_title": DECISION_TITLE,
+        "decision_quote": DECISION_QUOTE,
+        "proactive_summary": PROACTIVE_SUMMARY,
+    }
 
 
 REC_LICENSING = "Licensor sign-off stalls artwork release."
@@ -684,7 +694,7 @@ def _reset(db: Any) -> None:
     db.execute(
         "TRUNCATE cmap.source, cmap.job, cmap.entity, cmap.community, "
         "cmap.graph_version, cmap.eval_question, cmap.eval_run, cmap.translation, "
-        "cmap.review_flag CASCADE"
+        "cmap.review_flag, cmap.proactive_run CASCADE"
     )
     db.commit()
 

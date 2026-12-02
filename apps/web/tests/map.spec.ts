@@ -27,6 +27,7 @@ type Seed = {
   contradiction_summary: string;
   decision_title: string;
   decision_quote: string;
+  proactive_summary: string;
   contradiction_timeline_summary: string;
   contradiction_entity_id: string;
 };
@@ -793,6 +794,16 @@ test('entity page admin merge flow merges one entity into another', async ({
   } finally {
     await g2SeedMerge(false);
   }
+});
+
+// #768 Step 8.1: the admin feed card on /map/sources shows proactive runs.
+test('sources page shows the admin feed card', async ({ page, context }) => {
+  await signIn(context);
+  await page.goto('/map/sources');
+  const feed = page.getByTestId('proactive-feed');
+  await expect(feed).toBeVisible({ timeout: 60_000 });
+  await expect(feed.getByText(seed().proactive_summary)).toBeVisible();
+  await feed.screenshot({ path: resolve(SHOTS, '23-admin-feed.png') });
 });
 
 // #768 Step 4.2: the decisions page lists the seeded exception with its quote,
