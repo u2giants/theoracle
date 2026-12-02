@@ -61,6 +61,7 @@ from typing import Any
 import httpx
 
 from brain.answer.impact import scenario_subject, trace_impact
+from brain.authority import load_active_rules, rules_for
 from brain.config import Settings, get_settings
 from brain.contradictions import disagreement_lines
 from brain.corrections import (
@@ -85,7 +86,7 @@ from brain.graph.communities import EDGE_KIND_WEIGHTS, _tokens, edge_rank
 from brain.graph.project import connect as connect_graph
 from brain.graph.version import current_graph_version
 from brain.llm import post_chat_with_rescue
-from brain.scoring import format_source_tag
+from brain.scoring import effective_authority_multiplier, format_source_tag
 from brain.seats import stage_model
 from brain.text_util import fold_key, sentence_slices
 from brain.versions import superseded_source_ids
@@ -1227,7 +1228,7 @@ def _select_chunks(
             (
                 "SELECT c.id::text, c.source_id::text, s.title, c.locator, c.text, "
                 f"{superseded_sql} AS is_superseded, "
-                "s.source_role, s.authority_tier, s.effective_date "
+                "s.source_role, s.authority_tier, s.effective_date, s.origin "
                 "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
                 "WHERE c.embedding IS NOT NULL AND s.retracted_at IS NULL "
                 "AND s.authority_tier = 'authoritative'"
@@ -1249,7 +1250,7 @@ def _select_chunks(
                 (
                     "SELECT c.id::text, c.source_id::text, s.title, c.locator, c.text, "
                     f"{superseded_sql} AS is_superseded, "
-                    "s.source_role, s.authority_tier, s.effective_date "
+                    "s.source_role, s.authority_tier, s.effective_date, s.origin "
                     "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
                     "WHERE c.embedding IS NOT NULL AND s.retracted_at IS NULL "
                     "AND c.source_id = ANY(%s::uuid[])"
@@ -1271,7 +1272,7 @@ def _select_chunks(
             (
                 "SELECT c.id::text, c.source_id::text, s.title, c.locator, c.text, "
                 f"{superseded_sql} AS is_superseded, "
-                "s.source_role, s.authority_tier, s.effective_date "
+                "s.source_role, s.authority_tier, s.effective_date, s.origin "
                 "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
                 "WHERE c.embedding IS NOT NULL AND s.retracted_at IS NULL"
                 + history_filter
@@ -1304,9 +1305,46 @@ def _select_chunks(
                         "source_role": str(row[6]) if row[6] else "observed_practice",
                         "authority_tier": str(row[7]) if row[7] else "standard",
                         "effective_date": row[8],
+                        "origin": row[9],
                     }
                 )
+        rules = load_active_rules(conn)
+        if rules and function_ids:
+            keys = {
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT key FROM cmap.function WHERE id = ANY(%s::uuid[])",
+                    (function_ids,),
+                ).fetchall()
+            }
+            selected = order_by_authority_rules(
+                selected, rules_for(rules, function_keys=keys)
+            )
     return selected
+
+
+def order_by_authority_rules(
+    chunks: list[dict[str, Any]], matching_rules: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Designated system-of-record passages first (#768 Step 3.2).
+
+    The answer context keeps passages in order until its budget runs out, so
+    ordering is how an authority rule's multiplier reaches the answer. The
+    sort is stable: chunks with the same multiplier keep similarity order.
+    """
+    if not matching_rules:
+        return chunks
+    return sorted(
+        chunks,
+        key=lambda chunk: (
+            -effective_authority_multiplier(
+                chunk.get("authority_tier"),
+                chunk.get("origin"),
+                chunk.get("source_role"),
+                matching_rules,
+            )
+        ),
+    )
 
 
 def _quotes_for(chunks: list[dict[str, Any]]) -> list[dict[str, str]]:
@@ -1358,26 +1396,45 @@ def _compress_passages(
     return "\n\n".join(texts)
 
 
-def _flow_items(function_ids: list[str] | None) -> list[str]:
-    """Ordered process flows (E2) in scope, one line per flow and step."""
+_FLOW_LIFECYCLE_LABELS = {
+    "deprecated": "[DEPRECATED FLOW] ",
+    "superseded": "[SUPERSEDED FLOW] ",
+}
+
+
+def _flow_items(
+    function_ids: list[str] | None, include_history: bool = False
+) -> list[str]:
+    """Ordered process flows (E2) in scope, one line per flow and step.
+
+    #768 Step 3.2: deprecated and superseded flows are left out of current
+    answers; a history question keeps them, labelled.
+    """
+    lifecycle = (
+        ""
+        if include_history
+        else " AND lifecycle_state NOT IN ('deprecated', 'superseded')"
+    )
     with get_pool().connection() as conn:
         if function_ids is None:
             flows = conn.execute(
-                "SELECT id::text, title, trigger, outcome FROM cmap.process_flow "
-                "ORDER BY title"
+                "SELECT id::text, title, trigger, outcome, lifecycle_state "
+                "FROM cmap.process_flow WHERE true" + lifecycle + " ORDER BY title"
             ).fetchall()
         elif function_ids:
             flows = conn.execute(
-                "SELECT id::text, title, trigger, outcome FROM cmap.process_flow "
-                "WHERE function_id = ANY(%s::uuid[]) ORDER BY title",
+                "SELECT id::text, title, trigger, outcome, lifecycle_state "
+                "FROM cmap.process_flow "
+                "WHERE function_id = ANY(%s::uuid[])" + lifecycle + " ORDER BY title",
                 (function_ids,),
             ).fetchall()
         else:
             flows = []
         items: list[str] = []
-        for flow_id, title, trigger, outcome in flows:
+        for flow_id, title, trigger, outcome, state in flows:
+            label = _FLOW_LIFECYCLE_LABELS.get(str(state or ""), "")
             items.append(
-                f"FLOW {title} (trigger: {trigger or '?'} → outcome: {outcome or '?'})"
+                f"{label}FLOW {title} (trigger: {trigger or '?'} → outcome: {outcome or '?'})"
             )
             steps = conn.execute(
                 "SELECT ordinal, input, output, decision FROM cmap.flow_step "
@@ -1513,7 +1570,9 @@ def _render_graph(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> s
         descriptions = "; ".join(edge["descriptions"])
         auth_tag = " [AUTHORITATIVE]" if edge.get("authority_sources") else ""
         score_val = edge.get("score")
-        score_part = f" score={score_val:.2f}" if isinstance(score_val, (int, float)) else ""
+        score_part = (
+            f" score={score_val:.2f}" if isinstance(score_val, (int, float)) else ""
+        )
         lines.append(
             f"- {names.get(edge['from'], edge['from'])} -[{edge['rel_type']}]-> "
             f"{names.get(edge['to'], edge['to'])} weight={edge['weight']}{score_part} "
@@ -1609,7 +1668,7 @@ def _local_answer(
             None, include_history, level=2
         )
         report_rows = report_rows + company_rows
-    flow_lines = _flow_items(function_ids)
+    flow_lines = _flow_items(function_ids, include_history)
     ceiling = settings.brain_answer_context_tokens
     # Priority (plan C4 step 4): function report → company report (hybrid
     # only) → ordered flow → relations → quotes → passages. Reserve 35% of the

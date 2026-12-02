@@ -63,3 +63,28 @@ ranked AS (
 SELECT function_id, role_entity_id, role_name, step_count
 FROM ranked
 WHERE rn = 1;
+
+-- ---------------------------------------------------------------- Step 3.2
+-- Concept-level authority rules: for a function, entity type or concept, the
+-- source origin / system / source role the company treats as the system of
+-- record. Matching evidence gets weight_multiplier on top of 043 scoring.
+CREATE TABLE IF NOT EXISTS cmap.authority_rule (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  scope_kind text NOT NULL CHECK (scope_kind IN ('function', 'entity_type', 'concept')),
+  scope_key text NOT NULL,
+  authoritative_origin text,
+  authoritative_system text,
+  authoritative_role text,
+  weight_multiplier real NOT NULL DEFAULT 4.0
+    CHECK (weight_multiplier BETWEEN 1.0 AND 20.0),
+  rationale text NOT NULL DEFAULT '',
+  active boolean NOT NULL DEFAULT true,
+  updated_by uuid,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (scope_kind, scope_key)
+);
+
+-- Process-flow lifecycle: deprecated / superseded flows leave current answers.
+ALTER TABLE cmap.process_flow
+  ADD COLUMN IF NOT EXISTS lifecycle_state text NOT NULL DEFAULT 'active'
+    CHECK (lifecycle_state IN ('active', 'provisional', 'deprecated', 'superseded'));

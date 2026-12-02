@@ -19,6 +19,7 @@ import psycopg
 from falkordb import FalkorDB
 from falkordb.graph import Graph
 
+from brain.authority import entity_scopes, load_active_rules, rules_for
 from brain.config import Settings, get_settings
 from brain.corrections import (
     apply_edge_edit,
@@ -28,7 +29,12 @@ from brain.corrections import (
     load_corrections,
 )
 from brain.db import get_pool
-from brain.scoring import effective_stance, source_weight
+from brain.scoring import (
+    authority_multiplier,
+    effective_authority_multiplier,
+    effective_stance,
+    source_weight,
+)
 from brain.versions import recompute_relation_status
 
 logger = logging.getLogger(__name__)
@@ -151,6 +157,36 @@ def _load_entities(conn: psycopg.Connection) -> list[dict[str, Any]]:
     return nodes
 
 
+def _rule_boost(
+    rules: list[dict[str, Any]],
+    scopes: dict[str, tuple[str, str, set[str]]],
+    from_id: str,
+    to_id: str,
+    authority_tier: str | None,
+    source_origin: str | None,
+    source_role: str | None,
+) -> float:
+    """Authority-rule boost for one relation, on top of 043 scoring."""
+    types: set[str] = set()
+    concepts: set[str] = set()
+    functions: set[str] = set()
+    for entity_id in (from_id, to_id):
+        scope = scopes.get(entity_id)
+        if scope is None:
+            continue
+        types.add(scope[0])
+        concepts.add(scope[1])
+        functions |= scope[2]
+    matching = rules_for(
+        rules, function_keys=functions, entity_types=types, concepts=concepts
+    )
+    if not matching:
+        return 1.0
+    return effective_authority_multiplier(
+        authority_tier, source_origin, source_role, matching
+    ) / authority_multiplier(authority_tier)
+
+
 def _load_edges(
     conn: psycopg.Connection, entity_ids: list[str] | None = None
 ) -> list[dict[str, Any]]:
@@ -167,7 +203,7 @@ def _load_edges(
     rows = conn.execute(
         "SELECT fm.entity_id AS from_id, tm.entity_id AS to_id, r.rel_type, "
         "ch.source_id, r.description, r.stance, r.confidence, r.quote, r.chunk_id, "
-        "s.source_role, s.authority_tier, s.effective_date "
+        "s.source_role, s.authority_tier, s.effective_date, s.origin "
         "FROM cmap.relation r "
         "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
         "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
@@ -182,6 +218,16 @@ def _load_edges(
         params,
     ).fetchall()
     groups: dict[tuple[str, str, str], dict[str, Any]] = {}
+    # #768 Step 3.2: concept-level authority rules boost the designated
+    # system of record for the edge's functions, entity types and concepts.
+    rules = load_active_rules(conn)
+    scopes = (
+        entity_scopes(
+            conn, sorted({str(r[0]) for r in rows} | {str(r[1]) for r in rows})
+        )
+        if rules
+        else {}
+    )
     for (
         from_id,
         to_id,
@@ -195,6 +241,7 @@ def _load_edges(
         source_role,
         authority_tier,
         effective_date,
+        source_origin,
     ) in rows:
         if rel_type not in EDGE_TYPES:
             raise ProjectionError(f"unknown relation type {rel_type!r}")
@@ -204,6 +251,16 @@ def _load_edges(
         item_weight = source_weight(
             authority_tier, effective_date, confidence=confidence
         )
+        if rules:
+            item_weight *= _rule_boost(
+                rules,
+                scopes,
+                str(from_id),
+                str(to_id),
+                authority_tier,
+                source_origin,
+                source_role,
+            )
         key = (str(from_id), str(to_id), str(rel_type))
         group = groups.setdefault(
             key,

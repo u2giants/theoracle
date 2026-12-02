@@ -86,6 +86,52 @@ def recency_multiplier(
     return max(RECENCY_FLOOR, float(decayed))
 
 
+def rule_matches_source(
+    rule: dict[str, Any], source_origin: str | None, source_role: str | None
+) -> bool:
+    """Does one authority rule designate this source as the system of record?
+
+    ``authoritative_origin`` and ``authoritative_system`` match the source's
+    ``origin`` (the connector / upload channel); ``authoritative_role``
+    matches its ``source_role``. Comparison is case-insensitive.
+    """
+    origin = (source_origin or "").strip().lower()
+    role = (source_role or "").strip().lower()
+    for field_name, value in (
+        ("authoritative_origin", origin),
+        ("authoritative_system", origin),
+        ("authoritative_role", role),
+    ):
+        wanted = str(rule.get(field_name) or "").strip().lower()
+        if wanted and wanted == value:
+            return True
+    return False
+
+
+def effective_authority_multiplier(
+    authority_tier: str | None,
+    source_origin: str | None,
+    source_role: str | None,
+    matching_rules: list[dict[str, Any]] | None,
+) -> float:
+    """Tier multiplier times the strongest active rule this source satisfies.
+
+    ``matching_rules`` are the active ``cmap.authority_rule`` rows whose scope
+    (function / entity type / concept) applies to the evidence. Rules do not
+    stack: the largest satisfied ``weight_multiplier`` applies (#768 Step 3.2).
+    """
+    boost = 1.0
+    for rule in matching_rules or []:
+        if rule.get("active", True) is False:
+            continue
+        if rule_matches_source(rule, source_origin, source_role):
+            try:
+                boost = max(boost, float(rule.get("weight_multiplier") or 1.0))
+            except (TypeError, ValueError):
+                continue
+    return authority_multiplier(authority_tier) * boost
+
+
 def effective_stance(raw_stance: str | None, source_role: str | None) -> str:
     """Promote ``report``/``practice`` stances from ``ideal_policy`` sources to ``policy``."""
     stance = (raw_stance or "report").strip().lower() or "report"
