@@ -20,6 +20,8 @@ from typing import Any
 
 from psycopg.types.json import Json
 
+from brain.extract.events import PRUNE_COVERAGE_SQL
+
 logger = logging.getLogger(__name__)
 
 # Later-phase tables (047-053, #520 J1). Guarded with to_regclass so this
@@ -28,6 +30,17 @@ _LATER_INVALIDATIONS: tuple[tuple[str, str], ...] = (
     (
         "cmap.process_event",
         "DELETE FROM cmap.process_event WHERE source_id = ANY(%(ids)s::uuid[])",
+    ),
+    (
+        "cmap.process_object_link",
+        "UPDATE cmap.process_object_link SET retracted_at = now() "
+        "WHERE source_id = ANY(%(ids)s::uuid[]) AND retracted_at IS NULL",
+    ),
+    # Coverage is recomputed from the events that survive (Step 2.3); a case
+    # with none left leaves the ledger.
+    (
+        "cmap.process_coverage",
+        PRUNE_COVERAGE_SQL,
     ),
     (
         "cmap.decision_record",
@@ -147,6 +160,10 @@ def retract_or_delete_source_data(
             p,
         ).fetchall()
         paths = [r[0] for r in rows if r[0]]
+    # #768 Step 3.3: restore predecessors whose superseding edge was retracted.
+    from brain.resolve.bitemporal import expire_exclusive_relations
+
+    expire_exclusive_relations(conn)
     payload: dict[str, Any] = {"retracted_source_ids": ids}
     if len(ids) == 1:
         payload["removed_source_id"] = ids[0]

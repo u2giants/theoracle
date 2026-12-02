@@ -29,6 +29,7 @@ from brain.corrections import (
     load_corrections,
 )
 from brain.db import get_pool
+from brain.resolve.bitemporal import expire_exclusive_relations
 from brain.scoring import (
     authority_multiplier,
     effective_authority_multiplier,
@@ -214,7 +215,9 @@ def _load_edges(
         # D2: superseded facts are excluded from projection weights (and so
         # from the map, reports and answers built on it). A fact that also
         # lives in a live source keeps status 'current' and stays.
-        " AND r.status = 'current'" + scope,
+        " AND r.status = 'current'"
+        # #768 Step 3.3: expired or retracted edges are history, not current.
+        " AND r.valid_to IS NULL AND r.retracted_at IS NULL" + scope,
         params,
     ).fetchall()
     groups: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -425,6 +428,50 @@ def _create_edges(graph: Graph, edges: list[dict[str, Any]]) -> None:
             graph.query(query, {"rows": rows[start : start + BATCH]})
 
 
+def _load_object_links(conn: psycopg.Connection) -> list[dict[str, Any]]:
+    """Accepted Step 2.3 object links, one edge per directed pair and qualifier.
+
+    Retracted assertions and those whose source is retracted are excluded;
+    independent corroborating rows are counted, never merged into one quote.
+    """
+    rows = conn.execute(
+        "SELECT l.from_scope || '|' || l.from_type || '|' || l.from_key, l.from_type, "
+        "l.from_key, l.to_scope || '|' || l.to_type || '|' || l.to_key, l.to_type, "
+        "l.to_key, l.qualifier, count(*), "
+        "array_agg(DISTINCT l.source_id::text ORDER BY l.source_id::text) "
+        "FROM cmap.process_object_link l JOIN cmap.source s ON s.id = l.source_id "
+        "WHERE l.retracted_at IS NULL AND s.retracted_at IS NULL "
+        "GROUP BY 1, 2, 3, 4, 5, 6, 7 ORDER BY 1, 4, 7"
+    ).fetchall()
+    return [
+        {
+            "from": r[0],
+            "from_type": r[1],
+            "from_key": r[2],
+            "to": r[3],
+            "to_type": r[4],
+            "to_key": r[5],
+            "qualifier": r[6],
+            "assertions": int(r[7]),
+            "source_refs": list(r[8]),
+        }
+        for r in rows
+    ]
+
+
+def _create_object_links(graph: Graph, links: list[dict[str, Any]]) -> None:
+    """``ProcessObject`` nodes joined by qualified ``OBJECT_LINK`` edges."""
+    node_query = (
+        "UNWIND $rows AS row MERGE (a:ProcessObject {id: row.from}) "
+        "SET a.type = row.from_type, a.key = row.from_key "
+        "MERGE (b:ProcessObject {id: row.to}) SET b.type = row.to_type, b.key = row.to_key "
+        "CREATE (a)-[r:OBJECT_LINK]->(b) SET r.qualifier = row.qualifier, "
+        "r.assertions = row.assertions, r.source_refs = row.source_refs"
+    )
+    for start in range(0, len(links), BATCH):
+        graph.query(node_query, {"rows": links[start : start + BATCH]})
+
+
 def _create_indexes(graph: Graph) -> None:
     """Range indexes on the ``Entity`` label (plan step 7)."""
     for prop in ("id", "name", "type"):
@@ -458,16 +505,25 @@ def run_project(settings: Settings | None = None) -> dict[str, int]:
         corrections = load_corrections(conn)
         apply_renames(conn, corrections)
         apply_entity_edits(conn, corrections)
+        # #768 Step 3.3: expire replaced exclusive edges before projecting.
+        expire_exclusive_relations(conn)
         conn.commit()
         nodes = _load_entities(conn)
         edges = _load_edges(conn)
+        object_links = _load_object_links(conn)
     graph = _drop(_client(cfg))
     _create_indexes(graph)
     _create_nodes(graph, _sanitize_rows(nodes))
     _create_edges(graph, _sanitize_rows(edges))
+    _create_object_links(graph, _sanitize_rows(object_links))
     with get_pool().connection() as conn:
         version = _record_version(conn, len(nodes), len(edges))
-    return {"nodes": len(nodes), "edges": len(edges), "version": version}
+    return {
+        "nodes": len(nodes),
+        "edges": len(edges),
+        "object_links": len(object_links),
+        "version": version,
+    }
 
 
 def handle_project(job: dict[str, Any]) -> None:

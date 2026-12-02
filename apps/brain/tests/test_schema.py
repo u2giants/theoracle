@@ -54,11 +54,17 @@ EXPECTED_TABLES = {
     "connector_state",  # added by #768 step 1.1 (sql/046_continuous_intake_connectors.sql)
     "intake_roster",  # added by #768 step 1.1 (sql/046_continuous_intake_connectors.sql)
     "structured_mapping",  # by context-layer Step 2.2 (sql/047_structured_mappings.sql)
+    "process_object",  # by context-layer Step 2.3 (047)
+    "process_event",  # by context-layer Step 2.3 (047)
+    "process_event_object",  # by context-layer Step 2.3 (047)
+    "process_object_link",  # by context-layer Step 2.3 (047)
+    "process_coverage",  # by context-layer Step 2.3 (047)
     "person_role_map",  # added by #768 Step 3.1 (sql/048_role_lifting_and_authority_rules.sql)
     "authority_rule",  # added by #768 Step 3.2 (sql/048_role_lifting_and_authority_rules.sql)
     "decision_record",  # added by #768 Step 4.1 (sql/049_decision_precedents.sql)
     "company_constitution",  # added by #768 Step 6.1 (sql/051_constitution_and_glossary.sql)
     "business_term",  # added by #768 Step 6.1 (sql/051_constitution_and_glossary.sql)
+    "relation_cardinality",  # added by #768 Step 3.3 (sql/048_role_lifting_and_authority_rules.sql)
 }
 
 

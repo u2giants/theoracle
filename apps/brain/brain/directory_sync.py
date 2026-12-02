@@ -61,18 +61,10 @@ def fetch_directory_rows(conn: psycopg.Connection) -> list[dict[str, Any]]:
         return [dict(row) for row in cur.fetchall()]
 
 
-def apply_directory(
-    conn: psycopg.Connection,
-    rows: Sequence[Mapping[str, Any]],
-) -> dict[str, int]:
-    """Upsert Oracle employees and their DesignFlow roles from directory rows.
-
-    Match key is ``lower(btrim(email))``; rows with an empty email are skipped.
-    Legacy alias domain rows (such as ``@edgeho.me``) are skipped and disabled
-    when an active ``@popcre.com`` row exists for the same local-part (#588).
-    Never deletes employees and never writes Oracle-only fields (see module
-    docstring). Does not commit — the caller owns the transaction.
-    """
+def _active_primary_locals(
+    conn: psycopg.Connection, rows: Sequence[Mapping[str, Any]]
+) -> set[str]:
+    """Local-parts with an active primary-domain address, in the batch or the DB."""
     batch_primary_locals = {
         local
         for r in rows
@@ -90,7 +82,22 @@ def apply_directory(
         ).fetchall()
         if row[0]
     }
-    active_primary_locals = batch_primary_locals | db_primary_locals
+    return batch_primary_locals | db_primary_locals
+
+
+def apply_directory(
+    conn: psycopg.Connection,
+    rows: Sequence[Mapping[str, Any]],
+) -> dict[str, int]:
+    """Upsert Oracle employees and their DesignFlow roles from directory rows.
+
+    Match key is ``lower(btrim(email))``; rows with an empty email are skipped.
+    Legacy alias domain rows (such as ``@edgeho.me``) are skipped and disabled
+    when an active ``@popcre.com`` row exists for the same local-part (#588).
+    Never deletes employees and never writes Oracle-only fields (see module
+    docstring). Does not commit — the caller owns the transaction.
+    """
+    active_primary_locals = _active_primary_locals(conn, rows)
     created = 0
     updated = 0
     skipped = 0
@@ -187,7 +194,7 @@ def _is_seedable(row: Mapping[str, Any], active_primary_locals: set[str]) -> boo
 
 def _upsert_directory_entity(
     conn: psycopg.Connection, entity_type: str, name: str, description: str
-) -> tuple[str, bool]:
+) -> tuple[str | None, bool]:
     """Find or create the canonical entity for a directory name; mark its alias.
 
     Returns ``(entity_id, created)``. An existing resolver alias is adopted and
@@ -195,6 +202,8 @@ def _upsert_directory_entity(
     provenance (and is never dropped as an orphan).
     """
     normalized = normalize_name(name, entity_type)
+    if not normalized:  # punctuation-only placeholder such as "-"
+        return None, False
     row = conn.execute(
         "SELECT entity_id::text FROM cmap.entity_alias "
         "WHERE entity_type = %s AND normalized_name = %s",
@@ -237,7 +246,11 @@ def seed_directory_entities(
     so a chat mention like "Carlos" resolves onto the exact directory Person.
     Zero model calls; idempotent; does not commit.
     """
-    primary = active_primary_locals or set()
+    primary = (
+        active_primary_locals
+        if active_primary_locals is not None
+        else _active_primary_locals(conn, rows)
+    )
     lock_entity_writes(conn)  # never interleaves with resolve's writes (#604)
     live = [r for r in rows if _is_seedable(r, primary)]
     first_counts: dict[str, int] = {}
@@ -245,7 +258,21 @@ def seed_directory_entities(
         first = normalize_name(str(r.get("name") or ""), "Person")
         if first:
             first_counts[first] = first_counts.get(first, 0) + 1
-    counts = {"entities_created": 0, "aliases_added": 0}
+    counts = {"entities_created": 0, "aliases_added": 0, "aliases_removed": 0}
+    # A first name that became ambiguous loses its directory alias.
+    full_names = {
+        normalize_name(
+            f"{r.get('name') or ''} {r.get('lastname') or ''}".strip(), "Person"
+        )
+        for r in live
+    }
+    ambiguous = [f for f, n in first_counts.items() if n > 1 and f not in full_names]
+    if ambiguous:
+        counts["aliases_removed"] = conn.execute(
+            "DELETE FROM cmap.entity_alias WHERE entity_type = 'Person' "
+            "AND source = 'directory' AND normalized_name = ANY(%s)",
+            (ambiguous,),
+        ).rowcount
     for r in live:
         display = f"{r.get('name') or ''} {r.get('lastname') or ''}".strip()
         if display:
@@ -256,7 +283,8 @@ def seed_directory_entities(
             first_raw = str(r.get("name") or "").strip()
             first = normalize_name(first_raw, "Person")
             if (
-                first
+                person_id is not None
+                and first
                 and first_counts.get(first) == 1
                 and first != normalize_name(display, "Person")
             ):

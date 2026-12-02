@@ -53,6 +53,7 @@ from brain.extract.relations import (
     validate_response,
     window_indices,
 )
+from brain.extract.structured import deterministic_relation_ids_sql
 from brain.interview.conversation import source_chain_ended
 from brain.read.state import clear_chunk_failure, finish_source, with_retries
 
@@ -517,9 +518,11 @@ def persist_validated_items(
             ).fetchall()
             done_before = bool(done_rows)
             if not done_before:
+                # Deterministic structured-mapping relations are not Colab's to replace.
                 conn.execute(
                     "DELETE FROM cmap.relation WHERE chunk_id IN "
-                    "(SELECT id FROM cmap.chunk WHERE source_id = %s)",
+                    "(SELECT id FROM cmap.chunk WHERE source_id = %s) "
+                    f"AND id NOT IN ({deterministic_relation_ids_sql()})",
                     (source_id,),
                 )
             claimed = _load_identity_index_on(conn, source_id)
