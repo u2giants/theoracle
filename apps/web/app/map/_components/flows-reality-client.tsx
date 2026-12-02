@@ -177,6 +177,69 @@ function SliceView({ slice, zoom }: { slice: Slice; zoom: number }) {
   );
 }
 
+type JourneyStage = {
+  key: string;
+  order: number;
+  name: string;
+  flow_count: number;
+  flows: { id: string; title: string }[];
+  roles: string[];
+  source_ids: string[];
+  source_count: number;
+  handoff: { to_stage: string; to_role: string };
+  evidence: 'found' | 'missing';
+};
+type Journey = { title: string; stages: JourneyStage[]; gaps: string[] };
+
+// #768 Task C: one end-to-end item journey, idea to customer handover.
+function ItemJourney() {
+  const [journey, setJourney] = useState<Journey | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    brainGet<Journey>('item-journey')
+      .then(setJourney)
+      .catch((e: Error) => setError(e.message));
+  }, []);
+  return (
+    <section className="space-y-2 rounded border p-4" data-testid="item-journey">
+      <h2 className="text-lg font-semibold">Item journey: idea to customer handover</h2>
+      <LoadState error={error} loading={journey === null && !error} />
+      {journey && (
+        <>
+          <ol className="list-decimal space-y-2 pl-6 text-sm">
+            {journey.stages.map((s) => (
+              <li key={s.key} data-testid="journey-stage">
+                <span className="font-medium">{s.name}</span>
+                {s.evidence === 'missing' ? (
+                  <span className="text-red-600"> — no evidence yet</span>
+                ) : (
+                  <>
+                    {' '}— {s.roles.join(', ') || 'role not named'}. Hands to {s.handoff.to_role}.{' '}
+                    <span className="text-muted-foreground">
+                      {s.flow_count} flows, {s.source_count} sources:{' '}
+                    </span>
+                    {s.source_ids.slice(0, 3).map((id, i) => (
+                      <Link key={id} href={`/map/source/${id}`} className="underline">
+                        [{i + 1}]
+                      </Link>
+                    ))}
+                  </>
+                )}
+              </li>
+            ))}
+          </ol>
+          <h3 className="text-sm font-semibold">Missing evidence</h3>
+          <ul className="list-disc pl-6 text-sm" data-testid="journey-gaps">
+            {journey.gaps.map((g) => (
+              <li key={g}>{g}</li>
+            ))}
+          </ul>
+        </>
+      )}
+    </section>
+  );
+}
+
 export function FlowsRealityClient() {
   const [zoom, setZoom] = useState<number>(0.8);
   const [slices, setSlices] = useState<Slice[] | null>(null);
@@ -199,6 +262,7 @@ export function FlowsRealityClient() {
           Back to the map
         </Link>
       </div>
+      <ItemJourney />
       <label className="flex items-center gap-2 text-sm">
         <input
           type="checkbox"

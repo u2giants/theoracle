@@ -1,0 +1,206 @@
+"""One end-to-end "idea to customer handover" journey (#768 Task C).
+
+Built from the process flows Oracle already holds (``cmap.process_flow`` /
+``cmap.flow_step``). Each stage collects the current flows whose title or
+steps match it, the roles seen doing those steps, and the sources behind
+them. A stage or handoff with no matching flow is reported as a named gap,
+never filled in. No model call: the same data always gives the same journey.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any
+
+from brain.db import get_pool
+
+JOURNEY_TITLE = "Item journey: idea to customer handover"
+
+
+@dataclass(frozen=True)
+class Stage:
+    key: str
+    name: str
+    pattern: str
+    # Who usually hands the work to the next stage (department or partner role).
+    hands_to: str
+
+
+STAGES: tuple[Stage, ...] = (
+    Stage("idea", "Idea and concept", r"concept|idea|brainstorm|trend|pre-?selection", "Design"),
+    Stage("design", "Design and artwork", r"design|artwork|mock-?up|dieline|\m3d\M", "Licensing"),
+    Stage(
+        "licensor_concept",
+        "Licensor concept approval",
+        r"licensor|concept approval|concept submission|product approval|submission",
+        "Sales / customer",
+    ),
+    Stage(
+        "customer_selection",
+        "Customer pitch and selection",
+        r"\mrfq\M|pitch|presentation|line review|selection|buyer review",
+        "Sourcing / costing",
+    ),
+    Stage("costing", "Costing and quote", r"costing|\mcost\M|quot|pricing", "Factory"),
+    Stage("sampling", "Samples", r"sample", "Licensor (sample approval)"),
+    Stage(
+        "licensor_sample",
+        "Licensor sample / pre-production approval",
+        r"pp.?sample|pre-?production|sample approval|final approval|licensor approval",
+        "Packaging",
+    ),
+    Stage("packaging", "Packaging artwork", r"packag", "Customer (purchase order)"),
+    Stage(
+        "purchase_order",
+        "Customer purchase order",
+        r"purchase order|\mpo\M|sales order|order entry",
+        "Production",
+    ),
+    Stage("production", "Mass production at the factory", r"mass production|production|factory", "QC"),
+    Stage("qc", "Quality check and audit", r"\mqc\M|inspection|audit|quality", "Logistics"),
+    Stage(
+        "handover",
+        "Shipment and handover to the customer",
+        r"ship|deliver|freight|logistic|warehouse|invoice",
+        "Customer",
+    ),
+)
+
+_HANDOVER_QUESTION = re.compile(
+    r"(idea|concept).{0,80}(customer|ship|handover|hand(ing)? (it )?over|deliver)"
+    r"|item journey|end.to.end|whole process|from idea",
+    re.IGNORECASE | re.DOTALL,
+)
+
+# Known source gaps (checked 2026-12-02); named so answers never paper over them.
+SOURCE_GAPS: tuple[str, ...] = (
+    "Handoffs between stages follow the usual order of work; no single source "
+    "describes the whole chain end to end.",
+    "DesignFlow PLM design and licensing records are not connected yet; design "
+    "and licensor-approval stages come from ClickUp, email and meetings only.",
+    "ERP sales orders, production orders, milestones and shipments return 0 rows "
+    "to Oracle (read rules not live), so the order, production and shipment "
+    "stages have no transaction records, only descriptions.",
+)
+
+MAX_FLOWS_PER_STAGE = 5
+MAX_SOURCES_PER_STAGE = 8
+
+
+def is_journey_question(question: str) -> bool:
+    return bool(_HANDOVER_QUESTION.search(question or ""))
+
+
+def _stage_rows(conn: Any, stage: Stage) -> list[tuple[Any, ...]]:
+    return conn.execute(
+        "SELECT f.id::text, f.title, "
+        "  COALESCE(array_length(f.sources, 1), 0) AS n_sources, "
+        "  (SELECT array_agg(s::text) FROM unnest(f.sources) s) AS sources, "
+        "  (SELECT array_agg(DISTINCT r.canonical_name) FROM cmap.flow_step st "
+        "     JOIN cmap.entity r ON r.id = st.performer_role_entity_id "
+        "    WHERE st.flow_id = f.id) AS roles "
+        "FROM cmap.process_flow f "
+        "WHERE f.lifecycle_state NOT IN ('deprecated', 'superseded') "
+        "  AND (f.title ~* %(re)s OR EXISTS (SELECT 1 FROM cmap.flow_step st "
+        "       WHERE st.flow_id = f.id "
+        "         AND (COALESCE(st.input, '') || ' ' || COALESCE(st.output, '')) ~* %(re)s)) "
+        "ORDER BY (f.title ~* %(re)s) DESC, n_sources DESC, f.title",
+        {"re": stage.pattern},
+    ).fetchall()
+
+
+def build_journey(conn: Any | None = None) -> dict[str, Any]:
+    """The journey, stage by stage, with sources, roles, handoffs and gaps."""
+    if conn is None:
+        with get_pool().connection() as own:
+            return build_journey(own)
+    stages: list[dict[str, Any]] = []
+    gaps: list[str] = []
+    for index, stage in enumerate(STAGES):
+        rows = _stage_rows(conn, stage)
+        sources: list[str] = []
+        roles: dict[str, int] = {}
+        for _fid, _title, _n, row_sources, row_roles in rows:
+            for source_id in row_sources or []:
+                if source_id not in sources:
+                    sources.append(source_id)
+            for role in row_roles or []:
+                roles[role] = roles.get(role, 0) + 1
+        top_roles = [r for r, _ in sorted(roles.items(), key=lambda kv: -kv[1])[:4]]
+        next_name = STAGES[index + 1].name if index + 1 < len(STAGES) else "customer"
+        item = {
+            "key": stage.key,
+            "order": index + 1,
+            "name": stage.name,
+            "flow_count": len(rows),
+            "flows": [
+                {"id": r[0], "title": r[1], "sources": int(r[2])}
+                for r in rows[:MAX_FLOWS_PER_STAGE]
+            ],
+            "roles": top_roles,
+            "source_ids": sources[:MAX_SOURCES_PER_STAGE],
+            "source_count": len(sources),
+            "handoff": {"to_stage": next_name, "to_role": stage.hands_to, "basis": "usual order"},
+            "evidence": "found" if rows else "missing",
+        }
+        if not rows:
+            gaps.append(f"No source describes the stage '{stage.name}'.")
+        elif not top_roles:
+            gaps.append(f"'{stage.name}': no source names which department or role does it.")
+        stages.append(item)
+    for item, nxt in zip(stages, stages[1:], strict=False):
+        if item["evidence"] == "missing" or nxt["evidence"] == "missing":
+            gaps.append(
+                f"Handoff '{item['name']}' → '{nxt['name']}' has no evidence on one side."
+            )
+    gaps.extend(_partner_gaps(stages))
+    gaps.extend(SOURCE_GAPS)
+    return {
+        "title": JOURNEY_TITLE,
+        "stages": stages,
+        "gaps": gaps,
+        "stages_with_evidence": sum(1 for s in stages if s["evidence"] == "found"),
+        "stage_total": len(stages),
+    }
+
+
+_PARTNERS = {
+    "Licensor": re.compile(r"licens", re.IGNORECASE),
+    "Factory": re.compile(r"factory|vendor|sourcing", re.IGNORECASE),
+    "Customer": re.compile(r"buyer|customer|sales|merchandis", re.IGNORECASE),
+}
+
+
+def _partner_gaps(stages: list[dict[str, Any]]) -> list[str]:
+    seen = " ".join(" ".join(s["roles"]) for s in stages)
+    return [
+        f"No flow step names the outside partner '{name}' as doing the work."
+        for name, pattern in _PARTNERS.items()
+        if not pattern.search(seen)
+    ]
+
+
+def journey_items() -> tuple[list[str], list[dict[str, Any] | None]]:
+    """Answer-context lines and, per line, the evidence it may be cited from."""
+    journey = build_journey()
+    lines: list[str] = [f"## {journey['title']} (stages in order)"]
+    evidence: list[dict[str, Any] | None] = [None]
+    for stage in journey["stages"]:
+        if stage["evidence"] == "missing":
+            text = f"{stage['order']}. {stage['name']}: NO EVIDENCE in Oracle's sources."
+            lines.append(text)
+            evidence.append(None)
+            continue
+        flows = "; ".join(f["title"] for f in stage["flows"])
+        roles = ", ".join(stage["roles"]) or "role not named"
+        text = (
+            f"{stage['order']}. {stage['name']} — done by: {roles}. "
+            f"Then handed to {stage['handoff']['to_role']} for '{stage['handoff']['to_stage']}'. "
+            f"Seen in {stage['flow_count']} flows, e.g. {flows}"
+        )
+        lines.append(f"- {text} (sources: {', '.join(stage['source_ids'])})")
+        evidence.append({"text": text, "source_ids": stage["source_ids"]})
+    lines.append("MISSING EVIDENCE: " + (" ".join(journey["gaps"]) or "none"))
+    evidence.append(None)
+    return lines, evidence
