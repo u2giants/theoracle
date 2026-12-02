@@ -25,6 +25,8 @@ type Seed = {
   zh_community_title: string;
   zh_community_summary: string;
   contradiction_summary: string;
+  decision_title: string;
+  decision_quote: string;
   contradiction_timeline_summary: string;
   contradiction_entity_id: string;
 };
@@ -735,6 +737,26 @@ test('entity page admin merge flow merges one entity into another', async ({
   } finally {
     await g2SeedMerge(false);
   }
+});
+
+// #768 Step 4.2: the decisions page lists the seeded exception with its quote,
+// a source chip and the "policy changed since" badge.
+test('decisions page lists precedents with quote, source and stale badge', async ({
+  page,
+  context,
+}) => {
+  await signIn(context);
+  await page.goto('/map');
+  await expect(page.getByTestId('decisions-link')).toBeVisible({ timeout: 60_000 });
+  await page.goto('/map/decisions');
+  await expect(page.getByTestId('decisions-page')).toBeVisible({ timeout: 60_000 });
+  const row = page.getByTestId('decision-row').filter({ hasText: seed().decision_title });
+  await expect(row).toBeVisible();
+  await expect(row.getByText(seed().decision_quote)).toBeVisible();
+  await expect(row.getByTestId('decision-source-chip')).toBeVisible();
+  await expect(row.getByTestId('decision-policy-stale')).toBeVisible();
+  await expect(page.getByTestId('decisions-stale-count')).toBeVisible();
+  await page.screenshot({ path: resolve(SHOTS, '22-decisions.png'), fullPage: true });
 });
 
 // Repair plan D3: the contradictions page lists open conflicts and the

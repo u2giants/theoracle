@@ -1389,12 +1389,173 @@ def _quotes_for(chunks: list[dict[str, Any]]) -> list[dict[str, str]]:
     return quotes
 
 
+def _decision_chunks(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Kept decision records as citable chunks: the quote is the chunk's text slice."""
+    if not rows:
+        return []
+    ids = list({row["chunk_id"] for row in rows})
+    with get_pool().connection() as conn:
+        found = conn.execute(
+            "SELECT c.id::text, c.source_id::text, s.title, c.locator, c.text "
+            "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
+            "WHERE c.id = ANY(%s::uuid[]) AND s.retracted_at IS NULL",
+            (ids,),
+        ).fetchall()
+    return [
+        {"id": r[0], "source_id": r[1], "title": r[2], "locator": r[3], "text": r[4]}
+        for r in found
+    ]
+
+
 def _compress_passages(
     texts: list[str], question: str, settings: Settings, usage: dict[str, int]
 ) -> str:
     """Join passage texts verbatim (token budget enforced by ``_assemble_context``)."""
     del question, settings, usage
     return "\n\n".join(texts)
+
+
+DECISION_LIMIT = 6
+RELATED_PRECEDENT_LIMIT = 3
+
+
+def _decision_tag(row: dict[str, Any]) -> str:
+    """``[ACTIVE PRECEDENT — EXCEPTION — 2026-03-10]`` style tag for one record."""
+    when = row.get("decided_at")
+    day = when.date().isoformat() if when is not None else "date unknown"
+    state = str(row.get("lifecycle_state") or "active")
+    label = "ACTIVE PRECEDENT" if state == "active" else f"{state.upper()} PRECEDENT"
+    return f"[{label} — {str(row['kind']).upper()} — {day}]"
+
+
+def _decision_line(row: dict[str, Any], tag: str) -> str:
+    parts = [f"{tag} {row['title']}: {row['summary']}"]
+    for label, key in (
+        ("when", "condition_text"),
+        ("why", "rationale_text"),
+        ("result", "outcome_text"),
+    ):
+        if row.get(key):
+            parts.append(f"{label}: {row[key]}")
+    parts.append(f'quote: "{row["quote"]}" (chunk_id {row["chunk_id"]})')
+    line = "; ".join(parts)
+    if row.get("policy_title"):
+        line += f"\n  [IDEAL POLICY] in force then: {row['policy_title']}"
+    return line
+
+
+_DECISION_COLUMNS = (
+    "d.id::text, d.kind, d.title, d.summary, d.condition_text, d.rationale_text, "
+    "d.outcome_text, d.lifecycle_state, d.decided_at, d.decided_at_precision, "
+    "d.subject_entity_id::text, d.function_id::text, d.source_id::text, "
+    "d.chunk_id::text, d.quote, ps.title AS policy_title"
+)
+_DECISION_FROM = (
+    "FROM cmap.decision_record d JOIN cmap.source s ON s.id = d.source_id "
+    "LEFT JOIN cmap.source ps ON ps.id = d.policy_source_id "
+    "WHERE d.retracted_at IS NULL AND s.retracted_at IS NULL"
+)
+
+
+def _rows(cur: Any) -> list[dict[str, Any]]:
+    names = [d.name for d in cur.description]
+    return [dict(zip(names, r, strict=True)) for r in cur.fetchall()]
+
+
+def _related_precedents(
+    conn: Any, row: dict[str, Any], exclude: set[str]
+) -> list[dict[str, Any]]:
+    """Up to 3 other active records sharing subject or function, not later.
+
+    Newest first. A ``date_only`` record dated the same day is ambiguous in
+    order, so it is kept and labelled ``same day``.
+    """
+    if not row.get("subject_entity_id") and not row.get("function_id"):
+        return []
+    if row.get("decided_at") is None:
+        return []
+    cur = conn.execute(
+        f"SELECT {_DECISION_COLUMNS}, "
+        "(d.decided_at_precision = 'date_only' OR %s = 'date_only') "
+        "AND d.decided_at::date = %s::date AS same_day "
+        f"{_DECISION_FROM} AND d.lifecycle_state = 'active' "
+        "AND d.id <> ALL(%s::uuid[]) AND d.decided_at IS NOT NULL "
+        "AND (d.subject_entity_id = %s::uuid OR d.function_id = %s::uuid) "
+        "AND (d.decided_at <= %s OR ((d.decided_at_precision = 'date_only' "
+        "  OR %s = 'date_only') AND d.decided_at::date = %s::date)) "
+        "ORDER BY d.decided_at DESC LIMIT %s",
+        (
+            row["decided_at_precision"],
+            row["decided_at"],
+            list(exclude),
+            row.get("subject_entity_id"),
+            row.get("function_id"),
+            row["decided_at"],
+            row["decided_at_precision"],
+            row["decided_at"],
+            RELATED_PRECEDENT_LIMIT,
+        ),
+    )
+    return _rows(cur)
+
+
+def _select_decisions(
+    vector: list[float],
+    function_ids: list[str] | None,
+    include_history: bool,
+    settings: Settings | None = None,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Decision precedents for the answer's ``decisions`` tier (#768 Step 4.2).
+
+    Active (or, for a history question, also superseded/reverted) records
+    above ``SIMILARITY_FLOOR`` in the routed functions, each followed by up
+    to 3 related earlier precedents. Returns ``(lines, cited_rows)``.
+    Contributes nothing while ``BRAIN_DECISIONS_IN_ANSWERS_ENABLED`` is off.
+    """
+    cfg = settings if settings is not None else get_settings()
+    if not cfg.brain_decisions_in_answers_enabled:
+        return [], []
+    if function_ids is not None and not function_ids:
+        return [], []
+    state_sql = "" if include_history else " AND d.lifecycle_state = 'active'"
+    function_sql = (
+        "" if function_ids is None else " AND d.function_id = ANY(%s::uuid[])"
+    )
+    params: list[Any] = [] if function_ids is None else [function_ids]
+    with get_pool().connection() as conn:
+        if (
+            conn.execute("SELECT to_regclass('cmap.decision_record')").fetchone()[0]
+            is None
+        ):
+            return [], []
+        cur = conn.execute(
+            f"SELECT {_DECISION_COLUMNS} {_DECISION_FROM} AND d.embedding IS NOT NULL"
+            + state_sql
+            + function_sql
+            + " AND 1 - (d.embedding <=> %s::vector) >= %s"
+            " ORDER BY d.embedding <=> %s::vector LIMIT %s",
+            params
+            + [
+                vector_literal(vector),
+                SIMILARITY_FLOOR,
+                vector_literal(vector),
+                DECISION_LIMIT,
+            ],
+        )
+        selected = _rows(cur)
+        seen = {row["id"] for row in selected}
+        lines: list[str] = []
+        cited: list[dict[str, Any]] = []
+        for row in selected:
+            lines.append(_decision_line(row, _decision_tag(row)))
+            cited.append(row)
+            for rel in _related_precedents(conn, row, seen):
+                seen.add(rel["id"])
+                tag = "[RELATED PRECEDENT" + (" — same day" if rel["same_day"] else "")
+                tag += f" — {str(rel['kind']).upper()}]"
+                lines.append("  " + _decision_line(rel, tag))
+                cited.append(rel)
+    return lines, cited
 
 
 _FLOW_LIFECYCLE_LABELS = {
@@ -1670,13 +1831,19 @@ def _local_answer(
         )
         report_rows = report_rows + company_rows
     flow_lines = _flow_items(function_ids, include_history)
+    decision_lines, decision_rows = _select_decisions(
+        vector, function_ids, include_history, settings
+    )
     ceiling = settings.brain_answer_context_tokens
     # Priority (plan C4 step 4): function report → company report (hybrid
     # only) → ordered flow → relations → quotes → passages. Reserve 35% of the
     # context budget for direct quotes and passages when evidence exists.
     quote_items = [json.dumps(quote, ensure_ascii=False) for quote in quotes]
     evidence_reserve_cap = (
-        ({"function_reports", "company", "flow", "graph"}, int(ceiling * 0.65))
+        (
+            {"function_reports", "company", "flow", "decisions", "graph"},
+            int(ceiling * 0.65),
+        )
         if (quote_items or texts)
         else None
     )
@@ -1685,6 +1852,7 @@ def _local_answer(
             ("function_reports", report_lines, "\n".join),
             ("company", company_lines, "\n".join),
             ("flow", flow_lines, "\n".join),
+            ("decisions", decision_lines, "\n".join),
             ("graph", graph_block.split("\n"), "\n".join),
             ("quotes", quote_items, lambda items: "[" + ",".join(items) + "]"),
             ("passages", texts, "\n\n".join),
@@ -1703,6 +1871,7 @@ def _local_answer(
         and not report_lines
         and not flow_lines
         and not company_lines
+        and not decision_lines
     ):
         return _dont_know(
             question,
@@ -1717,6 +1886,7 @@ def _local_answer(
         .replace("{{function_reports}}", rendered["function_reports"] or "(none)")
         .replace("{{company}}", rendered["company"] or "(none)")
         .replace("{{flow}}", rendered["flow"] or "(none)")
+        .replace("{{decisions}}", rendered["decisions"] or "(none)")
         .replace("{{graph}}", rendered["graph"] or "(none)")
         .replace("{{passages}}", passages_text or "(none)")
         .replace("{{quotes}}", rendered["quotes"] or "[]")
@@ -1738,7 +1908,13 @@ def _local_answer(
         for index, item in enumerate(company_evidence)
         if index in company_kept and item is not None
     ]
-    final_md, citations = _finalize_local(answer_md, raw_citations, chunks, evidence)
+    decisions_kept = set(kept[3])
+    decision_chunks = _decision_chunks(
+        [row for i, row in enumerate(decision_rows) if i in decisions_kept]
+    )
+    final_md, citations = _finalize_local(
+        answer_md, raw_citations, chunks + decision_chunks, evidence
+    )
     return {
         "answer_md": final_md,
         "citations": citations,

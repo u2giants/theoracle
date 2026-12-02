@@ -61,6 +61,9 @@ COMPANY REPORTS:
 PROCESS FLOW (ordered steps when present):
 {{flow}}
 
+PRECEDENTS & DECISIONS (dated decisions, approvals and exceptions; cite the quote's chunk_id like any quote):
+{{decisions}}
+
 ENTITIES AND EDGES (the map around the question):
 {{graph}}
 

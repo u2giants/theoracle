@@ -18,6 +18,7 @@ from conftest import fake_embeddings, fake_relations, fake_scaledown
 
 from brain import function_assign as fa_mod
 from brain.config import get_settings
+from brain.extract import decisions as decisions_mod
 from brain.extract import relations as relations_mod
 from brain.extract.relations import _enqueue_resolve
 from brain.migrate import migrate
@@ -216,7 +217,17 @@ def test_burst_of_sources_runs_the_chain_once(
         )
         assert response.status_code == 200, response.text
 
-    per_source = _drain(monkeypatch, ("read_source", "classify_extract", "relations"))
+    # #768 Step 4.1: each finished source also queues one ``decisions`` job.
+    monkeypatch.setattr(
+        decisions_mod,
+        "_post_chat",
+        lambda messages, settings, stage: {
+            "choices": [{"message": {"content": '{"decisions": []}'}}]
+        },
+    )
+    per_source = _drain(
+        monkeypatch, ("read_source", "classify_extract", "relations", "decisions")
+    )
     assert per_source.count("relations") == 3
 
     burst = db.execute(
