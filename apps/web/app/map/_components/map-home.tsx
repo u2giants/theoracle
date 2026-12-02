@@ -100,6 +100,9 @@ export function MapHome({ isAdmin }: { isAdmin: boolean }) {
           <Link className="underline" href="/map/functions" data-testid="functions-link">
             Functions
           </Link>
+          <Link className="underline" href="/map/constitution" data-testid="constitution-link">
+            Constitution &amp; glossary
+          </Link>
           <Link
             className="underline"
             href="/map/contradictions"
