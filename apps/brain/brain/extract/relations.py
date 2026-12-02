@@ -46,6 +46,7 @@ from brain.db import get_pool
 from brain.embed import embed_texts, vector_literal
 from brain.extract.flat import ENTITY_TYPES
 from brain.extract.normalize import normalize_name
+from brain.extract.structured import deterministic_relation_ids_sql
 from brain.interview.conversation import awaits_reply, source_chain_ended
 from brain.llm import post_chat_with_rescue
 from brain.llm_batch import (
@@ -853,7 +854,10 @@ def _clear_relations(source_id: str) -> None:
     with get_pool().connection() as conn:
         conn.execute(
             "DELETE FROM cmap.relation WHERE chunk_id IN "
-            "(SELECT id FROM cmap.chunk WHERE source_id = %s)",
+            "(SELECT id FROM cmap.chunk WHERE source_id = %s) "
+            # Step 2.1: deterministic structured relations are not model output;
+            # their own mapper replaces them, a new relations prompt never does.
+            f"AND id NOT IN ({deterministic_relation_ids_sql()})",
             (source_id,),
         )
         conn.commit()

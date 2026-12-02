@@ -30,7 +30,8 @@ import psycopg
 from psycopg.rows import dict_row
 
 from brain.config import Settings, get_settings
-from brain.db import get_pool
+from brain.db import get_pool, lock_entity_writes
+from brain.extract.normalize import normalize_name
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +175,111 @@ def apply_directory(
     return {"created": created, "updated": updated, "skipped": skipped}
 
 
+def _is_seedable(row: Mapping[str, Any], active_primary_locals: set[str]) -> bool:
+    email = str(row.get("email") or "").strip()
+    if not email:
+        return False
+    local, domain = _email_parts(email)
+    if domain in LEGACY_ALIAS_DOMAINS and local in active_primary_locals:
+        return False
+    return str(row.get("status") or "").strip().lower() in ("", "active")
+
+
+def _upsert_directory_entity(
+    conn: psycopg.Connection, entity_type: str, name: str, description: str
+) -> tuple[str, bool]:
+    """Find or create the canonical entity for a directory name; mark its alias.
+
+    Returns ``(entity_id, created)``. An existing resolver alias is adopted and
+    re-labelled ``source='directory'`` so the entity keeps its directory
+    provenance (and is never dropped as an orphan).
+    """
+    normalized = normalize_name(name, entity_type)
+    row = conn.execute(
+        "SELECT entity_id::text FROM cmap.entity_alias "
+        "WHERE entity_type = %s AND normalized_name = %s",
+        (entity_type, normalized),
+    ).fetchone()
+    if row is not None:
+        conn.execute(
+            "UPDATE cmap.entity_alias SET source = 'directory' "
+            "WHERE entity_type = %s AND normalized_name = %s "
+            "AND (source IS NULL OR source = 'resolve')",
+            (entity_type, normalized),
+        )
+        return str(row[0]), False
+    entity_id = str(
+        conn.execute(
+            "INSERT INTO cmap.entity (entity_type, canonical_name, description) "
+            "VALUES (%s, %s, %s) RETURNING id",
+            (entity_type, name, description),
+        ).fetchone()[0]
+    )
+    conn.execute(
+        "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, lang, source) "
+        "VALUES (%s, %s, %s, 'en', 'directory') ON CONFLICT DO NOTHING",
+        (entity_id, entity_type, normalized),
+    )
+    return entity_id, True
+
+
+def seed_directory_entities(
+    conn: psycopg.Connection,
+    rows: Sequence[Mapping[str, Any]],
+    active_primary_locals: set[str] | None = None,
+) -> dict[str, int]:
+    """Seed canonical Person, Role and Department entities from the directory.
+
+    Plan_context_layer Step 2.1: the directory is structured truth, so each
+    active person, each DesignFlow role / job title and each department gets a
+    canonical ``cmap.entity`` with a ``source='directory'`` alias. A person's
+    first name is also aliased when it is unique among active directory people,
+    so a chat mention like "Carlos" resolves onto the exact directory Person.
+    Zero model calls; idempotent; does not commit.
+    """
+    primary = active_primary_locals or set()
+    lock_entity_writes(conn)  # never interleaves with resolve's writes (#604)
+    live = [r for r in rows if _is_seedable(r, primary)]
+    first_counts: dict[str, int] = {}
+    for r in live:
+        first = normalize_name(str(r.get("name") or ""), "Person")
+        if first:
+            first_counts[first] = first_counts.get(first, 0) + 1
+    counts = {"entities_created": 0, "aliases_added": 0}
+    for r in live:
+        display = f"{r.get('name') or ''} {r.get('lastname') or ''}".strip()
+        if display:
+            person_id, made = _upsert_directory_entity(
+                conn, "Person", display, "Person in the company directory."
+            )
+            counts["entities_created"] += made
+            first_raw = str(r.get("name") or "").strip()
+            first = normalize_name(first_raw, "Person")
+            if (
+                first
+                and first_counts.get(first) == 1
+                and first != normalize_name(display, "Person")
+            ):
+                counts["aliases_added"] += conn.execute(
+                    "INSERT INTO cmap.entity_alias "
+                    "(entity_id, entity_type, normalized_name, lang, source) "
+                    "VALUES (%s, 'Person', %s, 'en', 'directory') ON CONFLICT DO NOTHING",
+                    (person_id, first),
+                ).rowcount
+        roles = [str(x or "").strip() for x in (r.get("roles") or [])]
+        roles.append(str(r.get("title") or "").strip())
+        for role in dict.fromkeys(x for x in roles if x):
+            counts["entities_created"] += _upsert_directory_entity(
+                conn, "Role", role, "Role in the company directory."
+            )[1]
+        department = str(r.get("department") or "").strip()
+        if department:
+            counts["entities_created"] += _upsert_directory_entity(
+                conn, "Department", department, "Department in the company directory."
+            )[1]
+    return counts
+
+
 def run_directory_sync(settings: Settings | None = None) -> dict[str, Any]:
     """Fetch the DesignFlow directory and mirror it into Oracle; return counts."""
     cfg = settings if settings is not None else get_settings()
@@ -182,6 +288,8 @@ def run_directory_sync(settings: Settings | None = None) -> dict[str, Any]:
         "created": 0,
         "updated": 0,
         "skipped": 0,
+        "entities_created": 0,
+        "aliases_added": 0,
     }
     if not cfg.dflow_directory_sync_enabled:
         logger.info("directory_sync skipped: DFLOW_DIRECTORY_SYNC_ENABLED is not on")
@@ -195,6 +303,7 @@ def run_directory_sync(settings: Settings | None = None) -> dict[str, Any]:
     pool = get_pool(cfg)
     with pool.connection() as conn:
         counts = apply_directory(conn, rows)
+        counts.update(seed_directory_entities(conn, rows))
         conn.commit()
     result.update(counts)
     return result
