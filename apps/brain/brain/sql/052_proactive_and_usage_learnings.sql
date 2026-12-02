@@ -47,3 +47,30 @@ ALTER TABLE cmap.proactive_run
 -- stay NULL (never reported as new); rows written from now on get now().
 ALTER TABLE cmap.contradiction ADD COLUMN IF NOT EXISTS detected_at timestamptz;
 ALTER TABLE cmap.contradiction ALTER COLUMN detected_at SET DEFAULT now();
+
+-- ---------------------------------------------------------------- Step 8.2
+-- Bounded usage-learning tie-breakers (#768 Step 8.2). A learning adds at
+-- most +0.15 to a candidate's normalized retrieval score: it only reorders
+-- what retrieval already found and never crosses an authority tier.
+-- Off unless BRAIN_USAGE_LEARNING_ENABLED=true.
+CREATE TABLE IF NOT EXISTS cmap.usage_learning (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  trigger_term text NOT NULL,
+  normalized_term text NOT NULL,
+  target_kind text NOT NULL CHECK (target_kind IN ('entity','function','term')),
+  target_id uuid NOT NULL,
+  -- 0.15::real: a real 0.15 is a hair above the numeric 0.15, so the cap
+  -- itself would be refused without the cast.
+  boost real NOT NULL CHECK (boost > 0 AND boost <= 0.15::real),
+  origin text NOT NULL CHECK (origin IN ('correction_note','eval_miss','feedback','admin')),
+  evidence_count int NOT NULL DEFAULT 1,
+  status text NOT NULL DEFAULT 'active' CHECK (status IN ('active','superseded','rejected')),
+  curated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (normalized_term, target_kind, target_id)
+);
+-- Sources behind each learning, so one backed only by retracted sources is
+-- superseded by the next curate run.
+ALTER TABLE cmap.usage_learning
+  ADD COLUMN IF NOT EXISTS source_ids uuid[] NOT NULL DEFAULT '{}';
+CREATE INDEX IF NOT EXISTS usage_learning_active_idx
+  ON cmap.usage_learning (normalized_term) WHERE status = 'active';

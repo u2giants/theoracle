@@ -65,6 +65,7 @@ EXPECTED_TABLES = {
     "decision_record",  # added by #768 Step 4.1 (sql/049_decision_precedents.sql)
     "proactive_job",  # added by #768 Step 8.1 (sql/052_proactive_and_usage_learnings.sql)
     "proactive_run",  # added by #768 Step 8.1 (sql/052_proactive_and_usage_learnings.sql)
+    "usage_learning",  # added by #768 Step 8.2 (sql/052_proactive_and_usage_learnings.sql)
     "company_constitution",  # added by #768 Step 6.1 (sql/051_constitution_and_glossary.sql)
     "business_term",  # added by #768 Step 6.1 (sql/051_constitution_and_glossary.sql)
     "mcp_usage",  # added by #768 Step 7.1 (sql/051_constitution_and_glossary.sql)

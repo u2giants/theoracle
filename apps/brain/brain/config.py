@@ -75,6 +75,8 @@ class Settings(BaseSettings):
     # #768 Step 8.1: proactive jobs (anomalies, role changes, doctor,
     # offboarding). Off by default; each job also has its own enabled row.
     brain_proactive_jobs_enabled: bool = False
+    # #768 Step 8.2: usage-learning tie-breakers (curate + rank boost <= 0.15).
+    brain_usage_learning_enabled: bool = False
     brain_decision_function_threshold: float = 0.1
     brain_message_function_model: str | None = None
     brain_shared_token: str | None = None
