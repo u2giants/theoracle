@@ -5,6 +5,7 @@ import { Fragment, useState, type FormEvent, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { Button } from '@/components/ui/button';
 import { brainPost, sourceHref } from './brain';
+import { OnboardingCard } from './onboarding-card';
 
 type Citation = {
   source_id: string;
@@ -180,6 +181,7 @@ export function AskClient() {
         ← Company Map
       </Link>
       <h1 className="text-2xl font-semibold">Ask the Company Map</h1>
+      {turns.length === 0 && <OnboardingCard onPick={setQuestion} />}
       <div className="space-y-6">
         {turns.map((turn, index) => (
           <div key={index} className="space-y-2">

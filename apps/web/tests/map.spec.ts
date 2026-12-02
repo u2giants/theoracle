@@ -945,3 +945,24 @@ test('constitution page shows draft, token counter and glossary review', async (
   await page.getByTestId('lens-select').selectOption('finance');
   await page.screenshot({ path: resolve(SHOTS, '27-ask-lens.png'), fullPage: true });
 });
+
+// #768 Step 8.3: the ask page opens with the employee's starting point:
+// their role and three starter prompts built from the Company Map.
+test('ask page shows the onboarding starting point with three starter prompts', async ({
+  page,
+  context,
+}) => {
+  await signIn(context);
+  await page.goto('/map/ask');
+  const card = page.getByTestId('onboarding-card');
+  await expect(card).toBeVisible({ timeout: 60_000 });
+  await expect(card).toContainText('Your Company Map Starting Point');
+  await expect(page.getByTestId('onboarding-role')).toBeVisible();
+  await expect(page.getByTestId('starter-prompt')).toHaveCount(3);
+  await page.screenshot({ path: resolve(SHOTS, '28-onboarding-card.png'), fullPage: true });
+  const first = (await page.getByTestId('starter-prompt').first().textContent()) ?? '';
+  await page.getByTestId('starter-prompt').first().click();
+  await expect(page.getByRole('textbox', { name: 'Question' })).toHaveValue(first);
+  await page.getByRole('button', { name: 'Hide' }).click();
+  await expect(card).toBeHidden();
+});
