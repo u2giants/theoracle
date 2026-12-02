@@ -91,7 +91,7 @@ A row is `✅ done` only when its verification gate passed and the evidence cell
 | 7.2 | Register read-only MCP capabilities & `test_mcp.py` | 7.1 | `helper-ok` | ⬜ open | | |
 | 8.1 | Opt-in proactive hygiene, self-healing & offboarding loops (`052`) | 1.2, 4.1, 6.1 | `lead-only` | ⬜ open | | |
 | 8.2 | Bounded usage-learning tie-breakers (`052`) | 5.1, 5.2 | `lead-only` | ⬜ open | | |
-| 8.3 | Zero-wiki auto-preloaded employee onboarding slice | 2.1, 3.1, 4.2, 6.1 | `helper-ok` | ⬜ open | | |
+| 8.3 | Zero-wiki auto-preloaded employee onboarding slice | 2.1, 3.1, 4.2, 6.1 | `helper-ok` | ✅ done | [PR #827](https://github.com/u2giants/theoracle/pull/827) `64ef4215`, Brain CI `46829302535`; live in Coolify `j6fwhtmdyrhaaqjjmcgceduo`; prod slice for a regular employee: role, function, 5 threads, 5 accounts, 5 flows, 3 open questions, 3 prompts; other employee's slice 403; screenshot `apps/web/tests/__screenshots__/map/28-onboarding-card.png` ([proof](docs/verification/context-layer-step-8-3-onboarding-slice.md)). Card fills in ~7.6 s after the page (page itself not delayed) | 2026-12-02 2:25 AM EST |
 | 9.1 | Conditional process discovery, conformance & independent PM4Py/OCPA replay (`053`) | 2.3, 3.1, 3.2, 3.4 | `lead-only` | ⬜ open | | |
 | 9.2 | Process reality API, MCP capability #10 & bpmn-js journey view | 9.1, 7.2 | `helper-ok` | ⬜ open | | |
 
