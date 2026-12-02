@@ -483,7 +483,7 @@ def test_eval_question_functions_backfilled(db: Any) -> None:
     assert list(row[0]) == ["Edited"]
 
 
-# ------------------------------------ Step 2.5 ScaleDown & message sorting
+# ------------------------------------ Step 2.5 Decisions & message sorting
 
 
 def _seed_message_source(
@@ -502,22 +502,20 @@ def _seed_message_source(
     return str(row[0])
 
 
-def test_scaledown_labels_built_from_function_table(
+def test_decision_criteria_built_from_function_table(
     seeded: list[dict[str, Any]],
     db: Any,
     client: Any,
     admin_headers: dict[str, str],
 ) -> None:
-    """ScaleDown /classify labels come live from active cmap.function rows
-    (name = key, rubric = description + aliases), so page edits take effect
-    without any code change."""
-    from brain.function_assign import load_functions, scaledown_function_labels
+    """OpenRouter Decisions criteria come live from active cmap.function rows
+    (key -> rubric), so page edits take effect without any code change."""
+    from brain.function_assign import decision_function_criteria, load_functions
 
-    initial = scaledown_function_labels(load_functions(db))
-    assert [item["name"] for item in initial] == [key for key, _ in SEEDED]
-    by_name = {item["name"]: item["rubric"] for item in initial}
-    assert "Licensing Team" in by_name["licensing"]
-    assert "Licensor submissions" in by_name["licensing"]
+    initial = decision_function_criteria(load_functions(db))
+    assert list(initial) == [key for key, _ in SEEDED]
+    assert "Licensing Team" in initial["licensing"]
+    assert "Licensor submissions" in initial["licensing"]
 
     # Owner renames description/aliases on one function, adds a new function, and retires one.
     sampling = _by_key(seeded, "sampling")
@@ -552,55 +550,58 @@ def test_scaledown_labels_built_from_function_table(
         == 200
     )
 
-    updated = scaledown_function_labels(load_functions(db))
-    updated_map = {item["name"]: item["rubric"] for item in updated}
-    assert "hr-administration" not in updated_map
-    assert "project-management" in updated_map
-    assert "PM Team" in updated_map["project-management"]
-    assert "Proto Lab" in updated_map["sampling"]
-    assert "Fit and pre-production" in updated_map["sampling"]
+    updated = decision_function_criteria(load_functions(db))
+    assert "hr-administration" not in updated
+    assert "project-management" in updated
+    assert "PM Team" in updated["project-management"]
+    assert "Proto Lab" in updated["sampling"]
+    assert "Fit and pre-production" in updated["sampling"]
 
 
-def test_scaledown_scores_become_weights_top_three(
+def test_decision_scores_become_weights_top_three(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """ScaleDown scores above threshold become weights, capped to the strongest three."""
+    """Decisions scores above threshold become weights, capped to the strongest three."""
     from brain import function_assign as fa_mod
 
     migrate()
-    monkeypatch.setenv("BRAIN_SCALEDOWN_ENABLED", "true")
-    monkeypatch.setenv("BRAIN_SCALEDOWN_FUNCTION_ASSIGN_ENABLED", "true")
-    monkeypatch.setenv("BRAIN_SCALEDOWN_FUNCTION_THRESHOLD", "0.25")
-    monkeypatch.setenv("SCALEDOWN_API_KEY", "sd-test-key")
+    monkeypatch.setenv("BRAIN_DECISION_MODEL", "liquid/d1.3-ultra")
+    monkeypatch.setenv("BRAIN_DECISION_FUNCTION_THRESHOLD", "0.25")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-test")
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier")
     get_settings.cache_clear()
 
-    seen_bodies: list[dict[str, Any]] = []
+    seen_calls: list[tuple[str, dict[str, Any]]] = []
 
-    def fake_sd(path: str, body: dict[str, Any], settings: Any) -> dict[str, Any]:
-        del settings
-        assert path == "/classify"
-        seen_bodies.append(body)
+    def fake_decision(
+        state: str, questions: dict[str, Any], **_kw: Any
+    ) -> dict[str, Any]:
+        seen_calls.append((state, questions))
         return {
-            "top_label": "licensing",
-            "scores": {
-                "licensing": 0.91,
-                "sampling": 0.74,
-                "product-design-development": 0.62,
-                "production-quality": 0.45,
-                "logistics-shipping": 0.12,
-                "unknown-function": 0.99,
-            },
+            "answers": {
+                "primary_function": {
+                    "choice": "licensing",
+                    "probabilities": {
+                        "licensing": 0.91,
+                        "sampling": 0.74,
+                        "product-design-development": 0.62,
+                        "production-quality": 0.45,
+                        "logistics-shipping": 0.12,
+                        "unknown-function": 0.99,
+                    },
+                }
+            }
         }
 
-    monkeypatch.setattr(fa_mod, "_post_scaledown", fake_sd)
+    monkeypatch.setattr(fa_mod, "post_decision", fake_decision)
     source = _seed_message_source(db, "Top3 thread")
     chunk = _seed_chunk(db, source, "Concept art, sample check, licensor review, factory run.", 0)
     handle_function_assign({})
     get_settings.cache_clear()
 
-    assert len(seen_bodies) == 1
-    assert seen_bodies[0]["reasoning"] is False
+    assert len(seen_calls) == 1
+    _, q = seen_calls[0]
+    assert "licensing" in q["primary_function"]["criteria"]
     rows = _function_rows(db, "chunk_function", "chunk_id", chunk)
     assert set(rows) == {"licensing", "sampling", "product-design-development"}
     assert rows["licensing"] == (pytest.approx(0.91), "auto")
@@ -608,27 +609,28 @@ def test_scaledown_scores_become_weights_top_three(
     assert rows["product-design-development"] == (pytest.approx(0.62), "auto")
 
 
-def test_scaledown_failure_falls_back_to_model(
+def test_decision_failure_falls_back_to_model(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Three ScaleDown failures fall back automatically to the message-seat model
+    """A Decisions failure falls back automatically to the message-seat model
     (and never a frontier model when relations_messages is seated, rule L9)."""
     from brain import function_assign as fa_mod
 
     migrate()
-    monkeypatch.setenv("BRAIN_SCALEDOWN_ENABLED", "true")
-    monkeypatch.setenv("BRAIN_SCALEDOWN_FUNCTION_ASSIGN_ENABLED", "true")
-    monkeypatch.setenv("SCALEDOWN_API_KEY", "sd-test-key")
+    monkeypatch.setenv("BRAIN_DECISION_MODEL", "liquid/d1.3-ultra")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-test")
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "frontier/forbidden-model")
     monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-6-luna")
     get_settings.cache_clear()
 
-    sd_attempts: list[int] = []
+    decision_attempts: list[int] = []
 
-    def failing_sd(path: str, body: dict[str, Any], settings: Any) -> dict[str, Any]:
-        del path, body, settings
-        sd_attempts.append(1)
-        raise fa_mod.FunctionAssignError("scaledown 503 outage")
+    def failing_decision(
+        state: str, questions: dict[str, Any], **_kw: Any
+    ) -> dict[str, Any]:
+        del state, questions
+        decision_attempts.append(1)
+        raise fa_mod.FunctionAssignError("decision 503 outage")
 
     chat_models_used: list[str] = []
 
@@ -647,7 +649,7 @@ def test_scaledown_failure_falls_back_to_model(
             "usage": {"total_tokens": 12},
         }
 
-    monkeypatch.setattr(fa_mod, "_post_scaledown", failing_sd)
+    monkeypatch.setattr(fa_mod, "post_decision", failing_decision)
     monkeypatch.setattr(fa_mod, "post_chat_with_rescue", fake_post_rescue)
 
     source = _seed_message_source(db, "Fallback thread")
@@ -655,17 +657,17 @@ def test_scaledown_failure_falls_back_to_model(
     handle_function_assign({})
     get_settings.cache_clear()
 
-    assert len(sd_attempts) == 3, "retried three times before falling back"
+    assert len(decision_attempts) == 1
     assert chat_models_used == ["openai/gpt-6-luna"]
     rows = _function_rows(db, "chunk_function", "chunk_id", chunk)
     assert rows["sourcing-vendor-management"] == (pytest.approx(0.85), "auto")
 
 
-def test_priors_still_apply_on_scaledown_path(
+def test_priors_still_apply_on_decision_path(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """merge_priors and the company-wide source fallback behave identically on
-    the ScaleDown /classify path."""
+    the OpenRouter Decisions path."""
     from brain import function_assign as fa_mod
 
     migrate()
@@ -681,21 +683,35 @@ def test_priors_still_apply_on_scaledown_path(
     )
     db.commit()
 
-    monkeypatch.setenv("BRAIN_SCALEDOWN_ENABLED", "true")
-    monkeypatch.setenv("BRAIN_SCALEDOWN_FUNCTION_ASSIGN_ENABLED", "true")
-    monkeypatch.setenv("BRAIN_SCALEDOWN_FUNCTION_THRESHOLD", "0.3")
-    monkeypatch.setenv("SCALEDOWN_API_KEY", "sd-test-key")
+    monkeypatch.setenv("BRAIN_DECISION_MODEL", "liquid/d1.3-ultra")
+    monkeypatch.setenv("BRAIN_DECISION_FUNCTION_THRESHOLD", "0.3")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-test")
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier")
     get_settings.cache_clear()
 
-    def fake_sd(path: str, body: dict[str, Any], settings: Any) -> dict[str, Any]:
-        del path, settings
-        text = str(body["text"])
-        if "freight booking" in text:
-            return {"top_label": "logistics-shipping", "scores": {"logistics-shipping": 0.88, "licensing": 0.35}}
-        return {"top_label": "logistics-shipping", "scores": {"logistics-shipping": 0.05}}
+    def fake_decision(
+        state: str, questions: dict[str, Any], **_kw: Any
+    ) -> dict[str, Any]:
+        del questions
+        if "freight booking" in state:
+            return {
+                "answers": {
+                    "primary_function": {
+                        "choice": "logistics-shipping",
+                        "probabilities": {"logistics-shipping": 0.88, "licensing": 0.35},
+                    }
+                }
+            }
+        return {
+            "answers": {
+                "primary_function": {
+                    "choice": "logistics-shipping",
+                    "probabilities": {"logistics-shipping": 0.05},
+                }
+            }
+        }
 
-    monkeypatch.setattr(fa_mod, "_post_scaledown", fake_sd)
+    monkeypatch.setattr(fa_mod, "post_decision", fake_decision)
 
     src_priors = _seed_message_source(db, "Priors msg", department_hint="Licensing")
     ch_strong = _seed_chunk(

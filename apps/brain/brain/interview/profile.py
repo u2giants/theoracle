@@ -25,6 +25,7 @@ from typing import Any
 from brain.answer.answer import parse_model_json
 from brain.config import get_settings
 from brain.db import get_pool
+from brain.decisions import decisions_available, post_decision
 from brain.interview.strings import strings
 from brain.llm import has_provider_key, message_content, post_chat_with_rescue
 from brain.seats import stage_model
@@ -101,6 +102,31 @@ def is_profile_answer(text: str) -> bool:
     profile.
     """
     settings = get_settings()
+    if decisions_available(settings):
+        try:
+            raw = post_decision(
+                text,
+                {
+                    "is_profile": {
+                        "type": "choice",
+                        "instructions": "Does the message state the employee's own job title or department?",
+                        "criteria": {
+                            "true": "States the employee's own job title or department.",
+                            "false": "Not describing their job title or department.",
+                        },
+                    }
+                },
+                settings=settings,
+                timeout=MODEL_TIMEOUT_SECONDS,
+                error_cls=RuntimeError,
+                label="profile check",
+            )
+            choice = str(((raw.get("answers") or {}).get("is_profile") or {}).get("choice") or "")
+            return choice == "true"
+        except Exception:  # noqa: BLE001 - never accept an unjudged message as profile
+            logger.warning("profile check failed; not treating the message as a profile")
+            return False
+
     model = stage_model(settings, "grade")
     if not has_provider_key(model, settings):
         return False

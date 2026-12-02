@@ -1,18 +1,15 @@
 """Passage classification and flat extraction (plan step 4).
 
-Every chunk of a source is classified with ScaleDown ``/classify`` and its flat
-mentions are extracted with ScaleDown ``/extract``, 8 chunks at a time. When
-``BRAIN_SCALEDOWN_ENABLED=false`` or a ScaleDown call returns non-200 three
-times, the frontier model answers ``prompts/flat_extract.md`` instead, in the
-same result shape, so the pipeline completes either way (plan §8, §11). When
-``BRAIN_FLAT_MODEL`` is set, that model extracts every chunk while ScaleDown
-keeps classifying (2026-11-03 bake-off: it finds more than ScaleDown). Model
-ids come from the environment only and never from this code.
+Every chunk of a source is classified first with the configured OpenRouter
+Decisions model (``BRAIN_DECISION_MODEL``, e.g. ``liquid/d1.3-ultra``) when
+enabled, and extracted on the ``flat`` seat (or frontier fallback) with
+``prompts/flat_extract.md`` unless skipped as high-confidence chatter (>= 0.8).
+Model ids come from the environment or ``cmap.model_seat`` only and never
+from this code.
 
 Each raw response is recorded in ``cmap.extraction(stage='flat')``; mentions
 with confidence >= 0.5 become ``cmap.mention`` rows whose quote is the sentence
-that contains the extracted span. Chunks labelled ``chatter`` with score
->= 0.8 are not extracted at all.
+that contains the extracted span.
 """
 
 from __future__ import annotations
@@ -28,25 +25,23 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import httpx
 from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
 from brain.db import enqueue_job, get_pool, lock_entity_writes
+from brain.decisions import decision_model, decisions_available, post_decision
 from brain.embed import embed_texts, vector_literal
 from brain.extract.normalize import normalize_name
 from brain.llm import post_chat_with_rescue
 from brain.read.cleanup import drop_orphaned
 from brain.read.state import clear_chunk_failure, record_chunk_failure, with_retries
-from brain.seats import flat_model_chosen, stage_model
+from brain.seats import stage_model
 from brain.text_util import sentence_spans
 
 logger = logging.getLogger(__name__)
 
-SCALEDOWN_BASE_URL = "https://api.scaledown.xyz"
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "flat_extract.md"
 
-SCALE_DOWN_ATTEMPTS = 3
 CONCURRENCY = 8
 CHATTER_SKIP_SCORE = 0.8
 MIN_MENTION_CONFIDENCE = 0.5
@@ -175,8 +170,8 @@ class ChunkOutcome:
 def load_flat_prompt() -> str:
     """Return the frontier prompt, its label rubrics rendered from ``CLASSIFY_LABELS``.
 
-    Both classify paths (ScaleDown and the frontier model) therefore use the
-    same rubric text, and changing a rubric changes ``frontier_prompt_hash``.
+    Decision and flat-seat classify paths therefore use the same rubric text,
+    and changing a rubric changes ``frontier_prompt_hash``.
     """
     labels = "\n".join(
         f"- {label['name']}: {label['rubric']}" for label in CLASSIFY_LABELS
@@ -193,12 +188,12 @@ def _spec_hash(prefix: str, spec: Any) -> str:
 
 
 def classify_prompt_hash() -> str:
-    """Prompt hash of the ScaleDown classify call (shared by every path)."""
+    """Prompt hash of the flat classify call (shared by every path)."""
     return _spec_hash("flat-classify:", {"labels": CLASSIFY_LABELS})
 
 
 def extract_prompt_hash() -> str:
-    """Prompt hash of the ScaleDown extract call."""
+    """Historical extract-call hash kept to recognize previously extracted rows."""
     return _spec_hash(
         "flat-extract:",
         {"entities": ENTITY_TYPES, "rule": SOURCE_LANGUAGE_RULE},
@@ -218,43 +213,15 @@ def frontier_prompt_hash() -> str:
     )
 
 
-def classify_body(text: str) -> dict[str, Any]:
-    """Return the ``/classify`` request body for one chunk."""
-    return {"text": text, "labels": CLASSIFY_LABELS, "reasoning": False}
-
-
-def extract_body(text: str) -> dict[str, Any]:
-    """Return the ``/extract`` request body for one chunk."""
-    entities = {
-        kind: f"{description} {SOURCE_LANGUAGE_RULE}"
-        for kind, description in ENTITY_TYPES.items()
+def classify_questions() -> dict[str, Any]:
+    """Return the OpenRouter Decisions payload questions for passage classification."""
+    return {
+        "passage_kind": {
+            "type": "choice",
+            "instructions": "Classify this workplace passage into one category.",
+            "criteria": {label["name"]: label["rubric"] for label in CLASSIFY_LABELS},
+        }
     }
-    return {"text": text, "entities": entities}
-
-
-def _post_scaledown(
-    path: str, body: dict[str, Any], settings: Settings
-) -> dict[str, Any]:
-    """POST one ScaleDown call and return its JSON body."""
-    if settings.scaledown_api_key is None:
-        raise FlatError("SCALEDOWN_API_KEY is not set")
-    response = httpx.post(
-        f"{SCALEDOWN_BASE_URL}{path}",
-        headers={"x-api-key": settings.scaledown_api_key},
-        json=body,
-        timeout=120.0,
-    )
-    if response.status_code != 200:
-        raise FlatError(
-            f"scaledown {path} failed: {response.status_code} {response.text[:200]}"
-        )
-    try:
-        payload = response.json()
-    except ValueError as exc:
-        raise FlatError(f"scaledown {path} response is not JSON") from exc
-    if not isinstance(payload, dict):
-        raise FlatError(f"scaledown {path} response is not a JSON object")
-    return payload
 
 
 def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, Any]:
@@ -426,31 +393,33 @@ class _CallCounters:
             self.usage["frontier_calls"] = used + 1
 
 
-def _scaledown_available(settings: Settings) -> bool:
-    """ScaleDown is used only when it is enabled and keyed (plan §8 fallback)."""
-    if not settings.brain_scaledown_enabled:
-        return False
-    return settings.scaledown_api_key is not None
-
-
-def _call_scaledown(
-    path: str,
-    body: dict[str, Any],
-    counters: _CallCounters,
-    usage_key: str,
-) -> dict[str, Any] | None:
-    """Try one ScaleDown endpoint three times; return None to fall back."""
-    if not _scaledown_available(counters.settings):
+def _call_decision_classify(
+    text: str, counters: _CallCounters
+) -> tuple[dict[str, Any], str] | None:
+    """Classify one chunk with OpenRouter Decisions; return None to fall back."""
+    if not decisions_available(counters.settings):
         return None
-    for _ in range(SCALE_DOWN_ATTEMPTS):
-        counters.bump(usage_key)
-        try:
-            return _post_scaledown(path, body, counters.settings)
-        except FlatError as exc:
-            logger.warning(
-                "scaledown %s failed (%s); falling back after retries", path, exc
-            )
-    return None
+    counters.bump("decision_classify_calls")
+    try:
+        raw = post_decision(
+            text,
+            classify_questions(),
+            settings=counters.settings,
+            error_cls=FlatError,
+            label="flat classify",
+        )
+    except FlatError as exc:
+        logger.warning("decision classify failed (%s); falling back to flat model", exc)
+        return None
+    ans = (raw.get("answers") or {}).get("passage_kind")
+    if not isinstance(ans, dict):
+        return None
+    top_label = ans.get("choice")
+    probs = ans.get("probabilities")
+    if not isinstance(top_label, str) or not isinstance(probs, dict):
+        return None
+    used = decision_model(counters.settings) or "decision"
+    return {"top_label": top_label, "scores": probs}, used
 
 
 def _frontier_flat(text: str, counters: _CallCounters) -> dict[str, Any]:
@@ -492,14 +461,13 @@ def _process_chunk(
         top_label, scores = _classify_half(classify_done)
     else:
         top_label, scores = None, {}
-        response = _call_scaledown(
-            "/classify", classify_body(text), counters, "scaledown_classify_calls"
-        )
-        if response is not None:
+        decision_res = _call_decision_classify(text, counters)
+        if decision_res is not None:
+            response, used_model = decision_res
             top_label, scores = _classify_half(response)
             outcome.records.append(
                 ModelRecord(
-                    model="scaledown/classify",
+                    model=used_model,
                     prompt_hash=classify_prompt_hash(),
                     payload=response,
                 )
@@ -520,33 +488,18 @@ def _process_chunk(
         outcome.skipped_chatter = True
         return outcome
 
-    response = None
-    if not flat_model_chosen(counters.settings):
-        response = _call_scaledown(
-            "/extract", extract_body(text), counters, "scaledown_extract_calls"
-        )
-    if response is not None:
+    fallback = frontier()
+    if not any(
+        record.prompt_hash == frontier_prompt_hash() for record in outcome.records
+    ):
         outcome.records.append(
             ModelRecord(
-                model="scaledown/extract",
-                prompt_hash=extract_prompt_hash(),
-                payload=response,
+                model=stage_model(counters.settings, "flat") or "frontier",
+                prompt_hash=frontier_prompt_hash(),
+                payload=fallback,
             )
         )
-        entities = _extract_half(response)
-    else:
-        fallback = frontier()
-        if not any(
-            record.prompt_hash == frontier_prompt_hash() for record in outcome.records
-        ):
-            outcome.records.append(
-                ModelRecord(
-                    model=stage_model(counters.settings, "flat") or "frontier",
-                    prompt_hash=frontier_prompt_hash(),
-                    payload=fallback,
-                )
-            )
-        entities = _extract_half(fallback)
+    entities = _extract_half(fallback)
     outcome.mentions = mentions_from_entities(text, entities)
     outcome.extract_done = True
     return outcome

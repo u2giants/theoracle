@@ -51,20 +51,28 @@ def test_answers_use_chat_model_and_grader_uses_eval_model(
     assert seen == ["chat/model", "grade/model"]
 
 
-def test_flat_model_extracts_while_scaledown_classifies(
+def test_flat_model_extracts_while_decision_model_classifies(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from brain.config import flat_model
     from brain.extract import flat
 
-    paths: list[str] = []
+    decisions_called: list[str] = []
     models: list[str] = []
 
-    def fake_scaledown(
-        path: str, body: dict[str, Any], settings: Settings
+    def fake_decision(
+        state: str, questions: dict[str, Any], **_kw: Any
     ) -> dict[str, Any]:
-        paths.append(path)
-        return {"top_label": "process", "scores": {"process": 0.9}}
+        del state
+        decisions_called.append(next(iter(questions)))
+        return {
+            "answers": {
+                "passage_kind": {
+                    "choice": "process",
+                    "probabilities": {"process": 0.9},
+                }
+            }
+        }
 
     def fake_chat(payload: dict[str, Any], **kw: Any) -> dict[str, Any]:
         models.append(payload["model"])
@@ -77,39 +85,40 @@ def test_flat_model_extracts_while_scaledown_classifies(
         )
         return {"choices": [{"message": {"content": content}}]}
 
-    monkeypatch.setattr(flat, "_post_scaledown", fake_scaledown)
+    monkeypatch.setattr(flat, "post_decision", fake_decision)
     monkeypatch.setattr(flat, "post_chat_with_rescue", fake_chat)
     s = _settings(
         brain_flat_model="flat/model",
-        scaledown_api_key="sd",
-        brain_scaledown_enabled=True,
+        brain_decision_model="liquid/d1.3-ultra",
     )
     assert flat_model(s) == "flat/model"
     outcome = flat._process_chunk(
         "c1", "Dana approves the order.", flat._CallCounters(s), None
     )
-    assert paths == ["/classify"]
+    assert decisions_called == ["passage_kind"]
     assert models == ["flat/model"]
     assert outcome.passage_kind == "process"
     assert [m.surface_name for m in outcome.mentions] == ["Dana"]
 
 
-def test_flat_model_unset_keeps_scaledown_extract(
+def test_decision_model_unset_falls_back_to_flat_frontier(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from brain.config import flat_model
     from brain.extract import flat
 
-    paths: list[str] = []
+    models: list[str] = []
 
-    def fake_scaledown(
-        path: str, body: dict[str, Any], settings: Settings
-    ) -> dict[str, Any]:
-        paths.append(path)
-        return {"top_label": "process", "scores": {}, "entities": []}
+    def fake_chat(payload: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        models.append(payload["model"])
+        content = '{"top_label": "process", "scores": {}, "entities": []}'
+        return {"choices": [{"message": {"content": content}}]}
 
-    monkeypatch.setattr(flat, "_post_scaledown", fake_scaledown)
-    s = _settings(scaledown_api_key="sd", brain_scaledown_enabled=True)
+    monkeypatch.setattr(flat, "post_chat_with_rescue", fake_chat)
+    s = _settings()
     assert flat_model(s) == "heavy/model"
-    flat._process_chunk("c1", "Dana approves the order.", flat._CallCounters(s), None)
-    assert paths == ["/classify", "/extract"]
+    outcome = flat._process_chunk(
+        "c1", "Dana approves the order.", flat._CallCounters(s), None
+    )
+    assert models == ["heavy/model"]
+    assert outcome.passage_kind == "process"

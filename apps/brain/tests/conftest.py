@@ -261,11 +261,62 @@ class FakeScaleDown:
 
 
 def fake_scaledown(monkeypatch: pytest.MonkeyPatch, *names: str) -> FakeScaleDown:
-    """Replay recorded ScaleDown responses through the flat-stage HTTP seam."""
+    """Replay recorded flat fixtures through the Decisions + flat-chat HTTP seams."""
     from brain.extract import flat
 
     fake = FakeScaleDown(list(names))
-    monkeypatch.setattr(flat, "_post_scaledown", fake)
+    monkeypatch.setenv("BRAIN_DECISION_MODEL", "liquid/d1.3-ultra")
+    if not os.environ.get("OPENROUTER_API_KEY"):
+        monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
+    if not os.environ.get("BRAIN_FLAT_MODEL") and not os.environ.get("BRAIN_FRONTIER_MODEL"):
+        monkeypatch.setenv("BRAIN_FLAT_MODEL", "test/flat")
+    get_settings.cache_clear()
+
+    def _fake_decision(
+        state: str,
+        questions: dict[str, Any],
+        **_kw: Any,
+    ) -> dict[str, Any]:
+        del questions
+        fake.classify_calls.append(state)
+        picked = fake._pick("classify", state)
+        return {
+            "answers": {
+                "passage_kind": {
+                    "choice": picked.get("top_label"),
+                    "probabilities": picked.get("scores") or {},
+                }
+            }
+        }
+
+    def _fake_post_chat(
+        messages: list[dict[str, Any]],
+        settings: Any,
+    ) -> dict[str, Any]:
+        del settings
+        raw_content = str((messages[-1] if messages else {}).get("content") or "")
+        marker = "<<<\n"
+        start = raw_content.find(marker)
+        end = raw_content.rfind("\n>>>")
+        chunk_text = (
+            raw_content[start + len(marker) : end]
+            if start >= 0 and end > start
+            else raw_content
+        )
+        fake.extract_calls.append(chunk_text)
+        picked = fake._pick("extract", chunk_text)
+        body = {
+            "top_label": "process",
+            "scores": {"process": 0.9},
+            "entities": picked.get("entities") or [],
+        }
+        return {
+            "choices": [{"message": {"content": json.dumps(body)}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+        }
+
+    monkeypatch.setattr(flat, "post_decision", _fake_decision)
+    monkeypatch.setattr(flat, "_post_chat", _fake_post_chat)
     return fake
 
 

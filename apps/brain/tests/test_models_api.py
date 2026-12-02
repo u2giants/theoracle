@@ -23,7 +23,7 @@ SEAT_KEYS = (
     "answer",
     "recommend",
     "grade",
-    "scaledown_enabled",
+    "decision_model",
 )
 
 
@@ -49,7 +49,7 @@ def test_models_reports_env_seats(
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "anthropic/test-frontier")
     monkeypatch.setenv("BRAIN_CHAT_MODEL", "anthropic/test-chat")
     monkeypatch.setenv("BRAIN_EVAL_MODEL", "anthropic/test-eval")
-    monkeypatch.setenv("BRAIN_SCALEDOWN_ENABLED", "true")
+    monkeypatch.setenv("BRAIN_DECISION_MODEL", "liquid/d1.3-ultra")
     get_settings.cache_clear()
 
     response = client.get("/models", headers={"x-brain-token": TEST_TOKEN})
@@ -66,7 +66,7 @@ def test_models_reports_env_seats(
     assert models["answer"] == "anthropic/test-chat"
     assert models["recommend"] == "anthropic/test-frontier"
     assert models["grade"] == "anthropic/test-eval"
-    assert models["scaledown_enabled"] is True
+    assert models["decision_model"] == "liquid/d1.3-ultra"
 
 
 def test_models_chat_and_eval_fall_back_to_frontier(
@@ -93,7 +93,7 @@ def test_models_reports_nulls_when_unset(
         "BRAIN_FRONTIER_MODEL",
         "BRAIN_CHAT_MODEL",
         "BRAIN_EVAL_MODEL",
-        "BRAIN_SCALEDOWN_ENABLED",
+        "BRAIN_DECISION_MODEL",
     ):
         monkeypatch.delenv(key, raising=False)
     get_settings.cache_clear()
@@ -107,7 +107,7 @@ def test_models_reports_nulls_when_unset(
     assert models["relations"] is None
     assert models["answer"] is None
     assert models["grade"] is None
-    assert models["scaledown_enabled"] is False
+    assert models["decision_model"] is None
     assert models["embed_dims"] == 1024
 
 

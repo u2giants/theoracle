@@ -23,6 +23,7 @@ from brain.answer.answer import parse_model_json
 from brain.api.sources import ingest_bytes
 from brain.config import get_settings
 from brain.db import get_pool
+from brain.decisions import decisions_available, post_decision
 from brain.interview import conversation as conv_mod
 from brain.interview import converse, followup, intake, profile
 from brain.interview.strings import reply_language, strings
@@ -74,6 +75,34 @@ def classify_reply(question: str, reply: str) -> str:
     message still reaches the thread/volunteer path instead of being lost.
     """
     settings = get_settings()
+    if decisions_available(settings):
+        try:
+            raw = post_decision(
+                f"QUESTION: {question}\nREPLY: {reply}",
+                {
+                    "kind": {
+                        "type": "choice",
+                        "instructions": "Classify the employee reply.",
+                        "criteria": {
+                            "answer": "Answers the question directly or names who would know.",
+                            "dont_know": "Says they do not know or not their area without naming anyone.",
+                            "unclear": "Asks what the question means or says it is vague.",
+                            "request": "Asks about how questions work (ask later, number questions).",
+                            "other": "Greeting or unrelated new topic.",
+                        },
+                    }
+                },
+                settings=settings,
+                timeout=REPLY_CHECK_TIMEOUT_SECONDS,
+                error_cls=RuntimeError,
+                label="reply check",
+            )
+            kind = str(((raw.get("answers") or {}).get("kind") or {}).get("choice") or "")
+        except Exception:  # noqa: BLE001 - a failed check must hold, not answer
+            logger.warning("reply check failed; holding the reply instead of answering")
+            return "other"
+        return kind if kind in REPLY_KINDS else "other"
+
     model = stage_model(settings, "answer")
     if not has_provider_key(model, settings):
         return "other"
@@ -125,6 +154,32 @@ def classify_intent(text: str) -> str:
 def _judge_intent(text: str) -> str:
     """Meaning-based stop/resume; unjudged messages are never taken as a command."""
     settings = get_settings()
+    if decisions_available(settings):
+        try:
+            raw = post_decision(
+                text,
+                {
+                    "kind": {
+                        "type": "choice",
+                        "instructions": "Is the employee asking to stop/pause or resume interview questions?",
+                        "criteria": {
+                            "stop": "Employee asks to pause or stop interview questions.",
+                            "resume": "Employee wants to resume or turn questions back on.",
+                            "other": "Neither stop nor resume.",
+                        },
+                    }
+                },
+                settings=settings,
+                timeout=REPLY_CHECK_TIMEOUT_SECONDS,
+                error_cls=RuntimeError,
+                label="interview intent check",
+            )
+            kind = str(((raw.get("answers") or {}).get("kind") or {}).get("choice") or "")
+        except Exception:  # noqa: BLE001 - never accept an unjudged message as a command
+            logger.warning("intent check failed; not treating the message as a command")
+            return "other"
+        return kind if kind in {"stop", "resume"} else "other"
+
     model = stage_model(settings, "grade")
     if not has_provider_key(model, settings):
         return "other"

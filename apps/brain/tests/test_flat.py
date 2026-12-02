@@ -43,9 +43,10 @@ PROCEDURE_STEP_SURFACES = [
 
 @pytest.fixture()
 def scaledown_on(monkeypatch: pytest.MonkeyPatch):
-    """Route the flat stage to ScaleDown (as a deployed run would)."""
-    monkeypatch.setenv("BRAIN_SCALEDOWN_ENABLED", "true")
-    monkeypatch.setenv("SCALEDOWN_API_KEY", "test-scaledown-key")
+    """Route the flat classify stage to OpenRouter Decisions (as a deployed run would)."""
+    monkeypatch.setenv("BRAIN_DECISION_MODEL", "liquid/d1.3-ultra")
+    monkeypatch.setenv("BRAIN_FLAT_MODEL", "test/flat")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
@@ -189,7 +190,7 @@ def test_transcript_finds_jessica_role_process_and_stall_issue(
             (source_id,),
         ).fetchall()
     }
-    assert models == {"scaledown/classify", "scaledown/extract"}
+    assert models == {"liquid/d1.3-ultra", "test/flat"}
     assert fake.extract_calls
     kinds = {
         row[0]: row[1]
@@ -263,16 +264,17 @@ def test_flat_fallback_matches_shape(
     text = "Marco: Jessica is the only licensing manager we have."
     fake_embeddings(monkeypatch)
     fake_scaledown(monkeypatch, "transcript.json")
-    monkeypatch.setenv("BRAIN_SCALEDOWN_ENABLED", "true")
-    monkeypatch.setenv("SCALEDOWN_API_KEY", "test-scaledown-key")
+    monkeypatch.setenv("BRAIN_DECISION_MODEL", "liquid/d1.3-ultra")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
     get_settings.cache_clear()
     scaledown_source = _seed_text(db, text, "scaledown")
     handle_classify_extract({"payload": {"source_id": scaledown_source}})
     scaledown_mentions = _mentions(db, scaledown_source)
 
     fake_frontier(monkeypatch, "frontier_flat.json")
-    monkeypatch.setenv("BRAIN_SCALEDOWN_ENABLED", "false")
-    monkeypatch.setenv("SCALEDOWN_API_KEY", "")
+    monkeypatch.setenv("BRAIN_DECISION_MODEL", "")
+    monkeypatch.setenv("BRAIN_FLAT_MODEL", "")
+    monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier-model")
     get_settings.cache_clear()
     frontier_source = _seed_text(db, text, "frontier")
     handle_classify_extract({"payload": {"source_id": frontier_source}})
@@ -330,8 +332,8 @@ def test_one_bad_chunk_does_not_lose_the_source(
     from brain.read import state as state_mod
 
     monkeypatch.setattr(state_mod, "BACKOFF_SECONDS", 0.0)
-    monkeypatch.setenv("BRAIN_SCALEDOWN_ENABLED", "false")
-    monkeypatch.setenv("SCALEDOWN_API_KEY", "")
+    monkeypatch.setenv("BRAIN_DECISION_MODEL", "")
+    monkeypatch.setenv("BRAIN_FLAT_MODEL", "")
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier-model")
     get_settings.cache_clear()
     fake_embeddings(monkeypatch)
@@ -417,8 +419,8 @@ def test_prompt_change_replaces_not_duplicates(
     from brain.extract import relations as relations_mod
     from brain.extract.relations import handle_relations
 
-    monkeypatch.setenv("BRAIN_SCALEDOWN_ENABLED", "false")
-    monkeypatch.setenv("SCALEDOWN_API_KEY", "")
+    monkeypatch.setenv("BRAIN_DECISION_MODEL", "")
+    monkeypatch.setenv("BRAIN_FLAT_MODEL", "")
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier-model")
     get_settings.cache_clear()
     fake_embeddings(monkeypatch)
@@ -484,9 +486,10 @@ def test_prompt_change_replaces_not_duplicates(
     get_settings.cache_clear()
 
 
-def test_classify_body_disables_scaledown_reasoning() -> None:
-    """#607 phase 1: chunk /classify omits reasoning billing."""
-    from brain.extract.flat import classify_body
+def test_classify_questions_includes_all_labels() -> None:
+    """Chunk classify questions cover every rubric in CLASSIFY_LABELS."""
+    from brain.extract.flat import CLASSIFY_LABELS, classify_questions
 
-    body = classify_body("Licensing approves final art before factory production.")
-    assert body["reasoning"] is False
+    questions = classify_questions()
+    criteria = questions["passage_kind"]["criteria"]
+    assert set(criteria) == {item["name"] for item in CLASSIFY_LABELS}

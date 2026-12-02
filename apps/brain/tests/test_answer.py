@@ -14,7 +14,6 @@ from typing import Any
 
 import pytest
 from conftest import (
-    FakeScaleDown,
     fake_relations,
     fake_scaledown,
     fake_vision,
@@ -290,46 +289,15 @@ def fake_answer(monkeypatch: pytest.MonkeyPatch) -> FakeAnswer:
     return fake
 
 
-class FakeCompress(FakeScaleDown):
-    """ScaleDown seam for the answer module: compress only, canned result."""
-
-    def __init__(self) -> None:
-        super().__init__([])
-        self.compress_calls: list[dict[str, Any]] = []
-        self.route_response: dict[str, Any] = {
-            "top_label": "specific",
-            "scores": {"specific": 0.9, "broad": 0.1},
-        }
-
-    def __call__(
-        self, path: str, body: dict[str, Any], settings: Any
-    ) -> dict[str, Any]:
-        del settings
-        self.compress_calls.append({"path": path, "body": body})
-        if path == "/compress/raw/":
-            return {
-                "results": {
-                    "success": True,
-                    "compressed_prompt": "COMPRESSED PASSAGES",
-                    "compressed_prompt_tokens": 10,
-                    "original_prompt_tokens": 20,
-                }
-            }
-        if path == "/classify":
-            return dict(self.route_response)
-        raise AssertionError(f"unexpected scaledown path {path}")
-
-
-def fake_compress(monkeypatch: pytest.MonkeyPatch) -> FakeCompress:
-    fake = FakeCompress()
-    monkeypatch.setattr(answer_mod, "_post_scaledown", fake)
-    return fake
+def fake_compress(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compatibility no-op kept for callers after passage compression removal."""
+    del monkeypatch
 
 
 @pytest.fixture()
 def answer_env(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("BRAIN_SCALEDOWN_ENABLED", "true")
-    monkeypatch.setenv("SCALEDOWN_API_KEY", "test-scaledown-key")
+    monkeypatch.setenv("BRAIN_DECISION_MODEL", "liquid/d1.3-ultra")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier-model")
     get_settings.cache_clear()
     yield
@@ -594,38 +562,19 @@ def test_invalid_citation_dropped(
 # ------------------------------------------------------- plan rules at unit level
 
 
-def test_passages_compressed_when_over_threshold(
-    answer_env: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Passages over 6,000 tokens go through ScaleDown /compress/raw/."""
-    fake = fake_compress(monkeypatch)
+def test_compress_passages_returns_verbatim_passthrough(answer_env: None) -> None:
+    """_compress_passages passes passages verbatim without lossy external compression."""
     settings = get_settings()
     usage: dict[str, int] = {}
     short = answer_mod._compress_passages(
         ["short passage"] * 3, STALL_QUESTION, settings, usage
     )
     assert short == "short passage\n\nshort passage\n\nshort passage"
-    assert fake.compress_calls == []
     long = answer_mod._compress_passages(
-        ["lorem ipsum dolor sit amet " * 200] * 15, STALL_QUESTION, settings, usage
-    )
-    assert long == "COMPRESSED PASSAGES"
-    assert len(fake.compress_calls) == 1
-    assert fake.compress_calls[0]["path"] == "/compress/raw/"
-    assert fake.compress_calls[0]["body"]["scaledown"] == {"rate": "auto"}
-    assert fake.compress_calls[0]["body"]["prompt"] == STALL_QUESTION
-    assert usage["scaledown_compress_calls"] == 1
-
-    # results.success=False falls back cleanly to raw uncompressed passages.
-    def _post_failed(path: str, body: dict[str, Any], cfg: Any) -> dict[str, Any]:
-        del path, body, cfg
-        return {"results": {"success": False, "compressed_prompt": "BAD"}}
-
-    monkeypatch.setattr(answer_mod, "_post_scaledown", _post_failed)
-    fallback = answer_mod._compress_passages(
         ["keep exact quote text " * 200] * 15, STALL_QUESTION, settings, usage
     )
-    assert fallback.startswith("keep exact quote text")
+    assert long.startswith("keep exact quote text")
+    assert usage == {}
 
 
 def test_history_appended_and_capped_to_six_turns() -> None:

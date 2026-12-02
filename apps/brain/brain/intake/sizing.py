@@ -366,7 +366,7 @@ def forecast(passages: int) -> None:
             + (func_in * pi + OUT_FUNC * po)
         )
         print(f"{mid} | {pi:.3g} / {po:.3g} | {usd:.2f}")
-    print(f"ScaleDown classify calls (about one per passage): {passages}")
+    print(f"Decision classify calls (about one per passage): {passages}")
 
 
 def main(argv: list[str] | None = None) -> None:

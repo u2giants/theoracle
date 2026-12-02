@@ -55,12 +55,11 @@ def test_resolve_provider_routes_meta_models() -> None:
     assert key == "mk"
 
 
-def test_resolve_provider_routes_openrouter_for_anthropic_scaledown_and_none() -> None:
+def test_resolve_provider_routes_openrouter_for_anthropic_and_none() -> None:
     s = _settings()
     for model in (
         "anthropic/claude-sonnet-5-5",
         "claude-sonnet-5-5",
-        "scaledown/extract",
         None,
     ):
         base, key = llm.resolve_provider(model, s)
