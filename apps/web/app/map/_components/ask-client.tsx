@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { Fragment, useState, type FormEvent, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { Button } from '@/components/ui/button';
-import { brainPost, sourceHref } from './brain';
+import { brainGet, brainPost, sourceHref } from './brain';
 import { OnboardingCard } from './onboarding-card';
 
 type Citation = {
@@ -24,6 +24,28 @@ type Answer = {
   unknowns?: string[];
   functions_consulted?: { id?: string | null; key?: string | null; name: string }[];
   context_tokens?: number;
+  trace_id?: string;
+  strategies_fired?: string[];
+};
+
+type TraceItem = {
+  id: string;
+  kind: string;
+  title: string;
+  source_id?: string;
+  arms?: string[];
+  rag_only?: boolean;
+  neighbor_of?: string;
+};
+
+type Trace = {
+  id: string;
+  strategies_fired: string[];
+  candidates_retrieved: TraceItem[];
+  items_kept_in_budget: TraceItem[];
+  items_dropped_by_budget: TraceItem[];
+  context_tokens: number;
+  latency_ms: number;
 };
 
 // Advisor lenses (#768 Step 6.2): the brain owns the checklists; this is only the picker.
@@ -68,7 +90,87 @@ function withCitationLinks(children: ReactNode, citations: Citation[]): ReactNod
   return children;
 }
 
-function AnswerView({ answer }: { answer: Answer }) {
+function TraceList({ label, items, testId }: { label: string; items: TraceItem[]; testId: string }) {
+  return (
+    <div data-testid={testId}>
+      <p className="font-medium">
+        {label}: {items.length}
+      </p>
+      {items.length > 0 && (
+        <ul className="list-disc pl-5">
+          {items.map((item) => (
+            <li key={item.id}>
+              {item.title}
+              {item.arms && item.arms.length > 0 && ` (${item.arms.join(' + ')})`}
+              {item.rag_only && ' [operational record]'}
+              {item.neighbor_of && ' [neighbouring message]'}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+// Admin-only, collapsed by default: what retrieval found and what fit the budget.
+function RetrievalTrace({ traceId }: { traceId: string }) {
+  const [open, setOpen] = useState(false);
+  const [trace, setTrace] = useState<Trace | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  async function toggle() {
+    const next = !open;
+    setOpen(next);
+    if (next && !trace && !error) {
+      try {
+        setTrace(await brainGet<Trace>(`answer/traces/${traceId}`));
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'trace failed');
+      }
+    }
+  }
+
+  return (
+    <div className="rounded border p-2 text-xs" data-testid="retrieval-trace">
+      <button type="button" onClick={toggle} className="underline" aria-expanded={open}>
+        {open ? '▾' : '▸'} Retrieval trace
+      </button>
+      {open && (
+        <div className="mt-2 space-y-2">
+          {error && <p className="text-red-700">Could not load the trace: {error}</p>}
+          {!trace && !error && <p className="text-muted-foreground">Loading…</p>}
+          {trace && (
+            <>
+              <p data-testid="trace-strategies">
+                Strategies fired: {trace.strategies_fired.join(', ') || '(none)'}
+              </p>
+              <p>
+                Context tokens: {trace.context_tokens} · Latency: {trace.latency_ms} ms
+              </p>
+              <TraceList
+                label="Retrieved"
+                items={trace.candidates_retrieved}
+                testId="trace-retrieved"
+              />
+              <TraceList
+                label="Kept in budget"
+                items={trace.items_kept_in_budget}
+                testId="trace-kept"
+              />
+              <TraceList
+                label="Dropped by budget"
+                items={trace.items_dropped_by_budget}
+                testId="trace-dropped"
+              />
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AnswerView({ answer, isAdmin }: { answer: Answer; isAdmin: boolean }) {
   const link = (children: ReactNode) => withCitationLinks(children, answer.citations);
   return (
     <div className="space-y-3" data-testid="answer">
@@ -131,11 +233,12 @@ function AnswerView({ answer }: { answer: Answer }) {
           <p data-testid="context-tokens">Context tokens: {answer.context_tokens}</p>
         )}
       </div>
+      {isAdmin && answer.trace_id && <RetrievalTrace traceId={answer.trace_id} />}
     </div>
   );
 }
 
-export function AskClient() {
+export function AskClient({ isAdmin = false }: { isAdmin?: boolean }) {
   const [question, setQuestion] = useState('');
   const [turns, setTurns] = useState<Turn[]>([]);
   const [busy, setBusy] = useState(false);
@@ -186,7 +289,7 @@ export function AskClient() {
         {turns.map((turn, index) => (
           <div key={index} className="space-y-2">
             <p className="rounded bg-muted px-3 py-2 text-sm font-medium">{turn.question}</p>
-            {turn.answer && <AnswerView answer={turn.answer} />}
+            {turn.answer && <AnswerView answer={turn.answer} isAdmin={isAdmin} />}
             {turn.error && <p className="text-sm text-red-700">Could not answer: {turn.error}</p>}
             {!turn.answer && !turn.error && (
               <p className="text-sm text-muted-foreground">Thinking…</p>

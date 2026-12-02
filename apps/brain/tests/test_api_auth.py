@@ -154,3 +154,16 @@ def test_proactive_routes_are_admin_only(
     assert call(path, **kwargs).status_code == 401
     assert call(path, headers={"x-brain-token": "wrong"}, **kwargs).status_code == 401
     assert call(path, headers=user_headers, **kwargs).status_code == 403
+
+
+TRACE_ROUTES = ["/answer/traces", f"/answer/traces/{uuid4()}"]
+
+
+@pytest.mark.parametrize("path", TRACE_ROUTES)
+def test_answer_trace_routes_are_admin_only(
+    path: str, client: Any, user_headers: dict[str, str], admin_headers: dict[str, str]
+) -> None:
+    """#768 Step 5.2: retrieval traces are admin-only reads."""
+    assert client.get(path).status_code == 401
+    assert client.get(path, headers=user_headers).status_code == 403
+    assert client.get(path, headers=admin_headers).status_code in {200, 404}

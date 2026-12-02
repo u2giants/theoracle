@@ -667,6 +667,8 @@ def test_answer_endpoint_round_trip(
         "supported_share",
         "functions_consulted",
         "context_tokens",
+        "trace_id",
+        "strategies_fired",
     }
     assert body["mode_used"] == "local"
     assert body["citations"][0]["source_id"] == source_id

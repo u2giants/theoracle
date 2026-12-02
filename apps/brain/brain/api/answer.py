@@ -7,6 +7,7 @@ server-side session store — conversation history rides on the request.
 
 from __future__ import annotations
 
+import uuid
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -14,7 +15,8 @@ from pydantic import BaseModel
 
 from brain.answer.answer import HISTORY_TURNS, AnswerError, answer_question
 from brain.answer.lenses import lens_keys
-from brain.api.deps import User, current_user
+from brain.api.deps import User, current_user, require_admin
+from brain.db import get_pool
 
 router = APIRouter()
 
@@ -56,8 +58,78 @@ def post_answer(
         -HISTORY_TURNS:
     ]
     try:
-        if body.lens is None:
-            return answer_question(question, body.mode, history)
-        return answer_question(question, body.mode, history, lens=body.lens)
+        return answer_question(
+            question,
+            body.mode,
+            history,
+            lens=body.lens,
+            surface="web",
+            employee_id=user.employee_id,
+        )
     except AnswerError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+_TRACE_COLUMNS = (
+    "id::text, created_at, surface, employee_id::text, mode_used, lens, "
+    "functions_consulted, strategies_fired, candidates_retrieved, "
+    "items_kept_in_budget, items_dropped_by_budget, context_tokens, "
+    "supported_share, latency_ms"
+)
+
+
+def _trace_row(row: Any, full: bool) -> dict[str, Any]:
+    candidates, kept, dropped = row[8] or [], row[9] or [], row[10] or []
+    out: dict[str, Any] = {
+        "id": row[0],
+        "created_at": row[1].isoformat() if row[1] else None,
+        "surface": row[2],
+        "employee_id": row[3],
+        "mode_used": row[4],
+        "lens": row[5],
+        "functions_consulted": row[6] or [],
+        "strategies_fired": list(row[7] or []),
+        "candidates_count": len(candidates),
+        "kept_count": len(kept),
+        "dropped_count": len(dropped),
+        "context_tokens": row[11],
+        "supported_share": row[12],
+        "latency_ms": row[13],
+    }
+    if full:
+        out.update(
+            candidates_retrieved=candidates,
+            items_kept_in_budget=kept,
+            items_dropped_by_budget=dropped,
+        )
+    return out
+
+
+@router.get("/answer/traces")
+def list_traces(_admin: Annotated[User, Depends(require_admin)]) -> dict[str, Any]:
+    """Admin only: the last 100 answer retrieval traces (counts, no item lists)."""
+    with get_pool().connection() as conn:
+        rows = conn.execute(
+            f"SELECT {_TRACE_COLUMNS} FROM cmap.answer_trace "
+            "ORDER BY created_at DESC, id LIMIT 100"
+        ).fetchall()
+    return {"traces": [_trace_row(row, full=False) for row in rows]}
+
+
+@router.get("/answer/traces/{trace_id}")
+def get_trace(
+    trace_id: str, _admin: Annotated[User, Depends(require_admin)]
+) -> dict[str, Any]:
+    """Admin only: one trace with its retrieved, kept and dropped items."""
+    try:
+        parsed = str(uuid.UUID(trace_id))
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="trace not found") from exc
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            f"SELECT {_TRACE_COLUMNS} FROM cmap.answer_trace WHERE id = %s",
+            (parsed,),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="trace not found")
+    return _trace_row(row, full=True)

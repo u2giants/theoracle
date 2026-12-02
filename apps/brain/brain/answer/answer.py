@@ -49,6 +49,7 @@ evidence text from that prompt, never the nearest chunk.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -2201,11 +2202,9 @@ def _local_answer(
         and not company_lines
         and not decision_lines
     ):
-        return _dont_know(
-            question,
-            functions_consulted or [],
-            mode_used,
-        )
+        empty = _dont_know(question, functions_consulted or [], mode_used)
+        empty["_trace"] = {"strategies_fired": strategies}
+        return empty
     template = LOCAL_PROMPT_PATH.read_text(encoding="utf-8")
     prompt = (
         (lens_block(_LENS.get()) + template)
@@ -2244,7 +2243,21 @@ def _local_answer(
     final_md, citations = _finalize_local(
         answer_md, raw_citations, chunks + decision_chunks, evidence
     )
+    kept_chunk_ids = {chunks[index]["id"] for index in kept[6]} | {
+        quotes[index]["chunk_id"] for index in kept[5]
+    }
+    candidates = [_trace_item(chunk) for chunk in chunks]
     return {
+        "_trace": {
+            "strategies_fired": strategies,
+            "candidates_retrieved": candidates,
+            "items_kept_in_budget": [
+                item for item in candidates if item["id"] in kept_chunk_ids
+            ],
+            "items_dropped_by_budget": [
+                item for item in candidates if item["id"] not in kept_chunk_ids
+            ],
+        },
         "answer_md": final_md,
         "citations": citations,
         "mode_used": mode_used,
@@ -2570,7 +2583,26 @@ def _global_answer(
     ]
     unknowns = [str(item) for item in (raw.get("unknowns") or []) if str(item).strip()]
     final_md, citations = _finalize_global(answer_md, raw_citations, evidence)
+    report_items = [
+        {"id": str(report["id"]), "kind": "report", "title": str(report["title"])}
+        for report in company_reports
+    ]
+    kept_reports = [item for index, item in enumerate(report_items) if index in company_kept]
+    point_trace = [
+        {"id": f"point:{index}", "kind": "point", "title": str(point.get("text") or "")[:160]}
+        for index, point in enumerate(points)
+    ]
     return {
+        "_trace": {
+            "strategies_fired": ["global_map_reduce"],
+            "candidates_retrieved": report_items + point_trace,
+            "items_kept_in_budget": kept_reports
+            + [item for index, item in enumerate(point_trace) if index in points_kept],
+            "items_dropped_by_budget": [
+                item for index, item in enumerate(report_items) if index not in company_kept
+            ]
+            + [item for index, item in enumerate(point_trace) if index not in points_kept],
+        },
         "answer_md": final_md,
         "citations": citations,
         "mode_used": "global",
@@ -2585,7 +2617,140 @@ def _global_answer(
     }
 
 
+TRACE_SURFACES = frozenset({"web", "teams", "mcp", "eval"})
+_TRACE_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="answer-trace")
+_trace_futures: list[Any] = []
+
+
+def _trace_item(chunk: dict[str, Any]) -> dict[str, Any]:
+    """Ids, title and retrieval labels of one chunk — never its text."""
+    item: dict[str, Any] = {
+        "id": chunk["id"],
+        "kind": "chunk",
+        "source_id": chunk["source_id"],
+        "title": chunk["title"],
+        "arms": list(chunk.get("arms") or []),
+    }
+    if chunk.get("rag_only"):
+        item["rag_only"] = True
+    if chunk.get("neighbor_of"):
+        item["neighbor_of"] = chunk["neighbor_of"]
+    return item
+
+
+def _write_trace(row: dict[str, Any]) -> None:
+    """Insert one ``cmap.answer_trace`` row; failures are logged, never raised."""
+    try:
+        with get_pool().connection() as conn:
+            conn.execute(
+                "INSERT INTO cmap.answer_trace (id, surface, employee_id, question_hash, "
+                "mode_used, lens, functions_consulted, strategies_fired, "
+                "candidates_retrieved, items_kept_in_budget, items_dropped_by_budget, "
+                "context_tokens, supported_share, latency_ms, source_ids) VALUES "
+                "(%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s::jsonb, %s::jsonb, %s::jsonb, "
+                "%s, %s, %s, %s::uuid[])",
+                (
+                    row["id"],
+                    row["surface"],
+                    row["employee_id"],
+                    row["question_hash"],
+                    row["mode_used"],
+                    row["lens"],
+                    json.dumps(row["functions_consulted"], ensure_ascii=False),
+                    row["strategies_fired"],
+                    json.dumps(row["candidates_retrieved"], ensure_ascii=False),
+                    json.dumps(row["items_kept_in_budget"], ensure_ascii=False),
+                    json.dumps(row["items_dropped_by_budget"], ensure_ascii=False),
+                    row["context_tokens"],
+                    row["supported_share"],
+                    row["latency_ms"],
+                    sorted(
+                        {
+                            str(item["source_id"])
+                            for item in row["candidates_retrieved"]
+                            if item.get("source_id")
+                        }
+                    ),
+                ),
+            )
+            conn.commit()
+    except Exception as exc:  # noqa: BLE001 — tracing never fails an answer
+        logger.warning("answer trace write failed: %s", type(exc).__name__)
+
+
+def flush_traces(timeout: float = 10.0) -> None:
+    """Wait for pending trace writes (tests and shutdown)."""
+    while _trace_futures:
+        _trace_futures.pop().result(timeout=timeout)
+
+
+def _record_trace(
+    result: dict[str, Any],
+    question: str,
+    surface: str,
+    employee_id: str | None,
+    started: float,
+) -> dict[str, Any]:
+    """Pop the private ``_trace``, queue the row, add ``trace_id`` / ``strategies_fired``.
+
+    The question is stored only as a sha256; no question or answer text is
+    written to the trace or to the log.
+    """
+    trace = result.pop("_trace", None) or {}
+    strategies = list(dict.fromkeys(trace.get("strategies_fired") or []))
+    trace_id = str(uuid.uuid4())
+    row = {
+        "id": trace_id,
+        "surface": surface if surface in TRACE_SURFACES else "web",
+        "employee_id": _parse_uuid(employee_id),
+        "question_hash": hashlib.sha256(question.encode("utf-8")).hexdigest(),
+        "mode_used": str(result.get("mode_used") or ""),
+        "lens": result.get("lens"),
+        "functions_consulted": [
+            {key: item.get(key) for key in ("id", "key", "name", "weight") if key in item}
+            for item in result.get("functions_consulted") or []
+            if isinstance(item, dict)
+        ],
+        "strategies_fired": strategies,
+        "candidates_retrieved": trace.get("candidates_retrieved") or [],
+        "items_kept_in_budget": trace.get("items_kept_in_budget") or [],
+        "items_dropped_by_budget": trace.get("items_dropped_by_budget") or [],
+        "context_tokens": int(result.get("context_tokens") or 0),
+        "supported_share": result.get("supported_share"),
+        "latency_ms": int((time.monotonic() - started) * 1000),
+    }
+    try:
+        _trace_futures.append(_TRACE_POOL.submit(_write_trace, row))
+        del _trace_futures[:-50]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("answer trace queue failed: %s", type(exc).__name__)
+    result["trace_id"] = trace_id
+    result["strategies_fired"] = strategies
+    return result
+
+
 def answer_question(
+    question: str,
+    mode: str = "auto",
+    history: list[dict[str, str]] | None = None,
+    settings: Settings | None = None,
+    usage: dict[str, int] | None = None,
+    lens: str | None = None,
+    *,
+    surface: str = "web",
+    employee_id: str | None = None,
+) -> dict[str, Any]:
+    """Answer one question and record its retrieval trace (#768 Step 5.2).
+
+    Adds ``trace_id`` and ``strategies_fired`` to the response; one
+    ``cmap.answer_trace`` row is written best-effort in the background.
+    """
+    started = time.monotonic()
+    result = _answer_question_inner(question, mode, history, settings, usage, lens)
+    return _record_trace(result, question.strip(), surface, employee_id, started)
+
+
+def _answer_question_inner(
     question: str,
     mode: str = "auto",
     history: list[dict[str, str]] | None = None,
