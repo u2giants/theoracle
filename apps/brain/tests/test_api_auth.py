@@ -12,6 +12,7 @@ NEW_ENDPOINTS = [
     "/sources/reread-all",
     f"/sources/{uuid4()}/reread",
     "/jobs/retry-failed",
+    "/glossary",
 ]
 
 

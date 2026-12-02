@@ -25,6 +25,17 @@ type Answer = {
   context_tokens?: number;
 };
 
+// Advisor lenses (#768 Step 6.2): the brain owns the checklists; this is only the picker.
+const LENS_OPTIONS = [
+  { value: '', label: 'Everyone (no lens)' },
+  { value: 'coo', label: 'COO' },
+  { value: 'licensing', label: 'Licensing' },
+  { value: 'pm', label: 'Product manager' },
+  { value: 'sourcing_china', label: 'Sourcing / China office' },
+  { value: 'finance', label: 'Finance' },
+  { value: 'sales', label: 'Sales' },
+];
+
 type Turn = { question: string; answer: Answer | null; error: string | null };
 
 // Turn every [n] marker in rendered text into a link to the cited passage.
@@ -127,6 +138,7 @@ export function AskClient() {
   const [question, setQuestion] = useState('');
   const [turns, setTurns] = useState<Turn[]>([]);
   const [busy, setBusy] = useState(false);
+  const [lens, setLens] = useState('');
 
   async function ask(event: FormEvent) {
     event.preventDefault();
@@ -143,7 +155,12 @@ export function AskClient() {
       .slice(-6);
     setTurns((prev) => [...prev, { question: text, answer: null, error: null }]);
     try {
-      const answer = await brainPost<Answer>('answer', { question: text, mode: 'auto', history });
+      const answer = await brainPost<Answer>(
+        'answer',
+        lens
+          ? { question: text, mode: 'auto', history, lens }
+          : { question: text, mode: 'auto', history },
+      );
       setTurns((prev) =>
         prev.map((turn, index) => (index === prev.length - 1 ? { ...turn, answer } : turn)),
       );
@@ -184,6 +201,22 @@ export function AskClient() {
           className="w-full rounded border p-2 text-sm"
           aria-label="Question"
         />
+        <label className="flex items-center gap-2 text-sm">
+          View as
+          <select
+            value={lens}
+            onChange={(event) => setLens(event.target.value)}
+            className="rounded border px-2 py-1 text-sm"
+            aria-label="Lens"
+            data-testid="lens-select"
+          >
+            {LENS_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </label>
         <Button type="submit" disabled={busy || !question.trim()}>
           {busy ? 'Answering…' : 'Ask'}
         </Button>

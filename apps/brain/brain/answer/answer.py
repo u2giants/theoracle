@@ -55,12 +55,14 @@ import re
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
 import httpx
 
 from brain.answer.impact import scenario_subject, trace_impact
+from brain.answer.lenses import apply_prior, lens_block, lens_keys
 from brain.authority import load_active_rules, rules_for
 from brain.config import Settings, get_settings
 from brain.constitution import framing_block
@@ -121,6 +123,7 @@ SIMILARITY_FLOOR = 0.25
 # Below this top function weight, routing confidence is low and the answer
 # runs the top function's scope plus the company report in ONE prompt.
 ROUTE_MIN_WEIGHT = 0.5
+_LENS: ContextVar[str | None] = ContextVar("answer_lens", default=None)
 # Relations that carry work across a function boundary (one hop only).
 HANDOFF_REL_TYPES = frozenset({"HANDS_OFF_TO", "PRECEDES"})
 # Alias seeding: word-boundary matches only, and never for short aliases.
@@ -1889,7 +1892,7 @@ def _local_answer(
         )
     template = LOCAL_PROMPT_PATH.read_text(encoding="utf-8")
     prompt = (
-        template.replace("{{framing}}", framing_block(question))
+        (lens_block(_LENS.get()) + template).replace("{{framing}}", framing_block(question))
         .replace("{{history}}", _render_history(history))
         .replace("{{question}}", question)
         .replace("{{function_reports}}", rendered["function_reports"] or "(none)")
@@ -2237,7 +2240,7 @@ def _global_answer(
         )
     template = GLOBAL_PROMPT_PATH.read_text(encoding="utf-8")
     prompt = (
-        template.replace("{{framing}}", framing_block(question))
+        (lens_block(_LENS.get()) + template).replace("{{framing}}", framing_block(question))
         .replace("{{history}}", _render_history(history))
         .replace("{{question}}", question)
         .replace("{{reports}}", context)
@@ -2270,6 +2273,7 @@ def answer_question(
     history: list[dict[str, str]] | None = None,
     settings: Settings | None = None,
     usage: dict[str, int] | None = None,
+    lens: str | None = None,
 ) -> dict[str, Any]:
     """Answer one question; return the step-9 response shape (C4 adds two fields).
 
@@ -2292,6 +2296,25 @@ def answer_question(
         raise AnswerError("question is required")
     if mode not in {"auto", "local", "global"}:
         raise AnswerError("mode must be auto, local or global")
+    if lens is not None:
+        if lens not in lens_keys():
+            raise AnswerError("unknown lens")
+        result = _answer_core(text, mode, turns, cfg, counters, lens)
+        result["lens"] = lens
+        return result
+    return _answer_core(text, mode, turns, cfg, counters, None)
+
+
+def _answer_core(
+    text: str,
+    mode: str,
+    turns: list[dict[str, str]],
+    cfg: Settings,
+    counters: dict[str, int],
+    lens: str | None,
+) -> dict[str, Any]:
+    """The answer paths; ``lens=None`` is exactly the pre-lens behaviour."""
+    _LENS.set(lens)
     if mode == "global":
         return _verify_support(
             _global_answer(text, turns, cfg, counters), cfg, counters
@@ -2307,6 +2330,11 @@ def answer_question(
         )
         return _verify_support(result, cfg, counters)
     routed = _route_functions(text, turns, cfg, counters)
+    lens_trace: dict[str, Any] | None = None
+    if lens is not None:
+        with get_pool().connection() as conn:
+            vocabulary = load_functions(conn)
+        routed, lens_trace = apply_prior(lens, routed, vocabulary, ROUTE_MIN_WEIGHT)
     routed_ids = [item["id"] for item in routed]
     if mode == "auto" and not routed:
         return _verify_support(
@@ -2325,7 +2353,7 @@ def answer_question(
             mode_used="hybrid",
             with_company_report=True,
         )
-        return _verify_support(result, cfg, counters)
+        return _with_trace(_verify_support(result, cfg, counters), lens_trace)
     result = _local_answer(
         text,
         turns,
@@ -2335,4 +2363,10 @@ def answer_question(
         functions_consulted=routed,
         mode_used="local",
     )
-    return _verify_support(result, cfg, counters)
+    return _with_trace(_verify_support(result, cfg, counters), lens_trace)
+
+
+def _with_trace(result: dict[str, Any], lens_trace: dict[str, Any] | None) -> dict[str, Any]:
+    if lens_trace is not None:
+        result["lens_trace"] = lens_trace
+    return result

@@ -846,3 +846,43 @@ test('company map → function page → process → source', async ({ page, cont
   await expect(page.getByTestId('source-title')).toBeVisible({ timeout: 60_000 });
   await page.screenshot({ path: resolve(SHOTS, '24-function-process-source.png'), fullPage: true });
 });
+
+// #768 Step 6.2: the constitution page shows the auto-drafted constitution,
+// the token counter and a suggested glossary term an admin can approve.
+test('constitution page shows draft, token counter and glossary review', async ({
+  page,
+  context,
+}) => {
+  const { execFileSync } = await import('node:child_process');
+  const brainDir = resolve(WEB_DIR, '..', 'brain');
+  const script =
+    "import os, psycopg; conn = psycopg.connect(os.environ['DATABASE_URL']); " +
+    "conn.execute(\"INSERT INTO cmap.business_term (term, normalized_term, definition) " +
+    "VALUES ('CFA', 'cfa', 'Credit for artwork (synthetic test term).') " +
+    "ON CONFLICT (normalized_term) DO UPDATE SET status = 'proposed'\"); " +
+    'conn.commit(); conn.close()';
+  execFileSync('uv', ['run', 'python', '-c', script], {
+    cwd: brainDir,
+    env: { ...process.env, DATABASE_URL: e2eEnv.databaseUrl, FALKORDB_URL: e2eEnv.falkordbUrl },
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  await setE2eEmployeeAdmin(true);
+  await signIn(context);
+  await page.goto('/map');
+  await page.getByTestId('constitution-link').click();
+  await expect(page.getByTestId('constitution-page')).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByTestId('token-counter')).toContainText('/ 1000 tokens');
+  const term = page.locator('[data-testid="glossary-term"][data-status="proposed"]');
+  await expect(term).toContainText('CFA');
+  await page.screenshot({ path: resolve(SHOTS, '25-constitution-page.png'), fullPage: true });
+  await term.getByRole('button', { name: 'Approve' }).click();
+  await expect(
+    page.locator('[data-testid="glossary-term"][data-status="canonical"]'),
+  ).toContainText('CFA');
+  await page.screenshot({ path: resolve(SHOTS, '26-glossary-approved.png'), fullPage: true });
+  await page.goto('/map/ask');
+  await expect(page.getByTestId('lens-select')).toBeVisible({ timeout: 60_000 });
+  await page.getByTestId('lens-select').selectOption('finance');
+  await page.screenshot({ path: resolve(SHOTS, '27-ask-lens.png'), fullPage: true });
+});
