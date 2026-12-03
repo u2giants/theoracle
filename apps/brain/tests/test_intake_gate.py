@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 from typing import Any
+from unittest.mock import Mock
 
+import httpx
 import pytest
 
+from brain import decisions, seats
+from brain.config import Settings
 from brain.intake import gate
+from brain.llm_batch import BatchResult
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -203,11 +208,93 @@ def test_parse_and_decide_thread_verdict_guards() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("seat_model", "global_model", "expected_model", "decision_status"),
+    [
+        ("openai/gpt-6-luna", "liquid/d1.3-ultra", "openai/gpt-6-luna", None),
+        (None, "liquid/d1.3-ultra", "liquid/d1.3-ultra", 200),
+        ("liquid/d1.3-ultra", None, "liquid/d1.3-ultra", 200),
+        ("liquid/d1.3-ultra", "liquid/d1.3-ultra", "liquid/d1.3-ultra", 200),
+        (None, "liquid/d1.3-ultra", "liquid/d1.3-ultra", 503),
+    ],
+    ids=["batch-seat", "empty-seat", "decision-seat-only", "matching-seat", "decision-retry-fails"],
+)
+def test_gate_pending_threads_model_routing(
+    monkeypatch: pytest.MonkeyPatch,
+    seat_model: str | None,
+    global_model: str | None,
+    expected_model: str,
+    decision_status: int | None,
+) -> None:
+    settings = Settings(
+        brain_decision_model=global_model,
+        brain_intake_gate_model=None,
+        brain_message_relations_model=None,
+        brain_frontier_model=None,
+        brain_intake_gate_batch_enabled=True,
+        openrouter_api_key="test-openrouter-key",
+        brain_openai_api_key="test-openai-key",
+    )
+    configured_seats = {"intake_gate": seat_model} if seat_model else {}
+    monkeypatch.setattr(seats, "_effective_seats", lambda _: configured_seats)
+    candidate = {
+        "origin": "email",
+        "thread_key": "test-thread",
+        "title": "QA check",
+        "items": [{"author_ref": "employee@popcre.com", "body_text": "QA sign-off is required."}],
+    }
+    monkeypatch.setattr(gate, "_load_gate_candidates", lambda *_a, **_kw: [candidate])
+    payload = {
+        "category": "knowledge",
+        "confidence": 0.95,
+        "has_process_rule_or_role": True,
+        "has_operational_problem_or_decision": False,
+        "is_automated_or_bulk_template": False,
+        "employee_substantively_engaged": True,
+        "reason": "QA sign-off rule",
+    }
+    batch = Mock(
+        return_value={"t0": BatchResult(custom_id="t0", status="ok", payload=payload)}
+    )
+    post = Mock(return_value=httpx.Response(
+        decision_status or 200,
+        json={"answers": {"category": {"choice": "knowledge", "confidence": 0.95}}},
+    ))
+    sync = Mock(side_effect=AssertionError("unexpected synchronous chat call"))
+    monkeypatch.setattr(gate, "BATCH_MIN_THREADS", 1)
+    monkeypatch.setattr(gate, "submit_and_wait_batch", batch)
+    monkeypatch.setattr(gate, "_gate_sync_one", sync)
+    monkeypatch.setattr(decisions.httpx, "post", post)
+    monkeypatch.setattr(decisions, "_RETRY_BACKOFF_SECONDS", 0)
+
+    conn = Mock()
+    stats = gate.gate_pending_threads(conn, settings)
+
+    sync.assert_not_called()
+    if decision_status is None:
+        post.assert_not_called()
+        assert batch.call_count == 1
+        assert batch.call_args.args[0] == expected_model
+    else:
+        batch.assert_not_called()
+        assert [call.kwargs["json"]["model"] for call in post.call_args_list] == [
+            expected_model
+        ] * (2 if decision_status == 503 else 1)
+    if decision_status == 503:
+        assert stats["errors"] == 1
+        assert stats["judged"] == 0
+        conn.execute.assert_not_called()
+    else:
+        assert stats["errors"] == 0
+        assert stats["judged"] == 1
+        assert conn.execute.call_count == 1
+        assert conn.execute.call_args.args[1][5] == expected_model
+
+
 def test_gate_pending_threads_batch_and_db_persistence(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from brain.config import get_settings
-    from brain.llm_batch import BatchResult
     from brain.migrate import migrate
 
     migrate()
@@ -316,7 +403,6 @@ def test_gate_pending_threads_sync_fallback_error_counting(
 ) -> None:
     """#700 finding 5: count errors only when sync fallback also fails, never double-count."""
     from brain.config import get_settings
-    from brain.llm_batch import BatchResult
     from brain.migrate import migrate
 
     migrate()
