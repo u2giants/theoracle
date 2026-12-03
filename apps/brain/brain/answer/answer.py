@@ -91,7 +91,11 @@ from brain.function_assign import (
 from brain.graph.communities import EDGE_KIND_WEIGHTS, _tokens, edge_rank
 from brain.graph.project import connect as connect_graph
 from brain.graph.version import current_graph_version
-from brain.item_journey import is_journey_question, journey_items
+from brain.item_journey import (
+    add_designflow_citations,
+    is_journey_question,
+    journey_items,
+)
 from brain.learnings import apply_learning_tiebreaker
 from brain.llm import post_chat_with_rescue
 from brain.scoring import (
@@ -2287,6 +2291,8 @@ def _local_answer(
         evidence,
         prompt_text=prompt_evidence,
     )
+    if is_journey_question(question):
+        final_md, citations = add_designflow_citations(final_md, citations, evidence)
     candidates = [_trace_item(chunk) for chunk in chunks]
     return {
         "_trace": {
@@ -2701,6 +2707,8 @@ def _global_answer(
     ]
     unknowns = [str(item) for item in (raw.get("unknowns") or []) if str(item).strip()]
     final_md, citations = _finalize_global(answer_md, raw_citations, evidence)
+    if is_journey_question(question):
+        final_md, citations = add_designflow_citations(final_md, citations, evidence)
     report_items = [
         {"id": str(report["id"]), "kind": "report", "title": str(report["title"])}
         for report in company_reports
