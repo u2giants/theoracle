@@ -174,3 +174,18 @@ def test_journey_answer_includes_and_cites_stage(monkeypatch, journey_source, mo
     (citation,) = result["citations"]
     assert citation["source_id"] == journey_source
     assert "Customer purchase order — done by: Buyer" in citation["quote"]
+
+
+def test_uncited_designflow_stage_records_are_added():
+    evidence = [
+        {"text": "Design line", "source_ids": ["a"], "designflow_source_id": "a",
+         "designflow_stage": "design", "stage_name": "Design and artwork"},
+        {"text": "Concept line", "source_ids": ["b"], "designflow_source_id": "b",
+         "designflow_stage": "licensor_concept", "stage_name": "Licensor concept approval"},
+        {"text": "Other", "source_ids": ["c"]},
+    ]
+    md, cites = item_journey.add_designflow_citations("Answer [1].", [{"source_id": "a"}], evidence)
+    assert [c["source_id"] for c in cites] == ["a", "b"]
+    assert cites[1]["quote"] == "Concept line"
+    assert md.endswith("DesignFlow PLM records: Licensor concept approval [2].")
+    assert item_journey.add_designflow_citations("x", cites, evidence) == ("x", cites)

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from brain.db import get_pool
-from brain.extract.designflow_journey import stage_source_ids
+from brain.extract.designflow_journey import STAGE_SOURCES, stage_source_ids
 
 JOURNEY_TITLE = "Item journey: idea to customer handover"
 
@@ -215,7 +215,46 @@ def journey_items() -> tuple[list[str], list[dict[str, Any] | None]]:
                 f"cover this stage: source {stage['designflow_source_id']}"
             )
         lines.append(f"- {text} (sources: {', '.join(stage['source_ids'])})")
-        evidence.append({"text": text, "source_ids": stage["source_ids"]})
+        item: dict[str, Any] = {"text": text, "source_ids": stage["source_ids"]}
+        if stage.get("designflow_source_id"):
+            item["designflow_source_id"] = stage["designflow_source_id"]
+            item["designflow_stage"] = stage["key"]
+            item["stage_name"] = stage["name"]
+        evidence.append(item)
     lines.append("MISSING EVIDENCE: " + (" ".join(journey["gaps"]) or "none"))
     evidence.append(None)
     return lines, evidence
+
+
+def add_designflow_citations(
+    answer_md: str,
+    citations: list[dict[str, Any]],
+    evidence: list[dict[str, Any]],
+) -> tuple[str, list[dict[str, Any]]]:
+    """Cite every DesignFlow stage record the answer was shown but left uncited.
+
+    DesignFlow is the authority for design and licensing, so each of its stage
+    sources that reached the prompt is always cited, with its stage line as the
+    quote. A short closing line carries the added citation markers.
+    """
+    cited = {str(c.get("source_id")) for c in citations}
+    added: list[str] = []
+    out = list(citations)
+    for item in evidence:
+        source_id = item.get("designflow_source_id") if item else None
+        if not source_id or source_id in cited:
+            continue
+        cited.add(source_id)
+        out.append(
+            {
+                "source_id": source_id,
+                "title": STAGE_SOURCES[item["designflow_stage"]][0],
+                "chunk_id": None,
+                "quote": item["text"],
+                "locator": None,
+            }
+        )
+        added.append(f"{item['stage_name']} [{len(out)}]")
+    if not added:
+        return answer_md, citations
+    return answer_md.rstrip() + "\n\nDesignFlow PLM records: " + "; ".join(added) + ".", out
