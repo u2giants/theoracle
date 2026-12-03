@@ -7,12 +7,12 @@ message text.
 from __future__ import annotations
 
 import json
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from psycopg.types.json import Json
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, JsonValue, StringConstraints
 
 from brain.api.deps import User, require_admin
 from brain.config import get_settings
@@ -238,6 +238,46 @@ def clickup_paths(
                     c, conn, body.webhook_endpoint
                 )
     return out
+
+
+ActivityRef = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)
+]
+
+
+class ClickUpActivityItem(BaseModel):
+    field: Literal["created", "status", "list", "assignee"]
+    date: Annotated[int, Field(gt=0, le=253402300799999)]
+    before: JsonValue
+    after: JsonValue
+    actor_ref: ActivityRef | None = None
+    id: ActivityRef | None = None
+
+
+class ClickUpActivityBody(BaseModel):
+    task_id: ActivityRef
+    items: Annotated[list[ClickUpActivityItem], Field(min_length=1, max_length=500)]
+
+
+@router.post("/intake/clickup/activity")
+def clickup_activity(
+    user: Annotated[User, Depends(require_admin)], body: ClickUpActivityBody
+) -> dict[str, int]:
+    """Record observed task activity. Send created only when ClickUp shows it."""
+    from brain.intake import clickup_path
+
+    try:
+        events = list(
+            clickup_path.activity_events(
+                body.task_id, (item.model_dump() for item in body.items)
+            )
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid activity values") from exc
+    with get_pool().connection() as conn:
+        recorded = clickup_path.insert_events(conn, events)
+        conn.commit()
+    return {"recorded": recorded}
 
 
 @router.post("/intake/clickup/webhook")

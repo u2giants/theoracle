@@ -1,10 +1,11 @@
 """The path each ClickUp task takes through statuses and lists (#768).
 
-Three sources fill ``cmap.clickup_task_event``:
+Four sources fill ``cmap.clickup_task_event``:
 
 * ``webhook``: ClickUp calls us on every change from now on.
 * ``history``: ClickUp's own status history (only kept since the
   "Total time in Status" setting was turned on).
+* ``activity``: observed task activity backfilled from ClickUp.
 * ``inferred``: rebuilt from what is already stored for each task: created,
   each filled date field, done and closed dates, and the current status.
 """
@@ -13,8 +14,9 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 from collections.abc import Iterable, Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -181,6 +183,30 @@ def fetch_history(c: httpx.Client, task_ids: list[str]) -> Iterator[dict]:
         )
         for tid, body in (r.json() or {}).items():
             yield from history_events(str(tid), body or {})
+
+
+def activity_events(task_id: str, items: Iterable[dict]) -> Iterator[dict]:
+    """Normalized, observed ClickUp activity with stable per-task keys."""
+    for item in items:
+        item_id = item.get("id")
+        canonical = json.dumps(
+            item, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
+        source_key = ["id", item_id] if item_id else ["values", canonical]
+        identity = json.dumps([task_id, *source_key], separators=(",", ":"))
+        digest = hashlib.sha256(identity.encode()).hexdigest()
+        yield {
+            "event_key": f"activity:{digest}",
+            "task_id": task_id,
+            "kind": "activity",
+            "field": item["field"],
+            "before": item["before"],
+            "after": item["after"],
+            "actor_ref": item.get("actor_ref"),
+            "at": datetime(1970, 1, 1, tzinfo=UTC)
+            + timedelta(milliseconds=item["date"]),
+            "raw": item,
+        }
 
 
 # --- past: rebuilt from stored task fields -----------------------------------
