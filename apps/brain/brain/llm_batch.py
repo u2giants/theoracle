@@ -680,11 +680,16 @@ def submit_and_wait_batch(
                 break
             elapsed = now_val - started
             remaining = poll_deadline_seconds - elapsed
+            # A batch that has not started (0 done) is queued at OpenAI, not
+            # stalled: cancelling it sends every item to flex one by one, which
+            # hits 429s for hours (#768, 2026-12-03). Only a batch that started
+            # and then stopped is salvaged; the deadline still bounds the wait.
             if (
                 salvage_with_flex
                 and effective_stall is not None
                 and not cancel_sent
                 and status_str in {"validating", "in_progress", "finalizing"}
+                and last_done_count > 0
                 and (now_val - last_progress_at) >= effective_stall
             ):
                 logger.info(
