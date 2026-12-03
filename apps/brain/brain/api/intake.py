@@ -6,10 +6,11 @@ message text.
 
 from __future__ import annotations
 
+import json
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from psycopg.types.json import Json
 from pydantic import BaseModel, Field
 
@@ -199,6 +200,68 @@ def clickup_workspace_backfill(
         ).fetchone()
         conn.commit()
     return {"queued": row is not None, "job_id": row[0] if row else None}
+
+
+class PathsBody(BaseModel):
+    webhook_endpoint: str | None = None
+
+
+@router.post("/intake/clickup/paths")
+def clickup_paths(
+    user: Annotated[User, Depends(require_admin)], body: PathsBody | None = None
+) -> dict[str, Any]:
+    """Queue the path rebuild and, if asked, register ClickUp webhooks (#768)."""
+    import httpx
+
+    from brain.intake import clickup_path
+
+    out: dict[str, Any] = {}
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            "INSERT INTO cmap.job (kind, payload, lane) "
+            "SELECT 'intake_collect', %s, %s WHERE NOT EXISTS ("
+            "  SELECT 1 FROM cmap.job WHERE kind = 'intake_collect' "
+            "  AND payload->>'mode' = 'clickup_paths' "
+            "  AND state IN ('queued', 'running')) RETURNING id::text",
+            (Json({"mode": "clickup_paths"}), INTAKE_BACKFILL_LANE),
+        ).fetchone()
+        conn.commit()
+        out["queued"] = row is not None
+        if body and body.webhook_endpoint:
+            token = get_settings().clickup_api_token
+            if not token:
+                raise HTTPException(
+                    status_code=503, detail="CLICKUP_API_TOKEN is not set"
+                )
+            with httpx.Client(headers={"Authorization": token}, timeout=60) as c:
+                out["webhooks"] = clickup_path.register_webhooks(
+                    c, conn, body.webhook_endpoint
+                )
+    return out
+
+
+@router.post("/intake/clickup/webhook")
+async def clickup_webhook(request: Request) -> dict[str, Any]:
+    """ClickUp calls this on every task change; signed with the webhook's secret."""
+    from brain.intake import clickup_path
+
+    body = await request.body()
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="bad json") from None
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            "SELECT secret FROM cmap.clickup_webhook WHERE webhook_id = %s",
+            (str(payload.get("webhook_id") or ""),),
+        ).fetchone()
+        if row is None or not clickup_path.signature_ok(
+            row[0], body, request.headers.get("x-signature")
+        ):
+            raise HTTPException(status_code=401, detail="bad signature")
+        n = clickup_path.insert_events(conn, clickup_path.webhook_events(payload))
+        conn.commit()
+    return {"recorded": n}
 
 
 @router.post("/intake/connectors/{origin}/pause")

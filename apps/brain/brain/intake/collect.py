@@ -465,8 +465,45 @@ def run_clickup_workspace(settings: Settings) -> dict[str, Any]:
     return report
 
 
+def run_clickup_paths(settings: Settings) -> dict[str, Any]:
+    """Fill each stored ClickUp task's path: rebuilt steps plus ClickUp history (#768)."""
+    from brain.intake import clickup_path
+
+    inferred = history = 0
+    with get_pool(settings).connection() as conn:
+        rows = conn.execute(
+            "SELECT raw FROM cmap.intake_item WHERE origin = 'clickup' "
+            "AND external_id LIKE 'task:%%:header'"
+        ).fetchall()
+        ids = []
+        for (raw,) in rows:
+            inferred += clickup_path.insert_events(
+                conn, clickup_path.inferred_events(raw or {})
+            )
+            if raw and raw.get("id"):
+                ids.append(str(raw["id"]))
+        conn.commit()
+        if settings.clickup_api_token:
+            with httpx.Client(
+                headers={"Authorization": settings.clickup_api_token}, timeout=60
+            ) as c:
+                history = clickup_path.insert_events(
+                    conn, clickup_path.fetch_history(c, ids)
+                )
+            conn.commit()
+    return {
+        "mode": "clickup_paths",
+        "tasks": len(rows),
+        "inferred": inferred,
+        "history": history,
+    }
+
+
 def handle_intake_collect(job: dict[str, Any]) -> None:
     payload = job.get("payload") or {}
+    if payload.get("mode") == "clickup_paths":
+        logger.info("intake_collect: %s", run_clickup_paths(get_settings()))
+        return
     if payload.get("mode") == "clickup_workspace":
         logger.info("intake_collect: %s", run_clickup_workspace(get_settings()))
         return
