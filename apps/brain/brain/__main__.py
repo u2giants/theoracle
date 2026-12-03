@@ -53,7 +53,9 @@ def main() -> None:
     workers += [
         threading.Thread(
             target=run_worker,
-            args=(stop, MAIN_LANE, READER_KINDS),
+            # Reader 0 only reads new sources, so slow classify_extract
+            # backlogs never stop fresh mail from being read (#768).
+            args=(stop, MAIN_LANE, ("read_source",) if n == 0 else READER_KINDS),
             name=f"brain-reader-{n}",
             daemon=True,
         )
