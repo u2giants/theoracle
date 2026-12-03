@@ -33,7 +33,10 @@ OPENAI_RESPONSES_ENDPOINT = "/v1/responses"
 # retry delay, or timeout longer than 30 minutes (1,800 seconds).
 MAX_POLL_DEADLINE_SECONDS = 1800.0
 DEFAULT_POLL_DEADLINE_SECONDS = 1800.0
-DEFAULT_STALL_SALVAGE_SECONDS = 180.0
+# OpenAI batches often show 0 done for several minutes before they start
+# (2026-12-03: 822- and 220-item batches cancelled at 3 min with 0 done, so
+# every item went through flex one by one and hit 429s for hours). #768.
+DEFAULT_STALL_SALVAGE_SECONDS = 900.0
 DEFAULT_CANCEL_GRACE_SECONDS = 300.0
 DEFAULT_INITIAL_BACKOFF_SECONDS = 2.0
 DEFAULT_MAX_BACKOFF_SECONDS = 30.0
