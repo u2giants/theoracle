@@ -369,7 +369,10 @@ def requeue_orphans(started_before: Any) -> int:
 
 # Per-source job kinds that extra main-lane reader workers may run in
 # parallel (#768). Whole-map jobs stay on the single main worker.
-READER_KINDS: tuple[str, ...] = ("read_source", "classify_extract")
+READER_KINDS: tuple[str, ...] = ("read_source", "classify_extract", "relations")
+# The first reader also turns collected mail and chats into sources, so new
+# messages never wait behind an hours-long whole-map job (#768, 2026-12-03).
+FRESH_READER_KINDS: tuple[str, ...] = ("read_source", "intake_ingest")
 
 
 def run_worker(

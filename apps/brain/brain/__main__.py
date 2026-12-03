@@ -11,7 +11,7 @@ from brain.config import get_settings
 from brain.db import INTAKE_BACKFILL_LANE, INTAKE_LANE, INTERVIEW_LANE, MAIN_LANE
 from brain.main import app
 from brain.migrate import migrate
-from brain.worker import READER_KINDS, run_worker
+from brain.worker import FRESH_READER_KINDS, READER_KINDS, run_worker
 
 HOST = "0.0.0.0"
 PORT = 8000
@@ -55,7 +55,7 @@ def main() -> None:
             target=run_worker,
             # Reader 0 only reads new sources, so slow classify_extract
             # backlogs never stop fresh mail from being read (#768).
-            args=(stop, MAIN_LANE, ("read_source",) if n == 0 else READER_KINDS),
+            args=(stop, MAIN_LANE, FRESH_READER_KINDS if n == 0 else READER_KINDS),
             name=f"brain-reader-{n}",
             daemon=True,
         )

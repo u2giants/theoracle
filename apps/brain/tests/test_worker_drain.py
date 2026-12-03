@@ -348,3 +348,18 @@ def test_claim_next_job_kinds_filter(db: Any) -> None:
     assert worker.claim_next_job(MAIN_LANE, kinds=worker.READER_KINDS) is None
     other = worker.claim_next_job(MAIN_LANE)
     assert other is not None and other["kind"] == "function_assign"
+
+
+def test_readers_take_relations_and_fresh_intake(db: Any) -> None:
+    """Per-source relations and new-message intake never wait on whole-map jobs."""
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane) VALUES "
+        "('function_assign', '{}', %s), ('relations', '{}', %s), ('intake_ingest', '{}', %s)",
+        (MAIN_LANE, MAIN_LANE, MAIN_LANE),
+    )
+    db.commit()
+    fresh = worker.claim_next_job(MAIN_LANE, kinds=worker.FRESH_READER_KINDS)
+    assert fresh is not None and fresh["kind"] == "intake_ingest"
+    other = worker.claim_next_job(MAIN_LANE, kinds=worker.READER_KINDS)
+    assert other is not None and other["kind"] == "relations"
+    assert worker.claim_next_job(MAIN_LANE, kinds=worker.READER_KINDS) is None
