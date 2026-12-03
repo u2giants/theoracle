@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -101,7 +101,9 @@ class Settings(BaseSettings):
     brain_interview_lane_enabled: bool = True
     # Database pool size (#604 plan Step 4): two worker lanes each fan out to
     # several threads, and the API shares the pool.
-    brain_db_pool_size: int = 12
+    brain_db_pool_size: int = 16
+    # Extra main-lane workers that read sources in parallel (#768). 0 = off.
+    brain_main_readers: int = Field(default=3, ge=0, le=8)
     brain_web_base_url: str | None = None
     brain_import_dir: str = "/data/import"
     # Project-manager message intake (plan_pm_message_intake.md). Intake

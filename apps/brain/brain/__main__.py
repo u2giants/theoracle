@@ -11,7 +11,7 @@ from brain.config import get_settings
 from brain.db import INTAKE_BACKFILL_LANE, INTAKE_LANE, INTERVIEW_LANE, MAIN_LANE
 from brain.main import app
 from brain.migrate import migrate
-from brain.worker import run_worker
+from brain.worker import READER_KINDS, run_worker
 
 HOST = "0.0.0.0"
 PORT = 8000
@@ -47,6 +47,17 @@ def main() -> None:
             daemon=True,
         )
         for lane in lanes
+    ]
+    # Extra readers so per-source reading never waits behind one long
+    # whole-map job on the main lane (#768).
+    workers += [
+        threading.Thread(
+            target=run_worker,
+            args=(stop, MAIN_LANE, READER_KINDS),
+            name=f"brain-reader-{n}",
+            daemon=True,
+        )
+        for n in range(settings.brain_main_readers)
     ]
     for worker in workers:
         worker.start()

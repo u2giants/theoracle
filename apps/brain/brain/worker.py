@@ -170,7 +170,10 @@ PRIORITY_KINDS: tuple[str, ...] = ("order_history_sync", "process_mining")
 
 
 def claim_next_job(
-    lane: str = MAIN_LANE, *, respect_drain: bool = False
+    lane: str = MAIN_LANE,
+    *,
+    respect_drain: bool = False,
+    kinds: tuple[str, ...] | None = None,
 ) -> dict[str, Any] | None:
     """Take the next queued job of ``lane``, or None when empty.
 
@@ -180,7 +183,11 @@ def claim_next_job(
     atomically while ``cmap.worker_setting.draining`` is enabled. Leaving the
     default ``False`` keeps direct/in-process callers and non-drain tests
     isolated from global drain state.
+
+    Pass ``kinds`` to claim only those job kinds (used by the extra reader
+    workers, which take per-source work only).
     """
+    kind_clause = "AND kind = ANY(%s) " if kinds else ""
     drain_clause = (
         "AND NOT COALESCE((SELECT draining FROM cmap.worker_setting WHERE id), false) "
         if respect_drain
@@ -192,11 +199,11 @@ def claim_next_job(
             cur.execute(
                 "SELECT id, kind, payload, attempts FROM cmap.job "
                 "WHERE state = 'queued' AND run_after <= now() AND lane = %s "
-                f"{drain_clause}"
+                f"{kind_clause}{drain_clause}"
                 "ORDER BY (kind = ANY(%s)) DESC, created_at "
                 "FOR UPDATE SKIP LOCKED "
                 "LIMIT 1",
-                (lane, list(PRIORITY_KINDS)),
+                (lane, *([list(kinds)] if kinds else []), list(PRIORITY_KINDS)),
             )
             row = cur.fetchone()
             if row is None:
@@ -342,7 +349,16 @@ def requeue_orphans(started_before: Any) -> int:
     return len(rows)
 
 
-def run_worker(stop: threading.Event, lane: str = MAIN_LANE) -> None:
+# Per-source job kinds that extra main-lane reader workers may run in
+# parallel (#768). Whole-map jobs stay on the single main worker.
+READER_KINDS: tuple[str, ...] = ("read_source", "classify_extract")
+
+
+def run_worker(
+    stop: threading.Event,
+    lane: str = MAIN_LANE,
+    kinds: tuple[str, ...] | None = None,
+) -> None:
     """Claim, run and record jobs until ``stop`` is set; sleep 2 s when idle.
 
     A job that raises is retried with backoff before it is marked failed.
@@ -353,7 +369,9 @@ def run_worker(stop: threading.Event, lane: str = MAIN_LANE) -> None:
     interview conversations (#604). Only the main lane schedules; the
     interview lane (``lane='interview'``) only claims its own jobs.
     """
-    main = lane == MAIN_LANE
+    # Only the one unrestricted main worker schedules and sweeps; reader
+    # workers (``kinds`` set) only claim their own per-source jobs.
+    main = lane == MAIN_LANE and kinds is None
     last_schedule_check = 0.0
     started = time.monotonic()
     booted_at: Any = None
@@ -441,7 +459,7 @@ def run_worker(stop: threading.Event, lane: str = MAIN_LANE) -> None:
             except Exception as exc:
                 logger.warning("interview conversation sweep failed: %s", exc)
         try:
-            job = claim_next_job(lane, respect_drain=True)
+            job = claim_next_job(lane, respect_drain=True, kinds=kinds)
         except Exception as exc:
             logger.warning("job claim failed: %s", exc)
             stop.wait(POLL_SECONDS)

@@ -333,3 +333,18 @@ def test_priority_kinds_claimed_before_older_backlog(db: Any) -> None:
     assert first is not None and str(first["id"]) == sync_id
     assert second is not None and str(second["id"]) == mining_id
     assert third is not None and third["kind"] == "read_source"
+
+
+def test_claim_next_job_kinds_filter(db: Any) -> None:
+    """Reader workers claim only their own kinds and leave whole-map jobs."""
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane) VALUES "
+        "('function_assign', '{}', %s), ('read_source', '{}', %s)",
+        (MAIN_LANE, MAIN_LANE),
+    )
+    db.commit()
+    claimed = worker.claim_next_job(MAIN_LANE, kinds=worker.READER_KINDS)
+    assert claimed is not None and claimed["kind"] == "read_source"
+    assert worker.claim_next_job(MAIN_LANE, kinds=worker.READER_KINDS) is None
+    other = worker.claim_next_job(MAIN_LANE)
+    assert other is not None and other["kind"] == "function_assign"
