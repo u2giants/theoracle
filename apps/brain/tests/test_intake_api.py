@@ -108,3 +108,82 @@ def test_connector_pause_resume_clears_backoff(
         client.post("/intake/connectors/slack/pause", headers=admin_headers).status_code
         == 404
     )
+
+
+def test_clickup_activity_requires_admin_and_preserves_task_paths(
+    client: TestClient,
+    user_headers: dict[str, str],
+    admin_headers: dict[str, str],
+    db: Any,
+) -> None:
+    from datetime import UTC, datetime
+
+    task_id = "synthetic-activity-task"
+    db.execute(
+        "INSERT INTO cmap.clickup_task_event (event_key, task_id, kind, field, at) "
+        "SELECT kind || ':synthetic', %s, kind, 'status', to_timestamp(1790000000) "
+        "FROM unnest(ARRAY['inferred', 'history', 'webhook']) AS kind",
+        (task_id,),
+    )
+    db.commit()
+
+    items = [
+        {"field": "created", "date": 1790000000000, "before": None, "after": None},
+        {
+            "field": "list",
+            "date": 1790000001000,
+            "before": {"name": "Planning", "id": "s1"},
+            "after": {"name": "Design"},
+            "actor_ref": "synthetic-actor",
+        },
+        {
+            "id": "synthetic-native-row",
+            "field": "status",
+            "date": 1790000002000,
+            "before": "queued",
+            "after": "open",
+        },
+        {
+            "field": "assignee",
+            "date": 1790000003000,
+            "before": ["synthetic-person"],
+            "after": [],
+        },
+    ]
+    url = "/intake/clickup/activity"
+    payload = {"task_id": task_id, "items": items}
+    assert client.post(url, json=payload).status_code == 401
+    assert client.post(url, json=payload, headers=user_headers).status_code == 403
+    invalid = {"task_id": task_id, "items": [items[0], {**items[1], "date": 0}]}
+    assert client.post(url, json=invalid, headers=admin_headers).status_code == 422
+    assert client.post(url, json=payload, headers=admin_headers).json() == {
+        "recorded": 4
+    }
+    items[1]["before"] = {"id": "s1", "name": "Planning"}
+    assert client.post(url, json=payload, headers=admin_headers).json() == {
+        "recorded": 0
+    }
+    assert client.post(
+        url,
+        json={"task_id": "second-synthetic-task", "items": [items[2]]},
+        headers=admin_headers,
+    ).json() == {"recorded": 1}
+
+    rows = db.execute(
+        "SELECT kind, field, actor_ref, before, after, at "
+        "FROM cmap.clickup_task_event WHERE task_id = %s ORDER BY at, id",
+        (task_id,),
+    ).fetchall()
+    assert {row[0] for row in rows} == {"inferred", "history", "webhook", "activity"}
+    assert [row[1:5] for row in rows if row[0] == "activity"] == [
+        ("created", None, None, None),
+        (
+            "list",
+            "synthetic-actor",
+            {"name": "Planning", "id": "s1"},
+            {"name": "Design"},
+        ),
+        ("status", None, "queued", "open"),
+        ("assignee", None, ["synthetic-person"], []),
+    ]
+    assert rows[0][5] == datetime.fromtimestamp(1790000000, tz=UTC)
