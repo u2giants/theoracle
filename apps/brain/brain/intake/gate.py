@@ -4,9 +4,9 @@ and verdict rules (#607).
 Maintains all pure Step 1.5 helpers (`slices`, `thread_verdict`, `sample`,
 `predicted_drop_share`, `run_probe`) while running the Phase 1 4-way pre-ingest
 thread classifier (`knowledge`, `transactional_routine`,
-`drop_marketing_auto`, `drop_irrelevant_internal`) via the configured Decisions
-model (``BRAIN_DECISION_MODEL``, e.g. ``liquid/d1.3-ultra``) when available, else
-falling back to the ``intake_gate`` chat/batch model seat.
+`drop_marketing_auto`, `drop_irrelevant_internal`) with the resolved
+``intake_gate`` model. The seat selects Decisions or chat/batch. An empty seat
+falls back to ``BRAIN_DECISION_MODEL`` when OpenRouter credentials are set.
 """
 
 from __future__ import annotations
@@ -481,10 +481,10 @@ def gate_pending_threads(
     since: datetime | None = None,
     recheck_prompt: bool = False,
 ) -> dict[str, int]:
-    """Classify pending threads on ``intake_gate`` (OpenAI Batch + sync fallback).
+    """Classify pending threads via Decisions or chat, with batch when eligible.
 
-    Any individual thread whose API call or parse fails is left ``pending`` so
-    it is never silently dropped or falsely ingested.
+    Batch failures get a synchronous chat retry. A failed Decisions request
+    or synchronous chat call leaves the thread ``pending`` for a later run.
     """
     prompt_hash = gate_prompt_hash()
     candidates = _load_gate_candidates(
@@ -509,9 +509,7 @@ def gate_pending_threads(
     if not candidates:
         return stats
 
-    # The intake_gate seat decides (#768 bake-off 2026-12-02): a decision model
-    # is used only when the seat itself names one; the global decision model
-    # is the fallback for an empty seat, never an override.
+    # See PR #897 for the #768 bake-off behind intake_gate seat precedence.
     seat_model = stage_model(settings, "intake_gate")
     dec_model = (
         decision_model(settings)
@@ -519,7 +517,7 @@ def gate_pending_threads(
         else None
     )
     use_decisions = dec_model is not None or is_decision_model(seat_model, settings)
-    effective_model = (seat_model or dec_model) or ""
+    effective_model = seat_model or dec_model
     if not effective_model:
         raise RuntimeError(
             "intake_gate stage has no model configured "
