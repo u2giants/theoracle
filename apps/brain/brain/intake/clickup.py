@@ -228,6 +228,8 @@ def workspace_tasks(c: httpx.Client, team_id: str) -> Iterator[dict]:
     """Every task of one team, open, closed and archived, all pages, no date floor."""
     for archived in ("false", "true"):
         page = 0
+        seen_task_ids: set[str] = set()
+        previous_page_progress = True
         while True:
             body = get_retry(
                 c,
@@ -241,8 +243,16 @@ def workspace_tasks(c: httpx.Client, team_id: str) -> Iterator[dict]:
             ).json()
             tasks = body.get("tasks", [])
             yield from tasks
-            if len(tasks) < 100 or body.get("last_page"):
+            last_page = body.get("last_page")
+            if last_page is True or (last_page is not False and len(tasks) < 100):
                 break
+            task_ids = {str(task["id"]) for task in tasks}
+            page_progress = not task_ids.issubset(seen_task_ids)
+            # Allow an isolated gap, but fail rather than loop on stalled pages.
+            if not page_progress and not previous_page_progress:
+                raise RuntimeError("ClickUp workspace task pagination made no progress")
+            seen_task_ids.update(task_ids)
+            previous_page_progress = page_progress
             page += 1
 
 
