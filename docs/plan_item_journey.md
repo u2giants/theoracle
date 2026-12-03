@@ -38,8 +38,9 @@ Buyer, Factory, Designers, Production Coordinator, Licensor, Sourcing.
 
 1. No single source describes the whole chain; handoffs between stages follow
    the usual order of work, not a cited handoff record.
-2. DesignFlow PLM design and licensing records are not connected. Reaching
-   them needs a shared-db claim and Albert's OK (beyond the four granted kinds).
+2. Closed 2026-12-02: DesignFlow PLM design and licensing records are
+   connected (popcre/shared-db#7422, Albert's OK 8:34 PM EST). The design and
+   both licensor-approval stages cite a DesignFlow record source first.
 3. ERP order, production, milestone and shipment rows return 0 to Oracle
    (read rules parked), so back-half stages have descriptions, not records.
 4. Costing and purchase-order stages are thin (under 40 flows each).
@@ -50,6 +51,8 @@ Buyer, Factory, Designers, Production Coordinator, Licensor, Sourcing.
    flows: stage order, roles, next handoff, cited sources, named gaps.
 2. Done: answers to "idea to customer" questions lead with the journey, cited.
 3. Done: `/map/flows` shows the journey above observed reality.
-4. Next, when approved: connect DesignFlow PLM design and licensor-approval
-   records (claim-first in popcre/shared-db) and replace gap 2.
+4. Done: `brain/extract/designflow_journey.py` (job `designflow_journey_sync`,
+   every 6 hours, `DESIGNFLOW_JOURNEY_SYNC_ENABLED`, default on) stores one
+   record summary per stage from DesignFlow items, licensing status, licensor
+   feedback and licensing milestones; the journey cites it first.
 5. Next, when ERP read rules go live: add order records to stages 9–12.

@@ -16,6 +16,10 @@ from brain.directory_sync import handle_directory_sync, maybe_queue_directory_sy
 from brain.eval.draft import handle_eval_draft, maybe_queue_eval_draft
 from brain.eval.run import handle_evaluate
 from brain.extract.decisions import handle_decisions
+from brain.extract.designflow_journey import (
+    handle_designflow_journey_sync,
+    maybe_queue_designflow_journey_sync,
+)
 from brain.extract.flat import handle_classify_extract
 from brain.extract.order_history import (
     handle_order_history_sync,
@@ -75,6 +79,7 @@ HANDLERS: dict[str, Handler] = {
     "reembed": handle_reembed,
     "directory_sync": handle_directory_sync,
     "order_history_sync": handle_order_history_sync,
+    "designflow_journey_sync": handle_designflow_journey_sync,
     "process_mining": handle_process_mining,
     "structured_backfill": handle_structured_backfill,
     "ensure_chain": handle_ensure_chain,
@@ -167,7 +172,11 @@ def set_draining(
 # Job kinds the worker claims before any other queued job in the same lane
 # (#768): a single scheduled run must not wait behind a bulk backlog of
 # per-source jobs. Within each group the order stays oldest first.
-PRIORITY_KINDS: tuple[str, ...] = ("order_history_sync", "process_mining")
+PRIORITY_KINDS: tuple[str, ...] = (
+    "order_history_sync",
+    "designflow_journey_sync",
+    "process_mining",
+)
 
 
 def claim_next_job(
@@ -419,6 +428,10 @@ def run_worker(
                 maybe_queue_order_history_sync()
             except Exception as exc:
                 logger.warning("order history sync scheduling failed: %s", exc)
+            try:
+                maybe_queue_designflow_journey_sync()
+            except Exception as exc:
+                logger.warning("designflow journey sync scheduling failed: %s", exc)
             try:
                 maybe_queue_process_mining()
             except Exception as exc:

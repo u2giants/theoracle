@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from brain.db import get_pool
+from brain.extract.designflow_journey import stage_source_ids
 
 JOURNEY_TITLE = "Item journey: idea to customer handover"
 
@@ -77,8 +78,6 @@ _HANDOVER_QUESTION = re.compile(
 SOURCE_GAPS: tuple[str, ...] = (
     "Handoffs between stages follow the usual order of work; no single source "
     "describes the whole chain end to end.",
-    "DesignFlow PLM design and licensing records are not connected yet; design "
-    "and licensor-approval stages come from ClickUp, email and meetings only.",
     "ERP sales orders, production orders, milestones and shipments return 0 rows "
     "to Oracle (read rules not live), so the order, production and shipment "
     "stages have no transaction records, only descriptions.",
@@ -117,6 +116,7 @@ def build_journey(conn: Any | None = None) -> dict[str, Any]:
             return build_journey(own)
     stages: list[dict[str, Any]] = []
     gaps: list[str] = []
+    designflow = stage_source_ids(conn)
     for index, stage in enumerate(STAGES):
         rows = _stage_rows(conn, stage)
         sources: list[str] = []
@@ -130,6 +130,13 @@ def build_journey(conn: Any | None = None) -> dict[str, Any]:
             for role in row_roles or []:
                 roles[role] = roles.get(role, 0) + 1
         top_roles = [r for r, _ in sorted(roles.items(), key=lambda kv: -kv[1])[:4]]
+        dflow_source = designflow.get(stage.key)
+        if dflow_source:
+            # DesignFlow is the authority for design and licensing records:
+            # cite it first, ahead of flows described in other sources.
+            if dflow_source in seen_sources:
+                sources.remove(dflow_source)
+            sources.insert(0, dflow_source)
         next_name = STAGES[index + 1].name if index + 1 < len(STAGES) else "customer"
         item = {
             "key": stage.key,
@@ -144,11 +151,12 @@ def build_journey(conn: Any | None = None) -> dict[str, Any]:
             "source_ids": sources[:MAX_SOURCES_PER_STAGE],
             "source_count": len(sources),
             "handoff": {"to_stage": next_name, "to_role": stage.hands_to, "basis": "usual order"},
-            "evidence": "found" if rows else "missing",
+            "designflow_source_id": dflow_source,
+            "evidence": "found" if rows or dflow_source else "missing",
         }
-        if not rows:
+        if item["evidence"] == "missing":
             gaps.append(f"No source describes the stage '{stage.name}'.")
-        elif not top_roles:
+        elif rows and not top_roles:
             gaps.append(f"'{stage.name}': no source names which department or role does it.")
         stages.append(item)
     for item, nxt in zip(stages, stages[1:], strict=False):
@@ -199,8 +207,13 @@ def journey_items() -> tuple[list[str], list[dict[str, Any] | None]]:
         text = (
             f"{stage['order']}. {stage['name']} — done by: {roles}. "
             f"Then handed to {stage['handoff']['to_role']} for '{stage['handoff']['to_stage']}'. "
-            f"Seen in {stage['flow_count']} flows, e.g. {flows}"
+            f"Seen in {stage['flow_count']} flows" + (f", e.g. {flows}" if flows else "")
         )
+        if stage.get("designflow_source_id"):
+            text += (
+                f". DesignFlow PLM records (the authority for design and licensing) "
+                f"cover this stage: source {stage['designflow_source_id']}"
+            )
         lines.append(f"- {text} (sources: {', '.join(stage['source_ids'])})")
         evidence.append({"text": text, "source_ids": stage["source_ids"]})
     lines.append("MISSING EVIDENCE: " + (" ".join(journey["gaps"]) or "none"))

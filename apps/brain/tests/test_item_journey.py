@@ -12,10 +12,14 @@ from brain.item_journey import STAGES, _stage_rows, build_journey, is_journey_qu
 
 
 class _Conn:
-    def __init__(self, hits: dict[str, list[tuple]]):
+    def __init__(self, hits: dict[str, list[tuple]], designflow: list[tuple] | None = None):
         self.hits = hits
+        self.designflow = designflow or []
 
     def execute(self, _sql, params):
+        if not isinstance(params, dict):  # DesignFlow stage-source lookup
+            rows = self.designflow
+            return type("R", (), {"fetchall": lambda self: rows})()
         rows = self.hits.get(params["re"], [])
         return type("R", (), {"fetchall": lambda self: rows})()
 
@@ -34,8 +38,22 @@ def test_stages_in_order_with_gaps():
     assert [s["key"] for s in found] == ["design"]
     assert found[0]["source_ids"] == ["s1", "s2"]
     assert any("Idea and concept" in g for g in journey["gaps"])
-    assert any("DesignFlow" in g for g in journey["gaps"])
+    assert not any("DesignFlow" in g for g in journey["gaps"])
     assert any("Licensor" in g for g in journey["gaps"])
+
+
+def test_designflow_records_cited_first_for_design_and_licensing():
+    design = next(s for s in STAGES if s.key == "design")
+    conn = _Conn(
+        {design.pattern: [("f1", "Creative Design Process", 1, ["s1"], ["Designer"])]},
+        designflow=[("design", "df-design"), ("licensor_concept", "df-concept")],
+    )
+    stages = {s["key"]: s for s in build_journey(conn)["stages"]}
+    assert stages["design"]["source_ids"] == ["df-design", "s1"]
+    # A stage with no described flow still has evidence from DesignFlow records.
+    assert stages["licensor_concept"]["evidence"] == "found"
+    assert stages["licensor_concept"]["source_ids"] == ["df-concept"]
+    assert stages["licensor_sample"]["evidence"] == "missing"
 
 
 def test_journey_items_preserve_source_order_and_citation_alignment(monkeypatch):
