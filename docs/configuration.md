@@ -195,6 +195,7 @@ Read by `apps/brain/brain/config.py`, passed through `apps/brain/deploy/compose.
 | `BRAIN_MESSAGE_FUNCTION_MODEL` | unset | Message intake (`plan_pm_message_intake.md` step 2.5, `#607`). Optional explicit model override for message-source `function_assign`; defaults to `relations_messages` when configured so message sources never fall back to a frontier model (`L9`). |
 | `ORDER_HISTORY_SYNC_ENABLED` | `false` | #768. Every 6 hours, reads sales orders, production orders, pick tickets and invoices (read-only, popcre/shared-db#7378) into the order process log. |
 | `ORDER_HISTORY_DATABASE_URL` | unset | #768. Read-only login for the shared company database. Falls back to `DFLOW_DIRECTORY_DATABASE_URL` (same `oracle_directory_reader` login). |
+| `DESIGNFLOW_JOURNEY_SYNC_ENABLED` | `true` | #768. Every 6 hours, reads DesignFlow design and licensing records (read-only, popcre/shared-db#7422) into one cited source per item-journey stage. Uses the order-history or directory database URL. |
 | `BRAIN_PROCESS_MINING_ENABLED` | `false` | #768 Step 9.1. Builds the "how work really flows" view for each slice that has at least 30 complete cases. At most once per slice per 30 minutes, only when new records arrived. |
 
 Admin actions added by Phase A (brain API, reached through the web proxy and the sources page):

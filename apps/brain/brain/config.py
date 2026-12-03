@@ -132,6 +132,10 @@ class Settings(BaseSettings):
     # #768 Step 9.1: per-slice process reality; never global, default off.
     brain_process_mining_enabled: bool = False
     order_history_database_url: str | None = None
+    # #768: DesignFlow design and licensing records for the item journey
+    # (popcre/shared-db#7422). Uses the same read-only login; on by default,
+    # still needs the database URL.
+    designflow_journey_sync_enabled: bool = True
     # Google Colab batch offload (plan_colab_gpu_offload.md Step 0.2).
     # Dedicated bearer token for /colab/*; never reuse brain_shared_token.
     brain_colab_worker_token: str | None = None

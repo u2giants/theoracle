@@ -1,0 +1,205 @@
+"""DesignFlow PLM design and licensing records → item-journey sources (#768).
+
+Reads, read-only, the shared company database tables Oracle was granted on
+2026-12-02 (popcre/shared-db#7422, plus licensing status from #7378):
+DesignFlow items, licensing status, licensor feedback and licensing
+milestones. Writes nothing there.
+
+For each journey stage DesignFlow covers (design, licensor concept approval,
+licensor sample approval) it stores one ``cmap.source`` whose text is built
+only from those rows: counts per status and a short list of example records,
+each line naming the DesignFlow item and the date. The item journey then cites
+these sources for those stages. No LLM calls.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+from typing import Any
+
+import psycopg
+from psycopg.types.json import Json
+
+from brain.config import Settings, get_settings
+from brain.db import get_pool
+
+logger = logging.getLogger(__name__)
+
+ORIGIN = "designflow_plm"
+WINDOW_DAYS = 365
+SYNC_INTERVAL_SECONDS = 6 * 3600
+MAX_EXAMPLES = 25
+
+# Stage key → (title, licensing-status pattern or None for the design stage).
+STAGE_SOURCES: dict[str, tuple[str, str | None]] = {
+    "design": ("DesignFlow PLM design records", None),
+    "licensor_concept": (
+        "DesignFlow PLM licensor concept approval records",
+        r"concept|ready to submit|linesheet",
+    ),
+    "licensor_sample": (
+        "DesignFlow PLM licensor sample / pre-production approval records",
+        r"pre-?pro|pps|sample|final",
+    ),
+}
+
+DESIGN_COUNTS_SQL = """
+SELECT count(*),
+       count(*) FILTER (WHERE nullif(btrim(design_reference), '') IS NOT NULL),
+       count(*) FILTER (WHERE nullif(btrim(lic_licensorcode), '') IS NOT NULL)
+FROM plm.designflow_item
+WHERE created_time_date > now() - make_interval(days => %(days)s)
+"""
+DESIGN_EXAMPLES_SQL = """
+SELECT coalesce(nullif(btrim(legacy_item_number), ''), legacy_item_id::text),
+       created_time_date::date, nullif(btrim(design_reference), '')
+FROM plm.designflow_item
+WHERE created_time_date > now() - make_interval(days => %(days)s)
+ORDER BY created_time_date DESC
+LIMIT %(n)s
+"""
+STATUS_COUNTS_SQL = """
+SELECT status, count(*), count(DISTINCT designflow_item_id)
+FROM plm.licensing_status
+WHERE created_at > now() - make_interval(days => %(days)s) AND status ~* %(re)s
+GROUP BY status ORDER BY count(*) DESC
+"""
+STATUS_EXAMPLES_SQL = """
+SELECT coalesce(nullif(btrim(d.legacy_item_number), ''), l.designflow_item_id::text),
+       l.status, l.designflow_event_date
+FROM plm.licensing_status l
+LEFT JOIN plm.designflow_item d ON d.legacy_item_id = l.designflow_item_id
+WHERE l.created_at > now() - make_interval(days => %(days)s) AND l.status ~* %(re)s
+ORDER BY l.updated_at DESC
+LIMIT %(n)s
+"""
+FEEDBACK_SQL = "SELECT count(*), count(DISTINCT licensing_status_id) FROM plm.licensing_feedback"
+MILESTONE_SQL = (
+    'SELECT stage, count(*) FROM plm."licensingMilestone" GROUP BY stage ORDER BY 2 DESC'
+)
+
+
+def stage_documents(src: Any, days: int = WINDOW_DAYS) -> dict[str, str]:
+    """One plain-text record summary per covered stage (empty stages left out)."""
+    docs: dict[str, str] = {}
+    total, with_ref, with_lic = src.execute(DESIGN_COUNTS_SQL, {"days": days}).fetchone()
+    if total:
+        lines = [
+            f"DesignFlow PLM items created in the last {days} days: {total} "
+            f"({with_ref} with a design reference, {with_lic} with a licensor code).",
+            "Recent DesignFlow items:",
+        ]
+        for item, created, ref in src.execute(
+            DESIGN_EXAMPLES_SQL, {"days": days, "n": MAX_EXAMPLES}
+        ).fetchall():
+            lines.append(f"- Item {item} created {created}" + (f", design ref {ref}" if ref else ""))
+        docs["design"] = "\n".join(lines)
+    fb_rows, fb_statuses = src.execute(FEEDBACK_SQL).fetchone()
+    milestones = src.execute(MILESTONE_SQL).fetchall()
+    for key, (_title, pattern) in STAGE_SOURCES.items():
+        if pattern is None:
+            continue
+        counts = src.execute(STATUS_COUNTS_SQL, {"days": days, "re": pattern}).fetchall()
+        if not counts:
+            continue
+        lines = [f"DesignFlow PLM licensing status records, last {days} days, by status:"]
+        lines += [f"- {status}: {n} records across {items} items" for status, n, items in counts]
+        if key == "licensor_concept" and fb_rows:
+            lines.append(f"Licensor feedback notes on file: {fb_rows} across {fb_statuses} statuses.")
+        if key == "licensor_concept" and milestones:
+            lines.append(
+                "Licensing milestones: "
+                + ", ".join(f"{stage} {n}" for stage, n in milestones)
+                + "."
+            )
+        lines.append("Recent records:")
+        for item, status, when in src.execute(
+            STATUS_EXAMPLES_SQL, {"days": days, "re": pattern, "n": MAX_EXAMPLES}
+        ).fetchall():
+            lines.append(f"- Item {item}: {status}" + (f" on {when}" if when else ""))
+        docs[key] = "\n".join(lines)
+    return docs
+
+
+def _store(conn: Any, key: str, title: str, text: str) -> str | None:
+    """Store the stage source; None when the text is unchanged."""
+    data = text.encode()
+    digest = hashlib.sha256(data).hexdigest()
+    if conn.execute("SELECT 1 FROM cmap.source WHERE sha256 = %s", (digest,)).fetchone():
+        return None
+    old = conn.execute(
+        "SELECT id::text FROM cmap.source WHERE origin = %s AND external_ref = %s "
+        "AND retracted_at IS NULL",
+        (ORIGIN, key),
+    ).fetchall()
+    if old:
+        from brain.intake.retract import retract_or_delete_source_data  # noqa: PLC0415
+
+        retract_or_delete_source_data(conn, [r[0] for r in old])
+    source_id = conn.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, "
+        "external_ref, read_state, ingest_tier, map_eligible, source_role, date_origin) "
+        "VALUES ('text', %s, %s, %s, %s, %s, %s, 'read', 'rag_only', false, "
+        "'observed_practice', 'message_record') RETURNING id::text",
+        (title, f"db/{ORIGIN}/{key}", digest, len(data), ORIGIN, key),
+    ).fetchone()[0]
+    conn.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 0, %s, %s, %s)",
+        (source_id, Json({"origin": ORIGIN, "stage": key}), text, len(text) // 4),
+    )
+    return source_id
+
+
+def stage_source_ids(conn: Any) -> dict[str, str]:
+    """Live DesignFlow source per journey stage key."""
+    rows = conn.execute(
+        "SELECT external_ref, id::text FROM cmap.source "
+        "WHERE origin = %s AND retracted_at IS NULL",
+        (ORIGIN,),
+    ).fetchall()
+    return {key: sid for key, sid in rows}
+
+
+def run_designflow_journey_sync(settings: Settings | None = None) -> dict[str, Any]:
+    """Read the granted DesignFlow tables and refresh the stage sources."""
+    cfg = settings if settings is not None else get_settings()
+    result: dict[str, Any] = {"enabled": False, "stages": 0, "changed": 0}
+    url = cfg.order_history_database_url or cfg.dflow_directory_database_url
+    if not cfg.designflow_journey_sync_enabled or not url:
+        logger.info("designflow_journey_sync skipped: not enabled or no database URL")
+        return result
+    result["enabled"] = True
+    with psycopg.connect(url, connect_timeout=10) as src:
+        src.read_only = True
+        docs = stage_documents(src)
+    with get_pool(cfg).connection() as conn:
+        for key, text in docs.items():
+            result["stages"] += 1
+            if _store(conn, key, STAGE_SOURCES[key][0], text):
+                result["changed"] += 1
+        conn.commit()
+    return result
+
+
+def handle_designflow_journey_sync(job: dict[str, Any]) -> None:
+    """Worker handler for ``designflow_journey_sync`` jobs (counts only in logs)."""
+    logger.info("designflow_journey_sync %s: %s", job.get("id"), run_designflow_journey_sync())
+
+
+def maybe_queue_designflow_journey_sync(settings: Settings | None = None) -> bool:
+    """Queue one sync when the last finished over six hours ago."""
+    cfg = settings if settings is not None else get_settings()
+    if not cfg.designflow_journey_sync_enabled:
+        return False
+    with get_pool(cfg).connection() as conn:
+        row = conn.execute(
+            "INSERT INTO cmap.job (kind, payload) SELECT 'designflow_journey_sync', '{}'::jsonb "
+            "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'designflow_journey_sync' "
+            "AND (state IN ('queued', 'running') "
+            "OR finished_at > now() - make_interval(secs => %s))) RETURNING id",
+            (SYNC_INTERVAL_SECONDS,),
+        ).fetchone()
+        conn.commit()
+    return row is not None
