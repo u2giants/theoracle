@@ -410,6 +410,45 @@ def test_collect_skips_unrelated_team_when_members_matched_elsewhere() -> None:
 # --- whole-workspace collection (#768) ---------------------------------------
 
 
+def test_workspace_follows_explicit_last_page_past_short_or_empty_pages():
+    pages = {
+        ("false", "0"): ([{"id": str(i)} for i in range(99)], False),
+        ("false", "1"): ([], False),
+        ("false", "2"): ([{"id": "99"}], False),
+        ("false", "3"): ([{"id": str(i)} for i in range(100, 200)], True),
+        ("true", "0"): ([{"id": "archived-task"}], True),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        params = request.url.params
+        tasks, last_page = pages[params["archived"], params["page"]]
+        return httpx.Response(200, json={"tasks": tasks, "last_page": last_page})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        got = [task["id"] for task in clickup.workspace_tasks(client, TEAM["id"])]
+
+    assert got == [str(i) for i in range(200)] + ["archived-task"]
+
+
+@pytest.mark.parametrize("stalled_tasks", [[], [{"id": "first-task"}]])
+def test_workspace_raises_when_continuing_pages_make_no_progress(
+    stalled_tasks: list[dict[str, str]],
+):
+    requested_pages: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        page = int(request.url.params["page"])
+        requested_pages.append(page)
+        tasks = [{"id": "first-task"}] if page == 0 else stalled_tasks
+        return httpx.Response(200, json={"tasks": tasks, "last_page": False})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(RuntimeError, match="task pagination made no progress"):
+            list(clickup.workspace_tasks(client, TEAM["id"]))
+
+    assert requested_pages == [0, 1, 2]
+
+
 def test_workspace_reads_everyone_open_and_archived_and_skips_unchanged():
     seen: list[httpx.Request] = []
 
@@ -448,3 +487,8 @@ def test_workspace_reads_everyone_open_and_archived_and_skips_unchanged():
     assert "a5" not in got and "a6" in got and "b1" in got and "z1" in got
     assert len(got) == 101
     assert not any(r.url.path == "/api/v2/task/a5/comment" for r in seen)
+    assert [
+        (r.url.params["archived"], r.url.params["page"])
+        for r in seen
+        if r.url.path == "/api/v2/team/T1/task"
+    ] == [("false", "0"), ("false", "1"), ("true", "0")]
