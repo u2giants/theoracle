@@ -509,10 +509,17 @@ def gate_pending_threads(
     if not candidates:
         return stats
 
+    # The intake_gate seat decides (#768 bake-off 2026-12-02): a decision model
+    # is used only when the seat itself names one; the global decision model
+    # is the fallback for an empty seat, never an override.
     seat_model = stage_model(settings, "intake_gate")
-    dec_model = decision_model(settings) if decisions_available(settings) else None
+    dec_model = (
+        decision_model(settings)
+        if not seat_model and decisions_available(settings)
+        else None
+    )
     use_decisions = dec_model is not None or is_decision_model(seat_model, settings)
-    effective_model = (dec_model if dec_model is not None else seat_model) or ""
+    effective_model = (seat_model or dec_model) or ""
     if not effective_model:
         raise RuntimeError(
             "intake_gate stage has no model configured "
