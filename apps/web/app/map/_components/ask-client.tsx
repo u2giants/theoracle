@@ -118,14 +118,20 @@ function RetrievalTrace({ traceId }: { traceId: string }) {
   const [trace, setTrace] = useState<Trace | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const [loading, setLoading] = useState(false);
+
   async function toggle() {
     const next = !open;
     setOpen(next);
-    if (next && !trace && !error) {
+    if (next && !trace && !loading) {
+      setError(null);
+      setLoading(true);
       try {
         setTrace(await brainGet<Trace>(`answer/traces/${traceId}`));
       } catch (err) {
         setError(err instanceof Error ? err.message : 'trace failed');
+      } finally {
+        setLoading(false);
       }
     }
   }

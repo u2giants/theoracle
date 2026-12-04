@@ -632,6 +632,21 @@ def test_global_map_reduce_over_many_reports(
     assert "Point 0" in result["answer_md"].splitlines()[0]
     assert len(result["communities"]) == 25
 
+    from brain.intake.retract import retract_or_delete_source_data
+
+    answer_mod.flush_traces()
+    trace_id = result["trace_id"]
+    ids, candidates = db.execute(
+        "SELECT source_ids, candidates_retrieved FROM cmap.answer_trace WHERE id = %s",
+        (trace_id,),
+    ).fetchone()
+    assert {str(source_id) for source_id in ids} == set(sources)
+    assert "Point 0 about the flow" not in str(candidates)
+    retract_or_delete_source_data(db, [sources[0]])
+    assert db.execute(
+        "SELECT id FROM cmap.answer_trace WHERE id = %s", (trace_id,)
+    ).fetchone() is None
+
 
 def test_answer_endpoint_round_trip(
     answer_env: None,

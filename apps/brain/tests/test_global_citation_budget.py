@@ -53,6 +53,10 @@ def test_global_citations_follow_trimmed_findings_points_and_disagreements(monke
 
     settings = SimpleNamespace(brain_answer_context_tokens=60)
     result = answer._global_answer("Who owns approval?", [], settings, {})
+    trace = result["_trace"]
+    assert set(trace["source_ids"]) == set(sources)
+    assert "Shown point" not in str(trace)
+    assert "hidden" not in str(trace)
     prompt = ask.call_args.args[0]
     assert "hidden" not in prompt
     assert [item["source_id"] for item in result["citations"]] == [

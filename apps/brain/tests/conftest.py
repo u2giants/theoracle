@@ -106,11 +106,14 @@ def _brain_env() -> None:
 @pytest.fixture(autouse=True)
 def _clean_cmap() -> None:
     """Empty the intake tables so every test starts from zero sources."""
+    from brain.answer.answer import flush_traces
+
+    flush_traces()
     get_settings.cache_clear()
     settings = get_settings()
     with psycopg.connect(settings.database_url, connect_timeout=5) as conn:
         conn.execute(
-            "TRUNCATE cmap.source, cmap.job, cmap.entity, cmap.community, "
+            "TRUNCATE cmap.answer_trace, cmap.source, cmap.job, cmap.entity, cmap.community, "
             "cmap.graph_version, cmap.eval_question, cmap.eval_run, cmap.model_seat, "
             "cmap.teams_intake, cmap.review_flag, cmap.correction, cmap.function, "
             "cmap.process_flow, cmap.contradiction, cmap.employee_flags, "

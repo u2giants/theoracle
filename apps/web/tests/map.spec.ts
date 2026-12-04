@@ -1084,7 +1084,16 @@ test('admin sees the collapsed retrieval trace drawer under an answer', async ({
     const drawer = page.getByTestId('retrieval-trace');
     await expect(drawer).toBeVisible({ timeout: 60_000 });
     await expect(page.getByTestId('trace-kept')).toHaveCount(0); // collapsed by default
-    await drawer.getByRole('button', { name: /Retrieval trace/ }).click();
+    const toggle = drawer.getByRole('button', { name: /Retrieval trace/ });
+    await page.route(
+      `**/api/brain/answer/traces/${TRACE_ID}`,
+      (route) => route.fulfill({ status: 404, body: 'Trace pending' }),
+      { times: 1 },
+    );
+    await toggle.click();
+    await expect(drawer.getByText(/Could not load the trace/)).toBeVisible();
+    await toggle.click();
+    await toggle.click();
     await expect(page.getByTestId('trace-strategies')).toContainText('lexical_simple');
     await expect(page.getByTestId('trace-retrieved')).toContainText('Retrieved: 3');
     await expect(page.getByTestId('trace-kept')).toContainText('Kept in budget: 2');
