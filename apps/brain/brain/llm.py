@@ -57,6 +57,7 @@ from brain.provider_registry import (
     ProviderRegistryUnavailable,
     apply_to_payload,
     provider_ignore_tags,
+    provider_sort,
     report_observation,
 )
 
@@ -544,6 +545,8 @@ def log_openrouter_call(
         }
         if base_url == OPENROUTER_BASE_URL:
             record["provider.ignore"] = provider_ignore_tags(provider_options)
+            record["provider.order"] = provider_ignore_tags(provider_options, "order")
+            record["provider.sort"] = provider_sort(provider_options)
         logger.info("openrouter-call %s", json.dumps(record, sort_keys=True))
     except Exception:  # noqa: BLE001 - logging must never break a call
         pass

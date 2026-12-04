@@ -9,6 +9,7 @@ import re
 import threading
 import time
 from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -29,6 +30,8 @@ _SLUG = re.compile(r"[a-z0-9._-]+(?:/(?:[a-z0-9._-]+|\*))?")
 _STATUSES = frozenset({"allow", "block", "prefer", "validated"})
 _TRY_FIRST = frozenset({"prefer", "validated"})
 _TIP_KEYS = frozenset({"image_as_base64", "no_strict_schema"})
+# Stored registry prices are trusted for this long (popcre/shared-db#7499).
+PRICE_FRESHNESS = timedelta(hours=8)
 _ENDPOINT_LOCK = threading.Lock()
 _ENDPOINT_CACHE: dict[str, tuple[float, list[str]]] = {}
 _OBSERVATION_WARNING_INTERVAL = 60.0
@@ -44,12 +47,18 @@ def _valid_slug(slug: Any) -> bool:
     )
 
 
-def provider_ignore_tags(options: Any) -> list[str]:
-    """Return only bounded provider tags for routing proof."""
-    ignore = options.get("ignore") if isinstance(options, dict) else None
-    if not isinstance(ignore, list):
+def provider_ignore_tags(options: Any, key: str = "ignore") -> list[str]:
+    """Return only bounded provider tags (``ignore`` or ``order``) for routing proof."""
+    tags = options.get(key) if isinstance(options, dict) else None
+    if not isinstance(tags, list):
         return []
-    return [tag for tag in ignore[:20] if _valid_slug(tag) and len(tag) <= 100]
+    return [tag for tag in tags[:20] if _valid_slug(tag) and len(tag) <= 100]
+
+
+def provider_sort(options: Any) -> str | None:
+    """Return the bounded OpenRouter ``provider.sort`` value for routing proof."""
+    sort = options.get("sort") if isinstance(options, dict) else None
+    return sort if sort in {"price", "throughput", "latency"} else None
 
 
 def _model_key(model: Any) -> str:
@@ -67,14 +76,59 @@ def _expand_rule(row: dict[str, Any], endpoint_tags: list[str]) -> list[str]:
     return [family]
 
 
+def _row_price(row: dict[str, Any]) -> float:
+    """Stored prompt plus completion price per token; unpriced rows sort last."""
+    try:
+        prompt = float(row["price_prompt"])
+        completion = float(row["price_completion"])
+    except (KeyError, TypeError, ValueError):
+        return math.inf
+    if not math.isfinite(prompt) or not math.isfinite(completion) or prompt < 0 or completion < 0:
+        return math.inf
+    return prompt + completion
+
+
+def _parse_checked_at(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed
+
+
+def _snapshot_is_fresh(model_key: str, rules: list[dict[str, Any]], now: datetime) -> bool:
+    """True when the model's newest stored price analysis is at most eight hours old."""
+    checked = [
+        stamp
+        for row in rules
+        if isinstance(row, dict) and _model_key(row.get("model_id")) == model_key
+        for stamp in [_parse_checked_at(row.get("price_checked_at"))]
+        if stamp is not None
+    ]
+    return bool(checked) and now - max(checked) <= PRICE_FRESHNESS
+
+
 def resolve_directive(
     model: str,
     task_scopes: Iterable[str],
     caller_provider: dict[str, Any] | None,
     rules: list[dict[str, Any]],
     endpoint_tags: list[str],
+    now: datetime | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-    """Resolve central rules without I/O, returning provider settings and tips."""
+    """Resolve central rules without I/O, returning provider settings and tips.
+
+    Shared rule (popcre/shared-db#7499): blocks always apply. When the model's
+    stored price snapshot is at most eight hours old, validated providers are
+    tried first, cheapest first by stored price, with fallback on. Otherwise
+    the validated list is skipped and OpenRouter sorts every unblocked
+    provider by price.
+    """
+    now = now or datetime.now(UTC)
     model_key = _model_key(model)
     scopes = (
         {task_scopes}
@@ -105,7 +159,7 @@ def resolve_directive(
         if row["status"] == "block":
             ignored.update(dict.fromkeys(endpoints))
 
-    preferred: dict[str, None] = {}
+    validated: dict[str, float] = {}
     tips: dict[str, Any] = {}
     for row, endpoints in matched:
         if row["status"] == "block":
@@ -118,7 +172,9 @@ def resolve_directive(
         if not eligible:
             continue
         if row["status"] in _TRY_FIRST:
-            preferred.update(dict.fromkeys(eligible))
+            price = _row_price(row)
+            for tag in eligible:
+                validated[tag] = min(validated.get(tag, math.inf), price)
         request_tips = row.get("request_tips")
         if not isinstance(request_tips, dict):
             continue
@@ -134,16 +190,18 @@ def resolve_directive(
     hard_pin = provider.get("allow_fallbacks") is False and bool(
         provider.get("only") or provider.get("order")
     )
-    if preferred and not hard_pin:
-        # Endpoint tags arrive cheapest first, so several preferred providers
-        # are tried cheapest first rather than in rule-table order.
-        rank = {tag: index for index, tag in enumerate(tags)}
-        cheapest_first = sorted(preferred, key=lambda tag: rank.get(tag, len(rank)))
+    if hard_pin:
+        return (provider or caller_provider), tips
+    if validated and _snapshot_is_fresh(model_key, rules, now):
+        cheapest_first = sorted(validated, key=lambda tag: (validated[tag], tag))
         provider["order"] = list(
             dict.fromkeys([*cheapest_first, *(provider.get("order") or [])])
         )
         if provider.get("allow_fallbacks") is None:
             provider["allow_fallbacks"] = True
+    elif not provider.get("sort") and not provider.get("order"):
+        # Stale or missing price analysis: the full unblocked list, cheapest first.
+        provider["sort"] = "price"
     return (provider or caller_provider), tips
 
 
@@ -161,7 +219,7 @@ def _endpoint_price(endpoint: dict[str, Any]) -> float:
 
 
 def endpoint_tags(model: str) -> list[str]:
-    """Read OpenRouter endpoint tags, cheapest first, with a ten-minute cache."""
+    """Read OpenRouter endpoint tags (used to expand ``family/*`` rules), ten-minute cache."""
     key = _model_key(model)
     now = time.monotonic()
     with _ENDPOINT_LOCK:
