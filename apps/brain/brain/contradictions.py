@@ -228,7 +228,8 @@ def _load_relations(conn: Any) -> list[dict[str, Any]]:
         "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
         "JOIN cmap.chunk c ON c.id = r.chunk_id "
         "JOIN cmap.source s ON s.id = c.source_id "
-        "WHERE r.status = 'current' "
+        "WHERE r.status = 'current' AND r.valid_to IS NULL "
+        "AND r.retracted_at IS NULL AND s.retracted_at IS NULL "
         "AND fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
         "ORDER BY s.created_at, r.id"
     ).fetchall()
@@ -768,6 +769,13 @@ def _valid_uuids(values: Any) -> list[str]:
     return out
 
 
+_LIVE_CONFLICT_EVIDENCE = (
+    "ra.valid_to IS NULL AND rb.valid_to IS NULL "
+    "AND ra.retracted_at IS NULL AND rb.retracted_at IS NULL "
+    "AND sa.retracted_at IS NULL AND sb.retracted_at IS NULL"
+)
+
+
 def _disagreement_rows(
     conn: Any, entity_ids: Any | None = None
 ) -> list[dict[str, Any]]:
@@ -785,6 +793,7 @@ def _disagreement_rows(
         "JOIN cmap.source sa ON sa.id = ca.source_id "
         "JOIN cmap.source sb ON sb.id = cb.source_id "
         "WHERE ct.status = 'open' AND ct.kind = ANY(%s) "
+        f"AND ({_LIVE_CONFLICT_EVIDENCE}) "
         "AND (%s::uuid[] IS NULL OR EXISTS ("
         "  SELECT 1 FROM cmap.relation r "
         "  JOIN cmap.mention m ON m.id IN (r.from_mention_id, r.to_mention_id) "
@@ -845,6 +854,7 @@ def list_rows(conn: Any) -> list[dict[str, Any]]:
         "JOIN cmap.source sa ON sa.id = ca.source_id "
         "JOIN cmap.source sb ON sb.id = cb.source_id "
         "WHERE ct.kind NOT IN ('same', 'refinement') "
+        f"AND (ct.status <> 'open' OR ({_LIVE_CONFLICT_EVIDENCE})) "
         "ORDER BY ct.status, ct.kind, sa.title"
     ).fetchall()
     items: list[dict[str, Any]] = []
@@ -924,6 +934,7 @@ def entity_contradictions(conn: Any, entity_id: str) -> list[dict[str, Any]]:
         "JOIN cmap.source sb ON sb.id = cb.source_id "
         "WHERE ct.status <> 'resolved' "
         "AND ct.kind NOT IN ('same', 'refinement') "
+        f"AND (ct.status <> 'open' OR ({_LIVE_CONFLICT_EVIDENCE})) "
         "AND EXISTS ("
         "  SELECT 1 FROM cmap.relation r "
         "  JOIN cmap.mention m ON m.id IN (r.from_mention_id, r.to_mention_id) "

@@ -1,141 +1,172 @@
-"""Deterministic bi-temporal relation expiry (#768 Step 3.3). Zero model calls.
-
-For every ``rel_type`` marked ``exclusive_per_subject`` in
-``cmap.relation_cardinality``, the subject (``from_mention -> entity``) can
-hold one target at a time:
-
-* **corroboration** — same subject, same target: both stay active;
-* **replacement** — a different target from a live source with a strictly
-  newer non-null ``source.effective_date``: the older edge gets
-  ``valid_to = newer date`` and ``superseded_by_relation_id = newer edge``;
-* otherwise (dates tie, overlap, or either is missing): both stay active and
-  one ``cmap.contradiction`` is recorded instead of guessing.
-
-The whole state is recomputed from scratch each run, so retracting the
-superseding source restores its predecessor. ``retracted_at`` mirrors the
-source's retraction and never touches ``relation.status`` (028 replays it).
-"""
+"""Maintain deterministic relation intervals and unresolved conflicts (#768 Step 3.3)."""
 
 from __future__ import annotations
 
 import logging
-from datetime import date
+from itertools import combinations, groupby
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
+_CONFLICT_SUFFIX = (
+    " targets for one subject without a strictly newer dated source; both are kept."
+)
+_AUTO_RESOLUTION = "No longer an unresolved exclusive-relation conflict."
 
-def sync_relation_retraction(conn: Any) -> int:
-    """Copy source retraction onto relations (set and clear); return rows changed."""
-    changed = conn.execute(
-        "UPDATE cmap.relation r SET retracted_at = s.retracted_at "
-        "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
-        "WHERE c.id = r.chunk_id AND r.retracted_at IS DISTINCT FROM s.retracted_at"
-    ).rowcount
-    conn.execute(
-        "UPDATE cmap.relation r SET valid_from = s.effective_date "
-        "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
-        "WHERE c.id = r.chunk_id AND r.valid_from IS DISTINCT FROM s.effective_date"
+
+def sync_relation_retraction(conn: Any, source_ids: list[str] | None = None) -> int:
+    """Mirror source retraction onto relations, optionally for just the affected sources."""
+    scope = "" if source_ids is None else " AND s.id = ANY(%s::uuid[])"
+    params = () if source_ids is None else (source_ids,)
+    return int(
+        conn.execute(
+            "UPDATE cmap.relation r SET retracted_at = s.retracted_at "
+            "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
+            "WHERE c.id = r.chunk_id AND r.retracted_at IS DISTINCT FROM s.retracted_at"
+            + scope,
+            params,
+        ).rowcount
     )
-    return int(changed)
 
 
-def _record_contradiction(
-    conn: Any, older: dict[str, Any], newer: dict[str, Any]
-) -> bool:
-    a, b = sorted([older["id"], newer["id"]])
-    exists = conn.execute(
-        "SELECT 1 FROM cmap.contradiction WHERE "
-        "(relation_a = %s AND relation_b = %s) OR (relation_a = %s AND relation_b = %s)",
-        (a, b, b, a),
-    ).fetchone()
-    if exists:
-        return False
-    conn.execute(
-        "INSERT INTO cmap.contradiction (relation_a, relation_b, kind, summary, status) "
-        "VALUES (%s, %s, 'true_contradiction', %s, 'open')",
-        (
-            a,
-            b,
-            f"Sources name different {older['rel_type']} targets for one subject "
-            "without a strictly newer dated source; both are kept.",
-        ),
-    )
-    return True
+def _sync_conflicts(conn: Any, desired: dict[tuple[str, str], str]) -> int:
+    """Reconcile resolver-owned conflicts and preserve manually resolved pairs."""
+    rows = conn.execute(
+        "SELECT ct.id, ct.relation_a::text, ct.relation_b::text, "
+        "ct.status, ct.resolution, "
+        "ct.kind = 'true_contradiction' AND ct.summary = "
+        "('Sources name different ' || a.rel_type || %s) "
+        "FROM cmap.contradiction ct JOIN cmap.relation a ON a.id = ct.relation_a",
+        (_CONFLICT_SUFFIX,),
+    ).fetchall()
+    close_ids = []
+    reopen_ids = []
+    for row_id, a, b, status, resolution, owned in rows:
+        pair = tuple(sorted((a, b)))
+        if pair in desired:
+            if owned and status == "resolved" and resolution == _AUTO_RESOLUTION:
+                reopen_ids.append(row_id)
+        elif owned and status == "open":
+            close_ids.append(row_id)
+    for _, a, b, *_ in rows:
+        desired.pop(tuple(sorted((a, b))), None)
+    if close_ids:
+        conn.execute(
+            "UPDATE cmap.contradiction SET status = 'resolved', resolution = %s "
+            "WHERE id = ANY(%s::uuid[]) AND status = 'open'",
+            (_AUTO_RESOLUTION, close_ids),
+        )
+    if reopen_ids:
+        conn.execute(
+            "UPDATE cmap.contradiction SET status = 'open', resolution = NULL "
+            "WHERE id = ANY(%s::uuid[]) AND status = 'resolved' AND resolution = %s",
+            (reopen_ids, _AUTO_RESOLUTION),
+        )
+    if desired:
+        conn.execute(
+            "INSERT INTO cmap.contradiction (relation_a, relation_b, kind, summary) "
+            "SELECT a, b, 'true_contradiction', summary "
+            "FROM unnest(%s::uuid[], %s::uuid[], %s::text[]) AS conflicts(a, b, summary)",
+            ([a for a, _ in desired], [b for _, b in desired], list(desired.values())),
+        )
+    return len(desired) + len(reopen_ids)
 
 
 def expire_exclusive_relations(conn: Any) -> dict[str, int]:
-    """Recompute expiry for exclusive predicates; does not commit."""
+    """Recompute machine-owned expiry and conflicts without rewriting stable rows."""
     stats = {
-        "retraction_synced": 0,
+        "retraction_synced": sync_relation_retraction(conn),
+        "valid_from_initialized": conn.execute(
+            "UPDATE cmap.relation r SET valid_from = s.effective_date "
+            "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
+            "WHERE c.id = r.chunk_id AND r.valid_from IS NULL "
+            "AND s.effective_date IS NOT NULL"
+        ).rowcount,
         "expired": 0,
         "corroborated": 0,
         "contradictions": 0,
     }
-    stats["retraction_synced"] = sync_relation_retraction(conn)
-    exclusive = [
-        str(r[0])
-        for r in conn.execute(
-            "SELECT rel_type FROM cmap.relation_cardinality "
-            "WHERE cardinality = 'exclusive_per_subject'"
-        ).fetchall()
-    ]
-    # Recompute from scratch: clear every machine expiry, then re-derive.
-    conn.execute(
-        "UPDATE cmap.relation SET valid_to = NULL, superseded_by_relation_id = NULL "
-        "WHERE valid_to IS NOT NULL OR superseded_by_relation_id IS NOT NULL"
-    )
-    if not exclusive:
-        return stats
     rows = conn.execute(
-        "SELECT r.id::text, r.rel_type, fm.entity_id::text, tm.entity_id::text, "
-        "s.effective_date "
+        "SELECT r.id::text, r.rel_type, cardinality, fm.entity_id, tm.entity_id, "
+        "r.valid_from "
         "FROM cmap.relation r "
+        "JOIN cmap.relation_cardinality rc ON rc.rel_type = r.rel_type "
         "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
         "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
-        "JOIN cmap.chunk c ON c.id = r.chunk_id "
-        "JOIN cmap.source s ON s.id = c.source_id "
-        "WHERE r.rel_type = ANY(%s) AND r.retracted_at IS NULL "
-        "AND s.retracted_at IS NULL AND r.status = 'current' "
+        "WHERE cardinality IN ('exclusive_per_subject', 'exclusive_per_pair') "
+        "AND r.retracted_at IS NULL AND r.status = 'current' "
+        "AND (r.valid_to IS NULL OR r.expiry_managed) "
         "AND fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
-        "ORDER BY r.rel_type, fm.entity_id, s.effective_date NULLS FIRST, r.id",
-        (exclusive,),
+        "ORDER BY r.valid_from DESC NULLS LAST, r.id"
     ).fetchall()
-    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for rel_id, rel_type, subject, target, effective in rows:
-        groups.setdefault((str(rel_type), str(subject)), []).append(
-            {"id": rel_id, "rel_type": rel_type, "target": target, "date": effective}
+    groups: dict[tuple[Any, ...], list[tuple[Any, ...]]] = {}
+    for rel_id, rel_type, cardinality, subject, target, effective in rows:
+        key = (
+            rel_type,
+            subject,
+            target if cardinality == "exclusive_per_pair" else None,
         )
-    for edges in groups.values():
-        targets = {edge["target"] for edge in edges}
-        if len(targets) == 1:
-            stats["corroborated"] += len(edges) - 1
-            continue
-        dated: list[date] = [e["date"] for e in edges if e["date"] is not None]
-        latest = max(dated) if dated else None
-        current = [e for e in edges if latest is not None and e["date"] == latest]
-        current_targets = {e["target"] for e in current}
-        if latest is None or len(current_targets) > 1:
-            # Tie at the newest date, or undated: never guess.
-            pool = current if current else edges
-            first = pool[0]
-            for other in pool[1:]:
-                if other["target"] != first["target"]:
-                    stats["contradictions"] += _record_contradiction(conn, first, other)
-            continue
-        winner = current[0]
-        for edge in edges:
-            if edge["target"] == winner["target"]:
-                continue
-            if edge["date"] is None:
-                # Undated loser: cannot prove it is older.
-                stats["contradictions"] += _record_contradiction(conn, edge, winner)
-                continue
-            conn.execute(
-                "UPDATE cmap.relation SET valid_to = %s, superseded_by_relation_id = %s "
-                "WHERE id = %s",
-                (winner["date"], winner["id"], edge["id"]),
-            )
-            stats["expired"] += 1
+        groups.setdefault(key, []).append((rel_id, target, effective))
+
+    expiry = {}
+    conflicts = {}
+    for (rel_type, _, pair_target), edges in groups.items():
+        # The two nearest distinct targets suffice: subject exclusivity needs
+        # the next different target, pair exclusivity the next assertion of the pair.
+        following: list[tuple[Any, ...]] = []
+        active = []
+        for effective, bucket in groupby(edges, key=lambda edge: edge[2]):
+            current = list(bucket)
+            for rel_id, target, _ in current:
+                successor = next(
+                    (
+                        edge
+                        for edge in following
+                        if pair_target is not None or edge[1] != target
+                    ),
+                    None,
+                )
+                if effective is not None and successor is not None:
+                    expiry[rel_id] = (successor[2], successor[0])
+                else:
+                    active.append((rel_id, target, effective))
+            if effective is not None:
+                nearest = {}
+                for edge in current + following:
+                    nearest.setdefault(edge[1], edge)
+                    if len(nearest) == 2:
+                        break
+                following = list(nearest.values())
+
+        counts: dict[Any, int] = {}
+        for _, target, _ in active:
+            counts[target] = counts.get(target, 0) + 1
+        stats["corroborated"] += len(active) - len(counts)
+        if len(counts) > 1:
+            for (a, target_a, date_a), (b, target_b, date_b) in combinations(active, 2):
+                if target_a != target_b and (
+                    date_a == date_b or None in (date_a, date_b)
+                ):
+                    conflicts[tuple(sorted((a, b)))] = (
+                        f"Sources name different {rel_type}{_CONFLICT_SUFFIX}"
+                    )
+
+    if expiry:
+        dates, successors = zip(*expiry.values(), strict=True)
+        conn.execute(
+            "UPDATE cmap.relation r SET valid_to = e.ends, "
+            "superseded_by_relation_id = e.successor, expiry_managed = true "
+            "FROM unnest(%s::uuid[], %s::date[], %s::uuid[]) AS e(id, ends, successor) "
+            "WHERE r.id = e.id AND (r.valid_to IS NULL OR r.expiry_managed) "
+            "AND (r.valid_to, r.superseded_by_relation_id) IS DISTINCT FROM (e.ends, e.successor)",
+            (list(expiry), list(dates), list(successors)),
+        )
+    conn.execute(
+        "UPDATE cmap.relation SET valid_to = NULL, superseded_by_relation_id = NULL, "
+        "expiry_managed = false WHERE expiry_managed AND NOT (id = ANY(%s::uuid[]))",
+        (list(expiry),),
+    )
+    stats["expired"] = len(expiry)
+    stats["contradictions"] = _sync_conflicts(conn, conflicts)
     logger.info("expire_exclusive_relations %s", stats)
     return stats

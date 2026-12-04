@@ -1273,6 +1273,15 @@ _CHUNK_COLUMNS = (
 )
 
 
+# Passage text and mention quotes can repeat a historical assertion. A mixed
+# passage is withheld as a whole because its text has no reliable fact offsets.
+_CURRENT_CHUNK = (
+    " AND NOT EXISTS (SELECT 1 FROM cmap.relation inactive "
+    "WHERE inactive.chunk_id = c.id "
+    "AND (inactive.valid_to IS NOT NULL OR inactive.retracted_at IS NOT NULL))"
+)
+
+
 def _chunk_row(row: Any) -> dict[str, Any]:
     """One chunk row (``_CHUNK_COLUMNS`` order) as the retrieval dict."""
     rag_only = str(row[9] or "full") == "rag_only"
@@ -1307,7 +1316,7 @@ def _retrieval_filters(
     )
     where = " AND s.retracted_at IS NULL"
     if not include_history:
-        where += f" AND NOT ({superseded_sql})"
+        where += f" AND NOT ({superseded_sql})" + _CURRENT_CHUNK
     params: list[Any] = []
     if function_ids is not None:
         where += (
@@ -1598,7 +1607,10 @@ def _is_thread_source(chunk: dict[str, Any]) -> bool:
 
 
 def _expand_parent_threads(
-    chunks: list[dict[str, Any]], conn: Any, reserve_tokens: int
+    chunks: list[dict[str, Any]],
+    conn: Any,
+    reserve_tokens: int,
+    include_history: bool = False,
 ) -> list[dict[str, Any]]:
     """Small-to-big: the ``ordinal ± 1`` siblings of top thread hits.
 
@@ -1621,17 +1633,15 @@ def _expand_parent_threads(
                 wanted.append((chunk["source_id"], ordinal, chunk["id"]))
     if not wanted:
         return []
-    superseded_sql = (
-        "c.source_id IN (SELECT supersedes_source_id FROM cmap.source_version "
-        "WHERE decided_at IS NOT NULL)"
-    )
+    superseded_sql, where, _ = _retrieval_filters(include_history, None)
     columns = _CHUNK_COLUMNS.format(superseded=superseded_sql)
     out: list[dict[str, Any]] = []
     used = 0
     for source_id, ordinal, parent_id in wanted:
         row = conn.execute(
             columns
-            + "WHERE c.source_id = %s AND c.ordinal = %s AND s.retracted_at IS NULL",
+            + "WHERE c.source_id = %s AND c.ordinal = %s"
+            + where,
             (source_id, ordinal),
         ).fetchone()
         if row is None:
@@ -1695,22 +1705,20 @@ def _quotes_for(
     by_chunk = {chunk["id"]: chunk for chunk in chunks}
     quotes: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
+    _, where, _ = _retrieval_filters(include_history, None)
     with get_pool().connection() as conn:
         mention_rows = conn.execute(
-            "SELECT chunk_id::text, quote FROM cmap.mention "
-            "WHERE chunk_id = ANY(%s::uuid[]) ORDER BY quote, id",
+            "SELECT c.id::text, m.quote FROM cmap.mention m "
+            "JOIN cmap.chunk c ON c.id = m.chunk_id "
+            "JOIN cmap.source s ON s.id = c.source_id "
+            "WHERE c.id = ANY(%s::uuid[])" + where + " ORDER BY m.quote, m.id",
             (chunk_ids,),
         ).fetchall()
         relation_rows = conn.execute(
-            "SELECT chunk_id::text, quote FROM cmap.relation "
-            "WHERE chunk_id = ANY(%s::uuid[])"
-            # #768 Step 3.3: expired/retracted facts only for history questions.
-            + (
-                ""
-                if include_history
-                else " AND valid_to IS NULL AND retracted_at IS NULL"
-            )
-            + " ORDER BY quote, id",
+            "SELECT c.id::text, r.quote FROM cmap.relation r "
+            "JOIN cmap.chunk c ON c.id = r.chunk_id "
+            "JOIN cmap.source s ON s.id = c.source_id "
+            "WHERE c.id = ANY(%s::uuid[])" + where + " ORDER BY r.quote, r.id",
             (chunk_ids,),
         ).fetchall()
     per_chunk: dict[str, list[str]] = {}
@@ -2189,7 +2197,7 @@ def _local_answer(
     ceiling = settings.brain_answer_context_tokens
     with get_pool().connection() as conn:
         neighbours = _expand_parent_threads(
-            chunks, conn, int(ceiling * EVIDENCE_RESERVE_SHARE)
+            chunks, conn, int(ceiling * EVIDENCE_RESERVE_SHARE), include_history
         )
     if neighbours:
         strategies.append("parent_thread_expansion")

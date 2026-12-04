@@ -12,18 +12,20 @@ import pytest
 from test_flat import _seed_text
 from test_project import _entity, _mention, _relation
 
+from brain.answer import answer as answer_mod
 from brain.config import Settings, get_settings
+from brain.contradictions import _disagreement_rows, entity_contradictions, list_rows
+from brain.embed import vector_literal
 from brain.extract import relations as rel_mod
 from brain.graph import project as project_mod
 from brain.intake.retract import retract_or_delete_source_data
 from brain.resolve.bitemporal import expire_exclusive_relations
 
 
-def _exclusive(db: Any, rel_type: str = "OWNS") -> None:
+def _exclusive(db: Any, cardinality: str = "exclusive_per_subject") -> None:
     db.execute(
-        "UPDATE cmap.relation_cardinality SET cardinality = 'exclusive_per_subject' "
-        "WHERE rel_type = %s",
-        (rel_type,),
+        "UPDATE cmap.relation_cardinality SET cardinality = %s WHERE rel_type = 'OWNS'",
+        (cardinality,),
     )
     db.commit()
 
@@ -83,18 +85,21 @@ def test_exclusive_replacement_vs_corroboration_and_retraction_restore(db: Any) 
     described = {d for e in project_mod._load_edges(db) for d in e["descriptions"]}
     assert described == {"new owner"}
 
-    # Retracting the superseding source restores the predecessors.
+    # Retraction marks the source at once and queues interval recomputation.
     retract_or_delete_source_data(db, [new_src])
     db.commit()
-    state = _state(db)
-    assert state["old owner"] == (None, None)
-    assert state["again owner"] == (None, None)
+    assert _state(db)["old owner"][1] == new_id
+    assert db.execute("SELECT 1 FROM cmap.job WHERE kind = 'project'").fetchone()
     assert (
         db.execute(
             "SELECT retracted_at IS NOT NULL FROM cmap.relation WHERE description = 'new owner'"
         ).fetchone()[0]
         is True
     )
+    expire_exclusive_relations(db)
+    db.commit()
+    assert _state(db)["old owner"] == (None, None)
+    assert _state(db)["again owner"] == (None, None)
     described = {d for e in project_mod._load_edges(db) for d in e["descriptions"]}
     assert described == {"old owner", "again owner"}
 
@@ -115,16 +120,140 @@ def test_overlapping_dates_create_contradiction_not_silent_expiry(db: Any) -> No
     assert expire_exclusive_relations(db)["contradictions"] == 0
     # An undated source cannot be proven older: contradiction, not expiry.
     _owns(db, "c", "Gamma Lead", gamma, budget, None)
-    db.execute("DELETE FROM cmap.contradiction")
+    assert expire_exclusive_relations(db)["contradictions"] == 2
+    assert (
+        db.execute(
+            "SELECT count(*) FROM cmap.contradiction WHERE status = 'open'"
+        ).fetchone()[0]
+        == 3
+    )
+
+    newer = _owns(db, "d", "Alpha Lead", alpha, budget, "2026-04-01")
+    expire_exclusive_relations(db)
+    assert (
+        db.execute(
+            "SELECT count(*) FROM cmap.contradiction WHERE status = 'resolved'"
+        ).fetchone()[0]
+        == 2
+    )
+    # Hard deletion clears the FK before projection. The derived end date
+    # still belongs to the resolver, and the old conflict can open again.
+    retract_or_delete_source_data(db, [newer], hard_delete=True)
     db.commit()
-    stats = expire_exclusive_relations(db)
-    db.commit()
-    assert stats["expired"] == 0
-    assert stats["contradictions"] >= 1
-    # Non-exclusive predicates are never expired.
-    db.execute("UPDATE cmap.relation_cardinality SET cardinality = 'non_exclusive'")
+    expire_exclusive_relations(db)
+    assert _state(db)["b owner"] == (None, None)
+    assert (
+        db.execute(
+            "SELECT count(*) FROM cmap.contradiction WHERE status = 'open'"
+        ).fetchone()[0]
+        == 3
+    )
+
+    _exclusive(db, "non_exclusive")
     assert expire_exclusive_relations(db)["expired"] == 0
+
+
+def test_expired_evidence_hides_open_conflicts_from_current_views(db: Any) -> None:
+    budget = _entity(db, "Artifact", "Sample budget")
+    alpha = _entity(db, "Role", "Alpha Lead")
+    beta = _entity(db, "Role", "Beta Lead")
+    _owns(db, "a", "Alpha Lead", alpha, budget, "2026-01-01")
+    _owns(db, "b", "Beta Lead", beta, budget, "2026-01-01")
+    db.execute(
+        "INSERT INTO cmap.contradiction (relation_a, relation_b, kind, summary) "
+        "SELECT a.id, b.id, 'true_contradiction', 'Conflicting reports' "
+        "FROM cmap.relation a CROSS JOIN cmap.relation b "
+        "WHERE a.description = 'a owner' AND b.description = 'b owner'"
+    )
+    assert len(_disagreement_rows(db)) == 1
+    assert len(entity_contradictions(db, budget)) == 1
+    assert len(list_rows(db)) == 1
+    db.execute(
+        "UPDATE cmap.relation SET valid_to = '2026-02-01' WHERE description = 'a owner'"
+    )
+    assert _disagreement_rows(db) == []
+    assert entity_contradictions(db, budget) == []
+    assert list_rows(db) == []
+
+
+def test_replacement_chain_keeps_interval_starts_and_curated_end(db: Any) -> None:
+    _exclusive(db)
+    budget = _entity(db, "Artifact", "Sample budget")
+    alpha = _entity(db, "Role", "Alpha Lead")
+    beta = _entity(db, "Role", "Beta Lead")
+    old = _owns(db, "a", "Alpha Lead", alpha, budget, "2026-01-01")
+    _owns(db, "b", "Beta Lead", beta, budget, "2026-02-01")
+    _owns(db, "c", "Alpha Lead", alpha, budget, "2026-03-01")
+    _owns(db, "curated", "Beta Lead", beta, budget, "2026-04-01")
+    db.execute(
+        "UPDATE cmap.relation SET valid_to = '2026-05-01' WHERE description = 'curated owner'"
+    )
+    assert expire_exclusive_relations(db)["valid_from_initialized"] == 4
+    db.execute(
+        "UPDATE cmap.source SET effective_date = '2026-06-01' WHERE id = %s", (old,)
+    )
+    assert expire_exclusive_relations(db)["valid_from_initialized"] == 0
+    rows = db.execute(
+        "SELECT description, valid_from::text, valid_to::text FROM cmap.relation "
+        "ORDER BY description"
+    ).fetchall()
+    assert rows == [
+        ("a owner", "2026-01-01", "2026-02-01"),
+        ("b owner", "2026-02-01", "2026-03-01"),
+        ("c owner", "2026-03-01", None),
+        ("curated owner", "2026-04-01", "2026-05-01"),
+    ]
+    _exclusive(db, "non_exclusive")
+    expire_exclusive_relations(db)
+    assert str(_state(db)["curated owner"][0]) == "2026-05-01"
+
+
+def test_pair_exclusivity_expires_only_older_assertions_of_same_pair(db: Any) -> None:
+    _exclusive(db, "exclusive_per_pair")
+    budget = _entity(db, "Artifact", "Sample budget")
+    alpha = _entity(db, "Role", "Alpha Lead")
+    beta = _entity(db, "Role", "Beta Lead")
+    _owns(db, "old", "Alpha Lead", alpha, budget, "2026-01-01")
+    _owns(db, "other", "Beta Lead", beta, budget, "2026-02-01")
+    _owns(db, "new", "Alpha Lead", alpha, budget, "2026-03-01")
+    assert expire_exclusive_relations(db)["expired"] == 1
+    state = _state(db)
+    assert str(state["old owner"][0]) == "2026-03-01"
+    assert state["other owner"] == (None, None)
+    assert state["new owner"] == (None, None)
+
+
+def test_current_answers_exclude_expired_passages_and_all_their_quotes(db: Any) -> None:
+    budget = _entity(db, "Artifact", "Sample budget")
+    alpha = _entity(db, "Role", "Alpha Lead")
+    gone = _owns(db, "gone", "Alpha Lead", alpha, budget, "2026-01-01")
+    db.execute("UPDATE cmap.relation SET valid_to = '2026-02-01'")
+    vector = [1.0] + [0.0] * 1023
+    db.execute(
+        "UPDATE cmap.chunk SET embedding = %s::vector", (vector_literal(vector),)
+    )
     db.commit()
+    assert answer_mod._select_chunks(vector, [gone]) == []
+    chunks = answer_mod._select_chunks(vector, [gone], include_history=True)
+    assert [chunk["source_id"] for chunk in chunks] == [gone]
+    assert answer_mod._quotes_for(chunks) == []
+    thread_hit = {
+        "id": "neighbor",
+        "source_id": gone,
+        "ordinal": 1,
+        "origin": "clickup",
+    }
+    assert answer_mod._expand_parent_threads([thread_hit], db, 1000) == []
+    neighbors = answer_mod._expand_parent_threads([thread_hit], db, 1000, True)
+    assert [item["id"] for item in neighbors] == [chunks[0]["id"]]
+    assert {item["quote"] for item in answer_mod._quotes_for(chunks, True)} == {
+        "Alpha Lead was mentioned.",
+        "sample budget was mentioned.",
+        "quoted line",
+    }
+    retract_or_delete_source_data(db, [gone])
+    db.commit()
+    assert answer_mod._quotes_for(chunks, True) == []
 
 
 def test_028_replay_preserves_independent_retracted_at(db: Any) -> None:
@@ -186,6 +315,9 @@ def test_prior_context_disabled_by_default_and_never_breaks_quotes(
     monkeypatch.setenv("BRAIN_RELATIONS_PRIOR_CONTEXT_ENABLED", "true")
     get_settings.cache_clear()
     block = rel_mod.prior_map_context(known)
+    assert rel_mod._prior_map_contexts(
+        {"both": known, "one": known[:1], "again": known}, get_settings()
+    ) == {"both": block, "again": block}
     assert block == "- Alpha Lead OWNS Sample budget"
     for builder in (rel_mod.build_prompt, rel_mod.build_message_prompt):
         prompt = builder("chunk", known, "", block)

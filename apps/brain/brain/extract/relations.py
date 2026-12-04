@@ -335,29 +335,54 @@ def prior_map_context(known: list[KnownMention], settings: Any = None) -> str:
     line copied from this block never becomes a stored relation.
     """
     cfg = settings if settings is not None else get_settings()
-    if not cfg.brain_relations_prior_context_enabled:
-        return ""
-    mention_ids = [item.mention_id for item in known if item.mention_id]
-    if not mention_ids:
-        return ""
-    with get_pool().connection() as conn:
+    return _prior_map_contexts({"0": known}, cfg).get("0", "")
+
+
+def _prior_map_contexts(
+    windows: dict[str, list[KnownMention]], settings: Any
+) -> dict[str, str]:
+    """Fetch a snapshot of reference context for all windows in one query."""
+    if not settings.brain_relations_prior_context_enabled:
+        return {}
+    inputs = [
+        (window_id, item.mention_id)
+        for window_id, known in windows.items()
+        for item in known
+        if item.mention_id
+    ]
+    if not inputs:
+        return {}
+    window_ids, mention_ids = zip(*inputs, strict=True)
+    with get_pool(settings).connection() as conn:
         rows = conn.execute(
-            "WITH ents AS (SELECT DISTINCT entity_id FROM cmap.mention "
-            "WHERE id = ANY(%s::uuid[]) AND entity_id IS NOT NULL) "
-            "SELECT DISTINCT fe.canonical_name, r.rel_type, te.canonical_name "
-            "FROM cmap.relation r "
-            "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
+            "WITH ents AS ("
+            "SELECT DISTINCT w.window_id, m.entity_id "
+            "FROM unnest(%s::text[], %s::uuid[]) AS w(window_id, mention_id) "
+            "JOIN cmap.mention m ON m.id = w.mention_id WHERE m.entity_id IS NOT NULL"
+            "), edges AS ("
+            "SELECT DISTINCT f.window_id, fe.canonical_name AS source_name, "
+            "r.rel_type, te.canonical_name AS target_name "
+            "FROM ents f JOIN cmap.mention fm ON fm.entity_id = f.entity_id "
+            "JOIN cmap.relation r ON r.from_mention_id = fm.id "
             "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
+            "JOIN ents t ON t.window_id = f.window_id AND t.entity_id = tm.entity_id "
             "JOIN cmap.entity fe ON fe.id = fm.entity_id "
             "JOIN cmap.entity te ON te.id = tm.entity_id "
-            "WHERE fm.entity_id IN (SELECT entity_id FROM ents) "
-            "AND tm.entity_id IN (SELECT entity_id FROM ents) "
-            "AND r.status = 'current' AND r.valid_to IS NULL "
-            "AND r.retracted_at IS NULL "
-            "ORDER BY 1, 2, 3 LIMIT %s",
-            (mention_ids, PRIOR_CONTEXT_MAX_LINES),
+            "JOIN cmap.chunk c ON c.id = r.chunk_id "
+            "JOIN cmap.source s ON s.id = c.source_id "
+            "WHERE r.status = 'current' AND r.valid_to IS NULL "
+            "AND r.retracted_at IS NULL AND s.retracted_at IS NULL"
+            "), ranked AS ("
+            "SELECT *, row_number() OVER (PARTITION BY window_id "
+            "ORDER BY source_name, rel_type, target_name) AS position FROM edges"
+            ") SELECT window_id, source_name, rel_type, target_name "
+            "FROM ranked WHERE position <= %s ORDER BY window_id, position",
+            (list(window_ids), list(mention_ids), PRIOR_CONTEXT_MAX_LINES),
         ).fetchall()
-    return "\n".join(f"- {a} {rel} {b}" for a, rel, b in rows)
+    lines: dict[str, list[str]] = {}
+    for window_id, a, rel, b in rows:
+        lines.setdefault(window_id, []).append(f"- {a} {rel} {b}")
+    return {window_id: "\n".join(items) for window_id, items in lines.items()}
 
 
 def build_prompt(
@@ -1240,6 +1265,7 @@ def _process_window(
     counters: _Counters,
     *,
     message_mode: bool = False,
+    prior_context: str = "",
 ) -> ChunkResult:
     """Ask the model for one window's relations and validate them."""
     known = known_mentions(window)
@@ -1250,7 +1276,7 @@ def _process_window(
         anchor_text = "\n\n".join(text for _cid, text, _mentions in window)
         previous_context = ""
         prompt = build_message_prompt(
-            anchor_text, known, previous_context, prior_map_context(known)
+            anchor_text, known, previous_context, prior_context
         )
         first_payload = _call_with_retries(prompt, chunk_id, counters)
         audit_prompt = build_message_audit_prompt(
@@ -1288,7 +1314,7 @@ def _process_window(
         anchor_text = window[-1][1]
         previous_context = "\n\n".join(text for _cid, text, _mentions in window[:-1])
         prompt = build_prompt(
-            anchor_text, known, previous_context, prior_map_context(known)
+            anchor_text, known, previous_context, prior_context
         )
         payload = _call_with_retries(prompt, chunk_id, counters)
         covered = (chunk_id,)
@@ -1354,14 +1380,15 @@ def _run_message_batch(
         str,
         tuple[str, list[KnownMention], list[tuple[str, str]], dict[str, KnownMention]],
     ] = {}
-    prep_prior: dict[str, str] = {}
     for cid in active_ids:
         win = window_map[cid]
         anchor_text = "\n\n".join(text for _c, text, _m in win)
         known = known_mentions(win)
         pairs = [(c, text) for c, text, _m in win]
         prep[cid] = (anchor_text, known, pairs, {item.key: item for item in known})
-        prep_prior[cid] = prior_map_context(known, settings)
+    prep_prior = _prior_map_contexts(
+        {cid: item[1] for cid, item in prep.items()}, settings
+    )
 
     token = _ACTIVE_RELATIONS_STAGE.set("relations_messages")
     failed_ids: set[str] = set()
@@ -1373,7 +1400,7 @@ def _run_message_batch(
             BatchItem(
                 custom_id=cid,
                 prompt=build_message_prompt(
-                    prep[cid][0], prep[cid][1], "", prep_prior[cid]
+                    prep[cid][0], prep[cid][1], "", prep_prior.get(cid, "")
                 ),
                 max_output_tokens=TRUNCATION_RETRY_MAX_TOKENS,
             )
@@ -1406,7 +1433,7 @@ def _run_message_batch(
             try:
                 p1_payloads[cid] = _call_with_retries(
                     build_message_prompt(
-                        prep[cid][0], prep[cid][1], "", prep_prior[cid]
+                        prep[cid][0], prep[cid][1], "", prep_prior.get(cid, "")
                     ),
                     cid,
                     counters,
@@ -1875,12 +1902,24 @@ def handle_relations(job: dict[str, Any]) -> None:
                             "failed to requeue unsettled sibling job %s", sib_jid
                         )
 
+    sync_prior = (
+        _prior_map_contexts(
+            {cid: known_mentions(window) for cid, window in sync_pending}, settings
+        )
+        if settings.brain_relations_prior_context_enabled
+        else {}
+    )
+
     def _one(item: tuple[str, list[WindowEntry]]) -> ChunkResult:
         """Extract, embed and store one window's relations."""
         token = _ACTIVE_RELATIONS_STAGE.set(active_stage)
         try:
             result = _process_window(
-                item[0], item[1], counters, message_mode=message_mode
+                item[0],
+                item[1],
+                counters,
+                message_mode=message_mode,
+                prior_context=sync_prior.get(item[0], ""),
             )
         finally:
             _ACTIVE_RELATIONS_STAGE.reset(token)
