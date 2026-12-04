@@ -83,9 +83,16 @@ read-when: adding, renaming or debugging an environment variable or credential
 | `BRAIN_DECISION_FUNCTION_THRESHOLD` | Minimum OpenRouter Decisions `choice` probability kept as a `function_assign` weight (default `0.1`, top 3) | `.env.local`, Coolify (`oracle-brain`) | optional | optional |
 | `BRAIN_MESSAGE_FUNCTION_MODEL` | Optional explicit model override for message-source `function_assign` (defaults to `relations_messages`, never a frontier model) | `.env.local`, Coolify (brain) | optional | optional |
 
-The Brain allows six concurrent Z.ai subscription requests across its workers.
-On Z.ai error `1302`, it can retry once after a short delay before using the
-existing OpenRouter fallback. It does not retry ahead of a longer `Retry-After`.
+Each Brain process allows six concurrent Z.ai subscription requests, shared by
+its HTTP handlers and background threads. The cap comes from capacity the owner
+previously observed ([PR #937](https://github.com/u2giants/theoracle/pull/937)).
+Z.ai can apply a different limit at runtime.
+
+When all six slots are busy, a request waits up to 45 seconds or its own timeout,
+whichever is shorter. If no slot opens in time, it falls back to OpenRouter.
+On a Z.ai HTTP 429 with error `1302`, the request can hold its slot through one
+retry after a two-second delay or a shorter `Retry-After`. A longer `Retry-After`
+sends the request to OpenRouter.
 
 Brain uses OpenRouter for `openai/*` chat only when both direct OpenAI keys are
 unset. A direct API error stays on the direct route. The `openai-api/*` chat
