@@ -28,7 +28,7 @@ from brain.api.deps import (
     require_admin,
 )
 from brain.db import get_pool
-from brain.eval.run import run_mean
+from brain.eval.metrics import run_mean
 
 router = APIRouter()
 
