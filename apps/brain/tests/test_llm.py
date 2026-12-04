@@ -195,6 +195,41 @@ def test_glm_success_never_touches_openrouter(monkeypatch: pytest.MonkeyPatch) -
     assert urls == [f"{llm.GLM_BASE_URL}/chat/completions"]
 
 
+@pytest.mark.parametrize("retry_after", [None, "1", "60"])
+def test_glm_rate_limit_retries_direct_only_after_short_backoff(
+    monkeypatch: pytest.MonkeyPatch, retry_after: str | None,
+) -> None:
+    urls: list[str] = []
+    delays: list[float] = []
+    headers = {"Retry-After": retry_after} if retry_after is not None else {}
+
+    def fake_post(url: str, **kwargs: Any) -> llm.httpx.Response:
+        urls.append(url)
+        if len(urls) == 1:
+            return llm.httpx.Response(429, json={"error": {"code": "1302"}}, headers=headers)
+        return llm.httpx.Response(200, json=_body("ok"))
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    monkeypatch.setattr(llm.time, "sleep", delays.append)
+    monkeypatch.setattr(llm, "apply_to_payload", lambda body, scopes: body)
+    result = llm.post_chat_with_rescue(
+        {"model": "z-ai/glm-5.3-flash", "messages": []},
+        settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
+    )
+    assert llm.message_content(result) == "ok"
+    direct = f"{llm.GLM_BASE_URL}/chat/completions"
+    fallback = f"{llm.OPENROUTER_BASE_URL}/chat/completions"
+    assert urls == [direct, fallback if retry_after == "60" else direct]
+    assert delays == {None: [2.0], "1": [1.0], "60": []}[retry_after]
+
+
+def test_glm_subscription_wait_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(llm, "_GLM_SLOT_WAIT_SECONDS", 0.0)
+    slots = llm._GLM_SUBSCRIPTION_SLOTS
+    with slots, slots, pytest.raises(llm.httpx.PoolTimeout):
+        llm._post_glm_subscription("unused", headers={}, body={}, timeout=5)
+
+
 def test_glm_without_subscription_key_uses_cheapest_openrouter(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
