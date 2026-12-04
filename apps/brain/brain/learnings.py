@@ -34,6 +34,8 @@ MAX_BOOST = 0.15
 BOOST_PER_EVIDENCE = 0.05
 CURATE_INTERVAL_SECONDS = 7 * 24 * 3600
 FUNCTION_WEIGHT_FLOOR = 0.2
+MAX_TRIGGER_WORDS = 8
+MAX_MATCHES = 64
 # #520 G4/H4 feedback rows: read only when the table exists.
 FEEDBACK_TABLE = "cmap.answer_feedback"
 
@@ -45,8 +47,18 @@ def normalize_term(text: str) -> str:
     return " ".join(_NON_WORD.sub(" ", text.casefold()).split())
 
 
-def _in_question(term: str, question: str) -> bool:
-    return bool(term) and f" {term} " in f" {normalize_term(question)} "
+def _trigger_phrases(text: str) -> set[str]:
+    """Match whole phrases, or a standalone alphanumeric business code."""
+    words = normalize_term(text).split()
+    phrases = {
+        " ".join(words[start:end])
+        for start in range(len(words))
+        for end in range(start + 2, min(len(words), start + MAX_TRIGGER_WORDS) + 1)
+    }
+    phrases.update(
+        w for w in words if any(c.isalpha() for c in w) and any(c.isdigit() for c in w)
+    )
+    return phrases
 
 
 def _is_uuid(value: Any) -> bool:
@@ -64,64 +76,63 @@ def _boost(evidence: int) -> float:
 # ------------------------------------------------------------ answer path
 
 
-def _matching_learnings(conn: Any, question: str) -> list[dict[str, Any]]:
+def _matching_learnings(conn: Any, question: str) -> dict[str, dict[str, float]]:
+    phrases = _trigger_phrases(question)
+    if not phrases:
+        return {}
     rows = conn.execute(
-        "SELECT normalized_term, target_kind, target_id::text, boost "
-        "FROM cmap.usage_learning WHERE status = 'active'"
+        "SELECT target_kind, target_id::text, boost FROM cmap.usage_learning "
+        "WHERE status = 'active' AND normalized_term = ANY(%s) "
+        "AND cardinality(source_ids) > 0 ORDER BY boost DESC, id LIMIT %s",
+        (sorted(phrases), MAX_MATCHES),
     ).fetchall()
-    return [
-        {
-            "term": r[0],
-            "kind": r[1],
-            "target": r[2],
-            "boost": min(MAX_BOOST, float(r[3])),
-        }
-        for r in rows
-        if _in_question(r[0], question)
-    ]
+    targets: dict[str, dict[str, float]] = {}
+    for kind, target, boost in rows:
+        targets.setdefault(kind, {}).setdefault(target, min(MAX_BOOST, float(boost)))
+    return targets
 
 
 def _chunk_boosts(
-    conn: Any, learnings: list[dict[str, Any]], candidates: list[dict[str, Any]]
+    conn: Any, targets: dict[str, dict[str, float]], candidates: list[dict[str, Any]]
 ) -> dict[str, float]:
-    """Best (never summed) boost per candidate chunk id."""
+    """Fetch each target kind in one batch; boosts never stack."""
     ids = [item["id"] for item in candidates if _is_uuid(item["id"])]
     boosts: dict[str, float] = {}
 
     def bump(chunk_id: str, value: float) -> None:
         boosts[chunk_id] = max(boosts.get(chunk_id, 0.0), value)
 
-    for learning in learnings:
-        if learning["kind"] == "entity":
-            rows = conn.execute(
-                "SELECT DISTINCT chunk_id::text FROM cmap.mention "
-                "WHERE entity_id = %s::uuid AND chunk_id = ANY(%s::uuid[])",
-                (learning["target"], ids),
-            ).fetchall()
-            for row in rows:
-                bump(row[0], learning["boost"])
-        elif learning["kind"] == "function":
-            rows = conn.execute(
-                "SELECT chunk_id::text FROM cmap.chunk_function "
-                "WHERE function_id = %s::uuid AND weight >= %s "
-                "AND chunk_id = ANY(%s::uuid[])",
-                (learning["target"], FUNCTION_WEIGHT_FLOOR, ids),
-            ).fetchall()
-            for row in rows:
-                bump(row[0], learning["boost"])
-        else:
-            row = conn.execute(
-                "SELECT term, aliases FROM cmap.business_term "
-                "WHERE id = %s::uuid AND status <> 'deprecated'",
-                (learning["target"],),
-            ).fetchone()
-            if row is None:
-                continue
-            words = [normalize_term(w) for w in [row[0], *(row[1] or [])]]
-            for item in candidates:
-                text = f" {normalize_term(str(item.get('text') or ''))} "
+    if ids and "entity" in targets:
+        rows = conn.execute(
+            "SELECT DISTINCT entity_id::text, chunk_id::text FROM cmap.mention "
+            "WHERE entity_id = ANY(%s::uuid[]) AND chunk_id = ANY(%s::uuid[])",
+            (list(targets["entity"]), ids),
+        ).fetchall()
+        for target, chunk in rows:
+            bump(chunk, targets["entity"][target])
+    if ids and "function" in targets:
+        rows = conn.execute(
+            "SELECT function_id::text, chunk_id::text FROM cmap.chunk_function "
+            "WHERE function_id = ANY(%s::uuid[]) AND chunk_id = ANY(%s::uuid[]) AND weight >= %s",
+            (list(targets["function"]), ids, FUNCTION_WEIGHT_FLOOR),
+        ).fetchall()
+        for target, chunk in rows:
+            bump(chunk, targets["function"][target])
+    if "term" in targets:
+        rows = conn.execute(
+            "SELECT id::text, term, aliases FROM cmap.business_term "
+            "WHERE id = ANY(%s::uuid[]) AND status <> 'deprecated'",
+            (list(targets["term"]),),
+        ).fetchall()
+        texts = [
+            (item["id"], f" {normalize_term(str(item.get('text') or ''))} ")
+            for item in candidates
+        ]
+        for target, term, aliases in rows:
+            words = [normalize_term(w) for w in [term, *(aliases or [])]]
+            for chunk, text in texts:
                 if any(w and f" {w} " in text for w in words):
-                    bump(item["id"], learning["boost"])
+                    bump(chunk, targets["term"][target])
     return boosts
 
 
@@ -182,11 +193,12 @@ def apply_learning_tiebreaker(
         return candidates
     try:
         if conn is not None:
-            return _apply(question, candidates, conn)
+            with conn.transaction():
+                return _apply(question, candidates, conn)
         with get_pool().connection() as own:
             return _apply(question, candidates, own)
-    except Exception as exc:  # noqa: BLE001 - a tie-breaker never fails an answer
-        logger.warning("usage learning skipped: %s", type(exc).__name__)
+    except Exception:  # noqa: BLE001 - a tie-breaker never fails an answer
+        logger.exception("usage learning skipped")
         return candidates
 
 
@@ -212,7 +224,7 @@ def _upsert(
     source_ids: list[str],
 ) -> None:
     normalized = normalize_term(term)
-    if not normalized:
+    if not normalized or not source_ids:
         return
     conn.execute(
         "INSERT INTO cmap.usage_learning (trigger_term, normalized_term, target_kind, "
@@ -237,29 +249,30 @@ def _upsert(
     )
 
 
-def _canonical_terms(conn: Any) -> list[tuple[str, str]]:
+def _canonical_terms(conn: Any) -> dict[str, list[tuple[str, str]]]:
     rows = conn.execute(
-        "SELECT id::text, term FROM cmap.business_term WHERE status = 'canonical'"
+        "SELECT id::text, term FROM cmap.business_term WHERE status = 'canonical' ORDER BY id"
     ).fetchall()
-    return [(str(r[0]), str(r[1])) for r in rows]
+    terms: dict[str, list[tuple[str, str]]] = {}
+    for term_id, term in rows:
+        terms.setdefault(normalize_term(term), []).append((term_id, term))
+    return terms
 
 
-def _mine_corrections(conn: Any, terms: list[tuple[str, str]]) -> int:
+def _mine_corrections(conn: Any, terms: dict[str, list[tuple[str, str]]]) -> int:
     """Applied correction notes: canonical term in the note -> its function."""
     rows = conn.execute(
         "SELECT function_id::text, source_id::text, what_is_wrong || ' ' || correction_text "
         "FROM cmap.correction_note "
-        "WHERE status = 'applied' AND function_id IS NOT NULL"
+        "WHERE status = 'applied' AND function_id IS NOT NULL AND source_id IS NOT NULL"
     ).fetchall()
     found: dict[tuple[str, str], tuple[str, int, set[str]]] = {}
     for function_id, source_id, text in rows:
-        for _term_id, term in terms:
-            if not _in_question(normalize_term(term), text):
-                continue
-            key = (normalize_term(term), function_id)
+        for phrase in _trigger_phrases(text) & terms.keys():
+            _, term = terms[phrase][0]
+            key = (phrase, function_id)
             _, count, sources = found.get(key, (term, 0, set()))
-            if source_id:
-                sources.add(source_id)
+            sources.add(source_id)
             found[key] = (term, count + 1, sources)
     for (_, function_id), (term, count, sources) in found.items():
         _upsert(
@@ -274,7 +287,7 @@ def _mine_corrections(conn: Any, terms: list[tuple[str, str]]) -> int:
     return len(found)
 
 
-def _mine_eval_misses(conn: Any, terms: list[tuple[str, str]]) -> int:
+def _mine_eval_misses(conn: Any, terms: dict[str, list[tuple[str, str]]]) -> int:
     """Latest eval run: an expected source was dropped or never retrieved ->
     canonical terms in that question point at the glossary term."""
     row = conn.execute(
@@ -291,12 +304,13 @@ def _mine_eval_misses(conn: Any, terms: list[tuple[str, str]]) -> int:
         sources = conn.execute(
             "SELECT id::text FROM cmap.source WHERE title = ANY(%s)", (titles,)
         ).fetchall()
-        for term_id, term in terms:
-            if not _in_question(normalize_term(term), str(item.get("question") or "")):
-                continue
-            _, count, ids = found.get(term_id, (term, 0, set()))
-            ids.update(r[0] for r in sources)
-            found[term_id] = (term, count + 1, ids)
+        if not sources:
+            continue
+        for phrase in _trigger_phrases(str(item.get("question") or "")) & terms.keys():
+            for term_id, term in terms[phrase]:
+                _, count, ids = found.get(term_id, (term, 0, set()))
+                ids.update(r[0] for r in sources)
+                found[term_id] = (term, count + 1, ids)
     for term_id, (term, count, ids) in found.items():
         _upsert(conn, term, "term", term_id, "eval_miss", count, sorted(ids))
     return len(found)
@@ -314,10 +328,10 @@ def _mine_feedback(conn: Any) -> int:
 
 def _prune(conn: Any) -> int:
     """Supersede learnings backed only by retracted sources, and the weaker
-    side of a term that points at several functions."""
+    side of competing targets of the same kind."""
     retracted = conn.execute(
         "UPDATE cmap.usage_learning u SET status = 'superseded', curated_at = now() "
-        "WHERE u.status = 'active' AND cardinality(u.source_ids) > 0 "
+        "WHERE u.status = 'active' "
         "AND NOT EXISTS (SELECT 1 FROM cmap.source s WHERE s.id = ANY(u.source_ids) "
         "AND s.retracted_at IS NULL)"
     ).rowcount
@@ -325,7 +339,7 @@ def _prune(conn: Any) -> int:
         "UPDATE cmap.usage_learning u SET status = 'superseded', curated_at = now() "
         "FROM (SELECT id, row_number() OVER (PARTITION BY normalized_term, target_kind "
         "ORDER BY evidence_count DESC, curated_at ASC, id ASC) AS rn "
-        "FROM cmap.usage_learning WHERE status = 'active' AND target_kind = 'function') r "
+        "FROM cmap.usage_learning WHERE status = 'active') r "
         "WHERE u.id = r.id AND r.rn > 1"
     ).rowcount
     return int(retracted or 0) + int(contradicted or 0)
