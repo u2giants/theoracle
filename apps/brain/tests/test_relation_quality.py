@@ -90,3 +90,25 @@ def test_relation_mix_is_per_function(db: Any) -> None:
     per = {f["id"]: f for f in everything["functions"]}
     assert per[fid]["total"] == 3
     assert everything["overall"]["total"] == 5
+
+
+def test_scoped_links_count_either_endpoint_once(db: Any) -> None:
+    fid = db.execute(
+        "INSERT INTO cmap.function (key, name) VALUES ('rq', 'RQ') RETURNING id::text"
+    ).fetchone()[0]
+    for index, assigned in enumerate([("person", "role"), ("role",), ()]):
+        person = _entity(db, "Person", f"Person {index}")
+        role = _entity(db, "Role", f"Role {index}")
+        db.execute(
+            "INSERT INTO cmap.person_role_map (person_entity_id, role_entity_id, origin) "
+            "VALUES (%s, %s, 'admin')",
+            (person, role),
+        )
+        for endpoint in assigned:
+            db.execute(
+                "INSERT INTO cmap.entity_function (entity_id, function_id, weight) "
+                "VALUES (%s, %s, 1)",
+                (person if endpoint == "person" else role, fid),
+            )
+    assert relation_mix(db, fid)["person_role_links"] == 2
+    assert relation_mix(db)["person_role_links"] == 3

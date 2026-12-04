@@ -235,6 +235,7 @@ def test_eval_fixture_mean_at_least_08(
     }
     assert stored[0][3] == run["graph_version"]
     models = stored[0][4]
+    assert "catch_all_share" in models["relation_quality"]["overall"]
     assert models == run["models"]
     assert models["answer"] == "test/chat-model"
     assert models["grade"] == "test/eval-model"

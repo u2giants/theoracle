@@ -174,3 +174,16 @@ def test_answer_trace_routes_are_admin_only(
     assert client.get(path).status_code == 401
     assert client.get(path, headers=user_headers).status_code == 403
     assert client.get(path, headers=admin_headers).status_code in {200, 404}
+
+
+def test_relation_quality_admin_response(client: Any, admin_headers: dict[str, str]) -> None:
+    path = "/relations/quality"
+    invalid = client.get(path, params={"function_id": "bad"}, headers=admin_headers)
+    assert invalid.status_code == 400
+    response = client.get(path, headers=admin_headers)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["overall"]["total"] == 0
+    assert body["overall"]["coverage"]["Person"]["with_relation"] == 0
+    assert isinstance(body["functions"], list)
+    assert body["person_role_links"] == 0

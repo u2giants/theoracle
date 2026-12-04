@@ -129,3 +129,18 @@ def test_splink_candidate_isolation_and_expiry(tmp_path: Path) -> None:
     for path in brain.rglob("*.py"):
         text = path.read_text()
         assert "splink" not in text.lower(), path
+
+
+def test_alias_and_name_reasons_require_matching_values() -> None:
+    parties = [
+        Party("a", "Vendor", "Acme", aliases=frozenset({"Other"}), domain="a.com"),
+        Party("b", "Vendor", "Acme Ltd", domain="a.com"),
+        Party("c", "Vendor", "Third", domain="a.com"),
+    ]
+    report = build_report(
+        parties, [("a", "b", 1), ("a", "c", 1)], graph_version=1, model_version="m1"
+    )
+    assert [(c["pair"], c["reasons"]) for c in report["candidates"]] == [
+        (["a", "b"], ["name", "domain"]),
+        (["a", "c"], ["domain"]),
+    ]
