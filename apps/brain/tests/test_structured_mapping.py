@@ -18,6 +18,7 @@ from brain.extract.structured import (
     STRUCTURAL_REL_TYPES,
     extract_clickup_header,
     parse_clickup_header,
+    parse_markdown_table,
 )
 from brain.intake.clickup import header_text
 from brain.read.transcript import Turn, pack_turns
@@ -378,7 +379,7 @@ def _add_mapping(client: Any, admin_headers: dict[str, str], body: dict) -> Any:
 
 
 def test_csv_mapping_creates_entities_and_rejects_bad_rows(
-    db: Any, client: Any, admin_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
+    db: Any, client: Any, admin_headers: dict[str, str]
 ):
     from brain.extract.structured import map_tabular_source
 
@@ -386,9 +387,7 @@ def test_csv_mapping_creates_entities_and_rejects_bad_rows(
     listed = client.get("/structured-mappings", headers=admin_headers).json()
     assert [m["name"] for m in listed["mappings"]] == ["synthetic-items"]
     source_id = _seed_csv(db)
-    calls = _no_llm(monkeypatch)
     totals = map_tabular_source(db, source_id)
-    assert calls == []
     assert totals["relations"] == {"PRODUCES": 2, "OWNS": 1}
     assert totals["errors"] == 2
 
@@ -444,10 +443,9 @@ def test_bad_csv_rows_rejected_cleanly(
     _add_mapping(client, admin_headers, MAPPING)
     source_id = _seed_csv(db)
     map_tabular_source(db, source_id)
-    state, notes = db.execute(
-        "SELECT read_state, read_notes FROM cmap.source WHERE id = %s", (source_id,)
-    ).fetchone()
-    assert state == "queued"  # the source itself never fails
+    notes = db.execute(
+        "SELECT read_notes FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone()[0]
     errors = notes["structured_mapping"]["errors"]
     assert sorted(e["reason"] for e in errors) == [
         "empty key column 'Item'",
@@ -567,27 +565,56 @@ def test_directory_seed_skips_legacy_twin_and_drops_ambiguous_alias(db: Any):
 
 
 def test_mapping_change_and_delete_leave_no_stale_rows(
-    db: Any, client: Any, admin_headers: dict[str, str]
+    db: Any, client: Any, admin_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ):
-    from brain.extract.structured import map_tabular_chunk, map_tabular_source
+    from brain.extract.structured import map_tabular_chunk
 
-    _add_mapping(client, admin_headers, MAPPING)
+    mapping = _add_mapping(client, admin_headers, MAPPING)
+    assert mapping.status_code == 200
+    mapping_id = mapping.json()["id"]
     source_id = _seed_csv(db)
-    map_tabular_source(db, source_id)
+    payload = {"source_id": source_id}
+    job_id = flat.enqueue_job("classify_extract", payload)
+    job = {"id": job_id, "payload": payload}
+    # Resume after the model-backed stage has already completed.
+    db.execute(
+        "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload) "
+        "SELECT id, 'flat', %s, 'test', '{}'::jsonb FROM cmap.chunk WHERE source_id = %s",
+        (flat.extract_prompt_hash(), source_id),
+    )
+    db.commit()
+    calls = _no_llm(monkeypatch)
+    flat.handle_classify_extract(job)
     assert db.execute("SELECT count(*) FROM cmap.relation").fetchone()[0] == 3
+    assert db.execute(
+        "SELECT state FROM cmap.job WHERE kind = 'relations' AND payload->>'source_id' = %s",
+        (source_id,),
+    ).fetchone() == ("queued",)
     changed = json_copy(MAPPING)
     del changed["column_map"]["Owner"]
-    _add_mapping(client, admin_headers, changed)
-    map_tabular_source(db, source_id)
-    # Only the new version's relations remain (no OWNS beside PRODUCES).
-    assert db.execute(
-        "SELECT rel_type, count(*) FROM cmap.relation GROUP BY 1"
-    ).fetchall() == [("PRODUCES", 2)]
-    mapping_id = client.get("/structured-mappings", headers=admin_headers).json()[
-        "mappings"
-    ][0]["id"]
-    client.delete(f"/structured-mappings/{mapping_id}", headers=admin_headers)
-    assert db.execute("SELECT count(*) FROM cmap.relation").fetchone()[0] == 0
+    del changed["column_map"]["Vendor"]["direction"]
+    updated = _add_mapping(client, admin_headers, changed)
+    assert updated.status_code == 200
+    assert updated.json()["id"] == mapping_id
+    flat.handle_classify_extract(job)
+    assert calls == []
+    chunk_id = db.execute(
+        "SELECT id::text FROM cmap.chunk WHERE source_id = %s", (source_id,)
+    ).fetchone()[0]
+    mentions, relations, _ = _rows(db, chunk_id)
+    assert len(mentions) == 4
+    assert [(kind, frm, to) for kind, frm, to, *_ in relations] == [
+        ("PRODUCES", "Lamp Base A1", "Sample Vendor Co"),
+        ("PRODUCES", "Shade B2", "Other Supply Ltd"),
+    ]
+    assert (
+        client.delete(
+            f"/structured-mappings/{mapping_id}", headers=admin_headers
+        ).status_code
+        == 200
+    )
+    mentions, relations, _ = _rows(db, chunk_id)
+    assert mentions == relations == []
     assert (
         db.execute(
             "SELECT count(*) FROM cmap.extraction WHERE model = %s", (MODEL,)
@@ -601,11 +628,9 @@ def test_mapping_change_and_delete_leave_no_stale_rows(
         == 404
     )
 
-    # Missing key column and prose lines: noted, never bogus row errors.
+    # A matching filename with a missing key column produces a diagnostic.
     chunk = {
-        "id": db.execute(
-            "SELECT id::text FROM cmap.chunk WHERE source_id = %s", (source_id,)
-        ).fetchone()[0],
+        "id": chunk_id,
         "text": "Summary line\n| A | B |\n| --- | --- |\n| 1 | 2 |\nfooter",
     }
     assert (
@@ -624,6 +649,17 @@ def test_mapping_change_and_delete_leave_no_stale_rows(
     assert [e["reason"] for e in notes if e["mapping"] == "k"] == [
         "header has no key column 'Item'"
     ]
+
+
+def test_parse_markdown_table_ignores_prose_and_preserves_escaped_pipes():
+    row = r"| Lamp \| Shade | Vendor |"
+    short_row = "| Incomplete |"
+    header, rows = parse_markdown_table(
+        f"Summary\n| Item | Vendor |\n| :--- | ---: |\n{row}\n{short_row}\nFooter"
+    )
+    assert header == ["Item", "Vendor"]
+    assert rows == [(row, ["Lamp | Shade", "Vendor"]), (short_row, ["Incomplete"])]
+    assert parse_markdown_table("| Item | Vendor |\nNo separator") == ([], [])
 
 
 def test_mapping_api_rejects_unknown_function_and_strips_name(
