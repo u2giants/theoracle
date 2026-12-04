@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
-from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from threading import Barrier, Event
 from typing import Any
 from unittest.mock import Mock
 
@@ -225,15 +226,30 @@ def test_glm_rate_limit_retries_direct_only_after_short_backoff(
     assert delays == {None: [2.0], "1": [1.0], "60": []}[retry_after]
 
 
-def test_glm_subscription_wait_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(llm, "_GLM_SLOT_WAIT_SECONDS", 0.0)
-    slots = llm._GLM_SUBSCRIPTION_SLOTS
-    with ExitStack() as reservations:
-        for _ in range(6):
-            assert slots.acquire(blocking=False)
-            reservations.callback(slots.release)
-        with pytest.raises(llm.httpx.PoolTimeout):
-            llm._post_glm_subscription("unused", headers={}, body={}, timeout=5)
+def test_glm_subscription_allows_six_in_flight(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The seventh barrier participant is the test thread.
+    in_flight = Barrier(7, timeout=5)
+    finish = Event()
+
+    def fake_post(url: str, **kwargs: Any) -> llm.httpx.Response:
+        assert url == "in-flight", "The seventh request reached the provider"
+        in_flight.wait()
+        assert finish.wait(timeout=10)
+        return llm.httpx.Response(200)
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        calls = [
+            executor.submit(llm._post_glm_subscription, "in-flight", headers={}, body={}, timeout=5)
+            for _ in range(6)
+        ]
+        try:
+            in_flight.wait()
+            with pytest.raises(llm.httpx.PoolTimeout):
+                llm._post_glm_subscription("seventh", headers={}, body={}, timeout=0.01)
+        finally:
+            finish.set()
+        assert [call.result().status_code for call in calls] == [200] * 6
 
 
 def test_glm_subscription_wait_respects_caller_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
