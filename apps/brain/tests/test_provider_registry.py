@@ -2,6 +2,7 @@
 
 import json
 import os
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
@@ -13,9 +14,11 @@ from psycopg.waiting import Wait
 from brain import llm, provider_registry, seats, shared_ai_store
 from brain.config import Settings
 
-_CASES = json.loads(
+_VECTORS = json.loads(
     (Path(__file__).parent / "fixtures/ai-provider-registry-test-vectors.json").read_text()
-)["cases"]
+)
+_CASES = _VECTORS["cases"]
+_NOW = datetime.fromisoformat(_VECTORS["now"].replace("Z", "+00:00"))
 
 
 @pytest.fixture(autouse=True)
@@ -29,7 +32,7 @@ def _reset_seat_cache():
 def test_shared_provider_contract(case):
     policy, tips = provider_registry.resolve_directive(
         case["model"], case["task_scopes"], case["caller_provider"],
-        case["rules"], case["endpoint_tags"],
+        case["rules"], case["endpoint_tags"], now=_NOW,
     )
     policy = policy or {}
     assert {
@@ -37,17 +40,53 @@ def test_shared_provider_contract(case):
         "order": policy.get("order", []),
         "allow_fallbacks": policy.get("allow_fallbacks"),
         "tips": tips,
+        "sort": policy.get("sort"),
     } == case["expect"]
 
 
-def test_preferred_providers_are_tried_cheapest_first():
+def test_vectors_are_version_two_with_a_fixed_clock():
+    assert _VECTORS["version"] == 2
+    assert len(_CASES) >= 23
+
+
+def test_fresh_order_uses_stored_price_not_endpoint_order():
+    checked = "2026-12-04T20:00:00Z"
     rules = [
-        {"model_id": "z-ai/glm-5.3-flash", "provider_slug": slug, "status": "prefer", "task_scope": "text"}
-        for slug in ("deepinfra/fp4", "morph/fp8", "wafer/nvfp4", "wafer/us")
+        {"model_id": "z-ai/glm-5.3-flash", "provider_slug": "wafer/*", "status": "validated",
+         "task_scope": "text", "price_prompt": "0.0000001", "price_completion": "0.0000001",
+         "price_checked_at": checked},
+        {"model_id": "z-ai/glm-5.3-flash", "provider_slug": "deepinfra/fp4", "status": "validated",
+         "task_scope": "text", "price_prompt": 0.00000005, "price_completion": 0.00000005,
+         "price_checked_at": checked},
+        {"model_id": "z-ai/glm-5.3-flash", "provider_slug": "morph/fp8", "status": "validated",
+         "task_scope": "text", "price_checked_at": checked},
     ]
-    tags = ["relace/fp4", "wafer/us", "wafer/nvfp4", "deepinfra/fp4"]
-    policy, _ = provider_registry.resolve_directive("z-ai/glm-5.3-flash", ["text"], None, rules, tags)
-    assert policy["order"] == ["wafer/us", "wafer/nvfp4", "deepinfra/fp4", "morph/fp8"]
+    # Endpoint order (live price) disagrees with stored price; stored price wins,
+    # wildcard-expanded tags share the row price and tie by slug, unpriced last.
+    tags = ["wafer/us", "morph/fp8", "wafer/nvfp4", "deepinfra/fp4"]
+    policy, _ = provider_registry.resolve_directive(
+        "z-ai/glm-5.3-flash", ["text"], {"sort": "price"}, rules, tags, now=_NOW,
+    )
+    assert policy["order"] == ["deepinfra/fp4", "wafer/nvfp4", "wafer/us", "morph/fp8"]
+    assert policy["allow_fallbacks"] is True
+
+
+def test_stale_snapshot_eight_hour_boundary():
+    def resolve(checked):
+        rule = {"model_id": "m/x", "provider_slug": "wafer/us", "status": "validated",
+                "task_scope": "*", "price_prompt": 1, "price_completion": 1,
+                "price_checked_at": checked}
+        return provider_registry.resolve_directive("m/x", ["text"], None, [rule], [], now=_NOW)[0]
+
+    assert resolve("2026-12-04T13:00:00Z")["order"] == ["wafer/us"]
+    assert resolve("2026-12-04T12:59:59Z") == {"sort": "price"}
+    assert resolve("not-a-time") == {"sort": "price"}
+
+
+def test_apply_to_payload_without_any_rules_is_passthrough(monkeypatch):
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _settings: [])
+    payload = {"model": "z-ai/test", "messages": []}
+    assert provider_registry.apply_to_payload(payload, ("text",)) == payload
 
 
 def test_endpoint_tags_sort_by_price(monkeypatch):
@@ -76,7 +115,7 @@ def test_family_block_survives_endpoint_lookup_failure():
         "task_scope": "text",
     }
     policy, _ = provider_registry.resolve_directive("anthropic/test", ["text"], None, [rule], [])
-    assert policy == {"ignore": ["example"]}
+    assert policy == {"ignore": ["example"], "sort": "price"}
 
 
 def test_chat_applies_registry_only_on_openrouter(monkeypatch, caplog):
@@ -106,6 +145,7 @@ def test_chat_applies_registry_only_on_openrouter(monkeypatch, caplog):
     assert sent[1][0].startswith(llm.OPENAI_BASE_URL)
     assert "provider" not in sent[1][1]
     assert sum('"provider.ignore": ["example/fp4"]' in rec.message for rec in caplog.records) == 1
+    assert sum('"provider.sort": null' in rec.message for rec in caplog.records) == 1
 
 
 @pytest.mark.parametrize(
@@ -401,10 +441,12 @@ def test_chat_proceeds_when_apply_to_payload_hits_unexpected_directive_bug(monke
 
 def test_validated_status_is_tried_first_like_prefer():
     rules = [
-        {"model_id": "z-ai/glm-5.3-flash", "provider_slug": "deepinfra/fp4", "status": "prefer", "task_scope": "text"},
-        {"model_id": "z-ai/glm-5.3-flash", "provider_slug": "wafer/us", "status": "validated", "task_scope": "text"},
+        {"model_id": "z-ai/glm-5.3-flash", "provider_slug": "deepinfra/fp4", "status": "prefer",
+         "task_scope": "text", "price_prompt": 2, "price_completion": 2, "price_checked_at": "2026-12-04T20:00:00Z"},
+        {"model_id": "z-ai/glm-5.3-flash", "provider_slug": "wafer/us", "status": "validated",
+         "task_scope": "text", "price_prompt": 1, "price_completion": 1, "price_checked_at": "2026-12-04T20:00:00Z"},
     ]
-    tags = ["wafer/us", "deepinfra/fp4"]
-    policy, _ = provider_registry.resolve_directive("z-ai/glm-5.3-flash", ["text"], None, rules, tags)
+    tags = ["deepinfra/fp4", "wafer/us"]
+    policy, _ = provider_registry.resolve_directive("z-ai/glm-5.3-flash", ["text"], None, rules, tags, now=_NOW)
     assert policy["order"] == ["wafer/us", "deepinfra/fp4"]
     assert policy["allow_fallbacks"] is True
