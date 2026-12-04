@@ -397,3 +397,14 @@ def test_chat_proceeds_when_apply_to_payload_hits_unexpected_directive_bug(monke
     )
     assert len(sent) == 1
     assert "provider" not in sent[0][1]
+
+
+def test_validated_status_is_tried_first_like_prefer():
+    rules = [
+        {"model_id": "z-ai/glm-5.3-flash", "provider_slug": "deepinfra/fp4", "status": "prefer", "task_scope": "text"},
+        {"model_id": "z-ai/glm-5.3-flash", "provider_slug": "wafer/us", "status": "validated", "task_scope": "text"},
+    ]
+    tags = ["wafer/us", "deepinfra/fp4"]
+    policy, _ = provider_registry.resolve_directive("z-ai/glm-5.3-flash", ["text"], None, rules, tags)
+    assert policy["order"] == ["wafer/us", "deepinfra/fp4"]
+    assert policy["allow_fallbacks"] is True
