@@ -83,6 +83,10 @@ read-when: adding, renaming or debugging an environment variable or credential
 | `BRAIN_DECISION_FUNCTION_THRESHOLD` | Minimum OpenRouter Decisions `choice` probability kept as a `function_assign` weight (default `0.1`, top 3) | `.env.local`, Coolify (`oracle-brain`) | optional | optional |
 | `BRAIN_MESSAGE_FUNCTION_MODEL` | Optional explicit model override for message-source `function_assign` (defaults to `relations_messages`, never a frontier model) | `.env.local`, Coolify (brain) | optional | optional |
 
+Brain uses OpenRouter for `openai/*` chat only when both direct OpenAI keys are
+unset. A direct API error stays on the direct route. The `openai-api/*` chat
+route always requires a direct key. Brain's OpenAI embeddings use OpenRouter.
+
 **Canonical OpenRouter credential:** vault `vibe_coding`, existing note
 `OpenRouter API Key - The Oracle (local .env.local)`, item
 `62ieeyycs4ierflalbbbt5pq5i`, concealed field `OPENROUTER_API_KEY`.
