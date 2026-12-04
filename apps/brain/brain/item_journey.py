@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from brain.db import get_pool
-from brain.extract.designflow_journey import STAGE_SOURCES, stage_source_ids
+from brain.extract.designflow_journey import stage_source_ids
 
 JOURNEY_TITLE = "Item journey: idea to customer handover"
 
@@ -214,11 +214,12 @@ def journey_items() -> tuple[list[str], list[dict[str, Any] | None]]:
                 f". DesignFlow PLM records (the authority for design and licensing) "
                 f"cover this stage: source {stage['designflow_source_id']}"
             )
-        lines.append(f"- {text} (sources: {', '.join(stage['source_ids'])})")
+        line = f"- {text} (sources: {', '.join(stage['source_ids'])})"
+        lines.append(line)
         item: dict[str, Any] = {"text": text, "source_ids": stage["source_ids"]}
         if stage.get("designflow_source_id"):
+            item["text"] = line
             item["designflow_source_id"] = stage["designflow_source_id"]
-            item["designflow_stage"] = stage["key"]
             item["stage_name"] = stage["name"]
         evidence.append(item)
     lines.append("MISSING EVIDENCE: " + (" ".join(journey["gaps"]) or "none"))
@@ -227,6 +228,7 @@ def journey_items() -> tuple[list[str], list[dict[str, Any] | None]]:
 
 
 def add_designflow_citations(
+    conn: Any,
     answer_md: str,
     citations: list[dict[str, Any]],
     evidence: list[dict[str, Any]],
@@ -241,20 +243,27 @@ def add_designflow_citations(
     added: list[str] = []
     out = list(citations)
     for item in evidence:
-        source_id = item.get("designflow_source_id") if item else None
-        if not source_id or source_id in cited:
+        source_id = item.get("designflow_source_id")
+        stage_name = item.get("stage_name")
+        if not source_id or not stage_name or source_id in cited:
+            continue
+        row = conn.execute(
+            "SELECT title FROM cmap.source WHERE id = %s AND retracted_at IS NULL",
+            (source_id,),
+        ).fetchone()
+        if row is None:
             continue
         cited.add(source_id)
         out.append(
             {
                 "source_id": source_id,
-                "title": STAGE_SOURCES[item["designflow_stage"]][0],
+                "title": str(row[0]),
                 "chunk_id": None,
                 "quote": item["text"],
                 "locator": None,
             }
         )
-        added.append(f"{item['stage_name']} [{len(out)}]")
+        added.append(f"{stage_name} [{len(out)}]")
     if not added:
         return answer_md, citations
     return answer_md.rstrip() + "\n\nDesignFlow PLM records: " + "; ".join(added) + ".", out
