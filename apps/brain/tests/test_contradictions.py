@@ -10,13 +10,19 @@ rule (dates differ -> not a conflict) runs in code and never reaches a model.
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
+from time import monotonic, sleep
 from typing import Any
 
+import psycopg
 import pytest
 
 from brain import contradictions as cx
 from brain import llm
 from brain.config import get_settings
+from brain.graph import communities
+from brain.interview.tick import queued_for
+from brain.resolve.resolve import _Frontier
 
 
 @pytest.fixture()
@@ -400,10 +406,24 @@ def test_precedes_cycle_flagged(
 # ------------------------------------------------------- storage and surfacing
 
 
+@pytest.mark.parametrize(
+    ("has_contributor", "verdict"),
+    [
+        (False, None),
+        (True, None),
+        (True, {"answered": True, "importance": 4}),
+        (True, {"answered": False, "importance": 4}),
+    ],
+)
 def test_gap_addresses_the_function_most_relevant_role(
-    db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
+    db: Any,
+    frontier_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    has_contributor: bool,
+    verdict: dict[str, Any] | None,
 ) -> None:
-    """The F1 gap row hints the function's role without bypassing vetting."""
+    """The interview queue accepts only a gap with an eligible recipient."""
+    employee_id = "00000000-0000-4000-8000-0000000000a1"
     person = _seed_entity(db, "Jessica")
     project = _seed_entity(db, "Licensing approval")
     first = _seed_source(db, "Ownership policy", "2026-03-01")
@@ -442,25 +462,45 @@ def test_gap_addresses_the_function_most_relevant_role(
     )
     db.execute(
         "INSERT INTO cmap.employee_flags (employee_id, department, job_title) "
-        "VALUES ('00000000-0000-4000-8000-0000000000a1', 'Licensing', "
-        "'Licensing Manager')",
+        "VALUES (%s, 'Licensing', 'Licensing Manager')",
+        (employee_id,),
     )
+    if has_contributor:
+        db.execute(
+            "INSERT INTO cmap.teams_intake (employee_id, source_id, state) "
+            "VALUES (%s, %s, 'closed')",
+            (employee_id, first),
+        )
     db.commit()
     _fake_classifier(monkeypatch, "true contradiction")
     cx.run_contradictions()
     gaps = _gap_rows(db)
     assert len(gaps) == 1
-    _, _, _, department, suggested_person, target = gaps[0]
-    assert str(department) == "Licensing"
-    # #768 Step 3.1: no job title; nobody contributed evidence -> department only.
-    assert suggested_person is None
+    question, _, _, department, suggested_person, target = gaps[0]
+    assert department == "Licensing"
     assert target is None
-    # Unvetted contradiction gaps must stay out of interview/tick selection until F1 vets.
-    tick_ready = db.execute(
-        "SELECT 1 FROM cmap.open_question WHERE state = 'open' "
-        "AND (priority IS NOT NULL OR target_employee_id IS NOT NULL)"
-    ).fetchall()
-    assert tick_ready == []
+    assert queued_for(db, employee_id) == []
+
+    def vet_gap(conn: Any, groups: Any, *args: Any, **kwargs: Any) -> list:
+        expected = [[question]] if has_contributor else []
+        assert [questions for questions, _ in groups] == expected
+        return [
+            {question: {**verdict, "person": "", "department": ""}} if verdict else {}
+            for _ in groups
+        ]
+
+    monkeypatch.setattr(communities, "_vet_question_groups", vet_gap)
+    settings = get_settings()
+    run_started = db.execute("SELECT clock_timestamp()").fetchone()[0]
+    assert communities._refresh_open_questions(
+        db, run_started, set(), _Frontier(settings, "reports"), settings
+    ) == int(bool(verdict and verdict["answered"]))
+
+    assert suggested_person == ("Test Admin" if has_contributor else None)
+    approved = bool(verdict and not verdict["answered"])
+    assert _gap_rows(db)[0][-1] == (employee_id if approved else None)
+    expected_queue = [question] if approved else []
+    assert [text for _, text in queued_for(db, employee_id)] == expected_queue
 
 
 def test_same_pair_recorded_once_and_never_reclassified(
@@ -868,6 +908,16 @@ def test_candidate_pairs_skips_seen_before_group_cap() -> None:
     second_batch = cx.candidate_pairs(relations, seen_pairs=seen)
     assert len(second_batch) == 3
     assert {cx._pair_key(a, b) for a, b, _ in second_batch}.isdisjoint(seen)
+    assert cx.candidate_pairs(
+        relations, source_id=relations[0]["source_id"], seen_pairs=seen
+    ) == []
+    scoped = cx.candidate_pairs(
+        relations, source_id=relations[5]["source_id"], seen_pairs=seen
+    )
+    assert {(a["id"], b["id"]) for a, b, _ in scoped} == {
+        (relations[3]["id"], relations[5]["id"]),
+        (relations[4]["id"], relations[5]["id"]),
+    }
 
 
 def test_run_contradictions_reaches_pairs_past_group_cap(
@@ -876,8 +926,10 @@ def test_run_contradictions_reaches_pairs_past_group_cap(
     """#570: subsequent runs classify pairs past the first 12 seen verdicts."""
     person = _seed_entity(db, "Jessica")
     project = _seed_entity(db, "Licensing approval")
+    sources = []
     for idx in range(7):  # 7*6/2 = 21 cross-source pairs in one group
         src = _seed_source(db, f"Source {idx}", "2026-03-01")
+        sources.append(src)
         _seed_relation(
             db,
             src,
@@ -893,15 +945,17 @@ def test_run_contradictions_reaches_pairs_past_group_cap(
     assert first_stats["compared"] == cx.MAX_PAIRS_PER_GROUP
     assert len(fake.prompts) == cx.MAX_PAIRS_PER_GROUP
 
+    scoped_stats = cx.run_contradictions(source_id=sources[0])
+    assert scoped_stats["compared"] == 0
+    assert len(fake.prompts) == cx.MAX_PAIRS_PER_GROUP
+
     second_stats = cx.run_contradictions()
     assert second_stats["compared"] == 21 - cx.MAX_PAIRS_PER_GROUP
     assert len(fake.prompts) == 21
 
 
-def test_store_verdict_is_idempotent_on_concurrent_insert(
-    db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """#570: concurrent runs racing on the same pair never write duplicate verdicts."""
+def test_store_verdict_is_idempotent_on_concurrent_insert(db: Any) -> None:
+    """The second transaction waits for the first before checking for a verdict."""
     person = _seed_entity(db, "Jessica")
     project = _seed_entity(db, "Licensing approval")
     first = _seed_source(db, "Ownership policy", "2026-03-01")
@@ -942,31 +996,31 @@ def test_store_verdict_is_idempotent_on_concurrent_insert(
         "description": "Ilona owns sign-off.",
     }
 
-    # Simulate another worker storing the pair while classify_pair is in flight.
-    def racing_classify(
-        ra: dict[str, Any], rb: dict[str, Any], settings: Any
-    ) -> tuple[str, str]:
-        del ra, rb, settings
-        stored, wrote_gap = cx._store_verdict(
-            db, rel_b, rel_a, cx.KIND_TRUE, "sources make opposing claims"
+    summary = "sources make opposing claims"
+    with (
+        psycopg.connect(get_settings().database_url, connect_timeout=5) as contender,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        contender.execute("SET LOCAL statement_timeout = '10s'")
+        contender_pid = contender.info.backend_pid
+        assert cx._store_verdict(db, rel_a, rel_b, cx.KIND_TRUE, summary) == (True, True)
+        future = executor.submit(
+            cx._store_verdict, contender, rel_b, rel_a, cx.KIND_TRUE, summary
         )
-        db.commit()
-        assert (stored, wrote_gap) == (True, True)
-        return cx.CLASS_TRUE, "sources make opposing claims"
+        try:
+            deadline = monotonic() + 5
+            while True:
+                blockers = db.execute(
+                    "SELECT pg_blocking_pids(%s)", (contender_pid,)
+                ).fetchone()[0]
+                if db.info.backend_pid in blockers:
+                    break
+                assert not future.done(), "the second writer never waited for the first"
+                assert monotonic() < deadline, "the second writer did not reach the lock"
+                sleep(0.01)
+        finally:
+            db.commit()
+        assert future.result(timeout=5) == (False, False)
 
-    monkeypatch.setattr(cx, "classify_pair", racing_classify)
-    stats = cx.run_contradictions()
-    assert stats["compared"] == 0
-    assert stats["conflicts"] == 0
-    assert stats["gaps"] == 0
-    assert len(_contradictions(db)) == 1
-    assert len(_gap_rows(db)) == 1
-
-    # Direct call in reversed order also stays idempotent.
-    stored2, gap2 = cx._store_verdict(
-        db, rel_a, rel_b, cx.KIND_TRUE, "sources make opposing claims"
-    )
-    db.commit()
-    assert (stored2, gap2) == (False, False)
     assert len(_contradictions(db)) == 1
     assert len(_gap_rows(db)) == 1

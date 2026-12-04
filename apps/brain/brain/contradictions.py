@@ -19,8 +19,8 @@ each pair on the frontier seat (``prompts/contradiction_compare.md``, stage
 * ``policy-vs-practice gap`` / ``true contradiction`` — stored with
   ``status='open'``, shown on ``W/map/contradictions`` and both entities,
   labelled into reports and answers ("sources disagree: ..."), and each
-  writes one gap-shaped ``cmap.open_question`` row for F1 addressed to
-  the function's most relevant role.
+  writes an interview gap for the report rebuild to vet before assigning it
+  to an eligible evidence contributor in the relevant function.
 
 A PRECEDES cycle (entity-level, current relations only) is flagged as a
 ``precedes_cycle`` contradiction without a model call. An interview answer
@@ -45,6 +45,8 @@ from brain.llm import message_content, parse_json_reply, post_chat_json_body
 from brain.seats import stage_model
 
 logger = logging.getLogger(__name__)
+
+GAP_WHY_PREFIX = "Sources disagree: "
 
 PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "contradiction_compare.md"
 
@@ -465,12 +467,8 @@ def _write_gap(
 ) -> bool:
     """One gap-shaped ``cmap.open_question`` row for F1 (the gap finder).
 
-    Shape written (F1 owns the full gap machinery later): question, why
-    ("Sources disagree: ..."), entity_ids, state='open', priority NULL (not
-    vetted — F1 vets), department = the function name, suggested_person =
-    the function's most relevant role (job_title), target_employee_id = NULL
-    so unvetted gaps are vetted by F1 instead of auto-sent by interview/tick.
-    Returns True if a new row was inserted.
+    Store the function and suggested contributor, leaving priority and target
+    unset until the report rebuild vets the question. Return True on insert.
     """
     conn.execute(
         "SELECT pg_advisory_xact_lock(hashtext('open_question'), hashtext(%s))",
@@ -493,7 +491,7 @@ def _write_gap(
         "VALUES (%s, %s, %s, 'open', %s, %s, NULL)",
         (
             question,
-            f"Sources disagree: {summary}",
+            f"{GAP_WHY_PREFIX}{summary}",
             entity_ids,
             department,
             suggested_person,
