@@ -42,7 +42,7 @@ def test_stages_in_order_with_gaps():
     assert any("Licensor" in g for g in journey["gaps"])
 
 
-def test_designflow_records_cited_first_for_design_and_licensing():
+def test_designflow_records_cited_first_for_design_and_licensing(monkeypatch):
     design = next(s for s in STAGES if s.key == "design")
     conn = _Conn(
         {design.pattern: [("f1", "Creative Design Process", 1, ["s1"], ["Designer"])]},
@@ -54,6 +54,12 @@ def test_designflow_records_cited_first_for_design_and_licensing():
     assert stages["licensor_concept"]["evidence"] == "found"
     assert stages["licensor_concept"]["source_ids"] == ["df-concept"]
     assert stages["licensor_sample"]["evidence"] == "missing"
+    monkeypatch.setattr(
+        item_journey, "get_pool", lambda: SimpleNamespace(connection=lambda: nullcontext(conn))
+    )
+    lines, evidence = item_journey.journey_items()
+    assert evidence[2]["text"] == lines[2]
+    assert lines[2].endswith("(sources: df-design, s1)")
 
 
 def test_journey_items_preserve_source_order_and_citation_alignment(monkeypatch):
@@ -176,16 +182,63 @@ def test_journey_answer_includes_and_cites_stage(monkeypatch, journey_source, mo
     assert "Customer purchase order — done by: Buyer" in citation["quote"]
 
 
-def test_uncited_designflow_stage_records_are_added():
+def test_uncited_designflow_stage_records_are_added(monkeypatch):
+    from brain.answer import answer as answer_mod
+
+    design = "00000000-0000-4000-8000-000000000001"
+    concept = "00000000-0000-4000-8000-000000000002"
+    retracted = "00000000-0000-4000-8000-000000000003"
+    missing = "00000000-0000-4000-8000-000000000004"
+    titles = {design: "Stored design title", concept: "Stored concept title"}
+    checked = []
+
+    def execute(sql, params):
+        assert "retracted_at IS NULL" in sql
+        (source_id,) = params
+        checked.append(source_id)
+        row = (titles[source_id],) if source_id in titles else None
+        return SimpleNamespace(fetchone=lambda: row)
+
+    conn = SimpleNamespace(execute=execute)
+    monkeypatch.setattr(
+        answer_mod, "get_pool", lambda: SimpleNamespace(connection=lambda: nullcontext(conn))
+    )
+    concept_line = f"- Concept line (sources: {concept})"
+    concept_item = {
+        "text": concept_line,
+        "source_ids": [concept],
+        "designflow_source_id": concept,
+        "stage_name": "Licensor concept approval",
+    }
     evidence = [
-        {"text": "Design line", "source_ids": ["a"], "designflow_source_id": "a",
-         "designflow_stage": "design", "stage_name": "Design and artwork"},
-        {"text": "Concept line", "source_ids": ["b"], "designflow_source_id": "b",
-         "designflow_stage": "licensor_concept", "stage_name": "Licensor concept approval"},
-        {"text": "Other", "source_ids": ["c"]},
+        {"text": "Design line", "source_ids": [design], "designflow_source_id": design,
+         "stage_name": "Design and artwork"},
+        concept_item,
+        concept_item,
+        {"text": "Old line", "source_ids": [retracted], "designflow_source_id": retracted,
+         "stage_name": "Retracted stage"},
+        {"text": "Missing line", "source_ids": [missing], "designflow_source_id": missing,
+         "stage_name": "Missing stage"},
+        {"designflow_source_id": "incomplete stage"},
     ]
-    md, cites = item_journey.add_designflow_citations("Answer [1].", [{"source_id": "a"}], evidence)
-    assert [c["source_id"] for c in cites] == ["a", "b"]
-    assert cites[1]["quote"] == "Concept line"
+    md, cites = answer_mod._finalize_local(
+        "Dropped [1]. Design [2].",
+        [{"chunk_id": "invalid", "source_id": design}, {"source_id": design}],
+        [],
+        evidence,
+    )
+    assert [c["source_id"] for c in cites] == [design, concept]
+    assert checked == [design, concept, retracted, missing]
+    assert cites[1]["title"] == "Stored concept title"
+    assert cites[1]["quote"] == concept_line
+    assert md.startswith("Dropped. (uncited) Design. [1]")
     assert md.endswith("DesignFlow PLM records: Licensor concept approval [2].")
-    assert item_journey.add_designflow_citations("x", cites, evidence) == ("x", cites)
+
+    def check_support(planned, _settings):
+        assert [quotes for _, _, quotes in planned] == [["Design line"], [concept_line]]
+        return {planned[0][0]: "supported", planned[1][0]: None}, 0
+
+    monkeypatch.setattr(answer_mod, "_run_checks", check_support)
+    result = answer_mod._verify_support({"answer_md": md, "citations": cites}, None, {})
+    assert result["answer_md"].endswith("(verifying)")
+    assert result["supported_share"] == 0.3333

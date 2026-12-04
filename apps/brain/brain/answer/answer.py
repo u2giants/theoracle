@@ -779,7 +779,7 @@ def _finalize_citations(
                 # those citations are dropped like any other invalid one.
                 continue
             row = conn.execute(
-                "SELECT title FROM cmap.source WHERE id = %s",
+                "SELECT title FROM cmap.source WHERE id = %s AND retracted_at IS NULL",
                 (source_id,),
             ).fetchone()
             if row is None:
@@ -800,7 +800,9 @@ def _finalize_citations(
                 }
             )
             old_to_new[index] = len(kept)
-    return _renumber(answer_md, old_to_new), kept
+        return add_designflow_citations(
+            conn, _renumber(answer_md, old_to_new), kept, evidence or []
+        )
 
 
 def _finalize_local(
@@ -2291,8 +2293,6 @@ def _local_answer(
         evidence,
         prompt_text=prompt_evidence,
     )
-    if is_journey_question(question):
-        final_md, citations = add_designflow_citations(final_md, citations, evidence)
     candidates = [_trace_item(chunk) for chunk in chunks]
     return {
         "_trace": {
@@ -2707,8 +2707,6 @@ def _global_answer(
     ]
     unknowns = [str(item) for item in (raw.get("unknowns") or []) if str(item).strip()]
     final_md, citations = _finalize_global(answer_md, raw_citations, evidence)
-    if is_journey_question(question):
-        final_md, citations = add_designflow_citations(final_md, citations, evidence)
     report_items = [
         {"id": str(report["id"]), "kind": "report", "title": str(report["title"])}
         for report in company_reports
