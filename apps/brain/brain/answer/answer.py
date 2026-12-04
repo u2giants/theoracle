@@ -1510,15 +1510,15 @@ def _select_chunks(
                 conn, question, superseded_sql, where, function_params
             )
         matching_rules = _matching_rules(conn, function_ids, nodes or [])
-    if strategies is not None:
-        if vector_hits:
-            strategies.append("vector")
-        strategies.extend(name for name in fired if name not in strategies)
-    if not question:
-        return order_by_authority_rules(vector_hits, matching_rules)
-    fused = _fuse(vector_hits, lexical_hits, matching_rules)
-    # #768 Step 8.2: bounded usage-learning tie-breaker (no-op while off).
-    return apply_learning_tiebreaker(question, fused)
+        if strategies is not None:
+            if vector_hits:
+                strategies.append("vector")
+            strategies.extend(name for name in fired if name not in strategies)
+        if not question:
+            return order_by_authority_rules(vector_hits, matching_rules)
+        fused = _fuse(vector_hits, lexical_hits, matching_rules)
+        # #768 Step 8.2: bounded usage-learning tie-breaker (no-op while off).
+        return apply_learning_tiebreaker(question, fused, conn=conn)
 
 
 def _matching_rules(

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -20,12 +22,13 @@ def on(monkeypatch: pytest.MonkeyPatch) -> Any:
     get_settings.cache_clear()
 
 
-@pytest.fixture(autouse=True)
-def _clean(db: Any) -> None:
+@pytest.fixture()
+def db(db: Any) -> Any:
     db.execute("DELETE FROM cmap.usage_learning")
     db.execute("DELETE FROM cmap.correction_note")
     db.execute("DELETE FROM cmap.business_term")
     db.commit()
+    return db
 
 
 def _function(db: Any, key: str) -> str:
@@ -63,12 +66,14 @@ def _chunk(db: Any, source_id: str, text: str, function_id: str) -> str:
     return str(row[0])
 
 
-def _learning(db: Any, term: str, target: str, status: str = "active") -> str:
+def _learning(
+    db: Any, term: str, target: str, source: str | None, kind: str = "function"
+) -> str:
     row = db.execute(
         "INSERT INTO cmap.usage_learning (trigger_term, normalized_term, target_kind, "
-        "target_id, boost, origin, status) "
-        "VALUES (%s, %s, 'function', %s, 0.15, 'admin', %s) RETURNING id::text",
-        (term, lm.normalize_term(term), target, status),
+        "target_id, boost, origin, source_ids) "
+        "VALUES (%s, %s, %s, %s, 0.15, 'admin', %s::uuid[]) RETURNING id::text",
+        (term, lm.normalize_term(term), kind, target, [source] if source else []),
     ).fetchone()
     db.commit()
     return str(row[0])
@@ -86,7 +91,7 @@ def test_learning_disabled_by_default(db: Any) -> None:
     fid = _function(db, "licensing")
     sid = _source(db, "off.txt")
     weak = _chunk(db, sid, "weaker passage", fid)
-    _learning(db, "artwork log", fid)
+    _learning(db, "artwork log", fid, sid)
     cands = [_cand("other", 1.0), _cand(weak, 0.99)]
     out = lm.apply_learning_tiebreaker("where is the artwork log kept", cands)
     assert [c["id"] for c in out] == ["other", weak]
@@ -99,7 +104,7 @@ def test_learning_is_tiebreaker_not_veto(on: Any, db: Any) -> None:
     fid = _function(db, "licensing")
     sid = _source(db, "tie.txt")
     boosted = _chunk(db, sid, "boosted standard passage", fid)
-    _learning(db, "artwork log", fid)
+    _learning(db, "artwork log", fid, sid)
     authoritative = _cand("auth", 1.0 * AUTHORITATIVE_MULTIPLIER, "authoritative")
     # Even an absurd boost cannot cross tiers: groups keep their positions.
     standard_top = _cand("std-top", 1.0 * STANDARD_MULTIPLIER)
@@ -129,7 +134,7 @@ def test_rejected_learning_never_boosts(
     fid = _function(db, "licensing")
     sid = _source(db, "rej.txt")
     boosted = _chunk(db, sid, "close passage", fid)
-    lid = _learning(db, "artwork log", fid)
+    lid = _learning(db, "artwork log", fid, sid)
     cands = [_cand("top", 1.0), _cand(boosted, 0.99)]
     assert (
         lm.apply_learning_tiebreaker("artwork log", [dict(c) for c in cands])[0]["id"]
@@ -218,3 +223,93 @@ def test_curate_prunes_contradictory_and_retracted_learnings(on: Any, db: Any) -
     assert status[0] == "superseded"
     # zero dependency on #520 feedback tables while they do not exist
     assert lm._mine_feedback(db) == 0
+
+
+def test_offline_trigger_specificity() -> None:
+    phrases = lm._trigger_phrases("Find the Artwork-Log and PO123")
+    assert {"artwork log", "po123"} <= phrases
+    assert phrases.isdisjoint({"artwork", "log", "art work", "the", "po12"})
+
+
+def test_offline_batch_boosts() -> None:
+    conn = MagicMock()
+    chunk = str(uuid.uuid4())
+    candidates = [
+        {"id": chunk, "text": "ship dates"},
+        {"id": "alias", "text": "See SHIP-date."},
+        {"id": "other", "text": "annual deadlines"},
+    ]
+    targets = {"entity": {"e1": 0.05, "e2": 0.1}, "term": {"t": 0.15}}
+    conn.execute.return_value.fetchall.side_effect = [
+        [("e1", chunk), ("e2", chunk)],
+        [("t", "Deadline", ["ship date"])],
+    ]
+    assert lm._chunk_boosts(conn, targets, candidates) == {chunk: 0.1, "alias": 0.15}
+    assert conn.execute.call_count == 2
+
+
+def test_offline_fail_open(on: Any, caplog: pytest.LogCaptureFixture) -> None:
+    conn = MagicMock()
+    conn.execute.side_effect = RuntimeError("lookup failed")
+    candidates = [_cand("candidate", 1.0)]
+    assert lm.apply_learning_tiebreaker("artwork log", candidates, conn) is candidates
+    assert caplog.records[-1].exc_info
+
+
+def test_curation_requires_sources_and_counts_only_backed_evidence(
+    on: Any, db: Any
+) -> None:
+    fid = _function(db, "licensing")
+    sid = _source(db, "backed.txt")
+    term = _canonical(db, "Artwork Log")
+    _canonical(db, "Ship Window")
+    _note(db, fid, "artwork log and ship window", "applied", None)
+    _learning(db, "legacy trigger", fid, None)
+    results = [
+        {"question": q, "budget_survival_recall": 0, "expected_sources": [title]}
+        for q, title in [
+            ("artwork log", "backed.txt"),
+            ("artwork log and ship window", "absent"),
+        ]
+    ]
+    db.execute(
+        "INSERT INTO cmap.eval_run (graph_version, prompt_hashes, results, mean_score) "
+        "VALUES (1, '{}', %s::jsonb, 0)",
+        (json.dumps(results),),
+    )
+    db.commit()
+    summary = lm.curate_learnings()
+    assert summary and (summary["eval_miss"], summary["correction_note"]) == (1, 0)
+    assert db.execute(
+        "SELECT target_id::text, evidence_count, source_ids::text[] FROM cmap.usage_learning "
+        "WHERE status = 'active'"
+    ).fetchall() == [(term, 1, [sid])]
+    assert summary["superseded"] == 1
+
+
+def test_conflicting_entity_and_term_targets(db: Any) -> None:
+    sid = _source(db, "conflicts.txt")
+    for kind in ("entity", "term"):
+        winner = _learning(db, "ship window", str(uuid.uuid4()), sid, kind)
+        _learning(db, "ship window", str(uuid.uuid4()), sid, kind)
+        db.execute(
+            "UPDATE cmap.usage_learning SET evidence_count = 3 WHERE id = %s", (winner,)
+        )
+    assert lm._prune(db) == 2
+    assert db.execute(
+        "SELECT target_kind, evidence_count FROM cmap.usage_learning "
+        "WHERE status = 'active' ORDER BY target_kind"
+    ).fetchall() == [("entity", 3), ("term", 3)]
+
+
+def test_weekly_queue_interval(on: Any, db: Any) -> None:
+    assert lm.maybe_queue_curate_learnings()
+    assert not lm.maybe_queue_curate_learnings()
+    db.execute("UPDATE cmap.job SET state = 'done' WHERE kind = 'curate_learnings'")
+    db.commit()
+    assert not lm.maybe_queue_curate_learnings()
+    db.execute(
+        "UPDATE cmap.job SET created_at = now() - interval '8 days' WHERE kind = 'curate_learnings'"
+    )
+    db.commit()
+    assert lm.maybe_queue_curate_learnings()
