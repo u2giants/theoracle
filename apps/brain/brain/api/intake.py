@@ -290,6 +290,8 @@ async def clickup_webhook(request: Request) -> dict[str, Any]:
         payload = json.loads(body)
     except ValueError:
         raise HTTPException(status_code=400, detail="bad json") from None
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="expected a JSON object")
     with get_pool().connection() as conn:
         row = conn.execute(
             "SELECT secret FROM cmap.clickup_webhook WHERE webhook_id = %s",
