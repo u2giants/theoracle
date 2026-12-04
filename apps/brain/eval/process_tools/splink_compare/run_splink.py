@@ -12,7 +12,9 @@ path:
 It reads production read-only, settles exact IDs and aliases first, blocks by
 party type, and only scores pairs where an independent field (domain or
 address) exists. The output is a private candidate report written outside the
-repository; nothing is merged. Only aggregate counts go on GitHub.
+repository; nothing is merged. The current loader supplies no domain, address or
+trusted ID, so no loaded pair reaches Splink. The locked Splink environment and
+prediction path have not been verified with eligible records. Only aggregate counts go on GitHub.
 """
 
 from __future__ import annotations

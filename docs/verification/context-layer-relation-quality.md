@@ -1,3 +1,10 @@
+---
+summary: Step 3.4 measures relation quality, audits catch-all relations and records the offline party comparison.
+kind: proof
+status: done
+read-when: checking the relation mix, catch-all audit or offline Splink results
+---
+
 # #768 Step 3.4 — relation quality, catch-all audit and offline Splink
 
 Measured 2026-12-02 3:05 AM EST on production, read-only, through the session
@@ -52,14 +59,14 @@ environment, `requirements.lock`; never imported by `brain/`).
 | Measure | Count |
 |---|---|
 | Vendor + Customer entities compared | 709 |
-| Pairs already settled by existing aliases | 57 |
+| Pairs flagged by the original alias check (included name-only matches) | 57 |
 | Records with an independent field (domain or address) | **0** |
 | Deterministic multi-field matches | 0 |
 | Splink candidate pairs | 0 |
 
 Result: **exploratory, no candidates.** The rule forbids matching on name
 alone, and no vendor or customer entity carries a domain, address or trusted
-ID yet, so there is nothing Splink may compare. No precision/recall can be
+ID yet, so there is nothing Splink may compare. The corrected alias count has not been measured. Splink prediction did not run. No precision/recall can be
 reported because there are no eligible pairs or labels. Nothing was merged;
 the report is proposal-only and expires on retraction or graph-version change.
 

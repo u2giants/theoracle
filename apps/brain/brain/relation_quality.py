@@ -24,10 +24,15 @@ COVERAGE_TYPES = ("Person", "Role", "Process", "Step")
 
 _ACTIVE = "r.status = 'current' AND r.valid_to IS NULL AND r.retracted_at IS NULL"
 
-_EDGES = f"""
-WITH edges AS (
-  SELECT r.id, r.rel_type, ef.entity_type AS from_type, et.entity_type AS to_type,
-         mf.entity_id AS from_id, mt.entity_id AS to_id
+# NULL scope counts every row once, including rows assigned to zero or several
+# functions. Scoped relation membership comes from chunks, coverage from entities.
+_MIX = f"""
+WITH functions AS (
+  SELECT id, key, name, sort FROM cmap.function
+  WHERE CASE WHEN %(fid)s::uuid IS NULL THEN active ELSE id = %(fid)s::uuid END
+), active_edges AS (
+  SELECT r.chunk_id, r.rel_type, mf.entity_id AS from_id, mt.entity_id AS to_id,
+         ef.entity_type AS from_type, et.entity_type AS to_type
   FROM cmap.relation r
   JOIN cmap.mention mf ON mf.id = r.from_mention_id
   JOIN cmap.mention mt ON mt.id = r.to_mention_id
@@ -37,97 +42,104 @@ WITH edges AS (
     AND (%(fid)s::uuid IS NULL OR EXISTS (
       SELECT 1 FROM cmap.chunk_function cf
       WHERE cf.chunk_id = r.chunk_id AND cf.function_id = %(fid)s::uuid))
+), edges AS (
+  SELECT NULL::uuid AS fid, e.* FROM active_edges e WHERE %(fid)s::uuid IS NULL
+  UNION ALL
+  SELECT cf.function_id, e.* FROM active_edges e
+  JOIN cmap.chunk_function cf ON cf.chunk_id = e.chunk_id
+  JOIN functions f ON f.id = cf.function_id
+), counts AS (
+  SELECT fid, rel_type, count(*) AS n,
+    count(*) FILTER (WHERE (from_type = ANY(%(actor)s) AND to_type = ANY(%(work)s))
+                        OR (to_type = ANY(%(actor)s) AND from_type = ANY(%(work)s))) AS who,
+    count(*) FILTER (WHERE from_type = ANY(%(step)s) AND to_type = ANY(%(step)s)
+                       AND (from_type = 'Step' OR to_type = 'Step')) AS steps
+  FROM edges GROUP BY fid, rel_type
+), totals AS (
+  SELECT fid, jsonb_object_agg(rel_type, n) AS by_type,
+         sum(who) AS who, sum(steps) AS steps
+  FROM counts GROUP BY fid
+), linked AS (
+  SELECT fid, from_id AS id FROM edges UNION SELECT fid, to_id FROM edges
+), entities AS (
+  SELECT NULL::uuid AS fid, id, entity_type FROM cmap.entity
+  WHERE %(fid)s::uuid IS NULL AND entity_type = ANY(%(cov)s)
+  UNION ALL
+  SELECT x.function_id, e.id, e.entity_type FROM cmap.entity_function x
+  JOIN functions f ON f.id = x.function_id
+  JOIN cmap.entity e ON e.id = x.entity_id WHERE e.entity_type = ANY(%(cov)s)
+), coverage AS (
+  SELECT e.fid, e.entity_type, count(*) AS n, count(l.id) AS with_relation
+  FROM entities e
+  LEFT JOIN linked l ON l.id = e.id AND l.fid IS NOT DISTINCT FROM e.fid
+  GROUP BY e.fid, e.entity_type
+), coverage_by_scope AS (
+  SELECT fid, jsonb_object_agg(entity_type, jsonb_build_array(n, with_relation)) AS counts
+  FROM coverage GROUP BY fid
+), scopes AS (
+  SELECT id, key, name, sort FROM functions
+  UNION ALL SELECT NULL::uuid, NULL, NULL, NULL WHERE %(fid)s::uuid IS NULL
 )
+SELECT s.id::text, s.key, s.name, t.by_type, t.who, t.steps, c.counts
+FROM scopes s
+LEFT JOIN totals t ON t.fid IS NOT DISTINCT FROM s.id
+LEFT JOIN coverage_by_scope c ON c.fid IS NOT DISTINCT FROM s.id
+ORDER BY s.sort, s.name
 """
 
 
-def _summary(conn: Any, function_id: str | None) -> dict[str, Any]:
-    params = {
-        "fid": function_id,
-        "actor": list(ACTOR_TYPES),
-        "work": list(WORK_TYPES),
-        "step": list(STEP_TYPES),
-        "cov": list(COVERAGE_TYPES),
-    }
-    by_type = {
-        row[0]: int(row[1])
-        for row in conn.execute(
-            _EDGES + "SELECT rel_type, count(*) FROM edges GROUP BY rel_type "
-            "ORDER BY count(*) DESC",
-            params,
-        ).fetchall()
-    }
-    row = conn.execute(
-        _EDGES
-        + """
-SELECT
-  count(*) FILTER (WHERE (from_type = ANY(%(actor)s) AND to_type = ANY(%(work)s))
-                      OR (to_type = ANY(%(actor)s) AND from_type = ANY(%(work)s))),
-  count(*) FILTER (WHERE from_type = ANY(%(step)s) AND to_type = ANY(%(step)s)
-                     AND (from_type = 'Step' OR to_type = 'Step'))
-FROM edges
-""",
-        params,
-    ).fetchone()
-    coverage_rows = conn.execute(
-        _EDGES
-        + """
-, linked AS (SELECT from_id AS id FROM edges UNION SELECT to_id FROM edges)
-SELECT e.entity_type, count(*), count(l.id)
-FROM cmap.entity e LEFT JOIN linked l ON l.id = e.id
-WHERE e.entity_type = ANY(%(cov)s)
-  AND (%(fid)s::uuid IS NULL OR EXISTS (
-    SELECT 1 FROM cmap.entity_function x
-    WHERE x.entity_id = e.id AND x.function_id = %(fid)s::uuid))
-GROUP BY e.entity_type
-""",
-        params,
-    ).fetchall()
+def _summary(by_type: dict, who: int, steps: int, counts: dict) -> dict[str, Any]:
     total = sum(by_type.values())
-    coverage = {
-        kind: {"total": 0, "with_relation": 0, "share": 0.0} for kind in COVERAGE_TYPES
-    }
-    for kind, count, linked in coverage_rows:
+    catch_all = by_type.get(CATCH_ALL, 0)
+    coverage = {}
+    for kind in COVERAGE_TYPES:
+        count, linked = counts.get(kind, (0, 0))
         coverage[kind] = {
-            "total": int(count),
-            "with_relation": int(linked),
-            "share": round(int(linked) / int(count), 4) if count else 0.0,
+            "total": count,
+            "with_relation": linked,
+            "share": round(linked / count, 4) if count else 0.0,
         }
     return {
         "total": total,
-        "by_type": by_type,
-        "catch_all": by_type.get(CATCH_ALL, 0),
-        "catch_all_share": round(by_type.get(CATCH_ALL, 0) / total, 4)
-        if total
-        else 0.0,
-        "who_does_what": int(row[0] or 0),
-        "step_to_step": int(row[1] or 0),
+        "by_type": dict(sorted(by_type.items(), key=lambda item: -item[1])),
+        "catch_all": catch_all,
+        "catch_all_share": round(catch_all / total, 4) if total else 0.0,
+        "who_does_what": int(who),
+        "step_to_step": int(steps),
         "coverage": coverage,
     }
 
 
 def relation_mix(conn: Any, function_id: str | None = None) -> dict[str, Any]:
-    """The relation mix, overall plus one entry per active function.
+    """Report all active functions, or just the requested function.
 
-    With ``function_id`` only that function is measured (``functions`` holds
-    just it).
+    A scoped person-role link counts once if either endpoint belongs to it.
     """
-    if function_id is not None:
-        rows = conn.execute(
-            "SELECT id::text, key, name FROM cmap.function WHERE id = %s",
-            (function_id,),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            "SELECT id::text, key, name FROM cmap.function WHERE active "
-            "ORDER BY sort, name"
-        ).fetchall()
-    links = conn.execute("SELECT count(*) FROM cmap.person_role_map").fetchone()
-    return {
-        "overall": _summary(conn, function_id),
-        "person_role_links": int(links[0]),
-        "functions": [
-            {"id": fid, "key": key, "name": name, **_summary(conn, fid)}
-            for fid, key, name in rows
-        ],
-    }
+    rows = conn.execute(
+        _MIX,
+        {
+            "fid": function_id,
+            "actor": list(ACTOR_TYPES),
+            "work": list(WORK_TYPES),
+            "step": list(STEP_TYPES),
+            "cov": list(COVERAGE_TYPES),
+        },
+    ).fetchall()
+    overall = _summary({}, 0, 0, {})
+    functions = []
+    for fid, key, name, by_type, who, steps, counts in rows:
+        summary = _summary(by_type or {}, who or 0, steps or 0, counts or {})
+        if fid is None or function_id is not None:
+            overall = summary
+        if fid is not None:
+            functions.append({"id": fid, "key": key, "name": name, **summary})
+    links = conn.execute(
+        """
+        SELECT count(*) FROM cmap.person_role_map m
+        WHERE %(fid)s::uuid IS NULL OR EXISTS (
+          SELECT 1 FROM cmap.entity_function x WHERE x.function_id = %(fid)s::uuid
+            AND x.entity_id IN (m.person_entity_id, m.role_entity_id))
+        """,
+        {"fid": function_id},
+    ).fetchone()
+    return {"overall": overall, "person_role_links": int(links[0]), "functions": functions}

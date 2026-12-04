@@ -100,9 +100,13 @@ def exact_pairs(parties: list[Party]) -> set[tuple[str, str]]:
             if a.party_type != b.party_type:
                 continue
             same_id = a.trusted_id and a.trusted_id == b.trusted_id
-            names_a = {norm_name(x) for x in a.aliases} | {norm_name(a.name)}
-            names_b = {norm_name(x) for x in b.aliases} | {norm_name(b.name)}
-            alias_hit = (names_a & names_b) and (a.aliases or b.aliases)
+            aliases_a = {norm_name(x) for x in a.aliases} - {""}
+            aliases_b = {norm_name(x) for x in b.aliases} - {""}
+            alias_hit = (
+                norm_name(a.name) in aliases_b
+                or norm_name(b.name) in aliases_a
+                or bool(aliases_a & aliases_b)
+            )
             if same_id or alias_hit:
                 out.add(tuple(sorted((a.id, b.id))))
     return out
@@ -154,11 +158,15 @@ def build_report(
             continue
         if not eligible(a, b):
             continue
+        reasons = agreeing_fields(a, b)
+        name = norm_name(a.name)
+        if name and name == norm_name(b.name):
+            reasons.insert(0, "name")
         candidates.append(
             {
                 "pair": list(pair),
                 "score": round(float(score), 4),
-                "reasons": ["name"] + agreeing_fields(a, b),
+                "reasons": reasons,
                 "evidence_ids": sorted(a.evidence_ids | b.evidence_ids),
             }
         )
