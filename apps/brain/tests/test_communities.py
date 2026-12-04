@@ -1580,6 +1580,7 @@ def test_cap_defers_level0_but_writes_company_report(
     monkeypatch.setattr(communities_mod, "TOP_LEVEL_RESERVE", 10)
     stats = run_communities()
     get_settings.cache_clear()
+    assert stats["l0_completed"] == stats["reports_failed"] == 0
     assert stats["l0_deferred"] > 0
     assert stats.get("frontier_calls", 0) <= 50
     company = db.execute(

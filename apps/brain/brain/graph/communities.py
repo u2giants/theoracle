@@ -67,7 +67,7 @@ from brain.contradictions import (
 )
 from brain.db import enqueue_job, get_pool
 from brain.embed import embed_texts, vector_literal
-from brain.graph.project import _load_edges, _load_entities
+from brain.graph.project import _enqueue_communities, _load_edges, _load_entities
 from brain.lang import detect_language, looks_english
 from brain.resolve.resolve import FrontierCapReached, _Frontier
 from brain.translate import ensure_english_question, upsert_translation
@@ -107,9 +107,9 @@ L0_CALLS_PER_REPORT = 8
 TOP_LEVEL_RESERVE = 400
 
 
-def _l0_chunk_budget(size: int) -> int:
-    """Frontier calls one level-0 chunk of ``size`` reports may use."""
-    return size * L0_CALLS_PER_REPORT
+def _l0_chunk_size(calls_left: int) -> int:
+    """Number of reports affordable after reserving the upper-level budget."""
+    return min(L0_ASK_CHUNK, max(0, calls_left - TOP_LEVEL_RESERVE) // L0_CALLS_PER_REPORT)
 
 
 # Repair C3: a level-0 cluster continues the previous build's cluster with the
@@ -2583,7 +2583,6 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 function_names,
                 edges_by_entity=edges_by_entity,
             )
-            cluster["failed"] = False
             cluster["kept"] = False
             cluster["summary"] = None
             cluster["previous"] = None
@@ -2629,22 +2628,19 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
         ask_items = [cluster for cluster in clusters if not cluster["reuse"]]
         total_ask = len(ask_items)
         stats["l0_deferred"] = 0
-        for start in range(0, total_ask, L0_ASK_CHUNK):
-            chunk = ask_items[start : start + L0_ASK_CHUNK]
-            if frontier.calls_left() < _l0_chunk_budget(len(chunk)) + TOP_LEVEL_RESERVE:
-                # Keep enough of the per-job cap for the function and company
-                # reports. Finished level-0 rows are committed and reused by
-                # content hash, so a follow-up job picks up where this stopped.
-                for cluster in ask_items[start:]:
-                    cluster["failed"] = True
-                    stats["reports_failed"] += 1
+        stats["l0_completed"] = 0
+        start = 0
+        while start < total_ask:
+            size = _l0_chunk_size(frontier.calls_left())
+            if not size:
                 stats["l0_deferred"] = total_ask - start
                 logger.warning(
                     "communities: frontier cap nearly spent; deferring %d level-0 "
-                    "reports to a follow-up job",
+                    "reports",
                     stats["l0_deferred"],
                 )
                 break
+            chunk = ask_items[start : start + size]
             chunk_eids = sorted(
                 {eid for cluster in chunk for eid in cluster["member_ids"]}
             )
@@ -2689,7 +2685,6 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     # A failed child leaves no row; its parents are regenerated
                     # (never reused) and marked incomplete below.
                     stats["reports_failed"] += 1
-                    cluster["failed"] = True
                     continue
                 report["handoffs"] = cluster["handoffs"]
                 row_id, dropped = _store(
@@ -2707,6 +2702,8 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     title_override=cluster["title_override"],
                 )
                 stats["findings_dropped"] += dropped
+                if not cluster["context_incomplete"]:
+                    stats["l0_completed"] += 1
                 question_entries.append((report, cluster["member_ids"]))
                 cluster["row_id"] = row_id
                 cluster["summary"] = _summary_of(report)
@@ -2721,11 +2718,14 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 departments=departments,
             )
             conn.commit()
+            start += len(chunk)
             logger.info(
                 "communities l0 progress: %d/%d",
-                min(start + len(chunk), total_ask),
+                start,
                 total_ask,
             )
+
+        stats["l0_remaining"] = total_ask - stats["l0_completed"]
 
         # Level 1: one report per function; the row id IS the function's id,
         # so it is stable for ever and references survive regeneration.
@@ -2735,6 +2735,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 function_groups.setdefault(cluster["function_id"], []).append(cluster)
         level1_rows: dict[str, str] = {}
         level1_summaries: list[tuple[int, dict[str, Any]]] = []
+        partial_function = False
         for function_id in sorted(
             function_groups,
             key=lambda key: (function_groups[key][0]["function_name"], key),
@@ -2807,6 +2808,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     )
                     conn.commit()
                 continue
+            partial_function |= not complete or context_incomplete
             _resolve_source_aliases(report, l1_aliases)
             report["handoffs"] = function_handoffs
             row_id, dropped = _store(
@@ -2845,8 +2847,8 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
         # thousands of raw Level-0 clusters so the company summary never
         # truncates or lets an unassigned/fringe cluster dominate the company
         # view. Fall back to Level-0 summaries only when no functions exist.
-        any_failed = stats["reports_failed"] > 0
         if level1_summaries:
+            missing_inputs = partial_function or len(level1_summaries) < len(function_groups)
             company_inputs = [
                 summary
                 for _count, summary in sorted(
@@ -2855,11 +2857,15 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 )
             ]
         else:
+            missing_inputs = bool(function_groups) or any(
+                cluster["summary"] is None for cluster in clusters
+            )
             company_inputs = [
                 cluster["summary"]
                 for cluster in clusters
                 if cluster["summary"] is not None
             ]
+        incomplete_children = missing_inputs or stats["reports_failed"] > 0
         matrix_lines = _handoff_matrix_lines(
             edges, function_names, _flow_performer_pairs(conn)
         )
@@ -2871,7 +2877,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             existing_company
             and not existing_company["incomplete"]
             and existing_company["content_hash"] == company_hash
-            and not any_failed
+            and not incomplete_children
         ):
             company_row = existing_company["row_id"]
             kept_sets.add(frozenset(entity_ids))
@@ -2907,7 +2913,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 valid_sources,
                 row_id=existing_company["row_id"] if existing_company else None,
                 content_hash=company_hash,
-                incomplete=any_failed or context_incomplete,
+                incomplete=incomplete_children or context_incomplete,
             )
             stats["findings_dropped"] += dropped
             stats["open_questions"] += _store_open_questions(
@@ -3034,9 +3040,11 @@ def handle_communities(job: dict[str, Any]) -> None:
             )
             conn.commit()
     logger.info("communities stats=%s", stats)
-    if stats.get("l0_deferred"):
-        # The frontier cap stopped level 0 early; finished reports are kept,
-        # so a follow-up job only asks for the rest.
-        enqueue_job("communities", {"continuation": True})
+    remaining = stats.get("l0_remaining", 0)
+    previous_remaining = (job.get("payload") or {}).get("l0_remaining")
+    if stats.get("l0_deferred") and stats["l0_completed"] and (
+        previous_remaining is None or remaining < previous_remaining
+    ):
+        _enqueue_communities({"continuation_of": str(job_id), "l0_remaining": remaining})
     # Step 13: recommendations run after every communities pass.
     enqueue_job("recommend", {})
