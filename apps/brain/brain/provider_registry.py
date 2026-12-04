@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -148,9 +149,13 @@ def _endpoint_price(endpoint: dict[str, Any]) -> float:
     """Input plus output price per token; unpriced endpoints sort last."""
     pricing = endpoint.get("pricing")
     try:
-        return float(pricing["prompt"]) + float(pricing["completion"])
+        prompt = float(pricing["prompt"])
+        completion = float(pricing["completion"])
     except (KeyError, TypeError, ValueError):
         return float("inf")
+    if not math.isfinite(prompt) or not math.isfinite(completion) or prompt < 0 or completion < 0:
+        return float("inf")
+    return prompt + completion
 
 
 def endpoint_tags(model: str) -> list[str]:
