@@ -19,9 +19,11 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException
 
 from brain.api.deps import User, current_user, require_admin
+from brain.contradictions import CONFLICT_KINDS
 from brain.db import get_pool
 from brain.extract.normalize import normalize_name
 from brain.function_assign import function_for_label
+from brain.graph.communities import _split_report_md
 from brain.graph.version import current_graph_version
 
 router = APIRouter()
@@ -106,6 +108,7 @@ def _accounts(conn: Any, source_ids: list[str]) -> list[dict[str, Any]]:
     rows = conn.execute(
         "SELECT e.id::text, e.canonical_name, e.entity_type, count(*) AS n "
         "FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
+        "JOIN cmap.source s ON s.id = c.source_id AND s.retracted_at IS NULL "
         "JOIN cmap.entity e ON e.id = m.entity_id "
         "WHERE c.source_id = ANY(%s::uuid[]) AND e.entity_type = ANY(%s) "
         "GROUP BY e.id, e.canonical_name, e.entity_type "
@@ -120,8 +123,9 @@ def _flows(conn: Any, function_id: str | None, role_id: str | None) -> list[dict
         return []
     rows = conn.execute(
         "SELECT f.id::text, f.title FROM cmap.process_flow f "
-        "WHERE f.function_id = %s::uuid OR EXISTS (SELECT 1 FROM cmap.flow_step st "
-        "  WHERE st.flow_id = f.id AND st.performer_role_entity_id = %s::uuid) "
+        "WHERE f.lifecycle_state NOT IN ('deprecated', 'superseded') "
+        "AND (f.function_id = %s::uuid OR EXISTS (SELECT 1 FROM cmap.flow_step st "
+        "  WHERE st.flow_id = f.id AND st.performer_role_entity_id = %s::uuid)) "
         "ORDER BY cardinality(f.sources) DESC, f.title LIMIT %s",
         (function_id, role_id, MAX_FLOWS),
     ).fetchall()
@@ -141,10 +145,7 @@ def _function_summary(conn: Any, function_id: str | None) -> str | None:
     ).fetchone()
     if row is None:
         return None
-    text = str(row[0] or "").strip()
-    if text.startswith("# "):
-        text = text.split("\n", 1)[1] if "\n" in text else ""
-    summary = text.split("\n## Findings", 1)[0].strip()
+    _, summary = _split_report_md(str(row[0] or ""))
     return summary[:800] or None
 
 
@@ -179,11 +180,17 @@ def _open_conflicts(conn: Any, entity_ids: list[str]) -> int:
         return 0
     return int(
         conn.execute(
-            "SELECT count(DISTINCT c.id) FROM cmap.contradiction c "
-            "JOIN cmap.relation r ON r.id IN (c.relation_a, c.relation_b) "
-            "JOIN cmap.mention m ON m.id IN (r.from_mention_id, r.to_mention_id) "
-            "WHERE c.status = 'open' AND m.entity_id = ANY(%s::uuid[])",
-            (entity_ids,),
+            "SELECT count(*) FROM cmap.contradiction c "
+            "JOIN cmap.relation ra ON ra.id = c.relation_a "
+            "JOIN cmap.relation rb ON rb.id = c.relation_b "
+            "WHERE c.status = 'open' AND c.kind = ANY(%s) "
+            "AND ra.status = 'current' AND ra.valid_to IS NULL AND ra.retracted_at IS NULL "
+            "AND rb.status = 'current' AND rb.valid_to IS NULL AND rb.retracted_at IS NULL "
+            "AND EXISTS (SELECT 1 FROM cmap.mention m "
+            "  WHERE m.id IN (ra.from_mention_id, ra.to_mention_id, "
+            "                 rb.from_mention_id, rb.to_mention_id) "
+            "  AND m.entity_id = ANY(%s::uuid[]))",
+            (list(CONFLICT_KINDS), entity_ids),
         ).fetchone()[0]
     )
 

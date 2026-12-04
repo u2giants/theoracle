@@ -11,7 +11,7 @@ from uuid import uuid4
 from psycopg.types.json import Json
 from test_flat import _seed_text
 
-from brain.api.onboarding import build_slice
+from brain.api.onboarding import _accounts, _threads, build_slice
 from brain.extract.normalize import normalize_name
 
 EMPLOYEE_ID = "00000000-0000-4000-8000-0000000000b1"  # 'Test Employee', non-admin
@@ -96,6 +96,18 @@ def _seed(db: Any) -> dict[str, str]:
         "VALUES (%s, %s, 'Artwork approval', %s::uuid[])",
         (process, function_id, [mine]),
     )
+    for state in ("deprecated", "superseded"):
+        retired = _entity(db, "Process", f"{state} artwork process")
+        db.execute(
+            "INSERT INTO cmap.process_flow (process_entity_id, function_id, title, "
+            "lifecycle_state) VALUES (%s, %s, %s, %s)",
+            (retired, function_id, f"{state} artwork process", state),
+        )
+    db.execute(
+        "INSERT INTO cmap.community (level, function_id, entity_ids, graph_version, report_md) "
+        "VALUES (1, %s, %s::uuid[], 1, %s)",
+        (function_id, [role], "Licensing report\n\nArtwork approval starts with Licensing."),
+    )
     chunk = db.execute("SELECT id FROM cmap.chunk WHERE source_id = %s", (mine,)).fetchone()[0]
     db.execute(
         "INSERT INTO cmap.decision_record (kind, title, summary, function_id, source_id, "
@@ -124,6 +136,7 @@ def test_slice_preloads_accounts_and_three_starter_flows(db: Any) -> None:
     assert set(names) == {"Acme Retail", "Globex Studios"}
     assert "Hidden Account" not in names  # retracted or someone else's thread
     assert [f["title"] for f in body["flows"]] == ["Artwork approval"]
+    assert body["function_summary"] == "Artwork approval starts with Licensing."
     assert [d["title"] for d in body["decisions"]] == ["Licensor review moves to Tuesdays"]
     assert [q["question"] for q in body["open_questions"]] == ["Who signs off on reorders?"]
     prompts = body["starter_prompts"]
@@ -132,6 +145,23 @@ def test_slice_preloads_accounts_and_three_starter_flows(db: Any) -> None:
     assert "Who signs off on reorders?" in prompts[1]["prompt"]
     assert "Licensor review moves to Tuesdays" in prompts[2]["prompt"]
     assert body["playbook_available"] is False
+
+
+def test_accounts_skip_sources_retracted_after_thread_selection(db: Any) -> None:
+    name = "Shared Account"
+    account = _entity(db, "Customer", name)
+    live = _thread(db, "t-live", name, EMAIL)
+    gone = _thread(db, "t-gone", name, EMAIL)
+    _mention(db, live, account, name)
+    _mention(db, gone, account, name)
+    source_ids = [thread["source_id"] for thread in _threads(db, EMAIL)]
+    assert set(source_ids) == {live, gone}
+
+    db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (gone,))
+
+    assert _accounts(db, source_ids) == [
+        {"id": account, "name": name, "type": "Customer", "mentions": 1}
+    ]
 
 
 def test_slice_without_any_data_still_gives_three_prompts(db: Any) -> None:
