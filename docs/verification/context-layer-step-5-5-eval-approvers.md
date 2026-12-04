@@ -16,7 +16,7 @@ Issue #768, plan Step 5.5. Synthetic fixtures only. No approver names are in the
 - `brain/eval/gate.py`: the old rules are unchanged. New rule: the run fails when the run average of `retrieval_recall` or `budget_survival_recall` drops by more than 0.10 against the last accepted run. A run with no earlier recall passes. A run stopped at its spend cap fails. The summary shows scores per department.
 - `brain/eval/run.py`: `brain_eval_max_usd_per_run` (default $2.00) stops the run and stores it as failed with the reason. Scores per department are stored in `models.department_scores`.
 - `brain/eval/draft.py` (job `eval_draft`, weekly or on demand, uses the `intake_gate` seat, refuses the frontier model, capped by `BRAIN_INTAKE_MAX_USD` and 30 minutes): turns each applied correction note into one unapproved draft. The correction text goes in as DATA (`prompts/eval_draft.md`).
-- `daily_stream_anomalies` now always includes the latest gate result (`eval_gate_result`).
+- `daily_stream_anomalies` now always includes the latest gate result (`eval_gate_result`). On an otherwise quiet day, an existing run still produces a daily feed entry and can use the configured summary budget. A failed result appears once, with `accepted: false`.
 - `/map/eval`: an approver table (admin), the department and "no approver set" on each question, and approver-only Approve/Edit/Retire buttons.
 
 ## Tests

@@ -871,13 +871,18 @@ def test_live_gate_surfaces_accept_failure(
 
     from brain.eval import gate
 
-    brain = _FakeBrain(_fake_run("run-good", 0.90))
+    run = _fake_run("run-good", 0.90)
+    run["models"] = {"department_scores": {"Sales": 0.9}}
+    run["results"][0]["retrieval_recall"] = 0.8
+    brain = _FakeBrain(run)
     brain.accept_error = httpx.ConnectError("accept endpoint down")
     monkeypatch.setattr(httpx, "get", brain.get)
     monkeypatch.setattr(httpx, "post", brain.post)
     decision = gate.live_gate("https://brain.example", "token", attempts=2, interval=0)
     assert decision.passed is False
     assert "accept call failed" in decision.reason
+    assert decision.recall == {"retrieval_recall": 0.8, "budget_survival_recall": None}
+    assert decision.department_scores == {"Sales": 0.9}
     assert brain.accepted_ids == []
 
 

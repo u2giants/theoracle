@@ -195,10 +195,18 @@ def handle_eval_draft(job: dict[str, Any]) -> None:
         logger.info("eval_draft: %s", draft_from_corrections(conn, cfg))
 
 
+def draft_queue_problem(settings: Settings) -> str | None:
+    if not (settings.brain_intake_max_usd or 0) > 0:
+        return "BRAIN_INTAKE_MAX_USD must be positive to queue drafts"
+    if draft_model(settings) is None:
+        return "drafts require a non-frontier model on the intake_gate seat"
+    return None
+
+
 def maybe_queue_eval_draft(settings: Settings | None = None) -> bool:
     """Queue one ``eval_draft`` a week (none while one waits or runs)."""
     cfg = settings if settings is not None else get_settings()
-    if draft_model(cfg) is None or not (cfg.brain_intake_max_usd or 0) > 0:
+    if draft_queue_problem(cfg):
         return False
     with get_pool(cfg).connection() as conn:
         row = conn.execute(

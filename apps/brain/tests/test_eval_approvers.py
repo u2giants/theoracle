@@ -152,6 +152,9 @@ def test_multi_division_question_goes_to_default_approver(
     own = _question(db, dept, "Division One")
     assert _approve(client, own, user_headers).status_code == 403
     assert _approve(client, own, admin_headers).status_code == 200
+    assert set(client.get("/eval/me", headers=user_headers).json()["question_ids"]) == {
+        spanning, unlisted
+    }
 
 
 def test_department_without_approver_has_no_approved_questions(
@@ -173,12 +176,12 @@ def test_department_without_approver_has_no_approved_questions(
 
 def test_legacy_approvals_without_approver_are_reset(db: Any) -> None:
     dept = _function(db, "dept-h")
-    legacy = db.execute(
+    legacy, approved_at = db.execute(
         "INSERT INTO cmap.eval_question (question, expected_points, "
         "expected_source_titles, author, approved_at, function) "
-        "VALUES ('Legacy approved?', %s, '{}', 'seed', now(), %s) RETURNING id::text",
+        "VALUES ('Legacy approved?', %s, '{}', 'seed', now(), %s) RETURNING id::text, approved_at",
         (POINTS, ["dept-h"]),
-    ).fetchone()[0]
+    ).fetchone()
     several = db.execute(
         "INSERT INTO cmap.eval_question (question, expected_points, "
         "expected_source_titles, author, function) "
@@ -193,6 +196,10 @@ def test_legacy_approvals_without_approver_are_reset(db: Any) -> None:
     )
     db.commit()
     run_sql(SQL_050)
+    run_sql(SQL_050)
+    assert db.execute(
+        "SELECT legacy_approved_at FROM cmap.eval_question WHERE id = %s", (legacy,)
+    ).fetchone()[0] == approved_at
     rows = dict(
         (r[0], r[1:])
         for r in db.execute(
@@ -234,3 +241,16 @@ def test_approver_list_is_admin_only(
 ) -> None:
     assert client.get(path).status_code == 401
     assert client.get(path, headers=user_headers).status_code == 403
+
+
+def test_scoped_default_refused_before_replace() -> None:
+    from fastapi import HTTPException
+
+    from brain.api.deps import User
+    from brain.api.eval import ApproverRow, ApproversBody, put_approvers
+
+    row = ApproverRow(division="North", employee_id=ADMIN_ID, is_default=True)
+    body = ApproversBody(function_id=str(uuid4()), rows=[row])
+    with pytest.raises(HTTPException) as exc:
+        put_approvers(body, User(ADMIN_ID, ADMIN_ID, True))
+    assert exc.value.status_code == 400

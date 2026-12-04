@@ -112,3 +112,16 @@ def test_drafts_never_auto_approved(draft_env: list[str], db: Any) -> None:
             assert approved is False
         else:
             assert question == "Approved synthetic?" and approved is True
+
+
+@pytest.mark.parametrize("cap,model", [(None, "cheap"), (1, "frontier")])
+def test_unconfigured_draft_queue(monkeypatch, cap, model) -> None:
+    from brain.api import eval as api
+    from brain.api.deps import User
+    from brain.config import Settings
+
+    cfg = Settings(brain_intake_max_usd=cap, brain_frontier_model="frontier")
+    monkeypatch.setattr(api, "get_settings", lambda: cfg)
+    monkeypatch.setattr(draft_mod, "stage_model", lambda *_: model)
+    assert api.queue_drafts(User("admin", "admin", True))["queued"] is False
+    assert draft_mod.maybe_queue_eval_draft(cfg) is False

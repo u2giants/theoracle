@@ -181,12 +181,11 @@ def daily_stream_anomalies(
 
     # Gauges from other steps, each only when that step's data exists.
     row = conn.execute(
-        "SELECT accepted, mean_score, results FROM cmap.eval_run "
+        "SELECT accepted, mean_score, models #> '{relation_quality,overall,catch_all_share}' "
+        "FROM cmap.eval_run "
         "ORDER BY created_at DESC LIMIT 1"
     ).fetchone()
     if row is not None:
-        if row[0] is False:
-            findings.append({"type": "eval_gate_failed", "mean_score": row[1]})
         # #768 Step 5.5: the latest gate result always reaches the admin feed.
         findings.append(
             {
@@ -195,12 +194,11 @@ def daily_stream_anomalies(
                 "mean_score": row[1],
             }
         )
-        quality = row[2].get("relation_quality") if isinstance(row[2], dict) else None
-        if isinstance(quality, dict) and quality.get("catch_all_share") is not None:
+        if row[2] is not None:
             findings.append(
                 {
                     "type": "catch_all_relation_share",
-                    "share": quality["catch_all_share"],
+                    "share": row[2],
                 }
             )
     if _exists(conn, "cmap.process_reality_snapshot") and _has_column(
@@ -233,7 +231,10 @@ def daily_stream_anomalies(
 def _plain_summary(findings: list[dict[str, Any]]) -> str:
     counts: dict[str, int] = {}
     for f in findings:
-        counts[f["type"]] = counts.get(f["type"], 0) + 1
+        label = f["type"]
+        if label == "eval_gate_result":
+            label = "eval_gate_passed" if f["accepted"] else "eval_gate_failed"
+        counts[label] = counts.get(label, 0) + 1
     return "\n".join(f"- {k.replace('_', ' ')}: {v}" for k, v in sorted(counts.items()))
 
 
