@@ -121,6 +121,7 @@ _OPENAI_ALLOWED_PARAMS = frozenset(
         "service_tier",
     }
 )
+_GLM_REASONING_MODELS = frozenset({"glm-5.3-flash", "glm-5.3", "glm-5.4"})
 
 # Background (non-live) work runs at OpenAI's discounted "flex" tier, which is
 # priced like the Batch API (#884, owner direction 2026-12-02). Live paths
@@ -269,7 +270,18 @@ def gate_payload_for_provider(payload: dict[str, Any], base_url: str) -> dict[st
     direct Meta and OpenAI payloads translate compatible parameters and filter
     against their allowlists.
     """
-    if base_url in (META_BASE_URL, ANTHROPIC_BASE_URL, GLM_BASE_URL):
+    if base_url == GLM_BASE_URL:
+        allowed = _META_ALLOWED_PARAMS
+        normalized = payload
+        model = strip_provider_prefix(str(payload.get("model") or ""), base_url)
+        if model in _GLM_REASONING_MODELS:
+            allowed = allowed | {"reasoning_effort"}
+            normalized = dict(payload)
+            reasoning = normalized.pop("reasoning", None)
+            effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
+            if effort in ("low", "high", "max"):
+                normalized.setdefault("reasoning_effort", effort)
+    elif base_url in (META_BASE_URL, ANTHROPIC_BASE_URL):
         allowed = _META_ALLOWED_PARAMS
         normalized = payload
         response_format = payload.get("response_format")

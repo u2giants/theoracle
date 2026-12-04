@@ -13,6 +13,7 @@ import pytest
 
 from brain import llm
 from brain.config import Settings
+from brain.extract import flat
 
 
 class _Resp:
@@ -196,6 +197,25 @@ def test_glm_success_never_touches_openrouter(monkeypatch: pytest.MonkeyPatch) -
         settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
     )
     assert urls == [f"{llm.GLM_BASE_URL}/chat/completions"]
+
+
+def test_glm_flash_preserves_extraction_reasoning_effort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(flat, "stage_model", lambda *_: "z-ai/glm-5.3-flash")
+    sent: list[dict[str, Any]] = []
+
+    def fake_post(url: str, **kwargs: Any) -> _Resp:
+        assert url == f"{llm.GLM_BASE_URL}/chat/completions"
+        sent.append(kwargs["json"])
+        return _Resp(_body("{}"))
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    flat._post_chat([{"role": "user", "content": "synthetic"}], _direct_settings())
+    assert len(sent) == 1
+    assert sent[0]["reasoning_effort"] == "low"
+    assert sent[0]["response_format"] == {"type": "json_object"}
+    assert "reasoning" not in sent[0]
 
 
 @pytest.mark.parametrize("retry_after", [None, "1", "60"])
