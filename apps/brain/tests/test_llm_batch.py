@@ -593,6 +593,74 @@ def test_submit_and_wait_batch_salvages_stalled_tail_via_flex(
     assert len(out["c-tail"].payload["relations"]) == 1
 
 
+@pytest.mark.parametrize("status", ["validating", "in_progress", "finalizing"])
+def test_zero_done_batch_polls_until_deadline_before_flex(
+    monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    now = 0.0
+    poll_times: list[float] = []
+    cancel_times: list[float] = []
+    flex_times: list[float] = []
+    batch = {
+        "id": "batch_zero",
+        "status": status,
+        "request_counts": {"total": 1, "completed": 0, "failed": 0},
+    }
+    payload = {"relations": [], "new_mentions": []}
+
+    def fake_post(url: str, **kwargs: Any) -> _FakeHttpResp:
+        if url.endswith("/files"):
+            return _FakeHttpResp({"id": "file_in_zero"})
+        if url.endswith("/batches"):
+            return _FakeHttpResp(batch)
+        if url.endswith("/batches/batch_zero/cancel"):
+            cancel_times.append(now)
+            return _FakeHttpResp({"id": "batch_zero", "status": "cancelling"})
+        if url.endswith("/responses"):
+            assert cancel_times == [now]
+            assert kwargs["json"]["service_tier"] == "flex"
+            flex_times.append(now)
+            return _FakeHttpResp(_responses_line("c1", payload)["response"]["body"])
+        raise AssertionError(url)
+
+    def fake_get(url: str, **_kwargs: Any) -> _FakeHttpResp:
+        assert url.endswith("/batches/batch_zero")
+        assert cancel_times == []
+        assert flex_times == []
+        poll_times.append(now)
+        return _FakeHttpResp(batch)
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(llm_batch.httpx, "post", fake_post)
+    monkeypatch.setattr(llm_batch.httpx, "get", fake_get)
+    monkeypatch.setattr(
+        llm_batch.httpx, "delete", lambda *_a, **_kw: _FakeHttpResp({"deleted": True})
+    )
+
+    out = submit_and_wait_batch(
+        "openai/gpt-6-luna",
+        [BatchItem(custom_id="c1", prompt="Return JSON.")],
+        settings=Settings(openai_api_key="sk-test"),
+        parse=rel_mod.parse_relations_json,
+        salvage_with_flex=True,
+        stall_salvage_seconds=2.0,
+        poll_deadline_seconds=5.0,
+        initial_backoff_seconds=1.0,
+        max_backoff_seconds=1.0,
+        sleep_fn=fake_sleep,
+        clock_fn=lambda: now,
+    )
+
+    assert poll_times == [1.0, 2.0, 3.0, 4.0, 5.0]
+    assert cancel_times == [5.0]
+    assert flex_times == [5.0]
+    assert out["c1"].status == "ok"
+    assert out["c1"].payload == payload
+
+
 def test_handle_relations_coalesces_queued_message_jobs_into_three_batch_rounds(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
