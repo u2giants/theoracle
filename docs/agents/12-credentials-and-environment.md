@@ -89,7 +89,12 @@ previously observed ([PR #937](https://github.com/u2giants/theoracle/pull/937)).
 Z.ai can apply a different limit at runtime.
 
 The extraction stage requests low reasoning effort. The direct Z.ai route
-passes that setting in Z.ai's native format for supported GLM models.
+sends `"reasoning_effort": "low"`. GLM-5.3-Flash, GLM-5.3 and GLM-5.4 accept
+`low`, `high` and `max`. GLM-5.2 also accepts `medium`, `none`, `minimal` and
+`xhigh`, and maps both `low` and `medium` to `high`. The adapter warns and omits
+effort for unrecognized models or unsupported levels. OpenRouter keeps the
+original reasoning options, including its output-only `exclude` flag.
+See [Z.ai's chat completion reference](https://docs.z.ai/api-reference/llm/chat-completion).
 
 When all six slots are busy, a request waits up to 45 seconds or its own timeout,
 whichever is shorter. If no slot opens in time, it falls back to OpenRouter.

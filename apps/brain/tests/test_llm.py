@@ -208,14 +208,39 @@ def test_glm_flash_preserves_extraction_reasoning_effort(
     def fake_post(url: str, **kwargs: Any) -> _Resp:
         assert url == f"{llm.GLM_BASE_URL}/chat/completions"
         sent.append(kwargs["json"])
-        return _Resp(_body("{}"))
+        return _Resp(_body("" if len(sent) == 1 else "{}"))
 
     monkeypatch.setattr(llm.httpx, "post", fake_post)
     flat._post_chat([{"role": "user", "content": "synthetic"}], _direct_settings())
-    assert len(sent) == 1
-    assert sent[0]["reasoning_effort"] == "low"
-    assert sent[0]["response_format"] == {"type": "json_object"}
-    assert "reasoning" not in sent[0]
+    assert [body["max_tokens"] for body in sent] == [8000, 16000]
+    for body in sent:
+        assert body["reasoning_effort"] == "low"
+        assert body["response_format"] == {"type": "json_object"}
+        assert "reasoning" not in body
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize(("model", "effort", "supported"), [
+    ("GLM-5.3-flash", "low", True),
+    ("glm-5.3", "high", True),
+    ("glm-5.4", "max", True),
+    ("glm-5.2", "medium", True),
+    ("glm-5.3-flash", "medium", False),
+    ("glm-5.3-air", "low", False),
+    ("glm-5.5", "low", False),
+    ("glm-5.3-flash:free", "low", False),
+])
+def test_glm_effort_contract(
+    model: str, effort: str, supported: bool, native: bool, caplog: pytest.LogCaptureFixture,
+) -> None:
+    params = {"reasoning_effort": effort} if native else {"reasoning": {"effort": effort}}
+    body = llm.gate_payload_for_provider({"model": model, **params}, llm.GLM_BASE_URL)
+    assert "reasoning" not in body
+    if supported:
+        assert body["reasoning_effort"] == effort
+    else:
+        assert "reasoning_effort" not in body
+        assert f"dropping unsupported reasoning_effort for Z.ai model {model}" in caplog.text
 
 
 @pytest.mark.parametrize("retry_after", [None, "1", "60"])
