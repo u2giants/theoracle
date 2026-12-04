@@ -1003,17 +1003,37 @@ def test_has_provider_key_checks_resolved_provider() -> None:
     assert not llm.has_provider_key("anthropic/claude-sonnet-5-5", Settings(straitly_api_key="sk"))
 
 
-def test_anthropic_drops_json_object_but_keeps_json_schema() -> None:
-    plain = llm.gate_payload_for_provider(
-        {"model": "m", "messages": [], "response_format": {"type": "json_object"}},
-        llm.ANTHROPIC_BASE_URL,
+@pytest.mark.parametrize("fmt", [
+    None, "text", {"type": "json_object"},
+    {"type": "json_schema", "json_schema": {"schema": {}, "strict": False}},
+])
+def test_anthropic_omits_unsupported_formats(fmt: Any) -> None:
+    payload = {"model": "m", "messages": [], "response_format": fmt}
+    assert "response_format" not in llm.gate_payload_for_provider(payload, llm.ANTHROPIC_BASE_URL)
+
+
+def test_anthropic_sends_strict_schema(monkeypatch: pytest.MonkeyPatch) -> None:
+    schema = {"type": "json_schema", "json_schema": {
+        "name": "result", "strict": True,
+        "schema": {"type": "object", "properties": {}, "additionalProperties": False},
+    }}
+    post = Mock(return_value=_Resp(_body("{}")))
+    monkeypatch.setattr(llm.httpx, "post", post)
+    llm.post_chat_with_rescue(
+        {"model": "anthropic/claude-haiku-5.5", "response_format": schema,
+         "messages": [{"role": "user", "content": "Return an empty object."}]},
+        settings=_direct_settings(), timeout=5, error_cls=_Boom, label="test",
     )
-    assert "response_format" not in plain
-    schema = {"type": "json_schema", "json_schema": {"name": "x", "schema": {}}}
-    kept = llm.gate_payload_for_provider(
-        {"model": "m", "messages": [], "response_format": schema}, llm.ANTHROPIC_BASE_URL
-    )
-    assert kept["response_format"] == schema
+    assert post.call_args.kwargs["json"]["response_format"] == schema
+
+
+@pytest.mark.parametrize("content", ['Here is the result: {"entities":[]}', '```json\n{"entities":[]}\n```'])
+def test_anthropic_flat_extract_parses_wrapped_json(monkeypatch: pytest.MonkeyPatch, content: str) -> None:
+    monkeypatch.setattr(flat, "stage_model", lambda *_: "anthropic/claude-haiku-5.5")
+    post = Mock(return_value=_Resp(_body(content)))
+    monkeypatch.setattr(llm.httpx, "post", post)
+    assert flat._frontier_flat("test", flat._CallCounters(_direct_settings())) == {"entities": []}
+    assert "response_format" not in post.call_args.kwargs["json"]
 
 
 def test_anthropic_drops_temperature_and_top_p() -> None:

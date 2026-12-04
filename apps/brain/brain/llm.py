@@ -294,20 +294,18 @@ def gate_payload_for_provider(payload: dict[str, Any], base_url: str) -> dict[st
     elif base_url in (META_BASE_URL, ANTHROPIC_BASE_URL):
         allowed = _META_ALLOWED_PARAMS
         normalized = payload
-        response_format = payload.get("response_format")
-        if (
-            base_url == ANTHROPIC_BASE_URL
-            and isinstance(response_format, dict)
-            and response_format.get("type") != "json_schema"
-        ):
-            # Anthropic's compatible endpoint accepts only json_schema; the
-            # prompt already asks for JSON and callers parse/repair it (#801).
-            normalized = {k: v for k, v in payload.items() if k != "response_format"}
         if base_url == ANTHROPIC_BASE_URL:
-            # Current Claude models reject temperature/top_p with a 400 (#801).
-            normalized = {
-                k: v for k, v in normalized.items() if k not in ("temperature", "top_p")
-            }
+            allowed = allowed - {"temperature", "top_p"}
+            # The chat-completions compatibility API only accepts strict schemas.
+            fmt = payload.get("response_format")
+            if not (
+                isinstance(fmt, dict)
+                and fmt.get("type") == "json_schema"
+                and isinstance(schema := fmt.get("json_schema"), dict)
+                and schema.get("strict") is True
+                and isinstance(schema.get("schema"), dict)
+            ):
+                allowed = allowed - {"response_format"}
     elif base_url == OPENAI_BASE_URL:
         allowed = _OPENAI_ALLOWED_PARAMS
         normalized = dict(payload)

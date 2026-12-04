@@ -15,6 +15,7 @@ class _R:
 
 def test_run_one_submits_polls_and_returns_chat_shape(monkeypatch: pytest.MonkeyPatch) -> None:
     sent: dict[str, Any] = {}
+    schema = {"type": "object", "properties": {}, "additionalProperties": False}
 
     def post(url: str, **kw: Any) -> _R:
         sent.update(kw["json"])
@@ -23,17 +24,20 @@ def test_run_one_submits_polls_and_returns_chat_shape(monkeypatch: pytest.Monkey
     polls = iter([
         _R(200, {"id": "b1", "processing_status": "ended", "results_url": "https://r"}),
         _R(200, text='{"custom_id":"oracle-1","result":{"type":"succeeded","message":'
-           '{"content":[{"type":"text","text":"hello"}],"usage":{"input_tokens":3,"output_tokens":1}}}}'),
+           '{"content":[{"type":"text","text":"{}"}],"usage":{"input_tokens":3,"output_tokens":1}}}}'),
     ])
     monkeypatch.setattr(ab.httpx, "post", post)
     monkeypatch.setattr(ab.httpx, "get", lambda url, **kw: next(polls))
     out = ab.run_one(
-        {"model": "claude-haiku-5-5", "max_tokens": 50, "messages": [
+        {"model": "claude-haiku-5-5", "max_tokens": 50,
+         "response_format": {"type": "json_schema", "json_schema": {
+             "name": "reply", "strict": True, "schema": schema}}, "messages": [
             {"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"}]},
         api_key="k", sleep_fn=lambda s: None,
     )
-    assert out["choices"][0]["message"]["content"] == "hello"
+    assert out["choices"][0]["message"]["content"] == "{}"
     params = sent["requests"][0]["params"]
+    assert params["output_config"] == {"format": {"type": "json_schema", "schema": schema}}
     assert params["system"] == "be brief" and params["messages"] == [{"role": "user", "content": "hi"}]
 
 
