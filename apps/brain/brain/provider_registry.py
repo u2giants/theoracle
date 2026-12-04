@@ -28,6 +28,9 @@ _STATUSES = frozenset({"allow", "block", "prefer"})
 _TIP_KEYS = frozenset({"image_as_base64", "no_strict_schema"})
 _ENDPOINT_LOCK = threading.Lock()
 _ENDPOINT_CACHE: dict[str, tuple[float, list[str]]] = {}
+_OBSERVATION_WARNING_INTERVAL = 60.0
+_OBSERVATION_WARNING_LOCK = threading.Lock()
+_observation_next_warning = 0.0
 
 
 def _valid_slug(slug: Any) -> bool:
@@ -243,6 +246,7 @@ def _send_observation(
     detail: str | None,
     settings: Settings,
 ) -> None:
+    global _observation_next_warning
     if settings.shared_ai_database_url:
         try:
             append_provider_observation(
@@ -250,7 +254,12 @@ def _send_observation(
                 task_scope[:100], outcome, detail[:500] if detail else None,
             )
         except Exception as exc:  # noqa: BLE001 - observation failures are non-blocking
-            logger.debug("OpenRouter provider observation failed: %s", type(exc).__name__)
+            with _OBSERVATION_WARNING_LOCK:
+                now = time.monotonic()
+                if now < _observation_next_warning:
+                    return
+                _observation_next_warning = now + _OBSERVATION_WARNING_INTERVAL
+            logger.warning("Shared OpenRouter provider observation failed: %s", type(exc).__name__)
         return
     url = (settings.supabase_url or "").strip()
     key = (settings.supabase_service_role_key or "").strip()
