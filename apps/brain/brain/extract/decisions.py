@@ -357,7 +357,7 @@ def build_snapshot(
             "AND s.effective_date IS NOT NULL AND s.effective_date <= %s::date "
             "AND NOT EXISTS (SELECT 1 FROM cmap.source_version v "
             "  WHERE v.supersedes_source_id = s.id "
-            "  AND COALESCE(v.decided_at, '-infinity'::timestamptz) <= %s) "
+            "  AND v.decided_at <= %s) "
             "ORDER BY s.effective_date DESC, sf.weight DESC LIMIT 1",
             (function_id, source_id, cutoff, cutoff),
         ).fetchone()

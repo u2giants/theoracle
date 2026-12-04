@@ -1081,8 +1081,9 @@ def test_similarity_floor_returns_dont_know(
     assert "spring rolls" not in "".join(fake.prompts)
 
 
+@pytest.mark.parametrize("with_decisions", [False, True])
 def test_context_never_exceeds_budget(
-    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any
+    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any, with_decisions: bool
 ) -> None:
     """The hard ceiling (BRAIN_ANSWER_CONTEXT_TOKENS) is never exceeded."""
     monkeypatch.setenv("BRAIN_ANSWER_CONTEXT_TOKENS", "300")
@@ -1099,6 +1100,17 @@ def test_context_never_exceeds_budget(
     ]
     for index, text in enumerate(texts):
         _seed_function_chunk(db, ids["licensing"], text, f"b{index}")
+    precedents = [
+        f"[ACTIVE PRECEDENT — APPROVAL] Approval for batch {index}. "
+        + "The desk retained a signed copy for the batch. " * 5
+        for index in range(6)
+    ]
+    if with_decisions:
+        monkeypatch.setattr(
+            answer_mod,
+            "_select_decisions",
+            lambda *_: (precedents, [{"chunk_id": ids["licensing"]}] * len(precedents)),
+        )
     fake = fake_answer(monkeypatch)
     fake_compress(monkeypatch)
     fake.route_functions = [{"key": "licensing", "weight": 0.9}]
@@ -1107,6 +1119,12 @@ def test_context_never_exceeds_budget(
     shown = [text for text in texts if text in fake.prompts[0]]
     assert shown
     assert len(shown) < len(texts)
+    if with_decisions:
+        assert (
+            0
+            < sum(line.strip() in fake.prompts[0] for line in precedents)
+            < len(precedents)
+        )
 
 
 def test_short_alias_not_substring_matched(

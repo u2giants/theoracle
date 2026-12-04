@@ -26,10 +26,10 @@ router = APIRouter()
 Kind = Literal["decision", "approval", "exception", "override"]
 Lifecycle = Literal["active", "superseded", "reverted"]
 
-# A record's policy is stale when a newer version of that policy source exists.
+# A record's policy is stale when a supersession was confirmed after the decision.
 POLICY_STALE_SQL = (
     "(d.policy_source_id IS NOT NULL AND EXISTS (SELECT 1 FROM cmap.source_version v "
-    "WHERE v.supersedes_source_id = d.policy_source_id))"
+    "WHERE v.supersedes_source_id = d.policy_source_id AND v.decided_at > d.decided_at))"
 )
 
 _SELECT = (

@@ -15,7 +15,7 @@ Plan `plan_context_layer_and_messy_stream_brain.md` Step 4.2, issue #768. Counts
 
 ## Pilot
 
-How to run: queue one worker job `decisions` with payload `{"function_id": "<id>", "limit": 200}`; then draw 50 records at random with `ORDER BY random()` from `cmap.decision_record` for that function.
+Queue one worker job `decisions` with payload `{"function_id": "<id>", "limit": 200}`. The worker processes eligible sources and attempts to embed extracted decisions. After the job finishes, record how many decisions it wrote, then draw 50 records at random with `ORDER BY random()` from `cmap.decision_record` for that function. The pilot and its extraction results are still pending.
 
 | Date (EST) | Function | Records extracted | Sampled | Correct | Result |
 |---|---|---|---|---|---|
@@ -23,7 +23,7 @@ How to run: queue one worker job `decisions` with payload `{"function_id": "<id>
 
 ## Current state
 
-Flag **off** in production (checked 2026-12-02 1:02 AM EST). `/decisions` and `/map/decisions` work fully; `/answer` gets no precedents.
+Flag **off** in production at the 2026-12-02 1:02 AM EST check. `/decisions` and `/map/decisions` can list records already in the ledger independently of this flag. `/answer` receives no precedents while the flag is off. When enabled, scoped answers can select matching records from any routed function and matching records without a function. The pilot measures extraction accuracy for one function only.
 
 ## Step 4.2 shipped
 
