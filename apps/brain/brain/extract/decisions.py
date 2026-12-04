@@ -1,7 +1,8 @@
 """Decision, approval & exception precedent extractor (#768 Step 4.1).
 
-Job ``decisions`` runs after a source finishes relations (and from chain
-heal). For each map-eligible chunk labelled ``process`` / ``responsibility`` /
+Job ``decisions`` runs after relations and function assignment, with chain
+heal picking up sources still awaiting assignment at the relations hook.
+For each map-eligible chunk labelled ``process`` / ``responsibility`` /
 ``rule`` (or naming a decision or exception) it asks the non-frontier seat
 (``relations_messages`` for message sources, ``relations`` otherwise) for
 decisions, approvals, exceptions and overrides, then:
@@ -28,6 +29,7 @@ from datetime import UTC, date, datetime, time
 from pathlib import Path
 from typing import Any
 
+import httpx
 from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
@@ -44,9 +46,21 @@ PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "decision_extrac
 
 KINDS = ("decision", "approval", "exception", "override")
 ELIGIBLE_PASSAGE_KINDS = ("process", "responsibility", "rule")
-_MENTION_RE = re.compile(
-    r"\b(decid\w*|decision|approv\w*|exception|overrid\w*|waive\w*|sign(?:ed)?[- ]off)\b",
-    re.IGNORECASE,
+# Use the same PostgreSQL predicate for extraction and chain healing.
+_ELIGIBLE_CHUNK_SQL = "(c.passage_kind = ANY(%s) OR c.text ~* %s)"
+_MENTION_PATTERN = (
+    r"\m(decid\w*|decisions?|approv\w*|exceptions?|overrid\w*|waiv(e\w*|ing)|"
+    r"sign(ed)?[- ]?off)\M"
+)
+# The source rollup must have committed after the per-chunk classifier writes.
+# A classifier marker also covers chunks that received zero direct labels.
+_FUNCTIONS_READY_SQL = (
+    "EXISTS (SELECT 1 FROM cmap.source_function sf WHERE sf.source_id = s.id) "
+    "AND NOT EXISTS (SELECT 1 FROM cmap.chunk fc WHERE fc.source_id = s.id "
+    "AND NOT EXISTS (SELECT 1 FROM cmap.extraction fe WHERE fe.chunk_id = fc.id "
+    "AND fe.stage = 'function' AND fe.created_at <= "
+    "(SELECT max(fj.finished_at) FROM cmap.job fj "
+    "WHERE fj.kind = 'function_assign' AND fj.state = 'done')))"
 )
 MIN_CONFIDENCE = 0.5
 MAX_TOKENS = 4000
@@ -241,7 +255,7 @@ _TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}")
 
 def chunk_time(locator: dict[str, Any], text: str) -> datetime | None:
     """A timestamp the chunk itself carries (message turn time), if any."""
-    for key in ("timestamp", "sent_at"):
+    for key in ("timestamp", "sent_at", "t0"):
         value = locator.get(key)
         if isinstance(value, str) and _TS_RE.match(value):
             try:
@@ -473,16 +487,16 @@ def eligible_chunks(conn: Any, source_id: str, p_hash: str) -> list[ChunkRow]:
     """Map-eligible chunks worth asking, not yet done under this prompt."""
     rows = conn.execute(
         "SELECT c.id::text, c.text, c.locator, c.passage_kind FROM cmap.chunk c "
-        "WHERE c.source_id = %s AND NOT EXISTS (SELECT 1 FROM cmap.extraction e "
+        f"WHERE c.source_id = %s AND {_ELIGIBLE_CHUNK_SQL} "
+        "AND NOT EXISTS (SELECT 1 FROM cmap.extraction e "
         "  WHERE e.chunk_id = c.id AND e.stage = 'decision' AND e.prompt_hash = %s) "
         "ORDER BY c.ordinal",
-        (source_id, p_hash),
+        (source_id, list(ELIGIBLE_PASSAGE_KINDS), _MENTION_PATTERN, p_hash),
     ).fetchall()
-    out: list[ChunkRow] = []
-    for chunk_id, text, locator, passage_kind in rows:
-        if passage_kind in ELIGIBLE_PASSAGE_KINDS or _MENTION_RE.search(text or ""):
-            out.append(ChunkRow(chunk_id, text, dict(locator or {}), passage_kind))
-    return out
+    return [
+        ChunkRow(chunk_id, text, dict(locator or {}), passage_kind)
+        for chunk_id, text, locator, passage_kind in rows
+    ]
 
 
 # ------------------------------------------------------------------ write
@@ -507,10 +521,32 @@ def write_chunk(
     p_hash: str,
     model: str,
 ) -> int:
-    """Replace this chunk's records for this prompt and mark it done."""
+    """Replace this chunk's generated active records and mark it done."""
+    # Serialize concurrent writes for a source and avoid reviving retracted data.
+    if conn.execute(
+        "SELECT 1 FROM cmap.source WHERE id = %s AND retracted_at IS NULL FOR UPDATE",
+        (src.source_id,),
+    ).fetchone() is None:
+        return 0
     conn.execute(
-        "DELETE FROM cmap.decision_record WHERE chunk_id = %s AND prompt_hash = %s",
+        "DELETE FROM cmap.decision_record WHERE chunk_id = %s AND prompt_hash <> '' "
+        "AND lifecycle_state = 'active' AND retracted_at IS NULL "
+        "AND NOT EXISTS (SELECT 1 FROM cmap.decision_record history "
+        "WHERE history.superseded_by = cmap.decision_record.id)",
+        (chunk.chunk_id,),
+    )
+    conn.execute(
+        "DELETE FROM cmap.extraction WHERE chunk_id = %s AND stage = 'decision' "
+        "AND prompt_hash <> %s",
         (chunk.chunk_id, p_hash),
+    )
+    # Keep reviewed history and the records it links to. Re-extraction of the
+    # same evidence must not create another active copy beside those records.
+    preserved = set(
+        conn.execute(
+            "SELECT kind, quote FROM cmap.decision_record WHERE chunk_id = %s",
+            (chunk.chunk_id,),
+        ).fetchall()
     )
     speaker = _speaker(chunk.locator, chunk.text)
     function_id = _function_for_chunk(conn, chunk.chunk_id, src.source_id)
@@ -519,6 +555,8 @@ def write_chunk(
     )
     written = 0
     for cand, vector in zip(kept, vectors, strict=True):
+        if (cand.kind, cand.quote) in preserved:
+            continue
         subject_id = _entity_by_name(
             conn,
             cand.subject,
@@ -639,7 +677,7 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
     for chunk in chunks:
         try:
             items, model = call_model(chunk.text, cfg, stage)
-        except DecisionsError as exc:
+        except (DecisionsError, httpx.HTTPError) as exc:
             # One bad call never stops the source; the chunk stays not-done
             # and the next run (or chain heal) asks again.
             failed += 1
@@ -653,7 +691,7 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
         if result.kept:
             try:
                 vectors = embed_texts([embed_text(c) for c in result.kept], cfg)
-            except EmbedError as exc:
+            except (EmbedError, ValueError) as exc:
                 # Keep the quoted record without a vector: it is still listed
                 # and audited; vector retrieval simply skips it.
                 logger.warning("decisions embed failed for %s: %s", chunk.chunk_id, exc)
@@ -704,7 +742,13 @@ def handle_decisions(job: dict[str, Any]) -> None:
     source_id = str(payload.get("source_id") or "")
     function_id = str(payload.get("function_id") or "")
     if source_id:
-        extract_source(source_id)
+        with get_pool().connection() as conn:
+            ready = conn.execute(
+                f"SELECT 1 FROM cmap.source s WHERE s.id = %s AND {_FUNCTIONS_READY_SQL}",
+                (source_id,),
+            ).fetchone()
+        if ready:
+            extract_source(source_id)
         return
     if function_id:
         limit = int(payload.get("limit") or 200)
@@ -720,10 +764,11 @@ def queue_for_source(conn: Any, source_id: str) -> None:
     """Queue one ``decisions`` job for a source unless one already waits."""
     conn.execute(
         "INSERT INTO cmap.job (kind, payload) "
-        "SELECT 'decisions', jsonb_build_object('source_id', %s::text) "
-        "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'decisions' "
-        "AND state IN ('queued','running') AND payload->>'source_id' = %s::text)",
-        (source_id, source_id),
+        "SELECT 'decisions', jsonb_build_object('source_id', s.id::text) "
+        f"FROM cmap.source s WHERE s.id = %s AND {_FUNCTIONS_READY_SQL} "
+        "AND NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'decisions' "
+        "AND state IN ('queued','running') AND payload->>'source_id' = s.id::text)",
+        (source_id,),
     )
 
 
@@ -750,16 +795,16 @@ def pending_sources(conn: Any, limit: int = 50) -> list[str]:
         "AND EXISTS (SELECT 1 FROM cmap.job r WHERE r.kind = 'relations' AND r.state = 'done' "
         "  AND r.payload->>'source_id' = s.id::text "
         "  AND r.finished_at > now() - interval '7 days') "
-        "AND (c.passage_kind = ANY(%s) OR c.text ~* %s) "
+        f"AND {_FUNCTIONS_READY_SQL} AND {_ELIGIBLE_CHUNK_SQL} "
         "AND NOT EXISTS (SELECT 1 FROM cmap.extraction e WHERE e.chunk_id = c.id "
         "  AND e.stage = 'decision' AND e.prompt_hash = %s) "
         "AND NOT EXISTS (SELECT 1 FROM cmap.job j WHERE j.kind = 'decisions' "
         "  AND j.payload->>'source_id' = s.id::text AND (j.state IN ('queued','running') "
         "  OR (j.state = 'failed' AND j.finished_at > now() - interval '6 hours'))) "
-        "LIMIT %s",
+        "ORDER BY s.id::text LIMIT %s",
         (
             list(ELIGIBLE_PASSAGE_KINDS),
-            r"\m(decid|decision|approv|exception|overrid|waive|sign.?off)",
+            _MENTION_PATTERN,
             prompt_hash(),
             limit,
         ),
