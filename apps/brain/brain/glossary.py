@@ -140,7 +140,7 @@ def _ask(prompt: str, model: str, settings: Settings) -> list[dict[str, Any]]:
 def store_proposals(
     conn: Any, proposals: list[dict[str, Any]], allowed_source_ids: set[str]
 ) -> dict[str, int]:
-    """Upsert proposed terms. Canonical/deprecated rows are never changed.
+    """Insert new proposals or update changed ones. Leave reviewed terms alone.
 
     A proposal needs at least one cited source id that was in the DATA and is
     still non-retracted. The caller commits.
@@ -179,12 +179,16 @@ def store_proposals(
             "VALUES (%s, %s, %s, %s, %s::uuid[], 'proposed') "
             "ON CONFLICT (normalized_term) DO UPDATE SET "
             "definition = EXCLUDED.definition, "
-            "aliases = ARRAY(SELECT DISTINCT unnest(cmap.business_term.aliases "
-            "  || EXCLUDED.aliases)), "
-            "evidence_source_ids = ARRAY(SELECT DISTINCT unnest("
-            "  cmap.business_term.evidence_source_ids || EXCLUDED.evidence_source_ids)), "
+            "aliases = ARRAY(SELECT DISTINCT alias FROM unnest("
+            "  cmap.business_term.aliases || EXCLUDED.aliases) AS a(alias) ORDER BY alias), "
+            "evidence_source_ids = ARRAY(SELECT DISTINCT source_id FROM unnest("
+            "  cmap.business_term.evidence_source_ids || EXCLUDED.evidence_source_ids) "
+            "  AS s(source_id) ORDER BY source_id), "
             "version = cmap.business_term.version + 1, updated_at = now() "
             "WHERE cmap.business_term.status = 'proposed' "
+            "AND (cmap.business_term.definition IS DISTINCT FROM EXCLUDED.definition "
+            "OR NOT cmap.business_term.aliases @> EXCLUDED.aliases "
+            "OR NOT cmap.business_term.evidence_source_ids @> EXCLUDED.evidence_source_ids) "
             "RETURNING (xmax = 0)",
             (term, norm, definition, aliases, sources),
         ).fetchone()
@@ -227,7 +231,7 @@ def handle_glossary_drift(job: dict[str, Any]) -> None:
 
 
 def maybe_queue_glossary_drift(settings: Settings | None = None) -> bool:
-    """Queue one ``glossary_drift`` a week (none while one waits or runs)."""
+    """Queue glossary drift unless pending or successfully completed this week."""
     cfg = settings if settings is not None else get_settings()
     if glossary_model(cfg) is None:
         return False
@@ -236,7 +240,8 @@ def maybe_queue_glossary_drift(settings: Settings | None = None) -> bool:
             "INSERT INTO cmap.job (kind, payload) SELECT 'glossary_drift', '{}'::jsonb "
             "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'glossary_drift' "
             "AND (state IN ('queued', 'running') "
-            "OR finished_at > now() - make_interval(secs => %s))) RETURNING id",
+            "OR (state = 'done' AND finished_at > now() - make_interval(secs => %s)))) "
+            "RETURNING id",
             (GLOSSARY_INTERVAL_SECONDS,),
         ).fetchone()
         conn.commit()
