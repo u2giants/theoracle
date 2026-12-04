@@ -67,7 +67,7 @@ ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 GLM_BASE_URL = "https://api.z.ai/api/coding/paas/v4"
 _GLM_PREFIX = "z-ai/"
 # Brain readers and HTTP handlers share the same subscription in one process.
-_GLM_SUBSCRIPTION_SLOTS = BoundedSemaphore(2)
+_GLM_SUBSCRIPTION_SLOTS = BoundedSemaphore(6)
 _GLM_SLOT_WAIT_SECONDS = 45.0
 _GLM_RATE_LIMIT_RETRY_SECONDS = 2.0
 _ANTHROPIC_OPENROUTER_PREFIX = "anthropic/"
