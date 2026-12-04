@@ -26,7 +26,7 @@ import os
 import sys
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import httpx
@@ -241,16 +241,13 @@ def live_gate(
                 except httpx.HTTPError as exc:
                     # A passing run that cannot be recorded as the baseline
                     # must fail loudly, or the drop check loses its reference.
-                    return GateDecision(
+                    return replace(
+                        decision,
                         passed=False,
                         reason=(
                             f"quality check passed but the accept call failed: "
                             f"{exc} (run not recorded as the baseline)"
                         ),
-                        run_id=decision.run_id,
-                        mean_score=decision.mean_score,
-                        previous_mean=decision.previous_mean,
-                        drop=decision.drop,
                     )
             return decision
         job = payload.get("latest_job") or {}

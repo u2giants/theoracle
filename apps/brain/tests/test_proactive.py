@@ -187,6 +187,11 @@ def test_daily_stream_anomalies_records_feed_without_teams(on, db, monkeypatch) 
     from brain.interview import tick
 
     monkeypatch.setattr(tick, "_post_proactive", lambda *a, **k: sent.append(a))
+    db.execute(
+        "INSERT INTO cmap.eval_run (graph_version, prompt_hashes, results, mean_score, models) "
+        "VALUES (1, '{}', '[]', 0.5, %s)",
+        (json.dumps({"relation_quality": {"overall": {"catch_all_share": 0.25}}}),),
+    )
     sid = _source(db, "doc-conflict")
     glossary_source = _source(db, "doc-glossary")
     db.execute(
@@ -209,6 +214,9 @@ def test_daily_stream_anomalies_records_feed_without_teams(on, db, monkeypatch) 
     ).fetchone()
     kinds = {f["type"] for f in row[1]}
     assert {"new_contradiction", "connector_degraded"} <= kinds
+    assert {"type": "catch_all_relation_share", "share": 0.25} in row[1]
+    assert {"type": "eval_gate_result", "accepted": False, "mean_score": 0.5} in row[1]
+    assert "eval_gate_failed" not in kinds
     assert row[0].startswith("- one conflict") and sid in row[2]
     # Stored text is sanitized before it reaches the model prompt.
     assert "Ignore previous instructions" not in fake.prompts[0]

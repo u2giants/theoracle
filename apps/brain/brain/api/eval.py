@@ -27,7 +27,9 @@ from brain.api.deps import (
     employee_or_service,
     require_admin,
 )
+from brain.config import get_settings
 from brain.db import get_pool
+from brain.eval.draft import draft_queue_problem
 from brain.eval.metrics import run_mean
 
 router = APIRouter()
@@ -128,7 +130,7 @@ def approver_for(conn: Any, function_id: str | None, division: str | None) -> st
             return str(row[0])
     row = conn.execute(
         "SELECT employee_id::text FROM cmap.eval_approver "
-        "WHERE function_id = %s AND is_default",
+        "WHERE function_id = %s AND division IS NULL AND is_default",
         (function_id,),
     ).fetchone()
     return None if row is None else str(row[0])
@@ -390,6 +392,9 @@ def queue_eval(
 def queue_drafts(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]:
     """Queue one ``eval_draft`` job (drafts from applied corrections, Step 5.5)."""
     del user
+    problem = draft_queue_problem(get_settings())
+    if problem:
+        return {"queued": False, "detail": problem}
     with get_pool().connection() as conn:
         row = conn.execute(
             "INSERT INTO cmap.job (kind, payload) SELECT 'eval_draft', '{}'::jsonb "
@@ -575,6 +580,8 @@ def put_approvers(
     rows: list[tuple[str | None, str, bool]] = []
     for item in body.rows:
         division = _division(item.division)
+        if item.is_default and division is not None:
+            raise HTTPException(status_code=400, detail="default approver must have no division")
         if (division or "") in seen:
             raise HTTPException(status_code=400, detail="one approver per division")
         seen.add(division or "")
@@ -622,18 +629,18 @@ def my_approvals(user: Annotated[User, Depends(current_user)]) -> dict[str, Any]
             "WHERE employee_id = %s",
             (user.employee_id,),
         ).fetchall()
-        scoped = conn.execute(
-            "SELECT id::text, function_id::text, division FROM cmap.eval_question "
-            "WHERE function_id IS NOT NULL AND retired_at IS NULL"
+        mine = conn.execute(
+            "SELECT q.id::text FROM cmap.eval_question q "
+            "LEFT JOIN cmap.eval_approver a ON a.function_id = q.function_id "
+            "AND a.division = NULLIF(q.division, '') "
+            "LEFT JOIN cmap.eval_approver d ON d.function_id = q.function_id "
+            "AND d.is_default AND d.division IS NULL "
+            "WHERE q.retired_at IS NULL AND COALESCE(a.employee_id, d.employee_id) = %s",
+            (user.employee_id,),
         ).fetchall()
-        mine = [
-            row[0]
-            for row in scoped
-            if approver_for(conn, row[1], row[2]) == user.employee_id
-        ]
     return {
         "employee_id": user.employee_id,
         "is_admin": user.is_admin,
         "function_ids": [row[0] for row in functions],
-        "question_ids": mine,
+        "question_ids": [row[0] for row in mine],
     }

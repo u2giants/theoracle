@@ -77,5 +77,6 @@ WHERE q.function_id IS NULL
 -- Owner ruling: department approvers replace owner-only approval. Every
 -- approval with no recorded approver is reset (idempotent: approvals made
 -- through the API always record approved_by).
-UPDATE cmap.eval_question SET approved_at = NULL
+ALTER TABLE cmap.eval_question ADD COLUMN IF NOT EXISTS legacy_approved_at timestamptz;
+UPDATE cmap.eval_question SET legacy_approved_at = approved_at, approved_at = NULL
 WHERE approved_at IS NOT NULL AND approved_by IS NULL;
