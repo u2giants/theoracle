@@ -16,7 +16,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from brain.api.deps import User, current_user, require_admin
-from brain.api.sources import EASTERN, ingest_bytes
+from brain.api.sources import EASTERN, ingest_source_transaction
 from brain.correction_triage import CorrectionTriageError, triage_correction_note
 from brain.db import enqueue_job, get_pool
 from brain.read.dates import ORIGIN_ADMIN
@@ -143,9 +143,12 @@ def _serialize_note(row: tuple, *, include_triage: bool = True) -> dict[str, Any
     }
 
 
-def _fetch_note(conn: Any, note_id: UUID, *, include_triage: bool = True) -> dict[str, Any]:
+def _fetch_note(
+    conn: Any, note_id: UUID, *, include_triage: bool = True, lock: bool = False
+) -> dict[str, Any]:
+    lock_clause = " FOR UPDATE OF cn" if lock else ""
     row = conn.execute(
-        f"{_NOTE_SELECT} WHERE cn.id = %s::uuid",
+        f"{_NOTE_SELECT} WHERE cn.id = %s::uuid{lock_clause}",
         (str(note_id),),
     ).fetchone()
     if row is None:
@@ -167,6 +170,7 @@ def get_correction_access(
 def list_correction_notes(
     user: Annotated[User, Depends(current_user)],
     status: str | None = Query(default=None),
+    page: Annotated[int, Query(ge=1, le=1_000_000)] = 1,
 ) -> dict[str, Any]:
     """List submitted correction notes (all for admins, own notes for reviewers)."""
     if status is not None and status not in VALID_STATUSES:
@@ -189,11 +193,15 @@ def list_correction_notes(
         where = " AND ".join(clauses) if clauses else "TRUE"
         limit = 500 if user.is_admin else 200
         rows = conn.execute(
-            f"{_NOTE_SELECT} WHERE {where} ORDER BY cn.created_at DESC LIMIT %s",
-            (*params, limit),
+            f"{_NOTE_SELECT} WHERE {where} "
+            "ORDER BY cn.created_at DESC, cn.id DESC LIMIT %s OFFSET %s",
+            (*params, limit + 1, (page - 1) * limit),
         ).fetchall()
     return {
-        "notes": [_serialize_note(row, include_triage=user.is_admin) for row in rows],
+        "notes": [
+            _serialize_note(row, include_triage=user.is_admin) for row in rows[:limit]
+        ],
+        "has_more": len(rows) > limit,
         "can_correct": True,
         "is_admin": user.is_admin,
     }
@@ -292,57 +300,55 @@ def apply_correction_note(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     with get_pool().connection() as conn:
-        note = _fetch_note(conn, note_id, include_triage=user.is_admin)
-    if note["status"] == "applied":
-        return {"note": note, "source_id": note["source_id"]}
+        note = _fetch_note(conn, note_id, lock=True)
+        if note["status"] == "applied" and note["source_id"]:
+            return {"note": note, "source_id": note["source_id"]}
+        if note["status"] == "dismissed":
+            raise HTTPException(status_code=409, detail="dismissed correction cannot be applied")
 
-    dept_label = note["function_name"] or "Company-wide"
-    created_date = (note["created_at"] or "")[:10] or datetime.now(EASTERN).date().isoformat()
-    doc_lines = [
-        "Employee Map Correction",
-        f"Submitted by: {note['employee_name'] or 'Employee'}",
-        f"Department: {dept_label}",
-        f"Date: {created_date}",
-    ]
-    if note["page_ref"]:
-        doc_lines.append(f"Map page reference: {note['page_ref']}")
-    doc_lines.extend(
-        [
-            "",
-            "What was wrong on the map:",
-            note["what_is_wrong"],
-            "",
-            "Correction (how it actually works):",
-            note["correction_text"],
-            "",
-        ]
-    )
-    doc_text = "\n".join(doc_lines)
-    title_snippet = " ".join(note["what_is_wrong"].split())[:80]
-    ingested = ingest_bytes(
-        kind=KIND_TEXT,
-        title=f"Correction ({dept_label}): {title_snippet}",
-        original_filename=f"correction-{str(note_id)[:8]}.txt",
-        data=doc_text.encode("utf-8"),
-        department_hint=note["function_name"],
-        effective_date=datetime.now(EASTERN).date(),
-        date_origin=ORIGIN_ADMIN,
-        uploaded_by=user.auth_user_id,
-        source_role=chosen_role,
-        authority_tier="authoritative",
-    )
-    source_id = str(ingested["id"])
-
-    with get_pool().connection() as conn:
-        conn.execute(
-            "UPDATE cmap.correction_note "
-            "SET status = 'applied', source_id = %s::uuid, "
-            "reviewed_by = %s::uuid, reviewed_at = now(), review_note = %s "
-            "WHERE id = %s::uuid",
-            (source_id, user.auth_user_id, review_note, str(note_id)),
-        )
-        conn.commit()
-        updated = _fetch_note(conn, note_id)
+        function_id = note["function_id"]
+        department_hint = None
+        if function_id:
+            function = conn.execute(
+                "SELECT key FROM cmap.function WHERE id = %s", (function_id,)
+            ).fetchone()
+            department_hint = function[0] if function else None
+        dept_label = note["function_name"] or "Company-wide"
+        title_snippet = " ".join(note["correction_text"].split())[:80]
+        # A stable reference keeps identical text on two notes from sharing
+        # the same source and review metadata through upload deduplication.
+        doc_text = f"Correction record: {note_id}\n\n{note['correction_text']}"
+        # Each correction is independent, even if its title matches another.
+        with ingest_source_transaction(
+            conn,
+            kind=KIND_TEXT,
+            title=f"Correction ({dept_label}): {title_snippet}",
+            original_filename=f"correction-{note_id}.txt",
+            data=doc_text.encode("utf-8"),
+            department_hint=department_hint,
+            effective_date=datetime.now(EASTERN).date(),
+            date_origin=ORIGIN_ADMIN,
+            uploaded_by=user.auth_user_id,
+            source_role=chosen_role,
+            authority_tier="authoritative",
+        ) as ingested:
+            source_id = str(ingested["id"])
+            if function_id:
+                conn.execute(
+                    "INSERT INTO cmap.source_function (source_id, function_id, weight, origin) "
+                    "VALUES (%s, %s, 1, 'admin') "
+                    "ON CONFLICT (source_id, function_id) DO UPDATE "
+                    "SET weight = EXCLUDED.weight, origin = EXCLUDED.origin",
+                    (source_id, function_id),
+                )
+            conn.execute(
+                "UPDATE cmap.correction_note "
+                "SET status = 'applied', source_id = %s::uuid, "
+                "reviewed_by = %s::uuid, reviewed_at = now(), review_note = %s "
+                "WHERE id = %s::uuid",
+                (source_id, user.auth_user_id, review_note, str(note_id)),
+            )
+            updated = _fetch_note(conn, note_id)
     return {"note": updated, "source_id": source_id}
 
 
@@ -359,7 +365,11 @@ def dismiss_correction_note(
         else None
     )
     with get_pool().connection() as conn:
-        _fetch_note(conn, note_id)
+        note = _fetch_note(conn, note_id, lock=True)
+        if note["status"] == "dismissed":
+            return {"note": note}
+        if note["status"] != "open":
+            raise HTTPException(status_code=409, detail="only open corrections can be dismissed")
         conn.execute(
             "UPDATE cmap.correction_note "
             "SET status = 'dismissed', reviewed_by = %s::uuid, "

@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -99,6 +99,7 @@ function NoteRow({
 }) {
   const [reviewNote, setReviewNote] = useState(note.review_note ?? '');
   const busy = busyId === note.id;
+  const needsReapply = note.status === 'applied' && !note.source_id;
 
   return (
     <div
@@ -188,12 +189,13 @@ function NoteRow({
         </div>
       )}
 
-      {isAdmin && note.status === 'open' && (
+      {isAdmin && (note.status === 'open' || needsReapply) && (
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <Input
             data-testid={`review-note-${note.id}`}
             className="h-8 max-w-xs text-xs"
-            placeholder="Optional note for reviewer"
+            aria-label="Optional note visible to the submitter"
+            placeholder="Optional note (visible to submitter)"
             value={reviewNote}
             onChange={(event) => setReviewNote(event.target.value)}
             disabled={busy}
@@ -204,7 +206,7 @@ function NoteRow({
             disabled={busy}
             onClick={() => onApply(note.id, reviewNote, 'ideal_policy')}
           >
-            {busy ? 'Working…' : 'Apply to map'}
+            {busy ? 'Working…' : needsReapply ? 'Reapply to map' : 'Apply to map'}
           </Button>
           {note.ai_suggested_action === 'apply_observed_practice' && (
             <Button
@@ -217,15 +219,17 @@ function NoteRow({
               Apply as practice
             </Button>
           )}
-          <Button
-            data-testid={`dismiss-note-${note.id}`}
-            size="sm"
-            variant="outline"
-            disabled={busy}
-            onClick={() => onDismiss(note.id, reviewNote)}
-          >
-            Dismiss
-          </Button>
+          {note.status === 'open' && (
+            <Button
+              data-testid={`dismiss-note-${note.id}`}
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => onDismiss(note.id, reviewNote)}
+            >
+              Dismiss
+            </Button>
+          )}
         </div>
       )}
     </div>
@@ -256,6 +260,11 @@ export function CorrectionsClient({
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [page, setPage] = useState(1);
+  const [loadedPage, setLoadedPage] = useState(1);
+  const [loadedStatus, setLoadedStatus] = useState<StatusFilter>('all');
+  const [hasMoreNotes, setHasMoreNotes] = useState(false);
+  const loadId = useRef(0);
   const [busyNoteId, setBusyNoteId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -265,8 +274,10 @@ export function CorrectionsClient({
   const [permError, setPermError] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
+    const requestId = ++loadId.current;
     try {
       const accessBody = await brainGet<AccessResponse>('corrections/access');
+      if (requestId !== loadId.current) return;
       setAccess(accessBody);
       const allowed = accessBody.can_correct || accessBody.is_admin || isAdmin;
       if (!allowed) {
@@ -274,11 +285,13 @@ export function CorrectionsClient({
         return;
       }
 
+      const query = new URLSearchParams({ page: String(page) });
+      if (statusFilter !== 'all') query.set('status', statusFilter);
       const [fnBody, notesBody, permsBody] = await Promise.all([
         brainGet<{ functions: FunctionRow[] }>('functions').catch(() => ({
           functions: [] as FunctionRow[],
         })),
-        brainGet<{ notes: CorrectionNote[] }>('corrections/notes'),
+        brainGet<{ notes: CorrectionNote[]; has_more: boolean }>(`corrections/notes?${query}`),
         accessBody.is_admin || isAdmin
           ? brainGet<{ employees: PermissionEmployee[] }>('corrections/permissions').catch(() => ({
               employees: [] as PermissionEmployee[],
@@ -286,9 +299,13 @@ export function CorrectionsClient({
           : Promise.resolve({ employees: [] as PermissionEmployee[] }),
       ]);
 
+      if (requestId !== loadId.current) return;
       const activeFunctions = fnBody.functions.filter((fn) => fn.active);
       setFunctions(activeFunctions);
       setNotes(notesBody.notes);
+      setHasMoreNotes(notesBody.has_more);
+      setLoadedPage(page);
+      setLoadedStatus(statusFilter);
       setEmployees(permsBody.employees);
       setFunctionId((current) => {
         if (current || !initialFunctionRef) return current;
@@ -299,17 +316,22 @@ export function CorrectionsClient({
       });
       setError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'failed to load corrections');
+      if (requestId === loadId.current) {
+        setError(err instanceof Error ? err.message : 'failed to load corrections');
+      }
     } finally {
-      setLoading(false);
+      if (requestId === loadId.current) setLoading(false);
     }
-  }, [initialFunctionRef, isAdmin]);
+  }, [initialFunctionRef, isAdmin, page, statusFilter]);
 
   useEffect(() => {
     async function load() {
       await loadAll();
     }
     void load();
+    return () => {
+      loadId.current += 1;
+    };
   }, [loadAll]);
 
   async function handleSubmit(event: React.FormEvent) {
@@ -415,10 +437,8 @@ export function CorrectionsClient({
     }
   }
 
-  const visibleNotes = useMemo(() => {
-    if (statusFilter === 'all') return notes;
-    return notes.filter((n) => n.status === statusFilter);
-  }, [notes, statusFilter]);
+  const loadingPage = loadedPage !== page || loadedStatus !== statusFilter;
+  const navigationDisabled = loadingPage || submitting || busyNoteId !== null;
 
   const filteredEmployees = useMemo(() => {
     const q = employeeQuery.trim().toLowerCase();
@@ -582,7 +602,11 @@ export function CorrectionsClient({
                   key={tab}
                   size="sm"
                   variant={statusFilter === tab ? 'default' : 'outline'}
-                  onClick={() => setStatusFilter(tab)}
+                  disabled={navigationDisabled}
+                  onClick={() => {
+                    setStatusFilter(tab);
+                    setPage(1);
+                  }}
                 >
                   {tab === 'all' ? 'All' : tab.charAt(0).toUpperCase() + tab.slice(1)}
                 </Button>
@@ -592,10 +616,12 @@ export function CorrectionsClient({
         </CardHeader>
         <CardContent className="space-y-3">
           {actionError && <p className="text-sm text-red-700">{actionError}</p>}
-          {visibleNotes.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No corrections submitted yet.</p>
+          {loadingPage ? (
+            <p role="status" className="text-sm text-muted-foreground">Loading corrections…</p>
+          ) : notes.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No corrections on this page.</p>
           ) : (
-            visibleNotes.map((note) => (
+            notes.map((note) => (
               <NoteRow
                 key={note.id}
                 note={note}
@@ -606,6 +632,27 @@ export function CorrectionsClient({
                 onRetriage={(id) => void handleRetriage(id)}
               />
             ))
+          )}
+          {(page > 1 || hasMoreNotes) && (
+            <nav aria-label="Correction pages" className="flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={navigationDisabled || page === 1}
+                onClick={() => setPage(page - 1)}
+              >
+                Previous
+              </Button>
+              <span className="text-sm">Page {page}</span>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={navigationDisabled || !hasMoreNotes}
+                onClick={() => setPage(page + 1)}
+              >
+                Next
+              </Button>
+            </nav>
           )}
         </CardContent>
       </Card>

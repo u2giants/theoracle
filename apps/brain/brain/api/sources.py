@@ -18,6 +18,8 @@ import io
 import logging
 import mimetypes
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
 from typing import Annotated, Any
@@ -25,6 +27,7 @@ from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from psycopg import Connection
 from pydantic import BaseModel
 from starlette.datastructures import UploadFile
 
@@ -32,7 +35,7 @@ from brain import storage as storage_mod
 from brain import versions as versions_mod
 from brain.api.deps import User, admin_or_service, current_user, require_admin
 from brain.config import get_settings
-from brain.db import enqueue_job, get_pool, lock_entity_writes
+from brain.db import enqueue_job, get_pool, insert_job, lock_entity_writes
 from brain.intake.retract import retract_or_delete_source_data
 from brain.read.cleanup import drop_orphaned, touched_entities
 from brain.read.dates import (
@@ -167,20 +170,8 @@ def _parse_effective_date(raw: str | None) -> date | None:
         ) from exc
 
 
-def _find_by_sha256(sha: str) -> str | None:
-    """Return the id of the source already holding ``sha``, if any."""
-    pool = get_pool()
-    with pool.connection() as conn:
-        row = conn.execute(
-            "SELECT id::text FROM cmap.source WHERE sha256 = %s",
-            (sha,),
-        ).fetchone()
-    if row is None:
-        return None
-    return row[0]
-
-
 def _insert_source(
+    conn: Connection,
     *,
     source_id: str,
     kind: str,
@@ -197,30 +188,27 @@ def _insert_source(
     authority_tier: str = DEFAULT_AUTHORITY_TIER,
 ) -> dict[str, Any]:
     """Insert one ``cmap.source`` row and queue its ``read_source`` job."""
-    pool = get_pool()
-    with pool.connection() as conn:
-        row = conn.execute(
-            f"INSERT INTO cmap.source ({_SOURCE_COLUMNS}) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now(), 'queued', NULL, %s, %s) "
-            "RETURNING " + _SOURCE_COLUMNS,
-            (
-                source_id,
-                kind,
-                title,
-                original_filename,
-                storage_path,
-                sha,
-                data_len,
-                department_hint,
-                effective_date,
-                date_origin,
-                uploaded_by,
-                source_role,
-                authority_tier,
-            ),
-        ).fetchone()
-        conn.commit()
-    enqueue_job("read_source", {"source_id": source_id})
+    row = conn.execute(
+        f"INSERT INTO cmap.source ({_SOURCE_COLUMNS}) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now(), 'queued', NULL, %s, %s) "
+        "RETURNING " + _SOURCE_COLUMNS,
+        (
+            source_id,
+            kind,
+            title,
+            original_filename,
+            storage_path,
+            sha,
+            data_len,
+            department_hint,
+            effective_date,
+            date_origin,
+            uploaded_by,
+            source_role,
+            authority_tier,
+        ),
+    ).fetchone()
+    insert_job(conn, "read_source", {"source_id": source_id})
     return _row_to_dict(row)
 
 
@@ -277,11 +265,48 @@ def ingest_bytes(
     source_role: str = DEFAULT_SOURCE_ROLE,
     authority_tier: str = DEFAULT_AUTHORITY_TIER,
 ) -> dict[str, Any]:
-    """Store ``data`` as a new source, or report the duplicate sha.
+    """Store data and run title-based supersession detection for new sources."""
+    with get_pool().connection() as conn:
+        with ingest_source_transaction(
+            conn,
+            kind=kind,
+            title=title,
+            original_filename=original_filename,
+            data=data,
+            department_hint=department_hint,
+            effective_date=effective_date,
+            date_origin=date_origin,
+            uploaded_by=uploaded_by,
+            source_role=source_role,
+            authority_tier=authority_tier,
+        ) as row:
+            pass
+    if not row["duplicate"]:
+        applied_date = effective_date or date.fromisoformat(row["effective_date"])
+        row["versions"] = _detect_versions(row["id"], title, applied_date)
+    return row
 
-    ``date_origin`` names where ``effective_date`` came from (D1). A missing
-    date is only legal with the ``upload_time`` floor, which is stamped here
-    so no source is ever created undated.
+
+@contextmanager
+def ingest_source_transaction(
+    conn: Connection,
+    *,
+    kind: str,
+    title: str,
+    original_filename: str,
+    data: bytes,
+    department_hint: str | None,
+    effective_date: date | None,
+    date_origin: str,
+    uploaded_by: str | None,
+    source_role: str = DEFAULT_SOURCE_ROLE,
+    authority_tier: str = DEFAULT_AUTHORITY_TIER,
+) -> Iterator[dict[str, Any]]:
+    """Commit ingestion and the caller's related writes together.
+
+    Yield the source before committing so callers can attach related records.
+    If a related write fails, the connection owner rolls back and the uploaded
+    object is removed.
     """
     validated_role = validate_source_role(source_role)
     validated_tier = validate_authority_tier(authority_tier)
@@ -292,9 +317,13 @@ def ingest_bytes(
             raise ValueError(f"date_origin {date_origin!r} needs an effective_date")
         effective_date = upload_floor()
     sha = hashlib.sha256(data).hexdigest()
-    existing = _find_by_sha256(sha)
+    existing = conn.execute(
+        "SELECT id::text FROM cmap.source WHERE sha256 = %s FOR KEY SHARE", (sha,)
+    ).fetchone()
     if existing is not None:
-        return {"id": existing, "duplicate": True}
+        yield {"id": existing[0], "duplicate": True}
+        conn.commit()
+        return
     source_id = str(uuid4())
     key = f"cmap/{source_id}/{_safe_name(original_filename)}"
     content_type = (
@@ -304,6 +333,7 @@ def ingest_bytes(
     store.upload(key, data, content_type)
     try:
         row = _insert_source(
+            conn,
             source_id=source_id,
             kind=kind,
             title=title,
@@ -318,12 +348,12 @@ def ingest_bytes(
             source_role=validated_role,
             authority_tier=validated_tier,
         )
+        row["duplicate"] = False
+        yield row
+        conn.commit()
     except Exception:
         store.delete(key)
         raise
-    row["duplicate"] = False
-    row["versions"] = _detect_versions(source_id, title, effective_date)
-    return row
 
 
 def _detect_versions(

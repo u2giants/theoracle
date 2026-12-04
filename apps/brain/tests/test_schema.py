@@ -96,6 +96,29 @@ def test_migrate_runs_twice_without_error() -> None:
     run_migrate()
 
 
+def test_correction_roster_seeds_only_when_permission_is_added(db) -> None:
+    from brain.migrate import SQL_DIR
+
+    employee_id = "00000000-0000-4000-8000-000000000779"
+    db.execute(
+        "INSERT INTO public.employees (id, email) VALUES (%s, 'ikereki@popcre.com')",
+        (employee_id,),
+    )
+    db.execute("ALTER TABLE cmap.employee_flags DROP COLUMN can_correct")
+    sql = (SQL_DIR / "042_employee_corrections.sql").read_text()
+    db.execute(sql)
+    assert db.execute(
+        "SELECT can_correct FROM cmap.employee_flags WHERE employee_id = %s", (employee_id,)
+    ).fetchone() == (True,)
+
+    db.execute("UPDATE cmap.employee_flags SET can_correct = false")
+    db.execute(sql)
+    assert db.execute(
+        "SELECT can_correct FROM cmap.employee_flags WHERE employee_id = %s", (employee_id,)
+    ).fetchone() == (False,)
+    db.rollback()
+
+
 def test_migrate_replays_cleanly_with_widened_constraint_rows() -> None:
     """Re-running ``migrate`` must not narrow CHECK constraints broadened in later files."""
     run_migrate()

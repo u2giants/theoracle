@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from typing import Any
 from uuid import uuid4
 
@@ -159,21 +161,48 @@ def test_admin_grants_access_reviewer_submits_and_sees_only_own_notes(
     )
 
 
+def test_admin_can_page_to_older_open_notes(
+    client: TestClient, db: Any, admin_headers: dict[str, str]
+) -> None:
+    db.execute(
+        "INSERT INTO cmap.correction_note "
+        "(employee_id, what_is_wrong, correction_text, created_at) "
+        "SELECT %s, 'Old claim', 'Verified correction', now() - n * interval '1 day' "
+        "FROM generate_series(1, 501) n",
+        (EMPLOYEE_ID,),
+    )
+    db.commit()
+
+    first = client.get("/corrections/notes?status=open&page=1", headers=admin_headers).json()
+    last = client.get("/corrections/notes?status=open&page=2", headers=admin_headers).json()
+    assert len(first["notes"]) == 500 and first["has_more"] is True
+    assert len(last["notes"]) == 1 and last["has_more"] is False
+    assert last["notes"][0]["created_at"] < first["notes"][-1]["created_at"]
+
+
 def test_admin_apply_creates_full_text_source_and_dismiss_marks_dismissed(
     client: TestClient,
     db: Any,
     admin_headers: dict[str, str],
     user_headers: dict[str, str],
+    storage: Any,
 ) -> None:
     client.put(
         f"/corrections/permissions/{EMPLOYEE_ID}",
         headers=admin_headers,
         json={"can_correct": True},
     )
+    function_id = str(uuid4())
+    db.execute(
+        "INSERT INTO cmap.function (id, key, name) VALUES (%s, 'design', 'Design')",
+        (function_id,),
+    )
+    db.commit()
     n_apply = client.post(
         "/corrections/notes",
         headers=user_headers,
         json={
+            "function_id": function_id,
             "what_is_wrong": "Sample cutoff wrong",
             "correction_text": "PPS approval always precedes factory bulk run.",
         },
@@ -187,32 +216,65 @@ def test_admin_apply_creates_full_text_source_and_dismiss_marks_dismissed(
         },
     ).json()["note"]
 
-    applied = client.post(
-        f"/corrections/notes/{n_apply['id']}/apply",
-        headers=admin_headers,
-        json={"review_note": "Verified with Licensing"},
-    )
-    assert applied.status_code == 200
-    body = applied.json()
+    db.execute("UPDATE cmap.function SET name = 'Product Design' WHERE id = %s", (function_id,))
+    db.commit()
+    apply_path = f"/corrections/notes/{n_apply['id']}/apply"
+    ready = Barrier(2, timeout=5)
+
+    def apply():
+        ready.wait()
+        return client.post(
+            apply_path,
+            headers=admin_headers,
+            json={"review_note": "Verified with Licensing"},
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first, second = list(executor.map(lambda _: apply(), range(2)))
+    assert first.status_code == second.status_code == 200
+    assert first.json() == second.json()
+    body = first.json()
     source_id = body["source_id"]
     assert source_id
     assert body["note"]["status"] == "applied"
     assert body["note"]["review_note"] == "Verified with Licensing"
 
     src_row = db.execute(
-        "SELECT kind, ingest_tier, map_eligible, title FROM cmap.source WHERE id = %s::uuid",
+        "SELECT kind, ingest_tier, map_eligible, title, storage_path, department_hint "
+        "FROM cmap.source WHERE id = %s::uuid",
         (source_id,),
     ).fetchone()
     assert src_row[0] == "text"
     assert src_row[1] == "full"
     assert src_row[2] is True
-    assert "Sample cutoff wrong" in src_row[3]
+    assert "PPS approval always precedes factory bulk run." in src_row[3]
+    assert "Sample cutoff wrong" not in src_row[3]
+    assert src_row[5] == "design"
+    doc = storage.download(src_row[4]).decode()
+    assert "PPS approval always precedes factory bulk run." in doc
+    assert "Sample cutoff wrong" not in doc
+    assert db.execute(
+        "SELECT function_id::text, origin FROM cmap.source_function WHERE source_id = %s",
+        (source_id,),
+    ).fetchone() == (function_id, "admin")
 
     job_row = db.execute(
         "SELECT kind, state FROM cmap.job WHERE payload->>'source_id' = %s",
         (source_id,),
     ).fetchone()
     assert job_row == ("read_source", "queued")
+
+    assert db.execute("SELECT count(*) FROM cmap.source").fetchone() == (1,)
+    assert client.post(
+        f"/corrections/notes/{n_apply['id']}/dismiss", headers=admin_headers
+    ).status_code == 409
+
+    db.execute("DELETE FROM cmap.source WHERE id = %s", (source_id,))
+    db.commit()
+    reapplied = client.post(apply_path, headers=admin_headers)
+    assert reapplied.status_code == 200
+    assert reapplied.json()["source_id"] != source_id
+    assert reapplied.json()["note"]["status"] == "applied"
 
     dismissed = client.post(
         f"/corrections/notes/{n_dismiss['id']}/dismiss",
@@ -222,6 +284,9 @@ def test_admin_apply_creates_full_text_source_and_dismiss_marks_dismissed(
     assert dismissed.status_code == 200
     assert dismissed.json()["note"]["status"] == "dismissed"
     assert dismissed.json()["note"]["source_id"] is None
+    assert client.post(
+        f"/corrections/notes/{n_dismiss['id']}/apply", headers=admin_headers
+    ).status_code == 409
 
 
 def test_correction_note_queues_ai_triage_and_supports_practice_apply(
