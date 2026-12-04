@@ -243,7 +243,8 @@ def test_gate_pending_threads_model_routing(
         "title": "QA check",
         "items": [{"author_ref": "employee@popcre.com", "body_text": "QA sign-off is required."}],
     }
-    monkeypatch.setattr(gate, "_load_gate_candidates", lambda *_a, **_kw: [candidate])
+    load_candidates = Mock(return_value=[candidate])
+    monkeypatch.setattr(gate, "_load_gate_candidates", load_candidates)
     payload = {
         "category": "knowledge",
         "confidence": 0.95,
@@ -268,7 +269,7 @@ def test_gate_pending_threads_model_routing(
     monkeypatch.setattr(decisions, "_RETRY_BACKOFF_SECONDS", 0)
 
     conn = Mock()
-    stats = gate.gate_pending_threads(conn, settings)
+    stats = gate.gate_pending_threads(conn, settings, recheck_prompt=True)
 
     sync.assert_not_called()
     if decision_status is None:
@@ -288,7 +289,20 @@ def test_gate_pending_threads_model_routing(
         assert stats["errors"] == 0
         assert stats["judged"] == 1
         assert conn.execute.call_count == 1
-        assert conn.execute.call_args.args[1][5] == expected_model
+        written = conn.execute.call_args.args[1]
+        assert written[5] == expected_model
+        assert written[3] == load_candidates.call_args.kwargs["prompt_hash"]
+        assert load_candidates.call_args.kwargs["recheck_prompt"] is True
+        if decision_status is None:
+            assert written[3] == gate.gate_prompt_hash()
+        else:
+            assert written[3] != gate.gate_prompt_hash()
+            load_candidates.return_value = []
+            gate.gate_pending_threads(conn, settings, recheck_prompt=True)
+            assert load_candidates.call_args.kwargs["prompt_hash"] == written[3]
+            monkeypatch.setitem(gate.GATE_DECISION_CRITERIA, "knowledge", "Updated criteria.")
+            gate.gate_pending_threads(conn, settings, recheck_prompt=True)
+            assert load_candidates.call_args.kwargs["prompt_hash"] != written[3]
 
 
 def test_gate_pending_threads_batch_and_db_persistence(

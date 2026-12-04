@@ -486,7 +486,19 @@ def gate_pending_threads(
     Batch failures get a synchronous chat retry. A failed Decisions request
     or synchronous chat call leaves the thread ``pending`` for a later run.
     """
-    prompt_hash = gate_prompt_hash()
+    # See PR #897 for the #768 bake-off behind intake_gate seat precedence.
+    seat_model = stage_model(settings, "intake_gate")
+    dec_model = (
+        decision_model(settings)
+        if not seat_model and decisions_available(settings)
+        else None
+    )
+    use_decisions = dec_model is not None or is_decision_model(seat_model, settings)
+    if use_decisions:
+        questions_json = json.dumps(_gate_decision_questions(), sort_keys=True)
+        prompt_hash = hashlib.sha256(questions_json.encode("utf-8")).hexdigest()
+    else:
+        prompt_hash = gate_prompt_hash()
     candidates = _load_gate_candidates(
         conn,
         origin=origin,
@@ -509,14 +521,6 @@ def gate_pending_threads(
     if not candidates:
         return stats
 
-    # See PR #897 for the #768 bake-off behind intake_gate seat precedence.
-    seat_model = stage_model(settings, "intake_gate")
-    dec_model = (
-        decision_model(settings)
-        if not seat_model and decisions_available(settings)
-        else None
-    )
-    use_decisions = dec_model is not None or is_decision_model(seat_model, settings)
     effective_model = seat_model or dec_model
     if not effective_model:
         raise RuntimeError(
