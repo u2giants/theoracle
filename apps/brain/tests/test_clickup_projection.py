@@ -325,3 +325,78 @@ def test_snapshot_publishes_only_complete_ordered_transitions(
         "cases": 30,
         "median_hours": 1.0,
     }
+
+
+def test_sku_attachment_requires_active_dated_evidence(
+    client, admin_headers, db, monkeypatch
+):
+    from brain.extract.events import add_object_link
+    from brain.intake import clickup_projection
+    from brain.intake.retract import retract_or_delete_source_data
+
+    monkeypatch.setattr(get_settings(), "clickup_api_token", None)
+    monkeypatch.setattr(clickup_projection, "_catalog_cache", None)
+    task = "verified-product-task"
+    quote = f"{task} is the task for SKU-EXAMPLE."
+    sources = []
+    for digest in ("demo-product-evidence-a", "demo-product-evidence-b"):
+        source = db.execute(
+            "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes) "
+            "VALUES ('text', 'Evidence', 'test/evidence', %s, 1) RETURNING id::text",
+            (digest,),
+        ).fetchone()[0]
+        chunk = db.execute(
+            "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+            "VALUES (%s, 0, '{}', %s, 10) RETURNING id::text",
+            (source, quote),
+        ).fetchone()[0]
+        assert add_object_link(
+            db,
+            scope=SCOPE,
+            from_type="task",
+            from_key=task,
+            from_raw=task,
+            to_type="sku",
+            to_key="SKU-EXAMPLE",
+            to_raw="SKU-EXAMPLE",
+            qualifier="verified_product",
+            source_row_key="verified-1",
+            source_id=source,
+            chunk_id=chunk,
+            quote=quote,
+            valid_from=BASE + timedelta(minutes=10),
+        )
+        sources.append(source)
+    insert_events(
+        db,
+        activity_events(
+            task,
+            [
+                item("created", 0),
+                item("status", 20, "waiting", "working"),
+            ],
+        ),
+    )
+    db.commit()
+    client.post(
+        "/intake/clickup/process-capture",
+        headers=admin_headers,
+        json={"tasks": [{"task_id": task, "complete": True, "context": context()}]},
+    )
+    result = client.post(
+        "/intake/clickup/process-project", headers=admin_headers, json={}
+    )
+    assert result.status_code == 200
+
+    def attached():
+        return db.execute(
+            "SELECT e.activity FROM cmap.process_event_object eo "
+            "JOIN cmap.process_event e ON e.id = eo.event_id "
+            "WHERE eo.qualifier = 'product'"
+        ).fetchall()
+
+    assert attached() == [("Stage: Active",)]
+    retract_or_delete_source_data(db, [sources[0]])
+    assert attached() == [("Stage: Active",)]
+    retract_or_delete_source_data(db, [sources[1]])
+    assert attached() == []

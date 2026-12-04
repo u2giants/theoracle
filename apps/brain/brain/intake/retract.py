@@ -36,6 +36,32 @@ _LATER_INVALIDATIONS: tuple[tuple[str, str], ...] = (
         "UPDATE cmap.process_object_link SET retracted_at = now() "
         "WHERE source_id = ANY(%(ids)s::uuid[]) AND retracted_at IS NULL",
     ),
+    (
+        "cmap.process_event_object",
+        """
+        DELETE FROM cmap.process_event_object product USING cmap.process_event e
+        WHERE product.event_id = e.id AND product.qualifier = 'product'
+          AND e.origin = 'clickup' AND e.attributes ? 'projection'
+          AND EXISTS (
+            SELECT 1 FROM cmap.process_event_object task
+            JOIN cmap.process_object_link l
+              ON (l.from_scope, l.from_type, l.from_key) = (task.scope_key, task.object_type, task.object_key)
+            WHERE task.event_id = e.id AND task.qualifier = 'subject'
+              AND (l.to_scope, l.to_type, l.to_key) = (product.scope_key, product.object_type, product.object_key)
+              AND l.source_id = ANY(%(ids)s::uuid[])
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM cmap.process_event_object task
+            JOIN cmap.process_object_link l
+              ON (l.from_scope, l.from_type, l.from_key) = (task.scope_key, task.object_type, task.object_key)
+            JOIN cmap.source s ON s.id = l.source_id AND s.retracted_at IS NULL
+            WHERE task.event_id = e.id AND task.qualifier = 'subject'
+              AND (l.to_scope, l.to_type, l.to_key) = (product.scope_key, product.object_type, product.object_key)
+              AND l.retracted_at IS NULL AND l.valid_from <= e.occurred_at
+              AND (l.valid_to IS NULL OR l.valid_to > e.occurred_at)
+          )
+        """,
+    ),
     # Coverage is recomputed from the events that survive (Step 2.3); a case
     # with none left leaves the ledger.
     (
@@ -109,7 +135,7 @@ def retract_or_delete_source_data(
     if not ids:
         return []
     have_projection = _exists(conn, "cmap.clickup_process_capture")
-    if hard_delete:
+    if hard_delete or have_projection:
         lock_intake_source_changes(conn)
     if hard_delete and have_projection:
         # A hard-deleted ClickUp thread also forgets its activity projection.
