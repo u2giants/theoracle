@@ -55,6 +55,9 @@ def _native_request(body: dict[str, Any]) -> dict[str, Any]:
         ),
         "messages": messages,
     }
+    if body.get("response_format"):
+        schema = body["response_format"]["json_schema"]["schema"]
+        params["output_config"] = {"format": {"type": "json_schema", "schema": schema}}
     if system_parts:
         params["system"] = "\n\n".join(system_parts)
     stop = body.get("stop")

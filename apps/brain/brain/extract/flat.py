@@ -17,7 +17,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
 import threading
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -37,7 +36,7 @@ from brain.extract.structured import (
     map_tabular_source,
     parse_clickup_header,
 )
-from brain.llm import post_chat_with_rescue
+from brain.llm import parse_json_reply, post_chat_with_rescue
 from brain.read.cleanup import drop_orphaned
 from brain.read.state import clear_chunk_failure, record_chunk_failure, with_retries
 from brain.seats import stage_model
@@ -251,14 +250,10 @@ def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
 
 
 def parse_model_json(content: str) -> dict[str, Any]:
-    """Parse a model's JSON object, tolerating a surrounding code fence."""
-    text = content.strip()
-    fenced = re.fullmatch(r"```[a-zA-Z]*\n(.*?)\n?```", text, re.DOTALL)
-    if fenced:
-        text = fenced.group(1).strip()
+    """Parse the extraction object, including replies wrapped in prose or fences."""
     try:
-        value = json.loads(text)
-    except json.JSONDecodeError as exc:
+        value = parse_json_reply(content)
+    except ValueError as exc:
         raise FlatError("model response is not valid JSON") from exc
     if not isinstance(value, dict):
         raise FlatError("model response is not a JSON object")
