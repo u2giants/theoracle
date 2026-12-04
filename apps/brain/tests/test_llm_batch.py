@@ -773,6 +773,15 @@ def test_handle_relations_coalesces_queued_message_jobs_into_three_batch_rounds(
 
 def test_long_wait_allows_24h_deadline_only_when_opted_in() -> None:
     """Owner ruling 2026-12-03: only long_wait callers may wait past 30 minutes."""
+    with pytest.raises(BatchError, match="OPENAI_API_KEY is not set"):
+        llm_batch.submit_and_wait_batch(
+            "m",
+            [],
+            settings=Settings(brain_openai_api_key="", openai_api_key=""),
+            parse=lambda t: t,
+            long_wait=True,
+            poll_deadline_seconds=llm_batch.LONG_WAIT_POLL_DEADLINE_SECONDS,
+        )
     with pytest.raises(ValueError):
         llm_batch.submit_and_wait_batch(
             "m",
