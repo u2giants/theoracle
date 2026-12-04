@@ -50,6 +50,7 @@ from brain.extract.structured import deterministic_relation_ids_sql
 from brain.interview.conversation import awaits_reply, source_chain_ended
 from brain.llm import post_chat_with_rescue
 from brain.llm_batch import (
+    LONG_WAIT_POLL_DEADLINE_SECONDS,
     BatchError,
     BatchItem,
     is_openai_batch_model,
@@ -1193,9 +1194,7 @@ def _sanitize_message_payload(
     clean_rels: list[dict[str, Any]] = []
     for rel in raw_rels:
         item = dict(rel)
-        item["quote"] = _clean_message_quote(
-            window_pairs, str(item.get("quote") or "")
-        )
+        item["quote"] = _clean_message_quote(window_pairs, str(item.get("quote") or ""))
         rtype = str(item.get("type") or "").strip()
         if rtype == "MENTIONS" or rtype not in REL_TYPES:
             item["type"] = "APPLIES_TO"
@@ -1293,9 +1292,7 @@ def _process_window(
         )
         payload = _call_with_retries(prompt, chunk_id, counters)
         covered = (chunk_id,)
-    relations, new_mentions, drops = validate_response(
-        window_pairs, by_key, payload
-    )
+    relations, new_mentions, drops = validate_response(window_pairs, by_key, payload)
     for reason, amount in drops.items():
         counters.drop(reason, amount)
     return ChunkResult(
@@ -1327,7 +1324,9 @@ def _run_message_batch(
     claimed: _IdentityIndex | dict[str, _IdentityIndex],
     *,
     drops_by_chunk: dict[str, dict[str, int]] | None = None,
-) -> tuple[list[tuple[str, list[WindowEntry]]], int, int, int, FrontierCapReached | None]:
+) -> tuple[
+    list[tuple[str, list[WindowEntry]]], int, int, int, FrontierCapReached | None
+]:
     """Run 3-round OpenAI native batch across ``pending`` message windows (#607 step 2.4).
 
     Returns ``(remaining_for_sync, written, failed, relation_count, cap_error)``.
@@ -1351,7 +1350,10 @@ def _run_message_batch(
     if not active_ids:
         return [], 0, 0, 0, cap_error
 
-    prep: dict[str, tuple[str, list[KnownMention], list[tuple[str, str]], dict[str, KnownMention]]] = {}
+    prep: dict[
+        str,
+        tuple[str, list[KnownMention], list[tuple[str, str]], dict[str, KnownMention]],
+    ] = {}
     prep_prior: dict[str, str] = {}
     for cid in active_ids:
         win = window_map[cid]
@@ -1370,7 +1372,9 @@ def _run_message_batch(
         p1_items = [
             BatchItem(
                 custom_id=cid,
-                prompt=build_message_prompt(prep[cid][0], prep[cid][1], "", prep_prior[cid]),
+                prompt=build_message_prompt(
+                    prep[cid][0], prep[cid][1], "", prep_prior[cid]
+                ),
                 max_output_tokens=TRUNCATION_RETRY_MAX_TOKENS,
             )
             for cid in active_ids
@@ -1381,7 +1385,7 @@ def _run_message_batch(
                 p1_items,
                 settings=settings,
                 parse=parse_relations_json,
-                salvage_with_flex=True,
+                **MESSAGE_BATCH_WAIT,
             )
             counters.bump("batch_rounds")
         except BatchError as exc:
@@ -1401,7 +1405,9 @@ def _run_message_batch(
                 continue
             try:
                 p1_payloads[cid] = _call_with_retries(
-                    build_message_prompt(prep[cid][0], prep[cid][1], "", prep_prior[cid]),
+                    build_message_prompt(
+                        prep[cid][0], prep[cid][1], "", prep_prior[cid]
+                    ),
                     cid,
                     counters,
                 )
@@ -1429,7 +1435,9 @@ def _run_message_batch(
             p2_items = [
                 BatchItem(
                     custom_id=cid,
-                    prompt=build_message_audit_prompt(prep[cid][0], "", p1_payloads[cid]),
+                    prompt=build_message_audit_prompt(
+                        prep[cid][0], "", p1_payloads[cid]
+                    ),
                     max_output_tokens=TRUNCATION_RETRY_MAX_TOKENS,
                 )
                 for cid in p2_ids
@@ -1440,7 +1448,7 @@ def _run_message_batch(
                     p2_items,
                     settings=settings,
                     parse=parse_relations_json,
-                    salvage_with_flex=True,
+                    **MESSAGE_BATCH_WAIT,
                 )
                 counters.bump("batch_rounds")
                 for cid in p2_ids:
@@ -1532,7 +1540,7 @@ def _run_message_batch(
                     p3_items,
                     settings=settings,
                     parse=parse_relations_json,
-                    salvage_with_flex=True,
+                    **MESSAGE_BATCH_WAIT,
                 )
                 counters.bump("batch_rounds")
                 for item in p3_items:
@@ -1614,9 +1622,7 @@ def _run_message_batch(
                 new_mentions=nms,
                 covered_chunk_ids=tuple(c for c, _t, _m in window_map[cid]),
             )
-            target_claimed = (
-                claimed[cid] if isinstance(claimed, dict) else claimed
-            )
+            target_claimed = claimed[cid] if isinstance(claimed, dict) else claimed
             try:
                 with_retries(
                     lambda r=result: _embed_new_mentions(r, counters),
@@ -1638,9 +1644,19 @@ def _run_message_batch(
 
 
 MAX_COALESCED_MESSAGE_JOBS = 100
+# Owner ruling 2026-12-03 7:20 PM EST (#768): email/Teams relations keep the
+# batch discount and may wait up to OpenAI's 24-hour window, with no
+# cancel-and-fall-back to one-at-a-time flex calls.
+MESSAGE_BATCH_WAIT: dict[str, Any] = {
+    "poll_deadline_seconds": LONG_WAIT_POLL_DEADLINE_SECONDS,
+    "long_wait": True,
+    "salvage_with_flex": False,
+}
 
 
-def _claim_sibling_message_jobs(limit: int = MAX_COALESCED_MESSAGE_JOBS) -> list[tuple[Any, str]]:
+def _claim_sibling_message_jobs(
+    limit: int = MAX_COALESCED_MESSAGE_JOBS,
+) -> list[tuple[Any, str]]:
     """Atomically claim queued message-source ``relations`` jobs to batch together."""
     if limit <= 0:
         return []
