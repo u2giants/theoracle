@@ -470,6 +470,7 @@ def run_clickup_paths(settings: Settings) -> dict[str, Any]:
     from brain.intake import clickup_path
 
     inferred = history = 0
+    history_unavailable = None
     with get_pool(settings).connection() as conn:
         rows = conn.execute(
             "SELECT raw FROM cmap.intake_item WHERE origin = 'clickup' "
@@ -484,18 +485,27 @@ def run_clickup_paths(settings: Settings) -> dict[str, Any]:
                 ids.append(str(raw["id"]))
         conn.commit()
         if settings.clickup_api_token:
-            with httpx.Client(
-                headers={"Authorization": settings.clickup_api_token}, timeout=60
-            ) as c:
-                history = clickup_path.insert_events(
-                    conn, clickup_path.fetch_history(c, ids)
-                )
-            conn.commit()
+            try:
+                with (
+                    conn.transaction(),
+                    httpx.Client(
+                        headers={"Authorization": settings.clickup_api_token},
+                        timeout=60,
+                    ) as c,
+                ):
+                    history = clickup_path.insert_events(
+                        conn, clickup_path.fetch_history(c, ids)
+                    )
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in (403, 404):
+                    raise
+                history_unavailable = exc.response.status_code
     return {
         "mode": "clickup_paths",
         "tasks": len(rows),
         "inferred": inferred,
         "history": history,
+        "history_unavailable": history_unavailable,
     }
 
 

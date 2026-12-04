@@ -18,6 +18,7 @@ import json
 from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import uuid4
 
 import httpx
 import psycopg
@@ -82,7 +83,7 @@ def signature_ok(secret: str, body: bytes, signature: str | None) -> bool:
     if not signature:
         return False
     want = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(want, signature)
+    return hmac.compare_digest(want.encode(), signature.encode())
 
 
 def webhook_events(payload: dict) -> Iterator[dict]:
@@ -92,8 +93,10 @@ def webhook_events(payload: dict) -> Iterator[dict]:
         return
     items = payload.get("history_items") or []
     if not items:
+        # Without a history item ID, ClickUp gives us no stable identity for
+        # distinguishing identical task events from retries.
         yield {
-            "event_key": f"webhook:{payload.get('webhook_id')}:{task_id}:{payload.get('event')}",
+            "event_key": f"webhook:delivery:{uuid4()}",
             "task_id": task_id,
             "kind": "webhook",
             "field": str(payload.get("event") or "unknown"),
@@ -144,7 +147,12 @@ def register_webhooks(
         conn.execute(
             "INSERT INTO cmap.clickup_webhook (webhook_id, team_id, secret, endpoint) "
             "VALUES (%s, %s, %s, %s) ON CONFLICT (webhook_id) DO NOTHING",
-            (str(body.get("id") or hook.get("id")), tid, hook.get("secret"), endpoint),
+            (
+                str(body.get("id") or hook.get("id")),
+                tid,
+                body.get("secret") or hook.get("secret"),
+                endpoint,
+            ),
         )
         conn.commit()
         created += 1
@@ -241,8 +249,15 @@ def inferred_events(task: dict) -> Iterator[dict]:
         {"creator": creator.get("id")},
     )
     for cf in task.get("custom_fields") or []:
-        if cf.get("type") == "date" and cf.get("value"):
-            yield from ev(f"date:{cf.get('name')}", cf.get("name"), ms(cf.get("value")))
+        if cf.get("type") != "date":
+            continue
+        name = cf.get("name")
+        value = cf.get("value")
+        if isinstance(value, dict):
+            for bound in ("start", "end"):
+                yield from ev(f"date:{name}:{bound}", name, ms(value.get(bound)))
+        else:
+            yield from ev(f"date:{name}", name, ms(value))
     yield from ev("done", None, ms(task.get("date_done")))
     yield from ev("closed", None, ms(task.get("date_closed")))
     status = (task.get("status") or {}).get("status")
