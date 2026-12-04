@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock, Mock
+
+import pytest
 
 from brain import worker
 from brain.db import INTERVIEW_LANE, MAIN_LANE
@@ -363,3 +367,41 @@ def test_readers_take_relations_and_fresh_intake(db: Any) -> None:
     assert worker.claim_next_job(MAIN_LANE, kinds=worker.READER_KINDS) is None
     other = worker.claim_next_job(MAIN_LANE, kinds=worker.RELATIONS_KINDS)
     assert other is not None and other["kind"] == "relations"
+
+
+@pytest.mark.parametrize("relations_workers", [0, 4])
+def test_main_worker_reserves_relations_for_dedicated_workers(
+    monkeypatch: pytest.MonkeyPatch, relations_workers: int
+) -> None:
+    stop = threading.Event()
+    pool = MagicMock()
+    conn = pool.connection.return_value.__enter__.return_value
+    cursor = conn.cursor.return_value.__enter__.return_value
+    cursor.fetchone.return_value = None
+    boot_time = Mock()
+
+    def run_one_iteration() -> bool:
+        stop.set()
+        return False
+
+    monkeypatch.setattr(worker, "get_pool", lambda: pool)
+    monkeypatch.setattr(
+        worker,
+        "get_settings",
+        lambda: SimpleNamespace(brain_relations_workers=relations_workers),
+    )
+    monkeypatch.setattr(worker, "is_draining", run_one_iteration)
+    monkeypatch.setattr(worker, "boot_time", boot_time)
+    monkeypatch.setattr(worker, "SCHEDULE_CHECK_SECONDS", float("inf"))
+
+    worker.run_worker(stop, MAIN_LANE)
+
+    boot_time.assert_called_once_with()
+    cursor.execute.assert_called_once()
+    sql, params = cursor.execute.call_args.args
+    if relations_workers:
+        assert "AND NOT (kind = ANY(%s))" in sql
+        assert params == (MAIN_LANE, ["relations"], list(worker.PRIORITY_KINDS))
+    else:
+        assert "AND NOT (kind = ANY(%s))" not in sql
+        assert params == (MAIN_LANE, list(worker.PRIORITY_KINDS))
