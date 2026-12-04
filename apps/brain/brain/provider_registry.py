@@ -25,7 +25,9 @@ OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 _ENDPOINT_TAG_CACHE_SECONDS = 600.0
 _ENDPOINT_TIMEOUT_SECONDS = 5.0
 _SLUG = re.compile(r"[a-z0-9._-]+(?:/(?:[a-z0-9._-]+|\*))?")
-_STATUSES = frozenset({"allow", "block", "prefer"})
+# "validated" replaces "prefer" (popcre/shared-db#7499); both mean try first.
+_STATUSES = frozenset({"allow", "block", "prefer", "validated"})
+_TRY_FIRST = frozenset({"prefer", "validated"})
 _TIP_KEYS = frozenset({"image_as_base64", "no_strict_schema"})
 _ENDPOINT_LOCK = threading.Lock()
 _ENDPOINT_CACHE: dict[str, tuple[float, list[str]]] = {}
@@ -115,7 +117,7 @@ def resolve_directive(
         ]
         if not eligible:
             continue
-        if row["status"] == "prefer":
+        if row["status"] in _TRY_FIRST:
             preferred.update(dict.fromkeys(eligible))
         request_tips = row.get("request_tips")
         if not isinstance(request_tips, dict):
