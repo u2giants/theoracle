@@ -784,7 +784,8 @@ def _disagreement_rows(
     rows = conn.execute(
         "SELECT ct.id::text, ct.kind, ct.summary, "
         "ra.quote, ra.description, ra.rel_type, ra.stance, sa.title, sa.effective_date, "
-        "rb.quote, rb.description, rb.rel_type, rb.stance, sb.title, sb.effective_date "
+        "rb.quote, rb.description, rb.rel_type, rb.stance, sb.title, sb.effective_date, "
+        "sa.id::text, sb.id::text "
         "FROM cmap.contradiction ct "
         "JOIN cmap.relation ra ON ra.id = ct.relation_a "
         "JOIN cmap.relation rb ON rb.id = ct.relation_b "
@@ -806,6 +807,7 @@ def _disagreement_rows(
         {
             "id": row[0],
             "kind": str(row[1]),
+            "source_ids": [row[15], row[16]],
             "summary": str(row[2]),
             "relation_a": {
                 "quote": str(row[3]),
@@ -828,13 +830,23 @@ def _disagreement_rows(
     ]
 
 
-def disagreement_lines(conn: Any, entity_ids: Any | None = None) -> list[str]:
-    """``sources disagree: ...`` lines for the open conflicts in scope."""
+def disagreement_evidence(conn: Any, entity_ids: Any | None = None) -> list[dict[str, Any]]:
+    """Open conflict summaries paired with both contributing sources."""
     return [
-        f"sources disagree: {item['summary']} "
-        f"({item['relation_a']['source_title']} vs {item['relation_b']['source_title']})"
+        {
+            "text": (
+                f"sources disagree: {item['summary']} "
+                f"({item['relation_a']['source_title']} vs {item['relation_b']['source_title']})"
+            ),
+            "source_ids": item["source_ids"],
+        }
         for item in _disagreement_rows(conn, entity_ids)[:MAX_DISAGREEMENTS]
     ]
+
+
+def disagreement_lines(conn: Any, entity_ids: Any | None = None) -> list[str]:
+    """``sources disagree: ...`` lines for the open conflicts in scope."""
+    return [item["text"] for item in disagreement_evidence(conn, entity_ids)]
 
 
 def list_rows(conn: Any) -> list[dict[str, Any]]:

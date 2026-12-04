@@ -70,7 +70,7 @@ from brain.answer.lenses import apply_prior, default_lens_trace, lens_block, len
 from brain.authority import load_active_rules, rules_for
 from brain.config import Settings, get_settings
 from brain.constitution import framing_block
-from brain.contradictions import disagreement_lines
+from brain.contradictions import disagreement_evidence, disagreement_lines
 from brain.corrections import (
     apply_edge_edit,
     entity_key,
@@ -2692,6 +2692,13 @@ def _global_answer(
         {"text": str(point.get("text") or ""), "source_ids": list(point["source_ids"])}
         for point in points
     ]
+    report_entity_ids = _valid_report_entity_ids(reports)
+    with get_pool().connection() as conn:
+        conflicts = disagreement_evidence(conn, report_entity_ids)
+    conflict_lines = [
+        f"- {item['text']} (sources: {', '.join(item['source_ids'])})"
+        for item in conflicts
+    ]
     ceiling = settings.brain_answer_context_tokens
     rendered, context_tokens, kept = _assemble_context(
         [
@@ -2704,6 +2711,11 @@ def _global_answer(
                 "points",
                 point_items,
                 lambda items: ("MAPPED POINTS:\n" + "\n".join(items)) if items else "",
+            ),
+            (
+                "disagreements",
+                conflict_lines,
+                lambda items: ("SOURCES DISAGREE:\n" + "\n".join(items)) if items else "",
             ),
         ],
         ceiling,
@@ -2719,14 +2731,8 @@ def _global_answer(
         for index, item in enumerate(point_evidence)
         if index in points_kept and item is not None
     ]
+    evidence.extend(conflicts[index] for index in kept[2])
     context = "\n\n".join(text for text in rendered.values() if text)
-    report_entity_ids = _valid_report_entity_ids(reports)
-    with get_pool().connection() as conn:
-        disagreements = disagreement_lines(conn, report_entity_ids)
-    if disagreements:
-        context += "\n\nSOURCES DISAGREE:\n" + "\n".join(
-            f"- {line}" for line in disagreements
-        )
     template = GLOBAL_PROMPT_PATH.read_text(encoding="utf-8")
     prompt = (
         (lens_block(_LENS.get()) + template)
