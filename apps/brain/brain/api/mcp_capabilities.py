@@ -252,14 +252,21 @@ def get_function_overview(args: dict[str, Any]) -> dict[str, Any]:
         summary = _split_report_md(str(report[0] or ""))[1] if report else ""
         refs: list[tuple[str, Any, str]] = []
         findings = []
-        for finding in (report[1] if report else None) or []:
-            if not isinstance(finding, dict) or len(findings) >= limit:
+        candidates = [f for f in (report[1] or []) if isinstance(f, dict)] if report else []
+        live_sources = _sources(conn, {
+            str(sid) for f in candidates for sid in (f.get("source_ids") or [])
+        })
+        for finding in candidates:
+            source_ids = [str(sid) for sid in finding.get("source_ids") or [] if str(sid) in live_sources]
+            if not source_ids:
                 continue
             findings.append(
                 {"text": untrusted(finding.get("text")), "stance": finding.get("stance")}
             )
-            for sid in finding.get("source_ids") or []:
-                refs.append((str(sid), finding.get("text"), "current"))
+            for sid in source_ids:
+                refs.append((sid, finding.get("text"), "current"))
+            if len(findings) >= limit:
+                break
         flows = conn.execute(
             "SELECT id::text, title, lifecycle_state FROM cmap.process_flow "
             "WHERE function_id = %s AND lifecycle_state IN ('active', 'provisional') "
@@ -542,6 +549,9 @@ def list_open_contradictions(args: dict[str, Any]) -> dict[str, Any]:
             "JOIN cmap.chunk ca ON ca.id = ra.chunk_id "
             "JOIN cmap.chunk cb ON cb.id = rb.chunk_id "
             "WHERE ct.status = 'open' AND ct.kind NOT IN ('same', 'refinement') "
+            "AND ra.retracted_at IS NULL AND rb.retracted_at IS NULL "
+            f"AND ca.source_id IN (SELECT s.id FROM cmap.source s WHERE {LIVE_SOURCE_SQL}) "
+            f"AND cb.source_id IN (SELECT s.id FROM cmap.source s WHERE {LIVE_SOURCE_SQL}) "
             "ORDER BY ct.detected_at DESC NULLS LAST LIMIT %s",
             (limit,),
         ).fetchall()

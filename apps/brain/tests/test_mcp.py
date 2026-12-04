@@ -233,7 +233,7 @@ def seed_synthetic_map(db: Any) -> dict[str, str]:
         (INJECTION,),
     )
     sources = []
-    for tag in ("a", "b", "gone"):
+    for tag in ("a", "b", "gone", "old"):
         sid = _one(
             db,
             "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, effective_date) "
@@ -248,6 +248,19 @@ def seed_synthetic_map(db: Any) -> dict[str, str]:
         )
         sources.append((sid, cid))
     db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (sources[2][0],))
+    db.execute(
+        "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, decided_at) "
+        "VALUES (%s, %s, 'admin', now())", (sources[0][0], sources[3][0]),
+    )
+    db.execute(
+        "INSERT INTO cmap.community (level, function_id, report_md, findings, entity_ids, graph_version) "
+        "VALUES (1, %s, %s, %s, '{}', 1)",
+        (fid, f"# Synthetic Ops\n\n{INJECTION}", Json([
+            {"text": "Retracted", "source_ids": [sources[2][0]]},
+            {"text": "Superseded", "source_ids": [sources[3][0]]},
+            {"text": INJECTION, "source_ids": [sources[2][0], sources[0][0]]},
+        ])),
+    )
     ents = {}
     for name, etype in (("Widget Desk", "Role"), ("Sample Approval", "Process")):
         ents[name] = _one(
@@ -269,7 +282,7 @@ def seed_synthetic_map(db: Any) -> dict[str, str]:
             (cid, name, name, INJECTION, eid),
         )
     rels = []
-    for _sid, cid in sources:
+    for _sid, cid in [*sources, sources[0]]:
         rels.append(
             _one(
                 db,
@@ -279,6 +292,7 @@ def seed_synthetic_map(db: Any) -> dict[str, str]:
                 (cid, mentions["Widget Desk"], mentions["Sample Approval"], INJECTION, INJECTION),
             )
         )
+    db.execute("UPDATE cmap.relation SET retracted_at = now() WHERE id = %s", (rels[4],))
     flow = _one(
         db,
         "INSERT INTO cmap.process_flow (process_entity_id, function_id, title, trigger, outcome) "
@@ -306,11 +320,17 @@ def seed_synthetic_map(db: Any) -> dict[str, str]:
         "evidence_source_ids) VALUES ('Widget', 'widget', %s, 'canonical', ARRAY[%s]::uuid[])",
         (INJECTION, sources[0][0]),
     )
-    db.execute(
-        "INSERT INTO cmap.contradiction (relation_a, relation_b, kind, summary) VALUES "
-        "(%s, %s, 'true_contradiction', %s), (%s, %s, 'true_contradiction', %s)",
-        (rels[0], rels[1], INJECTION, rels[0], rels[2], INJECTION),
-    )
+    for a, b, summary, day in (
+        (0, 1, INJECTION, "2026-01-01"),
+        (0, 2, "Retracted source", "2026-01-02"),
+        (3, 1, "Superseded source", "2026-01-03"),
+        (4, 1, "Retracted relation", "2026-01-04"),
+    ):
+        db.execute(
+            "INSERT INTO cmap.contradiction (relation_a, relation_b, kind, summary, detected_at) "
+            "VALUES (%s, %s, 'true_contradiction', %s, %s)",
+            (rels[a], rels[b], summary, day),
+        )
     # Capability #10: one event quoting the live chunk, cited by a qualified
     # snapshot's rule outcome.
     live_sid, live_cid = sources[0]
@@ -482,8 +502,14 @@ def test_invoke_tool_every_capability_returns_provenance(
     decisions = invoke(client, headers, "search_decisions_and_precedents", {})
     rows = decisions["result"]["structuredContent"]["decisions"]
     assert [d["title"]["untrusted_source_text"] for d in rows] == ["Synthetic exception"]
-    found = invoke(client, headers, "list_open_contradictions", {})["result"]["structuredContent"]
-    assert len(found["contradictions"]) == 1
+    found = invoke(client, headers, "list_open_contradictions", {"limit": 1})
+    contradictions = found["result"]["structuredContent"]["contradictions"]
+    assert [c["summary"]["untrusted_source_text"] for c in contradictions] == [INJECTION]
+    overview = invoke(client, headers, "get_function_overview", {"function": ids["function"], "limit": 1})
+    report = overview["result"]["structuredContent"]
+    assert report["summary"] == {"untrusted_source_text": INJECTION}
+    assert [f["text"]["untrusted_source_text"] for f in report["findings"]] == [INJECTION]
+    assert [p["source_id"] for p in report["provenance"]] == [ids["live"]]
 
 
 def test_quote_fields_are_wrapped_as_untrusted_data(
