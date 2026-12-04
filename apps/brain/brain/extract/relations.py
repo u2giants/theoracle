@@ -1643,7 +1643,7 @@ def _run_message_batch(
     return [], written, failed, relation_count, cap_error
 
 
-MAX_COALESCED_MESSAGE_JOBS = 100
+MAX_COALESCED_MESSAGE_JOBS = 400
 # Owner ruling 2026-12-03 7:20 PM EST (#768): email/Teams relations keep the
 # batch discount and may wait up to OpenAI's 24-hour window, with no
 # cancel-and-fall-back to one-at-a-time flex calls.

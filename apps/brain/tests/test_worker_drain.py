@@ -360,6 +360,6 @@ def test_readers_take_relations_and_fresh_intake(db: Any) -> None:
     db.commit()
     fresh = worker.claim_next_job(MAIN_LANE, kinds=worker.FRESH_READER_KINDS)
     assert fresh is not None and fresh["kind"] == "intake_ingest"
-    other = worker.claim_next_job(MAIN_LANE, kinds=worker.READER_KINDS)
-    assert other is not None and other["kind"] == "relations"
     assert worker.claim_next_job(MAIN_LANE, kinds=worker.READER_KINDS) is None
+    other = worker.claim_next_job(MAIN_LANE, kinds=worker.RELATIONS_KINDS)
+    assert other is not None and other["kind"] == "relations"
