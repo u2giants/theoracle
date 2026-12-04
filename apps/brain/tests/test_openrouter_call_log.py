@@ -321,3 +321,47 @@ def test_log_openrouter_call_tolerates_none_and_missing_status(caplog) -> None:
         ("none-resp", None, "openrouter"),
         ("no-status", None, "straitly"),
     ]
+
+
+_FRESH_RULES = [
+    {
+        "model_id": "m/embed", "provider_slug": "blocked/x", "status": "block",
+        "task_scope": "text",
+    },
+]
+
+
+def test_embed_logs_the_routing_it_sent(monkeypatch, caplog) -> None:
+    """popcre/shared-db#7499: the embed log carries the provider object that was sent."""
+    sent: list[dict] = []
+    body = {"provider": "OpenAI", "data": [{"index": 0, "embedding": [0.1]}]}
+
+    def post(*a, **k):
+        sent.append(k["json"])
+        return httpx.Response(200, json=body)
+
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _s: _FRESH_RULES)
+    monkeypatch.setattr(provider_registry, "endpoint_tags", lambda _m: [])
+    monkeypatch.setattr(embed_mod.httpx, "post", post)
+    monkeypatch.setattr(embed_mod, "stage_model", lambda s, stage: "m/embed")
+    caplog.set_level(logging.INFO, logger="brain.llm")
+    embed_mod._post_embeddings_once(["a"], _settings())
+    assert sent[0]["provider"] == {"ignore": ["blocked/x"], "sort": "price"}
+    (line,) = _lines(caplog)
+    assert line["provider.ignore"] == ["blocked/x"]
+    assert line["provider.sort"] == "price"
+    assert line["provider.order"] == []
+
+
+def test_embed_failure_log_carries_routing(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _s: _FRESH_RULES)
+    monkeypatch.setattr(provider_registry, "endpoint_tags", lambda _m: [])
+    monkeypatch.setattr(
+        embed_mod.httpx, "post", lambda *a, **k: httpx.Response(503, text="busy")
+    )
+    monkeypatch.setattr(embed_mod, "stage_model", lambda s, stage: "m/embed")
+    caplog.set_level(logging.INFO, logger="brain.llm")
+    with pytest.raises(embed_mod.EmbedError):
+        embed_mod._post_embeddings_once(["a"], _settings())
+    (line,) = _lines(caplog)
+    assert line["provider.sort"] == "price" and line["provider.ignore"] == ["blocked/x"]

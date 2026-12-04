@@ -273,3 +273,60 @@ def test_answer_compress_passages_passthrough_and_meeting_summary_flat_seat(
     summary = sweep_mod.summarize("Jessica: QA signs off on pre-production samples.", settings)
     assert summary == "Licensing and QA aligned on sample sign-off rules for Q3."
     assert seen_payloads[0]["model"] == "z-ai/glm-5.3-flash"
+
+
+def test_post_decision_applies_shared_provider_rules(monkeypatch, caplog) -> None:
+    """popcre/shared-db#7499: Decisions calls follow the shared provider rule."""
+    import logging
+
+    from brain import provider_registry
+
+    rules = [
+        {"model_id": "liquid/d1.3-ultra", "provider_slug": "blocked/x", "status": "block",
+         "task_scope": "*"},
+        {"model_id": "liquid/d1.3-ultra", "provider_slug": "liquid", "status": "validated",
+         "task_scope": "text", "price_prompt": 1e-8, "price_completion": 0,
+         "price_checked_at": "2999-01-01T00:00:00Z"},
+    ]
+    seen_scopes: list[Any] = []
+    real_apply = provider_registry.apply_to_payload
+
+    def apply(payload, scopes):
+        seen_scopes.append(tuple(scopes))
+        return real_apply(payload, scopes)
+
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _s: rules)
+    monkeypatch.setattr(provider_registry, "endpoint_tags", lambda _m: [])
+    monkeypatch.setattr(dec_mod, "apply_to_payload", apply)
+    sent: list[dict[str, Any]] = []
+
+    def post(url, **kwargs):
+        sent.append(kwargs["json"])
+        return _make_response(200, {"provider": "Liquid", "answers": {"q": {"answer": "a"}}})
+
+    monkeypatch.setattr(dec_mod.httpx, "post", post)
+    caplog.set_level(logging.INFO, logger="brain.llm")
+    settings = Settings(openrouter_api_key="or-key", brain_decision_model="liquid/d1.3-ultra")
+    dec_mod.post_decision("state", {"q": {}}, settings=settings, label="flat classify")
+    # A far-future snapshot is not "older than eight hours", so validated order applies.
+    assert seen_scopes == [("text",)]
+    assert sent[0]["provider"]["ignore"] == ["blocked/x"]
+    assert sent[0]["provider"]["order"] == ["liquid"]
+    assert sent[0]["provider"]["allow_fallbacks"] is True
+    logged = [r.getMessage() for r in caplog.records if r.getMessage().startswith("openrouter-call ")]
+    assert len(logged) == 1
+    assert '"host": "Liquid"' in logged[0]
+    assert '"provider.order": ["liquid"]' in logged[0]
+    assert '"provider.ignore": ["blocked/x"]' in logged[0]
+
+
+def test_post_decision_cold_start_raises_caller_error(monkeypatch) -> None:
+    from brain import provider_registry
+
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _s: None)
+    monkeypatch.setattr(
+        dec_mod.httpx, "post", lambda *a, **k: pytest.fail("network call was sent")
+    )
+    settings = Settings(openrouter_api_key="or-key", brain_decision_model="liquid/d1.3-ultra")
+    with pytest.raises(ValueError, match="temporarily unavailable"):
+        dec_mod.post_decision("state", {}, settings=settings, error_cls=ValueError)

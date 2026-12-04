@@ -70,10 +70,13 @@ def _post_embeddings_once(
     model = stage_model(settings, "embed")
     if model is None:
         raise EmbedError("BRAIN_EMBED_MODEL is not set")
+    payload = _embeddings_payload(texts, settings, model)
+    # Log the routing actually sent (popcre/shared-db#7499).
+    provider_options = payload.get("provider")
     started = time.monotonic()
     request_url = f"{OPENROUTER_BASE_URL}/embeddings"
     try:
-        response = _embeddings_request(texts, settings, model)
+        response = _embeddings_request(payload, settings)
     except httpx.HTTPError as exc:
         log_openrouter_call(
             model=model,
@@ -83,6 +86,7 @@ def _post_embeddings_once(
             base_url=OPENROUTER_BASE_URL,
             request_url=request_url,
             task_scopes=("text",),
+            provider_options=provider_options,
         )
         raise
     if response.status_code != 200:
@@ -95,6 +99,7 @@ def _post_embeddings_once(
             base_url=OPENROUTER_BASE_URL,
             request_url=request_url,
             task_scopes=("text",),
+            provider_options=provider_options,
         )
         raise EmbedError(
             f"embeddings call failed: {response.status_code} {response.text[:200]}"
@@ -111,6 +116,7 @@ def _post_embeddings_once(
             base_url=OPENROUTER_BASE_URL,
             request_url=request_url,
             task_scopes=("text",),
+            provider_options=provider_options,
         )
         raise
     try:
@@ -128,6 +134,7 @@ def _post_embeddings_once(
             base_url=OPENROUTER_BASE_URL,
             request_url=request_url,
             task_scopes=("text",),
+            provider_options=provider_options,
         )
         raise
     log_openrouter_call(
@@ -140,15 +147,14 @@ def _post_embeddings_once(
         base_url=OPENROUTER_BASE_URL,
         request_url=request_url,
         task_scopes=("text",),
+        provider_options=provider_options,
     )
     return parsed
 
 
-def _embeddings_request(
-    texts: list[str], settings: Settings, model: str
-) -> httpx.Response:
-    """POST one embeddings request to OpenRouter."""
-    payload = apply_to_payload(
+def _embeddings_payload(texts: list[str], settings: Settings, model: str) -> dict[str, Any]:
+    """Embeddings request body with the shared provider rules applied."""
+    return apply_to_payload(
         {
             "model": model,
             "input": texts,
@@ -158,6 +164,10 @@ def _embeddings_request(
         },
         ("text",),
     )
+
+
+def _embeddings_request(payload: dict[str, Any], settings: Settings) -> httpx.Response:
+    """POST one embeddings request to OpenRouter."""
     return httpx.post(
         f"{OPENROUTER_BASE_URL}/embeddings",
         headers={"Authorization": f"Bearer {settings.openrouter_api_key}"},
