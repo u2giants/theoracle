@@ -6,6 +6,7 @@ import json
 from contextlib import ExitStack
 from copy import deepcopy
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -233,6 +234,18 @@ def test_glm_subscription_wait_is_bounded(monkeypatch: pytest.MonkeyPatch) -> No
             reservations.callback(slots.release)
         with pytest.raises(llm.httpx.PoolTimeout):
             llm._post_glm_subscription("unused", headers={}, body={}, timeout=5)
+
+
+def test_glm_subscription_wait_respects_caller_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(llm, "_GLM_SLOT_WAIT_SECONDS", 45.0)
+    slots = Mock()
+    slots.acquire.return_value = False
+    monkeypatch.setattr(llm, "_GLM_SUBSCRIPTION_SLOTS", slots)
+
+    with pytest.raises(llm.httpx.PoolTimeout):
+        llm._post_glm_subscription("unused", headers={}, body={}, timeout=8.0)
+
+    slots.acquire.assert_called_once_with(timeout=8.0)
 
 
 def test_glm_without_subscription_key_uses_cheapest_openrouter(

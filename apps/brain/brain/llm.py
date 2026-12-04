@@ -617,7 +617,8 @@ def _post_glm_subscription(
     url: str, *, headers: dict[str, str], body: dict[str, Any], timeout: float
 ) -> httpx.Response:
     """Keep concurrent readers from overwhelming the subscription endpoint."""
-    if not _GLM_SUBSCRIPTION_SLOTS.acquire(timeout=_GLM_SLOT_WAIT_SECONDS):
+    slot_wait = min(_GLM_SLOT_WAIT_SECONDS, max(0.0, timeout))
+    if not _GLM_SUBSCRIPTION_SLOTS.acquire(timeout=slot_wait):
         raise httpx.PoolTimeout("Timed out waiting for a Z.ai subscription slot")
     try:
         response = httpx.post(url, headers=headers, json=body, timeout=timeout)
