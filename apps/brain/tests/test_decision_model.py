@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from brain import decisions as dec_mod
+from brain import llm, provider_registry
 from brain.answer import answer as answer_mod
 from brain.config import Settings, get_settings
 from brain.intake import gate as gate_mod
@@ -27,6 +28,12 @@ def _brain_env() -> None:
 @pytest.fixture(autouse=True)
 def _clean_cmap() -> None:
     """Nothing here truncates tables."""
+
+
+@pytest.fixture(autouse=True)
+def _empty_provider_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _s: [])
+    monkeypatch.setattr(llm, "report_observation", lambda **kwargs: None)
 
 
 def _make_response(status_code: int, payload: Any) -> httpx.Response:
@@ -279,8 +286,6 @@ def test_post_decision_applies_shared_provider_rules(monkeypatch, caplog) -> Non
     """popcre/shared-db#7499: Decisions calls follow the shared provider rule."""
     import logging
 
-    from brain import provider_registry
-
     rules = [
         {"model_id": "liquid/d1.3-ultra", "provider_slug": "blocked/x", "status": "block",
          "task_scope": "*"},
@@ -321,8 +326,6 @@ def test_post_decision_applies_shared_provider_rules(monkeypatch, caplog) -> Non
 
 
 def test_post_decision_cold_start_raises_caller_error(monkeypatch) -> None:
-    from brain import provider_registry
-
     monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _s: None)
     monkeypatch.setattr(
         dec_mod.httpx, "post", lambda *a, **k: pytest.fail("network call was sent")
