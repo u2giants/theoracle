@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -82,6 +83,7 @@ def test_mcp_initialize_and_protocol(client: Any, mcp_env: dict[str, str]) -> No
         mcp_mod.INVALID_REQUEST
     )
     assert client.get("/mcp", headers=mcp_env).status_code == 405
+    assert client.delete("/mcp", headers=mcp_env).status_code == 405
     batch = client.post(
         "/mcp",
         json=[
@@ -91,6 +93,33 @@ def test_mcp_initialize_and_protocol(client: Any, mcp_env: dict[str, str]) -> No
         headers=mcp_env,
     ).json()
     assert batch == [{"jsonrpc": "2.0", "id": 1, "result": {}}]
+
+
+def test_mcp_batch_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    messages = [{"jsonrpc": "2.0", "id": i, "method": "ping"} for i in range(51)]
+    batch = mcp_mod._dispatch_body(messages[:50])
+    assert batch.status_code == 200
+    assert [reply["id"] for reply in json.loads(batch.body)] == list(range(50))
+
+    def unexpected_dispatch(message: Any) -> None:
+        pytest.fail("oversized batch was partially processed")
+
+    monkeypatch.setattr(mcp_mod, "_dispatch", unexpected_dispatch)
+    oversized = mcp_mod._dispatch_body(messages)
+    assert oversized.status_code == 400
+    assert json.loads(oversized.body)["error"]["code"] == mcp_mod.INVALID_REQUEST
+
+
+def test_mcp_invalid_limit_does_not_charge(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected_usage(*args: Any) -> None:
+        pytest.fail("invalid search counted as a call")
+
+    monkeypatch.setattr(mcp_mod, "_record_usage", unexpected_usage)
+    reply = mcp_mod._dispatch({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "tool_search", "arguments": {"query": "process", "limit": "many"}},
+    })
+    assert reply["error"]["code"] == mcp_mod.INVALID_PARAMS
 
 
 def test_mcp_tools_list_exact_five_readonly(client: Any, mcp_env: dict[str, str]) -> None:
@@ -146,12 +175,14 @@ def test_mcp_daily_call_and_spend_ceiling_blocks_answer_tool_only(
     assert "spend ceiling" in blocked["error"]["message"]
     assert "result" in call(client, mcp_env, "invoke_tool", {"name": "zz_test_lookup"})
 
-    # Call ceiling: reset spend, push calls to the limit.
-    db.execute("UPDATE cmap.mcp_usage SET estimated_usd = 0, calls = 8")
+    # Call eight succeeds. The rejected ninth call consumes no quota.
+    db.execute("UPDATE cmap.mcp_usage SET estimated_usd = 0, calls = 7")
     db.commit()
+    assert "result" in call(client, mcp_env, "invoke_tool", {"name": "zz_test_answer"})
     blocked = call(client, mcp_env, "invoke_tool", {"name": "zz_test_answer"})
     assert blocked["error"]["code"] == mcp_mod.CEILING_HIT
     assert "call ceiling" in blocked["error"]["message"]
+    assert mcp_mod.usage_today()["calls"] == 8
     assert "result" in call(client, mcp_env, "invoke_tool", {"name": "zz_test_lookup"})
     assert "result" in call(client, mcp_env, "health")
 
@@ -490,6 +521,7 @@ def test_invoke_tool_bad_arguments_and_bounds(client: Any, synthetic: dict[str, 
         client, headers, "invoke_tool", {"name": "list_business_functions", "arguments": [1]}
     )
     assert bad_args["error"]["code"] == mcp_mod.INVALID_PARAMS
+    assert mcp_mod.usage_today()["calls"] == 0
     # A search term is a plain parameter, never SQL.
     safe = invoke(client, headers, "search_decisions_and_precedents", {"query": "%' OR 1=1 --"})
     assert safe["result"]["structuredContent"]["decisions"] == []
