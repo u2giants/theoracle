@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from typing import Any
 from unittest.mock import MagicMock
@@ -253,7 +254,8 @@ def test_offline_fail_open(on: Any, caplog: pytest.LogCaptureFixture) -> None:
     conn.execute.side_effect = RuntimeError("lookup failed")
     candidates = [_cand("candidate", 1.0)]
     assert lm.apply_learning_tiebreaker("artwork log", candidates, conn) is candidates
-    assert caplog.records[-1].exc_info
+    assert ("brain.learnings", logging.ERROR, "usage learning skipped") in caplog.record_tuples
+    assert "RuntimeError: lookup failed" in caplog.text
 
 
 def test_curation_requires_sources_and_counts_only_backed_evidence(
