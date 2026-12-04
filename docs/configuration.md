@@ -23,6 +23,8 @@ domain expansion are observable, not represented as complete knowledge. No secre
 
 Oracle 2 and the old workers were removed in #398 (2026-11-04); variables used only by the deleted code were removed from this list.
 
+`NEXT_PUBLIC_POP_ADMIN_URL` optionally overrides `https://admin.designflow.app` for the embedded admin pages. A base path is supported. Query strings and fragments are ignored with a warning. Automatic sign-in requires HTTPS or a localhost loopback URL.
+
 | Variable | Purpose | Source | Required (dev) | Required (prod) | Notes |
 |---|---|---|---|---|---|
 | `DATABASE_URL` | Supabase Postgres — **Transaction pooler** (port 6543, IPv4) — used by Drizzle for application queries from Vercel Functions | Supabase → Project Settings → Database → Connection string → **Transaction pooler** (toggle "Use IPv4 connection (Shared Pooler)" ON) | yes | yes | When using Drizzle through a transaction pooler, prepared statements must be off. The client in `packages/db/src/client.ts` handles this. |

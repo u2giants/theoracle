@@ -9,7 +9,7 @@
     "start": "next start",
     "lint": "eslint . --max-warnings 0",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test lib/teams-quote.test.ts"
+    "test": "node --experimental-strip-types --test lib/teams-quote.test.ts tests/pop-admin-config.test.ts"
   },
   "dependencies": {
     "@oracle/auth": "workspace:*",
