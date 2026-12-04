@@ -260,8 +260,9 @@ def test_routine_approval_sender_and_system_authors_are_not_deciders(
     assert dec.decider_allowed(cand, speaker="Manager Alpha", portal_template=False)
 
 
+@pytest.mark.parametrize("confirmed_at", [None, "2026-06-01T00:00:00+00:00"])
 def test_snapshot_excludes_post_decision_state_and_marks_unknown(
-    models, db, monkeypatch
+    models, db, monkeypatch, confirmed_at
 ) -> None:
     fn = db.execute(
         "INSERT INTO cmap.function (key, name) VALUES ('fn-test', 'Test Function') "
@@ -278,8 +279,8 @@ def test_snapshot_excludes_post_decision_state_and_marks_unknown(
     _chunk(db, p2, "Policy v2: late samples allowed with manager sign-off.")
     db.execute(
         "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, decided_at) "
-        "VALUES (%s, %s, 'admin', '2026-06-01')",
-        (p2, p1),
+        "VALUES (%s, %s, %s, %s)",
+        (p2, p1, "auto_similarity" if confirmed_at is None else "admin", confirmed_at),
     )
     thread = f"thread-snap-{uuid.uuid4()}"
     sid = _source(db, thread, origin="teams_chat", external_ref=thread)
@@ -456,14 +457,33 @@ def test_reverted_decision_excluded_unless_history(models, flag_on, db) -> None:
     from brain.answer.answer import _select_decisions
 
     sid = _source(db, "doc-revert")
-    _record(db, sid, _chunk(db, sid, EXCEPTION_TEXT), state="reverted")
-    assert _select_decisions(_vec(), None, False) == ([], [])
-    lines, _rows = _select_decisions(_vec(), None, True)
-    assert lines and lines[0].startswith("[REVERTED PRECEDENT")
+    cid = _chunk(db, sid, EXCEPTION_TEXT)
+    subject = _person(db, "Shared subject")
+    active = _record(db, sid, cid, subject_id=subject)
+    history_ids = {
+        _record(
+            db,
+            sid,
+            cid,
+            title=state,
+            state=state,
+            subject_id=subject,
+            decided_at="2026-02-01T00:00:00+00:00",
+        )
+        for state in ("reverted", "superseded")
+    }
+    _, rows = _select_decisions(_vec(), None, False)
+    assert [row["id"] for row in rows] == [active]
+    lines, rows = _select_decisions(_vec(), None, True)
+    assert len(rows) == 3 and {row["id"] for row in rows} == history_ids | {active}
+    assert any(line.startswith("[REVERTED PRECEDENT") for line in lines)
+    assert any(line.startswith("[SUPERSEDED PRECEDENT") for line in lines)
+    assert all("RELATED PRECEDENT" not in line for line in lines)
 
 
+@pytest.mark.parametrize("assigned", [True, False])
 def test_related_precedents_share_subject_or_function_and_are_not_later(
-    models, flag_on, db
+    models, flag_on, db, assigned
 ) -> None:
     from brain.answer.answer import _select_decisions
 
@@ -476,15 +496,23 @@ def test_related_precedents_share_subject_or_function_and_are_not_later(
     db.commit()
     sid = _source(db, "doc-rel")
     cid = _chunk(db, sid, EXCEPTION_TEXT)
+    subject = _person(db, "Shared subject")
     # The selected record (close vector), plus candidates with far vectors.
-    _record(db, sid, cid, title="Main", function_id=fn)
+    _record(
+        db,
+        sid,
+        cid,
+        title="Main",
+        function_id=fn if assigned else None,
+        subject_id=subject,
+    )
     _record(
         db,
         sid,
         cid,
         title="Earlier",
         decided_at="2026-02-01T00:00:00+00:00",
-        function_id=fn,
+        subject_id=subject,
         vector=-0.001,
     )
     _record(
@@ -493,9 +521,10 @@ def test_related_precedents_share_subject_or_function_and_are_not_later(
         cid,
         title="Later",
         decided_at="2026-05-01T00:00:00+00:00",
-        function_id=fn,
+        subject_id=subject,
         vector=-0.001,
     )
+    _record(db, sid, cid, title="Unattributed", vector=-0.001)
     _record(
         db,
         sid,
@@ -503,7 +532,6 @@ def test_related_precedents_share_subject_or_function_and_are_not_later(
         title="Unrelated",
         decided_at="2026-01-01T00:00:00+00:00",
         function_id=other_fn,
-        vector=-0.001,
     )
     _record(
         db,
@@ -512,21 +540,33 @@ def test_related_precedents_share_subject_or_function_and_are_not_later(
         title="SameDay",
         decided_at="2026-03-10T00:00:00+00:00",
         precision="date_only",
-        function_id=fn,
+        function_id=fn if assigned else None,
+        subject_id=None if assigned else subject,
         vector=-0.001,
     )
     lines, _rows = _select_decisions(_vec(), [fn], False)
     text = "\n".join(lines)
     assert "Main:" in text
-    assert "[RELATED PRECEDENT — EXCEPTION] Earlier:" in text
-    assert "[RELATED PRECEDENT — same day — EXCEPTION] SameDay:" in text
-    assert "Later:" not in text and "Unrelated:" not in text
+    assert "[RELATED PRECEDENT — EXCEPTION — 2026-02-01] Earlier:" in text
+    assert "[RELATED PRECEDENT — same day — EXCEPTION — 2026-03-10] SameDay:" in text
+    assert all(
+        f"{title}:" not in text for title in ("Later", "Unrelated", "Unattributed")
+    )
     # Newest first: the same-day record comes before the February one.
     assert text.index("SameDay:") < text.index("Earlier:")
 
 
+@pytest.mark.parametrize(
+    ("confirmed_at", "stale"),
+    [
+        (None, False),
+        ("2026-02-01T00:00:00+00:00", False),
+        ("2026-03-10T10:00:00+00:00", False),
+        ("2026-04-01T00:00:00+00:00", True),
+    ],
+)
 def test_policy_stale_flag_when_policy_source_superseded(
-    models, db, client, user_headers
+    models, db, client, user_headers, confirmed_at, stale
 ) -> None:
     from brain.api.decisions import stale_precedent_count
 
@@ -539,14 +579,14 @@ def test_policy_stale_flag_when_policy_source_superseded(
     p2 = _source(db, "pol-new", source_role="ideal_policy")
     db.execute(
         "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, "
-        "decided_at) VALUES (%s, %s, 'admin', now())",
-        (p2, p1),
+        "decided_at) VALUES (%s, %s, %s, %s)",
+        (p2, p1, "auto_similarity" if confirmed_at is None else "admin", confirmed_at),
     )
     db.commit()
     body = client.get("/decisions", headers=user_headers).json()
     assert body["decisions"][0]["id"] == rid
-    assert body["decisions"][0]["policy_stale"] is True
-    assert body["stale_precedents"] == 1 == stale_precedent_count(db)
+    assert body["decisions"][0]["policy_stale"] is stale
+    assert body["stale_precedents"] == int(stale) == stale_precedent_count(db)
 
 
 def test_decision_lifecycle_patch_supersedes(models, db, client, admin_headers) -> None:

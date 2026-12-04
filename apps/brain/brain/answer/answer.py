@@ -1758,12 +1758,14 @@ DECISION_LIMIT = 6
 RELATED_PRECEDENT_LIMIT = 3
 
 
-def _decision_tag(row: dict[str, Any]) -> str:
+def _decision_tag(row: dict[str, Any], *, related: bool = False) -> str:
     """``[ACTIVE PRECEDENT — EXCEPTION — 2026-03-10]`` style tag for one record."""
     when = row.get("decided_at")
     day = when.date().isoformat() if when is not None else "date unknown"
     state = str(row.get("lifecycle_state") or "active")
     label = "ACTIVE PRECEDENT" if state == "active" else f"{state.upper()} PRECEDENT"
+    if related:
+        label = "RELATED PRECEDENT" + (" — same day" if row["same_day"] else "")
     return f"[{label} — {str(row['kind']).upper()} — {day}]"
 
 
@@ -1847,8 +1849,8 @@ def _select_decisions(
     """Decision precedents for the answer's ``decisions`` tier (#768 Step 4.2).
 
     Active (or, for a history question, also superseded/reverted) records
-    above ``SIMILARITY_FLOOR`` in the routed functions, each followed by up
-    to 3 related earlier precedents. Returns ``(lines, cited_rows)``.
+    above ``SIMILARITY_FLOOR`` in the routed functions or without a function,
+    each followed by up to 3 related earlier precedents. Returns ``(lines, cited_rows)``.
     Contributes nothing while ``BRAIN_DECISIONS_IN_ANSWERS_ENABLED`` is off.
     """
     cfg = settings if settings is not None else get_settings()
@@ -1858,7 +1860,9 @@ def _select_decisions(
         return [], []
     state_sql = "" if include_history else " AND d.lifecycle_state = 'active'"
     function_sql = (
-        "" if function_ids is None else " AND d.function_id = ANY(%s::uuid[])"
+        ""
+        if function_ids is None
+        else " AND (d.function_id IS NULL OR d.function_id = ANY(%s::uuid[]))"
     )
     params: list[Any] = [] if function_ids is None else [function_ids]
     with get_pool().connection() as conn:
@@ -1890,9 +1894,7 @@ def _select_decisions(
             cited.append(row)
             for rel in _related_precedents(conn, row, seen):
                 seen.add(rel["id"])
-                tag = "[RELATED PRECEDENT" + (" — same day" if rel["same_day"] else "")
-                tag += f" — {str(rel['kind']).upper()}]"
-                lines.append("  " + _decision_line(rel, tag))
+                lines.append("  " + _decision_line(rel, _decision_tag(rel, related=True)))
                 cited.append(rel)
     return lines, cited
 
