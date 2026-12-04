@@ -36,6 +36,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from threading import BoundedSemaphore
 from typing import Any
 from urllib.parse import urlparse
 
@@ -65,6 +66,10 @@ STRAITLY_BASE_URL = "https://api.straitly.ai/v1"
 ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 GLM_BASE_URL = "https://api.z.ai/api/coding/paas/v4"
 _GLM_PREFIX = "z-ai/"
+# Brain readers and HTTP handlers share the same subscription in one process.
+_GLM_SUBSCRIPTION_SLOTS = BoundedSemaphore(2)
+_GLM_SLOT_WAIT_SECONDS = 45.0
+_GLM_RATE_LIMIT_RETRY_SECONDS = 2.0
 _ANTHROPIC_OPENROUTER_PREFIX = "anthropic/"
 # OpenRouter writes Claude versions with dots (claude-haiku-5.5); Anthropic's
 # API writes them with dashes (claude-haiku-5-5).
@@ -604,6 +609,41 @@ def post_chat_with_rescue(
     raise error_cls(f"{label}: no provider for model {model!r}")
 
 
+def _post_glm_subscription(
+    url: str, *, headers: dict[str, str], body: dict[str, Any], timeout: float
+) -> httpx.Response:
+    """Keep concurrent readers from overwhelming the subscription endpoint."""
+    if not _GLM_SUBSCRIPTION_SLOTS.acquire(timeout=_GLM_SLOT_WAIT_SECONDS):
+        raise httpx.PoolTimeout("Timed out waiting for a Z.ai subscription slot")
+    try:
+        response = httpx.post(url, headers=headers, json=body, timeout=timeout)
+        if response.status_code != 429:
+            return response
+        try:
+            data = response.json()
+        except ValueError:
+            return response
+        error = data.get("error") if isinstance(data, dict) else None
+        if not isinstance(error, dict) or str(error.get("code")) != "1302":
+            return response
+        retry_after = _extract_response_header(response, "retry-after")
+        if retry_after is not None:
+            # Respect any longer backoff requested by Z.ai. The caller can use
+            # the configured fallback instead of retrying early.
+            try:
+                retry_seconds = float(retry_after)
+            except ValueError:
+                return response
+            if not 0 <= retry_seconds <= _GLM_RATE_LIMIT_RETRY_SECONDS:
+                return response
+        else:
+            retry_seconds = _GLM_RATE_LIMIT_RETRY_SECONDS
+        time.sleep(retry_seconds)
+        return httpx.post(url, headers=headers, json=body, timeout=timeout)
+    finally:
+        _GLM_SUBSCRIPTION_SLOTS.release()
+
+
 def _post_chat_to(
     payload: dict[str, Any],
     *,
@@ -657,15 +697,16 @@ def _post_chat_to(
             if message_content(data):
                 return data
     request_url = f"{base_url}/chat/completions"
+    headers = {"Authorization": f"Bearer {api_key}"}
     for attempt in range(2):
         started = time.monotonic()
         try:
-            response = httpx.post(
-                request_url,
-                headers={"Authorization": f"Bearer {api_key}"},
-                json=body,
-                timeout=timeout,
-            )
+            if base_url == GLM_BASE_URL:
+                response = _post_glm_subscription(
+                    request_url, headers=headers, body=body, timeout=timeout
+                )
+            else:
+                response = httpx.post(request_url, headers=headers, json=body, timeout=timeout)
         except httpx.HTTPError as exc:
             log_openrouter_call(
                 model=model,
