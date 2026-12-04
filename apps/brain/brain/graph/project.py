@@ -431,8 +431,8 @@ def _create_edges(graph: Graph, edges: list[dict[str, Any]]) -> None:
 def _load_object_links(conn: psycopg.Connection) -> list[dict[str, Any]]:
     """Accepted Step 2.3 object links, one edge per directed pair and qualifier.
 
-    Retracted assertions and those whose source is retracted are excluded;
-    independent corroborating rows are counted, never merged into one quote.
+    Include live assertions from live, map-eligible sources.
+    Count independent corroborating rows and keep each quote separate.
     """
     rows = conn.execute(
         "SELECT l.from_scope || '|' || l.from_type || '|' || l.from_key, l.from_type, "
@@ -440,7 +440,7 @@ def _load_object_links(conn: psycopg.Connection) -> list[dict[str, Any]]:
         "l.to_key, l.qualifier, count(*), "
         "array_agg(DISTINCT l.source_id::text ORDER BY l.source_id::text) "
         "FROM cmap.process_object_link l JOIN cmap.source s ON s.id = l.source_id "
-        "WHERE l.retracted_at IS NULL AND s.retracted_at IS NULL "
+        "WHERE l.retracted_at IS NULL AND s.retracted_at IS NULL AND s.map_eligible = true "
         "GROUP BY 1, 2, 3, 4, 5, 6, 7 ORDER BY 1, 4, 7"
     ).fetchall()
     return [

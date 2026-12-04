@@ -675,14 +675,15 @@ def map_tabular_chunk(
     ).fetchone():
         return {"skipped": True}
     _delete_previous(conn, chunk_id, prompt_hash)
-    delete_mapping_rows(conn, mapping["name"], chunk_id)
+    previous_rows = delete_mapping_rows(conn, mapping["name"], chunk_id)
     from brain.extract.events import (  # noqa: PLC0415
         EventError,
         clear_mapping_rows,
+        prune_coverage,
         tabular_events,
     )
 
-    clear_mapping_rows(conn, chunk_id, mapping["name"])
+    deleted_events = clear_mapping_rows(conn, chunk_id, mapping["name"])
     col = {name: i for i, name in enumerate(header)}
     column_map: dict[str, dict] = mapping.get("column_map") or {}
     type_col = mapping.get("entity_type_col")
@@ -787,6 +788,8 @@ def map_tabular_chunk(
                 }
             )
         errors.extend(event_counts.pop("errors", []))
+    if previous_rows or deleted_events:
+        prune_coverage(conn)
     counts = {
         "mentions": len(mention_ids),
         "relations": rel_counts,
