@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 
@@ -108,6 +109,49 @@ def test_connector_pause_resume_clears_backoff(
         client.post("/intake/connectors/slack/pause", headers=admin_headers).status_code
         == 404
     )
+
+
+@pytest.mark.parametrize(
+    ("was_active", "change", "expected_origins"),
+    [
+        (False, {"active": True}, ["email"]),
+        (True, {"backfill_days": 120}, ["email"]),
+        (True, {"origins": ["email", "clickup"]}, ["email", "clickup"]),
+    ],
+)
+def test_roster_change_requeues_completed_backfill(
+    client: TestClient,
+    admin_headers: dict[str, str],
+    db: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    was_active: bool,
+    change: dict[str, Any],
+    expected_origins: list[str],
+) -> None:
+    from brain import config
+
+    db.execute("TRUNCATE cmap.intake_roster")
+    db.execute(
+        "INSERT INTO cmap.intake_roster (employee_id, active, origins, backfill_done_at) "
+        "VALUES (%s, %s, ARRAY['email'], now())",
+        ("00000000-0000-4000-8000-0000000000b1", was_active),
+    )
+    db.commit()
+    monkeypatch.setattr(
+        "brain.api.intake.get_settings",
+        lambda: config.get_settings().model_copy(
+            update={"brain_intake_collect_enabled": True}
+        ),
+    )
+    url = "/intake/roster/00000000-0000-4000-8000-0000000000b1"
+    response = client.put(url, json=change, headers=admin_headers)
+    assert response.status_code == 200
+    assert response.json()["backfill_done_at"] is None
+    assert response.json()["origins"] == expected_origins
+    assert response.json()["backfill_queued"] is True
+    assert not client.put(url, json=change, headers=admin_headers).json()["backfill_queued"]
+    db.execute("TRUNCATE cmap.intake_roster")
+    db.commit()
 
 
 def test_clickup_activity_requires_admin_and_preserves_task_paths(

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from conftest import fake_embeddings
@@ -81,6 +82,45 @@ def test_secret_message_is_a_marker_turn() -> None:
         turns[1]["text"] == ingest.REMOVED_MARKER
         and turns[1]["speaker"] == "Pat Example"
     )
+
+
+def test_ingest_rejects_a_retracted_hash_without_item_retraction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = Mock()
+    conn.execute.return_value.fetchone.side_effect = [
+        ("kept", None),
+        ("old-source", "full", True, "read", NOW),
+        (False,),
+    ]
+    monkeypatch.setattr(ingest, "_items", lambda *_: [row("withdrawn source", 0)])
+    get_storage = Mock()
+    monkeypatch.setattr(ingest.storage_mod, "get_storage", get_storage)
+
+    assert ingest.ingest_thread(conn, "email", "thread", None, NOW) == ("retracted", 0)
+    get_storage.assert_not_called()
+
+
+def test_ingest_reassembles_without_deleting_the_retracted_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = Mock()
+    conn.execute.return_value.fetchone.side_effect = [
+        ("kept", "latest-source"),
+        ("earlier-source", "full", True, "read", NOW),
+        (True,),
+        None,
+    ]
+    monkeypatch.setattr(ingest, "_items", lambda *_: [row("surviving note", 0)])
+    monkeypatch.setattr(ingest, "thread_source_ids", lambda *_: ["earlier-source"])
+    storage = Mock()
+    monkeypatch.setattr(ingest.storage_mod, "get_storage", lambda: storage)
+
+    assert ingest.ingest_thread(conn, "email", "thread", None, NOW) == ("versioned", 1)
+    _, data, _ = storage.upload.call_args.args
+    assert [turn.text for turn in parse_turns(data.decode())] == ["surviving note"]
+    storage.delete.assert_not_called()
+    assert all("DELETE " not in call.args[0] for call in conn.execute.call_args_list)
 
 
 def test_speakers_per_origin() -> None:

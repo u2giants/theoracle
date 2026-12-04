@@ -31,7 +31,7 @@ from brain import storage as storage_mod
 from brain.config import Settings, get_settings, intake_spend_cap, openai_api_key
 from brain.db import enqueue_job, get_pool
 from brain.intake.gate import gate_pending_threads
-from brain.intake.retract import retract_or_delete_source_data
+from brain.intake.retract import lock_intake_source_changes, thread_source_ids
 from brain.read.chunk import WINDOW_TOKENS, count_tokens
 from brain.seats import message_relations_chosen
 
@@ -117,7 +117,7 @@ def _threads(
     since: datetime | None = None,
 ) -> list[tuple]:
     sql = (
-        "SELECT origin, thread_key, title, source_id, tier FROM cmap.intake_thread "
+        "SELECT origin, thread_key, title, tier FROM cmap.intake_thread "
         "WHERE verdict = 'kept' "
         + ("AND origin = %(o)s " if origin else "")
         + ("AND starts_with(thread_key, %(prefix)s) " if prefix is not None else "")
@@ -159,7 +159,6 @@ def ingest_thread(
     origin: str,
     key: str,
     title: str | None,
-    old_source: Any,
     now: datetime,
     *,
     tier: str | None = None,
@@ -169,6 +168,15 @@ def ingest_thread(
 
     outcome: 'created', 'versioned', 'unchanged', 'empty', 'retracted' or 'capped'.
     """
+    lock_intake_source_changes(conn)
+    thread = conn.execute(
+        "SELECT verdict, source_id FROM cmap.intake_thread "
+        "WHERE origin = %s AND thread_key = %s",
+        (origin, key),
+    ).fetchone()
+    if thread is None or thread[0] != "kept":
+        return "empty", 0
+    old_source = thread[1]
     rows = _items(conn, origin, key)
     if not any(r["drop_reason"] is None for r in rows):
         return "empty", 0
@@ -176,24 +184,35 @@ def ingest_thread(
     data = rendered.encode("utf-8")
     sha = hashlib.sha256(data).hexdigest()
     ingest_tier, map_eligible = _source_routing_for_tier(tier)
-    existing = conn.execute(
-        "SELECT id::text, ingest_tier, map_eligible, read_state, "
-        "retracted_at IS NOT NULL FROM cmap.source WHERE sha256 = %s",
-        (sha,),
-    ).fetchone()
-    if existing is not None and existing[4]:
-        # #768 1.2: hash-based reuse never restores a retracted source. The
-        # rendering holds only live items, so an identical retracted row is an
-        # older version swept up by a later item's retraction: forget it for
-        # good and store the surviving siblings as a fresh source below.
-        for path in retract_or_delete_source_data(
-            conn, [existing[0]], hard_delete=True
+    while True:
+        existing = conn.execute(
+            "SELECT id::text, ingest_tier, map_eligible, read_state, retracted_at "
+            "FROM cmap.source WHERE sha256 = %s",
+            (sha,),
+        ).fetchone()
+        if existing is None or existing[4] is None:
+            break
+        # Item retraction timestamps the item and its source versions in the
+        # same transaction. Only a version in this thread's history that was
+        # retracted by such an operation may give way to a clean reassembly.
+        item_retraction = conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM cmap.intake_item "
+            "WHERE origin = %s AND thread_key = %s AND suppress_recollect "
+            "AND retracted_at = %s)",
+            (origin, key, existing[4]),
+        ).fetchone()[0]
+        if not item_retraction or existing[0] not in thread_source_ids(
+            conn, origin, key
         ):
-            try:
-                storage_mod.get_storage().delete(path)
-            except Exception:  # noqa: BLE001 - the row is gone; a stray blob is inert
-                pass
-        existing = None
+            return "retracted", 0
+        # Distinguish the new payload without erasing the previous version or
+        # changing any turn. A retry derives the same hash and reuses it.
+        data = json.dumps(
+            {"reassembled_from": existing[0], "turns": json.loads(rendered)},
+            ensure_ascii=False,
+            indent=0,
+        ).encode("utf-8")
+        sha = hashlib.sha256(data).hexdigest()
     if existing is not None:
         existing_id, existing_tier, existing_map, existing_read_state, _ = existing
         promoting_to_full = (
@@ -310,7 +329,7 @@ def run(
             )
             if gate_stats["judged"] or gate_stats["errors"]:
                 counts["gate"] = gate_stats
-        for th_origin, key, title, old, tier in _threads(
+        for th_origin, key, title, tier in _threads(
             conn, origin, limit, thread_prefix, since=since
         ):
             per_passage = estimated_usd_per_thread_passage(settings, tier)
@@ -319,7 +338,6 @@ def run(
                 th_origin,
                 key,
                 title,
-                old,
                 now,
                 tier=tier,
                 can_afford=lambda p, rate=per_passage: (

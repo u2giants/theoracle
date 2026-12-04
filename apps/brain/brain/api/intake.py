@@ -101,8 +101,8 @@ def put_roster(
 ) -> dict[str, Any]:
     """Add or change one monitored employee (must exist in ``public.employees``).
 
-    Turning ``active`` on for someone not yet backfilled queues their own
-    ``intake_collect`` backfill job when collection is enabled.
+    Enabling collection for an employee, adding an origin, or widening the
+    history window makes a backfill due when collection is enabled.
     """
     if body.origins is not None:
         bad = sorted(set(body.origins) - set(ORIGINS))
@@ -112,7 +112,7 @@ def put_roster(
                 detail="origins must be a non-empty subset of clickup, teams_chat, email",
             )
     try:
-        UUID(employee_id)
+        employee_id = str(UUID(employee_id))
     except ValueError:
         raise HTTPException(
             status_code=422, detail="employee_id must be a uuid"
@@ -133,7 +133,16 @@ def put_roster(
             "origins = COALESCE(%(o)s::text[], cmap.intake_roster.origins), "
             "active = COALESCE(%(a)s, cmap.intake_roster.active), "
             "backfill_days = COALESCE(%(b)s, cmap.intake_roster.backfill_days), "
-            "updated_at = now()",
+            "backfill_done_at = CASE WHEN "
+            "  (%(a)s IS TRUE AND NOT cmap.intake_roster.active) "
+            "  OR NOT (%(o)s::text[] <@ cmap.intake_roster.origins) "
+            "  OR %(b)s > cmap.intake_roster.backfill_days "
+            "  THEN NULL ELSE cmap.intake_roster.backfill_done_at END, "
+            "updated_at = CASE WHEN "
+            "  COALESCE(%(a)s, cmap.intake_roster.active) IS DISTINCT FROM cmap.intake_roster.active "
+            "  OR COALESCE(%(o)s::text[], cmap.intake_roster.origins) IS DISTINCT FROM cmap.intake_roster.origins "
+            "  OR COALESCE(%(b)s, cmap.intake_roster.backfill_days) IS DISTINCT FROM cmap.intake_roster.backfill_days "
+            "  THEN clock_timestamp() ELSE cmap.intake_roster.updated_at END",
             {
                 "e": employee_id,
                 "m": emp[1],
