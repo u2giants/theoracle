@@ -132,16 +132,29 @@ def resolve_directive(
         provider.get("only") or provider.get("order")
     )
     if preferred and not hard_pin:
+        # Endpoint tags arrive cheapest first, so several preferred providers
+        # are tried cheapest first rather than in rule-table order.
+        rank = {tag: index for index, tag in enumerate(tags)}
+        cheapest_first = sorted(preferred, key=lambda tag: rank.get(tag, len(rank)))
         provider["order"] = list(
-            dict.fromkeys([*preferred, *(provider.get("order") or [])])
+            dict.fromkeys([*cheapest_first, *(provider.get("order") or [])])
         )
         if provider.get("allow_fallbacks") is None:
             provider["allow_fallbacks"] = True
     return (provider or caller_provider), tips
 
 
+def _endpoint_price(endpoint: dict[str, Any]) -> float:
+    """Input plus output price per token; unpriced endpoints sort last."""
+    pricing = endpoint.get("pricing")
+    try:
+        return float(pricing["prompt"]) + float(pricing["completion"])
+    except (KeyError, TypeError, ValueError):
+        return float("inf")
+
+
 def endpoint_tags(model: str) -> list[str]:
-    """Read OpenRouter endpoint tags with a ten-minute last-good cache."""
+    """Read OpenRouter endpoint tags, cheapest first, with a ten-minute cache."""
     key = _model_key(model)
     now = time.monotonic()
     with _ENDPOINT_LOCK:
@@ -162,9 +175,8 @@ def endpoint_tags(model: str) -> list[str]:
         data = body.get("data") if isinstance(body, dict) else None
         endpoints = data.get("endpoints") if isinstance(data, dict) else None
         tags: list[str] = []
-        for endpoint in endpoints or []:
-            if not isinstance(endpoint, dict):
-                continue
+        priced = [e for e in endpoints or [] if isinstance(e, dict)]
+        for endpoint in sorted(priced, key=_endpoint_price):
             tag = endpoint.get("tag") or endpoint.get("provider_slug")
             if _valid_slug(tag):
                 tags.append(tag)
