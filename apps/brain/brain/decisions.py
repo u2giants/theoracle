@@ -21,6 +21,7 @@ from brain.llm import (
     classify_call_error,
     log_openrouter_call,
 )
+from brain.provider_registry import ProviderRegistryUnavailable, apply_to_payload
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +69,7 @@ def post_decision(
     error_cls: type[Exception] = RuntimeError,
     label: str = "decision",
     model: str | None = None,
+    task_scopes: tuple[str, ...] = ("text",),
 ) -> dict[str, Any]:
     """POST one payload to OpenRouter ``/api/alpha/decisions`` and validate ``answers``."""
     chosen = (model or decision_model(settings) or "").strip()
@@ -82,6 +84,12 @@ def post_decision(
         "state": state,
         "questions": questions,
     }
+    # Shared provider rules apply to every OpenRouter call (popcre/shared-db#7499).
+    try:
+        payload = apply_to_payload(payload, task_scopes)
+    except ProviderRegistryUnavailable as exc:
+        raise error_cls(f"{label}: {exc}") from exc
+    provider_options = payload.get("provider")
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -105,6 +113,8 @@ def post_decision(
                 error_class=classify_call_error(exc, None),
                 base_url=OPENROUTER_BASE_URL,
                 request_url=OPENROUTER_DECISIONS_URL,
+                task_scopes=task_scopes,
+                provider_options=provider_options,
             )
             last_exc = exc
             if attempt == 0:
@@ -122,6 +132,8 @@ def post_decision(
                 error_class=err_class,
                 base_url=OPENROUTER_BASE_URL,
                 request_url=OPENROUTER_DECISIONS_URL,
+                task_scopes=task_scopes,
+                provider_options=provider_options,
             )
             msg = (
                 f"{label} call failed: OpenRouter decisions returned "
@@ -144,6 +156,8 @@ def post_decision(
                 error_class="invalid_json",
                 base_url=OPENROUTER_BASE_URL,
                 request_url=OPENROUTER_DECISIONS_URL,
+                task_scopes=task_scopes,
+                provider_options=provider_options,
             )
             raise error_cls(f"{label}: decision response is not JSON") from exc
 
@@ -158,6 +172,8 @@ def post_decision(
                 error_class="invalid_json",
                 base_url=OPENROUTER_BASE_URL,
                 request_url=OPENROUTER_DECISIONS_URL,
+                task_scopes=task_scopes,
+                provider_options=provider_options,
             )
             raise error_cls(f"{label}: decision response missing 'answers' object")
 
@@ -170,6 +186,8 @@ def post_decision(
             error_class=None,
             base_url=OPENROUTER_BASE_URL,
             request_url=OPENROUTER_DECISIONS_URL,
+            task_scopes=task_scopes,
+            provider_options=provider_options,
         )
         return data
 
