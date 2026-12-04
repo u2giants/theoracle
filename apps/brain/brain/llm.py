@@ -11,7 +11,10 @@ Provider routing (issue #426):
 - ``meta-model-api/*`` goes to Meta's direct API with ``BRAIN_META_API_KEY``.
 - ``openai-api/*`` and ``openai/*`` go to OpenAI's direct API when ``BRAIN_OPENAI_API_KEY`` / ``OPENAI_API_KEY`` is set, with ``openai/*`` falling back to OpenRouter only when no OpenAI key is configured.
 - ``anthropic/*`` and ``claude-*`` go to Anthropic's direct API when ``BRAIN_ANTHROPIC_API_KEY`` / ``ANTHROPIC_API_KEY`` is set (else OpenRouter).
-- ``z-ai/*`` (GLM) goes to the GLM subscription first (``BRAIN_GLM_API_KEY`` / ``GLM_API_KEY``) and falls back to the cheapest OpenRouter provider only when that call fails (owner ruling 2026-12-02, #801).
+- ``z-ai/*`` (GLM) uses the GLM subscription first when a key is configured
+  (``BRAIN_GLM_API_KEY`` / ``GLM_API_KEY``). OpenRouter handles GLM requests
+  when the key is absent or the subscription call fails, with price sorting
+  by default (owner ruling 2026-12-02, #801).
 - An unset model goes to OpenRouter.
 - Everything else (DeepSeek, Qwen, Gemini, etc.) goes to Straitly with ``BRAIN_STRAITLY_API_KEY`` / ``STRAITLY_API_KEY``.
 
@@ -74,7 +77,7 @@ _ANTHROPIC_OPENROUTER_PREFIX = "anthropic/"
 # OpenRouter writes Claude versions with dots (claude-haiku-5.5); Anthropic's
 # API writes them with dashes (claude-haiku-5-5).
 _CLAUDE_VERSION_DOT = re.compile(r"(?<=\d)\.(?=\d)")
-# The GLM fallback asks OpenRouter for its cheapest provider.
+# GLM requests sent to OpenRouter default to its cheapest provider.
 _CHEAPEST_PROVIDER: dict[str, Any] = {"sort": "price"}
 _META_PROVIDER_PREFIX = "meta-model-api/"
 _OPENAI_PROVIDER_PREFIX = "openai-api/"
@@ -205,9 +208,10 @@ def provider_chain(
 ) -> list[tuple[str, str | None]]:
     """Every ``(base_url, api_key)`` to try for ``model``, in order.
 
-    GLM models try the GLM subscription first, then OpenRouter (cheapest
-    provider) only when the subscription call fails. Every other model has
-    exactly one target.
+    GLM models try the subscription first when its key is configured and
+    can fall back to OpenRouter when its key is available. Without a
+    subscription key, OpenRouter is the sole GLM target. Every other model
+    has exactly one target.
     """
     first = resolve_provider(model, settings)
     chain = [first]
@@ -570,8 +574,8 @@ def post_chat_with_rescue(
 ) -> dict[str, Any]:
     """POST one chat-completions payload; retry once when content is empty.
 
-    GLM models fall back to OpenRouter's cheapest provider only when the GLM
-    subscription call fails (``provider_chain``).
+    GLM requests sent to OpenRouter default to price sorting, both when
+    the subscription key is absent and when a subscription call fails.
     """
     model = str(payload.get("model") or "")
     chain = provider_chain(model, settings)
