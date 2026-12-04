@@ -13,7 +13,8 @@ from brain.config import get_settings
 from brain.graph.project import _load_edges, _load_entities
 from brain.intake import collect, graph_chats, ingest
 from brain.intake.collect import PartitionResult
-from brain.intake.retract import retract_or_delete_source_data
+from brain.intake.retract import retract_intake_item, retract_or_delete_source_data
+from brain.read.transcript import parse_turns
 
 EMP_A = "00000000-0000-4000-8000-0000000000a1"
 EMP_B = "00000000-0000-4000-8000-0000000000b1"
@@ -290,7 +291,7 @@ def test_single_message_retraction_preserves_siblings_and_suppresses_recollect(
     key = "chat1:m1"
     _item(db, "teams_chat", "m1", key, "first secret plan", T0)
     _item(db, "teams_chat", "m2", key, "second sibling note", T0 + timedelta(minutes=1))
-    outcome, _ = ingest.ingest_thread(db, "teams_chat", key, "t", None, T0)
+    outcome, _ = ingest.ingest_thread(db, "teams_chat", key, "t", T0)
     db.commit()
     assert outcome == "created"
     first_source = db.execute(
@@ -329,7 +330,7 @@ def test_single_message_retraction_preserves_siblings_and_suppresses_recollect(
     assert still
 
     # Clean re-assembly: a new version with only the surviving sibling.
-    outcome, _ = ingest.ingest_thread(db, "teams_chat", key, "t", first_source, T0)
+    outcome, _ = ingest.ingest_thread(db, "teams_chat", key, "t", T0)
     db.commit()
     assert outcome == "versioned"
     new_path = db.execute(
@@ -436,14 +437,14 @@ def test_later_message_retraction_reassembles_earlier_siblings(
     _cursor(db, "teams_chat", **{EMP_A: T0})
     key = "chat2:m1"
     _item(db, "teams_chat", "a1", key, "earlier surviving note", T0)
-    outcome, _ = ingest.ingest_thread(db, "teams_chat", key, "t", None, T0)
+    outcome, _ = ingest.ingest_thread(db, "teams_chat", key, "t", T0)
     db.commit()
     assert outcome == "created"
     s0 = db.execute(
         "SELECT source_id::text FROM cmap.intake_thread WHERE thread_key = %s", (key,)
     ).fetchone()[0]
     _item(db, "teams_chat", "a2", key, "later deleted note", T0 + timedelta(minutes=1))
-    outcome, _ = ingest.ingest_thread(db, "teams_chat", key, "t", s0, T0)
+    outcome, _ = ingest.ingest_thread(db, "teams_chat", key, "t", T0)
     db.commit()
     assert outcome == "versioned"
     s1 = db.execute(
@@ -452,16 +453,77 @@ def test_later_message_retraction_reassembles_earlier_siblings(
 
     _fetchers(monkeypatch, teams_chat=PartitionResult(deleted=["a2"]))
     collect.run_collect(_settings())
-    outcome, _ = ingest.ingest_thread(db, "teams_chat", key, "t", s1, T0)
+    outcome, _ = ingest.ingest_thread(db, "teams_chat", key, "t", T0)
     db.commit()
-    assert outcome in ("created", "versioned")
+    assert outcome == "versioned"
     path = db.execute(
         "SELECT s.storage_path FROM cmap.intake_thread t JOIN cmap.source s "
         "ON s.id = t.source_id WHERE t.thread_key = %s AND s.retracted_at IS NULL",
         (key,),
     ).fetchone()[0]
-    text = storage.download(path).decode()
-    assert "earlier surviving note" in text and "later deleted note" not in text
+    turns = parse_turns(storage.download(path).decode())
+    assert [turn.text for turn in turns] == ["earlier surviving note"]
+    old_retracted, old_path = db.execute(
+        "SELECT s.retracted_at IS NOT NULL, s.storage_path "
+        "FROM cmap.source_version v JOIN cmap.source s ON s.id = v.supersedes_source_id "
+        "WHERE v.source_id = %s AND v.supersedes_source_id = %s",
+        (s1, s0),
+    ).fetchone()
+    assert old_retracted and old_path in storage.objects
+    assert ingest.ingest_thread(db, "teams_chat", key, "t", T0) == ("unchanged", 0)
+
+
+def test_admin_deleted_intake_source_stays_deleted(
+    db: Any, client: Any, admin_headers: dict[str, str], storage: Any
+) -> None:
+    key = "chat-delete:m1"
+    _item(db, "teams_chat", "m1", key, "deleted by admin", T0)
+    assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "created"
+    source_id, path = db.execute(
+        "SELECT id, storage_path FROM cmap.source WHERE external_ref = %s", (key,)
+    ).fetchone()
+    db.commit()
+    assert client.delete(f"/sources/{source_id}", headers=admin_headers).status_code == 200
+    assert path not in storage.objects
+
+    thread = graph_chats.Thread(thread_key=key, title="t")
+    thread.items.append(graph_chats.Item("m1", key, None, T0, "deleted by admin", {}, "h"))
+    graph_chats.store(db, [thread])
+    assert ingest.run(_settings(), run_gate=False)["empty"] == 1
+    assert db.execute("SELECT count(*) FROM cmap.source").fetchone()[0] == 0
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'read_source'"
+    ).fetchone()[0] == 0
+
+
+def test_resume_collect_keeps_message_retracted(
+    db: Any, client: Any, admin_headers: dict[str, str], monkeypatch: Any
+) -> None:
+    now = datetime.now(UTC)
+    _roster(db, EMP_A, ["teams_chat"])
+    _cursor(db, "teams_chat", **{EMP_A: now})
+    key = "chat-resume:m1"
+    _item(db, "teams_chat", "m1", key, "old message", now)
+    assert client.post("/intake/connectors/teams_chat/pause", headers=admin_headers).status_code == 200
+    assert retract_intake_item(db, "teams_chat", "m1")
+    db.commit()
+
+    def replay(conn: Any, person: Any, since: datetime) -> PartitionResult:
+        assert since == now - collect.CLOCK_SKEW_OVERLAP
+        thread = graph_chats.Thread(thread_key=key, title="t")
+        thread.items.append(graph_chats.Item("m1", key, None, now, "replayed", {}, "h"))
+        graph_chats.store(conn, [thread])
+        return PartitionResult(threads_written=1)
+
+    calls = _fetchers(monkeypatch, teams_chat=replay)
+    assert collect.run_collect(_settings())["skipped_origins"] == {"teams_chat": "paused"}
+    assert client.post("/intake/connectors/teams_chat/resume", headers=admin_headers).status_code == 200
+    assert collect.run_collect(_settings())["partitions_ok"] == 1
+    assert calls["teams_chat"] == 1
+    assert db.execute(
+        "SELECT body_text, retracted_at IS NOT NULL, suppress_recollect "
+        "FROM cmap.intake_item WHERE external_id = 'm1'"
+    ).fetchone() == ("old message", True, True)
 
 
 def test_hard_deleted_source_refs_are_dropped(db: Any) -> None:

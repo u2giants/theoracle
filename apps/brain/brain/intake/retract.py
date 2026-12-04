@@ -92,6 +92,11 @@ def _queue_project(conn: Any, payload: dict[str, Any]) -> None:
     )
 
 
+def lock_intake_source_changes(conn: Any) -> None:
+    """Serialize thread assembly with item retraction and whole-source deletion."""
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext('cmap.intake_source_changes'))")
+
+
 def retract_or_delete_source_data(
     conn: Any, source_ids: list[str], *, hard_delete: bool = False
 ) -> list[str]:
@@ -104,6 +109,21 @@ def retract_or_delete_source_data(
     if not ids:
         return []
     p = {"ids": ids}
+    if hard_delete:
+        lock_intake_source_changes(conn)
+        # Keep the staging tombstones after the source and its links are gone.
+        # Collectors will still accept new messages with different external IDs.
+        conn.execute(
+            "WITH threads AS ("
+            "  SELECT origin, external_ref AS thread_key FROM cmap.source "
+            "  WHERE id = ANY(%(ids)s::uuid[]) "
+            "  UNION SELECT origin, thread_key FROM cmap.intake_thread "
+            "  WHERE source_id = ANY(%(ids)s::uuid[])"
+            ") UPDATE cmap.intake_item i "
+            "SET retracted_at = COALESCE(i.retracted_at, now()), suppress_recollect = true "
+            "FROM threads t WHERE i.origin = t.origin AND i.thread_key = t.thread_key",
+            p,
+        )
     conn.execute(
         "UPDATE cmap.source SET retracted_at = COALESCE(retracted_at, now()) "
         "WHERE id = ANY(%(ids)s::uuid[])",
@@ -198,6 +218,7 @@ def retract_intake_item(conn: Any, origin: str, external_id: str) -> bool:
     Returns False when the item is unknown or was already retracted. The
     caller commits.
     """
+    lock_intake_source_changes(conn)
     row = conn.execute(
         "UPDATE cmap.intake_item SET retracted_at = now(), suppress_recollect = true "
         "WHERE origin = %s AND external_id = %s AND retracted_at IS NULL "

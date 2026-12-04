@@ -56,6 +56,7 @@ class Person:
     origins: list[str]
     backfill_days: int
     backfill_done_at: datetime | None
+    updated_at: datetime
 
 
 @dataclass
@@ -188,7 +189,7 @@ def seed_roster_if_empty(conn: Any, settings: Settings) -> int:
 def _roster(conn: Any, employee_id: str | None = None) -> list[Person]:
     rows = conn.execute(
         "SELECT employee_id::text, email, display_name, origins, backfill_days, "
-        "backfill_done_at FROM cmap.intake_roster WHERE active "
+        "backfill_done_at, updated_at FROM cmap.intake_roster WHERE active "
         + ("AND employee_id = %s " if employee_id else "")
         + "ORDER BY employee_id",
         (employee_id,) if employee_id else (),
@@ -399,10 +400,11 @@ def run_collect(
                     _clickup_tombstones(conn, seen, report)
             _refresh_watermark(conn, origin)
         if mode == "backfill" and backfill_complete:
+            # A roster edit during collection may require a different backfill.
             conn.execute(
                 "UPDATE cmap.intake_roster SET backfill_done_at = now(), updated_at = now() "
-                "WHERE employee_id = %s",
-                (employee_id,),
+                "WHERE employee_id = %s AND updated_at = %s AND backfill_done_at IS NULL",
+                (employee_id, roster[0].updated_at),
             )
             conn.commit()
         if (
