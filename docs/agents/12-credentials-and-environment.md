@@ -83,7 +83,7 @@ read-when: adding, renaming or debugging an environment variable or credential
 | `BRAIN_DECISION_FUNCTION_THRESHOLD` | Minimum OpenRouter Decisions `choice` probability kept as a `function_assign` weight (default `0.1`, top 3) | `.env.local`, Coolify (`oracle-brain`) | optional | optional |
 | `BRAIN_MESSAGE_FUNCTION_MODEL` | Optional explicit model override for message-source `function_assign` (defaults to `relations_messages`, never a frontier model) | `.env.local`, Coolify (brain) | optional | optional |
 
-The Brain shares two concurrent Z.ai subscription requests across its workers.
+The Brain allows six concurrent Z.ai subscription requests across its workers.
 On Z.ai error `1302`, it can retry once after a short delay before using the
 existing OpenRouter fallback. It does not retry ahead of a longer `Retry-After`.
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import ExitStack
 from copy import deepcopy
 from typing import Any
 
@@ -226,8 +227,12 @@ def test_glm_rate_limit_retries_direct_only_after_short_backoff(
 def test_glm_subscription_wait_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(llm, "_GLM_SLOT_WAIT_SECONDS", 0.0)
     slots = llm._GLM_SUBSCRIPTION_SLOTS
-    with slots, slots, pytest.raises(llm.httpx.PoolTimeout):
-        llm._post_glm_subscription("unused", headers={}, body={}, timeout=5)
+    with ExitStack() as reservations:
+        for _ in range(6):
+            assert slots.acquire(blocking=False)
+            reservations.callback(slots.release)
+        with pytest.raises(llm.httpx.PoolTimeout):
+            llm._post_glm_subscription("unused", headers={}, body={}, timeout=5)
 
 
 def test_glm_without_subscription_key_uses_cheapest_openrouter(
