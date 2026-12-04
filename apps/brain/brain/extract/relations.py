@@ -931,7 +931,7 @@ def _clear_relations(source_id: str) -> None:
             "(SELECT id FROM cmap.chunk WHERE source_id = %s) "
             # Step 2.1: deterministic structured relations are not model output;
             # their own mapper replaces them, a new relations prompt never does.
-            f"AND id NOT IN ({deterministic_relation_ids_sql()})",
+            f"AND {deterministic_relation_ids_sql()}",
             (source_id,),
         )
         conn.commit()

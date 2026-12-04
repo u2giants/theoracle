@@ -364,10 +364,19 @@ def _clickup_events(conn: Any, source_id: str, chunk_id: str, text: str) -> int:
 
 
 def deterministic_relation_ids_sql() -> str:
-    """SQL fragment: relation ids written by this mapper (kept by relation re-runs)."""
+    """SQL predicate on ``cmap.relation``: true when this mapper did NOT write the row.
+
+    Used as ``DELETE FROM cmap.relation WHERE ... AND <this>`` so relation
+    re-runs keep deterministic rows. The mapper always records a relation on
+    the same chunk as its extraction row, so the check is a per-chunk index
+    lookup instead of unpacking every structured extraction in the table
+    (that full unpack hit the statement timeout, 2026-12-04).
+    """
     return (
-        "SELECT jsonb_array_elements_text(payload->'relation_ids')::uuid "
-        "FROM cmap.extraction WHERE model = '" + MODEL + "'"
+        "NOT EXISTS (SELECT 1 FROM cmap.extraction de "
+        "WHERE de.chunk_id = cmap.relation.chunk_id "
+        "AND de.model = '" + MODEL + "' "
+        "AND de.payload->'relation_ids' ? cmap.relation.id::text)"
     )
 
 
