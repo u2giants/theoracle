@@ -58,7 +58,13 @@ import psycopg
 import tiktoken
 
 from brain.config import Settings, get_settings
-from brain.contradictions import CONFLICT_KINDS, MAX_DISAGREEMENTS, disagreement_lines
+from brain.contradictions import (
+    CONFLICT_KINDS,
+    GAP_WHY_PREFIX,
+    MAX_DISAGREEMENTS,
+    disagreement_lines,
+    gap_target,
+)
 from brain.db import enqueue_job, get_pool
 from brain.embed import embed_texts, vector_literal
 from brain.graph.project import _load_edges, _load_entities
@@ -2247,23 +2253,32 @@ def _refresh_open_questions(
     A rebuilt area's questions were regenerated from current knowledge, so its
     old unasked ones go. Unasked questions of areas kept as they were are
     vetted again: answered or unimportant ones go, and each area keeps at most
-    ``MAX_QUESTIONS_PER_AREA``. A question the check could not judge stays as
-    it is.
+    ``MAX_QUESTIONS_PER_AREA``. Contradiction gaps are independent of report
+    areas and are vetted once an eligible evidence contributor is available.
+    A question the check could not judge stays as it is.
     """
     rows = conn.execute(
-        "SELECT id::text, question, entity_ids FROM cmap.open_question "
+        "SELECT id::text, question, entity_ids, starts_with(why, %s), skipped_by "
+        "FROM cmap.open_question "
         "WHERE state = 'open' AND target_employee_id IS NULL AND created_at < %s "
         "ORDER BY created_at, id",
-        (run_started,),
+        (GAP_WHY_PREFIX, run_started),
     ).fetchall()
     retire: list[str] = []
-    areas: dict[frozenset[str], list[tuple[str, str, list[str]]]] = {}
-    for qid, question, ids in rows:
-        key = frozenset(str(item) for item in (ids or []))
-        if key not in kept_sets:
+    areas: dict[tuple[frozenset[str], bool], list[tuple[str, str, list[str]]]] = {}
+    gap_targets: dict[str, tuple[str | None, str | None, str]] = {}
+    for qid, question, ids, is_gap, skipped_by in rows:
+        entity_ids = [str(item) for item in (ids or [])]
+        key = frozenset(entity_ids)
+        if is_gap:
+            department, person, target = gap_target(conn, entity_ids, [])
+            if target is None or target in {str(item) for item in skipped_by}:
+                continue
+            gap_targets[qid] = (department, person, target)
+        elif key not in kept_sets:
             retire.append(str(qid))
-        else:
-            areas.setdefault(key, []).append((str(qid), str(question), list(ids or [])))
+            continue
+        areas.setdefault((key, is_gap), []).append((qid, str(question), entity_ids))
     dept_list = _departments(conn) if departments is None else departments
     area_values = list(areas.values())
     for start in range(0, len(area_values), 64):
@@ -2300,20 +2315,29 @@ def _refresh_open_questions(
                 if question not in keep:
                     retire.append(qid)
                     continue
+                department, person, target = gap_targets.get(
+                    qid, (verdict["department"], verdict["person"] or None, None)
+                )
                 conn.execute(
                     "UPDATE cmap.open_question SET priority = %s, suggested_person = %s, "
-                    "department = %s WHERE id = %s",
+                    "department = %s, target_employee_id = %s WHERE id = %s "
+                    "AND state = 'open' AND target_employee_id IS NULL "
+                    "AND (%s::uuid IS NULL OR NOT (%s::uuid = ANY(skipped_by)))",
                     (
                         verdict["importance"],
-                        verdict["person"] or None,
-                        verdict["department"],
+                        person,
+                        department,
+                        target,
                         qid,
+                        target,
+                        target,
                     ),
                 )
         conn.commit()
     if retire:
         conn.execute(
-            "UPDATE cmap.open_question SET state = 'dismissed' WHERE id = ANY(%s::uuid[])",
+            "UPDATE cmap.open_question SET state = 'dismissed' WHERE id = ANY(%s::uuid[]) "
+            "AND state = 'open' AND target_employee_id IS NULL",
             (retire,),
         )
     conn.commit()
