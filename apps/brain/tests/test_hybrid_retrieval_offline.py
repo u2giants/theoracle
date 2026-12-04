@@ -1,0 +1,121 @@
+"""Hybrid retrieval regressions with no database or model calls."""
+
+from __future__ import annotations
+
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from psycopg.errors import UndefinedColumn
+
+from brain.answer import answer, lexical
+
+
+def test_english_query_keeps_content_verbs() -> None:
+    assert (
+        lexical.english_query("Who gives the final sign-off?") == "gives | final | sign"
+    )
+    assert lexical.english_query("Show me who can make & give | approvals") == (
+        "show | make | give | approvals"
+    )
+    assert lexical.english_query("& |") is None
+
+
+def test_lexical_database_failure_preserves_other_arm(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    row = (
+        1.0,
+        "chunk",
+        "source",
+        "title",
+        None,
+        "text",
+        False,
+        None,
+        None,
+        None,
+        "full",
+        None,
+        "text",
+        0,
+    )
+    conn = Mock()
+    conn.execute.side_effect = [
+        UndefinedColumn("private query detail"),
+        Mock(**{"fetchall.return_value": [row]}),
+    ]
+
+    hits, fired = answer._lexical_arms(conn, "Show PO-123", "false", "", [])
+
+    assert [hit["id"] for hit in hits] == ["chunk"]
+    assert fired == ["lexical_simple"]
+    conn.rollback.assert_called_once_with()
+    assert "lexical_en failed (UndefinedColumn, SQLSTATE 42703)" in caplog.text
+    assert "private query detail" not in caplog.text
+
+
+def test_hybrid_budget_caps_shown_records_and_binds_citations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def chunk(chunk_id: str, text: str, **labels: object) -> dict:
+        return {
+            "id": chunk_id,
+            "source_id": chunk_id,
+            "title": chunk_id,
+            "locator": None,
+            "text": text,
+            "rag_only": True,
+            **labels,
+        }
+
+    oversized = chunk("large", "oversized " * 300)
+    records = [chunk(f"r{i}", f"Record {i} shipped.") for i in range(5)]
+    neighbour = chunk("adjacent", "A neighboring approval.", neighbor_of="r0")
+    raw_citations = [
+        {"chunk_id": item["id"], "quote": item["text"]}
+        for item in [*records, neighbour]
+    ] + [{"chunk_id": "r0", "quote": answer._passage_text(records[0])}]
+    ask = Mock(
+        return_value={
+            "answer_md": " ".join(f"Claim [{i}]." for i in range(1, 8)),
+            "citations": raw_citations,
+        }
+    )
+    stubs = {
+        "get_pool": lambda: SimpleNamespace(connection=lambda: nullcontext(None)),
+        "embed_texts": lambda *_: [[1.0]],
+        "_select_entities": lambda *_: [],
+        "_graph_context": lambda *_: ([], []),
+        "_select_chunks": lambda *_: [oversized, *records],
+        "_select_operational": lambda *_: [],
+        "_expand_parent_threads": lambda *_: [neighbour],
+        "_quotes_for": lambda *_: [],
+        "disagreement_lines": lambda *_: [],
+        "_function_report_items": lambda *_, **__: ([], [], []),
+        "_flow_items": lambda *_: [],
+        "_select_decisions": lambda *_: ([], []),
+        "_tokens": lambda text: len(text.split()),
+        "_ask": ask,
+    }
+    for name, stub in stubs.items():
+        monkeypatch.setattr(answer, name, stub)
+
+    result = answer._local_answer(
+        "What happened?",
+        [],
+        SimpleNamespace(brain_answer_context_tokens=150),
+        {},
+        mode_used="hybrid",
+        with_company_report=True,
+    )
+
+    prompt = ask.call_args.args[0]
+    assert result["context_tokens"] <= 150
+    assert prompt.count(answer.OPERATIONAL_PREFIX) == 5
+    assert "oversized" not in prompt
+    assert "A neighboring approval." not in prompt
+    assert [cite["quote"] for cite in result["citations"]] == [
+        item["text"] for item in records
+    ]
