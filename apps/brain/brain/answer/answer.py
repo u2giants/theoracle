@@ -1314,7 +1314,9 @@ def _retrieval_filters(
         "c.source_id IN (SELECT supersedes_source_id FROM cmap.source_version "
         "WHERE decided_at IS NOT NULL)"
     )
-    where = " AND s.retracted_at IS NULL"
+    where = (
+        " AND s.retracted_at IS NULL AND s.origin IS DISTINCT FROM 'clickup_activity'"
+    )
     if not include_history:
         where += f" AND NOT ({superseded_sql})" + _CURRENT_CHUNK
     params: list[Any] = []

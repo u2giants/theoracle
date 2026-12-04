@@ -386,7 +386,8 @@ def list_sources(user: Annotated[User, Depends(current_user)]) -> dict[str, Any]
     pool = get_pool()
     with pool.connection() as conn:
         rows = conn.execute(
-            f"SELECT {_SOURCE_COLUMNS} FROM cmap.source ORDER BY created_at DESC LIMIT 500"
+            f"SELECT {_SOURCE_COLUMNS} FROM cmap.source WHERE origin IS DISTINCT FROM 'clickup_activity' "
+            "ORDER BY created_at DESC LIMIT 500"
         ).fetchall()
         version_rows = conn.execute(
             "SELECT sv.source_id::text, sv.supersedes_source_id::text, sv.origin, "
@@ -662,10 +663,11 @@ def delete_source(
         drop_orphaned(conn, touched)
         conn.commit()
     # Storage objects go only after the commit that invalidated everything.
-    try:
-        storage_mod.get_storage().delete(storage_path)
-    except storage_mod.StorageError:
-        pass
+    if storage_path:
+        try:
+            storage_mod.get_storage().delete(storage_path)
+        except storage_mod.StorageError:
+            pass
     return {"id": str(source_id), "deleted": True}
 
 
@@ -772,7 +774,7 @@ def reread_all_sources(
         ids = [
             str(row[0])
             for row in conn.execute(
-                "SELECT id FROM cmap.source ORDER BY created_at"
+                "SELECT id FROM cmap.source WHERE origin IS DISTINCT FROM 'clickup_activity' ORDER BY created_at"
             ).fetchall()
         ]
         queued = _queue_reread(conn, ids)
@@ -789,7 +791,9 @@ def reread_source(
     del user
     with get_pool().connection() as conn:
         row = conn.execute(
-            "SELECT 1 FROM cmap.source WHERE id = %s", (str(source_id),)
+            "SELECT 1 FROM cmap.source WHERE id = %s "
+            "AND origin IS DISTINCT FROM 'clickup_activity'",
+            (str(source_id),),
         ).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="source not found")

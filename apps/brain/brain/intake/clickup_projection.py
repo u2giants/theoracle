@@ -1,0 +1,1015 @@
+"""Project verified ClickUp observations into the Company Map without LLM calls."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from threading import Lock
+from time import monotonic
+from typing import Any
+from urllib.parse import quote
+from uuid import NAMESPACE_URL, uuid5
+
+import httpx
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+from brain.db import get_pool
+from brain.extract.events import clickup_scope
+from brain.extract.normalize import normalize_name
+from brain.intake.clickup_path import ms
+from brain.intake.retract import lock_intake_source_changes
+from brain.intake.sizing import CLICKUP
+
+PROJECTION = "clickup_activity_v1"
+SOURCE_ORIGIN = "clickup_activity"
+BATCH_SIZE = 200
+FIELDS = {"created", "status", "list", "assignee", "parent"}
+STAGES = {"open": "Open", "custom": "Active", "done": "Done", "closed": "Closed"}
+WEBHOOK_FIELDS = {
+    "taskCreated": "created",
+    "taskMoved": "list",
+    "taskStatusUpdated": "status",
+    "taskAssigneeUpdated": "assignee",
+}
+
+
+@dataclass
+class Catalog:
+    names: dict[tuple[str, str], set[str]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
+    boards: dict[str, dict] = field(default_factory=dict)
+    stages: dict[tuple[str, str], str] = field(default_factory=dict)
+    people: dict[tuple[str, str], tuple[str, str | None, datetime | None]] = field(
+        default_factory=dict
+    )
+
+
+def _ref(value: Any) -> str | None:
+    if isinstance(value, (str, int)) and not isinstance(value, bool):
+        return str(value).strip() or None
+    return None
+
+
+def _name(value: Any, key: str) -> str | None:
+    return _ref(value.get(key)) if isinstance(value, dict) else _ref(value)
+
+
+def _event_field(row: dict) -> str | None:
+    raw_field = row["field"]
+    if raw_field in FIELDS:
+        return raw_field
+    event = (row["raw"] or {}).get("event")
+    # A documented task-created envelope is not evidence that every field in
+    # its history items changed. Only use it as a creation observation.
+    if event == "taskCreated":
+        return "created"
+    return WEBHOOK_FIELDS.get(raw_field)
+
+
+def _event_identity(row: dict) -> str | None:
+    raw = row["raw"] or {}
+    if row["kind"] == "webhook":
+        return _ref((raw.get("item") or {}).get("id"))
+    if row["kind"] == "activity":
+        return _ref(raw.get("id"))
+    return None
+
+
+def canonical_events(rows: list[dict], header: dict) -> tuple[list[dict], Counter]:
+    """Prefer activity and merge webhook receipts only on source task + item ID."""
+    counts: Counter = Counter()
+    observed: dict[tuple[str, str], dict] = {}
+    creation: list[dict] = []
+    activity_times = [row["at"] for row in rows if row["kind"] == "activity"]
+    historical_minute = (
+        max(activity_times).replace(second=0, microsecond=0) if activity_times else None
+    )
+    for row in sorted(rows, key=lambda r: (r["kind"] != "activity", r["event_key"])):
+        kind = row["kind"]
+        field_name = _event_field(row)
+        if (
+            field_name is None
+            or kind == "history"
+            or (kind == "inferred" and field_name != "created")
+        ):
+            counts["supporting_rows"] += 1
+            continue
+        identity = _event_identity(row)
+        raw_item = (row["raw"] or {}).get("item") or {}
+        receipt_only = kind == "webhook" and ms(raw_item.get("date")) is None
+        if receipt_only:
+            counts["raw_receipt_time_webhooks"] += 1
+        if kind == "webhook" and identity is None:
+            # Unkeyed ClickUp deliveries can be indistinguishable retries.
+            counts["unidentified_webhooks"] += 1
+            continue
+        key = ("source", identity) if identity else ("row", row["event_key"])
+        event = {
+            **row,
+            "field": field_name,
+            "timestamp_semantics": (
+                "receipt_time"
+                if receipt_only
+                else "observed_minute"
+                if kind == "activity" and identity is None
+                else "exact"
+            ),
+            "external_event_key": (
+                f"clickup:source:{identity}" if identity else row["event_key"]
+            ),
+        }
+        if key in observed:
+            prior = observed[key]
+            if prior["field"] != field_name:
+                counts["conflicting_source_ids"] += 1
+            elif (prior["kind"], kind) == ("activity", "webhook"):
+                counts["matched_webhooks"] += 1
+            continue
+        if (
+            kind == "webhook"
+            and field_name != "created"
+            and historical_minute
+            and row["at"].replace(second=0, microsecond=0) <= historical_minute
+        ):
+            counts["overlapping_webhook_support"] += 1
+            continue
+        observed[key] = event
+    events = []
+    for row in observed.values():
+        (creation if row["field"] == "created" else events).append(row)
+    if creation:
+        first = min(
+            creation,
+            key=lambda row: (
+                row["timestamp_semantics"] == "receipt_time",
+                {"activity": 0, "webhook": 1, "inferred": 2}[row["kind"]],
+                row["at"],
+                row["event_key"],
+            ),
+        )
+        events.append({**first, "external_event_key": "created"})
+    elif (at := ms(header.get("date_created"))) is not None:
+        events.append(
+            {
+                "kind": "inferred",
+                "field": "created",
+                "at": at,
+                "before": None,
+                "after": None,
+                "actor_ref": None,
+                "timestamp_semantics": "exact",
+                "external_event_key": "created",
+            }
+        )
+    return sorted(
+        events, key=lambda row: (row["at"], row["external_event_key"])
+    ), counts
+
+
+def _list_id(value: Any, team: str, catalog: Catalog) -> str | None:
+    if isinstance(value, dict):
+        return _ref(value.get("id"))
+    raw = _ref(value)
+    if not raw:
+        return None
+    if raw in catalog.boards:
+        return raw
+    candidates = catalog.names.get((team, raw.casefold()), set())
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
+def _move(event: dict, team: str, catalog: Catalog) -> tuple[str | None, str | None]:
+    return tuple(_list_id(event[side], team, catalog) for side in ("before", "after"))
+
+
+def _list_timeline(
+    events: list[dict], raw: dict, team: str, catalog: Catalog, complete: bool
+) -> dict[str, str | None]:
+    """Resolve list at an event from affirmative move evidence and complete spans."""
+    moves = [event for event in events if event["field"] == "list"]
+    anchor = _list_id(raw.get("list"), team, catalog)
+    current = _move(moves[0], team, catalog)[0] if complete and moves else None
+    anchor_at = ms(raw.get("date_updated"))
+    if complete and not moves and events and anchor_at is not None:
+        if events[0]["at"] <= anchor_at < events[-1]["at"] + timedelta(minutes=1):
+            current = anchor
+    counts = Counter(event["at"] for event in events)
+    out = {}
+    for event in events:
+        key = event["external_event_key"]
+        at = event["at"]
+        if event["field"] == "list":
+            before, after = _move(event, team, catalog)
+            if event["timestamp_semantics"] == "receipt_time" or counts[at] > 1:
+                current = None
+            else:
+                current = (
+                    after if not current or not before or before == current else None
+                )
+            out[key] = after
+        else:
+            out[key] = current if complete and counts[at] == 1 else None
+    return out
+
+
+def _actor(event: dict, team: str, catalog: Catalog) -> tuple[str | None, str | None]:
+    match = catalog.people.get((team, event["actor_ref"]))
+    if match is None:
+        return None, None
+    person, role, effective_at = match
+    return person, role if effective_at and event["at"] >= effective_at else None
+
+
+def make_projection(
+    rows: list[dict], raw: dict, catalog: Catalog, complete: bool
+) -> tuple[list[dict], dict, Counter]:
+    events, counts = canonical_events(rows, raw)
+    team = _ref(raw.get("team_id")) or ""
+    timeline = _list_timeline(events, raw, team, catalog, complete)
+    tied = Counter(row["at"].replace(second=0, microsecond=0) for row in events)
+    steps = Counter(
+        row["at"].replace(second=0, microsecond=0)
+        for row in events
+        if row["field"] in {"created", "status"}
+    )
+    projected = []
+    for event in events:
+        list_id = timeline[event["external_event_key"]]
+        board = catalog.boards.get(list_id, {})
+        field_name = event["field"]
+        status = (
+            (
+                event["after"].get("status")
+                if isinstance(event["after"], dict)
+                else _ref(event["after"])
+            )
+            if field_name == "status"
+            else None
+        )
+        stage = catalog.stages.get((list_id, status.casefold())) if status else None
+        if field_name == "status":
+            counts["mapped_stages" if stage else "unmapped_stages"] += 1
+        person, role = _actor(event, team, catalog)
+        if event["actor_ref"]:
+            counts["mapped_actors" if person else "unmapped_actors"] += 1
+        timestamp = event["timestamp_semantics"]
+        at_minute = event["at"].replace(second=0, microsecond=0)
+        is_tied = tied[at_minute] > 1
+        parent = _name(event["after"], "id") if field_name == "parent" else None
+        attrs = {
+            "projection": PROJECTION,
+            "source_kind": event["kind"],
+            "field": field_name,
+            "process_step": field_name in {"created", "status"}
+            and event["kind"] != "webhook",
+            "timestamp_semantics": timestamp,
+            "tied_timestamp": is_tied,
+            "ordering_uncertain": steps[at_minute] > 1 or timestamp == "receipt_time",
+            "duration_excluded": not complete or is_tied or event["kind"] == "webhook",
+            "original_before": event["before"],
+            "original_after": event["after"],
+            "stage": stage,
+            "list_id": list_id,
+            "list_name": board.get("name"),
+            "board_id": list_id,
+            "folder_id": board.get("folder_id"),
+            "space_id": board.get("space_id"),
+            "parent_task_id": parent,
+        }
+        activity = {
+            "created": "Task created",
+            "list": "List changed",
+            "assignee": "Assignee changed",
+            "parent": "Parent changed",
+            "status": f"Stage: {stage}" if stage else "Stage unknown",
+        }[field_name]
+        # An exact serialization of the source facts, separate from derived labels.
+        evidence = json.dumps(
+            {
+                "field": field_name,
+                "before": event["before"],
+                "after": event["after"],
+                "at": event["at"].isoformat(),
+                "source_kind": event["kind"],
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        projected.append(
+            {
+                "external_event_key": event["external_event_key"],
+                "activity": activity,
+                "at": event["at"],
+                "attributes": attrs,
+                "actor_person_entity_id": person,
+                "actor_role_entity_id": role,
+                "quote": evidence,
+            }
+        )
+    assumptions = {
+        "projection": PROJECTION,
+        "capture_complete": complete,
+        "tied_timestamp_events": sum(
+            row["attributes"]["tied_timestamp"] for row in projected
+        ),
+        "receipt_time_events": sum(
+            row["attributes"]["timestamp_semantics"] == "receipt_time"
+            for row in projected
+        ),
+        "unidentified_webhooks": counts["unidentified_webhooks"],
+        "conflicting_source_ids": counts["conflicting_source_ids"],
+        "raw_receipt_time_webhooks": counts["raw_receipt_time_webhooks"],
+        "event_log_assumptions": {
+            "timestamp_semantics": "observed ClickUp activity; tied and receipt times excluded from durations",
+            "stage_source": "ClickUp list status category; unavailable or ambiguous status is unknown",
+        },
+    }
+    return projected, assumptions, counts
+
+
+def _load_catalog(conn: Any, token: str | None) -> Catalog:
+    catalog = Catalog()
+    observed_stages: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for (raw,) in conn.execute(
+        "SELECT raw FROM cmap.intake_item WHERE origin = 'clickup' "
+        "AND external_id = 'task:' || thread_key || ':header' "
+        "AND retracted_at IS NULL UNION ALL "
+        "SELECT context FROM cmap.clickup_process_capture "
+        "WHERE context IS NOT NULL AND NOT suppressed"
+    ):
+        raw = raw or {}
+        list_info = raw.get("list") or {}
+        list_id, name = _ref(list_info.get("id")), _ref(list_info.get("name"))
+        team = _ref(raw.get("team_id")) or ""
+        if not list_id:
+            continue
+        if name:
+            catalog.names[(team, name.casefold())].add(list_id)
+        catalog.boards[list_id] = {
+            "name": name,
+            "folder_id": _name(raw.get("folder"), "id"),
+            "space_id": _name(raw.get("space"), "id"),
+        }
+        status = raw.get("status") or {}
+        label = _ref(status.get("status"))
+        if label and (stage := STAGES.get(status.get("type"))):
+            observed_stages[(list_id, label.casefold())].add(stage)
+
+    catalog.stages.update(
+        (key, next(iter(stages)))
+        for key, stages in observed_stages.items()
+        if len(stages) == 1
+    )
+    if not token:
+        return catalog
+    with httpx.Client(headers={"Authorization": token}, timeout=5) as client:
+        teams = _clickup_get(client, "/team").get("teams") or []
+        _load_identities(conn, teams, catalog)
+        list_ids = list(catalog.boards)
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            list_definitions = executor.map(
+                lambda list_id: _clickup_get(
+                    client, f"/list/{quote(list_id, safe='')}"
+                ),
+                list_ids,
+            )
+            for list_id, definition in zip(list_ids, list_definitions, strict=True):
+                for status in definition.get("statuses") or []:
+                    label = _ref(status.get("status"))
+                    if label and (stage := STAGES.get(status.get("type"))):
+                        key = list_id, label.casefold()
+                        observed_stages[key].add(stage)
+                        if len(observed_stages[key]) == 1:
+                            catalog.stages[key] = stage
+                        else:
+                            catalog.stages.pop(key, None)
+    return catalog
+
+
+def _clickup_get(client: httpx.Client, path: str) -> dict:
+    # Metadata is supplemental. Unavailable definitions remain unknown.
+    try:
+        response = client.get(f"{CLICKUP}{path}")
+        response.raise_for_status()
+        return response.json()
+    except (httpx.HTTPError, ValueError):
+        return {}
+
+
+def _load_identities(conn: Any, teams: list[dict], catalog: Catalog) -> None:
+    # Require a unique directory email and a unique full-name Person entity.
+    # Assignment data is never used to tell us who acted.
+    employees: dict[str, list[str]] = defaultdict(list)
+    names: Counter = Counter()
+    for email, name in conn.execute(
+        "SELECT lower(btrim(email)), name FROM public.employees "
+        "WHERE email IS NOT NULL AND name IS NOT NULL"
+    ):
+        normalized = normalize_name(name, "Person")
+        employees[email].append(normalized)
+        names[normalized] += 1
+    people: dict[str, set[tuple]] = defaultdict(set)
+    for person, name, role, effective in conn.execute(
+        "SELECT e.id::text, e.canonical_name, r.role_entity_id::text, r.updated_at "
+        "FROM cmap.entity e LEFT JOIN cmap.person_role_map r ON r.person_entity_id = e.id "
+        "AND r.origin IN ('directory', 'admin') "
+        "WHERE e.entity_type = 'Person'"
+    ):
+        people[normalize_name(name, "Person")].add((person, role, effective))
+    for team in teams:
+        team_id = _ref(team.get("id"))
+        if not team_id:
+            continue
+        members: dict[str, set[str]] = defaultdict(set)
+        member_emails: dict[str, set[str]] = defaultdict(set)
+        for member in team.get("members") or []:
+            user = member.get("user") or {}
+            user_id, email = _ref(user.get("id")), _ref(user.get("email"))
+            if user_id and email:
+                members[user_id].add(email.casefold())
+                member_emails[email.casefold()].add(user_id)
+        for user_id, emails in members.items():
+            if len(emails) != 1:
+                continue
+            email = next(iter(emails))
+            matched = employees[email]
+            if (
+                len(member_emails[email]) != 1
+                or len(matched) != 1
+                or names[matched[0]] != 1
+            ):
+                continue
+            candidates = people[matched[0]]
+            if len(candidates) == 1:
+                catalog.people[team_id, user_id] = next(iter(candidates))
+
+
+def _evidence_chunk(conn: Any, task_id: str, evidence: list[str]) -> tuple[str, str]:
+    # Stable IDs let all writes for a page use one pipeline, avoiding a network
+    # round trip per source or per event.
+    seed = f"clickup_activity:{task_id}"
+    digest = hashlib.sha256(seed.encode()).hexdigest()
+    source_id = str(uuid5(NAMESPACE_URL, seed))
+    chunk_id = str(uuid5(NAMESPACE_URL, f"{seed}:chunk"))
+    body = "\n".join(dict.fromkeys(evidence))
+    conn.execute(
+        "INSERT INTO cmap.source (id, kind, title, storage_path, sha256, bytes, "
+        "origin, external_ref, read_state, ingest_tier, map_eligible) "
+        "VALUES (%s, 'text', 'ClickUp activity evidence', '', %s, %s, %s, %s, 'read', 'rag_only', false) "
+        "ON CONFLICT (id) DO UPDATE SET bytes = EXCLUDED.bytes",
+        (source_id, digest, len(body.encode()), SOURCE_ORIGIN, task_id),
+    )
+    conn.execute(
+        "INSERT INTO cmap.chunk (id, source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, %s, 0, %s, %s, 0) "
+        "ON CONFLICT (id) DO UPDATE SET text = EXCLUDED.text",
+        (chunk_id, source_id, Jsonb({"clickup_activity": True}), body),
+    )
+    conn.execute(
+        "INSERT INTO cmap.clickup_process_capture (task_id, complete, source_id) "
+        "VALUES (%s, NULL, %s) ON CONFLICT (task_id) DO UPDATE SET source_id = EXCLUDED.source_id",
+        (task_id, source_id),
+    )
+    return source_id, chunk_id
+
+
+def _context_links(
+    task_id: str, rows: list[dict], raw: dict, collected_at: datetime | None
+) -> list[dict]:
+    links = []
+
+    def link(
+        key: str, at: datetime, relation: str, to_type: str, target: str, detail: str
+    ) -> None:
+        links.append(
+            {
+                "source_row_key": key,
+                "valid_from": at.isoformat(),
+                "valid_to": (at + timedelta(microseconds=1)).isoformat(),
+                "qualifier": relation,
+                "object_type": to_type,
+                "target": target,
+                "quote": json.dumps(
+                    {
+                        "task_id": task_id,
+                        "related_object": target,
+                        "observed_at": at.isoformat(),
+                        "association": relation,
+                        "evidence": detail,
+                    },
+                    sort_keys=True,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+            }
+        )
+
+    for row in rows:
+        attrs = row["attributes"]
+        if attrs["timestamp_semantics"] == "receipt_time":
+            continue
+        key = row["external_event_key"]
+        if list_id := attrs["list_id"]:
+            link(
+                key,
+                row["at"],
+                "observed_on_list",
+                "other",
+                f"clickup_list:{list_id}",
+                row["quote"],
+            )
+        if (parent := attrs["parent_task_id"]) and parent != task_id:
+            link(key, row["at"], "observed_parent", "task", parent, row["quote"])
+    parent = _name(raw.get("parent"), "id")
+    if collected_at and parent and parent != task_id:
+        link(
+            "header_parent",
+            collected_at,
+            "snapshot_parent",
+            "task",
+            parent,
+            "ClickUp task header",
+        )
+    return links
+
+
+def _write_context_links(
+    conn: Any,
+    scope: str,
+    task_id: str,
+    source_id: str,
+    chunk_id: str,
+    links: list[dict],
+) -> None:
+    args = {
+        "links": Jsonb(links),
+        "scope": scope,
+        "task": task_id,
+        "source": source_id,
+        "chunk": chunk_id,
+    }
+    conn.execute(
+        """
+        DELETE FROM cmap.process_object_link l
+        WHERE l.source_id = %(source)s
+          AND l.qualifier IN ('observed_on_list', 'observed_parent', 'snapshot_parent')
+          AND NOT EXISTS (
+            SELECT 1 FROM jsonb_to_recordset(%(links)s) AS x(
+              object_type text, target text, qualifier text, source_row_key text
+            )
+            WHERE l.from_scope = %(scope)s AND l.to_scope = %(scope)s
+              AND (l.to_type, l.to_key, l.qualifier, l.source_row_key)
+                  = (x.object_type, x.target, x.qualifier, x.source_row_key)
+          )
+        """,
+        args,
+    )
+    if not links:
+        return
+    conn.execute(
+        """
+        INSERT INTO cmap.process_object (scope_key, object_type, object_key)
+        SELECT DISTINCT %(scope)s, object_type, target
+        FROM jsonb_to_recordset(%(links)s) AS x(object_type text, target text)
+        ON CONFLICT DO NOTHING
+        """,
+        args,
+    )
+    conn.execute(
+        """
+        INSERT INTO cmap.process_object_link
+          (from_scope, from_type, from_key, to_scope, to_type, to_key, qualifier,
+           source_row_key, quote, source_id, chunk_id, valid_from, valid_to)
+        SELECT %(scope)s, 'task', %(task)s, %(scope)s, object_type, target,
+               qualifier, source_row_key, quote, %(source)s, %(chunk)s, valid_from, valid_to
+        FROM jsonb_to_recordset(%(links)s) AS x(
+          object_type text, target text, qualifier text, source_row_key text,
+          quote text, valid_from timestamptz, valid_to timestamptz
+        )
+        ON CONFLICT (from_scope, from_type, from_key, to_scope, to_type, to_key,
+          qualifier, source_row_key, source_id, chunk_id) DO UPDATE SET
+          quote = EXCLUDED.quote, valid_from = EXCLUDED.valid_from, valid_to = EXCLUDED.valid_to,
+          retracted_at = NULL
+        """,
+        args,
+    )
+    conn.execute(
+        """
+        INSERT INTO cmap.process_event_object (event_id, object_type, scope_key, object_key, qualifier)
+        SELECT e.id, l.to_type, l.to_scope, l.to_key, l.qualifier
+        FROM cmap.process_event e JOIN cmap.process_object_link l ON l.source_id = e.source_id
+          AND e.external_event_key = 'task:' || %(task)s || ':activity:' || l.source_row_key
+        WHERE e.source_id = %(source)s AND l.qualifier IN ('observed_on_list', 'observed_parent')
+        ON CONFLICT DO NOTHING
+        """,
+        args,
+    )
+
+
+def _write_events(
+    conn: Any,
+    task_id: str,
+    scope: str,
+    function: str | None,
+    rows: list[dict],
+    raw: dict,
+    collected_at: datetime | None,
+) -> None:
+    links = _context_links(task_id, rows, raw, collected_at)
+    source_id, chunk_id = _evidence_chunk(
+        conn,
+        task_id,
+        [row["quote"] for row in rows] + [link["quote"] for link in links],
+    )
+    conn.execute(
+        "INSERT INTO cmap.process_object (scope_key, object_type, object_key) "
+        "VALUES (%s, 'task', %s) ON CONFLICT DO NOTHING",
+        (scope, task_id),
+    )
+    payload = Jsonb(
+        [
+            {
+                **row,
+                "at": row["at"].isoformat(),
+                "external_event_key": f"task:{task_id}:activity:{row['external_event_key']}",
+            }
+            for row in rows
+        ]
+    )
+    conn.execute(
+        """
+        WITH incoming AS (
+          SELECT * FROM jsonb_to_recordset(%(payload)s) AS input(
+            activity text, at timestamptz, external_event_key text, attributes jsonb,
+            actor_person_entity_id uuid, actor_role_entity_id uuid, quote text
+          )
+        ), saved AS (
+          INSERT INTO cmap.process_event
+            (activity, occurred_at, actor_person_entity_id, actor_role_entity_id, function_id,
+             origin, scope_key, source_id, chunk_id, external_event_key, attributes, quote)
+          SELECT activity, at, actor_person_entity_id, actor_role_entity_id, %(fn)s,
+                 'clickup', %(scope)s, %(source)s, %(chunk)s, external_event_key, attributes, quote
+          FROM incoming
+          ON CONFLICT (origin, scope_key, external_event_key) DO UPDATE SET
+            activity = EXCLUDED.activity, occurred_at = EXCLUDED.occurred_at,
+            actor_person_entity_id = EXCLUDED.actor_person_entity_id,
+            actor_role_entity_id = EXCLUDED.actor_role_entity_id,
+            function_id = EXCLUDED.function_id, attributes = EXCLUDED.attributes,
+            source_id = EXCLUDED.source_id, chunk_id = EXCLUDED.chunk_id, quote = EXCLUDED.quote,
+            retracted_at = NULL
+          RETURNING id
+        )
+        INSERT INTO cmap.process_event_object (event_id, object_type, scope_key, object_key, qualifier)
+        SELECT id, 'task', %(scope)s, %(task)s, 'subject' FROM saved ON CONFLICT DO NOTHING
+        """,
+        {
+            "payload": payload,
+            "fn": function,
+            "scope": scope,
+            "source": source_id,
+            "chunk": chunk_id,
+            "task": task_id,
+        },
+    )
+    # Reattach only qualified, source-backed links valid at the time of this
+    # event. Historical provenance remains in process_object_link.
+    conn.execute(
+        """
+        DELETE FROM cmap.process_event_object eo USING cmap.process_event e
+        WHERE eo.event_id = e.id AND e.source_id = %s AND eo.qualifier IN ('product', 'observed_on_list', 'observed_parent')
+        """,
+        (source_id,),
+    )
+    conn.execute(
+        """
+        INSERT INTO cmap.process_event_object (event_id, object_type, scope_key, object_key, qualifier)
+        SELECT DISTINCT e.id, l.to_type, l.to_scope, l.to_key, 'product'
+        FROM cmap.process_event e JOIN cmap.process_object_link l
+          ON l.from_scope = e.scope_key AND l.from_type = 'task' AND l.from_key = %(task)s
+        JOIN cmap.source s ON s.id = l.source_id AND s.retracted_at IS NULL
+        WHERE e.source_id = %(source)s AND e.retracted_at IS NULL
+          AND l.to_type = 'sku' AND l.retracted_at IS NULL
+          AND l.valid_from IS NOT NULL AND l.valid_from <= e.occurred_at
+          AND (l.valid_to IS NULL OR l.valid_to > e.occurred_at)
+        ON CONFLICT DO NOTHING
+        """,
+        {"source": source_id, "task": task_id},
+    )
+    _write_context_links(conn, scope, task_id, source_id, chunk_id, links)
+    keys = [f"task:{task_id}:activity:{row['external_event_key']}" for row in rows]
+    conn.execute(
+        "UPDATE cmap.process_event e SET retracted_at = now() "
+        "FROM cmap.process_event_object eo WHERE eo.event_id = e.id "
+        "AND eo.object_type = 'task' AND eo.object_key = %(task)s AND eo.qualifier = 'subject' "
+        "AND e.origin = 'clickup' AND e.retracted_at IS NULL AND "
+        "(e.scope_key <> %(scope)s OR e.external_event_key <> ALL(%(keys)s))",
+        {"task": task_id, "scope": scope, "keys": keys},
+    )
+    conn.execute(
+        "DELETE FROM cmap.process_coverage WHERE origin = 'clickup' AND object_type = 'task' "
+        "AND object_key = %s AND scope_key <> %s",
+        (task_id, scope),
+    )
+
+
+def _capture_context(context: dict | None) -> dict | None:
+    """Persist only the factual task fields the projector consumes."""
+    if context is None:
+        return None
+    scalar = ("team_id", "date_created", "date_updated", "parent", "collected_at")
+    nested = {
+        "list": ("id", "name"),
+        "folder": ("id",),
+        "space": ("id",),
+        "status": ("status", "type"),
+    }
+    out = {}
+    for key in scalar:
+        value = _ref(context.get(key))
+        if value:
+            if len(value) > 256:
+                raise ValueError("oversized context field")
+            out[key] = value
+    for key, fields in nested.items():
+        node = context.get(key)
+        if node is None:
+            continue
+        if not isinstance(node, dict):
+            raise ValueError("invalid nested context field")
+        values = {field_name: _ref(node.get(field_name)) for field_name in fields}
+        if any(value and len(value) > 256 for value in values.values()):
+            raise ValueError("oversized context field")
+        out[key] = {key: value for key, value in values.items() if value}
+    return out or None
+
+
+def record_capture(conn: Any, tasks: list[tuple[str, bool, dict | None]]) -> int:
+    """Store trusted census results submitted through the authenticated intake API."""
+    rows = {
+        task_id: {
+            "task_id": task_id,
+            "complete": complete,
+            "context": _capture_context(context),
+        }
+        for task_id, complete, context in tasks
+    }
+    return conn.execute(
+        """
+        INSERT INTO cmap.clickup_process_capture (task_id, complete, context)
+        SELECT task_id, complete, context FROM jsonb_to_recordset(%s)
+          AS x(task_id text, complete boolean, context jsonb)
+        ON CONFLICT (task_id) DO UPDATE SET complete = EXCLUDED.complete,
+          context = COALESCE(EXCLUDED.context, cmap.clickup_process_capture.context)
+        WHERE cmap.clickup_process_capture.complete IS DISTINCT FROM EXCLUDED.complete
+           OR (EXCLUDED.context IS NOT NULL
+               AND cmap.clickup_process_capture.context IS DISTINCT FROM EXCLUDED.context)
+        """,
+        (Jsonb(list(rows.values())),),
+    ).rowcount
+
+
+def _write_coverage(
+    conn: Any,
+    scope: str,
+    task_id: str,
+    function: str | None,
+    complete: bool | None,
+    assumptions: dict,
+    records: list[dict],
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO cmap.process_coverage (object_type, scope_key, object_key, activity_family,
+          origin, function_id, observed_from, observed_to, completeness_kind, assumptions)
+        VALUES ('task', %s, %s, 'status', 'clickup', %s, %s, %s, %s, %s)
+        ON CONFLICT (scope_key, object_type, object_key, activity_family, origin) DO UPDATE
+        SET function_id = EXCLUDED.function_id, observed_from = EXCLUDED.observed_from,
+          observed_to = EXCLUDED.observed_to, completeness_kind = EXCLUDED.completeness_kind,
+          assumptions = EXCLUDED.assumptions, updated_at = now()
+        """,
+        (
+            scope,
+            task_id,
+            function,
+            records[0]["at"],
+            records[-1]["at"],
+            "reconciled_history" if complete else "partial_snapshot",
+            Jsonb(assumptions),
+        ),
+    )
+
+
+def project_batch(
+    settings: Any, after: str | None, limit: int, catalog: Catalog
+) -> dict:
+    """A restartable application-side pass over one private keyset page."""
+    counts: Counter = Counter()
+    with get_pool(settings).connection() as conn:
+        lock_intake_source_changes(conn)
+        candidates = conn.execute(
+            """
+            SELECT task_id FROM (
+              (SELECT task_id FROM cmap.clickup_process_capture WHERE task_id > %(after)s
+               ORDER BY task_id LIMIT %(limit)s)
+              UNION
+              (SELECT DISTINCT task_id FROM cmap.clickup_task_event WHERE task_id > %(after)s
+               ORDER BY task_id LIMIT %(limit)s)
+            ) candidates ORDER BY task_id LIMIT %(limit)s
+            """,
+            {"after": after or "", "limit": limit},
+        ).fetchall()
+        task_ids = [r[0] for r in candidates]
+        if not task_ids:
+            return {"next_after": None, "counts": {}}
+
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                """
+                SELECT ids.task_id, cap.complete, COALESCE(cap.suppressed, false) AS suppressed,
+                       i.raw, cap.context, i.collected_at, i.retracted_at AS header_retracted,
+                       COALESCE(f.function_id, prior.function_id) AS function_id
+                FROM unnest(%(task_ids)s::text[]) AS ids(task_id)
+                LEFT JOIN cmap.clickup_process_capture cap ON cap.task_id = ids.task_id
+                LEFT JOIN cmap.intake_item i ON i.origin = 'clickup'
+                  AND i.external_id = 'task:' || ids.task_id || ':header'
+                LEFT JOIN cmap.intake_thread t ON t.origin = 'clickup' AND t.thread_key = ids.task_id
+                LEFT JOIN cmap.source s ON s.id = t.source_id AND s.retracted_at IS NULL
+                LEFT JOIN LATERAL (
+                  SELECT cf.function_id::text FROM cmap.chunk c
+                  JOIN cmap.chunk_function cf ON cf.chunk_id = c.id
+                  WHERE c.source_id = s.id AND (c.text LIKE 'ClickUp: Task name: %%'
+                    OR c.text LIKE 'Task name: %%')
+                  ORDER BY cf.weight DESC, c.ordinal, cf.function_id LIMIT 1
+                ) f ON true
+                LEFT JOIN LATERAL (
+                  SELECT e.function_id::text FROM cmap.process_event_object eo
+                  JOIN cmap.process_event e ON e.id = eo.event_id
+                  JOIN cmap.source es ON es.id = e.source_id AND es.retracted_at IS NULL
+                  WHERE eo.object_type = 'task' AND eo.object_key = ids.task_id
+                    AND eo.qualifier = 'subject' AND e.origin = 'clickup'
+                    AND e.retracted_at IS NULL AND e.function_id IS NOT NULL
+                  ORDER BY e.occurred_at DESC, e.id LIMIT 1
+                ) prior ON true
+                ORDER BY ids.task_id
+                """,
+                {"task_ids": task_ids},
+            )
+            tasks = cur.fetchall()
+            cur.execute(
+                """
+                SELECT task_id, kind, event_key, field, before, after, actor_ref, at, raw
+                FROM cmap.clickup_task_event WHERE task_id = ANY(%s::text[])
+                ORDER BY task_id, at, event_key
+                """,
+                (task_ids,),
+            )
+            raw_by_task: dict[str, list[dict]] = defaultdict(list)
+            for row in cur:
+                raw_by_task[row["task_id"]].append(row)
+
+        with conn.pipeline():
+            for task in tasks:
+                task_id = task["task_id"]
+                counts["tasks"] += 1
+                if task["suppressed"] or task["header_retracted"]:
+                    counts["suppressed_tasks"] += 1
+                    continue
+                complete = task["complete"]
+                counts[
+                    {True: "complete", False: "incomplete", None: "unknown_history"}[
+                        complete
+                    ]
+                ] += 1
+                raw = task["raw"] or task["context"] or {}
+                records, assumptions, metrics = make_projection(
+                    raw_by_task[task_id], raw, catalog, complete is True
+                )
+                counts.update(metrics)
+                if not records:
+                    counts["without_events"] += 1
+                    continue
+                assumptions["capture_complete"] = complete
+                assumptions["last_observed_parent"] = _name(raw.get("parent"), "id")
+                collected_at = task["collected_at"]
+                if collected_at is None and raw.get("collected_at"):
+                    try:
+                        collected_at = datetime.fromisoformat(raw["collected_at"])
+                        if collected_at.tzinfo is None:
+                            collected_at = None
+                    except ValueError:
+                        collected_at = None
+                assumptions["parent_snapshot_observed_at"] = (
+                    collected_at.astimezone(UTC).isoformat() if collected_at else None
+                )
+                assumptions["task_header_updated_at"] = ms(raw.get("date_updated"))
+                if assumptions["task_header_updated_at"] is not None:
+                    assumptions["task_header_updated_at"] = assumptions[
+                        "task_header_updated_at"
+                    ].isoformat()
+                scope = clickup_scope(raw)
+                function = task["function_id"]
+                _write_events(
+                    conn, task_id, scope, function, records, raw, collected_at
+                )
+                _write_coverage(
+                    conn, scope, task_id, function, complete, assumptions, records
+                )
+                counts["projected_events"] += len(records)
+                counts["projected_tasks"] += 1
+
+        if counts["projected_tasks"]:
+            conn.execute(
+                "UPDATE cmap.process_reality_snapshot SET invalidated_at = now() "
+                "WHERE object_type = 'task' AND invalidated_at IS NULL"
+            )
+        conn.commit()
+    return {
+        "next_after": task_ids[-1] if len(task_ids) == limit else None,
+        "counts": dict(counts),
+    }
+
+
+def refresh_snapshots(settings: Any, after: str | None, limit: int) -> dict:
+    """Publish task reality with the same qualification gate as the normal miner."""
+    from brain.process_mining import compute_slice
+
+    with get_pool(settings).connection() as conn:
+        counts: Counter = Counter()
+        if after is None:
+            counts["legacy_only_tasks"] = conn.execute(
+                "SELECT count(DISTINCT eo.object_key) FROM cmap.process_event_object eo "
+                "JOIN cmap.process_event e ON e.id = eo.event_id "
+                "LEFT JOIN cmap.clickup_process_capture cap ON cap.task_id = eo.object_key "
+                "WHERE eo.object_type = 'task' AND eo.qualifier = 'subject' "
+                "AND e.origin = 'clickup' AND e.retracted_at IS NULL AND cap.source_id IS NULL"
+            ).fetchone()[0]
+        functions = conn.execute(
+            """
+            SELECT DISTINCT COALESCE(function_id::text, '-') AS cursor
+            FROM cmap.process_coverage WHERE object_type = 'task'
+              AND COALESCE(function_id::text, '-') > %s
+            ORDER BY cursor LIMIT %s
+            """,
+            (after or "", limit),
+        ).fetchall()
+        for (cursor,) in functions:
+            lock_intake_source_changes(conn)
+            snap = compute_slice(conn, "task", None if cursor == "-" else cursor)
+            counts["slices"] += 1
+            counts["qualified_slices"] += snap["coverage_qualified"]
+            counts["qualifying_cases"] += snap["qualifying_case_count"]
+            counts["excluded_cases"] += snap["excluded_unknown_count"]
+        conn.commit()
+    return {
+        "next_after": functions[-1][0] if len(functions) == limit else None,
+        "counts": dict(counts),
+    }
+
+
+_catalog_lock = Lock()
+_catalog_cache: tuple[float, Catalog] | None = None
+
+
+def clear_catalog() -> None:
+    global _catalog_cache
+    with _catalog_lock:
+        _catalog_cache = None
+
+
+def load_catalog(settings: Any) -> Catalog:
+    global _catalog_cache
+    with _catalog_lock:
+        if _catalog_cache is None or monotonic() - _catalog_cache[0] > 300:
+            with get_pool(settings).connection() as conn:
+                _catalog_cache = (
+                    monotonic(),
+                    _load_catalog(conn, settings.clickup_api_token),
+                )
+        return _catalog_cache[1]
+
+
+def run(settings: Any) -> dict:
+    """Normal worker path. Commits each page so retries can proceed safely."""
+    catalog = load_catalog(settings)
+    counts: Counter = Counter()
+    after = None
+    while True:
+        page = project_batch(settings, after, BATCH_SIZE, catalog)
+        counts.update(page["counts"])
+        after = page["next_after"]
+        if not after:
+            break
+    while True:
+        page = refresh_snapshots(settings, after, 5)
+        counts.update(page["counts"])
+        after = page["next_after"]
+        if not after:
+            break
+    return dict(counts)

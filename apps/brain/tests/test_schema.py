@@ -11,6 +11,7 @@ import psycopg
 from brain.config import get_settings
 
 EXPECTED_TABLES = {
+    "clickup_process_capture",
     "clickup_task_event",  # added by #768 (sql/055_clickup_task_path.sql)
     "clickup_webhook",
     "conformance_rule",
