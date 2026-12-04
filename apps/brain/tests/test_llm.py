@@ -120,6 +120,24 @@ def test_resolve_provider_routes_by_provider_with_direct_keys() -> None:
     assert llm.resolve_provider("qwen/qwen3.8-flash", s) == (llm.STRAITLY_BASE_URL, "sk")
 
 
+def test_brain_keys_override_shared_provider_keys() -> None:
+    settings = Settings(
+        anthropic_api_key="shared-a", brain_anthropic_api_key="brain-a",
+        glm_api_key="shared-g", brain_glm_api_key="brain-g",
+    )
+    assert llm.resolve_provider("anthropic/test", settings) == (llm.ANTHROPIC_BASE_URL, "brain-a")
+    assert llm.resolve_provider("z-ai/test", settings) == (llm.GLM_BASE_URL, "brain-g")
+
+
+@pytest.mark.parametrize(("glm_key", "router_key", "expected"), [
+    (None, "router", (llm.OPENROUTER_BASE_URL, "router")),
+    ("subscription", None, (llm.GLM_BASE_URL, "subscription")),
+])
+def test_glm_single_provider_chain(glm_key, router_key, expected) -> None:
+    settings = Settings(glm_api_key=glm_key, brain_glm_api_key=None, openrouter_api_key=router_key)
+    assert llm.provider_chain("z-ai/test", settings) == [expected]
+
+
 def test_strip_prefix_for_direct_anthropic_and_glm() -> None:
     assert llm.strip_provider_prefix("anthropic/claude-haiku-5.5", llm.ANTHROPIC_BASE_URL) == "claude-haiku-5-5"
     assert llm.strip_provider_prefix("claude-sonnet-5-5", llm.ANTHROPIC_BASE_URL) == "claude-sonnet-5-5"

@@ -16,6 +16,8 @@ WORKFLOW = REPO / ".github" / "workflows" / "brain-image.yml"
 SETTINGS_FIELDS = (
     "DATABASE_URL",
     "OPENROUTER_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "BRAIN_ANTHROPIC_API_KEY",
     "GLM_API_KEY",
     "BRAIN_GLM_API_KEY",
     "STRAITLY_API_KEY",
