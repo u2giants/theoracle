@@ -2,8 +2,33 @@
 -- Idempotent. Only designated reviewers (or admins) can submit/view text
 -- corrections; admins review, apply as authoritative text sources, or dismiss.
 
-ALTER TABLE cmap.employee_flags
-  ADD COLUMN IF NOT EXISTS can_correct boolean NOT NULL DEFAULT false;
+-- Seed once, in the transaction that first adds the permission column.
+-- Existing installations already initialized it. Replays preserve every
+-- admin decision, including a roster with no reviewers enabled.
+DO $$
+BEGIN
+  BEGIN
+    ALTER TABLE cmap.employee_flags
+      ADD COLUMN can_correct boolean NOT NULL DEFAULT false;
+  EXCEPTION WHEN duplicate_column THEN
+    RETURN;
+  END;
+  IF to_regclass('public.employees') IS NOT NULL THEN
+    INSERT INTO cmap.employee_flags (employee_id, can_correct)
+    SELECT id, true
+    FROM public.employees
+    WHERE lower(email) IN (
+      'ikereki@popcre.com',
+      'larevalo@popcre.com',
+      'mzabo@popcre.com',
+      'eparkin@popcre.com',
+      'jcortazar@popcre.com',
+      'ccorral@popcre.com',
+      'jchaffier@popcre.com'
+    )
+    ON CONFLICT (employee_id) DO UPDATE SET can_correct = true;
+  END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS cmap.correction_note (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -27,27 +52,3 @@ CREATE INDEX IF NOT EXISTS correction_note_status_created_idx
 
 CREATE INDEX IF NOT EXISTS correction_note_employee_idx
   ON cmap.correction_note (employee_id, created_at DESC);
-
--- One-time initial reviewer roster requested by Albert (2026-11-24).
--- Guarded on public.employees existing (test DBs migrate before creating
--- employee stubs) and no reviewer already having can_correct=true so later
--- admin UI edits are never overwritten on restart.
-DO $$
-BEGIN
-  IF to_regclass('public.employees') IS NOT NULL
-     AND NOT EXISTS (SELECT 1 FROM cmap.employee_flags WHERE can_correct = true) THEN
-    INSERT INTO cmap.employee_flags (employee_id, can_correct)
-    SELECT id, true
-    FROM public.employees
-    WHERE lower(email) IN (
-      'ikereki@popcre.com',
-      'larevalo@popcre.com',
-      'mzabo@popcre.com',
-      'eparkin@popcre.com',
-      'jcortazar@popcre.com',
-      'ccorral@popcre.com',
-      'jchaffier@popcre.com'
-    )
-    ON CONFLICT (employee_id) DO UPDATE SET can_correct = true;
-  END IF;
-END $$;

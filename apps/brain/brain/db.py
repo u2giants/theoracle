@@ -122,11 +122,17 @@ def enqueue_job(
     """Insert one queued job and return its id."""
     pool = get_pool(settings)
     with pool.connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO cmap.job (kind, payload, lane) VALUES (%s, %s, %s) RETURNING id",
-                (kind, Json(payload), lane_for(kind, lane)),
-            )
-            row = cur.fetchone()
+        job_id = insert_job(conn, kind, payload, lane)
         conn.commit()
+    return job_id
+
+
+def insert_job(
+    conn: psycopg.Connection, kind: str, payload: dict, lane: str | None = None
+) -> str:
+    """Queue a job as part of the caller's transaction."""
+    row = conn.execute(
+        "INSERT INTO cmap.job (kind, payload, lane) VALUES (%s, %s, %s) RETURNING id",
+        (kind, Json(payload), lane_for(kind, lane)),
+    ).fetchone()
     return str(row[0])
