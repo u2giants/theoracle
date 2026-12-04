@@ -1,0 +1,63 @@
+"""Exercise final-prompt evidence selection without a database or model."""
+
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import Mock
+from uuid import UUID
+
+from brain.answer import answer
+
+
+def test_global_citations_follow_trimmed_findings_points_and_disagreements(monkeypatch):
+    sources = [str(UUID(int=i)) for i in range(1, 8)]
+    long_text = "hidden " * 100
+    company = {
+        "id": "company",
+        "title": "Company",
+        "level": 2,
+        "summary": "Summary",
+        "findings": [
+            {"text": "Shown finding", "source_ids": [sources[0]]},
+            {"text": long_text, "source_ids": [sources[1]]},
+        ],
+    }
+    function = dict(company, id="function", level=1)
+    points = [
+        {"text": "Shown point", "source_ids": [sources[2]]},
+        {"text": long_text, "source_ids": [sources[3]]},
+    ]
+    conflict_row = (
+        "id", "conflict", "disputed ownership",
+        "quote", "description", "owns", "practice", "Policy", None,
+        "quote", "description", "owns", "practice", "Notes", None,
+        sources[4], sources[5],
+    )
+    conn = Mock()
+    conn.execute.return_value.fetchall.return_value = [
+        conflict_row,
+        (*conflict_row[:2], long_text, *conflict_row[3:15], sources[6], sources[5]),
+    ]
+    conn.execute.return_value.fetchone.return_value = ("Source title",)
+    pool = SimpleNamespace(connection=lambda: nullcontext(conn))
+    monkeypatch.setattr(answer, "get_pool", lambda: pool)
+    monkeypatch.setattr(answer, "_load_reports", lambda *_: [company, function])
+    monkeypatch.setattr(answer, "_map_points", lambda *_: points)
+    monkeypatch.setattr(answer, "_tokens", lambda text: len(text.split()))
+    ask = Mock(
+        return_value={
+            "answer_md": " ".join(f"Claim [{i}]." for i in range(1, 8)),
+            "citations": [{"source_id": source} for source in sources],
+        }
+    )
+    monkeypatch.setattr(answer, "_ask", ask)
+
+    settings = SimpleNamespace(brain_answer_context_tokens=60)
+    result = answer._global_answer("Who owns approval?", [], settings, {})
+    prompt = ask.call_args.args[0]
+    assert "hidden" not in prompt
+    assert [item["source_id"] for item in result["citations"]] == [
+        sources[0], sources[2], sources[4], sources[5],
+    ]
+    for item in result["citations"]:
+        assert item["source_id"] in prompt
+        assert item["quote"] in prompt
