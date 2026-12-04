@@ -62,6 +62,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from psycopg import Error as PostgresError
 
 from brain.answer import lexical
 from brain.answer.impact import scenario_subject, trace_impact
@@ -1357,9 +1358,15 @@ def _lexical_arms(
         )
         try:
             found = conn.execute(sql, query_params + params + [limit]).fetchall()
-        except Exception:  # noqa: BLE001 — a malformed tsquery must not fail an answer
+        except PostgresError as exc:
             conn.rollback()
-            logger.warning("lexical arm %s failed; continuing with vector only", name)
+            # Log the diagnostic code without query parameters or source text.
+            logger.warning(
+                "lexical arm %s failed (%s, SQLSTATE %s); continuing without this arm",
+                name,
+                type(exc).__name__,
+                exc.sqlstate,
+            )
             continue
         if found:
             fired.append(name)
@@ -1573,19 +1580,6 @@ def _select_operational(
     return fused[:OPERATIONAL_CAP]
 
 
-def _cap_operational(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Keep at most ``OPERATIONAL_CAP`` ``rag_only`` records, in rank order."""
-    kept: list[dict[str, Any]] = []
-    operational = 0
-    for chunk in chunks:
-        if chunk.get("rag_only"):
-            if operational >= OPERATIONAL_CAP:
-                continue
-            operational += 1
-        kept.append(chunk)
-    return kept
-
-
 def _is_thread_source(chunk: dict[str, Any]) -> bool:
     """Sequential thread sources: ClickUp, Teams chat, email and transcripts."""
     return chunk.get("origin") in THREAD_ORIGINS or chunk.get("kind") == "transcript"
@@ -1633,7 +1627,7 @@ def _expand_parent_threads(
         item = _chunk_row(row)
         if item["id"] in have:
             continue
-        cost = _tokens(item["text"]) + 3
+        cost = _tokens(_passage_text(item)) + 3
         if used + cost > budget:
             continue
         used += cost
@@ -2000,6 +1994,7 @@ def _assemble_context(
     ceiling: int,
     *,
     group_cap: tuple[set[str], int] | None = None,
+    item_cap: tuple[str, set[int], int] | None = None,
 ) -> tuple[dict[str, str], int, list[list[int]]]:
     """Fill each tier's items in priority order under a hard token ceiling.
 
@@ -2007,6 +2002,7 @@ def _assemble_context(
     array); items that do not fit are skipped (a later, smaller item still
     can). Optional ``group_cap`` limits a set of tiers (e.g. summaries + graph)
     to a share of ``ceiling`` so verbatim quotes and passages are never starved.
+    Optional ``item_cap`` limits how many indexed items from a tier may fit.
     The rendered total is re-measured exactly and, on the worst case,
     the lowest-priority items are dropped until the ceiling holds. Never
     exceeds. Returns the rendered text per tier, its exact token count and
@@ -2016,14 +2012,20 @@ def _assemble_context(
     used = 0
     group_used = 0
     cap_names, cap_limit = group_cap if group_cap is not None else (set(), 0)
+    capped_tier, capped_indices, item_limit = item_cap or ("", set(), 0)
     for (name, items, _render), bucket in zip(tiers, kept, strict=True):
         is_capped = group_cap is not None and name in cap_names
+        capped_count = 0
         for index, item in enumerate(items):
             cost = _tokens(item) + 3
             if used + cost > ceiling:
                 continue
             if is_capped and group_used + cost > cap_limit:
                 continue
+            if name == capped_tier and index in capped_indices:
+                if capped_count >= item_limit:
+                    continue
+                capped_count += 1
             bucket.append(index)
             used += cost
             if is_capped:
@@ -2165,7 +2167,6 @@ def _local_answer(
         if operational:
             strategies.append("rag_only_lookup")
             chunks = chunks + operational
-    chunks = _cap_operational(chunks)
     ceiling = settings.brain_answer_context_tokens
     with get_pool().connection() as conn:
         neighbours = _expand_parent_threads(
@@ -2226,6 +2227,11 @@ def _local_answer(
         ],
         ceiling,
         group_cap=evidence_reserve_cap,
+        item_cap=(
+            "passages",
+            {index for index, chunk in enumerate(chunks) if chunk.get("rag_only")},
+            OPERATIONAL_CAP,
+        ),
     )
     passages_text = rendered["passages"]
     if passages_text and _tokens(passages_text) > COMPRESS_MIN_TOKENS:

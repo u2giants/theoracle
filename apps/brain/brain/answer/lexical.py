@@ -29,8 +29,8 @@ _STOPWORDS = frozenset(
     over own same she should so some such than that the their theirs them
     themselves then there these they this those through to too under until up
     very was we were what when where which while who whom why will with would
-    you your yours yourself yourselves tell show give get got know please also
-    our us one there's what's who's whats does did done doing make made
+    you your yours yourself yourselves please also
+    our us one there's what's who's whats does did done doing
     """.split()
 )
 
