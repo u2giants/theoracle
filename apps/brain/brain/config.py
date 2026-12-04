@@ -106,6 +106,9 @@ class Settings(BaseSettings):
     brain_db_pool_size: int = 16
     # Extra main-lane workers that read sources in parallel (#768). 0 = off.
     brain_main_readers: int = Field(default=3, ge=0, le=8)
+    # Workers that only run per-source relations; a relations batch can wait
+    # hours at OpenAI (owner ruling 2026-12-03), so it must not hold a reader.
+    brain_relations_workers: int = Field(default=4, ge=0, le=16)
     brain_web_base_url: str | None = None
     brain_import_dir: str = "/data/import"
     # Project-manager message intake (plan_pm_message_intake.md). Intake
@@ -154,7 +157,9 @@ class Settings(BaseSettings):
     @classmethod
     def _validate_colab_lease_ttl_seconds(cls, v: int) -> int:
         if not 60 <= v <= 1800:
-            raise ValueError("brain_colab_lease_ttl_seconds must be between 60 and 1800")
+            raise ValueError(
+                "brain_colab_lease_ttl_seconds must be between 60 and 1800"
+            )
         return v
 
     @field_validator("brain_colab_max_batch_size")

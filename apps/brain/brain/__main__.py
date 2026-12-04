@@ -11,7 +11,7 @@ from brain.config import get_settings
 from brain.db import INTAKE_BACKFILL_LANE, INTAKE_LANE, INTERVIEW_LANE, MAIN_LANE
 from brain.main import app
 from brain.migrate import migrate
-from brain.worker import FRESH_READER_KINDS, READER_KINDS, run_worker
+from brain.worker import FRESH_READER_KINDS, READER_KINDS, RELATIONS_KINDS, run_worker
 
 HOST = "0.0.0.0"
 PORT = 8000
@@ -60,6 +60,17 @@ def main() -> None:
             daemon=True,
         )
         for n in range(settings.brain_main_readers)
+    ]
+    # Relations workers: each may wait hours on an OpenAI batch, so several run
+    # side by side and none of them blocks reading or classifying (#768).
+    workers += [
+        threading.Thread(
+            target=run_worker,
+            args=(stop, MAIN_LANE, RELATIONS_KINDS),
+            name=f"brain-relations-{n}",
+            daemon=True,
+        )
+        for n in range(settings.brain_relations_workers)
     ]
     for worker in workers:
         worker.start()
