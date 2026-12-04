@@ -475,6 +475,7 @@ def test_provider_gate_keeps_openrouter_params_on_openrouter(
         return _Resp(_body('{"ok": true}'))
 
     monkeypatch.setattr(llm.httpx, "post", fake_post)
+    monkeypatch.setattr(llm, "apply_to_payload", lambda body, scopes: body)
     llm.post_chat_with_rescue(
         {
             "model": "anthropic/claude-some-model",
@@ -482,13 +483,16 @@ def test_provider_gate_keeps_openrouter_params_on_openrouter(
             "max_tokens": 100,
             "reasoning": {"effort": "low"},
         },
-        settings=_settings(),
+        settings=Settings(
+            openrouter_api_key="k", anthropic_api_key=None, brain_anthropic_api_key=None,
+        ),
         timeout=5.0,
         error_cls=_Boom,
         label="unit",
     )
     assert seen[0]["url"] == f"{llm.OPENROUTER_BASE_URL}/chat/completions"
     assert seen[0]["json"]["reasoning"] == {"effort": "low"}
+    assert "provider" not in seen[0]["json"]
 
 
 def test_api_error_names_provider_and_http_status(
