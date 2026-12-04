@@ -166,6 +166,7 @@ def _rule_boost(
     authority_tier: str | None,
     source_origin: str | None,
     source_role: str | None,
+    source_kind: str | None,
 ) -> float:
     """Authority-rule boost for one relation, on top of 043 scoring."""
     types: set[str] = set()
@@ -184,7 +185,7 @@ def _rule_boost(
     if not matching:
         return 1.0
     return effective_authority_multiplier(
-        authority_tier, source_origin, source_role, matching
+        authority_tier, source_origin, source_role, matching, source_kind=source_kind
     ) / authority_multiplier(authority_tier)
 
 
@@ -204,7 +205,7 @@ def _load_edges(
     rows = conn.execute(
         "SELECT fm.entity_id AS from_id, tm.entity_id AS to_id, r.rel_type, "
         "ch.source_id, r.description, r.stance, r.confidence, r.quote, r.chunk_id, "
-        "s.source_role, s.authority_tier, s.effective_date, s.origin "
+        "s.source_role, s.authority_tier, s.effective_date, s.origin, s.kind "
         "FROM cmap.relation r "
         "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
         "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
@@ -245,6 +246,7 @@ def _load_edges(
         authority_tier,
         effective_date,
         source_origin,
+        source_kind,
     ) in rows:
         if rel_type not in EDGE_TYPES:
             raise ProjectionError(f"unknown relation type {rel_type!r}")
@@ -263,6 +265,7 @@ def _load_edges(
                 authority_tier,
                 source_origin,
                 source_role,
+                source_kind,
             )
         key = (str(from_id), str(to_id), str(rel_type))
         group = groups.setdefault(

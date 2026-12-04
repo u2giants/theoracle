@@ -9,14 +9,18 @@ so current answers stop using it.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
+from psycopg import Connection
+from psycopg.errors import UniqueViolation
 from pydantic import BaseModel, Field
 
 from brain.api.deps import User, require_admin
-from brain.authority import RULE_COLUMNS, rule_dict
+from brain.authority import RULE_COLUMNS, norm_key, rule_dict
 from brain.db import get_pool
 
 router = APIRouter()
@@ -76,6 +80,30 @@ def _uuid(value: str) -> str:
         raise HTTPException(status_code=404, detail="not found") from exc
 
 
+@contextmanager
+def _rule_write(
+    scope_kind: str, scope_key: str, rule_id: str | None = None
+) -> Iterator[Connection]:
+    conflict = "a rule for that scope exists"
+    try:
+        with get_pool().connection() as conn:
+            # Serialize the normalized clash check and write. Readers stay unblocked.
+            conn.execute("LOCK TABLE cmap.authority_rule IN SHARE ROW EXCLUSIVE MODE")
+            rows = conn.execute(
+                "SELECT id::text, scope_key FROM cmap.authority_rule WHERE scope_kind = %s",
+                (scope_kind,),
+            ).fetchall()
+            key = norm_key(scope_key)
+            if any(
+                row_id != rule_id and norm_key(existing) == key
+                for row_id, existing in rows
+            ):
+                raise HTTPException(status_code=409, detail=conflict)
+            yield conn
+    except UniqueViolation as exc:
+        raise HTTPException(status_code=409, detail=conflict) from exc
+
+
 @router.get("/authority-rules")
 def list_rules(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]:
     del user
@@ -92,12 +120,7 @@ def add_rule(
     body: RuleBody, user: Annotated[User, Depends(require_admin)]
 ) -> dict[str, Any]:
     values = _clean(body)
-    with get_pool().connection() as conn:
-        if conn.execute(
-            "SELECT 1 FROM cmap.authority_rule WHERE scope_kind = %s AND scope_key = %s",
-            values[:2],
-        ).fetchone():
-            raise HTTPException(status_code=409, detail="a rule for that scope exists")
+    with _rule_write(*values[:2]) as conn:
         row = conn.execute(
             "INSERT INTO cmap.authority_rule (scope_kind, scope_key, "
             "authoritative_origin, authoritative_system, authoritative_role, "
@@ -106,7 +129,6 @@ def add_rule(
             f"RETURNING {RULE_COLUMNS}",
             (*values, user.employee_id),
         ).fetchone()
-        conn.commit()
     return rule_dict(row)
 
 
@@ -115,25 +137,18 @@ def edit_rule(
     rule_id: str, body: RuleBody, user: Annotated[User, Depends(require_admin)]
 ) -> dict[str, Any]:
     values = _clean(body)
-    with get_pool().connection() as conn:
-        clash = conn.execute(
-            "SELECT 1 FROM cmap.authority_rule WHERE scope_kind = %s "
-            "AND scope_key = %s AND id <> %s",
-            (*values[:2], _uuid(rule_id)),
-        ).fetchone()
-        if clash:
-            raise HTTPException(status_code=409, detail="a rule for that scope exists")
+    rule_id = _uuid(rule_id)
+    with _rule_write(*values[:2], rule_id) as conn:
         row = conn.execute(
             "UPDATE cmap.authority_rule SET scope_kind = %s, scope_key = %s, "
             "authoritative_origin = %s, authoritative_system = %s, "
             "authoritative_role = %s, weight_multiplier = %s, rationale = %s, "
             "active = %s, updated_by = %s, updated_at = now() WHERE id = %s "
             f"RETURNING {RULE_COLUMNS}",
-            (*values, user.employee_id, _uuid(rule_id)),
+            (*values, user.employee_id, rule_id),
         ).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="not found")
-        conn.commit()
     return rule_dict(row)
 
 

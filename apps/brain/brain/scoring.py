@@ -87,15 +87,22 @@ def recency_multiplier(
 
 
 def rule_matches_source(
-    rule: dict[str, Any], source_origin: str | None, source_role: str | None
+    rule: dict[str, Any],
+    source_origin: str | None,
+    source_role: str | None,
+    *,
+    source_kind: str | None = None,
 ) -> bool:
     """Does one authority rule designate this source as the system of record?
 
     ``authoritative_origin`` and ``authoritative_system`` match the source's
-    ``origin`` (the connector / upload channel); ``authoritative_role``
-    matches its ``source_role``. Comparison is case-insensitive.
+    connector origin, falling back to ``document`` or ``transcript`` for
+    uploads without an origin. ``authoritative_role`` matches ``source_role``.
+    Comparison is case-insensitive.
     """
     origin = (source_origin or "").strip().lower()
+    if not origin and source_kind:
+        origin = "transcript" if source_kind == "transcript" else "document"
     role = (source_role or "").strip().lower()
     for field_name, value in (
         ("authoritative_origin", origin),
@@ -113,6 +120,8 @@ def effective_authority_multiplier(
     source_origin: str | None,
     source_role: str | None,
     matching_rules: list[dict[str, Any]] | None,
+    *,
+    source_kind: str | None = None,
 ) -> float:
     """Tier multiplier times the strongest active rule this source satisfies.
 
@@ -124,7 +133,9 @@ def effective_authority_multiplier(
     for rule in matching_rules or []:
         if rule.get("active", True) is False:
             continue
-        if rule_matches_source(rule, source_origin, source_role):
+        if rule_matches_source(
+            rule, source_origin, source_role, source_kind=source_kind
+        ):
             try:
                 boost = max(boost, float(rule.get("weight_multiplier") or 1.0))
             except (TypeError, ValueError):

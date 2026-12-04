@@ -83,12 +83,16 @@ def test_hybrid_budget_caps_shown_records_and_binds_citations(
             "citations": raw_citations,
         }
     )
+    nodes = [
+        {"id": "sample", "type": "Concept", "name": "Sample status", "description": ""}
+    ]
+    select_chunks = Mock(return_value=[oversized, *records])
     stubs = {
         "get_pool": lambda: SimpleNamespace(connection=lambda: nullcontext(None)),
         "embed_texts": lambda *_: [[1.0]],
         "_select_entities": lambda *_: [],
-        "_graph_context": lambda *_: ([], []),
-        "_select_chunks": lambda *_: [oversized, *records],
+        "_graph_context": lambda *_: (nodes, []),
+        "_select_chunks": select_chunks,
         "_select_operational": lambda *_: [],
         "_expand_parent_threads": lambda *_: [neighbour],
         "_quotes_for": lambda *_: [],
@@ -112,6 +116,7 @@ def test_hybrid_budget_caps_shown_records_and_binds_citations(
     )
 
     prompt = ask.call_args.args[0]
+    assert select_chunks.call_args.kwargs["nodes"] == nodes
     assert result["context_tokens"] <= 150
     assert prompt.count(answer.OPERATIONAL_PREFIX) == 5
     assert "oversized" not in prompt

@@ -5,12 +5,19 @@ Synthetic data only.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
+import pytest
+from fastapi import HTTPException
+from psycopg.errors import UniqueViolation
 from test_flat import _seed_text
 from test_project import _entity, _mention, _relation
 
 from brain.answer import answer as answer_mod
+from brain.api import authority as authority_api
 from brain.graph import project as project_mod
 from brain.scoring import (
     authority_multiplier,
@@ -61,6 +68,126 @@ def test_effective_authority_multiplier_is_pure_and_bounded() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("origin", "kind", "expected"),
+    [(None, "pdf", 4.0), (None, "transcript", 1.0), ("clickup", "text", 1.0)],
+)
+def test_document_rule_requires_upload_origin_fallback(
+    origin: str | None, kind: str, expected: float
+) -> None:
+    rule = {"authoritative_origin": "document", "weight_multiplier": 4.0}
+    assert (
+        effective_authority_multiplier(
+            "standard", origin, None, [rule], source_kind=kind
+        )
+        == expected
+    )
+    rule.update(scope_kind="concept", scope_key="sample status")
+    assert (
+        project_mod._rule_boost(
+            [rule],
+            {"sample": ("Concept", "sample status", set())},
+            "sample",
+            "other",
+            "standard",
+            origin,
+            None,
+            kind,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("scope_kind", "scope_key", "question", "expected"),
+    [
+        ("concept", "SAMPLE   status", "Sample status", ["b", "a"]),
+        ("entity_type", "Concept", None, ["b", "a"]),
+        ("concept", "Unrelated", "Sample status", ["a", "b"]),
+    ],
+)
+def test_unrouted_chunk_selection_applies_authority_rules(
+    monkeypatch: pytest.MonkeyPatch,
+    scope_kind: str,
+    scope_key: str,
+    question: str | None,
+    expected: list[str],
+) -> None:
+    chunk_fields = (None, "Sample status", False, None, None, None, "full")
+    rows = [
+        ("a", "email", "email", *chunk_fields, "email", "text", 0),
+        ("b", "pdf", "pdf", *chunk_fields, None, "pdf", 0),
+    ]
+    rule = (
+        "rule",
+        scope_kind,
+        scope_key,
+        "document",
+        None,
+        None,
+        4.0,
+        "",
+        True,
+        None,
+        None,
+    )
+    conn = Mock()
+    conn.execute.side_effect = [
+        Mock(**{"fetchall.return_value": []}),
+        Mock(**{"fetchall.return_value": rows}),
+        Mock(**{"fetchone.return_value": ("cmap.authority_rule",)}),
+        Mock(**{"fetchall.return_value": [rule]}),
+    ]
+    monkeypatch.setattr(
+        answer_mod,
+        "get_pool",
+        lambda: SimpleNamespace(connection=lambda: nullcontext(conn)),
+    )
+    monkeypatch.setattr(answer_mod, "_lexical_arms", lambda *_: ([], []))
+    chunks = answer_mod._select_chunks(
+        [1.0],
+        [],
+        question=question,
+        nodes=[{"type": "Concept", "name": "Sample status"}],
+    )
+    assert [chunk["id"] for chunk in chunks] == expected
+
+
+@pytest.mark.parametrize("edit", [False, True])
+@pytest.mark.parametrize("existing", [True, False])
+def test_duplicate_authority_writes_return_conflict(
+    monkeypatch: pytest.MonkeyPatch, edit: bool, existing: bool
+) -> None:
+    conn = Mock()
+    conn.execute.side_effect = [
+        Mock(),
+        Mock(
+            **{
+                "fetchall.return_value": [("other", "Sample\tstatus")]
+                if existing
+                else []
+            }
+        ),
+        UniqueViolation(),
+    ]
+    monkeypatch.setattr(
+        authority_api,
+        "get_pool",
+        lambda: SimpleNamespace(connection=lambda: nullcontext(conn)),
+    )
+    body = authority_api.RuleBody(
+        scope_kind="concept", scope_key="sample status", authoritative_origin="document"
+    )
+    user = SimpleNamespace(employee_id=None)
+    with pytest.raises(HTTPException) as error:
+        if edit:
+            authority_api.edit_rule("00000000-0000-0000-0000-000000000001", body, user)
+        else:
+            authority_api.add_rule(body, user)
+    assert error.value.status_code == 409
+    assert conn.execute.call_count == (2 if existing else 3)
+
+
 def test_concept_authority_rule_boosts_designated_origin(db: Any) -> None:
     """A concept rule trusting ClickUp boosts ClickUp evidence over email evidence."""
     email_src = _seed_text(db, "The sample status is approved.", "auth-email")
@@ -102,30 +229,10 @@ def test_concept_authority_rule_boosts_designated_origin(db: Any) -> None:
     after = scores()
     assert after["clickup says pending"] == round(before["clickup says pending"] * 5, 4)
     assert after["email says approved"] == before["email says approved"]
-    # Answer-side: the designated system's passages are ordered first.
-    chunks = [
-        {
-            "id": "a",
-            "origin": "email",
-            "source_role": None,
-            "authority_tier": "standard",
-        },
-        {
-            "id": "b",
-            "origin": "clickup",
-            "source_role": None,
-            "authority_tier": "standard",
-        },
-    ]
-    rules = [{"authoritative_system": "clickup", "weight_multiplier": 5.0}]
-    assert [c["id"] for c in answer_mod.order_by_authority_rules(chunks, rules)] == [
-        "b",
-        "a",
-    ]
-    assert [c["id"] for c in answer_mod.order_by_authority_rules(chunks, [])] == [
-        "a",
-        "b",
-    ]
+    db.execute("UPDATE cmap.source SET origin = NULL WHERE id = %s", (clickup_src,))
+    db.execute("UPDATE cmap.authority_rule SET authoritative_system = 'document'")
+    db.commit()
+    assert scores() == after
 
 
 def test_deprecated_flow_excluded_unless_history_question(db: Any) -> None:
@@ -167,7 +274,11 @@ def test_authority_rule_crud_and_lifecycle_patch(
     assert created.status_code == 200, created.text
     rule_id = created.json()["id"]
     assert (
-        client.post("/authority-rules", json=body, headers=admin_headers).status_code
+        client.post(
+            "/authority-rules",
+            json={**body, "scope_key": " SYSTEM "},
+            headers=admin_headers,
+        ).status_code
         == 409
     )
     bad = {**body, "scope_key": "Other", "authoritative_origin": None}
