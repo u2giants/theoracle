@@ -9,6 +9,7 @@ from collections.abc import Callable
 from typing import Any
 
 from brain.chain import handle_ensure_chain, maybe_queue_ensure_chain
+from brain.config import get_settings
 from brain.contradictions import handle_contradictions
 from brain.correction_triage import handle_triage_correction_note
 from brain.db import MAIN_LANE, current_lane, get_pool
@@ -184,6 +185,7 @@ def claim_next_job(
     *,
     respect_drain: bool = False,
     kinds: tuple[str, ...] | None = None,
+    exclude_kinds: tuple[str, ...] = (),
 ) -> dict[str, Any] | None:
     """Take the next queued job of ``lane``, or None when empty.
 
@@ -194,10 +196,11 @@ def claim_next_job(
     default ``False`` keeps direct/in-process callers and non-drain tests
     isolated from global drain state.
 
-    Pass ``kinds`` to claim only those job kinds (used by the extra reader
-    workers, which take per-source work only).
+    Pass ``kinds`` to claim only those job kinds, or ``exclude_kinds`` to
+    leave work for dedicated workers.
     """
     kind_clause = "AND kind = ANY(%s) " if kinds else ""
+    exclude_clause = "AND NOT (kind = ANY(%s)) " if exclude_kinds else ""
     drain_clause = (
         "AND NOT COALESCE((SELECT draining FROM cmap.worker_setting WHERE id), false) "
         if respect_drain
@@ -209,11 +212,16 @@ def claim_next_job(
             cur.execute(
                 "SELECT id, kind, payload, attempts FROM cmap.job "
                 "WHERE state = 'queued' AND run_after <= now() AND lane = %s "
-                f"{kind_clause}{drain_clause}"
+                f"{kind_clause}{exclude_clause}{drain_clause}"
                 "ORDER BY (kind = ANY(%s)) DESC, created_at "
                 "FOR UPDATE SKIP LOCKED "
                 "LIMIT 1",
-                (lane, *([list(kinds)] if kinds else []), list(PRIORITY_KINDS)),
+                (
+                    lane,
+                    *([list(kinds)] if kinds else []),
+                    *([list(exclude_kinds)] if exclude_kinds else []),
+                    list(PRIORITY_KINDS),
+                ),
             )
             row = cur.fetchone()
             if row is None:
@@ -391,9 +399,11 @@ def run_worker(
     interview conversations (#604). Only the main lane schedules; the
     interview lane (``lane='interview'``) only claims its own jobs.
     """
-    # Only the one unrestricted main worker schedules and sweeps; reader
-    # workers (``kinds`` set) only claim their own per-source jobs.
+    # Only the primary main-lane worker schedules and sweeps.
     main = lane == MAIN_LANE and kinds is None
+    exclude_kinds = (
+        RELATIONS_KINDS if main and get_settings().brain_relations_workers else ()
+    )
     last_schedule_check = 0.0
     started = time.monotonic()
     booted_at: Any = None
@@ -485,7 +495,9 @@ def run_worker(
             except Exception as exc:
                 logger.warning("interview conversation sweep failed: %s", exc)
         try:
-            job = claim_next_job(lane, respect_drain=True, kinds=kinds)
+            job = claim_next_job(
+                lane, respect_drain=True, kinds=kinds, exclude_kinds=exclude_kinds
+            )
         except Exception as exc:
             logger.warning("job claim failed: %s", exc)
             stop.wait(POLL_SECONDS)
