@@ -2,9 +2,14 @@
 
 Submits a job's pending prompts as one ``/v1/responses`` JSONL batch on
 ``https://api.openai.com/v1/batches``, polls from the worker with bounded
-exponential backoff (never exceeding the 30-minute standing ceiling), reconciles
+exponential backoff (up to 30 minutes by default), reconciles
 results strictly by ``custom_id``, and deletes temporary batch files on exit so
 no source text lingers in provider file storage.
+
+With flex salvage enabled, a batch that reports no completed or failed items
+can keep the worker polling until the deadline. At that point the worker
+cancels the batch and runs missing items on flex. Email and Teams relations
+opt into a 24-hour polling window with flex salvage disabled.
 
 When ``OPENAI_API_KEY`` / ``BRAIN_OPENAI_API_KEY`` is unset, callers log a
 warning and fall back cleanly to the synchronous OpenRouter path.
@@ -678,10 +683,10 @@ def submit_and_wait_batch(
                 break
             elapsed = now_val - started
             remaining = poll_deadline_seconds - elapsed
-            # A batch that has not started (0 done) is queued at OpenAI, not
-            # stalled: cancelling it sends every item to flex one by one, which
-            # hits 429s for hours (#768, 2026-12-03). Only a batch that started
-            # and then stopped is salvaged; the deadline still bounds the wait.
+            # With no reported completions or failures, give OpenAI until the
+            # deadline. The batch may be queued or, in finalizing, preparing
+            # its results. Cancelling early can send every item to flex one by
+            # one and hit rate limits (#768).
             if (
                 salvage_with_flex
                 and effective_stall is not None
