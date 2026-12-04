@@ -45,6 +45,7 @@ class Catalog:
     )
     boards: dict[str, dict] = field(default_factory=dict)
     stages: dict[tuple[str, str], str] = field(default_factory=dict)
+    aliases: dict[tuple[str, str], str] = field(default_factory=dict)
     people: dict[tuple[str, str], tuple[str, str | None, datetime | None]] = field(
         default_factory=dict
     )
@@ -218,8 +219,16 @@ def _list_timeline(
     return out
 
 
+def _actor_label(value: Any) -> str | None:
+    raw = _ref(value)
+    words = raw.casefold().split() if raw else []
+    return " ".join(words) if len(words) >= 2 else None
+
+
 def _actor(event: dict, team: str, catalog: Catalog) -> tuple[str | None, str | None]:
-    match = catalog.people.get((team, event["actor_ref"]))
+    actor_ref = _ref(event["actor_ref"])
+    account = catalog.aliases.get((team, _actor_label(actor_ref))) or actor_ref
+    match = catalog.people.get((team, account))
     if match is None:
         return None, None
     person, role, effective_at = match
@@ -277,7 +286,7 @@ def make_projection(
             "stage": stage,
             "list_id": list_id,
             "list_name": board.get("name"),
-            "board_id": list_id,
+            "board_id": None,
             "folder_id": board.get("folder_id"),
             "space_id": board.get("space_id"),
             "parent_task_id": parent,
@@ -429,12 +438,20 @@ def _load_identities(conn: Any, teams: list[dict], catalog: Catalog) -> None:
             continue
         members: dict[str, set[str]] = defaultdict(set)
         member_emails: dict[str, set[str]] = defaultdict(set)
+        member_labels: dict[str, set[str]] = defaultdict(set)
         for member in team.get("members") or []:
             user = member.get("user") or {}
             user_id, email = _ref(user.get("id")), _ref(user.get("email"))
             if user_id and email:
                 members[user_id].add(email.casefold())
                 member_emails[email.casefold()].add(user_id)
+            if user_id:
+                for field_name in ("username", "display_name", "displayName"):
+                    if label := _actor_label(user.get(field_name)):
+                        member_labels[label].add(user_id)
+        for label, user_ids in member_labels.items():
+            if len(user_ids) == 1:
+                catalog.aliases[team_id, label] = next(iter(user_ids))
         for user_id, emails in members.items():
             if len(emails) != 1:
                 continue
@@ -696,6 +713,7 @@ def _write_events(
         JOIN cmap.source s ON s.id = l.source_id AND s.retracted_at IS NULL
         WHERE e.source_id = %(source)s AND e.retracted_at IS NULL
           AND l.to_type = 'sku' AND l.retracted_at IS NULL
+          AND e.attributes->>'timestamp_semantics' <> 'receipt_time'
           AND l.valid_from IS NOT NULL AND l.valid_from <= e.occurred_at
           AND (l.valid_to IS NULL OR l.valid_to > e.occurred_at)
         ON CONFLICT DO NOTHING

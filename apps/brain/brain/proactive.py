@@ -345,7 +345,8 @@ def doctor_remediate(conn: Any, budget: Budget, settings: Settings) -> dict[str,
     # 2. Chunks of live sources with no vector → one missing-only reembed.
     missing = conn.execute(
         "SELECT count(*) FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
-        "WHERE c.embedding IS NULL AND c.text <> '' AND s.retracted_at IS NULL"
+        "WHERE c.embedding IS NULL AND c.text <> '' AND s.retracted_at IS NULL "
+        "AND s.origin IS DISTINCT FROM 'clickup_activity'"
     ).fetchone()[0]
     if missing:
         cost = missing * REEMBED_USD_PER_CHUNK

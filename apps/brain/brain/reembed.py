@@ -42,8 +42,9 @@ NIL_ID = "00000000-0000-0000-0000-000000000000"
 TABLES = (
     (
         "chunk",
-        "SELECT id::text, text FROM cmap.chunk WHERE text <> '' AND id > %s::uuid "
-        "ORDER BY id LIMIT %s",
+        "SELECT c.id::text, c.text FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
+        "WHERE c.text <> '' AND s.origin IS DISTINCT FROM 'clickup_activity' "
+        "AND c.id > %s::uuid ORDER BY c.id LIMIT %s",
     ),
     (
         "mention",
@@ -80,7 +81,7 @@ MISSING_ONLY = (
         "chunk",
         "SELECT c.id::text, c.text FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
         "WHERE c.embedding IS NULL AND c.text <> '' AND s.retracted_at IS NULL "
-        "AND c.id > %s::uuid ORDER BY c.id LIMIT %s",
+        "AND s.origin IS DISTINCT FROM 'clickup_activity' AND c.id > %s::uuid ORDER BY c.id LIMIT %s",
     ),
 )
 

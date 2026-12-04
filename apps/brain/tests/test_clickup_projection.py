@@ -207,3 +207,121 @@ def test_authenticated_projection_is_restartable_and_forgettable(
     )
     assert response.status_code == 200, response.text
     assert response.json()["counts"]["excluded_cases"] == 1
+
+
+def test_rendered_actor_labels_require_unique_verified_workspace_accounts(db):
+    from brain.intake.clickup_projection import _load_identities
+
+    person_id = db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name) "
+        "VALUES ('Person', 'Test Admin') RETURNING id::text"
+    ).fetchone()[0]
+    catalog = Catalog()
+    _load_identities(
+        db,
+        [
+            {
+                "id": "demo-workspace",
+                "members": [
+                    {
+                        "user": {
+                            "id": 1001,
+                            "username": "Staff Example",
+                            "email": "ADMIN@test.invalid",
+                            "displayName": "Shared Example",
+                        }
+                    },
+                    {"user": {"id": 1002, "username": "Shared Example"}},
+                    {
+                        "user": {
+                            "id": 1003,
+                            "username": "Other Example",
+                            "email": "nobody@test.invalid",
+                        }
+                    },
+                ],
+            }
+        ],
+        catalog,
+    )
+    rows = list(
+        activity_events(
+            TASK,
+            [
+                item("status", 1, "waiting", "review", actor_ref=" staff EXAMPLE "),
+                item("status", 2, "review", "working", actor_ref="Shared Example"),
+                item("status", 3, "working", "done", actor_ref="Other Example"),
+                item("assignee", 4, after="Staff Example", actor_ref="Staff"),
+            ],
+        )
+    )
+    events, _, counts = make_projection(rows, context(), catalog, True)
+    assert [
+        e["actor_person_entity_id"]
+        for e in events
+        if e["attributes"]["source_kind"] == "activity"
+    ] == [person_id, None, None, None]
+    assert counts["mapped_actors"] == 1
+    assert counts["unmapped_actors"] == 3
+
+
+def test_snapshot_publishes_only_complete_ordered_transitions(
+    client, admin_headers, db, monkeypatch
+):
+    from brain.intake import clickup_projection
+
+    monkeypatch.setattr(get_settings(), "clickup_api_token", None)
+    monkeypatch.setattr(clickup_projection, "_catalog_cache", None)
+    tasks = []
+    for index in range(32):
+        task_id = f"snapshot-demo-{index}"
+        minute = index * 1440
+        details = {
+            **context(),
+            "date_created": item("created", minute)["date"],
+            "date_updated": item("status", minute + 60)["date"],
+            "parent": None,
+        }
+        tasks.append({"task_id": task_id, "complete": index < 31, "context": details})
+        changes = [
+            item("created", minute),
+            item("status", minute + 60, "waiting", "working"),
+        ]
+        if index == 30:
+            changes.append(item("status", minute + 60, "working", "closed"))
+        insert_events(db, activity_events(task_id, changes))
+    db.commit()
+    assert (
+        client.post(
+            "/intake/clickup/process-capture",
+            headers=admin_headers,
+            json={"tasks": tasks},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/intake/clickup/process-project", headers=admin_headers, json={}
+        ).status_code
+        == 200
+    )
+    snapshot = client.post(
+        "/intake/clickup/process-snapshots", headers=admin_headers, json={}
+    )
+    assert snapshot.status_code == 200
+    assert snapshot.json()["counts"] == {
+        "legacy_only_tasks": 0,
+        "slices": 1,
+        "qualified_slices": 1,
+        "qualifying_cases": 30,
+        "excluded_cases": 2,
+    }
+    (edge,) = db.execute(
+        "SELECT dfg_edges FROM cmap.process_reality_snapshot WHERE invalidated_at IS NULL"
+    ).fetchone()[0]
+    assert {name: edge[name] for name in ("from", "to", "cases", "median_hours")} == {
+        "from": "Task created",
+        "to": "Stage: Active",
+        "cases": 30,
+        "median_hours": 1.0,
+    }
