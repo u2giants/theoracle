@@ -1,6 +1,7 @@
 """ClickUp history projection through the authenticated application and local Postgres."""
 
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 from psycopg.types.json import Jsonb
 
@@ -400,3 +401,149 @@ def test_sku_attachment_requires_active_dated_evidence(
     assert attached() == [("Stage: Active",)]
     retract_or_delete_source_data(db, [sources[1]])
     assert attached() == []
+
+
+def test_pim_identity_routes_and_cross_scope_provenance(
+    client, admin_headers, db, monkeypatch
+):
+    from brain.extract.events import export_ocel
+    from brain.intake import clickup_projection
+    from brain.intake.clickup_products import PIM_SCOPE, QUALIFIER
+    from brain.intake.retract import retract_or_delete_source_data
+
+    monkeypatch.setattr(get_settings(), "clickup_api_token", None)
+    monkeypatch.setattr(clickup_projection, "_catalog_cache", None)
+    task = "pim-identity-demo"
+    product = str(uuid4())
+    observed = (BASE + timedelta(days=40)).isoformat()
+    data = {
+        "observed_at": observed,
+        "links": [
+            {"task_id": task, "product_id": product, "product_code": "PIM-EXAMPLE"},
+            {
+                "task_id": "no-projected-subject",
+                "product_id": "00000000-0000-4000-8000-000000000802",
+            },
+        ],
+    }
+    insert_events(
+        db,
+        activity_events(
+            task,
+            [
+                item("created", 0),
+                item("status", 20, "waiting", "working"),
+            ],
+        ),
+    )
+    db.commit()
+    assert (
+        client.post(
+            "/intake/clickup/process-capture",
+            headers=admin_headers,
+            json={"tasks": [{"task_id": task, "complete": True, "context": context()}]},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/intake/clickup/process-project", headers=admin_headers, json={}
+        ).status_code
+        == 200
+    )
+    upload = "/intake/clickup/product-links"
+    query = f"/process-reality/task-products?task_id={task}"
+    assert client.post(upload, json=data).status_code in {401, 403}
+    assert client.get(query).status_code in {401, 403}
+    response = client.post(upload, headers=admin_headers, json=data)
+    assert response.status_code == 200
+    assert response.json() == {
+        "accepted": 1,
+        "unchanged": 0,
+        "missing_subject": 1,
+        "suppressed": 0,
+        "ambiguous": 0,
+        "conflicting": 0,
+    }
+    assert (
+        client.post(upload, headers=admin_headers, json=data).json()["unchanged"] == 1
+    )
+    assert client.get(query, headers=admin_headers).json() == {
+        "products": [
+            {
+                "product_id": product,
+                "product_code": "PIM-EXAMPLE",
+                "observed_at": observed,
+                "sku": None,
+            }
+        ]
+    }
+    row = db.execute(
+        "SELECT l.from_scope, l.to_scope, l.to_type, l.to_key, l.quote, c.text, l.source_id::text "
+        "FROM cmap.process_object_link l JOIN cmap.chunk c ON c.id = l.chunk_id "
+        "WHERE l.qualifier = %s",
+        (QUALIFIER,),
+    ).fetchone()
+    assert row[:4] == (SCOPE, PIM_SCOPE, "other", f"product:{product}")
+    assert row[4] == row[5]
+    assert task in row[4] and product in row[4] and "PIM-EXAMPLE" in row[4]
+    export = export_ocel(db, SCOPE)
+    (task_object,) = [
+        obj for obj in export["objects"] if obj["id"].endswith(f"|task|{task}")
+    ]
+    (identity,) = [
+        rel for rel in task_object["relationships"] if rel["qualifier"] == QUALIFIER
+    ]
+    assert identity["objectId"] == f"{PIM_SCOPE}|other|product:{product}"
+    assert all(
+        all(rel["objectId"] != identity["objectId"] for rel in event["relationships"])
+        for event in export["events"]
+    )
+    replacement = {
+        "observed_at": observed,
+        "links": [{"task_id": task, "product_id": str(uuid4())}],
+    }
+    assert (
+        client.post(upload, headers=admin_headers, json=replacement).json()[
+            "conflicting"
+        ]
+        == 1
+    )
+    assert (
+        client.post(
+            upload,
+            headers=admin_headers,
+            json={**replacement, "observed_at": "2300-01-01T00:00:00Z"},
+        ).status_code
+        == 422
+    )
+    retract_or_delete_source_data(db, [row[6]], hard_delete=True)
+    db.commit()
+    assert client.get(query, headers=admin_headers).json() == {"products": []}
+    assert (
+        client.post(upload, headers=admin_headers, json=data).json()["suppressed"] == 1
+    )
+    assert all(
+        obj["id"] != identity["objectId"] for obj in export_ocel(db, SCOPE)["objects"]
+    )
+    assert (
+        client.post(upload, headers=admin_headers, json=replacement).json()["accepted"]
+        == 1
+    )
+    task_source = db.execute(
+        "SELECT source_id::text FROM cmap.clickup_process_capture WHERE task_id = %s",
+        (task,),
+    ).fetchone()[0]
+    retract_or_delete_source_data(db, [task_source])
+    db.commit()
+    assert client.get(query, headers=admin_headers).json() == {"products": []}
+    assert (
+        client.post(upload, headers=admin_headers, json=replacement).json()[
+            "suppressed"
+        ]
+        == 1
+    )
+    assert not any(
+        obj["id"].startswith(f"{PIM_SCOPE}|")
+        for obj in export_ocel(db, SCOPE)["objects"]
+    )

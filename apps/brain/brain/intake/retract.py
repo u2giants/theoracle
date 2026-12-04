@@ -62,6 +62,13 @@ _LATER_INVALIDATIONS: tuple[tuple[str, str], ...] = (
           )
         """,
     ),
+    (
+        "cmap.clickup_process_capture",
+        "UPDATE cmap.process_object_link l SET retracted_at = now() "
+        "FROM cmap.clickup_process_capture cap WHERE cap.source_id = ANY(%(ids)s::uuid[]) "
+        "AND l.from_type = 'task' AND l.from_key = cap.task_id "
+        "AND l.qualifier = 'verified_pim_product_identity' AND l.retracted_at IS NULL",
+    ),
     # Coverage is recomputed from the events that survive (Step 2.3); a case
     # with none left leaves the ledger.
     (

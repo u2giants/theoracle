@@ -7,12 +7,13 @@ message text.
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from psycopg.types.json import Json
-from pydantic import BaseModel, Field, JsonValue, StringConstraints
+from pydantic import AwareDatetime, BaseModel, Field, JsonValue, StringConstraints
 
 from brain.api.deps import User, require_admin
 from brain.config import get_settings
@@ -367,6 +368,41 @@ def clickup_process_snapshots(
     from brain.intake.clickup_projection import refresh_snapshots
 
     return refresh_snapshots(get_settings(), body.after, body.limit)
+
+
+class ClickUpProductLink(BaseModel):
+    task_id: ActivityRef
+    product_id: UUID
+    product_code: ActivityRef | None = None
+
+
+class ClickUpProductLinksBody(BaseModel):
+    observed_at: AwareDatetime
+    links: Annotated[list[ClickUpProductLink], Field(min_length=1, max_length=200)]
+
+
+@router.post("/intake/clickup/product-links")
+def clickup_product_links(
+    user: Annotated[User, Depends(require_admin)], body: ClickUpProductLinksBody
+) -> dict[str, int]:
+    """Publish privately verified PIM crosswalk rows with no historical event writes."""
+    from brain.intake.clickup_products import publish_products
+
+    if body.observed_at > datetime.now(UTC):
+        raise HTTPException(
+            status_code=422, detail="Observation cannot be in the future"
+        )
+    with get_pool().connection() as conn:
+        counts = publish_products(
+            conn,
+            body.observed_at,
+            [
+                (row.task_id, str(row.product_id), row.product_code)
+                for row in body.links
+            ],
+        )
+        conn.commit()
+    return counts
 
 
 @router.post("/intake/clickup/webhook")
