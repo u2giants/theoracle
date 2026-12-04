@@ -1414,6 +1414,7 @@ def _fuse(
             item.get("origin"),
             item.get("source_role"),
             matching_rules,
+            source_kind=item.get("kind"),
         ) / effective_authority_multiplier(item.get("authority_tier"), None, None, None)
         item["score"] = (
             lexical.rrf([vec_rank.get(chunk_id), lex_rank.get(chunk_id)])
@@ -1433,6 +1434,8 @@ def _select_chunks(
     function_ids: list[str] | None = None,
     question: str | None = None,
     strategies: list[str] | None = None,
+    *,
+    nodes: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Hybrid lexical + vector chunk retrieval, fused by RRF (#768 Step 5.1).
 
@@ -1497,7 +1500,7 @@ def _select_chunks(
             lexical_hits, fired = _lexical_arms(
                 conn, question, superseded_sql, where, function_params
             )
-        matching_rules = _matching_rules(conn, function_ids)
+        matching_rules = _matching_rules(conn, function_ids, nodes or [])
     if strategies is not None:
         if vector_hits:
             strategies.append("vector")
@@ -1509,19 +1512,28 @@ def _select_chunks(
     return apply_learning_tiebreaker(question, fused)
 
 
-def _matching_rules(conn: Any, function_ids: list[str] | None) -> list[dict[str, Any]]:
-    """Active Step 3.2 authority rules that apply to the routed functions."""
+def _matching_rules(
+    conn: Any, function_ids: list[str] | None, nodes: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Active authority rules for the routed functions and answer entities."""
     rules = load_active_rules(conn)
-    if not rules or not function_ids:
+    if not rules:
         return []
-    keys = {
-        str(r[0])
-        for r in conn.execute(
-            "SELECT key FROM cmap.function WHERE id = ANY(%s::uuid[])",
-            (function_ids,),
-        ).fetchall()
-    }
-    return rules_for(rules, function_keys=keys)
+    keys = set()
+    if function_ids:
+        keys = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT key FROM cmap.function WHERE id = ANY(%s::uuid[])",
+                (function_ids,),
+            ).fetchall()
+        }
+    return rules_for(
+        rules,
+        function_keys=keys,
+        entity_types={node["type"] for node in nodes},
+        concepts={node["name"] for node in nodes},
+    )
 
 
 def _is_operational_lookup(question: str, full_chunks: int) -> bool:
@@ -1667,6 +1679,7 @@ def order_by_authority_rules(
                 chunk.get("origin"),
                 chunk.get("source_role"),
                 matching_rules,
+                source_kind=chunk.get("kind"),
             )
         ),
     )
@@ -2155,7 +2168,13 @@ def _local_answer(
         }
     )
     chunks = _select_chunks(
-        vector, edge_sources, include_history, function_ids, question, strategies
+        vector,
+        edge_sources,
+        include_history,
+        function_ids,
+        question,
+        strategies,
+        nodes=nodes,
     )
     # #768 5.1: targeted operational lookup — exact code/date, or too little
     # process evidence. Capped, tagged, ranked after every process chunk.
