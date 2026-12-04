@@ -544,11 +544,14 @@ def handle_project(job: dict[str, Any]) -> None:
     _enqueue_communities()
 
 
-def _enqueue_communities() -> None:
+def _enqueue_communities(payload: dict[str, Any] | None = None) -> None:
     """Queue one ``communities`` job (step 8) unless one is waiting."""
     with get_pool().connection() as conn:
+        conn.execute("SELECT pg_advisory_xact_lock(hashtext('cmap.enqueue_communities'))")
         conn.execute(
-            "INSERT INTO cmap.job (kind, payload) SELECT 'communities', '{}'::jsonb "
-            "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'communities' AND state = 'queued')"
+            "INSERT INTO cmap.job (kind, payload) SELECT 'communities', %s::jsonb "
+            "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'communities' "
+            "AND (state = 'queued' OR payload->>'continuation_of' = %s))",
+            (json.dumps(payload or {}), (payload or {}).get("continuation_of")),
         )
         conn.commit()
