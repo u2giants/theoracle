@@ -40,6 +40,30 @@ def test_shared_provider_contract(case):
     } == case["expect"]
 
 
+def test_preferred_providers_are_tried_cheapest_first():
+    rules = [
+        {"model_id": "z-ai/glm-5.3-flash", "provider_slug": slug, "status": "prefer", "task_scope": "text"}
+        for slug in ("deepinfra/fp4", "morph/fp8", "wafer/nvfp4", "wafer/us")
+    ]
+    tags = ["relace/fp4", "wafer/us", "wafer/nvfp4", "deepinfra/fp4"]
+    policy, _ = provider_registry.resolve_directive("z-ai/glm-5.3-flash", ["text"], None, rules, tags)
+    assert policy["order"] == ["wafer/us", "wafer/nvfp4", "deepinfra/fp4", "morph/fp8"]
+
+
+def test_endpoint_tags_sort_by_price(monkeypatch):
+    provider_registry._ENDPOINT_CACHE.clear()
+    body = {"data": {"endpoints": [
+        {"tag": "deepinfra/fp4", "pricing": {"prompt": "0.00000015", "completion": "0.0000005"}},
+        {"tag": "odd/x", "pricing": {}},
+        {"tag": "wafer/us", "pricing": {"prompt": "0.000000042", "completion": "0.000000184"}},
+    ]}}
+    monkeypatch.setattr(
+        provider_registry.httpx, "get",
+        lambda *a, **k: provider_registry.httpx.Response(200, json=body, request=provider_registry.httpx.Request("GET", "https://x")),
+    )
+    assert provider_registry.endpoint_tags("z-ai/test-sort") == ["wafer/us", "deepinfra/fp4", "odd/x"]
+
+
 def test_family_block_survives_endpoint_lookup_failure():
     rule = {
         "model_id": "anthropic/test",
