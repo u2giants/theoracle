@@ -1,11 +1,16 @@
 """Provider policy fixtures and transport boundary tests."""
 
 import json
+import os
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
+import psycopg
 import pytest
+from psycopg.waiting import Wait
 
-from brain import llm, provider_registry, seats
+from brain import llm, provider_registry, seats, shared_ai_store
 from brain.config import Settings
 
 _CASES = json.loads(
@@ -166,7 +171,7 @@ def test_uses_shared_settings_connection_for_rules_and_observations(monkeypatch)
     ]
 
 
-def test_shared_settings_failure_does_not_retry_document_database(monkeypatch):
+def test_shared_settings_failure_does_not_retry_document_database(monkeypatch, caplog):
     from brain import seats
 
     def unavailable(*args):
@@ -179,6 +184,7 @@ def test_shared_settings_failure_does_not_retry_document_database(monkeypatch):
     monkeypatch.setattr(seats, "_fetch_shared_ai_payload", unexpected_http)
     monkeypatch.setattr(provider_registry, "append_provider_observation", unavailable)
     monkeypatch.setattr(provider_registry, "urlopen", unexpected_http)
+    monkeypatch.setattr(provider_registry, "_observation_next_warning", 0.0)
     config = Settings(
         shared_ai_database_url="shared-db-test",
         supabase_url="https://oracle-storage.test",
@@ -189,9 +195,63 @@ def test_shared_settings_failure_does_not_retry_document_database(monkeypatch):
     monkeypatch.setattr(provider_registry, "shared_provider_rules", seats.shared_provider_rules)
     with pytest.raises(provider_registry.ProviderRegistryUnavailable, match="temporarily unavailable"):
         provider_registry.apply_to_payload({"model": "anthropic/test"}, ["text"])
-    provider_registry._send_observation(
-        "anthropic/test", "example/fp4", "text", "timeout", None, config,
-    )
+    for _ in range(2):
+        provider_registry._send_observation(
+            "anthropic/test", "example/fp4", "text", "timeout", None, config,
+        )
+    warnings = [rec for rec in caplog.records if rec.name == "brain.provider_registry"]
+    assert [(rec.levelname, rec.message) for rec in warnings] == [
+        ("WARNING", "Shared OpenRouter provider observation failed: ConnectionError"),
+    ]
+
+
+def test_shared_database_wait_closes_stalled_socket():
+    read_fd, write_fd = os.pipe()
+    pgconn = SimpleNamespace(socket=read_fd, status=psycopg.pq.ConnStatus.OK, finish=Mock())
+    conn = shared_ai_store._SharedConnection(pgconn)
+    conn.deadline = shared_ai_store.monotonic() + 0.05
+
+    def stalled():
+        while True:
+            yield Wait.R
+
+    try:
+        with pytest.raises(psycopg.OperationalError, match="timeout|deadline"):
+            conn.wait(stalled(), timeout=1.0)
+        pgconn.finish.assert_called_once()
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+
+
+def test_malformed_sql_snapshot_preserves_last_good_routing(monkeypatch):
+    assignment = {"feature_key": "answer", "primary_model": "anthropic/test"}
+    rule = {
+        "model_id": "anthropic/test", "provider_slug": "example/fp4",
+        "task_scope": "text", "status": "block",
+    }
+    conn = MagicMock()
+    connect = Mock(return_value=conn)
+    monkeypatch.setattr(shared_ai_store._SharedConnection, "connect", connect)
+    conn.execute.return_value.fetchone.side_effect = [
+        ({"assignments": [assignment], "provider_rules": [rule]},),
+        ({"assignments": [{}], "provider_rules": []},),
+        ({"assignments": [], "provider_rules": []},),
+    ]
+    settings = Settings(shared_ai_database_url="shared-db-test")
+    assert seats.shared_provider_rules(settings) == [rule]
+    assert conn.read_only is True
+    conn.execute.assert_any_call("SET LOCAL statement_timeout = '5s'")
+    assert connect.call_args.kwargs["sslmode"] == "verify-full"
+    assert Path(connect.call_args.kwargs["sslrootcert"]).is_file()
+
+    monkeypatch.setattr(seats, "_shared_next_attempt_at", 0)
+    assert seats.shared_provider_rules(settings) == [rule]
+    assert seats._shared_ai_seats(settings) == {"answer": "anthropic/test"}
+
+    monkeypatch.setattr(seats, "_shared_next_attempt_at", 0)
+    assert seats.shared_provider_rules(settings) == []
+    assert seats._shared_ai_seats(settings) == {}
 
 
 def test_shared_rules_keep_last_good_on_partial_refresh_and_accept_an_empty_snapshot(monkeypatch):
