@@ -7,8 +7,12 @@ from __future__ import annotations
 
 import json
 import uuid
+from contextlib import nullcontext
+from datetime import datetime
 from typing import Any
+from unittest.mock import Mock
 
+import httpx
 import psycopg
 import pytest
 from conftest import fake_embeddings
@@ -16,6 +20,8 @@ from conftest import fake_embeddings
 from brain.config import get_settings
 from brain.extract import decisions as dec
 from brain.intake.retract import retract_or_delete_source_data
+from brain.read.chunk import Chunk
+from brain.read.transcript import read_message_thread
 
 EXCEPTION_TEXT = (
     "Manager Alpha: We will accept the late pre-production sample for the "
@@ -161,6 +167,135 @@ def test_exception_precedent_extracted_with_verbatim_quote(
     assert again["asked"] == 0 and len(_records(db)) == 1
 
 
+def test_prompt_change_replaces_records_and_markers(models, db, monkeypatch) -> None:
+    sid = _source(db, "doc-rerun")
+    cid = _chunk(db, sid, EXCEPTION_TEXT)
+    reviewed = _chunk(db, sid, EXCEPTION_TEXT, ordinal=1)
+    monkeypatch.setattr(dec, "_post_chat", FakeModel([_item()]))
+    assert dec.extract_source(sid)["written"] == 2
+    history_id = db.execute(
+        "UPDATE cmap.decision_record SET lifecycle_state = 'reverted' WHERE chunk_id = %s "
+        "RETURNING id",
+        (reviewed,),
+    ).fetchone()[0]
+    db.commit()
+
+    monkeypatch.setattr(dec, "prompt_hash", lambda: "updated")
+    assert dec.extract_source(sid)["written"] == 1
+    assert db.execute(
+        "SELECT prompt_hash FROM cmap.decision_record WHERE chunk_id = %s", (cid,)
+    ).fetchall() == [("updated",)]
+    assert db.execute(
+        "SELECT id, lifecycle_state FROM cmap.decision_record WHERE chunk_id = %s",
+        (reviewed,),
+    ).fetchall() == [(history_id, "reverted")]
+    assert db.execute(
+        "SELECT DISTINCT prompt_hash FROM cmap.extraction WHERE stage = 'decision'"
+    ).fetchall() == [("updated",)]
+
+
+def test_heal_waits_for_function_rollup_and_uses_extractor_filter(db) -> None:
+    sid = _source(db, "doc-mentions")
+    mentions = [
+        _chunk(db, sid, phrase, ordinal=index, passage_kind="other")
+        for index, phrase in enumerate(
+            [
+                "Policy exceptions",
+                "New waivers",
+                "Manager signoff",
+                "signXoff",
+                "exceptional",
+            ]
+        )
+    ]
+    db.execute(
+        "INSERT INTO cmap.job (kind, state, payload, finished_at) "
+        "VALUES ('relations', 'done', jsonb_build_object('source_id', %s::text), now())",
+        (sid,),
+    )
+    fn = db.execute(
+        "INSERT INTO cmap.function (key, name) VALUES ('rollup', 'Rollup') RETURNING id"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.source_function (source_id, function_id, weight) VALUES (%s, %s, 1)",
+        (sid, fn),
+    )
+    assert not dec.pending_sources(db)
+    dec.queue_for_source(db, sid)
+    assert not db.execute("SELECT 1 FROM cmap.job WHERE kind = 'decisions'").fetchall()
+    for cid in mentions:
+        db.execute(
+            "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload) "
+            "VALUES (%s, 'function', 'function-prompt', 'mock', '{}')",
+            (cid,),
+        )
+    assert not dec.pending_sources(db)
+    db.execute(
+        "INSERT INTO cmap.job (kind, state, payload, finished_at) "
+        "VALUES ('function_assign', 'done', '{}', now())"
+    )
+    eligible = dec.eligible_chunks(db, sid, dec.prompt_hash())
+    assert [chunk.chunk_id for chunk in eligible] == mentions[:3]
+    assert dec.pending_sources(db) == [sid]
+    dec.queue_for_source(db, sid)
+    assert not dec.pending_sources(db)
+
+
+def _message_chunk() -> Chunk:
+    return read_message_thread(
+        json.dumps(
+            [
+                {
+                    "speaker": "Manager Alpha",
+                    "text": EXCEPTION_TEXT.removeprefix("Manager Alpha: "),
+                    "timestamp": "2026-03-10T10:00:00+00:00",
+                }
+            ]
+        )
+    )[0]
+
+
+def test_offline_message_reader_timestamp() -> None:
+    chunk = _message_chunk()
+    assert dec.decided_at_for(chunk.locator, chunk.text, None) == (
+        datetime.fromisoformat("2026-03-10T10:00:00+00:00"),
+        "timestamp",
+    )
+    assert dec.chunk_time({"t0": "00:10:30"}, chunk.text) is None
+
+
+def test_offline_provider_failures_do_not_stop_source(monkeypatch) -> None:
+    conn = Mock()
+    monkeypatch.setattr(
+        dec, "get_pool", lambda: Mock(connection=lambda: nullcontext(conn))
+    )
+    monkeypatch.setattr(
+        dec,
+        "_load_source",
+        lambda *_: dec.SourceInfo("source", None, None, None, "standard", False),
+    )
+    chunks = [dec.ChunkRow(str(index), EXCEPTION_TEXT, {}, "rule") for index in range(2)]
+    monkeypatch.setattr(dec, "eligible_chunks", lambda *_: chunks)
+    monkeypatch.setattr(
+        dec,
+        "call_model",
+        Mock(side_effect=[httpx.ReadTimeout("timeout"), ([_item()], "mock")]),
+    )
+    monkeypatch.setattr(dec, "embed_texts", Mock(side_effect=ValueError("invalid JSON")))
+    write = Mock(return_value=1)
+    record_drops = Mock()
+    monkeypatch.setattr(dec, "write_chunk", write)
+    monkeypatch.setattr(dec, "_record_drops", record_drops)
+
+    stats = dec.extract_source("source")
+
+    assert stats["asked"] == stats["written"] == 1
+    assert stats["failed"] == stats["embed_failed"] == 1
+    assert write.call_args.args[2] == chunks[1]
+    assert write.call_args.args[4] == [[]]
+    record_drops.assert_called_once_with(conn, "source", stats["drops"], 1)
+
+
 def test_unquoted_decision_dropped(models, db, monkeypatch) -> None:
     sid = _source(db, "doc-unquoted")
     _chunk(db, sid, EXCEPTION_TEXT)
@@ -300,7 +435,8 @@ def test_snapshot_excludes_post_decision_state_and_marks_unknown(
             (ext, thread, sent),
         )
     db.commit()
-    _chunk(db, sid, EXCEPTION_TEXT, {"timestamp": "2026-03-10T10:00:00+00:00"})
+    message = _message_chunk()
+    _chunk(db, sid, message.text, message.locator)
     monkeypatch.setattr(dec, "_post_chat", FakeModel([_item()]))
     dec.extract_source(sid)
     row = _records(db)[0]
