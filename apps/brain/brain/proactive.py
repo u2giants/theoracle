@@ -99,11 +99,11 @@ def _open_question(
     entity_ids: list[str],
     department: str | None = None,
 ) -> bool:
-    """Insert one ``open`` question unless the same one is already open."""
+    """Insert one ``open`` question unless the same question already exists in any state."""
     row = conn.execute(
         "INSERT INTO cmap.open_question (question, why, entity_ids, state, department) "
         "SELECT %s, %s, %s::uuid[], 'open', %s WHERE NOT EXISTS ("
-        "  SELECT 1 FROM cmap.open_question WHERE question = %s AND state = 'open') "
+        "  SELECT 1 FROM cmap.open_question WHERE question = %s) "
         "RETURNING id",
         (question, why, entity_ids, department, question),
     ).fetchone()
@@ -157,10 +157,12 @@ def daily_stream_anomalies(
 
     if _exists(conn, "cmap.business_term"):
         rows = conn.execute(
-            "SELECT id::text, term FROM cmap.business_term WHERE status = 'proposed' "
+            "SELECT id::text, term, evidence_source_ids::text[] FROM cmap.business_term "
+            "WHERE status = 'proposed' "
             "AND updated_at > now() - interval '24 hours' LIMIT 50"
         ).fetchall()
-        for tid, term in rows:
+        for tid, term, evidence_ids in rows:
+            source_ids.update(evidence_ids)
             findings.append({"type": "glossary_drift", "id": tid, "text": term})
 
     rows = conn.execute(
@@ -321,7 +323,7 @@ def doctor_remediate(conn: Any, budget: Budget, settings: Settings) -> dict[str,
         "SELECT c.source_id::text, count(DISTINCT e.chunk_id) "
         "FROM cmap.extraction e JOIN cmap.chunk c ON c.id = e.chunk_id "
         "JOIN cmap.source s ON s.id = c.source_id "
-        "WHERE e.error IS NOT NULL AND s.retracted_at IS NULL "
+        "WHERE e.stage = 'relations' AND e.error IS NOT NULL AND s.retracted_at IS NULL "
         "AND NOT EXISTS (SELECT 1 FROM cmap.job j WHERE j.kind IN ('classify_extract','relations') "
         "  AND j.payload->>'source_id' = c.source_id::text AND j.state IN ('queued','running')) "
         "GROUP BY c.source_id ORDER BY count(*) LIMIT 50"
@@ -361,10 +363,10 @@ def doctor_remediate(conn: Any, budget: Budget, settings: Settings) -> dict[str,
             findings.append({"type": "reembed_deferred_budget", "chunks": missing})
     # 3. Stalled connectors (flag only).
     rows = conn.execute(
-        "SELECT origin, status, last_success_at FROM cmap.connector_state "
+        "SELECT cs.origin, cs.status, cs.last_success_at FROM cmap.connector_state cs "
         "WHERE status <> 'paused' AND (last_success_at IS NULL OR "
         "last_success_at < now() - make_interval(hours => %s)) AND EXISTS ("
-        "  SELECT 1 FROM cmap.intake_roster WHERE active)",
+        "  SELECT 1 FROM cmap.intake_roster r WHERE r.active AND cs.origin = ANY(r.origins))",
         (STALL_HOURS,),
     ).fetchall()
     for origin, status, last in rows:
@@ -397,6 +399,7 @@ def offboarding_handover_check(
     findings: list[dict[str, Any]] = []
     from brain.extract.normalize import normalize_name  # noqa: PLC0415
 
+    source_ids: set[str] = set()
     gone = conn.execute(
         "SELECT id::text, COALESCE(name, '') FROM public.employees "
         "WHERE disabled_at IS NOT NULL AND disabled_at > now() - interval '30 days'"
@@ -416,7 +419,7 @@ def offboarding_handover_check(
         if not ids:
             continue
         flows = conn.execute(
-            "SELECT DISTINCT pf.id::text, pf.title FROM cmap.process_flow pf "
+            "SELECT DISTINCT pf.id::text, pf.title, pf.sources::text[] FROM cmap.process_flow pf "
             "JOIN cmap.flow_step fs ON fs.flow_id = pf.id "
             "WHERE pf.lifecycle_state NOT IN ('deprecated','superseded') "
             "AND (fs.observed_person_entity_ids && %s::uuid[] "
@@ -433,6 +436,9 @@ def offboarding_handover_check(
             ).fetchall()
         if not flows and not decisions:
             continue
+        for _, _, flow_sources in flows:
+            source_ids.update(flow_sources)
+        source_ids.update(d[2] for d in decisions)
         titles = [f[1] for f in flows] + [d[1] for d in decisions]
         question = (
             f"{name} has left. Who now owns: "
@@ -457,7 +463,11 @@ def offboarding_handover_check(
         if findings
         else ""
     )
-    return {"findings": findings, "summary_md": summary, "source_ids": []}
+    return {
+        "findings": findings,
+        "summary_md": summary,
+        "source_ids": sorted(source_ids),
+    }
 
 
 JOBS = {
