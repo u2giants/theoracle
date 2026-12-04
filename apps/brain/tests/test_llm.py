@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from typing import Any
 
 import pytest
@@ -625,6 +626,8 @@ def test_openai_direct_provider_resolution_and_parameter_gate(
 
     def fake_post(url: str, **kw: Any) -> _Resp:
         seen.append({"url": url, "json": kw["json"]})
+        if len(seen) == 2:
+            return _Resp(_body(None))
         return _Resp(_body('{"ok": true}'))
 
     monkeypatch.setattr(llm.httpx, "post", fake_post)
@@ -636,7 +639,8 @@ def test_openai_direct_provider_resolution_and_parameter_gate(
             "top_p": 0.9,
             "max_tokens": 2000,
             "provider": {"only": ["openai"]},
-            "reasoning": {"effort": "low", "exclude": True},
+            "reasoning": {"effort": " low ", "exclude": True},
+            "response_format": {"type": "json_object"},
         },
         settings=s,
         timeout=5.0,
@@ -647,6 +651,7 @@ def test_openai_direct_provider_resolution_and_parameter_gate(
     assert seen[0]["json"]["model"] == "gpt-6-luna"
     assert seen[0]["json"]["max_completion_tokens"] == 2000
     assert seen[0]["json"]["reasoning_effort"] == "low"
+    assert seen[0]["json"]["response_format"] == {"type": "json_object"}
     assert "max_tokens" not in seen[0]["json"]
     assert "temperature" not in seen[0]["json"]
     assert "top_p" not in seen[0]["json"]
@@ -670,6 +675,71 @@ def test_openai_direct_provider_resolution_and_parameter_gate(
     assert seen[1]["json"]["temperature"] == 0
     assert seen[1]["json"]["max_completion_tokens"] == 500
     assert "max_tokens" not in seen[1]["json"]
+    assert seen[2]["json"]["max_completion_tokens"] == 4000
+    assert seen[2]["json"]["temperature"] == 0
+    assert "reasoning_effort" not in seen[2]["json"]
+
+
+@pytest.mark.parametrize(
+    ("model", "sampling_kept"),
+    [
+        ("openai/gpt-6-luna", False),
+        ("openai-api/gpt-5.1", False),
+        ("o3-mini", False),
+        ("o4", False),
+        ("o4x", True),
+        ("gpt-4.1", True),
+    ],
+)
+def test_openai_sampling_gate_checks_model_family(model: str, sampling_kept: bool) -> None:
+    payload = {"model": model, "temperature": 0.2, "top_p": 0.9}
+    body = llm.gate_payload_for_provider(payload, llm.OPENAI_BASE_URL)
+    assert body == (payload if sampling_kept else {"model": model})
+
+
+@pytest.mark.parametrize("reasoning", ["low", {"effort": " low "}])
+def test_openai_gate_keeps_native_params_without_mutating_payload(reasoning: Any) -> None:
+    payload = {
+        "model": "gpt-6-luna",
+        "temperature": 1,
+        "top_p": 1,
+        "max_tokens": 1000,
+        "max_completion_tokens": 1500,
+        "reasoning": reasoning,
+    }
+    original = deepcopy(payload)
+    body = llm.gate_payload_for_provider(payload, llm.OPENAI_BASE_URL)
+
+    assert payload == original
+    expected = {
+        "model": "gpt-6-luna",
+        "temperature": 1,
+        "top_p": 1,
+        "max_completion_tokens": 1500,
+    }
+    if isinstance(reasoning, dict):
+        expected["reasoning_effort"] = "low"
+    assert body == expected
+
+
+@pytest.mark.parametrize("status", [400, 429])
+def test_openai_request_errors_do_not_switch_accounts(monkeypatch, status: int) -> None:
+    urls: list[str] = []
+
+    def fake_post(url: str, **kw: Any) -> _Resp:
+        urls.append(url)
+        return _Resp({"error": "request rejected"}, status_code=status)
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    with pytest.raises(_Boom, match=f"provider openai returned HTTP {status}"):
+        llm.post_chat_with_rescue(
+            {"model": "openai/gpt-6-luna", "messages": []},
+            settings=_direct_settings(),
+            timeout=5,
+            error_cls=_Boom,
+            label="openai direct",
+        )
+    assert urls == [f"{llm.OPENAI_BASE_URL}/chat/completions"]
 
 
 def test_openai_slash_dual_routing_and_direct_fallback(

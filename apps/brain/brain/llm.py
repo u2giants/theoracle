@@ -136,7 +136,7 @@ def is_background() -> bool:
     return _BACKGROUND.get()
 
 
-_OPENAI_REASONING_PREFIXES = ("gpt-5", "gpt-6", "o1", "o3", "o4")
+_OPENAI_REASONING_FAMILY = re.compile(r"^(?:gpt-[56](?=[.-]|$)|o[134](?=-|$))")
 
 # Sent only on the rescue retry, so first-attempt behaviour — including the
 # frozen eval grader — is never changed by this module.
@@ -247,9 +247,9 @@ def provider_name(base_url: str) -> str:
 
 
 def _is_openai_reasoning_model(model: str) -> bool:
-    """True for OpenAI reasoning families (gpt-5*/gpt-6*/o1*/o3*/o4*) rejecting temp != 1."""
+    """True for OpenAI reasoning families that reject non-default sampling."""
     bare = strip_provider_prefix(model, OPENAI_BASE_URL).strip().lower()
-    return bare.startswith(_OPENAI_REASONING_PREFIXES)
+    return bool(_OPENAI_REASONING_FAMILY.match(bare))
 
 
 def gate_payload_for_provider(payload: dict[str, Any], base_url: str) -> dict[str, Any]:
@@ -753,7 +753,8 @@ def _post_chat_to(
             # rejects it with a 400, which turned every empty reply into a
             # failed passage (seen in production 2026-11-11). The gate above
             # strips it again for Meta, keeping one seam for every parameter.
-            rescue.setdefault("reasoning", dict(_RESCUE_REASONING))
+            if base_url != OPENAI_BASE_URL or _is_openai_reasoning_model(model):
+                rescue.setdefault("reasoning", dict(_RESCUE_REASONING))
             if base_url == OPENROUTER_BASE_URL:
                 try:
                     rescue = apply_to_payload(rescue, task_scopes)
