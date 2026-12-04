@@ -36,6 +36,39 @@ _LATER_INVALIDATIONS: tuple[tuple[str, str], ...] = (
         "UPDATE cmap.process_object_link SET retracted_at = now() "
         "WHERE source_id = ANY(%(ids)s::uuid[]) AND retracted_at IS NULL",
     ),
+    (
+        "cmap.process_event_object",
+        """
+        DELETE FROM cmap.process_event_object product USING cmap.process_event e
+        WHERE product.event_id = e.id AND product.qualifier = 'product'
+          AND e.origin = 'clickup' AND e.attributes ? 'projection'
+          AND EXISTS (
+            SELECT 1 FROM cmap.process_event_object task
+            JOIN cmap.process_object_link l
+              ON (l.from_scope, l.from_type, l.from_key) = (task.scope_key, task.object_type, task.object_key)
+            WHERE task.event_id = e.id AND task.qualifier = 'subject'
+              AND (l.to_scope, l.to_type, l.to_key) = (product.scope_key, product.object_type, product.object_key)
+              AND l.source_id = ANY(%(ids)s::uuid[])
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM cmap.process_event_object task
+            JOIN cmap.process_object_link l
+              ON (l.from_scope, l.from_type, l.from_key) = (task.scope_key, task.object_type, task.object_key)
+            JOIN cmap.source s ON s.id = l.source_id AND s.retracted_at IS NULL
+            WHERE task.event_id = e.id AND task.qualifier = 'subject'
+              AND (l.to_scope, l.to_type, l.to_key) = (product.scope_key, product.object_type, product.object_key)
+              AND l.retracted_at IS NULL AND l.valid_from <= e.occurred_at
+              AND (l.valid_to IS NULL OR l.valid_to > e.occurred_at)
+          )
+        """,
+    ),
+    (
+        "cmap.clickup_process_capture",
+        "UPDATE cmap.process_object_link l SET retracted_at = now() "
+        "FROM cmap.clickup_process_capture cap WHERE cap.source_id = ANY(%(ids)s::uuid[]) "
+        "AND l.from_type = 'task' AND l.from_key = cap.task_id "
+        "AND l.qualifier = 'verified_pim_product_identity' AND l.retracted_at IS NULL",
+    ),
     # Coverage is recomputed from the events that survive (Step 2.3); a case
     # with none left leaves the ledger.
     (
@@ -108,9 +141,36 @@ def retract_or_delete_source_data(
     ids = [str(s) for s in dict.fromkeys(source_ids) if s]
     if not ids:
         return []
-    p = {"ids": ids}
-    if hard_delete:
+    have_projection = _exists(conn, "cmap.clickup_process_capture")
+    if hard_delete or have_projection:
         lock_intake_source_changes(conn)
+    if hard_delete and have_projection:
+        # A hard-deleted ClickUp thread also forgets its activity projection.
+        ids = list(
+            dict.fromkeys(
+                [
+                    *ids,
+                    *(
+                        r[0]
+                        for r in conn.execute(
+                            "SELECT cap.source_id::text FROM cmap.clickup_process_capture cap "
+                            "JOIN cmap.source old ON old.origin = 'clickup' "
+                            "AND old.external_ref = cap.task_id "
+                            "WHERE old.id = ANY(%s::uuid[]) AND cap.source_id IS NOT NULL",
+                            (ids,),
+                        ).fetchall()
+                    ),
+                ]
+            )
+        )
+    p = {"ids": ids}
+    if have_projection:
+        conn.execute(
+            "UPDATE cmap.clickup_process_capture SET suppressed = true "
+            "WHERE source_id = ANY(%(ids)s::uuid[])",
+            p,
+        )
+    if hard_delete:
         # Keep the staging tombstones after the source and its links are gone.
         # Collectors will still accept new messages with different external IDs.
         conn.execute(
@@ -229,7 +289,21 @@ def retract_intake_item(conn: Any, origin: str, external_id: str) -> bool:
     if row is None:
         return False
     thread_key = row[0]
-    retract_or_delete_source_data(conn, thread_source_ids(conn, origin, thread_key))
+    source_ids = thread_source_ids(conn, origin, thread_key)
+    if (
+        origin == "clickup"
+        and external_id == f"task:{thread_key}:header"
+        and _exists(conn, "cmap.clickup_process_capture")
+    ):
+        source_ids.extend(
+            r[0]
+            for r in conn.execute(
+                "UPDATE cmap.clickup_process_capture SET suppressed = true WHERE task_id = %s "
+                "AND source_id IS NOT NULL RETURNING source_id::text",
+                (thread_key,),
+            ).fetchall()
+        )
+    retract_or_delete_source_data(conn, source_ids)
     live = conn.execute(
         "SELECT count(*) FROM cmap.intake_item WHERE origin = %s AND thread_key = %s "
         "AND retracted_at IS NULL",

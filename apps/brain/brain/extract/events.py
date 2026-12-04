@@ -437,6 +437,15 @@ def clickup_events(
     if thread is None:
         return None
     task_id, raw, observed = str(thread[0]), thread[1] or {}, thread[2]
+    from brain.intake.retract import lock_intake_source_changes
+
+    lock_intake_source_changes(conn)
+    if conn.execute(
+        "SELECT 1 FROM cmap.clickup_process_capture WHERE task_id = %s "
+        "AND (source_id IS NOT NULL OR suppressed)",
+        (task_id,),
+    ).fetchone():
+        return None
     name_line = _line(chunk_text, "Task name")
     status_line = _line(chunk_text, "Status")
     if name_line is None or status_line is None:

@@ -7,12 +7,13 @@ message text.
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from psycopg.types.json import Json
-from pydantic import BaseModel, Field, JsonValue, StringConstraints
+from pydantic import AwareDatetime, BaseModel, Field, JsonValue, StringConstraints
 
 from brain.api.deps import User, require_admin
 from brain.config import get_settings
@@ -287,6 +288,121 @@ def clickup_activity(
         recorded = clickup_path.insert_events(conn, events)
         conn.commit()
     return {"recorded": recorded}
+
+
+class ClickUpCaptureTask(BaseModel):
+    task_id: ActivityRef
+    complete: bool
+    context: dict[str, JsonValue] | None = None
+
+
+class ClickUpCaptureBody(BaseModel):
+    tasks: Annotated[list[ClickUpCaptureTask], Field(min_length=1, max_length=500)]
+
+
+class ClickUpProcessPage(BaseModel):
+    after: ActivityRef | None = None
+    limit: Annotated[int, Field(ge=1, le=200)] = 100
+    queue: bool = False
+
+
+class ClickUpSnapshotPage(BaseModel):
+    after: Annotated[str, StringConstraints(pattern=r"^(-|[0-9a-f-]{36})$")] | None = (
+        None
+    )
+    limit: Annotated[int, Field(ge=1, le=10)] = 3
+
+
+@router.post("/intake/clickup/process-capture")
+def clickup_process_capture(
+    user: Annotated[User, Depends(require_admin)], body: ClickUpCaptureBody
+) -> dict[str, int]:
+    """Submit the independently verified per-task capture census."""
+    from brain.intake.clickup_projection import clear_catalog, record_capture
+
+    with get_pool().connection() as conn:
+        try:
+            changed = record_capture(
+                conn,
+                [(task.task_id, task.complete, task.context) for task in body.tasks],
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Invalid task context") from exc
+        conn.commit()
+    if changed and any(task.context for task in body.tasks):
+        clear_catalog()
+    return {"changed": changed}
+
+
+@router.post("/intake/clickup/process-project")
+def clickup_process_project(
+    user: Annotated[User, Depends(require_admin)], body: ClickUpProcessPage
+) -> dict[str, Any]:
+    """Publish one bounded page, or use the normal intake worker for the full run."""
+    from brain.intake.clickup_projection import load_catalog, project_batch
+
+    if body.queue:
+        with get_pool().connection() as conn:
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('cmap.clickup_process_queue'))"
+            )
+            row = conn.execute(
+                "INSERT INTO cmap.job (kind, payload, lane) "
+                "SELECT 'intake_collect', %s, %s WHERE NOT EXISTS ("
+                "  SELECT 1 FROM cmap.job WHERE kind = 'intake_collect' "
+                "  AND payload->>'mode' = 'clickup_process' "
+                "  AND state IN ('queued', 'running')) RETURNING id",
+                (Json({"mode": "clickup_process"}), INTAKE_BACKFILL_LANE),
+            ).fetchone()
+            conn.commit()
+        return {"queued": row is not None}
+    cfg = get_settings()
+    return project_batch(cfg, body.after, body.limit, load_catalog(cfg))
+
+
+@router.post("/intake/clickup/process-snapshots")
+def clickup_process_snapshots(
+    user: Annotated[User, Depends(require_admin)], body: ClickUpSnapshotPage
+) -> dict[str, Any]:
+    """Refresh a bounded page of task slices without claiming unrelated jobs."""
+    from brain.intake.clickup_projection import refresh_snapshots
+
+    return refresh_snapshots(get_settings(), body.after, body.limit)
+
+
+class ClickUpProductLink(BaseModel):
+    task_id: ActivityRef
+    product_id: UUID
+    product_code: ActivityRef | None = None
+
+
+class ClickUpProductLinksBody(BaseModel):
+    observed_at: AwareDatetime
+    links: Annotated[list[ClickUpProductLink], Field(min_length=1, max_length=200)]
+
+
+@router.post("/intake/clickup/product-links")
+def clickup_product_links(
+    user: Annotated[User, Depends(require_admin)], body: ClickUpProductLinksBody
+) -> dict[str, int]:
+    """Publish privately verified PIM crosswalk rows with no historical event writes."""
+    from brain.intake.clickup_products import publish_products
+
+    if body.observed_at > datetime.now(UTC):
+        raise HTTPException(
+            status_code=422, detail="Observation cannot be in the future"
+        )
+    with get_pool().connection() as conn:
+        counts = publish_products(
+            conn,
+            body.observed_at,
+            [
+                (row.task_id, str(row.product_id), row.product_code)
+                for row in body.links
+            ],
+        )
+        conn.commit()
+    return counts
 
 
 @router.post("/intake/clickup/webhook")

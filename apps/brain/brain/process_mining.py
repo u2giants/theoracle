@@ -50,9 +50,15 @@ def load_cases(
         "pc.function_id IS NULL" if function_id is None else "pc.function_id = %(fn)s"
     )
     cov = conn.execute(
-        "SELECT pc.scope_key, pc.object_key, pc.completeness_kind, pc.observed_from, "
-        "pc.observed_to, pc.origin FROM cmap.process_coverage pc "
-        f"WHERE pc.object_type = %(t)s AND {fn_clause}",
+        "SELECT DISTINCT ON (pc.scope_key, pc.object_key) pc.scope_key, pc.object_key, "
+        "CASE WHEN pc.origin = 'clickup' AND NOT (pc.assumptions ? 'projection') "
+        "THEN 'partial_snapshot' ELSE pc.completeness_kind END, "
+        "pc.observed_from, pc.observed_to, pc.origin "
+        "FROM cmap.process_coverage pc "
+        f"WHERE pc.object_type = %(t)s AND {fn_clause} "
+        "ORDER BY pc.scope_key, pc.object_key, "
+        "(pc.assumptions ? 'projection') DESC, "
+        "(pc.completeness_kind <> 'partial_snapshot') DESC, pc.updated_at DESC, pc.id",
         {"t": object_type, "fn": function_id},
     ).fetchall()
     cases: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -62,6 +68,8 @@ def load_cases(
     full = False
     for scope, key, kind, frm, to, _origin in cov:
         kinds[(scope, key)] = kind
+        if kind == "partial_snapshot":
+            continue
         lo = frm if lo is None or frm < lo else lo
         hi = to if hi is None or to > hi else hi
         full = full or kind in FULL_KINDS
@@ -72,10 +80,11 @@ def load_cases(
             "e.actor_role_entity_id::text, e.attributes, e.quote, e.source_id::text "
             "FROM cmap.process_event_object eo JOIN cmap.process_event e "
             "ON e.id = eo.event_id AND e.retracted_at IS NULL "
-            "JOIN cmap.process_coverage pc ON pc.scope_key = eo.scope_key "
+            "WHERE eo.object_type = %(t)s AND eo.qualifier = 'subject' "
+            "AND EXISTS (SELECT 1 FROM cmap.process_coverage pc WHERE pc.scope_key = eo.scope_key "
             "AND pc.object_type = eo.object_type AND pc.object_key = eo.object_key "
-            "AND pc.origin = e.origin "
-            f"WHERE eo.object_type = %(t)s AND {fn_clause} AND eo.qualifier = 'subject'",
+            f"AND pc.origin = e.origin AND {fn_clause}) "
+            "AND COALESCE(e.attributes->>'process_step', 'true') = 'true' ",
             {"t": object_type, "fn": function_id},
         ).fetchall()
         for scope, key, eid, act, at, elo, ehi, actor, role, attrs, quote, src in rows:
@@ -99,7 +108,12 @@ def load_cases(
 
 
 def case_is_complete(kind: str | None, events: list[dict[str, Any]]) -> bool:
-    return kind is not None and kind != "partial_snapshot" and len(events) >= 2
+    return (
+        kind is not None
+        and kind != "partial_snapshot"
+        and len(events) >= 2
+        and not any(e.get("attributes", {}).get("ordering_uncertain") for e in events)
+    )
 
 
 def qualify(cases: dict, coverage: dict) -> tuple[list, int, bool]:
@@ -118,7 +132,12 @@ def qualify(cases: dict, coverage: dict) -> tuple[list, int, bool]:
 
 
 def _hours(a: dict[str, Any], b: dict[str, Any]) -> float | None:
-    if a["bounded"] or b["bounded"]:
+    if (
+        a["bounded"]
+        or b["bounded"]
+        or a.get("attributes", {}).get("duration_excluded")
+        or b.get("attributes", {}).get("duration_excluded")
+    ):
         return None  # poll bounds never fabricate a duration
     return (b["at"] - a["at"]).total_seconds() / 3600.0
 

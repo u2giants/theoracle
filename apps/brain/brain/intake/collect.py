@@ -513,6 +513,11 @@ def run_clickup_paths(settings: Settings) -> dict[str, Any]:
 
 def handle_intake_collect(job: dict[str, Any]) -> None:
     payload = job.get("payload") or {}
+    if payload.get("mode") == "clickup_process":
+        from brain.intake.clickup_projection import run as project_clickup
+
+        logger.info("intake_collect: %s", project_clickup(get_settings()))
+        return
     if payload.get("mode") == "clickup_paths":
         logger.info("intake_collect: %s", run_clickup_paths(get_settings()))
         return

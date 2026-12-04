@@ -119,7 +119,7 @@ def _clean_cmap() -> None:
             "cmap.process_flow, cmap.contradiction, cmap.employee_flags, "
             "cmap.correction_note, cmap.interview_conversation, cmap.colab_lease, "
             "cmap.authority_rule, cmap.company_constitution, cmap.business_term, "
-            "cmap.clickup_task_event, cmap.clickup_webhook CASCADE"
+            "cmap.clickup_task_event, cmap.clickup_webhook, cmap.clickup_process_capture CASCADE"
         )
         conn.execute(
             "INSERT INTO cmap.worker_setting (id, draining, reason, updated_by) "

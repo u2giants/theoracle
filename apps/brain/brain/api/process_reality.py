@@ -111,6 +111,18 @@ def get_process_reality(
     return reality(object_type, function_id, coverage_pct)
 
 
+@router.get("/process-reality/task-products")
+def task_products(
+    user: Annotated[User, Depends(current_user)],
+    task_id: Annotated[str, Query(min_length=1, max_length=256)],
+) -> dict[str, Any]:
+    """Reach source-backed product identities from the task currently under analysis."""
+    from brain.intake.clickup_products import current_products
+
+    with get_pool().connection() as conn:
+        return {"products": current_products(conn, task_id)}
+
+
 class RuleBody(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     object_type: ObjectType
