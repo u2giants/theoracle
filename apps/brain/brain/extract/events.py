@@ -107,15 +107,23 @@ def validate_event_col_map(spec: dict[str, Any]) -> None:
     object_cols = spec.get("object_cols") or {}
     if not isinstance(object_cols, dict) or not object_cols:
         raise EventError("event_col_map.object_cols must name at least one column")
-    for object_type in object_cols:
+    for object_type, column in object_cols.items():
         if object_type not in OBJECT_TYPES:
             raise EventError(f"unknown object type {object_type!r}")
-    for link in spec.get("links") or []:
+        if not isinstance(column, str) or not column.strip():
+            raise EventError(
+                f"event_col_map.object_cols.{object_type} must name a column"
+            )
+    links = spec.get("links", [])
+    if not isinstance(links, list):
+        raise EventError("event_col_map.links must be a list")
+    for link in links:
         if not isinstance(link, dict):
             raise EventError("each link must be an object")
         for end in ("from", "to"):
-            if link.get(end) not in object_cols:
-                raise EventError(f"link {end} {link.get(end)!r} has no object column")
+            endpoint = link.get(end)
+            if not isinstance(endpoint, str) or endpoint not in object_cols:
+                raise EventError(f"link {end} {endpoint!r} has no object column")
         if not str(link.get("qualifier") or "").strip():
             raise EventError("each link needs a qualifier")
         if link["from"] == link["to"]:
@@ -569,18 +577,18 @@ def object_keys(spec: dict[str, Any], values: dict[str, str]) -> dict[str, str]:
     return keys
 
 
-def clear_mapping_rows(conn: Any, chunk_id: str, mapping_name: str) -> None:
-    """Remove the events and links one mapping wrote from one chunk."""
+def clear_mapping_rows(conn: Any, chunk_id: str, mapping_name: str) -> int:
+    """Remove one mapping's events and links and return the number of events deleted."""
     conn.execute(
         "DELETE FROM cmap.process_object_link WHERE chunk_id = %s "
-        "AND source_row_key LIKE %s",
-        (chunk_id, f"{mapping_name}:%"),
+        "AND starts_with(source_row_key, %s)",
+        (chunk_id, f"{mapping_name}:"),
     )
-    conn.execute(
+    return conn.execute(
         "DELETE FROM cmap.process_event WHERE chunk_id = %s AND origin = 'csv_export' "
         "AND attributes->>'mapping' = %s",
         (chunk_id, mapping_name),
-    )
+    ).rowcount
 
 
 def tabular_events(
@@ -761,8 +769,12 @@ def journey(conn: Any, scope: str, order_key: str) -> dict[str, Any]:
                 "AND l.to_type = 'sku' AND l.to_key = %s",
                 (scope, sku_key),
             )
-            distinct = list(dict.fromkeys(r["from_key"] for r in samples))
-            tied = "@rev:" in sku_key or len(distinct) <= 1
+            keys_by_type: dict[str, set[str]] = {}
+            for row in samples:
+                keys_by_type.setdefault(row["from_type"], set()).add(row["from_key"])
+            tied = "@rev:" in sku_key or all(
+                len(keys) <= 1 for keys in keys_by_type.values()
+            )
             sku_items.append(
                 {
                     "sku": sku_key,
