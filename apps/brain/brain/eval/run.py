@@ -38,6 +38,7 @@ from brain.answer.answer import (
 from brain.config import Settings, get_settings
 from brain.db import get_pool
 from brain.eval.gate import run_gate
+from brain.eval.metrics import run_mean
 from brain.llm import post_chat_with_rescue
 from brain.relation_quality import relation_mix
 from brain.seats import seat_report, stage_model
@@ -321,18 +322,6 @@ def recall_share(expected_titles: list[str], found_titles: list[str]) -> float |
     return round(len(hits) / len(expected_titles), 4)
 
 
-def run_mean(results: list[dict[str, Any]], key: str) -> float | None:
-    """Mean of one per-question recall over scored questions that have it."""
-    values = [
-        float(item[key])
-        for item in results
-        if item.get("error") is None and item.get(key) is not None
-    ]
-    if not values:
-        return None
-    return round(sum(values) / len(values), 4)
-
-
 def department_means(results: list[dict[str, Any]]) -> dict[str, float]:
     """Mean score per department over scored questions (#768 Step 5.5)."""
     groups: dict[str, list[float]] = {}
@@ -361,14 +350,31 @@ def estimated_usd(usage: dict[str, int], questions_done: int) -> float:
 def load_hops(path: Path = MULTIHOP_PATH) -> dict[str, list[dict[str, Any]]]:
     """Per-hop required evidence titles of the multi-hop diagnostic fixtures,
     keyed by question text (#768 Step 5.3; no runtime decomposer)."""
-    if not path.exists():
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        questions = data["questions"]
+        if not isinstance(questions, list):
+            raise ValueError("questions must be a list")
+        by_question = {}
+        for item in questions:
+            question = item["question"]
+            hops = item["hops"]
+            if not isinstance(question, str) or not question.strip():
+                raise ValueError("expected a non-empty question")
+            if not isinstance(hops, list):
+                raise ValueError("hops must be a list")
+            for hop in hops:
+                titles = hop["required_source_titles"]
+                if not isinstance(hop["hop"], str) or not isinstance(titles, list):
+                    raise ValueError("expected a hop label and source title list")
+                if not all(isinstance(title, str) for title in titles):
+                    raise ValueError("expected string source titles")
+            by_question[_fold(question)] = hops
+        return by_question
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        logger.warning("Skipping multi-hop diagnostics from %s: %s", path, exc)
         return {}
-    data = json.loads(path.read_text(encoding="utf-8"))
-    return {
-        item["question"]: list(item["hops"])
-        for item in data["questions"]
-        if item.get("hops")
-    }
+
 
 
 def hop_recall(
@@ -497,11 +503,12 @@ def evaluate_question(
     trace = answer.get("retrieval_trace") or {}
     retrieved = _titles(trace.get("candidates_retrieved"))
     kept = _titles(trace.get("items_kept_in_budget"))
-    result["retrieval_recall"] = recall_share(result["expected_sources"], retrieved)
-    result["budget_survival_recall"] = recall_share(result["expected_sources"], kept)
-    item_hops = (hops or {}).get(item["question"])
-    if item_hops:
-        result["hops"] = hop_recall(item_hops, retrieved, kept)
+    if trace.get("candidates_retrieved") or trace.get("items_kept_in_budget"):
+        result["retrieval_recall"] = recall_share(result["expected_sources"], retrieved)
+        result["budget_survival_recall"] = recall_share(result["expected_sources"], kept)
+        item_hops = (hops or {}).get(_fold(item["question"]))
+        if item_hops:
+            result["hops"] = hop_recall(item_hops, retrieved, kept)
     titles = [str(cite.get("title") or "") for cite in answer["citations"]]
     result["answer_md"] = answer["answer_md"]
     result["mode_used"] = answer["mode_used"]
