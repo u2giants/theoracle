@@ -163,9 +163,13 @@ export function ConstitutionClient({ isAdmin }: { isAdmin: boolean }) {
   async function save() {
     setNotice(null);
     try {
-      await brainPut('constitution', { body_md: draft });
+      const { constitution: saved } = await brainPut<{ constitution: Constitution }>(
+        'constitution',
+        { body_md: draft },
+      );
+      setConstitution(saved);
+      setDraft((current) => (current === draft ? saved.body_md : current));
       setNotice('Saved as a new version.');
-      await load();
     } catch (err) {
       setNotice(err instanceof Error ? err.message : 'save failed');
     }
@@ -175,9 +179,15 @@ export function ConstitutionClient({ isAdmin }: { isAdmin: boolean }) {
     setNotice(null);
     try {
       await brainPut(`glossary/${id}`, patch);
-      await load();
     } catch (err) {
       setNotice(err instanceof Error ? err.message : 'update failed');
+      return;
+    }
+    try {
+      const glossary = await brainGet<{ terms: Term[] }>('glossary');
+      setTerms(glossary.terms);
+    } catch {
+      setNotice('The term was updated, but the glossary could not be refreshed.');
     }
   }
 
@@ -244,7 +254,7 @@ export function ConstitutionClient({ isAdmin }: { isAdmin: boolean }) {
             </pre>
           )
         )}
-        {notice && <p className="text-sm">{notice}</p>}
+        <div role="status">{notice && <p className="text-sm">{notice}</p>}</div>
       </section>
 
       <section className="space-y-2">

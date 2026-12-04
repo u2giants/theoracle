@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException
+from psycopg.errors import ForeignKeyViolation, InvalidTextRepresentation
 from pydantic import BaseModel
 
 from brain.answer.lenses import LENSES
@@ -169,12 +170,16 @@ def post_glossary(
     cols = [*values, "updated_by"]
     params = [*values.values(), admin.employee_id]
     with get_pool().connection() as conn:
-        row = conn.execute(
-            f"INSERT INTO cmap.business_term ({', '.join(cols)}) "
-            f"VALUES ({', '.join(['%s'] * len(cols))}) "
-            "ON CONFLICT (normalized_term) DO NOTHING RETURNING id::text",
-            params,
-        ).fetchone()
+        try:
+            row = conn.execute(
+                f"INSERT INTO cmap.business_term ({', '.join(cols)}) "
+                f"VALUES ({', '.join(['%s'] * len(cols))}) "
+                "ON CONFLICT (normalized_term) DO NOTHING RETURNING id::text",
+                params,
+            ).fetchone()
+        except (InvalidTextRepresentation, ForeignKeyViolation) as exc:
+            conn.rollback()
+            raise HTTPException(status_code=400, detail="invalid term change") from exc
         if row is None:
             raise HTTPException(status_code=409, detail="term already exists")
         conn.commit()

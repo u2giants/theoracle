@@ -87,6 +87,10 @@ def lens_block(lens: str | None) -> str:
     )
 
 
+def default_lens_trace(lens: str) -> dict[str, Any]:
+    return {"lens": lens, "prior_applied": False, "prior_function": None}
+
+
 def apply_prior(
     lens: str | None,
     routed: list[dict[str, Any]],
@@ -102,33 +106,37 @@ def apply_prior(
     if lens is None:
         return routed, None
     keys = LENSES[lens]["functions"]
-    trace: dict[str, Any] = {"lens": lens, "prior_applied": False, "prior_function": None}
+    trace = default_lens_trace(lens)
     ambiguous = not routed or routed[0]["weight"] < min_weight
     if not ambiguous:
         return routed, trace
-    boosted = [
-        {**item, "weight": item["weight"] + (LENS_PRIOR_BOOST if item["key"] in keys else 0.0)}
-        for item in routed
-    ]
-    if not any(item["key"] in keys for item in boosted):
+    candidates = list(routed)
+    if not any(item["key"] in keys for item in routed):
         by_key = {f["key"]: f for f in functions}
         for key in keys:
             if key in by_key:
                 f = by_key[key]
-                boosted.append(
+                candidates.append(
                     {
                         "id": f["id"],
                         "key": key,
                         "name": f["name"],
-                        "weight": (routed[0]["weight"] if routed else 0.0)
-                        + LENS_PRIOR_BOOST,
+                        "weight": 0.0,
+                        "prior": True,
                     }
                 )
                 break
-    if not boosted:
+    if not candidates:
         return routed, trace
-    boosted.sort(key=lambda item: item["weight"], reverse=True)
-    boosted = [{**item, "weight": min(item["weight"], min_weight - 0.01)} for item in boosted]
-    if boosted[0]["key"] in keys:
-        trace.update(prior_applied=True, prior_function=boosted[0]["key"])
-    return boosted[:3], trace
+
+    top_weight = routed[0]["weight"] if routed else 0.0
+
+    def ranking_weight(item: dict[str, Any]) -> float:
+        base = top_weight if item.get("prior") else item["weight"]
+        return base + (LENS_PRIOR_BOOST if item["key"] in keys else 0.0)
+
+    # The prior changes ranking only. Report the classifier's original weights.
+    candidates.sort(key=ranking_weight, reverse=True)
+    if candidates[0]["key"] in keys:
+        trace.update(prior_applied=True, prior_function=candidates[0]["key"])
+    return candidates[:3], trace

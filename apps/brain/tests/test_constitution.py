@@ -8,17 +8,22 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 from uuid import uuid4
 
 import psycopg
 import pytest
+from fastapi import HTTPException
 from test_answer import answer_env, fake_answer, fake_embeds  # noqa: F401
 from test_flat import _seed_text
 
 from brain import constitution as con
 from brain import glossary as gl
+from brain.answer import answer as answer_mod
 from brain.answer.answer import answer_question
-from brain.config import get_settings
+from brain.api import constitution as constitution_api
+from brain.api.deps import User
+from brain.config import Settings, get_settings
 from brain.intake.retract import retract_or_delete_source_data
 
 SQL = Path(__file__).resolve().parents[1] / "brain" / "sql" / "051_constitution_and_glossary.sql"
@@ -360,6 +365,8 @@ def test_lens_applies_prior_and_records_in_trace(
         "lens": "licensing", "prior_applied": True, "prior_function": "licensing"
     }
     assert result["functions_consulted"][0]["key"] == "licensing"
+    assert result["functions_consulted"][0]["prior"] is True
+    assert result["mode_used"] == "hybrid"
     prompt = fake.prompts[-1]
     assert prompt.startswith("ADVISOR LENS (Licensing)")
     assert "must never be cited" in prompt
@@ -368,6 +375,73 @@ def test_lens_applies_prior_and_records_in_trace(
     result = answer_question("Where is it stuck?", "auto", [], lens="licensing")
     assert result["lens_trace"]["prior_applied"] is False
     assert [f["key"] for f in result["functions_consulted"]] == ["logistics"]
+
+
+@pytest.mark.parametrize("mode,subject", [("global", None), ("auto", "shipment"), ("auto", None)])
+def test_lens_trace_on_early_paths(
+    monkeypatch: pytest.MonkeyPatch, mode: str, subject: str | None
+) -> None:
+    monkeypatch.setattr(answer_mod, "scenario_subject", lambda _: subject)
+    monkeypatch.setattr(answer_mod, "trace_impact", lambda *_: ("impact", [], None))
+    monkeypatch.setattr(answer_mod, "_route_functions", lambda *_: [])
+    monkeypatch.setattr(answer_mod, "load_functions", lambda _: [])
+    monkeypatch.setattr(answer_mod, "get_pool", MagicMock())
+    monkeypatch.setattr(answer_mod, "_verify_support", lambda result, *_: result)
+
+    def global_answer(*_: Any) -> dict[str, Any]:
+        assert answer_mod._LENS.get() == "licensing"
+        return {"answer_md": "global"}
+
+    monkeypatch.setattr(answer_mod, "_global_answer", global_answer)
+    result = answer_mod._answer_question_inner(
+        "Question?", mode, settings=Settings(), lens="licensing"
+    )
+    assert result["answer_md"] == ("impact" if subject else "global")
+    assert result["lens_trace"] == {
+        "lens": "licensing", "prior_applied": False, "prior_function": None
+    }
+    assert answer_mod._LENS.get() is None
+
+
+def test_lens_context_resets_on_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    global_answer = MagicMock(side_effect=RuntimeError("failed"))
+    monkeypatch.setattr(answer_mod, "_global_answer", global_answer)
+    with pytest.raises(RuntimeError, match="failed"):
+        answer_mod._answer_question_inner(
+            "Question?", "global", settings=Settings(), lens="licensing"
+        )
+    assert answer_mod._LENS.get() is None
+
+
+def test_lens_prior_preserves_classifier_weight() -> None:
+    from brain.answer.lenses import apply_prior
+
+    logistics = {"id": "log", "key": "logistics", "name": "Logistics", "weight": 0.48}
+    licensing = {"id": "lic", "key": "licensing", "name": "Licensing", "weight": 0.4}
+    ranked, _ = apply_prior("licensing", [logistics, licensing], [], 0.5)
+    assert ranked == [licensing, logistics]
+
+    ranked, _ = apply_prior("licensing", [logistics], [licensing], 0.5)
+    assert ranked == [{**licensing, "weight": 0.0, "prior": True}, logistics]
+
+
+@pytest.mark.parametrize(
+    "db_error", [psycopg.errors.InvalidTextRepresentation, psycopg.errors.ForeignKeyViolation]
+)
+def test_post_glossary_rolls_back_invalid_function(
+    monkeypatch: pytest.MonkeyPatch, db_error: type[Exception]
+) -> None:
+    pool = MagicMock()
+    conn = pool.connection.return_value.__enter__.return_value
+    conn.execute.side_effect = db_error()
+    monkeypatch.setattr(constitution_api, "get_pool", lambda: pool)
+    body = constitution_api.TermBody(term="FOB", definition="Free on board.")
+    admin = User(auth_user_id=str(uuid4()), employee_id=str(uuid4()), is_admin=True)
+    with pytest.raises(HTTPException) as caught:
+        constitution_api.post_glossary(body, admin)
+    assert (caught.value.status_code, caught.value.detail) == (400, "invalid term change")
+    conn.rollback.assert_called_once_with()
+    conn.commit.assert_not_called()
 
 
 def test_lens_rejects_unknown_and_injected_values(
