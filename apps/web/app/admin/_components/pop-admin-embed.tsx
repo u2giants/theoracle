@@ -3,16 +3,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ExternalLink, Loader2, RotateCw } from 'lucide-react';
 import { createSupabaseBrowserClient } from '@oracle/auth/client';
+import { resolvePopAdminConfig } from './pop-admin-config';
 
-const DEFAULT_POP_ADMIN_URL = 'https://admin.designflow.app';
 const HANDSHAKE_TIMEOUT_MS = 9000;
-
-interface ResolvedPopAdminConfig {
-  portalOrigin: string;
-  embedUrl: string;
-  standaloneUrl: string;
-  configWarning: string | null;
-}
 
 function getSafeSupabaseClient() {
   try {
@@ -22,69 +15,9 @@ function getSafeSupabaseClient() {
   }
 }
 
-function parsePopAdminBaseUrl(rawUrl: string | undefined): {
-  baseUrl: URL;
-  configWarning: string | null;
-} {
-  const trimmed = rawUrl?.trim();
-  if (!trimmed) {
-    return { baseUrl: new URL(DEFAULT_POP_ADMIN_URL), configWarning: null };
-  }
-
-  try {
-    const parsed = new URL(trimmed);
-    if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || parsed.origin === 'null') {
-      return {
-        baseUrl: new URL(DEFAULT_POP_ADMIN_URL),
-        configWarning: `NEXT_PUBLIC_POP_ADMIN_URL must use an http or https URL; falling back to ${DEFAULT_POP_ADMIN_URL}.`,
-      };
-    }
-    return { baseUrl: parsed, configWarning: null };
-  } catch {
-    return {
-      baseUrl: new URL(DEFAULT_POP_ADMIN_URL),
-      configWarning: `Invalid NEXT_PUBLIC_POP_ADMIN_URL configuration; falling back to ${DEFAULT_POP_ADMIN_URL}.`,
-    };
-  }
-}
-
-function buildPortalUrl(
-  baseUrl: URL,
-  path: string,
-  params: Record<string, string>,
-  embed: boolean,
-): string {
-  const basePath = baseUrl.pathname.replace(/\/+$/, '');
-  const cleanPath = path.startsWith('/') ? path : `/${path}`;
-  const target = new URL(baseUrl.origin);
-  target.pathname = `${basePath}${cleanPath}`;
-  for (const [k, v] of Object.entries(params)) {
-    if (v) {
-      target.searchParams.set(k, v);
-    }
-  }
-  if (embed) {
-    target.searchParams.set('embed', '1');
-  }
-  return target.toString();
-}
-
-export function resolvePopAdminConfig(
-  rawBaseUrl: string | undefined,
-  path: string,
-  params: Record<string, string> = {},
-): ResolvedPopAdminConfig {
-  const { baseUrl, configWarning } = parsePopAdminBaseUrl(rawBaseUrl);
-  return {
-    portalOrigin: baseUrl.origin,
-    standaloneUrl: buildPortalUrl(baseUrl, path, params, false),
-    embedUrl: buildPortalUrl(baseUrl, path, params, true),
-    configWarning,
-  };
-}
-
 function PopAdminEmbedFrame({
   portalOrigin,
+  canSendToken,
   embedUrl,
   standaloneUrl,
   title,
@@ -92,6 +25,7 @@ function PopAdminEmbedFrame({
   onRetry,
 }: {
   portalOrigin: string;
+  canSendToken: boolean;
   embedUrl: string;
   standaloneUrl: string;
   title: string;
@@ -103,7 +37,10 @@ function PopAdminEmbedFrame({
   const [ready, setReady] = useState(false);
   const [timedOut, setTimedOut] = useState(false);
 
-  const supabase = useMemo(() => getSafeSupabaseClient(), []);
+  const supabase = useMemo(
+    () => (canSendToken ? getSafeSupabaseClient() : null),
+    [canSendToken],
+  );
 
   const sendToken = useCallback(async () => {
     const targetWindow = iframeRef.current?.contentWindow;
@@ -150,6 +87,9 @@ function PopAdminEmbedFrame({
     };
 
     window.addEventListener('message', onMessage);
+    // Start navigation after listening, even when the server-rendered frame hydrates late.
+    const iframe = iframeRef.current;
+    if (iframe && iframe.getAttribute('src') !== embedUrl) iframe.src = embedUrl;
     const subscription =
       supabase && typeof supabase.auth?.onAuthStateChange === 'function'
         ? supabase.auth.onAuthStateChange((_event, nextSession) => {
@@ -169,16 +109,53 @@ function PopAdminEmbedFrame({
       window.removeEventListener('message', onMessage);
       subscription?.unsubscribe();
     };
-  }, [minHeight, portalOrigin, sendToken, supabase]);
+  }, [embedUrl, minHeight, portalOrigin, sendToken, supabase]);
 
   return (
     <div
       className="relative w-full overflow-hidden rounded-lg border bg-white"
       style={{ minHeight: `${minHeight}px` }}
     >
+      {!ready && timedOut && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-center gap-4 border-b bg-background p-4 text-center"
+        >
+          <div className="flex h-11 w-11 items-center justify-center rounded-full bg-amber-100 text-amber-700">
+            <AlertTriangle className="h-5 w-5" aria-hidden="true" />
+          </div>
+          <div className="max-w-md space-y-1.5">
+            <h2 className="text-base font-semibold text-foreground">
+              POP Admin is taking longer than expected
+            </h2>
+            <p className="text-sm text-muted-foreground">
+              {title} did not confirm readiness within {Math.round(HANDSHAKE_TIMEOUT_MS / 1000)} seconds.
+              You can use the panel below if it has loaded.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            <a
+              href={standaloneUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-2 rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground shadow-sm transition hover:bg-primary/90"
+            >
+              <span>Open in POP Admin Portal</span>
+              <ExternalLink className="h-4 w-4" aria-hidden="true" />
+            </a>
+            <button
+              type="button"
+              onClick={onRetry}
+              className="inline-flex items-center gap-1.5 rounded-md border px-3 py-2 text-sm font-medium text-foreground transition hover:bg-muted"
+            >
+              <RotateCw className="h-4 w-4" aria-hidden="true" />
+              <span>Retry embed</span>
+            </button>
+          </div>
+        </div>
+      )}
       <iframe
         ref={iframeRef}
-        src={embedUrl}
         title={title}
         onLoad={() => {
           void sendToken();
@@ -187,56 +164,18 @@ function PopAdminEmbedFrame({
         style={{ height: `${height}px`, minHeight: `${minHeight}px` }}
         allow="clipboard-write"
       />
-      {!ready && (
+      {!ready && !timedOut && (
         <div
-          role={timedOut ? 'alert' : 'status'}
+          role="status"
           className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-background/95 p-6 text-center"
         >
-          {timedOut ? (
-            <>
-              <div className="flex h-11 w-11 items-center justify-center rounded-full bg-amber-100 text-amber-700">
-                <AlertTriangle className="h-5 w-5" aria-hidden="true" />
-              </div>
-              <div className="max-w-md space-y-1.5">
-                <h2 className="text-base font-semibold text-foreground">
-                  Embedded POP Admin panel could not be verified
-                </h2>
-                <p className="text-sm text-muted-foreground">
-                  {title} did not confirm readiness within {Math.round(HANDSHAKE_TIMEOUT_MS / 1000)} seconds.
-                  Browser privacy settings or framing restrictions may be blocking the inline view.
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center justify-center gap-3">
-                <a
-                  href={standaloneUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-2 rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground shadow-sm transition hover:bg-primary/90"
-                >
-                  <span>Open in POP Admin Portal</span>
-                  <ExternalLink className="h-4 w-4" aria-hidden="true" />
-                </a>
-                <button
-                  type="button"
-                  onClick={onRetry}
-                  className="inline-flex items-center gap-1.5 rounded-md border px-3 py-2 text-sm font-medium text-foreground transition hover:bg-muted"
-                >
-                  <RotateCw className="h-4 w-4" aria-hidden="true" />
-                  <span>Retry embed</span>
-                </button>
-              </div>
-            </>
-          ) : (
-            <>
-              <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" aria-hidden="true" />
-              <div className="space-y-1">
-                <p className="text-sm font-medium text-foreground">Loading {title}…</p>
-                <p className="text-xs text-muted-foreground">
-                  Connecting to POP Admin Portal.
-                </p>
-              </div>
-            </>
-          )}
+          <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" aria-hidden="true" />
+          <div className="space-y-1">
+            <p className="text-sm font-medium text-foreground">Loading {title}…</p>
+            <p className="text-xs text-muted-foreground">
+              Connecting to POP Admin Portal.
+            </p>
+          </div>
         </div>
       )}
     </div>
@@ -256,7 +195,7 @@ export function PopAdminEmbed({
 }) {
   const [retryCount, setRetryCount] = useState(0);
 
-  const { portalOrigin, embedUrl, standaloneUrl, configWarning } = useMemo(
+  const { portalOrigin, canSendToken, embedUrl, standaloneUrl, configWarning } = useMemo(
     () => resolvePopAdminConfig(process.env.NEXT_PUBLIC_POP_ADMIN_URL, path, params),
     [params, path],
   );
@@ -286,6 +225,7 @@ export function PopAdminEmbed({
       <PopAdminEmbedFrame
         key={`${embedUrl}:${retryCount}`}
         portalOrigin={portalOrigin}
+        canSendToken={canSendToken}
         embedUrl={embedUrl}
         standaloneUrl={standaloneUrl}
         title={title}
