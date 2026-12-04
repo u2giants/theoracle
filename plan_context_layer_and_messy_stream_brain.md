@@ -52,6 +52,8 @@ Registered handoff: [HANDOFF.d/2026-12-02T0131Z-edge-dev-antigravity-context-lay
 
 ## STATUS — read this first
 
+**ClickUp historical activity backfill (2026-12-03, partial).** [Activity intake](https://github.com/u2giants/theoracle/pull/908) and [task pagination](https://github.com/u2giants/theoracle/pull/909) shipped. The independent Oracle check matched 63,085 activity rows across 11,626 complete histories. Resume capture and verify coverage before using it for process conformance. [Issue #768](https://github.com/u2giants/theoracle/issues/768) · [Resume handoff](https://github.com/u2giants/theoracle/blob/main/HANDOFF.d/2026-12-04T0136Z-edge-dev3-codex-clickup-activity-768.md).
+
 Tool integration runs inside the existing steps. Step 2.3 owns qualified product links and OCEL exchange. Step 3.4 owns Splink evaluation. Step 9.1 owns independent PM4Py and OCPA replay. Step 9.2 owns the bpmn-js evidence view. These are planned deliverables. Implementation references: [OCEL 2.0](https://www.ocel-standard.org/), [PM4Py](https://github.com/process-intelligence-solutions/pm4py), [OCPA](https://ocpa.readthedocs.io/en/latest/), [Splink](https://moj-analytical-services.github.io/splink/), [bpmn-js](https://bpmn.io/toolkit/bpmn-js/).
 
 Fresh session starts at: **Step 1.1 (first row marked ⬜ open, in order).**
