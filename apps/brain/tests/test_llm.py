@@ -195,6 +195,27 @@ def test_glm_success_never_touches_openrouter(monkeypatch: pytest.MonkeyPatch) -
     assert urls == [f"{llm.GLM_BASE_URL}/chat/completions"]
 
 
+def test_glm_without_subscription_key_uses_cheapest_openrouter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_post(url: str, **kwargs: Any) -> _Resp:
+        calls.append((url, kwargs["json"]))
+        return _Resp(_body("ok"))
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    monkeypatch.setattr(llm, "apply_to_payload", lambda body, scopes: body)
+    llm.post_chat_with_rescue(
+        {"model": "z-ai/glm-5.3-flash", "messages": []},
+        settings=Settings(openrouter_api_key="k"), timeout=5, error_cls=_Boom, label="t",
+    )
+    assert len(calls) == 1
+    url, body = calls[0]
+    assert url == f"{llm.OPENROUTER_BASE_URL}/chat/completions"
+    assert body["provider"]["sort"] == "price"
+
+
 def test_non_glm_failure_does_not_fall_back(monkeypatch: pytest.MonkeyPatch) -> None:
     urls: list[str] = []
 

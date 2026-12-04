@@ -573,7 +573,7 @@ def post_chat_with_rescue(
     for index, (base_url, api_key) in enumerate(chain):
         is_last = index == len(chain) - 1
         attempt_payload = payload
-        if index > 0 and base_url == OPENROUTER_BASE_URL:
+        if model.startswith(_GLM_PREFIX) and base_url == OPENROUTER_BASE_URL:
             attempt_payload = dict(payload)
             provider_opts = dict(attempt_payload.get("provider") or {})
             for key, value in _CHEAPEST_PROVIDER.items():
