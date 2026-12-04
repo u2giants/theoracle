@@ -33,6 +33,10 @@ OPENAI_RESPONSES_ENDPOINT = "/v1/responses"
 # retry delay, or timeout longer than 30 minutes (1,800 seconds).
 MAX_POLL_DEADLINE_SECONDS = 1800.0
 DEFAULT_POLL_DEADLINE_SECONDS = 1800.0
+# Owner ruling 2026-12-03 7:20 PM EST (#768): "keep the discount and let these
+# reads take hours" -- only the email/Teams relations step may wait this long,
+# OpenAI's own 24-hour batch window. Callers opt in with long_wait=True.
+LONG_WAIT_POLL_DEADLINE_SECONDS = 24 * 3600.0
 # OpenAI batches often show 0 done for several minutes before they start
 # (2026-12-03: 822- and 220-item batches cancelled at 3 min with 0 done, so
 # every item went through flex one by one and hit 429s for hours). #768.
@@ -175,11 +179,7 @@ def _extract_usage(body: dict[str, Any]) -> dict[str, int]:
     completion_tokens = int(
         raw.get("output_tokens") or raw.get("completion_tokens") or 0
     )
-    details = (
-        raw.get("input_tokens_details")
-        or raw.get("prompt_tokens_details")
-        or {}
-    )
+    details = raw.get("input_tokens_details") or raw.get("prompt_tokens_details") or {}
     cached_tokens = (
         int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0
     )
@@ -353,9 +353,7 @@ def _parse_jsonl_bytes(raw: bytes, label: str) -> list[dict[str, Any]]:
                 f"OpenAI batch {label} line {index} is not valid JSON"
             ) from exc
         if not isinstance(item, dict):
-            raise BatchError(
-                f"OpenAI batch {label} line {index} is not a JSON object"
-            )
+            raise BatchError(f"OpenAI batch {label} line {index} is not a JSON object")
         rows.append(item)
     return rows
 
@@ -525,6 +523,7 @@ def submit_and_wait_batch(
     poll_deadline_seconds: float = DEFAULT_POLL_DEADLINE_SECONDS,
     stall_salvage_seconds: float | None = None,
     salvage_with_flex: bool = False,
+    long_wait: bool = False,
     initial_backoff_seconds: float = DEFAULT_INITIAL_BACKOFF_SECONDS,
     max_backoff_seconds: float = DEFAULT_MAX_BACKOFF_SECONDS,
     timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
@@ -532,10 +531,9 @@ def submit_and_wait_batch(
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> dict[str, BatchResult]:
     """Upload ``items`` as an OpenAI ``/v1/responses`` batch, poll, and reconcile."""
-    if poll_deadline_seconds <= 0 or poll_deadline_seconds > MAX_POLL_DEADLINE_SECONDS:
-        raise ValueError(
-            f"poll_deadline_seconds must be in (0, {MAX_POLL_DEADLINE_SECONDS}]"
-        )
+    cap = LONG_WAIT_POLL_DEADLINE_SECONDS if long_wait else MAX_POLL_DEADLINE_SECONDS
+    if poll_deadline_seconds <= 0 or poll_deadline_seconds > cap:
+        raise ValueError(f"poll_deadline_seconds must be in (0, {cap}]")
     api_key = openai_batch_key(settings)
     if not api_key:
         raise BatchError("OPENAI_API_KEY is not set for OpenAI batch submission")
@@ -788,9 +786,7 @@ def submit_and_wait_batch(
             raise BatchError("batch output contains duplicate custom_id")
 
         partial = (
-            reconcile_batch_results(
-                present_ids, output_rows, error_rows, parse=parse
-            )
+            reconcile_batch_results(present_ids, output_rows, error_rows, parse=parse)
             if present_ids
             else {}
         )
@@ -817,4 +813,6 @@ def submit_and_wait_batch(
         return {cid: partial[cid] for cid in expected_ids}
     finally:
         for fid in (input_file_id, output_file_id, error_file_id):
-            _delete_remote_file(fid, api_key=api_key, base_url=base_url, timeout=timeout)
+            _delete_remote_file(
+                fid, api_key=api_key, base_url=base_url, timeout=timeout
+            )

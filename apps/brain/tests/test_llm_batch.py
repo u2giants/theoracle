@@ -104,7 +104,9 @@ def test_build_jsonl_appends_json_hint_and_strips_prefix() -> None:
     assert rows[0]["body"]["model"] == "gpt-6-luna"
     assert rows[0]["url"] == "/v1/responses"
     assert "json" in rows[0]["body"]["input"][0]["content"].lower()
-    assert rows[1]["body"]["input"][0]["content"] == "Return JSON only for this passage."
+    assert (
+        rows[1]["body"]["input"][0]["content"] == "Return JSON only for this passage."
+    )
 
 
 def test_result_id_mismatch_rejected() -> None:
@@ -267,12 +269,16 @@ def test_submit_and_wait_batch_expiry_and_thirty_minute_guard(
         llm_batch.httpx,
         "post",
         lambda url, **_kw: _FakeHttpResp(
-            {"id": "file_in_exp"} if url.endswith("/files") else {"id": "batch_exp", "status": "expired"},
+            {"id": "file_in_exp"}
+            if url.endswith("/files")
+            else {"id": "batch_exp", "status": "expired"},
             200,
         ),
     )
     monkeypatch.setattr(
-        llm_batch.httpx, "delete", lambda *_a, **_kw: _FakeHttpResp({"deleted": True}, 200)
+        llm_batch.httpx,
+        "delete",
+        lambda *_a, **_kw: _FakeHttpResp({"deleted": True}, 200),
     )
     with pytest.raises(BatchExpiredError, match="expired"):
         submit_and_wait_batch(
@@ -306,7 +312,9 @@ def test_submit_and_wait_batch_expiry_and_thirty_minute_guard(
     monkeypatch.setattr(
         llm_batch.httpx,
         "get",
-        lambda *_a, **_kw: _FakeHttpResp({"id": "batch_to", "status": "in_progress"}, 200),
+        lambda *_a, **_kw: _FakeHttpResp(
+            {"id": "batch_to", "status": "in_progress"}, 200
+        ),
     )
     with pytest.raises(BatchTimeoutError, match="deadline"):
         submit_and_wait_batch(
@@ -444,7 +452,9 @@ def test_handle_relations_message_batch_three_rounds_and_missing_key_fallback(
     rel_mod.handle_relations({"id": job_id, "payload": {"source_id": sid}})
     get_settings.cache_clear()
 
-    assert len(batch_rounds) == 3, "Pass 1, Pass 2, and Pass 3 each ran as a batch round"
+    assert len(batch_rounds) == 3, (
+        "Pass 1, Pass 2, and Pass 3 each ran as a batch round"
+    )
     assert sync_calls == []
     stored_rels = db.execute(
         "SELECT rel_type, quote FROM cmap.relation r JOIN cmap.chunk c ON c.id = r.chunk_id "
@@ -558,7 +568,9 @@ def test_submit_and_wait_batch_salvages_stalled_tail_via_flex(
     monkeypatch.setattr(llm_batch.httpx, "post", fake_post)
     monkeypatch.setattr(llm_batch.httpx, "get", fake_get)
     monkeypatch.setattr(
-        llm_batch.httpx, "delete", lambda *_a, **_kw: _FakeHttpResp({"deleted": True}, 200)
+        llm_batch.httpx,
+        "delete",
+        lambda *_a, **_kw: _FakeHttpResp({"deleted": True}, 200),
     )
 
     out = submit_and_wait_batch(
@@ -652,11 +664,26 @@ def test_handle_relations_coalesces_queued_message_jobs_into_three_batch_rounds(
                         }
                     ],
                     "new_mentions": [
-                        {"key": "x1", "type": "Decision", "name": f"approval {m_idx}", "quote": quote},
-                        {"key": "x2", "type": "Artifact", "name": f"tooling spec {m_idx}", "quote": quote},
+                        {
+                            "key": "x1",
+                            "type": "Decision",
+                            "name": f"approval {m_idx}",
+                            "quote": quote,
+                        },
+                        {
+                            "key": "x2",
+                            "type": "Artifact",
+                            "name": f"tooling spec {m_idx}",
+                            "quote": quote,
+                        },
                     ],
                 },
-                usage={"prompt_tokens": 100, "completion_tokens": 40, "cached_tokens": 0, "total_tokens": 140},
+                usage={
+                    "prompt_tokens": 100,
+                    "completion_tokens": 40,
+                    "cached_tokens": 0,
+                    "total_tokens": 140,
+                },
             )
         return out
 
@@ -674,3 +701,34 @@ def test_handle_relations_coalesces_queued_message_jobs_into_three_batch_rounds(
         "SELECT read_state FROM cmap.source WHERE id::text = ANY(%s)", (sids,)
     ).fetchall()
     assert source_states == [("read",), ("read",), ("read",)]
+
+
+def test_long_wait_allows_24h_deadline_only_when_opted_in() -> None:
+    """Owner ruling 2026-12-03: only long_wait callers may wait past 30 minutes."""
+    with pytest.raises(ValueError):
+        llm_batch.submit_and_wait_batch(
+            "m",
+            [],
+            settings=None,
+            parse=lambda t: t,
+            poll_deadline_seconds=llm_batch.LONG_WAIT_POLL_DEADLINE_SECONDS,
+        )
+    with pytest.raises(ValueError):
+        llm_batch.submit_and_wait_batch(
+            "m",
+            [],
+            settings=None,
+            parse=lambda t: t,
+            long_wait=True,
+            poll_deadline_seconds=llm_batch.LONG_WAIT_POLL_DEADLINE_SECONDS + 1,
+        )
+
+
+def test_message_relations_use_long_wait_without_flex_fallback() -> None:
+    from brain.extract import relations  # noqa: PLC0415
+
+    assert relations.MESSAGE_BATCH_WAIT == {
+        "poll_deadline_seconds": 24 * 3600.0,
+        "long_wait": True,
+        "salvage_with_flex": False,
+    }
