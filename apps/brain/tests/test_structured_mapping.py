@@ -481,8 +481,9 @@ def test_metric_hook_runs_only_when_metric_def_exists(
 # ------------------------------------------------- review findings #789/#793
 
 
+@pytest.mark.parametrize("already_mapped", [False, True])
 def test_backfill_skips_rag_only_and_survives_a_bad_chunk(
-    db: Any, monkeypatch: pytest.MonkeyPatch
+    db: Any, monkeypatch: pytest.MonkeyPatch, already_mapped: bool
 ):
     from brain.extract import structured
 
@@ -495,15 +496,40 @@ def test_backfill_skips_rag_only_and_survives_a_bad_chunk(
     assert structured.maybe_queue_structured_backfill() is False  # rag_only
     assert structured.backfill_clickup_headers()["chunks"] == 0
     db.execute("UPDATE cmap.source SET map_eligible = true WHERE id = %s", (source_id,))
+    text = db.execute(
+        "SELECT text FROM cmap.chunk WHERE id = %s", (header_id,)
+    ).fetchone()[0]
+    if already_mapped:
+        extract_clickup_header(db, source_id, header_id, text)
+        db.execute(
+            "UPDATE cmap.extraction SET payload = payload - 'events_version' WHERE chunk_id = %s",
+            (header_id,),
+        )
+        original_rows = _rows(db, header_id)
     db.commit()
 
     def boom(*_a: Any, **_k: Any) -> Any:
         raise RuntimeError("synthetic failure")
 
-    monkeypatch.setattr(structured, "extract_clickup_header", boom)
-    stats = structured.backfill_clickup_headers()
-    assert stats["failed"] == 1
+    with monkeypatch.context() as patch:
+        patch.setattr(structured, "extract_clickup_header", boom)
+        assert structured.backfill_clickup_headers()["failed"] == 1
     assert structured.backfill_clickup_headers()["chunks"] == 0  # never loops
+    counts = extract_clickup_header(db, source_id, header_id, text)
+    assert counts is not None
+    if already_mapped:
+        assert counts["skipped"] is True
+        assert _rows(db, header_id) == original_rows
+    else:
+        assert counts["mentions"] > 0
+        assert not counts.get("skipped")
+    assert (
+        db.execute(
+            "SELECT payload ? 'failed' FROM cmap.extraction WHERE chunk_id = %s",
+            (header_id,),
+        ).fetchone()
+        == (False,)
+    )
     db.execute(
         "INSERT INTO cmap.job (kind, payload, state, finished_at) "
         "VALUES ('structured_backfill', '{}', 'failed', now())"

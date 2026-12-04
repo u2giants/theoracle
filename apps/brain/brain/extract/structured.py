@@ -280,10 +280,11 @@ def extract_clickup_header(
             "(SELECT count(*) FROM cmap.relation WHERE id = ANY(%s::uuid[]))",
             (ids, rel_ids),
         ).fetchone()
-        if tuple(still) == (len(ids), len(rel_ids)):
+        if "mention_ids" in payload and tuple(still) == (len(ids), len(rel_ids)):
             _clickup_events(conn, source_id, chunk_id, chunk_text)
             conn.execute(
-                "UPDATE cmap.extraction SET payload = payload || %s::jsonb WHERE chunk_id = %s "
+                "UPDATE cmap.extraction SET payload = (payload - 'failed') || %s::jsonb "
+                "WHERE chunk_id = %s "
                 "AND stage = 'flat' AND prompt_hash = %s",
                 (Json({"events_version": EVENTS_VERSION}), chunk_id, prompt_hash),
             )
@@ -409,14 +410,20 @@ def backfill_clickup_headers(limit: int = BACKFILL_BATCH) -> dict[str, Any]:
                 conn.rollback()
                 logger.warning("structured_backfill chunk %s failed: %s", chunk_id, exc)
                 stats["failed"] = stats.get("failed", 0) + 1
+                # Keep any existing mention and relation IDs for a later retry.
                 conn.execute(
-                    "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload) "
-                    "VALUES (%s, 'flat', %s, %s, %s) ON CONFLICT DO NOTHING",
+                    "INSERT INTO cmap.extraction AS e "
+                    "(chunk_id, stage, prompt_hash, model, payload) "
+                    "VALUES (%s, 'flat', %s, %s, %s) "
+                    "ON CONFLICT (chunk_id, stage, prompt_hash) DO UPDATE "
+                    "SET payload = e.payload || EXCLUDED.payload "
+                    "WHERE e.payload->>'events_version' IS DISTINCT FROM %s",
                     (
                         chunk_id,
                         prompt_hash,
                         MODEL,
                         Json({"failed": type(exc).__name__}),
+                        EVENTS_VERSION,
                     ),
                 )
                 conn.commit()
