@@ -979,11 +979,21 @@ test('constitution page shows draft, token counter and glossary review', async (
   const term = page.locator('[data-testid="glossary-term"][data-status="proposed"]');
   await expect(term).toContainText('CFA');
   await page.screenshot({ path: resolve(SHOTS, '25-constitution-page.png'), fullPage: true });
+  const draft = page.getByRole('textbox', { name: 'Constitution text' });
+  await draft.fill('Unsaved constitution draft.');
   await term.getByRole('button', { name: 'Approve' }).click();
-  await expect(
-    page.locator('[data-testid="glossary-term"][data-status="canonical"]'),
-  ).toContainText('CFA');
+  const approved = page
+    .locator('[data-testid="glossary-term"][data-status="canonical"]')
+    .filter({ hasText: 'CFA' });
+  await expect(approved).toBeVisible();
+  await expect(draft).toHaveValue('Unsaved constitution draft.');
   await page.screenshot({ path: resolve(SHOTS, '26-glossary-approved.png'), fullPage: true });
+  await page.route('**/api/brain/glossary', (route) => route.fulfill({ status: 503 }));
+  await approved.getByRole('button', { name: 'Retire' }).click();
+  await expect(page.getByTestId('constitution-page').getByRole('status')).toContainText(
+    'the glossary could not be refreshed',
+  );
+  await expect(draft).toHaveValue('Unsaved constitution draft.');
   await page.goto('/map/ask');
   await expect(page.getByTestId('lens-select')).toBeVisible({ timeout: 60_000 });
   await page.getByTestId('lens-select').selectOption('finance');

@@ -65,7 +65,7 @@ import httpx
 
 from brain.answer import lexical
 from brain.answer.impact import scenario_subject, trace_impact
-from brain.answer.lenses import apply_prior, lens_block, lens_keys
+from brain.answer.lenses import apply_prior, default_lens_trace, lens_block, lens_keys
 from brain.authority import load_active_rules, rules_for
 from brain.config import Settings, get_settings
 from brain.constitution import framing_block
@@ -2847,7 +2847,7 @@ def _record_trace(
         "functions_consulted": [
             {
                 key: item.get(key)
-                for key in ("id", "key", "name", "weight")
+                for key in ("id", "key", "name", "weight", "prior")
                 if key in item
             }
             for item in result.get("functions_consulted") or []
@@ -2928,13 +2928,17 @@ def _answer_question_inner(
         raise AnswerError("question is required")
     if mode not in {"auto", "local", "global"}:
         raise AnswerError("mode must be auto, local or global")
-    if lens is not None:
-        if lens not in lens_keys():
-            raise AnswerError("unknown lens")
+    if lens is not None and lens not in lens_keys():
+        raise AnswerError("unknown lens")
+    token = _LENS.set(lens)
+    try:
         result = _answer_core(text, mode, turns, cfg, counters, lens)
+    finally:
+        _LENS.reset(token)
+    if lens is not None:
         result["lens"] = lens
-        return result
-    return _answer_core(text, mode, turns, cfg, counters, None)
+        result.setdefault("lens_trace", default_lens_trace(lens))
+    return result
 
 
 def _answer_core(
@@ -2946,13 +2950,13 @@ def _answer_core(
     lens: str | None,
 ) -> dict[str, Any]:
     """The answer paths; ``lens=None`` is exactly the pre-lens behaviour."""
-    _LENS.set(lens)
     if mode == "global":
         return _verify_support(
             _global_answer(text, turns, cfg, counters), cfg, counters
         )
     subject = scenario_subject(text)
     if subject is not None:
+        # The impact traversal is deterministic and does not use an advisor prompt.
         answer_md, citations, unknown = trace_impact(subject, cfg)
         result = _dont_know(text, [], "local")
         result.update(
@@ -2962,6 +2966,7 @@ def _answer_core(
         )
         return _verify_support(result, cfg, counters)
     routed = _route_functions(text, turns, cfg, counters)
+    low_confidence = not routed or routed[0]["weight"] < ROUTE_MIN_WEIGHT
     lens_trace: dict[str, Any] | None = None
     if lens is not None:
         with get_pool().connection() as conn:
@@ -2972,7 +2977,7 @@ def _answer_core(
         return _verify_support(
             _global_answer(text, turns, cfg, counters), cfg, counters
         )
-    if mode == "auto" and routed[0]["weight"] < ROUTE_MIN_WEIGHT:
+    if mode == "auto" and low_confidence:
         # Low routing confidence: the top function's scope plus the company
         # report in ONE prompt — never two answers concatenated (C4 step 5).
         result = _local_answer(
