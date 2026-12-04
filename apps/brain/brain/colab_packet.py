@@ -522,7 +522,7 @@ def persist_validated_items(
                 conn.execute(
                     "DELETE FROM cmap.relation WHERE chunk_id IN "
                     "(SELECT id FROM cmap.chunk WHERE source_id = %s) "
-                    f"AND id NOT IN ({deterministic_relation_ids_sql()})",
+                    f"AND {deterministic_relation_ids_sql()}",
                     (source_id,),
                 )
             claimed = _load_identity_index_on(conn, source_id)
