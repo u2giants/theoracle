@@ -24,11 +24,12 @@ import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
 
 from brain.config import get_settings
 from brain.db import get_pool
@@ -119,7 +120,7 @@ def require_mcp_token(authorization: str = Header(default="")) -> None:
 # ---------------------------------------------------------------- daily ceiling
 
 
-def _today() -> Any:
+def _today() -> date:
     return datetime.now(UTC).date()
 
 
@@ -133,26 +134,26 @@ def usage_today() -> dict[str, Any]:
     return {"day": _today().isoformat(), "calls": calls, "estimated_usd": round(usd, 4)}
 
 
-def _record_usage(calls: int, usd: float) -> None:
+def _record_usage(day: date, calls: int, usd: float, *, check_ceiling: bool = False) -> None:
     with get_pool().connection() as conn:
-        conn.execute(
+        row = conn.execute(
             "INSERT INTO cmap.mcp_usage (day, calls, estimated_usd) VALUES (%s, %s, %s) "
             "ON CONFLICT (day) DO UPDATE SET calls = cmap.mcp_usage.calls + EXCLUDED.calls, "
-            "estimated_usd = cmap.mcp_usage.estimated_usd + EXCLUDED.estimated_usd",
-            (_today(), calls, usd),
-        )
-        conn.commit()
-
-
-def ceiling_reached() -> str | None:
-    """The ceiling that is hit today, or ``None``."""
-    settings = get_settings()
-    used = usage_today()
-    if used["calls"] >= settings.oracle_mcp_max_calls_per_day:
-        return f"daily MCP call ceiling ({settings.oracle_mcp_max_calls_per_day}) reached"
-    if used["estimated_usd"] >= settings.oracle_mcp_max_usd_per_day:
-        return f"daily MCP spend ceiling (${settings.oracle_mcp_max_usd_per_day:.2f}) reached"
-    return None
+            "estimated_usd = cmap.mcp_usage.estimated_usd + EXCLUDED.estimated_usd "
+            "RETURNING calls, estimated_usd",
+            (day, calls, usd),
+        ).fetchone()
+        if check_ceiling:
+            # This row includes our reservation. Raising rolls it back before
+            # another request can claim the last call.
+            settings = get_settings()
+            if row[0] > settings.oracle_mcp_max_calls_per_day:
+                reason = f"daily MCP call ceiling ({settings.oracle_mcp_max_calls_per_day}) reached"
+            elif row[1] >= settings.oracle_mcp_max_usd_per_day:
+                reason = f"daily MCP spend ceiling (${settings.oracle_mcp_max_usd_per_day:.2f}) reached"
+            else:
+                return
+            raise RpcError(CEILING_HIT, f"{reason}; answer tools resume at 00:00 UTC. Lookups still work.")
 
 
 # ---------------------------------------------------------------- the five tools
@@ -285,20 +286,23 @@ def _tool_details(args: dict[str, Any]) -> dict[str, Any]:
 
 def _tool_invoke(args: dict[str, Any]) -> dict[str, Any]:
     cap = _capability(args.get("name"))
-    cap_args = args.get("arguments") or {}
+    cap_args = args.get("arguments", {})
     if not isinstance(cap_args, dict):
         raise RpcError(INVALID_PARAMS, "arguments must be an object")
+    day = _today()
     if cap.costly:
-        reason = ceiling_reached()
-        if reason:
-            raise RpcError(CEILING_HIT, f"{reason}; answer tools resume at 00:00 UTC. Lookups still work.")
+        _record_usage(day, 1, 0.0, check_ceiling=True)
     try:
         result = cap.handler(cap_args)
     except CapabilityError as exc:
+        if cap.costly:
+            _record_usage(day, -1, 0.0)
         raise RpcError(INVALID_PARAMS, str(exc)) from exc
     usd = float(result.pop("_estimated_usd", 0.0) or 0.0)
     if cap.costly:
-        _record_usage(0, usd)
+        _record_usage(day, 0, usd)
+    else:
+        _record_usage(day, 1, 0.0)
     return {"notice": NOTICE, "capability": cap.name, **result}
 
 
@@ -319,11 +323,12 @@ def _call_tool(params: dict[str, Any]) -> dict[str, Any]:
     handler = _TOOL_HANDLERS.get(str(name or ""))
     if handler is None:
         raise RpcError(INVALID_PARAMS, f"unknown tool: {str(name)[:80]!r}")
-    args = params.get("arguments") or {}
+    args = params.get("arguments", {})
     if not isinstance(args, dict):
         raise RpcError(INVALID_PARAMS, "arguments must be an object")
-    _record_usage(1, 0.0)
     payload = handler(args)
+    if name != "invoke_tool":
+        _record_usage(_today(), 1, 0.0)
     return {
         "content": [{"type": "text", "text": json.dumps(payload, default=str)}],
         "structuredContent": payload,
@@ -387,10 +392,16 @@ async def post_mcp(request: Request) -> Response:
         body = json.loads(await request.body())
     except (ValueError, UnicodeDecodeError):
         return JSONResponse(_error(None, PARSE_ERROR, "parse error"), status_code=400)
+    return await run_in_threadpool(_dispatch_body, body)
+
+
+def _dispatch_body(body: Any) -> Response:
     if isinstance(body, list):
         if not body:
             return JSONResponse(_error(None, INVALID_REQUEST, "empty batch"), status_code=400)
-        replies = [r for r in (_dispatch(m) for m in body[:50]) if r is not None]
+        if len(body) > 50:
+            return JSONResponse(_error(None, INVALID_REQUEST, "batch exceeds 50 messages"), status_code=400)
+        replies = [r for r in (_dispatch(m) for m in body) if r is not None]
         return JSONResponse(replies) if replies else Response(status_code=202)
     reply = _dispatch(body)
     if reply is None:
