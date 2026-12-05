@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import sqlite3
 from datetime import UTC, date, datetime
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from brain.extract import order_history as oh
 from brain.extract.events import coverage_ledger, journey
 from brain.extract.order_history import SCOPE, Order, ingest_order
 from brain.intake.retract import retract_or_delete_source_data
@@ -136,7 +139,8 @@ def test_rerun_is_noop_and_change_retracts_old_version(db: Any) -> None:
 def test_retraction_removes_events_and_coverage(db: Any) -> None:
     ingest_order(db, _order("01-100"), PRODUCTION)
     db.commit()
-    assert any(s["complete_cases"] for s in coverage_ledger(db))
+    assert any(s["cases"] for s in coverage_ledger(db))
+    assert not any(s["complete_cases"] for s in coverage_ledger(db))
     ids = [
         r[0]
         for r in db.execute(
@@ -151,4 +155,99 @@ def test_retraction_removes_events_and_coverage(db: Any) -> None:
         ).fetchone()[0]
         == 0
     )
-    assert not any(s["complete_cases"] for s in coverage_ledger(db))
+    assert not any(s["cases"] for s in coverage_ledger(db))
+
+
+def test_fetch_groups_rows_and_validates_dates():
+    src = MagicMock()
+    rows = [
+        ("a", "01", "10", 1, "sku", "A", None, None, 1, "P"),
+        ("b", "01", "10", 2, "sku", "B", None, "unknown", 1, "P"),
+    ]
+    results = [rows, [("a", "T")], [("a", "bad", date(2150, 1, 1)),
+                                    ("b", "valid", date(2026, 1, 1))],
+               [("P", None, None, None, None, None, None)]]
+    src.execute.side_effect = [MagicMock(fetchall=lambda r=r: r) for r in results]
+    orders, production = oh.fetch_orders(src, days=12)
+    assert src.execute.call_args_list[0].args == (oh.LINES_SQL, {"days": 12})
+    assert src.execute.call_args_list[-1].args == (oh.PRODUCTION_SQL, {"nums": ["P"]})
+    order, = orders
+    order.invoices["a"].append(("invalid", None))
+    with (
+        patch.object(oh, "_store", return_value=("source", "chunk")) as store,
+        patch.object(oh, "upsert_event") as event,
+        patch.object(oh, "refresh_coverage") as coverage,
+        patch.object(oh, "add_object_link", return_value=True) as link,
+    ):
+        counts = ingest_order(None, order, production)
+    assert counts["events"] == 1
+    assert event.call_args.kwargs["activity"] == "Invoiced"
+    text = store.call_args.args[2]
+    assert "invalid" not in text and "bad" not in text
+    assert text.count("entered -") == 2
+    placed = [c.kwargs for c in link.call_args_list if c.kwargs["qualifier"] == "placed"]
+    assert [(c["from_key"], c["quote"] in text) for c in placed] == [("A", True), ("B", True)]
+    assert all(f"customer {c['from_key']}," in c["quote"] for c in placed)
+    assert coverage.called
+    assert all(c.kwargs["completeness_kind"] == "partial_snapshot" for c in coverage.call_args_list)
+
+
+def test_fetch_empty():
+    src = MagicMock()
+    src.execute.return_value.fetchall.return_value = []
+    assert oh.fetch_orders(src) == ([], {})
+    src.execute.assert_called_once()
+
+
+@pytest.mark.parametrize("enabled,url,directory", [
+    (False, "orders", "directory"), (True, None, None),
+    (True, None, "directory"), (True, "orders", "directory"),
+])
+def test_sync_configuration(enabled, url, directory):
+    cfg = MagicMock(order_history_sync_enabled=enabled, order_history_database_url=url,
+                    dflow_directory_database_url=directory)
+    active = bool(enabled and (url or directory))
+    with (
+        patch.object(oh, "get_pool") as pool,
+        patch.object(oh.psycopg, "connect") as connect,
+        patch.object(oh, "fetch_orders", return_value=([], {})),
+    ):
+        assert oh.maybe_queue_order_history_sync(cfg) is active
+        assert pool.called is active
+        assert oh.run_order_history_sync(cfg)["enabled"] is active
+        if active:
+            connect.assert_called_once_with(url or directory, connect_timeout=10)
+        else:
+            connect.assert_not_called()
+
+
+def test_unrelated_source_with_same_text_does_not_hide_order(db):
+    order = _order("01-100")
+    text = oh.order_document(order, PRODUCTION)
+    first = oh._store(db, order, text)
+    assert first
+    # A pre-existing source from another record owns the raw content hash.
+    db.execute(
+        "UPDATE cmap.source SET external_ref = 'unrelated', sha256 = %s WHERE id = %s",
+        (hashlib.sha256(text.encode()).hexdigest(), first[0]),
+    )
+    assert ingest_order(db, order, PRODUCTION)["events"] == 6
+    assert ingest_order(db, order, PRODUCTION)["skipped"] == 1
+    assert db.execute(
+        "SELECT retracted_at FROM cmap.source WHERE id = %s", (first[0],)
+    ).fetchone() == (None,)
+
+def test_fetch_production_only_unique_live_numbers():
+    with sqlite3.connect(":memory:") as src:
+        src.execute("ATTACH DATABASE ':memory:' AS plm")
+        src.execute(
+            "CREATE TABLE plm.production_order (production_order_number, factory_id, "
+            "sent_po_date, etd, eta, warehouse_date, actual_ship_date, voided_at)"
+        )
+        src.executemany(
+            "INSERT INTO plm.production_order (production_order_number, voided_at) VALUES (?, ?)",
+            [("duplicate", None), ("duplicate", None), ("unique", None), ("unique", "void")],
+        )
+        # Translate only the PostgreSQL parameter and cast for the offline fixture.
+        sql = oh.PRODUCTION_SQL.replace("= ANY(%(nums)s)", "IN (?, ?)").replace("::text", "")
+        assert [r[0] for r in src.execute(sql, ("duplicate", "unique"))] == ["unique"]

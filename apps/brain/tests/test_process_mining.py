@@ -72,6 +72,12 @@ def _orders(db: Any, n: int, *, rework_every: int = 0) -> None:
             }
         }
         ingest_order(db, o, prod)
+        # This synthetic fixture supplies the entire history for these cases.
+        db.execute(
+            "UPDATE cmap.process_coverage SET completeness_kind = 'full_export' "
+            "WHERE origin = 'order_history' AND object_key IN (%s, %s)",
+            (o.key, f"{o.key}#1"),
+        )
     db.commit()
 
 
