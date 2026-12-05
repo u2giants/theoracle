@@ -86,13 +86,13 @@ def _name(value: Any, key: str) -> str | None:
 
 def _event_field(row: dict) -> str | None:
     raw_field = row["field"]
-    if raw_field in FIELDS:
-        return raw_field
     event = (row["raw"] or {}).get("event")
     # A documented task-created envelope is not evidence that every field in
     # its history items changed. Only use it as a creation observation.
-    if event == "taskCreated":
+    if row["kind"] == "webhook" and event == "taskCreated":
         return "created"
+    if raw_field in FIELDS:
+        return raw_field
     return WEBHOOK_FIELDS.get(raw_field)
 
 
@@ -348,15 +348,7 @@ def make_projection(
         list_id = timeline[event["external_event_key"]]
         board = catalog.boards.get(list_id, {})
         field_name = event["field"]
-        status = (
-            (
-                event["after"].get("status")
-                if isinstance(event["after"], dict)
-                else _ref(event["after"])
-            )
-            if field_name == "status"
-            else None
-        )
+        status = _name(event["after"], "status") if field_name == "status" else None
         stage = catalog.stages.get((list_id, status.casefold())) if status else None
         if field_name == "status":
             counts["mapped_stages" if stage else "unmapped_stages"] += 1

@@ -153,12 +153,13 @@ def retract_or_delete_source_data(
                     *(
                         r[0]
                         for r in conn.execute(
-                            "SELECT cap.source_id::text FROM cmap.clickup_process_capture cap "
-                            "JOIN cmap.source old ON old.origin = 'clickup' "
+                            "UPDATE cmap.clickup_process_capture cap SET suppressed = true "
+                            "FROM cmap.source old WHERE old.origin = 'clickup' "
                             "AND old.external_ref = cap.task_id "
-                            "WHERE old.id = ANY(%s::uuid[]) AND cap.source_id IS NOT NULL",
+                            "AND old.id = ANY(%s::uuid[]) RETURNING cap.source_id::text",
                             (ids,),
                         ).fetchall()
+                        if r[0] is not None
                     ),
                 ]
             )
@@ -303,9 +304,10 @@ def retract_intake_item(conn: Any, origin: str, external_id: str) -> bool:
             r[0]
             for r in conn.execute(
                 "UPDATE cmap.clickup_process_capture SET suppressed = true WHERE task_id = %s "
-                "AND source_id IS NOT NULL RETURNING source_id::text",
+                "RETURNING source_id::text",
                 (thread_key,),
             ).fetchall()
+            if r[0] is not None
         )
     retract_or_delete_source_data(conn, source_ids)
     live = conn.execute(

@@ -72,7 +72,7 @@ PRUNE_COVERAGE_SQL = (
     "WITH w AS (SELECT pc.id, min(COALESCE(e.occurred_at_lower, e.occurred_at)) lo, "
     "max(COALESCE(e.occurred_at_upper, e.occurred_at)) hi "
     "FROM cmap.process_coverage pc LEFT JOIN cmap.process_event_object eo "
-    "ON eo.scope_key = pc.scope_key AND eo.object_type = pc.object_type "
+    "ON eo.qualifier = 'subject' AND eo.scope_key = pc.scope_key AND eo.object_type = pc.object_type "
     "AND eo.object_key = pc.object_key LEFT JOIN cmap.process_event e "
     "ON e.id = eo.event_id AND e.origin = pc.origin AND e.retracted_at IS NULL "
     "GROUP BY pc.id), gone AS (DELETE FROM cmap.process_coverage pc USING w "
@@ -354,7 +354,7 @@ def refresh_coverage(
         "max(COALESCE(e.occurred_at_upper, e.occurred_at)) "
         "FROM cmap.process_event e JOIN cmap.process_event_object eo ON eo.event_id = e.id "
         "WHERE e.retracted_at IS NULL AND e.origin = %s AND eo.scope_key = %s "
-        "AND eo.object_type = %s AND eo.object_key = %s",
+        "AND eo.qualifier = 'subject' AND eo.object_type = %s AND eo.object_key = %s",
         (origin, scope, object_type, object_key),
     ).fetchone()
     if row is None or row[0] is None:
@@ -936,7 +936,7 @@ def coverage_ledger(conn: Any) -> list[dict[str, Any]]:
         "  pc.completeness_kind, pc.observed_from, pc.observed_to, "
         "  (SELECT count(DISTINCT e.id) FROM cmap.process_event_object eo "
         "   JOIN cmap.process_event e ON e.id = eo.event_id AND e.retracted_at IS NULL "
-        "   AND e.origin = pc.origin WHERE eo.scope_key = pc.scope_key "
+        "   AND e.origin = pc.origin WHERE eo.qualifier = 'subject' AND eo.scope_key = pc.scope_key "
         "   AND eo.object_type = pc.object_type AND eo.object_key = pc.object_key) AS events "
         "  FROM cmap.process_coverage pc"
         ") SELECT c.object_type, c.function_id::text, f.name, count(*), "
