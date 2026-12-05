@@ -266,6 +266,8 @@ def _actor_email(value: Any) -> str | None:
 def _actor(
     event: dict, team: str, catalog: Catalog, header: dict | None = None
 ) -> tuple[str | None, str | None]:
+    if team not in catalog.verified_workspaces:
+        return None, None
     actor_ref = _ref(event["actor_ref"])
     if actor_ref and _is_clickbot(actor_ref.casefold()):
         return None, None
@@ -273,7 +275,11 @@ def _actor(
     account = catalog.actor_emails.get((team, _actor_email(actor_ref)))
     if label and not account:
         account = catalog.aliases.get((team, label))
-    if not account and actor_ref and actor_ref.isascii() and actor_ref.isdecimal():
+    if (
+        not account
+        and actor_ref
+        and actor_ref.casefold().removesuffix(" (deactivated)") not in GENERIC_ACTOR_LABELS
+    ):
         account = actor_ref
     match = catalog.people.get((team, account))
     if (
@@ -303,6 +309,8 @@ def make_projection(
 ) -> tuple[list[dict], dict, Counter]:
     events, counts = canonical_events(rows, raw)
     team = _ref(raw.get("team_id")) or ""
+    if team not in catalog.verified_workspaces:
+        counts["unverified_workspace_tasks"] += 1
     timeline = _list_timeline(events, raw, team, catalog, complete)
     tied = Counter(row["at"].replace(second=0, microsecond=0) for row in events)
     steps = Counter(
@@ -904,6 +912,8 @@ def _write_events(
     rows: list[dict],
     raw: dict,
     collected_at: datetime | None,
+    *,
+    actors_verified: bool,
 ) -> None:
     links = _context_links(task_id, rows, raw, collected_at)
     source_id, chunk_id = _evidence_chunk(
@@ -942,8 +952,10 @@ def _write_events(
           FROM incoming
           ON CONFLICT (origin, scope_key, external_event_key) DO UPDATE SET
             activity = EXCLUDED.activity, occurred_at = EXCLUDED.occurred_at,
-            actor_person_entity_id = EXCLUDED.actor_person_entity_id,
-            actor_role_entity_id = EXCLUDED.actor_role_entity_id,
+            actor_person_entity_id = CASE WHEN %(actors_verified)s THEN EXCLUDED.actor_person_entity_id
+                                        ELSE process_event.actor_person_entity_id END,
+            actor_role_entity_id = CASE WHEN %(actors_verified)s THEN EXCLUDED.actor_role_entity_id
+                                        ELSE process_event.actor_role_entity_id END,
             function_id = EXCLUDED.function_id, attributes = EXCLUDED.attributes,
             source_id = EXCLUDED.source_id, chunk_id = EXCLUDED.chunk_id, quote = EXCLUDED.quote,
             retracted_at = NULL
@@ -954,6 +966,7 @@ def _write_events(
         """,
         {
             "payload": payload,
+            "actors_verified": actors_verified,
             "fn": function,
             "scope": scope,
             "source": source_id,
@@ -1261,7 +1274,8 @@ def project_batch(
                 scope = clickup_scope(raw)
                 function = task["function_id"]
                 _write_events(
-                    conn, task_id, scope, function, records, raw, collected_at
+                    conn, task_id, scope, function, records, raw, collected_at,
+                    actors_verified=_ref(raw.get("team_id")) in catalog.verified_workspaces,
                 )
                 _write_coverage(
                     conn, scope, task_id, function, complete, assumptions, records
