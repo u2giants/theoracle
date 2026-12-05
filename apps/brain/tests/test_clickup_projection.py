@@ -6,9 +6,9 @@ from uuid import uuid4
 from psycopg.types.json import Jsonb
 
 from brain.config import get_settings
-from brain.intake.clickup_path import activity_events, insert_events
+from brain.intake.clickup_path import activity_events, insert_events, webhook_events
 from brain.intake.clickup_projection import Catalog, canonical_events, make_projection
-from brain.intake.retract import retract_intake_item
+from brain.intake.retract import retract_intake_item, retract_or_delete_source_data
 from brain.process_mining import load_cases, qualify
 
 BASE = datetime(2026, 1, 1, tzinfo=UTC)
@@ -40,6 +40,52 @@ def context():
         "parent": "demo-parent",
         "collected_at": (BASE + timedelta(days=1)).isoformat(),
     }
+
+
+def test_creation_webhook_fields_collapse_to_one_creation():
+    rows = webhook_events({
+        "event": "taskCreated",
+        "task_id": TASK,
+        "history_items": [
+            item(field, 0, id=field) for field in ("status", "list", "assignee", "parent")
+        ],
+    })
+    selected, _ = canonical_events(list(rows), context())
+    assert [event["field"] for event in selected] == ["created"]
+
+
+def test_malformed_status_values_leave_stage_unmapped():
+    items = [
+        item("status", minute, after={"status": value})
+        for minute, value in enumerate((42, True, ["working"], {"name": "working"}), 1)
+    ]
+    events, _, counts = make_projection(
+        list(activity_events(TASK, items)), context(), Catalog(), True
+    )
+    assert counts["unmapped_stages"] == 4
+    assert all(e["attributes"]["stage"] is None for e in events)
+
+
+def test_forgetting_before_projection_suppresses_capture(db):
+    for task in ("header-only", "whole-thread"):
+        db.execute(
+            "INSERT INTO cmap.clickup_process_capture (task_id, context) VALUES (%s, %s)",
+            (task, Jsonb(context())),
+        )
+    db.execute(
+        "INSERT INTO cmap.intake_item (origin, external_id, thread_key, raw) "
+        "VALUES ('clickup', 'task:header-only:header', 'header-only', '{}')"
+    )
+    assert retract_intake_item(db, "clickup", "task:header-only:header")
+    source_id = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, external_ref) "
+        "VALUES ('text', 'Thread', '', %s, 0, 'clickup', 'whole-thread') RETURNING id",
+        ("a" * 64,),
+    ).fetchone()[0]
+    retract_or_delete_source_data(db, [str(source_id)], hard_delete=True)
+    assert db.execute(
+        "SELECT task_id FROM cmap.clickup_process_capture WHERE suppressed ORDER BY task_id"
+    ).fetchall() == [("header-only",), ("whole-thread",)]
 
 
 def test_explicit_identity_and_time_uncertainty():
@@ -187,7 +233,21 @@ def test_authenticated_projection_is_restartable_and_forgettable(
         "VALUES ('clickup', 'task:' || %s || ':header', %s, %s)",
         (TASK, TASK, Jsonb(context())),
     )
+    # A surviving child's event references this task as its observed parent.
+    db.execute(
+        "INSERT INTO cmap.process_event_object (event_id, object_type, scope_key, object_key, qualifier) "
+        "SELECT event_id, 'task', %s, %s, 'observed_parent' FROM cmap.process_event_object "
+        "WHERE qualifier = 'subject' AND object_key = 'incomplete' LIMIT 1",
+        (SCOPE, TASK),
+    )
     assert retract_intake_item(db, "clickup", f"task:{TASK}:header")
+    assert db.execute(
+        "SELECT count(*) FROM cmap.process_event_object WHERE qualifier = 'observed_parent' AND object_key = %s",
+        (TASK,),
+    ).fetchone()[0] == 1
+    assert db.execute(
+        "SELECT count(*) FROM cmap.process_coverage WHERE object_key = %s", (TASK,)
+    ).fetchone()[0] == 0
     db.commit()
     assert (
         client.post(projector, headers=admin_headers, json={}).json()["counts"][
