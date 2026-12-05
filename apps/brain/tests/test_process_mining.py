@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -91,7 +92,7 @@ def test_dfg_variants_80_pct_and_rework_loop_detected() -> None:
         if i < 2:
             evs += [_ev(3, "C", 6), _ev(4, "B", 9)]
         cases[("s", str(i))] = evs
-    found = discover(cases, list(cases))
+    found = discover(cases, [*cases, ("s", "missing")])
     assert found["top_variants"][0]["path"] == ["A", "B"]
     assert len(variants_for_zoom(found["top_variants"], 0.8)) == 1
     assert len(variants_for_zoom(found["top_variants"], 1.0)) == 2
@@ -182,7 +183,8 @@ def test_poll_bounds_never_fabricate_durations_and_retraction_invalidates_snapsh
     )
 
 
-def test_process_reality_surfaces_only_when_qualified(db: Any) -> None:
+def test_process_reality_surfaces_only_when_qualified(db: Any, monkeypatch) -> None:
+    monkeypatch.setattr(get_settings(), "brain_process_mining_enabled", True)
     _orders(db, 10)
     compute_slice(db, "order", None)
     db.commit()
@@ -210,7 +212,8 @@ def test_mining_triggers_once_per_slice_on_new_events_only(db: Any) -> None:
     assert ("order", None) in due_slices(db)
 
 
-def test_coverage_regression_flags_snapshot_and_hides_it(db: Any) -> None:
+def test_coverage_regression_flags_snapshot_and_hides_it(db: Any, monkeypatch) -> None:
+    monkeypatch.setattr(get_settings(), "brain_process_mining_enabled", True)
     _orders(db, 31)
     compute_slice(db, "order", None)
     db.commit()
@@ -288,3 +291,66 @@ def test_replay_counts_and_order_line_membership(db: Any) -> None:
             for e in evs
         }
         assert titles == {f"Sales order {order}"}
+
+def test_unobserved_target_cannot_count_as_kept():
+    from brain.process_mining import run_rules
+
+    conn = MagicMock()
+    kinds = ["precedence", "response", "absence_after", "max_duration", "forbidden_actor_pair"]
+    conn.execute.return_value.fetchall.return_value = [
+        ("id", kind, kind, "A", "missing", 5, {}) for kind in kinds
+    ]
+    key = ("s", "case")
+    outcomes, _ = run_rules(conn, "order", None, {key: [_ev(1, "A", 0)]}, [key],
+                            {"kinds": {key: "full_export"}})
+    assert [o["passing"] for o in outcomes] == [0] * len(kinds)
+    assert outcomes[1]["violated"] == 1
+
+
+def test_disabled_reads_skip_snapshot(monkeypatch):
+    from brain.api.process_reality import reality
+
+    monkeypatch.setattr(get_settings(), "brain_process_mining_enabled", False)
+    assert reality() == {"slices": []}
+    assert reality_items() == []
+
+
+def test_agent_reality_bounds_text_and_resolves_live_evidence(monkeypatch):
+    from brain.api import mcp_capabilities as caps
+    from brain.api import process_reality as api
+
+    monkeypatch.setattr(get_settings(), "brain_process_mining_enabled", True)
+    pool = MagicMock()
+    conn = pool.connection.return_value.__enter__.return_value
+    monkeypatch.setattr(api, "get_pool", lambda: pool)
+    monkeypatch.setattr(caps, "get_pool", lambda: pool)
+    monkeypatch.setattr(caps, "constitution_version", lambda _: 1)
+    monkeypatch.setattr(caps, "provenance", lambda *args, **kwargs: [])
+    label = "a" * 700
+    violation = {"rule": label, "object_key": label, "evidence": [
+        {"event_id": "live", "quote": "stale"}, {"event_id": "gone", "quote": "removed"}
+    ]}
+    row = ["snapshot", "order", None, label, 30, 0, True, False, 30, 1,
+           [{"path": [label], "cumulative_share": 1}], [{"from": label, "to": label}],
+           [{"activity": label}], [violation], [{"rule": label}], T0, {}]
+
+    def execute(sql, params):
+        result = MagicMock()
+        if "FROM cmap.process_reality_snapshot" in sql:
+            assert sql.endswith("LIMIT %s") and params == [1]
+            result.fetchall.return_value = [row]
+        else:
+            assert "e.retracted_at IS NULL" in sql and caps.LIVE_SOURCE_SQL in sql
+            assert set(params[0]) == {"live", "gone"}
+            result.fetchall.return_value = [("live", "source", "current quote")]
+        return result
+
+    conn.execute.side_effect = execute
+    sl = caps.get_process_reality_and_conformance({"limit": 1})["slices"][0]
+    wrapped = caps.untrusted(label)
+    assert sl["variants"][0]["path"] == [wrapped]
+    assert sl["dfg_edges"][0] == {"from": wrapped, "to": wrapped}
+    assert sl["rework_loops"][0]["activity"] == sl["rule_outcomes"][0]["rule"] == wrapped
+    assert sl["violations"][0]["evidence"] == [
+        {"event_id": "live", "source_id": "source", "quote": caps.untrusted("current quote")}
+    ]

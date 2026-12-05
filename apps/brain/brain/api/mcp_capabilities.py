@@ -18,7 +18,7 @@ from typing import Any
 from uuid import UUID
 
 from brain.api.mcp import Capability, CapabilityError, register
-from brain.db import get_pool
+from brain.db import LIVE_SOURCE_SQL, get_pool
 
 MAX_LIMIT = 50
 DEFAULT_LIMIT = 20
@@ -29,13 +29,6 @@ MAX_QUESTION = 2000
 # deliberately high blended price, with a floor per answer.
 USD_PER_1K_TOKENS = 0.01
 MIN_USD_PER_ANSWER = 0.02
-
-# A source counts as live when it is not retracted and no newer version replaced it.
-LIVE_SOURCE_SQL = (
-    "s.retracted_at IS NULL AND NOT EXISTS (SELECT 1 FROM cmap.source_version sv "
-    "WHERE sv.supersedes_source_id = s.id AND sv.decided_at IS NOT NULL)"
-)
-
 
 # ---------------------------------------------------------------- helpers
 
@@ -576,25 +569,34 @@ def get_process_reality_and_conformance(args: dict[str, Any]) -> dict[str, Any]:
     from brain.api.process_reality import reality  # noqa: PLC0415
 
     pct = float(args.get("coverage_pct") or 0.8)
-    data = reality(args.get("object_type"), None, min(1.0, max(0.5, pct)))
+    data = reality(args.get("object_type"), None, min(1.0, max(0.5, pct)), limit=_limit(args))
     refs: list[tuple[str, Any, str]] = []
     with get_pool().connection() as conn:
         cv = constitution_version(conn)
         for sl in data["slices"]:
-            for v in sl.get("violations", [])[:10]:
-                for ev in v.get("evidence", [])[:2]:
-                    row = conn.execute(
-                        "SELECT source_id::text FROM cmap.process_event WHERE id = %s "
-                        "AND retracted_at IS NULL",
-                        (ev["event_id"],),
-                    ).fetchone()
-                    if row:
-                        refs.append((row[0], ev["quote"], "current"))
-                ev_list = v.get("evidence", [])
-                v["evidence"] = [
-                    {"event_id": e["event_id"], "quote": untrusted(e["quote"])}
-                    for e in ev_list
-                ]
+            if sl["function"] is not None:
+                sl["function"] = untrusted(sl["function"])
+            for field in ("variants", "dfg_edges", "rework_loops", "rule_outcomes", "violations"):
+                if field in sl:
+                    sl[field] = sl[field][:10]
+            for variant in sl.get("variants", []):
+                path = variant["path"]
+                variant["path"] = [untrusted(activity) for activity in path[:MAX_LIMIT]]
+                if len(path) > MAX_LIMIT:
+                    variant["path_truncated"] = True
+            for edge in sl.get("dfg_edges", []):
+                for key in ("from", "to"):
+                    edge[key] = untrusted(edge[key])
+            for loop in sl.get("rework_loops", []):
+                loop["activity"] = untrusted(loop["activity"])
+            for outcome in sl.get("rule_outcomes", []):
+                outcome["rule"] = untrusted(outcome["rule"])
+            for violation in sl.get("violations", []):
+                violation["rule"] = untrusted(violation["rule"])
+                violation["object_key"] = untrusted(violation["object_key"])
+                for ev in violation["evidence"]:
+                    refs.append((ev["source_id"], ev["quote"], "current"))
+                    ev["quote"] = untrusted(ev["quote"])
         prov = provenance(conn, refs, cv, cap=20)
     return {
         "slices": data["slices"],
@@ -698,6 +700,7 @@ register(Capability(
     _schema({
         "object_type": {"type": "string", "enum": ["order", "order_line", "sku", "sample",
                                                    "task", "shipment", "other"]},
+        "limit": _LIMIT,
         "coverage_pct": {"type": "number", "minimum": 0.5, "maximum": 1.0},
     }),
     get_process_reality_and_conformance,
