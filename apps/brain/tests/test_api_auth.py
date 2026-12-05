@@ -33,11 +33,15 @@ def test_reread_actions_queue_once(
     first = _seed_text(db, "The buyer waits.", "one")
     _seed_text(db, "The vendor ships.", "two")
     db.execute("UPDATE cmap.source SET read_state = 'partial', read_error = 'x'")
+    skipped = _seed_text(db, "Deliberately dropped.", "three")
+    db.execute("UPDATE cmap.source SET read_state = 'skipped' WHERE id = %s", (skipped,))
     db.commit()
     assert client.post("/sources/reread-all", headers=admin_headers).json() == {
         "sources": 2,
         "queued": 2,
     }
+    health = client.get("/sources/health", headers=admin_headers).json()
+    assert health["sources_by_state"]["skipped"] == 1
     assert (
         client.post("/sources/reread-all", headers=admin_headers).json()["queued"] == 0
     )

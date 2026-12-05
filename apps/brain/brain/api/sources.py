@@ -774,7 +774,8 @@ def reread_all_sources(
         ids = [
             str(row[0])
             for row in conn.execute(
-                "SELECT id FROM cmap.source WHERE origin IS DISTINCT FROM 'clickup_activity' ORDER BY created_at"
+                "SELECT id FROM cmap.source WHERE origin IS DISTINCT FROM 'clickup_activity' "
+                "AND read_state <> 'skipped' ORDER BY created_at"
             ).fetchall()
         ]
         queued = _queue_reread(conn, ids)

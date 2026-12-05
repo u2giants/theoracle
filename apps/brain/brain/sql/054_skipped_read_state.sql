@@ -6,4 +6,4 @@ ALTER TABLE cmap.source ADD CONSTRAINT source_read_state_check
   CHECK (read_state IN ('queued','reading','extracting','read','partial','failed','skipped'));
 
 UPDATE cmap.source SET read_state = 'skipped'
-WHERE read_state = 'failed' AND read_error LIKE 'dropped:%';
+WHERE read_state = 'failed' AND read_error IN ('dropped:gate', 'dropped:marketing');
