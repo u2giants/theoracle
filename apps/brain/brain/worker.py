@@ -183,11 +183,12 @@ def claim_next_job(
     lane: str = MAIN_LANE,
     *,
     respect_drain: bool = False,
+    prefer_priority: bool = True,
     kinds: tuple[str, ...] | None = None,
 ) -> dict[str, Any] | None:
     """Take the next queued job of ``lane``, or None when empty.
 
-    Kinds in ``PRIORITY_KINDS`` go first; otherwise oldest first.
+    Priority kinds go first when requested. All ties use creation time then id.
 
     Pass ``respect_drain=True`` (used by ``run_worker``) to return ``None``
     atomically while ``cmap.worker_setting.draining`` is enabled. Leaving the
@@ -197,6 +198,7 @@ def claim_next_job(
     Pass ``kinds`` to claim only those job kinds (used by the extra reader
     workers, which take per-source work only).
     """
+    priority_order = "(kind = ANY(%s)) DESC, " if prefer_priority else ""
     kind_clause = "AND kind = ANY(%s) " if kinds else ""
     drain_clause = (
         "AND NOT COALESCE((SELECT draining FROM cmap.worker_setting WHERE id), false) "
@@ -210,10 +212,10 @@ def claim_next_job(
                 "SELECT id, kind, payload, attempts FROM cmap.job "
                 "WHERE state = 'queued' AND run_after <= now() AND lane = %s "
                 f"{kind_clause}{drain_clause}"
-                "ORDER BY (kind = ANY(%s)) DESC, created_at "
+                f"ORDER BY {priority_order}created_at, id "
                 "FOR UPDATE SKIP LOCKED "
                 "LIMIT 1",
-                (lane, *([list(kinds)] if kinds else []), list(PRIORITY_KINDS)),
+                (lane, *([list(kinds)] if kinds else []), *([list(PRIORITY_KINDS)] if prefer_priority else [])),
             )
             row = cur.fetchone()
             if row is None:
@@ -397,6 +399,7 @@ def run_worker(
     last_schedule_check = 0.0
     started = time.monotonic()
     booted_at: Any = None
+    prefer_priority = True
     orphans_swept = False
     while not stop.is_set():
         now = time.monotonic()
@@ -485,7 +488,9 @@ def run_worker(
             except Exception as exc:
                 logger.warning("interview conversation sweep failed: %s", exc)
         try:
-            job = claim_next_job(lane, respect_drain=True, kinds=kinds)
+            job = claim_next_job(
+                lane, respect_drain=True, kinds=kinds, prefer_priority=prefer_priority
+            )
         except Exception as exc:
             logger.warning("job claim failed: %s", exc)
             stop.wait(POLL_SECONDS)
@@ -493,6 +498,8 @@ def run_worker(
         if job is None:
             stop.wait(POLL_SECONDS)
             continue
+        # After a scheduled job, give the oldest eligible job the next turn.
+        prefer_priority = job["kind"] not in PRIORITY_KINDS
         error: str | None = None
         token = current_lane.set(lane)
         try:
