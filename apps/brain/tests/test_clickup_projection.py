@@ -3,6 +3,7 @@
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+import pytest
 from psycopg.types.json import Jsonb
 
 from brain.config import get_settings
@@ -53,10 +54,10 @@ def test_explicit_identity_and_time_uncertainty():
                     20,
                     "waiting",
                     "working",
-                    actor_ref="1001",
+                    actor_ref="operator",
                     id="stable",
                 ),
-                item("assignee", 20, after="recipient", actor_ref="1001"),
+                item("assignee", 20, after="recipient", actor_ref="operator"),
             ],
         )
     )
@@ -87,11 +88,16 @@ def test_explicit_identity_and_time_uncertainty():
         row["external_event_key"] == "clickup:source:different" for row in selected
     )
     catalog = Catalog(stages={("demo-list", "working"): "Active"})
-    catalog.people["demo-workspace", "1001"] = (
+    catalog.people["demo-workspace", "operator"] = (
         "actor",
         "role",
         BASE + timedelta(minutes=1),
     )
+    unverified, _, counts = make_projection(observed, context(), catalog, True)
+    assert all(event["actor_person_entity_id"] is None for event in unverified)
+    assert counts["mapped_actors"] == 0
+    assert counts["unverified_workspace_tasks"] == 1
+    catalog.verified_workspaces.add("demo-workspace")
     events, coverage, _ = make_projection(
         [*observed, receipt], context(), catalog, True
     )
@@ -222,7 +228,7 @@ def test_rendered_actor_labels_require_unique_verified_workspace_accounts(db):
         "VALUES (%s, 'Person', 'test admin', 'directory')",
         (person_id,),
     )
-    catalog = Catalog()
+    catalog = Catalog(verified_workspaces={"demo-workspace"})
     _load_identities(
         db,
         [
@@ -584,7 +590,7 @@ def test_verified_actor_aliases_allow_historical_accounts_without_guessing(db):
         "'00000000-0000-4000-8000-000000000815', 'login@example.invalid') "
         "ON CONFLICT (id) DO NOTHING"
     )
-    catalog = Catalog()
+    catalog = Catalog(verified_workspaces={"demo-workspace"})
     _load_identities(
         db,
         [],
@@ -722,6 +728,7 @@ def test_actor_only_refresh_preserves_existing_process_evidence(
         (person,),
     )
     db.commit()
+    assert client.post(project, headers=admin_headers, json={}).status_code == 200
     refresh = {"actors_only": True, "limit": 200}
     monkeypatch.setattr(projection, "load_catalog", original_loader)
     assert client.post(project, headers=admin_headers, json=refresh).status_code == 503
@@ -817,7 +824,7 @@ def test_actor_refresh_creates_only_new_unambiguous_historical_directory_people(
 
 
 def test_creation_never_overrides_a_contradictory_explicit_actor():
-    catalog = Catalog()
+    catalog = Catalog(verified_workspaces={"demo-workspace"})
     catalog.people["demo-workspace", "1001"] = ("verified-creator", None, None)
     catalog.people["demo-workspace", "1002"] = ("different-person", None, None)
     raw = {**context(), "creator": {"id": 1001}}
@@ -835,3 +842,16 @@ def test_creation_never_overrides_a_contradictory_explicit_actor():
     rows = list(activity_events(TASK, [item("created", 1, actor_ref="You")]))
     records, _, _ = make_projection(rows, raw, catalog, True)
     assert records[0]["actor_person_entity_id"] is None
+
+
+def test_non_object_roster_is_unavailable(monkeypatch):
+    from brain.intake import clickup_projection as projection
+
+    class EmptyConnection:
+        def execute(self, _query):
+            return []
+
+    for payload in ([], "unauthorized", None):
+        monkeypatch.setattr(projection, "_clickup_get", lambda *_: payload)
+        with pytest.raises(projection.ActorRosterUnavailable):
+            projection._load_catalog(EmptyConnection(), "test", create_people=True)
