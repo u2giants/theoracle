@@ -17,6 +17,7 @@ SHARED_TOKEN = "brain-test-token"
 
 @pytest.fixture()
 def mcp_env(monkeypatch: pytest.MonkeyPatch, db: Any) -> dict[str, str]:
+    monkeypatch.setenv("BRAIN_PROCESS_MINING_ENABLED", "true")
     monkeypatch.setenv("ORACLE_MCP_TOKEN", MCP_TOKEN)
     get_settings.cache_clear()
     db.execute("TRUNCATE cmap.mcp_usage")

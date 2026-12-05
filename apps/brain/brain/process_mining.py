@@ -153,7 +153,9 @@ def discover(cases: dict, keys: list) -> dict[str, Any]:
     variants: Counter = Counter()
     loops: dict[str, dict[str, Any]] = {}
     for k in keys:
-        evs = cases[k]
+        evs = cases.get(k)
+        if not evs:
+            continue
         seq = tuple(e["activity"] for e in evs)
         variants[seq] += 1
         for a, b in zip(evs, evs[1:], strict=False):
@@ -331,6 +333,7 @@ def run_rules(
         "AND (function_id IS NULL OR function_id IS NOT DISTINCT FROM %s) ORDER BY name",
         (object_type, function_id),
     ).fetchall()
+    observed = {e["activity"] for k in keys for e in cases[k]}
     outcomes, entries = [], []
     for rid, name, rk, a, b, mh, fj in rules:
         rule = {
@@ -345,6 +348,8 @@ def run_rules(
             evs = cases[k]
             open_case = coverage["kinds"].get(k) not in FULL_KINDS
             status, ev = evaluate_rule(rule, evs, coverage["kinds"].get(k), open_case)
+            if status == "passing" and b and b not in observed:
+                status = "unknown"
             tally[status] += 1
             if status != "passing" and len(entries) < 500:
                 entries.append(
@@ -545,6 +550,8 @@ def maybe_queue_process_mining(settings: Settings | None = None) -> bool:
 
 def reality_items(object_types: list[str] | None = None) -> list[str]:
     """Answer-context lines for qualified, current, non-regressed snapshots only."""
+    if not get_settings().brain_process_mining_enabled:
+        return []
     with get_pool().connection() as conn:
         if (
             conn.execute(

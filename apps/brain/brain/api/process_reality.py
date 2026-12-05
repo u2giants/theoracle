@@ -13,7 +13,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from brain.api.deps import User, current_user, require_admin
-from brain.db import get_pool
+from brain.config import get_settings
+from brain.db import LIVE_SOURCE_SQL, get_pool
 from brain.process_mining import variants_for_zoom
 
 router = APIRouter()
@@ -45,8 +46,12 @@ def reality(
     object_type: str | None = None,
     function_id: str | None = None,
     coverage_pct: float = 0.8,
+    *,
+    limit: int | None = None,
 ) -> dict[str, Any]:
     """Current snapshots, sliced to the requested coverage zoom."""
+    if not get_settings().brain_process_mining_enabled:
+        return {"slices": []}
     where = ["s.invalidated_at IS NULL"]
     params: list[Any] = []
     if object_type:
@@ -55,6 +60,8 @@ def reality(
     if function_id:
         where.append("s.function_id = %s")
         params.append(function_id)
+    if limit is not None:
+        params.append(limit)
     with get_pool().connection() as conn:
         rows = conn.execute(
             "SELECT s.id::text, s.object_type, s.function_id::text, f.name, "
@@ -64,9 +71,24 @@ def reality(
             "s.replay_manifest FROM cmap.process_reality_snapshot s "
             "LEFT JOIN cmap.function f ON f.id = s.function_id WHERE "
             + " AND ".join(where)
-            + " ORDER BY s.object_type, f.name",
+            + " ORDER BY s.object_type, f.name, s.id"
+            + (" LIMIT %s" if limit is not None else ""),
             params,
         ).fetchall()
+        event_ids = {
+            ev["event_id"] for r in rows if r[6] and not r[7]
+            for violation in (r[13] or [])[:50] for ev in violation.get("evidence", [])[:2]
+        }
+        evidence = {}
+        if event_ids:
+            live = conn.execute(
+                "SELECT e.id::text, e.source_id::text, e.quote FROM cmap.process_event e "
+                "JOIN cmap.source s ON s.id = e.source_id WHERE e.id = ANY(%s::uuid[]) "
+                f"AND e.retracted_at IS NULL AND {LIVE_SOURCE_SQL}",
+                (list(event_ids),),
+            ).fetchall()
+            evidence = {eid: {"event_id": eid, "source_id": sid, "quote": quote}
+                        for eid, sid, quote in live}
     slices = []
     for r in rows:
         qualified = bool(r[6]) and not r[7]
@@ -96,7 +118,11 @@ def reality(
             ]
             item["rework_loops"] = r[12] or []
             item["rule_outcomes"] = r[14] or []
-            item["violations"] = (r[13] or [])[:50]
+            item["violations"] = [
+                {**v, "evidence": [evidence[e["event_id"]].copy() for e in v.get("evidence", [])[:2]
+                                   if e["event_id"] in evidence]}
+                for v in (r[13] or [])[:50]
+            ]
         slices.append(item)
     return {"slices": slices}
 
