@@ -310,6 +310,7 @@ def ingest_order(
         ):
             counts["links"] += 1
 
+    linked_factories: set[str] = set()
     order_obj = ("order", order.key, order.key)
     for line in sorted(order.lines, key=lambda ln: ln["line_no"]):
         ln = line["line_no"]
@@ -351,13 +352,14 @@ def ingest_order(
                 created,
             )
             po = production[num]
-            if po.get("factory"):
+            if po.get("factory") and num not in linked_factories:
+                linked_factories.add(num)
                 fq = f"Production order {num} made by factory {po['factory']}"
                 link(
                     ("other", f"production_order:{num}", f"Production order {num}"),
                     ("vendor", f"factory:{po['factory']}", f"factory {po['factory']}"),
                     "made_by",
-                    f"{line_key}:factory",
+                    f"po:{num}:factory",
                     fq,
                     created,
                 )

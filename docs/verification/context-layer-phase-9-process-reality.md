@@ -1,3 +1,10 @@
+---
+summary: "Phase 9 evidence for order history ingestion, process conformance, and the flows view."
+kind: proof
+status: open
+read-when: checking Phase 9 process reality and conformance verification
+---
+
 # Context layer Phase 9: process reality, conformance, MCP #10, flows view
 
 Issue #768, plan `plan_context_layer_and_messy_stream_brain.md` Steps 9.1 and 9.2.

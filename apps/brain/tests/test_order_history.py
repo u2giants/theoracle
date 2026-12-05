@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime
 from typing import Any
+from unittest.mock import patch
+
+import pytest
 
 from brain.extract.events import coverage_ledger, journey
 from brain.extract.order_history import SCOPE, Order, ingest_order
@@ -79,6 +82,29 @@ def test_order_events_links_and_split_shipment(db: Any) -> None:
         "WHERE position(e.quote in c.text) = 0"
     ).fetchone()[0]
     assert bad == 0
+
+
+@pytest.mark.parametrize("factory", ["fac-1", None])
+def test_shared_production_order_factory(factory: str | None) -> None:
+    order = _order("01-100")
+    order.lines[1]["prod_ref"] = "PX1"
+    production = {"PX1": {**PRODUCTION["PX1"], "factory": factory}}
+    with (
+        patch("brain.extract.order_history._store", return_value=("source", "chunk")),
+        patch("brain.extract.order_history.upsert_event"),
+        patch("brain.extract.order_history.refresh_coverage"),
+        patch("brain.extract.order_history.add_object_link", return_value=True) as link,
+    ):
+        counts = ingest_order(None, order, production)
+
+    calls = [call.kwargs for call in link.call_args_list]
+    assert counts["links"] == 11 + int(factory is not None)
+    assert [c["from_key"] for c in calls if c["qualifier"] == "allocated_to"] == [
+        "01-100#1",
+        "01-100#2",
+    ]
+    factories = [(c["from_key"], c["to_key"]) for c in calls if c["qualifier"] == "made_by"]
+    assert factories == ([("production_order:PX1", "factory:fac-1")] if factory else [])
 
 
 def test_shared_po_and_sku_never_cross_orders(db: Any) -> None:
