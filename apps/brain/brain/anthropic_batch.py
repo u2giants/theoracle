@@ -11,9 +11,11 @@ the caller can fall back to a normal call with a logged warning.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import httpx
@@ -32,20 +34,36 @@ class AnthropicBatchError(RuntimeError):
 
 def _native_request(body: dict[str, Any]) -> dict[str, Any]:
     """Chat-completions body -> Anthropic Messages params."""
+    if body.keys() - {"model", "messages", "max_tokens", "max_completion_tokens",
+                      "response_format", "stop", "stream"} or body.get("stream"):
+        raise AnthropicBatchError("unsupported batch request parameter")
     system_parts: list[str] = []
     messages: list[dict[str, Any]] = []
     for msg in body.get("messages") or []:
         role = msg.get("role")
         content = msg.get("content")
         if isinstance(content, list):
-            content = "".join(
-                str(p.get("text", "")) for p in content if isinstance(p, dict)
-            )
-        content = str(content or "")
+            blocks = []
+            for part in content:
+                if part["type"] == "text":
+                    blocks.append({"type": "text", "text": part["text"]})
+                elif part["type"] == "image_url" and role == "user":
+                    url = part["image_url"]["url"]
+                    header, separator, data = url.partition(";base64,")
+                    if not (header.startswith("data:image/") and separator and data):
+                        raise AnthropicBatchError("unsupported batch image URL")
+                    blocks.append({"type": "image", "source": {
+                        "type": "base64", "media_type": header[5:], "data": data,
+                    }})
+                else:
+                    raise AnthropicBatchError("unsupported batch content block")
+            content = blocks if role != "system" else "".join(p["text"] for p in blocks)
         if role == "system":
             system_parts.append(content)
         elif role in ("user", "assistant"):
             messages.append({"role": role, "content": content})
+        else:
+            raise AnthropicBatchError("unsupported batch message role")
     if not messages:
         raise AnthropicBatchError("no user or assistant messages to send")
     params: dict[str, Any] = {
@@ -96,21 +114,35 @@ def run_one(
     api_key: str,
     wait_seconds: float = MAX_WAIT_SECONDS,
     timeout: float = 60.0,
-    sleep_fn: Callable[[float], None] = time.sleep,
+    sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Submit one request as a batch, wait for it, return a chat-completions reply."""
     wait_seconds = min(max(wait_seconds, 1.0), MAX_WAIT_SECONDS)
-    headers = {
-        "x-api-key": api_key,
-        "anthropic-version": ANTHROPIC_VERSION,
-        "content-type": "application/json",
-    }
-    created = httpx.post(
+    deadline = clock_fn() + wait_seconds
+
+    async def submit() -> dict[str, Any]:
+        async with asyncio.timeout(max(0, deadline - clock_fn())):
+            async with httpx.AsyncClient(headers={
+                "x-api-key": api_key, "anthropic-version": ANTHROPIC_VERSION,
+            }, timeout=timeout) as client:
+                return await _run(client, body, deadline, clock_fn, sleep_fn)
+
+    try:
+        # Sync callers may already be running an event loop on this thread.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            return executor.submit(asyncio.run, submit()).result()
+    except (TimeoutError, httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+        raise AnthropicBatchError(f"batch request failed ({type(exc).__name__})") from exc
+
+
+async def _run(
+    client: httpx.AsyncClient, body: dict[str, Any], deadline: float,
+    clock_fn: Callable[[], float], sleep_fn: Callable[[float], Awaitable[None]],
+) -> dict[str, Any]:
+    created = await client.post(
         BATCHES_URL,
-        headers=headers,
         json={"requests": [{"custom_id": _CUSTOM_ID, "params": _native_request(body)}]},
-        timeout=timeout,
     )
     if created.status_code >= 300:
         raise AnthropicBatchError(
@@ -120,23 +152,26 @@ def run_one(
     batch_id = str(batch.get("id") or "")
     if not batch_id:
         raise AnthropicBatchError("batch create returned no id")
-    deadline = clock_fn() + wait_seconds
+    # Reserve part of the same wall-clock budget for best-effort cancellation.
+    poll_deadline = deadline - min(5.0, max(0, deadline - clock_fn()) / 10)
     delay = 2.0
-    while batch.get("processing_status") != "ended":
-        if clock_fn() >= deadline:
-            try:
-                httpx.post(f"{BATCHES_URL}/{batch_id}/cancel", headers=headers, timeout=timeout)
-            except httpx.HTTPError:
-                pass
-            raise AnthropicBatchError(f"batch {batch_id} not done after {wait_seconds:.0f}s")
-        sleep_fn(delay)
-        delay = min(delay * 2, 30.0)
-        polled = httpx.get(f"{BATCHES_URL}/{batch_id}", headers=headers, timeout=timeout)
-        if polled.status_code >= 300:
-            raise AnthropicBatchError(f"batch poll returned HTTP {polled.status_code}")
-        batch = polled.json()
+    try:
+        async with asyncio.timeout(max(0, poll_deadline - clock_fn())):
+            while batch.get("processing_status") != "ended":
+                await sleep_fn(min(delay, max(0, poll_deadline - clock_fn())))
+                if clock_fn() >= poll_deadline:
+                    raise TimeoutError
+                delay = min(delay * 2, 30.0)
+                polled = await client.get(f"{BATCHES_URL}/{batch_id}")
+                if polled.status_code >= 300:
+                    raise AnthropicBatchError(f"batch poll returned HTTP {polled.status_code}")
+                batch = polled.json()
+    except (TimeoutError, httpx.HTTPError, ValueError, AttributeError, AnthropicBatchError):
+        if clock_fn() < deadline:
+            await client.post(f"{BATCHES_URL}/{batch_id}/cancel")
+        raise
     results_url = batch.get("results_url") or f"{BATCHES_URL}/{batch_id}/results"
-    got = httpx.get(str(results_url), headers=headers, timeout=timeout)
+    got = await client.get(str(results_url))
     if got.status_code >= 300:
         raise AnthropicBatchError(f"batch results returned HTTP {got.status_code}")
     for line in got.text.splitlines():
