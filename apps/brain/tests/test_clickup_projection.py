@@ -53,10 +53,10 @@ def test_explicit_identity_and_time_uncertainty():
                     20,
                     "waiting",
                     "working",
-                    actor_ref="operator",
+                    actor_ref="1001",
                     id="stable",
                 ),
-                item("assignee", 20, after="recipient", actor_ref="operator"),
+                item("assignee", 20, after="recipient", actor_ref="1001"),
             ],
         )
     )
@@ -87,7 +87,7 @@ def test_explicit_identity_and_time_uncertainty():
         row["external_event_key"] == "clickup:source:different" for row in selected
     )
     catalog = Catalog(stages={("demo-list", "working"): "Active"})
-    catalog.people["demo-workspace", "operator"] = (
+    catalog.people["demo-workspace", "1001"] = (
         "actor",
         "role",
         BASE + timedelta(minutes=1),
@@ -215,8 +215,13 @@ def test_rendered_actor_labels_require_unique_verified_workspace_accounts(db):
 
     person_id = db.execute(
         "INSERT INTO cmap.entity (entity_type, canonical_name) "
-        "VALUES ('Person', 'Test Admin') RETURNING id::text"
+        "VALUES ('Person', 'Resolved Canonical Person') RETURNING id::text"
     ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, source) "
+        "VALUES (%s, 'Person', 'test admin', 'directory')",
+        (person_id,),
+    )
     catalog = Catalog()
     _load_identities(
         db,
@@ -547,3 +552,424 @@ def test_pim_identity_routes_and_cross_scope_provenance(
         obj["id"].startswith(f"{PIM_SCOPE}|")
         for obj in export_ocel(db, SCOPE)["objects"]
     )
+
+
+def test_verified_actor_aliases_allow_historical_accounts_without_guessing(db):
+    from brain.intake.clickup_projection import _load_identities
+
+    person, another = [
+        db.execute(
+            "INSERT INTO cmap.entity (entity_type, canonical_name) "
+            "VALUES ('Person', %s) RETURNING id::text",
+            (label,),
+        ).fetchone()[0]
+        for label in ("Map Person", "Other Map Person")
+    ]
+    db.execute(
+        "INSERT INTO public.employees (id, name, email, disabled_at) VALUES "
+        "('00000000-0000-4000-8000-000000000811', 'Historical Example', 'verified@popcre.com', NULL), "
+        "('00000000-0000-4000-8000-000000000812', 'Other Example', 'other@example.invalid', now()) "
+        "ON CONFLICT (id) DO NOTHING"
+    )
+    db.execute(
+        "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, source) VALUES "
+        "(%s, 'Person', 'historical example', 'directory'), "
+        "(%s, 'Person', 'other example', 'directory')",
+        (person, another),
+    )
+    db.execute(
+        "INSERT INTO public.employee_identities (id, employee_id, auth_user_id, email) "
+        "VALUES ('00000000-0000-4000-8000-000000000814', "
+        "'00000000-0000-4000-8000-000000000811', "
+        "'00000000-0000-4000-8000-000000000815', 'login@example.invalid') "
+        "ON CONFLICT (id) DO NOTHING"
+    )
+    catalog = Catalog()
+    _load_identities(
+        db,
+        [],
+        catalog,
+        {
+            "demo-workspace": [
+                {"id": 1, "username": "Verified Former", "email": "verified@edgeho.me"},
+                {
+                    "id": 2,
+                    "username": "Verified Former",
+                    "email": "login@example.invalid",
+                },
+                {
+                    "id": 3,
+                    "username": "Shared Label (deactivated)",
+                    "email": "other@example.invalid",
+                },
+                {"id": 4, "username": "Shared Label", "email": "verified@popcre.com"},
+                {
+                    "id": 5,
+                    "username": "ClickBot Changed Status",
+                    "email": "other@example.invalid",
+                },
+                {
+                    "id": 6,
+                    "username": "Collision Example",
+                    "email": "verified@popcre.com",
+                },
+                {"id": 7, "username": "Collision Example"},
+                {
+                    "id": 8,
+                    "username": "ExactHandle",
+                    "displayName": "NameOnly",
+                    "email": "verified@popcre.com",
+                },
+                {"id": 9, "username": "You", "email": "verified@popcre.com"},
+            ]
+        },
+    )
+    refs = [
+        "Verified Former (deactivated)",
+        "LOGIN@example.invalid",
+        "2",
+        "Shared Label (deactivated)",
+        "Shared Label",
+        "ClickBot Changed Status",
+        "Collision Example",
+        "Verified",
+        "ExactHandle",
+        "NameOnly",
+        "You",
+    ]
+    rows = list(
+        activity_events(
+            TASK,
+            [
+                item("status", minute, "waiting", "working", actor_ref=ref)
+                for minute, ref in enumerate(refs, start=1)
+            ],
+        )
+    )
+    events, _, counts = make_projection(rows, context(), catalog, True)
+    assert [
+        e["actor_person_entity_id"]
+        for e in events
+        if e["attributes"]["source_kind"] == "activity"
+    ] == [person, person, person, another, None, None, None, None, person, None, None]
+    assert counts["mapped_actors"] == 5
+    assert counts["unmapped_actors"] == 6
+
+
+def test_actor_only_refresh_preserves_existing_process_evidence(
+    client, admin_headers, db, monkeypatch
+):
+    from brain.intake import clickup_projection as projection
+
+    task = "actor-refresh-example"
+    person = db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name) "
+        "VALUES ('Person', 'Map Person') RETURNING id::text"
+    ).fetchone()[0]
+    db.execute(
+        "DELETE FROM cmap.intake_item WHERE origin = 'clickup' AND thread_key = %s",
+        (task,),
+    )
+    db.execute(
+        "INSERT INTO cmap.intake_item (origin, external_id, thread_key, raw) VALUES "
+        "('clickup', 'task:' || %s || ':header', %s, %s)",
+        (
+            task,
+            task,
+            Jsonb({**context(), "assignees": [{"id": 1001}]}),
+        ),
+    )
+    insert_events(
+        db,
+        activity_events(
+            task,
+            [
+                item("created", 0),
+                item("status", 20, "waiting", "working", actor_ref="Independent Actor"),
+            ],
+        ),
+    )
+    db.commit()
+    settings = get_settings()
+    monkeypatch.setattr(settings, "clickup_api_token", None)
+    monkeypatch.setattr(projection, "_catalog_cache", None)
+    original_loader = projection.load_catalog
+    catalog = Catalog()
+    monkeypatch.setattr(projection, "load_catalog", lambda *_args, **_kwargs: catalog)
+    cap = "/intake/clickup/process-capture"
+    project = "/intake/clickup/process-project"
+    assert (
+        client.post(
+            cap,
+            headers=admin_headers,
+            json={
+                "tasks": [{"task_id": task, "complete": True, "context": context()}],
+            },
+        ).status_code
+        == 200
+    )
+    assert client.post(project, headers=admin_headers, json={}).status_code == 200
+
+    def evidence():
+        return db.execute(
+            "SELECT id, source_id, chunk_id, activity, occurred_at, attributes, quote "
+            "FROM cmap.process_event ORDER BY external_event_key"
+        ).fetchall()
+
+    before = evidence()
+    db.execute(
+        "UPDATE cmap.process_event SET actor_person_entity_id = %s WHERE activity = 'Stage unknown'",
+        (person,),
+    )
+    db.commit()
+    refresh = {"actors_only": True, "limit": 200}
+    monkeypatch.setattr(projection, "load_catalog", original_loader)
+    assert client.post(project, headers=admin_headers, json=refresh).status_code == 503
+    assert (
+        db.execute(
+            "SELECT count(*) FROM cmap.process_event WHERE actor_person_entity_id IS NOT NULL"
+        ).fetchone()[0]
+        == 1
+    )
+    monkeypatch.setattr(projection, "load_catalog", lambda *_args, **_kwargs: catalog)
+    catalog.verified_workspaces.add("demo-workspace")
+    catalog.people["demo-workspace", "1001"] = (person, None, None)
+    assert client.post(
+        cap,
+        headers=admin_headers,
+        json={"tasks": [{"task_id": task, "context": {"creator": {"id": 1001}}}]},
+    ).json() == {"changed": 1}
+    complete, stored_context = db.execute(
+        "SELECT complete, context FROM cmap.clickup_process_capture WHERE task_id = %s",
+        (task,),
+    ).fetchone()
+    assert complete is True and stored_context["list"] == context()["list"]
+    assert stored_context["date_created"] == str(context()["date_created"])
+    result = client.post(project, headers=admin_headers, json=refresh)
+    assert result.status_code == 200, result.text
+    assert result.json()["counts"]["actor_fields_updated"] == 2
+    assert result.json()["counts"]["mapped_creator_actors"] == 1
+    assert result.json()["counts"]["unmapped_actors"] == 1
+    assert evidence() == before
+    assert db.execute(
+        "SELECT activity, actor_person_entity_id::text FROM cmap.process_event ORDER BY occurred_at"
+    ).fetchall() == [("Task created", person), ("Stage unknown", None)]
+    assert (
+        client.post(project, headers=admin_headers, json=refresh).json()["counts"][
+            "actor_fields_updated"
+        ]
+        == 0
+    )
+    assert (
+        client.post(
+            project, headers=admin_headers, json={**refresh, "queue": True}
+        ).status_code
+        == 422
+    )
+
+    catalog = Catalog()
+    assert client.post(project, headers=admin_headers, json={}).status_code == 200
+    assert db.execute(
+        "SELECT activity, actor_person_entity_id::text FROM cmap.process_event ORDER BY occurred_at"
+    ).fetchall() == [("Task created", person), ("Stage unknown", None)]
+
+
+def test_actor_refresh_creates_only_new_unambiguous_historical_directory_people(db):
+    from brain.intake.clickup_projection import _employee_alias, _load_identities
+
+    former_id, other_id = str(uuid4()), str(uuid4())
+    db.execute(
+        "INSERT INTO public.employees (id, name, email, disabled_at) VALUES "
+        "(%s, 'Exact Former Example', 'exact-former@directory.invalid', now()), "
+        "(%s, 'Unbacked Existing Example', 'other-former@directory.invalid', now())",
+        (former_id, other_id),
+    )
+    db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name) "
+        "VALUES ('Person', 'Unbacked Existing Example')"
+    )
+    accounts = {
+        "demo-workspace": [
+            {
+                "id": 1,
+                "username": "Former Provider Example",
+                "email": "exact-former@directory.invalid",
+            },
+            {
+                "id": 2,
+                "username": "Existing Provider Example",
+                "email": "other-former@directory.invalid",
+            },
+        ]
+    }
+    catalog = Catalog()
+    _load_identities(db, [], catalog, accounts, create_people=True)
+    person, role, _ = catalog.people["demo-workspace", "1"]
+    assert role is None
+    assert ("demo-workspace", "2") not in catalog.people
+    assert db.execute(
+        "SELECT source FROM cmap.entity_alias WHERE entity_id = %s AND normalized_name = %s",
+        (person, _employee_alias(former_id)),
+    ).fetchone() == ("directory_employee_identity",)
+    replay = Catalog()
+    _load_identities(db, [], replay, accounts, create_people=True)
+    assert replay.people["demo-workspace", "1"][0] == person
+    assert (
+        db.execute(
+            "SELECT count(*) FROM cmap.entity WHERE canonical_name = 'Exact Former Example'"
+        ).fetchone()[0]
+        == 1
+    )
+
+
+def test_creation_never_overrides_a_contradictory_explicit_actor():
+    catalog = Catalog()
+    catalog.people["demo-workspace", "1001"] = ("verified-creator", None, None)
+    catalog.people["demo-workspace", "1002"] = ("different-person", None, None)
+    raw = {**context(), "creator": {"id": 1001}}
+    for ref, person in (
+        ("1001", "verified-creator"),
+        ("You", "verified-creator"),
+        ("1002", None),
+        ("1003", None),
+        ("Unresolved Label", None),
+        ("ClickBot (automated)", None),
+    ):
+        rows = list(activity_events(TASK, [item("created", 0, actor_ref=ref)]))
+        records, _, _ = make_projection(rows, raw, catalog, True)
+        assert records[0]["actor_person_entity_id"] == person
+    rows = list(activity_events(TASK, [item("created", 1, actor_ref="You")]))
+    records, _, _ = make_projection(rows, raw, catalog, True)
+    assert records[0]["actor_person_entity_id"] is None
+
+
+def test_only_exact_attested_viewer_events_use_same_task_creation():
+    catalog = Catalog()
+    catalog.people["demo-workspace", "1001"] = ("verified-creator", None, None)
+    rows = list(
+        activity_events(
+            TASK,
+            [
+                item("created", 0, actor_ref="You"),
+                item("status", 20, "open", "working", actor_ref="You"),
+                item("status", 40, "working", "done", actor_ref="You"),
+                item("status", 60, "working", "done", actor_ref="Different Person"),
+            ],
+        )
+    )
+    raw = {
+        **context(),
+        "creator": {"id": 1001},
+        "viewer_event_keys": [
+            rows[1]["event_key"],
+            rows[3]["event_key"],
+        ],
+    }
+    projected, _, _ = make_projection(rows, raw, catalog, True)
+    assert [e["actor_person_entity_id"] for e in projected] == [
+        "verified-creator",
+        "verified-creator",
+        None,
+        None,
+    ]
+    projected, _, _ = make_projection(rows[1:], raw, catalog, True)
+    assert all(
+        e["actor_person_entity_id"] is None
+        for e in projected
+        if e["attributes"]["field"] != "created"
+    )
+
+
+def test_direct_email_fallback_loses_actor_after_last_verbatim_quote_is_withdrawn(db):
+    from brain.extract.normalize import normalize_name
+    from brain.intake.clickup_projection import _load_identities, _write_events
+    from brain.intake.retract import retract_or_delete_source_data
+
+    address = "explicit-evidence@example.invalid"
+    person = db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name) "
+        "VALUES ('Person', %s) RETURNING id::text",
+        (address,),
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, source) "
+        "VALUES (%s, 'Person', %s, 'resolve')",
+        (person, normalize_name(address, "Person")),
+    )
+    sources = []
+    for key, evidence in (
+        ("direct-proof-a", f"The full address was {address}."),
+        ("direct-proof-b", f"Contact ({address}) about the task."),
+        ("wrong-substring", f"Contact {address}.another.invalid instead."),
+    ):
+        source = db.execute(
+            "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes) "
+            "VALUES ('text','Demo','test/demo',%s,42) RETURNING id::text",
+            (key,),
+        ).fetchone()[0]
+        chunk = db.execute(
+            "INSERT INTO cmap.chunk (source_id,ordinal,locator,text,token_count) "
+            "VALUES (%s,0,'{}',%s,12) RETURNING id::text",
+            (source, evidence),
+        ).fetchone()[0]
+        db.execute(
+            "INSERT INTO cmap.mention (chunk_id,entity_type,surface_name,normalized_name,quote,entity_id) "
+            "VALUES (%s,'Person',%s,%s,%s,%s)",
+            (chunk, address, normalize_name(address, "Person"), evidence, person),
+        )
+        sources.append(source)
+    catalog = Catalog()
+    _load_identities(
+        db,
+        [],
+        catalog,
+        {
+            "demo-workspace": [
+                {"id": 1001, "username": "Provider Handle", "email": address}
+            ]
+        },
+    )
+    raw = list(
+        activity_events(TASK, [item("status", 20, "open", "working", actor_ref="1001")])
+    )
+    projected, _, _ = make_projection(raw, context(), catalog, True)
+    _write_events(db, TASK, SCOPE, None, projected, context(), None)
+
+    def status_actor():
+        return db.execute(
+            "SELECT actor_person_entity_id::text, actor_role_entity_id, attributes->>'actor_identity_source' "
+            "FROM cmap.process_event WHERE attributes->>'field' = 'status'"
+        ).fetchone()
+
+    assert status_actor() == (person, None, "direct_email")
+    retract_or_delete_source_data(db, [sources[0]])
+    assert status_actor() == (person, None, "direct_email")
+    retract_or_delete_source_data(db, [sources[1]])
+    assert status_actor() == (None, None, None)
+
+
+def test_shared_projection_header_carries_only_verified_actor_context():
+    from brain.intake.clickup_projection import _projection_header
+
+    raw = {**context(), "creator": {"id": "1001"}}
+    portal = {
+        **raw,
+        "list": {"id": "other-list"},
+        "date_updated": ms(BASE + timedelta(days=5)),
+        "creator": {"id": "1001", "email": "creator@example.invalid"},
+        "viewer_event_keys": ["activity:" + "a" * 64],
+    }
+    result = _projection_header(raw, portal)
+    assert result["creator"] == portal["creator"]
+    assert result["viewer_event_keys"] == portal["viewer_event_keys"]
+    assert (
+        result["list"] == raw["list"] and result["date_updated"] == raw["date_updated"]
+    )
+    for mismatch in (
+        {"team_id": "other-workspace"},
+        {"date_created": ms(BASE + timedelta(seconds=1))},
+    ):
+        assert _projection_header(raw, {**portal, **mismatch}) == raw
+    contradictory = _projection_header(raw, {**portal, "creator": {"id": "1002"}})
+    assert contradictory["creator"] is None
+    assert "viewer_event_keys" not in contradictory

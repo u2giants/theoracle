@@ -292,7 +292,7 @@ def clickup_activity(
 
 class ClickUpCaptureTask(BaseModel):
     task_id: ActivityRef
-    complete: bool
+    complete: bool | None = None
     context: dict[str, JsonValue] | None = None
 
 
@@ -304,6 +304,7 @@ class ClickUpProcessPage(BaseModel):
     after: ActivityRef | None = None
     limit: Annotated[int, Field(ge=1, le=200)] = 100
     queue: bool = False
+    actors_only: bool = False
 
 
 class ClickUpSnapshotPage(BaseModel):
@@ -339,9 +340,17 @@ def clickup_process_project(
     user: Annotated[User, Depends(require_admin)], body: ClickUpProcessPage
 ) -> dict[str, Any]:
     """Publish one bounded page, or use the normal intake worker for the full run."""
-    from brain.intake.clickup_projection import load_catalog, project_batch
+    from brain.intake.clickup_projection import (
+        ActorRosterUnavailable,
+        load_catalog,
+        project_batch,
+    )
 
     if body.queue:
+        if body.actors_only:
+            raise HTTPException(
+                status_code=422, detail="Actor refresh must use bounded pages"
+            )
         with get_pool().connection() as conn:
             conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtext('cmap.clickup_process_queue'))"
@@ -357,7 +366,17 @@ def clickup_process_project(
             conn.commit()
         return {"queued": row is not None}
     cfg = get_settings()
-    return project_batch(cfg, body.after, body.limit, load_catalog(cfg))
+    try:
+        catalog = (
+            load_catalog(cfg, create_people=True)
+            if body.actors_only
+            else load_catalog(cfg)
+        )
+    except ActorRosterUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return project_batch(
+        cfg, body.after, body.limit, catalog, actors_only=body.actors_only
+    )
 
 
 @router.post("/intake/clickup/process-snapshots")

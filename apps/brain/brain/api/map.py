@@ -572,7 +572,8 @@ def get_entity(
             str(item[0])
             for item in conn.execute(
                 "SELECT DISTINCT normalized_name FROM cmap.entity_alias "
-                "WHERE entity_id = %s ORDER BY normalized_name",
+                "WHERE entity_id = %s AND source IS DISTINCT FROM 'directory_employee_identity' "
+                "ORDER BY normalized_name",
                 (key,),
             ).fetchall()
         ]
