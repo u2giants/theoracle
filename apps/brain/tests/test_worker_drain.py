@@ -328,11 +328,11 @@ def test_priority_kinds_claimed_before_older_backlog(db: Any) -> None:
     db.commit()
 
     first = worker.claim_next_job(MAIN_LANE)
-    second = worker.claim_next_job(MAIN_LANE)
+    second = worker.claim_next_job(MAIN_LANE, prefer_priority=False)
     third = worker.claim_next_job(MAIN_LANE)
     assert first is not None and str(first["id"]) == sync_id
-    assert second is not None and str(second["id"]) == mining_id
-    assert third is not None and third["kind"] == "read_source"
+    assert second is not None and second["kind"] == "read_source"
+    assert third is not None and str(third["id"]) == mining_id
 
 
 def test_claim_next_job_kinds_filter(db: Any) -> None:
