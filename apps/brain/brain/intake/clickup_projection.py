@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from threading import Lock
 from time import monotonic
 from typing import Any
+from unicodedata import normalize
 from urllib.parse import quote
 from uuid import NAMESPACE_URL, uuid5
 
@@ -18,7 +19,12 @@ import httpx
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from brain.db import get_pool
+from brain.db import get_pool, lock_entity_writes
+from brain.directory_sync import (
+    LEGACY_ALIAS_DOMAINS,
+    PRIMARY_EMAIL_DOMAIN,
+    _upsert_directory_entity,
+)
 from brain.extract.events import clickup_scope
 from brain.extract.normalize import normalize_name
 from brain.intake.clickup_path import ms
@@ -27,6 +33,15 @@ from brain.intake.sizing import CLICKUP
 
 PROJECTION = "clickup_activity_v1"
 SOURCE_ORIGIN = "clickup_activity"
+EMPLOYEE_ALIAS_SOURCE = "directory_employee_identity"
+GENERIC_ACTOR_LABELS = {
+    "you",
+    "system",
+    "unknown",
+    "n/a",
+    "deleted user",
+    "automations",
+}
 BATCH_SIZE = 200
 FIELDS = {"created", "status", "list", "assignee", "parent"}
 STAGES = {"open": "Open", "custom": "Active", "done": "Done", "closed": "Closed"}
@@ -38,6 +53,10 @@ WEBHOOK_FIELDS = {
 }
 
 
+class ActorRosterUnavailable(RuntimeError):
+    """A bounded refresh cannot clear actors without a complete provider roster."""
+
+
 @dataclass
 class Catalog:
     names: dict[tuple[str, str], set[str]] = field(
@@ -46,6 +65,8 @@ class Catalog:
     boards: dict[str, dict] = field(default_factory=dict)
     stages: dict[tuple[str, str], str] = field(default_factory=dict)
     aliases: dict[tuple[str, str], str] = field(default_factory=dict)
+    actor_emails: dict[tuple[str, str], str] = field(default_factory=dict)
+    verified_workspaces: set[str] = field(default_factory=set)
     people: dict[tuple[str, str], tuple[str, str | None, datetime | None]] = field(
         default_factory=dict
     )
@@ -221,14 +242,56 @@ def _list_timeline(
 
 def _actor_label(value: Any) -> str | None:
     raw = _ref(value)
-    words = raw.casefold().split() if raw else []
-    return " ".join(words) if len(words) >= 2 else None
+    label = " ".join(normalize("NFC", raw).casefold().split()) if raw else ""
+    base = label.removesuffix(" (deactivated)")
+    if _is_clickbot(base) or base in GENERIC_ACTOR_LABELS or len(base) < 3:
+        return None
+    return label
 
 
-def _actor(event: dict, team: str, catalog: Catalog) -> tuple[str | None, str | None]:
+def _is_clickbot(label: str) -> bool:
+    return label.startswith("clickbot") and (
+        len(label) == len("clickbot") or not label[8].isalnum()
+    )
+
+
+def _actor_email(value: Any) -> str | None:
+    raw = _ref(value)
+    if not raw or any(ch.isspace() for ch in raw) or raw.count("@") != 1:
+        return None
+    local, domain = raw.split("@")
+    return raw.lower() if local and domain else None
+
+
+def _actor(
+    event: dict, team: str, catalog: Catalog, header: dict | None = None
+) -> tuple[str | None, str | None]:
     actor_ref = _ref(event["actor_ref"])
-    account = catalog.aliases.get((team, _actor_label(actor_ref))) or actor_ref
+    if actor_ref and _is_clickbot(actor_ref.casefold()):
+        return None, None
+    label = _actor_label(actor_ref)
+    account = catalog.actor_emails.get((team, _actor_email(actor_ref)))
+    if label and not account:
+        account = catalog.aliases.get((team, label))
+    if not account and actor_ref and actor_ref.isascii() and actor_ref.isdecimal():
+        account = actor_ref
     match = catalog.people.get((team, account))
+    if (
+        header
+        and event["field"] == "created"
+        and event["timestamp_semantics"] != "receipt_time"
+        and (match or not actor_ref or actor_ref.casefold() == "you")
+    ):
+        created = ms(header.get("date_created"))
+        if created and created.replace(second=0, microsecond=0) == event["at"].replace(
+            second=0, microsecond=0
+        ):
+            creator = header.get("creator")
+            creator_id = _ref(creator.get("id")) if isinstance(creator, dict) else None
+            recorded = catalog.people.get((team, creator_id))
+            if recorded and match and match[0] != recorded[0]:
+                return None, None
+            match = match or recorded
     if match is None:
         return None, None
     person, role, effective_at = match
@@ -264,9 +327,11 @@ def make_projection(
         stage = catalog.stages.get((list_id, status.casefold())) if status else None
         if field_name == "status":
             counts["mapped_stages" if stage else "unmapped_stages"] += 1
-        person, role = _actor(event, team, catalog)
+        person, role = _actor(event, team, catalog, raw)
         if event["actor_ref"]:
             counts["mapped_actors" if person else "unmapped_actors"] += 1
+        elif person:
+            counts["mapped_creator_actors"] += 1
         timestamp = event["timestamp_semantics"]
         at_minute = event["at"].replace(second=0, microsecond=0)
         is_tied = tied[at_minute] > 1
@@ -343,9 +408,30 @@ def make_projection(
     return projected, assumptions, counts
 
 
-def _load_catalog(conn: Any, token: str | None) -> Catalog:
+def _header_accounts(raw: dict) -> list[dict]:
+    accounts = [
+        raw.get("creator"),
+        *(raw.get("assignees") or []),
+        *(raw.get("watchers") or []),
+    ]
+    for checklist in raw.get("checklists") or []:
+        if not isinstance(checklist, dict):
+            continue
+        accounts.extend(
+            item.get("assignee")
+            for item in checklist.get("items") or []
+            if isinstance(item, dict)
+        )
+    return [user for user in accounts if isinstance(user, dict)]
+
+
+def _load_catalog(
+    conn: Any, token: str | None, *, create_people: bool = False
+) -> Catalog:
     catalog = Catalog()
     observed_stages: dict[tuple[str, str], set[str]] = defaultdict(set)
+    source_accounts: dict[str, list[dict]] = defaultdict(list)
+    expected_workspaces: set[str] = set()
     for (raw,) in conn.execute(
         "SELECT raw FROM cmap.intake_item WHERE origin = 'clickup' "
         "AND external_id = 'task:' || thread_key || ':header' "
@@ -357,6 +443,11 @@ def _load_catalog(conn: Any, token: str | None) -> Catalog:
         list_info = raw.get("list") or {}
         list_id, name = _ref(list_info.get("id")), _ref(list_info.get("name"))
         team = _ref(raw.get("team_id")) or ""
+        if team:
+            expected_workspaces.add(team)
+            # These are provider account records. They establish aliases and email
+            # provenance only; each event must still supply its own actor reference.
+            source_accounts[team].extend(_header_accounts(raw))
         if not list_id:
             continue
         if name:
@@ -371,17 +462,67 @@ def _load_catalog(conn: Any, token: str | None) -> Catalog:
         if label and (stage := STAGES.get(status.get("type"))):
             observed_stages[(list_id, label.casefold())].add(stage)
 
+    for team, user, assignee, resolver in conn.execute(
+        """
+        SELECT coalesce(h.raw->>'team_id', cap.context->>'team_id'),
+               i.raw->'user', i.raw->'assignee', i.raw->'resolved_by'
+        FROM cmap.intake_item i
+        LEFT JOIN cmap.intake_item h ON h.origin = 'clickup'
+          AND h.external_id = 'task:' || i.thread_key || ':header' AND h.retracted_at IS NULL
+        LEFT JOIN cmap.clickup_process_capture cap ON cap.task_id = i.thread_key AND NOT cap.suppressed
+        WHERE i.origin = 'clickup' AND i.retracted_at IS NULL
+          AND i.external_id <> 'task:' || i.thread_key || ':header'
+          AND (i.raw ? 'user' OR i.raw ? 'assignee' OR i.raw ? 'resolved_by')
+        """
+    ):
+        if team:
+            source_accounts[team].extend(
+                user for user in (user, assignee, resolver) if isinstance(user, dict)
+            )
+
     catalog.stages.update(
         (key, next(iter(stages)))
         for key, stages in observed_stages.items()
         if len(stages) == 1
     )
     if not token:
+        if create_people:
+            raise ActorRosterUnavailable("ClickUp roster verification is unavailable")
+        _load_identities(conn, [], catalog, source_accounts)
         return catalog
     with httpx.Client(headers={"Authorization": token}, timeout=5) as client:
-        teams = _clickup_get(client, "/team").get("teams") or []
-        _load_identities(conn, teams, catalog)
-        list_ids = list(catalog.boards)
+        payload = _clickup_get(client, "/team")
+        raw_teams = payload.get("teams") if isinstance(payload, dict) else None
+        teams = (
+            [team for team in raw_teams if isinstance(team, dict)]
+            if isinstance(raw_teams, list)
+            else []
+        )
+        for team in teams:
+            team_id = _ref(team.get("id"))
+            members = team.get("members")
+            if not team_id or not isinstance(members, list) or not members:
+                continue
+            users = [
+                member.get("user") for member in members if isinstance(member, dict)
+            ]
+            if len(users) == len(members) and all(
+                isinstance(user, dict)
+                and _ref(user.get("id"))
+                and _actor_email(user.get("email"))
+                for user in users
+            ):
+                catalog.verified_workspaces.add(team_id)
+        if create_people and (
+            not catalog.verified_workspaces
+            or not isinstance(raw_teams, list)
+            or len(raw_teams) != len(teams)
+            or not expected_workspaces.issubset(catalog.verified_workspaces)
+        ):
+            raise ActorRosterUnavailable(
+                "ClickUp returned an incomplete workspace roster"
+            )
+        list_ids = [] if create_people else list(catalog.boards)
         with ThreadPoolExecutor(max_workers=8) as executor:
             list_definitions = executor.map(
                 lambda list_id: _clickup_get(
@@ -399,6 +540,7 @@ def _load_catalog(conn: Any, token: str | None) -> Catalog:
                             catalog.stages[key] = stage
                         else:
                             catalog.stages.pop(key, None)
+    _load_identities(conn, teams, catalog, source_accounts, create_people=create_people)
     return catalog
 
 
@@ -412,60 +554,184 @@ def _clickup_get(client: httpx.Client, path: str) -> dict:
         return {}
 
 
-def _load_identities(conn: Any, teams: list[dict], catalog: Catalog) -> None:
-    # Require a unique directory email and a unique full-name Person entity.
-    # Assignment data is never used to tell us who acted.
-    employees: dict[str, list[str]] = defaultdict(list)
-    names: Counter = Counter()
-    for email, name in conn.execute(
-        "SELECT lower(btrim(email)), name FROM public.employees "
-        "WHERE email IS NOT NULL AND name IS NOT NULL"
+def _employee_alias(employee_id: str) -> str:
+    return "employee:" + hashlib.sha256(employee_id.encode()).hexdigest()
+
+
+def _account_label(user: dict, field_name: str) -> str | None:
+    label = _actor_label(user.get(field_name))
+    if label and (
+        " " in label.removesuffix(" (deactivated)") or field_name == "username"
     ):
-        normalized = normalize_name(name, "Person")
-        employees[email].append(normalized)
-        names[normalized] += 1
-    people: dict[str, set[tuple]] = defaultdict(set)
-    for person, name, role, effective in conn.execute(
-        "SELECT e.id::text, e.canonical_name, r.role_entity_id::text, r.updated_at "
-        "FROM cmap.entity e LEFT JOIN cmap.person_role_map r ON r.person_entity_id = e.id "
-        "AND r.origin IN ('directory', 'admin') "
-        "WHERE e.entity_type = 'Person'"
+        return label
+    return None
+
+
+def _load_identities(
+    conn: Any,
+    teams: list[dict],
+    catalog: Catalog,
+    source_accounts: dict[str, list[dict]] | None = None,
+    *,
+    create_people: bool = False,
+) -> None:
+    if create_people:
+        lock_entity_writes(conn)
+    # Employee IDs own all verified emails. A directory-backed alias, not the
+    # current canonical label of an extracted entity, identifies the Map Person.
+    employees: dict[str, set[str]] = defaultdict(set)
+    names: dict[str, set[str]] = defaultdict(set)
+    employee_names: dict[str, str] = {}
+    primary_emails: dict[str, set[str]] = defaultdict(set)
+    former_names: dict[str, str] = {}
+    for employee_id, name, email, active_primary, is_former in conn.execute(
+        """
+        SELECT id::text, name, email, disabled_at IS NULL, disabled_at IS NOT NULL
+        FROM public.employees WHERE name IS NOT NULL
+        UNION ALL
+        SELECT e.id::text, e.name, i.email, false, false
+        FROM public.employee_identities i JOIN public.employees e ON e.id = i.employee_id
+        WHERE e.name IS NOT NULL AND i.email IS NOT NULL
+        UNION ALL
+        SELECT e.id::text, e.name, r.email, false, false
+        FROM cmap.intake_roster r JOIN public.employees e ON e.id = r.employee_id
+        WHERE e.name IS NOT NULL AND r.email IS NOT NULL
+        """
     ):
-        people[normalize_name(name, "Person")].add((person, role, effective))
-    for team in teams:
-        team_id = _ref(team.get("id"))
-        if not team_id:
+        label = normalize_name(name, "Person")
+        if not label:
             continue
+        employee_names[employee_id] = label
+        names[label].add(employee_id)
+        if is_former and " " in label:
+            former_names[employee_id] = name
+        if account_email := _actor_email(email):
+            employees[account_email].add(employee_id)
+            local, domain = account_email.split("@")
+            if active_primary and domain == PRIMARY_EMAIL_DOMAIN:
+                primary_emails[local].add(employee_id)
+
+    def directory_matches(email: str) -> set[str]:
+        local, domain = email.split("@")
+        exact = employees[email]
+        if domain in LEGACY_ALIAS_DOMAINS:
+            return exact | primary_emails[local]
+        return exact
+
+    people = dict(
+        (label, (person, role, effective))
+        for label, person, role, effective in conn.execute(
+            "SELECT a.normalized_name, e.id::text, r.role_entity_id::text, r.updated_at "
+            "FROM cmap.entity_alias a JOIN cmap.entity e ON e.id = a.entity_id "
+            "LEFT JOIN cmap.person_role_map r ON r.person_entity_id = e.id "
+            "AND r.origin IN ('directory', 'admin') "
+            "WHERE a.entity_type = 'Person' AND a.source IN ('directory', %s) "
+            "AND e.entity_type = 'Person'",
+            (EMPLOYEE_ALIAS_SOURCE,),
+        )
+    )
+    reserved_names = set()
+    if create_people:
+        reserved_names.update(
+            label
+            for (label,) in conn.execute(
+                "SELECT normalized_name FROM cmap.entity_alias WHERE entity_type = 'Person'"
+            )
+        )
+        reserved_names.update(
+            normalize_name(name, "Person")
+            for (name,) in conn.execute(
+                "SELECT canonical_name FROM cmap.entity WHERE entity_type = 'Person'"
+            )
+        )
+
+    accounts: dict[str, list[dict]] = defaultdict(list)
+    for team_id, users in (source_accounts or {}).items():
+        accounts[team_id].extend(users)
+    for team in teams:
+        if team_id := _ref(team.get("id")):
+            accounts[team_id].extend(
+                member["user"]
+                for member in team.get("members") or []
+                if isinstance(member, dict) and isinstance(member.get("user"), dict)
+            )
+
+    for team_id, users in accounts.items():
         members: dict[str, set[str]] = defaultdict(set)
         member_emails: dict[str, set[str]] = defaultdict(set)
         member_labels: dict[str, set[str]] = defaultdict(set)
-        for member in team.get("members") or []:
-            user = member.get("user") or {}
-            user_id, email = _ref(user.get("id")), _ref(user.get("email"))
-            if user_id and email:
-                members[user_id].add(email.casefold())
-                member_emails[email.casefold()].add(user_id)
-            if user_id:
-                for field_name in ("username", "display_name", "displayName"):
-                    if label := _actor_label(user.get(field_name)):
-                        member_labels[label].add(user_id)
-        for label, user_ids in member_labels.items():
-            if len(user_ids) == 1:
-                catalog.aliases[team_id, label] = next(iter(user_ids))
+        historical_labels = {
+            label.removesuffix(" (deactivated)")
+            for user in (source_accounts or {}).get(team_id, [])
+            for field_name in ("username", "display_name", "displayName")
+            if (label := _account_label(user, field_name))
+        }
+        historical_ids = {
+            _ref(user.get("id")) for user in (source_accounts or {}).get(team_id, [])
+        }
+        for user in users:
+            user_id = _ref(user.get("id"))
+            if not user_id:
+                continue
+            if email := _actor_email(user.get("email")):
+                members[user_id].add(email)
+                member_emails[email].add(user_id)
+            for field_name in ("username", "display_name", "displayName"):
+                if label := _account_label(user, field_name):
+                    member_labels[label].add(user_id)
+                    member_labels[label.removesuffix(" (deactivated)")].add(user_id)
+
         for user_id, emails in members.items():
-            if len(emails) != 1:
+            matches = [directory_matches(email) for email in emails]
+            if any(len(match) != 1 for match in matches):
                 continue
-            email = next(iter(emails))
-            matched = employees[email]
+            matched_ids = set().union(*matches)
+            if len(matched_ids) != 1:
+                continue
+            employee_id = next(iter(matched_ids))
+            name = employee_names[employee_id]
+            if len(names[name]) != 1:
+                continue
+            identity_alias = _employee_alias(employee_id)
+            match = people.get(identity_alias) or people.get(name)
             if (
-                len(member_emails[email]) != 1
-                or len(matched) != 1
-                or names[matched[0]] != 1
+                match is None
+                and create_people
+                and user_id in historical_ids
+                and employee_id in former_names
+                and name not in reserved_names
             ):
-                continue
-            candidates = people[matched[0]]
-            if len(candidates) == 1:
-                catalog.people[team_id, user_id] = next(iter(candidates))
+                person, created = _upsert_directory_entity(
+                    conn,
+                    "Person",
+                    former_names[employee_id],
+                    "Person in the company directory.",
+                )
+                if person and created:
+                    conn.execute(
+                        "INSERT INTO cmap.entity_alias "
+                        "(entity_id, entity_type, normalized_name, source) VALUES (%s, 'Person', %s, %s)",
+                        (person, identity_alias, EMPLOYEE_ALIAS_SOURCE),
+                    )
+                    match = (person, None, None)
+                    people[identity_alias] = match
+                    reserved_names.add(name)
+            if match:
+                catalog.people[team_id, user_id] = match
+        for label in historical_labels:
+            decorated = label + " (deactivated)"
+            if decorated not in member_labels:
+                member_labels[decorated] = member_labels[label]
+        for references, index in (
+            (member_emails, catalog.actor_emails),
+            (member_labels, catalog.aliases),
+        ):
+            for reference, user_ids in references.items():
+                targets = {
+                    catalog.people.get((team_id, user_id)) for user_id in user_ids
+                }
+                if None not in targets and len(targets) == 1:
+                    index[team_id, reference] = min(user_ids)
 
 
 def _evidence_chunk(conn: Any, task_id: str, evidence: list[str]) -> tuple[str, str]:
@@ -747,6 +1013,7 @@ def _capture_context(context: dict | None) -> dict | None:
         "folder": ("id",),
         "space": ("id",),
         "status": ("status", "type"),
+        "creator": ("id", "username", "email", "display_name", "displayName"),
     }
     out = {}
     for key in scalar:
@@ -768,7 +1035,7 @@ def _capture_context(context: dict | None) -> dict | None:
     return out or None
 
 
-def record_capture(conn: Any, tasks: list[tuple[str, bool, dict | None]]) -> int:
+def record_capture(conn: Any, tasks: list[tuple[str, bool | None, dict | None]]) -> int:
     """Store trusted census results submitted through the authenticated intake API."""
     rows = {
         task_id: {
@@ -783,11 +1050,14 @@ def record_capture(conn: Any, tasks: list[tuple[str, bool, dict | None]]) -> int
         INSERT INTO cmap.clickup_process_capture (task_id, complete, context)
         SELECT task_id, complete, context FROM jsonb_to_recordset(%s)
           AS x(task_id text, complete boolean, context jsonb)
-        ON CONFLICT (task_id) DO UPDATE SET complete = EXCLUDED.complete,
-          context = COALESCE(EXCLUDED.context, cmap.clickup_process_capture.context)
-        WHERE cmap.clickup_process_capture.complete IS DISTINCT FROM EXCLUDED.complete
-           OR (EXCLUDED.context IS NOT NULL
-               AND cmap.clickup_process_capture.context IS DISTINCT FROM EXCLUDED.context)
+        ON CONFLICT (task_id) DO UPDATE SET
+          complete = COALESCE(EXCLUDED.complete, cmap.clickup_process_capture.complete),
+          context = CASE WHEN EXCLUDED.context IS NULL THEN cmap.clickup_process_capture.context
+                         ELSE COALESCE(cmap.clickup_process_capture.context, '{}'::jsonb) || EXCLUDED.context END
+        WHERE (EXCLUDED.complete IS NOT NULL
+               AND cmap.clickup_process_capture.complete IS DISTINCT FROM EXCLUDED.complete)
+           OR (EXCLUDED.context IS NOT NULL AND cmap.clickup_process_capture.context IS DISTINCT FROM
+               (COALESCE(cmap.clickup_process_capture.context, '{}'::jsonb) || EXCLUDED.context))
         """,
         (Jsonb(list(rows.values())),),
     ).rowcount
@@ -824,8 +1094,56 @@ def _write_coverage(
     )
 
 
+def _update_actor_fields(conn: Any, rows: list[dict]) -> int:
+    if not rows:
+        return 0
+    return conn.execute(
+        """
+        UPDATE cmap.process_event e SET actor_person_entity_id = x.person, actor_role_entity_id = x.role
+        FROM jsonb_to_recordset(%s) AS x(task_id text, event_key text, person uuid, role uuid)
+        JOIN cmap.clickup_process_capture cap ON cap.task_id = x.task_id AND NOT cap.suppressed
+        JOIN cmap.source s ON s.id = cap.source_id AND s.retracted_at IS NULL
+        WHERE e.source_id = cap.source_id AND e.external_event_key = x.event_key
+          AND e.origin = 'clickup' AND e.retracted_at IS NULL AND e.attributes->>'projection' = %s
+          AND (e.actor_person_entity_id, e.actor_role_entity_id) IS DISTINCT FROM (x.person, x.role)
+        """,
+        (Jsonb(rows), PROJECTION),
+    ).rowcount
+
+
+def _actor_updates(
+    task_id: str, rows: list[dict], raw: dict, catalog: Catalog, counts: Counter
+) -> list[dict]:
+    matched = []
+    team = _ref(raw.get("team_id")) or ""
+    if team not in catalog.verified_workspaces:
+        counts["unverified_workspace_tasks"] += 1
+        return []
+    events, _ = canonical_events(rows, raw)
+    for event in events:
+        person, role = _actor(event, team, catalog, raw)
+        if _ref(event.get("actor_ref")):
+            counts["mapped_actors" if person else "unmapped_actors"] += 1
+        elif person:
+            counts["mapped_creator_actors"] += 1
+        matched.append(
+            {
+                "task_id": task_id,
+                "event_key": f"task:{task_id}:activity:{event['external_event_key']}",
+                "person": person,
+                "role": role,
+            }
+        )
+    return matched
+
+
 def project_batch(
-    settings: Any, after: str | None, limit: int, catalog: Catalog
+    settings: Any,
+    after: str | None,
+    limit: int,
+    catalog: Catalog,
+    *,
+    actors_only: bool = False,
 ) -> dict:
     """A restartable application-side pass over one private keyset page."""
     counts: Counter = Counter()
@@ -862,7 +1180,7 @@ def project_batch(
                 LEFT JOIN LATERAL (
                   SELECT cf.function_id::text FROM cmap.chunk c
                   JOIN cmap.chunk_function cf ON cf.chunk_id = c.id
-                  WHERE c.source_id = s.id AND (c.text LIKE 'ClickUp: Task name: %%'
+                  WHERE NOT %(actors_only)s AND c.source_id = s.id AND (c.text LIKE 'ClickUp: Task name: %%'
                     OR c.text LIKE 'Task name: %%')
                   ORDER BY cf.weight DESC, c.ordinal, cf.function_id LIMIT 1
                 ) f ON true
@@ -870,14 +1188,14 @@ def project_batch(
                   SELECT e.function_id::text FROM cmap.process_event_object eo
                   JOIN cmap.process_event e ON e.id = eo.event_id
                   JOIN cmap.source es ON es.id = e.source_id AND es.retracted_at IS NULL
-                  WHERE eo.object_type = 'task' AND eo.object_key = ids.task_id
+                  WHERE NOT %(actors_only)s AND eo.object_type = 'task' AND eo.object_key = ids.task_id
                     AND eo.qualifier = 'subject' AND e.origin = 'clickup'
                     AND e.retracted_at IS NULL AND e.function_id IS NOT NULL
                   ORDER BY e.occurred_at DESC, e.id LIMIT 1
                 ) prior ON true
                 ORDER BY ids.task_id
                 """,
-                {"task_ids": task_ids},
+                {"task_ids": task_ids, "actors_only": actors_only},
             )
             tasks = cur.fetchall()
             cur.execute(
@@ -892,6 +1210,7 @@ def project_batch(
             for row in cur:
                 raw_by_task[row["task_id"]].append(row)
 
+        pending_actor_updates = []
         with conn.pipeline():
             for task in tasks:
                 task_id = task["task_id"]
@@ -906,6 +1225,14 @@ def project_batch(
                     ]
                 ] += 1
                 raw = task["raw"] or task["context"] or {}
+                if actors_only:
+                    raw = {**(task["context"] or {}), **(task["raw"] or {})}
+                    pending_actor_updates.extend(
+                        _actor_updates(
+                            task_id, raw_by_task[task_id], raw, catalog, counts
+                        )
+                    )
+                    continue
                 records, assumptions, metrics = make_projection(
                     raw_by_task[task_id], raw, catalog, complete is True
                 )
@@ -942,7 +1269,11 @@ def project_batch(
                 counts["projected_events"] += len(records)
                 counts["projected_tasks"] += 1
 
-        if counts["projected_tasks"]:
+        if actors_only:
+            counts["actor_fields_updated"] = _update_actor_fields(
+                conn, pending_actor_updates
+            )
+        if counts["projected_tasks"] or counts["actor_fields_updated"]:
             conn.execute(
                 "UPDATE cmap.process_reality_snapshot SET invalidated_at = now() "
                 "WHERE object_type = 'task' AND invalidated_at IS NULL"
@@ -992,7 +1323,7 @@ def refresh_snapshots(settings: Any, after: str | None, limit: int) -> dict:
 
 
 _catalog_lock = Lock()
-_catalog_cache: tuple[float, Catalog] | None = None
+_catalog_cache: tuple[float, bool, Catalog] | None = None
 
 
 def clear_catalog() -> None:
@@ -1001,16 +1332,23 @@ def clear_catalog() -> None:
         _catalog_cache = None
 
 
-def load_catalog(settings: Any) -> Catalog:
+def load_catalog(settings: Any, *, create_people: bool = False) -> Catalog:
     global _catalog_cache
     with _catalog_lock:
-        if _catalog_cache is None or monotonic() - _catalog_cache[0] > 300:
+        if (
+            _catalog_cache is None
+            or monotonic() - _catalog_cache[0] > 300
+            or _catalog_cache[1] != create_people
+        ):
             with get_pool(settings).connection() as conn:
                 _catalog_cache = (
                     monotonic(),
-                    _load_catalog(conn, settings.clickup_api_token),
+                    create_people,
+                    _load_catalog(
+                        conn, settings.clickup_api_token, create_people=create_people
+                    ),
                 )
-        return _catalog_cache[1]
+        return _catalog_cache[2]
 
 
 def run(settings: Any) -> dict:

@@ -969,7 +969,8 @@ def _select_entities(
             "e.description, e.mention_count, e.source_count, a.normalized_name "
             "FROM cmap.entity e "
             "JOIN cmap.entity_alias a ON a.entity_id = e.id "
-            "WHERE a.normalized_name <> '' AND length(a.normalized_name) >= %s"
+            "WHERE a.normalized_name <> '' AND length(a.normalized_name) >= %s "
+            "AND a.source IS DISTINCT FROM 'directory_employee_identity'"
             + live
             + scope
         )
