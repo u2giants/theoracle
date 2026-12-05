@@ -835,3 +835,108 @@ def test_creation_never_overrides_a_contradictory_explicit_actor():
     rows = list(activity_events(TASK, [item("created", 1, actor_ref="You")]))
     records, _, _ = make_projection(rows, raw, catalog, True)
     assert records[0]["actor_person_entity_id"] is None
+
+
+def test_only_exact_attested_viewer_events_use_same_task_creation():
+    catalog = Catalog()
+    catalog.people["demo-workspace", "1001"] = ("verified-creator", None, None)
+    rows = list(
+        activity_events(
+            TASK,
+            [
+                item("created", 0, actor_ref="You"),
+                item("status", 20, "open", "working", actor_ref="You"),
+                item("status", 40, "working", "done", actor_ref="You"),
+                item("status", 60, "working", "done", actor_ref="Different Person"),
+            ],
+        )
+    )
+    raw = {
+        **context(),
+        "creator": {"id": 1001},
+        "viewer_event_keys": [
+            rows[1]["event_key"],
+            rows[3]["event_key"],
+        ],
+    }
+    projected, _, _ = make_projection(rows, raw, catalog, True)
+    assert [e["actor_person_entity_id"] for e in projected] == [
+        "verified-creator",
+        "verified-creator",
+        None,
+        None,
+    ]
+    projected, _, _ = make_projection(rows[1:], raw, catalog, True)
+    assert all(
+        e["actor_person_entity_id"] is None
+        for e in projected
+        if e["attributes"]["field"] != "created"
+    )
+
+
+def test_direct_email_fallback_loses_actor_after_last_verbatim_quote_is_withdrawn(db):
+    from brain.extract.normalize import normalize_name
+    from brain.intake.clickup_projection import _load_identities, _write_events
+    from brain.intake.retract import retract_or_delete_source_data
+
+    address = "explicit-evidence@example.invalid"
+    person = db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name) "
+        "VALUES ('Person', %s) RETURNING id::text",
+        (address,),
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, source) "
+        "VALUES (%s, 'Person', %s, 'resolve')",
+        (person, normalize_name(address, "Person")),
+    )
+    sources = []
+    for key, evidence in (
+        ("direct-proof-a", f"The full address was {address}."),
+        ("direct-proof-b", f"Contact ({address}) about the task."),
+        ("wrong-substring", f"Contact {address}.another.invalid instead."),
+    ):
+        source = db.execute(
+            "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes) "
+            "VALUES ('text','Demo','test/demo',%s,42) RETURNING id::text",
+            (key,),
+        ).fetchone()[0]
+        chunk = db.execute(
+            "INSERT INTO cmap.chunk (source_id,ordinal,locator,text,token_count) "
+            "VALUES (%s,0,'{}',%s,12) RETURNING id::text",
+            (source, evidence),
+        ).fetchone()[0]
+        db.execute(
+            "INSERT INTO cmap.mention (chunk_id,entity_type,surface_name,normalized_name,quote,entity_id) "
+            "VALUES (%s,'Person',%s,%s,%s,%s)",
+            (chunk, address, normalize_name(address, "Person"), evidence, person),
+        )
+        sources.append(source)
+    catalog = Catalog()
+    _load_identities(
+        db,
+        [],
+        catalog,
+        {
+            "demo-workspace": [
+                {"id": 1001, "username": "Provider Handle", "email": address}
+            ]
+        },
+    )
+    raw = list(
+        activity_events(TASK, [item("status", 20, "open", "working", actor_ref="1001")])
+    )
+    projected, _, _ = make_projection(raw, context(), catalog, True)
+    _write_events(db, TASK, SCOPE, None, projected, context(), None)
+
+    def status_actor():
+        return db.execute(
+            "SELECT actor_person_entity_id::text, actor_role_entity_id, attributes->>'actor_identity_source' "
+            "FROM cmap.process_event WHERE attributes->>'field' = 'status'"
+        ).fetchone()
+
+    assert status_actor() == (person, None, "direct_email")
+    retract_or_delete_source_data(db, [sources[0]])
+    assert status_actor() == (person, None, "direct_email")
+    retract_or_delete_source_data(db, [sources[1]])
+    assert status_actor() == (None, None, None)

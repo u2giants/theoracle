@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from threading import Lock
 from time import monotonic
@@ -67,6 +68,7 @@ class Catalog:
     aliases: dict[tuple[str, str], str] = field(default_factory=dict)
     actor_emails: dict[tuple[str, str], str] = field(default_factory=dict)
     verified_workspaces: set[str] = field(default_factory=set)
+    direct_people: dict[str, str] = field(default_factory=dict)
     people: dict[tuple[str, str], tuple[str, str | None, datetime | None]] = field(
         default_factory=dict
     )
@@ -264,7 +266,12 @@ def _actor_email(value: Any) -> str | None:
 
 
 def _actor(
-    event: dict, team: str, catalog: Catalog, header: dict | None = None
+    event: dict,
+    team: str,
+    catalog: Catalog,
+    header: dict | None = None,
+    *,
+    verified_viewer_event: bool = False,
 ) -> tuple[str | None, str | None]:
     actor_ref = _ref(event["actor_ref"])
     if actor_ref and _is_clickbot(actor_ref.casefold()):
@@ -276,16 +283,16 @@ def _actor(
     if not account and actor_ref and actor_ref.isascii() and actor_ref.isdecimal():
         account = actor_ref
     match = catalog.people.get((team, account))
-    if (
-        header
-        and event["field"] == "created"
-        and event["timestamp_semantics"] != "receipt_time"
-        and (match or not actor_ref or actor_ref.casefold() == "you")
-    ):
+    if header and event["timestamp_semantics"] != "receipt_time":
         created = ms(header.get("date_created"))
-        if created and created.replace(second=0, microsecond=0) == event["at"].replace(
-            second=0, microsecond=0
-        ):
+        birth = (
+            event["field"] == "created"
+            and created
+            and created.replace(second=0, microsecond=0)
+            == event["at"].replace(second=0, microsecond=0)
+            and (match or not actor_ref or actor_ref.casefold() == "you")
+        )
+        if birth or verified_viewer_event:
             creator = header.get("creator")
             creator_id = _ref(creator.get("id")) if isinstance(creator, dict) else None
             recorded = catalog.people.get((team, creator_id))
@@ -298,10 +305,36 @@ def _actor(
     return person, role if effective_at and event["at"] >= effective_at else None
 
 
+def _verified_viewer_events(events: list[dict], header: dict) -> set[str]:
+    """Replay only exact viewer lines from the verified single capture."""
+    configured = set(header.get("viewer_event_keys") or [])
+    created = ms(header.get("date_created"))
+    if not configured or not created or not _ref(header.get("team_id")):
+        return set()
+    anchor_at = created.replace(second=0, microsecond=0)
+    if not any(
+        event["kind"] == "activity"
+        and event["field"] == "created"
+        and (_ref(event.get("actor_ref")) or "").casefold() == "you"
+        and event["at"].replace(second=0, microsecond=0) == anchor_at
+        for event in events
+    ):
+        return set()
+    return {
+        event["event_key"]
+        for event in events
+        if event["kind"] == "activity"
+        and event["field"] != "created"
+        and (_ref(event.get("actor_ref")) or "").casefold() == "you"
+        and event.get("event_key") in configured
+    }
+
+
 def make_projection(
     rows: list[dict], raw: dict, catalog: Catalog, complete: bool
 ) -> tuple[list[dict], dict, Counter]:
     events, counts = canonical_events(rows, raw)
+    verified_viewers = _verified_viewer_events(events, raw)
     team = _ref(raw.get("team_id")) or ""
     timeline = _list_timeline(events, raw, team, catalog, complete)
     tied = Counter(row["at"].replace(second=0, microsecond=0) for row in events)
@@ -327,7 +360,13 @@ def make_projection(
         stage = catalog.stages.get((list_id, status.casefold())) if status else None
         if field_name == "status":
             counts["mapped_stages" if stage else "unmapped_stages"] += 1
-        person, role = _actor(event, team, catalog, raw)
+        person, role = _actor(
+            event,
+            team,
+            catalog,
+            raw,
+            verified_viewer_event=event.get("event_key") in verified_viewers,
+        )
         if event["actor_ref"]:
             counts["mapped_actors" if person else "unmapped_actors"] += 1
         elif person:
@@ -356,6 +395,8 @@ def make_projection(
             "space_id": board.get("space_id"),
             "parent_task_id": parent,
         }
+        if person in catalog.direct_people:
+            attrs["actor_identity_source"] = "direct_email"
         activity = {
             "created": "Task created",
             "list": "List changed",
@@ -567,6 +608,74 @@ def _account_label(user: dict, field_name: str) -> str | None:
     return None
 
 
+def _direct_email_people(conn: Any, addresses: set[str]) -> dict[str, str]:
+    """An exact canonical email must have a matching alias and live direct quote."""
+    if not addresses:
+        return {}
+    candidates = defaultdict(set)
+    witnessed_aliases = set()
+    for address, person, alias, evidence in conn.execute(
+        """
+        SELECT lower(btrim(e.canonical_name)), e.id::text, a.normalized_name, m.quote
+        FROM cmap.entity e
+        LEFT JOIN cmap.entity_alias a ON a.entity_id = e.id AND a.entity_type = 'Person'
+        JOIN cmap.mention m ON m.entity_id = e.id AND m.entity_type = 'Person'
+          AND lower(btrim(m.surface_name)) = lower(btrim(e.canonical_name))
+        JOIN cmap.chunk c ON c.id = m.chunk_id
+        JOIN cmap.source s ON s.id = c.source_id AND s.retracted_at IS NULL
+        WHERE e.entity_type = 'Person' AND lower(btrim(e.canonical_name)) = ANY(%s)
+          AND btrim(m.quote) <> '' AND position(m.quote in c.text) > 0
+          AND NOT EXISTS (
+            SELECT 1 FROM cmap.entity_alias owned WHERE owned.entity_id = e.id
+              AND owned.source IN ('directory', %s)
+          )
+        """,
+        (list(addresses), EMPLOYEE_ALIAS_SOURCE),
+    ):
+        literal = (
+            rf"(?<![\w.!#$%&'*+/=?^_`{{|}}~@-]){re.escape(address)}(?![\w@%+-]|\.[\w-])"
+        )
+        if re.search(literal, evidence, re.IGNORECASE):
+            candidates[address].add(person)
+            if alias == normalize_name(address, "Person"):
+                witnessed_aliases.add((address, person))
+    return {
+        address: person
+        for address, person in witnessed_aliases
+        if candidates[address] == {person}
+    }
+
+
+def prune_direct_actor_evidence(conn: Any, source_ids: list[str]) -> None:
+    """Clear only ClickUp actors whose final exact email quote was withdrawn."""
+    affected = conn.execute(
+        """
+        SELECT DISTINCT p.id::text, lower(btrim(p.canonical_name))
+        FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id
+        JOIN cmap.entity p ON p.id = m.entity_id AND p.entity_type = 'Person'
+        WHERE c.source_id = ANY(%s::uuid[]) AND m.entity_type = 'Person'
+          AND position('@' in p.canonical_name) > 0
+          AND lower(btrim(m.surface_name)) = lower(btrim(p.canonical_name))
+        """,
+        (source_ids,),
+    ).fetchall()
+    addresses = {address for _, address in affected if _actor_email(address)}
+    remaining = _direct_email_people(conn, addresses)
+    unsupported = [
+        person
+        for person, address in affected
+        if address in addresses and remaining.get(address) != person
+    ]
+    if unsupported:
+        conn.execute(
+            "UPDATE cmap.process_event SET actor_person_entity_id = NULL, actor_role_entity_id = NULL, "
+            "attributes = attributes - 'actor_identity_source' "
+            "WHERE origin = 'clickup' AND actor_person_entity_id = ANY(%s::uuid[]) "
+            "AND attributes->>'actor_identity_source' = 'direct_email'",
+            (unsupported,),
+        )
+
+
 def _load_identities(
     conn: Any,
     teams: list[dict],
@@ -656,6 +765,15 @@ def _load_identities(
                 if isinstance(member, dict) and isinstance(member.get("user"), dict)
             )
 
+    direct_emails = _direct_email_people(
+        conn,
+        {
+            email
+            for users in accounts.values()
+            for user in users
+            if (email := _actor_email(user.get("email")))
+        },
+    )
     for team_id, users in accounts.items():
         members: dict[str, set[str]] = defaultdict(set)
         member_emails: dict[str, set[str]] = defaultdict(set)
@@ -683,39 +801,50 @@ def _load_identities(
 
         for user_id, emails in members.items():
             matches = [directory_matches(email) for email in emails]
-            if any(len(match) != 1 for match in matches):
+            if any(len(match) > 1 for match in matches):
                 continue
             matched_ids = set().union(*matches)
-            if len(matched_ids) != 1:
+            if len(matched_ids) > 1:
                 continue
-            employee_id = next(iter(matched_ids))
-            name = employee_names[employee_id]
-            if len(names[name]) != 1:
-                continue
-            identity_alias = _employee_alias(employee_id)
-            match = people.get(identity_alias) or people.get(name)
-            if (
-                match is None
-                and create_people
-                and user_id in historical_ids
-                and employee_id in former_names
-                and name not in reserved_names
-            ):
-                person, created = _upsert_directory_entity(
-                    conn,
-                    "Person",
-                    former_names[employee_id],
-                    "Person in the company directory.",
-                )
-                if person and created:
-                    conn.execute(
-                        "INSERT INTO cmap.entity_alias "
-                        "(entity_id, entity_type, normalized_name, source) VALUES (%s, 'Person', %s, %s)",
-                        (person, identity_alias, EMPLOYEE_ALIAS_SOURCE),
+            match = None
+            if matched_ids:
+                employee_id = next(iter(matched_ids))
+                name = employee_names[employee_id]
+                if len(names[name]) != 1:
+                    continue
+                identity_alias = _employee_alias(employee_id)
+                match = people.get(identity_alias) or people.get(name)
+                if match and any(not ids for ids in matches):
+                    continue
+                if (
+                    match is None
+                    and create_people
+                    and all(matches)
+                    and user_id in historical_ids
+                    and employee_id in former_names
+                    and name not in reserved_names
+                ):
+                    person, created = _upsert_directory_entity(
+                        conn,
+                        "Person",
+                        former_names[employee_id],
+                        "Person in the company directory.",
                     )
+                    if person and created:
+                        conn.execute(
+                            "INSERT INTO cmap.entity_alias "
+                            "(entity_id, entity_type, normalized_name, source) VALUES (%s, 'Person', %s, %s)",
+                            (person, identity_alias, EMPLOYEE_ALIAS_SOURCE),
+                        )
+                        match = (person, None, None)
+                        people[identity_alias] = match
+                        reserved_names.add(name)
+            if match is None:
+                targets = {direct_emails.get(email) for email in emails}
+                if len(targets) == 1 and None not in targets:
+                    person = next(iter(targets))
                     match = (person, None, None)
-                    people[identity_alias] = match
-                    reserved_names.add(name)
+                    catalog.direct_people[person] = min(emails)
             if match:
                 catalog.people[team_id, user_id] = match
         for label in historical_labels:
@@ -1016,6 +1145,19 @@ def _capture_context(context: dict | None) -> dict | None:
         "creator": ("id", "username", "email", "display_name", "displayName"),
     }
     out = {}
+    viewer_keys = context.get("viewer_event_keys")
+    if viewer_keys is not None:
+        if (
+            not isinstance(viewer_keys, list)
+            or len(viewer_keys) > 200
+            or any(
+                not isinstance(key, str)
+                or not re.fullmatch(r"activity:[0-9a-f]{64}", key)
+                for key in viewer_keys
+            )
+        ):
+            raise ValueError("invalid viewer event keys")
+        out["viewer_event_keys"] = sorted(set(viewer_keys))
     for key in scalar:
         value = _ref(context.get(key))
         if value:
@@ -1099,13 +1241,17 @@ def _update_actor_fields(conn: Any, rows: list[dict]) -> int:
         return 0
     return conn.execute(
         """
-        UPDATE cmap.process_event e SET actor_person_entity_id = x.person, actor_role_entity_id = x.role
-        FROM jsonb_to_recordset(%s) AS x(task_id text, event_key text, person uuid, role uuid)
+        UPDATE cmap.process_event e SET actor_person_entity_id = x.person, actor_role_entity_id = x.role,
+          attributes = CASE WHEN x.direct THEN
+              jsonb_set(e.attributes, '{actor_identity_source}', '"direct_email"'::jsonb)
+            ELSE e.attributes - 'actor_identity_source' END
+        FROM jsonb_to_recordset(%s) AS x(task_id text, event_key text, person uuid, role uuid, direct boolean)
         JOIN cmap.clickup_process_capture cap ON cap.task_id = x.task_id AND NOT cap.suppressed
         JOIN cmap.source s ON s.id = cap.source_id AND s.retracted_at IS NULL
         WHERE e.source_id = cap.source_id AND e.external_event_key = x.event_key
           AND e.origin = 'clickup' AND e.retracted_at IS NULL AND e.attributes->>'projection' = %s
-          AND (e.actor_person_entity_id, e.actor_role_entity_id) IS DISTINCT FROM (x.person, x.role)
+          AND (e.actor_person_entity_id, e.actor_role_entity_id, e.attributes->>'actor_identity_source')
+              IS DISTINCT FROM (x.person, x.role, CASE WHEN x.direct THEN 'direct_email' END)
         """,
         (Jsonb(rows), PROJECTION),
     ).rowcount
@@ -1120,8 +1266,15 @@ def _actor_updates(
         counts["unverified_workspace_tasks"] += 1
         return []
     events, _ = canonical_events(rows, raw)
+    verified_viewers = _verified_viewer_events(events, raw)
     for event in events:
-        person, role = _actor(event, team, catalog, raw)
+        person, role = _actor(
+            event,
+            team,
+            catalog,
+            raw,
+            verified_viewer_event=event.get("event_key") in verified_viewers,
+        )
         if _ref(event.get("actor_ref")):
             counts["mapped_actors" if person else "unmapped_actors"] += 1
         elif person:
@@ -1132,6 +1285,7 @@ def _actor_updates(
                 "event_key": f"task:{task_id}:activity:{event['external_event_key']}",
                 "person": person,
                 "role": role,
+                "direct": person in catalog.direct_people,
             }
         )
     return matched
@@ -1149,6 +1303,18 @@ def project_batch(
     counts: Counter = Counter()
     with get_pool(settings).connection() as conn:
         lock_intake_source_changes(conn)
+        if catalog.direct_people:
+            live = _direct_email_people(conn, set(catalog.direct_people.values()))
+            withdrawn = set(catalog.direct_people) - set(live.values())
+            if withdrawn:
+                catalog = replace(
+                    catalog,
+                    people={
+                        key: identity
+                        for key, identity in catalog.people.items()
+                        if identity[0] not in withdrawn
+                    },
+                )
         candidates = conn.execute(
             """
             SELECT task_id FROM (

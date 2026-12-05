@@ -189,6 +189,10 @@ def retract_or_delete_source_data(
         "WHERE id = ANY(%(ids)s::uuid[])",
         p,
     )
+    if have_projection:
+        from brain.intake.clickup_projection import prune_direct_actor_evidence
+
+        prune_direct_actor_evidence(conn, ids)
     # Retrieval: chunks of a retracted source leave every vector query at once.
     conn.execute(
         "UPDATE cmap.chunk SET embedding = NULL WHERE source_id = ANY(%(ids)s::uuid[])",
