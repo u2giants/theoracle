@@ -138,6 +138,8 @@ def _turns_from_json(value: Any) -> list[Turn]:
         turn = _turn_from_object(item)
         if turn is not None:
             turns.append(turn)
+    if value and not turns:
+        raise TranscriptError(f"all {len(value)} transcript JSON turns contained no text")
     return turns
 
 

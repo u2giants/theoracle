@@ -274,6 +274,7 @@ const STATE_STYLES: Record<string, string> = {
   partial: 'bg-orange-100 text-orange-900',
   read: 'bg-emerald-100 text-emerald-900',
   failed: 'bg-red-100 text-red-900',
+  skipped: 'bg-gray-100 text-gray-700',
 };
 
 function formatNy(iso: string | null): string {

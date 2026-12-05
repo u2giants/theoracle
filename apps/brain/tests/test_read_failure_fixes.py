@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 import brain.embed as embed_mod
+from brain.config import Settings
 from brain.read.transcript import TranscriptError, parse_turns
 
 
@@ -17,6 +18,7 @@ def test_empty_json_turn_is_skipped_not_fatal() -> None:
             {"speaker": "A", "text": "hello"},
             {"speaker": "B", "text": ""},
             {"text": ""},
+            {"text": "   "},
             {"speaker": "A", "text": "bye"},
         ]
     )
@@ -25,11 +27,17 @@ def test_empty_json_turn_is_skipped_not_fatal() -> None:
 
 
 def test_all_empty_turns_still_fail() -> None:
-    with pytest.raises(TranscriptError):
+    with pytest.raises(TranscriptError, match="all 1 transcript JSON turns contained no text"):
         parse_turns(json.dumps([{"speaker": "A", "text": ""}]))
 
 
+def test_nonempty_turn_requires_a_speaker() -> None:
+    with pytest.raises(TranscriptError, match="no speaker"):
+        parse_turns(json.dumps([{"text": "hello"}]))
+
+
 def test_embed_survives_four_provider_failures(monkeypatch) -> None:
+    monkeypatch.setattr(embed_mod, "EMBED_BACKOFF_SECONDS", 0)
     calls = {"n": 0}
 
     def post(*_a, **_k):
@@ -40,8 +48,9 @@ def test_embed_survives_four_provider_failures(monkeypatch) -> None:
 
     monkeypatch.setattr(embed_mod.httpx, "post", post)
     monkeypatch.setattr(embed_mod, "stage_model", lambda s, stage: "m/embed")
-    from tests.test_openrouter_call_log import _settings  # noqa: PLC0415
+    monkeypatch.setattr(embed_mod, "apply_to_payload", lambda payload, scopes: payload)
+    monkeypatch.setattr(embed_mod, "log_openrouter_call", lambda **kwargs: None)
 
-    vectors, _ = embed_mod._post_embeddings(["a"], _settings())
+    vectors, _ = embed_mod._post_embeddings(["a"], Settings(openrouter_api_key="test"))
     assert vectors == [[0.1]]
     assert calls["n"] == 5
