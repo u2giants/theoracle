@@ -36,6 +36,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time
 from typing import Any
+from uuid import uuid4
 
 import psycopg
 from psycopg.types.json import Json
@@ -113,7 +114,7 @@ class Order:
     """One sales order with its lines and the facts tied to each line."""
 
     key: str
-    customer: str
+    customer: str = ""
     lines: list[dict[str, Any]] = field(default_factory=list)
     picks: dict[str, list[str]] = field(default_factory=lambda: defaultdict(list))
     invoices: dict[str, list[tuple[str, Any]]] = field(
@@ -131,10 +132,11 @@ def fetch_orders(
     nums: set[str] = set()
     for rid, company, so, ln, sku, cust, po, created, qty, prod_ref in rows:
         key = f"{company}-{so}"
-        order = orders.setdefault(key, Order(key=key, customer=str(cust or "").strip()))
+        order = orders.setdefault(key, Order(key=key))
         line = {
             "id": rid,
             "line_no": int(ln),
+            "customer": str(cust or "").strip(),
             "sku": str(sku or "").strip(),
             "po": str(po or "").strip(),
             "created": created,
@@ -145,6 +147,8 @@ def fetch_orders(
         by_id[rid] = (order, line)
         if line["prod_ref"]:
             nums.add(line["prod_ref"])
+    if not by_id:
+        return [], {}
     ids = list(by_id)
     for rid, ticket in src.execute(PICKS_SQL, {"ids": ids}).fetchall():
         order, line = by_id[rid]
@@ -168,10 +172,12 @@ def fetch_orders(
 
 
 def _line_text(order: Order, line: dict[str, Any]) -> str:
+    created = _at(line.get("created"))
+    entered = created.date().isoformat() if created else "-"
     return (
         f"Sales order {order.key} line {line['line_no']}: item {line['sku'] or '-'}, "
-        f"customer {order.customer or '-'}, customer PO {line['po'] or '-'}, "
-        f"qty {line['qty']}, entered {line['created']:%Y-%m-%d}, "
+        f"customer {line.get('customer', order.customer) or '-'}, customer PO {line['po'] or '-'}, "
+        f"qty {line['qty']}, entered {entered}, "
         f"production order {line['prod_ref'] or '-'}"
     )
 
@@ -186,6 +192,8 @@ def order_document(order: Order, production: dict[str, dict[str, Any]]) -> str:
                 f"Pick ticket {ticket} for sales order {order.key} line {line['line_no']}"
             )
         for inv, when in sorted(order.invoices.get(line["id"], []), key=str):
+            if _at(when) is None:
+                continue
             out.append(
                 f"Invoice {inv} dated {when:%Y-%m-%d} for sales order {order.key} "
                 f"line {line['line_no']}"
@@ -205,11 +213,11 @@ def order_document(order: Order, production: dict[str, dict[str, Any]]) -> str:
 def _store(conn: Any, order: Order, text: str) -> tuple[str, str] | None:
     """Store (or reuse) the order's source and single chunk; None if unchanged."""
     data = text.encode()
-    digest = hashlib.sha256(data).hexdigest()
     existing = conn.execute(
         "SELECT s.id::text, c.id::text FROM cmap.source s JOIN cmap.chunk c "
-        "ON c.source_id = s.id WHERE s.sha256 = %s",
-        (digest,),
+        "ON c.source_id = s.id WHERE s.origin = %s AND s.external_ref = %s "
+        "AND s.retracted_at IS NULL AND c.ordinal = 0 AND c.text = %s",
+        (ORIGIN, order.key, text),
     ).fetchone()
     if existing:
         return None
@@ -222,6 +230,10 @@ def _store(conn: Any, order: Order, text: str) -> tuple[str, str] | None:
         from brain.intake.retract import retract_or_delete_source_data  # noqa: PLC0415
 
         retract_or_delete_source_data(conn, [r[0] for r in old])
+    # Source hashes are globally unique, including retracted revisions. Give
+    # each new order revision its own identity even if its text reappears.
+    revision = f"{ORIGIN}:{order.key}:{uuid4()}:".encode()
+    digest = hashlib.sha256(revision + data).hexdigest()
     source_id = conn.execute(
         "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, "
         "external_ref, read_state, ingest_tier, map_eligible, source_role, date_origin) "
@@ -317,11 +329,12 @@ def ingest_order(
         line_key = f"{order.key}#{ln}"
         line_obj = ("order_line", line_key, f"{order.key} line {ln}")
         quote = _line_text(order, line)
-        created = _at(line["created"])
+        created = _at(line.get("created"))
         objs = [("order", order.key, "subject"), ("order_line", line_key, "subject")]
         if line["sku"]:
             objs.append(("sku", line["sku"], "requested"))
-        event(f"{line_key}:entered", "Sales order line entered", created, quote, objs)
+        if created is not None:
+            event(f"{line_key}:entered", "Sales order line entered", created, quote, objs)
         link(line_obj, order_obj, "part_of", f"{line_key}:order", quote, created)
         if line["sku"]:
             link(
@@ -332,9 +345,10 @@ def ingest_order(
                 quote,
                 created,
             )
-        if order.customer:
+        customer = line.get("customer", order.customer)
+        if customer:
             link(
-                ("customer", order.customer, f"customer {order.customer}"),
+                ("customer", customer, f"customer {customer}"),
                 order_obj,
                 "placed",
                 f"{line_key}:customer",
@@ -389,6 +403,9 @@ def ingest_order(
                 None,
             )
         for inv, when in sorted(order.invoices.get(line["id"], []), key=str):
+            invoice_at = _at(when)
+            if invoice_at is None:
+                continue
             iq = (
                 f"Invoice {inv} dated {when:%Y-%m-%d} for sales order {order.key} "
                 f"line {ln}"
@@ -396,7 +413,7 @@ def ingest_order(
             event(
                 f"{line_key}:invoice:{inv}",
                 "Invoiced",
-                _at(when),
+                invoice_at,
                 iq,
                 [
                     ("order", order.key, "subject"),
@@ -410,7 +427,7 @@ def ingest_order(
                 "bills",
                 f"{line_key}:invoice:{inv}",
                 iq,
-                _at(when),
+                invoice_at,
             )
     assumptions = {
         "event_log_assumptions": {
@@ -435,7 +452,7 @@ def ingest_order(
             object_key=key,
             activity_family=FAMILY,
             origin=ORIGIN,
-            completeness_kind="full_export",
+            completeness_kind="partial_snapshot",
             function_id=function_id,
             assumptions=assumptions,
         )
@@ -468,6 +485,14 @@ def run_order_history_sync(settings: Settings | None = None) -> dict[str, Any]:
         src.read_only = True
         orders, production = fetch_orders(src)
     with get_pool(cfg).connection() as conn:
+        # Also correct older coverage for unchanged and aged-out orders.
+        conn.execute(
+            "UPDATE cmap.process_coverage SET completeness_kind = 'partial_snapshot' "
+            "WHERE origin = %s AND scope_key = %s AND activity_family = %s "
+            "AND completeness_kind = 'full_export'",
+            (ORIGIN, SCOPE, FAMILY),
+        )
+        conn.commit()
         fn = _function_id(conn)
         for order in orders:
             counts = ingest_order(conn, order, production, fn)
@@ -487,7 +512,9 @@ def handle_order_history_sync(job: dict[str, Any]) -> None:
 def maybe_queue_order_history_sync(settings: Settings | None = None) -> bool:
     """Queue one sync when the last finished over six hours ago."""
     cfg = settings if settings is not None else get_settings()
-    if not cfg.order_history_sync_enabled:
+    if not cfg.order_history_sync_enabled or not (
+        cfg.order_history_database_url or cfg.dflow_directory_database_url
+    ):
         return False
     with get_pool(cfg).connection() as conn:
         row = conn.execute(
