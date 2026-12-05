@@ -767,6 +767,12 @@ def test_actor_only_refresh_preserves_existing_process_evidence(
         == 422
     )
 
+    catalog = Catalog()
+    assert client.post(project, headers=admin_headers, json={}).status_code == 200
+    assert db.execute(
+        "SELECT activity, actor_person_entity_id::text FROM cmap.process_event ORDER BY occurred_at"
+    ).fetchall() == [("Task created", person), ("Stage unknown", None)]
+
 
 def test_actor_refresh_creates_only_new_unambiguous_historical_directory_people(db):
     from brain.intake.clickup_projection import _employee_alias, _load_identities
@@ -940,3 +946,30 @@ def test_direct_email_fallback_loses_actor_after_last_verbatim_quote_is_withdraw
     assert status_actor() == (person, None, "direct_email")
     retract_or_delete_source_data(db, [sources[1]])
     assert status_actor() == (None, None, None)
+
+
+def test_shared_projection_header_carries_only_verified_actor_context():
+    from brain.intake.clickup_projection import _projection_header
+
+    raw = {**context(), "creator": {"id": "1001"}}
+    portal = {
+        **raw,
+        "list": {"id": "other-list"},
+        "date_updated": ms(BASE + timedelta(days=5)),
+        "creator": {"id": "1001", "email": "creator@example.invalid"},
+        "viewer_event_keys": ["activity:" + "a" * 64],
+    }
+    result = _projection_header(raw, portal)
+    assert result["creator"] == portal["creator"]
+    assert result["viewer_event_keys"] == portal["viewer_event_keys"]
+    assert (
+        result["list"] == raw["list"] and result["date_updated"] == raw["date_updated"]
+    )
+    for mismatch in (
+        {"team_id": "other-workspace"},
+        {"date_created": ms(BASE + timedelta(seconds=1))},
+    ):
+        assert _projection_header(raw, {**portal, **mismatch}) == raw
+    contradictory = _projection_header(raw, {**portal, "creator": {"id": "1002"}})
+    assert contradictory["creator"] is None
+    assert "viewer_event_keys" not in contradictory

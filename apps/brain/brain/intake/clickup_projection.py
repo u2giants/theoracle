@@ -1033,6 +1033,8 @@ def _write_events(
     rows: list[dict],
     raw: dict,
     collected_at: datetime | None,
+    *,
+    replace_known_actors: bool = True,
 ) -> None:
     links = _context_links(task_id, rows, raw, collected_at)
     source_id, chunk_id = _evidence_chunk(
@@ -1071,9 +1073,16 @@ def _write_events(
           FROM incoming
           ON CONFLICT (origin, scope_key, external_event_key) DO UPDATE SET
             activity = EXCLUDED.activity, occurred_at = EXCLUDED.occurred_at,
-            actor_person_entity_id = EXCLUDED.actor_person_entity_id,
-            actor_role_entity_id = EXCLUDED.actor_role_entity_id,
-            function_id = EXCLUDED.function_id, attributes = EXCLUDED.attributes,
+            actor_person_entity_id = CASE WHEN %(replace_actor)s OR cmap.process_event.actor_person_entity_id IS NULL
+              THEN EXCLUDED.actor_person_entity_id ELSE cmap.process_event.actor_person_entity_id END,
+            actor_role_entity_id = CASE WHEN %(replace_actor)s OR cmap.process_event.actor_person_entity_id IS NULL
+              THEN EXCLUDED.actor_role_entity_id ELSE cmap.process_event.actor_role_entity_id END,
+            function_id = EXCLUDED.function_id,
+            attributes = CASE WHEN %(replace_actor)s OR cmap.process_event.actor_person_entity_id IS NULL
+              THEN EXCLUDED.attributes ELSE (EXCLUDED.attributes - 'actor_identity_source') ||
+              jsonb_strip_nulls(jsonb_build_object(
+                'actor_identity_source', cmap.process_event.attributes->>'actor_identity_source'
+              )) END,
             source_id = EXCLUDED.source_id, chunk_id = EXCLUDED.chunk_id, quote = EXCLUDED.quote,
             retracted_at = NULL
           RETURNING id
@@ -1088,6 +1097,7 @@ def _write_events(
             "source": source_id,
             "chunk": chunk_id,
             "task": task_id,
+            "replace_actor": replace_known_actors,
         },
     )
     # Reattach only qualified, source-backed links valid at the time of this
@@ -1291,6 +1301,36 @@ def _actor_updates(
     return matched
 
 
+def _projection_header(header: dict | None, context: dict | None) -> dict:
+    if not header:
+        return context or {}
+    if not context:
+        return header
+    team = _ref(header.get("team_id"))
+    created = ms(header.get("date_created"))
+    if (
+        not team
+        or not created
+        or team != _ref(context.get("team_id"))
+        or created != ms(context.get("date_created"))
+    ):
+        return header
+    raw_creator, context_creator = header.get("creator"), context.get("creator")
+    merged = dict(header)
+    if isinstance(context_creator, dict) and (
+        new_creator := _ref(context_creator.get("id"))
+    ):
+        old_creator = (
+            _ref(raw_creator.get("id")) if isinstance(raw_creator, dict) else None
+        )
+        if old_creator and old_creator != new_creator:
+            merged["creator"] = None
+            return merged
+        merged["creator"] = context_creator
+        merged["viewer_event_keys"] = context.get("viewer_event_keys") or []
+    return merged
+
+
 def project_batch(
     settings: Any,
     after: str | None,
@@ -1390,9 +1430,8 @@ def project_batch(
                         complete
                     ]
                 ] += 1
-                raw = task["raw"] or task["context"] or {}
+                raw = _projection_header(task["raw"], task["context"])
                 if actors_only:
-                    raw = {**(task["context"] or {}), **(task["raw"] or {})}
                     pending_actor_updates.extend(
                         _actor_updates(
                             task_id, raw_by_task[task_id], raw, catalog, counts
@@ -1427,7 +1466,16 @@ def project_batch(
                 scope = clickup_scope(raw)
                 function = task["function_id"]
                 _write_events(
-                    conn, task_id, scope, function, records, raw, collected_at
+                    conn,
+                    task_id,
+                    scope,
+                    function,
+                    records,
+                    raw,
+                    collected_at,
+                    replace_known_actors=(
+                        _ref(raw.get("team_id")) in catalog.verified_workspaces
+                    ),
                 )
                 _write_coverage(
                     conn, scope, task_id, function, complete, assumptions, records
