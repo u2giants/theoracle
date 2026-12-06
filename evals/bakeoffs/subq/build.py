@@ -1,17 +1,18 @@
 # Build real prompts per Oracle batch stage. Read-only SQL.
-import json, os, random, sys
-import psycopg
-from psycopg.rows import dict_row
+import json, random, sys
+from psycopg.rows import dict_row, tuple_row
+from sample_db import connect
 sys.path.insert(0, ".")
 from pathlib import Path
 from brain.intake import gate
 from brain.extract import flat, relations as rel
 from brain import contradictions as con, process_pass as pp
+from brain.recommend import recommend
+from build_grade import grade_items
 P = Path("brain/prompts")
 OUT = sys.argv[1]; N = 10
 random.seed(7)
-c = psycopg.connect(os.environ["DB"], row_factory=dict_row, autocommit=False)
-c.execute("set transaction read only")
+c = connect()
 q = lambda s, *a: c.execute(s, a).fetchall()
 items = []
 def add(stage, i, prompt, json_mode=True, extra=None):
@@ -82,20 +83,33 @@ for i, cm in enumerate(coms):
 
 # 9 recommend: problem findings from community reports
 rc = (P/"recommend.md").read_text()
-coms = q("select id, title, findings, report_md from cmap.community where findings::text ilike '%%problem%%' order by random() limit %s", N)
-for i, cm in enumerate(coms):
-    f = next((x for x in (cm["findings"] or []) if isinstance(x, dict) and x.get("kind") == "problem"), (cm["findings"] or [{}])[0])
-    ctx = f"FINDING:\n[{f.get('kind')}] {f.get('text')} ({f.get('stance','')})\nAREA REPORT ({cm['title']}):\n{(cm['report_md'] or '')[:8000]}"
-    add("recommend", i, rc.replace("{{framing}}", "").replace("{{context}}", ctx).replace("{{existing_problems}}", "none"))
+# Production readers unpack tuple rows.
+c.row_factory = tuple_row
+candidates = recommend._candidates(c)
+random.shuffle(candidates)
+existing = recommend._existing_block([row[0] for row in c.execute("SELECT problem FROM cmap.recommendation")])
 
-# 10 grade: latest eval run answers
-gt = (P/"grade.md").read_text()
-run = q("select results from cmap.eval_run order by created_at desc limit 1")
-res = run[0]["results"] if run else []
-res = res if isinstance(res, list) else list(res.values())
-for i, r in enumerate([x for x in res if isinstance(x, dict) and x.get("answer")][:N]):
-    pts = r.get("expected_points") or []
-    add("grade", i, gt.replace("{{question}}", r.get("question", "")).replace("{{points}}", json.dumps(pts, ensure_ascii=False)).replace("{{answer}}", r["answer"]))
+class NeedsSummary(Exception):
+    pass
+
+class OfflineFrontier:
+    def ask(self, prompt):
+        raise NeedsSummary
+
+n = 0
+for candidate in candidates:
+    try:
+        ctx = recommend._context(candidate, recommend._quotes(c, candidate),
+                                 recommend._titles(c, candidate["source_ids"]), OfflineFrontier())
+    except NeedsSummary:
+        continue  # Building samples never makes paid summarisation calls.
+    add("recommend", n, rc.replace("{{framing}}", "").replace("{{context}}", ctx).replace("{{existing_problems}}", existing))
+    n += 1
+    if n == N:
+        break
+
+c.row_factory = dict_row
+items.extend(grade_items(c, N))
 c.rollback()
 json.dump(items, open(OUT, "w"))
 from collections import Counter; print(Counter(x["stage"] for x in items))

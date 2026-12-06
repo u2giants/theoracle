@@ -1,17 +1,47 @@
-import json, os, sys, psycopg
-from psycopg.rows import dict_row
-from pathlib import Path
-S = sys.argv[1]; items = json.load(open(S))
-c = psycopg.connect(os.environ["DB"], row_factory=dict_row); c.execute("set transaction read only")
-gt = Path("brain/prompts/grade.md").read_text()
-res = c.execute("select results from cmap.eval_run order by created_at desc limit 1").fetchone()["results"]
-n = 0
-for r in res:
-    if not r.get("answer_md"): continue
-    row = c.execute("select expected_points from cmap.eval_question where question=%s limit 1", (r["question"],)).fetchone()
-    if not row or not row["expected_points"]: continue
-    items.append({"stage": "grade", "id": f"grade-{n}", "json": True, "prod_score": r.get("score"),
-        "prompt": gt.replace("{{question}}", r["question"]).replace("{{points}}", json.dumps(row["expected_points"], ensure_ascii=False)).replace("{{answer}}", r["answer_md"])})
-    n += 1
-    if n == 10: break
-json.dump(items, open(S, "w")); print("grade", n, "total", len(items))
+import json
+import sys
+
+sys.path.insert(0, ".")
+from brain.eval.run import render_grade_prompt
+from sample_db import connect
+
+
+def grade_items(conn, limit=10):
+    row = conn.execute(
+        "SELECT results FROM cmap.eval_run ORDER BY created_at DESC LIMIT 1"
+    ).fetchone()
+    results = row["results"] if row else []
+    if isinstance(results, str):
+        results = json.loads(results)
+    if not isinstance(results, list):
+        raise ValueError("Expected an array of evaluation results")
+    items = []
+    for result in results:
+        if not isinstance(result, dict) or result.get("error") is not None or result.get("abstention"):
+            continue
+        answer = result.get("answer_md")
+        question = result.get("question")
+        points = result.get("expected_points")
+        if not isinstance(answer, str) or not answer.strip() or not isinstance(question, str) or not question.strip():
+            continue
+        if not isinstance(points, list) or not points:
+            continue
+        items.append({
+            "stage": "grade", "id": f"grade-{len(items)}", "json": True,
+            "prod_score": result.get("score"),
+            "prompt": render_grade_prompt(question, points, answer),
+        })
+        if len(items) == limit:
+            break
+    return items
+
+
+if __name__ == "__main__":
+    path = sys.argv[1]
+    with open(path) as src:
+        items = [item for item in json.load(src) if item["stage"] != "grade"]
+    with connect() as conn:
+        grades = grade_items(conn)
+    with open(path, "w") as dest:
+        json.dump(items + grades, dest)
+    print("grade", len(grades), "total", len(items) + len(grades))
