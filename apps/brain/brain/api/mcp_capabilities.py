@@ -65,7 +65,9 @@ def _uuid(value: Any, label: str) -> str:
         raise CapabilityError(f"{label} must be a UUID") from exc
 
 
-def _text(args: dict[str, Any], key: str, required: bool = True, limit: int = 200) -> str:
+def _text(
+    args: dict[str, Any], key: str, required: bool = True, limit: int = 200
+) -> str:
     value = args.get(key)
     if value is None or (isinstance(value, str) and not value.strip()):
         if required:
@@ -186,16 +188,23 @@ def ask_company_map(args: dict[str, Any]) -> dict[str, Any]:
         raise CapabilityError("lens must be one of " + ", ".join(lens_keys()))
     usage: dict[str, int] = {}
     try:
-        result = answer_question(question, mode, [], usage=usage, lens=lens, surface="mcp")
+        result = answer_question(
+            question, mode, [], usage=usage, lens=lens, surface="mcp"
+        )
     except AnswerError as exc:
-        raise CapabilityError(f"the Company Map could not answer: {str(exc)[:200]}") from exc
+        raise CapabilityError(
+            f"the Company Map could not answer: {str(exc)[:200]}"
+        ) from exc
     tokens = int(usage.get("frontier_tokens", 0)) + int(usage.get("support_tokens", 0))
     with get_pool().connection() as conn:
         cv = constitution_version(conn)
         citations = [c for c in result.get("citations") or [] if isinstance(c, dict)]
         sources = provenance(
             conn,
-            [(str(c.get("source_id") or ""), c.get("quote"), "current") for c in citations],
+            [
+                (str(c.get("source_id") or ""), c.get("quote"), "current")
+                for c in citations
+            ],
             cv,
             cap=12,
         )
@@ -224,7 +233,8 @@ def list_business_functions(args: dict[str, Any]) -> dict[str, Any]:
     return {
         "constitution_version": cv,
         "functions": [
-            {"id": r[0], "key": r[1], "name": r[2], "description": untrusted(r[3])} for r in rows
+            {"id": r[0], "key": r[1], "name": r[2], "description": untrusted(r[3])}
+            for r in rows
         ],
         "provenance": [],
     }
@@ -256,7 +266,10 @@ def get_function_overview(args: dict[str, Any]) -> dict[str, Any]:
             if not isinstance(finding, dict) or len(findings) >= limit:
                 continue
             findings.append(
-                {"text": untrusted(finding.get("text")), "stance": finding.get("stance")}
+                {
+                    "text": untrusted(finding.get("text")),
+                    "stance": finding.get("stance"),
+                }
             )
             for sid in finding.get("source_ids") or []:
                 refs.append((str(sid), finding.get("text"), "current"))
@@ -278,10 +291,17 @@ def get_function_overview(args: dict[str, Any]) -> dict[str, Any]:
             refs += _entity_refs(conn, person[0], 2)
         sources = provenance(conn, refs, cv, cap=limit)
     return {
-        "function": {"id": fid, "key": key, "name": name, "description": untrusted(description)},
+        "function": {
+            "id": fid,
+            "key": key,
+            "name": name,
+            "description": untrusted(description),
+        },
         "summary": untrusted(summary, 3000),
         "findings": findings,
-        "process_flows": [{"id": f[0], "title": f[1], "lifecycle_state": f[2]} for f in flows],
+        "process_flows": [
+            {"id": f[0], "title": f[1], "lifecycle_state": f[2]} for f in flows
+        ],
         "people_and_roles": [{"id": p[0], "name": p[1], "type": p[2]} for p in people],
         "constitution_version": cv,
         "provenance": sources,
@@ -374,7 +394,10 @@ def trace_impact_capability(args: dict[str, Any]) -> dict[str, Any]:
         cv = constitution_version(conn)
         sources = provenance(
             conn,
-            [(str(c.get("source_id") or ""), c.get("quote"), "current") for c in citations],
+            [
+                (str(c.get("source_id") or ""), c.get("quote"), "current")
+                for c in citations
+            ],
             cv,
             cap=24,
         )
@@ -428,9 +451,20 @@ def get_entity_context(args: dict[str, Any]) -> dict[str, Any]:
         refs = _entity_refs(conn, eid, 5) + [(r[4], r[3], str(r[5])) for r in relations]
         sources = provenance(conn, refs, cv, cap=limit)
     return {
-        "entity": {"id": eid, "type": row[1], "name": row[2], "description": untrusted(row[3])},
+        "entity": {
+            "id": eid,
+            "type": row[1],
+            "name": row[2],
+            "description": untrusted(row[3]),
+        },
         "relations": [
-            {"type": r[0], "from": r[1], "to": r[2], "quote": untrusted(r[3]), "source_id": r[4]}
+            {
+                "type": r[0],
+                "from": r[1],
+                "to": r[2],
+                "quote": untrusted(r[3]),
+                "source_id": r[4],
+            }
             for r in relations
         ],
         "constitution_version": cv,
@@ -454,7 +488,11 @@ def search_decisions_and_precedents(args: dict[str, Any]) -> dict[str, Any]:
     )
     if query:
         sql += " AND (d.title ILIKE %s OR d.summary ILIKE %s OR d.quote ILIKE %s)"
-        like = "%" + query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        like = (
+            "%"
+            + query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            + "%"
+        )
         params += [like, like, like]
     if args.get("function"):
         sql += " AND (f.key = %s OR lower(f.name) = lower(%s))"
@@ -465,7 +503,9 @@ def search_decisions_and_precedents(args: dict[str, Any]) -> dict[str, Any]:
     with get_pool().connection() as conn:
         cv = constitution_version(conn)
         rows = conn.execute(sql, params).fetchall()
-        sources = provenance(conn, [(r[7], r[6], str(r[4])) for r in rows], cv, cap=limit)
+        sources = provenance(
+            conn, [(r[7], r[6], str(r[4])) for r in rows], cv, cap=limit
+        )
     return {
         "decisions": [
             {
@@ -507,7 +547,11 @@ def get_company_constitution_and_glossary(args: dict[str, Any]) -> dict[str, Any
         sources = provenance(conn, refs, cv, cap=limit)
     return {
         "constitution": (
-            {"version": cv, "auto_drafted": bool(row[2]), "body": untrusted(row[1], 6000)}
+            {
+                "version": cv,
+                "auto_drafted": bool(row[2]),
+                "body": untrusted(row[1], 6000),
+            }
             if row
             else None
         ),
@@ -547,10 +591,19 @@ def list_open_contradictions(args: dict[str, Any]) -> dict[str, Any]:
         ).fetchall()
         items = []
         for r in rows:
-            sides = provenance(conn, [(r[4], r[3], "current"), (r[6], r[5], "current")], cv)
+            sides = provenance(
+                conn, [(r[4], r[3], "current"), (r[6], r[5], "current")], cv
+            )
             if len(sides) < 2:
                 continue  # one side's source was retracted or replaced
-            items.append({"id": r[0], "kind": r[1], "summary": untrusted(r[2]), "provenance": sides})
+            items.append(
+                {
+                    "id": r[0],
+                    "kind": r[1],
+                    "summary": untrusted(r[2]),
+                    "provenance": sides,
+                }
+            )
     return {
         "contradictions": items,
         "constitution_version": cv,
@@ -609,88 +662,140 @@ def _schema(props: dict[str, Any], required: list[str] | None = None) -> dict[st
     }
 
 
-register(Capability(
-    "ask_company_map",
-    "Answer a business question from the Company Map with cited sources. "
-    "Answer-generating: counts toward the daily call and spend ceiling.",
-    _schema(
-        {
-            "question": {"type": "string", "maxLength": MAX_QUESTION},
-            "mode": {"type": "string", "enum": ["auto", "local", "global"]},
-            "lens": {"type": "string"},
-        },
-        ["question"],
-    ),
-    ask_company_map,
-    costly=True,
-    keywords=("ask", "question", "answer", "why", "how", "who"),
-))
-register(Capability(
-    "list_business_functions",
-    "List the company's business functions (departments of work).",
-    _schema({"limit": _LIMIT}),
-    list_business_functions,
-    keywords=("departments", "functions", "areas", "teams"),
-))
-register(Capability(
-    "get_function_overview",
-    "Overview of one business function: summary, findings, process flows and people.",
-    _schema({"function": {"type": "string"}, "limit": _LIMIT}, ["function"]),
-    get_function_overview,
-    keywords=("department", "function", "overview", "summary"),
-))
-register(Capability(
-    "get_process_flow",
-    "One process flow with its ordered steps, performers, systems and evidence.",
-    _schema({"flow": {"type": "string"}}, ["flow"]),
-    get_process_flow,
-    keywords=("process", "flow", "steps", "workflow", "procedure"),
-))
-register(Capability(
-    "trace_impact",
-    "Trace what is affected if a person, system, vendor or approval step changes or is missing.",
-    _schema({"subject": {"type": "string"}}, ["subject"]),
-    trace_impact_capability,
-    keywords=("impact", "dependency", "what if", "affected", "downstream"),
-))
-register(Capability(
-    "get_entity_context",
-    "Context for one person, role, system, vendor or thing: relations with quotes.",
-    _schema({"entity_id": {"type": "string"}, "name": {"type": "string"}, "limit": _LIMIT}),
-    get_entity_context,
-    keywords=("entity", "person", "system", "vendor", "customer", "who is"),
-))
-register(Capability(
-    "search_decisions_and_precedents",
-    "Search recorded decisions, approvals, exceptions and overrides (precedents).",
-    _schema({"query": {"type": "string"}, "function": {"type": "string"}, "limit": _LIMIT}),
-    search_decisions_and_precedents,
-    keywords=("decision", "precedent", "approval", "exception", "override"),
-))
-register(Capability(
-    "get_company_constitution_and_glossary",
-    "The active company constitution and the canonical business glossary.",
-    _schema({"limit": _LIMIT}),
-    get_company_constitution_and_glossary,
-    keywords=("constitution", "glossary", "terms", "definitions", "vocabulary"),
-))
-register(Capability(
-    "list_open_contradictions",
-    "Open contradictions between sources, with both quoted sides.",
-    _schema({"limit": _LIMIT}),
-    list_open_contradictions,
-    keywords=("contradiction", "conflict", "disagree", "inconsistent"),
-))
-register(Capability(
-    "get_process_reality_and_conformance",
-    "How work really flows: observed paths, rework and rule outcomes per object type, "
-    "with qualifying and unknown case counts.",
-    _schema({
-        "object_type": {"type": "string", "enum": ["order", "order_line", "sku", "sample",
-                                                   "task", "shipment", "other"]},
-        "coverage_pct": {"type": "number", "minimum": 0.5, "maximum": 1.0},
-    }),
-    get_process_reality_and_conformance,
-    keywords=("process", "reality", "actual", "variants", "conformance", "rework",
-              "journey", "order"),
-))
+register(
+    Capability(
+        "ask_company_map",
+        "Answer a business question from the Company Map with cited sources. "
+        "Answer-generating: counts toward the daily call and spend ceiling.",
+        _schema(
+            {
+                "question": {"type": "string", "maxLength": MAX_QUESTION},
+                "mode": {"type": "string", "enum": ["auto", "local", "global"]},
+                "lens": {"type": "string"},
+            },
+            ["question"],
+        ),
+        ask_company_map,
+        costly=True,
+        keywords=("ask", "question", "answer", "why", "how", "who"),
+    )
+)
+register(
+    Capability(
+        "list_business_functions",
+        "List the company's business functions (departments of work).",
+        _schema({"limit": _LIMIT}),
+        list_business_functions,
+        keywords=("departments", "functions", "areas", "teams"),
+    )
+)
+register(
+    Capability(
+        "get_function_overview",
+        "Overview of one business function: summary, findings, process flows and people.",
+        _schema({"function": {"type": "string"}, "limit": _LIMIT}, ["function"]),
+        get_function_overview,
+        keywords=("department", "function", "overview", "summary"),
+    )
+)
+register(
+    Capability(
+        "get_process_flow",
+        "One process flow with its ordered steps, performers, systems and evidence.",
+        _schema({"flow": {"type": "string"}}, ["flow"]),
+        get_process_flow,
+        keywords=("process", "flow", "steps", "workflow", "procedure"),
+    )
+)
+register(
+    Capability(
+        "trace_impact",
+        "Trace what is affected if a person, system, vendor or approval step changes or is missing.",
+        _schema({"subject": {"type": "string"}}, ["subject"]),
+        trace_impact_capability,
+        keywords=("impact", "dependency", "what if", "affected", "downstream"),
+    )
+)
+register(
+    Capability(
+        "get_entity_context",
+        "Context for one person, role, system, vendor or thing: relations with quotes.",
+        _schema(
+            {
+                "entity_id": {"type": "string"},
+                "name": {"type": "string"},
+                "limit": _LIMIT,
+            }
+        ),
+        get_entity_context,
+        keywords=("entity", "person", "system", "vendor", "customer", "who is"),
+    )
+)
+register(
+    Capability(
+        "search_decisions_and_precedents",
+        "Search recorded decisions, approvals, exceptions and overrides (precedents).",
+        _schema(
+            {
+                "query": {"type": "string"},
+                "function": {"type": "string"},
+                "limit": _LIMIT,
+            }
+        ),
+        search_decisions_and_precedents,
+        keywords=("decision", "precedent", "approval", "exception", "override"),
+    )
+)
+register(
+    Capability(
+        "get_company_constitution_and_glossary",
+        "The active company constitution and the canonical business glossary.",
+        _schema({"limit": _LIMIT}),
+        get_company_constitution_and_glossary,
+        keywords=("constitution", "glossary", "terms", "definitions", "vocabulary"),
+    )
+)
+register(
+    Capability(
+        "list_open_contradictions",
+        "Open contradictions between sources, with both quoted sides.",
+        _schema({"limit": _LIMIT}),
+        list_open_contradictions,
+        keywords=("contradiction", "conflict", "disagree", "inconsistent"),
+    )
+)
+register(
+    Capability(
+        "get_process_reality_and_conformance",
+        "How work really flows: observed paths, rework and rule outcomes per object type, "
+        "with qualifying and unknown case counts.",
+        _schema(
+            {
+                "object_type": {
+                    "type": "string",
+                    "enum": [
+                        "order",
+                        "order_line",
+                        "sku",
+                        "sample",
+                        "task",
+                        "shipment",
+                        "other",
+                    ],
+                },
+                "coverage_pct": {"type": "number", "minimum": 0.5, "maximum": 1.0},
+            }
+        ),
+        get_process_reality_and_conformance,
+        keywords=(
+            "process",
+            "reality",
+            "actual",
+            "variants",
+            "conformance",
+            "rework",
+            "journey",
+            "order",
+        ),
+    )
+)

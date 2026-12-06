@@ -220,7 +220,9 @@ def reachable_employees(conn: psycopg.Connection, cap: int) -> dict[str, Target]
 def _fold_accents(text: str) -> str:
     """Strip combining accent marks so 'Arévalo' matches 'Arevalo'."""
     return "".join(
-        ch for ch in unicodedata.normalize("NFKD", text) if not unicodedata.combining(ch)
+        ch
+        for ch in unicodedata.normalize("NFKD", text)
+        if not unicodedata.combining(ch)
     )
 
 

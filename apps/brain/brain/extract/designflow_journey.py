@@ -74,16 +74,18 @@ WHERE l.created_at > now() - make_interval(days => %(days)s) AND l.status ~* %(r
 ORDER BY l.updated_at DESC
 LIMIT %(n)s
 """
-FEEDBACK_SQL = "SELECT count(*), count(DISTINCT licensing_status_id) FROM plm.licensing_feedback"
-MILESTONE_SQL = (
-    'SELECT stage, count(*) FROM plm."licensingMilestone" GROUP BY stage ORDER BY 2 DESC'
+FEEDBACK_SQL = (
+    "SELECT count(*), count(DISTINCT licensing_status_id) FROM plm.licensing_feedback"
 )
+MILESTONE_SQL = 'SELECT stage, count(*) FROM plm."licensingMilestone" GROUP BY stage ORDER BY 2 DESC'
 
 
 def stage_documents(src: Any, days: int = WINDOW_DAYS) -> dict[str, str]:
     """One plain-text record summary per covered stage (empty stages left out)."""
     docs: dict[str, str] = {}
-    total, with_ref, with_lic = src.execute(DESIGN_COUNTS_SQL, {"days": days}).fetchone()
+    total, with_ref, with_lic = src.execute(
+        DESIGN_COUNTS_SQL, {"days": days}
+    ).fetchone()
     if total:
         lines = [
             f"DesignFlow PLM items created in the last {days} days: {total} "
@@ -93,20 +95,32 @@ def stage_documents(src: Any, days: int = WINDOW_DAYS) -> dict[str, str]:
         for item, created, ref in src.execute(
             DESIGN_EXAMPLES_SQL, {"days": days, "n": MAX_EXAMPLES}
         ).fetchall():
-            lines.append(f"- Item {item} created {created}" + (f", design ref {ref}" if ref else ""))
+            lines.append(
+                f"- Item {item} created {created}"
+                + (f", design ref {ref}" if ref else "")
+            )
         docs["design"] = "\n".join(lines)
     fb_rows, fb_statuses = src.execute(FEEDBACK_SQL).fetchone()
     milestones = src.execute(MILESTONE_SQL).fetchall()
     for key, (_title, pattern) in STAGE_SOURCES.items():
         if pattern is None:
             continue
-        counts = src.execute(STATUS_COUNTS_SQL, {"days": days, "re": pattern}).fetchall()
+        counts = src.execute(
+            STATUS_COUNTS_SQL, {"days": days, "re": pattern}
+        ).fetchall()
         if not counts:
             continue
-        lines = [f"DesignFlow PLM licensing status records, last {days} days, by status:"]
-        lines += [f"- {status}: {n} records across {items} items" for status, n, items in counts]
+        lines = [
+            f"DesignFlow PLM licensing status records, last {days} days, by status:"
+        ]
+        lines += [
+            f"- {status}: {n} records across {items} items"
+            for status, n, items in counts
+        ]
         if key == "licensor_concept" and fb_rows:
-            lines.append(f"Licensor feedback notes on file: {fb_rows} across {fb_statuses} statuses.")
+            lines.append(
+                f"Licensor feedback notes on file: {fb_rows} across {fb_statuses} statuses."
+            )
         if key == "licensor_concept" and milestones:
             lines.append(
                 "Licensing milestones: "
@@ -126,7 +140,9 @@ def _store(conn: Any, key: str, title: str, text: str) -> str | None:
     """Store the stage source; None when the text is unchanged."""
     data = text.encode()
     digest = hashlib.sha256(data).hexdigest()
-    if conn.execute("SELECT 1 FROM cmap.source WHERE sha256 = %s", (digest,)).fetchone():
+    if conn.execute(
+        "SELECT 1 FROM cmap.source WHERE sha256 = %s", (digest,)
+    ).fetchone():
         return None
     old = conn.execute(
         "SELECT id::text FROM cmap.source WHERE origin = %s AND external_ref = %s "
@@ -185,7 +201,9 @@ def run_designflow_journey_sync(settings: Settings | None = None) -> dict[str, A
 
 def handle_designflow_journey_sync(job: dict[str, Any]) -> None:
     """Worker handler for ``designflow_journey_sync`` jobs (counts only in logs)."""
-    logger.info("designflow_journey_sync %s: %s", job.get("id"), run_designflow_journey_sync())
+    logger.info(
+        "designflow_journey_sync %s: %s", job.get("id"), run_designflow_journey_sync()
+    )
 
 
 def maybe_queue_designflow_journey_sync(settings: Settings | None = None) -> bool:

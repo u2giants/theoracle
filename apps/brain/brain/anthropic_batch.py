@@ -51,7 +51,9 @@ def _native_request(body: dict[str, Any]) -> dict[str, Any]:
     params: dict[str, Any] = {
         "model": body["model"],
         "max_tokens": int(
-            body.get("max_tokens") or body.get("max_completion_tokens") or DEFAULT_MAX_TOKENS
+            body.get("max_tokens")
+            or body.get("max_completion_tokens")
+            or DEFAULT_MAX_TOKENS
         ),
         "messages": messages,
     }
@@ -122,13 +124,19 @@ def run_one(
     while batch.get("processing_status") != "ended":
         if clock_fn() >= deadline:
             try:
-                httpx.post(f"{BATCHES_URL}/{batch_id}/cancel", headers=headers, timeout=timeout)
+                httpx.post(
+                    f"{BATCHES_URL}/{batch_id}/cancel", headers=headers, timeout=timeout
+                )
             except httpx.HTTPError:
                 pass
-            raise AnthropicBatchError(f"batch {batch_id} not done after {wait_seconds:.0f}s")
+            raise AnthropicBatchError(
+                f"batch {batch_id} not done after {wait_seconds:.0f}s"
+            )
         sleep_fn(delay)
         delay = min(delay * 2, 30.0)
-        polled = httpx.get(f"{BATCHES_URL}/{batch_id}", headers=headers, timeout=timeout)
+        polled = httpx.get(
+            f"{BATCHES_URL}/{batch_id}", headers=headers, timeout=timeout
+        )
         if polled.status_code >= 300:
             raise AnthropicBatchError(f"batch poll returned HTTP {polled.status_code}")
         batch = polled.json()

@@ -343,7 +343,9 @@ async def submit_lease(
                     (lease_id_str,),
                 )
                 conn.commit()
-            raise HTTPException(status_code=409, detail="lease is expired or no longer active")
+            raise HTTPException(
+                status_code=409, detail="lease is expired or no longer active"
+            )
 
         if req.prompt_hash != current_hash or lease_prompt_hash != current_hash:
             conn.execute(
@@ -401,9 +403,8 @@ async def submit_lease(
             )
         except ColabPacketError as exc:
             # Cut-off JSON before the first array item arrived: salvage as empty truncated reply
-            if (
-                item.finish_reason == "length"
-                and item.raw_content.lstrip().startswith("{")
+            if item.finish_reason == "length" and item.raw_content.lstrip().startswith(
+                "{"
             ):
                 drops = dict.fromkeys(DROP_REASONS, 0)
                 drops["truncation"] = 1

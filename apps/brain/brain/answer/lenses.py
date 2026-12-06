@@ -19,7 +19,11 @@ LENSES: dict[str, dict[str, Any]] = {
             "Who owns each step, and where is ownership unclear?",
             "Where does practice differ from the written process?",
         ),
-        "functions": ("executive-company-wide", "production-quality", "logistics-shipping"),
+        "functions": (
+            "executive-company-wide",
+            "production-quality",
+            "logistics-shipping",
+        ),
     },
     "licensing": {
         "label": "Licensing",
@@ -46,7 +50,11 @@ LENSES: dict[str, dict[str, Any]] = {
             "What information must reach the China office, and when?",
             "Where do quality or timing problems start?",
         ),
-        "functions": ("sourcing-vendor-management", "china-office-operations", "production-quality"),
+        "functions": (
+            "sourcing-vendor-management",
+            "china-office-operations",
+            "production-quality",
+        ),
     },
     "finance": {
         "label": "Finance",
@@ -102,12 +110,20 @@ def apply_prior(
     if lens is None:
         return routed, None
     keys = LENSES[lens]["functions"]
-    trace: dict[str, Any] = {"lens": lens, "prior_applied": False, "prior_function": None}
+    trace: dict[str, Any] = {
+        "lens": lens,
+        "prior_applied": False,
+        "prior_function": None,
+    }
     ambiguous = not routed or routed[0]["weight"] < min_weight
     if not ambiguous:
         return routed, trace
     boosted = [
-        {**item, "weight": item["weight"] + (LENS_PRIOR_BOOST if item["key"] in keys else 0.0)}
+        {
+            **item,
+            "weight": item["weight"]
+            + (LENS_PRIOR_BOOST if item["key"] in keys else 0.0),
+        }
         for item in routed
     ]
     if not any(item["key"] in keys for item in boosted):
@@ -128,7 +144,9 @@ def apply_prior(
     if not boosted:
         return routed, trace
     boosted.sort(key=lambda item: item["weight"], reverse=True)
-    boosted = [{**item, "weight": min(item["weight"], min_weight - 0.01)} for item in boosted]
+    boosted = [
+        {**item, "weight": min(item["weight"], min_weight - 0.01)} for item in boosted
+    ]
     if boosted[0]["key"] in keys:
         trace.update(prior_applied=True, prior_function=boosted[0]["key"])
     return boosted[:3], trace

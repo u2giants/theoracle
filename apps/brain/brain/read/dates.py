@@ -257,9 +257,9 @@ def document_text_date(
                 error_cls=DateError,
                 label="source date prescreen",
             )
-            prob = (
-                (prescreen.get("answers") or {}).get("has_printed_date") or {}
-            ).get("noul")
+            prob = ((prescreen.get("answers") or {}).get("has_printed_date") or {}).get(
+                "noul"
+            )
             if prob is not None and float(prob) < _DATE_PRESCREEN_THRESHOLD:
                 return None
         except Exception as exc:  # noqa: BLE001 - fall through to flat seat on prescreen failure

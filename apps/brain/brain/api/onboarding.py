@@ -37,7 +37,9 @@ PLAYBOOK_TABLE = "cmap.role_playbook"
 
 
 def _exists(conn: Any, regclass: str) -> bool:
-    return bool(conn.execute("SELECT to_regclass(%s) IS NOT NULL", (regclass,)).fetchone()[0])
+    return bool(
+        conn.execute("SELECT to_regclass(%s) IS NOT NULL", (regclass,)).fetchone()[0]
+    )
 
 
 def _employee(conn: Any, employee_id: str) -> dict[str, Any] | None:
@@ -52,7 +54,13 @@ def _employee(conn: Any, employee_id: str) -> dict[str, Any] | None:
     ).fetchone()
     if row is None:
         return None
-    return {"id": row[0], "name": row[1], "email": row[2], "role": row[3], "department": row[4]}
+    return {
+        "id": row[0],
+        "name": row[1],
+        "email": row[2],
+        "role": row[3],
+        "department": row[4],
+    }
 
 
 def _person_and_role(conn: Any, name: str) -> tuple[str | None, dict[str, Any] | None]:
@@ -112,10 +120,14 @@ def _accounts(conn: Any, source_ids: list[str]) -> list[dict[str, Any]]:
         "ORDER BY n DESC, e.canonical_name LIMIT %s",
         (source_ids, list(ACCOUNT_TYPES), MAX_ACCOUNTS),
     ).fetchall()
-    return [{"id": r[0], "name": r[1], "type": r[2], "mentions": int(r[3])} for r in rows]
+    return [
+        {"id": r[0], "name": r[1], "type": r[2], "mentions": int(r[3])} for r in rows
+    ]
 
 
-def _flows(conn: Any, function_id: str | None, role_id: str | None) -> list[dict[str, Any]]:
+def _flows(
+    conn: Any, function_id: str | None, role_id: str | None
+) -> list[dict[str, Any]]:
     if function_id is None and role_id is None:
         return []
     rows = conn.execute(
@@ -215,7 +227,7 @@ def starter_prompts(slice_: dict[str, Any]) -> list[dict[str, str]]:
     decisions = slice_.get("decisions") or []
     if decisions:
         check = (
-            f"What does the Company Map say about \"{decisions[0]['title']}\"? "
+            f'What does the Company Map say about "{decisions[0]["title"]}"? '
             "Tell me what is right and what is out of date."
         )
     elif role:
@@ -234,9 +246,11 @@ def build_slice(conn: Any, employee_id: str) -> dict[str, Any] | None:
     if employee is None:
         return None
     person_id, role = _person_and_role(conn, employee["name"])
-    function = function_for_label(conn, employee["department"] or "") if employee[
-        "department"
-    ] else None
+    function = (
+        function_for_label(conn, employee["department"] or "")
+        if employee["department"]
+        else None
+    )
     function_id = function["id"] if function else None
     threads = _threads(conn, employee["email"])
     entity_ids = [x for x in (person_id, role and role["id"]) if x]
@@ -248,7 +262,11 @@ def build_slice(conn: Any, employee_id: str) -> dict[str, Any] | None:
             "department": employee["department"],
         },
         "role": role,
-        "function": {"id": function["id"], "key": function["key"], "name": function["name"]}
+        "function": {
+            "id": function["id"],
+            "key": function["key"],
+            "name": function["name"],
+        }
         if function
         else None,
         "threads": threads,

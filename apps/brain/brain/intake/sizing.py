@@ -232,9 +232,7 @@ def size_clickup(people: list[tuple[str, str]], since: datetime, t: Tally) -> No
                 team_wanted.append((team, wanted))
         if people and len(matched_people) < len(people):
             missing = len(people) - len(matched_people)
-            sys.exit(
-                f"ClickUp: {missing} person(s) not matched to exactly one member"
-            )
+            sys.exit(f"ClickUp: {missing} person(s) not matched to exactly one member")
         for team, wanted in team_wanted:
             # Kept when either person is assignee, creator, watcher or commenter.
             for task in window_tasks(c, team["id"], since):

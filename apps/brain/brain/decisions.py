@@ -45,9 +45,7 @@ def decisions_available(settings: Settings) -> bool:
     )
 
 
-def is_decision_model(
-    model: str | None, settings: Settings | None = None
-) -> bool:
+def is_decision_model(model: str | None, settings: Settings | None = None) -> bool:
     """True if ``model`` names an OpenRouter Decisions model (e.g. ``liquid/d1*``)."""
     cleaned = model.strip() if isinstance(model, str) else ""
     if not cleaned:

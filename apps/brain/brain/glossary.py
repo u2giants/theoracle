@@ -94,13 +94,16 @@ def build_prompt(
     disagreements: list[dict[str, Any]],
     known: list[str],
 ) -> str:
-    passage_text = "\n\n".join(
-        f"[src:{p['source_id']}] {p['text']}" for p in passages
-    ) or "(none)"
-    disagreement_text = "\n".join(
-        " ".join(f"[src:{s}]" for s in d["source_ids"]) + f" {d['summary']}"
-        for d in disagreements
-    ) or "(none)"
+    passage_text = (
+        "\n\n".join(f"[src:{p['source_id']}] {p['text']}" for p in passages) or "(none)"
+    )
+    disagreement_text = (
+        "\n".join(
+            " ".join(f"[src:{s}]" for s in d["source_ids"]) + f" {d['summary']}"
+            for d in disagreements
+        )
+        or "(none)"
+    )
     return (
         PROMPT_PATH.read_text(encoding="utf-8")
         .replace("{{known_terms}}", "\n".join(known) or "(none)")
@@ -209,7 +212,13 @@ def run_glossary_drift(settings: Settings | None = None) -> dict[str, Any]:
         disagreements = _load_disagreements(conn)
         known = _known_terms(conn)
     if not passages and not disagreements:
-        return {"model": model, "passages": 0, "inserted": 0, "updated": 0, "skipped": 0}
+        return {
+            "model": model,
+            "passages": 0,
+            "inserted": 0,
+            "updated": 0,
+            "skipped": 0,
+        }
     allowed = {p["source_id"] for p in passages}
     for d in disagreements:
         allowed.update(d["source_ids"])

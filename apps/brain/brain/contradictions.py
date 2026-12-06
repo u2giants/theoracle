@@ -482,9 +482,7 @@ def _write_gap(
     ).fetchone()
     if existing is not None:
         return False
-    department, suggested_person, _ = gap_target(
-        conn, entity_ids, source_ids
-    )
+    department, suggested_person, _ = gap_target(conn, entity_ids, source_ids)
     conn.execute(
         "INSERT INTO cmap.open_question "
         "(question, why, entity_ids, state, department, suggested_person, target_employee_id) "
@@ -589,9 +587,7 @@ def run_contradictions(
     with get_pool().connection() as conn:
         relations = _load_relations(conn)
         seen_pairs = _load_seen_pairs(conn)
-        pending = candidate_pairs(
-            relations, source_id=source_id, seen_pairs=seen_pairs
-        )
+        pending = candidate_pairs(relations, source_id=source_id, seen_pairs=seen_pairs)
         conn.commit()
 
     stats = {

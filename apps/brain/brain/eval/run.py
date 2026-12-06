@@ -349,9 +349,7 @@ def department_means(results: list[dict[str, Any]]) -> dict[str, float]:
 
 def estimated_usd(usage: dict[str, int], questions_done: int) -> float:
     """Estimated spend of a run so far: tokens used plus a per-question floor."""
-    tokens = sum(
-        int(value) for key, value in usage.items() if key.endswith("_tokens")
-    )
+    tokens = sum(int(value) for key, value in usage.items() if key.endswith("_tokens"))
     return round(
         tokens / 1000 * EST_USD_PER_1K_TOKENS + questions_done * EST_USD_PER_QUESTION,
         4,

@@ -422,9 +422,7 @@ def score_candidate(
     meta_by_thread: Mapping[str, ThreadMeta],
     claim_verdicts: Mapping[tuple[str, str, str, str, str, str, str], str],
     gold_by_thread: Mapping[str, set[str]],
-    claim_to_gold_ids: Mapping[
-        tuple[str, str, str, str, str, str, str], Iterable[str]
-    ],
+    claim_to_gold_ids: Mapping[tuple[str, str, str, str, str, str, str], Iterable[str]],
     *,
     truncation_upper_override: float | None = None,
     bootstrap_resamples: int = 10_000,
@@ -433,11 +431,11 @@ def score_candidate(
     """Compute all step 2.3 quality and cost metrics for one candidate route."""
     attempted_threads = sorted({a.thread_id for a in attempts})
     threads = sorted(set(attempted_threads) | set(meta_by_thread))
-    trunc_threads = {
-        a.thread_id for a in attempts if a.first_status == "truncated"
-    }
+    trunc_threads = {a.thread_id for a in attempts if a.first_status == "truncated"}
     first_malformed = sum(1 for a in attempts if a.first_status == "malformed")
-    usable = sum(1 for a in attempts if a.final_status == "ok" and a.payload is not None)
+    usable = sum(
+        1 for a in attempts if a.final_status == "ok" and a.payload is not None
+    )
     total_cost = sum(a.cost_usd for a in attempts)
 
     quote_ledger: dict[str, list[int]] = {t: [0, 0] for t in threads}
@@ -497,7 +495,9 @@ def score_candidate(
         matched: set[str] = set()
         for cid in cids:
             if claim_verdicts.get(cid) == "keep":
-                matched.update(gid for gid in claim_to_gold_ids.get(cid, ()) if gid in g_set)
+                matched.update(
+                    gid for gid in claim_to_gold_ids.get(cid, ()) if gid in g_set
+                )
         matched_gold_total += len(matched)
         recall_ledger[tid] = (float(len(matched)), float(len(g_set)))
 

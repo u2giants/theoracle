@@ -121,10 +121,14 @@ def is_profile_answer(text: str) -> bool:
                 error_cls=RuntimeError,
                 label="profile check",
             )
-            choice = str(((raw.get("answers") or {}).get("is_profile") or {}).get("choice") or "")
+            choice = str(
+                ((raw.get("answers") or {}).get("is_profile") or {}).get("choice") or ""
+            )
             return choice == "true"
         except Exception:  # noqa: BLE001 - never accept an unjudged message as profile
-            logger.warning("profile check failed; not treating the message as a profile")
+            logger.warning(
+                "profile check failed; not treating the message as a profile"
+            )
             return False
 
     model = stage_model(settings, "grade")

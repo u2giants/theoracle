@@ -89,9 +89,7 @@ def _format_failure(model: str, exc: BaseException) -> str:
 def _record_triage_error(note_id: str, err_msg: str) -> None:
     with get_pool().connection() as conn:
         conn.execute(
-            "UPDATE cmap.correction_note "
-            "SET ai_triage_error = %s "
-            "WHERE id = %s::uuid",
+            "UPDATE cmap.correction_note SET ai_triage_error = %s WHERE id = %s::uuid",
             (err_msg[:MAX_TRIAGE_ERROR_CHARS], note_id),
         )
         conn.commit()
@@ -101,7 +99,9 @@ def _parse_triage(raw: str) -> dict[str, str]:
     try:
         parsed = parse_json_reply(raw)
     except ValueError as exc:
-        raise CorrectionTriageError(f"correction triage reply is not JSON: {exc}") from exc
+        raise CorrectionTriageError(
+            f"correction triage reply is not JSON: {exc}"
+        ) from exc
     if not isinstance(parsed, dict):
         raise CorrectionTriageError("correction triage reply must be a JSON object")
     summary = str(parsed.get("summary") or "").strip()[:MAX_SUMMARY_CHARS]

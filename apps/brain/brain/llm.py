@@ -637,8 +637,14 @@ def _post_chat_to(
     ):
         started = time.monotonic()
         try:
-            data = anthropic_batch.run_one(body, api_key=api_key, timeout=max(timeout, 60.0))
-        except (httpx.HTTPError, anthropic_batch.AnthropicBatchError, ValueError) as exc:
+            data = anthropic_batch.run_one(
+                body, api_key=api_key, timeout=max(timeout, 60.0)
+            )
+        except (
+            httpx.HTTPError,
+            anthropic_batch.AnthropicBatchError,
+            ValueError,
+        ) as exc:
             logger.warning(
                 "%s: Anthropic batch failed; falling back to a normal call: %s",
                 label,

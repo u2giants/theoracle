@@ -61,7 +61,11 @@ logger = logging.getLogger(__name__)
 
 def clear_cache() -> None:
     """Forget cached seats (after a change, and in tests)."""
-    global _cache_at, _shared_cache_at, _shared_next_attempt_at, _shared_provider_rules_cache
+    global \
+        _cache_at, \
+        _shared_cache_at, \
+        _shared_next_attempt_at, \
+        _shared_provider_rules_cache
     with _lock:
         _cache.clear()
         _cache_at = 0.0
@@ -72,7 +76,9 @@ def clear_cache() -> None:
         _shared_next_attempt_at = 0.0
 
 
-def _fetch_shared_ai_payload(supabase_url: str, service_role_key: str) -> dict[str, Any]:
+def _fetch_shared_ai_payload(
+    supabase_url: str, service_role_key: str
+) -> dict[str, Any]:
     url = f"{supabase_url.rstrip('/')}/rest/v1/rpc/get_app_ai_runtime_config"
     body = json.dumps({"p_app_slug": "oracle"}).encode("utf-8")
     req = urllib.request.Request(
@@ -114,11 +120,15 @@ def _shared_ai_seats(settings: Settings) -> dict[str, str]:
     shared_url, supa_url, supa_key = backend
     now = time.monotonic()
     with _shared_lock:
-        if now < _shared_next_attempt_at and (now - _shared_cache_at < _SHARED_CACHE_SECONDS or _shared_next_attempt_at > 0):
+        if now < _shared_next_attempt_at and (
+            now - _shared_cache_at < _SHARED_CACHE_SECONDS
+            or _shared_next_attempt_at > 0
+        ):
             return dict(_shared_cache)
     try:
         payload = (
-            read_runtime_config(shared_url) if shared_url
+            read_runtime_config(shared_url)
+            if shared_url
             else _fetch_shared_ai_payload(supa_url, supa_key)
         )
         assignments = payload.get("assignments")
@@ -145,11 +155,17 @@ def _shared_ai_seats(settings: Settings) -> dict[str, str]:
             if provider_rules is not None:
                 _shared_provider_rules_cache = provider_rules
             _shared_cache_at = time.monotonic()
-            refresh = _SHARED_CACHE_SECONDS if complete_snapshot else _SHARED_ERROR_RETRY_SECONDS
+            refresh = (
+                _SHARED_CACHE_SECONDS
+                if complete_snapshot
+                else _SHARED_ERROR_RETRY_SECONDS
+            )
             _shared_next_attempt_at = _shared_cache_at + refresh
             return dict(_shared_cache)
     except Exception as exc:  # noqa: BLE001 - keep last-good shared seats on transient failure
-        logger.warning("shared AI runtime config read failed; keeping last known seats: %s", exc)
+        logger.warning(
+            "shared AI runtime config read failed; keeping last known seats: %s", exc
+        )
         with _shared_lock:
             _shared_next_attempt_at = time.monotonic() + _SHARED_ERROR_RETRY_SECONDS
             return dict(_shared_cache)

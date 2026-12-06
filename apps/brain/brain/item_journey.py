@@ -29,8 +29,18 @@ class Stage:
 
 
 STAGES: tuple[Stage, ...] = (
-    Stage("idea", "Idea and concept", r"concept|idea|brainstorm|trend|pre-?selection", "Design"),
-    Stage("design", "Design and artwork", r"design|artwork|mock-?up|dieline|\m3d\M", "Licensing"),
+    Stage(
+        "idea",
+        "Idea and concept",
+        r"concept|idea|brainstorm|trend|pre-?selection",
+        "Design",
+    ),
+    Stage(
+        "design",
+        "Design and artwork",
+        r"design|artwork|mock-?up|dieline|\m3d\M",
+        "Licensing",
+    ),
     Stage(
         "licensor_concept",
         "Licensor concept approval",
@@ -58,8 +68,15 @@ STAGES: tuple[Stage, ...] = (
         r"purchase order|\mpo\M|sales order|order entry",
         "Production",
     ),
-    Stage("production", "Mass production at the factory", r"mass production|production|factory", "QC"),
-    Stage("qc", "Quality check and audit", r"\mqc\M|inspection|audit|quality", "Logistics"),
+    Stage(
+        "production",
+        "Mass production at the factory",
+        r"mass production|production|factory",
+        "QC",
+    ),
+    Stage(
+        "qc", "Quality check and audit", r"\mqc\M|inspection|audit|quality", "Logistics"
+    ),
     Stage(
         "handover",
         "Shipment and handover to the customer",
@@ -150,14 +167,20 @@ def build_journey(conn: Any | None = None) -> dict[str, Any]:
             "roles": top_roles,
             "source_ids": sources[:MAX_SOURCES_PER_STAGE],
             "source_count": len(sources),
-            "handoff": {"to_stage": next_name, "to_role": stage.hands_to, "basis": "usual order"},
+            "handoff": {
+                "to_stage": next_name,
+                "to_role": stage.hands_to,
+                "basis": "usual order",
+            },
             "designflow_source_id": dflow_source,
             "evidence": "found" if rows or dflow_source else "missing",
         }
         if item["evidence"] == "missing":
             gaps.append(f"No source describes the stage '{stage.name}'.")
         elif rows and not top_roles:
-            gaps.append(f"'{stage.name}': no source names which department or role does it.")
+            gaps.append(
+                f"'{stage.name}': no source names which department or role does it."
+            )
         stages.append(item)
     for item, nxt in zip(stages, stages[1:], strict=False):
         if item["evidence"] == "missing" or nxt["evidence"] == "missing":
@@ -198,7 +221,9 @@ def journey_items() -> tuple[list[str], list[dict[str, Any] | None]]:
     evidence: list[dict[str, Any] | None] = [None]
     for stage in journey["stages"]:
         if stage["evidence"] == "missing":
-            text = f"{stage['order']}. {stage['name']}: NO EVIDENCE in Oracle's sources."
+            text = (
+                f"{stage['order']}. {stage['name']}: NO EVIDENCE in Oracle's sources."
+            )
             lines.append(text)
             evidence.append(None)
             continue
@@ -207,7 +232,8 @@ def journey_items() -> tuple[list[str], list[dict[str, Any] | None]]:
         text = (
             f"{stage['order']}. {stage['name']} — done by: {roles}. "
             f"Then handed to {stage['handoff']['to_role']} for '{stage['handoff']['to_stage']}'. "
-            f"Seen in {stage['flow_count']} flows" + (f", e.g. {flows}" if flows else "")
+            f"Seen in {stage['flow_count']} flows"
+            + (f", e.g. {flows}" if flows else "")
         )
         if stage.get("designflow_source_id"):
             text += (
@@ -266,4 +292,6 @@ def add_designflow_citations(
         added.append(f"{stage_name} [{len(out)}]")
     if not added:
         return answer_md, citations
-    return answer_md.rstrip() + "\n\nDesignFlow PLM records: " + "; ".join(added) + ".", out
+    return answer_md.rstrip() + "\n\nDesignFlow PLM records: " + "; ".join(
+        added
+    ) + ".", out

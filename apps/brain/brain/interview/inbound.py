@@ -97,7 +97,9 @@ def classify_reply(question: str, reply: str) -> str:
                 error_cls=RuntimeError,
                 label="reply check",
             )
-            kind = str(((raw.get("answers") or {}).get("kind") or {}).get("choice") or "")
+            kind = str(
+                ((raw.get("answers") or {}).get("kind") or {}).get("choice") or ""
+            )
         except Exception:  # noqa: BLE001 - a failed check must hold, not answer
             logger.warning("reply check failed; holding the reply instead of answering")
             return "other"
@@ -174,7 +176,9 @@ def _judge_intent(text: str) -> str:
                 error_cls=RuntimeError,
                 label="interview intent check",
             )
-            kind = str(((raw.get("answers") or {}).get("kind") or {}).get("choice") or "")
+            kind = str(
+                ((raw.get("answers") or {}).get("kind") or {}).get("choice") or ""
+            )
         except Exception:  # noqa: BLE001 - never accept an unjudged message as a command
             logger.warning("intent check failed; not treating the message as a command")
             return "other"

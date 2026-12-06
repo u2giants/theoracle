@@ -109,7 +109,9 @@ def _division(value: str | None) -> str | None:
     return text or None
 
 
-def approver_for(conn: Any, function_id: str | None, division: str | None) -> str | None:
+def approver_for(
+    conn: Any, function_id: str | None, division: str | None
+) -> str | None:
     """The employee who may approve a question of this department/division.
 
     The division's own row wins; a question with no division, or a division
@@ -154,7 +156,9 @@ def _require_approver(conn: Any, key: str, user: User) -> None:
         )
     approver = approver_for(conn, row[0], row[1])
     if approver is None:
-        raise HTTPException(status_code=409, detail="no approver set for this department")
+        raise HTTPException(
+            status_code=409, detail="no approver set for this department"
+        )
     if approver != user.employee_id:
         raise HTTPException(
             status_code=403, detail="only this department's approver may do this"

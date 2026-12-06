@@ -148,7 +148,9 @@ def require_colab_worker(authorization: str = Header(default="")) -> None:
         raise HTTPException(status_code=503, detail="Colab leasing is disabled")
     expected = settings.brain_colab_worker_token
     if not expected:
-        raise HTTPException(status_code=503, detail="BRAIN_COLAB_WORKER_TOKEN is not set")
+        raise HTTPException(
+            status_code=503, detail="BRAIN_COLAB_WORKER_TOKEN is not set"
+        )
     if settings.brain_shared_token and hmac.compare_digest(
         expected.encode("utf-8"),
         settings.brain_shared_token.encode("utf-8"),
@@ -159,12 +161,15 @@ def require_colab_worker(authorization: str = Header(default="")) -> None:
         )
     scheme, _, token = authorization.partition(" ")
     if scheme.lower() != "bearer" or not token:
-        raise HTTPException(status_code=401, detail="missing or invalid Authorization bearer header")
+        raise HTTPException(
+            status_code=401, detail="missing or invalid Authorization bearer header"
+        )
     if settings.brain_shared_token and hmac.compare_digest(
         token.encode("utf-8"),
         settings.brain_shared_token.encode("utf-8"),
     ):
-        raise HTTPException(status_code=401, detail="BRAIN_SHARED_TOKEN is not valid for /colab/*")
+        raise HTTPException(
+            status_code=401, detail="BRAIN_SHARED_TOKEN is not valid for /colab/*"
+        )
     if not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
         raise HTTPException(status_code=401, detail="invalid Colab worker token")
-

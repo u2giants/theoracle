@@ -130,7 +130,9 @@ def build_bakeoff_attempts_from_colab(
     passage_index_by_chunk: dict[str, int] = {}
     for idx, row in enumerate(packet_rows, start=1):
         if row.get("packet_version") != PACKET_VERSION:
-            raise ColabPacketError(f"packet:{idx}: unsupported packet_version {row.get('packet_version')!r}")
+            raise ColabPacketError(
+                f"packet:{idx}: unsupported packet_version {row.get('packet_version')!r}"
+            )
         cid = str(row.get("chunk_id") or "")
         sid = str(row.get("source_id") or "")
         ph = str(row.get("prompt_hash") or "")
@@ -157,7 +159,9 @@ def build_bakeoff_attempts_from_colab(
         if cid not in packet_by_chunk:
             raise ColabPacketError(f"results:{idx}: unknown/foreign chunk_id {cid}")
         if str(row.get("prompt_hash") or "") != current_hash:
-            raise ColabPacketError(f"results:{idx}: prompt_hash mismatch for chunk {cid}")
+            raise ColabPacketError(
+                f"results:{idx}: prompt_hash mismatch for chunk {cid}"
+            )
         canonical_models.add(normalize_colab_model_tag(str(row.get("model_tag") or "")))
         result_by_chunk[cid] = row
 
@@ -167,16 +171,16 @@ def build_bakeoff_attempts_from_colab(
             f"results missing {len(missing_chunks)} packet chunk(s), e.g. {missing_chunks[0]}"
         )
     if len(canonical_models) > 1:
-        raise ColabPacketError(f"mixed model_tag values in single bakeoff file: {sorted(canonical_models)}")
+        raise ColabPacketError(
+            f"mixed model_tag values in single bakeoff file: {sorted(canonical_models)}"
+        )
     model_tag = next(iter(canonical_models), "colab-vllm/empty")
 
     resolved_windows: dict[str, WindowSpec] = {}
     if windows_by_chunk is not None:
         resolved_windows.update(windows_by_chunk)
     else:
-        needed_sources = list(
-            dict.fromkeys(str(r["source_id"]) for r in packet_rows)
-        )
+        needed_sources = list(dict.fromkeys(str(r["source_id"]) for r in packet_rows))
         for source_id in needed_sources:
             _done, eligible_by_id, _pending = load_source_windows(
                 source_id, current_hash, only_pending=False

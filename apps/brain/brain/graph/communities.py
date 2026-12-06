@@ -1129,10 +1129,21 @@ def _pick_quotes_from_rows(
         authority_tier = str(row[4]) if len(row) > 4 and row[4] else "standard"
         eff_date = row[5] if len(row) > 5 else None
         is_auth = 1 if authority_tier == "authoritative" else 0
-        date_str = eff_date.isoformat() if hasattr(eff_date, "isoformat") else str(eff_date or "")
+        date_str = (
+            eff_date.isoformat()
+            if hasattr(eff_date, "isoformat")
+            else str(eff_date or "")
+        )
         existing = deduped.get(quote)
         if existing is None:
-            deduped[quote] = (quote, title, source_id, source_role, authority_tier, eff_date)
+            deduped[quote] = (
+                quote,
+                title,
+                source_id,
+                source_role,
+                authority_tier,
+                eff_date,
+            )
         else:
             prev_auth = 1 if existing[4] == "authoritative" else 0
             prev_date = (
@@ -1143,9 +1154,18 @@ def _pick_quotes_from_rows(
             if (is_auth, date_str) > (prev_auth, prev_date) or (
                 (is_auth, date_str) == (prev_auth, prev_date) and title < existing[1]
             ):
-                deduped[quote] = (quote, title, source_id, source_role, authority_tier, eff_date)
+                deduped[quote] = (
+                    quote,
+                    title,
+                    source_id,
+                    source_role,
+                    authority_tier,
+                    eff_date,
+                )
 
-    def _sort_key(item: tuple[str, str, str, str, str, Any]) -> tuple[int, str, str, str]:
+    def _sort_key(
+        item: tuple[str, str, str, str, str, Any],
+    ) -> tuple[int, str, str, str]:
         _q, t, _s, _role, tier, eff = item
         is_auth = 1 if tier == "authoritative" else 0
         date_str = eff.isoformat() if hasattr(eff, "isoformat") else str(eff or "")
@@ -1211,7 +1231,14 @@ def _quote_rows_bulk(
     ).fetchall()
     for eid, quote, title, source_id, source_role, authority_tier, eff_date in rows:
         out.setdefault(str(eid), []).append(
-            (str(quote), str(title), str(source_id), str(source_role), str(authority_tier), eff_date)
+            (
+                str(quote),
+                str(title),
+                str(source_id),
+                str(source_role),
+                str(authority_tier),
+                eff_date,
+            )
         )
     return out
 
@@ -1472,7 +1499,9 @@ def _render_report_block(
         lines.append(str(row.get("summary") or ""))
         deduped: dict[tuple[str, str], list[str]] = {}
         repeat_counts: dict[tuple[str, str], int] = {}
-        for finding in _select_findings(row.get("findings") or [], max_findings_per_row):
+        for finding in _select_findings(
+            row.get("findings") or [], max_findings_per_row
+        ):
             kind = str(finding.get("kind") or "")
             text = " ".join(str(finding.get("text") or "").split())
             key = (kind, text.lower())
@@ -1483,7 +1512,9 @@ def _render_report_block(
                 if alias and alias not in aliases:
                     aliases.append(alias)
         seen_display: set[tuple[str, str]] = set()
-        for finding in _select_findings(row.get("findings") or [], max_findings_per_row):
+        for finding in _select_findings(
+            row.get("findings") or [], max_findings_per_row
+        ):
             kind = str(finding.get("kind") or "")
             raw_text = " ".join(str(finding.get("text") or "").split())
             key = (kind, raw_text.lower())
@@ -1543,7 +1574,9 @@ def _context_reports(
         uuid_to_alias, alias_to_uuid = _build_source_aliases(unique_sources)
         if alias_map is not None:
             alias_map.update(alias_to_uuid)
-        reports_heading = "REPORTS (cite source aliases such as s1234abcd in source_ids):"
+        reports_heading = (
+            "REPORTS (cite source aliases such as s1234abcd in source_ids):"
+        )
     else:
         uuid_to_alias = {sid: sid for sid in unique_sources}
         reports_heading = "REPORTS:"
@@ -1864,7 +1897,9 @@ def _fold_person_key(name: str) -> str:
             break
         text = stripped
     folded = "".join(
-        ch for ch in unicodedata.normalize("NFKD", text) if not unicodedata.combining(ch)
+        ch
+        for ch in unicodedata.normalize("NFKD", text)
+        if not unicodedata.combining(ch)
     )
     return " ".join(folded.split()).casefold()
 
@@ -1926,7 +1961,9 @@ def _area_people(conn: psycopg.Connection, entity_ids: list[str]) -> list[str]:
     return sorted(set(mapping.values()))[:MAX_PEOPLE_IN_CHECK]
 
 
-def _area_people_bulk(conn: psycopg.Connection, entity_ids: list[str]) -> dict[str, str]:
+def _area_people_bulk(
+    conn: psycopg.Connection, entity_ids: list[str]
+) -> dict[str, str]:
     """Map Person entity id -> canonical employee name for a batch (#589)."""
     if not entity_ids:
         return {}
@@ -1982,9 +2019,7 @@ def _vet_question_groups(
 
     passages_by_q: dict[str, str] = {}
     for question, vector in zip(unique_questions, vectors, strict=True):
-        passages = "\n".join(
-            f"  - {text}" for text in _closest_passages(conn, vector)
-        )
+        passages = "\n".join(f"  - {text}" for text in _closest_passages(conn, vector))
         passages_by_q[question] = passages or "  (no passages)"
 
     dept_list = _departments(conn) if departments is None else departments
@@ -2004,9 +2039,7 @@ def _vet_question_groups(
 
     tasks: list[tuple[tuple[str, ...], list[tuple[int, str]], str]] = []
     for people_key, items in by_people.items():
-        template = raw_template.replace(
-            "{{people}}", "\n".join(people_key) or "(none)"
-        )
+        template = raw_template.replace("{{people}}", "\n".join(people_key) or "(none)")
         for start in range(0, len(items), CHECK_BATCH):
             batch_items = items[start : start + CHECK_BATCH]
             blocks = [

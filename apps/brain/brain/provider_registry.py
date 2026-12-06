@@ -173,7 +173,11 @@ def endpoint_tags(model: str) -> list[str]:
             _ENDPOINT_CACHE[key] = (time.monotonic(), tags)
         return list(tags)
     except Exception as exc:  # noqa: BLE001 - this must never break a business call
-        logger.debug("OpenRouter endpoint tags unavailable for model %s: %s", key, type(exc).__name__)
+        logger.debug(
+            "OpenRouter endpoint tags unavailable for model %s: %s",
+            key,
+            type(exc).__name__,
+        )
         with _ENDPOINT_LOCK:
             tags = _ENDPOINT_CACHE.get(key, (0.0, []))[1]
             _ENDPOINT_CACHE[key] = (time.monotonic(), tags)
@@ -189,7 +193,10 @@ def _apply_tips(payload: dict[str, Any], tips: dict[str, Any]) -> dict[str, Any]
             out["max_tokens"] = cap
     if tips.get("no_strict_schema") is True:
         response_format = out.get("response_format")
-        if isinstance(response_format, dict) and response_format.get("type") == "json_schema":
+        if (
+            isinstance(response_format, dict)
+            and response_format.get("type") == "json_schema"
+        ):
             schema = response_format.get("json_schema")
             if isinstance(schema, dict) and schema.get("strict") is True:
                 schema_copy = dict(schema)
@@ -214,13 +221,17 @@ def apply_to_payload(
         model = str(payload.get("model") or "")
         rules = shared_provider_rules(get_settings())
         if rules is None:
-            raise ProviderRegistryUnavailable("OpenRouter provider rules are temporarily unavailable")
+            raise ProviderRegistryUnavailable(
+                "OpenRouter provider rules are temporarily unavailable"
+            )
         if not rules:
             return payload
         provider, tips = resolve_directive(
             model,
             task_scopes,
-            payload.get("provider") if isinstance(payload.get("provider"), dict) else None,
+            payload.get("provider")
+            if isinstance(payload.get("provider"), dict)
+            else None,
             rules,
             endpoint_tags(model),
         )
@@ -250,8 +261,12 @@ def _send_observation(
     if settings.shared_ai_database_url:
         try:
             append_provider_observation(
-                settings.shared_ai_database_url, model[:200], provider_slug[:200],
-                task_scope[:100], outcome, detail[:500] if detail else None,
+                settings.shared_ai_database_url,
+                model[:200],
+                provider_slug[:200],
+                task_scope[:100],
+                outcome,
+                detail[:500] if detail else None,
             )
         except Exception as exc:  # noqa: BLE001 - observation failures are non-blocking
             with _OBSERVATION_WARNING_LOCK:
@@ -259,7 +274,9 @@ def _send_observation(
                 if now < _observation_next_warning:
                     return
                 _observation_next_warning = now + _OBSERVATION_WARNING_INTERVAL
-            logger.warning("Shared OpenRouter provider observation failed: %s", type(exc).__name__)
+            logger.warning(
+                "Shared OpenRouter provider observation failed: %s", type(exc).__name__
+            )
         return
     url = (settings.supabase_url or "").strip()
     key = (settings.supabase_service_role_key or "").strip()
@@ -303,10 +320,21 @@ def report_observation(
     """Report sanitized outcomes asynchronously; inference never waits for it."""
     if not _valid_slug(provider_slug):
         provider_slug = "unknown"
-    allowed_outcomes = {"ok", "schema_invalid", "no_image_support", "http_error", "timeout", "other"}
+    allowed_outcomes = {
+        "ok",
+        "schema_invalid",
+        "no_image_support",
+        "http_error",
+        "timeout",
+        "other",
+    }
     if outcome not in allowed_outcomes:
         outcome = "other"
-    safe_detail = detail if detail in {None, "timeout", "http_error", "invalid_json", "empty"} else "other"
+    safe_detail = (
+        detail
+        if detail in {None, "timeout", "http_error", "invalid_json", "empty"}
+        else "other"
+    )
     try:
         settings = get_settings()
     except Exception:  # noqa: BLE001 - this is a best-effort side channel

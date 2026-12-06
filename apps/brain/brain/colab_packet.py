@@ -100,7 +100,9 @@ class PacketImportSummary:
     relation_count: int
     new_mention_count: int
     truncation_count: int
-    drops: dict[str, int] = field(default_factory=lambda: dict.fromkeys(DROP_REASONS, 0))
+    drops: dict[str, int] = field(
+        default_factory=lambda: dict.fromkeys(DROP_REASONS, 0)
+    )
     completed_sources: list[str] = field(default_factory=list)
     items: list[ValidatedChunkItem] = field(default_factory=list)
 
@@ -279,7 +281,9 @@ def export_relations_packet(
         "relations_schema": export_relations_schema(),
     }
     mpath = manifest_path_for(out)
-    mpath.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    mpath.write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
     return manifest
 
 
@@ -296,7 +300,9 @@ def _parse_jsonl_strict(path: Path, label: str) -> list[dict[str, Any]]:
         try:
             obj = json.loads(raw_line)
         except json.JSONDecodeError as exc:
-            raise ColabPacketError(f"{label}:{lineno}: invalid or truncated JSON: {exc}") from exc
+            raise ColabPacketError(
+                f"{label}:{lineno}: invalid or truncated JSON: {exc}"
+            ) from exc
         if not isinstance(obj, dict):
             raise ColabPacketError(f"{label}:{lineno}: expected JSON object")
         items.append(obj)
@@ -498,7 +504,9 @@ def persist_validated_items(
                 new_mentions=item.new_mentions,
             )
             with_retries(
-                lambda cr=chunk_result, cid=item.chunk_id: _embed_new_mentions(cr, counters),
+                lambda cr=chunk_result, cid=item.chunk_id: _embed_new_mentions(
+                    cr, counters
+                ),
                 f"embedding new mentions of chunk {item.chunk_id}",
             )
             prepared.append((item, chunk_result))
@@ -595,7 +603,9 @@ def import_relations_results(
     packet_by_chunk: dict[str, dict[str, Any]] = {}
     for idx, row in enumerate(packet_rows, start=1):
         if row.get("packet_version") != PACKET_VERSION:
-            raise ColabPacketError(f"packet:{idx}: unsupported packet_version {row.get('packet_version')!r}")
+            raise ColabPacketError(
+                f"packet:{idx}: unsupported packet_version {row.get('packet_version')!r}"
+            )
         cid = str(row.get("chunk_id") or "")
         sid = str(row.get("source_id") or "")
         ph = str(row.get("prompt_hash") or "")
@@ -619,11 +629,15 @@ def import_relations_results(
         if cid not in packet_by_chunk:
             raise ColabPacketError(f"results:{idx}: unknown/foreign chunk_id {cid}")
         if str(row.get("prompt_hash") or "") != current_hash:
-            raise ColabPacketError(f"results:{idx}: prompt_hash mismatch for chunk {cid}")
+            raise ColabPacketError(
+                f"results:{idx}: prompt_hash mismatch for chunk {cid}"
+            )
         model_full = normalize_colab_model_tag(str(row.get("model_tag") or ""))
         raw_content = row.get("raw_content")
         if not isinstance(raw_content, str) or not raw_content.strip():
-            raise ColabPacketError(f"results:{idx}: missing raw_content for chunk {cid}")
+            raise ColabPacketError(
+                f"results:{idx}: missing raw_content for chunk {cid}"
+            )
         finish_reason = (
             str(row["finish_reason"]) if row.get("finish_reason") is not None else None
         )
@@ -632,7 +646,9 @@ def import_relations_results(
 
     # Load authoritative windows per source from DB only after all file/manifest checks pass.
     needed_sources = list(
-        dict.fromkeys(str(packet_by_chunk[cid]["source_id"]) for cid, *_ in parsed_results)
+        dict.fromkeys(
+            str(packet_by_chunk[cid]["source_id"]) for cid, *_ in parsed_results
+        )
     )
     windows_by_chunk: dict[str, WindowSpec] = {}
     for source_id in needed_sources:
@@ -641,11 +657,18 @@ def import_relations_results(
         )
         windows_by_chunk.update(eligible_by_id)
 
-    summary = PacketImportSummary(chunk_count=len(parsed_results), relation_count=0, new_mention_count=0, truncation_count=0)
+    summary = PacketImportSummary(
+        chunk_count=len(parsed_results),
+        relation_count=0,
+        new_mention_count=0,
+        truncation_count=0,
+    )
     for cid, raw_content, finish_reason, model_full in parsed_results:
         spec = windows_by_chunk.get(cid)
         if spec is None:
-            raise ColabPacketError(f"chunk {cid} is no longer an eligible window in cmap")
+            raise ColabPacketError(
+                f"chunk {cid} is no longer an eligible window in cmap"
+            )
         item = validate_chunk_submission(
             spec,
             raw_content=raw_content,
@@ -673,7 +696,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m brain.colab_packet")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    exp = sub.add_parser("export", help="Export pending relations prompts to JSONL + manifest.")
+    exp = sub.add_parser(
+        "export", help="Export pending relations prompts to JSONL + manifest."
+    )
     exp.add_argument("--output", type=Path, required=True)
     exp.add_argument("--max-tokens", type=int, default=DEFAULT_PACKET_MAX_TOKENS)
     exp.add_argument("source_ids", nargs="+")
@@ -710,7 +735,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if ns.command == "schema":
             ns.output.parent.mkdir(parents=True, exist_ok=True)
             ns.output.write_text(
-                json.dumps(export_relations_schema(), indent=2, ensure_ascii=False) + "\n",
+                json.dumps(export_relations_schema(), indent=2, ensure_ascii=False)
+                + "\n",
                 encoding="utf-8",
             )
             return 0

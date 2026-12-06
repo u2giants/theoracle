@@ -104,14 +104,19 @@ def require_mcp_token(authorization: str = Header(default="")) -> None:
     shared = settings.brain_shared_token
     if shared and hmac.compare_digest(expected.encode("utf-8"), shared.encode("utf-8")):
         raise HTTPException(
-            status_code=503, detail="ORACLE_MCP_TOKEN must be distinct from BRAIN_SHARED_TOKEN"
+            status_code=503,
+            detail="ORACLE_MCP_TOKEN must be distinct from BRAIN_SHARED_TOKEN",
         )
     scheme, _, token = authorization.partition(" ")
     token = token.strip()
     if scheme.lower() != "bearer" or not token:
-        raise HTTPException(status_code=401, detail="missing or invalid Authorization bearer header")
+        raise HTTPException(
+            status_code=401, detail="missing or invalid Authorization bearer header"
+        )
     if shared and hmac.compare_digest(token.encode("utf-8"), shared.encode("utf-8")):
-        raise HTTPException(status_code=401, detail="BRAIN_SHARED_TOKEN is not valid for /mcp")
+        raise HTTPException(
+            status_code=401, detail="BRAIN_SHARED_TOKEN is not valid for /mcp"
+        )
     if not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
         raise HTTPException(status_code=401, detail="invalid MCP token")
 
@@ -127,7 +132,8 @@ def usage_today() -> dict[str, Any]:
     """Today's (UTC) MCP call count and estimated spend."""
     with get_pool().connection() as conn:
         row = conn.execute(
-            "SELECT calls, estimated_usd FROM cmap.mcp_usage WHERE day = %s", (_today(),)
+            "SELECT calls, estimated_usd FROM cmap.mcp_usage WHERE day = %s",
+            (_today(),),
         ).fetchone()
     calls, usd = (int(row[0]), float(row[1])) if row else (0, 0.0)
     return {"day": _today().isoformat(), "calls": calls, "estimated_usd": round(usd, 4)}
@@ -149,7 +155,9 @@ def ceiling_reached() -> str | None:
     settings = get_settings()
     used = usage_today()
     if used["calls"] >= settings.oracle_mcp_max_calls_per_day:
-        return f"daily MCP call ceiling ({settings.oracle_mcp_max_calls_per_day}) reached"
+        return (
+            f"daily MCP call ceiling ({settings.oracle_mcp_max_calls_per_day}) reached"
+        )
     if used["estimated_usd"] >= settings.oracle_mcp_max_usd_per_day:
         return f"daily MCP spend ceiling (${settings.oracle_mcp_max_usd_per_day:.2f}) reached"
     return None
@@ -157,7 +165,11 @@ def ceiling_reached() -> str | None:
 
 # ---------------------------------------------------------------- the five tools
 
-_EMPTY_SCHEMA: dict[str, Any] = {"type": "object", "properties": {}, "additionalProperties": False}
+_EMPTY_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": False,
+}
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -225,7 +237,11 @@ class RpcError(Exception):
 
 
 def _summary(cap: Capability) -> dict[str, Any]:
-    return {"name": cap.name, "summary": cap.description.split(". ")[0], "answer_generating": cap.costly}
+    return {
+        "name": cap.name,
+        "summary": cap.description.split(". ")[0],
+        "answer_generating": cap.costly,
+    }
 
 
 def _tool_health(_args: dict[str, Any]) -> dict[str, Any]:
@@ -243,7 +259,11 @@ def _tool_health(_args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _tool_list(_args: dict[str, Any]) -> dict[str, Any]:
-    return {"capabilities": [_summary(c) for c in sorted(CAPABILITIES.values(), key=lambda c: c.name)]}
+    return {
+        "capabilities": [
+            _summary(c) for c in sorted(CAPABILITIES.values(), key=lambda c: c.name)
+        ]
+    }
 
 
 def _tool_search(args: dict[str, Any]) -> dict[str, Any]:
@@ -257,7 +277,9 @@ def _tool_search(args: dict[str, Any]) -> dict[str, Any]:
     words = [w for w in query.replace("_", " ").split() if w]
     scored = []
     for cap in CAPABILITIES.values():
-        hay = " ".join((cap.name.replace("_", " "), cap.description, " ".join(cap.keywords))).lower()
+        hay = " ".join(
+            (cap.name.replace("_", " "), cap.description, " ".join(cap.keywords))
+        ).lower()
         score = sum(hay.count(w) for w in words) + (5 if query in cap.name else 0)
         if score:
             scored.append((score, cap.name))
@@ -291,7 +313,10 @@ def _tool_invoke(args: dict[str, Any]) -> dict[str, Any]:
     if cap.costly:
         reason = ceiling_reached()
         if reason:
-            raise RpcError(CEILING_HIT, f"{reason}; answer tools resume at 00:00 UTC. Lookups still work.")
+            raise RpcError(
+                CEILING_HIT,
+                f"{reason}; answer tools resume at 00:00 UTC. Lookups still work.",
+            )
     try:
         result = cap.handler(cap_args)
     except CapabilityError as exc:
@@ -351,10 +376,18 @@ def _dispatch(message: Any) -> dict[str, Any] | None:
     msg_id = message.get("id")
     if not isinstance(method, str):
         # A response from the client (e.g. to a ping) needs no answer.
-        return None if is_notification else _error(msg_id, INVALID_REQUEST, "method is required")
+        return (
+            None
+            if is_notification
+            else _error(msg_id, INVALID_REQUEST, "method is required")
+        )
     params = message.get("params") or {}
     if not isinstance(params, dict):
-        return None if is_notification else _error(msg_id, INVALID_PARAMS, "params must be an object")
+        return (
+            None
+            if is_notification
+            else _error(msg_id, INVALID_PARAMS, "params must be an object")
+        )
     if is_notification:
         return None
     try:
@@ -389,7 +422,9 @@ async def post_mcp(request: Request) -> Response:
         return JSONResponse(_error(None, PARSE_ERROR, "parse error"), status_code=400)
     if isinstance(body, list):
         if not body:
-            return JSONResponse(_error(None, INVALID_REQUEST, "empty batch"), status_code=400)
+            return JSONResponse(
+                _error(None, INVALID_REQUEST, "empty batch"), status_code=400
+            )
         replies = [r for r in (_dispatch(m) for m in body[:50]) if r is not None]
         return JSONResponse(replies) if replies else Response(status_code=202)
     reply = _dispatch(body)

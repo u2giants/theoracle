@@ -105,7 +105,9 @@ def decide(
         "previous_mean": previous_mean,
         "drop": drop,
         "recall": recall,
-        "department_scores": dict(departments) if isinstance(departments, Mapping) else None,
+        "department_scores": dict(departments)
+        if isinstance(departments, Mapping)
+        else None,
     }
     stopped = _models(latest).get("stopped_reason")
     if stopped:

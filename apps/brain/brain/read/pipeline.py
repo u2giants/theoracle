@@ -174,9 +174,7 @@ def handle_read_source(job: dict[str, Any]) -> None:
                 (source_id,),
             ).fetchone()
         is_message_source = bool(origin_row is not None and origin_row[0])
-        ingest_tier = (
-            str(origin_row[1] or "full") if origin_row is not None else "full"
-        )
+        ingest_tier = str(origin_row[1] or "full") if origin_row is not None else "full"
         if is_message_source and kind == KIND_TRANSCRIPT:
             # Message threads are packed into full passages (intake plan 1.6).
             chunks = read_message_thread(_decode_text(data))
@@ -207,7 +205,9 @@ def handle_read_source(job: dict[str, Any]) -> None:
                     conn.commit()
             except Exception as exc:  # noqa: BLE001 - marking must never block a read
                 logger.warning(
-                    "supersession similarity detection failed for %s: %s", source_id, exc
+                    "supersession similarity detection failed for %s: %s",
+                    source_id,
+                    exc,
                 )
         if ingest_tier == "rag_only":
             # Routine searchable threads skip entity/relation extraction (#607 phase 1),

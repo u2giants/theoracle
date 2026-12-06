@@ -191,16 +191,16 @@ def save_constitution(conn: Any, body_md: str, updated_by: str) -> dict[str, Any
 
 
 def _fold(text: str) -> str:
-    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", text or "").casefold()).strip()
+    return re.sub(
+        r"\s+", " ", unicodedata.normalize("NFKC", text or "").casefold()
+    ).strip()
 
 
 def canonical_terms(conn: Any) -> list[dict[str, Any]]:
     """Canonical terms with at least one live (non-retracted) evidence source,
     or none recorded (admin-written). Cached per graph version."""
     version = current_graph_version(conn)
-    retracted = conn.execute(
-        "SELECT max(retracted_at) FROM cmap.source"
-    ).fetchone()[0]
+    retracted = conn.execute("SELECT max(retracted_at) FROM cmap.source").fetchone()[0]
     key = f"{version}:{retracted}"
     with _cache_lock:
         if _cache.get("terms_key") == key:

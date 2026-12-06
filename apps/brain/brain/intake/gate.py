@@ -230,7 +230,9 @@ def parse_gate_response(text: str) -> dict[str, Any]:
     try:
         data = json.loads(raw)
     except ValueError as exc:
-        raise IntakeGateError(f"gate response is not valid JSON: {raw[:200]!r}") from exc
+        raise IntakeGateError(
+            f"gate response is not valid JSON: {raw[:200]!r}"
+        ) from exc
     if not isinstance(data, dict):
         raise IntakeGateError("gate response is not a JSON object")
     category = str(data.get("category") or "").strip()
@@ -527,9 +529,7 @@ def gate_pending_threads(
     prepared: list[tuple[str, dict[str, Any], dict[str, Any], list[str], str]] = []
     for idx, cand in enumerate(candidates):
         cid = f"t{idx}"
-        header = thread_metadata_header(
-            cand["origin"], cand["title"], cand["items"]
-        )
+        header = thread_metadata_header(cand["origin"], cand["title"], cand["items"])
         sliced = gate_slices([str(it["body_text"]) for it in cand["items"]])
         prompt = "" if use_decisions else build_gate_prompt(header, sliced)
         prepared.append((cid, cand, header, sliced, prompt))
@@ -588,7 +588,10 @@ def gate_pending_threads(
                         parsed_by_cid[cid] = res.payload
                     else:
                         logger.warning(
-                            "intake_gate batch item %s %s: %s", cid, res.status, res.error
+                            "intake_gate batch item %s %s: %s",
+                            cid,
+                            res.status,
+                            res.error,
                         )
             except BatchError as exc:
                 logger.warning(
@@ -601,7 +604,9 @@ def gate_pending_threads(
                 max_workers=min(SYNC_GATE_WORKERS, len(missing))
             ) as pool:
                 futs = {
-                    pool.submit(_gate_sync_one, cid, prompt, effective_model, settings): cid
+                    pool.submit(
+                        _gate_sync_one, cid, prompt, effective_model, settings
+                    ): cid
                     for cid, _cand, _hdr, _sliced, prompt in missing
                 }
                 for fut in as_completed(futs):
@@ -626,9 +631,7 @@ def gate_pending_threads(
                 "has_operational_problem_or_decision"
             ],
             "is_automated_or_bulk_template": parsed["is_automated_or_bulk_template"],
-            "employee_substantively_engaged": parsed[
-                "employee_substantively_engaged"
-            ],
+            "employee_substantively_engaged": parsed["employee_substantively_engaged"],
             "sender_mix": header["sender_mix"],
             "portal_template_domain": header["portal_template_domain"],
         }
@@ -752,7 +755,9 @@ def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--probe", type=int, default=200)
     ap.add_argument("--max-calls", type=int, default=0)
-    ap.add_argument("--run", action="store_true", help="run Tier 1 LLM gate on pending threads")
+    ap.add_argument(
+        "--run", action="store_true", help="run Tier 1 LLM gate on pending threads"
+    )
     ap.add_argument("--origin", choices=["clickup", "teams_chat", "email"])
     ap.add_argument("--limit", type=int)
     ap.add_argument("--recheck", action="store_true")
@@ -784,7 +789,9 @@ def main(argv: list[str] | None = None) -> None:
     questions = classify_questions()
 
     def classify(text: str) -> tuple[str | None, dict[str, float]]:
-        ans = (post_decision(text, questions, settings=settings).get("answers") or {}).get("passage_kind") or {}
+        ans = (
+            post_decision(text, questions, settings=settings).get("answers") or {}
+        ).get("passage_kind") or {}
         probs = ans.get("probabilities") or {}
         return ans.get("choice"), {str(k): float(v) for k, v in probs.items()}
 

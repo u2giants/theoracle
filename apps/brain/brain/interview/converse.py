@@ -184,7 +184,9 @@ def _call(
     return parse_model_json(message_content(body), ())
 
 
-def find_person(conn: Any, query: str, exclude: str | None = None) -> list[dict[str, Any]]:
+def find_person(
+    conn: Any, query: str, exclude: str | None = None
+) -> list[dict[str, Any]]:
     """Staff directory lookup: active employees whose name matches ``query``.
 
     Matches the whole query or any single word of it against any word of the
@@ -362,9 +364,7 @@ def compose_next(
                 *(p["name"] for p in people.values()),
             ]
         )
-        checked = _check(
-            out, queue, allowed_names, followups_used, people, can_refer
-        )
+        checked = _check(out, queue, allowed_names, followups_used, people, can_refer)
         if checked is not None:
             checked["path"] = "model" if attempt == 0 else "model_retry"
             return checked
@@ -765,9 +765,7 @@ _REFERABLE_WHERE = (
 )
 
 
-def _referable_question(
-    conn: Any, question_id: str | None, employee_id: str
-) -> bool:
+def _referable_question(conn: Any, question_id: str | None, employee_id: str) -> bool:
     """True when ``question_id`` is still in flight for ``employee_id``."""
     if conn is None or not question_id:
         return False
@@ -826,7 +824,11 @@ def _refer(
         "referred_question": question_id,
     }
     lang = conv["lang"] or "en"
-    queue = [q for q in _queue(conn, conv["employee_id"], lang, settings) if q[0] != question_id]
+    queue = [
+        q
+        for q in _queue(conn, conv["employee_id"], lang, settings)
+        if q[0] != question_id
+    ]
     if queue:
         qid, _, loc = queue[0]
         text = f"{nxt['text']} {s.next_question.format(question=loc)}"

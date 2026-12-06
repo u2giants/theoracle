@@ -383,7 +383,9 @@ def is_bulk_marketing(item: dict[str, Any]) -> bool:
             return True
         if hname == "precedence" and hval in {"bulk", "list", "junk"}:
             return True
-        if hname == "auto-submitted" and hval.startswith(("auto-generated", "auto-replied")):
+        if hname == "auto-submitted" and hval.startswith(
+            ("auto-generated", "auto-replied")
+        ):
             return True
     text = item.get("body_text") or ""
     is_email = (

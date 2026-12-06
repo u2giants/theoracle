@@ -573,9 +573,7 @@ class MergeConflict:
     summary: str
 
 
-def _first_evidence(
-    step: Any, valid_relations: set[str] | None = None
-) -> str | None:
+def _first_evidence(step: Any, valid_relations: set[str] | None = None) -> str | None:
     """First relation id (skipping mention-only ids when ``valid_relations`` is known)."""
     ids = getattr(step, "evidence_ids", None)
     if ids is None:

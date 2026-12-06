@@ -242,7 +242,9 @@ def create_correction_note(
                 (str(body.function_id),),
             ).fetchone()
             if fn_row is None:
-                raise HTTPException(status_code=400, detail="unknown department/function")
+                raise HTTPException(
+                    status_code=400, detail="unknown department/function"
+                )
         display_name = _employee_display_name(conn, user.employee_id)
         inserted = conn.execute(
             "INSERT INTO cmap.correction_note "
@@ -304,7 +306,9 @@ def apply_correction_note(
         if note["status"] == "applied" and note["source_id"]:
             return {"note": note, "source_id": note["source_id"]}
         if note["status"] == "dismissed":
-            raise HTTPException(status_code=409, detail="dismissed correction cannot be applied")
+            raise HTTPException(
+                status_code=409, detail="dismissed correction cannot be applied"
+            )
 
         function_id = note["function_id"]
         department_hint = None
@@ -369,7 +373,9 @@ def dismiss_correction_note(
         if note["status"] == "dismissed":
             return {"note": note}
         if note["status"] != "open":
-            raise HTTPException(status_code=409, detail="only open corrections can be dismissed")
+            raise HTTPException(
+                status_code=409, detail="only open corrections can be dismissed"
+            )
         conn.execute(
             "UPDATE cmap.correction_note "
             "SET status = 'dismissed', reviewed_by = %s::uuid, "

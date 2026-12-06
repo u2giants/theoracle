@@ -375,12 +375,18 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
             evidence = [str(candidate["finding"].get("text") or "")]
             evidence.extend(item["quote"] for item in quotes)
             try:
-                prompt = template.replace(
-                    "{{framing}}",
-                    framing_block(str(candidate["finding"].get("text") or "")),
-                ).replace(
-                    "{{context}}", _context(candidate, quotes, titles, frontier)
-                ).replace("{{existing_problems}}", _existing_block(existing_problems))
+                prompt = (
+                    template.replace(
+                        "{{framing}}",
+                        framing_block(str(candidate["finding"].get("text") or "")),
+                    )
+                    .replace(
+                        "{{context}}", _context(candidate, quotes, titles, frontier)
+                    )
+                    .replace(
+                        "{{existing_problems}}", _existing_block(existing_problems)
+                    )
+                )
                 result = frontier.ask(prompt)
             except FrontierCapReached:
                 stats["capped"] = True
