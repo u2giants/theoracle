@@ -253,3 +253,33 @@ def test_project_load_edges_and_select_chunks_authority(db: Any) -> None:
     assert chunks[0]["authority_tier"] == "authoritative"
     assert chunks[0]["source_role"] == "ideal_policy"
     assert chunks[0]["text"] == "Ideal workflow text"
+
+
+def test_assemble_context_quote_cap_preserves_passages() -> None:
+    quotes = [f'{{"chunk_id":"q{i}","quote":"{"word " * 35}"}}' for i in range(25)]
+    passages = ["[REFERENCE] ClickUp Doc page step: QC signoff required before shipment."]
+    rendered, total, kept = _assemble_context(
+        [
+            ("function_reports", [], "\n".join),
+            ("company", [], "\n".join),
+            ("flow", [], "\n".join),
+            ("decisions", [], "\n".join),
+            ("graph", [], "\n".join),
+            ("quotes", quotes, lambda items: "[" + ",".join(items) + "]"),
+            ("passages", passages, "\n\n".join),
+        ],
+        ceiling=400,
+        group_cap=({"function_reports", "company", "flow", "decisions", "graph"}, 260),
+        tier_caps={"quotes": 100},
+    )
+    assert total <= 400
+    assert len(kept[5]) < len(quotes)
+    assert kept[6] == [0]
+    assert "QC signoff required before shipment." in rendered["passages"]
+
+
+def test_configure_hnsw_scan_is_safe(db: Any) -> None:
+    from brain.answer.answer import _configure_hnsw_scan
+
+    _configure_hnsw_scan(db)
+

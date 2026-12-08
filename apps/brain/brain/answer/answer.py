@@ -1265,6 +1265,7 @@ def drop_retracted_refs(
     emp = employee_id if employee_id is not None else _EMPLOYEE_ID.get()
     vis_sql, vis_params = source_visible_sql("s", emp)
     with get_pool().connection() as conn:
+        _configure_hnsw_scan(conn)
         rows = conn.execute(
             f"SELECT s.id::text FROM cmap.source s WHERE s.id::text = ANY(%s) "
             f"AND {vis_sql}",
@@ -1289,7 +1290,18 @@ OPERATIONAL_CAP = 5
 THREAD_ORIGINS = frozenset({"clickup", "teams_chat", "email"})
 EXPAND_TOP_HITS = 5
 EVIDENCE_RESERVE_SHARE = 0.35
+QUOTE_RESERVE_SHARE = 0.25
 NEIGHBOR_SHARE_OF_RESERVE = 0.25
+
+
+def _configure_hnsw_scan(conn: Any) -> None:
+    """Enable pgvector HNSW iterative scan for filtered top-k recall (no-op if unsupported)."""
+    try:
+        with conn.transaction():
+            conn.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
+            conn.execute("SET LOCAL hnsw.ef_search = 100")
+    except PostgresError:
+        pass
 
 _CHUNK_COLUMNS = (
     "SELECT c.id::text, c.source_id::text, s.title, c.locator, c.text, "
@@ -1527,6 +1539,7 @@ def _select_chunks(
         )
     )
     with get_pool().connection() as conn:
+        _configure_hnsw_scan(conn)
         for sql, params in queries:
             for row in conn.execute(sql, params).fetchall():
                 item = _chunk_row(row)
@@ -1603,6 +1616,7 @@ def _select_operational(
     columns = _CHUNK_COLUMNS.format(superseded=superseded_sql)
     vec = vector_literal(vector)
     with get_pool().connection() as conn:
+        _configure_hnsw_scan(conn)
         rows = conn.execute(
             columns
             + "WHERE c.embedding IS NOT NULL"
@@ -2067,6 +2081,7 @@ def _assemble_context(
     *,
     group_cap: tuple[set[str], int] | None = None,
     item_cap: tuple[str, set[int], int] | None = None,
+    tier_caps: dict[str, int] | None = None,
 ) -> tuple[dict[str, str], int, list[list[int]]]:
     """Fill each tier's items in priority order under a hard token ceiling.
 
@@ -2075,6 +2090,8 @@ def _assemble_context(
     can). Optional ``group_cap`` limits a set of tiers (e.g. summaries + graph)
     to a share of ``ceiling`` so verbatim quotes and passages are never starved.
     Optional ``item_cap`` limits how many indexed items from a tier may fit.
+    Optional ``tier_caps`` limits total tokens spent by a named tier so one
+    evidence tier (e.g. ``quotes``) cannot starve ``passages``.
     The rendered total is re-measured exactly and, on the worst case,
     the lowest-priority items are dropped until the ceiling holds. Never
     exceeds. Returns the rendered text per tier, its exact token count and
@@ -2087,6 +2104,8 @@ def _assemble_context(
     capped_tier, capped_indices, item_limit = item_cap or ("", set(), 0)
     for (name, items, _render), bucket in zip(tiers, kept, strict=True):
         is_capped = group_cap is not None and name in cap_names
+        tier_limit = (tier_caps or {}).get(name)
+        tier_used = 0
         capped_count = 0
         for index, item in enumerate(items):
             cost = _tokens(item) + 3
@@ -2094,12 +2113,15 @@ def _assemble_context(
                 continue
             if is_capped and group_used + cost > cap_limit:
                 continue
+            if tier_limit is not None and tier_used + cost > tier_limit:
+                continue
             if name == capped_tier and index in capped_indices:
                 if capped_count >= item_limit:
                     continue
                 capped_count += 1
             bucket.append(index)
             used += cost
+            tier_used += cost
             if is_capped:
                 group_used += cost
 
@@ -2313,6 +2335,11 @@ def _local_answer(
             "passages",
             {index for index, chunk in enumerate(chunks) if chunk.get("rag_only")},
             OPERATIONAL_CAP,
+        ),
+        tier_caps=(
+            {"quotes": int(ceiling * EVIDENCE_RESERVE_SHARE * QUOTE_RESERVE_SHARE)}
+            if texts
+            else None
         ),
     )
     passages_text = rendered["passages"]
