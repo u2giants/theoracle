@@ -39,6 +39,7 @@ def test_event_date_parsing():
     assert dl.parse_event_date("3/19/2025, 7:24:10 PM") == datetime(
         2025, 3, 19, 19, 24, 10, tzinfo=UTC
     )
+    assert dl.parse_event_date("2025-03-19") == datetime(2025, 3, 19, 12, tzinfo=UTC)
     assert dl.parse_event_date("not a date") is None
     assert dl.parse_event_date(None) is None
 

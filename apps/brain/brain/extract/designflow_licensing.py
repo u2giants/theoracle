@@ -43,7 +43,7 @@ MAPPING_VERSION = "designflow_licensing:v1"
 SYNC_INTERVAL_SECONDS = 6 * 3600
 # DesignFlow stores the event time as local text with no zone; bound it.
 ZONE_SLACK = timedelta(hours=14)
-EVENT_DATE_FORMAT = "%m/%d/%Y, %I:%M:%S %p"
+EVENT_DATE_FORMATS = ("%m/%d/%Y, %I:%M:%S %p", "%Y-%m-%d", "%m/%d/%Y")
 
 RECORDS_SQL = """
 SELECT l.id::text, l.designflow_item_id, l.status, l.designflow_event_date,
@@ -87,12 +87,18 @@ class Item:
 
 
 def parse_event_date(value: Any) -> datetime | None:
-    """DesignFlow's ``M/D/YYYY, h:mm:ss AM`` text; None when unreadable."""
+    """DesignFlow's ``M/D/YYYY, h:mm:ss AM`` (or a bare date) text; None if unreadable."""
     if not isinstance(value, str) or not value.strip():
         return None
-    try:
-        at = datetime.strptime(value.strip(), EVENT_DATE_FORMAT)
-    except ValueError:
+    for fmt in EVENT_DATE_FORMATS:
+        try:
+            at = datetime.strptime(value.strip(), fmt)
+        except ValueError:
+            continue
+        if "%H" not in fmt and "%I" not in fmt:
+            at = at.replace(hour=12)  # a calendar date: noon, like the ERP dates
+        break
+    else:
         return None
     if not 2000 <= at.year <= 2100:
         return None
