@@ -1793,6 +1793,36 @@ def test_content_recovery_admin_endpoints(
     assert len(body["recent_jobs"]) == 1
     assert body["recent_jobs"][0]["state"] == "queued"
 
+    # Sequential file backfill uses intake_backfill; targeted task_ids / non-file passes use intake.
+    bf_lane = db.execute(
+        "SELECT lane FROM cmap.job WHERE id = %s::uuid", (r1.json()["job_id"],)
+    ).fetchone()[0]
+    assert bf_lane == "intake_backfill"
+
+    r_targeted = client.post(
+        "/intake/clickup/content-recovery",
+        headers=admin_headers,
+        json={"include_docs": False, "include_files": True, "task_ids": ["T1"]},
+    )
+    assert r_targeted.status_code == 200 and r_targeted.json()["queued"] is True
+    t_lane = db.execute(
+        "SELECT lane FROM cmap.job WHERE id = %s::uuid", (r_targeted.json()["job_id"],)
+    ).fetchone()[0]
+    assert t_lane == "intake"
+
+    db.execute("UPDATE cmap.job SET state = 'done' WHERE id = %s::uuid", (r_targeted.json()["job_id"],))
+    db.commit()
+    r_docs_only = client.post(
+        "/intake/clickup/content-recovery",
+        headers=admin_headers,
+        json={"include_docs": True, "include_files": False},
+    )
+    assert r_docs_only.status_code == 200 and r_docs_only.json()["queued"] is True
+    d_lane = db.execute(
+        "SELECT lane FROM cmap.job WHERE id = %s::uuid", (r_docs_only.json()["job_id"],)
+    ).fetchone()[0]
+    assert d_lane == "intake"
+
 
 def test_storage_upload_sends_upsert_header() -> None:
     """SupabaseStorage.upload sends x-upsert=true so content-addressed re-uploads stay idempotent."""

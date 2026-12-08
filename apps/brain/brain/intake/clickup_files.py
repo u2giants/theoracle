@@ -32,7 +32,7 @@ import httpx
 from psycopg.types.json import Jsonb
 
 from brain import storage as storage_mod
-from brain.db import INTAKE_LANE, current_lane, insert_job
+from brain.db import MAIN_LANE, insert_job
 from brain.graph_ms import get_retry
 from brain.intake.clickup_inventory import (
     _extract_urls_from_text,
@@ -895,7 +895,6 @@ def ingest_attachment_candidate(
         source_id=source_id,
     )
     if enqueue_reads and outcome in ("created", "versioned") and vis != "quarantined":
-        lane = current_lane.get() or INTAKE_LANE
-        insert_job(conn, "read_source", {"source_id": source_id}, lane=lane)
+        insert_job(conn, "read_source", {"source_id": source_id}, lane=MAIN_LANE)
 
     return {"status": outcome, "source_id": source_id, "sha256": sha}
