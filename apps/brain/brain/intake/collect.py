@@ -107,7 +107,9 @@ def _fetch_clickup(conn: Any, person: Person, since: datetime) -> PartitionResul
     with httpx.Client(
         headers={"Authorization": settings.clickup_api_token}, timeout=60
     ) as c:
-        for task, items in clickup.collect(c, _people(person), since):
+        for task, items in clickup.collect(
+            c, _people(person), since, skip_unmatched=True
+        ):
             clickup.store_task(conn, task, items)
             out.seen.add(str(task["id"]))
             out.threads_written += 1
