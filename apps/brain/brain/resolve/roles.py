@@ -24,6 +24,7 @@ import logging
 from typing import Any
 
 from brain.extract.normalize import normalize_name
+from brain.intake.clickup_projection import EMPLOYEE_ALIAS_SOURCE, _employee_alias
 
 logger = logging.getLogger(__name__)
 
@@ -60,13 +61,24 @@ def _person_aliases(conn: Any) -> dict[str, set[str]]:
 
 def _directory_candidates(conn: Any) -> dict[str, str]:
     """Person entity id -> directory role name, unambiguous matches only."""
-    employees = conn.execute(
+    rows = conn.execute(
         "SELECT e.id::text, COALESCE(e.name, ''), COALESCE(e.email, ''), "
-        "COALESCE(NULLIF(btrim(e.role), ''), NULLIF(btrim(f.job_title), ''), '') "
+        "COALESCE(NULLIF(btrim(e.role), ''), NULLIF(btrim(f.job_title), ''), ''), "
+        "e.disabled_at IS NULL "
         "FROM public.employees e "
-        "LEFT JOIN cmap.employee_flags f ON f.employee_id = e.id "
-        "WHERE e.disabled_at IS NULL ORDER BY e.id"
+        "LEFT JOIN cmap.employee_flags f ON f.employee_id = e.id ORDER BY e.id"
     ).fetchall()
+    employees = [row[:4] for row in rows if row[4]]
+    # A Person tied to one staff record by its exact identity alias needs no
+    # name match; this also covers former staff (disabled records).
+    exact_people: dict[str, set[str]] = {}
+    for alias, entity_id in conn.execute(
+        "SELECT a.normalized_name, a.entity_id::text FROM cmap.entity_alias a "
+        "JOIN cmap.entity e ON e.id = a.entity_id AND e.entity_type = 'Person' "
+        "WHERE a.entity_type = 'Person' AND a.source = %s",
+        (EMPLOYEE_ALIAS_SOURCE,),
+    ).fetchall():
+        exact_people.setdefault(str(alias), set()).add(str(entity_id))
     full_counts: dict[str, int] = {}
     first_counts: dict[str, int] = {}
     for _id, name, _email, _role in employees:
@@ -78,9 +90,20 @@ def _directory_candidates(conn: Any) -> dict[str, str]:
     aliases = _person_aliases(conn)
     picked: dict[str, str] = {}
     blocked: set[str] = set()
+    exact_ids: set[str] = set()
+    for employee_id, _name, _email, role, _active in rows:
+        role = str(role).strip()
+        holders = exact_people.get(_employee_alias(str(employee_id)), set())
+        if not role or len(holders) != 1:
+            continue
+        person = next(iter(holders))
+        if person in picked and picked[person] != role:
+            blocked.add(person)
+        picked[person] = role
+        exact_ids.add(str(employee_id))
     for _id, name, email, role in employees:
         role = str(role).strip()
-        if not role:
+        if not role or str(_id) in exact_ids:
             continue
         full = normalize_name(str(name), "Person")
         local = normalize_name(

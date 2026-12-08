@@ -152,6 +152,25 @@ def test_explicit_identity_and_time_uncertainty():
     assert coverage["receipt_time_events"] == 1
 
 
+def test_known_role_applies_to_earlier_steps_until_it_changes():
+    rows = list(
+        activity_events(
+            TASK,
+            [item("status", minute, "waiting", "working", actor_ref="1001") for minute in (1, 3)],
+        )
+    )
+    for changed_at, expected in (
+        (None, ["role", "role"]),
+        (BASE + timedelta(minutes=2), [None, "role"]),
+    ):
+        catalog = Catalog()
+        catalog.people["demo-workspace", "1001"] = ("actor", "role", changed_at)
+        events, _, _ = make_projection(rows, context(), catalog, True)
+        activity = [e for e in events if e["attributes"]["source_kind"] == "activity"]
+        assert [e["actor_person_entity_id"] for e in activity] == ["actor", "actor"]
+        assert [e["actor_role_entity_id"] for e in activity] == expected
+
+
 def test_authenticated_projection_is_restartable_and_forgettable(
     client, admin_headers, db, monkeypatch
 ):
