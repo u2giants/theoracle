@@ -132,8 +132,16 @@ def collect(
     people: list[tuple[str, str]],
     since: datetime,
     counts: Counts | None = None,
+    *,
+    skip_unmatched: bool = False,
 ) -> Iterator[tuple[dict, list[dict]]]:
-    """Yield (task, items) for each task in the window where a named person is involved."""
+    """Yield (task, items) for each task in the window where a named person is involved.
+
+    ``skip_unmatched`` (the per-person collection partitions) treats a person
+    who is no longer a ClickUp member as having nothing to collect instead of
+    failing the partition on every run (#768: one removed member failed 76
+    runs in a row and held the ClickUp connector degraded).
+    """
     seen: set[str] = set()
     teams = get_retry(c, f"{CLICKUP}/team").json()["teams"]
     matched_people: set[int] = set()
@@ -148,6 +156,12 @@ def collect(
             team_wanted.append((team, wanted))
     if people and len(matched_people) < len(people):
         missing = len(people) - len(matched_people)
+        if skip_unmatched:
+            logger.warning(
+                "ClickUp: %d person(s) not matched to exactly one member; skipped",
+                missing,
+            )
+            return
         raise RuntimeError(
             f"ClickUp: {missing} person(s) not matched to exactly one member"
         )

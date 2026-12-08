@@ -492,3 +492,22 @@ def test_workspace_reads_everyone_open_and_archived_and_skips_unchanged():
         for r in seen
         if r.url.path == "/api/v2/team/T1/task"
     ] == [("false", "0"), ("false", "1"), ("true", "0")]
+
+
+# --- a person who left ClickUp (#768) ---------------------------------------
+
+GONE = [("gone@example.test", "Zed Nobody")]
+
+
+def test_unmatched_person_raises_by_default():
+    client, _ = make_client({0: [make_task("t1", assignees=(101,))]})
+    with client, pytest.raises(RuntimeError, match="not matched"):
+        list(clickup.collect(client, GONE, SINCE))
+
+
+def test_unmatched_person_is_skipped_for_a_partition():
+    client, seen = make_client({0: [make_task("t1", assignees=(101,))]})
+    with client:
+        got = list(clickup.collect(client, GONE, SINCE, skip_unmatched=True))
+    assert got == []
+    assert not [r for r in seen if r.url.path == "/api/v2/team/T1/task"]
