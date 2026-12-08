@@ -385,15 +385,16 @@ def test_spend_cap_never_uploads_orphan_objects(
     assert len(uploads) == 1
     assert storage.list() == sorted(db_paths)
 
-    # A second run whose cap cannot afford the next pending thread must still
-    # reuse the unchanged thread's sha256 without uploading, then stop cleanly.
+    # A second run whose cap cannot afford the next pending thread must stop
+    # cleanly without uploading. Never-ingested threads come first (#768), so
+    # it stops at the cap before re-walking the already-ingested one.
     uploads.clear()
     monkeypatch.setenv("BRAIN_INTAKE_MAX_USD", "0.0005")
     get_settings.cache_clear()
     out2 = ingest.run(get_settings())
     get_settings.cache_clear()
 
-    assert out2.get("unchanged") == 1
+    assert out2.get("unchanged", 0) == 0
     assert out2.get("stopped_at_cap") is True
     assert out2.get("created", 0) == 0
     assert uploads == []
