@@ -13,7 +13,7 @@ of continuity. Abstention questions score 1 only when the answer declines
 reported as ``error``, kept out of the mean and fails the run.
 
 Job ``evaluate`` runs it in the worker; ``python -m brain.eval.run`` runs it
-from a shell (``--seed`` first loads ``eval/questions.seed.json``).
+from a shell (``--seed`` first refreshes source-backed process questions).
 """
 
 from __future__ import annotations
@@ -673,14 +673,17 @@ def handle_evaluate(job: dict[str, Any]) -> None:
 def main(argv: list[str] | None = None) -> int:
     """Shell entry point: ``python -m brain.eval.run [--seed]``."""
     parser = argparse.ArgumentParser(description="Run the Company Map eval.")
-    parser.add_argument(
-        "--seed", action="store_true", help="load the seed questions first"
-    )
+    parser.add_argument("--seed", action="store_true", help="refresh process questions first")
+    parser.add_argument("--refresh-drafts", action="store_true", help="refresh process questions and exit")
     args = parser.parse_args(argv)
-    if args.seed:
-        print(f"seed questions added: {load_seed()}")
-        print(f"B1 draft questions added: {load_seed(B1_SEED_PATH)}")
-        print(f"multi-hop draft questions added: {load_seed(MULTIHOP_PATH)}")
+    if args.seed or args.refresh_drafts:
+        from brain.eval.process_drafts import refresh
+
+        with get_pool().connection() as conn:
+            added, retired = refresh(conn, (SEED_PATH, B1_SEED_PATH, MULTIHOP_PATH))
+        print(f"Source-backed drafts added: {added}; superseded stock drafts retired: {retired}")
+        if args.refresh_drafts:
+            return 0
     try:
         run = run_eval()
     except EvalError as exc:
