@@ -381,3 +381,21 @@ def test_readers_take_relations_and_fresh_intake(db: Any) -> None:
     assert worker.claim_next_job(MAIN_LANE, kinds=worker.READER_KINDS) is None
     other = worker.claim_next_job(MAIN_LANE, kinds=worker.RELATIONS_KINDS)
     assert other is not None and other["kind"] == "relations"
+
+
+def test_intake_ingest_claimed_before_older_read_backlog(db: Any) -> None:
+    """#768: new mail becomes sources ahead of an older read_source backlog."""
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane, created_at) "
+        "VALUES ('read_source', '{}', %s, now() - interval '1 day')",
+        (MAIN_LANE,),
+    )
+    ingest_id = db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane, created_at) "
+        "VALUES ('intake_ingest', '{}', %s, now()) RETURNING id::text",
+        (MAIN_LANE,),
+    ).fetchone()[0]
+    db.commit()
+
+    first = worker.claim_next_job(MAIN_LANE, kinds=worker.FRESH_READER_KINDS)
+    assert first is not None and str(first["id"]) == ingest_id
