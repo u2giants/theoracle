@@ -20,6 +20,7 @@ from pydantic import BaseModel
 
 from brain.api.deps import User, current_user, require_admin
 from brain.db import get_pool
+from brain.visibility import source_visible_sql
 
 router = APIRouter()
 
@@ -61,13 +62,16 @@ def _row(names: list[str], values: tuple) -> dict[str, Any]:
     return item
 
 
-def stale_precedent_count(conn: Any) -> int:
+def stale_precedent_count(conn: Any, employee_id: str | None = None) -> int:
     """Active decisions whose policy source has since been superseded (Step 8.1)."""
+    vis_sql, vis_params = source_visible_sql("s", employee_id)
     return int(
         conn.execute(
             "SELECT count(*) FROM cmap.decision_record d "
-            "WHERE d.lifecycle_state = 'active' AND d.retracted_at IS NULL AND "
-            + POLICY_STALE_SQL
+            "JOIN cmap.source s ON s.id = d.source_id "
+            f"WHERE d.lifecycle_state = 'active' AND d.retracted_at IS NULL AND {vis_sql} AND "
+            + POLICY_STALE_SQL,
+            vis_params,
         ).fetchone()[0]
     )
 
@@ -81,9 +85,28 @@ def list_decisions(
     limit: Annotated[int, Query(ge=1, le=500)] = 200,
 ) -> dict[str, Any]:
     """Decision records, newest first, with source and stale-policy flag."""
-    del user
-    sql = _SELECT
-    params: list[Any] = []
+    vis_sql, vis_params = source_visible_sql("s", user.employee_id)
+    sql = (
+        "SELECT d.id::text, d.kind, d.title, d.summary, d.condition_text, d.rationale_text, "
+        "d.outcome_text, d.lifecycle_state, d.superseded_by::text, d.decided_at, "
+        "d.decided_at_precision, d.quote, d.confidence, d.authority_tier, "
+        "d.snapshot_timing, d.context_snapshot, d.source_id::text, d.chunk_id::text, "
+        "s.title AS source_title, d.function_id::text, f.name AS function_name, "
+        "d.subject_entity_id::text, se.canonical_name AS subject_name, "
+        "d.decider_person_entity_id::text, pe.canonical_name AS decider_name, "
+        "d.decider_role_entity_id::text, re.canonical_name AS decider_role_name, "
+        "d.policy_source_id::text, ps.title AS policy_title, "
+        f"{POLICY_STALE_SQL} AS policy_stale "
+        "FROM cmap.decision_record d "
+        "JOIN cmap.source s ON s.id = d.source_id "
+        "LEFT JOIN cmap.function f ON f.id = d.function_id "
+        "LEFT JOIN cmap.entity se ON se.id = d.subject_entity_id "
+        "LEFT JOIN cmap.entity pe ON pe.id = d.decider_person_entity_id "
+        "LEFT JOIN cmap.entity re ON re.id = d.decider_role_entity_id "
+        "LEFT JOIN cmap.source ps ON ps.id = d.policy_source_id "
+        f"WHERE d.retracted_at IS NULL AND {vis_sql}"
+    )
+    params: list[Any] = list(vis_params)
     if function_id is not None:
         sql += " AND d.function_id = %s"
         params.append(str(function_id))
@@ -99,7 +122,7 @@ def list_decisions(
         cur = conn.execute(sql, params)
         names = [d.name for d in cur.description]
         rows = [_row(names, r) for r in cur.fetchall()]
-        stale = stale_precedent_count(conn)
+        stale = stale_precedent_count(conn, user.employee_id)
     return {"decisions": rows, "stale_precedents": stale}
 
 

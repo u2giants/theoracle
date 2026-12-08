@@ -198,6 +198,11 @@ def thread_metadata_header(
         (sender_mix == "mixed_internal_external" and internal_msgs > 0)
         or (origin == "email" and internal_msgs > 1)
     )
+    has_structured_fields = origin == "clickup" and any(
+        "\nField [" in (it.get("body_text") or "")
+        or (it.get("body_text") or "").startswith("Field [")
+        for it in items
+    )
     return {
         "origin": origin,
         "title": (title or "")[:240],
@@ -207,6 +212,7 @@ def thread_metadata_header(
         "external_domains": external_domains[:10],
         "portal_template_domain": portal_template_domain(external_domains),
         "has_automated_headers": has_automated_headers,
+        "has_structured_fields": has_structured_fields,
     }
 
 
@@ -274,6 +280,8 @@ def decide_thread_verdict(
     if category == "transactional_routine":
         return "kept", "transactional_routine"
     if category == "drop_marketing_auto":
+        if header.get("origin") == "clickup" and header.get("has_structured_fields"):
+            return "kept", "transactional_routine"
         # Protect forwarded marketing where an internal employee added guidance.
         if (
             header.get("employee_replied")
@@ -283,7 +291,8 @@ def decide_thread_verdict(
         return "dropped", "drop_marketing_auto"
     if category == "drop_irrelevant_internal":
         if (
-            conf < MIN_IRRELEVANT_INTERNAL_CONFIDENCE
+            (header.get("origin") == "clickup" and header.get("has_structured_fields"))
+            or conf < MIN_IRRELEVANT_INTERNAL_CONFIDENCE
             or parsed.get("has_process_rule_or_role")
             or parsed.get("has_operational_problem_or_decision")
         ):

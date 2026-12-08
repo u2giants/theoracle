@@ -59,6 +59,7 @@ from brain.scoring import (
     validate_authority_tier,
     validate_source_role,
 )
+from brain.visibility import source_visible_sql
 
 logger = logging.getLogger(__name__)
 
@@ -383,19 +384,25 @@ def list_sources(user: Annotated[User, Depends(current_user)]) -> dict[str, Any]
     the sources page confirms) and ``supersedes`` (this source is the newer
     version).
     """
+    vis_sql, vis_params = source_visible_sql("s", user.employee_id)
+    vis_new_sql, vis_new_params = source_visible_sql("newer", user.employee_id)
+    vis_old_sql, vis_old_params = source_visible_sql("older", user.employee_id)
     pool = get_pool()
     with pool.connection() as conn:
         rows = conn.execute(
-            f"SELECT {_SOURCE_COLUMNS} FROM cmap.source WHERE origin IS DISTINCT FROM 'clickup_activity' "
-            "ORDER BY created_at DESC LIMIT 500"
+            f"SELECT {_SOURCE_COLUMNS} FROM cmap.source s "
+            f"WHERE s.origin IS DISTINCT FROM 'clickup_activity' AND {vis_sql} "
+            "ORDER BY s.created_at DESC LIMIT 500",
+            vis_params,
         ).fetchall()
         version_rows = conn.execute(
             "SELECT sv.source_id::text, sv.supersedes_source_id::text, sv.origin, "
             "sv.decided_at, newer.title, older.title "
             "FROM cmap.source_version sv "
-            "JOIN cmap.source newer ON newer.id = sv.source_id "
-            "JOIN cmap.source older ON older.id = sv.supersedes_source_id "
-            "ORDER BY sv.decided_at NULLS FIRST, newer.created_at DESC"
+            f"JOIN cmap.source newer ON newer.id = sv.source_id AND {vis_new_sql} "
+            f"JOIN cmap.source older ON older.id = sv.supersedes_source_id AND {vis_old_sql} "
+            "ORDER BY sv.decided_at NULLS FIRST, newer.created_at DESC",
+            vis_new_params + vis_old_params,
         ).fetchall()
     superseded_by: dict[str, list[dict[str, Any]]] = {}
     supersedes: dict[str, list[dict[str, Any]]] = {}

@@ -165,8 +165,9 @@ def insert_job(
     return str(row[0])
 
 
-# A source counts as live when it is not retracted and no newer version replaced it.
+# A source counts as live when it is workspace-visible, not retracted and no newer version replaced it.
 LIVE_SOURCE_SQL = (
-    "s.retracted_at IS NULL AND NOT EXISTS (SELECT 1 FROM cmap.source_version sv "
+    "s.retracted_at IS NULL AND s.visibility_scope = 'workspace' "
+    "AND NOT EXISTS (SELECT 1 FROM cmap.source_version sv "
     "WHERE sv.supersedes_source_id = s.id AND sv.decided_at IS NOT NULL)"
 )

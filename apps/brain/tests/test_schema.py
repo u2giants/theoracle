@@ -11,6 +11,8 @@ import psycopg
 from brain.config import get_settings
 
 EXPECTED_TABLES = {
+    "source_parent_link",  # added by #768 (sql/064_clickup_content_recovery.sql)
+    "clickup_content_item",  # added by #768 (sql/064_clickup_content_recovery.sql)
     "openai_batch_item",  # added by #993 (sql/063_openai_batch_item.sql)
     "clickup_process_capture",
     "clickup_task_event",  # added by #768 (sql/055_clickup_task_path.sql)

@@ -106,6 +106,16 @@ _LATER_INVALIDATIONS: tuple[tuple[str, str], ...] = (
         "UPDATE cmap.metric_def SET invalidated_at = now() "
         "WHERE source_id = ANY(%(ids)s::uuid[])",
     ),
+    (
+        "cmap.source_parent_link",
+        "UPDATE cmap.source_parent_link SET retracted_at = COALESCE(retracted_at, now()) "
+        "WHERE source_id = ANY(%(ids)s::uuid[]) AND retracted_at IS NULL",
+    ),
+    (
+        "cmap.clickup_content_item",
+        "UPDATE cmap.clickup_content_item SET status = 'retracted', updated_at = now() "
+        "WHERE source_id = ANY(%(ids)s::uuid[]) AND status <> 'retracted'",
+    ),
 )
 
 
@@ -334,3 +344,23 @@ def retract_intake_item(conn: Any, origin: str, external_id: str) -> bool:
             ),
         )
     return True
+
+
+def quarantine_or_revoke_source(conn: Any, source_id: str, reason: str) -> list[str]:
+    """Quarantine a source and retract all derived evidence without touching siblings."""
+    conn.execute(
+        "UPDATE cmap.source SET visibility_scope = 'quarantined', "
+        "quarantine_reason = %s, allowed_employee_ids = '{}'::uuid[], "
+        "map_eligible = false WHERE id = %s::uuid",
+        (reason, source_id),
+    )
+    paths = retract_or_delete_source_data(conn, [source_id])
+    if _exists(conn, "cmap.clickup_content_item"):
+        conn.execute(
+            "UPDATE cmap.clickup_content_item SET visibility_scope = 'quarantined', "
+            "allowed_employee_ids = '{}'::uuid[], quarantine_reason = %s, "
+            "status = 'quarantined', status_reason = %s, updated_at = now() "
+            "WHERE source_id = %s::uuid",
+            (reason, reason, source_id),
+        )
+    return paths

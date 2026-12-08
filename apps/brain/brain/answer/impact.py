@@ -11,6 +11,7 @@ from brain.config import Settings
 from brain.db import get_pool
 from brain.graph.query import impact_edges
 from brain.text_util import fold_key
+from brain.visibility import source_visible_sql
 
 # Match a hypothetical consequence question or an explicit disruption.
 SCENARIO = re.compile(
@@ -51,17 +52,20 @@ def scenario_subject(question: str) -> str | None:
     return generic if DISRUPTION.search(generic) else None
 
 
-def _named_subject(conn: Any, subject: str) -> tuple[str, str] | None:
+def _named_subject(
+    conn: Any, subject: str, employee_id: str | None = None
+) -> tuple[str, str] | None:
     folded = fold_key(subject)
+    vis_sql, vis_params = source_visible_sql("rs", employee_id)
     rows = conn.execute(
         "SELECT e.id::text, e.canonical_name, a.normalized_name "
         "FROM cmap.entity e LEFT JOIN cmap.entity_alias a ON a.entity_id = e.id "
         "WHERE e.entity_type = ANY(%s) AND EXISTS ("
         "SELECT 1 FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
         "JOIN cmap.source rs ON rs.id = c.source_id "
-        "WHERE m.entity_id = e.id AND rs.retracted_at IS NULL AND NOT EXISTS (SELECT 1 FROM cmap.source_version sv "
+        f"WHERE m.entity_id = e.id AND {vis_sql} AND NOT EXISTS (SELECT 1 FROM cmap.source_version sv "
         "WHERE sv.supersedes_source_id = c.source_id AND sv.decided_at IS NOT NULL))",
-        (list(TYPES),),
+        [list(TYPES), *vis_params],
     ).fetchall()
     candidates: dict[str, tuple[str, int]] = {}
     for entity_id, name, alias in rows:
@@ -80,15 +84,18 @@ def _named_subject(conn: Any, subject: str) -> tuple[str, str] | None:
     return ranked[0][0], ranked[0][1][0]
 
 
-def _live_quotes(conn: Any, refs: list[tuple[str, str]]) -> list[dict[str, Any]]:
+def _live_quotes(
+    conn: Any, refs: list[tuple[str, str]], employee_id: str | None = None
+) -> list[dict[str, Any]]:
     if not refs:
         return []
+    vis_sql, vis_params = source_visible_sql("s", employee_id)
     rows = conn.execute(
         "SELECT c.id::text, c.source_id::text, s.title, c.locator, c.text "
         "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
-        "WHERE c.id = ANY(%s::uuid[]) AND s.retracted_at IS NULL AND NOT EXISTS (SELECT 1 FROM cmap.source_version sv "
+        f"WHERE c.id = ANY(%s::uuid[]) AND {vis_sql} AND NOT EXISTS (SELECT 1 FROM cmap.source_version sv "
         "WHERE sv.supersedes_source_id = c.source_id AND sv.decided_at IS NOT NULL)",
-        (list({chunk_id for chunk_id, _ in refs}),),
+        [list({chunk_id for chunk_id, _ in refs}), *vis_params],
     ).fetchall()
     by_id = {row[0]: row for row in rows}
     citations = []
@@ -144,7 +151,7 @@ def _flow_evidence(conn: Any, ids: list[Any]) -> list[tuple[str, str]]:
 
 
 def trace_impact(
-    subject: str, settings: Settings
+    subject: str, settings: Settings, *, employee_id: str | None = None
 ) -> tuple[str, list[dict[str, Any]], str | None]:
     citations: list[dict[str, Any]] = []
     lines: list[str] = []
@@ -160,7 +167,7 @@ def trace_impact(
         lines.append(f"- {line} " + " ".join(dict.fromkeys(markers)))
 
     with get_pool().connection() as conn:
-        matched = _named_subject(conn, subject)
+        matched = _named_subject(conn, subject, employee_id=employee_id)
         if matched is None:
             return (
                 "",
@@ -181,7 +188,7 @@ def trace_impact(
                     direct
                     and step_id
                     and step_id not in names
-                    and _live_quotes(conn, _flow_evidence(conn, evidence_ids))
+                    and _live_quotes(conn, _flow_evidence(conn, evidence_ids), employee_id=employee_id)
                 ):
                     names[step_id] = step
                     frontier.append(step_id)
@@ -197,7 +204,7 @@ def trace_impact(
                     for ref in json.loads(raw_refs or "[]")
                     if ref.get("chunk_id") and ref.get("quote")
                 ]
-                evidence = _live_quotes(conn, refs)
+                evidence = _live_quotes(conn, refs, employee_id=employee_id)
                 if not evidence:
                     continue
                 if kind == "EXCEPT_WHEN":
@@ -234,7 +241,7 @@ def trace_impact(
         ) in flow_rows:
             if not direct or len(lines) >= MAX_LINES * 3 // 4:
                 continue
-            evidence = _live_quotes(conn, _flow_evidence(conn, ids))
+            evidence = _live_quotes(conn, _flow_evidence(conn, ids), employee_id=employee_id)
             if evidence:
                 affected_steps[flow_id][ordinal] = evidence[0]
                 label = step or output or input_ or f"step {ordinal}"
@@ -261,7 +268,7 @@ def trace_impact(
                 earlier
             ):
                 continue
-            evidence = _live_quotes(conn, _flow_evidence(conn, ids))
+            evidence = _live_quotes(conn, _flow_evidence(conn, ids), employee_id=employee_id)
             if evidence:
                 label = step or output or input_ or f"step {ordinal}"
                 owner = f", handled by {performer}" if performer else ""

@@ -36,6 +36,8 @@ GRAPHIC_OBJECT_TYPES = (
     pdfium.raw.FPDF_PAGEOBJ_SHADING,
 )
 RENDER_DPI = 150
+MAX_PDF_PAGES = 200
+MAX_RENDER_DIM = 12_000
 
 
 class PdfReadError(ValueError):
@@ -118,7 +120,18 @@ def read_pdf(data: bytes, usage: dict[str, int] | None = None) -> list[Chunk]:
     try:
         document = pdfium.PdfDocument(data)
     except Exception as exc:
+        msg = str(exc).lower()
+        if "password" in msg or "encrypt" in msg:
+            raise PdfReadError("encrypted PDF requires a password and cannot be read") from exc
+        if b"/Encrypt" in data[:65536]:
+            raise PdfReadError("encrypted PDF cannot be read") from exc
         raise PdfReadError("PDF could not be opened") from exc
+    if len(document) > MAX_PDF_PAGES:
+        total_pages = len(document)
+        document.close()
+        raise PdfReadError(
+            f"PDF exceeds page limit ({total_pages} > {MAX_PDF_PAGES})"
+        )
     chunks: list[Chunk] = []
     try:
         for page_number in range(len(document)):

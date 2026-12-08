@@ -60,7 +60,7 @@ def _ms_to_dt(value: Any) -> datetime | None:
 
 
 def header_text(task: dict) -> str:
-    """The header turn: six labelled fields, one per line, values copied exactly."""
+    """The header turn: six labelled fields plus populated typed custom fields."""
     deps = "; ".join(
         f"{d.get('task_id')} depends on {d.get('depends_on')}"
         for d in task.get("dependencies") or []
@@ -78,7 +78,12 @@ def header_text(task: dict) -> str:
         ("Due date", task.get("due_date")),
         ("Dependencies", deps),
     )
-    return "\n".join(f"{label}: {_one_line(value)}" for label, value in fields)
+    lines = [f"{label}: {_one_line(value)}" for label, value in fields]
+    if task.get("custom_fields"):
+        from brain.intake.clickup_fields import format_custom_field_lines  # noqa: PLC0415
+
+        lines.extend(format_custom_field_lines(task))
+    return "\n".join(lines)
 
 
 def _item(

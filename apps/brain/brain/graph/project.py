@@ -136,7 +136,7 @@ def _load_entities(conn: psycopg.Connection) -> list[dict[str, Any]]:
         "JOIN cmap.chunk ch ON ch.id = m.chunk_id "
         "JOIN cmap.source s ON s.id = ch.source_id "
         "WHERE m.entity_id = e.id AND s.map_eligible = true "
-        "AND s.retracted_at IS NULL "
+        "AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace' "
         "AND ch.source_id NOT IN "
         "(SELECT supersedes_source_id FROM cmap.source_version "
         "WHERE decided_at IS NOT NULL))"
@@ -212,7 +212,8 @@ def _load_edges(
         "JOIN cmap.chunk ch ON ch.id = r.chunk_id "
         "JOIN cmap.source s ON s.id = ch.source_id "
         "WHERE fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
-        "AND s.map_eligible = true AND s.retracted_at IS NULL"
+        "AND s.map_eligible = true AND s.retracted_at IS NULL "
+        "AND s.visibility_scope = 'workspace'"
         # D2: superseded facts are excluded from projection weights (and so
         # from the map, reports and answers built on it). A fact that also
         # lives in a live source keeps status 'current' and stays.
@@ -443,7 +444,8 @@ def _load_object_links(conn: psycopg.Connection) -> list[dict[str, Any]]:
         "l.to_key, l.qualifier, count(*), "
         "array_agg(DISTINCT l.source_id::text ORDER BY l.source_id::text) "
         "FROM cmap.process_object_link l JOIN cmap.source s ON s.id = l.source_id "
-        "WHERE l.retracted_at IS NULL AND s.retracted_at IS NULL AND s.map_eligible = true "
+        "WHERE l.retracted_at IS NULL AND s.retracted_at IS NULL "
+        "AND s.visibility_scope = 'workspace' AND s.map_eligible = true "
         "GROUP BY 1, 2, 3, 4, 5, 6, 7 ORDER BY 1, 4, 7"
     ).fetchall()
     return [

@@ -462,3 +462,101 @@ def resume_connector(
     origin: str, user: Annotated[User, Depends(require_admin)]
 ) -> dict[str, Any]:
     return _set_connector(origin, "healthy")
+
+
+class ContentRecoveryBody(BaseModel):
+    include_docs: bool = True
+    include_files: bool = True
+    include_fields_refresh: bool = True
+    max_tasks: int | None = Field(default=None, ge=1, le=50000)
+    max_attachments: int | None = Field(default=None, ge=1, le=10000)
+
+
+@router.post("/intake/clickup/content-recovery")
+def queue_clickup_content_recovery(
+    user: Annotated[User, Depends(require_admin)],
+    body: ContentRecoveryBody | None = None,
+) -> dict[str, Any]:
+    """Queue a resumable ClickUp Docs/attachments/fields recovery job (#768 Step 10)."""
+    cfg = body or ContentRecoveryBody()
+    payload: dict[str, Any] = {
+        "mode": "clickup_content",
+        "include_docs": cfg.include_docs,
+        "include_files": cfg.include_files,
+        "include_fields_refresh": cfg.include_fields_refresh,
+    }
+    if cfg.max_tasks is not None:
+        payload["max_tasks"] = cfg.max_tasks
+    if cfg.max_attachments is not None:
+        payload["max_attachments"] = cfg.max_attachments
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            "INSERT INTO cmap.job (kind, payload, lane) "
+            "SELECT 'intake_collect', %s, %s WHERE NOT EXISTS ("
+            "  SELECT 1 FROM cmap.job WHERE kind = 'intake_collect' "
+            "  AND payload->>'mode' = 'clickup_content' "
+            "  AND state IN ('queued', 'running')) RETURNING id::text",
+            (Json(payload), INTAKE_BACKFILL_LANE),
+        ).fetchone()
+        conn.commit()
+    return {"queued": row is not None, "job_id": row[0] if row else None}
+
+
+@router.get("/intake/clickup/content-status")
+def clickup_content_status(
+    user: Annotated[User, Depends(require_admin)],
+) -> dict[str, Any]:
+    """Return aggregate ClickUp content recovery counts without titles or PII."""
+    with get_pool().connection() as conn:
+        rows = conn.execute(
+            "SELECT item_type, visibility_scope, status, count(*) "
+            "FROM cmap.clickup_content_item "
+            "GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"
+        ).fetchall()
+        links_count = conn.execute(
+            "SELECT count(*) FROM cmap.source_parent_link "
+            "WHERE origin = 'clickup' AND retracted_at IS NULL"
+        ).fetchone()[0]
+        conn_row = conn.execute(
+            "SELECT status, cursor, updated_at FROM cmap.connector_state "
+            "WHERE origin = 'clickup'"
+        ).fetchone()
+        jobs = conn.execute(
+            "SELECT id::text, state, updated_at, finished_at, last_error "
+            "FROM cmap.job WHERE kind = 'intake_collect' "
+            "AND payload->>'mode' = 'clickup_content' "
+            "ORDER BY created_at DESC LIMIT 5"
+        ).fetchall()
+    cur_raw = dict(conn_row[1] or {}) if conn_row else {}
+    return {
+        "items": [
+            {
+                "item_type": r[0],
+                "visibility_scope": r[1],
+                "status": r[2],
+                "count": int(r[3]),
+            }
+            for r in rows
+        ],
+        "active_parent_links": int(links_count),
+        "connector_status": conn_row[0] if conn_row else None,
+        "cursor_keys": {
+            k: cur_raw[k]
+            for k in (
+                "clickup_content_docs_at",
+                "clickup_content_files_cursor",
+                "clickup_content_fields_version",
+            )
+            if k in cur_raw
+        },
+        "recent_jobs": [
+            {
+                "id": j[0],
+                "state": j[1],
+                "updated_at": j[2].isoformat() if j[2] else None,
+                "finished_at": j[3].isoformat() if j[3] else None,
+                "has_error": bool(j[4]),
+            }
+            for j in jobs
+        ],
+    }

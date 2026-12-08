@@ -23,6 +23,7 @@ from brain.constitution import (
 )
 from brain.db import get_pool
 from brain.glossary import normalize_term
+from brain.visibility import source_visible_sql
 
 router = APIRouter()
 
@@ -47,25 +48,28 @@ class TermBody(BaseModel):
     status: str | None = None
 
 
-def _term(conn: Any, term_id: str) -> dict[str, Any] | None:
+def _term(conn: Any, term_id: str, employee_id: str | None = None) -> dict[str, Any] | None:
     row = conn.execute(
         f"SELECT {_TERM_COLUMNS} FROM cmap.business_term t "
         "LEFT JOIN cmap.function f ON f.id = t.owning_function_id WHERE t.id = %s::uuid",
         (term_id,),
     ).fetchone()
-    return _term_row(conn, row) if row else None
+    return _term_row(conn, row, employee_id) if row else None
 
 
-def _term_row(conn: Any, row: Any) -> dict[str, Any]:
+def _term_row(
+    conn: Any, row: Any, employee_id: str | None = None
+) -> dict[str, Any]:
     ids = list(row[10] or [])
     sources = []
     if ids:
+        vis_sql, vis_params = source_visible_sql("s", employee_id)
         sources = [
             {"id": r[0], "title": r[1]}
             for r in conn.execute(
-                "SELECT id::text, title FROM cmap.source WHERE id = ANY(%s::uuid[]) "
-                "AND retracted_at IS NULL ORDER BY title",
-                (ids,),
+                f"SELECT s.id::text, s.title FROM cmap.source s WHERE s.id = ANY(%s::uuid[]) "
+                f"AND {vis_sql} ORDER BY s.title",
+                [ids, *vis_params],
             ).fetchall()
         ]
     return {
@@ -122,7 +126,6 @@ def put_constitution(
 
 @router.get("/glossary")
 def get_glossary(user: Annotated[User, Depends(current_user)]) -> dict[str, Any]:
-    del user
     with get_pool().connection() as conn:
         rows = conn.execute(
             f"SELECT {_TERM_COLUMNS} FROM cmap.business_term t "
@@ -130,7 +133,7 @@ def get_glossary(user: Annotated[User, Depends(current_user)]) -> dict[str, Any]
             "ORDER BY CASE t.status WHEN 'proposed' THEN 0 WHEN 'canonical' THEN 1 "
             "ELSE 2 END, t.normalized_term"
         ).fetchall()
-        terms = [_term_row(conn, row) for row in rows]
+        terms = [_term_row(conn, row, user.employee_id) for row in rows]
     return {"terms": terms}
 
 
