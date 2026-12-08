@@ -1,24 +1,24 @@
 ---
 summary: "Four evidence-led changes to Oracle answer retrieval, source replacement, embedding writes and trigger lookup paths."
 kind: plan
-status: open
+status: done
 read-when: implementing or verifying the Oracle database advisor follow-up
 ---
 
 # Oracle database improvements
 
-Employees should get timely, source-backed answers while Oracle updates its knowledge reliably. [Parent #1072](https://github.com/u2giants/theoracle/issues/1072) owns the outcome. [Planning handoff](HANDOFF.d/2026-12-08T1912Z-edge-dev4-codex-database-advisor.md).
+Employees should get timely, source-backed answers while Oracle updates its knowledge reliably. [Parent #1072](https://github.com/u2giants/theoracle/issues/1072) owns the outcome.
 
 ## STATUS
 
-Start at phase 1. Each child is a natural session boundary. Re-read all downstream phases before starting another; update this table and the same child after each release. Dates below are planning dates.
+All four phases merged to `main` and have live proof recorded in their issues.
 
-| Phase | Status, 2026-12-08 | Child and evidence due |
+| Phase | Status | Child and recorded evidence |
 |---|---|---|
-| 1. Employee search | ⬜ open | [#1073](https://github.com/u2giants/theoracle/issues/1073) — revision-matched timings and citation comparison |
-| 2. Source replacement | ⬜ open | [#1074](https://github.com/u2giants/theoracle/issues/1074) — plans, cascade checks and cleanup timings |
-| 3. Embedding persistence | ⬜ open | [#1075](https://github.com/u2giants/theoracle/issues/1075) — paired benchmark and retry proof |
-| 4. Trigger hardening | ⬜ open | [#1076](https://github.com/u2giants/theoracle/issues/1076) — function inventory and behavioral proof |
+| 1. Employee search | ✅ done | [#1073](https://github.com/u2giants/theoracle/issues/1073) — PR #1085 (`e16f06c3`, live on `3120933c`); live `pg_stat_statements` + `/answer` proof recorded |
+| 2. Source replacement | ✅ done | [#1074](https://github.com/u2giants/theoracle/issues/1074) — PR #1086 (`ca27bd3b`, live on `78a1fe0a`); 145k rehearsal + live `process_event_chunk_idx` validity & `EXPLAIN` proof recorded |
+| 3. Embedding persistence | ✅ done | [#1075](https://github.com/u2giants/theoracle/issues/1075) — PR #1087 (`514aacce`, live on `78a1fe0a`); 10k-HNSW benchmark + live `unnest` batch proof & searchable 1024-dim chunks recorded |
+| 4. Trigger hardening | ✅ done | [#1076](https://github.com/u2giants/theoracle/issues/1076) — PR #1088 (`2c2a9e2e`, `pnpm --filter @oracle/db migrate` + live on `78a1fe0a`); 8/8 `pg_proc.proconfig` pinned & triggers verified live |
 
 ## 1. Ultimate goal
 
