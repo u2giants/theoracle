@@ -53,8 +53,10 @@ from brain.llm_batch import (
     DEFAULT_POLL_DEADLINE_SECONDS,
     BatchError,
     BatchItem,
+    BatchResult,
     is_openai_batch_model,
     openai_batch_key,
+    run_flex,
     submit_and_wait_batch,
 )
 from brain.read import pdf as pdf_read
@@ -1440,12 +1442,10 @@ def _run_message_batch(
             for cid in active_ids
         ]
         try:
-            p1_out = submit_and_wait_batch(
+            p1_out = _message_model_call(
                 model,
                 p1_items,
                 settings=settings,
-                parse=parse_relations_json,
-                **MESSAGE_BATCH_WAIT,
             )
             counters.bump("batch_rounds")
         except BatchError as exc:
@@ -1503,12 +1503,10 @@ def _run_message_batch(
                 for cid in p2_ids
             ]
             try:
-                p2_out = submit_and_wait_batch(
+                p2_out = _message_model_call(
                     model,
                     p2_items,
                     settings=settings,
-                    parse=parse_relations_json,
-                    **MESSAGE_BATCH_WAIT,
                 )
                 counters.bump("batch_rounds")
                 for cid in p2_ids:
@@ -1595,12 +1593,10 @@ def _run_message_batch(
         p3_out_map: dict[str, dict[str, Any]] = {}
         if p3_items:
             try:
-                p3_out = submit_and_wait_batch(
+                p3_out = _message_model_call(
                     model,
                     p3_items,
                     settings=settings,
-                    parse=parse_relations_json,
-                    **MESSAGE_BATCH_WAIT,
                 )
                 counters.bump("batch_rounds")
                 for item in p3_items:
@@ -1713,6 +1709,25 @@ MESSAGE_BATCH_WAIT: dict[str, Any] = {
     "poll_deadline_seconds": DEFAULT_POLL_DEADLINE_SECONDS,
     "salvage_with_flex": True,
 }
+
+
+def _message_model_call(
+    model: str, items: list[BatchItem], *, settings: Settings
+) -> dict[str, BatchResult]:
+    """One round of message-relations calls: OpenAI flex, else batch (#993).
+
+    Flex costs the batch price without the batch queue, so a round finishes
+    inside the job and a brain restart no longer strands three batch rounds.
+    """
+    if settings.brain_relations_flex:
+        return run_flex(model, items, settings=settings, parse=parse_relations_json)
+    return submit_and_wait_batch(
+        model,
+        items,
+        settings=settings,
+        parse=parse_relations_json,
+        **MESSAGE_BATCH_WAIT,
+    )
 
 
 def _claim_sibling_message_jobs(

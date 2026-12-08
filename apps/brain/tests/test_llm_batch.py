@@ -343,6 +343,7 @@ def test_handle_relations_message_batch_three_rounds_and_missing_key_fallback(
     monkeypatch.setattr(rel_mod, "after_source_relations", lambda _sid: None)
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier")
     monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("BRAIN_RELATIONS_FLEX", "false")
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("BRAIN_OPENAI_API_KEY", raising=False)
     get_settings.cache_clear()
@@ -678,6 +679,7 @@ def test_handle_relations_coalesces_queued_message_jobs_into_three_batch_rounds(
     monkeypatch.setattr(rel_mod, "after_source_relations", lambda _sid: None)
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier")
     monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("BRAIN_RELATIONS_FLEX", "false")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-coalesce")
     get_settings.cache_clear()
 
@@ -1072,3 +1074,27 @@ def test_resumed_old_batch_keeps_its_deadline_and_salvages_at_once(
     assert res["c-tail"].status == "ok"
     assert state["cancelled"] is True
     assert len(flex) == 1 and "tail" in flex[0]
+
+
+def test_message_relations_run_on_flex_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#993: thread relations use OpenAI flex, not batch, unless turned off."""
+    calls: list[str] = []
+
+    def fake_flex(model: str, items: Any, **kw: Any) -> dict[str, Any]:
+        calls.append("flex")
+        return {}
+
+    def fake_batch(model: str, items: Any, **kw: Any) -> dict[str, Any]:
+        calls.append("batch")
+        return {}
+
+    monkeypatch.setattr(rel_mod, "run_flex", fake_flex)
+    monkeypatch.setattr(rel_mod, "submit_and_wait_batch", fake_batch)
+    items = [BatchItem(custom_id="c", prompt="Return JSON.")]
+    rel_mod._message_model_call("openai/gpt-6-luna", items, settings=Settings())
+    rel_mod._message_model_call(
+        "openai/gpt-6-luna", items, settings=Settings(brain_relations_flex=False)
+    )
+    assert calls == ["flex", "batch"]
