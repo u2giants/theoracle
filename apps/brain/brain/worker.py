@@ -11,7 +11,7 @@ from typing import Any
 from brain.chain import handle_ensure_chain, maybe_queue_ensure_chain
 from brain.contradictions import handle_contradictions
 from brain.correction_triage import handle_triage_correction_note
-from brain.db import MAIN_LANE, current_lane, get_pool
+from brain.db import INTAKE_LANE, MAIN_LANE, current_lane, get_pool
 from brain.directory_sync import handle_directory_sync, maybe_queue_directory_sync
 from brain.eval.draft import handle_eval_draft, maybe_queue_eval_draft
 from brain.eval.run import handle_evaluate
@@ -215,7 +215,11 @@ def claim_next_job(
                 f"ORDER BY {priority_order}created_at, id "
                 "FOR UPDATE SKIP LOCKED "
                 "LIMIT 1",
-                (lane, *([list(kinds)] if kinds else []), *([list(PRIORITY_KINDS)] if prefer_priority else [])),
+                (
+                    lane,
+                    *([list(kinds)] if kinds else []),
+                    *([list(PRIORITY_KINDS)] if prefer_priority else []),
+                ),
             )
             row = cur.fetchone()
             if row is None:
@@ -396,6 +400,10 @@ def run_worker(
     # Only the one unrestricted main worker schedules and sweeps; reader
     # workers (``kinds`` set) only claim their own per-source jobs.
     main = lane == MAIN_LANE and kinds is None
+    # The delta-collection lane queues its own 30-minute run: on the main
+    # worker it only ran between jobs, so hour-long whole-map jobs stretched
+    # the cadence to ~45 minutes and failed the 24-hour check (#768).
+    intake_scheduler = lane == INTAKE_LANE and kinds is None
     last_schedule_check = 0.0
     started = time.monotonic()
     booted_at: Any = None
@@ -452,10 +460,6 @@ def run_worker(
             except Exception as exc:
                 logger.warning("message intake scheduling failed: %s", exc)
             try:
-                maybe_queue_intake_collect()
-            except Exception as exc:
-                logger.warning("intake collection scheduling failed: %s", exc)
-            try:
                 maybe_queue_meeting_sweep()
             except Exception as exc:
                 logger.warning("meeting sweep scheduling failed: %s", exc)
@@ -487,6 +491,12 @@ def run_worker(
                 conversation_mod.sweep_conversations()
             except Exception as exc:
                 logger.warning("interview conversation sweep failed: %s", exc)
+        if intake_scheduler and now - last_schedule_check >= SCHEDULE_CHECK_SECONDS:
+            last_schedule_check = now
+            try:
+                maybe_queue_intake_collect()
+            except Exception as exc:
+                logger.warning("intake collection scheduling failed: %s", exc)
         try:
             job = claim_next_job(
                 lane, respect_drain=True, kinds=kinds, prefer_priority=prefer_priority
