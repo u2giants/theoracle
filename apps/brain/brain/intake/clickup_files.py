@@ -50,6 +50,8 @@ from brain.visibility import (
 logger = logging.getLogger(__name__)
 
 MAX_ATTACHMENT_BYTES = 200 * 1024 * 1024
+MAX_RAW_STORAGE_BYTES = 45 * 1024 * 1024
+MAX_PDF_EXTRACT_PAGES = 200
 MAX_REDIRECTS = 3
 DEFAULT_ALLOWED_HOSTS: tuple[str, ...] = (
     "clickup-attachments.com",
@@ -742,6 +744,36 @@ def _safe_storage_name(filename: str) -> str:
     return (cleaned or "attachment")[:120]
 
 
+def _extract_oversized_pdf_markdown(
+    filename: str, raw_bytes: bytes
+) -> tuple[bytes, int] | None:
+    """Extract per-page native text as Markdown when a PDF exceeds Storage's upload limit."""
+    import pypdfium2 as pdfium  # noqa: PLC0415
+
+    doc = None
+    try:
+        doc = pdfium.PdfDocument(raw_bytes)
+        total_pages = min(len(doc), MAX_PDF_EXTRACT_PAGES)
+        sections: list[str] = []
+        for idx in range(total_pages):
+            tp = doc[idx].get_textpage()
+            try:
+                text = tp.get_text_bounded().strip()
+            finally:
+                tp.close()
+            if text:
+                sections.append(f"## Page {idx + 1}\n{text}")
+        if not sections:
+            return None
+        md = f"# {filename}\n\n" + "\n\n".join(sections) + "\n"
+        return md.encode("utf-8"), len(doc)
+    except Exception:  # noqa: BLE001 - corrupt/unsupported oversized PDF skips cleanly
+        return None
+    finally:
+        if doc is not None:
+            doc.close()
+
+
 def ingest_attachment_candidate(
     conn: Any,
     client: httpx.Client,
@@ -834,7 +866,59 @@ def ingest_attachment_candidate(
     sha = hashlib.sha256(raw_bytes).hexdigest()
     safe_name = posixpath.basename(cand.filename.replace("\\", "/")) or "attachment"
     storage_name = _safe_storage_name(cand.filename)
+    upload_bytes = raw_bytes
+    upload_kind = kind
+    upload_ct = cand.mimetype or dl_meta.get("content_type") or "application/octet-stream"
     storage_path = f"clickup/attachments/{cand.workspace_id}/{sha}/{storage_name}"
+    locator = dict(cand.locator)
+
+    if len(raw_bytes) > MAX_RAW_STORAGE_BYTES:
+        if kind == "pdf":
+            extracted = _extract_oversized_pdf_markdown(safe_name, raw_bytes)
+            if extracted is None:
+                _record_content_item(
+                    conn,
+                    cand,
+                    parent_type=parent_type,
+                    parent_id=parent_id,
+                    sha256=sha,
+                    vis=vis,
+                    allowed=allowed,
+                    qreason=qreason,
+                    status="skipped",
+                    status_reason="oversized_pdf_no_extractable_text",
+                )
+                return {
+                    "status": "skipped_oversized",
+                    "reason": "oversized_pdf_no_extractable_text",
+                }
+            md_bytes, page_count = extracted
+            upload_bytes = md_bytes
+            upload_kind = "text"
+            upload_ct = "text/markdown; charset=utf-8"
+            storage_path = (
+                f"clickup/attachments/{cand.workspace_id}/{sha}/{storage_name}.extracted.md"
+            )
+            locator["extracted_from_oversized_pdf"] = True
+            locator["page_count"] = page_count
+        else:
+            _record_content_item(
+                conn,
+                cand,
+                parent_type=parent_type,
+                parent_id=parent_id,
+                sha256=sha,
+                vis=vis,
+                allowed=allowed,
+                qreason=qreason,
+                status="skipped",
+                status_reason="storage_size_limit_exceeded",
+            )
+            return {
+                "status": "skipped_oversized",
+                "reason": "storage_size_limit_exceeded",
+            }
+
     existing_src = conn.execute(
         "SELECT 1 FROM cmap.source "
         "WHERE sha256 = %s AND storage_path = %s AND retracted_at IS NULL "
@@ -842,11 +926,29 @@ def ingest_attachment_candidate(
         (sha, storage_path),
     ).fetchone()
     if existing_src is None:
-        storage_mod.get_storage().upload(
-            storage_path,
-            raw_bytes,
-            cand.mimetype or dl_meta.get("content_type") or "application/octet-stream",
-        )
+        try:
+            storage_mod.get_storage().upload(
+                storage_path,
+                upload_bytes,
+                upload_ct,
+            )
+        except storage_mod.StoragePayloadTooLargeError:
+            _record_content_item(
+                conn,
+                cand,
+                parent_type=parent_type,
+                parent_id=parent_id,
+                sha256=sha,
+                vis=vis,
+                allowed=allowed,
+                qreason=qreason,
+                status="skipped",
+                status_reason="storage_size_limit_exceeded",
+            )
+            return {
+                "status": "skipped_oversized",
+                "reason": "storage_size_limit_exceeded",
+            }
 
     outcome, source_id = upsert_provider_source(
         conn,
@@ -855,7 +957,7 @@ def ingest_attachment_candidate(
         item_type="attachment",
         provider_id=cand.provider_id,
         provider_version=sha[:16],
-        kind=kind,
+        kind=upload_kind,
         title=f"ClickUp attachment: {safe_name}"[:240],
         original_filename=safe_name,
         storage_path=storage_path,
@@ -868,7 +970,7 @@ def ingest_attachment_candidate(
         parent_type=parent_type,
         parent_id=parent_id,
         surface=cand.surface,
-        locator=cand.locator,
+        locator=locator,
     )
     # Also ensure parent link is upserted cleanly on every run.
     upsert_parent_link(
@@ -879,7 +981,7 @@ def ingest_attachment_candidate(
         parent_type=parent_type,
         parent_id=parent_id,
         surface=cand.surface,
-        locator=cand.locator,
+        locator=locator,
     )
     _record_content_item(
         conn,

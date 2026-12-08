@@ -2132,3 +2132,80 @@ def test_targeted_task_ids_fetches_missing_intake_task(
             enqueue_reads=False,
         )
     assert rep["files_created"] == 1
+
+
+def test_oversized_pdf_extracts_compact_markdown_and_skips_oversized_binary(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Oversized PDFs extract compact Markdown (preserving SHA/parent links & queueing read on main); oversized binaries skip cleanly."""
+    from brain.intake import clickup_files
+
+    monkeypatch.setattr(clickup_files, "MAX_RAW_STORAGE_BYTES", 20)
+    monkeypatch.setattr(
+        clickup_files,
+        "_extract_oversized_pdf_markdown",
+        lambda name, _raw: (f"# {name}\n\n## Page 1\nTrim Width: 2.5 cm\n".encode(), 4),
+    )
+
+    psd_bytes = (
+        b"8BPS\x00\x01"
+        + b"\x00" * 6
+        + b"\x00\x04"  # channels
+        + b"\x00\x00\x00\x0a"  # height=10
+        + b"\x00\x00\x00\x0a"  # width=10
+        + b"\x00" * 20
+    )
+    pdf_bytes = b"%PDF-1.4\n" + b"0" * 40 + b"\n%%EOF\n"
+    pub_dns = lambda _h, _p: ["93.184.216.34"]  # noqa: E731
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(".psd"):
+            return httpx.Response(200, content=psd_bytes, headers={"content-type": "application/octet-stream"})
+        return httpx.Response(200, content=pdf_bytes, headers={"content-type": "application/pdf"})
+
+    psd_cand = clickup_files.AttachmentCandidate(
+        workspace_id="W1",
+        provider_id="att-big-psd.psd",
+        surface="task_attachment",
+        parent_type="task",
+        parent_id="T_BIG_1",
+        task_id="T_BIG_1",
+        filename="concept.psd",
+        url="https://cdn.p.clickup-attachments.com/concept.psd",
+        visibility_scope="workspace",
+    )
+    pdf_cand = clickup_files.AttachmentCandidate(
+        workspace_id="W1",
+        provider_id="att-big-pdf.pdf",
+        surface="task_attachment",
+        parent_type="task",
+        parent_id="T_BIG_1",
+        task_id="T_BIG_1",
+        filename="techpack.pdf",
+        url="https://cdn.p.clickup-attachments.com/techpack.pdf",
+        visibility_scope="workspace",
+    )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as cli:
+        psd_res = clickup_files.ingest_attachment_candidate(
+            db, cli, psd_cand, resolver=pub_dns, enqueue_reads=True
+        )
+        assert psd_res == {"status": "skipped_oversized", "reason": "storage_size_limit_exceeded"}
+
+        pdf_res = clickup_files.ingest_attachment_candidate(
+            db, cli, pdf_cand, resolver=pub_dns, enqueue_reads=True
+        )
+    assert pdf_res["status"] == "created"
+    row = db.execute(
+        "SELECT kind, storage_path FROM cmap.source WHERE id = %s::uuid",
+        (pdf_res["source_id"],),
+    ).fetchone()
+    assert row is not None
+    assert row[0] == "text"
+    assert row[1].endswith(".extracted.md")
+    assert b"Trim Width: 2.5 cm" in storage.objects[row[1]]
+    job_lane = db.execute(
+        "SELECT lane FROM cmap.job WHERE kind = 'read_source' AND payload->>'source_id' = %s",
+        (pdf_res["source_id"],),
+    ).fetchone()[0]
+    assert job_lane == "main"
