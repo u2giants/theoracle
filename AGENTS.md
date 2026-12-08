@@ -16,7 +16,7 @@ Claude Code uses .claudeignore. Other tools follow **What to ignore** in this fi
 
 ## Consultant overhaul discovery
 
-**SubQ Savant free week — owner rule, expires Sunday 2026-12-13 11:59 PM EST:** use SubQ Savant first for all model work in this repo and log detailed feedback on every shortfall. Read [evals/bakeoffs/subq-free-week.md](evals/bakeoffs/subq-free-week.md) before any model call.
+**SubQ Savant free week — owner rule, expires Sunday 2026-12-13 11:59 PM EST:** use SubQ Savant first for all model work in this repo and log detailed feedback on every shortfall. A production seat stays on Savant only if it truly outperforms the incumbent in a blind test, never because it is free. Read [evals/bakeoffs/subq-free-week.md](evals/bakeoffs/subq-free-week.md) before any model call.
 
 **Current program (2026-10-27):** read [plan_oracle_company_map.md](plan_oracle_company_map.md) STATUS first; older plans were removed in #398.
 
