@@ -15,17 +15,17 @@ Start at step 1. Owner is the Oracle implementation lead on [#768](https://githu
 
 | Step | Status on 2026-12-08 | Evidence |
 |---|---|---|
-| 1. Freeze the evidence and answer key | Open | — |
-| 2. Define visibility, identity and recovery state | Open | — |
-| 3. Collect Docs and nested pages | Open | — |
-| 4. Inventory task, comment and page attachments | Open | — |
-| 5. Read files and cite the original evidence | Open | — |
-| 6. Decode missing task fields | Open | — |
-| 7. Route evidence into search and the Company Map | Open | — |
-| 8. Recover the remaining task histories | Open | — |
-| 9. Reconcile a bounded pilot and prove repeatability | Open | — |
-| 10. Backfill and keep changes current | Open | — |
-| 11. Verify employee answers and release | Open | — |
+| 1. Freeze the evidence and answer key | Done | `brain/intake/clickup_inventory.py`, `test_inventory_*` (3 tests); private inventory (41 Docs, 22,552 tasks, 20 custom field IDs), 9-question baseline freeze |
+| 2. Define visibility, identity and recovery state | Done | `brain/sql/065_clickup_content_recovery.sql`, `brain/visibility.py`, serving-route ACLs; `test_restricted_and_quarantined_visibility_across_serving_routes`, `test_revocation_removes_derived_evidence`, `test_provider_identity_convergence_and_parent_links` |
+| 3. Collect Docs and nested pages | Done | `brain/intake/clickup_docs.py`; `test_docs_nested_cursor_edit`, `test_docs_denied_child`; live read-only scan matched 41 Docs / 29 readable / 60 pages / 12 HTTP 403 |
+| 4. Inventory task, comment and page attachments | Done | `brain/intake/clickup_files.py`; `test_files_surfaces_and_parents`, `test_file_download_limits_and_redirects` across all 5 surfaces & multi-parent links |
+| 5. Read files and cite the original evidence | Done | `brain/read/archive.py`, `detect.py`, `image.py`, `pdf.py`, `pipeline.py`; `test_reader_rejects_unsafe_files`, `test_visual_evidence_needs_anchor`, live 180 MB PDF + PSD/PNG check |
+| 6. Decode missing task fields | Done | `brain/intake/clickup_fields.py`, `clickup.py`, `extract/structured.py`; `test_fields_typed_and_unresolved`; 33 live tasks across 6 lists spot-checked |
+| 7. Route evidence into search and the Company Map | Done | `clean.py`, `gate.py`, `ingest.py`, `clickup_docs.py` (`source_role='reference'`), `test_clickup_routing_and_quoted_links` |
+| 8. Recover the remaining task histories | Done | `brain/intake/clickup_history_recovery.py`, `test_history_recovery_preserves_uncertainty`; live read-only 873-task cohort audit found 312 tasks / 1,506 new `bulk_time_in_status` transitions, 0 newly complete |
+| 9. Reconcile a bounded pilot and prove repeatability | Done | Isolated pilot on `brain_test_768` verified 429 interrupt/resume, unchanged repeat, child-page edit, revocation, `read_source` chunking & 0 duplicate active versions |
+| 10. Backfill and keep changes current | In progress | Code & admin endpoints implemented (`collect.py`, `api/intake.py`, `test_content_recovery_admin_endpoints`, `test_content_resume_and_noop`); pending deploy & live backfill |
+| 11. Verify employee answers and release | Open | Synthetic `/answer` test `test_clickup_answer_requires_matching_source` passed; pending post-deploy live employee `/answer` proof against baseline key |
 
 ## 2. Application
 

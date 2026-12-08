@@ -566,6 +566,7 @@ def run_clickup_content(
         "docs": {},
         "files_processed": 0,
         "files_created": 0,
+        "files_linked_existing": 0,
         "files_unchanged": 0,
         "files_quarantined": 0,
         "files_skipped": 0,
@@ -657,8 +658,10 @@ def run_clickup_content(
                             conn.commit()
                             report["files_processed"] += 1
                             st = res.get("status")
-                            if st in ("created", "versioned", "linked_existing"):
+                            if st in ("created", "versioned"):
                                 report["files_created"] += 1
+                            elif st == "linked_existing":
+                                report["files_linked_existing"] += 1
                             elif st == "unchanged":
                                 report["files_unchanged"] += 1
                             elif st == "quarantined":
@@ -694,8 +697,10 @@ def run_clickup_content(
                             conn.commit()
                             report["files_processed"] += 1
                             st = res.get("status")
-                            if st in ("created", "versioned", "linked_existing"):
+                            if st in ("created", "versioned"):
                                 report["files_created"] += 1
+                            elif st == "linked_existing":
+                                report["files_linked_existing"] += 1
                             elif st == "unchanged":
                                 report["files_unchanged"] += 1
                             elif st == "quarantined":

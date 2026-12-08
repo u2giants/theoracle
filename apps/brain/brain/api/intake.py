@@ -522,7 +522,7 @@ def clickup_content_status(
             "WHERE origin = 'clickup'"
         ).fetchone()
         jobs = conn.execute(
-            "SELECT id::text, state, updated_at, finished_at, last_error "
+            "SELECT id::text, state, created_at, finished_at, error "
             "FROM cmap.job WHERE kind = 'intake_collect' "
             "AND payload->>'mode' = 'clickup_content' "
             "ORDER BY created_at DESC LIMIT 5"
@@ -553,7 +553,7 @@ def clickup_content_status(
             {
                 "id": j[0],
                 "state": j[1],
-                "updated_at": j[2].isoformat() if j[2] else None,
+                "created_at": j[2].isoformat() if j[2] else None,
                 "finished_at": j[3].isoformat() if j[3] else None,
                 "has_error": bool(j[4]),
             }

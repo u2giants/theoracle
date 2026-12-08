@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 import httpx
 from psycopg.types.json import Jsonb
 
-from brain.db import INTAKE_LANE, current_lane, enqueue_job
+from brain.db import INTAKE_LANE, current_lane, insert_job
 from brain.graph_ms import get_retry
 from brain.intake.clickup_inventory import (
     CLICKUP_V3,
@@ -892,7 +892,7 @@ def sync_workspace_docs(
                 stats["pages_unchanged"] += 1
 
             if enqueue_reads and outcome in ("created", "versioned") and page_vis != "quarantined":
-                enqueue_job("read_source", {"source_id": source_id}, conn=conn, lane=lane)
+                insert_job(conn, "read_source", {"source_id": source_id}, lane=lane)
                 stats["jobs_queued"] += 1
 
         # Clean missing-page retraction ONLY when page_listing returned HTTP 200.

@@ -992,7 +992,7 @@ def _select_entities(
             "WHERE a.normalized_name <> '' AND length(a.normalized_name) >= %s "
             "AND a.source IS DISTINCT FROM 'directory_employee_identity'"
         )
-        alias_params: list[Any] = [ALIAS_MIN_CHARS, *vis_params]
+        alias_params: list[Any] = [ALIAS_MIN_CHARS]
         if universe_ids is not None:
             alias_sql += " AND a.entity_id = ANY(%s::uuid[])"
             alias_params.append(universe_ids)
@@ -1013,7 +1013,7 @@ def _select_entities(
                 "FROM cmap.entity e WHERE e.id = ANY(%s::uuid[])"
                 + live
                 + " ORDER BY e.id",
-                (matched_ids,),
+                (matched_ids, *vis_params),
             ).fetchall()
     seen: dict[str, dict[str, Any]] = {}
     for row in (*rows, *lexical_rows, *alias_entities):
