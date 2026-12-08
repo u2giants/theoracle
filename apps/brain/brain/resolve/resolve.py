@@ -320,26 +320,59 @@ def name_part_matches(surface: str, normalized: str, canonical: str) -> bool:
 RESOLVE_BATCH_MENTIONS = 5000
 
 
+# Whole-corpus batches walk one origin group at a time, documents first, so
+# a small uploaded chart is never queued behind a million mail mentions.
+# Uploaded documents carry no origin.
+_ORIGIN_GROUPS: tuple[str, ...] = (
+    "s.origin IS NULL",
+    "s.origin IN ('clickup', 'clickup_activity')",
+    "s.origin = 'teams_chat'",
+    "s.origin = 'email'",
+    "s.origin NOT IN ('clickup', 'clickup_activity', 'teams_chat', 'email')",
+)
+
+_MENTION_COLUMNS = (
+    "SELECT m.id, m.entity_type, m.surface_name, m.normalized_name, m.description, "
+    "m.quote, s.title, m.embedding IS NOT NULL, s.created_at, c.ordinal "
+    "FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
+    "JOIN cmap.source s ON s.id = c.source_id "
+    "WHERE m.entity_id IS NULL "
+)
+
+
 def _load_unresolved(
     conn: psycopg.Connection, source_id: str | None = None, limit: int | None = None
 ) -> list[Mention]:
     """Unresolved mentions, longest names first so full names seed entities.
 
-    Documents come first, then ClickUp, Teams and email, so a small uploaded
-    chart is never queued behind a million mail mentions.
+    Documents come first, then ClickUp, Teams and email. Whole-corpus loads
+    take each group without a database-wide sort: sorting all unlinked
+    mentions read the whole table and hit the statement timeout (2026-12-08),
+    so only the rows taken are sorted, here.
     """
-    rows = conn.execute(
-        "SELECT m.id, m.entity_type, m.surface_name, m.normalized_name, m.description, "
-        "m.quote, s.title, m.embedding IS NOT NULL "
-        "FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
-        "JOIN cmap.source s ON s.id = c.source_id "
-        "WHERE m.entity_id IS NULL AND (%s::uuid IS NULL OR c.source_id = %s::uuid) "
-        "ORDER BY CASE s.origin WHEN 'email' THEN 3 WHEN 'teams_chat' THEN 2 "
-        "WHEN 'clickup' THEN 1 ELSE 0 END, "
-        "m.entity_type, length(m.normalized_name) DESC, s.created_at, c.ordinal, m.id "
-        "LIMIT %s",
-        (source_id, source_id, limit),
-    ).fetchall()
+    if source_id is not None:
+        rows = conn.execute(
+            _MENTION_COLUMNS + "AND c.source_id = %s::uuid LIMIT %s",
+            (source_id, limit),
+        ).fetchall()
+        return _ordered(rows)
+    mentions: list[Mention] = []
+    for group in _ORIGIN_GROUPS:
+        remaining = None if limit is None else limit - len(mentions)
+        if remaining is not None and remaining <= 0:
+            break
+        rows = conn.execute(
+            _MENTION_COLUMNS + f"AND {group} LIMIT %s", (remaining,)
+        ).fetchall()
+        mentions.extend(_ordered(rows))
+    return mentions
+
+
+def _ordered(rows: list[Any]) -> list[Mention]:
+    rows = sorted(
+        rows,
+        key=lambda r: (str(r[1]), -len(str(r[3] or "")), r[8], r[9], str(r[0])),
+    )
     return [
         Mention(
             id=str(row[0]),
