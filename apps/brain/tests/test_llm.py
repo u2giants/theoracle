@@ -1183,6 +1183,8 @@ def test_subq_flat_call_routes_direct_with_effort_and_long_timeout(
     assert body["model"] == "subq-savant-1.4"
     assert body["reasoning_effort"] == "low"
     assert "reasoning" not in body
+    assert "temperature" not in body and "top_p" not in body
+    assert body["response_format"] == {"type": "json_object"}
     assert timeout >= 600
 
 

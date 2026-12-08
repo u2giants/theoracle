@@ -312,7 +312,9 @@ def gate_payload_for_provider(payload: dict[str, Any], base_url: str) -> dict[st
             else:
                 logger.warning("dropping unsupported reasoning_effort for Z.ai model %s", model)
     elif base_url == SUBQ_BASE_URL:
-        allowed = _META_ALLOWED_PARAMS | {"reasoning_effort"}
+        # Savant rejects any temperature but 1 (production 2026-12-08:
+        # "'temperature' must be 1"), so sampling parameters are not sent.
+        allowed = (_META_ALLOWED_PARAMS - {"temperature", "top_p"}) | {"reasoning_effort"}
         normalized = dict(payload)
         reasoning = normalized.pop("reasoning", None)
         if isinstance(reasoning, dict) and isinstance(reasoning.get("effort"), str):
