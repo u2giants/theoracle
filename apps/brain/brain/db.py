@@ -13,6 +13,29 @@ from brain.config import Settings, get_settings
 
 _pool: ConnectionPool | None = None
 
+# The entity embedding index is IVFFlat (sql/063): the server has too little
+# memory to build HNSW over ~67k 1024-dim vectors (2026-12-08). Probing 10 of
+# its 100 lists keeps recall high; the iterative scan keeps reading lists
+# until filtered queries (one entity type, a similarity floor) fill LIMIT.
+VECTOR_SESSION_SETTINGS = (
+    "SET ivfflat.probes = 10",
+    "SET ivfflat.iterative_scan = relaxed_order",
+)
+
+
+def _configure_connection(conn: psycopg.Connection) -> None:
+    """Session settings every pooled connection gets once, when opened.
+
+    A setting the server does not know (an older pgvector) is skipped rather
+    than failing the connection.
+    """
+    for statement in VECTOR_SESSION_SETTINGS:
+        try:
+            conn.execute(statement)
+            conn.commit()
+        except psycopg.Error:
+            conn.rollback()
+
 
 def get_pool(settings: Settings | None = None) -> ConnectionPool:
     """Return the process-wide connection pool, creating it on first use."""
@@ -25,6 +48,7 @@ def get_pool(settings: Settings | None = None) -> ConnectionPool:
             conninfo=cfg.database_url,
             min_size=1,
             max_size=cfg.brain_db_pool_size,
+            configure=_configure_connection,
             open=True,
         )
         _pool = pool

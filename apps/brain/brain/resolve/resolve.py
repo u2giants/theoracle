@@ -582,11 +582,16 @@ def _shortlist(
         ).fetchall()
     if not mention.has_embedding:
         return []
+    # The mention's vector is a scalar subquery so the entity embedding index
+    # can order the scan (a joined column cannot); the iterative scan may
+    # return rows slightly out of order, so they are re-sorted.
     return conn.execute(
-        "SELECT e.id, e.canonical_name, e.description "
-        "FROM cmap.entity e, (SELECT embedding FROM cmap.mention WHERE id = %s) m "
-        "WHERE e.entity_type = %s AND e.embedding IS NOT NULL "
-        "ORDER BY e.embedding <=> m.embedding LIMIT %s",
+        "WITH near AS MATERIALIZED ("
+        "SELECT e.id, e.canonical_name, e.description, "
+        "e.embedding <=> (SELECT embedding FROM cmap.mention WHERE id = %s) AS distance "
+        "FROM cmap.entity e WHERE e.entity_type = %s AND e.embedding IS NOT NULL "
+        "ORDER BY distance LIMIT %s"
+        ") SELECT id, canonical_name, description FROM near ORDER BY distance",
         (mention.id, mention.entity_type, SHORTLIST_K),
     ).fetchall()
 
