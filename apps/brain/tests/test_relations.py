@@ -609,6 +609,7 @@ def test_handle_relations_sibling_failure_propagates_to_source_chain_ended(
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier")
     monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-6-luna")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-sib")
+    monkeypatch.setenv("BRAIN_RELATIONS_FLEX", "false")
     get_settings.cache_clear()
 
     try:
