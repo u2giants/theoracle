@@ -43,9 +43,10 @@ SAMPLE_STATUS = re.compile(r"pre-?pro (submitted|resubmitted|photos)|request pre
 # Title names the item number as a whole word.
 TASKS_SQL = """
 WITH t AS (
-  SELECT thread_key AS task_id, raw->>'name' AS name FROM cmap.intake_item
-  WHERE origin = 'clickup' AND external_id = 'task:' || thread_key || ':header'
-    AND retracted_at IS NULL
+  -- A ClickUp task's source keeps the task id as its external_ref and the
+  -- task name as its title.
+  SELECT external_ref AS task_id, title AS name FROM cmap.source
+  WHERE origin = 'clickup' AND retracted_at IS NULL AND external_ref IS NOT NULL
   UNION
   SELECT task_id, context->>'name' FROM cmap.clickup_process_capture
   WHERE context IS NOT NULL AND NOT suppressed

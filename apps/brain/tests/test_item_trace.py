@@ -84,8 +84,8 @@ def _seed_clickup_task(db: Any) -> None:
     )
     source_id = db.execute(
         "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, "
-        "external_ref) VALUES ('text', 'Task', '', %s, 1, 'clickup', 't-1') RETURNING id::text",
-        ("c" * 64,),
+        "external_ref) VALUES ('text', %s, '', %s, 1, 'clickup', 't-1') RETURNING id::text",
+        (f"{NUMBER} Synthetic lap desk", "c" * 64),
     ).fetchone()[0]
     text = "Task name: synthetic\nStatus: concp subm"
     chunk_id = db.execute(
