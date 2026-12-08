@@ -685,6 +685,7 @@ def _load_identities(
     employee_names: dict[str, str] = {}
     primary_emails: dict[str, set[str]] = defaultdict(set)
     former_names: dict[str, str] = {}
+    disabled_ids: set[str] = set()
     for employee_id, name, email, active_primary, is_former in conn.execute(
         """
         SELECT id::text, name, email, disabled_at IS NULL, disabled_at IS NOT NULL
@@ -704,6 +705,8 @@ def _load_identities(
             continue
         employee_names[employee_id] = label
         names[label].add(employee_id)
+        if is_former:
+            disabled_ids.add(employee_id)
         if is_former and " " in label:
             former_names[employee_id] = name
         if account_email := _actor_email(email):
@@ -716,7 +719,12 @@ def _load_identities(
         local, domain = email.split("@")
         exact = employees[email]
         if domain in LEGACY_ALIAS_DOMAINS:
-            return exact | primary_emails[local]
+            primary = primary_emails[local]
+            # A disabled duplicate row for the legacy address does not compete
+            # with the active staff record holding the same mailbox name.
+            if primary and not exact - disabled_ids - primary:
+                return set(primary)
+            return exact | primary
         return exact
 
     people = dict(

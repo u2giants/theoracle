@@ -716,6 +716,38 @@ def test_verified_actor_aliases_allow_historical_accounts_without_guessing(db):
     assert counts["unmapped_actors"] == 6
 
 
+def test_disabled_legacy_duplicate_row_yields_to_active_staff(db):
+    from brain.intake.clickup_projection import _load_identities
+
+    person = db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name) "
+        "VALUES ('Person', 'Duplicate Example') RETURNING id::text"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO public.employees (id, name, email, disabled_at) VALUES "
+        "('00000000-0000-4000-8000-000000000821', 'Duplicate Example', 'dupe@popcre.com', NULL), "
+        "('00000000-0000-4000-8000-000000000822', 'Dupe Example', 'dupe@edgeho.me', now()) "
+        "ON CONFLICT (id) DO NOTHING"
+    )
+    db.execute(
+        "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, source) "
+        "VALUES (%s, 'Person', 'duplicate example', 'directory')",
+        (person,),
+    )
+    catalog = Catalog()
+    _load_identities(
+        db,
+        [],
+        catalog,
+        {
+            "demo-workspace": [
+                {"id": 1, "username": "Duplicate Example", "email": "dupe@edgeho.me"}
+            ]
+        },
+    )
+    assert catalog.people["demo-workspace", "1"][0] == person
+
+
 def test_actor_only_refresh_preserves_existing_process_evidence(
     client, admin_headers, db, monkeypatch
 ):
