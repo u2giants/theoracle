@@ -13,16 +13,16 @@ Owner rule (Albert, 2026-12-07 11:00 PM EST): "Subq savant is free until the com
 
 1. Until Sunday 2026-12-13 11:59 PM EST, every session in this repo uses SubQ Savant (`subq-savant-1.4`) first for any model work it does: second opinions and reviews, analysis and drafting, eval and bake-off runs, and trial runs of Oracle stage prompts on real inputs.
 2. Every time Savant falls short, append an entry to the feedback log below in the same PR as your work (or a small docs PR). "Worked fine" entries are useful too, briefly.
-3. Production stage seats: flat already runs on Savant (`subq/subq-savant-1.4`). Move another stage only after your own blind A/B on real inputs shows no quality loss; record the result in `subq-2026-12.md`. Revert any seat that errors in production at once.
-4. Concurrency: SubQ allows 10 Savant calls at once for the whole company. The production brain keeps at most 8 for the flat stage, leaving 2 for sessions: run at most 1 call at a time per session and expect waits (`ask.py` retries for about 10 minutes on HTTP 429).
-5. From Monday 2026-12-14 this rule expires; Savant use outside the flat seat stops unless Albert says otherwise.
+3. Production stage seats (owner rule, Albert, 2026-12-08 7:40 AM EST: "don't keep subq savant just because its free. only keep it if it truly outperforms"): a production seat stays on or moves to Savant only when a blind A/B on real inputs shows it clearly beats the incumbent, with no more invented facts. Being free is never the reason. "No quality loss" is not enough. Record each result in `subq-2026-12.md`. Flat was rechecked on 2026-12-08 and reverted to `z-ai/glm-5.3-flash`: a tie on quality, and about 20x slower. No production seat uses Savant now. Revert any seat that errors in production at once. Free use for session work (rule 1) is unchanged.
+4. Concurrency: SubQ allows 10 Savant calls at once for the whole company. Production no longer uses Savant (2026-12-08), so sessions share all 10: run at most 2 calls at a time per session and expect waits (`ask.py` retries for about 10 minutes on HTTP 429).
+5. From Monday 2026-12-14 this rule expires, and Savant use stops unless Albert says otherwise.
 
 ## How to call it
 
 - Key: 1Password `vibe_coding` item `subq api key for subq.ai SubQ Snap and SubQ Savant`, field `credential` (use its item id in `op://` references; the title has characters `op` rejects). Never pass it as an argument.
 - One prompt: [`subq/ask.py`](subq/ask.py) (`--json` for JSON replies; latency and usage print to stderr).
 - In brain code or stage trials: model id `subq/subq-savant-1.4` routes through `brain/llm.py` with `BRAIN_SUBQ_API_KEY`.
-- Known API quirks: `temperature`/`top_p` other than 1 are rejected (HTTP 400); no `Retry-After` header on 429; `reasoning_effort` low|medium|high.
+- Known API quirks: `temperature`/`top_p` other than 1 are rejected (HTTP 400); no `Retry-After` header on 429; `reasoning_effort` low|medium|high, but even `low` often spends 8000+ tokens on hidden reasoning, so give `max_tokens` of 16000 or more and treat empty content as "retry with more tokens".
 
 ## Feedback log entry format
 
@@ -41,3 +41,4 @@ Owner rule (Albert, 2026-12-07 11:00 PM EST): "Subq savant is free until the com
 - 2026-12-07 11:01 PM EST — free-week setup — a one-line session prompt could not get a slot for 2.5 min while production extraction held all 10; 10 concurrent calls per company is too few to share between a batch pipeline and interactive use — per-key or much higher org concurrency, or a queue instead of an immediate 429 — severity: blocker.
 - 2026-12-07 11:29 PM EST — production flat on Savant, first 40 minutes — 122 passages extracted, 2 failed: one reply was not valid JSON even with `response_format: json_object` and our one repair re-ask; one passage waited over 10 minutes for a free concurrency slot and gave up — guarantee valid JSON in JSON mode; more concurrency — severity: minor.
 - 2026-12-07 11:20 PM EST — 768-tests session — one 59 KB prompt (check 18 draft eval questions against the process-chart reading and ClickUp counts, JSON reply, effort medium) — never started: HTTP 429 'Concurrent requests limit exceeded' on every retry for 9 min 08 s, then gave up; production flat held the slots — a session-reserved slot or a queue with wait time instead of immediate 429 — severity: blocker.
+- 2026-12-08 8:11 AM EST — flat head-to-head on 40 fresh production passages — at `reasoning_effort: low` and `max_tokens: 8000`, 26/40 replies came back with empty content: all 8000 tokens went to hidden reasoning (`reasoning_tokens: 8000`) on a ~1,300-token prompt that glm-5.3-flash answers in ~6 s; median Savant latency 60 s vs 6 s — make `low` effort actually cap reasoning (or reserve part of `max_tokens` for the answer), and return a clear finish reason instead of empty content — severity: blocker.
