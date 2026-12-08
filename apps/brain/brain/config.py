@@ -46,6 +46,11 @@ class Settings(BaseSettings):
     # BRAIN_GLM_API_KEY overrides GLM_API_KEY.
     glm_api_key: str | None = None
     brain_glm_api_key: str | None = None
+    # SubQ (subq.ai) direct key: subq/* models go here. BRAIN_SUBQ_API_KEY
+    # overrides SUBQ_API_KEY. Owner chose SubQ Savant for the flat stage
+    # (2026-12-07 bake-off, evals/bakeoffs/subq-2026-12.md).
+    subq_api_key: str | None = None
+    brain_subq_api_key: str | None = None
     brain_relations_batch_enabled: bool = True
     # #768 Step 3.3: append existing map relations to relation-extraction
     # prompts as reference context. Default OFF; do not enable in production
@@ -219,3 +224,8 @@ def anthropic_api_key(settings: Settings) -> str | None:
 def glm_api_key(settings: Settings) -> str | None:
     """GLM subscription key: BRAIN_GLM_API_KEY, else GLM_API_KEY."""
     return settings.brain_glm_api_key or settings.glm_api_key
+
+
+def subq_api_key(settings: Settings) -> str | None:
+    """SubQ key: BRAIN_SUBQ_API_KEY, else SUBQ_API_KEY."""
+    return settings.brain_subq_api_key or settings.subq_api_key
