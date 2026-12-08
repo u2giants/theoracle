@@ -16,7 +16,12 @@ from pathlib import Path
 from typing import Any
 
 from brain.extract.normalize import normalize_name
-from brain.extract.relations import KnownMention, build_prompt, validate_response
+from brain.extract.relations import (
+    KnownMention,
+    build_message_prompt,
+    build_prompt,
+    validate_response,
+)
 
 
 class HoldoutLeakageError(RuntimeError):
@@ -89,7 +94,9 @@ def assert_zero_holdout_overlap(
                 )
 
 
-def _format_one_record(record: dict[str, Any], index: int) -> tuple[dict[str, Any], bool]:
+def _format_one_record(
+    record: dict[str, Any], index: int, *, message_training: bool = False
+) -> tuple[dict[str, Any], bool]:
     chunk_id = str(record.get("chunk_id") or f"tuning-chunk-{index}")
     chunk_text = str(record.get("chunk_text") or "")
     if not chunk_text.strip():
@@ -111,7 +118,8 @@ def _format_one_record(record: dict[str, Any], index: int) -> tuple[dict[str, An
             )
         )
 
-    prompt = build_prompt(chunk_text, known_list, previous_context)
+    prompt_builder = build_message_prompt if message_training else build_prompt
+    prompt = prompt_builder(chunk_text, known_list, previous_context)
     gold_payload = record.get("target") or {
         "relations": record.get("relations") or [],
         "new_mentions": record.get("new_mentions") or [],
@@ -154,16 +162,13 @@ def _format_one_record(record: dict[str, Any], index: int) -> tuple[dict[str, An
         ],
     }
     is_negative = not canonical_target["relations"] and not canonical_target["new_mentions"]
-    sft_row = {
-        "chunk_id": chunk_id,
-        "messages": [
-            {"role": "user", "content": prompt},
-            {
-                "role": "assistant",
-                "content": json.dumps(canonical_target, ensure_ascii=False),
-            },
-        ],
-    }
+    user = {"role": "user", "content": prompt}
+    answer = {"role": "assistant", "content": json.dumps(canonical_target, ensure_ascii=False)}
+    if message_training:
+        # TRL prompt/completion rows train on the verified answer tokens only.
+        sft_row = {"chunk_id": chunk_id, "prompt": [user], "completion": [answer]}
+    else:
+        sft_row = {"chunk_id": chunk_id, "messages": [user, answer]}
     return sft_row, is_negative
 
 
@@ -171,6 +176,8 @@ def build_tuning_sft_dataset(
     tuning_input_path: str | Path,
     holdout_manifest_path: str | Path,
     output_path: str | Path,
+    *,
+    message_training: bool = False,
 ) -> dict[str, Any]:
     """Validate zero holdout overlap and write formatted SFT JSONL + manifest."""
     in_path = Path(tuning_input_path)
@@ -193,7 +200,7 @@ def build_tuning_sft_dataset(
     positive_count = 0
     negative_count = 0
     for idx, rec in enumerate(records):
-        sft_row, is_negative = _format_one_record(rec, idx)
+        sft_row, is_negative = _format_one_record(rec, idx, message_training=message_training)
         if is_negative:
             negative_count += 1
         else:
@@ -221,12 +228,13 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tuning-input", type=Path, required=True)
     parser.add_argument("--holdout-manifest", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--message-training", action="store_true", help="Use the employee-message prompt and train on answer tokens only.")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     ns = _build_parser().parse_args(argv)
-    summary = build_tuning_sft_dataset(ns.tuning_input, ns.holdout_manifest, ns.output)
+    summary = build_tuning_sft_dataset(ns.tuning_input, ns.holdout_manifest, ns.output, message_training=ns.message_training)
     print(json.dumps(summary))
     return 0
 
