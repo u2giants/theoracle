@@ -16,6 +16,8 @@ Claude Code uses .claudeignore. Other tools follow **What to ignore** in this fi
 
 ## Consultant overhaul discovery
 
+**Quality before price — standing owner rule (Albert, 2026-12-08 3:21 PM EST):** "Don't use anything just because it's cheaper, if it's not of at least the same or higher quality output. not now, and not after Sunday." Never pick a model, provider or tool for lower cost unless a blind test on real inputs shows its output at least as good as the current one.
+
 **SubQ Savant free week — owner rule, expires Sunday 2026-12-13 11:59 PM EST:** use SubQ Savant first for all model work in this repo and log detailed feedback on every shortfall. A production seat stays on Savant only if it truly outperforms the incumbent in a blind test, never because it is free. Read [evals/bakeoffs/subq-free-week.md](evals/bakeoffs/subq-free-week.md) before any model call.
 
 **Current program (2026-10-27):** read [plan_oracle_company_map.md](plan_oracle_company_map.md) STATUS first; older plans were removed in #398.

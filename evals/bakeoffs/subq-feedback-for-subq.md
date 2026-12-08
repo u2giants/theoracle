@@ -9,36 +9,36 @@ read-when: sending feedback to SubQ, or deciding whether to keep Savant after th
 
 As of 2026-12-08.
 
-Savant 1.4 now runs one production step for us, and it is the best model we tested for that step. Concurrency, not quality, is what keeps us from using it more.
+Savant 1.4 ran our extraction step in production for about ten hours, on 2026-12-07 and 2026-12-08. A larger recheck then found its quality tied with our previous model, while it was about 20 times slower, so we moved extraction back. We choose models on output quality, not price. Savant has to beat what we use today, and its speed and the 10-call limit make that harder.
 
 ## What we use SubQ for
 
 Savant 1.4 does knowledge extraction in Oracle, POP Creations' company-knowledge system. Oracle reads years of company email, chats, documents and project records. It turns them into a searchable map of people, products, customers, processes and decisions.
 
-The pipeline runs about ten model steps per document. Savant runs one of them in production: extraction. Each passage of text goes in, and Savant returns a JSON list of the entities, facts and relationships it contains. We moved this step to Savant on 2026-12-07 after it won a blind test against our previous extraction model.
+The pipeline runs about ten model steps per document. Savant ran one of them in production: extraction. Each passage of text goes in, and the model returns a JSON list of the entities, facts and relationships it contains. We moved this step to Savant on 2026-12-07 after it won a small blind test (9 passages). A 40-passage recheck on 2026-12-08 scored it a tie, so the step went back to GLM 5.3 Flash.
 
-The other steps stay on their current models for now. Those steps are filtering threads, matching names to known entities, relationship mapping, finding contradictions, process maps, summary reports and answer grading.
+The other steps never left their current models. Those steps are filtering threads, matching names to known entities, relationship mapping, finding contradictions, process maps, summary reports and answer grading.
 
 During the free week, our engineering sessions also use Savant for reviews, analysis, drafting and evaluation runs.
 
 ## How many simultaneous calls we would use
 
-We would use about 50 Savant calls at once on a steady basis, with bursts to 100. We also need a separate 5 to 10 for interactive work. Today our whole company gets 10, which we measured on 2026-12-07: of 30 simultaneous calls, 10 were accepted and 20 got HTTP 429.
+If Savant clearly beat our current models, we would use about 50 Savant calls at once on a steady basis, with bursts to 100. We also need a separate 5 to 10 for interactive work. Today our whole company gets 10, which we measured on 2026-12-07: of 30 simultaneous calls, 10 were accepted and 20 got HTTP 429.
 
 The reason is backlog. On 2026-12-08, 757 documents were queued for extraction. The documents we measured ran about 100 passages each, and a Savant extraction call takes a median of 99 seconds. That is roughly 2,000 hours of call time.
 
 | Simultaneous calls | Time to clear the current backlog |
 | --- | --- |
-| 8 (what our pipeline uses today) | about 11 days |
+| 8 (what our pipeline used while on Savant) | about 11 days |
 | 50 | about 2 days |
 | 100 | about 1 day |
 
-New documents arrive every day, so the queue never stays empty. With 10 calls shared by the whole company, an engineer's one-off prompt waited 9 minutes for a free slot and then gave up. Our pipeline now holds back 2 of the 10 for people, which slows extraction further.
+New documents arrive every day, so the queue never stays empty. With 10 calls shared by the whole company, an engineer's one-off prompt waited 9 minutes for a free slot and then gave up. While extraction ran on Savant, our pipeline held back 2 of the 10 for people, which slowed extraction further.
 
 ## Strengths
 
-- **Best extraction quality we tested.** In a blind test on 9 real passages, Savant scored 6.6 out of 10 against 5.7 for our previous extraction model (GLM 5.3 Flash). It won 6, lost 2 and tied 1, with no invented facts.
-- **Reliable in production.** Its first night of live extraction produced 489 passages with 2 failures: one reply was not valid JSON, and one call timed out waiting for a slot.
+- **Accurate extraction.** In a blind test on 9 real passages, Savant scored 6.6 out of 10 against 5.7 for GLM 5.3 Flash (6 wins, 2 losses, 1 tie). In a 40-passage recheck it tied, and every entity it extracted appeared word for word in its passage.
+- **Reliable in production.** Its ten hours of live extraction produced 489 passages with 2 failures: one reply was not valid JSON, and one call timed out waiting for a slot.
 - **Overall quality on par with our main model.** Across 89 blind pairs covering nine pipeline steps, Savant averaged 7.0 against 7.1 for GPT-6 Luna (29 wins, 31 losses, 29 ties).
 - **Strong on long, open-ended writing.** It won community summary reports 6 to 3 (7.1 against 6.4) and intake triage 4 to 2 (7.4 against 7.0).
 - **Much faster than in our first test.** On 2026-12-02, 66 of 100 calls failed. On 2026-12-07, 89 of 90 were answered, with a median of 23 seconds.
@@ -54,6 +54,7 @@ The concurrency limit is the one problem that blocks us. The rest are real but w
 | Invents facts more often (major) | 26 unsupported claims in 89 blind pairs, against 6 for GPT-6 Luna. Worst in summary reports (13 against 1) and process maps (8 against 1). | Stick to the supplied context when the prompt says to use only that context. |
 | Slow on long JSON outputs (major) | Median seconds per call, Savant against incumbent: extraction 99 against 3, relationships 75 against 16, message relationships 56 against 24, process maps 28 against 12, reports 26 against 11. | Faster output on long structured replies. |
 | Rejects temperature 0 (major) | Every call failed with HTTP 400 "'temperature' must be 1". Our pipeline sends 0 for repeatable extraction. 208 passages failed before we switched back and changed our code. | Accept 0, or ignore it with a warning, as other OpenAI-style APIs do. |
+| Empty replies when reasoning uses up the budget (major) | In the recheck, 26 of 40 first tries returned no content: all 8,000 output tokens went to hidden reasoning, even at low reasoning effort. A second call with 16,000 tokens fixed most of them. | Keep reasoning within the effort level we set, or always leave room for the answer. |
 | JSON mode not guaranteed (minor) | 1 of about 490 extraction replies was invalid JSON, even with JSON mode on and one retry. | Guarantee valid JSON in JSON mode. |
 | Weaker at picking the right match (minor) | Choosing the correct known entity from a candidate list: lost 1 to 6 against GPT-6 Luna (7.3 against 8.5). | Better disambiguation among close candidates. |
 | Snap thread triage misses knowledge (minor) | Snap matched our triage verdict on 5 of 10 threads, and marked 4 of 6 knowledge-bearing threads as droppable. | Better calibration between business knowledge and routine chatter. |
@@ -67,7 +68,10 @@ We ran each test on real Oracle inputs, built with each step's own production pr
 
 | Step | Compared with | Savant W/L/T | Score: Savant vs other | Invented facts: Savant vs other | Median seconds: Savant vs other |
 | --- | --- | --- | --- | --- | --- |
-| Extraction | GLM 5.3 Flash | 6/2/1 | 6.6 vs 5.7 | 0 vs 1 | 99 vs 3 |
+| Extraction, first test (9 passages) | GLM 5.3 Flash | 6/2/1 | 6.6 vs 5.7 | 0 vs 1 | 99 vs 3 |
+| Extraction, recheck (38 passages, graded by GPT-6 Luna) | GLM 5.3 Flash | 27/11/0 | 6.2 vs 4.8 | 19 vs 32 | 121 vs 6 |
+| Extraction, recheck (38 passages, graded by Haiku) | GLM 5.3 Flash | 18/15/5 | 6.6 vs 6.5 | 1 vs 1 | 121 vs 6 |
+| Extraction, recheck (38 passages, graded by Claude Sonnet) | GLM 5.3 Flash | 16/17/5 | 5.9 vs 6.2 | 4 vs 6 | 121 vs 6 |
 | Summary reports | GPT-6 Luna | 6/3/1 | 7.1 vs 6.4 | 13 vs 1 | 26 vs 11 |
 | Intake triage | GPT-6 Luna | 4/2/4 | 7.4 vs 7.0 | 1 vs 0 | 8 vs 2 |
 | Message relationships | GPT-6 Luna | 3/2/5 | 7.7 vs 7.8 | 0 vs 1 | 56 vs 24 |
@@ -79,7 +83,7 @@ We ran each test on real Oracle inputs, built with each step's own production pr
 | Question answering (21 test questions) | Claude Haiku 5.5 | n/a | 0.63 vs 0.57 (share correct) | 2 vs 0 | not measured |
 | **All nine pipeline steps** | GPT-6 Luna / GLM | 29/31/29 | 7.0 vs 7.1 | 26 vs 6 | 23 overall |
 
-Our conclusion: Savant is the better choice where the output is long and open-ended and errors can be checked later, as in extraction. GPT-6 Luna remains the better choice where precision matters most, such as matching entities and mapping processes.
+Our conclusion: Savant's quality is competitive, but it does not clearly beat our current models in any step, and it is much slower. GPT-6 Luna stays ahead where precision matters most, such as matching entities and mapping processes. We would switch steps to Savant if it clearly won on quality.
 
 ## What we would like from your models
 
