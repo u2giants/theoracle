@@ -114,6 +114,9 @@ class Settings(BaseSettings):
     # Workers that only run per-source relations; a relations batch can wait
     # hours at OpenAI (owner ruling 2026-12-03), so it must not hold a reader.
     brain_relations_workers: int = Field(default=4, ge=0, le=16)
+    # Workers on the intake backfill lane: each loads one person's history, so
+    # widening the roster no longer waits one person at a time (#768).
+    brain_intake_backfill_workers: int = Field(default=1, ge=1, le=6)
     brain_web_base_url: str | None = None
     brain_import_dir: str = "/data/import"
     # Project-manager message intake (plan_pm_message_intake.md). Intake

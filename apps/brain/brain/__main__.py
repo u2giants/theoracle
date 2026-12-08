@@ -38,15 +38,16 @@ def main() -> None:
     if settings.brain_interview_lane_enabled:
         lanes.append(INTERVIEW_LANE)
     if settings.brain_intake_collect_enabled:
-        lanes += [INTAKE_LANE, INTAKE_BACKFILL_LANE]
+        lanes.append(INTAKE_LANE)
+        lanes += [INTAKE_BACKFILL_LANE] * settings.brain_intake_backfill_workers
     workers = [
         threading.Thread(
             target=run_worker,
             args=(stop, lane),
-            name=f"brain-worker-{lane}",
+            name=f"brain-worker-{lane}-{n}",
             daemon=True,
         )
-        for lane in lanes
+        for n, lane in enumerate(lanes)
     ]
     # Extra readers so per-source reading never waits behind one long
     # whole-map job on the main lane (#768).
