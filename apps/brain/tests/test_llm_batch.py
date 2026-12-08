@@ -953,3 +953,30 @@ def test_dead_remembered_batch_is_resent(
     assert res["c-1"].status == "ok"
     assert len(posts) == 2
     assert db.execute("SELECT count(*) FROM cmap.openai_batch_item").fetchone()[0] == 0
+
+
+def test_run_flex_reports_each_result_as_it_lands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#768: the gate's flex path gets every result through ``on_result``."""
+    from brain import llm_batch as lb
+
+    def _fake_post(model: str, item: Any, **kwargs: Any) -> Any:
+        assert kwargs["base_url"] == lb.OPENAI_BASE_URL
+        return lb.BatchResult(custom_id=item.custom_id, status="ok", payload={"n": 1})
+
+    monkeypatch.setattr(lb, "_post_flex_response", _fake_post)
+    seen: list[str] = []
+    items = [lb.BatchItem(custom_id=f"c{i}", prompt="p json") for i in range(3)]
+    out = lb.run_flex(
+        "openai/gpt-6-luna",
+        items,
+        settings=lb.Settings(brain_openai_api_key="sk-test"),
+        parse=lambda s: {},
+        on_result=lambda r: seen.append(r.custom_id),
+    )
+    assert sorted(out) == sorted(seen) == ["c0", "c1", "c2"]
+    for name in ("OPENAI_API_KEY", "BRAIN_OPENAI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(lb.BatchError):
+        lb.run_flex("openai/gpt-6-luna", items, settings=lb.Settings(), parse=lambda s: {})

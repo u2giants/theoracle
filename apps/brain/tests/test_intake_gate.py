@@ -232,6 +232,7 @@ def test_gate_pending_threads_model_routing(
         brain_message_relations_model=None,
         brain_frontier_model=None,
         brain_intake_gate_batch_enabled=True,
+        brain_intake_gate_flex=False,
         openrouter_api_key="test-openrouter-key",
         brain_openai_api_key="test-openai-key",
     )
@@ -358,6 +359,7 @@ def test_gate_pending_threads_batch_and_db_persistence(
 
     monkeypatch.setattr(gate, "submit_and_wait_batch", _fake_batch)
     monkeypatch.setenv("BRAIN_INTAKE_GATE_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("BRAIN_INTAKE_GATE_FLEX", "false")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     get_settings.cache_clear()
     try:
@@ -498,6 +500,7 @@ def test_gate_pending_threads_sync_fallback_error_counting(
     monkeypatch.setattr(gate, "submit_and_wait_batch", _fake_batch)
     monkeypatch.setattr(gate, "_gate_sync_one", _fake_sync)
     monkeypatch.setenv("BRAIN_INTAKE_GATE_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("BRAIN_INTAKE_GATE_FLEX", "false")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     get_settings.cache_clear()
     try:
@@ -569,6 +572,7 @@ def test_gate_one_failed_verdict_save_keeps_the_others(
     monkeypatch.setattr(gate, "submit_and_wait_batch", _fake_batch)
     monkeypatch.setattr(gate, "_save_verdict", _save)
     monkeypatch.setenv("BRAIN_INTAKE_GATE_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("BRAIN_INTAKE_GATE_FLEX", "false")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     get_settings.cache_clear()
     try:
@@ -596,3 +600,82 @@ def test_gate_run_is_bounded_when_no_limit_given(monkeypatch: pytest.MonkeyPatch
     assert load.call_args.kwargs["limit"] == gate.GATE_MAX_THREADS_PER_RUN
     gate.gate_pending_threads(conn, settings, limit=7)
     assert load.call_args.kwargs["limit"] == 7
+
+
+def test_gate_runs_on_flex_and_leaves_failures_pending(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Owner ruling 2026-12-08 (#768): sorting uses flex, saves each verdict as it
+    lands, and a failed item stays pending for the next run, never full price."""
+    from brain.config import get_settings
+    from brain.migrate import migrate
+
+    migrate()
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread")
+    for idx in range(3):
+        key = f"fx-{idx}"
+        db.execute(
+            "INSERT INTO cmap.intake_thread (origin, thread_key, title) "
+            "VALUES ('email', %s, 'Subject')",
+            (key,),
+        )
+        db.execute(
+            "INSERT INTO cmap.intake_item (origin, external_id, thread_key, author_ref, "
+            "sent_at, body_text, raw, content_hash) VALUES ('email', %s, %s, "
+            "'a@popcre.com', now(), 'Licensor approved the concept today.', '{}'::jsonb, 'h')",
+            (f"mf-{idx}", key),
+        )
+    db.commit()
+    payload = {
+        "category": "knowledge",
+        "has_process_rule_or_role": True,
+        "has_operational_problem_or_decision": True,
+        "is_automated_or_bulk_template": False,
+        "employee_substantively_engaged": True,
+        "confidence": 0.9,
+        "reason": "knowledge",
+    }
+    saved_before_next: list[int] = []
+
+    def _fake_flex(model: str, items: Any, *, on_result: Any, **kwargs: Any) -> dict:
+        assert model == "openai/gpt-6-luna"
+        out = {}
+        for pos, it in enumerate(items):
+            res = (
+                BatchResult(custom_id=it.custom_id, status="error", error="flex 429")
+                if pos == 0
+                else BatchResult(custom_id=it.custom_id, status="ok", payload=payload)
+            )
+            out[it.custom_id] = res
+            on_result(res)
+            saved_before_next.append(
+                db.execute(
+                    "SELECT count(*) FROM cmap.intake_thread WHERE verdict = 'kept'"
+                ).fetchone()[0]
+            )
+            db.commit()
+        return out
+
+    def _no_batch(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("batch must not run when flex is on")
+
+    def _no_sync(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("a failed flex item must not retry at full price")
+
+    monkeypatch.setattr(gate, "run_flex", _fake_flex)
+    monkeypatch.setattr(gate, "submit_and_wait_batch", _no_batch)
+    monkeypatch.setattr(gate, "_gate_sync_one", _no_sync)
+    monkeypatch.setattr(gate, "BATCH_MIN_THREADS", 1)
+    monkeypatch.setenv("BRAIN_INTAKE_GATE_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    get_settings.cache_clear()
+    try:
+        stats = gate.gate_pending_threads(db, get_settings())
+    finally:
+        get_settings.cache_clear()
+
+    assert stats["judged"] == 2 and stats["errors"] == 1
+    assert saved_before_next == [0, 1, 2]
+    rows = dict(db.execute("SELECT thread_key, verdict FROM cmap.intake_thread").fetchall())
+    db.commit()
+    assert sorted(rows.values()) == ["kept", "kept", "pending"]
