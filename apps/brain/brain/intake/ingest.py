@@ -126,7 +126,9 @@ def _threads(
             if since is not None
             else ""
         )
-        + "ORDER BY started_at NULLS LAST, thread_key"
+        # Never-ingested threads first: a whole-corpus run re-walks every kept
+        # thread and can time out before it reaches the new ones (#768).
+        + "ORDER BY (source_id IS NOT NULL), started_at NULLS LAST, thread_key"
         + (" LIMIT %(n)s" if limit else "")
     )
     return conn.execute(
