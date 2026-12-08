@@ -448,6 +448,9 @@ def _load_gate_candidates(
         + " ORDER BY started_at NULLS LAST, thread_key"
         + (" LIMIT %(limit)s" if limit else "")
     )
+    # The text filter scans past thousands of empty pending threads; on the
+    # disk-bound database it can pass the 2-minute default (#768, 2026-12-08).
+    conn.execute("SET LOCAL statement_timeout = '10min'")
     rows = conn.execute(
         sql,
         {
