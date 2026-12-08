@@ -21,6 +21,7 @@ import hashlib
 import ipaddress
 import logging
 import posixpath
+import re
 import socket
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -713,7 +714,10 @@ def _record_content_item(
         "quarantine_reason = EXCLUDED.quarantine_reason, status = EXCLUDED.status, "
         "status_reason = EXCLUDED.status_reason, "
         "source_id = COALESCE(EXCLUDED.source_id, cmap.clickup_content_item.source_id), "
-        "locator_meta = EXCLUDED.locator_meta, last_seen_at = now(), updated_at = now()",
+        "locator_meta = EXCLUDED.locator_meta, last_seen_at = now(), updated_at = now() "
+        "WHERE NOT (cmap.clickup_content_item.status = 'ready' "
+        "AND cmap.clickup_content_item.source_id IS NOT NULL "
+        "AND EXCLUDED.status = 'skipped')",
         (
             cand.workspace_id,
             cand.provider_id,
@@ -729,6 +733,13 @@ def _record_content_item(
             Jsonb(cand.locator),
         ),
     )
+
+
+def _safe_storage_name(filename: str) -> str:
+    """Return an ASCII-safe single path segment for Supabase Storage keys."""
+    raw = posixpath.basename((filename or "").replace("\\", "/"))
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", raw).strip("._")
+    return (cleaned or "attachment")[:120]
 
 
 def ingest_attachment_candidate(
@@ -822,7 +833,8 @@ def ingest_attachment_candidate(
 
     sha = hashlib.sha256(raw_bytes).hexdigest()
     safe_name = posixpath.basename(cand.filename.replace("\\", "/")) or "attachment"
-    storage_path = f"clickup/attachments/{cand.workspace_id}/{sha}/{safe_name}"
+    storage_name = _safe_storage_name(cand.filename)
+    storage_path = f"clickup/attachments/{cand.workspace_id}/{sha}/{storage_name}"
     existing_src = conn.execute(
         "SELECT 1 FROM cmap.source "
         "WHERE sha256 = %s AND storage_path = %s AND retracted_at IS NULL "

@@ -657,6 +657,14 @@ def run_clickup_content(
                     if max_tasks:
                         params.append(max_tasks)
                     task_rows = conn.execute(sql, tuple(params)).fetchall()
+                    if target_task_ids:
+                        present = {str(tk) for tk, _ in task_rows}
+                        for tid in target_task_ids:
+                            if max_tasks and len(task_rows) >= max_tasks:
+                                break
+                            if tid not in present:
+                                task_rows.append((tid, {"id": tid}))
+                                present.add(tid)
 
                     seen_doc_media = False
                     if not target_task_ids and not files_cursor and media_links:
