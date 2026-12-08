@@ -15,6 +15,9 @@ Provider routing (issue #426):
   (``BRAIN_GLM_API_KEY`` / ``GLM_API_KEY``). OpenRouter handles GLM requests
   when the key is absent or the subscription call fails, with price sorting
   by default (owner ruling 2026-12-02, #801).
+- ``subq/*`` goes to SubQ's direct API with ``BRAIN_SUBQ_API_KEY`` /
+  ``SUBQ_API_KEY``. SubQ allows 10 concurrent Savant requests per organization
+  and sends no ``Retry-After``, so calls share a 10-slot gate and back off on 429.
 - An unset model goes to OpenRouter.
 - Everything else (DeepSeek, Qwen, Gemini, etc.) goes to Straitly with ``BRAIN_STRAITLY_API_KEY`` / ``STRAITLY_API_KEY``.
 
@@ -34,6 +37,7 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import re
 import time
 from collections.abc import Callable, Iterator
@@ -52,6 +56,7 @@ from brain.config import (
     glm_api_key,
     openai_api_key,
     straitly_api_key,
+    subq_api_key,
 )
 from brain.provider_registry import (
     ProviderRegistryUnavailable,
@@ -70,6 +75,15 @@ STRAITLY_BASE_URL = "https://api.straitly.ai/v1"
 ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 GLM_BASE_URL = "https://api.z.ai/api/coding/paas/v4"
 _GLM_PREFIX = "z-ai/"
+SUBQ_BASE_URL = "https://api.subq.ai/v1"
+_SUBQ_PREFIX = "subq/"
+# SubQ's per-organization concurrency limit (docs.subq.ai rate limits; measured
+# 2026-12-07: 10 of 30 simultaneous Savant calls accepted).
+_SUBQ_SLOTS = BoundedSemaphore(10)
+_SUBQ_SLOT_WAIT_SECONDS = 600.0
+_SUBQ_RATE_LIMIT_RETRIES = 4
+# Savant extraction calls took up to ~4 minutes in the bake-off.
+_SUBQ_MIN_TIMEOUT_SECONDS = 600.0
 # Brain readers and HTTP handlers share the same subscription in one process.
 _GLM_SUBSCRIPTION_SLOTS = BoundedSemaphore(6)
 _GLM_SLOT_WAIT_SECONDS = 45.0
@@ -92,6 +106,7 @@ _PROVIDER_NAMES: dict[str, str] = {
     STRAITLY_BASE_URL: "straitly",
     ANTHROPIC_BASE_URL: "anthropic",
     GLM_BASE_URL: "glm",
+    SUBQ_BASE_URL: "subq",
 }
 
 # Body keys Meta's and OpenAI's direct APIs understand. OpenRouter accepts the
@@ -207,6 +222,8 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
         if glm_key := glm_api_key(settings):
             return GLM_BASE_URL, glm_key
         return OPENROUTER_BASE_URL, settings.openrouter_api_key
+    if model and model.startswith(_SUBQ_PREFIX):
+        return SUBQ_BASE_URL, subq_api_key(settings)
     if not model:
         return OPENROUTER_BASE_URL, settings.openrouter_api_key
     return STRAITLY_BASE_URL, straitly_api_key(settings)
@@ -256,6 +273,8 @@ def strip_provider_prefix(model: str, base_url: str | None = None) -> str:
         return _CLAUDE_VERSION_DOT.sub("-", bare)
     if base_url == GLM_BASE_URL and model.startswith(_GLM_PREFIX):
         return model[len(_GLM_PREFIX) :]
+    if base_url == SUBQ_BASE_URL and model.startswith(_SUBQ_PREFIX):
+        return model[len(_SUBQ_PREFIX) :]
     return model
 
 
@@ -292,6 +311,12 @@ def gate_payload_for_provider(payload: dict[str, Any], base_url: str) -> dict[st
                 normalized["reasoning_effort"] = effort
             else:
                 logger.warning("dropping unsupported reasoning_effort for Z.ai model %s", model)
+    elif base_url == SUBQ_BASE_URL:
+        allowed = _META_ALLOWED_PARAMS | {"reasoning_effort"}
+        normalized = dict(payload)
+        reasoning = normalized.pop("reasoning", None)
+        if isinstance(reasoning, dict) and isinstance(reasoning.get("effort"), str):
+            normalized.setdefault("reasoning_effort", reasoning["effort"])
     elif base_url in (META_BASE_URL, ANTHROPIC_BASE_URL):
         allowed = _META_ALLOWED_PARAMS
         normalized = payload
@@ -672,6 +697,23 @@ def _post_glm_subscription(
         _GLM_SUBSCRIPTION_SLOTS.release()
 
 
+def _post_subq(
+    url: str, *, headers: dict[str, str], body: dict[str, Any], timeout: float
+) -> httpx.Response:
+    """Hold one of SubQ's 10 slots; back off with jitter on 429 (no Retry-After)."""
+    if not _SUBQ_SLOTS.acquire(timeout=_SUBQ_SLOT_WAIT_SECONDS):
+        raise httpx.PoolTimeout("Timed out waiting for a SubQ slot")
+    try:
+        for attempt in range(_SUBQ_RATE_LIMIT_RETRIES + 1):
+            response = httpx.post(url, headers=headers, json=body, timeout=timeout)
+            if response.status_code != 429 or attempt == _SUBQ_RATE_LIMIT_RETRIES:
+                return response
+            time.sleep(min(60.0, 5.0 * 2**attempt) * (0.5 + random.random() / 2))
+        return response
+    finally:
+        _SUBQ_SLOTS.release()
+
+
 def _post_chat_to(
     payload: dict[str, Any],
     *,
@@ -732,6 +774,13 @@ def _post_chat_to(
             if base_url == GLM_BASE_URL:
                 response = _post_glm_subscription(
                     request_url, headers=headers, body=body, timeout=timeout
+                )
+            elif base_url == SUBQ_BASE_URL:
+                response = _post_subq(
+                    request_url,
+                    headers=headers,
+                    body=body,
+                    timeout=max(timeout, _SUBQ_MIN_TIMEOUT_SECONDS),
                 )
             else:
                 response = httpx.post(request_url, headers=headers, json=body, timeout=timeout)

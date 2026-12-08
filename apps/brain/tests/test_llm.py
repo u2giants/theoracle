@@ -1161,3 +1161,54 @@ def test_anthropic_batch_failure_falls_back_to_normal_call(
             settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
         )
     assert llm.message_content(out) == "sync"
+
+
+def test_subq_flat_call_routes_direct_with_effort_and_long_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(flat, "stage_model", lambda *_: "subq/subq-savant-1.4")
+    sent: list[tuple[str, dict[str, Any], float]] = []
+
+    def fake_post(url: str, **kwargs: Any) -> _Resp:
+        sent.append((url, kwargs["json"], kwargs["timeout"]))
+        return _Resp(_body("{}"))
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    flat._post_chat(
+        [{"role": "user", "content": "synthetic"}],
+        Settings(openrouter_api_key="k", subq_api_key="sq"),
+    )
+    url, body, timeout = sent[0]
+    assert url == f"{llm.SUBQ_BASE_URL}/chat/completions"
+    assert body["model"] == "subq-savant-1.4"
+    assert body["reasoning_effort"] == "low"
+    assert "reasoning" not in body
+    assert timeout >= 600
+
+
+def test_subq_rate_limit_backs_off_then_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+    delays: list[float] = []
+
+    def fake_post(url: str, **kwargs: Any) -> llm.httpx.Response:
+        calls.append(url)
+        if len(calls) < 3:
+            return llm.httpx.Response(429, json={"error": {"message": "limit"}})
+        return llm.httpx.Response(200, json=_body("ok"))
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    monkeypatch.setattr(llm.time, "sleep", delays.append)
+    result = llm.post_chat_with_rescue(
+        {"model": "subq/subq-savant-1.4", "messages": []},
+        settings=Settings(subq_api_key="sq"), timeout=5, error_cls=_Boom, label="t",
+    )
+    assert llm.message_content(result) == "ok"
+    assert len(calls) == 3 and len(delays) == 2
+
+
+def test_subq_without_key_fails_loud() -> None:
+    with pytest.raises(_Boom):
+        llm.post_chat_with_rescue(
+            {"model": "subq/subq-savant-1.4", "messages": []},
+            settings=Settings(), timeout=5, error_cls=_Boom, label="t",
+        )
