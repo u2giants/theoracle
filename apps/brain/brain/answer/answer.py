@@ -119,6 +119,8 @@ SUPPORT_CHECK_PROMPT_PATH = PROMPTS_DIR / "support_check.md"
 SUPPORT_REWRITE_PROMPT_PATH = PROMPTS_DIR / "support_rewrite.md"
 
 TOP_ENTITIES = 8
+# Nearest entities read off the vector index before the live check (#768).
+NEAREST_ENTITY_POOL = 200
 GRAPH_NODE_CAP = 60
 GRAPH_EDGE_CAP = 150
 CHUNKS_RESTRICTED = 20
@@ -922,22 +924,47 @@ def _select_entities(
         + ")"
     )
     scope = ""
-    params: list[Any] = [vector_literal(vector), SIMILARITY_FLOOR]
     if universe_ids is not None:
         if not universe_ids:
             return []
         scope = " AND e.id = ANY(%s::uuid[])"
-        params.append(universe_ids)
-    params.extend([vector_literal(vector), TOP_ENTITIES])
     with get_pool().connection() as conn:
-        rows = conn.execute(
-            "SELECT e.id::text, e.entity_type, e.canonical_name, e.description, "
-            "e.mention_count, e.source_count "
-            "FROM cmap.entity e WHERE e.embedding IS NOT NULL" + live + " "
-            "AND 1 - (e.embedding <=> %s::vector) >= %s" + scope + " "
-            "ORDER BY e.embedding <=> %s::vector LIMIT %s",
-            params,
-        ).fetchall()
+        if universe_ids is not None:
+            rows = conn.execute(
+                "SELECT e.id::text, e.entity_type, e.canonical_name, e.description, "
+                "e.mention_count, e.source_count "
+                "FROM cmap.entity e WHERE e.embedding IS NOT NULL" + live + " "
+                "AND 1 - (e.embedding <=> %s::vector) >= %s" + scope + " "
+                "ORDER BY e.embedding <=> %s::vector LIMIT %s",
+                [
+                    vector_literal(vector),
+                    SIMILARITY_FLOOR,
+                    universe_ids,
+                    vector_literal(vector),
+                    TOP_ENTITIES,
+                ],
+            ).fetchall()
+        else:
+            # #768: unscoped, the planner joined every mention before ranking
+            # and hit the 2-minute timeout; the nearest entities come off the
+            # vector index first, then the floor and live checks apply.
+            rows = conn.execute(
+                "WITH near AS MATERIALIZED ("
+                "SELECT e.id, e.embedding <=> %s::vector AS distance "
+                "FROM cmap.entity e WHERE e.embedding IS NOT NULL "
+                "ORDER BY distance LIMIT %s"
+                ") SELECT e.id::text, e.entity_type, e.canonical_name, e.description, "
+                "e.mention_count, e.source_count "
+                "FROM near JOIN cmap.entity e ON e.id = near.id "
+                "WHERE 1 - near.distance >= %s" + live + " "
+                "ORDER BY near.distance LIMIT %s",
+                [
+                    vector_literal(vector),
+                    NEAREST_ENTITY_POOL,
+                    SIMILARITY_FLOOR,
+                    TOP_ENTITIES,
+                ],
+            ).fetchall()
         # #768 5.1: lexical arm on entity names/descriptions ('simple' config,
         # so codes and CJK names match exactly); no cosine floor.
         lexical_rows: list[Any] = []
@@ -971,9 +998,7 @@ def _select_entities(
             "FROM cmap.entity e "
             "JOIN cmap.entity_alias a ON a.entity_id = e.id "
             "WHERE a.normalized_name <> '' AND length(a.normalized_name) >= %s "
-            "AND a.source IS DISTINCT FROM 'directory_employee_identity'"
-            + live
-            + scope
+            "AND a.source IS DISTINCT FROM 'directory_employee_identity'" + live + scope
         )
         alias_params: list[Any] = [ALIAS_MIN_CHARS]
         if universe_ids is not None:
@@ -1643,9 +1668,7 @@ def _expand_parent_threads(
     used = 0
     for source_id, ordinal, parent_id in wanted:
         row = conn.execute(
-            columns
-            + "WHERE c.source_id = %s AND c.ordinal = %s"
-            + where,
+            columns + "WHERE c.source_id = %s AND c.ordinal = %s" + where,
             (source_id, ordinal),
         ).fetchone()
         if row is None:
@@ -1913,7 +1936,9 @@ def _select_decisions(
             cited.append(row)
             for rel in _related_precedents(conn, row, seen):
                 seen.add(rel["id"])
-                lines.append("  " + _decision_line(rel, _decision_tag(rel, related=True)))
+                lines.append(
+                    "  " + _decision_line(rel, _decision_tag(rel, related=True))
+                )
                 cited.append(rel)
     return lines, cited
 
@@ -2731,7 +2756,9 @@ def _global_answer(
             (
                 "disagreements",
                 conflict_lines,
-                lambda items: ("SOURCES DISAGREE:\n" + "\n".join(items)) if items else "",
+                lambda items: (
+                    ("SOURCES DISAGREE:\n" + "\n".join(items)) if items else ""
+                ),
             ),
         ],
         ceiling,
@@ -2790,8 +2817,14 @@ def _global_answer(
             "strategies_fired": ["global_map_reduce"],
             "source_ids": _trace_source_ids(
                 [],
-                [finding for report in function_reports for finding in report["findings"]]
-                + company_evidence + points + conflicts,
+                [
+                    finding
+                    for report in function_reports
+                    for finding in report["findings"]
+                ]
+                + company_evidence
+                + points
+                + conflicts,
             ),
             "candidates_retrieved": report_items + point_trace,
             "items_kept_in_budget": kept_reports
@@ -2826,9 +2859,7 @@ _TRACE_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="answer-trace
 _trace_futures: list[Any] = []
 
 
-def _trace_source_ids(
-    rows: list[dict[str, Any]], evidence: list[Any]
-) -> list[str]:
+def _trace_source_ids(rows: list[dict[str, Any]], evidence: list[Any]) -> list[str]:
     """Canonical source IDs across retrieved rows and findings, including dropped items."""
     ids = [row.get("source_id") for row in rows]
     for item in evidence:
