@@ -107,8 +107,9 @@ class Settings(BaseSettings):
     # every job to the main lane and starts only the main worker.
     brain_interview_lane_enabled: bool = True
     # Database pool size (#604 plan Step 4): two worker lanes each fan out to
-    # several threads, and the API shares the pool.
-    brain_db_pool_size: int = 16
+    # several threads, and the API shares the pool. The session pooler allows
+    # 15 clients in all; 16 starved health checks (2026-12-08), so 13.
+    brain_db_pool_size: int = 13
     # Extra main-lane workers that read sources in parallel (#768). 0 = off.
     brain_main_readers: int = Field(default=3, ge=0, le=8)
     # Workers that only run per-source relations; a relations batch can wait
