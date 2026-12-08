@@ -928,43 +928,27 @@ def _select_entities(
         if not universe_ids:
             return []
         scope = " AND e.id = ANY(%s::uuid[])"
+    near_params: list[Any] = [vector_literal(vector)]
+    if universe_ids is not None:
+        near_params.append(universe_ids)
+    near_params.extend([NEAREST_ENTITY_POOL, SIMILARITY_FLOOR, TOP_ENTITIES])
     with get_pool().connection() as conn:
-        if universe_ids is not None:
-            rows = conn.execute(
-                "SELECT e.id::text, e.entity_type, e.canonical_name, e.description, "
-                "e.mention_count, e.source_count "
-                "FROM cmap.entity e WHERE e.embedding IS NOT NULL" + live + " "
-                "AND 1 - (e.embedding <=> %s::vector) >= %s" + scope + " "
-                "ORDER BY e.embedding <=> %s::vector LIMIT %s",
-                [
-                    vector_literal(vector),
-                    SIMILARITY_FLOOR,
-                    universe_ids,
-                    vector_literal(vector),
-                    TOP_ENTITIES,
-                ],
-            ).fetchall()
-        else:
-            # #768: unscoped, the planner joined every mention before ranking
-            # and hit the 2-minute timeout; the nearest entities come off the
-            # vector index first, then the floor and live checks apply.
-            rows = conn.execute(
-                "WITH near AS MATERIALIZED ("
-                "SELECT e.id, e.embedding <=> %s::vector AS distance "
-                "FROM cmap.entity e WHERE e.embedding IS NOT NULL "
-                "ORDER BY distance LIMIT %s"
-                ") SELECT e.id::text, e.entity_type, e.canonical_name, e.description, "
-                "e.mention_count, e.source_count "
-                "FROM near JOIN cmap.entity e ON e.id = near.id "
-                "WHERE 1 - near.distance >= %s" + live + " "
-                "ORDER BY near.distance LIMIT %s",
-                [
-                    vector_literal(vector),
-                    NEAREST_ENTITY_POOL,
-                    SIMILARITY_FLOOR,
-                    TOP_ENTITIES,
-                ],
-            ).fetchall()
+        # #768: ranking with the live check inline made the planner join every
+        # mention first and hit the 2-minute timeout (scoped and unscoped); the
+        # nearest entities are taken first (off the vector index when
+        # unscoped), then the floor and live checks apply.
+        rows = conn.execute(
+            "WITH near AS MATERIALIZED ("
+            "SELECT e.id, e.embedding <=> %s::vector AS distance "
+            "FROM cmap.entity e WHERE e.embedding IS NOT NULL" + scope + " "
+            "ORDER BY distance LIMIT %s"
+            ") SELECT e.id::text, e.entity_type, e.canonical_name, e.description, "
+            "e.mention_count, e.source_count "
+            "FROM near JOIN cmap.entity e ON e.id = near.id "
+            "WHERE 1 - near.distance >= %s" + live + " "
+            "ORDER BY near.distance LIMIT %s",
+            near_params,
+        ).fetchall()
         # #768 5.1: lexical arm on entity names/descriptions ('simple' config,
         # so codes and CJK names match exactly); no cosine floor.
         lexical_rows: list[Any] = []
