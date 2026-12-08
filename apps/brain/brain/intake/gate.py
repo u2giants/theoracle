@@ -54,6 +54,10 @@ SLICE_TOKENS = 1500
 MAX_GATE_SLICES = 3
 MIN_DROP_THRESHOLD = 0.9
 BATCH_MIN_THREADS = 20
+# Threads judged per gate run when the caller sets no limit. A bounded run
+# finishes and saves its verdicts within one batch window; an unbounded one
+# (13k threads after the roster widened, #768) never finished between releases.
+GATE_MAX_THREADS_PER_RUN = 2000
 SYNC_GATE_WORKERS = 8
 GATE_MAX_OUTPUT_TOKENS = 1200
 MIN_IRRELEVANT_INTERNAL_CONFIDENCE = 0.70
@@ -503,7 +507,7 @@ def gate_pending_threads(
     candidates = _load_gate_candidates(
         conn,
         origin=origin,
-        limit=limit,
+        limit=limit or GATE_MAX_THREADS_PER_RUN,
         thread_prefix=thread_prefix,
         since=since,
         recheck_prompt=recheck_prompt,

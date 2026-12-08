@@ -556,3 +556,18 @@ def test_gate_one_failed_verdict_save_keeps_the_others(
     db.commit()
     assert rows["tk-05"] == "pending"
     assert sum(v == "kept" for v in rows.values()) == 19
+
+
+def test_gate_run_is_bounded_when_no_limit_given(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = Settings(
+        brain_intake_gate_model="openai/gpt-6-luna",
+        brain_openai_api_key="test-openai-key",
+    )
+    monkeypatch.setattr(seats, "_effective_seats", lambda _: {})
+    load = Mock(return_value=[])
+    monkeypatch.setattr(gate, "_load_gate_candidates", load)
+    conn = Mock()
+    gate.gate_pending_threads(conn, settings)
+    assert load.call_args.kwargs["limit"] == gate.GATE_MAX_THREADS_PER_RUN
+    gate.gate_pending_threads(conn, settings, limit=7)
+    assert load.call_args.kwargs["limit"] == 7
