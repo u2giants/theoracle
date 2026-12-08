@@ -917,9 +917,8 @@ def _select_entities(
         + (
             ""
             if include_history
-            else " AND ch.source_id NOT IN "
-            "(SELECT supersedes_source_id FROM cmap.source_version "
-            "WHERE decided_at IS NOT NULL)"
+            else " AND NOT EXISTS (SELECT 1 FROM cmap.source_version sv "
+            "WHERE sv.supersedes_source_id = ch.source_id AND sv.decided_at IS NOT NULL)"
         )
         + ")"
     )
@@ -976,40 +975,40 @@ def _select_entities(
                 logger.warning("entity lexical arm failed; continuing with vector only")
         if strategies is not None and lexical_rows:
             strategies.append("entity_lexical")
+        selected_ids = {str(row[0]) for row in (*rows, *lexical_rows)}
         alias_sql = (
-            "SELECT DISTINCT e.id::text, e.entity_type, e.canonical_name, "
-            "e.description, e.mention_count, e.source_count, a.normalized_name "
-            "FROM cmap.entity e "
-            "JOIN cmap.entity_alias a ON a.entity_id = e.id "
+            "SELECT a.entity_id::text, a.normalized_name FROM cmap.entity_alias a "
             "WHERE a.normalized_name <> '' AND length(a.normalized_name) >= %s "
-            "AND a.source IS DISTINCT FROM 'directory_employee_identity'" + live + scope
+            "AND a.source IS DISTINCT FROM 'directory_employee_identity'"
         )
         alias_params: list[Any] = [ALIAS_MIN_CHARS]
         if universe_ids is not None:
+            alias_sql += " AND a.entity_id = ANY(%s::uuid[])"
             alias_params.append(universe_ids)
-        alias_rows = conn.execute(alias_sql, alias_params).fetchall()
+        aliases_by_id: dict[str, list[str]] = {}
+        for entity_id, alias in conn.execute(alias_sql, alias_params).fetchall():
+            if entity_id not in selected_ids:
+                aliases_by_id.setdefault(entity_id, []).append(alias)
+        matched_ids = [
+            entity_id
+            for entity_id, aliases in aliases_by_id.items()
+            if _alias_matches(question, aliases)
+        ]
+        alias_entities: list[Any] = []
+        if matched_ids:
+            alias_entities = conn.execute(
+                "SELECT e.id::text, e.entity_type, e.canonical_name, "
+                "e.description, e.mention_count, e.source_count "
+                "FROM cmap.entity e WHERE e.id = ANY(%s::uuid[])"
+                + live
+                + " ORDER BY e.id",
+                (matched_ids,),
+            ).fetchall()
     seen: dict[str, dict[str, Any]] = {}
-    for row in list(rows) + list(lexical_rows):
-        if str(row[0]) in seen:
-            continue
+    for row in (*rows, *lexical_rows, *alias_entities):
         entity_id = str(row[0])
-        seen[entity_id] = {
-            "id": entity_id,
-            "type": str(row[1]),
-            "name": str(row[2]),
-            "description": str(row[3] or ""),
-            "mention_count": int(row[4]),
-            "source_count": int(row[5]),
-        }
-    aliases_by_id: dict[str, list[str]] = {}
-    for row in alias_rows:
-        aliases_by_id.setdefault(str(row[0]), []).append(str(row[6]))
-    for entity_id, aliases in aliases_by_id.items():
         if entity_id in seen:
             continue
-        if not _alias_matches(question, aliases):
-            continue
-        row = next(r for r in alias_rows if str(r[0]) == entity_id)
         seen[entity_id] = {
             "id": entity_id,
             "type": str(row[1]),
