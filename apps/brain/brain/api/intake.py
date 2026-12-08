@@ -471,6 +471,7 @@ class ContentRecoveryBody(BaseModel):
     max_tasks: int | None = Field(default=None, ge=1, le=50000)
     max_attachments: int | None = Field(default=None, ge=1, le=10000)
     task_ids: list[str] | None = Field(default=None, max_length=500)
+    assign_functions: bool = False
 
 
 @router.post("/intake/clickup/content-recovery")
@@ -485,6 +486,7 @@ def queue_clickup_content_recovery(
         "include_docs": cfg.include_docs,
         "include_files": cfg.include_files,
         "include_fields_refresh": cfg.include_fields_refresh,
+        "assign_functions": cfg.assign_functions,
     }
     if cfg.max_tasks is not None:
         payload["max_tasks"] = cfg.max_tasks

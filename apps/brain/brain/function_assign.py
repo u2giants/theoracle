@@ -412,6 +412,31 @@ def _pending_chunks(conn: Any, prompt_hash: str) -> list[dict[str, Any]]:
     ]
 
 
+def _pending_chunks_for_sources(
+    conn: Any, prompt_hash: str, source_ids: list[str]
+) -> list[dict[str, Any]]:
+    """Unclassified chunks belonging only to ``source_ids``."""
+    rows = conn.execute(
+        "SELECT c.id::text, c.text, c.locator, s.department_hint, s.origin "
+        "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
+        "WHERE c.source_id = ANY(%s::uuid[]) "
+        "AND NOT EXISTS (SELECT 1 FROM cmap.extraction e "
+        "  WHERE e.chunk_id = c.id AND e.stage = 'function' AND e.prompt_hash = %s) "
+        "ORDER BY s.created_at, c.ordinal",
+        (source_ids, prompt_hash),
+    ).fetchall()
+    return [
+        {
+            "chunk_id": row[0],
+            "text": row[1],
+            "speaker": (row[2] or {}).get("speaker"),
+            "department_hint": row[3],
+            "origin": row[4],
+        }
+        for row in rows
+    ]
+
+
 def _write_chunk_functions(
     conn: Any,
     chunk_id: str,
@@ -608,6 +633,120 @@ def run_function_assign(settings: Settings | None = None) -> dict[str, int]:
         "eval_filled": eval_filled,
     }
     logger.info("function_assign %s", stats)
+    return stats
+
+
+def _aggregate_sources_subset(
+    conn: Any, source_ids: list[str], known: dict[str, str]
+) -> int:
+    """Recompute auto ``cmap.source_function`` rows for ``source_ids`` only."""
+    if not source_ids:
+        return 0
+    conn.execute(
+        "DELETE FROM cmap.source_function WHERE origin = 'auto' AND source_id = ANY(%s::uuid[])",
+        (source_ids,),
+    )
+    conn.execute(
+        "INSERT INTO cmap.source_function (source_id, function_id, weight, origin) "
+        "SELECT ch.source_id, cf.function_id, max(cf.weight), 'auto' "
+        "FROM cmap.chunk_function cf JOIN cmap.chunk ch ON ch.id = cf.chunk_id "
+        "WHERE ch.source_id = ANY(%s::uuid[]) "
+        "GROUP BY ch.source_id, cf.function_id "
+        "ON CONFLICT (source_id, function_id) DO NOTHING",
+        (source_ids,),
+    )
+    empty = conn.execute(
+        "SELECT s.id::text FROM cmap.source s "
+        "WHERE s.id = ANY(%s::uuid[]) AND NOT EXISTS "
+        "(SELECT 1 FROM cmap.source_function sf WHERE sf.source_id = s.id)",
+        (source_ids,),
+    ).fetchall()
+    fallback_id = known.get(FALLBACK_FUNCTION_KEY)
+    for (source_id,) in empty:
+        if fallback_id is None:
+            logger.warning(
+                "source %s carried no function and %s is not in the vocabulary",
+                source_id,
+                FALLBACK_FUNCTION_KEY,
+            )
+            continue
+        conn.execute(
+            "INSERT INTO cmap.source_function (source_id, function_id, weight, origin) "
+            "VALUES (%s, %s, %s, 'auto') "
+            "ON CONFLICT (source_id, function_id) DO NOTHING",
+            (source_id, fallback_id, FALLBACK_WEIGHT),
+        )
+        logger.warning(
+            "source %s carried no function; assigned %s at weight %.2f",
+            source_id,
+            FALLBACK_FUNCTION_KEY,
+            FALLBACK_WEIGHT,
+        )
+    covered = conn.execute(
+        "SELECT count(DISTINCT source_id) FROM cmap.source_function WHERE source_id = ANY(%s::uuid[])",
+        (source_ids,),
+    ).fetchone()[0]
+    return int(covered)
+
+
+def assign_sources_functions(
+    source_ids: list[str], settings: Settings | None = None
+) -> dict[str, int]:
+    """Classify pending chunks and roll up ``cmap.source_function`` for ``source_ids`` only."""
+    cleaned_ids: list[str] = []
+    seen: set[str] = set()
+    for raw_id in source_ids:
+        sid = str(raw_id or "").strip()
+        if sid and sid not in seen:
+            seen.add(sid)
+            cleaned_ids.append(sid)
+    if not cleaned_ids:
+        return {"classified": 0, "sources": 0}
+
+    cfg = settings if settings is not None else get_settings()
+    pool = get_pool(cfg)
+    with pool.connection() as conn:
+        functions = load_functions(conn)
+        if not functions:
+            return {"classified": 0, "sources": 0}
+        default_model = stage_model(cfg, "flat") or message_function_model(cfg)
+        if default_model is None and not decisions_available(cfg):
+            return {"classified": 0, "sources": 0}
+        known = {item["key"]: item["id"] for item in functions}
+        prompt_hash = function_assign_prompt_hash()
+        pending = _pending_chunks_for_sources(conn, prompt_hash, cleaned_ids)
+        conn.commit()
+
+    classified = 0
+    with pool.connection() as conn:
+        for item in pending:
+            priors = _hint_prior(conn, item["department_hint"])
+            priors.update(_speaker_priors(conn, item["speaker"]))
+            weights, used_model = _classify_chunk_with_model(
+                item["text"],
+                functions,
+                priors,
+                cfg,
+                origin=item.get("origin"),
+            )
+            payload = {
+                "functions": [{"key": key, "weight": w} for key, w in weights.items()]
+            }
+            _write_chunk_functions(
+                conn,
+                item["chunk_id"],
+                weights,
+                known,
+                prompt_hash,
+                used_model,
+                payload,
+            )
+            conn.commit()
+            classified += 1
+        sources = _aggregate_sources_subset(conn, cleaned_ids, known)
+        conn.commit()
+    stats = {"classified": classified, "sources": sources}
+    logger.info("assign_sources_functions %s", stats)
     return stats
 
 

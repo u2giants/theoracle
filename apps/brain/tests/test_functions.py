@@ -737,3 +737,60 @@ def test_priors_still_apply_on_decision_path(
     # Source with zero chunk functions still gets executive-company-wide fallback.
     fallback_rows = _function_rows(db, "source_function", "source_id", src_empty)
     assert fallback_rows == {"executive-company-wide": (pytest.approx(0.3), "auto")}
+
+
+def test_assign_sources_functions_scoped_and_preserves_admin(
+    db: Any, assign_env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """assign_sources_functions classifies only requested source_ids and leaves other sources/admin rows untouched."""
+    from brain import function_assign as fa_mod
+
+    del assign_env
+    migrate()
+    _fake_classifier(
+        monkeypatch,
+        {
+            "packaging artwork proof": {
+                "functions": [{"key": "product-design-development", "weight": 0.84}]
+            },
+            "freight booking": {
+                "functions": [{"key": "logistics-shipping", "weight": 0.91}]
+            },
+        },
+    )
+
+    s_target = _seed_source(db, "Target doc")
+    c_target = _seed_chunk(db, s_target, "Review packaging artwork proof before print.", 0)
+    s_other = _seed_source(db, "Other doc")
+    c_other = _seed_chunk(db, s_other, "Confirm freight booking container.", 0)
+
+    # Admin override on s_target must survive per-source rollup.
+    lic_id = db.execute("SELECT id FROM cmap.function WHERE key = 'licensing'").fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.source_function (source_id, function_id, weight, origin) "
+        "VALUES (%s, %s, 0.95, 'admin')",
+        (s_target, lic_id),
+    )
+    db.commit()
+
+    stats = fa_mod.assign_sources_functions([s_target, s_target])
+    assert stats == {"classified": 1, "sources": 1}
+
+    assert _function_rows(db, "chunk_function", "chunk_id", c_target) == {
+        "product-design-development": (pytest.approx(0.84), "auto")
+    }
+    assert _function_rows(db, "source_function", "source_id", s_target) == {
+        "licensing": (pytest.approx(0.95), "admin"),
+        "product-design-development": (pytest.approx(0.84), "auto"),
+    }
+    # Unrelated source stays untouched.
+    assert _function_rows(db, "chunk_function", "chunk_id", c_other) == {}
+    assert _function_rows(db, "source_function", "source_id", s_other) == {}
+
+    # No-op cleanly when model is unconfigured.
+    monkeypatch.delenv("BRAIN_FRONTIER_MODEL", raising=False)
+    monkeypatch.delenv("BRAIN_FLAT_MODEL", raising=False)
+    monkeypatch.delenv("BRAIN_DECISION_MODEL", raising=False)
+    get_settings.cache_clear()
+    assert fa_mod.assign_sources_functions([s_other]) == {"classified": 0, "sources": 0}
+
