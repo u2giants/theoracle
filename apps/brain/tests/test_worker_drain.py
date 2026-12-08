@@ -399,3 +399,21 @@ def test_intake_ingest_claimed_before_older_read_backlog(db: Any) -> None:
 
     first = worker.claim_next_job(MAIN_LANE, kinds=worker.FRESH_READER_KINDS)
     assert first is not None and str(first["id"]) == ingest_id
+
+
+def test_reader_claims_read_source_before_older_classify_extract(db: Any) -> None:
+    """#768: general readers drain fresh read_source jobs ahead of older classify_extract backlogs."""
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane, created_at) "
+        "VALUES ('classify_extract', '{}', %s, now() - interval '1 day')",
+        (MAIN_LANE,),
+    )
+    read_id = db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane, created_at) "
+        "VALUES ('read_source', '{}', %s, now()) RETURNING id::text",
+        (MAIN_LANE,),
+    ).fetchone()[0]
+    db.commit()
+
+    first = worker.claim_next_job(MAIN_LANE, kinds=worker.READER_KINDS)
+    assert first is not None and str(first["id"]) == read_id

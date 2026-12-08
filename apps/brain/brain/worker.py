@@ -212,6 +212,7 @@ def claim_next_job(
     Pass ``kinds`` to claim only those job kinds (used by the extra reader
     workers, which take per-source work only).
     """
+    priority_kinds = ("read_source",) if kinds == READER_KINDS else PRIORITY_KINDS
     priority_order = "(kind = ANY(%s)) DESC, " if prefer_priority else ""
     kind_clause = "AND kind = ANY(%s) " if kinds else ""
     drain_clause = (
@@ -232,7 +233,7 @@ def claim_next_job(
                 (
                     lane,
                     *([list(kinds)] if kinds else []),
-                    *([list(PRIORITY_KINDS)] if prefer_priority else []),
+                    *([list(priority_kinds)] if prefer_priority else []),
                 ),
             )
             row = cur.fetchone()
