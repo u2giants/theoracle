@@ -14,7 +14,9 @@ from collections import defaultdict
 from pathlib import Path
 
 SQL_DIR = Path(__file__).resolve().parents[1] / "brain" / "sql"
-ADD = re.compile(r"ADD\s+CONSTRAINT\s+(\w+)\s+CHECK\s*\((.*?)\);", re.S | re.I)
+ADD = re.compile(
+    r"ADD\s+CONSTRAINT\s+(\w+)\s+CHECK\s*\((.*?)\)\s*(?:NOT\s+VALID\s*)?;", re.S | re.I
+)
 DO_BLOCK = re.compile(r"DO\s+\$\$.*?\$\$", re.S | re.I)
 
 
