@@ -1645,6 +1645,9 @@ def load_catalog(settings: Any, *, create_people: bool = False) -> Catalog:
             or _catalog_cache[1] != create_people
         ):
             with get_pool(settings).connection() as conn:
+                # Reading every task header passes the 2-minute limit while
+                # the database is IO-bound (#768, 2026-12-08).
+                conn.execute("SET LOCAL statement_timeout = '10min'")
                 _catalog_cache = (
                     monotonic(),
                     create_people,
