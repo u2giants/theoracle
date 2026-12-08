@@ -40,10 +40,10 @@ ALTER TABLE cmap.contradiction DROP CONSTRAINT IF EXISTS contradiction_kind_chec
 ALTER TABLE cmap.contradiction ADD CONSTRAINT contradiction_kind_check
   CHECK (kind IN
     ('true_contradiction', 'policy_vs_practice', 'precedes_cycle',
-     'changed_over_time', 'same', 'refinement'));
+     'changed_over_time', 'same', 'refinement')) NOT VALID;
 ALTER TABLE cmap.contradiction DROP CONSTRAINT IF EXISTS contradiction_status_check;
 ALTER TABLE cmap.contradiction ADD CONSTRAINT contradiction_status_check
-  CHECK (status IN ('open', 'explained', 'resolved'));
+  CHECK (status IN ('open', 'explained', 'resolved')) NOT VALID;
 CREATE INDEX IF NOT EXISTS contradiction_relation_a_idx
   ON cmap.contradiction (relation_a);
 CREATE INDEX IF NOT EXISTS contradiction_relation_b_idx
