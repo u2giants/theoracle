@@ -46,6 +46,74 @@ GENERIC_ACTOR_LABELS = {
 BATCH_SIZE = 200
 FIELDS = {"created", "status", "list", "assignee", "parent"}
 STAGES = {"open": "Open", "custom": "Active", "done": "Done", "closed": "Closed"}
+
+# #768 gap 3: ClickUp status names on the product-development lists, mapped to
+# the idea-to-customer journey stage they belong to. Status names are the
+# workspace's own (abbreviated) words; generic names such as "complete" or
+# "in progress" say nothing about the product and stay unmapped. Statuses on
+# lists that are not about products (software sprints, admin, freelancer
+# inboxes) are never mapped, whatever their name.
+JOURNEY_STAGE_NAMES = (
+    "Design",
+    "Licensing approval",
+    "Sampling",
+    "Production",
+    "Shipping",
+    "Customer",
+)
+_JOURNEY_STATUS_GROUPS: dict[str, tuple[str, ...]] = {
+    "Design": (
+        "idea", "ideas", "idea new prod form", "new prod frmt idea", "idea adopted",
+        "idea adoptd", "idea notes", "buyers insight", "licensor insight",
+        "licensorinsight", "expansion notes", "store shopping", "dsn in work",
+        "dsn int apprv", "design in prog", "design brief", "design complete",
+        "design done", "design - done", "design -done", "prod creation",
+        "int apprvd/selections made", "int apprvd", "sku created", "tech packing",
+        "tech pack review", "factory files", "michele appr", "michele approval",
+        "mishel approval", "albert approv",
+    ),
+    "Licensing approval": (
+        "ready to submit", "concp subm", "concp apprv", "concp apprv comments",
+        "needs revision", "revisions", "lsheet ready to submit", "lsheet subm",
+        "lsheet submited", "lsheet apprv", "licensor approv", "licensor pr request",
+        "prepro apprvd",
+    ),
+    "Sampling": (
+        "smpl req", "sales asks smpl", "smpl recvd", "smpl recv", "smpl sent lic",
+        "smpl revision", "smpl shipd", "smpl apprvd", "sampling", "creating rfq",
+        "rfq lines", "task list rfq", "asking factories", "sourcing getting details",
+        "conversation with factory", "waiting for factory", "factory cannot",
+        "costing sheet elaboration", "costing sheet approval",
+    ),
+    "Production": ("prod apprv", "prod apprvd", "send out art for po", "pps audit"),
+    "Shipping": (),
+    "Customer": (
+        "with buyer for approval", "buyer approv", "buyer approval",
+        "price req/buyer aprroving", "check with sales", "fwd sales", "sales approved",
+        "approved for future orders", "customer project", "cust proj completed",
+    ),
+}
+JOURNEY_STAGES: dict[str, str] = {
+    status: stage
+    for stage, statuses in _JOURNEY_STATUS_GROUPS.items()
+    for status in statuses
+}
+NON_PRODUCT_LISTS = frozenset(
+    {
+        "sprint 1", "sprint 2", "sprint 3", "freelancers generic",
+        "freelancers licensed", "licensing administration tasks",
+        "general presentations", "list", "nathalie - tasks", "carlos",
+    }
+)
+
+
+def journey_stage(status: str | None, list_name: str | None) -> str | None:
+    """The journey stage a ClickUp status name belongs to, or None."""
+    if not status:
+        return None
+    if list_name and list_name.strip().casefold() in NON_PRODUCT_LISTS:
+        return None
+    return JOURNEY_STAGES.get(" ".join(status.split()).casefold())
 WEBHOOK_FIELDS = {
     "taskCreated": "created",
     "taskMoved": "list",
@@ -353,8 +421,10 @@ def make_projection(
         field_name = event["field"]
         status = _name(event["after"], "status") if field_name == "status" else None
         stage = catalog.stages.get((list_id, status.casefold())) if status else None
+        journey = journey_stage(status, board.get("name"))
         if field_name == "status":
             counts["mapped_stages" if stage else "unmapped_stages"] += 1
+            counts["journey_stages" if journey else "no_journey_stage"] += 1
         person, role = _actor(
             event,
             team,
@@ -383,6 +453,8 @@ def make_projection(
             "original_before": event["before"],
             "original_after": event["after"],
             "stage": stage,
+            "journey_stage": journey,
+            "status_name": status,
             "list_id": list_id,
             "list_name": board.get("name"),
             "board_id": None,
@@ -397,7 +469,13 @@ def make_projection(
             "list": "List changed",
             "assignee": "Assignee changed",
             "parent": "Parent changed",
-            "status": f"Stage: {stage}" if stage else "Stage unknown",
+            "status": (
+                f"{journey}: {' '.join(status.split()).lower()}"
+                if journey and status
+                else f"Stage: {stage}"
+                if stage
+                else "Stage unknown"
+            ),
         }[field_name]
         # An exact serialization of the source facts, separate from derived labels.
         evidence = json.dumps(
@@ -439,6 +517,8 @@ def make_projection(
         "event_log_assumptions": {
             "timestamp_semantics": "observed ClickUp activity; tied and receipt times excluded from durations",
             "stage_source": "ClickUp list status category; unavailable or ambiguous status is unknown",
+            "journey_stage_source": "ClickUp status name on a product list, mapped by "
+            "JOURNEY_STAGES (#768); unmapped names keep the status category",
         },
     }
     return projected, assumptions, counts

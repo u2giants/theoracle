@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useRef, useState } from 'react';
+import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { LoadState } from './bits';
 import { brainGet } from './brain';
 import {
@@ -240,6 +240,90 @@ function ItemJourney() {
   );
 }
 
+type ItemHandoff = {
+  from_stage: string | null;
+  to_stage: string;
+  at: string | null;
+  activity: string;
+  who: string | null;
+  citation: { event_id: string; source_id: string; quote: string };
+};
+type ItemTrace = {
+  item_number: string;
+  end_to_end: boolean;
+  stages_reached: string[];
+  handoffs: ItemHandoff[];
+  missing_evidence: string[];
+};
+
+// #768: one item's journey, idea to shipment, by item number.
+function ItemTraceView() {
+  const [number, setNumber] = useState('');
+  const [trace, setTrace] = useState<ItemTrace | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  function look(e: FormEvent) {
+    e.preventDefault();
+    const n = number.trim();
+    if (!n) return;
+    setLoading(true);
+    setError(null);
+    setTrace(null);
+    brainGet<ItemTrace>(`item-journey/${encodeURIComponent(n)}`)
+      .then(setTrace)
+      .catch((err: Error) => setError(err.message))
+      .finally(() => setLoading(false));
+  }
+  return (
+    <section className="space-y-2 rounded border p-4" data-testid="item-trace">
+      <h2 className="text-lg font-semibold">One item, idea to shipment</h2>
+      <form onSubmit={look} className="flex items-center gap-2 text-sm">
+        <input
+          value={number}
+          onChange={(e) => setNumber(e.target.value)}
+          placeholder="Item number"
+          className="rounded border px-2 py-1"
+          data-testid="item-trace-input"
+        />
+        <button type="submit" className="rounded border px-3 py-1" data-testid="item-trace-go">
+          Trace
+        </button>
+      </form>
+      <LoadState error={error} loading={loading} />
+      {trace && (
+        <>
+          <p className="text-sm" data-testid="item-trace-summary">
+            {trace.end_to_end
+              ? 'Traced end to end from Oracle records.'
+              : 'Not traceable end to end yet; see what is missing below.'}{' '}
+            Stages seen: {trace.stages_reached.join(', ') || 'none'}.
+          </p>
+          <ol className="list-decimal space-y-1 pl-6 text-sm" data-testid="item-trace-handoffs">
+            {trace.handoffs.map((h) => (
+              <li key={h.citation.event_id} data-testid="item-trace-handoff">
+                <span className="font-medium">
+                  {h.at?.slice(0, 10) ?? '?'} — {h.from_stage ?? 'start'} → {h.to_stage}
+                </span>
+                : {h.activity}
+                {h.who ? ` (${h.who})` : ''}{' '}
+                <Link href={`/map/source/${h.citation.source_id}`} className="underline">
+                  [source]
+                </Link>
+              </li>
+            ))}
+          </ol>
+          <h3 className="text-sm font-semibold">Missing evidence</h3>
+          <ul className="list-disc pl-6 text-sm" data-testid="item-trace-gaps">
+            {trace.missing_evidence.map((g) => (
+              <li key={g}>{g}</li>
+            ))}
+          </ul>
+        </>
+      )}
+    </section>
+  );
+}
+
 export function FlowsRealityClient() {
   const [zoom, setZoom] = useState<number>(0.8);
   const [slices, setSlices] = useState<Slice[] | null>(null);
@@ -262,6 +346,7 @@ export function FlowsRealityClient() {
           Back to the map
         </Link>
       </div>
+      <ItemTraceView />
       <ItemJourney />
       <label className="flex items-center gap-2 text-sm">
         <input

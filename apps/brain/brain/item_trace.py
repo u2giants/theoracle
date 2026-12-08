@@ -1,0 +1,338 @@
+"""One item's idea-to-shipment journey, from Oracle's own records (#768).
+
+Given an item number, collects every Oracle event tied to that item by an
+identifier on the record itself:
+
+* ClickUp tasks whose title names the item number (design side);
+* DesignFlow licensing records whose DesignFlow item stores that item number
+  (``licensor_submission`` → ``sku`` link);
+* ERP sales order lines that request the item, the production order each line
+  names, its milestones, pick tickets and invoices (links from the same rows).
+
+Events are put in time order and grouped into journey stages; each change of
+stage is a handoff and cites the Oracle source and verbatim quote of the event
+that starts the new stage. Whatever the chain lacks is named as missing
+evidence. Read-only; no model call; never joins two orders through a shared
+vendor or SKU.
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime
+from typing import Any
+
+from brain.db import get_pool
+
+ITEM_NUMBER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,40}$")
+STAGES = ("Design", "Licensing approval", "Sampling", "Production", "Shipping", "Customer")
+MAX_STEPS = 200
+
+# ERP activities → stage.
+ERP_STAGES = {
+    "Sales order line entered": "Customer",
+    "PO sent to factory": "Production",
+    "Left factory port (ETD)": "Shipping",
+    "Arrived port (ETA)": "Shipping",
+    "Arrived warehouse": "Shipping",
+    "Shipped": "Shipping",
+    "Invoiced": "Customer",
+}
+SAMPLE_STATUS = re.compile(r"pre-?pro (submitted|resubmitted|photos)|request pre-?pro", re.I)
+
+# Title names the item number as a whole word.
+TASKS_SQL = """
+WITH t AS (
+  -- A ClickUp task's source keeps the task id as its external_ref and the
+  -- task name as its title.
+  SELECT external_ref AS task_id, title AS name FROM cmap.source
+  WHERE origin = 'clickup' AND retracted_at IS NULL AND external_ref IS NOT NULL
+  UNION
+  SELECT task_id, context->>'name' FROM cmap.clickup_process_capture
+  WHERE context IS NOT NULL AND NOT suppressed
+)
+SELECT DISTINCT task_id FROM t WHERE name ~* %(re)s ORDER BY task_id
+"""
+EVENTS_SQL = """
+SELECT e.id::text, e.activity, e.occurred_at, e.origin, e.source_id::text, e.quote,
+       e.attributes, eo.object_type, eo.object_key, p.canonical_name, r.canonical_name
+FROM cmap.process_event_object eo
+JOIN cmap.process_event e ON e.id = eo.event_id AND e.retracted_at IS NULL
+LEFT JOIN cmap.entity p ON p.id = e.actor_person_entity_id
+LEFT JOIN cmap.entity r ON r.id = e.actor_role_entity_id
+WHERE eo.qualifier = 'subject' AND eo.object_type = %(type)s AND eo.object_key = ANY(%(keys)s)
+ORDER BY e.occurred_at, e.id
+"""
+LINKS_SQL = """
+SELECT from_type, from_key, to_type, to_key, qualifier, source_id::text, quote
+FROM cmap.process_object_link
+WHERE retracted_at IS NULL AND {where}
+ORDER BY from_key, to_key
+"""
+
+
+def item_pattern(number: str) -> str:
+    return rf"(^|[^A-Za-z0-9]){re.escape(number)}([^A-Za-z0-9]|$)"
+
+
+def _links(conn: Any, where: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+    cur = conn.execute(LINKS_SQL.format(where=where), params)
+    names = [d.name for d in cur.description]
+    return [dict(zip(names, row, strict=True)) for row in cur.fetchall()]
+
+
+def _events(conn: Any, object_type: str, keys: list[str]) -> list[dict[str, Any]]:
+    if not keys:
+        return []
+    out = []
+    for row in conn.execute(EVENTS_SQL, {"type": object_type, "keys": keys}).fetchall():
+        eid, activity, at, origin, source_id, quote, attrs, otype, okey, person, role = row
+        out.append(
+            {
+                "event_id": eid,
+                "activity": activity,
+                "at": at,
+                "origin": origin,
+                "source_id": source_id,
+                "quote": quote,
+                "attributes": attrs or {},
+                "object": f"{otype}:{okey}",
+                "who": person,
+                "role": role,
+            }
+        )
+    return out
+
+
+def _stage(event: dict[str, Any]) -> str | None:
+    attrs = event["attributes"]
+    activity = event["activity"]
+    if event["object"].startswith("task:"):
+        if activity == "Task created":
+            return "Design"
+        return attrs.get("journey_stage")
+    if event["object"].startswith("licensor_submission:"):
+        return "Sampling" if SAMPLE_STATUS.search(attrs.get("status") or activity) else (
+            "Licensing approval"
+        )
+    return ERP_STAGES.get(activity)
+
+
+def _partner(event: dict[str, Any]) -> str | None:
+    """Who acted, from the record itself (DesignFlow names POP or the licensor)."""
+    by = event["attributes"].get("acted_by")
+    if by:
+        return "POP" if str(by).strip().upper() == "POP" else f"Licensor ({by})"
+    return None
+
+
+def collect(conn: Any, number: str, tasks: list[str] | None = None) -> dict[str, Any]:
+    """Everything Oracle holds for one item number, grouped by origin.
+
+    ``tasks`` lets a bulk caller pass the ClickUp tasks it already matched by
+    the same whole-word title rule.
+    """
+    if tasks is None:
+        tasks = [
+            r[0] for r in conn.execute(TASKS_SQL, {"re": item_pattern(number)}).fetchall()
+        ]
+    submissions = _links(
+        conn,
+        "from_type = 'licensor_submission' AND to_type = 'sku' AND upper(to_key) = upper(%(n)s)",
+        {"n": number},
+    )
+    lines = _links(
+        conn,
+        "from_type = 'order_line' AND qualifier = 'requests' AND to_type = 'sku' "
+        "AND upper(to_key) = upper(%(n)s)",
+        {"n": number},
+    )
+    line_keys = sorted({r["from_key"] for r in lines})
+    line_links = (
+        _links(
+            conn,
+            "((from_type = 'order_line' AND from_key = ANY(%(k)s)) "
+            "OR (to_type = 'order_line' AND to_key = ANY(%(k)s)))",
+            {"k": line_keys},
+        )
+        if line_keys
+        else []
+    )
+    productions = sorted(
+        {r["to_key"] for r in line_links if r["qualifier"] == "allocated_to"}
+    )
+    factories = (
+        _links(
+            conn,
+            "from_type = 'other' AND from_key = ANY(%(k)s) AND qualifier = 'made_by'",
+            {"k": productions},
+        )
+        if productions
+        else []
+    )
+    events = (
+        _events(conn, "task", tasks)
+        + _events(conn, "licensor_submission", sorted({r["from_key"] for r in submissions}))
+        + _events(conn, "order_line", line_keys)
+    )
+    return {
+        "tasks": tasks,
+        "submissions": submissions,
+        "lines": lines,
+        "line_links": line_links,
+        "productions": productions,
+        "factories": factories,
+        "events": events,
+    }
+
+
+def _iso(at: datetime | None) -> str | None:
+    return at.isoformat() if at else None
+
+
+def build_item_trace(
+    number: str, conn: Any | None = None, *, tasks: list[str] | None = None
+) -> dict[str, Any]:
+    """The journey for one item number: steps, cited handoffs, missing evidence."""
+    number = (number or "").strip()
+    if not ITEM_NUMBER.match(number):
+        raise ValueError("item number must be 3-41 letters, digits, '.', '_' or '-'")
+    if conn is None:
+        with get_pool().connection() as own:
+            return build_item_trace(number, own, tasks=tasks)
+    data = collect(conn, number, tasks)
+    steps: list[dict[str, Any]] = []
+    unstaged_status = 0
+    staged = [(event, _stage(event)) for event in data["events"]]
+    staged.sort(
+        key=lambda pair: (
+            pair[0]["at"],
+            STAGES.index(pair[1]) if pair[1] else len(STAGES),
+            pair[0]["event_id"],
+        )
+    )
+    for event, stage in staged:
+        if stage is None:
+            if event["attributes"].get("field") == "status":
+                unstaged_status += 1
+            continue
+        steps.append(
+            {
+                "at": _iso(event["at"]),
+                "stage": stage,
+                "activity": event["activity"],
+                "who": event["who"] or _partner(event),
+                "role": event["role"],
+                "record": event["object"],
+                "citation": {
+                    "event_id": event["event_id"],
+                    "source_id": event["source_id"],
+                    "quote": event["quote"],
+                },
+            }
+        )
+    handoffs: list[dict[str, Any]] = []
+    previous: dict[str, Any] | None = None
+    for step in steps:
+        if previous is None or step["stage"] != previous["stage"]:
+            handoffs.append(
+                {
+                    "from_stage": previous["stage"] if previous else None,
+                    "to_stage": step["stage"],
+                    "at": step["at"],
+                    "activity": step["activity"],
+                    "who": step["who"],
+                    "citation": step["citation"],
+                }
+            )
+        previous = step
+    reached = {s["stage"] for s in steps}
+    activities = {e["activity"] for e in data["events"]}
+    quals = {r["qualifier"] for r in data["line_links"]}
+    missing: list[str] = []
+    if not data["tasks"]:
+        missing.append("No ClickUp design task names this item number in its title.")
+    elif "Design" not in reached:
+        missing.append("The ClickUp task has no design-stage step in Oracle.")
+    if unstaged_status:
+        missing.append(
+            f"{unstaged_status} ClickUp status changes have no known journey stage."
+        )
+    if not data["submissions"]:
+        missing.append("No DesignFlow licensing records are tied to this item number.")
+    else:
+        subs = " ".join(r["quote"] for r in data["submissions"])
+        if "match ambiguous" in subs or "match unmatched" in subs:
+            missing.append(
+                "DesignFlow ties this item to the ERP only by item number, and marks "
+                "that match uncertain (no canonical item id)."
+            )
+    if not data["lines"]:
+        missing.append("No customer sales order line for this item is in Oracle.")
+    else:
+        if "allocated_to" not in quals:
+            missing.append("No order line names its production order.")
+        if data["productions"] and not data["factories"]:
+            missing.append("The production order does not name the factory.")
+        if "PO sent to factory" not in activities and data["productions"]:
+            missing.append("No date the PO was sent to the factory.")
+        if not {"Left factory port (ETD)", "Shipped"} & activities:
+            missing.append("No ship or port-departure date.")
+        if not {"Arrived port (ETA)", "Arrived warehouse"} & activities:
+            missing.append("No port-arrival, warehouse-arrival or delivery date.")
+        if "fulfills" not in quals:
+            missing.append("No pick ticket (shipment) for the order line.")
+        if "bills" not in quals:
+            missing.append("No invoice for the order line.")
+    missing.append(
+        "No sample-room or costing record is held in Oracle for any item."
+    )
+    for stage in STAGES:
+        if stage not in reached:
+            missing.append(f"No Oracle record shows the '{stage}' stage for this item.")
+    return {
+        "item_number": number,
+        "end_to_end": is_end_to_end(data, reached),
+        "stages_reached": [s for s in STAGES if s in reached],
+        "handoffs": handoffs,
+        "steps": steps[:MAX_STEPS],
+        "steps_total": len(steps),
+        "records": {
+            "clickup_tasks": data["tasks"],
+            "designflow_items": sorted({r["from_key"] for r in data["submissions"]}),
+            "order_lines": sorted({r["from_key"] for r in data["lines"]}),
+            "production_orders": data["productions"],
+        },
+        "missing_evidence": missing,
+    }
+
+
+def is_end_to_end(data: dict[str, Any], reached: set[str]) -> bool:
+    """Design task, licensing records and order → factory PO → shipment → invoice."""
+    quals = {r["qualifier"] for r in data["line_links"]}
+    return (
+        bool(data["tasks"])
+        and "Design" in reached
+        and bool(data["submissions"])
+        and {"allocated_to", "fulfills", "bills"} <= quals
+        and "Production" in reached
+    )
+
+
+def item_numbers(text: str) -> list[str]:
+    """Candidate item numbers in a question (letters and digits, 8+ chars, mixed)."""
+    found = re.findall(r"\b(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{8,20}\b", text or "")
+    return list(dict.fromkeys(found))[:3]
+
+
+def trace_lines(trace: dict[str, Any]) -> list[str]:
+    """Plain lines for an answer prompt: each handoff with its source."""
+    out = [f"## Journey of item {trace['item_number']} (Oracle records, time order)"]
+    for h in trace["handoffs"]:
+        who = f" by {h['who']}" if h["who"] else ""
+        out.append(
+            f"- {h['at'][:10] if h['at'] else '?'}: {h['from_stage'] or 'start'} → "
+            f"{h['to_stage']}: {h['activity']}{who} (source {h['citation']['source_id']})"
+        )
+    out.append("MISSING EVIDENCE: " + " ".join(trace["missing_evidence"]))
+    return out

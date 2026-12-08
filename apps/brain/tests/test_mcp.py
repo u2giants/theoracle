@@ -218,6 +218,7 @@ CAPABILITY_NAMES = {
     "get_company_constitution_and_glossary",
     "list_open_contradictions",
     "get_process_reality_and_conformance",
+    "trace_item_journey",
 }
 
 

@@ -20,6 +20,10 @@ from brain.extract.designflow_journey import (
     handle_designflow_journey_sync,
     maybe_queue_designflow_journey_sync,
 )
+from brain.extract.designflow_licensing import (
+    handle_designflow_licensing_sync,
+    maybe_queue_designflow_licensing_sync,
+)
 from brain.extract.flat import handle_classify_extract
 from brain.extract.order_history import (
     handle_order_history_sync,
@@ -80,6 +84,7 @@ HANDLERS: dict[str, Handler] = {
     "directory_sync": handle_directory_sync,
     "order_history_sync": handle_order_history_sync,
     "designflow_journey_sync": handle_designflow_journey_sync,
+    "designflow_licensing_sync": handle_designflow_licensing_sync,
     "process_mining": handle_process_mining,
     "structured_backfill": handle_structured_backfill,
     "ensure_chain": handle_ensure_chain,
@@ -175,6 +180,7 @@ def set_draining(
 PRIORITY_KINDS: tuple[str, ...] = (
     "order_history_sync",
     "designflow_journey_sync",
+    "designflow_licensing_sync",
     "process_mining",
     # One entity-linking pass must not wait days behind a per-source backlog.
     "resolve",
@@ -449,6 +455,10 @@ def run_worker(
                 maybe_queue_designflow_journey_sync()
             except Exception as exc:
                 logger.warning("designflow journey sync scheduling failed: %s", exc)
+            try:
+                maybe_queue_designflow_licensing_sync()
+            except Exception as exc:
+                logger.warning("designflow licensing sync scheduling failed: %s", exc)
             try:
                 maybe_queue_process_mining()
             except Exception as exc:
