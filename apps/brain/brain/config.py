@@ -82,6 +82,9 @@ class Settings(BaseSettings):
     # #768 owner ruling 2026-12-08: the gate runs on OpenAI flex (batch price,
     # no batch queue wait). False falls back to the batch path above.
     brain_intake_gate_flex: bool = True
+    # #993: email/Teams relations run on OpenAI flex (batch price, no batch
+    # queue wait, results saved within the job run). False uses batch.
+    brain_relations_flex: bool = True
     # #768: background (non-live) Anthropic calls use the Message Batches API.
     brain_anthropic_batch_enabled: bool = True
     brain_vision_model: str | None = None
