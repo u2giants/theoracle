@@ -9,7 +9,8 @@ no source text lingers in provider file storage.
 With flex salvage enabled, a batch that reports no completed or failed items
 can keep the worker polling until the deadline. At that point the worker
 cancels the batch and runs missing items on flex. Email and Teams relations
-opt into a 24-hour polling window with flex salvage disabled.
+use this 30-minute batch-then-flex path too (#993); a caller may still opt into
+a 24-hour polling window with ``long_wait``.
 
 When ``OPENAI_API_KEY`` / ``BRAIN_OPENAI_API_KEY`` is unset, callers log a
 warning and fall back cleanly to the synchronous OpenRouter path.
@@ -23,7 +24,7 @@ import logging
 import re
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -624,6 +625,47 @@ def _live_batches(
             )
             live.append((data, group))
     return live
+
+
+def run_flex(
+    model: str,
+    items: Sequence[BatchItem],
+    *,
+    settings: Settings,
+    parse: Callable[[str], dict[str, Any]],
+    on_result: Callable[[BatchResult], None] | None = None,
+    timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
+) -> dict[str, BatchResult]:
+    """Run each item on ``service_tier='flex'``: batch price, no batch queue (#768).
+
+    ``on_result`` runs in the caller's thread as each item finishes, so a
+    caller can save every result at once.
+    """
+    api_key = openai_batch_key(settings)
+    if not api_key:
+        raise BatchError("OPENAI_API_KEY is not set for OpenAI flex calls")
+    results: dict[str, BatchResult] = {}
+    if not items:
+        return results
+    with ThreadPoolExecutor(max_workers=min(FLEX_CONCURRENCY, len(items))) as pool:
+        futs = [
+            pool.submit(
+                _post_flex_response,
+                model,
+                item,
+                api_key=api_key,
+                base_url=OPENAI_BASE_URL,
+                parse=parse,
+                timeout=timeout,
+            )
+            for item in items
+        ]
+        for fut in as_completed(futs):
+            res = fut.result()
+            results[res.custom_id] = res
+            if on_result is not None:
+                on_result(res)
+    return results
 
 
 def submit_and_wait_batch(

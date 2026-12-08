@@ -43,6 +43,7 @@ from brain.llm_batch import (
     BatchItem,
     is_openai_batch_model,
     openai_batch_key,
+    run_flex,
     submit_and_wait_batch,
 )
 from brain.read.chunk import count_tokens
@@ -602,22 +603,54 @@ def gate_pending_threads(
                     stats["errors"] += 1
                     logger.warning("intake_gate thread %s failed: %s", cid, exc)
     else:
-        use_batch = (
-            settings.brain_intake_gate_batch_enabled
-            and is_openai_batch_model(effective_model)
+        use_openai = (
+            is_openai_batch_model(effective_model)
             and openai_batch_key(settings) is not None
+        )
+        use_flex = settings.brain_intake_gate_flex and use_openai
+        use_batch = (
+            not use_flex
+            and settings.brain_intake_gate_batch_enabled
+            and use_openai
             and len(prepared) >= BATCH_MIN_THREADS
         )
-        if use_batch:
-            batch_items = [
-                BatchItem(
-                    custom_id=cid,
-                    prompt=prompt,
-                    max_output_tokens=GATE_MAX_OUTPUT_TOKENS,
-                    reasoning_effort="low",
+        batch_items = [
+            BatchItem(
+                custom_id=cid,
+                prompt=prompt,
+                max_output_tokens=GATE_MAX_OUTPUT_TOKENS,
+                reasoning_effort="low",
+            )
+            for cid, _cand, _hdr, _sliced, prompt in prepared
+        ]
+        if use_flex:
+
+            def keep_and_save(res: Any) -> None:
+                if res.status == "ok" and res.payload is not None:
+                    parsed_by_cid[res.custom_id] = res.payload
+                    save_parsed()
+                else:
+                    # Left pending: the next hourly run retries it on flex,
+                    # never at full price.
+                    stats["errors"] += 1
+                    logger.warning(
+                        "intake_gate flex item %s %s: %s",
+                        res.custom_id,
+                        res.status,
+                        res.error,
+                    )
+
+            try:
+                run_flex(
+                    effective_model,
+                    batch_items,
+                    settings=settings,
+                    parse=parse_gate_response,
+                    on_result=keep_and_save,
                 )
-                for cid, _cand, _hdr, _sliced, prompt in prepared
-            ]
+            except BatchError as exc:
+                logger.warning("intake_gate flex failed (%s); left pending", exc)
+        if use_batch:
             try:
                 batch_results = submit_and_wait_batch(
                     effective_model,
@@ -639,7 +672,11 @@ def gate_pending_threads(
                     "intake_gate batch failed (%s); falling back to sync calls", exc
                 )
 
-        missing = [item for item in prepared if item[0] not in parsed_by_cid]
+        missing = (
+            []
+            if use_flex
+            else [item for item in prepared if item[0] not in parsed_by_cid]
+        )
         if missing:
             with ThreadPoolExecutor(
                 max_workers=min(SYNC_GATE_WORKERS, len(missing))

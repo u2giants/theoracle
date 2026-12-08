@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from conftest import (
@@ -1189,6 +1190,130 @@ def test_short_alias_not_substring_matched(
     found = {item["name"] for item in selected}
     assert "Lab process" in found
     assert "Substring trap" not in found
+
+
+def _seed_search_entity(db: Any, chunk_id: str, name: str, theta: float) -> str:
+    entity_id = db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name, embedding, "
+        "mention_count, source_count) VALUES ('Step', %s, %s::vector, 1, 1) "
+        "RETURNING id::text",
+        (name, vector_literal(_direction(theta))),
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, "
+        "normalized_name, quote, entity_id) "
+        "SELECT id, 'Step', %s, %s, text, %s FROM cmap.chunk WHERE id = %s",
+        (name, name.lower(), entity_id, chunk_id),
+    )
+    return entity_id
+
+
+def test_entity_search_preserves_scope_and_floor(answer_env: None, db: Any) -> None:
+    functions = _seed_functions(db)
+    outside_chunk = _seed_function_chunk(
+        db, functions["logistics"], "Freight dispatch is recorded.", "outside-search"
+    )
+    inside_chunk = _seed_function_chunk(
+        db, functions["licensing"], "Refreshments are listed.", "inside-search"
+    )
+    outside = _seed_search_entity(db, outside_chunk, "Freight dispatch", 0.0)
+    inside = _seed_search_entity(db, inside_chunk, "Refreshments", 1.4)
+    db.commit()
+
+    question = "Who approves artwork?"
+    vector = _direction(0.0)
+    assert answer_mod._select_entities(question, vector, universe_ids=[]) == []
+    assert answer_mod._select_entities(question, vector, universe_ids=[inside]) == []
+    selected = answer_mod._select_entities(
+        question, vector, universe_ids=[inside, outside]
+    )
+    assert [item["id"] for item in selected] == [outside]
+
+
+def test_entity_search_retains_eligible_evidence(
+    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    licensing = _seed_functions(db)["licensing"]
+    passages = (
+        "Licensing approval requires a written sign-off.",
+        "Licensing approval used to require a stamp.",
+        "Licensing approval was reported to require no review.",
+    )
+    live_chunk, old_chunk, retracted_chunk = [
+        _seed_function_chunk(db, licensing, passage, f"search-evidence-{index}")
+        for index, passage in enumerate(passages)
+    ]
+    live_source, old_source, retracted_source = [
+        db.execute(
+            "SELECT source_id::text FROM cmap.chunk WHERE id = %s", (chunk,)
+        ).fetchone()[0]
+        for chunk in (live_chunk, old_chunk, retracted_chunk)
+    ]
+    db.execute(
+        "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, decided_at) "
+        "VALUES (%s, %s, 'admin', now())",
+        (live_source, old_source),
+    )
+    db.execute(
+        "UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (retracted_source,)
+    )
+    present = _seed_search_entity(db, live_chunk, "Approval checkpoint", 0.0)
+    historical = _seed_search_entity(db, old_chunk, "Former practice", 1.4)
+    retracted = _seed_search_entity(db, retracted_chunk, "Withdrawn practice", 1.4)
+    lexical = _seed_search_entity(db, live_chunk, "Lexicalbeacon", 1.4)
+    alias = _seed_search_entity(db, live_chunk, "Sign-off record", 1.4)
+    directory = _seed_search_entity(db, live_chunk, "Staff directory", 1.4)
+    scope = [present, historical, retracted, lexical, alias, directory]
+    db.execute(
+        "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
+        "SELECT entity_id, %s, 0.9, 'auto' FROM unnest(%s::uuid[]) AS entity_id",
+        (licensing, scope),
+    )
+    for entity_id, name, source in (
+        (present, "currentwhistle", None),
+        (historical, "pastwhistle", None),
+        (retracted, "retractwhistle", None),
+        (alias, "aliaswhistle", None),
+        (alias, "aliasbell", None),
+        (alias, "xy", None),
+        (directory, "directorywhistle", "directory_employee_identity"),
+    ):
+        db.execute(
+            "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, source) "
+            "VALUES (%s, 'Step', %s, %s)",
+            (entity_id, name, source),
+        )
+    db.commit()
+
+    question = (
+        "Who owns Lexicalbeacon, currentwhistle, aliaswhistle, aliasbell, "
+        "pastwhistle, retractwhistle and directorywhistle?"
+    )
+    strategies: list[str] = []
+    current = answer_mod._select_entities(
+        question, _direction(0.0), universe_ids=scope, strategies=strategies
+    )
+    assert [item["id"] for item in current] == [present, lexical, alias]
+    assert strategies == ["entity_lexical"]
+    history = answer_mod._select_entities(
+        question, _direction(0.0), include_history=True, universe_ids=scope
+    )
+    assert [item["id"] for item in history[:2]] == [present, lexical]
+    assert {item["id"] for item in history[2:]} == {historical, alias}
+
+    fake_embeds(monkeypatch, {})
+    graph = Mock(**{"query.return_value.result_set": []})
+    monkeypatch.setattr(answer_mod, "connect_graph", lambda _settings: graph)
+    fake = fake_answer(monkeypatch)
+    fake_compress(monkeypatch)
+    fake.route_functions = [{"key": "licensing", "weight": 0.9}]
+    fake.override = {"answer_md": "Licensing approval requires a written sign-off. [1]"}
+    result = answer_question("How does licensing approval work?", "auto", [])
+    assert [item["id"] for item in result["entities"]] == [present]
+    assert [
+        (citation["source_id"], citation["quote"]) for citation in result["citations"]
+    ] == [(live_source, passages[0])]
+    assert all(passage not in "".join(fake.prompts) for passage in passages[1:])
 
 
 def test_followup_inherits_function(
