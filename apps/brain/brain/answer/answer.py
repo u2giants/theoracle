@@ -103,7 +103,7 @@ from brain.llm import post_chat_with_rescue
 from brain.scoring import (
     effective_authority_multiplier,
     format_source_tag,
-    source_weight,
+    recency_multiplier,
 )
 from brain.seats import stage_model
 from brain.text_util import fold_key, sentence_slices
@@ -1291,17 +1291,17 @@ THREAD_ORIGINS = frozenset({"clickup", "teams_chat", "email"})
 EXPAND_TOP_HITS = 5
 EVIDENCE_RESERVE_SHARE = 0.35
 QUOTE_RESERVE_SHARE = 0.25
+MAX_CHUNKS_PER_SOURCE_PRIMARY = 3
 NEIGHBOR_SHARE_OF_RESERVE = 0.25
 
 
 def _configure_hnsw_scan(conn: Any) -> None:
-    """Enable pgvector HNSW iterative scan for filtered top-k recall (no-op if unsupported)."""
+    """Enable pgvector HNSW iterative scan for the active transaction (no-op if unsupported)."""
     try:
-        with conn.transaction():
-            conn.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
-            conn.execute("SET LOCAL hnsw.ef_search = 100")
+        conn.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
+        conn.execute("SET LOCAL hnsw.ef_search = 100")
     except PostgresError:
-        pass
+        conn.rollback()
 
 _CHUNK_COLUMNS = (
     "SELECT c.id::text, c.source_id::text, s.title, c.locator, c.text, "
@@ -1435,12 +1435,32 @@ def _lexical_arms(
     return ordered, fired
 
 
+def _diversify_by_source(
+    items: list[dict[str, Any]],
+    max_per_source: int = MAX_CHUNKS_PER_SOURCE_PRIMARY,
+) -> list[dict[str, Any]]:
+    """Keep at most ``max_per_source`` primary chunks per source; place extras after."""
+    counts: dict[str, int] = {}
+    primary: list[dict[str, Any]] = []
+    overflow: list[dict[str, Any]] = []
+    for item in items:
+        sid = str(item.get("source_id") or "")
+        seen_cnt = counts.get(sid, 0)
+        if sid and seen_cnt >= max_per_source:
+            overflow.append(item)
+        else:
+            if sid:
+                counts[sid] = seen_cnt + 1
+            primary.append(item)
+    return primary + overflow
+
+
 def _fuse(
     vector_hits: list[dict[str, Any]],
     lexical_hits: list[dict[str, Any]],
     matching_rules: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Reciprocal Rank Fusion scaled by ``scoring.source_weight``.
+    """Reciprocal Rank Fusion scaled by authority and gentle recency, diversified by source.
 
     ``rrf = 1/(60 + rank_vec) + 1/(60 + rank_lex)``; a chunk found only by a
     verified lexical hit survives even below the cosine floor. Operational
@@ -1459,24 +1479,26 @@ def _fuse(
         if chunk_id in lex_rank:
             arms.append("lexical")
         item["arms"] = arms
-        # Step 3.2: an active authority rule the source satisfies multiplies
-        # the score (rules never stack; the strongest applies).
-        rule_boost = effective_authority_multiplier(
+        authority_score = effective_authority_multiplier(
             item.get("authority_tier"),
             item.get("origin"),
             item.get("source_role"),
             matching_rules,
             source_kind=item.get("kind"),
-        ) / effective_authority_multiplier(item.get("authority_tier"), None, None, None)
+        )
+        recency_factor = 0.85 + 0.15 * recency_multiplier(item.get("effective_date"))
         item["score"] = (
             lexical.rrf([vec_rank.get(chunk_id), lex_rank.get(chunk_id)])
-            * source_weight(item.get("authority_tier"), item.get("effective_date"))
-            * rule_boost
+            * authority_score
+            * recency_factor
         )
-    return sorted(
+    ranked = sorted(
         merged.values(),
         key=lambda item: (bool(item.get("rag_only")), -item["score"], item["id"]),
     )
+    process_hits = [item for item in ranked if not item.get("rag_only")]
+    rag_hits = [item for item in ranked if item.get("rag_only")]
+    return _diversify_by_source(process_hits) + _diversify_by_source(rag_hits)
 
 
 def _select_chunks(

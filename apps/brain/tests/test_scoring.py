@@ -282,4 +282,71 @@ def test_configure_hnsw_scan_is_safe(db: Any) -> None:
     from brain.answer.answer import _configure_hnsw_scan
 
     _configure_hnsw_scan(db)
+    assert db.execute("SHOW hnsw.ef_search").fetchone()[0] == "100"
+
+
+def test_fuse_top_lexical_older_sop_beats_low_rank_recent() -> None:
+    from brain.answer.answer import _fuse
+
+    today = date.today()
+    older_lex = {
+        "id": "c_old_sop",
+        "source_id": "s_old",
+        "authority_tier": "standard",
+        "source_role": "reference",
+        "effective_date": today - timedelta(days=730),
+        "origin": "clickup",
+        "kind": "text",
+        "rag_only": False,
+    }
+    vec_hits = [
+        {
+            "id": f"c_vec_{i:02d}",
+            "source_id": f"s_vec_{i:02d}",
+            "authority_tier": "standard",
+            "source_role": "observed_practice",
+            "effective_date": today,
+            "origin": "clickup",
+            "kind": "transcript",
+            "rag_only": False,
+        }
+        for i in range(25)
+    ]
+    fused = _fuse(vec_hits, [older_lex])
+    order = [item["id"] for item in fused]
+    assert order.index("c_old_sop") < order.index("c_vec_24")
+
+
+def test_fuse_diversifies_chunks_per_source() -> None:
+    from brain.answer.answer import _fuse
+
+    today = date.today()
+    heavy = [
+        {
+            "id": f"c_heavy_{i}",
+            "source_id": "s_heavy",
+            "authority_tier": "authoritative",
+            "source_role": "ideal_policy",
+            "effective_date": today,
+            "origin": None,
+            "kind": "transcript",
+            "rag_only": False,
+        }
+        for i in range(6)
+    ]
+    second = {
+        "id": "c_second",
+        "source_id": "s_second",
+        "authority_tier": "standard",
+        "source_role": "reference",
+        "effective_date": today,
+        "origin": "clickup",
+        "kind": "text",
+        "rag_only": False,
+    }
+    fused = _fuse(heavy + [second], [])
+    ids = [item["id"] for item in fused]
+    assert ids[:4] == ["c_heavy_0", "c_heavy_1", "c_heavy_2", "c_second"]
+    assert set(ids[4:]) == {"c_heavy_3", "c_heavy_4", "c_heavy_5"}
+
 
