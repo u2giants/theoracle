@@ -1,13 +1,13 @@
 ---
 summary: "Feedback written for SubQ (the vendor) on Savant 1.4 and Snap 1.2: how Oracle uses Savant, the concurrency we need, strengths, weaknesses, comparison with GPT-6 Luna and Claude Haiku, and what we want from their models."
 kind: archive
-status: open
+status: closed
 read-when: sending feedback to SubQ, or deciding whether to keep Savant after the free week
 ---
 
 # SubQ feedback from POP Creations (Oracle), December 2026
 
-As of 2026-12-08.
+As of 2026-12-08. Albert sent this to SubQ on 2026-12-08.
 
 Savant 1.4 ran our extraction step in production for about ten hours, on 2026-12-07 and 2026-12-08. A larger recheck then found its quality tied with our previous model, while it was about 20 times slower, so we moved extraction back. We choose models on output quality, not price. Savant has to beat what we use today, and its speed and the 10-call limit make that harder.
 
