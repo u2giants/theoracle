@@ -118,7 +118,7 @@ class Settings(BaseSettings):
     # 15 clients in all; 16 starved health checks (2026-12-08), so 13.
     brain_db_pool_size: int = 13
     # Extra main-lane workers that read sources in parallel (#768). 0 = off.
-    brain_main_readers: int = Field(default=3, ge=0, le=8)
+    brain_main_readers: int = Field(default=3, ge=0, le=16)
     # Workers that only run per-source relations; a relations batch can wait
     # hours at OpenAI (owner ruling 2026-12-03), so it must not hold a reader.
     brain_relations_workers: int = Field(default=4, ge=0, le=16)
