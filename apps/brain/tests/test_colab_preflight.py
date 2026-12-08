@@ -106,6 +106,9 @@ def test_account_balance_shortfall_blocks_provisioning(tmp_path: Path) -> None:
             runner=fake_runner,
         )
     assert subcommands == ["usage"]
+    notice = "[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)\n"
+    assert parse_balance_ccu(notice) is None
+    assert parse_balance_ccu(notice + "Current balance: 2,900.00 compute units") == 2900
     assert parse_balance_ccu("Current balance: 1984.25 compute units\nActive assignments: 0") == pytest.approx(1984.25)
     assert parse_active_assignments("Current balance: 1984.25 compute units\nActive assignments: 0") == 0
 

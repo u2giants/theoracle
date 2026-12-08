@@ -59,6 +59,23 @@ def _sample_tuning_record(thread_key: str, *, negative: bool = False) -> dict:
     }
 
 
+def test_message_training_uses_message_prompt_and_separate_answer(tmp_path: Path) -> None:
+    from brain.extract.relations import build_message_prompt
+
+    record = _sample_tuning_record("training", negative=True)
+    source = tmp_path / "input.jsonl"
+    holdout = tmp_path / "holdout.json"
+    output = tmp_path / "examples.jsonl"
+    source.write_text(json.dumps(record))
+    holdout.write_text(json.dumps({"thread_keys": ["unseen"]}))
+    build_tuning_sft_dataset(source, holdout, output, message_training=True)
+    row = json.loads(output.read_text(encoding="utf-8"))
+    assert row["prompt"] == [{"role": "user", "content": build_message_prompt(record["chunk_text"], [], "")}]
+    assert row["completion"][0]["role"] == "assistant"
+    assert json.loads(row["completion"][0]["content"]) == {"relations": [], "new_mentions": []}
+    assert "messages" not in row
+
+
 def test_holdout_thread_triggers_hard_abort(tmp_path: Path) -> None:
     """§9a: Any overlap with held-out 30+120+200 scoring thread IDs aborts before writing SFT."""
     holdout_id = "pm-thread-holdout-0042"

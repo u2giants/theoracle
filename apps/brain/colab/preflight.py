@@ -73,8 +73,8 @@ TEARDOWN_TIMEOUT_SECONDS = 30.0
 REMOTE_SECRETS_PATH = "/content/.colab_guard_secrets.json"
 
 _BALANCE_RE = re.compile(
-    r"(?:current\s+balance|balance|available|remaining)[^\d\n]{0,24}(\d+(?:\.\d+)?)",
-    re.IGNORECASE,
+    r"^[ \t]*(?:current[ ]+balance|balance|available|remaining)(?:[ ]+(?:compute[ -]units|CCUs?))?[ \t]*:[ \t]*(\d[\d,]*(?:\.\d+)?)",
+    re.IGNORECASE | re.MULTILINE,
 )
 _ASSIGNMENTS_RE = re.compile(
     r"active\s+assignments\s*:\s*(\d+)",
@@ -166,7 +166,7 @@ def parse_balance_ccu(usage_output: str) -> float | None:
     match = _BALANCE_RE.search(usage_output)
     if match is None:
         return None
-    return float(match.group(1))
+    return float(match.group(1).replace(",", ""))
 
 
 def parse_active_assignments(usage_output: str) -> int | None:
