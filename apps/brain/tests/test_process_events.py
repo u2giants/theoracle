@@ -26,6 +26,8 @@ from brain.extract.events import (
 from brain.extract.structured import extract_clickup_header, map_tabular_source
 from brain.intake.clickup import header_text
 from brain.intake.retract import retract_or_delete_source_data
+from brain.read.chunk import Chunk
+from brain.read.pipeline import _store_chunks
 from brain.read.transcript import Turn, pack_turns
 
 CREATED_MS = 1767225600000  # 2026-01-01T00:00:00Z
@@ -397,6 +399,97 @@ def test_ocel_journey_roundtrip_and_retraction(
         ).fetchone()[0]
         == 1
     )
+
+
+def test_replace_chunks_preserves_other_sources(
+    db: Any, client: Any, admin_headers: dict[str, str]
+):
+    _add(client, admin_headers, EVENT_MAPPING)
+    target = _seed_csv(db)
+    other = _seed_csv(
+        db,
+        "Row,Order,Line,SKU,Revision,Sample,Shipment,Customer,Milestone,Date\n"
+        "x1,ORD-1,1,SKU-9,A,,SHP-1,,Shipped,2026-01-10\n",
+        "Independent orders.csv",
+    )
+    for source in (target, other):
+        map_tabular_source(db, source)
+
+    target_chunk = db.execute(
+        "SELECT id FROM cmap.chunk WHERE source_id = %s", (target,)
+    ).fetchone()[0]
+    other_chunk = db.execute(
+        "SELECT id FROM cmap.chunk WHERE source_id = %s", (other,)
+    ).fetchone()[0]
+    shared, exclusive = [
+        db.execute(
+            "INSERT INTO cmap.entity (entity_type, canonical_name, mention_count, source_count) "
+            "VALUES ('Product', %s, %s, %s) RETURNING id",
+            (name, count, count),
+        ).fetchone()[0]
+        for name, count in (("Shared product", 2), ("Target product", 1))
+    ]
+    for chunk_id, entity_id, name in (
+        (target_chunk, shared, "Shared product"),
+        (target_chunk, exclusive, "Target product"),
+        (other_chunk, shared, "Shared product"),
+    ):
+        db.execute(
+            "INSERT INTO cmap.mention "
+            "(chunk_id, entity_id, entity_type, surface_name, normalized_name, quote) "
+            "VALUES (%s, %s, 'Product', %s, %s, 'ORD-1')",
+            (chunk_id, entity_id, name, name.lower()),
+        )
+    db.commit()
+
+    def evidence(source_id, old_chunk_id):
+        return (
+            db.execute(
+                "SELECT * FROM cmap.mention WHERE chunk_id = %s ORDER BY id",
+                (old_chunk_id,),
+            ).fetchall(),
+            db.execute(
+                "SELECT * FROM cmap.process_event WHERE source_id = %s ORDER BY id",
+                (source_id,),
+            ).fetchall(),
+            db.execute(
+                "SELECT * FROM cmap.process_object_link WHERE source_id = %s ORDER BY id",
+                (source_id,),
+            ).fetchall(),
+        )
+
+    other_chunks = db.execute(
+        "SELECT * FROM cmap.chunk WHERE source_id = %s ORDER BY ordinal", (other,)
+    ).fetchall()
+    other_evidence = evidence(other, other_chunk)
+    assert other_chunks and all(other_evidence)
+    assert all(evidence(target, target_chunk))
+
+    replacement = [
+        Chunk({"page": 1}, "Replacement passage", 2),
+        Chunk({"page": 2}, "More replacement evidence", 3),
+    ]
+    pairs = _store_chunks(target, replacement)
+
+    assert [text for _, text in pairs] == [chunk.text for chunk in replacement]
+    assert all(chunk_id != str(target_chunk) for chunk_id, _ in pairs)
+    assert db.execute(
+        "SELECT id::text, text, locator, token_count FROM cmap.chunk "
+        "WHERE source_id = %s ORDER BY ordinal",
+        (target,),
+    ).fetchall() == [
+        (chunk_id, text, chunk.locator, chunk.token_count)
+        for (chunk_id, text), chunk in zip(pairs, replacement, strict=True)
+    ]
+    assert evidence(target, target_chunk) == ([], [], [])
+    assert db.execute(
+        "SELECT id, mention_count, source_count FROM cmap.entity WHERE id = ANY(%s)",
+        ([shared, exclusive],),
+    ).fetchall() == [(shared, 1, 1)]
+    assert db.execute(
+        "SELECT * FROM cmap.chunk WHERE source_id = %s ORDER BY ordinal", (other,)
+    ).fetchall() == other_chunks
+    assert evidence(other, other_chunk) == other_evidence
 
 
 def test_object_links_projected_to_graph(
