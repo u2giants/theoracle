@@ -1991,14 +1991,11 @@ def test_content_recovery_fetches_task_detail_and_targeted_task_ids(
     assert detail_fetched == 1
     assert rep["files_created"] == 1
     assert rep["fields_refreshed"] == 1
+    assert rep["fields_reingested"] == 1
     cursor_after = db.execute(
         "SELECT cursor->>'clickup_content_files_cursor' FROM cmap.connector_state WHERE origin = 'clickup'"
     ).fetchone()[0]
     assert cursor_after == "CURSOR_STAY"
-    ingest_jobs = db.execute(
-        "SELECT count(*) FROM cmap.job WHERE kind = 'intake_ingest' AND state = 'queued'"
-    ).fetchone()[0]
-    assert ingest_jobs == 1
 
 
 def test_attachment_unicode_filename_sanitized_in_storage_key(
@@ -2209,3 +2206,154 @@ def test_oversized_pdf_extracts_compact_markdown_and_skips_oversized_binary(
         (pdf_res["source_id"],),
     ).fetchone()[0]
     assert job_lane == "main"
+
+
+def test_content_recovery_assign_functions_no_clickup_token(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """assign_functions=True tags unassigned ready ClickUp content sources without ClickUp API calls."""
+    from brain import function_assign as fa_mod
+    from brain.config import Settings, get_settings
+    from brain.intake import collect
+    from brain.migrate import migrate
+
+    migrate()
+    db.execute(
+        "INSERT INTO cmap.connector_state (origin, status, cursor) "
+        "VALUES ('clickup', 'healthy', '{}'::jsonb) "
+        "ON CONFLICT (origin) DO UPDATE SET cursor = '{}'::jsonb"
+    )
+    src_row = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, read_state) "
+        "VALUES ('text', 'Synthetic Doc Page', 'cmap/test/cu_doc.md', 'sha-cu-doc-fn-1', 120, 'clickup', 'extracting') "
+        "RETURNING id::text"
+    ).fetchone()
+    src_id = str(src_row[0])
+    db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 0, '{}'::jsonb, 'Synthetic factory quality check before shipment.', 8)",
+        (src_id,),
+    )
+    db.execute(
+        "INSERT INTO cmap.clickup_content_item "
+        "(workspace_id, item_type, provider_id, visibility_scope, status, source_id) "
+        "VALUES ('W1', 'doc_page', 'DOC_FN_1:P1', 'workspace', 'ready', %s::uuid)",
+        (src_id,),
+    )
+    db.commit()
+
+    def fake_post_rescue(payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        del payload
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {"functions": [{"key": "production-quality", "weight": 0.88}]}
+                        )
+                    }
+                }
+            ],
+            "usage": {"total_tokens": 10},
+        }
+
+    monkeypatch.setattr(fa_mod, "post_chat_with_rescue", fake_post_rescue)
+    settings = Settings(
+        database_url=str(db.info.dsn),
+        clickup_api_token=None,
+        brain_frontier_model="test/frontier",
+    )
+    get_settings.cache_clear()
+    rep = collect.run_clickup_content(
+        settings,
+        include_docs=False,
+        include_files=False,
+        include_fields_refresh=False,
+        assign_functions=True,
+    )
+    assert rep["error"] is None
+    assert rep["functions_assigned"] == {"classified": 1, "sources": 1}
+    cnt = db.execute(
+        "SELECT count(*) FROM cmap.chunk_function cf "
+        "JOIN cmap.chunk c ON c.id = cf.chunk_id WHERE c.source_id = %s::uuid",
+        (src_id,),
+    ).fetchone()[0]
+    assert cnt == 1
+
+
+def test_targeted_fields_refresh_versions_source_with_acl(
+    db: Any, storage: Any
+) -> None:
+    """Targeted include_fields_refresh versions a kept thread, preserves visibility, and queues read_source on main."""
+    from brain.config import Settings
+    from brain.intake import collect
+
+    emp_id = "00000000-0000-4000-8000-0000000000a1"
+    db.execute(
+        "INSERT INTO public.employees (id, email, name, role) "
+        "VALUES (%s, 'lead@test.invalid', 'Lead', '') ON CONFLICT (id) DO NOTHING",
+        (emp_id,),
+    )
+    old_row = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, external_ref, "
+        "read_state, visibility_scope, allowed_employee_ids, map_eligible) "
+        "VALUES ('transcript', 'Field Task', 'cmap/old/thread.json', 'sha-old-cf-1', 50, 'clickup', 'T_CF_1', "
+        "'read', 'restricted', %s::uuid[], false) RETURNING id::text",
+        ([emp_id],),
+    ).fetchone()
+    old_sid = str(old_row[0])
+
+    raw_t = _synthetic_task(
+        "T_CF_1",
+        custom_fields=[
+            {"id": "cf_sku", "name": "SKU Prefix", "type": "short_text", "value": "SYN-420"}
+        ],
+    )
+    db.execute(
+        "INSERT INTO cmap.connector_state (origin, status, cursor) "
+        "VALUES ('clickup', 'healthy', '{}'::jsonb) "
+        "ON CONFLICT (origin) DO UPDATE SET cursor = '{}'::jsonb"
+    )
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, title, verdict, tier, source_id) "
+        "VALUES ('clickup', 'T_CF_1', 'Field Task', 'kept', 'knowledge', %s::uuid)",
+        (old_sid,),
+    )
+    db.execute(
+        "INSERT INTO cmap.intake_item (origin, thread_key, external_id, author_ref, body_text, raw, content_hash) "
+        "VALUES ('clickup', 'T_CF_1', 'task:T_CF_1:header', 'ClickUp', 'old header', %s::jsonb, 'h_cf_old')",
+        (json.dumps(raw_t),),
+    )
+    db.commit()
+
+    settings = Settings(database_url=str(db.info.dsn), clickup_api_token=None)
+    rep = collect.run_clickup_content(
+        settings,
+        include_docs=False,
+        include_files=False,
+        include_fields_refresh=True,
+        task_ids=["T_CF_1"],
+        enqueue_reads=True,
+    )
+    assert rep["error"] is None
+    assert rep["fields_refreshed"] == 1
+    assert rep["fields_reingested"] == 1
+
+    new_sid = db.execute(
+        "SELECT source_id::text FROM cmap.intake_thread WHERE origin = 'clickup' AND thread_key = 'T_CF_1'"
+    ).fetchone()[0]
+    assert new_sid != old_sid
+    vis = db.execute(
+        "SELECT visibility_scope, allowed_employee_ids::text[] FROM cmap.source WHERE id = %s::uuid",
+        (new_sid,),
+    ).fetchone()
+    assert vis == ("restricted", [emp_id])
+    assert (
+        db.execute(
+            "SELECT lane FROM cmap.job WHERE kind = 'read_source' AND payload->>'source_id' = %s",
+            (new_sid,),
+        ).fetchone()[0]
+        == "main"
+    )
+    assert "SYN-420" in storage.objects[f"cmap/{new_sid}/thread.json"].decode("utf-8")
+

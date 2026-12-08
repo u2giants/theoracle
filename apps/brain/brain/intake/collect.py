@@ -35,7 +35,7 @@ import httpx
 from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
-from brain.db import INTAKE_BACKFILL_LANE, INTAKE_LANE, get_pool
+from brain.db import INTAKE_BACKFILL_LANE, INTAKE_LANE, MAIN_LANE, get_pool, insert_job
 from brain.intake.retract import retract_intake_item
 
 logger = logging.getLogger(__name__)
@@ -540,6 +540,7 @@ def run_clickup_content(
     include_docs: bool = True,
     include_files: bool = True,
     include_fields_refresh: bool = True,
+    assign_functions: bool = False,
     include_comments: bool = True,
     include_replies: bool = True,
     max_tasks: int | None = None,
@@ -556,10 +557,12 @@ def run_clickup_content(
     import json as _json  # noqa: PLC0415
     from contextlib import nullcontext  # noqa: PLC0415
 
-    from brain.intake import clickup, clickup_docs, clickup_files  # noqa: PLC0415
+    from brain import function_assign  # noqa: PLC0415
+    from brain.intake import clickup, clickup_docs, clickup_files, ingest  # noqa: PLC0415
     from brain.intake.sizing import CLICKUP  # noqa: PLC0415
 
-    if client is None and not settings.clickup_api_token:
+    needs_clickup_api = bool(include_docs or include_files)
+    if needs_clickup_api and client is None and not settings.clickup_api_token:
         raise RuntimeError("CLICKUP_API_TOKEN is not set")
 
     report: dict[str, Any] = {
@@ -574,9 +577,12 @@ def run_clickup_content(
         "files_skipped": 0,
         "fields_refreshed": 0,
         "fields_unchanged": 0,
+        "fields_reingested": 0,
+        "functions_assigned": {},
         "status": "healthy",
         "error": None,
     }
+    target_task_ids = [str(t).strip() for t in (task_ids or []) if str(t).strip()]
     resumed_from_cursor = ""
     with get_pool(settings).connection() as conn:
         state_row = conn.execute(
@@ -588,7 +594,7 @@ def run_clickup_content(
 
         api_cm = (
             nullcontext(client)
-            if client is not None
+            if (client is not None or not needs_clickup_api)
             else httpx.Client(
                 headers={"Authorization": settings.clickup_api_token or ""},
                 timeout=60.0,
@@ -596,25 +602,33 @@ def run_clickup_content(
         )
         dl_cm = (
             nullcontext(download_client or client)
-            if (download_client is not None or client is not None)
+            if (
+                download_client is not None
+                or client is not None
+                or not needs_clickup_api
+            )
             else httpx.Client(timeout=120.0)
         )
 
         with api_cm as cu_cli, dl_cm as dl_cli:
             wid = workspace_id
             try:
-                if not wid:
-                    teams = (
-                        cu_cli.get(f"{CLICKUP}/team").json().get("teams") or []
-                    )
-                    if not teams:
-                        return {**report, "error": "no_clickup_workspace"}
-                    wid = str(teams[0]["id"])
-                report["workspace_id"] = wid
-                acl = clickup_docs.resolve_workspace_acl(cu_cli, conn, wid)
+                acl = None
+                if needs_clickup_api:
+                    assert cu_cli is not None
+                    if not wid:
+                        teams = (
+                            cu_cli.get(f"{CLICKUP}/team").json().get("teams") or []
+                        )
+                        if not teams:
+                            return {**report, "error": "no_clickup_workspace"}
+                        wid = str(teams[0]["id"])
+                    report["workspace_id"] = wid
+                    acl = clickup_docs.resolve_workspace_acl(cu_cli, conn, wid)
 
                 media_links: list[dict[str, Any]] = []
                 if include_docs:
+                    assert cu_cli is not None and wid is not None
                     doc_stats = clickup_docs.sync_workspace_docs(
                         conn, cu_cli, wid, enqueue_reads=enqueue_reads
                     )
@@ -630,9 +644,7 @@ def run_clickup_content(
                     conn.commit()
 
                 if include_files:
-                    target_task_ids = [
-                        str(t).strip() for t in (task_ids or []) if str(t).strip()
-                    ]
+                    assert cu_cli is not None and dl_cli is not None and wid is not None and acl is not None
                     if target_task_ids:
                         sql = (
                             "SELECT thread_key, raw FROM cmap.intake_item "
@@ -753,13 +765,18 @@ def run_clickup_content(
                     del seen_doc_media
 
                 if include_fields_refresh:
-                    field_rows = conn.execute(
+                    field_sql = (
                         "SELECT id, thread_key, body_text, raw FROM cmap.intake_item "
                         "WHERE origin = 'clickup' AND external_id LIKE 'task:%%:header' "
                         "AND retracted_at IS NULL AND raw ? 'custom_fields' "
                         "AND jsonb_array_length(COALESCE(raw->'custom_fields', '[]'::jsonb)) > 0 "
-                        "ORDER BY thread_key"
-                    ).fetchall()
+                        + ("AND thread_key = ANY(%s) " if target_task_ids else "")
+                        + "ORDER BY thread_key"
+                    )
+                    field_params: tuple[Any, ...] = (
+                        (target_task_ids,) if target_task_ids else ()
+                    )
+                    field_rows = conn.execute(field_sql, field_params).fetchall()
                     for item_id, tkey, old_body, raw in field_rows:
                         new_body = clickup.header_text(raw or {})
                         if _json.dumps(old_body or "") == _json.dumps(new_body):
@@ -784,7 +801,55 @@ def run_clickup_content(
                         "updated_at = now() WHERE origin = 'clickup'"
                     )
                     conn.commit()
-                    if (
+                    if target_task_ids:
+                        thread_rows = conn.execute(
+                            "SELECT t.thread_key, t.title, t.tier, "
+                            "COALESCE(s.visibility_scope, 'workspace'), "
+                            "COALESCE(s.allowed_employee_ids, '{}'::uuid[]), "
+                            "s.quarantine_reason "
+                            "FROM cmap.intake_thread t "
+                            "LEFT JOIN cmap.source s ON s.id = t.source_id "
+                            "WHERE t.origin = 'clickup' AND t.thread_key = ANY(%s) "
+                            "ORDER BY t.thread_key",
+                            (target_task_ids,),
+                        ).fetchall()
+                        now_utc = datetime.now(UTC)
+                        for tkey, ttitle, ttier, vis_scope, allowed_ids, q_reason in thread_rows:
+                            conn.execute(
+                                "UPDATE cmap.intake_thread SET verdict = 'kept', updated_at = now() "
+                                "WHERE origin = 'clickup' AND thread_key = %s AND verdict = 'pending'",
+                                (tkey,),
+                            )
+                            outcome, _passages = ingest.ingest_thread(
+                                conn,
+                                "clickup",
+                                str(tkey),
+                                ttitle,
+                                now_utc,
+                                tier=ttier,
+                                visibility_scope=str(vis_scope or "workspace"),
+                                allowed_employee_ids=[
+                                    str(u) for u in (allowed_ids or [])
+                                ],
+                                quarantine_reason=q_reason,
+                            )
+                            if outcome in ("created", "versioned"):
+                                sid_row = conn.execute(
+                                    "SELECT source_id::text FROM cmap.intake_thread "
+                                    "WHERE origin = 'clickup' AND thread_key = %s",
+                                    (tkey,),
+                                ).fetchone()
+                                if sid_row and sid_row[0]:
+                                    if enqueue_reads:
+                                        insert_job(
+                                            conn,
+                                            "read_source",
+                                            {"source_id": sid_row[0]},
+                                            MAIN_LANE,
+                                        )
+                                    report["fields_reingested"] += 1
+                            conn.commit()
+                    elif (
                         report["fields_refreshed"] > 0
                         and settings.brain_intake_enabled
                         and settings.brain_intake_max_usd
@@ -795,6 +860,26 @@ def run_clickup_content(
                             "AND state = 'queued' AND payload = '{}'::jsonb)"
                         )
                         conn.commit()
+
+                if assign_functions:
+                    unassigned_rows = conn.execute(
+                        "SELECT DISTINCT ci.source_id::text "
+                        "FROM cmap.clickup_content_item ci "
+                        "JOIN cmap.chunk c ON c.source_id = ci.source_id "
+                        "WHERE ci.status = 'ready' AND ci.source_id IS NOT NULL "
+                        "AND NOT EXISTS ("
+                        "  SELECT 1 FROM cmap.chunk_function cf WHERE cf.chunk_id = c.id"
+                        ") ORDER BY 1"
+                    ).fetchall()
+                    unassigned_ids = [str(r[0]) for r in unassigned_rows if r and r[0]]
+                    if unassigned_ids:
+                        report["functions_assigned"] = (
+                            function_assign.assign_sources_functions(
+                                unassigned_ids, settings=settings
+                            )
+                        )
+                    else:
+                        report["functions_assigned"] = {"classified": 0, "sources": 0}
 
                 _record_success(conn, "clickup")
             except Exception as exc:  # noqa: BLE001 - preserve committed progress and cursor
@@ -830,6 +915,7 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
             "include_docs",
             "include_files",
             "include_fields_refresh",
+            "assign_functions",
             "max_tasks",
             "max_attachments",
             "task_ids",

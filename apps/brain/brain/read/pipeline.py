@@ -12,6 +12,7 @@ from typing import Any
 
 from psycopg.types.json import Json
 
+from brain import function_assign as function_assign_mod
 from brain import storage as storage_mod
 from brain import versions as versions_mod
 from brain.config import get_settings
@@ -214,6 +215,14 @@ def handle_read_source(job: dict[str, Any]) -> None:
             source_chain_ended(source_id, failed=True)
             return
         embed_and_store(pairs, usage=usage)
+        try:
+            function_assign_mod.assign_sources_functions(
+                [source_id], settings=get_settings()
+            )
+        except Exception as exc:  # noqa: BLE001 - function tagging must never block a read
+            logger.warning(
+                "per-source function assignment failed for %s: %s", source_id, exc
+            )
         # D2: the first 3 chunks are embedded now, so similarity detection can
         # compare uploaded documents against the corpus. Message-intake sources
         # (origin IS NOT NULL) version deterministically by thread_key in
