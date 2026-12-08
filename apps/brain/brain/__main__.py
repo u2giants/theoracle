@@ -11,7 +11,13 @@ from brain.config import get_settings
 from brain.db import INTAKE_BACKFILL_LANE, INTAKE_LANE, INTERVIEW_LANE, MAIN_LANE
 from brain.main import app
 from brain.migrate import migrate
-from brain.worker import FRESH_READER_KINDS, READER_KINDS, RELATIONS_KINDS, run_worker
+from brain.worker import (
+    FRESH_READER_KINDS,
+    LINKER_KINDS,
+    READER_KINDS,
+    RELATIONS_KINDS,
+    run_worker,
+)
 
 HOST = "0.0.0.0"
 PORT = 8000
@@ -73,6 +79,15 @@ def main() -> None:
         )
         for n in range(settings.brain_relations_workers)
     ]
+    # One linker, so entity linking never waits behind a long main-lane job.
+    workers.append(
+        threading.Thread(
+            target=run_worker,
+            args=(stop, MAIN_LANE, LINKER_KINDS),
+            name="brain-linker",
+            daemon=True,
+        )
+    )
     for worker in workers:
         worker.start()
     try:

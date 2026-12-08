@@ -388,6 +388,9 @@ def requeue_orphans(started_before: Any) -> int:
 # parallel (#768). Whole-map jobs stay on the single main worker.
 READER_KINDS: tuple[str, ...] = ("read_source", "classify_extract")
 RELATIONS_KINDS: tuple[str, ...] = ("relations",)
+# Linking has its own worker: on the main worker it waited behind a 45-minute
+# intake run after the 2026-12-08 release (#768).
+LINKER_KINDS: tuple[str, ...] = ("resolve",)
 # The first reader also turns collected mail and chats into sources, so new
 # messages never wait behind an hours-long whole-map job (#768, 2026-12-03).
 FRESH_READER_KINDS: tuple[str, ...] = ("read_source", "intake_ingest")
