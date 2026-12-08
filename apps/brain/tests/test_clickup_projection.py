@@ -716,7 +716,7 @@ def test_verified_actor_aliases_allow_historical_accounts_without_guessing(db):
     assert counts["unmapped_actors"] == 6
 
 
-def test_disabled_legacy_duplicate_row_yields_to_active_staff(db):
+def test_exact_legacy_address_wins_over_mailbox_name(db):
     from brain.intake.clickup_projection import _load_identities
 
     person = db.execute(
@@ -731,7 +731,7 @@ def test_disabled_legacy_duplicate_row_yields_to_active_staff(db):
     )
     db.execute(
         "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, source) "
-        "VALUES (%s, 'Person', 'duplicate example', 'directory')",
+        "VALUES (%s, 'Person', 'dupe example', 'directory')",
         (person,),
     )
     catalog = Catalog()
