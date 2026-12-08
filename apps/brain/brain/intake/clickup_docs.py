@@ -21,7 +21,7 @@ import httpx
 from psycopg.types.json import Jsonb
 
 from brain import storage as storage_mod
-from brain.db import INTAKE_LANE, current_lane, insert_job
+from brain.db import MAIN_LANE, insert_job
 from brain.graph_ms import get_retry
 from brain.intake.clickup_inventory import (
     CLICKUP_V3,
@@ -644,7 +644,7 @@ def sync_workspace_docs(
     acl = resolve_workspace_acl(client, conn, workspace_id)
     docs, list_meta = list_workspace_docs(client, workspace_id)
     storage = storage_mod.get_storage()
-    lane = current_lane.get() or INTAKE_LANE
+    lane = MAIN_LANE
 
     stats: dict[str, int] = {
         "docs_listed": len(docs),
