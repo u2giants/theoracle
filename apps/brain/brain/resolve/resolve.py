@@ -582,11 +582,17 @@ def _shortlist(
         ).fetchall()
     if not mention.has_embedding:
         return []
+    # The scalar subquery lets the HNSW index order the scan (063); the
+    # iterative scan keeps reading past other types until K rows match.
+    conn.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
+    # Relaxed order may return rows slightly out of order: re-sort them.
     return conn.execute(
-        "SELECT e.id, e.canonical_name, e.description "
-        "FROM cmap.entity e, (SELECT embedding FROM cmap.mention WHERE id = %s) m "
-        "WHERE e.entity_type = %s AND e.embedding IS NOT NULL "
-        "ORDER BY e.embedding <=> m.embedding LIMIT %s",
+        "WITH near AS MATERIALIZED ("
+        "SELECT e.id, e.canonical_name, e.description, "
+        "e.embedding <=> (SELECT embedding FROM cmap.mention WHERE id = %s) AS distance "
+        "FROM cmap.entity e WHERE e.entity_type = %s AND e.embedding IS NOT NULL "
+        "ORDER BY distance LIMIT %s"
+        ") SELECT id, canonical_name, description FROM near ORDER BY distance",
         (mention.id, mention.entity_type, SHORTLIST_K),
     ).fetchall()
 
