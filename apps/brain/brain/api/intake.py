@@ -470,6 +470,7 @@ class ContentRecoveryBody(BaseModel):
     include_fields_refresh: bool = True
     max_tasks: int | None = Field(default=None, ge=1, le=50000)
     max_attachments: int | None = Field(default=None, ge=1, le=10000)
+    task_ids: list[str] | None = Field(default=None, max_length=500)
 
 
 @router.post("/intake/clickup/content-recovery")
@@ -489,6 +490,10 @@ def queue_clickup_content_recovery(
         payload["max_tasks"] = cfg.max_tasks
     if cfg.max_attachments is not None:
         payload["max_attachments"] = cfg.max_attachments
+    if cfg.task_ids:
+        cleaned_ids = [t.strip() for t in cfg.task_ids if t and t.strip()]
+        if cleaned_ids:
+            payload["task_ids"] = cleaned_ids
     with get_pool().connection() as conn:
         row = conn.execute(
             "INSERT INTO cmap.job (kind, payload, lane) "

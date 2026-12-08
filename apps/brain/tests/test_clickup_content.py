@@ -1792,3 +1792,180 @@ def test_content_recovery_admin_endpoints(
     body = st.json()
     assert len(body["recent_jobs"]) == 1
     assert body["recent_jobs"][0]["state"] == "queued"
+
+
+def test_storage_upload_sends_upsert_header() -> None:
+    """SupabaseStorage.upload sends x-upsert=true so content-addressed re-uploads stay idempotent."""
+    from brain.storage import SupabaseStorage
+
+    seen_headers: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(dict(request.headers))
+        return httpx.Response(200, json={"Key": "company_documents/test/obj.md"})
+
+    st = SupabaseStorage("https://example.supabase.co", "svc-key", "company_documents")
+    st._client.close()
+    st._client = httpx.Client(
+        base_url="https://example.supabase.co",
+        headers={"Authorization": "Bearer svc-key"},
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        st.upload("clickup/docs/W1/D1/P1/abc.md", b"# doc\n", "text/markdown; charset=utf-8")
+    finally:
+        st._client.close()
+
+    assert len(seen_headers) == 1
+    assert seen_headers[0].get("x-upsert") == "true"
+
+
+def test_docs_sync_skips_redundant_storage_upload_on_unchanged_repeat(
+    db: Any, storage: Any
+) -> None:
+    """Repeating sync_workspace_docs skips storage.upload when content_sha256 & storage_path already exist."""
+    from brain.intake import clickup_docs
+
+    upload_calls = 0
+    orig_upload = storage.upload
+
+    def counting_upload(key: str, data: bytes, content_type: str) -> None:
+        nonlocal upload_calls
+        upload_calls += 1
+        orig_upload(key, data, content_type)
+
+    storage.upload = counting_upload
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/v2/team":
+            return httpx.Response(200, json={"teams": [{"id": "W1", "members": []}]})
+        if path == "/api/v2/team/W1/space":
+            return httpx.Response(200, json={"spaces": [{"id": "S1", "name": "S", "private": False, "members": []}]})
+        if path in ("/api/v2/space/S1/folder", "/api/v2/space/S1/list"):
+            return httpx.Response(200, json={"folders": [], "lists": []})
+        if path == "/api/v3/workspaces/W1/docs":
+            return httpx.Response(
+                200,
+                json={"docs": [{"id": "D_RPT", "name": "RepeatDoc", "parent": {"id": "W1", "type": 7}}]},
+            )
+        if path == "/api/v3/workspaces/W1/docs/D_RPT/page_listing":
+            return httpx.Response(200, json=[{"id": "P_RPT", "name": "Page 1"}])
+        if path == "/api/v3/workspaces/W1/docs/D_RPT/pages":
+            return httpx.Response(
+                200,
+                json={"pages": [{"id": "P_RPT", "name": "Page 1", "content": "Stable body", "date_updated": "1000"}]},
+            )
+        return httpx.Response(404, json={})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as cli:
+        r1 = clickup_docs.sync_workspace_docs(db, cli, "W1", enqueue_reads=False)
+        assert r1["pages_created"] == 1
+        assert upload_calls == 1
+        r2 = clickup_docs.sync_workspace_docs(db, cli, "W1", enqueue_reads=False)
+        assert r2["pages_created"] == 0
+        assert r2["pages_unchanged"] == 1
+        assert upload_calls == 1  # No redundant storage upload on unchanged page
+
+
+def test_content_recovery_fetches_task_detail_and_targeted_task_ids(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tasks stored without attachments fetch GET /task/{tid}; task_ids keeps cursor intact and fields refresh queues intake_ingest."""
+    from brain.config import Settings
+    from brain.intake import collect
+
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread, cmap.job CASCADE")
+    db.execute(
+        "INSERT INTO cmap.connector_state (origin, status, cursor) "
+        "VALUES ('clickup', 'healthy', jsonb_build_object('clickup_content_files_cursor', 'CURSOR_STAY')) "
+        "ON CONFLICT (origin) DO UPDATE SET cursor = jsonb_build_object('clickup_content_files_cursor', 'CURSOR_STAY')"
+    )
+    raw_t = _synthetic_task(
+        "T_DET_1",
+        attachments=[],
+        custom_fields=[{"id": "cf1", "name": "Launch Tier", "type": "short_text", "value": "Gold"}],
+    )
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, title, verdict) VALUES ('clickup', 'T_DET_1', 'Detail Task', 'kept')"
+    )
+    db.execute(
+        "INSERT INTO cmap.intake_item (origin, thread_key, external_id, author_ref, body_text, raw, content_hash) "
+        "VALUES ('clickup', 'T_DET_1', 'task:T_DET_1:header', 'ClickUp', 'old header', %s::jsonb, 'h_det_1')",
+        (json.dumps(raw_t),),
+    )
+    db.commit()
+
+    pdf_bytes = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
+    detail_fetched = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal detail_fetched
+        path = request.url.path
+        if path == "/api/v2/team":
+            return httpx.Response(200, json={"teams": [{"id": "W1", "members": []}]})
+        if path == "/api/v2/team/W1/space":
+            return httpx.Response(200, json={"spaces": [{"id": "S1", "name": "S", "private": False, "members": []}]})
+        if path in ("/api/v2/space/S1/folder", "/api/v2/space/S1/list"):
+            return httpx.Response(200, json={"folders": [], "lists": []})
+        if path == "/api/v2/task/T_DET_1":
+            detail_fetched += 1
+            return httpx.Response(
+                200,
+                json={
+                    **_synthetic_task("T_DET_1"),
+                    "attachments": [
+                        {
+                            "id": "att_det_1",
+                            "title": "spec.pdf",
+                            "url": "https://cdn.p.clickup-attachments.com/spec.pdf",
+                        }
+                    ],
+                },
+            )
+        if path == "/api/v2/task/T_DET_1/comment":
+            return httpx.Response(200, json={"comments": []})
+        if request.url.host == "cdn.p.clickup-attachments.com":
+            return httpx.Response(200, content=pdf_bytes, headers={"content-type": "application/pdf"})
+        return httpx.Response(404, json={})
+
+    settings = Settings(
+        database_url=str(db.info.dsn),
+        clickup_api_token="tok-test",
+        brain_intake_enabled=True,
+        brain_intake_max_usd=5.0,
+    )
+    pub_dns = lambda _h, _p: ["93.184.216.34"]  # noqa: E731
+
+    def fast_get(cli: Any, url: str, **kw: Any) -> httpx.Response:
+        resp = cli.get(url, **kw)
+        resp.raise_for_status()
+        return resp
+
+    monkeypatch.setattr("brain.intake.clickup_files.get_retry", fast_get)
+    monkeypatch.setattr("brain.intake.sizing.get_retry", fast_get)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as cli:
+        rep = collect.run_clickup_content(
+            settings,
+            workspace_id="W1",
+            include_docs=False,
+            include_files=True,
+            include_fields_refresh=True,
+            include_replies=False,
+            task_ids=["T_DET_1"],
+            client=cli,
+            download_client=cli,
+            resolver=pub_dns,
+            enqueue_reads=False,
+        )
+    assert detail_fetched == 1
+    assert rep["files_created"] == 1
+    assert rep["fields_refreshed"] == 1
+    cursor_after = db.execute(
+        "SELECT cursor->>'clickup_content_files_cursor' FROM cmap.connector_state WHERE origin = 'clickup'"
+    ).fetchone()[0]
+    assert cursor_after == "CURSOR_STAY"
+    ingest_jobs = db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'intake_ingest' AND state = 'queued'"
+    ).fetchone()[0]
+    assert ingest_jobs == 1

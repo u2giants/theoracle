@@ -30,6 +30,7 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from psycopg.types.json import Jsonb
 
+from brain import storage as storage_mod
 from brain.db import INTAKE_LANE, current_lane, insert_job
 from brain.graph_ms import get_retry
 from brain.intake.clickup_inventory import (
@@ -39,7 +40,6 @@ from brain.intake.clickup_inventory import (
 from brain.intake.retract import quarantine_or_revoke_source
 from brain.intake.sizing import CLICKUP, task_comments
 from brain.read.detect import DetectError, detect_kind
-from brain.storage import get_storage
 from brain.visibility import (
     normalize_visibility,
     upsert_parent_link,
@@ -823,11 +823,18 @@ def ingest_attachment_candidate(
     sha = hashlib.sha256(raw_bytes).hexdigest()
     safe_name = posixpath.basename(cand.filename.replace("\\", "/")) or "attachment"
     storage_path = f"clickup/attachments/{cand.workspace_id}/{sha}/{safe_name}"
-    get_storage().upload(
-        storage_path,
-        raw_bytes,
-        cand.mimetype or dl_meta.get("content_type") or "application/octet-stream",
-    )
+    existing_src = conn.execute(
+        "SELECT 1 FROM cmap.source "
+        "WHERE sha256 = %s AND storage_path = %s AND retracted_at IS NULL "
+        "LIMIT 1",
+        (sha, storage_path),
+    ).fetchone()
+    if existing_src is None:
+        storage_mod.get_storage().upload(
+            storage_path,
+            raw_bytes,
+            cand.mimetype or dl_meta.get("content_type") or "application/octet-stream",
+        )
 
     outcome, source_id = upsert_provider_source(
         conn,
