@@ -437,7 +437,21 @@ def run_worker(
         if draining:
             stop.wait(POLL_SECONDS)
             continue
-        if main and now - last_schedule_check >= SCHEDULE_CHECK_SECONDS:
+        # A queued priority job (one linking pass, a scheduled sync) goes
+        # before the scheduling pass, which took over 15 minutes on a
+        # disk-bound database and held linking back (2026-12-08).
+        job: dict[str, Any] | None = None
+        if main and prefer_priority:
+            try:
+                job = claim_next_job(
+                    lane,
+                    respect_drain=True,
+                    kinds=PRIORITY_KINDS,
+                    prefer_priority=False,
+                )
+            except Exception as exc:
+                logger.warning("priority job claim failed: %s", exc)
+        if job is None and main and now - last_schedule_check >= SCHEDULE_CHECK_SECONDS:
             last_schedule_check = now
             try:
                 maybe_queue_interview_tick()
@@ -509,14 +523,18 @@ def run_worker(
                 maybe_queue_intake_collect()
             except Exception as exc:
                 logger.warning("intake collection scheduling failed: %s", exc)
-        try:
-            job = claim_next_job(
-                lane, respect_drain=True, kinds=kinds, prefer_priority=prefer_priority
-            )
-        except Exception as exc:
-            logger.warning("job claim failed: %s", exc)
-            stop.wait(POLL_SECONDS)
-            continue
+        if job is None:
+            try:
+                job = claim_next_job(
+                    lane,
+                    respect_drain=True,
+                    kinds=kinds,
+                    prefer_priority=prefer_priority,
+                )
+            except Exception as exc:
+                logger.warning("job claim failed: %s", exc)
+                stop.wait(POLL_SECONDS)
+                continue
         if job is None:
             stop.wait(POLL_SECONDS)
             continue

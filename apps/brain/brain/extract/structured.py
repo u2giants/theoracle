@@ -471,6 +471,9 @@ def maybe_queue_structured_backfill() -> bool:
     from brain.db import get_pool  # noqa: PLC0415
 
     with get_pool().connection() as conn:
+        # A scheduling check, not work: give up fast on a slow database so the
+        # main worker's scheduling pass is not held for minutes (2026-12-08).
+        conn.execute("SET LOCAL statement_timeout = '15s'")
         row = conn.execute(
             "INSERT INTO cmap.job (kind, payload) SELECT 'structured_backfill', '{}'::jsonb "
             "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'structured_backfill' "
