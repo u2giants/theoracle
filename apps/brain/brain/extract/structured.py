@@ -40,6 +40,7 @@ HEADER_LABELS = ("Task name", "List", "Status", "Assignee", "Due date", "Depende
 # the "ClickUp: " speaker prefix added when turns are packed into passages.
 _SPEAKER_PREFIX = re.compile(r"^(?:ClickUp:\s+)?")
 _DEPENDENCY = re.compile(r"^\s*(\S+) depends on (\S+)\s*$")
+_CUSTOM_FIELD_LINE = re.compile(r"^Field \[([^\]]+)\]\s+(.+?):\s*(.*)$")
 # Relation types this mapper writes; the gap-12 report counts these.
 STRUCTURAL_REL_TYPES = ("PERFORMS", "HANDS_OFF_TO", "PRECEDES", "DEPENDS_ON", "PART_OF")
 
@@ -72,6 +73,7 @@ class ParsedHeader:
     fields: dict[str, str]
     lines: dict[str, str]  # label -> exact verbatim line from the chunk
     residual: str  # chunk text with the header lines removed
+    custom_fields: list[tuple[str, str, str, str]] = field(default_factory=list)
     mentions: list[HeaderMention] = field(default_factory=list)
     relations: list[HeaderRelation] = field(default_factory=list)
 
@@ -103,9 +105,27 @@ def parse_clickup_header(
             values[label] = value
             verbatim[label] = lines[start + offset]
         else:
-            rest = lines[:start] + lines[start + len(HEADER_LABELS) :]
+            end_idx = start + len(HEADER_LABELS)
+            cf_rows: list[tuple[str, str, str, str]] = []
+            while end_idx < len(lines):
+                cf_match = _CUSTOM_FIELD_LINE.match(lines[end_idx])
+                if not cf_match:
+                    break
+                cf_rows.append(
+                    (
+                        cf_match.group(1).strip(),
+                        cf_match.group(2).strip(),
+                        cf_match.group(3).strip(),
+                        lines[end_idx],
+                    )
+                )
+                end_idx += 1
+            rest = lines[:start] + lines[end_idx:]
             parsed = ParsedHeader(
-                fields=values, lines=verbatim, residual="\n".join(rest).strip()
+                fields=values,
+                lines=verbatim,
+                residual="\n".join(rest).strip(),
+                custom_fields=cf_rows,
             )
             _build(parsed, task_id)
             return parsed
@@ -203,6 +223,39 @@ def _build(parsed: ParsedHeader, task_id: str | None) -> None:
                 q["Dependencies"],
             )
         )
+
+    cust_seen: set[str] = set()
+    for _fid, cf_name, cf_val, quote_line in parsed.custom_fields:
+        val_clean = cf_val.strip()
+        if not val_clean or val_clean.startswith("unresolved_option("):
+            continue
+        norm_name = cf_name.casefold()
+        # Customer / Retailer extracts as Customer; Buyer stays a role attribute without
+        # inventing an unverified Person entity.
+        if "customer" in norm_name or "retailer" in norm_name:
+            cf_key = val_clean.casefold()
+            if cf_key in cust_seen:
+                continue
+            cust_seen.add(cf_key)
+            ckey = f"customer:{len(cust_seen)}"
+            mentions.append(
+                HeaderMention(
+                    ckey,
+                    "Customer",
+                    val_clean,
+                    "ClickUp Customer / Retailer custom field.",
+                    quote_line,
+                )
+            )
+            relations.append(
+                HeaderRelation(
+                    "task",
+                    ckey,
+                    "APPLIES_TO",
+                    f"Task '{task}' applies to customer '{val_clean}'.",
+                    quote_line,
+                )
+            )
 
 
 def _thread_key(conn: Any, source_id: str) -> str | None:

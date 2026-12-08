@@ -18,19 +18,29 @@ from brain.config import get_settings
 from brain.db import enqueue_job, get_pool, lock_entity_writes
 from brain.embed import embed_and_store
 from brain.interview.conversation import source_chain_ended
+from brain.read.archive import (
+    read_ai_postscript,
+    read_keynote,
+    read_psd,
+    read_zip_archive,
+)
 from brain.read.chunk import Chunk, window_chunks
 from brain.read.cleanup import drop_orphaned, touched_entities
 from brain.read.dates import resolve_and_store, upload_floor
 from brain.read.detect import (
+    KIND_AI,
     KIND_CSV,
     KIND_DOCX,
     KIND_IMAGE,
+    KIND_KEYNOTE,
     KIND_PDF,
     KIND_PPTX,
+    KIND_PSD,
     KIND_TEXT,
     KIND_TRANSCRIPT,
     KIND_TSV,
     KIND_XLSX,
+    KIND_ZIP,
     read_kind,
 )
 from brain.read.image import read_image
@@ -73,6 +83,14 @@ def read_chunks(
         return read_pptx(data, usage)
     if kind == KIND_TRANSCRIPT:
         return read_transcript(_decode_text(data))
+    if kind == KIND_ZIP:
+        return read_zip_archive(data, usage)
+    if kind == KIND_PSD:
+        return read_psd(data, usage)
+    if kind == KIND_AI:
+        return read_ai_postscript(data)
+    if kind == KIND_KEYNOTE:
+        return read_keynote(data, usage)
     if kind in (KIND_CSV, KIND_TSV):
         return read_delimited(_decode_text(data), kind)
     if kind == KIND_TEXT:

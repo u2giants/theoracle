@@ -1,0 +1,882 @@
+"""ClickUp attachment surface discovery, SSRF-safe download, and parent linking (#768 Steps 4-5).
+
+Discovers attachments across all 5 ClickUp surfaces:
+1. Task details & description URLs (``GET /task/{id}``)
+2. Task comments (``GET /task/{id}/comment``)
+3. Comment replies (``GET /comment/{id}/reply``)
+4. ClickUp Doc pages (passed from ``clickup_docs``)
+5. File-valued task custom fields
+
+Enforces fail-closed HTTPS + ClickUp CDN host allowlist + public-IP DNS
+validation on the initial URL and every redirect hop, strips ClickUp API
+``Authorization`` headers on attachment downloads, supports one signed-URL
+refresh retry on 401/403/410, enforces streaming byte caps (200 MB default),
+and preserves permanent multi-parent links in ``cmap.source_parent_link`` even
+when identical bytes are deduplicated across tasks or surfaces.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import logging
+import posixpath
+import socket
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import urljoin, urlparse
+
+import httpx
+from psycopg.types.json import Jsonb
+
+from brain.db import INTAKE_LANE, current_lane, insert_job
+from brain.graph_ms import get_retry
+from brain.intake.clickup_inventory import (
+    _extract_urls_from_text,
+    extract_comment_attachments,
+)
+from brain.intake.retract import quarantine_or_revoke_source
+from brain.intake.sizing import CLICKUP, task_comments
+from brain.read.detect import DetectError, detect_kind
+from brain.storage import get_storage
+from brain.visibility import (
+    normalize_visibility,
+    upsert_parent_link,
+    upsert_provider_source,
+)
+
+logger = logging.getLogger(__name__)
+
+MAX_ATTACHMENT_BYTES = 200 * 1024 * 1024
+MAX_REDIRECTS = 3
+DEFAULT_ALLOWED_HOSTS: tuple[str, ...] = (
+    "clickup-attachments.com",
+    "*.clickup-attachments.com",
+    "attachments.clickup.com",
+    "attachments-public.clickup.com",
+    "files.clickup.com",
+)
+
+
+class UnsafeDownloadError(ValueError):
+    """Raised when an attachment URL violates scheme, allowlist, SSRF, or size limits."""
+
+
+class AttachmentAccessError(RuntimeError):
+    """Raised when an attachment CDN URL returns 401/403/404/410 after refresh."""
+
+    def __init__(self, status_code: int, message: str = "") -> None:
+        self.status_code = status_code
+        super().__init__(message or f"attachment access HTTP {status_code}")
+
+
+@dataclass
+class AttachmentCandidate:
+    workspace_id: str
+    provider_id: str
+    surface: str
+    parent_type: str
+    parent_id: str
+    task_id: str | None
+    filename: str
+    url: str
+    mimetype: str | None = None
+    size_bytes: int | None = None
+    visibility_scope: str = "quarantined"
+    allowed_employee_ids: list[str] = field(default_factory=list)
+    quarantine_reason: str | None = None
+    locator: dict[str, Any] = field(default_factory=dict)
+
+
+def _is_allowed_attachment_url(url: str) -> bool:
+    """True only when an inline text/segment link targets an allowlisted HTTPS CDN host."""
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return False
+    return (
+        parsed.scheme.lower() == "https"
+        and bool(parsed.hostname)
+        and _host_matches_allowlist(parsed.hostname, DEFAULT_ALLOWED_HOSTS)
+    )
+
+
+def _host_matches_allowlist(hostname: str, patterns: tuple[str, ...]) -> bool:
+    host = hostname.lower().rstrip(".")
+    for pat in patterns:
+        p = pat.lower().rstrip(".")
+        if p.startswith("*."):
+            suffix = p[2:]
+            if host == suffix or host.endswith(f".{suffix}"):
+                return True
+        elif host == p:
+            return True
+    return False
+
+
+def _ip_is_public(ip_text: str) -> bool:
+    addr = ipaddress.ip_address(ip_text.split("%", 1)[0])
+    return not (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
+def default_public_dns_resolver(hostname: str, port: int) -> list[str]:
+    """Resolve ``hostname`` via system DNS and return all resolved IP strings."""
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise UnsafeDownloadError(f"DNS lookup failed for attachment host {hostname!r}") from exc
+    ips = [str(info[4][0]) for info in infos if info[4]]
+    if not ips:
+        raise UnsafeDownloadError(f"DNS returned no addresses for {hostname!r}")
+    return ips
+
+
+def validate_attachment_url(
+    url: str,
+    *,
+    allowed_hosts: tuple[str, ...] = DEFAULT_ALLOWED_HOSTS,
+    resolver: Callable[[str, int], list[str]] | None = None,
+) -> str:
+    """Validate HTTPS scheme, host allowlist, and non-private resolved IPs."""
+    if not url or not isinstance(url, str):
+        raise UnsafeDownloadError("empty attachment URL")
+    parsed = urlparse(url.strip())
+    if parsed.scheme.lower() != "https":
+        raise UnsafeDownloadError(f"non-HTTPS attachment URL rejected: {parsed.scheme!r}")
+    if parsed.username or parsed.password or not parsed.hostname:
+        raise UnsafeDownloadError("attachment URL missing host or contains userinfo")
+    hostname = parsed.hostname.lower()
+    port = parsed.port or 443
+
+    # Block literal IP addresses unless public and explicitly allowlisted.
+    try:
+        ipaddress.ip_address(hostname.split("%", 1)[0])
+        is_ip_literal = True
+    except ValueError:
+        is_ip_literal = False
+
+    if is_ip_literal and not _ip_is_public(hostname):
+        raise UnsafeDownloadError(f"private/loopback IP URL rejected: {hostname!r}")
+    if not _host_matches_allowlist(hostname, allowed_hosts):
+        raise UnsafeDownloadError(f"attachment host not in allowlist: {hostname!r}")
+
+    resolve_fn = resolver or default_public_dns_resolver
+    if not is_ip_literal:
+        resolved_ips = resolve_fn(hostname, port)
+        if not resolved_ips:
+            raise UnsafeDownloadError(f"attachment host resolved no IPs: {hostname!r}")
+        for ip_str in resolved_ips:
+            try:
+                is_pub = _ip_is_public(ip_str)
+            except ValueError as exc:
+                raise UnsafeDownloadError(
+                    f"invalid resolved IP address {ip_str!r}"
+                ) from exc
+            if not is_pub:
+                raise UnsafeDownloadError(
+                    f"attachment host resolved to non-public IP {ip_str!r}"
+                )
+    return url.strip()
+
+
+def _build_sanitized_request(client: httpx.Client, url: str) -> httpx.Request:
+    req = client.build_request("GET", url)
+    for key in list(req.headers.keys()):
+        if key.lower() == "authorization":
+            del req.headers[key]
+    return req
+
+
+def safe_download_attachment(
+    client: httpx.Client,
+    url: str,
+    *,
+    refresh_url: Callable[[str], str | None] | None = None,
+    max_bytes: int = MAX_ATTACHMENT_BYTES,
+    allowed_hosts: tuple[str, ...] = DEFAULT_ALLOWED_HOSTS,
+    max_redirects: int = MAX_REDIRECTS,
+    resolver: Callable[[str, int], list[str]] | None = None,
+) -> tuple[bytes, dict[str, Any]]:
+    """Safely download attachment bytes without leaking API credentials or SSRF."""
+    current_url = validate_attachment_url(
+        url, allowed_hosts=allowed_hosts, resolver=resolver
+    )
+    refreshed = False
+
+    while True:
+        redirects = 0
+        hop_url = current_url
+        while True:
+            req = _build_sanitized_request(client, hop_url)
+            resp = client.send(req, stream=True)
+            try:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("location")
+                    if not location:
+                        raise UnsafeDownloadError("redirect response missing Location header")
+                    redirects += 1
+                    if redirects > max_redirects:
+                        raise UnsafeDownloadError(
+                            f"attachment exceeded max redirects ({max_redirects})"
+                        )
+                    next_url = urljoin(hop_url, location)
+                    hop_url = validate_attachment_url(
+                        next_url, allowed_hosts=allowed_hosts, resolver=resolver
+                    )
+                    continue
+
+                if resp.status_code in (401, 403, 410):
+                    if not refreshed and refresh_url is not None:
+                        refreshed = True
+                        new_url = refresh_url(hop_url)
+                        if new_url:
+                            current_url = validate_attachment_url(
+                                new_url,
+                                allowed_hosts=allowed_hosts,
+                                resolver=resolver,
+                            )
+                            break
+                    raise AttachmentAccessError(
+                        resp.status_code,
+                        f"attachment request returned HTTP {resp.status_code}",
+                    )
+
+                if resp.status_code == 404:
+                    raise AttachmentAccessError(404, "attachment not found (HTTP 404)")
+                resp.raise_for_status()
+
+                declared_len = resp.headers.get("content-length")
+                if declared_len:
+                    try:
+                        if int(declared_len) > max_bytes:
+                            raise UnsafeDownloadError(
+                                f"attachment Content-Length {declared_len} exceeds max_bytes ({max_bytes})"
+                            )
+                    except ValueError:
+                        pass
+
+                buf = bytearray()
+                for chunk in resp.iter_bytes(chunk_size=65536):
+                    if len(buf) + len(chunk) > max_bytes:
+                        raise UnsafeDownloadError(
+                            f"attachment stream exceeds max_bytes ({max_bytes})"
+                        )
+                    buf.extend(chunk)
+                return bytes(buf), {
+                    "final_url": hop_url,
+                    "redirects": redirects,
+                    "refreshed": refreshed,
+                    "content_type": resp.headers.get("content-type"),
+                }
+            finally:
+                resp.close()
+        # Loop continues with refreshed current_url.
+
+
+def _pick_url_and_name(
+    raw: dict[str, Any] | None = None,
+    fallback_url: str | None = None,
+    fallback_name: str | None = None,
+) -> tuple[str | None, str]:
+    raw_d = raw or {}
+    url = (
+        fallback_url
+        or raw_d.get("url")
+        or raw_d.get("url_w_query")
+        or raw_d.get("url_w_host")
+        or raw_d.get("thumbnail_large")
+    )
+    name = (
+        fallback_name
+        or raw_d.get("title")
+        or raw_d.get("name")
+        or raw_d.get("file_name")
+        or raw_d.get("filename")
+    )
+    if not name and url:
+        name = posixpath.basename(urlparse(str(url)).path) or "attachment"
+    return (str(url) if url else None), str(name or "attachment")
+
+
+def _provider_key(att_id: str | None, url: str) -> str:
+    if att_id:
+        return str(att_id)
+    parsed = urlparse(url)
+    base = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+    return "url:" + hashlib.sha256(base.encode()).hexdigest()[:24]
+
+
+def _make_candidate(
+    *,
+    workspace_id: str,
+    surface: str,
+    parent_type: str,
+    parent_id: str,
+    task_id: str | None,
+    raw: dict[str, Any] | None = None,
+    url: str | None = None,
+    filename: str | None = None,
+    visibility_scope: str = "quarantined",
+    allowed_employee_ids: list[str] | None = None,
+    quarantine_reason: str | None = None,
+) -> AttachmentCandidate | None:
+    resolved_url, resolved_name = _pick_url_and_name(raw, url, filename)
+    if not resolved_url:
+        return None
+    raw_d = raw or {}
+    att_id = str(raw_d["id"]) if raw_d.get("id") is not None else None
+    mime = raw_d.get("mimetype") or raw_d.get("mime_type")
+    if not mime and isinstance(raw_d.get("type"), str) and "/" in raw_d["type"]:
+        mime = raw_d["type"]
+    size = raw_d.get("size")
+    try:
+        size_int = int(size) if size is not None else None
+    except (TypeError, ValueError):
+        size_int = None
+    return AttachmentCandidate(
+        workspace_id=workspace_id,
+        provider_id=_provider_key(att_id, resolved_url),
+        surface=surface,
+        parent_type=parent_type,
+        parent_id=parent_id,
+        task_id=task_id,
+        filename=resolved_name,
+        url=resolved_url,
+        mimetype=str(mime) if mime else None,
+        size_bytes=size_int,
+        visibility_scope=visibility_scope,
+        allowed_employee_ids=list(allowed_employee_ids or []),
+        quarantine_reason=quarantine_reason,
+        locator={
+            "surface": surface,
+            "parent_type": parent_type,
+            "parent_id": parent_id,
+            "task_id": task_id,
+            "attachment_id": att_id,
+        },
+    )
+
+
+def _comment_raw_attachments(
+    client: httpx.Client,
+    workspace_id: str,
+    comment: dict[str, Any],
+    *,
+    task_id: str,
+    surface: str,
+    vis: str,
+    allowed: list[str],
+    qreason: str | None,
+) -> list[AttachmentCandidate]:
+    cid = str(comment.get("id") or "")
+    out: list[AttachmentCandidate] = []
+    seen: set[str] = set()
+
+    def _add(cand: AttachmentCandidate | None) -> None:
+        if cand is None or cand.provider_id in seen:
+            return
+        seen.add(cand.provider_id)
+        out.append(cand)
+
+    for att in comment.get("attachments") or []:
+        if isinstance(att, dict):
+            _add(
+                _make_candidate(
+                    workspace_id=workspace_id,
+                    surface=surface,
+                    parent_type=surface,
+                    parent_id=cid,
+                    task_id=task_id,
+                    raw=att,
+                    visibility_scope=vis,
+                    allowed_employee_ids=allowed,
+                    quarantine_reason=qreason,
+                )
+            )
+    segments = comment.get("comment")
+    if isinstance(segments, list):
+        for seg in segments:
+            if not isinstance(seg, dict):
+                continue
+            attrs = seg.get("attributes") if isinstance(seg.get("attributes"), dict) else {}
+            if isinstance(seg.get("attachment"), dict):
+                _add(
+                    _make_candidate(
+                        workspace_id=workspace_id,
+                        surface=surface,
+                        parent_type=surface,
+                        parent_id=cid,
+                        task_id=task_id,
+                        raw=seg["attachment"],
+                        visibility_scope=vis,
+                        allowed_employee_ids=allowed,
+                        quarantine_reason=qreason,
+                    )
+                )
+            elif str(seg.get("type") or "").lower() in {"attachment", "image", "file", "frame"}:
+                payload = seg.get(str(seg.get("type")).lower())
+                _add(
+                    _make_candidate(
+                        workspace_id=workspace_id,
+                        surface=surface,
+                        parent_type=surface,
+                        parent_id=cid,
+                        task_id=task_id,
+                        raw=payload if isinstance(payload, dict) else seg,
+                        url=attrs.get("url") or seg.get("url"),
+                        filename=attrs.get("title") or attrs.get("name"),
+                        visibility_scope=vis,
+                        allowed_employee_ids=allowed,
+                        quarantine_reason=qreason,
+                    )
+                )
+            elif isinstance(attrs, dict) and attrs.get("link"):
+                link = str(attrs["link"])
+                if _is_allowed_attachment_url(link):
+                    _add(
+                        _make_candidate(
+                            workspace_id=workspace_id,
+                            surface=surface,
+                            parent_type=surface,
+                            parent_id=cid,
+                            task_id=task_id,
+                            url=link,
+                            filename=seg.get("text") if isinstance(seg.get("text"), str) else None,
+                            visibility_scope=vis,
+                            allowed_employee_ids=allowed,
+                            quarantine_reason=qreason,
+                        )
+                    )
+    # Fallback text URLs preserving inventory semantics when raw URLs appear in comment_text.
+    desc = extract_comment_attachments(comment, task_id=task_id, surface=surface)
+    if not out and desc:
+        for url in _extract_urls_from_text(str(comment.get("comment_text") or "")):
+            if _is_allowed_attachment_url(url):
+                _add(
+                    _make_candidate(
+                        workspace_id=workspace_id,
+                        surface=surface,
+                        parent_type=surface,
+                        parent_id=cid,
+                        task_id=task_id,
+                        url=url,
+                        visibility_scope=vis,
+                        allowed_employee_ids=allowed,
+                        quarantine_reason=qreason,
+                    )
+                )
+    return out
+
+
+def discover_task_attachments(
+    client: httpx.Client,
+    workspace_id: str,
+    task: dict[str, Any],
+    *,
+    acl: Any | None = None,
+    include_comments: bool = True,
+    include_replies: bool = True,
+    fetch_task_detail: bool = False,
+) -> list[AttachmentCandidate]:
+    """Discover all attachment candidates on one task across task, comment, reply & custom fields."""
+    tid = str(task.get("id") or "")
+    task_obj = task
+    if fetch_task_detail and tid:
+        try:
+            task_obj = get_retry(
+                client,
+                f"{CLICKUP}/task/{tid}",
+                params={"include_subtasks": "true"},
+            ).json()
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in (403, 404):
+                raise
+            return []
+
+    if acl is not None:
+        vis, allowed, qreason = acl.resolve_task_visibility(task_obj)
+    else:
+        vis, allowed, qreason = "quarantined", [], "missing_workspace_acl"
+
+    out: list[AttachmentCandidate] = []
+    seen_surface_keys: set[tuple[str, str, str]] = set()
+
+    def _add(cand: AttachmentCandidate | None) -> None:
+        if cand is None:
+            return
+        k = (cand.surface, cand.parent_id, cand.provider_id)
+        if k not in seen_surface_keys:
+            seen_surface_keys.add(k)
+            out.append(cand)
+
+    # 1. Task detail attachments + description links.
+    for att in task_obj.get("attachments") or []:
+        if isinstance(att, dict):
+            _add(
+                _make_candidate(
+                    workspace_id=workspace_id,
+                    surface="task_attachment",
+                    parent_type="task",
+                    parent_id=tid,
+                    task_id=tid,
+                    raw=att,
+                    visibility_scope=vis,
+                    allowed_employee_ids=allowed,
+                    quarantine_reason=qreason,
+                )
+            )
+    for url in _extract_urls_from_text(
+        str(task_obj.get("description") or task_obj.get("text_content") or "")
+    ):
+        if _is_allowed_attachment_url(url):
+            _add(
+                _make_candidate(
+                    workspace_id=workspace_id,
+                    surface="task_description",
+                    parent_type="task",
+                    parent_id=tid,
+                    task_id=tid,
+                    url=url,
+                    visibility_scope=vis,
+                    allowed_employee_ids=allowed,
+                    quarantine_reason=qreason,
+                )
+            )
+
+    # 2. File-valued custom fields.
+    for cf in task_obj.get("custom_fields") or []:
+        if not isinstance(cf, dict):
+            continue
+        ctype = str(cf.get("type") or "").lower()
+        val = cf.get("value")
+        is_file_cf = ctype in {"attachment", "attachments", "file", "files"} or (
+            isinstance(val, list)
+            and any(
+                isinstance(v, dict) and (v.get("url") or v.get("mimetype") or v.get("extension"))
+                for v in val
+            )
+        )
+        if not is_file_cf:
+            continue
+        items = val if isinstance(val, list) else ([val] if isinstance(val, dict) else [])
+        cf_pid = f"{tid}:{cf.get('id')}"
+        for item in items:
+            if isinstance(item, dict):
+                _add(
+                    _make_candidate(
+                        workspace_id=workspace_id,
+                        surface="custom_field",
+                        parent_type="task_custom_field",
+                        parent_id=cf_pid,
+                        task_id=tid,
+                        raw=item,
+                        visibility_scope=vis,
+                        allowed_employee_ids=allowed,
+                        quarantine_reason=qreason,
+                    )
+                )
+
+    # 3. Comments & comment replies.
+    if include_comments and tid:
+        try:
+            comments = task_comments(client, tid)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in (403, 404):
+                raise
+            comments = []
+        for comment in comments:
+            if not isinstance(comment, dict):
+                continue
+            for cand in _comment_raw_attachments(
+                client,
+                workspace_id,
+                comment,
+                task_id=tid,
+                surface="comment",
+                vis=vis,
+                allowed=allowed,
+                qreason=qreason,
+            ):
+                _add(cand)
+            if include_replies and comment.get("id") is not None:
+                cid = str(comment["id"])
+                try:
+                    replies = (
+                        get_retry(client, f"{CLICKUP}/comment/{cid}/reply")
+                        .json()
+                        .get("comments")
+                        or []
+                    )
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code not in (403, 404):
+                        raise
+                    replies = []
+                for reply in replies:
+                    if not isinstance(reply, dict):
+                        continue
+                    for cand in _comment_raw_attachments(
+                        client,
+                        workspace_id,
+                        reply,
+                        task_id=tid,
+                        surface="comment_reply",
+                        vis=vis,
+                        allowed=allowed,
+                        qreason=qreason,
+                    ):
+                        _add(cand)
+    return out
+
+
+def probe_parent_attachments(
+    client: httpx.Client, parent_type: str, parent_id: str
+) -> list[dict[str, Any]]:
+    """Gracefully probe parent-level attachment endpoints; return [] when unsupported."""
+    try:
+        resp = get_retry(client, f"{CLICKUP}/{parent_type}/{parent_id}/attachment")
+        body = resp.json()
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (400, 403, 404, 405):
+            return []
+        raise
+    if isinstance(body, dict):
+        items = body.get("attachments") or body.get("data") or []
+        return [i for i in items if isinstance(i, dict)]
+    return []
+
+
+def candidates_from_doc_media(
+    workspace_id: str, media_links: list[dict[str, Any]]
+) -> list[AttachmentCandidate]:
+    """Convert ``clickup_docs`` referenced media descriptors into attachment candidates."""
+    out: list[AttachmentCandidate] = []
+    for item in media_links:
+        url = str(item.get("url") or "")
+        if not url:
+            continue
+        parent_id = str(item.get("parent_id") or "")
+        name = item.get("filename") or posixpath.basename(urlparse(url).path) or "doc_media"
+        out.append(
+            AttachmentCandidate(
+                workspace_id=workspace_id,
+                provider_id=_provider_key(item.get("attachment_id"), url),
+                surface="doc_page",
+                parent_type="doc_page" if parent_id else "unknown",
+                parent_id=parent_id or _provider_key(None, url),
+                task_id=None,
+                filename=str(name),
+                url=url,
+                mimetype=item.get("mimetype"),
+                size_bytes=item.get("size_bytes"),
+                visibility_scope=str(item.get("visibility_scope") or "quarantined"),
+                allowed_employee_ids=list(item.get("allowed_employee_ids") or []),
+                quarantine_reason=item.get("quarantine_reason"),
+                locator={"surface": "doc_page", "parent_id": parent_id},
+            )
+        )
+    return out
+
+
+def _record_content_item(
+    conn: Any,
+    cand: AttachmentCandidate,
+    *,
+    parent_type: str,
+    parent_id: str,
+    sha256: str | None,
+    vis: str,
+    allowed: list[str],
+    qreason: str | None,
+    status: str,
+    status_reason: str | None = None,
+    source_id: str | None = None,
+) -> None:
+    conn.execute(
+        "INSERT INTO cmap.clickup_content_item "
+        "(workspace_id, item_type, provider_id, parent_type, parent_id, "
+        "content_sha256, visibility_scope, allowed_employee_ids, quarantine_reason, "
+        "status, status_reason, source_id, locator_meta) "
+        "VALUES (%s, 'attachment', %s, %s, %s, %s, %s, %s::uuid[], %s, %s, %s, %s::uuid, %s) "
+        "ON CONFLICT (workspace_id, item_type, provider_id) DO UPDATE SET "
+        "parent_type = EXCLUDED.parent_type, parent_id = EXCLUDED.parent_id, "
+        "content_sha256 = COALESCE(EXCLUDED.content_sha256, cmap.clickup_content_item.content_sha256), "
+        "visibility_scope = EXCLUDED.visibility_scope, "
+        "allowed_employee_ids = EXCLUDED.allowed_employee_ids, "
+        "quarantine_reason = EXCLUDED.quarantine_reason, status = EXCLUDED.status, "
+        "status_reason = EXCLUDED.status_reason, "
+        "source_id = COALESCE(EXCLUDED.source_id, cmap.clickup_content_item.source_id), "
+        "locator_meta = EXCLUDED.locator_meta, last_seen_at = now(), updated_at = now()",
+        (
+            cand.workspace_id,
+            cand.provider_id,
+            parent_type,
+            parent_id,
+            sha256,
+            vis,
+            allowed,
+            qreason,
+            status,
+            status_reason,
+            source_id,
+            Jsonb(cand.locator),
+        ),
+    )
+
+
+def ingest_attachment_candidate(
+    conn: Any,
+    client: httpx.Client,
+    cand: AttachmentCandidate,
+    *,
+    parent_exists: Callable[[str, str], bool] | None = None,
+    refresh_url: Callable[[str], str | None] | None = None,
+    allowed_hosts: tuple[str, ...] = DEFAULT_ALLOWED_HOSTS,
+    max_bytes: int = MAX_ATTACHMENT_BYTES,
+    resolver: Callable[[str, int], list[str]] | None = None,
+    enqueue_reads: bool = True,
+) -> dict[str, Any]:
+    """Download, verify, deduplicate, link parent, and store one ClickUp attachment."""
+    parent_type = cand.parent_type or "unknown"
+    parent_id = cand.parent_id or cand.provider_id
+    vis, allowed, qreason = normalize_visibility(
+        cand.visibility_scope, cand.allowed_employee_ids, cand.quarantine_reason
+    )
+    if parent_type == "unknown" or (
+        parent_exists is not None and not parent_exists(parent_type, parent_id)
+    ):
+        parent_type = "unknown"
+        vis, allowed, qreason = "quarantined", [], "unknown_parent_acl"
+
+    try:
+        raw_bytes, dl_meta = safe_download_attachment(
+            client,
+            cand.url,
+            refresh_url=refresh_url,
+            max_bytes=max_bytes,
+            allowed_hosts=allowed_hosts,
+            resolver=resolver,
+        )
+    except AttachmentAccessError as exc:
+        reason = f"http_{exc.status_code}_denied"
+        existing = conn.execute(
+            "SELECT id::text FROM cmap.source "
+            "WHERE origin = 'clickup' AND provider_workspace_id = %s "
+            "AND provider_item_type = 'attachment' AND provider_item_id = %s "
+            "AND retracted_at IS NULL",
+            (cand.workspace_id, cand.provider_id),
+        ).fetchone()
+        if existing:
+            quarantine_or_revoke_source(conn, existing[0], reason)
+        _record_content_item(
+            conn,
+            cand,
+            parent_type=parent_type,
+            parent_id=parent_id,
+            sha256=None,
+            vis="quarantined",
+            allowed=[],
+            qreason=reason,
+            status="quarantined",
+            status_reason=reason,
+        )
+        return {"status": "quarantined", "reason": reason}
+    except UnsafeDownloadError as exc:
+        _record_content_item(
+            conn,
+            cand,
+            parent_type=parent_type,
+            parent_id=parent_id,
+            sha256=None,
+            vis="quarantined",
+            allowed=[],
+            qreason=str(exc)[:200],
+            status="skipped",
+            status_reason=str(exc)[:200],
+        )
+        return {"status": "rejected_unsafe", "reason": str(exc)}
+
+    try:
+        kind = detect_kind(cand.filename, raw_bytes[:4096])
+    except DetectError as exc:
+        _record_content_item(
+            conn,
+            cand,
+            parent_type=parent_type,
+            parent_id=parent_id,
+            sha256=hashlib.sha256(raw_bytes).hexdigest(),
+            vis=vis,
+            allowed=allowed,
+            qreason=qreason,
+            status="skipped",
+            status_reason=f"unsupported_kind:{exc}"[:200],
+        )
+        return {"status": "skipped_unsupported", "reason": str(exc)}
+
+    sha = hashlib.sha256(raw_bytes).hexdigest()
+    safe_name = posixpath.basename(cand.filename.replace("\\", "/")) or "attachment"
+    storage_path = f"clickup/attachments/{cand.workspace_id}/{sha}/{safe_name}"
+    get_storage().upload(
+        storage_path,
+        raw_bytes,
+        cand.mimetype or dl_meta.get("content_type") or "application/octet-stream",
+    )
+
+    outcome, source_id = upsert_provider_source(
+        conn,
+        origin="clickup",
+        workspace_id=cand.workspace_id,
+        item_type="attachment",
+        provider_id=cand.provider_id,
+        provider_version=sha[:16],
+        kind=kind,
+        title=f"ClickUp attachment: {safe_name}"[:240],
+        original_filename=safe_name,
+        storage_path=storage_path,
+        sha256=sha,
+        size_bytes=len(raw_bytes),
+        map_eligible=(vis == "workspace"),
+        visibility_scope=vis,
+        allowed_employee_ids=allowed,
+        quarantine_reason=qreason,
+        parent_type=parent_type,
+        parent_id=parent_id,
+        surface=cand.surface,
+        locator=cand.locator,
+    )
+    # Also ensure parent link is upserted cleanly on every run.
+    upsert_parent_link(
+        conn,
+        source_id=source_id,
+        origin="clickup",
+        workspace_id=cand.workspace_id,
+        parent_type=parent_type,
+        parent_id=parent_id,
+        surface=cand.surface,
+        locator=cand.locator,
+    )
+    _record_content_item(
+        conn,
+        cand,
+        parent_type=parent_type,
+        parent_id=parent_id,
+        sha256=sha,
+        vis=vis,
+        allowed=allowed,
+        qreason=qreason,
+        status="quarantined" if vis == "quarantined" else "ready",
+        status_reason=qreason,
+        source_id=source_id,
+    )
+    if enqueue_reads and outcome in ("created", "versioned") and vis != "quarantined":
+        lane = current_lane.get() or INTAKE_LANE
+        insert_job(conn, "read_source", {"source_id": source_id}, lane=lane)
+
+    return {"status": outcome, "source_id": source_id, "sha256": sha}

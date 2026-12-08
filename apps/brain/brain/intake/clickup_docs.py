@@ -1,0 +1,925 @@
+"""ClickUp Docs v3 ACL-aware collector and nested page sync (#768 Step 3).
+
+Enumerates current and archived ClickUp Docs via API v3, resolves workspace,
+space, folder, and list ACLs against active ``public.employees``, traverses
+arbitrarily nested page trees (including through blank container pages), isolates
+HTTP 403 Docs/pages into quarantine without failing siblings, tracks page edits
+via content hashes and ``provider_version``, retracts missing pages only after
+a clean listing, and returns referenced Doc media for Step 4 file recovery.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+from psycopg.types.json import Jsonb
+
+from brain.db import INTAKE_LANE, current_lane, insert_job
+from brain.graph_ms import get_retry
+from brain.intake.clickup_inventory import (
+    CLICKUP_V3,
+    _attachment_record,
+    _extension_from_name_or_url,
+    _extract_urls_from_text,
+    _page_text_content,
+    list_workspace_docs,
+)
+from brain.intake.retract import (
+    quarantine_or_revoke_source,
+    retract_or_delete_source_data,
+)
+from brain.intake.sizing import CLICKUP
+from brain.storage import get_storage
+from brain.visibility import normalize_visibility, upsert_provider_source
+
+logger = logging.getLogger(__name__)
+
+
+def _ms_to_date(value: Any) -> datetime | None:
+    if value is None or value == "":
+        return None
+    try:
+        ms = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    if ms <= 0:
+        return None
+    return datetime.fromtimestamp(ms / 1000.0, tz=UTC)
+
+
+@dataclass(frozen=True)
+class ContainerAcl:
+    private: bool
+    member_user_ids: tuple[str, ...] = ()
+    allowed_employee_ids: tuple[str, ...] = ()
+    unresolved_members: int = 0
+    denied: bool = False
+    reason: str | None = None
+
+    def to_visibility(self) -> tuple[str, list[str], str | None]:
+        if self.denied:
+            return "quarantined", [], self.reason or "container_http_denied"
+        if not self.private:
+            return "workspace", [], None
+        if self.allowed_employee_ids:
+            return normalize_visibility("restricted", list(self.allowed_employee_ids))
+        return "quarantined", [], self.reason or "private_container_no_matching_employee"
+
+
+@dataclass
+class WorkspaceAcl:
+    workspace_id: str
+    team_emails: dict[str, str] = field(default_factory=dict)
+    employee_by_email: dict[str, str] = field(default_factory=dict)
+    spaces: dict[str, ContainerAcl] = field(default_factory=dict)
+    folders: dict[str, ContainerAcl] = field(default_factory=dict)
+    lists: dict[str, ContainerAcl] = field(default_factory=dict)
+
+    def resolve_doc_visibility(
+        self, doc: dict[str, Any]
+    ) -> tuple[str, list[str], str | None]:
+        """Resolve Doc visibility; fails closed to quarantined on uncertain ACL."""
+        if doc.get("protected") is True:
+            return "quarantined", [], "doc_protected"
+        parent = doc.get("parent") if isinstance(doc.get("parent"), dict) else {}
+        ptype = parent.get("type")
+        pid = str(parent.get("id") or "")
+        # ClickUp v3 Doc parent types: 4=space, 5=folder, 6=list, 7/12=workspace/team.
+        if pid in self.lists or ptype in (6, "list"):
+            acl = self.lists.get(pid)
+            if acl is None:
+                return "quarantined", [], "unknown_list_acl"
+            return acl.to_visibility()
+        if pid in self.folders or ptype in (5, "folder"):
+            acl = self.folders.get(pid)
+            if acl is None:
+                return "quarantined", [], "unknown_folder_acl"
+            return acl.to_visibility()
+        if pid in self.spaces or ptype in (4, "space"):
+            acl = self.spaces.get(pid)
+            if acl is None:
+                return "quarantined", [], "unknown_space_acl"
+            return acl.to_visibility()
+        if ptype in (7, 12, "workspace", "team") or (pid and pid == self.workspace_id):
+            return "workspace", [], None
+        return "quarantined", [], "unknown_doc_parent_acl"
+
+    def resolve_task_visibility(
+        self, task: dict[str, Any]
+    ) -> tuple[str, list[str], str | None]:
+        """Resolve task visibility from its list/folder/space hierarchy."""
+        lid = str((task.get("list") or {}).get("id") or "")
+        if lid and lid in self.lists:
+            return self.lists[lid].to_visibility()
+        fid = str((task.get("folder") or {}).get("id") or "")
+        if fid and fid in self.folders:
+            return self.folders[fid].to_visibility()
+        sid = str((task.get("space") or {}).get("id") or "")
+        if sid and sid in self.spaces:
+            return self.spaces[sid].to_visibility()
+        if not self.spaces:
+            return "quarantined", [], "workspace_acl_unloaded"
+        return "quarantined", [], "unknown_task_container_acl"
+
+
+def _extract_member_user_ids(obj: dict[str, Any]) -> tuple[str, ...]:
+    ids: list[str] = []
+    seen: set[str] = set()
+    for m in obj.get("members") or []:
+        if not isinstance(m, dict):
+            continue
+        user = m.get("user") if isinstance(m.get("user"), dict) else m
+        uid = user.get("id")
+        if uid is not None:
+            sid = str(uid)
+            if sid not in seen:
+                seen.add(sid)
+                ids.append(sid)
+    return tuple(ids)
+
+
+def _build_container_acl(
+    obj: dict[str, Any],
+    *,
+    team_emails: dict[str, str],
+    employee_by_email: dict[str, str],
+    inherited: ContainerAcl | None = None,
+) -> ContainerAcl:
+    if inherited is not None and inherited.denied:
+        return inherited
+    is_private = bool(obj.get("private"))
+    if inherited is not None and inherited.private:
+        is_private = True
+    if not is_private:
+        return ContainerAcl(private=False)
+
+    member_ids = _extract_member_user_ids(obj)
+    if not member_ids and inherited is not None and inherited.private:
+        return inherited
+
+    allowed: list[str] = []
+    seen_eids: set[str] = set()
+    unresolved = 0
+    for uid in member_ids:
+        email = team_emails.get(uid)
+        if not email:
+            unresolved += 1
+            continue
+        eid = employee_by_email.get(email)
+        if eid and eid not in seen_eids:
+            seen_eids.add(eid)
+            allowed.append(eid)
+
+    if inherited is not None and inherited.private and inherited.allowed_employee_ids and allowed:
+        allowed_set = set(inherited.allowed_employee_ids)
+        allowed = [eid for eid in allowed if eid in allowed_set]
+
+    return ContainerAcl(
+        private=True,
+        member_user_ids=member_ids,
+        allowed_employee_ids=tuple(allowed),
+        unresolved_members=unresolved,
+    )
+
+
+def _active_employees_by_email(conn: Any) -> dict[str, str]:
+    if conn is None:
+        return {}
+    rows = conn.execute(
+        "SELECT lower(trim(email)), id::text FROM public.employees "
+        "WHERE disabled_at IS NULL AND email IS NOT NULL AND trim(email) <> ''"
+    ).fetchall()
+    return {str(email): str(eid) for email, eid in rows if email and eid}
+
+
+def resolve_workspace_acl(
+    client: httpx.Client,
+    conn: Any,
+    workspace_id: str,
+) -> WorkspaceAcl:
+    """Resolve ClickUp team -> space -> folder -> list ACLs against active employees."""
+    team_emails: dict[str, str] = {}
+    teams = get_retry(client, f"{CLICKUP}/team").json().get("teams") or []
+    for team in teams:
+        if not isinstance(team, dict):
+            continue
+        for member in team.get("members") or []:
+            if not isinstance(member, dict):
+                continue
+            user = member.get("user") if isinstance(member.get("user"), dict) else member
+            uid = user.get("id")
+            email = user.get("email")
+            if uid is not None and isinstance(email, str) and email.strip():
+                team_emails[str(uid)] = email.strip().lower()
+
+    employee_by_email = _active_employees_by_email(conn)
+    acl = WorkspaceAcl(
+        workspace_id=str(workspace_id),
+        team_emails=team_emails,
+        employee_by_email=employee_by_email,
+    )
+
+    spaces_seen: dict[str, dict[str, Any]] = {}
+    for archived in ("false", "true"):
+        try:
+            resp = get_retry(
+                client,
+                f"{CLICKUP}/team/{workspace_id}/space",
+                params={"archived": archived},
+            ).json()
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in (403, 404):
+                continue
+            raise
+        for sp in resp.get("spaces") or []:
+            if isinstance(sp, dict) and sp.get("id") is not None:
+                spaces_seen[str(sp["id"])] = sp
+
+    for sid, sp in spaces_seen.items():
+        space_acl = _build_container_acl(
+            sp,
+            team_emails=team_emails,
+            employee_by_email=employee_by_email,
+        )
+        acl.spaces[sid] = space_acl
+
+        folders_seen: dict[str, dict[str, Any]] = {}
+        for archived in ("false", "true"):
+            try:
+                fresp = get_retry(
+                    client,
+                    f"{CLICKUP}/space/{sid}/folder",
+                    params={"archived": archived},
+                ).json()
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code in (403, 404):
+                    continue
+                raise
+            for fld in fresp.get("folders") or []:
+                if isinstance(fld, dict) and fld.get("id") is not None:
+                    folders_seen[str(fld["id"])] = fld
+
+        for fid, fld in folders_seen.items():
+            folder_acl = _build_container_acl(
+                fld,
+                team_emails=team_emails,
+                employee_by_email=employee_by_email,
+                inherited=space_acl,
+            )
+            acl.folders[fid] = folder_acl
+            for lst in fld.get("lists") or []:
+                if isinstance(lst, dict) and lst.get("id") is not None:
+                    acl.lists[str(lst["id"])] = _build_container_acl(
+                        lst,
+                        team_emails=team_emails,
+                        employee_by_email=employee_by_email,
+                        inherited=folder_acl,
+                    )
+
+        for archived in ("false", "true"):
+            try:
+                lresp = get_retry(
+                    client,
+                    f"{CLICKUP}/space/{sid}/list",
+                    params={"archived": archived},
+                ).json()
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code in (403, 404):
+                    continue
+                raise
+            for lst in lresp.get("lists") or []:
+                if isinstance(lst, dict) and lst.get("id") is not None:
+                    acl.lists[str(lst["id"])] = _build_container_acl(
+                        lst,
+                        team_emails=team_emails,
+                        employee_by_email=employee_by_email,
+                        inherited=space_acl,
+                    )
+
+    return acl
+
+
+@dataclass
+class DocPageRecord:
+    doc_id: str
+    page_id: str
+    parent_page_id: str | None
+    breadcrumb: tuple[str, ...]
+    depth: int
+    name: str
+    content: str
+    date_updated: Any
+    date_edited: Any
+    archived: bool
+    protected: bool
+    has_nonblank_descendant: bool
+    referenced_media: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class DocTreeResult:
+    doc_id: str
+    listing_ids: list[str]
+    listing_error: int | None
+    pages_error: int | None
+    pages: list[DocPageRecord] = field(default_factory=list)
+    denied_pages: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _walk_pages(
+    nodes: list[dict[str, Any]],
+    *,
+    doc_id: str,
+    ancestors: tuple[str, ...] = (),
+    parent_page_id: str | None = None,
+    depth: int = 0,
+) -> list[DocPageRecord]:
+    records: list[DocPageRecord] = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        pid = str(node.get("id") or "")
+        if not pid:
+            continue
+        title = str(node.get("name") or f"Page {pid}").strip() or f"Page {pid}"
+        crumb = ancestors + (title,)
+        children = node.get("pages") if isinstance(node.get("pages"), list) else []
+        child_records = _walk_pages(
+            children,
+            doc_id=doc_id,
+            ancestors=crumb,
+            parent_page_id=pid,
+            depth=depth + 1,
+        )
+        content = _page_text_content(node)
+        has_nonblank_descendant = any(
+            bool(c.content.strip()) or c.has_nonblank_descendant for c in child_records
+        )
+        media: list[dict[str, Any]] = []
+        seen_urls: set[str] = set()
+        for url in _extract_urls_from_text(content):
+            if url in seen_urls:
+                continue
+            parsed = urlparse(url)
+            if (
+                "clickup" in parsed.netloc.lower()
+                or "amazonaws" in parsed.netloc.lower()
+                or _extension_from_name_or_url(None, url) != "(none)"
+            ):
+                seen_urls.add(url)
+                rec = _attachment_record(
+                    surface="doc_page",
+                    parent_type="doc_page",
+                    parent_id=f"{doc_id}:{pid}",
+                    task_id=None,
+                    url=url,
+                )
+                rec["url"] = url
+                media.append(rec)
+
+        records.append(
+            DocPageRecord(
+                doc_id=doc_id,
+                page_id=pid,
+                parent_page_id=str(node.get("parent_page_id") or parent_page_id or "") or None,
+                breadcrumb=crumb,
+                depth=depth,
+                name=title,
+                content=content,
+                date_updated=node.get("date_updated"),
+                date_edited=node.get("date_edited"),
+                archived=bool(node.get("archived")),
+                protected=bool(node.get("protected")),
+                has_nonblank_descendant=has_nonblank_descendant,
+                referenced_media=media,
+            )
+        )
+        records.extend(child_records)
+    return records
+
+
+def collect_doc_tree(
+    client: httpx.Client,
+    workspace_id: str,
+    doc: dict[str, Any],
+) -> DocTreeResult:
+    """Fetch nested pages and per-page fallbacks for one ClickUp Doc."""
+    doc_id = str(doc["id"])
+    listing_ids: list[str] = []
+    listing_titles: dict[str, tuple[str, ...]] = {}
+    listing_error: int | None = None
+    pages_error: int | None = None
+    denied_pages: list[dict[str, Any]] = []
+    records: list[DocPageRecord] = []
+
+    try:
+        listing_resp = get_retry(
+            client,
+            f"{CLICKUP_V3}/workspaces/{workspace_id}/docs/{doc_id}/page_listing",
+        ).json()
+        raw_listing = (
+            listing_resp
+            if isinstance(listing_resp, list)
+            else (listing_resp.get("pages") or listing_resp.get("data") or [])
+        )
+
+        def _collect_ids(nodes: list[dict[str, Any]], ancestors: tuple[str, ...] = ()) -> None:
+            for node in nodes:
+                if not isinstance(node, dict):
+                    continue
+                pid = str(node.get("id") or "")
+                title = str(node.get("name") or pid).strip()
+                crumb = ancestors + ((title,) if title else ())
+                if pid:
+                    listing_ids.append(pid)
+                    listing_titles[pid] = crumb
+                if isinstance(node.get("pages"), list):
+                    _collect_ids(node["pages"], crumb)
+
+        if isinstance(raw_listing, list):
+            _collect_ids(raw_listing)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code not in (403, 404):
+            raise
+        listing_error = exc.response.status_code
+
+    try:
+        pages_resp = get_retry(
+            client,
+            f"{CLICKUP_V3}/workspaces/{workspace_id}/docs/{doc_id}/pages",
+            params={"max_page_depth": -1, "content_format": "text/md"},
+        ).json()
+        raw_pages = (
+            pages_resp
+            if isinstance(pages_resp, list)
+            else (pages_resp.get("pages") or pages_resp.get("data") or [])
+        )
+        if isinstance(raw_pages, list):
+            records = _walk_pages(raw_pages, doc_id=doc_id)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code not in (403, 404):
+            raise
+        pages_error = exc.response.status_code
+
+    seen_ids = {p.page_id for p in records}
+    for pid in listing_ids:
+        if pid in seen_ids:
+            continue
+        try:
+            page_obj = get_retry(
+                client,
+                f"{CLICKUP_V3}/workspaces/{workspace_id}/docs/{doc_id}/pages/{pid}",
+                params={"content_format": "text/md"},
+            ).json()
+            if isinstance(page_obj, dict):
+                ancestors = listing_titles.get(pid, ())[:-1]
+                records.extend(
+                    _walk_pages([page_obj], doc_id=doc_id, ancestors=ancestors)
+                )
+                seen_ids.add(pid)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in (403, 404):
+                raise
+            denied_pages.append({"page_id": pid, "status": exc.response.status_code})
+
+    return DocTreeResult(
+        doc_id=doc_id,
+        listing_ids=listing_ids,
+        listing_error=listing_error,
+        pages_error=pages_error,
+        pages=records,
+        denied_pages=denied_pages,
+    )
+
+
+def _render_doc_page_markdown(doc: dict[str, Any], page: DocPageRecord) -> bytes:
+    doc_title = str(doc.get("name") or f"ClickUp Doc {page.doc_id}").strip()
+    path_str = " / ".join(page.breadcrumb) if page.breadcrumb else page.name
+    header = [f"# {doc_title}", f"Page path: {path_str}"]
+    if page.parent_page_id:
+        header.append(f"Parent page ID: {page.parent_page_id}")
+    header.append("")
+    header.append(page.content.strip())
+    return ("\n".join(header).strip() + "\n").encode("utf-8")
+
+
+def _upsert_content_item(
+    conn: Any,
+    *,
+    workspace_id: str,
+    item_type: str,
+    provider_id: str,
+    parent_type: str | None,
+    parent_id: str | None,
+    version_key: str | None,
+    content_sha256: str | None,
+    visibility_scope: str,
+    allowed_employee_ids: list[str],
+    quarantine_reason: str | None,
+    status: str,
+    status_reason: str | None = None,
+    source_id: str | None = None,
+    locator_meta: dict[str, Any] | None = None,
+) -> None:
+    conn.execute(
+        "INSERT INTO cmap.clickup_content_item "
+        "(workspace_id, item_type, provider_id, parent_type, parent_id, "
+        "version_key, content_sha256, visibility_scope, allowed_employee_ids, "
+        "quarantine_reason, status, status_reason, source_id, locator_meta) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::uuid[], %s, %s, %s, %s::uuid, %s) "
+        "ON CONFLICT (workspace_id, item_type, provider_id) DO UPDATE SET "
+        "parent_type = EXCLUDED.parent_type, parent_id = EXCLUDED.parent_id, "
+        "version_key = EXCLUDED.version_key, content_sha256 = EXCLUDED.content_sha256, "
+        "visibility_scope = EXCLUDED.visibility_scope, "
+        "allowed_employee_ids = EXCLUDED.allowed_employee_ids, "
+        "quarantine_reason = EXCLUDED.quarantine_reason, "
+        "status = EXCLUDED.status, status_reason = EXCLUDED.status_reason, "
+        "source_id = COALESCE(EXCLUDED.source_id, cmap.clickup_content_item.source_id), "
+        "locator_meta = EXCLUDED.locator_meta, "
+        "last_seen_at = now(), updated_at = now()",
+        (
+            workspace_id,
+            item_type,
+            provider_id,
+            parent_type,
+            parent_id,
+            version_key,
+            content_sha256,
+            visibility_scope,
+            allowed_employee_ids,
+            quarantine_reason,
+            status,
+            status_reason,
+            source_id,
+            Jsonb(locator_meta or {}),
+        ),
+    )
+
+
+def _quarantine_doc_sources(
+    conn: Any, workspace_id: str, provider_ids: list[str], reason: str
+) -> int:
+    rows = conn.execute(
+        "SELECT id::text FROM cmap.source "
+        "WHERE origin = 'clickup' AND provider_workspace_id = %s "
+        "AND provider_item_type IN ('doc', 'doc_page') "
+        "AND provider_item_id = ANY(%s) AND retracted_at IS NULL",
+        (workspace_id, provider_ids),
+    ).fetchall()
+    for (sid,) in rows:
+        quarantine_or_revoke_source(conn, sid, reason)
+    return len(rows)
+
+
+def scan_docs(
+    client: httpx.Client,
+    workspace_id: str,
+    *,
+    conn: Any = None,
+) -> dict[str, Any]:
+    """Read-only scan of all workspace Docs, pages, ACLs, and referenced media."""
+    acl = resolve_workspace_acl(client, conn, workspace_id)
+    docs, list_meta = list_workspace_docs(client, workspace_id)
+    readable_docs = 0
+    denied_docs = 0
+    pages_total = 0
+    blank_containers = 0
+    denied_pages = 0
+    media_links: list[dict[str, Any]] = []
+    visibility_counts: dict[str, int] = {}
+
+    for doc in docs:
+        vis, allowed, reason = acl.resolve_doc_visibility(doc)
+        tree = collect_doc_tree(client, workspace_id, doc)
+        if tree.listing_error == 403 or tree.pages_error == 403:
+            denied_docs += 1
+            visibility_counts["quarantined"] = visibility_counts.get("quarantined", 0) + 1
+            continue
+        readable_docs += 1
+        visibility_counts[vis] = visibility_counts.get(vis, 0) + 1
+        pages_total += len(tree.pages)
+        denied_pages += len(tree.denied_pages)
+        for p in tree.pages:
+            if not p.content.strip() and p.has_nonblank_descendant:
+                blank_containers += 1
+            for m in p.referenced_media:
+                m_copy = dict(m)
+                m_copy["visibility_scope"] = vis
+                m_copy["allowed_employee_ids"] = list(allowed)
+                m_copy["quarantine_reason"] = reason
+                media_links.append(m_copy)
+
+    return {
+        "workspace_id": workspace_id,
+        "docs_listed": len(docs),
+        "readable_docs": readable_docs,
+        "denied_docs": denied_docs,
+        "pages_total": pages_total,
+        "blank_container_pages": blank_containers,
+        "denied_pages": denied_pages,
+        "visibility_counts": visibility_counts,
+        "media_links": media_links,
+        "list_meta": list_meta,
+    }
+
+
+def sync_workspace_docs(
+    conn: Any,
+    client: httpx.Client,
+    workspace_id: str,
+    *,
+    enqueue_reads: bool = True,
+) -> dict[str, Any]:
+    """Collect and persist all accessible ClickUp Docs and nested pages.
+
+    Returns counts and the list of referenced Doc media descriptors so Step 4
+    attachment recovery can fetch and link them under identical ACLs.
+    """
+    acl = resolve_workspace_acl(client, conn, workspace_id)
+    docs, list_meta = list_workspace_docs(client, workspace_id)
+    storage = get_storage()
+    lane = current_lane.get() or INTAKE_LANE
+
+    stats: dict[str, int] = {
+        "docs_listed": len(docs),
+        "docs_quarantined": 0,
+        "pages_created": 0,
+        "pages_versioned": 0,
+        "pages_unchanged": 0,
+        "pages_skipped_blank": 0,
+        "pages_quarantined": 0,
+        "pages_retracted": 0,
+        "jobs_queued": 0,
+    }
+    discovered_media: list[dict[str, Any]] = []
+
+    for doc in docs:
+        doc_id = str(doc["id"])
+        doc_name = str(doc.get("name") or f"Doc {doc_id}")
+        parent = doc.get("parent") if isinstance(doc.get("parent"), dict) else {}
+        doc_parent_type = str(parent.get("type") or "workspace")
+        doc_parent_id = str(parent.get("id") or workspace_id)
+        vis, allowed, qreason = acl.resolve_doc_visibility(doc)
+
+        tree = collect_doc_tree(client, workspace_id, doc)
+        if tree.listing_error == 403 and tree.pages_error in (403, None):
+            stats["docs_quarantined"] += 1
+            _upsert_content_item(
+                conn,
+                workspace_id=workspace_id,
+                item_type="doc",
+                provider_id=doc_id,
+                parent_type=doc_parent_type,
+                parent_id=doc_parent_id,
+                version_key=str(doc.get("date_updated") or ""),
+                content_sha256=None,
+                visibility_scope="quarantined",
+                allowed_employee_ids=[],
+                quarantine_reason="http_403_denied",
+                status="quarantined",
+                status_reason="http_403_denied",
+            )
+            existing_pages = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT provider_id FROM cmap.clickup_content_item "
+                    "WHERE workspace_id = %s AND item_type = 'doc_page' "
+                    "AND parent_id = %s",
+                    (workspace_id, doc_id),
+                ).fetchall()
+            ]
+            # Also match prefix doc_id:% in cmap.source for pre-existing pages.
+            prefixed = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT provider_item_id FROM cmap.source "
+                    "WHERE origin = 'clickup' AND provider_workspace_id = %s "
+                    "AND provider_item_type = 'doc_page' "
+                    "AND provider_item_id LIKE %s AND retracted_at IS NULL",
+                    (workspace_id, f"{doc_id}:%"),
+                ).fetchall()
+            ]
+            to_q = list({doc_id, *existing_pages, *prefixed})
+            _quarantine_doc_sources(conn, workspace_id, to_q, "http_403_denied")
+            continue
+
+        if tree.pages_error == 403 and not tree.pages:
+            stats["docs_quarantined"] += 1
+            _upsert_content_item(
+                conn,
+                workspace_id=workspace_id,
+                item_type="doc",
+                provider_id=doc_id,
+                parent_type=doc_parent_type,
+                parent_id=doc_parent_id,
+                version_key=str(doc.get("date_updated") or ""),
+                content_sha256=None,
+                visibility_scope="quarantined",
+                allowed_employee_ids=[],
+                quarantine_reason="http_403_denied",
+                status="quarantined",
+                status_reason="http_403_denied",
+            )
+            continue
+
+        _upsert_content_item(
+            conn,
+            workspace_id=workspace_id,
+            item_type="doc",
+            provider_id=doc_id,
+            parent_type=doc_parent_type,
+            parent_id=doc_parent_id,
+            version_key=str(doc.get("date_updated") or ""),
+            content_sha256=None,
+            visibility_scope=vis,
+            allowed_employee_ids=allowed,
+            quarantine_reason=qreason,
+            status="quarantined" if vis == "quarantined" else "ready",
+            status_reason=qreason,
+        )
+
+        # Quarantine any denied individual child pages without touching siblings.
+        denied_pids = {str(d["page_id"]) for d in tree.denied_pages}
+        for denied in tree.denied_pages:
+            pid = str(denied["page_id"])
+            pkey = f"{doc_id}:{pid}"
+            stats["pages_quarantined"] += 1
+            reason = f"http_{denied['status']}_denied"
+            _upsert_content_item(
+                conn,
+                workspace_id=workspace_id,
+                item_type="doc_page",
+                provider_id=pkey,
+                parent_type="doc",
+                parent_id=doc_id,
+                version_key=None,
+                content_sha256=None,
+                visibility_scope="quarantined",
+                allowed_employee_ids=[],
+                quarantine_reason=reason,
+                status="quarantined",
+                status_reason=reason,
+            )
+            _quarantine_doc_sources(conn, workspace_id, [pkey], reason)
+
+        for page in tree.pages:
+            pkey = f"{doc_id}:{page.page_id}"
+            page_vis, page_allowed, page_reason = (
+                ("quarantined", [], "page_protected")
+                if page.protected
+                else (vis, list(allowed), qreason)
+            )
+            for media in page.referenced_media:
+                m_copy = dict(media)
+                m_copy["visibility_scope"] = page_vis
+                m_copy["allowed_employee_ids"] = list(page_allowed)
+                m_copy["quarantine_reason"] = page_reason
+                m_copy["doc_title"] = doc_name
+                m_copy["page_title"] = page.name
+                discovered_media.append(m_copy)
+
+            if not page.content.strip():
+                stats["pages_skipped_blank"] += 1
+                reason = (
+                    "blank_container_page"
+                    if page.has_nonblank_descendant
+                    else "blank_page"
+                )
+                _upsert_content_item(
+                    conn,
+                    workspace_id=workspace_id,
+                    item_type="doc_page",
+                    provider_id=pkey,
+                    parent_type="doc_page" if page.parent_page_id else "doc",
+                    parent_id=(
+                        f"{doc_id}:{page.parent_page_id}"
+                        if page.parent_page_id
+                        else doc_id
+                    ),
+                    version_key=str(page.date_edited or page.date_updated or ""),
+                    content_sha256=None,
+                    visibility_scope=page_vis,
+                    allowed_employee_ids=page_allowed,
+                    quarantine_reason=page_reason,
+                    status="skipped",
+                    status_reason=reason,
+                    locator_meta={
+                        "breadcrumb": list(page.breadcrumb),
+                        "has_nonblank_descendant": page.has_nonblank_descendant,
+                    },
+                )
+                continue
+
+            md_bytes = _render_doc_page_markdown(doc, page)
+            sha = hashlib.sha256(md_bytes).hexdigest()
+            version_key = str(page.date_edited or page.date_updated or sha[:12])
+            storage_path = (
+                f"clickup/docs/{workspace_id}/{doc_id}/{page.page_id}/{sha}.md"
+            )
+            storage.upload(storage_path, md_bytes, "text/markdown; charset=utf-8")
+
+            eff_date = _ms_to_date(page.date_edited or page.date_updated)
+            outcome, source_id = upsert_provider_source(
+                conn,
+                origin="clickup",
+                workspace_id=workspace_id,
+                item_type="doc_page",
+                provider_id=pkey,
+                provider_version=version_key,
+                kind="text",
+                title=f"{doc_name} / {' / '.join(page.breadcrumb)}"[:240],
+                original_filename=f"{page.page_id}.md",
+                storage_path=storage_path,
+                sha256=sha,
+                size_bytes=len(md_bytes),
+                effective_date=eff_date,
+                date_origin="file_metadata" if eff_date else None,
+                source_role="reference",
+                map_eligible=(page_vis == "workspace"),
+                visibility_scope=page_vis,
+                allowed_employee_ids=page_allowed,
+                quarantine_reason=page_reason,
+                parent_type="doc_page" if page.parent_page_id else "doc",
+                parent_id=(
+                    f"{doc_id}:{page.parent_page_id}"
+                    if page.parent_page_id
+                    else doc_id
+                ),
+                surface="doc_page",
+                locator={
+                    "doc_id": doc_id,
+                    "page_id": page.page_id,
+                    "parent_page_id": page.parent_page_id,
+                    "breadcrumb": list(page.breadcrumb),
+                    "depth": page.depth,
+                },
+            )
+            _upsert_content_item(
+                conn,
+                workspace_id=workspace_id,
+                item_type="doc_page",
+                provider_id=pkey,
+                parent_type="doc_page" if page.parent_page_id else "doc",
+                parent_id=(
+                    f"{doc_id}:{page.parent_page_id}"
+                    if page.parent_page_id
+                    else doc_id
+                ),
+                version_key=version_key,
+                content_sha256=sha,
+                visibility_scope=page_vis,
+                allowed_employee_ids=page_allowed,
+                quarantine_reason=page_reason,
+                status="quarantined" if page_vis == "quarantined" else "ready",
+                status_reason=page_reason,
+                source_id=source_id,
+                locator_meta={
+                    "breadcrumb": list(page.breadcrumb),
+                    "depth": page.depth,
+                },
+            )
+            if outcome == "created":
+                stats["pages_created"] += 1
+            elif outcome in ("versioned",):
+                stats["pages_versioned"] += 1
+            else:
+                stats["pages_unchanged"] += 1
+
+            if enqueue_reads and outcome in ("created", "versioned") and page_vis != "quarantined":
+                insert_job(conn, "read_source", {"source_id": source_id}, lane=lane)
+                stats["jobs_queued"] += 1
+
+        # Clean missing-page retraction ONLY when page_listing returned HTTP 200.
+        if tree.listing_error is None:
+            active_pids = set(tree.listing_ids) | denied_pids | {p.page_id for p in tree.pages}
+            stored = conn.execute(
+                "SELECT id::text, provider_item_id FROM cmap.source "
+                "WHERE origin = 'clickup' AND provider_workspace_id = %s "
+                "AND provider_item_type = 'doc_page' "
+                "AND provider_item_id LIKE %s AND retracted_at IS NULL",
+                (workspace_id, f"{doc_id}:%"),
+            ).fetchall()
+            for sid, prov_id in stored:
+                pid = str(prov_id).split(":", 1)[1] if ":" in str(prov_id) else ""
+                if pid and pid not in active_pids:
+                    retract_or_delete_source_data(conn, [sid])
+                    conn.execute(
+                        "UPDATE cmap.clickup_content_item "
+                        "SET status = 'retracted', status_reason = 'missing_from_clean_listing', "
+                        "updated_at = now() "
+                        "WHERE workspace_id = %s AND item_type = 'doc_page' AND provider_id = %s",
+                        (workspace_id, str(prov_id)),
+                    )
+                    stats["pages_retracted"] += 1
+
+    return {
+        **stats,
+        "media_links": discovered_media,
+        "list_meta": list_meta,
+    }

@@ -44,6 +44,28 @@ _DATA_URI = re.compile(r"data:[\w/+.-]+;base64,[A-Za-z0-9+/=]+")
 _SPACES = re.compile(r"[ \t ]+")
 
 
+_CLICKUP_PURE_BOILERPLATE = re.compile(
+    r"^\s*(?:"
+    r"(?:ClickUp(?:\s+Bot)?\s*:\s*)?(?:Automated status sync completed|This task was automatically moved|No response needed from bot)\.?"
+    r"|(?:View|Open) in ClickUp"
+    r"|Sent from ClickUp"
+    r")\s*$",
+    re.IGNORECASE,
+)
+
+
+def strip_clickup_boilerplate(text: str) -> tuple[str, int]:
+    """Drop-only removal of pure machine boilerplate lines while keeping exceptions intact."""
+    kept: list[str] = []
+    dropped = 0
+    for line in (text or "").splitlines():
+        if _CLICKUP_PURE_BOILERPLATE.match(line):
+            dropped += 1
+            continue
+        kept.append(line)
+    return "\n".join(kept), dropped
+
+
 def html_to_text(body: str) -> str:
     """HTML to plain text: one line per block, mentions kept as names.
 
@@ -516,11 +538,16 @@ def assemble(
     out: list[AssembledThread] = []
     for key, msgs in by_key.items():
         tokens = sum(count_tokens(m.text) for m in msgs if m.text)
-        out.append(
-            AssembledThread(
-                key, msgs, tokens, "too_short" if tokens < MIN_THREAD_TOKENS else None
-            )
+        has_structured_fields = any(
+            m.text and ("\nField [" in m.text or m.text.startswith("Field ["))
+            for m in msgs
         )
+        drop_reason = (
+            None
+            if has_structured_fields or tokens >= MIN_THREAD_TOKENS
+            else "too_short"
+        )
+        out.append(AssembledThread(key, msgs, tokens, drop_reason))
     return out
 
 

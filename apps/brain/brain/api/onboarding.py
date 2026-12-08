@@ -25,6 +25,7 @@ from brain.extract.normalize import normalize_name
 from brain.function_assign import function_for_label
 from brain.graph.communities import _split_report_md
 from brain.graph.version import current_graph_version
+from brain.visibility import source_visible_sql
 
 router = APIRouter()
 
@@ -77,19 +78,20 @@ def _person_and_role(conn: Any, name: str) -> tuple[str | None, dict[str, Any] |
     return person, ({"id": role[0], "name": role[1]} if role else None)
 
 
-def _threads(conn: Any, email: str) -> list[dict[str, Any]]:
+def _threads(conn: Any, email: str, employee_id: str | None = None) -> list[dict[str, Any]]:
     if "@" not in email:
         return []
+    vis_sql, vis_params = source_visible_sql("s", employee_id)
     rows = conn.execute(
         "SELECT t.source_id::text, COALESCE(t.title, s.title), t.origin, "
         "COALESCE(t.ended_at, t.updated_at) AS last_at "
         "FROM cmap.intake_thread t JOIN cmap.source s ON s.id = t.source_id "
-        "WHERE s.retracted_at IS NULL AND t.verdict = 'kept' AND EXISTS ("
+        f"WHERE {vis_sql} AND t.verdict = 'kept' AND EXISTS ("
         "  SELECT 1 FROM cmap.intake_item i WHERE i.origin = t.origin "
         "  AND i.thread_key = t.thread_key AND lower(i.author_ref) = lower(%s) "
         "  AND i.retracted_at IS NULL) "
         "ORDER BY last_at DESC NULLS LAST LIMIT %s",
-        (email, MAX_THREADS),
+        [*vis_params, email, MAX_THREADS],
     ).fetchall()
     return [
         {
@@ -102,18 +104,21 @@ def _threads(conn: Any, email: str) -> list[dict[str, Any]]:
     ]
 
 
-def _accounts(conn: Any, source_ids: list[str]) -> list[dict[str, Any]]:
+def _accounts(
+    conn: Any, source_ids: list[str], employee_id: str | None = None
+) -> list[dict[str, Any]]:
     if not source_ids:
         return []
+    vis_sql, vis_params = source_visible_sql("s", employee_id)
     rows = conn.execute(
         "SELECT e.id::text, e.canonical_name, e.entity_type, count(*) AS n "
         "FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
-        "JOIN cmap.source s ON s.id = c.source_id AND s.retracted_at IS NULL "
+        f"JOIN cmap.source s ON s.id = c.source_id AND {vis_sql} "
         "JOIN cmap.entity e ON e.id = m.entity_id "
         "WHERE c.source_id = ANY(%s::uuid[]) AND e.entity_type = ANY(%s) "
         "GROUP BY e.id, e.canonical_name, e.entity_type "
         "ORDER BY n DESC, e.canonical_name LIMIT %s",
-        (source_ids, list(ACCOUNT_TYPES), MAX_ACCOUNTS),
+        [*vis_params, source_ids, list(ACCOUNT_TYPES), MAX_ACCOUNTS],
     ).fetchall()
     return [{"id": r[0], "name": r[1], "type": r[2], "mentions": int(r[3])} for r in rows]
 
@@ -149,16 +154,19 @@ def _function_summary(conn: Any, function_id: str | None) -> str | None:
     return summary[:800] or None
 
 
-def _decisions(conn: Any, function_id: str | None) -> list[dict[str, Any]]:
+def _decisions(
+    conn: Any, function_id: str | None, employee_id: str | None = None
+) -> list[dict[str, Any]]:
     if function_id is None or not _exists(conn, "cmap.decision_record"):
         return []
+    vis_sql, vis_params = source_visible_sql("s", employee_id)
     rows = conn.execute(
         "SELECT d.id::text, d.title, d.kind FROM cmap.decision_record d "
         "JOIN cmap.source s ON s.id = d.source_id "
         "WHERE d.function_id = %s AND d.lifecycle_state = 'active' "
-        "AND d.retracted_at IS NULL AND s.retracted_at IS NULL "
+        f"AND d.retracted_at IS NULL AND {vis_sql} "
         "ORDER BY d.created_at DESC LIMIT %s",
-        (function_id, MAX_DECISIONS),
+        [function_id, *vis_params, MAX_DECISIONS],
     ).fetchall()
     return [{"id": r[0], "title": r[1], "kind": r[2]} for r in rows]
 
@@ -245,7 +253,7 @@ def build_slice(conn: Any, employee_id: str) -> dict[str, Any] | None:
         "department"
     ] else None
     function_id = function["id"] if function else None
-    threads = _threads(conn, employee["email"])
+    threads = _threads(conn, employee["email"], employee_id)
     entity_ids = [x for x in (person_id, role and role["id"]) if x]
     slice_: dict[str, Any] = {
         "employee": {
@@ -259,10 +267,10 @@ def build_slice(conn: Any, employee_id: str) -> dict[str, Any] | None:
         if function
         else None,
         "threads": threads,
-        "accounts": _accounts(conn, [t["source_id"] for t in threads]),
+        "accounts": _accounts(conn, [t["source_id"] for t in threads], employee_id),
         "flows": _flows(conn, function_id, role["id"] if role else None),
         "function_summary": _function_summary(conn, function_id),
-        "decisions": _decisions(conn, function_id),
+        "decisions": _decisions(conn, function_id, employee_id),
         "open_questions": _questions(conn, employee["id"], entity_ids),
         "open_conflicts": _open_conflicts(conn, entity_ids),
         "playbook_available": _playbook_available(conn),

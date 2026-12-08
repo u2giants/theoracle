@@ -8,8 +8,13 @@ intake accepts them.
 
 from __future__ import annotations
 
+import io
+import posixpath
+import struct
 import zipfile
 from typing import BinaryIO
+
+from PIL import Image
 
 KIND_PDF = "pdf"
 KIND_DOCX = "docx"
@@ -23,6 +28,10 @@ KIND_TRANSCRIPT = "transcript"
 # the table reader when it is read.
 KIND_CSV = "csv"
 KIND_TSV = "tsv"
+KIND_ZIP = "zip"
+KIND_PSD = "psd"
+KIND_AI = "ai"
+KIND_KEYNOTE = "keynote"
 
 VALID_KINDS = frozenset(
     {
@@ -40,6 +49,11 @@ VALID_KINDS = frozenset(
 # reader (brain.read.office) enforces the same number, so a file accepted at
 # upload is never refused for size when it is read.
 MAX_OFFICE_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+MAX_IMAGE_PIXELS = 50_000_000
+MAX_IMAGE_DIM = 12_000
+MAX_ARCHIVE_MEMBERS = 100
+MAX_ARCHIVE_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+MAX_ARCHIVE_RATIO = 50
 
 _EXTENSION_KINDS: dict[str, str] = {
     ".pdf": KIND_PDF,
@@ -58,10 +72,19 @@ _EXTENSION_KINDS: dict[str, str] = {
     ".gif": KIND_IMAGE,
     ".webp": KIND_IMAGE,
     ".svg": KIND_IMAGE,
+    ".psd": KIND_IMAGE,
+    ".zip": KIND_TEXT,
+    ".key": KIND_TEXT,
+    ".ai": KIND_TEXT,
     ".vtt": KIND_TRANSCRIPT,
 }
 
 _TABLE_EXTENSIONS: dict[str, str] = {".csv": KIND_CSV, ".tsv": KIND_TSV}
+_ARCHIVE_TEXT_EXTENSIONS: dict[str, str] = {
+    ".zip": KIND_ZIP,
+    ".key": KIND_KEYNOTE,
+    ".ai": KIND_AI,
+}
 
 _ZIP_KINDS = frozenset({KIND_DOCX, KIND_XLSX, KIND_PPTX})
 
@@ -85,6 +108,66 @@ def _extension(filename: str) -> str:
     return name[dot:].lower()
 
 
+def _is_psd(head: bytes) -> bool:
+    """True when bytes begin with the Adobe Photoshop 8BPS magic."""
+    return head.startswith(b"8BPS")
+
+
+def _psd_dimensions(head: bytes) -> tuple[int, int] | None:
+    """Read (width, height) from a Photoshop 8BPS header (26+ bytes)."""
+    if len(head) < 22 or not _is_psd(head):
+        return None
+    # 8BPS header: 4B magic, 2B version, 6B reserved, 2B channels, 4B height, 4B width.
+    height, width = struct.unpack(">II", head[14:22])
+    return width, height
+
+
+def check_image_bounds(data: bytes) -> tuple[int, int] | None:
+    """Verify raster/PSD dimensions stay within pixel & edge bounds before decode."""
+    if _is_psd(data):
+        dims = _psd_dimensions(data)
+        if dims is None:
+            raise DetectError("corrupt PSD header")
+        width, height = dims
+    else:
+        probe = data[:512].lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+        if probe.startswith(b"<svg") or (probe.startswith(b"<?xml") and b"<svg" in data[:4096].lower()):
+            return None
+        try:
+            Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+            with Image.open(io.BytesIO(data)) as img:
+                width, height = img.size
+        except Image.DecompressionBombError as exc:
+            raise DetectError("image exceeds pixel limit") from exc
+        except Exception as exc:
+            raise DetectError("image header could not be parsed") from exc
+
+    if width <= 0 or height <= 0:
+        raise DetectError("image has non-positive dimensions")
+    if width > MAX_IMAGE_DIM or height > MAX_IMAGE_DIM:
+        raise DetectError(
+            f"image dimension {width}x{height} exceeds {MAX_IMAGE_DIM}px cap"
+        )
+    if width * height > MAX_IMAGE_PIXELS:
+        raise DetectError(
+            f"image pixels {width * height} exceed {MAX_IMAGE_PIXELS} cap"
+        )
+    return width, height
+
+
+def verify_safe_archive_path(name: str) -> None:
+    """Reject absolute paths, drive letters, and '..' traversal segments."""
+    if not name or "\x00" in name:
+        raise DetectError("archive member has empty or NUL path")
+    normalized = name.replace("\\", "/")
+    if normalized.startswith("/") or (len(normalized) >= 2 and normalized[1] == ":"):
+        raise DetectError(f"archive member uses unsafe absolute path: {name!r}")
+    parts = [p for p in normalized.split("/") if p]
+    if any(p == ".." for p in parts):
+        raise DetectError(f"archive member traverses parent directory: {name!r}")
+    clean = posixpath.normpath(normalized)
+    if clean.startswith("../") or clean == "..":
+        raise DetectError(f"archive member traverses parent directory: {name!r}")
 def _is_zip(head: bytes) -> bool:
     """True when the bytes start a zip archive."""
     return head.startswith(b"PK\x03\x04") or head.startswith(b"PK\x05\x06")
@@ -135,6 +218,24 @@ def detect_kind(filename: str, head: bytes) -> str:
     kind = _EXTENSION_KINDS.get(ext)
     if kind is None:
         raise DetectError(f"unsupported file extension {ext or '(none)'!r}")
+    if ext == ".ai":
+        if head.startswith(b"%PDF"):
+            return KIND_PDF
+        if head.startswith((b"%!PS", b"\xc5\xd0\xd3\xc6")):
+            return KIND_TEXT
+        raise DetectError("file extension is .ai but the bytes are not PDF or Illustrator PostScript")
+    if ext in (".zip", ".key"):
+        if not _is_zip(head):
+            raise DetectError(
+                f"file extension is {ext} but the bytes are not a zip container"
+            )
+        return KIND_TEXT
+    if ext == ".psd":
+        if not _is_psd(head):
+            raise DetectError("file extension is .psd but the bytes are not a PSD file")
+        if len(head) >= 22:
+            check_image_bounds(head)
+        return KIND_IMAGE
     if kind == KIND_PDF:
         if not head.startswith(b"%PDF"):
             raise DetectError("file extension is .pdf but the bytes are not a PDF")
@@ -164,8 +265,13 @@ def read_kind(kind: str, filename: str) -> str:
     A ``text`` source whose name ends in .csv or .tsv goes to the table
     reader (``csv`` / ``tsv``); every other source reads as its stored kind.
     """
+    ext = _extension(filename)
+    if kind == KIND_IMAGE and ext == ".psd":
+        return KIND_PSD
     if kind == KIND_TEXT:
-        return _TABLE_EXTENSIONS.get(_extension(filename), kind)
+        if ext in _ARCHIVE_TEXT_EXTENSIONS:
+            return _ARCHIVE_TEXT_EXTENSIONS[ext]
+        return _TABLE_EXTENSIONS.get(ext, kind)
     return kind
 
 

@@ -108,6 +108,9 @@ from brain.scoring import (
 from brain.seats import stage_model
 from brain.text_util import fold_key, sentence_slices
 from brain.versions import superseded_source_ids
+from brain.visibility import source_visible_sql
+
+_EMPLOYEE_ID: ContextVar[str | None] = ContextVar("_EMPLOYEE_ID", default=None)
 
 logger = logging.getLogger(__name__)
 
@@ -729,6 +732,7 @@ def _finalize_citations(
     evidence: list[dict[str, Any]] | None = None,
     *,
     prompt_text: str | None = None,
+    employee_id: str | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Validate citations against what the prompt showed; renumber markers.
 
@@ -782,9 +786,12 @@ def _finalize_citations(
                 # Models sometimes cite a word ("REPORTS") instead of a real id;
                 # those citations are dropped like any other invalid one.
                 continue
+            vis_sql, vis_params = source_visible_sql(
+                "s", employee_id if employee_id is not None else _EMPLOYEE_ID.get()
+            )
             row = conn.execute(
-                "SELECT title FROM cmap.source WHERE id = %s AND retracted_at IS NULL",
-                (source_id,),
+                f"SELECT s.title FROM cmap.source s WHERE s.id = %s AND {vis_sql}",
+                [source_id, *vis_params],
             ).fetchone()
             if row is None:
                 continue
@@ -898,6 +905,8 @@ def _select_entities(
     include_history: bool = False,
     universe_ids: list[str] | None = None,
     strategies: list[str] | None = None,
+    *,
+    employee_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Top-8 entities by embedding cosine above the floor, plus lexical and alias matches.
 
@@ -907,13 +916,15 @@ def _select_entities(
     D2: an entity whose only mentions sit in superseded sources is history and
     is left out unless the question is about the past.
     """
-    # #768 1.2: an entity backed only by retracted sources is never retrieved,
-    # even for history questions.
+    # #768 1.2: an entity backed only by retracted or inaccessible sources is
+    # never retrieved, even for history questions.
+    emp = employee_id if employee_id is not None else _EMPLOYEE_ID.get()
+    vis_sql, vis_params = source_visible_sql("rs", emp)
     live = (
         " AND EXISTS (SELECT 1 FROM cmap.mention m "
         "JOIN cmap.chunk ch ON ch.id = m.chunk_id "
         "JOIN cmap.source rs ON rs.id = ch.source_id "
-        "WHERE m.entity_id = e.id AND rs.retracted_at IS NULL"
+        f"WHERE m.entity_id = e.id AND {vis_sql}"
         + (
             ""
             if include_history
@@ -930,7 +941,7 @@ def _select_entities(
     near_params: list[Any] = [vector_literal(vector)]
     if universe_ids is not None:
         near_params.append(universe_ids)
-    near_params.extend([NEAREST_ENTITY_POOL, SIMILARITY_FLOOR, TOP_ENTITIES])
+    near_params.extend([NEAREST_ENTITY_POOL, SIMILARITY_FLOOR, *vis_params, TOP_ENTITIES])
     with get_pool().connection() as conn:
         # #768: ranking with the live check inline made the planner join every
         # mention first and hit the 2-minute timeout (scoped and unscoped); the
@@ -953,7 +964,7 @@ def _select_entities(
         lexical_rows: list[Any] = []
         entity_query = lexical.entity_query_sql(question)
         if entity_query is not None:
-            lex_params: list[Any] = list(entity_query[1])
+            lex_params: list[Any] = list(entity_query[1]) + list(vis_params)
             if universe_ids is not None:
                 lex_params.append(universe_ids)
             lex_params.append(TOP_ENTITIES)
@@ -1002,7 +1013,7 @@ def _select_entities(
                 "FROM cmap.entity e WHERE e.id = ANY(%s::uuid[])"
                 + live
                 + " ORDER BY e.id",
-                (matched_ids,),
+                (matched_ids, *vis_params),
             ).fetchall()
     seen: dict[str, dict[str, Any]] = {}
     for row in (*rows, *lexical_rows, *alias_entities):
@@ -1229,15 +1240,18 @@ def _graph_context(
                 ],
             }
         )
-    edges = drop_retracted_refs(edges)
+    edges = drop_retracted_refs(edges, employee_id=_EMPLOYEE_ID.get())
     edges.sort(key=edge_rank, reverse=True)
     edges = edges[:GRAPH_EDGE_CAP]
     return _apply_fact_corrections(nodes[:GRAPH_NODE_CAP], edges)
 
 
-def drop_retracted_refs(edges: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """#768 1.2 commit-time forgetting: until the graph is rebuilt, strip every
-    projected citation whose source is retracted and drop edges left with none."""
+def drop_retracted_refs(
+    edges: list[dict[str, Any]], *, employee_id: str | None = None
+) -> list[dict[str, Any]]:
+    """#768 1.2 commit-time forgetting & Step 2 visibility: strip every
+    projected citation whose source is retracted or invisible to ``employee_id``
+    and drop edges left with none."""
     ids = sorted(
         {
             ref["source_id"]
@@ -1248,11 +1262,13 @@ def drop_retracted_refs(edges: list[dict[str, Any]]) -> list[dict[str, Any]]:
     )
     if not ids:
         return edges
+    emp = employee_id if employee_id is not None else _EMPLOYEE_ID.get()
+    vis_sql, vis_params = source_visible_sql("s", emp)
     with get_pool().connection() as conn:
         rows = conn.execute(
-            "SELECT id::text FROM cmap.source WHERE id::text = ANY(%s) "
-            "AND retracted_at IS NULL",
-            (ids,),
+            f"SELECT s.id::text FROM cmap.source s WHERE s.id::text = ANY(%s) "
+            f"AND {vis_sql}",
+            [ids, *vis_params],
         ).fetchall()
     # Retracted or hard-deleted (row gone) both count as not live.
     retracted = set(ids) - {r[0] for r in rows}
@@ -1314,30 +1330,32 @@ def _chunk_row(row: Any) -> dict[str, Any]:
 
 
 def _retrieval_filters(
-    include_history: bool, function_ids: list[str] | None
+    include_history: bool,
+    function_ids: list[str] | None,
+    employee_id: str | None = None,
 ) -> tuple[str, str, list[Any]]:
     """Shared SQL pieces: superseded flag, WHERE filters and their params.
 
     Every arm keeps the same C4 function scope (weight ≥ the floor), the D2
-    supersession rule and the #768 1.2 retraction rule.
+    supersession rule, #768 1.2 retraction rule, and Step 2 visibility scope.
     """
     superseded_sql = (
         "c.source_id IN (SELECT supersedes_source_id FROM cmap.source_version "
         "WHERE decided_at IS NOT NULL)"
     )
-    where = (
-        " AND s.retracted_at IS NULL AND s.origin IS DISTINCT FROM 'clickup_activity'"
-    )
+    emp = employee_id if employee_id is not None else _EMPLOYEE_ID.get()
+    vis_sql, vis_params = source_visible_sql("s", emp)
+    where = f" AND {vis_sql} AND s.origin IS DISTINCT FROM 'clickup_activity'"
     if not include_history:
         where += f" AND NOT ({superseded_sql})" + _CURRENT_CHUNK
-    params: list[Any] = []
+    params: list[Any] = list(vis_params)
     if function_ids is not None:
         where += (
             " AND EXISTS (SELECT 1 FROM cmap.chunk_function cf "
             "WHERE cf.chunk_id = c.id AND cf.function_id = ANY(%s::uuid[]) "
             "AND cf.weight >= %s)"
         )
-        params = [function_ids, FUNCTION_WEIGHT_FLOOR]
+        params.extend([function_ids, FUNCTION_WEIGHT_FLOOR])
     return superseded_sql, where, params
 
 
@@ -1646,14 +1664,14 @@ def _expand_parent_threads(
                 wanted.append((chunk["source_id"], ordinal, chunk["id"]))
     if not wanted:
         return []
-    superseded_sql, where, _ = _retrieval_filters(include_history, None)
+    superseded_sql, where, vis_params = _retrieval_filters(include_history, None)
     columns = _CHUNK_COLUMNS.format(superseded=superseded_sql)
     out: list[dict[str, Any]] = []
     used = 0
     for source_id, ordinal, parent_id in wanted:
         row = conn.execute(
             columns + "WHERE c.source_id = %s AND c.ordinal = %s" + where,
-            (source_id, ordinal),
+            [source_id, ordinal, *vis_params],
         ).fetchone()
         if row is None:
             continue
@@ -1716,21 +1734,21 @@ def _quotes_for(
     by_chunk = {chunk["id"]: chunk for chunk in chunks}
     quotes: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
-    _, where, _ = _retrieval_filters(include_history, None)
+    _, where, vis_params = _retrieval_filters(include_history, None)
     with get_pool().connection() as conn:
         mention_rows = conn.execute(
             "SELECT c.id::text, m.quote FROM cmap.mention m "
             "JOIN cmap.chunk c ON c.id = m.chunk_id "
             "JOIN cmap.source s ON s.id = c.source_id "
             "WHERE c.id = ANY(%s::uuid[])" + where + " ORDER BY m.quote, m.id",
-            (chunk_ids,),
+            [chunk_ids, *vis_params],
         ).fetchall()
         relation_rows = conn.execute(
             "SELECT c.id::text, r.quote FROM cmap.relation r "
             "JOIN cmap.chunk c ON c.id = r.chunk_id "
             "JOIN cmap.source s ON s.id = c.source_id "
             "WHERE c.id = ANY(%s::uuid[])" + where + " ORDER BY r.quote, r.id",
-            (chunk_ids,),
+            [chunk_ids, *vis_params],
         ).fetchall()
     per_chunk: dict[str, list[str]] = {}
     for chunk_id, quote in list(mention_rows) + list(relation_rows):
@@ -1754,17 +1772,21 @@ def _quotes_for(
     return quotes
 
 
-def _decision_chunks(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _decision_chunks(
+    rows: list[dict[str, Any]], *, employee_id: str | None = None
+) -> list[dict[str, Any]]:
     """Kept decision records as citable chunks: the quote is the chunk's text slice."""
     if not rows:
         return []
     ids = list({row["chunk_id"] for row in rows})
+    emp = employee_id if employee_id is not None else _EMPLOYEE_ID.get()
+    vis_sql, vis_params = source_visible_sql("s", emp)
     with get_pool().connection() as conn:
         found = conn.execute(
             "SELECT c.id::text, c.source_id::text, s.title, c.locator, c.text "
             "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
-            "WHERE c.id = ANY(%s::uuid[]) AND s.retracted_at IS NULL",
-            (ids,),
+            f"WHERE c.id = ANY(%s::uuid[]) AND {vis_sql}",
+            [ids, *vis_params],
         ).fetchall()
     return [
         {"id": r[0], "source_id": r[1], "title": r[2], "locator": r[3], "text": r[4]}
@@ -1830,7 +1852,10 @@ def _rows(cur: Any) -> list[dict[str, Any]]:
 
 
 def _related_precedents(
-    conn: Any, row: dict[str, Any], exclude: set[str]
+    conn: Any,
+    row: dict[str, Any],
+    exclude: set[str],
+    employee_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Up to 3 other active records sharing subject or function, not later.
 
@@ -1841,19 +1866,24 @@ def _related_precedents(
         return []
     if row.get("decided_at") is None:
         return []
+    emp = employee_id if employee_id is not None else _EMPLOYEE_ID.get()
+    vis_sql, vis_params = source_visible_sql("s", emp)
     cur = conn.execute(
         f"SELECT {_DECISION_COLUMNS}, "
         "(d.decided_at_precision = 'date_only' OR %s = 'date_only') "
         "AND d.decided_at::date = %s::date AS same_day "
-        f"{_DECISION_FROM} AND d.lifecycle_state = 'active' "
+        "FROM cmap.decision_record d JOIN cmap.source s ON s.id = d.source_id "
+        "LEFT JOIN cmap.source ps ON ps.id = d.policy_source_id "
+        f"WHERE d.retracted_at IS NULL AND {vis_sql} AND d.lifecycle_state = 'active' "
         "AND d.id <> ALL(%s::uuid[]) AND d.decided_at IS NOT NULL "
         "AND (d.subject_entity_id = %s::uuid OR d.function_id = %s::uuid) "
         "AND (d.decided_at <= %s OR ((d.decided_at_precision = 'date_only' "
         "  OR %s = 'date_only') AND d.decided_at::date = %s::date)) "
         "ORDER BY d.decided_at DESC LIMIT %s",
-        (
+        [
             row["decided_at_precision"],
             row["decided_at"],
+            *vis_params,
             list(exclude),
             row.get("subject_entity_id"),
             row.get("function_id"),
@@ -1861,7 +1891,7 @@ def _related_precedents(
             row["decided_at_precision"],
             row["decided_at"],
             RELATED_PRECEDENT_LIMIT,
-        ),
+        ],
     )
     return _rows(cur)
 
@@ -1871,6 +1901,7 @@ def _select_decisions(
     function_ids: list[str] | None,
     include_history: bool,
     settings: Settings | None = None,
+    employee_id: str | None = None,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Decision precedents for the answer's ``decisions`` tier (#768 Step 4.2).
 
@@ -1884,13 +1915,17 @@ def _select_decisions(
         return [], []
     if function_ids is not None and not function_ids:
         return [], []
+    emp = employee_id if employee_id is not None else _EMPLOYEE_ID.get()
+    vis_sql, vis_params = source_visible_sql("s", emp)
     state_sql = "" if include_history else " AND d.lifecycle_state = 'active'"
     function_sql = (
         ""
         if function_ids is None
         else " AND (d.function_id IS NULL OR d.function_id = ANY(%s::uuid[]))"
     )
-    params: list[Any] = [] if function_ids is None else [function_ids]
+    params: list[Any] = list(vis_params) + (
+        [] if function_ids is None else [function_ids]
+    )
     with get_pool().connection() as conn:
         if (
             conn.execute("SELECT to_regclass('cmap.decision_record')").fetchone()[0]
@@ -1898,7 +1933,10 @@ def _select_decisions(
         ):
             return [], []
         cur = conn.execute(
-            f"SELECT {_DECISION_COLUMNS} {_DECISION_FROM} AND d.embedding IS NOT NULL"
+            f"SELECT {_DECISION_COLUMNS} "
+            "FROM cmap.decision_record d JOIN cmap.source s ON s.id = d.source_id "
+            "LEFT JOIN cmap.source ps ON ps.id = d.policy_source_id "
+            f"WHERE d.retracted_at IS NULL AND {vis_sql} AND d.embedding IS NOT NULL"
             + state_sql
             + function_sql
             + " AND 1 - (d.embedding <=> %s::vector) >= %s"
@@ -1918,7 +1956,7 @@ def _select_decisions(
         for row in selected:
             lines.append(_decision_line(row, _decision_tag(row)))
             cited.append(row)
-            for rel in _related_precedents(conn, row, seen):
+            for rel in _related_precedents(conn, row, seen, employee_id=emp):
                 seen.add(rel["id"])
                 lines.append(
                     "  " + _decision_line(rel, _decision_tag(rel, related=True))
@@ -2473,10 +2511,46 @@ def _drop_superseded_findings(
     return reports
 
 
+def _drop_hidden_findings(
+    reports: list[dict[str, Any]], employee_id: str | None = None
+) -> list[dict[str, Any]]:
+    """Step 2: drop findings whose only sources are retracted or hidden from ``employee_id``."""
+    all_ids = sorted(
+        {
+            str(item)
+            for report in reports
+            for finding in report.get("findings") or []
+            for item in (finding.get("source_ids") or [])
+            if _parse_uuid(item)
+        }
+    )
+    if not all_ids:
+        return reports
+    vis_sql, vis_params = source_visible_sql("s", employee_id)
+    with get_pool().connection() as conn:
+        visible = {
+            r[0]
+            for r in conn.execute(
+                f"SELECT s.id::text FROM cmap.source s WHERE s.id = ANY(%s::uuid[]) AND {vis_sql}",
+                [all_ids, *vis_params],
+            ).fetchall()
+        }
+    for report in reports:
+        kept: list[dict[str, Any]] = []
+        for finding in report["findings"]:
+            ids = [str(item) for item in (finding.get("source_ids") or []) if _parse_uuid(item)]
+            if ids and not any(sid in visible for sid in ids):
+                continue
+            kept.append(finding)
+        report["findings"] = kept
+    return reports
+
+
 def _load_reports(
     include_history: bool = False,
     level: int | None = None,
     function_ids: list[str] | None = None,
+    employee_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """The current map's community reports (C3: level 1 per function, 2 company).
 
@@ -2521,6 +2595,8 @@ def _load_reports(
                 "function_id": str(function_id) if function_id else None,
             }
         )
+    emp = employee_id if employee_id is not None else _EMPLOYEE_ID.get()
+    reports = _drop_hidden_findings(reports, emp)
     if not include_history:
         reports = _drop_superseded_findings(reports)
     return _apply_report_corrections(reports)
@@ -2992,7 +3068,9 @@ def answer_question(
     ``cmap.answer_trace`` row is written best-effort in the background.
     """
     started = time.monotonic()
-    result = _answer_question_inner(question, mode, history, settings, usage, lens)
+    result = _answer_question_inner(
+        question, mode, history, settings, usage, lens, employee_id=employee_id
+    )
     return _record_trace(result, question.strip(), surface, employee_id, started)
 
 
@@ -3003,6 +3081,8 @@ def _answer_question_inner(
     settings: Settings | None = None,
     usage: dict[str, int] | None = None,
     lens: str | None = None,
+    *,
+    employee_id: str | None = None,
 ) -> dict[str, Any]:
     """Answer one question; return the step-9 response shape (C4 adds two fields).
 
@@ -3028,9 +3108,13 @@ def _answer_question_inner(
     if lens is not None and lens not in lens_keys():
         raise AnswerError("unknown lens")
     token = _LENS.set(lens)
+    emp_token = _EMPLOYEE_ID.set(employee_id)
     try:
-        result = _answer_core(text, mode, turns, cfg, counters, lens)
+        result = _answer_core(
+            text, mode, turns, cfg, counters, lens, employee_id=employee_id
+        )
     finally:
+        _EMPLOYEE_ID.reset(emp_token)
         _LENS.reset(token)
     if lens is not None:
         result["lens"] = lens
@@ -3045,6 +3129,8 @@ def _answer_core(
     cfg: Settings,
     counters: dict[str, int],
     lens: str | None,
+    *,
+    employee_id: str | None = None,
 ) -> dict[str, Any]:
     """The answer paths; ``lens=None`` is exactly the pre-lens behaviour."""
     if mode == "global":
@@ -3054,7 +3140,9 @@ def _answer_core(
     subject = scenario_subject(text)
     if subject is not None:
         # The impact traversal is deterministic and does not use an advisor prompt.
-        answer_md, citations, unknown = trace_impact(subject, cfg)
+        answer_md, citations, unknown = trace_impact(
+            subject, cfg, employee_id=employee_id
+        )
         result = _dont_know(text, [], "local")
         result.update(
             answer_md=unknown or answer_md,

@@ -60,7 +60,7 @@ def list_recommendations(
         all_ids: set[str] = set()
         for _row, explanations, _options, _experiment in parsed:
             all_ids |= _cited(explanations)
-        titles = _source_titles(conn, all_ids)
+        titles = _source_titles(conn, all_ids, employee_id=user.employee_id)
     cards: list[dict[str, Any]] = []
     for row, explanations, options, experiment in parsed:
         sources = sorted(

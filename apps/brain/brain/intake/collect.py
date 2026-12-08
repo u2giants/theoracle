@@ -533,6 +533,245 @@ def run_clickup_paths(settings: Settings) -> dict[str, Any]:
     }
 
 
+def run_clickup_content(
+    settings: Settings,
+    *,
+    workspace_id: str | None = None,
+    include_docs: bool = True,
+    include_files: bool = True,
+    include_fields_refresh: bool = True,
+    include_comments: bool = True,
+    include_replies: bool = True,
+    max_tasks: int | None = None,
+    max_attachments: int | None = None,
+    enqueue_reads: bool = True,
+    client: httpx.Client | None = None,
+    download_client: httpx.Client | None = None,
+    resolver: Callable[[str, int], list[str]] | None = None,
+) -> dict[str, Any]:
+    """Resumable checkpointed sync for ClickUp Docs, attachments, and typed fields (#768 Step 10)."""
+    import hashlib  # noqa: PLC0415
+    import json as _json  # noqa: PLC0415
+    from contextlib import nullcontext  # noqa: PLC0415
+
+    from brain.intake import clickup, clickup_docs, clickup_files  # noqa: PLC0415
+    from brain.intake.sizing import CLICKUP  # noqa: PLC0415
+
+    if client is None and not settings.clickup_api_token:
+        raise RuntimeError("CLICKUP_API_TOKEN is not set")
+
+    report: dict[str, Any] = {
+        "mode": "clickup_content",
+        "workspace_id": workspace_id,
+        "docs": {},
+        "files_processed": 0,
+        "files_created": 0,
+        "files_linked_existing": 0,
+        "files_unchanged": 0,
+        "files_quarantined": 0,
+        "files_skipped": 0,
+        "fields_refreshed": 0,
+        "fields_unchanged": 0,
+        "status": "healthy",
+        "error": None,
+    }
+    resumed_from_cursor = ""
+    with get_pool(settings).connection() as conn:
+        state_row = conn.execute(
+            "SELECT cursor FROM cmap.connector_state WHERE origin = 'clickup'"
+        ).fetchone()
+        cursor = dict(state_row[0] or {}) if state_row else {}
+        files_cursor = str(cursor.get("clickup_content_files_cursor") or "")
+        resumed_from_cursor = files_cursor
+
+        api_cm = (
+            nullcontext(client)
+            if client is not None
+            else httpx.Client(
+                headers={"Authorization": settings.clickup_api_token or ""},
+                timeout=60.0,
+            )
+        )
+        dl_cm = (
+            nullcontext(download_client or client)
+            if (download_client is not None or client is not None)
+            else httpx.Client(timeout=120.0)
+        )
+
+        with api_cm as cu_cli, dl_cm as dl_cli:
+            wid = workspace_id
+            try:
+                if not wid:
+                    teams = (
+                        cu_cli.get(f"{CLICKUP}/team").json().get("teams") or []
+                    )
+                    if not teams:
+                        return {**report, "error": "no_clickup_workspace"}
+                    wid = str(teams[0]["id"])
+                report["workspace_id"] = wid
+                acl = clickup_docs.resolve_workspace_acl(cu_cli, conn, wid)
+
+                media_links: list[dict[str, Any]] = []
+                if include_docs:
+                    doc_stats = clickup_docs.sync_workspace_docs(
+                        conn, cu_cli, wid, enqueue_reads=enqueue_reads
+                    )
+                    media_links = list(doc_stats.pop("media_links", []))
+                    doc_stats.pop("list_meta", None)
+                    report["docs"] = doc_stats
+                    conn.execute(
+                        "UPDATE cmap.connector_state SET cursor = cursor || "
+                        "jsonb_build_object('clickup_content_docs_at', %s::text), updated_at = now() "
+                        "WHERE origin = 'clickup'",
+                        (_iso(datetime.now(UTC)),),
+                    )
+                    conn.commit()
+
+                if include_files:
+                    sql = (
+                        "SELECT thread_key, raw FROM cmap.intake_item "
+                        "WHERE origin = 'clickup' AND external_id LIKE 'task:%%:header' "
+                        "AND retracted_at IS NULL "
+                        + ("AND thread_key > %s " if files_cursor else "")
+                        + "ORDER BY thread_key"
+                        + (" LIMIT %s" if max_tasks else "")
+                    )
+                    params: list[Any] = []
+                    if files_cursor:
+                        params.append(files_cursor)
+                    if max_tasks:
+                        params.append(max_tasks)
+                    task_rows = conn.execute(sql, tuple(params)).fetchall()
+
+                    seen_doc_media = False
+                    if not files_cursor and media_links:
+                        for cand in clickup_files.candidates_from_doc_media(wid, media_links):
+                            if max_attachments is not None and report["files_processed"] >= max_attachments:
+                                break
+                            res = clickup_files.ingest_attachment_candidate(
+                                conn,
+                                dl_cli,
+                                cand,
+                                resolver=resolver,
+                                enqueue_reads=enqueue_reads,
+                            )
+                            conn.commit()
+                            report["files_processed"] += 1
+                            st = res.get("status")
+                            if st in ("created", "versioned"):
+                                report["files_created"] += 1
+                            elif st == "linked_existing":
+                                report["files_linked_existing"] += 1
+                            elif st == "unchanged":
+                                report["files_unchanged"] += 1
+                            elif st == "quarantined":
+                                report["files_quarantined"] += 1
+                            else:
+                                report["files_skipped"] += 1
+                        seen_doc_media = True
+
+                    for tkey, raw in task_rows:
+                        if max_attachments is not None and report["files_processed"] >= max_attachments:
+                            break
+                        task_obj = dict(raw or {})
+                        if "id" not in task_obj:
+                            task_obj["id"] = tkey
+                        cands = clickup_files.discover_task_attachments(
+                            cu_cli,
+                            wid,
+                            task_obj,
+                            acl=acl,
+                            include_comments=include_comments,
+                            include_replies=include_replies,
+                        )
+                        for cand in cands:
+                            if max_attachments is not None and report["files_processed"] >= max_attachments:
+                                break
+                            res = clickup_files.ingest_attachment_candidate(
+                                conn,
+                                dl_cli,
+                                cand,
+                                resolver=resolver,
+                                enqueue_reads=enqueue_reads,
+                            )
+                            conn.commit()
+                            report["files_processed"] += 1
+                            st = res.get("status")
+                            if st in ("created", "versioned"):
+                                report["files_created"] += 1
+                            elif st == "linked_existing":
+                                report["files_linked_existing"] += 1
+                            elif st == "unchanged":
+                                report["files_unchanged"] += 1
+                            elif st == "quarantined":
+                                report["files_quarantined"] += 1
+                            else:
+                                report["files_skipped"] += 1
+                        conn.execute(
+                            "UPDATE cmap.connector_state SET cursor = cursor || "
+                            "jsonb_build_object('clickup_content_files_cursor', %s::text), "
+                            "updated_at = now() WHERE origin = 'clickup'",
+                            (str(tkey),),
+                        )
+                        conn.commit()
+
+                    # Sweep completed cleanly: clear in-progress file cursor so next run checks new items.
+                    if max_tasks is None and max_attachments is None:
+                        conn.execute(
+                            "UPDATE cmap.connector_state SET cursor = cursor - 'clickup_content_files_cursor', "
+                            "updated_at = now() WHERE origin = 'clickup'"
+                        )
+                        conn.commit()
+                    del seen_doc_media
+
+                if include_fields_refresh:
+                    field_rows = conn.execute(
+                        "SELECT id, thread_key, body_text, raw FROM cmap.intake_item "
+                        "WHERE origin = 'clickup' AND external_id LIKE 'task:%%:header' "
+                        "AND retracted_at IS NULL AND raw ? 'custom_fields' "
+                        "AND jsonb_array_length(COALESCE(raw->'custom_fields', '[]'::jsonb)) > 0 "
+                        "ORDER BY thread_key"
+                    ).fetchall()
+                    for item_id, tkey, old_body, raw in field_rows:
+                        new_body = clickup.header_text(raw or {})
+                        if _json.dumps(old_body or "") == _json.dumps(new_body):
+                            report["fields_unchanged"] += 1
+                            continue
+                        new_hash = hashlib.sha256(new_body.encode("utf-8")).hexdigest()
+                        conn.execute(
+                            "UPDATE cmap.intake_item SET body_text = %s, content_hash = %s "
+                            "WHERE id = %s",
+                            (new_body, new_hash, item_id),
+                        )
+                        conn.execute(
+                            "UPDATE cmap.intake_thread SET verdict = 'pending', updated_at = now() "
+                            "WHERE origin = 'clickup' AND thread_key = %s "
+                            "AND (verdict = 'kept' OR (verdict = 'dropped' AND gate_scores->>'rule' = 'too_short'))",
+                            (str(tkey),),
+                        )
+                        report["fields_refreshed"] += 1
+                    conn.execute(
+                        "UPDATE cmap.connector_state SET cursor = cursor || "
+                        "jsonb_build_object('clickup_content_fields_version', 'v2'), "
+                        "updated_at = now() WHERE origin = 'clickup'"
+                    )
+                    conn.commit()
+
+                _record_success(conn, "clickup")
+            except Exception as exc:  # noqa: BLE001 - preserve committed progress and cursor
+                conn.rollback()
+                status, err = classify_error(exc)
+                logger.warning("clickup_content interrupted: %s", err)
+                _record_failure(conn, "clickup", status, err)
+                report["status"] = status
+                report["error"] = err
+                report["resumed_from"] = resumed_from_cursor
+                return report
+
+    report["resumed_from"] = resumed_from_cursor
+    return report
+
+
 def handle_intake_collect(job: dict[str, Any]) -> None:
     payload = job.get("payload") or {}
     if payload.get("mode") == "clickup_process":
@@ -545,6 +784,19 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
         return
     if payload.get("mode") == "clickup_workspace":
         logger.info("intake_collect: %s", run_clickup_workspace(get_settings()))
+        return
+    if payload.get("mode") == "clickup_content":
+        kw: dict[str, Any] = {}
+        for k in (
+            "include_docs",
+            "include_files",
+            "include_fields_refresh",
+            "max_tasks",
+            "max_attachments",
+        ):
+            if k in payload:
+                kw[k] = payload[k]
+        logger.info("intake_collect: %s", run_clickup_content(get_settings(), **kw))
         return
     report = run_collect(
         get_settings(), payload.get("mode") or "delta", payload.get("employee_id")

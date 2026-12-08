@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 
 from brain.read.chunk import Chunk, window_chunks
+from brain.read.detect import check_image_bounds
 from brain.read.vision import build_visual_text, visual_read
 
 _SVG_TEXT = re.compile(r"<(?:text|tspan)[^>]*>(.*?)</(?:text|tspan)>", re.DOTALL)
@@ -45,6 +46,7 @@ def read_image(data: bytes, usage: dict[str, int] | None = None) -> list[Chunk]:
         head.lower().startswith(b"<?xml") and b"<svg" in data[:4096].lower()
     ):
         return window_chunks(_svg_text(data), {"image": True})
+    check_image_bounds(data)
     visual = visual_read(
         data, _media_type(data[:16]), usage=usage, locator={"image": True}
     )

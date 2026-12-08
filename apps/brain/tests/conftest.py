@@ -120,6 +120,7 @@ def _clean_cmap() -> None:
             "cmap.correction_note, cmap.interview_conversation, cmap.colab_lease, "
             "cmap.authority_rule, cmap.company_constitution, cmap.business_term, "
             "cmap.clickup_task_event, cmap.clickup_webhook, cmap.clickup_process_capture, "
+            "cmap.clickup_content_item, cmap.source_parent_link, "
             "cmap.openai_batch_item CASCADE"
         )
         conn.execute(

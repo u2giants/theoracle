@@ -34,6 +34,7 @@ from brain.intake.gate import gate_pending_threads
 from brain.intake.retract import lock_intake_source_changes, thread_source_ids
 from brain.read.chunk import WINDOW_TOKENS, count_tokens
 from brain.seats import message_relations_chosen
+from brain.visibility import enforce_map_eligibility, normalize_visibility
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +166,9 @@ def ingest_thread(
     *,
     tier: str | None = None,
     can_afford: Callable[[int], bool] | None = None,
+    visibility_scope: str = "workspace",
+    allowed_employee_ids: list[str] | None = None,
+    quarantine_reason: str | None = None,
 ) -> tuple[str, int]:
     """Store one thread as a source. Returns (outcome, estimated passages).
 
@@ -185,7 +189,11 @@ def ingest_thread(
     rendered = render_thread(rows, origin, now)
     data = rendered.encode("utf-8")
     sha = hashlib.sha256(data).hexdigest()
-    ingest_tier, map_eligible = _source_routing_for_tier(tier)
+    ingest_tier, raw_map_eligible = _source_routing_for_tier(tier)
+    scope, allowed, qreason = normalize_visibility(
+        visibility_scope, allowed_employee_ids, quarantine_reason
+    )
+    map_eligible = enforce_map_eligibility(scope, raw_map_eligible)
     while True:
         existing = conn.execute(
             "SELECT id::text, ingest_tier, map_eligible, read_state, retracted_at "
@@ -267,9 +275,10 @@ def ingest_thread(
     started = safe_time(rows[0]["sent_at"], rows[0]["collected_at"], now)
     conn.execute(
         "INSERT INTO cmap.source (id, kind, title, original_filename, storage_path, sha256, "
-        "bytes, effective_date, date_origin, origin, external_ref, read_state, ingest_tier, map_eligible) "
+        "bytes, effective_date, date_origin, origin, external_ref, read_state, ingest_tier, map_eligible, "
+        "visibility_scope, allowed_employee_ids, quarantine_reason) "
         "VALUES (%s, 'transcript', %s, 'thread.json', %s, %s, %s, %s, 'message_record', "
-        "%s, %s, 'queued', %s, %s)",
+        "%s, %s, 'queued', %s, %s, %s, %s::uuid[], %s)",
         (
             source_id,
             (title or f"{origin} thread")[:300],
@@ -281,6 +290,9 @@ def ingest_thread(
             key,
             ingest_tier,
             map_eligible,
+            scope,
+            allowed,
+            qreason,
         ),
     )
     outcome = "created"
