@@ -1969,3 +1969,136 @@ def test_content_recovery_fetches_task_detail_and_targeted_task_ids(
         "SELECT count(*) FROM cmap.job WHERE kind = 'intake_ingest' AND state = 'queued'"
     ).fetchone()[0]
     assert ingest_jobs == 1
+
+
+def test_attachment_unicode_filename_sanitized_in_storage_key(
+    db: Any, storage: Any
+) -> None:
+    """Unicode characters like macOS NNBSP (\\u202f) are ASCII-sanitized in storage_path; skipped link never downgrades ready row."""
+    from brain.intake import clickup_files
+
+    pdf_bytes = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
+    fname = "Screenshot2025-01-13at2.21.34\u202fPM.pdf"
+    cand = clickup_files.AttachmentCandidate(
+        workspace_id="W1",
+        provider_id="att-unicode-1.pdf",
+        surface="task_attachment",
+        parent_type="task",
+        parent_id="T_UNI_1",
+        task_id="T_UNI_1",
+        filename=fname,
+        url="https://t2298436.p.clickup-attachments.com/t2298436/att-unicode-1.pdf",
+        visibility_scope="workspace",
+    )
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=pdf_bytes, headers={"content-type": "application/pdf"})
+
+    pub_dns = lambda _h, _p: ["93.184.216.34"]  # noqa: E731
+    with httpx.Client(transport=httpx.MockTransport(handler)) as cli:
+        res = clickup_files.ingest_attachment_candidate(
+            db, cli, cand, resolver=pub_dns, enqueue_reads=False
+        )
+    assert res["status"] == "created"
+    stored_path = db.execute(
+        "SELECT storage_path FROM cmap.source WHERE id = %s::uuid", (res["source_id"],)
+    ).fetchone()[0]
+    assert stored_path.isascii()
+    assert stored_path.endswith("Screenshot2025-01-13at2.21.34_PM.pdf")
+    assert stored_path in storage.objects
+
+    # Secondary non-allowlisted link with the same provider_id must NOT downgrade status='ready' to 'skipped'.
+    bad_cand = clickup_files.AttachmentCandidate(
+        workspace_id="W1",
+        provider_id="att-unicode-1.pdf",
+        surface="comment",
+        parent_type="comment",
+        parent_id="C_1",
+        task_id="T_UNI_1",
+        filename=fname,
+        url="https://id.app.clickup.com/att-unicode-1.pdf",
+        visibility_scope="workspace",
+    )
+    with httpx.Client(transport=httpx.MockTransport(handler)) as cli:
+        bad_res = clickup_files.ingest_attachment_candidate(
+            db, cli, bad_cand, resolver=pub_dns, enqueue_reads=False
+        )
+    assert bad_res["status"] == "rejected_unsafe"
+    row_status, row_sid = db.execute(
+        "SELECT status, source_id::text FROM cmap.clickup_content_item "
+        "WHERE workspace_id = 'W1' AND item_type = 'attachment' AND provider_id = 'att-unicode-1.pdf'"
+    ).fetchone()
+    assert row_status == "ready"
+    assert row_sid == res["source_id"]
+
+
+def test_targeted_task_ids_fetches_missing_intake_task(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_clickup_content(task_ids=...) fetches tasks missing from cmap.intake_item directly from ClickUp."""
+    from brain.config import Settings
+    from brain.intake import collect
+
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread CASCADE")
+    db.execute(
+        "INSERT INTO cmap.connector_state (origin, status, cursor) "
+        "VALUES ('clickup', 'healthy', '{}'::jsonb) "
+        "ON CONFLICT (origin) DO UPDATE SET cursor = '{}'::jsonb"
+    )
+    db.commit()
+
+    pdf_bytes = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/v2/team":
+            return httpx.Response(200, json={"teams": [{"id": "W1", "members": []}]})
+        if path == "/api/v2/team/W1/space":
+            return httpx.Response(200, json={"spaces": [{"id": "S1", "name": "S", "private": False, "members": []}]})
+        if path in ("/api/v2/space/S1/folder", "/api/v2/space/S1/list"):
+            return httpx.Response(200, json={"folders": [], "lists": []})
+        if path == "/api/v2/task/T_NEW_ONLY":
+            return httpx.Response(
+                200,
+                json={
+                    **_synthetic_task("T_NEW_ONLY"),
+                    "attachments": [
+                        {
+                            "id": "att_new_1",
+                            "title": "new_only.pdf",
+                            "url": "https://cdn.p.clickup-attachments.com/new_only.pdf",
+                        }
+                    ],
+                },
+            )
+        if path == "/api/v2/task/T_NEW_ONLY/comment":
+            return httpx.Response(200, json={"comments": []})
+        if request.url.host == "cdn.p.clickup-attachments.com":
+            return httpx.Response(200, content=pdf_bytes, headers={"content-type": "application/pdf"})
+        return httpx.Response(404, json={})
+
+    settings = Settings(database_url=str(db.info.dsn), clickup_api_token="tok-test")
+    pub_dns = lambda _h, _p: ["93.184.216.34"]  # noqa: E731
+
+    def fast_get(cli: Any, url: str, **kw: Any) -> httpx.Response:
+        resp = cli.get(url, **kw)
+        resp.raise_for_status()
+        return resp
+
+    monkeypatch.setattr("brain.intake.clickup_files.get_retry", fast_get)
+    monkeypatch.setattr("brain.intake.sizing.get_retry", fast_get)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as cli:
+        rep = collect.run_clickup_content(
+            settings,
+            workspace_id="W1",
+            include_docs=False,
+            include_files=True,
+            include_fields_refresh=False,
+            include_replies=False,
+            task_ids=["T_NEW_ONLY"],
+            client=cli,
+            download_client=cli,
+            resolver=pub_dns,
+            enqueue_reads=False,
+        )
+    assert rep["files_created"] == 1
