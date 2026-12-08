@@ -603,3 +603,33 @@ def test_delta_and_backfill_run_on_their_own_lanes(db: Any) -> None:
         ).fetchall()
     )
     assert lanes == {"delta": "intake", "backfill": "intake_backfill"}
+
+
+def test_person_without_account_neither_degrades_origin_nor_blocks_backfill(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _roster(db, EMP_A, ["teams_chat", "email"], backfilled=False)
+    _roster(db, EMP_B, ["email"])
+    _cursor(db, "email", **{EMP_B: T0})
+
+    def mail(conn: Any, person: Any, since: datetime) -> PartitionResult:
+        if person.employee_id == EMP_A:
+            raise _http_error(404)  # no mailbox
+        return PartitionResult(threads_written=1)
+
+    _fetchers(monkeypatch, teams_chat=_http_error(404), email=mail)
+    report = collect.run_collect(_settings(), mode="backfill", employee_id=EMP_A)
+    assert report["partitions_no_account"] == 2 and report["partitions_failed"] == 0
+    for origin in ("teams_chat", "email"):
+        st = _state(db, origin)
+        assert st["status"] == "healthy" and st["backoff_until"] is None
+        assert EMP_A in st["cursor"]
+    done = db.execute(
+        "SELECT backfill_done_at FROM cmap.intake_roster WHERE employee_id = %s",
+        (EMP_A,),
+    ).fetchone()[0]
+    db.commit()
+    assert done is not None
+    # The other person's delta still runs in the same origin.
+    report = collect.run_collect(_settings())
+    assert report["partitions_ok"] >= 1
