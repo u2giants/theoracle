@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+import psycopg
+
 from brain.corrections import migrate_review_flags
 from brain.db import get_pool, run_sql
 from brain.versions import recompute_relation_status
@@ -26,11 +28,18 @@ def migrate() -> None:
         run_sql(path)
     with get_pool().connection() as conn:
         counts = migrate_review_flags(conn)
-        # The whole-table status recompute outgrew the role's statement
-        # timeout and crash-looped start-up (2026-12-07). Bounded at 15 min.
-        conn.execute("SET LOCAL statement_timeout = '15min'")
-        status_counts = recompute_relation_status(conn)
         conn.commit()
+        # The whole-table status recompute outgrew the role's statement
+        # timeout and crash-looped start-up (2026-12-07). Bounded at 15 min;
+        # past that start-up goes on, and the next projection recomputes it.
+        conn.execute("SET LOCAL statement_timeout = '15min'")
+        try:
+            status_counts: dict[str, int] | str = recompute_relation_status(conn)
+            conn.commit()
+        except psycopg.errors.QueryCanceled:
+            conn.rollback()
+            status_counts = "skipped: timed out, the next projection recomputes it"
+            logger.warning("relation status recompute timed out at start-up; skipped")
     logger.info(
         "migrate data steps: review_flag→correction %s, relation status %s",
         counts,
