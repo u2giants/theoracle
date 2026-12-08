@@ -51,6 +51,9 @@ def run_sql(path: str | Path, settings: Settings | None = None) -> None:
     pool = get_pool(cfg)
     with pool.connection() as conn:
         with conn.cursor() as cur:
+            # Re-validating a constraint on a large table can pass the role's
+            # 2-minute limit and crash-loop start-up (#768, 2026-12-08).
+            cur.execute("SET LOCAL statement_timeout = '15min'")
             cur.execute(sql)
         conn.commit()
 
