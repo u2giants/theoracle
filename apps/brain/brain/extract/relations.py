@@ -50,7 +50,7 @@ from brain.extract.structured import deterministic_relation_ids_sql
 from brain.interview.conversation import awaits_reply, source_chain_ended
 from brain.llm import post_chat_with_rescue
 from brain.llm_batch import (
-    LONG_WAIT_POLL_DEADLINE_SECONDS,
+    DEFAULT_POLL_DEADLINE_SECONDS,
     BatchError,
     BatchItem,
     is_openai_batch_model,
@@ -1705,12 +1705,13 @@ def _run_message_batch(
 
 MAX_COALESCED_MESSAGE_JOBS = 400
 # Owner ruling 2026-12-03 7:20 PM EST (#768): email/Teams relations keep the
-# batch discount and may wait up to OpenAI's 24-hour window, with no
-# cancel-and-fall-back to one-at-a-time flex calls.
+# batch discount. OpenAI flex is billed at the batch rate (owner ruling
+# 2026-12-08, #768), so after 30 minutes the batch is cancelled and its
+# unfinished requests run on flex instead of waiting up to 24 hours (#993:
+# no thread results landed for 11+ hours on 2026-12-08).
 MESSAGE_BATCH_WAIT: dict[str, Any] = {
-    "poll_deadline_seconds": LONG_WAIT_POLL_DEADLINE_SECONDS,
-    "long_wait": True,
-    "salvage_with_flex": False,
+    "poll_deadline_seconds": DEFAULT_POLL_DEADLINE_SECONDS,
+    "salvage_with_flex": True,
 }
 
 

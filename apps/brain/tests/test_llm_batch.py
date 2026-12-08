@@ -805,13 +805,13 @@ def test_long_wait_allows_24h_deadline_only_when_opted_in() -> None:
         )
 
 
-def test_message_relations_use_long_wait_without_flex_fallback() -> None:
+def test_message_relations_fall_back_to_flex_after_30_minutes() -> None:
+    """#993: thread relations wait 30 minutes on batch, then finish on flex."""
     from brain.extract import relations  # noqa: PLC0415
 
     assert relations.MESSAGE_BATCH_WAIT == {
-        "poll_deadline_seconds": 24 * 3600.0,
-        "long_wait": True,
-        "salvage_with_flex": False,
+        "poll_deadline_seconds": 1800.0,
+        "salvage_with_flex": True,
     }
 
 

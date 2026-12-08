@@ -9,7 +9,8 @@ no source text lingers in provider file storage.
 With flex salvage enabled, a batch that reports no completed or failed items
 can keep the worker polling until the deadline. At that point the worker
 cancels the batch and runs missing items on flex. Email and Teams relations
-opt into a 24-hour polling window with flex salvage disabled.
+use this 30-minute batch-then-flex path too (#993); a caller may still opt into
+a 24-hour polling window with ``long_wait``.
 
 When ``OPENAI_API_KEY`` / ``BRAIN_OPENAI_API_KEY`` is unset, callers log a
 warning and fall back cleanly to the synchronous OpenRouter path.
