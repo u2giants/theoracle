@@ -184,6 +184,9 @@ PRIORITY_KINDS: tuple[str, ...] = (
     "process_mining",
     # One entity-linking pass must not wait days behind a per-source backlog.
     "resolve",
+    # New mail and chats become sources (bounded runs) ahead of a read backlog
+    # that drains at about 36 an hour (#768, 2026-12-08).
+    "intake_ingest",
 )
 
 
