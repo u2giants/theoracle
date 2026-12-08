@@ -541,6 +541,16 @@ def _header_accounts(raw: dict) -> list[dict]:
     return [user for user in accounts if isinstance(user, dict)]
 
 
+_CATALOG_KEYS = (
+    "jsonb_strip_nulls(jsonb_build_object("
+    "'list', {col}->'list', 'team_id', {col}->'team_id', "
+    "'folder', {col}->'folder', 'space', {col}->'space', "
+    "'status', {col}->'status', 'creator', {col}->'creator', "
+    "'assignees', {col}->'assignees', 'watchers', {col}->'watchers', "
+    "'checklists', {col}->'checklists'))"
+)
+
+
 def _load_catalog(
     conn: Any, token: str | None, *, create_people: bool = False
 ) -> Catalog:
@@ -548,11 +558,15 @@ def _load_catalog(
     observed_stages: dict[tuple[str, str], set[str]] = defaultdict(set)
     source_accounts: dict[str, list[dict]] = defaultdict(list)
     expected_workspaces: set[str] = set()
+    # Only the keys the catalog reads leave the database: whole task headers
+    # (descriptions, custom fields) are ~100 MB and made the reload time out.
     for (raw,) in conn.execute(
-        "SELECT raw FROM cmap.intake_item WHERE origin = 'clickup' "
+        f"SELECT {_CATALOG_KEYS.format(col='raw')} FROM cmap.intake_item "
+        "WHERE origin = 'clickup' "
         "AND external_id = 'task:' || thread_key || ':header' "
         "AND retracted_at IS NULL UNION ALL "
-        "SELECT context FROM cmap.clickup_process_capture "
+        f"SELECT {_CATALOG_KEYS.format(col='context')} "
+        "FROM cmap.clickup_process_capture "
         "WHERE context IS NOT NULL AND NOT suppressed"
     ):
         raw = raw or {}
