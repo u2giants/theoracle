@@ -12,8 +12,8 @@ Covers:
 from __future__ import annotations
 
 import json
-import time
 import logging
+import time
 from typing import Any
 
 import pytest
@@ -980,7 +980,9 @@ def test_run_flex_reports_each_result_as_it_lands(
     for name in ("OPENAI_API_KEY", "BRAIN_OPENAI_API_KEY"):
         monkeypatch.delenv(name, raising=False)
     with pytest.raises(lb.BatchError):
-        lb.run_flex("openai/gpt-6-luna", items, settings=lb.Settings(), parse=lambda s: {})
+        lb.run_flex(
+            "openai/gpt-6-luna", items, settings=lb.Settings(), parse=lambda s: {}
+        )
 
 
 def test_resumed_old_batch_keeps_its_deadline_and_salvages_at_once(
