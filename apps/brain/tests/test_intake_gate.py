@@ -489,3 +489,70 @@ def test_gate_pending_threads_sync_fallback_error_counting(
         ).fetchall()
     )
     assert verdicts == {"err-00": "kept", "err-01": "pending"}
+
+
+def test_gate_one_failed_verdict_save_keeps_the_others(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import psycopg
+
+    from brain.config import get_settings
+    from brain.migrate import migrate
+
+    migrate()
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread")
+    for idx in range(20):
+        key = f"tk-{idx:02d}"
+        db.execute(
+            "INSERT INTO cmap.intake_thread (origin, thread_key, title) "
+            "VALUES ('email', %s, 'Subject')",
+            (key,),
+        )
+        db.execute(
+            "INSERT INTO cmap.intake_item (origin, external_id, thread_key, author_ref, "
+            "sent_at, body_text, raw, content_hash) VALUES ('email', %s, %s, "
+            "'a@popcre.com', now(), 'Licensor approved the concept today.', '{}'::jsonb, 'h')",
+            (f"mk-{idx}", key),
+        )
+    db.commit()
+
+    def _fake_batch(model: str, items: Any, **kwargs: Any) -> dict[str, BatchResult]:
+        return {
+            it.custom_id: BatchResult(
+                custom_id=it.custom_id,
+                status="ok",
+                payload={
+                    "category": "knowledge",
+                    "has_process_rule_or_role": True,
+                    "has_operational_problem_or_decision": True,
+                    "is_automated_or_bulk_template": False,
+                    "employee_substantively_engaged": True,
+                    "confidence": 0.9,
+                    "reason": "knowledge",
+                },
+            )
+            for it in items
+        }
+
+    real_save = gate._save_verdict
+
+    def _save(conn: Any, cand: dict[str, Any], *args: Any) -> None:
+        if cand["thread_key"] == "tk-05":  # stuck behind another writer's lock
+            raise psycopg.errors.QueryCanceled("statement timeout")
+        real_save(conn, cand, *args)
+
+    monkeypatch.setattr(gate, "submit_and_wait_batch", _fake_batch)
+    monkeypatch.setattr(gate, "_save_verdict", _save)
+    monkeypatch.setenv("BRAIN_INTAKE_GATE_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    get_settings.cache_clear()
+    try:
+        stats = gate.gate_pending_threads(db, get_settings())
+    finally:
+        get_settings.cache_clear()
+
+    assert stats["judged"] == 19 and stats["errors"] == 1
+    rows = dict(db.execute("SELECT thread_key, verdict FROM cmap.intake_thread").fetchall())
+    db.commit()
+    assert rows["tk-05"] == "pending"
+    assert sum(v == "kept" for v in rows.values()) == 19
