@@ -695,3 +695,72 @@ def test_handle_relations_sibling_failure_propagates_to_source_chain_ended(
         assert sids[0] in after_calls
     finally:
         get_settings.cache_clear()
+
+
+def test_all_chunks_failed_is_not_done(
+    monkeypatch: pytest.MonkeyPatch, db: Any, pipeline_env
+) -> None:
+    """Every chunk failing raises, so the worker retries instead of marking done (#992)."""
+    from brain.extract import relations
+
+    source_id = _flat(monkeypatch, db, PDF_FIXTURE, "pdf", "pdf.json")
+
+    def _boom(*_a: Any, **_k: Any) -> dict[str, Any]:
+        raise RelationsError("frontier relations: upstream 500")
+
+    monkeypatch.setattr(relations, "_post_chat", _boom)
+    with pytest.raises(RelationsError, match="relations chunks failed"):
+        handle_relations({"payload": {"source_id": source_id}})
+    state = db.execute(
+        "SELECT read_state FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone()[0]
+    assert state not in ("read", "partial")
+
+
+def test_billing_error_retries_job_without_failing_chunks(
+    monkeypatch: pytest.MonkeyPatch, db: Any, pipeline_env
+) -> None:
+    """A credit or key-limit refusal retries the job and marks no chunk failed (#992)."""
+    import httpx
+
+    from brain.extract import relations
+
+    source_id = _flat(monkeypatch, db, PDF_FIXTURE, "pdf", "pdf.json")
+    request = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    response = httpx.Response(
+        402, request=request, json={"error": {"message": "Insufficient credits"}}
+    )
+
+    def _broke(*_a: Any, **_k: Any) -> dict[str, Any]:
+        raise httpx.HTTPStatusError("402", request=request, response=response)
+
+    monkeypatch.setattr(relations, "_post_chat", _broke)
+    with pytest.raises(RelationsError, match="credit or key-limit"):
+        handle_relations({"payload": {"source_id": source_id}})
+    failed_rows = db.execute(
+        "SELECT count(*) FROM cmap.extraction e JOIN cmap.chunk c ON c.id = e.chunk_id "
+        "WHERE c.source_id = %s AND e.error IS NOT NULL",
+        (source_id,),
+    ).fetchone()[0]
+    assert failed_rows == 0
+
+
+def test_is_billing_error_markers() -> None:
+    """402, OpenAI insufficient_quota and OpenRouter key limits count as billing."""
+    import httpx
+
+    from brain.extract.relations import _is_billing_error
+
+    request = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+    quota = httpx.Response(
+        429, request=request, json={"error": {"code": "insufficient_quota"}}
+    )
+    assert _is_billing_error(
+        httpx.HTTPStatusError("429", request=request, response=quota)
+    )
+    assert _is_billing_error(RelationsError("403 Key limit exceeded (daily limit)"))
+    assert not _is_billing_error(RelationsError("upstream 500"))
+    rate = httpx.Response(429, request=request, json={"error": {"code": "rate_limit"}})
+    assert not _is_billing_error(
+        httpx.HTTPStatusError("429", request=request, response=rate)
+    )

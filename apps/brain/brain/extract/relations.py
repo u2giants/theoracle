@@ -145,6 +145,39 @@ class FrontierCapReached(RelationsError):
     """Raised when ``BRAIN_MAX_FRONTIER_CALLS_PER_JOB`` is used up."""
 
 
+_BILLING_MARKERS = (
+    "insufficient_quota",
+    "insufficient credits",
+    "requires more credits",
+    "key limit exceeded",
+    "billing",
+)
+
+
+def _is_billing_error(exc: BaseException) -> bool:
+    """True when a provider refused for credit or key-limit reasons (#992).
+
+    Such a failure is not the chunk's fault: the job must be retried later,
+    never finished ``done`` with the chunk marked as failed.
+    """
+    seen: BaseException | None = exc
+    while seen is not None:
+        response = getattr(seen, "response", None)
+        status = getattr(response, "status_code", None)
+        if status == 402:
+            return True
+        text = str(seen)
+        if response is not None:
+            try:
+                text += " " + response.text
+            except Exception:  # noqa: BLE001 - best effort
+                pass
+        if any(marker in text.lower() for marker in _BILLING_MARKERS):
+            return True
+        seen = seen.__cause__ or seen.__context__
+    return False
+
+
 @dataclass
 class KnownMention:
     """One mention handed to the model under a short key."""
@@ -1800,6 +1833,7 @@ def handle_relations(job: dict[str, Any]) -> None:
     failed = 0
     relation_count = 0
     any_sibling_succeeded = False
+    billing_error: Exception | None = None
 
     sync_pending = pending
     if (
@@ -1941,6 +1975,10 @@ def handle_relations(job: dict[str, Any]) -> None:
                     cap_error = exc
                     continue
                 except Exception as exc:
+                    if _is_billing_error(exc):
+                        # Out of credit: retry the whole job later (#992).
+                        billing_error = exc
+                        continue
                     # Keep every finished chunk; note this one and carry on, so a
                     # single bad call never stops the chain (repair plan A2).
                     failed += 1
@@ -1965,6 +2003,13 @@ def handle_relations(job: dict[str, Any]) -> None:
     )
     if cap_error is not None:
         raise cap_error
+    if billing_error is not None:
+        raise RelationsError(
+            f"provider credit or key-limit error; job will retry: {billing_error}"
+        ) from billing_error
+    if failed and not written:
+        # Every chunk failed: never finish done with nothing written (#992).
+        raise RelationsError(f"all {failed} relations chunks failed; job will retry")
     state = finish_source(source_id)
     logger.info(
         "relations source=%s finished as %s (failed chunks=%d)",
