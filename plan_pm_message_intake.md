@@ -17,6 +17,8 @@ Cost analysis this plan is built on: [docs/company-map/scaledown-report-2026-11-
 
 ---
 
+For workspace-wide ClickUp Docs, attachments, typed fields and remaining historical gaps, read the [ClickUp content recovery plan](plan_clickup_content_recovery.md) STATUS first.
+
 ## STATUS — read this first
 
 Fresh session starts at: **the first row marked ⬜ open, in order.** Update this table in the PR that lands a step. A row is `✅ done` only when its evidence cell names an artifact a reader can open (test path, CI run id, commit SHA, or the exact command).
