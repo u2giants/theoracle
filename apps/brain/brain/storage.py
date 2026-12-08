@@ -20,6 +20,10 @@ class StorageError(RuntimeError):
     """Raised when the storage service refuses an operation."""
 
 
+class StoragePayloadTooLargeError(StorageError):
+    """Raised when an uploaded object exceeds storage size limits (HTTP 413)."""
+
+
 class StorageClient(Protocol):
     """The storage operations source intake needs."""
 
@@ -58,9 +62,18 @@ class SupabaseStorage:
             headers={"Content-Type": content_type, "x-upsert": "true"},
         )
         if response.status_code not in (200, 201):
-            raise StorageError(
+            body_preview = response.text[:200]
+            low = body_preview.lower()
+            err_cls = (
+                StoragePayloadTooLargeError
+                if response.status_code == 413
+                or "maximum allowed size" in low
+                or "payload too large" in low
+                else StorageError
+            )
+            raise err_cls(
                 f"storage upload failed for {key}: "
-                f"{response.status_code} {response.text[:200]}"
+                f"{response.status_code} {body_preview}"
             )
 
     def download(self, key: str) -> bytes:
