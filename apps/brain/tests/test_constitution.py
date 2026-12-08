@@ -382,7 +382,7 @@ def test_lens_trace_on_early_paths(
     monkeypatch: pytest.MonkeyPatch, mode: str, subject: str | None
 ) -> None:
     monkeypatch.setattr(answer_mod, "scenario_subject", lambda _: subject)
-    monkeypatch.setattr(answer_mod, "trace_impact", lambda *_: ("impact", [], None))
+    monkeypatch.setattr(answer_mod, "trace_impact", lambda *_, **__: ("impact", [], None))
     monkeypatch.setattr(answer_mod, "_route_functions", lambda *_: [])
     monkeypatch.setattr(answer_mod, "load_functions", lambda _: [])
     monkeypatch.setattr(answer_mod, "get_pool", MagicMock())

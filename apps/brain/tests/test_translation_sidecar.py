@@ -35,8 +35,22 @@ def test_map_payload_includes_translations(
         "VALUES ('Process', '采购审批流程', 'The purchasing approval process.') "
         "RETURNING id"
     ).fetchone()
-    db.commit()
     entity_id = str(row[0])
+    # The entity page hides an entity with no visible source behind it (#1089).
+    chunk = db.execute(
+        "WITH s AS (INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, "
+        "read_state) VALUES ('text', 'sidecar', 'cmap/test/sidecar', 'sha-sidecar', 10, "
+        "'read') RETURNING id) INSERT INTO cmap.chunk (source_id, ordinal, locator, text, "
+        "token_count) SELECT id, 0, '{}'::jsonb, 'purchasing approval', 3 FROM s "
+        "RETURNING id"
+    ).fetchone()
+    db.execute(
+        "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, "
+        "quote, entity_id) VALUES (%s, 'Process', '采购审批流程', '采购审批流程', "
+        "'purchasing approval', %s)",
+        (chunk[0], entity_id),
+    )
+    db.commit()
     upsert_translation(
         "entity", entity_id, "description", "zh-CN", "采购审批流程是内部审批流程。"
     )
