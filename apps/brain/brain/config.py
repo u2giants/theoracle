@@ -46,6 +46,10 @@ class Settings(BaseSettings):
     # BRAIN_GLM_API_KEY overrides GLM_API_KEY.
     glm_api_key: str | None = None
     brain_glm_api_key: str | None = None
+    # Owner ruling 2026-12-08 (#768): GLM calls skip the subscription (6 at a
+    # time, ~52 s each) and go to OpenRouter's cheapest provider. True
+    # restores subscription-first routing.
+    brain_glm_subscription_enabled: bool = True
     # SubQ (subq.ai) direct key: subq/* models go here. BRAIN_SUBQ_API_KEY
     # overrides SUBQ_API_KEY. Owner chose SubQ Savant for the flat stage
     # (2026-12-07 bake-off, evals/bakeoffs/subq-2026-12.md).
@@ -229,7 +233,13 @@ def anthropic_api_key(settings: Settings) -> str | None:
 
 
 def glm_api_key(settings: Settings) -> str | None:
-    """GLM subscription key: BRAIN_GLM_API_KEY, else GLM_API_KEY."""
+    """GLM subscription key: BRAIN_GLM_API_KEY, else GLM_API_KEY.
+
+    None while ``BRAIN_GLM_SUBSCRIPTION_ENABLED`` is false, so GLM calls go
+    straight to OpenRouter (#768).
+    """
+    if not settings.brain_glm_subscription_enabled:
+        return None
     return settings.brain_glm_api_key or settings.glm_api_key
 
 
