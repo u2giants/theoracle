@@ -187,6 +187,9 @@ PRIORITY_KINDS: tuple[str, ...] = (
     # New mail and chats become sources (bounded runs) ahead of a read backlog
     # that drains at about 36 an hour (#768, 2026-12-08).
     "intake_ingest",
+    # The graph rebuild (about 3 minutes) waited 16 hours behind the read
+    # backlog, so answers missed a day of linking (#768, 2026-12-08).
+    "project",
 )
 
 
