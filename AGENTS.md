@@ -16,6 +16,8 @@ Claude Code uses .claudeignore. Other tools follow **What to ignore** in this fi
 
 ## Consultant overhaul discovery
 
+**SubQ Savant free week — owner rule, expires Sunday 2026-12-13 11:59 PM EST:** use SubQ Savant first for all model work in this repo and log detailed feedback on every shortfall. Read [evals/bakeoffs/subq-free-week.md](evals/bakeoffs/subq-free-week.md) before any model call.
+
 **Current program (2026-10-27):** read [plan_oracle_company_map.md](plan_oracle_company_map.md) STATUS first; older plans were removed in #398.
 
 **Repair and consultant-grade upgrade (2026-11-11):** read [plan_oracle_repair_and_consultant_upgrade.md](plan_oracle_repair_and_consultant_upgrade.md) STATUS first; do not re-derive or re-plan. It owns every defect in [`docs/audit-2026-11-11-oracle-goals.md`](docs/audit-2026-11-11-oracle-goals.md) (answer quality, data domains, dates, relationships, interviews, corrections, consultant features).
