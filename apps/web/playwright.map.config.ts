@@ -41,6 +41,8 @@ export default defineConfig({
         DATABASE_URL: e2eEnv.databaseUrl,
         FALKORDB_URL: e2eEnv.falkordbUrl,
         BRAIN_SHARED_TOKEN: e2eEnv.brainToken,
+        // #768 Step 9.2: the flows page reads process snapshots only when on.
+        BRAIN_PROCESS_MINING_ENABLED: 'true',
       },
     },
     {
