@@ -1,0 +1,6 @@
+# Private employee-message QLoRA trial on Colab L4 with the runtime-provided PyTorch.
+transformers==4.55.4
+trl==0.22.2
+peft==0.17.1
+bitsandbytes==0.49.2
+liger-kernel==0.6.4

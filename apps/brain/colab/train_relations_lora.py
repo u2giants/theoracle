@@ -24,7 +24,7 @@ import sys
 import tarfile
 import tempfile
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +75,7 @@ class LoraHyperparameters:
     max_seq_length: int = 8192
     seed: int = 42
     bf16: bool = True
+    use_liger_kernel: bool = False
 
 
 def is_colab_runtime() -> bool:
@@ -311,6 +312,11 @@ def _default_qlora_fit(
         "report_to": [],
         "push_to_hub": False,
     }
+    if hparams.use_liger_kernel:
+        if not {"prompt", "completion"}.issubset(dataset.column_names):
+            raise LoraTrainingSafetyError("Message training requires prompt/completion examples.")
+        sft_kwargs["use_liger_kernel"] = True
+        sft_kwargs["completion_only_loss"] = True
     sft_sig = inspect.signature(SFTConfig.__init__).parameters
     if "max_length" in sft_sig:
         sft_kwargs["max_length"] = hparams.max_seq_length
@@ -412,6 +418,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hf-model", help="Base Hugging Face repo ID (required unless --host-upload-only).")
     parser.add_argument("--hf-revision", help="Pinned 40-char commit SHA (required unless --host-upload-only).")
     parser.add_argument("--run-id", required=True)
+    parser.add_argument(
+        "--message-training", action="store_true",
+        help="Use the tested 16k employee-message profile with answer-only, memory-efficient loss.",
+    )
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--archive-tar", type=Path, default=None, help="Optional .tar.gz output path for colab download.")
@@ -457,6 +467,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
 
         hp = LoraHyperparameters(num_train_epochs=ns.epochs, seed=ns.seed)
+        if ns.message_training:
+            hp = replace(
+                hp, max_seq_length=16384, per_device_train_batch_size=1,
+                gradient_accumulation_steps=16, use_liger_kernel=True,
+            )
         manifest = run_lora_training_pipeline(
             sft_path=ns.sft_input,
             output_dir=ns.output_dir,

@@ -259,3 +259,22 @@ def test_lora_trainer_enforces_l1_l7_l8_archive_and_host_only_upload(
             service_role_key="service-role-test",
             transport=httpx.MockTransport(handler),
         )
+
+
+def test_message_training_profile_records_reproducible_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = {}
+
+    def capture(**kwargs):
+        captured.update(kwargs)
+        return {"run_id": kwargs["run_id"], "model_tag": "test"}
+
+    monkeypatch.setattr("colab.train_relations_lora.run_lora_training_pipeline", capture)
+    args = ["--run-id", "test", "--output-dir", "adapter", "--sft-input", "data",
+            "--hf-model", "test/model", "--hf-revision", "a" * 40]
+    assert main(args + ["--message-training"]) == 0
+    hp = captured["hparams"]
+    assert (hp.max_seq_length, hp.per_device_train_batch_size, hp.gradient_accumulation_steps) == (16384, 1, 16)
+    assert hp.use_liger_kernel
+    assert main(args) == 0
+    assert captured["hparams"].max_seq_length == 8192
+    assert not captured["hparams"].use_liger_kernel
