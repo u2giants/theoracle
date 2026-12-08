@@ -1,7 +1,7 @@
 ---
 summary: "Phase 9 evidence for order history ingestion, process conformance, and the flows view."
 kind: proof
-status: open
+status: current
 read-when: checking Phase 9 process reality and conformance verification
 ---
 
@@ -73,4 +73,27 @@ Production numbers: section 6.
 
 ## 6. Production
 
-_Filled in after release._
+Checked 2026-12-07 9:34 PM EST. Counts only.
+
+- Order rows readable: popcre/shared-db#7396 merged 2026-12-02 2:46 PM EST,
+  production apply 3:09 PM EST (version `20261225160300`). `order_history_sync`
+  has run 20 times since; `process_mining` runs after each import.
+- Live gate ([#768 comment](https://github.com/u2giants/theoracle/issues/768#issuecomment-7503618381)): MET.
+
+| Slice | Cases | Complete | Excluded/unknown | Coverage | Qualified |
+|---|---|---|---|---|---|
+| order · Sales & Customer Accounts | 797 | 377 | 420 | full export, 369 days | yes |
+| order_line · Sales & Customer Accounts | 2,011 | 1,681 | 330 | full export | yes |
+
+- Events 5,938 (line entered 2,011; PO sent to factory 1,581; left factory
+  port 1,413; invoiced 923; arrived port 5; arrived warehouse 5).
+- MCP capability #10 through `https://oracle.designflow.app/api/mcp/mcp`
+  (`invoke_tool`): order slice qualified, 377 cases, 71 path variants,
+  4 handoff edges with median and p90 hours, 2 rework loops, 0 rules defined
+  yet so 0 rule outcomes and 0 quotes. Miner `process_mining:v1`.
+- Web production deployment `032feca2`; `/map/flows` redirects to sign-in.
+  A signed-in visual check of real data is still pending: no browser on
+  edge-dev4 is signed in to Oracle. The page reads the same `reality()`
+  function the MCP capability uses.
+- Missing evidence: port-arrival and warehouse-arrival dates are filled on
+  only 5 of 1,413 shipped lines.
