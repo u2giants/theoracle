@@ -17,6 +17,7 @@ warning and fall back cleanly to the synchronous OpenRouter path.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -518,6 +519,113 @@ def _post_flex_response(
     )
 
 
+_RESUMABLE_STATUSES = frozenset(
+    {"validating", "in_progress", "finalizing", "completed"}
+)
+
+
+def _request_hash(model: str, item: BatchItem) -> str:
+    """Hash of the exact request line, so only an identical request is reused."""
+    line = build_responses_batch_jsonl(model, [item])
+    return hashlib.sha256(line).hexdigest()
+
+
+def _remember_batch(batch_id: str, model: str, items: Sequence[BatchItem]) -> None:
+    """Record which batch each request went into (#993); best effort."""
+    try:
+        from brain.db import get_pool  # noqa: PLC0415
+
+        with get_pool().connection() as conn:
+            for item in items:
+                conn.execute(
+                    "INSERT INTO cmap.openai_batch_item (request_hash, batch_id) "
+                    "VALUES (%s, %s) ON CONFLICT (request_hash) DO UPDATE "
+                    "SET batch_id = EXCLUDED.batch_id, created_at = now()",
+                    (_request_hash(model, item), batch_id),
+                )
+            conn.commit()
+    except Exception:  # noqa: BLE001 - memory is an optimisation only
+        logger.warning("could not record OpenAI batch %s for resume", batch_id)
+
+
+def _forget_batch(batch_id: str, model: str, items: Sequence[BatchItem]) -> int:
+    """Drop this call's rows for ``batch_id``; return rows other callers still hold."""
+    try:
+        from brain.db import get_pool  # noqa: PLC0415
+
+        with get_pool().connection() as conn:
+            conn.execute(
+                "DELETE FROM cmap.openai_batch_item "
+                "WHERE batch_id = %s AND request_hash = ANY(%s)",
+                (batch_id, [_request_hash(model, item) for item in items]),
+            )
+            row = conn.execute(
+                "SELECT count(*) FROM cmap.openai_batch_item WHERE batch_id = %s",
+                (batch_id,),
+            ).fetchone()
+            conn.commit()
+        return int(row[0]) if row else 0
+    except Exception:  # noqa: BLE001
+        logger.warning("could not clear OpenAI batch %s resume rows", batch_id)
+        return 0
+
+
+def _live_batches(
+    model: str,
+    items: Sequence[BatchItem],
+    *,
+    api_key: str,
+    base_url: str,
+    timeout: float,
+) -> list[tuple[dict[str, Any], list[BatchItem]]]:
+    """Batches already sent for some of ``items`` that are still usable (#993).
+
+    A restart kills the worker while it waits on a batch; the requeued job
+    then finds its requests here and waits on that batch instead of sending
+    them again.
+    """
+    by_hash = {_request_hash(model, item): item for item in items}
+    try:
+        from brain.db import get_pool  # noqa: PLC0415
+
+        with get_pool().connection() as conn:
+            conn.execute(
+                "DELETE FROM cmap.openai_batch_item "
+                "WHERE created_at < now() - interval '24 hours'"
+            )
+            rows = conn.execute(
+                "SELECT request_hash, batch_id FROM cmap.openai_batch_item "
+                "WHERE request_hash = ANY(%s)",
+                (list(by_hash),),
+            ).fetchall()
+            conn.commit()
+    except Exception:  # noqa: BLE001
+        logger.warning("could not read OpenAI batch resume rows; sending fresh")
+        return []
+    grouped: dict[str, list[BatchItem]] = {}
+    for request_hash, batch_id in rows:
+        grouped.setdefault(str(batch_id), []).append(by_hash[str(request_hash)])
+    live: list[tuple[dict[str, Any], list[BatchItem]]] = []
+    for batch_id, group in grouped.items():
+        try:
+            resp = httpx.get(
+                f"{base_url}/batches/{_validate_remote_id(batch_id, 'batch')}",
+                headers={"Authorization": f"Bearer {api_key}"},
+                timeout=timeout,
+            )
+            data = resp.json() if resp.status_code == 200 else None
+        except (httpx.HTTPError, ValueError, BatchError):
+            data = None
+        if isinstance(data, dict) and data.get("status") in _RESUMABLE_STATUSES:
+            logger.info(
+                "resuming OpenAI batch %s for %d request(s) instead of resending",
+                batch_id,
+                len(group),
+            )
+            live.append((data, group))
+    return live
+
+
 def submit_and_wait_batch(
     model: str,
     items: Sequence[BatchItem],
@@ -536,7 +644,67 @@ def submit_and_wait_batch(
     clock_fn: Callable[[], float] = time.monotonic,
     on_partial: Callable[[dict[str, BatchResult]], None] | None = None,
 ) -> dict[str, BatchResult]:
+    """Run ``items`` as OpenAI batches, reusing any batch already sent for them.
+
+    Requests a previous (restarted) worker already sent are collected from
+    that batch; only the rest go out as a new batch (#993).
+    """
+    kwargs: dict[str, Any] = {
+        "settings": settings,
+        "parse": parse,
+        "base_url": base_url,
+        "poll_deadline_seconds": poll_deadline_seconds,
+        "stall_salvage_seconds": stall_salvage_seconds,
+        "salvage_with_flex": salvage_with_flex,
+        "long_wait": long_wait,
+        "initial_backoff_seconds": initial_backoff_seconds,
+        "max_backoff_seconds": max_backoff_seconds,
+        "timeout": timeout,
+        "sleep_fn": sleep_fn,
+        "clock_fn": clock_fn,
+        "on_partial": on_partial,
+    }
+    if not items:
+        return _submit_and_wait_one(model, items, **kwargs)
+    api_key = openai_batch_key(settings)
+    if not api_key:
+        return _submit_and_wait_one(model, items, **kwargs)
+    results: dict[str, BatchResult] = {}
+    covered: set[str] = set()
+    for batch_data, group in _live_batches(
+        model, items, api_key=api_key, base_url=base_url, timeout=timeout
+    ):
+        results.update(_submit_and_wait_one(model, group, resume=batch_data, **kwargs))
+        covered.update(item.custom_id for item in group)
+    rest = [item for item in items if item.custom_id not in covered]
+    if rest:
+        results.update(_submit_and_wait_one(model, rest, **kwargs))
+    return {item.custom_id: results[item.custom_id] for item in items}
+
+
+def _submit_and_wait_one(
+    model: str,
+    items: Sequence[BatchItem],
+    *,
+    settings: Settings,
+    parse: Callable[[str], dict[str, Any]],
+    base_url: str = OPENAI_BASE_URL,
+    poll_deadline_seconds: float = DEFAULT_POLL_DEADLINE_SECONDS,
+    stall_salvage_seconds: float | None = None,
+    salvage_with_flex: bool = False,
+    long_wait: bool = False,
+    initial_backoff_seconds: float = DEFAULT_INITIAL_BACKOFF_SECONDS,
+    max_backoff_seconds: float = DEFAULT_MAX_BACKOFF_SECONDS,
+    timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
+    on_partial: Callable[[dict[str, BatchResult]], None] | None = None,
+    resume: dict[str, Any] | None = None,
+) -> dict[str, BatchResult]:
     """Upload ``items`` as an OpenAI ``/v1/responses`` batch, poll, and reconcile.
+
+    With ``resume`` (a batch object already sent for these items), skip the
+    upload and wait on that batch instead.
 
     ``on_partial`` receives the batch-completed results of a salvaged batch
     before its flex tail runs, so a caller can save them first (#768).
@@ -556,55 +724,64 @@ def submit_and_wait_batch(
     input_file_id: str | None = None
     output_file_id: str | None = None
     error_file_id: str | None = None
+    batch_id: str | None = None
+    expected_set = set(expected_ids)
     try:
-        upload_resp = httpx.post(
-            f"{base_url}/files",
-            headers=auth_headers,
-            data={"purpose": "batch"},
-            files={
-                "file": (
-                    "oracle-relations-batch.jsonl",
-                    jsonl_bytes,
-                    "application/jsonl",
+        if resume is not None:
+            batch_data = resume
+            batch_id = _validate_remote_id(resume.get("id"), "batch")
+            if resume.get("input_file_id"):
+                input_file_id = _validate_remote_id(resume["input_file_id"], "file")
+        else:
+            upload_resp = httpx.post(
+                f"{base_url}/files",
+                headers=auth_headers,
+                data={"purpose": "batch"},
+                files={
+                    "file": (
+                        "oracle-relations-batch.jsonl",
+                        jsonl_bytes,
+                        "application/jsonl",
+                    )
+                },
+                timeout=timeout,
+            )
+            if upload_resp.status_code not in (200, 201):
+                raise BatchError(
+                    f"OpenAI batch file upload failed: HTTP {upload_resp.status_code}: "
+                    f"{upload_resp.text[:200]}"
                 )
-            },
-            timeout=timeout,
-        )
-        if upload_resp.status_code not in (200, 201):
-            raise BatchError(
-                f"OpenAI batch file upload failed: HTTP {upload_resp.status_code}: "
-                f"{upload_resp.text[:200]}"
+            try:
+                upload_data = upload_resp.json()
+            except ValueError as exc:
+                raise BatchError("OpenAI batch file upload returned non-JSON") from exc
+            input_file_id = _validate_remote_id(
+                upload_data.get("id") if isinstance(upload_data, dict) else None, "file"
             )
-        try:
-            upload_data = upload_resp.json()
-        except ValueError as exc:
-            raise BatchError("OpenAI batch file upload returned non-JSON") from exc
-        input_file_id = _validate_remote_id(
-            upload_data.get("id") if isinstance(upload_data, dict) else None, "file"
-        )
 
-        create_resp = httpx.post(
-            f"{base_url}/batches",
-            headers=auth_headers,
-            json={
-                "input_file_id": input_file_id,
-                "endpoint": OPENAI_RESPONSES_ENDPOINT,
-                "completion_window": "24h",
-            },
-            timeout=timeout,
-        )
-        if create_resp.status_code not in (200, 201, 202):
-            raise BatchError(
-                f"OpenAI batch create failed: HTTP {create_resp.status_code}: "
-                f"{create_resp.text[:200]}"
+            create_resp = httpx.post(
+                f"{base_url}/batches",
+                headers=auth_headers,
+                json={
+                    "input_file_id": input_file_id,
+                    "endpoint": OPENAI_RESPONSES_ENDPOINT,
+                    "completion_window": "24h",
+                },
+                timeout=timeout,
             )
-        try:
-            batch_data = create_resp.json()
-        except ValueError as exc:
-            raise BatchError("OpenAI batch create returned non-JSON") from exc
-        batch_id = _validate_remote_id(
-            batch_data.get("id") if isinstance(batch_data, dict) else None, "batch"
-        )
+            if create_resp.status_code not in (200, 201, 202):
+                raise BatchError(
+                    f"OpenAI batch create failed: HTTP {create_resp.status_code}: "
+                    f"{create_resp.text[:200]}"
+                )
+            try:
+                batch_data = create_resp.json()
+            except ValueError as exc:
+                raise BatchError("OpenAI batch create returned non-JSON") from exc
+            batch_id = _validate_remote_id(
+                batch_data.get("id") if isinstance(batch_data, dict) else None, "batch"
+            )
+            _remember_batch(batch_id, model, items)
 
         started = clock_fn()
         last_progress_at = started
@@ -778,6 +955,11 @@ def submit_and_wait_batch(
                 )
             error_rows = _parse_jsonl_bytes(err_resp.content, "error")
 
+        if resume is not None:
+            # A resumed batch may also hold other callers' requests.
+            output_rows = [r for r in output_rows if r.get("custom_id") in expected_set]
+            error_rows = [r for r in error_rows if r.get("custom_id") in expected_set]
+
         if not salvaged_incomplete:
             return reconcile_batch_results(
                 expected_ids, output_rows, error_rows, parse=parse
@@ -786,7 +968,6 @@ def submit_and_wait_batch(
         # Partial salvage: reconcile all present IDs strictly (still rejecting
         # duplicate or foreign IDs), then run missing IDs on service_tier="flex".
         present_ids: list[str] = []
-        expected_set = set(expected_ids)
         for row in [*output_rows, *error_rows]:
             cid = row.get("custom_id") if isinstance(row, dict) else None
             if not isinstance(cid, str) or cid not in expected_set:
@@ -824,6 +1005,9 @@ def submit_and_wait_batch(
                     partial[res.custom_id] = res
         return {cid: partial[cid] for cid in expected_ids}
     finally:
+        # Keep the files while another caller still waits on this batch.
+        if batch_id is not None and _forget_batch(batch_id, model, items) > 0:
+            input_file_id = output_file_id = error_file_id = None
         for fid in (input_file_id, output_file_id, error_file_id):
             _delete_remote_file(
                 fid, api_key=api_key, base_url=base_url, timeout=timeout

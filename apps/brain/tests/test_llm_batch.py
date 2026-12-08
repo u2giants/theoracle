@@ -813,3 +813,143 @@ def test_message_relations_use_long_wait_without_flex_fallback() -> None:
         "long_wait": True,
         "salvage_with_flex": False,
     }
+
+
+def test_restart_resumes_sent_batch_instead_of_resending(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """A requeued job waits on the batch a killed worker already sent (#993).
+
+    Only requests not already in a live batch go out as a new batch; a resumed
+    batch's other callers' rows (and its files) are kept for them.
+    """
+    model = "openai/gpt-6-luna"
+    old_item = BatchItem(custom_id="c-old", prompt="Return JSON. old")
+    new_item = BatchItem(custom_id="c-new", prompt="Return JSON. new")
+    other = BatchItem(custom_id="c-other", prompt="Return JSON. other")
+    # The killed worker had sent c-old together with another job's request.
+    llm_batch._remember_batch("batch_old", model, [old_item, other])
+
+    payload = {"relations": [], "new_mentions": []}
+    old_out = (
+        json.dumps(_responses_line("c-old", payload))
+        + "\n"
+        + json.dumps(_responses_line("c-other", payload))
+        + "\n"
+    ).encode("utf-8")
+    new_out = (json.dumps(_responses_line("c-new", payload)) + "\n").encode("utf-8")
+    created: list[list[str]] = []
+    deleted: list[str] = []
+
+    def fake_post(url: str, **kw: Any) -> _FakeHttpResp:
+        if url.endswith("/files"):
+            lines = kw["files"]["file"][1].decode("utf-8").splitlines()
+            created.append([json.loads(line)["custom_id"] for line in lines])
+            return _FakeHttpResp({"id": "file_in_new"}, 200)
+        if url.endswith("/batches"):
+            return _FakeHttpResp({"id": "batch_new", "status": "validating"}, 200)
+        raise AssertionError(f"unexpected POST {url}")
+
+    def fake_get(url: str, **kw: Any) -> _FakeHttpResp:
+        del kw
+        if url.endswith("/batches/batch_old"):
+            return _FakeHttpResp(
+                {
+                    "id": "batch_old",
+                    "status": "completed",
+                    "input_file_id": "file_in_old",
+                    "output_file_id": "file_out_old",
+                },
+                200,
+            )
+        if url.endswith("/batches/batch_new"):
+            return _FakeHttpResp(
+                {
+                    "id": "batch_new",
+                    "status": "completed",
+                    "output_file_id": "file_out_new",
+                },
+                200,
+            )
+        if url.endswith("/files/file_out_old/content"):
+            return _FakeHttpResp(old_out, 200)
+        if url.endswith("/files/file_out_new/content"):
+            return _FakeHttpResp(new_out, 200)
+        raise AssertionError(f"unexpected GET {url}")
+
+    def fake_delete(url: str, **kw: Any) -> _FakeHttpResp:
+        del kw
+        deleted.append(url.rsplit("/", 1)[-1])
+        return _FakeHttpResp({"deleted": True}, 200)
+
+    monkeypatch.setattr(llm_batch.httpx, "post", fake_post)
+    monkeypatch.setattr(llm_batch.httpx, "get", fake_get)
+    monkeypatch.setattr(llm_batch.httpx, "delete", fake_delete)
+
+    res = submit_and_wait_batch(
+        model,
+        [old_item, new_item],
+        settings=Settings(openai_api_key="sk-test"),
+        parse=rel_mod.parse_relations_json,
+        sleep_fn=lambda _s: None,
+    )
+    assert list(res) == ["c-old", "c-new"]
+    assert res["c-old"].status == "ok"
+    assert res["c-new"].status == "ok"
+    assert created == [["c-new"]]  # c-old was not sent again
+    # The other job still waits on batch_old: its row and files stay.
+    left = db.execute(
+        "SELECT batch_id, count(*) FROM cmap.openai_batch_item GROUP BY 1"
+    ).fetchall()
+    assert left == [("batch_old", 1)]
+    assert "file_out_old" not in deleted
+    assert {"file_in_new", "file_out_new"} <= set(deleted)
+
+
+def test_dead_remembered_batch_is_resent(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """A remembered batch that failed or was cancelled is not reused (#993)."""
+    model = "openai/gpt-6-luna"
+    item = BatchItem(custom_id="c-1", prompt="Return JSON.")
+    llm_batch._remember_batch("batch_dead", model, [item])
+    out = (
+        json.dumps(_responses_line("c-1", {"relations": [], "new_mentions": []})) + "\n"
+    ).encode("utf-8")
+    posts: list[str] = []
+
+    def fake_post(url: str, **kw: Any) -> _FakeHttpResp:
+        del kw
+        posts.append(url)
+        if url.endswith("/files"):
+            return _FakeHttpResp({"id": "file_in_1"}, 200)
+        return _FakeHttpResp({"id": "batch_fresh", "status": "validating"}, 200)
+
+    def fake_get(url: str, **kw: Any) -> _FakeHttpResp:
+        del kw
+        if url.endswith("/batches/batch_dead"):
+            return _FakeHttpResp({"id": "batch_dead", "status": "cancelled"}, 200)
+        if url.endswith("/batches/batch_fresh"):
+            return _FakeHttpResp(
+                {"id": "batch_fresh", "status": "completed", "output_file_id": "f_o"},
+                200,
+            )
+        if url.endswith("/files/f_o/content"):
+            return _FakeHttpResp(out, 200)
+        raise AssertionError(f"unexpected GET {url}")
+
+    monkeypatch.setattr(llm_batch.httpx, "post", fake_post)
+    monkeypatch.setattr(llm_batch.httpx, "get", fake_get)
+    monkeypatch.setattr(
+        llm_batch.httpx, "delete", lambda *_a, **_k: _FakeHttpResp({}, 200)
+    )
+    res = submit_and_wait_batch(
+        model,
+        [item],
+        settings=Settings(openai_api_key="sk-test"),
+        parse=rel_mod.parse_relations_json,
+        sleep_fn=lambda _s: None,
+    )
+    assert res["c-1"].status == "ok"
+    assert len(posts) == 2
+    assert db.execute("SELECT count(*) FROM cmap.openai_batch_item").fetchone()[0] == 0
