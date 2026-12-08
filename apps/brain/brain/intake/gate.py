@@ -22,6 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import psycopg
 from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings, intake_spend_cap
@@ -508,6 +509,9 @@ def gate_pending_threads(
         recheck_prompt=recheck_prompt,
         prompt_hash=prompt_hash,
     )
+    # End the read transaction before the model calls: a batch can wait a long
+    # time, and an open transaction must not sit idle across it (#768).
+    conn.commit()
     stats: dict[str, int] = {
         "judged": 0,
         "kept": 0,
@@ -636,27 +640,49 @@ def gate_pending_threads(
             "sender_mix": header["sender_mix"],
             "portal_template_domain": header["portal_template_domain"],
         }
-        conn.execute(
-            "UPDATE cmap.intake_thread SET verdict = %s, tier = %s, "
-            "gate_scores = %s, gate_prompt_hash = %s, gate_reason = %s, "
-            "gate_model = %s, updated_at = now() "
-            "WHERE origin = %s AND thread_key = %s",
-            (
-                verdict,
-                tier,
-                Json(scores_payload),
-                prompt_hash,
-                parsed["reason"],
-                effective_model,
-                cand["origin"],
-                cand["thread_key"],
-            ),
-        )
+        try:
+            _save_verdict(conn, cand, verdict, tier, scores_payload, prompt_hash, parsed, effective_model)
+        except psycopg.Error as exc:
+            # One row stuck behind a collector's lock must not throw away every
+            # other paid verdict (#768: 4 runs lost ~9k verdicts this way).
+            conn.rollback()
+            stats["errors"] += 1
+            logger.warning("intake_gate verdict save failed: %s", type(exc).__name__)
+            continue
         stats["judged"] += 1
         stats[verdict] += 1
         stats[tier] = stats.get(tier, 0) + 1
-    conn.commit()
     return stats
+
+
+def _save_verdict(
+    conn: Any,
+    cand: dict[str, Any],
+    verdict: str,
+    tier: str,
+    scores_payload: dict[str, Any],
+    prompt_hash: str,
+    parsed: dict[str, Any],
+    effective_model: str,
+) -> None:
+    """Write one thread's verdict and commit it on its own."""
+    conn.execute(
+        "UPDATE cmap.intake_thread SET verdict = %s, tier = %s, "
+        "gate_scores = %s, gate_prompt_hash = %s, gate_reason = %s, "
+        "gate_model = %s, updated_at = now() "
+        "WHERE origin = %s AND thread_key = %s",
+        (
+            verdict,
+            tier,
+            Json(scores_payload),
+            prompt_hash,
+            parsed["reason"],
+            effective_model,
+            cand["origin"],
+            cand["thread_key"],
+        ),
+    )
+    conn.commit()
 
 
 def thread_verdict(
