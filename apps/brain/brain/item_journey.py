@@ -74,13 +74,13 @@ _HANDOVER_QUESTION = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
-# Known source gaps (checked 2026-12-02); named so answers never paper over them.
+# Known source gaps (checked 2026-12-07); named so answers never paper over them.
 SOURCE_GAPS: tuple[str, ...] = (
     "Handoffs between stages follow the usual order of work; no single source "
     "describes the whole chain end to end.",
-    "ERP sales orders, production orders, milestones and shipments return 0 rows "
-    "to Oracle (read rules not live), so the order, production and shipment "
-    "stages have no transaction records, only descriptions.",
+    "ERP order records cover only about the last year, and almost none record "
+    "port arrival, warehouse arrival or delivery; no production order names "
+    "the factory.",
 )
 
 MAX_FLOWS_PER_STAGE = 5
