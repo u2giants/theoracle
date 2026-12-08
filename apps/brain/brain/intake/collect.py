@@ -74,6 +74,16 @@ def backoff_seconds(failures: int) -> int:
     return int(min(MAX_BACKOFF_SECONDS, BASE_BACKOFF_SECONDS * 2 ** max(failures, 0)))
 
 
+def no_account(exc: BaseException) -> bool:
+    """The person has no mailbox or Teams user (Graph 404).
+
+    That is a fact about one person, not an outage: it must neither back off
+    the whole origin for everyone else nor keep their backfill re-queuing.
+    (A person who left ClickUp is skipped inside ``clickup.collect``, #1009.)
+    """
+    return isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404
+
+
 def classify_error(exc: BaseException) -> tuple[str, str]:
     """(status, short error) for one partition failure; never echoes URLs or addresses."""
     if isinstance(exc, httpx.HTTPStatusError):
@@ -332,6 +342,7 @@ def run_collect(
         "mode": mode,
         "partitions_ok": 0,
         "partitions_failed": 0,
+        "partitions_no_account": 0,
         "awaiting_backfill": 0,
         "skipped_origins": {},
         "threads_written": 0,
@@ -355,6 +366,7 @@ def run_collect(
                 continue
             ok = 0
             failed = 0
+            no_acct = 0
             full_pass = True
             seen: set[str] = set()
             for person in people:
@@ -374,6 +386,14 @@ def run_collect(
                     conn.commit()
                 except Exception as exc:  # noqa: BLE001 - one partition never stops others
                     conn.rollback()
+                    if no_account(exc):
+                        # Nothing to collect for this person; advance so their
+                        # backfill completes and the origin stays healthy.
+                        logger.info("intake_collect %s partition: no account", origin)
+                        report["partitions_no_account"] += 1
+                        _advance_partition(conn, origin, person.employee_id, now)
+                        no_acct += 1
+                        continue
                     status, error = classify_error(exc)
                     logger.warning(
                         "intake_collect %s partition failed: %s", origin, error
@@ -396,7 +416,7 @@ def run_collect(
             report["partitions_failed"] += failed
             if failed:
                 backfill_complete = False
-            elif ok:
+            elif ok or no_acct:
                 _record_success(conn, origin)
                 if origin == "clickup" and mode == "delta" and full_pass:
                     _clickup_tombstones(conn, seen, report)
