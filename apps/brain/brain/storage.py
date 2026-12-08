@@ -55,7 +55,7 @@ class SupabaseStorage:
         response = self._client.post(
             f"/storage/v1/object/{self._bucket}/{key}",
             content=data,
-            headers={"Content-Type": content_type},
+            headers={"Content-Type": content_type, "x-upsert": "true"},
         )
         if response.status_code not in (200, 201):
             raise StorageError(

@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 import httpx
 from psycopg.types.json import Jsonb
 
+from brain import storage as storage_mod
 from brain.db import INTAKE_LANE, current_lane, insert_job
 from brain.graph_ms import get_retry
 from brain.intake.clickup_inventory import (
@@ -35,7 +36,6 @@ from brain.intake.retract import (
     retract_or_delete_source_data,
 )
 from brain.intake.sizing import CLICKUP
-from brain.storage import get_storage
 from brain.visibility import normalize_visibility, upsert_provider_source
 
 logger = logging.getLogger(__name__)
@@ -643,7 +643,7 @@ def sync_workspace_docs(
     """
     acl = resolve_workspace_acl(client, conn, workspace_id)
     docs, list_meta = list_workspace_docs(client, workspace_id)
-    storage = get_storage()
+    storage = storage_mod.get_storage()
     lane = current_lane.get() or INTAKE_LANE
 
     stats: dict[str, int] = {
@@ -822,7 +822,16 @@ def sync_workspace_docs(
             storage_path = (
                 f"clickup/docs/{workspace_id}/{doc_id}/{page.page_id}/{sha}.md"
             )
-            storage.upload(storage_path, md_bytes, "text/markdown; charset=utf-8")
+            existing_src = conn.execute(
+                "SELECT 1 FROM cmap.source "
+                "WHERE origin = 'clickup' AND provider_workspace_id = %s "
+                "AND provider_item_type = 'doc_page' AND provider_item_id = %s "
+                "AND sha256 = %s AND storage_path = %s AND retracted_at IS NULL "
+                "LIMIT 1",
+                (workspace_id, pkey, sha, storage_path),
+            ).fetchone()
+            if existing_src is None:
+                storage.upload(storage_path, md_bytes, "text/markdown; charset=utf-8")
 
             eff_date = _ms_to_date(page.date_edited or page.date_updated)
             outcome, source_id = upsert_provider_source(

@@ -544,6 +544,8 @@ def run_clickup_content(
     include_replies: bool = True,
     max_tasks: int | None = None,
     max_attachments: int | None = None,
+    task_ids: list[str] | None = None,
+    fetch_task_detail: bool = True,
     enqueue_reads: bool = True,
     client: httpx.Client | None = None,
     download_client: httpx.Client | None = None,
@@ -628,23 +630,36 @@ def run_clickup_content(
                     conn.commit()
 
                 if include_files:
-                    sql = (
-                        "SELECT thread_key, raw FROM cmap.intake_item "
-                        "WHERE origin = 'clickup' AND external_id LIKE 'task:%%:header' "
-                        "AND retracted_at IS NULL "
-                        + ("AND thread_key > %s " if files_cursor else "")
-                        + "ORDER BY thread_key"
-                        + (" LIMIT %s" if max_tasks else "")
-                    )
-                    params: list[Any] = []
-                    if files_cursor:
-                        params.append(files_cursor)
+                    target_task_ids = [
+                        str(t).strip() for t in (task_ids or []) if str(t).strip()
+                    ]
+                    if target_task_ids:
+                        sql = (
+                            "SELECT thread_key, raw FROM cmap.intake_item "
+                            "WHERE origin = 'clickup' AND external_id LIKE 'task:%%:header' "
+                            "AND retracted_at IS NULL AND thread_key = ANY(%s) "
+                            "ORDER BY thread_key"
+                            + (" LIMIT %s" if max_tasks else "")
+                        )
+                        params: list[Any] = [target_task_ids]
+                    else:
+                        sql = (
+                            "SELECT thread_key, raw FROM cmap.intake_item "
+                            "WHERE origin = 'clickup' AND external_id LIKE 'task:%%:header' "
+                            "AND retracted_at IS NULL "
+                            + ("AND thread_key > %s " if files_cursor else "")
+                            + "ORDER BY thread_key"
+                            + (" LIMIT %s" if max_tasks else "")
+                        )
+                        params = []
+                        if files_cursor:
+                            params.append(files_cursor)
                     if max_tasks:
                         params.append(max_tasks)
                     task_rows = conn.execute(sql, tuple(params)).fetchall()
 
                     seen_doc_media = False
-                    if not files_cursor and media_links:
+                    if not target_task_ids and not files_cursor and media_links:
                         for cand in clickup_files.candidates_from_doc_media(wid, media_links):
                             if max_attachments is not None and report["files_processed"] >= max_attachments:
                                 break
@@ -683,6 +698,10 @@ def run_clickup_content(
                             acl=acl,
                             include_comments=include_comments,
                             include_replies=include_replies,
+                            fetch_task_detail=(
+                                fetch_task_detail
+                                and not bool(task_obj.get("attachments"))
+                            ),
                         )
                         for cand in cands:
                             if max_attachments is not None and report["files_processed"] >= max_attachments:
@@ -707,16 +726,17 @@ def run_clickup_content(
                                 report["files_quarantined"] += 1
                             else:
                                 report["files_skipped"] += 1
-                        conn.execute(
-                            "UPDATE cmap.connector_state SET cursor = cursor || "
-                            "jsonb_build_object('clickup_content_files_cursor', %s::text), "
-                            "updated_at = now() WHERE origin = 'clickup'",
-                            (str(tkey),),
-                        )
-                        conn.commit()
+                        if not target_task_ids:
+                            conn.execute(
+                                "UPDATE cmap.connector_state SET cursor = cursor || "
+                                "jsonb_build_object('clickup_content_files_cursor', %s::text), "
+                                "updated_at = now() WHERE origin = 'clickup'",
+                                (str(tkey),),
+                            )
+                            conn.commit()
 
                     # Sweep completed cleanly: clear in-progress file cursor so next run checks new items.
-                    if max_tasks is None and max_attachments is None:
+                    if not target_task_ids and max_tasks is None and max_attachments is None:
                         conn.execute(
                             "UPDATE cmap.connector_state SET cursor = cursor - 'clickup_content_files_cursor', "
                             "updated_at = now() WHERE origin = 'clickup'"
@@ -756,6 +776,17 @@ def run_clickup_content(
                         "updated_at = now() WHERE origin = 'clickup'"
                     )
                     conn.commit()
+                    if (
+                        report["fields_refreshed"] > 0
+                        and settings.brain_intake_enabled
+                        and settings.brain_intake_max_usd
+                    ):
+                        conn.execute(
+                            "INSERT INTO cmap.job (kind, payload) SELECT 'intake_ingest', '{}'::jsonb "
+                            "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'intake_ingest' "
+                            "AND state = 'queued' AND payload = '{}'::jsonb)"
+                        )
+                        conn.commit()
 
                 _record_success(conn, "clickup")
             except Exception as exc:  # noqa: BLE001 - preserve committed progress and cursor
@@ -793,6 +824,7 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
             "include_fields_refresh",
             "max_tasks",
             "max_attachments",
+            "task_ids",
         ):
             if k in payload:
                 kw[k] = payload[k]
