@@ -318,6 +318,8 @@ def name_part_matches(surface: str, normalized: str, canonical: str) -> bool:
 # releases the entity-write lock and queues the next batch (#768: a
 # 1.1M-mention backlog held the lock for hours and never finished).
 RESOLVE_BATCH_MENTIONS = 5000
+# Consecutive timed-out lookups before a batch gives up (database is down).
+RESOLVE_MAX_SLOW_IN_A_ROW = 10
 
 
 # Whole-corpus batches walk one origin group at a time, documents first, so
@@ -933,8 +935,21 @@ def _resolve_loop(
     try:
         mentions = _load_unresolved(conn, source_id, limit)
         loaded = len(mentions)
+        slow_in_a_row = 0
         for mention in mentions:
-            rule, entity_id = resolve_mention(conn, mention, frontier, corrections)
+            try:
+                rule, entity_id = resolve_mention(conn, mention, frontier, corrections)
+            except psycopg.errors.QueryCanceled:
+                # On a disk-bound database one candidate lookup can pass the
+                # statement timeout; skip that mention (the next run retries
+                # it) instead of failing the whole batch (2026-12-08).
+                conn.rollback()
+                stats["skipped_slow"] = stats.get("skipped_slow", 0) + 1
+                slow_in_a_row += 1
+                if slow_in_a_row >= RESOLVE_MAX_SLOW_IN_A_ROW:
+                    raise
+                continue
+            slow_in_a_row = 0
             _assign(conn, mention, entity_id, touched)
             conn.commit()
             stats[rule] = stats.get(rule, 0) + 1
