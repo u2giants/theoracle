@@ -214,6 +214,36 @@ def test_ambiguous_first_name_not_misassigned(db: Any) -> None:
         _cleanup(db, emps)
 
 
+def test_exact_staff_identity_lifts_role_despite_duplicate_names(db: Any) -> None:
+    """A Person tied to one staff record by identity alias gets that role,
+    even when another Person shares the name and the record is disabled."""
+    from brain.intake.clickup_projection import EMPLOYEE_ALIAS_SOURCE, _employee_alias
+
+    emp = _employee(db, "Riley Former", "Audit Reviewer")
+    try:
+        db.execute(
+            "UPDATE public.employees SET disabled_at = now() WHERE id = %s", (emp,)
+        )
+        tied = _person(db, "Riley Former")
+        _person(db, "Riley Former")
+        db.execute(
+            "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, source) "
+            "VALUES (%s, 'Person', %s, %s)",
+            (tied, _employee_alias(emp), EMPLOYEE_ALIAS_SOURCE),
+        )
+        db.commit()
+        lift_person_roles(db)
+        db.commit()
+        mapped = dict(
+            db.execute(
+                "SELECT person_entity_id::text, role_entity_id::text FROM cmap.person_role_map"
+            ).fetchall()
+        )
+        assert mapped.get(tied) == _role_id(db, "Audit Reviewer")
+    finally:
+        _cleanup(db, [emp])
+
+
 def test_role_change_records_previous_role(db: Any) -> None:
     """A re-lift that changes the role keeps the old one; admin rows are never overwritten."""
     emp = _employee(db, "Quinn Sample", "Coordinator")

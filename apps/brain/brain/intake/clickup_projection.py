@@ -302,7 +302,10 @@ def _actor(
     if match is None:
         return None, None
     person, role, effective_at = match
-    return person, role if effective_at and event["at"] >= effective_at else None
+    # The person's known role stands for all their work unless the role
+    # changed later; then earlier steps keep no role (owner, 2026-12-07:
+    # learn the process by role, keep the name for drill-down).
+    return person, role if effective_at is None or event["at"] >= effective_at else None
 
 
 def _verified_viewer_events(events: list[dict], header: dict) -> set[str]:
@@ -723,7 +726,7 @@ def _load_identities(
     people = dict(
         (label, (person, role, effective))
         for label, person, role, effective in conn.execute(
-            "SELECT a.normalized_name, e.id::text, r.role_entity_id::text, r.updated_at "
+            "SELECT a.normalized_name, e.id::text, r.role_entity_id::text, r.role_changed_at "
             "FROM cmap.entity_alias a JOIN cmap.entity e ON e.id = a.entity_id "
             "LEFT JOIN cmap.person_role_map r ON r.person_entity_id = e.id "
             "AND r.origin IN ('directory', 'admin') "
