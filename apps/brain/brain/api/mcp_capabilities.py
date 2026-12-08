@@ -607,6 +607,48 @@ def get_process_reality_and_conformance(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def trace_item_journey(args: dict[str, Any]) -> dict[str, Any]:
+    """One item's idea-to-shipment journey: cited handoffs and missing evidence."""
+    from brain.item_trace import build_item_trace  # noqa: PLC0415
+
+    number = _text(args, "item_number", limit=41)
+    with get_pool().connection() as conn:
+        try:
+            trace = build_item_trace(number, conn)
+        except ValueError as exc:
+            raise CapabilityError(str(exc)) from exc
+        cv = constitution_version(conn)
+        refs: list[tuple[str, Any, str]] = []
+        handoffs = []
+        for h in trace["handoffs"][:MAX_LIMIT]:
+            cite = h["citation"]
+            refs.append((cite["source_id"], cite["quote"], "observed"))
+            handoffs.append(
+                {
+                    "from_stage": h["from_stage"],
+                    "to_stage": h["to_stage"],
+                    "at": h["at"],
+                    "activity": untrusted(h["activity"]),
+                    "who": untrusted(h["who"]) if h["who"] else None,
+                    "source_id": cite["source_id"],
+                    "event_id": cite["event_id"],
+                    "quote": untrusted(cite["quote"]),
+                }
+            )
+        prov = provenance(conn, refs, cv, cap=MAX_LIMIT)
+    return {
+        "item_number": trace["item_number"],
+        "end_to_end": trace["end_to_end"],
+        "stages_reached": trace["stages_reached"],
+        "handoffs": handoffs,
+        "steps_total": trace["steps_total"],
+        "records": trace["records"],
+        "missing_evidence": trace["missing_evidence"],
+        "constitution_version": cv,
+        "provenance": prov,
+    }
+
+
 # ---------------------------------------------------------------- registry
 
 _LIMIT = {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT}
@@ -706,4 +748,14 @@ register(Capability(
     get_process_reality_and_conformance,
     keywords=("process", "reality", "actual", "variants", "conformance", "rework",
               "journey", "order"),
+))
+register(Capability(
+    "trace_item_journey",
+    "One item's journey from idea to shipment by item number: each handoff between "
+    "stages (design, licensing approval, sampling, production, shipping, customer) "
+    "with its Oracle source, plus the evidence that is missing.",
+    _schema({"item_number": {"type": "string", "maxLength": 41}}, ["item_number"]),
+    trace_item_journey,
+    keywords=("item", "sku", "product", "journey", "trace", "idea", "shipment",
+              "handoff", "history"),
 ))

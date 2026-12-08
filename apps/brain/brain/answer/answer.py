@@ -95,6 +95,7 @@ from brain.graph.version import current_graph_version
 from brain.item_journey import (
     add_designflow_citations,
     is_journey_question,
+    item_trace_items,
     journey_items,
 )
 from brain.learnings import apply_learning_tiebreaker
@@ -2229,6 +2230,10 @@ def _local_answer(
         journey_lines, journey_evidence = journey_items()
         company_lines = journey_lines + company_lines
         company_evidence = journey_evidence + company_evidence
+    # #768: a question naming an item number gets that item's cited journey.
+    item_lines, item_evidence = item_trace_items(question)
+    company_lines = item_lines + company_lines
+    company_evidence = item_evidence + company_evidence
     flow_lines = _flow_items(function_ids, include_history)
     decision_lines, decision_rows = _select_decisions(
         vector, function_ids, include_history, settings
@@ -2690,6 +2695,10 @@ def _global_answer(
         journey_lines, journey_evidence = journey_items()
         company_lines = journey_lines + company_lines
         company_evidence = journey_evidence + company_evidence
+    # #768: a question naming an item number gets that item's cited journey.
+    item_lines, item_evidence = item_trace_items(question)
+    company_lines = item_lines + company_lines
+    company_evidence = item_evidence + company_evidence
     point_items = [
         f"- [{point.get('relevance', '')}] {point.get('text', '')} "
         f"(sources: {', '.join(point['source_ids'])})"

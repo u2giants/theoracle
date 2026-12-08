@@ -9,6 +9,7 @@ never filled in. No model call: the same data always gives the same journey.
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -267,3 +268,49 @@ def add_designflow_citations(
     if not added:
         return answer_md, citations
     return answer_md.rstrip() + "\n\nDesignFlow PLM records: " + "; ".join(added) + ".", out
+
+
+def item_trace_items(question: str) -> tuple[list[str], list[dict[str, Any] | None]]:
+    """Per-item journeys for item numbers the question names (#768).
+
+    One line per handoff, each citing the Oracle source of the event that
+    starts the stage; an item number with no Oracle records adds nothing.
+    """
+    from brain.item_trace import build_item_trace, item_numbers  # noqa: PLC0415
+
+    lines: list[str] = []
+    evidence: list[dict[str, Any] | None] = []
+    numbers = item_numbers(question)
+    if not numbers:
+        return lines, evidence
+    try:
+        return _item_trace_items(numbers, build_item_trace)
+    except Exception as exc:  # an answer never fails for want of a trace
+        logging.getLogger(__name__).warning("item trace for answer failed: %s", exc)
+        return [], []
+
+
+def _item_trace_items(
+    numbers: list[str], build_item_trace: Any
+) -> tuple[list[str], list[dict[str, Any] | None]]:
+    lines: list[str] = []
+    evidence: list[dict[str, Any] | None] = []
+    with get_pool().connection() as conn:
+        for number in numbers:
+            trace = build_item_trace(number, conn)
+            if not trace["steps_total"] and not any(trace["records"].values()):
+                continue
+            lines.append(f"## Journey of item {number} (Oracle records, time order)")
+            evidence.append(None)
+            for h in trace["handoffs"]:
+                who = f" by {h['who']}" if h["who"] else ""
+                text = (
+                    f"{(h['at'] or '?')[:10]}: {h['from_stage'] or 'start'} → "
+                    f"{h['to_stage']}: {h['activity']}{who}"
+                )
+                source = h["citation"]["source_id"]
+                lines.append(f"- {text} (sources: {source})")
+                evidence.append({"text": text, "source_ids": [source]})
+            lines.append("MISSING EVIDENCE: " + " ".join(trace["missing_evidence"]))
+            evidence.append(None)
+    return lines, evidence

@@ -259,3 +259,16 @@ def get_item_journey(user: Annotated[User, Depends(current_user)]) -> dict[str, 
     from brain.item_journey import build_journey  # noqa: PLC0415
 
     return build_journey()
+
+
+@router.get("/item-journey/{item_number}")
+def get_item_trace(
+    item_number: str, user: Annotated[User, Depends(current_user)]
+) -> dict[str, Any]:
+    """#768: one item's idea-to-shipment journey with a citation per handoff."""
+    from brain.item_trace import build_item_trace  # noqa: PLC0415
+
+    try:
+        return build_item_trace(item_number)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc

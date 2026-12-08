@@ -66,6 +66,28 @@ def test_malformed_status_values_leave_stage_unmapped():
     assert all(e["attributes"]["stage"] is None for e in events)
 
 
+def test_status_names_map_to_journey_stages_on_product_lists_only():
+    from brain.intake.clickup_projection import journey_stage
+
+    assert journey_stage("concp subm", "Licensing Management") == "Licensing approval"
+    assert journey_stage("  Smpl  Sent Lic ", None) == "Sampling"
+    assert journey_stage("dsn in work", None) == "Design"
+    assert journey_stage("with buyer for approval", "Edge Generic") == "Customer"
+    assert journey_stage("prod apprv", "Customer Refresh") == "Production"
+    # Generic names and non-product lists never claim a journey stage.
+    assert journey_stage("complete", "Edge Generic") is None
+    assert journey_stage("in progress", None) is None
+    assert journey_stage("concp subm", "Sprint 1") is None
+    items = [item("created", 0), item("status", 5, "idea", "concp subm")]
+    events, _, counts = make_projection(
+        list(activity_events(TASK, items)), context(), Catalog(), True
+    )
+    status = next(e for e in events if e["attributes"]["field"] == "status")
+    assert status["activity"] == "Licensing approval: concp subm"
+    assert status["attributes"]["journey_stage"] == "Licensing approval"
+    assert counts["journey_stages"] == 1
+
+
 def test_forgetting_before_projection_suppresses_capture(db):
     for task in ("header-only", "whole-thread"):
         db.execute(
