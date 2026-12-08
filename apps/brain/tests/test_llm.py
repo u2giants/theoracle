@@ -1226,3 +1226,10 @@ def test_glm_subscription_off_goes_straight_to_cheapest_openrouter() -> None:
         brain_glm_subscription_enabled=False,
     )
     assert llm.provider_chain("z-ai/glm-5.3-flash", s) == [(llm.OPENROUTER_BASE_URL, "k")]
+
+
+def test_main_readers_allow_sixteen() -> None:
+    """Owner ruling 2026-12-08 (#768): readers may go above 8 while the DB is idle."""
+    assert Settings(brain_main_readers=16).brain_main_readers == 16
+    with pytest.raises(ValueError):
+        Settings(brain_main_readers=17)
