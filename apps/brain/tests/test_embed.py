@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import pytest
 from conftest import fake_embeddings
+from psycopg.errors import CheckViolation
 
+from brain import embed as embed_mod
 from brain.embed import EMBED_BATCH, EmbedError, embed_and_store, embed_texts
 
 
@@ -47,8 +49,6 @@ def test_embed_and_store_writes_vector(monkeypatch, db) -> None:
 
 def test_embed_rejects_wrong_dims(monkeypatch) -> None:
     """A provider returning the wrong dimension count is an error."""
-    from brain import embed as embed_mod
-
     def _post_embeddings(texts, settings):
         del settings
         return [[0.0] for _ in texts], {}
@@ -61,3 +61,123 @@ def test_embed_rejects_wrong_dims(monkeypatch) -> None:
 def test_embed_batch_constant() -> None:
     """The plan's 64-chunks-per-call batch is what the code uses."""
     assert EMBED_BATCH == 64
+
+
+@pytest.fixture
+def embedding_chunks(db):
+    """Create 130 unembedded chunks to cross either proposed batch boundary."""
+    source_id = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes) "
+        "VALUES ('text', 'embedding batches', 'cmap/embed-test/batches.txt', 'sha-batches', 10) "
+        "RETURNING id"
+    ).fetchone()[0]
+    rows = db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "SELECT %s, n, '{}'::jsonb, n::text, 1 FROM generate_series(0, 129) n "
+        "RETURNING id::text, text",
+        (source_id,),
+    ).fetchall()
+    db.commit()
+    return sorted(rows, key=lambda row: int(row[1]))
+
+
+def _one_hot(text):
+    vector = [0.0] * 1024
+    vector[int(text)] = 1.0
+    return vector
+
+
+def _stored_embeddings(db):
+    return db.execute(
+        "SELECT id::text, embedding::real[] FROM cmap.chunk ORDER BY ordinal"
+    ).fetchall()
+
+
+def test_embedding_batch_preserves_pairing(monkeypatch, db, embedding_chunks) -> None:
+    def unexpected_work(*args):
+        pytest.fail("Empty input performed provider or database work")
+
+    with monkeypatch.context() as empty:
+        empty.setattr(embed_mod, "get_pool", unexpected_work)
+        empty.setattr(embed_mod, "_post_embeddings", unexpected_work)
+        embed_and_store([])
+
+    calls = []
+
+    def post_embeddings(texts, settings):
+        calls.append(texts)
+        return [_one_hot(text) for text in texts], {"embedding_tokens": len(texts) * 3}
+
+    monkeypatch.setattr(embed_mod, "_post_embeddings", post_embeddings)
+    first_id = embedding_chunks[0][0]
+    last_id = embedding_chunks[-1][0]
+    missing_id = "ffffffff-ffff-ffff-ffff-ffffffffffff"
+    chunks = [
+        (last_id, "130"),
+        *reversed(embedding_chunks),
+        (missing_id, "131"),
+        (last_id, "132"),
+        (first_id, "133"),
+    ]
+    usage = {"embedding_tokens": 1}
+    embed_and_store(chunks, usage=usage)
+
+    assert [len(batch) for batch in calls] == [64, 64, 6]
+    assert [text for batch in calls for text in batch] == [text for _, text in chunks]
+    assert usage == {"embedding_batches": 3, "embedding_tokens": 403}
+    expected = dict(chunks)
+    assert _stored_embeddings(db) == [
+        (chunk_id, _one_hot(expected[chunk_id])) for chunk_id, _ in embedding_chunks
+    ]
+
+
+def test_embedding_failure_rolls_back_all_batches(monkeypatch, db, embedding_chunks) -> None:
+    def post_embeddings(texts, settings):
+        return [_one_hot(text) for text in texts], {}
+
+    def wrong_dims(texts, settings):
+        vectors, usage = post_embeddings(texts, settings)
+        if texts[0] == "128":
+            vectors[-1] = [1.0]
+        return vectors, usage
+
+    def wrong_count(texts, settings):
+        vectors, usage = post_embeddings(texts, settings)
+        if texts[0] == "128":
+            vectors.pop()
+        return vectors, usage
+
+    def unexpected_pool():
+        pytest.fail("Invalid embeddings reached the database")
+
+    unembedded = [(chunk_id, None) for chunk_id, _ in embedding_chunks]
+    with monkeypatch.context() as invalid:
+        invalid.setattr(embed_mod, "get_pool", unexpected_pool)
+        invalid.setattr(embed_mod, "_post_embeddings", wrong_dims)
+        with pytest.raises(EmbedError, match="dimensions"):
+            embed_and_store(embedding_chunks)
+        invalid.setattr(embed_mod, "_post_embeddings", wrong_count)
+        with pytest.raises(EmbedError, match="count"):
+            embed_and_store(embedding_chunks)
+    assert _stored_embeddings(db) == unembedded
+
+    monkeypatch.setattr(embed_mod, "_post_embeddings", post_embeddings)
+    # PostgreSQL rejects a row after at least one write has succeeded
+    # inside the transaction, for both 64- and 128-row batches.
+    db.execute(
+        "ALTER TABLE cmap.chunk ADD CONSTRAINT test_embedding_failure "
+        "CHECK (ordinal <> 128 OR embedding IS NULL) NOT VALID"
+    )
+    db.commit()
+    try:
+        with pytest.raises(CheckViolation, match="test_embedding_failure"):
+            embed_and_store(embedding_chunks)
+        assert _stored_embeddings(db) == unembedded
+    finally:
+        db.execute("ALTER TABLE cmap.chunk DROP CONSTRAINT test_embedding_failure")
+        db.commit()
+
+    embed_and_store(embedding_chunks)
+    assert _stored_embeddings(db) == [
+        (chunk_id, _one_hot(text)) for chunk_id, text in embedding_chunks
+    ]
