@@ -251,11 +251,33 @@ def embed_and_store(
         return
     cfg = settings if settings is not None else get_settings()
     vectors = embed_texts([text for _, text in chunks], cfg, usage)
+    if len(chunks) != len(vectors):
+        raise EmbedError("embedding count does not match chunk count")
+
     pool = get_pool()
     with pool.connection() as conn:
-        for (chunk_id, _), vector in zip(chunks, vectors, strict=True):
+        if len(chunks) == 1:
             conn.execute(
                 "UPDATE cmap.chunk SET embedding = %s::vector WHERE id = %s",
-                (vector_literal(vector), chunk_id),
+                (vector_literal(vectors[0]), chunks[0][0]),
             )
+        else:
+            # UPDATE ... FROM requires one matching vector per chunk.
+            # Assigning again keeps the last vector for a repeated chunk ID.
+            by_id = {
+                chunk_id: vector
+                for (chunk_id, _), vector in zip(chunks, vectors, strict=True)
+            }
+            pairs = list(by_id.items())
+            for start in range(0, len(pairs), EMBED_BATCH):
+                batch = pairs[start : start + EMBED_BATCH]
+                conn.execute(
+                    "UPDATE cmap.chunk AS c SET embedding = v.embedding "
+                    "FROM unnest(%s::uuid[], %s::vector[]) AS v(id, embedding) "
+                    "WHERE c.id = v.id",
+                    (
+                        [chunk_id for chunk_id, _ in batch],
+                        [vector_literal(vector) for _, vector in batch],
+                    ),
+                )
         conn.commit()
