@@ -642,7 +642,9 @@ def test_gate_runs_on_flex_and_leaves_failures_pending(
         out = {}
         for pos, it in enumerate(items):
             res = (
-                BatchResult(custom_id=it.custom_id, status="error", error="flex 429")
+                BatchResult(
+                    custom_id=it.custom_id, status="error", payload=None, error="flex 429"
+                )
                 if pos == 0
                 else BatchResult(custom_id=it.custom_id, status="ok", payload=payload)
             )
