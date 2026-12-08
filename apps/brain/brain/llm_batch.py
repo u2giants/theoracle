@@ -534,8 +534,13 @@ def submit_and_wait_batch(
     timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
     sleep_fn: Callable[[float], None] = time.sleep,
     clock_fn: Callable[[], float] = time.monotonic,
+    on_partial: Callable[[dict[str, BatchResult]], None] | None = None,
 ) -> dict[str, BatchResult]:
-    """Upload ``items`` as an OpenAI ``/v1/responses`` batch, poll, and reconcile."""
+    """Upload ``items`` as an OpenAI ``/v1/responses`` batch, poll, and reconcile.
+
+    ``on_partial`` receives the batch-completed results of a salvaged batch
+    before its flex tail runs, so a caller can save them first (#768).
+    """
     cap = LONG_WAIT_POLL_DEADLINE_SECONDS if long_wait else MAX_POLL_DEADLINE_SECONDS
     if poll_deadline_seconds <= 0 or poll_deadline_seconds > cap:
         raise ValueError(f"poll_deadline_seconds must be in (0, {cap}]")
@@ -796,6 +801,8 @@ def submit_and_wait_batch(
             else {}
         )
         missing_ids = [cid for cid in expected_ids if cid not in partial]
+        if missing_ids and partial and on_partial is not None:
+            on_partial(dict(partial))
         if missing_ids:
             with ThreadPoolExecutor(
                 max_workers=min(FLEX_CONCURRENCY, len(missing_ids))
