@@ -1214,3 +1214,15 @@ def test_subq_without_key_fails_loud() -> None:
             {"model": "subq/subq-savant-1.4", "messages": []},
             settings=Settings(), timeout=5, error_cls=_Boom, label="t",
         )
+
+
+def test_glm_subscription_off_goes_straight_to_cheapest_openrouter() -> None:
+    """Owner ruling 2026-12-08 (#768): with the subscription off, GLM fact-pulling
+    skips the 6-slot subscription and goes to OpenRouter only."""
+    s = Settings(
+        glm_api_key="gk",
+        brain_glm_api_key=None,
+        openrouter_api_key="k",
+        brain_glm_subscription_enabled=False,
+    )
+    assert llm.provider_chain("z-ai/glm-5.3-flash", s) == [(llm.OPENROUTER_BASE_URL, "k")]
