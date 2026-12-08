@@ -428,6 +428,14 @@ def _load_gate_candidates(
         if recheck_prompt
         else ["verdict = 'pending'"]
     )
+    # Only threads with gateable text: an empty thread is skipped below, and
+    # left in the LIMIT it starves the run (9,349 of 18,879 pending, #768).
+    where.append(
+        "EXISTS (SELECT 1 FROM cmap.intake_item i WHERE i.origin = "
+        "intake_thread.origin AND i.thread_key = intake_thread.thread_key "
+        "AND i.drop_reason IS NULL AND i.body_text <> '' "
+        "AND i.retracted_at IS NULL)"
+    )
     if origin:
         where.append("origin = %(origin)s")
     if thread_prefix is not None:
