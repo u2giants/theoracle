@@ -26,6 +26,9 @@ def migrate() -> None:
         run_sql(path)
     with get_pool().connection() as conn:
         counts = migrate_review_flags(conn)
+        # The whole-table status recompute outgrew the role's statement
+        # timeout and crash-looped start-up (2026-12-07). Bounded at 15 min.
+        conn.execute("SET LOCAL statement_timeout = '15min'")
         status_counts = recompute_relation_status(conn)
         conn.commit()
     logger.info(
