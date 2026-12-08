@@ -37,6 +37,8 @@ Claude Code uses .claudeignore. Other tools follow **What to ignore** in this fi
 
 **Context layer & messy-stream company brain upgrades (2026-12-01):** read [plan_context_layer_and_messy_stream_brain.md](plan_context_layer_and_messy_stream_brain.md) STATUS first; do not re-derive or re-plan. Continuous messy-stream connectors, structured mapping + OCEL 2.0 event log, Person-to-Role lifting, authority rules, decision precedents, hybrid lexical+vector retrieval + global thematic synthesis, constitution/glossary/lenses, read-only MCP, opt-in proactive loops, and conditional process reality/conformance (zero hand-kept wiki); issue #768.
 
+Database advisor implementation: read [the plan STATUS](plan_oracle_database_advisor.md) for employee search, source cleanup, embedding writes and trigger hardening (#1072).
+
 ## 3. Task router — where each section now lives
 
 `AGENTS.md` is kept small because it loads into every AI session. The full text of
