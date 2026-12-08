@@ -17,7 +17,7 @@ Provider routing (issue #426):
   by default (owner ruling 2026-12-02, #801).
 - ``subq/*`` goes to SubQ's direct API with ``BRAIN_SUBQ_API_KEY`` /
   ``SUBQ_API_KEY``. SubQ allows 10 concurrent Savant requests per organization
-  and sends no ``Retry-After``, so calls share a 10-slot gate and back off on 429.
+  and sends no ``Retry-After``, so calls share an 8-slot gate and back off on 429.
 - An unset model goes to OpenRouter.
 - Everything else (DeepSeek, Qwen, Gemini, etc.) goes to Straitly with ``BRAIN_STRAITLY_API_KEY`` / ``STRAITLY_API_KEY``.
 
@@ -77,9 +77,10 @@ GLM_BASE_URL = "https://api.z.ai/api/coding/paas/v4"
 _GLM_PREFIX = "z-ai/"
 SUBQ_BASE_URL = "https://api.subq.ai/v1"
 _SUBQ_PREFIX = "subq/"
-# SubQ's per-organization concurrency limit (docs.subq.ai rate limits; measured
-# 2026-12-07: 10 of 30 simultaneous Savant calls accepted).
-_SUBQ_SLOTS = BoundedSemaphore(10)
+# SubQ allows 10 concurrent Savant calls per organization (docs.subq.ai rate
+# limits; measured 2026-12-07). The brain keeps 8 so AI sessions can still use
+# the other 2 during the free week (owner rule, evals/bakeoffs/subq-free-week.md).
+_SUBQ_SLOTS = BoundedSemaphore(8)
 _SUBQ_SLOT_WAIT_SECONDS = 600.0
 _SUBQ_RATE_LIMIT_RETRIES = 4
 # Savant extraction calls took up to ~4 minutes in the bake-off.

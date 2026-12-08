@@ -1,0 +1,41 @@
+---
+summary: "Owner rule: use SubQ Savant as much as possible until Sunday 2026-12-13 (free week) and log detailed feedback on where it falls short; includes how to call it and the running feedback log."
+kind: guide
+status: active
+read-when: any session in this repo needs an LLM for analysis, review, evals, drafting or a stage test before Monday 2026-12-14; or anyone compiles SubQ feedback
+---
+
+# SubQ Savant free week (until Sunday 2026-12-13, 11:59 PM EST)
+
+Owner rule (Albert, 2026-12-07 11:00 PM EST): "Subq savant is free until the coming Sunday. Make rule for all sessions running in this repo to use it as much as you possibly can until Sunday. All they ask is that you give detailed feedback as to where it fell short for us and how they can improve it."
+
+## The rule
+
+1. Until Sunday 2026-12-13 11:59 PM EST, every session in this repo uses SubQ Savant (`subq-savant-1.4`) first for any model work it does: second opinions and reviews, analysis and drafting, eval and bake-off runs, and trial runs of Oracle stage prompts on real inputs.
+2. Every time Savant falls short, append an entry to the feedback log below in the same PR as your work (or a small docs PR). "Worked fine" entries are useful too, briefly.
+3. Production stage seats: flat already runs on Savant (`subq/subq-savant-1.4`). Move another stage only after your own blind A/B on real inputs shows no quality loss; record the result in `subq-2026-12.md`. Revert any seat that errors in production at once.
+4. Concurrency: SubQ allows 10 Savant calls at once for the whole company. The production brain keeps at most 8 for the flat stage, leaving 2 for sessions: run at most 1 call at a time per session and expect waits (`ask.py` retries for about 10 minutes on HTTP 429).
+5. From Monday 2026-12-14 this rule expires; Savant use outside the flat seat stops unless Albert says otherwise.
+
+## How to call it
+
+- Key: 1Password `vibe_coding` item `subq api key for subq.ai SubQ Snap and SubQ Savant`, field `credential` (use its item id in `op://` references; the title has characters `op` rejects). Never pass it as an argument.
+- One prompt: [`subq/ask.py`](subq/ask.py) (`--json` for JSON replies; latency and usage print to stderr).
+- In brain code or stage trials: model id `subq/subq-savant-1.4` routes through `brain/llm.py` with `BRAIN_SUBQ_API_KEY`.
+- Known API quirks: `temperature`/`top_p` other than 1 are rejected (HTTP 400); no `Retry-After` header on 429; `reasoning_effort` low|medium|high.
+
+## Feedback log entry format
+
+`- YYYY-MM-DD h:mm AM/PM EST — <session/task> — <what we asked> — <where it fell short, concrete, with numbers or a short example> — <what would fix it for us> — severity: blocker | major | minor | fine`
+
+## Feedback log
+
+- 2026-12-02 — bake-off round 2 — 100 real batch-stage prompts at 12 concurrent — 66/100 failed: 429 concurrency limit, then 240 s timeouts; serial retries took 1–6 min each — raise per-org concurrency well above 10 and keep latency flat under load — severity: blocker.
+- 2026-12-07 9:45 PM EST — bake-off rerun — 30 simultaneous small calls — still exactly 10 accepted, 20 got HTTP 429, and 429 responses carry no `Retry-After` or rate-limit headers, so clients must guess backoff — raise concurrency for batch customers; send `Retry-After` and `x-ratelimit-*` headers — severity: blocker.
+- 2026-12-07 10:30 PM EST — bake-off rerun quality (89 blind pairs vs gpt-6-luna / glm-5.3-flash) — overall parity (7.0 vs 7.1 /10) but 26 invented facts vs 6; worst in community reports (13 vs 1) and process maps (8 vs 1): claims not supported by the supplied context — stronger grounding to the provided context when the prompt says to use only it — severity: major.
+- 2026-12-07 10:30 PM EST — bake-off rerun latency — median per-call seconds vs incumbent: flat 99 vs 3, relations 75 vs 16, relations_messages 56 vs 24, process 28 vs 12, reports 26 vs 11, resolve 5 vs 2 — long entity-extraction outputs are 10–30× slower; faster decode for long JSON outputs — severity: major.
+- 2026-12-07 10:30 PM EST — bake-off rerun — resolve (pick the right entity among candidates) lost 1–6 to gpt-6-luna (7.3 vs 8.5) — better candidate disambiguation — severity: minor.
+- 2026-12-07 10:28 PM EST — production flat switch — every call failed HTTP 400 "'temperature' must be 1" because our pipeline sends temperature 0 for deterministic extraction (208 passages failed before we reverted) — accept temperature 0 (or ignore it with a warning) like other OpenAI-compatible APIs — severity: major.
+- 2026-12-07 10:55 PM EST — production flat on Savant — works: 17 extractions in the first 2 minutes, 0 errors, first call 61 s; it beat glm-5.3-flash on flat quality in the bake-off (6.6 vs 5.7) — severity: fine.
+- 2026-12-07 — Snap 1.2 thread gate — answers in ~0.1 s, but its category matched our production gate verdict on only 5/10 threads (it marked 4 of 6 kept knowledge threads as droppable) — better calibration for business-knowledge vs routine threads — severity: minor.
+- 2026-12-07 11:01 PM EST — free-week setup — a one-line session prompt could not get a slot for 2.5 min while production extraction held all 10; 10 concurrent calls per company is too few to share between a batch pipeline and interactive use — per-key or much higher org concurrency, or a queue instead of an immediate 429 — severity: blocker.
