@@ -1636,12 +1636,17 @@ def clear_catalog() -> None:
         _catalog_cache = None
 
 
+# A page takes minutes on a busy database; a 5-minute cache made nearly every
+# page reload the whole catalog (#768). Capture changes still clear it.
+CATALOG_TTL_SECONDS = 1800
+
+
 def load_catalog(settings: Any, *, create_people: bool = False) -> Catalog:
     global _catalog_cache
     with _catalog_lock:
         if (
             _catalog_cache is None
-            or monotonic() - _catalog_cache[0] > 300
+            or monotonic() - _catalog_cache[0] > CATALOG_TTL_SECONDS
             or _catalog_cache[1] != create_people
         ):
             with get_pool(settings).connection() as conn:
