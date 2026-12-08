@@ -12,6 +12,7 @@ Covers:
 from __future__ import annotations
 
 import json
+import time
 import logging
 from typing import Any
 
@@ -980,3 +981,92 @@ def test_run_flex_reports_each_result_as_it_lands(
         monkeypatch.delenv(name, raising=False)
     with pytest.raises(lb.BatchError):
         lb.run_flex("openai/gpt-6-luna", items, settings=lb.Settings(), parse=lambda s: {})
+
+
+def test_resumed_old_batch_keeps_its_deadline_and_salvages_at_once(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#993: a restart does not reset the 30-minute clock.
+
+    A batch sent 40 minutes ago is cancelled as soon as it is resumed; its
+    finished results are kept and only the unfinished request runs on flex.
+    """
+    model = "openai/gpt-6-luna"
+    done_item = BatchItem(custom_id="c-done", prompt="Return JSON. done")
+    tail_item = BatchItem(custom_id="c-tail", prompt="Return JSON. tail")
+    llm_batch._remember_batch("batch_old", model, [done_item, tail_item])
+    payload = {"relations": [], "new_mentions": []}
+    out = (json.dumps(_responses_line("c-done", payload)) + "\n").encode("utf-8")
+    state = {"cancelled": False}
+    flex: list[str] = []
+    sent_at = time.time() - 2400
+
+    def fake_post(url: str, **kw: Any) -> _FakeHttpResp:
+        if url.endswith("/batches/batch_old/cancel"):
+            state["cancelled"] = True
+            return _FakeHttpResp({"id": "batch_old", "status": "cancelling"}, 200)
+        if url.endswith("/responses"):
+            assert kw["json"]["service_tier"] == "flex"
+            flex.append(kw["json"]["input"][0]["content"])
+            return _FakeHttpResp(
+                {
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "message",
+                            "content": [
+                                {"type": "output_text", "text": json.dumps(payload)}
+                            ],
+                        }
+                    ],
+                },
+                200,
+            )
+        raise AssertionError(f"unexpected POST {url}")
+
+    def fake_get(url: str, **kw: Any) -> _FakeHttpResp:
+        del kw
+        if url.endswith("/batches/batch_old"):
+            if state["cancelled"]:
+                return _FakeHttpResp(
+                    {
+                        "id": "batch_old",
+                        "status": "cancelled",
+                        "created_at": sent_at,
+                        "output_file_id": "file_out_old",
+                        "request_counts": {"total": 2, "completed": 1, "failed": 0},
+                    },
+                    200,
+                )
+            return _FakeHttpResp(
+                {
+                    "id": "batch_old",
+                    "status": "in_progress",
+                    "created_at": sent_at,
+                    "input_file_id": "file_in_old",
+                    "request_counts": {"total": 2, "completed": 1, "failed": 0},
+                },
+                200,
+            )
+        if url.endswith("/files/file_out_old/content"):
+            return _FakeHttpResp(out, 200)
+        raise AssertionError(f"unexpected GET {url}")
+
+    monkeypatch.setattr(llm_batch.httpx, "post", fake_post)
+    monkeypatch.setattr(llm_batch.httpx, "get", fake_get)
+    monkeypatch.setattr(
+        llm_batch.httpx, "delete", lambda *_a, **_k: _FakeHttpResp({}, 200)
+    )
+    res = submit_and_wait_batch(
+        model,
+        [done_item, tail_item],
+        settings=Settings(openai_api_key="sk-test"),
+        parse=rel_mod.parse_relations_json,
+        poll_deadline_seconds=1800.0,
+        salvage_with_flex=True,
+        sleep_fn=lambda _s: None,
+    )
+    assert res["c-done"].status == "ok"
+    assert res["c-tail"].status == "ok"
+    assert state["cancelled"] is True
+    assert len(flex) == 1 and "tail" in flex[0]
