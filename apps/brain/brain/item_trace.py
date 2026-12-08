@@ -125,9 +125,16 @@ def _partner(event: dict[str, Any]) -> str | None:
     return None
 
 
-def collect(conn: Any, number: str) -> dict[str, Any]:
-    """Everything Oracle holds for one item number, grouped by origin."""
-    tasks = [r[0] for r in conn.execute(TASKS_SQL, {"re": item_pattern(number)}).fetchall()]
+def collect(conn: Any, number: str, tasks: list[str] | None = None) -> dict[str, Any]:
+    """Everything Oracle holds for one item number, grouped by origin.
+
+    ``tasks`` lets a bulk caller pass the ClickUp tasks it already matched by
+    the same whole-word title rule.
+    """
+    if tasks is None:
+        tasks = [
+            r[0] for r in conn.execute(TASKS_SQL, {"re": item_pattern(number)}).fetchall()
+        ]
     submissions = _links(
         conn,
         "from_type = 'licensor_submission' AND to_type = 'sku' AND upper(to_key) = upper(%(n)s)",
@@ -182,15 +189,17 @@ def _iso(at: datetime | None) -> str | None:
     return at.isoformat() if at else None
 
 
-def build_item_trace(number: str, conn: Any | None = None) -> dict[str, Any]:
+def build_item_trace(
+    number: str, conn: Any | None = None, *, tasks: list[str] | None = None
+) -> dict[str, Any]:
     """The journey for one item number: steps, cited handoffs, missing evidence."""
     number = (number or "").strip()
     if not ITEM_NUMBER.match(number):
         raise ValueError("item number must be 3-41 letters, digits, '.', '_' or '-'")
     if conn is None:
         with get_pool().connection() as own:
-            return build_item_trace(number, own)
-    data = collect(conn, number)
+            return build_item_trace(number, own, tasks=tasks)
+    data = collect(conn, number, tasks)
     steps: list[dict[str, Any]] = []
     unstaged_status = 0
     staged = [(event, _stage(event)) for event in data["events"]]
