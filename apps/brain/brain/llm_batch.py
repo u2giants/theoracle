@@ -523,6 +523,9 @@ def _post_flex_response(
 _RESUMABLE_STATUSES = frozenset(
     {"validating", "in_progress", "finalizing", "completed"}
 )
+# A batch the previous worker was already cancelling for flex salvage: its
+# finished results are still collected and only the rest run on flex.
+_SALVAGE_RESUMABLE_STATUSES = frozenset({"cancelling", "cancelled"})
 
 
 def _request_hash(model: str, item: BatchItem) -> str:
@@ -578,6 +581,7 @@ def _live_batches(
     api_key: str,
     base_url: str,
     timeout: float,
+    salvage_with_flex: bool = False,
 ) -> list[tuple[dict[str, Any], list[BatchItem]]]:
     """Batches already sent for some of ``items`` that are still usable (#993).
 
@@ -617,7 +621,10 @@ def _live_batches(
             data = resp.json() if resp.status_code == 200 else None
         except (httpx.HTTPError, ValueError, BatchError):
             data = None
-        if isinstance(data, dict) and data.get("status") in _RESUMABLE_STATUSES:
+        usable = set(_RESUMABLE_STATUSES)
+        if salvage_with_flex:
+            usable |= _SALVAGE_RESUMABLE_STATUSES
+        if isinstance(data, dict) and data.get("status") in usable:
             logger.info(
                 "resuming OpenAI batch %s for %d request(s) instead of resending",
                 batch_id,
@@ -714,7 +721,12 @@ def submit_and_wait_batch(
     results: dict[str, BatchResult] = {}
     covered: set[str] = set()
     for batch_data, group in _live_batches(
-        model, items, api_key=api_key, base_url=base_url, timeout=timeout
+        model,
+        items,
+        api_key=api_key,
+        base_url=base_url,
+        timeout=timeout,
+        salvage_with_flex=salvage_with_flex,
     ):
         results.update(_submit_and_wait_one(model, group, resume=batch_data, **kwargs))
         covered.update(item.custom_id for item in group)
@@ -831,6 +843,18 @@ def _submit_and_wait_one(
         last_status = ""
         cancel_sent = False
         cancel_sent_at = 0.0
+        if resume is not None:
+            # The deadline counts from when the batch was sent, not from this
+            # restart, so frequent releases cannot keep resetting it (#993).
+            try:
+                sent_at = float(resume.get("created_at") or 0)
+            except (TypeError, ValueError):
+                sent_at = 0.0
+            if sent_at > 0:
+                started -= max(0.0, time.time() - sent_at)
+            if str(resume.get("status")) in _SALVAGE_RESUMABLE_STATUSES:
+                cancel_sent = True
+                cancel_sent_at = clock_fn()
         salvaged_incomplete = False
         delay = max(0.01, initial_backoff_seconds)
         effective_stall = (
@@ -900,7 +924,8 @@ def _submit_and_wait_one(
             if (
                 cancel_sent
                 and salvage_with_flex
-                and status_str == "cancelling"
+                and status_str
+                in {"cancelling", "validating", "in_progress", "finalizing"}
                 and (now_val - cancel_sent_at) >= DEFAULT_CANCEL_GRACE_SECONDS
             ):
                 salvaged_incomplete = True
@@ -933,7 +958,17 @@ def _submit_and_wait_one(
                 cancel_sent = True
                 cancel_sent_at = now_val
 
-            if remaining <= 0:
+            if remaining <= 0 and salvage_with_flex and last_done_count > 0:
+                # Some requests finished: cancel, then wait (up to the cancel
+                # grace) for the cancelled batch's results before flex (#993).
+                if not cancel_sent:
+                    _cancel_remote_batch(
+                        batch_id, api_key=api_key, base_url=base_url, timeout=timeout
+                    )
+                    cancel_sent = True
+                    cancel_sent_at = now_val
+                remaining = DEFAULT_CANCEL_GRACE_SECONDS
+            elif remaining <= 0:
                 _cancel_remote_batch(
                     batch_id, api_key=api_key, base_url=base_url, timeout=timeout
                 )
