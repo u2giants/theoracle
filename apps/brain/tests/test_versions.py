@@ -584,6 +584,53 @@ def test_relation_status_cannot_be_hand_set(db: Any) -> None:
     assert _relation_status(db, rel_id) == "current"
 
 
+def test_trigger_lookup_path_preserves_contract(db: Any) -> None:
+    entities = _seed_entities(db)
+    source_id = "00000000-0000-4000-8000-000000000001"
+    db.execute(
+        "INSERT INTO cmap.source (id, kind, title, storage_path, sha256, bytes) "
+        "VALUES (%s, 'text', 'Lookup path check', 'test/lookup.txt', 'lookup-sha', 1)",
+        (source_id,),
+    )
+    rel_id = _seed_fact(
+        db,
+        source_id,
+        entities["rule_old"],
+        entities["process"],
+        OLD_RULE_SENTENCE,
+        OLD_RULE_SENTENCE,
+    )
+    update_status = "UPDATE cmap.relation SET status = 'superseded' WHERE id = %s"
+
+    with db.transaction(force_rollback=True):
+        row = db.execute(
+            "SELECT prosecdef, proconfig FROM pg_catalog.pg_proc "
+            "WHERE oid = 'cmap.relation_status_guard()'::regprocedure"
+        ).fetchone()
+        assert row is not None
+        assert row[0] is False
+        assert "search_path=pg_catalog, pg_temp" in row[1]
+
+        db.execute("CREATE SCHEMA shadow_1076")
+        db.execute(
+            "CREATE FUNCTION shadow_1076.current_setting(text, boolean) RETURNS text "
+            "LANGUAGE sql AS $$ SELECT 'on'::text $$"
+        )
+        for lookup_path in ("shadow_1076, public", "shadow_1076, pg_catalog, public"):
+            db.execute(f"SET LOCAL search_path = {lookup_path}")
+            with pytest.raises(psycopg.errors.RaiseException, match="cannot be hand-set"):
+                with db.transaction():
+                    db.execute(update_status, (rel_id,))
+            assert _relation_status(db, rel_id) == "current"
+
+        db.execute("SET LOCAL cmap.status_recompute = 'on'")
+        db.execute(update_status, (rel_id,))
+        assert _relation_status(db, rel_id) == "superseded"
+
+    assert db.execute("SELECT to_regnamespace('shadow_1076')").fetchone() == (None,)
+    assert _relation_status(db, rel_id) == "current"
+
+
 def test_title_key_folds_extensions_and_case() -> None:
     """Same normalised title for the revision cases detection must catch."""
     assert title_key("Widget Policy.pdf") == title_key("WIDGET POLICY")
