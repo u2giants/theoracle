@@ -664,8 +664,10 @@ def submit_and_wait_batch(
         "clock_fn": clock_fn,
         "on_partial": on_partial,
     }
+    if not items:
+        return _submit_and_wait_one(model, items, **kwargs)
     api_key = openai_batch_key(settings)
-    if not items or not api_key:
+    if not api_key:
         return _submit_and_wait_one(model, items, **kwargs)
     results: dict[str, BatchResult] = {}
     covered: set[str] = set()
