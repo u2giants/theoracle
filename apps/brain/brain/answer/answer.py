@@ -1140,7 +1140,8 @@ def _graph_context(
                 (vector_literal(vector), sorted(seen)),
             ).fetchall()
         for entity_id, sim in sim_rows:
-            sims[str(entity_id)] = float(sim)
+            # An entity without an embedding (a person linked by name) scores 0.
+            sims[str(entity_id)] = float(sim) if sim is not None else 0.0
 
     def _score(entity_id: str) -> float:
         return sims.get(entity_id, 0.0) * kind_score.get(entity_id, 1.0)
