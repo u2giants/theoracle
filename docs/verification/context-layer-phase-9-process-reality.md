@@ -92,8 +92,7 @@ Checked 2026-12-07 9:34 PM EST. Counts only.
   4 handoff edges with median and p90 hours, 2 rework loops, 0 rules defined
   yet so 0 rule outcomes and 0 quotes. Miner `process_mining:v1`.
 - Web production deployment `032feca2`; `/map/flows` redirects to sign-in.
-  A signed-in visual check of real data is still pending: no browser on
-  edge-dev4 is signed in to Oracle. The page reads the same `reality()`
-  function the MCP capability uses.
+  Signed-in check 2026-12-07 9:49 PM EST: the page shows both slices with
+  the same counts and handoff edges as the MCP capability.
 - Missing evidence: port-arrival and warehouse-arrival dates are filled on
   only 5 of 1,413 shipped lines.
