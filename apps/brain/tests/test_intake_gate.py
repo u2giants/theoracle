@@ -412,6 +412,31 @@ def test_recheck_excludes_deterministic_too_short_drops(db: Any) -> None:
     assert [c["thread_key"] for c in candidates] == ["th-stale"]
 
 
+def test_gate_limit_counts_only_threads_with_text(db: Any) -> None:
+    """#768: empty pending threads must not fill the per-run LIMIT."""
+    from brain.migrate import migrate
+
+    migrate()
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread")
+    for key in ("th-a-empty", "th-b-empty", "th-c-text"):
+        db.execute(
+            "INSERT INTO cmap.intake_thread (origin, thread_key, title, started_at) "
+            "VALUES ('email', %s, 'S', now() - interval '1 day' * %s)",
+            (key, {"th-a-empty": 3, "th-b-empty": 2, "th-c-text": 1}[key]),
+        )
+    db.execute(
+        "INSERT INTO cmap.intake_item (origin, external_id, thread_key, author_ref, "
+        "sent_at, body_text, raw, content_hash) "
+        "VALUES ('email', 'm-c', 'th-c-text', 'eparkin@popcre.com', now(), "
+        "'Factory packaging sign-off rule.', '{}'::jsonb, 'h'), "
+        "('email', 'm-b', 'th-b-empty', 'eparkin@popcre.com', now(), '', '{}'::jsonb, 'h')"
+    )
+    db.commit()
+
+    candidates = gate._load_gate_candidates(db, limit=1)
+    assert [c["thread_key"] for c in candidates] == ["th-c-text"]
+
+
 def test_gate_pending_threads_sync_fallback_error_counting(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
