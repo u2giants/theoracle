@@ -5,7 +5,7 @@
 -- every start, so without it the check fails on existing skipped rows.
 ALTER TABLE cmap.source DROP CONSTRAINT IF EXISTS source_read_state_check;
 ALTER TABLE cmap.source ADD CONSTRAINT source_read_state_check
-  CHECK (read_state IN ('queued','reading','extracting','read','partial','failed','skipped'));
+  CHECK (read_state IN ('queued','reading','extracting','read','partial','failed','skipped')) NOT VALID;
 
 -- A passage whose model call failed after retries is recorded here with the
 -- error text (prompt_hash 'failed'); the row is removed when it later succeeds.

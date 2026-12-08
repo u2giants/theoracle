@@ -30,4 +30,4 @@ ALTER TABLE cmap.correction_note
       'needs_clarification',
       'dismiss'
     )
-  );
+  ) NOT VALID;

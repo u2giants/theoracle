@@ -25,7 +25,7 @@ CREATE INDEX IF NOT EXISTS source_version_new_idx
 ALTER TABLE cmap.relation ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'current';
 ALTER TABLE cmap.relation DROP CONSTRAINT IF EXISTS relation_status_check;
 ALTER TABLE cmap.relation ADD CONSTRAINT relation_status_check
-  CHECK (status IN ('current', 'superseded'));
+  CHECK (status IN ('current', 'superseded')) NOT VALID;
 
 CREATE OR REPLACE FUNCTION cmap.relation_status_guard() RETURNS trigger AS $$
 BEGIN
