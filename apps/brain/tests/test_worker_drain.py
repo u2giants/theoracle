@@ -335,6 +335,24 @@ def test_priority_kinds_claimed_before_older_backlog(db: Any) -> None:
     assert third is not None and str(third["id"]) == mining_id
 
 
+def test_resolve_claimed_before_older_backlog(db: Any) -> None:
+    """#768: entity linking jumps an older per-source backlog."""
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane, created_at) "
+        "VALUES ('decisions', '{}', %s, now() - interval '4 days')",
+        (MAIN_LANE,),
+    )
+    resolve_id = db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane, created_at) "
+        "VALUES ('resolve', '{}', %s, now()) RETURNING id::text",
+        (MAIN_LANE,),
+    ).fetchone()[0]
+    db.commit()
+
+    first = worker.claim_next_job(MAIN_LANE)
+    assert first is not None and str(first["id"]) == resolve_id
+
+
 def test_claim_next_job_kinds_filter(db: Any) -> None:
     """Reader workers claim only their own kinds and leave whole-map jobs."""
     db.execute(

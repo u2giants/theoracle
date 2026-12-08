@@ -176,6 +176,8 @@ PRIORITY_KINDS: tuple[str, ...] = (
     "order_history_sync",
     "designflow_journey_sync",
     "process_mining",
+    # One entity-linking pass must not wait days behind a per-source backlog.
+    "resolve",
 )
 
 
