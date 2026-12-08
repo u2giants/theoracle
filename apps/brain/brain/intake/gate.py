@@ -555,6 +555,17 @@ def gate_pending_threads(
         prepared.append((cid, cand, header, sliced, prompt))
 
     parsed_by_cid: dict[str, dict[str, Any]] = {}
+    saved: set[str] = set()
+    by_cid = {cid: (cand, header) for cid, cand, header, _s, _p in prepared}
+
+    def save_parsed() -> None:
+        """Save every parsed verdict not yet saved, each on its own commit."""
+        for cid, parsed in list(parsed_by_cid.items()):
+            if cid in saved:
+                continue
+            saved.add(cid)
+            cand, header = by_cid[cid]
+            _save_one(conn, cand, header, parsed, prompt_hash, effective_model, stats)
     if use_decisions:
         with ThreadPoolExecutor(
             max_workers=min(SYNC_GATE_WORKERS, len(prepared))
@@ -602,6 +613,7 @@ def gate_pending_threads(
                     settings=settings,
                     parse=parse_gate_response,
                     salvage_with_flex=True,
+                    on_partial=_keep_ok_then(parsed_by_cid, save_parsed),
                 )
                 for cid, res in batch_results.items():
                     if res.status == "ok" and res.payload is not None:
@@ -633,38 +645,61 @@ def gate_pending_threads(
                         stats["errors"] += 1
                         logger.warning("intake_gate thread %s failed: %s", cid, exc)
 
-    for cid, cand, header, _sliced, _prompt in prepared:
-        parsed = parsed_by_cid.get(cid)
-        if parsed is None:
-            continue
-        verdict, tier = decide_thread_verdict(parsed, header)
-        scores_payload = {
-            "category": parsed["category"],
-            "confidence": parsed["confidence"],
-            "has_process_rule_or_role": parsed["has_process_rule_or_role"],
-            "has_operational_problem_or_decision": parsed[
-                "has_operational_problem_or_decision"
-            ],
-            "is_automated_or_bulk_template": parsed["is_automated_or_bulk_template"],
-            "employee_substantively_engaged": parsed[
-                "employee_substantively_engaged"
-            ],
-            "sender_mix": header["sender_mix"],
-            "portal_template_domain": header["portal_template_domain"],
-        }
-        try:
-            _save_verdict(conn, cand, verdict, tier, scores_payload, prompt_hash, parsed, effective_model)
-        except psycopg.Error as exc:
-            # One row stuck behind a collector's lock must not throw away every
-            # other paid verdict (#768: 4 runs lost ~9k verdicts this way).
-            conn.rollback()
-            stats["errors"] += 1
-            logger.warning("intake_gate verdict save failed: %s", type(exc).__name__)
-            continue
-        stats["judged"] += 1
-        stats[verdict] += 1
-        stats[tier] = stats.get(tier, 0) + 1
+    save_parsed()
     return stats
+
+
+def _keep_ok_then(
+    parsed_by_cid: dict[str, dict[str, Any]], then: Callable[[], None]
+) -> Callable[[dict[str, Any]], None]:
+    """Batch ``on_partial`` hook: keep the ok results, then save them (#768)."""
+
+    def hook(results: dict[str, Any]) -> None:
+        for cid, res in results.items():
+            if res.status == "ok" and res.payload is not None:
+                parsed_by_cid[cid] = res.payload
+        then()
+
+    return hook
+
+
+def _save_one(
+    conn: Any,
+    cand: dict[str, Any],
+    header: dict[str, Any],
+    parsed: dict[str, Any],
+    prompt_hash: str,
+    effective_model: str,
+    stats: dict[str, int],
+) -> None:
+    verdict, tier = decide_thread_verdict(parsed, header)
+    scores_payload = {
+        "category": parsed["category"],
+        "confidence": parsed["confidence"],
+        "has_process_rule_or_role": parsed["has_process_rule_or_role"],
+        "has_operational_problem_or_decision": parsed[
+            "has_operational_problem_or_decision"
+        ],
+        "is_automated_or_bulk_template": parsed["is_automated_or_bulk_template"],
+        "employee_substantively_engaged": parsed["employee_substantively_engaged"],
+        "sender_mix": header["sender_mix"],
+        "portal_template_domain": header["portal_template_domain"],
+    }
+    try:
+        _save_verdict(
+            conn, cand, verdict, tier, scores_payload, prompt_hash, parsed,
+            effective_model,
+        )
+    except psycopg.Error as exc:
+        # One row stuck behind a collector's lock must not throw away every
+        # other paid verdict (#768: 4 runs lost ~9k verdicts this way).
+        conn.rollback()
+        stats["errors"] += 1
+        logger.warning("intake_gate verdict save failed: %s", type(exc).__name__)
+        return
+    stats["judged"] += 1
+    stats[verdict] += 1
+    stats[tier] = stats.get(tier, 0) + 1
 
 
 def _save_verdict(

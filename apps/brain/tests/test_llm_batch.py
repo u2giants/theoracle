@@ -477,6 +477,7 @@ def test_submit_and_wait_batch_salvages_stalled_tail_via_flex(
     cancelled: list[str] = []
     flex_seen: list[str] = []
     polls = [0]
+    partial_seen: list[tuple[list[str], list[str]]] = []
 
     out_jsonl = (
         json.dumps(
@@ -585,7 +586,10 @@ def test_submit_and_wait_batch_salvages_stalled_tail_via_flex(
         stall_salvage_seconds=5.0,
         sleep_fn=lambda _s: None,
         clock_fn=fake_clock,
+        on_partial=lambda r: partial_seen.append((sorted(r), list(flex_seen))),
     )
+    # #768: completed items reach the caller before the flex tail runs.
+    assert partial_seen == [(["c-done"], [])]
     assert cancelled == ["batch_stall"]
     assert flex_seen == ["gpt-6-luna"]
     assert out["c-done"].status == "ok"
