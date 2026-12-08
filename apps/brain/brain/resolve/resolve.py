@@ -314,18 +314,31 @@ def name_part_matches(surface: str, normalized: str, canonical: str) -> bool:
 # --------------------------------------------------------------------- database
 
 
+# One whole-corpus resolve job links at most this many mentions, then commits,
+# releases the entity-write lock and queues the next batch (#768: a
+# 1.1M-mention backlog held the lock for hours and never finished).
+RESOLVE_BATCH_MENTIONS = 5000
+
+
 def _load_unresolved(
-    conn: psycopg.Connection, source_id: str | None = None
+    conn: psycopg.Connection, source_id: str | None = None, limit: int | None = None
 ) -> list[Mention]:
-    """Unresolved mentions, longest names first so full names seed entities."""
+    """Unresolved mentions, longest names first so full names seed entities.
+
+    Documents come first, then ClickUp, Teams and email, so a small uploaded
+    chart is never queued behind a million mail mentions.
+    """
     rows = conn.execute(
         "SELECT m.id, m.entity_type, m.surface_name, m.normalized_name, m.description, "
         "m.quote, s.title, m.embedding IS NOT NULL "
         "FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
         "JOIN cmap.source s ON s.id = c.source_id "
         "WHERE m.entity_id IS NULL AND (%s::uuid IS NULL OR c.source_id = %s::uuid) "
-        "ORDER BY m.entity_type, length(m.normalized_name) DESC, s.created_at, c.ordinal, m.id",
-        (source_id, source_id),
+        "ORDER BY CASE s.origin WHEN 'email' THEN 3 WHEN 'teams_chat' THEN 2 "
+        "WHEN 'clickup' THEN 1 ELSE 0 END, "
+        "m.entity_type, length(m.normalized_name) DESC, s.created_at, c.ordinal, m.id "
+        "LIMIT %s",
+        (source_id, source_id, limit),
     ).fetchall()
     return [
         Mention(
@@ -880,10 +893,14 @@ def _resolve_loop(
     stats: dict[str, int],
     corrections: Any,
     source_id: str | None = None,
-) -> None:
+    limit: int | None = None,
+) -> int:
     touched: set[str] = set()
+    loaded = 0
     try:
-        for mention in _load_unresolved(conn, source_id):
+        mentions = _load_unresolved(conn, source_id, limit)
+        loaded = len(mentions)
+        for mention in mentions:
             rule, entity_id = resolve_mention(conn, mention, frontier, corrections)
             _assign(conn, mention, entity_id, touched)
             conn.commit()
@@ -894,6 +911,7 @@ def _resolve_loop(
         if touched:
             _refresh_counts(conn, touched)
             conn.commit()
+    return loaded
 
 
 def run_resolve(settings: Settings | None = None) -> dict[str, int]:
@@ -906,7 +924,10 @@ def run_resolve(settings: Settings | None = None) -> dict[str, int]:
         try_entity_write_lock(conn, wait_seconds=float("inf"))
         try:
             corrections = load_corrections(conn)
-            _resolve_loop(conn, frontier, stats, corrections)
+            loaded = _resolve_loop(
+                conn, frontier, stats, corrections, limit=RESOLVE_BATCH_MENTIONS
+            )
+            stats["more_pending"] = int(loaded >= RESOLVE_BATCH_MENTIONS)
             stats["described"] = _describe(conn, frontier)
             # G1: a rename correction wins over the describer's rewrite and over
             # whatever names extraction produced (human corrections always win).
@@ -968,6 +989,14 @@ def handle_resolve(job: dict[str, Any]) -> None:
             )
             conn.commit()
     logger.info("resolve stats=%s", stats)
+    if stats.get("more_pending"):
+        with get_pool().connection() as conn:
+            conn.execute(
+                "INSERT INTO cmap.job (kind, payload) SELECT 'resolve', '{}'::jsonb "
+                "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'resolve' "
+                "AND state = 'queued')"
+            )
+            conn.commit()
     _enqueue_project()
     _enqueue_function_assign()
 

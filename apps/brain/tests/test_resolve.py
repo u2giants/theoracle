@@ -1026,3 +1026,19 @@ def test_entity_admin_actions_write_corrections_and_require_admin(
     ):
         bad = client.post(path, headers=admin_headers, json=body)
         assert bad.status_code == 400, path
+
+
+def test_whole_corpus_batch_takes_documents_before_mail(db: Any) -> None:
+    """#768: a batch links uploaded documents before email and stops at its limit."""
+    from brain.resolve.resolve import _load_unresolved
+
+    mail = _seed_text(db, "Avery Mailperson replied.", "batch-mail")
+    doc = _seed_text(db, "Avery Docperson reviews the audit.", "batch-doc")
+    db.execute("UPDATE cmap.source SET origin = 'email' WHERE id = %s", (mail,))
+    db.commit()
+    mail_mention = _mention(db, mail, "Person", "Avery Mailperson", _unit("m"))
+    doc_mention = _mention(db, doc, "Person", "Avery Docperson", _unit("d"))
+    batch = _load_unresolved(db, limit=1)
+    assert len(batch) == 1 and batch[0].id != mail_mention
+    ids = [m.id for m in _load_unresolved(db)]
+    assert ids.index(doc_mention) < ids.index(mail_mention)
