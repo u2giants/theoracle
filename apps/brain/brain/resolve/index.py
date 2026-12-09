@@ -1,0 +1,464 @@
+"""In-memory alias, lexical, and entity-vector indexes for fast entity linking (#768)."""
+
+from __future__ import annotations
+
+import logging
+import struct
+import threading
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable
+from typing import Any
+
+import numpy as np
+import psycopg
+
+from brain.config import Settings, get_settings
+from brain.extract.normalize import normalize_name
+from brain.text_util import simplified_fold
+
+logger = logging.getLogger(__name__)
+
+_LEXICAL_MIN_COMPACT = 3
+_LEXICAL_MIN_LEN = 6
+
+
+def _compact(name: str) -> str:
+    return "".join(char for char in simplified_fold(name).casefold() if char.isalnum())
+
+
+class LexicalTypeIndex:
+    """Exact candidate pre-filter for ``names_related`` within one ``entity_type``.
+
+    Every alias ``(entity_id, normalized_name)`` is indexed by compact form,
+    word/trigram overlap, abbreviation key, and character bigrams. Any pair
+    passing ``names_related`` is guaranteed to appear in the candidate set, which
+    is then filtered by the caller's exact ``names_related`` predicate.
+    """
+
+    def __init__(self) -> None:
+        self.entries: list[tuple[str, str, str]] = []  # (entity_id, norm, compact)
+        self._by_compact: dict[str, list[int]] = defaultdict(list)
+        self._word_exact: dict[str, list[int]] = defaultdict(list)
+        self._word_trigram: dict[str, list[int]] = defaultdict(list)
+        self._max_short_word: dict[str, list[int]] = defaultdict(list)
+        self._max_word_prefix3: dict[str, list[int]] = defaultdict(list)
+        self._by_abbrev: dict[tuple[str, str], list[int]] = defaultdict(list)
+        self._by_bigram: dict[str, list[tuple[int, int]]] = defaultdict(list)
+
+    def add(self, entity_id: str, normalized_name: str) -> None:
+        ca = _compact(normalized_name)
+        if not ca:
+            return
+        idx = len(self.entries)
+        self.entries.append((entity_id, normalized_name, ca))
+        self._by_compact[ca].append(idx)
+
+        words = normalized_name.casefold().split()
+        if words:
+            seen_exact: set[str] = set()
+            seen_tri: set[str] = set()
+            for word in words:
+                if len(word) < 3:
+                    if word not in seen_exact:
+                        seen_exact.add(word)
+                        self._word_exact[word].append(idx)
+                else:
+                    for pos in range(len(word) - 2):
+                        tri = word[pos : pos + 3]
+                        if tri not in seen_tri:
+                            seen_tri.add(tri)
+                            self._word_trigram[tri].append(idx)
+            longest = max(words, key=len)
+            if len(longest) < 3:
+                self._max_short_word[longest].append(idx)
+            else:
+                self._max_word_prefix3[longest[:3]].append(idx)
+
+        if len(ca) >= 4:
+            self._by_abbrev[(ca[0], ca[-3:])].append(idx)
+
+        if len(ca) >= _LEXICAL_MIN_LEN:
+            counts = Counter(ca[i : i + 2] for i in range(len(ca) - 1))
+            for bg, cnt in counts.items():
+                self._by_bigram[bg].append((idx, cnt))
+
+    def candidates(
+        self,
+        normalized_name: str,
+        predicate: Callable[[str, str], bool],
+    ) -> list[str]:
+        """Return deduplicated ``entity_id``s matching ``predicate(normalized_name, alias)``."""
+        cq = _compact(normalized_name)
+        if not cq:
+            return []
+        candidate_idxs: set[int] = set(self._by_compact.get(cq, ()))
+
+        words_q = normalized_name.casefold().split()
+        if words_q:
+            # Direction 1: every query word inside some alias word.
+            postings: list[set[int]] = []
+            for qw in words_q:
+                if len(qw) < 3:
+                    hits = set(self._word_exact.get(qw, ()))
+                else:
+                    hits = set(self._word_trigram.get(qw[:3], ()))
+                    if len(qw) > 3 and hits:
+                        hits &= set(self._word_trigram.get(qw[-3:], ()))
+                if not hits:
+                    postings = []
+                    break
+                postings.append(hits)
+            if postings:
+                postings.sort(key=len)
+                common = set(postings[0])
+                for s in postings[1:]:
+                    common &= s
+                    if not common:
+                        break
+                candidate_idxs.update(common)
+
+            # Direction 2: every alias word (including its longest) inside some query word.
+            for qw in words_q:
+                if len(qw) < 3:
+                    candidate_idxs.update(self._max_short_word.get(qw, ()))
+                else:
+                    for pos in range(len(qw) - 2):
+                        candidate_idxs.update(
+                            self._max_word_prefix3.get(qw[pos : pos + 3], ())
+                        )
+
+        if len(cq) >= 4:
+            candidate_idxs.update(self._by_abbrev.get((cq[0], cq[-3:]), ()))
+
+        lq = len(cq)
+        if lq >= _LEXICAL_MIN_LEN:
+            q_bigrams = Counter(cq[i : i + 2] for i in range(lq - 1))
+            overlap_counts: dict[int, int] = defaultdict(int)
+            for bg, q_cnt in q_bigrams.items():
+                for idx, a_cnt in self._by_bigram.get(bg, ()):
+                    overlap_counts[idx] += q_cnt if q_cnt < a_cnt else a_cnt
+            for idx, shared in overlap_counts.items():
+                if idx in candidate_idxs:
+                    continue
+                la = len(self.entries[idx][2])
+                if la < _LEXICAL_MIN_LEN:
+                    continue
+                if 5 * min(lq, la) < 2 * (lq + la):
+                    continue
+                total = lq + la
+                min_matches = (2 * total + 4) // 5
+                min_bigrams = 3 * min_matches - total - 1
+                if shared >= min_bigrams:
+                    candidate_idxs.add(idx)
+
+        seen_entities: list[str] = []
+        seen_set: set[str] = set()
+        for idx in sorted(candidate_idxs):
+            entity_id, alias_name, _ = self.entries[idx]
+            if entity_id in seen_set:
+                continue
+            if predicate(normalized_name, alias_name):
+                seen_set.add(entity_id)
+                seen_entities.append(entity_id)
+        return seen_entities
+
+
+class ResolveIndex:
+    """In-memory snapshot of ``cmap.entity`` and ``cmap.entity_alias`` for one resolve run."""
+
+    def __init__(self) -> None:
+        self.alias_map: dict[tuple[str, str], str] = {}
+        self.compact_map: dict[tuple[str, str], list[str]] = defaultdict(list)
+        self.entity_meta: dict[str, tuple[str, str, str | None]] = {}
+        self.entity_updated_at: dict[str, tuple[str, Any]] = {}
+        self.entity_counts: dict[str, int] = defaultdict(int)
+        self.person_entities: list[tuple[str, str]] = []
+        self.entity_keys: dict[str, set[str]] = defaultdict(set)
+        self.lexical_by_type: dict[str, LexicalTypeIndex] = defaultdict(LexicalTypeIndex)
+
+    @classmethod
+    def load(cls, conn: psycopg.Connection) -> ResolveIndex:
+        index = cls()
+        entities = conn.execute(
+            "SELECT id::text, entity_type, canonical_name, description, updated_at, described_at_count "
+            "FROM cmap.entity"
+        ).fetchall()
+        for eid, etype, name, desc, updated_at, described_at_count in entities:
+            eid_s = str(eid)
+            et_s = str(etype)
+            name_s = str(name)
+            index.entity_meta[eid_s] = (et_s, name_s, desc)
+            index.entity_updated_at[eid_s] = (et_s, (updated_at, described_at_count))
+            index.entity_counts[et_s] += 1
+            if et_s == "Person":
+                index.person_entities.append((eid_s, name_s))
+            norm_canon = normalize_name(name_s, et_s)
+            if norm_canon:
+                index.entity_keys[eid_s].add(f"{norm_canon}|{et_s}")
+
+        aliases = conn.execute(
+            "SELECT entity_id::text, entity_type, normalized_name FROM cmap.entity_alias"
+        ).fetchall()
+        for eid, etype, norm in aliases:
+            index.add_alias(str(eid), str(etype), str(norm))
+        return index
+
+    def entity_count(self, entity_type: str) -> int:
+        return self.entity_counts.get(entity_type, 0)
+
+    def add_entity(
+        self,
+        entity_id: str,
+        entity_type: str,
+        canonical_name: str,
+        description: str | None,
+    ) -> None:
+        if entity_id in self.entity_meta:
+            return
+        self.entity_meta[entity_id] = (entity_type, canonical_name, description)
+        self.entity_counts[entity_type] += 1
+        if entity_type == "Person":
+            self.person_entities.append((entity_id, canonical_name))
+        norm_canon = normalize_name(canonical_name, entity_type)
+        if norm_canon:
+            self.entity_keys[entity_id].add(f"{norm_canon}|{entity_type}")
+
+    def add_alias(self, entity_id: str, entity_type: str, normalized_name: str) -> None:
+        if not normalized_name:
+            return
+        key = (entity_type, normalized_name)
+        if key not in self.alias_map:
+            self.alias_map[key] = entity_id
+        ck = _compact(normalized_name)
+        if len(ck) >= _LEXICAL_MIN_COMPACT:
+            bucket = self.compact_map[(entity_type, ck)]
+            if entity_id not in bucket:
+                bucket.append(entity_id)
+        self.entity_keys[entity_id].add(f"{normalized_name}|{entity_type}")
+        self.lexical_by_type[entity_type].add(entity_id, normalized_name)
+
+    def by_alias(self, entity_type: str, normalized_name: str) -> str | None:
+        return self.alias_map.get((entity_type, normalized_name))
+
+    def by_compact_candidates(
+        self, entity_type: str, normalized_name: str
+    ) -> list[str]:
+        ck = _compact(normalized_name)
+        if len(ck) < _LEXICAL_MIN_COMPACT:
+            return []
+        return list(self.compact_map.get((entity_type, ck), ()))
+
+    def lexical_candidates(
+        self,
+        entity_type: str,
+        normalized_name: str,
+        predicate: Callable[[str, str], bool],
+    ) -> list[str]:
+        lex = self.lexical_by_type.get(entity_type)
+        if lex is None:
+            return []
+        return lex.candidates(normalized_name, predicate)
+
+
+def parse_halfvec_binary(buf: bytes | bytearray | memoryview) -> np.ndarray | None:
+    """Decode pgvector binary ``halfvec`` wire format into a normalized float32 vector."""
+    if len(buf) < 4:
+        return None
+    dim, _unused = struct.unpack_from(">HH", buf, 0)
+    expected = 4 + dim * 2
+    if dim <= 0 or len(buf) < expected:
+        return None
+    vec = np.frombuffer(buf, dtype=">f2", offset=4, count=dim).astype(np.float32)
+    norm = float(np.linalg.norm(vec))
+    if not norm:
+        return None
+    return vec / norm
+
+
+def _parse_text_vector(raw: str) -> np.ndarray | None:
+    stripped = raw.strip()
+    if not stripped.startswith("[") or not stripped.endswith("]"):
+        return None
+    vec = np.fromstring(stripped[1:-1], sep=",", dtype=np.float32)
+    if vec.size == 0:
+        return None
+    norm = float(np.linalg.norm(vec))
+    if not norm:
+        return None
+    return vec / norm
+
+
+def fetch_mention_vectors(
+    conn: psycopg.Connection, mention_ids: list[str]
+) -> dict[str, np.ndarray]:
+    """Fetch stored embeddings for ``mention_ids`` in one binary query."""
+    if not mention_ids:
+        return {}
+    out: dict[str, np.ndarray] = {}
+    try:
+        with conn.cursor(binary=True) as cur:
+            cur.execute(
+                "SELECT id::text, embedding::halfvec FROM cmap.mention "
+                "WHERE id = ANY(%s::uuid[]) AND embedding IS NOT NULL",
+                (mention_ids,),
+            )
+            for mid, buf in cur.fetchall():
+                vec = parse_halfvec_binary(buf)
+                if vec is not None:
+                    out[str(mid)] = vec
+        return out
+    except psycopg.Error:
+        conn.rollback()
+    rows = conn.execute(
+        "SELECT id::text, embedding::text FROM cmap.mention "
+        "WHERE id = ANY(%s::uuid[]) AND embedding IS NOT NULL",
+        (mention_ids,),
+    ).fetchall()
+    for mid, raw in rows:
+        vec = _parse_text_vector(str(raw))
+        if vec is not None:
+            out[str(mid)] = vec
+    return out
+
+
+class EntityVectorCache:
+    """Process-wide normalized float16 matrix of entity embeddings per ``entity_type``."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._by_id: dict[str, tuple[str, Any, np.ndarray | None]] = {}
+        self._type_dirty: set[str] = set()
+        self._type_matrices: dict[str, tuple[list[str], np.ndarray]] = {}
+
+    def sync(
+        self, conn: psycopg.Connection, live_entities: dict[str, tuple[str, Any]]
+    ) -> None:
+        """Incrementally drop deleted entities and fetch new or updated embeddings."""
+        with self._lock:
+            stale = [eid for eid in self._by_id if eid not in live_entities]
+            for eid in stale:
+                etype, _, _ = self._by_id.pop(eid)
+                self._type_dirty.add(etype)
+
+            to_fetch = [
+                eid
+                for eid, (etype, updated_at) in live_entities.items()
+                if eid not in self._by_id
+                or self._by_id[eid][0] != etype
+                or self._by_id[eid][1] != updated_at
+            ]
+
+        if not to_fetch:
+            return
+
+        fetched: dict[str, np.ndarray] = {}
+        chunk_size = 5000
+        use_halfvec = True
+        for start in range(0, len(to_fetch), chunk_size):
+            batch = to_fetch[start : start + chunk_size]
+            if use_halfvec:
+                try:
+                    with conn.cursor(binary=True) as cur:
+                        cur.execute(
+                            "SELECT id::text, embedding::halfvec FROM cmap.entity "
+                            "WHERE id = ANY(%s::uuid[]) AND embedding IS NOT NULL",
+                            (batch,),
+                        )
+                        for eid, buf in cur.fetchall():
+                            vec = parse_halfvec_binary(buf)
+                            if vec is not None:
+                                fetched[str(eid)] = vec.astype(np.float16)
+                    continue
+                except psycopg.Error:
+                    conn.rollback()
+                    use_halfvec = False
+            rows = conn.execute(
+                "SELECT id::text, embedding::text FROM cmap.entity "
+                "WHERE id = ANY(%s::uuid[]) AND embedding IS NOT NULL",
+                (batch,),
+            ).fetchall()
+            for eid, raw in rows:
+                vec = _parse_text_vector(str(raw))
+                if vec is not None:
+                    fetched[str(eid)] = vec.astype(np.float16)
+
+        with self._lock:
+            for eid in to_fetch:
+                meta = live_entities.get(eid)
+                if meta is None:
+                    continue
+                etype, version = meta
+                vec_f16 = fetched.get(eid)
+                old = self._by_id.get(eid)
+                if old is not None and old[0] != etype:
+                    self._type_dirty.add(old[0])
+                self._by_id[eid] = (etype, version, vec_f16)
+                self._type_dirty.add(etype)
+
+    def add_vectors(
+        self, entries: Iterable[tuple[str, str, Any, np.ndarray]]
+    ) -> None:
+        with self._lock:
+            for eid, etype, version, vec in entries:
+                self._by_id[eid] = (etype, version, vec.astype(np.float16))
+                self._type_dirty.add(etype)
+
+    def _matrix_for(self, entity_type: str) -> tuple[list[str], np.ndarray] | None:
+        with self._lock:
+            if entity_type not in self._type_dirty and entity_type in self._type_matrices:
+                return self._type_matrices[entity_type]
+            items = [
+                (eid, entry[2])
+                for eid, entry in self._by_id.items()
+                if entry[0] == entity_type and entry[2] is not None
+            ]
+            self._type_dirty.discard(entity_type)
+            if not items:
+                self._type_matrices.pop(entity_type, None)
+                return None
+            ids = [eid for eid, _ in items]
+            mat = np.stack([vec for _, vec in items], axis=0).astype(np.float32)
+            self._type_matrices[entity_type] = (ids, mat)
+            return ids, mat
+
+    def shortlist_batch(
+        self, entity_type: str, mention_vecs: np.ndarray, k: int
+    ) -> list[list[str]]:
+        """Return top-``k`` entity IDs per row in ``mention_vecs`` by cosine."""
+        if mention_vecs.size == 0:
+            return []
+        pair = self._matrix_for(entity_type)
+        if pair is None:
+            return [[] for _ in range(mention_vecs.shape[0])]
+        ids, mat = pair
+        scores = mention_vecs @ mat.T
+        n_entities = len(ids)
+        take = min(k, n_entities)
+        out: list[list[str]] = []
+        if take == n_entities:
+            for row in scores:
+                order = np.argsort(-row, kind="stable")
+                out.append([ids[i] for i in order])
+            return out
+        top_idx = np.argpartition(-scores, kth=take - 1, axis=1)[:, :take]
+        for row_idx, idxs in enumerate(top_idx):
+            row_scores = scores[row_idx, idxs]
+            order = np.argsort(-row_scores, kind="stable")
+            out.append([ids[int(idxs[j])] for j in order])
+        return out
+
+
+_VECTOR_CACHES: dict[str, EntityVectorCache] = {}
+_VECTOR_CACHE_LOCK = threading.Lock()
+
+
+def get_entity_vector_cache(settings: Settings | None = None) -> EntityVectorCache:
+    """Process-wide entity embedding cache keyed by configured database URL."""
+    cfg = settings if settings is not None else get_settings()
+    key = cfg.database_url or ""
+    with _VECTOR_CACHE_LOCK:
+        cache = _VECTOR_CACHES.get(key)
+        if cache is None:
+            cache = EntityVectorCache()
+            _VECTOR_CACHES[key] = cache
+        return cache

@@ -181,3 +181,46 @@ def test_embedding_failure_rolls_back_all_batches(monkeypatch, db, embedding_chu
     assert _stored_embeddings(db) == [
         (chunk_id, _one_hot(text)) for chunk_id, text in embedding_chunks
     ]
+
+
+def test_embed_429_respects_retry_after_and_parallel_preserves_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """429 Retry-After delays retries and parallel embed_texts keeps exact order."""
+    import httpx
+
+    from brain.config import Settings
+
+    delays: list[float] = []
+    attempts = {"n": 0}
+
+    def fake_req(payload, settings):
+        del settings
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return httpx.Response(429, text="rate limit", headers={"Retry-After": "4"})
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"index": i, "embedding": [float(len(t))] * 4}
+                    for i, t in enumerate(payload["input"])
+                ],
+                "usage": {"total_tokens": len(payload["input"])},
+            },
+        )
+
+    monkeypatch.setattr(embed_mod, "_embeddings_request", fake_req)
+    monkeypatch.setattr(embed_mod, "stage_model", lambda *_a: "test/embed")
+    monkeypatch.setattr(embed_mod, "apply_to_payload", lambda p, _s: p)
+    monkeypatch.setattr(embed_mod, "log_openrouter_call", lambda **_kw: None)
+    monkeypatch.setattr(embed_mod.time, "sleep", delays.append)
+
+    s = Settings(openrouter_api_key="ok", brain_embed_dims=4)
+    usage: dict[str, int] = {}
+    texts = [f"item-{i:03d}" for i in range(135)]
+    vecs = embed_texts(texts, settings=s, usage=usage, max_workers=4)
+    assert len(vecs) == 135
+    assert all(v == [float(len(t))] * 4 for t, v in zip(texts, vecs, strict=True))
+    assert delays == [4.0]
+    assert usage == {"embedding_batches": 3, "embedding_tokens": 135}

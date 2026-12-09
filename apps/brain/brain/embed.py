@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import httpx
@@ -30,10 +31,28 @@ EMBED_ATTEMPTS = 5
 # Waits between tries, in seconds. A provider blip (the 2026-12-02 07:00 and
 # 10:00 UTC bursts failed ~2,500 sources) used to burn all tries in a second.
 EMBED_BACKOFF_SECONDS = 2.0
+EMBED_MAX_RETRY_AFTER_SECONDS = 60.0
 
 
 class EmbedError(RuntimeError):
     """Raised when the embeddings endpoint cannot embed a batch."""
+
+    def __init__(self, message: str, *, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _parse_retry_after_seconds(response: httpx.Response) -> float | None:
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    raw = headers.get("retry-after") if callable(getattr(headers, "get", None)) else None
+    if not isinstance(raw, str):
+        return None
+    try:
+        return min(max(float(raw.strip()), 0.0), EMBED_MAX_RETRY_AFTER_SECONDS)
+    except ValueError:
+        return None
 
 
 def vector_literal(vector: Sequence[float]) -> str:
@@ -49,7 +68,10 @@ def _post_embeddings(
     last_error: Exception | None = None
     for attempt in range(EMBED_ATTEMPTS):
         if attempt:
-            time.sleep(EMBED_BACKOFF_SECONDS * 2 ** (attempt - 1))
+            base = EMBED_BACKOFF_SECONDS * 2 ** (attempt - 1)
+            retry_after = getattr(last_error, "retry_after", None)
+            delay = max(base, retry_after) if retry_after is not None else base
+            time.sleep(delay)
         try:
             return _post_embeddings_once(texts, settings)
         except ProviderRegistryUnavailable as exc:
@@ -58,6 +80,9 @@ def _post_embeddings(
             logger.warning("embeddings call failed: %s", exc)
             last_error = exc
     raise EmbedError("embeddings call failed after retries") from last_error
+
+
+_DEFAULT_POST_EMBEDDINGS = _post_embeddings
 
 
 def _post_embeddings_once(
@@ -101,8 +126,14 @@ def _post_embeddings_once(
             task_scopes=("text",),
             provider_options=provider_options,
         )
+        retry_after = (
+            _parse_retry_after_seconds(response)
+            if response.status_code == 429
+            else None
+        )
         raise EmbedError(
-            f"embeddings call failed: {response.status_code} {response.text[:200]}"
+            f"embeddings call failed: {response.status_code} {response.text[:200]}",
+            retry_after=retry_after,
         )
     try:
         body = response.json()
@@ -220,14 +251,25 @@ def embed_texts(
     texts: Sequence[str],
     settings: Settings | None = None,
     usage: dict[str, int] | None = None,
+    *,
+    max_workers: int = 1,
 ) -> list[list[float]]:
     """Embed every text, 64 per API call, in order."""
     cfg = settings if settings is not None else get_settings()
+    batches = [
+        list(texts[start : start + EMBED_BATCH])
+        for start in range(0, len(texts), EMBED_BATCH)
+    ]
+    if not batches:
+        return []
+    if max_workers <= 1 or len(batches) == 1:
+        results = [_post_embeddings(batch, cfg) for batch in batches]
+    else:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(batches))) as pool:
+            results = list(pool.map(lambda batch: _post_embeddings(batch, cfg), batches))
     vectors: list[list[float]] = []
-    for start in range(0, len(texts), EMBED_BATCH):
-        batch = list(texts[start : start + EMBED_BATCH])
-        batch_vectors, batch_usage = _post_embeddings(batch, cfg)
-        dims = cfg.brain_embed_dims
+    dims = cfg.brain_embed_dims
+    for batch_vectors, batch_usage in results:
         for vector in batch_vectors:
             if len(vector) != dims:
                 raise EmbedError(
