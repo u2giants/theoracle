@@ -83,3 +83,9 @@ class PriorityBeforeSchedulingTest(unittest.TestCase):
             worker.run_worker(stop)
 
         self.assertEqual(events[0], "resolve")
+
+
+class DirectorySyncPriorityTest(unittest.TestCase):
+    def test_directory_sync_is_a_priority_kind(self):
+        """#768: role lifting must not wait a day behind the read backlog."""
+        self.assertIn("directory_sync", worker.PRIORITY_KINDS)

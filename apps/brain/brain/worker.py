@@ -190,6 +190,9 @@ PRIORITY_KINDS: tuple[str, ...] = (
     # The graph rebuild (about 3 minutes) waited 16 hours behind the read
     # backlog, so answers missed a day of linking (#768, 2026-12-08).
     "project",
+    # The staff directory sync (about 7 s) lifts people onto roles; it waited
+    # over 24 hours behind the read backlog (#768, 2026-12-08).
+    "directory_sync",
 )
 
 
