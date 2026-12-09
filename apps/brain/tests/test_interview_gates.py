@@ -213,7 +213,9 @@ def test_clarify_retries_once_when_a_name_is_flagged_and_sees_the_reply(
         {"text": "Which person signs off this step? For example: the team lead signs."},
     ]
 
-    def _call(prompt: str, settings: Any, max_tokens: int, label: str) -> dict[str, Any]:
+    def _call(
+        prompt: str, settings: Any, max_tokens: int, label: str, **_: Any
+    ) -> dict[str, Any]:
         prompts.append(prompt)
         return outputs.pop(0)
 

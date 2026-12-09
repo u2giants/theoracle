@@ -1420,3 +1420,41 @@ def test_rag_only_chunk_remains_searchable_by_answer(
     )
     assert [h["id"] for h in hits] == [chunk_id]
     assert "VDC83DYMM14 retail routine shipment confirmed for Ross." in hits[0]["text"]
+
+
+def test_reports_survive_an_unfinished_newer_build(db: Any) -> None:
+    """#768: a build that only got as far as level 0 must not blank the reports.
+
+    Each function keeps its newest report and the company keeps its newest
+    one; older copies of the same report stay out.
+    """
+    from brain.answer.answer import _load_reports
+
+    functions = _seed_functions(db)
+    rows = (
+        (0, None, "Cluster from the unfinished build", 5),
+        (1, functions["licensing"], "Licensing (old copy)", 2),
+        (1, functions["licensing"], "Licensing", 4),
+        (1, functions["logistics"], "Logistics", 3),
+        (1, None, "Legacy function-less report", 1),
+        (2, None, "Company (old copy)", 2),
+        (2, None, "Company", 3),
+    )
+    for level, function_id, title, version in rows:
+        db.execute(
+            "INSERT INTO cmap.community (level, parent_id, title, report_md, "
+            "findings, entity_ids, graph_version, function_id) "
+            "VALUES (%s, NULL, %s, %s, '[]'::jsonb, %s, %s, %s)",
+            (level, title, f"# {title} report", [], version, function_id),
+        )
+    db.commit()
+
+    assert [report["title"] for report in _load_reports()] == [
+        "Licensing",
+        "Logistics",
+        "Company",
+    ]
+    assert [
+        report["title"]
+        for report in _load_reports(level=1, function_ids=[functions["logistics"]])
+    ] == ["Logistics"]
