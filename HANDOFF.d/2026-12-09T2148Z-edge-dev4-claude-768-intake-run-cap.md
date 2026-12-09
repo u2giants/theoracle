@@ -2,7 +2,7 @@
 summary: "The $5 per-run intake cap now counts sorting spend. It is merged but not live, because every brain release today stalled on long relations jobs."
 kind: handoff
 issue: 768
-status: BLOCKED
+status: OPEN
 owner: claude/768-intake-run-cap
 read-when: "Releasing the brain image, or resuming #768 task 5 (the $5 per-run intake cap)."
 ---
@@ -11,10 +11,10 @@ read-when: "Releasing the brain image, or resuming #768 task 5 (the $5 per-run i
 
 ## 0. Business decisions only the owner can make
 
-**Blocking:**
-1. **May a release restart the brain while long jobs are still running?** Every brain release on 12-09 aborted, at 3:35, 4:18 and 4:47 PM EST. In each case about 64 "relations" jobs had run 1 to 1.5 hours, far past their usual 30 minutes, and never let the drain finish. If the brain restarts anyway, those jobs restart from the beginning about 3 minutes later, and their in-progress work is redone. *Recommendation: yes, but only for jobs running more than 60 minutes, as a documented release rule.* Today's rule in [deployment.md](https://github.com/u2giants/theoracle/blob/main/docs/deployment.md) forbids it. This is a coordinator or Albert call, so the session did not do it.
+Nothing waits on Albert.
 
 **Already settled — do NOT re-ask:**
+- 12-09, about 4:50 PM EST, coordinator ruling: this session must not retry the release. Session "768 unstick relations" owns the next release. It carries #1174, which fixes the root cause: 16-job flex bundles waiting on one huge thread. For that one release it may restart over in-flight relations jobs. It pins current main HEAD, which includes #1162 and #1175.
 - Albert said yes to the cap on 2026-12-09: "$5 with which service? if sorting is done by a decision model $5 should be more than enough." The coordinator read that as a yes. The cap is total AI spend across every provider for one run.
 - The quality-before-price rule stands: the cap must not change which model does the work. It doesn't. It only stops the run and leaves the rest queued.
 
@@ -56,10 +56,8 @@ Coordinator task 5 (from [the coordinator handoff](https://github.com/u2giants/t
 
 ## 6. Exact next steps
 
-1. Get the section 0 answer. If the answer is no, someone must first fix the stuck `relations` jobs, for example with a per-job time limit. That's a separate task on #768.
-2. Check the release slot is free: the last #768 comment that mentions the slot must be a "Released" note. Then post "Release slot claimed".
-3. Release the brain image at the current main SHA, following [deployment.md](https://github.com/u2giants/theoracle/blob/main/docs/deployment.md): drain, wait for running=0 (25-minute ceiling), pin `BRAIN_IMAGE_TAG`, deploy, check health with `draining: true`, undrain, confirm jobs resume. Use the 1Password items "Oracle Brain shared token - The Oracle (BRAIN_SHARED_TOKEN)" and "Coolify API token - Oracle deploy - release sessions only (theoracle)". The Coolify API is on the tailnet at http://100.66.37.58:8000/api/v1; the public address times out. You'll know it worked when health is ok/db and `draining: false`, with jobs running.
-4. Prove the cap is live. After the next hourly `intake_ingest` run with payload `{}`, read the brain's application logs through the Coolify API (`/applications/uge6pfm4qapktivto4981mtg/logs`). Find the line `intake_ingest: {...}`. It must contain `gate_usd`, and `gate_usd` plus `estimated_usd` must be ≤ 5. Post that on #768 and delete this handoff file.
+1. Wait for the "Released" comment on #768 from session "768 unstick relations" (or any later release of a main SHA at or after `aa59715d`). Do not release from this workstream.
+2. Prove the cap is live. After the next hourly `intake_ingest` run with payload `{}`, read the brain's application logs through the Coolify API (`/applications/uge6pfm4qapktivto4981mtg/logs`). Find the line `intake_ingest: {...}`. It must contain `gate_usd`, and `gate_usd` plus `estimated_usd` must be ≤ 5. Post that on #768 and delete this handoff file.
 
 ## 7. Constraints and gotchas
 
