@@ -76,6 +76,40 @@ def test_shared_item_number_is_never_linked(db: Any) -> None:
     assert counts["links"] == 0
 
 
+def test_licensing_records_are_tagged_with_the_licensing_function(db: Any) -> None:
+    fn = db.execute(
+        "INSERT INTO cmap.function (key, name) VALUES ('licensing', 'Licensing') "
+        "RETURNING id::text"
+    ).fetchone()[0]
+    dl.ingest_item(db, _item())
+    # Stored before tagging existed: the sync's tag pass backfills it.
+    assert dl.tag_licensing_function(db, fn) == 1
+    assert dl.tag_licensing_function(db, fn) == 0
+    changed = _item()
+    changed.records = changed.records[:1]
+    dl.ingest_item(db, changed)
+    assert dl.tag_licensing_function(db, fn) == 1
+    db.commit()
+    tags = db.execute(
+        "SELECT count(*) FILTER (WHERE s.retracted_at IS NULL), "
+        "count(*) FILTER (WHERE cf.weight >= 0.2) FROM cmap.chunk_function cf "
+        "JOIN cmap.chunk c ON c.id = cf.chunk_id JOIN cmap.source s ON s.id = c.source_id "
+        "WHERE cf.function_id = %s",
+        (fn,),
+    ).fetchone()
+    live = db.execute(
+        "SELECT count(*) FROM cmap.source WHERE origin = %s AND retracted_at IS NULL",
+        (dl.ORIGIN,),
+    ).fetchone()[0]
+    assert tags[0] == live == 1
+    assert db.execute(
+        "SELECT count(*) FROM cmap.source_function sf JOIN cmap.source s "
+        "ON s.id = sf.source_id WHERE sf.function_id = %s AND s.retracted_at IS NULL",
+        (fn,),
+    ).fetchone()[0] == 1
+    assert dl.tag_licensing_function(db, None) == 0
+
+
 def _seed_clickup_task(db: Any) -> None:
     db.execute(
         "INSERT INTO cmap.intake_item (origin, external_id, thread_key, raw) "
