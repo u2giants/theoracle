@@ -1607,354 +1607,375 @@ def _resolve_batch(
                 if can_group:
                     grouped[gkey] = idx
 
-        # Phase 4: conflict-free parallel waves per entity_type.
-        items_by_type: dict[str, list[tuple[Mention, list[Mention]]]] = {}
-        type_order: list[str] = []
-        for item in work_items:
-            et = item[0].entity_type
-            if et not in items_by_type:
-                items_by_type[et] = []
-                type_order.append(et)
-            items_by_type[et].append(item)
+        # Phase 4: conflict-free parallel waves packed across entity types.
+        emb_ids = [m.id for m, _ in work_items if m.has_embedding]
+        mention_vecs: dict[str, np.ndarray] = {}
+        if emb_ids:
+            with get_pool().connection() as conn:
+                mention_vecs = fetch_mention_vectors(conn, emb_ids)
 
-        for etype in type_order:
-            type_items = items_by_type[etype]
-            emb_ids = [m.id for m, _ in type_items if m.has_embedding]
-            mention_vecs: dict[str, np.ndarray] = {}
-            if emb_ids:
-                with get_pool().connection() as conn:
-                    mention_vecs = fetch_mention_vectors(conn, emb_ids)
-
-            max_wave = (
-                1
-                if index.entity_count(etype) < SHORTLIST_K * 2
-                else cfg.brain_resolve_wave_size
+        type_counts: dict[str, int] = {}
+        for leader, _ in work_items:
+            type_counts[leader.entity_type] = (
+                type_counts.get(leader.entity_type, 0) + 1
             )
-            pending = list(type_items)
-            while pending:
-                wave: list[tuple[Mention, list[Mention]]] = []
-                wave_vecs: list[tuple[Mention, np.ndarray | None]] = []
-                next_pending: list[tuple[Mention, list[Mention]]] = []
-                for leader, followers in pending:
-                    mvec = mention_vecs.get(leader.id)
-                    if len(wave) < max_wave and not _conflicts_with_wave(
-                        leader, mvec, wave_vecs
-                    ):
-                        wave.append((leader, followers))
-                        wave_vecs.append((leader, mvec))
-                    else:
-                        next_pending.append((leader, followers))
-                pending = next_pending
 
-                # Step 1: re-check index against entities created in earlier waves.
-                wave_assignments: list[tuple[Mention, str, str]] = []
-                wave_new: list[tuple[Mention, list[Mention]]] = []
-                wave_decisions: list[tuple[str, str, bool, str]] = []
-                unresolved_wave: list[tuple[Mention, list[Mention]]] = []
-                for leader, followers in wave:
-                    hit = _try_deterministic_match(leader, index, corrections, {})
-                    if hit is not None:
-                        rule, eid = hit
-                        wave_assignments.append((leader, rule, eid))
+        conflict_names = list(
+            dict.fromkeys(
+                m.surface_name.strip()
+                for m, _ in work_items
+                if m.surface_name.strip()
+                and type_counts[m.entity_type] >= 2
+                and (index.entity_count(m.entity_type) + type_counts[m.entity_type])
+                >= SHORTLIST_K * 2
+            )
+        )
+        leader_name_vecs: dict[str, np.ndarray] = {}
+        if conflict_names:
+            raw_name_vecs = frontier.name_vectors_for(conflict_names)
+            for name, raw_v in zip(conflict_names, raw_name_vecs, strict=True):
+                arr = np.asarray(raw_v, dtype=np.float32)
+                norm = float(np.linalg.norm(arr))
+                leader_name_vecs[name] = (arr / norm) if norm else arr
+
+        pending = list(work_items)
+        while pending:
+            wave: list[tuple[Mention, list[Mention]]] = []
+            wave_by_type: dict[str, list[tuple[Mention, np.ndarray | None]]] = {}
+            next_pending: list[tuple[Mention, list[Mention]]] = []
+            for leader, followers in pending:
+                if len(wave) >= cfg.brain_resolve_wave_size:
+                    next_pending.append((leader, followers))
+                    continue
+                et = leader.entity_type
+                peers = wave_by_type.get(et, ())
+                if index.entity_count(et) < SHORTLIST_K * 2:
+                    if peers:
+                        next_pending.append((leader, followers))
+                        continue
+                    cvec = None
+                else:
+                    cvec = leader_name_vecs.get(leader.surface_name.strip())
+                    if cvec is None:
+                        cvec = mention_vecs.get(leader.id)
+                    if peers and _conflicts_with_wave(leader, cvec, list(peers)):
+                        next_pending.append((leader, followers))
+                        continue
+                wave.append((leader, followers))
+                wave_by_type.setdefault(et, []).append((leader, cvec))
+            pending = next_pending
+
+            # Step 1: re-check index against entities created in earlier waves.
+            wave_assignments: list[tuple[Mention, str, str]] = []
+            wave_new: list[tuple[Mention, list[Mention]]] = []
+            wave_decisions: list[tuple[str, str, bool, str]] = []
+            unresolved_wave: list[tuple[Mention, list[Mention]]] = []
+            for leader, followers in wave:
+                hit = _try_deterministic_match(leader, index, corrections, {})
+                if hit is not None:
+                    rule, eid = hit
+                    wave_assignments.append((leader, rule, eid))
+                    for f in followers:
+                        wave_assignments.append((f, "alias", eid))
+                else:
+                    unresolved_wave.append((leader, followers))
+
+            cap_exc: FrontierCapReached | None = None
+            if unresolved_wave:
+                # Step 2: shortlist + lexical + multi-candidate Person name_part.
+                name_part_items: list[tuple[Mention, list[Mention], list[str]]] = []
+                regular_items: list[tuple[Mention, list[Mention]]] = []
+                for leader, followers in unresolved_wave:
+                    name_key = mention_key(leader.normalized_name, leader.entity_type)
+                    blocked = _blocker_for(corrections, name_key, index)
+                    np_cands: list[str] = []
+                    if leader.entity_type == "Person" and (
+                        len(leader.normalized_name.split()) == 1
+                        or is_initials(leader.surface_name)
+                    ):
+                        np_cands = [
+                            eid
+                            for eid, cname in index.person_entities
+                            if name_part_matches(
+                                leader.surface_name, leader.normalized_name, cname
+                            )
+                            and not blocked(eid)
+                        ]
+                    if len(np_cands) > 1:
+                        name_part_items.append((leader, followers, np_cands))
+                    else:
+                        regular_items.append((leader, followers))
+
+                # Vector shortlist per entity_type for regular items with stored embeddings.
+                vec_by_type: dict[str, tuple[list[int], list[np.ndarray]]] = {}
+                for pos, (leader, _) in enumerate(regular_items):
+                    mv = mention_vecs.get(leader.id)
+                    if mv is not None:
+                        bucket = vec_by_type.setdefault(
+                            leader.entity_type, ([], [])
+                        )
+                        bucket[0].append(pos)
+                        bucket[1].append(mv)
+                shortlists_by_pos: dict[int, list[str]] = {}
+                for vec_etype, (v_positions, v_rows) in vec_by_type.items():
+                    batch_shortlists = vec_cache.shortlist_batch(
+                        vec_etype, np.stack(v_rows, axis=0), SHORTLIST_K
+                    )
+                    for pos, cids in zip(
+                        v_positions, batch_shortlists, strict=True
+                    ):
+                        shortlists_by_pos[pos] = cids
+
+                # Score name_part_items and regular_items via batched name_vectors_for.
+                score_mentions: list[Mention] = []
+                score_cand_lists: list[list[str]] = []
+                regular_meta: list[tuple[list[str], list[str], Any]] = []
+
+                for leader, _, np_cands in name_part_items:
+                    score_mentions.append(leader)
+                    score_cand_lists.append(np_cands)
+
+                for pos, (leader, _) in enumerate(regular_items):
+                    name_key = mention_key(leader.normalized_name, leader.entity_type)
+                    blocked = _blocker_for(corrections, name_key, index)
+                    raw_short = [
+                        cid
+                        for cid in shortlists_by_pos.get(pos, [])
+                        if not blocked(cid)
+                    ]
+                    raw_lex = [
+                        cid
+                        for cid in index.lexical_candidates(
+                            leader.entity_type,
+                            leader.normalized_name,
+                            names_related,
+                        )
+                        if not blocked(cid)
+                    ]
+                    regular_meta.append((raw_short, raw_lex, blocked))
+                    union_cids = list(dict.fromkeys([*raw_short, *raw_lex]))
+                    score_mentions.append(leader)
+                    score_cand_lists.append(union_cids)
+
+                scored_all = _score_wave_candidates(
+                    score_mentions, score_cand_lists, frontier, index
+                )
+
+                needs_judge: list[
+                    tuple[Mention, list[Mention], list[Candidate]]
+                ] = []
+                # Unpack name_part_items first.
+                for (leader, followers, _), cands in zip(
+                    name_part_items, scored_all[: len(name_part_items)], strict=True
+                ):
+                    surface = leader.surface_name.strip()
+                    if cands and not (surface and surface not in leader.quote):
+                        needs_judge.append((leader, followers, cands))
+                    else:
+                        wave_new.append((leader, followers))
+
+                # Unpack regular_items.
+                reg_scored = scored_all[len(name_part_items) :]
+                for (leader, followers), (raw_short, raw_lex, _), all_scored in zip(
+                    regular_items, regular_meta, reg_scored, strict=True
+                ):
+                    by_id = {c.id: c for c in all_scored}
+                    nearest = sorted(
+                        [by_id[cid] for cid in raw_short if cid in by_id],
+                        key=lambda item: -item.cosine,
+                    )[:EMBED_TOP_K]
+                    if (
+                        nearest
+                        and nearest[0].cosine >= ASSIGN_COSINE
+                        and leader.entity_type not in JUDGE_ONLY_TYPES
+                        and names_overlap(
+                            leader.normalized_name, nearest[0].canonical_name
+                        )
+                    ):
+                        eid = nearest[0].id
+                        wave_assignments.append((leader, "embedding", eid))
                         for f in followers:
                             wave_assignments.append((f, "alias", eid))
-                    else:
-                        unresolved_wave.append((leader, followers))
+                        continue
 
-                if unresolved_wave:
-                    # Step 2: shortlist + lexical + multi-candidate Person name_part.
-                    name_part_items: list[tuple[Mention, list[Mention], list[str]]] = []
-                    regular_items: list[tuple[Mention, list[Mention]]] = []
-                    for leader, followers in unresolved_wave:
-                        name_key = mention_key(leader.normalized_name, leader.entity_type)
-                        blocked = _blocker_for(corrections, name_key, index)
-                        np_cands: list[str] = []
-                        if leader.entity_type == "Person" and (
-                            len(leader.normalized_name.split()) == 1
-                            or is_initials(leader.surface_name)
-                        ):
-                            np_cands = [
-                                eid
-                                for eid, cname in index.person_entities
-                                if name_part_matches(
-                                    leader.surface_name, leader.normalized_name, cname
-                                )
-                                and not blocked(eid)
-                            ]
-                        if len(np_cands) > 1:
-                            name_part_items.append((leader, followers, np_cands))
-                        else:
-                            regular_items.append((leader, followers))
-
-                    # Vector shortlist for regular items with stored embeddings.
-                    vec_positions: list[int] = []
-                    vec_rows: list[np.ndarray] = []
-                    for pos, (leader, _) in enumerate(regular_items):
-                        mv = mention_vecs.get(leader.id)
-                        if mv is not None:
-                            vec_positions.append(pos)
-                            vec_rows.append(mv)
-                    shortlists_by_pos: dict[int, list[str]] = {}
-                    if vec_rows:
-                        batch_shortlists = vec_cache.shortlist_batch(
-                            etype, np.stack(vec_rows, axis=0), SHORTLIST_K
-                        )
-                        for pos, cids in zip(
-                            vec_positions, batch_shortlists, strict=True
-                        ):
-                            shortlists_by_pos[pos] = cids
-
-                    # Score name_part_items and regular_items via batched name_vectors_for.
-                    score_mentions: list[Mention] = []
-                    score_cand_lists: list[list[str]] = []
-                    regular_meta: list[tuple[list[str], list[str], Any]] = []
-
-                    for leader, _, np_cands in name_part_items:
-                        score_mentions.append(leader)
-                        score_cand_lists.append(np_cands)
-
-                    for pos, (leader, _) in enumerate(regular_items):
-                        name_key = mention_key(leader.normalized_name, leader.entity_type)
-                        blocked = _blocker_for(corrections, name_key, index)
-                        raw_short = [
-                            cid
-                            for cid in shortlists_by_pos.get(pos, [])
-                            if not blocked(cid)
-                        ]
-                        raw_lex = [
-                            cid
-                            for cid in index.lexical_candidates(
-                                leader.entity_type,
-                                leader.normalized_name,
-                                names_related,
-                            )
-                            if not blocked(cid)
-                        ]
-                        regular_meta.append((raw_short, raw_lex, blocked))
-                        union_cids = list(dict.fromkeys([*raw_short, *raw_lex]))
-                        score_mentions.append(leader)
-                        score_cand_lists.append(union_cids)
-
-                    scored_all = _score_wave_candidates(
-                        score_mentions, score_cand_lists, frontier, index
+                    band = sorted(
+                        [by_id[cid] for cid in raw_lex if cid in by_id],
+                        key=lambda item: -item.cosine,
                     )
+                    band_ids = {item.id for item in band}
+                    band += [
+                        item
+                        for item in nearest
+                        if item.cosine >= JUDGE_COSINE and item.id not in band_ids
+                    ]
+                    band = band[:JUDGE_MAX_CANDIDATES]
+                    surface = leader.surface_name.strip()
+                    if band and not (surface and surface not in leader.quote):
+                        needs_judge.append((leader, followers, band))
+                    else:
+                        wave_new.append((leader, followers))
 
-                    needs_judge: list[
-                        tuple[Mention, list[Mention], list[Candidate]]
-                    ] = []
-                    # Unpack name_part_items first.
-                    for (leader, followers, _), cands in zip(
-                        name_part_items, scored_all[: len(name_part_items)], strict=True
-                    ):
-                        surface = leader.surface_name.strip()
-                        if cands and not (surface and surface not in leader.quote):
-                            needs_judge.append((leader, followers, cands))
-                        else:
-                            wave_new.append((leader, followers))
-
-                    # Unpack regular_items.
-                    reg_scored = scored_all[len(name_part_items) :]
-                    for (leader, followers), (raw_short, raw_lex, _), all_scored in zip(
-                        regular_items, regular_meta, reg_scored, strict=True
-                    ):
-                        by_id = {c.id: c for c in all_scored}
-                        nearest = sorted(
-                            [by_id[cid] for cid in raw_short if cid in by_id],
-                            key=lambda item: -item.cosine,
-                        )[:EMBED_TOP_K]
-                        if (
-                            nearest
-                            and nearest[0].cosine >= ASSIGN_COSINE
-                            and leader.entity_type not in JUDGE_ONLY_TYPES
-                            and names_overlap(
-                                leader.normalized_name, nearest[0].canonical_name
-                            )
-                        ):
-                            eid = nearest[0].id
-                            wave_assignments.append((leader, "embedding", eid))
-                            for f in followers:
-                                wave_assignments.append((f, "alias", eid))
-                            continue
-
-                        band = sorted(
-                            [by_id[cid] for cid in raw_lex if cid in by_id],
-                            key=lambda item: -item.cosine,
-                        )
-                        band_ids = {item.id for item in band}
-                        band += [
-                            item
-                            for item in nearest
-                            if item.cosine >= JUDGE_COSINE and item.id not in band_ids
-                        ]
-                        band = band[:JUDGE_MAX_CANDIDATES]
-                        surface = leader.surface_name.strip()
-                        if band and not (surface and surface not in leader.quote):
-                            needs_judge.append((leader, followers, band))
-                        else:
-                            wave_new.append((leader, followers))
-
-                    # Step 4: batch-fetch past decisions & candidate quotes, then parallel judge.
-                    cap_exc: FrontierCapReached | None = None
-                    if needs_judge:
-                        judge_mids = [m.id for m, _, _ in needs_judge]
-                        cand_ids_needed = sorted(
-                            {c.id for _, _, cands in needs_judge for c in cands}
-                        )
-                        with get_pool().connection() as jconn:
-                            past_rows = jconn.execute(
-                                "SELECT mention_id::text, candidate_entity_id::text, decided_same "
-                                "FROM cmap.resolve_decision WHERE mention_id = ANY(%s::uuid[])",
-                                (judge_mids,),
+                # Step 4: batch-fetch past decisions & candidate quotes, then parallel judge.
+                if needs_judge:
+                    judge_mids = [m.id for m, _, _ in needs_judge]
+                    cand_ids_needed = sorted(
+                        {c.id for _, _, cands in needs_judge for c in cands}
+                    )
+                    with get_pool().connection() as jconn:
+                        past_rows = jconn.execute(
+                            "SELECT mention_id::text, candidate_entity_id::text, decided_same "
+                            "FROM cmap.resolve_decision WHERE mention_id = ANY(%s::uuid[])",
+                            (judge_mids,),
+                        ).fetchall()
+                        quote_rows = (
+                            jconn.execute(
+                                "SELECT c.cid::text, q.quote "
+                                "FROM unnest(%s::uuid[]) AS c(cid) "
+                                "CROSS JOIN LATERAL ("
+                                "  SELECT quote FROM cmap.mention "
+                                "  WHERE entity_id = c.cid ORDER BY id LIMIT %s"
+                                ") q",
+                                (cand_ids_needed, CANDIDATE_SAMPLE_QUOTES),
                             ).fetchall()
-                            quote_rows = (
-                                jconn.execute(
-                                    "SELECT c.cid::text, q.quote "
-                                    "FROM unnest(%s::uuid[]) AS c(cid) "
-                                    "CROSS JOIN LATERAL ("
-                                    "  SELECT quote FROM cmap.mention "
-                                    "  WHERE entity_id = c.cid ORDER BY id LIMIT %s"
-                                    ") q",
-                                    (cand_ids_needed, CANDIDATE_SAMPLE_QUOTES),
-                                ).fetchall()
-                                if cand_ids_needed
-                                else []
-                            )
-                        past_by_mid: dict[str, dict[str, bool]] = {
-                            mid: {} for mid in judge_mids
-                        }
-                        for mid, cid, same in past_rows:
-                            past_by_mid[str(mid)][str(cid)] = bool(same)
-                        quotes_by_cid: dict[str, list[str]] = {
-                            cid: [] for cid in cand_ids_needed
-                        }
-                        for cid, qtext in quote_rows:
-                            quotes_by_cid[str(cid)].append(str(qtext))
+                            if cand_ids_needed
+                            else []
+                        )
+                    past_by_mid: dict[str, dict[str, bool]] = {
+                        mid: {} for mid in judge_mids
+                    }
+                    for mid, cid, same in past_rows:
+                        past_by_mid[str(mid)][str(cid)] = bool(same)
+                    quotes_by_cid: dict[str, list[str]] = {
+                        cid: [] for cid in cand_ids_needed
+                    }
+                    for cid, qtext in quote_rows:
+                        quotes_by_cid[str(cid)].append(str(qtext))
 
-                        to_judge: list[
-                            tuple[Mention, list[Mention], list[Candidate], str]
+                    to_judge: list[
+                        tuple[Mention, list[Mention], list[Candidate], str]
+                    ] = []
+                    for leader, followers, band in needs_judge:
+                        past = past_by_mid.get(leader.id, {})
+                        prior_hit = next(
+                            (c.id for c in band if past.get(c.id)), None
+                        )
+                        if prior_hit is not None:
+                            wave_assignments.append((leader, "judge", prior_hit))
+                            for f in followers:
+                                wave_assignments.append((f, "alias", prior_hit))
+                            continue
+                        fresh = [
+                            c for c in band if c.id not in past
+                        ][:JUDGE_MAX_CANDIDATES]
+                        if not fresh:
+                            wave_new.append((leader, followers))
+                            continue
+                        prompt = build_judge_prompt(
+                            None,
+                            leader,
+                            fresh,
+                            sample_quotes=quotes_by_cid,
+                        )
+                        to_judge.append((leader, followers, fresh, prompt))
+
+                    if to_judge:
+                        left = frontier.calls_left()
+                        if left <= 0:
+                            cap_exc = frontier.cap_reached_error()
+                            to_judge = []
+                        elif len(to_judge) > left:
+                            cap_exc = frontier.cap_reached_error()
+                            to_judge = to_judge[:left]
+
+                    if to_judge:
+                        verdicts: list[
+                            tuple[
+                                Mention,
+                                list[Mention],
+                                list[Candidate],
+                                dict[str, Any],
+                            ]
                         ] = []
-                        for leader, followers, band in needs_judge:
-                            past = past_by_mid.get(leader.id, {})
-                            prior_hit = next(
-                                (c.id for c in band if past.get(c.id)), None
-                            )
-                            if prior_hit is not None:
-                                wave_assignments.append((leader, "judge", prior_hit))
-                                for f in followers:
-                                    wave_assignments.append((f, "alias", prior_hit))
-                                continue
-                            fresh = [
-                                c for c in band if c.id not in past
-                            ][:JUDGE_MAX_CANDIDATES]
-                            if not fresh:
-                                wave_new.append((leader, followers))
-                                continue
-                            prompt = build_judge_prompt(
-                                None,
-                                leader,
-                                fresh,
-                                sample_quotes=quotes_by_cid,
-                            )
-                            to_judge.append((leader, followers, fresh, prompt))
-
-                        if to_judge:
-                            left = frontier.calls_left()
-                            if left <= 0:
-                                cap_exc = frontier.cap_reached_error()
-                                to_judge = []
-                            elif len(to_judge) > left:
-                                cap_exc = frontier.cap_reached_error()
-                                to_judge = to_judge[:left]
-
-                        if to_judge:
-                            verdicts: list[
-                                tuple[
-                                    Mention,
-                                    list[Mention],
-                                    list[Candidate],
-                                    dict[str, Any],
-                                ]
-                            ] = []
-                            if len(to_judge) == 1:
-                                leader, followers, fresh, prompt = to_judge[0]
-                                try:
-                                    verdicts.append(
-                                        (
-                                            leader,
-                                            followers,
-                                            fresh,
-                                            frontier.ask(prompt),
-                                        )
+                        if len(to_judge) == 1:
+                            leader, followers, fresh, prompt = to_judge[0]
+                            try:
+                                verdicts.append(
+                                    (
+                                        leader,
+                                        followers,
+                                        fresh,
+                                        frontier.ask(prompt),
                                     )
-                                except FrontierCapReached as exc:
-                                    cap_exc = exc
-                            else:
-                                max_jw = min(
-                                    cfg.brain_resolve_judge_workers, len(to_judge)
                                 )
-                                with ThreadPoolExecutor(max_workers=max_jw) as pool:
-                                    futs = [
-                                        (
-                                            item,
-                                            pool.submit(
-                                                contextvars.copy_context().run,
-                                                frontier.ask,
-                                                item[3],
-                                            ),
+                            except FrontierCapReached as exc:
+                                cap_exc = exc
+                        else:
+                            max_jw = min(
+                                cfg.brain_resolve_judge_workers, len(to_judge)
+                            )
+                            with ThreadPoolExecutor(max_workers=max_jw) as pool:
+                                futs = [
+                                    (
+                                        item,
+                                        pool.submit(
+                                            contextvars.copy_context().run,
+                                            frontier.ask,
+                                            item[3],
+                                        ),
+                                    )
+                                    for item in to_judge
+                                ]
+                                for (leader, followers, fresh, _p), fut in futs:
+                                    try:
+                                        verdicts.append(
+                                            (leader, followers, fresh, fut.result())
                                         )
-                                        for item in to_judge
-                                    ]
-                                    for (leader, followers, fresh, _p), fut in futs:
-                                        try:
-                                            verdicts.append(
-                                                (leader, followers, fresh, fut.result())
-                                            )
-                                        except FrontierCapReached as exc:
-                                            if cap_exc is None:
-                                                cap_exc = exc
+                                    except FrontierCapReached as exc:
+                                        if cap_exc is None:
+                                            cap_exc = exc
 
-                            for leader, followers, fresh, verdict in verdicts:
-                                same_as = verdict.get("same_as")
-                                reason = str(verdict.get("reason") or "")
-                                try:
-                                    confidence = float(verdict.get("confidence") or 0)
-                                except (TypeError, ValueError):
-                                    confidence = 0.0
-                                chosen: str | None = None
-                                for candidate in fresh:
-                                    same = (
-                                        candidate.id == same_as
-                                        and confidence >= JUDGE_MIN_CONFIDENCE
-                                    )
-                                    if same:
-                                        chosen = candidate.id
-                                    wave_decisions.append(
-                                        (leader.id, candidate.id, same, reason)
-                                    )
-                                with frontier._lock:
-                                    frontier.usage["judge_calls"] = (
-                                        frontier.usage.get("judge_calls", 0) + 1
-                                    )
-                                if chosen is not None:
-                                    wave_assignments.append((leader, "judge", chosen))
-                                    for f in followers:
-                                        wave_assignments.append((f, "alias", chosen))
-                                else:
-                                    wave_new.append((leader, followers))
+                        for leader, followers, fresh, verdict in verdicts:
+                            same_as = verdict.get("same_as")
+                            reason = str(verdict.get("reason") or "")
+                            try:
+                                confidence = float(verdict.get("confidence") or 0)
+                            except (TypeError, ValueError):
+                                confidence = 0.0
+                            chosen: str | None = None
+                            for candidate in fresh:
+                                same = (
+                                    candidate.id == same_as
+                                    and confidence >= JUDGE_MIN_CONFIDENCE
+                                )
+                                if same:
+                                    chosen = candidate.id
+                                wave_decisions.append(
+                                    (leader.id, candidate.id, same, reason)
+                                )
+                            with frontier._lock:
+                                frontier.usage["judge_calls"] = (
+                                    frontier.usage.get("judge_calls", 0) + 1
+                                )
+                            if chosen is not None:
+                                wave_assignments.append((leader, "judge", chosen))
+                                for f in followers:
+                                    wave_assignments.append((f, "alias", chosen))
+                            else:
+                                wave_new.append((leader, followers))
 
-                _commit_wave(
-                    wave_assignments,
-                    wave_new,
-                    wave_decisions,
-                    mention_vecs,
-                    index,
-                    vec_cache,
-                    corrections,
-                    touched,
-                    stats,
-                )
-                if cap_exc is not None:
-                    raise cap_exc
+            _commit_wave(
+                wave_assignments,
+                wave_new,
+                wave_decisions,
+                mention_vecs,
+                index,
+                vec_cache,
+                corrections,
+                touched,
+                stats,
+            )
+            if cap_exc is not None:
+                raise cap_exc
     finally:
         if touched:
             with get_pool().connection() as conn:
