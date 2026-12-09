@@ -1796,9 +1796,10 @@ def _quotes_for(
             continue
         seen.add(key)
         per_chunk.setdefault(str(chunk_id), []).append(str(quote))
+    by_source: dict[str, list[dict[str, str]]] = {}
     for chunk in chunks:
         for quote in per_chunk.get(chunk["id"], []):
-            quotes.append(
+            by_source.setdefault(chunk["source_id"], []).append(
                 {
                     "chunk_id": chunk["id"],
                     "quote": quote,
@@ -1806,6 +1807,11 @@ def _quotes_for(
                     "title": chunk["title"],
                 }
             )
+    # #768/#1119: interleave sources (best chunk first within each) so the
+    # quotes tier cap keeps a citable quote from every retained source.
+    lanes = list(by_source.values())
+    for depth in range(max((len(lane) for lane in lanes), default=0)):
+        quotes.extend(lane[depth] for lane in lanes if depth < len(lane))
     return quotes
 
 
