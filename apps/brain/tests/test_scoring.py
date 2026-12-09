@@ -419,3 +419,52 @@ def test_quotes_interleave_sources(monkeypatch: Any) -> None:
     )
     quotes = answer_mod._quotes_for(chunks)
     assert [quote["chunk_id"] for quote in quotes] == ["a1", "b1", "a2"]
+
+
+def test_quotes_cap_keeps_a_fitting_quote_per_source(monkeypatch: Any) -> None:
+    """#1130: under the token cap, a source whose first quote is too big keeps a smaller one."""
+    import json
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from brain.answer import answer as answer_mod
+
+    chunks = [
+        {"id": "a1", "source_id": "A", "title": "A"},
+        {"id": "b1", "source_id": "B", "title": "B"},
+    ]
+    big, small, repeat = "big " * 200, "small quote", "alpha two " * 8
+    conn = Mock()
+    conn.execute.side_effect = [
+        Mock(
+            **{
+                "fetchall.return_value": [
+                    ("a1", "alpha one"),
+                    ("a1", repeat),
+                    ("b1", big),
+                    ("b1", small),
+                ]
+            }
+        ),
+        Mock(**{"fetchall.return_value": []}),
+    ]
+    monkeypatch.setattr(
+        answer_mod,
+        "get_pool",
+        lambda: SimpleNamespace(connection=lambda: nullcontext(conn)),
+    )
+    quotes = answer_mod._quotes_for(chunks)
+    items = [json.dumps(quote) for quote in quotes]
+    cost = {
+        quote["quote"]: answer_mod._tokens(item) + 3
+        for quote, item in zip(quotes, items, strict=True)
+    }
+    # One token short of holding A's repeat quote as well as both small ones:
+    # admitting the repeat before B's small quote would leave B with nothing.
+    cap = cost["alpha one"] + cost[repeat] + cost[small] - 1
+    assert cost[big] > cap
+    _, _, kept = _assemble_context(
+        [("quotes", items, ",".join)], ceiling=10_000, tier_caps={"quotes": cap}
+    )
+    assert {quotes[index]["source_id"] for index in kept[0]} == {"A", "B"}
