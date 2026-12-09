@@ -1470,19 +1470,20 @@ def _named_document_hits(
     question: str,
     vec: str,
     include_history: bool,
+    function_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Best chunks of uploaded documents whose title shares a question word.
 
     Only curated uploads (``origin IS NULL``) qualify, so thread subjects never
-    match. The routed-function scope is skipped (the question named the
-    document); visibility, supersession and retraction rules still apply.
+    match. The same routed-function scope (C4), visibility, supersession and
+    retraction rules apply as on every other arm.
     Sources are ranked by their closest chunk; each keeps its closest
     ``NAMED_DOC_CHUNKS_PER_SOURCE`` chunks. Ordered best source first.
     """
     words = lexical.english_query(question)
     if not words:
         return []
-    superseded_sql, where, params = _retrieval_filters(include_history, None)
+    superseded_sql, where, params = _retrieval_filters(include_history, function_ids)
     columns = _CHUNK_COLUMNS.format(superseded=superseded_sql).replace(
         " FROM cmap.chunk c",
         ", (c.embedding <=> %s::vector) AS distance FROM cmap.chunk c",
@@ -1692,7 +1693,9 @@ def _select_chunks(
             strategies.extend(name for name in fired if name not in strategies)
         if not question:
             return order_by_authority_rules(vector_hits, matching_rules)
-        named_hits = _named_document_hits(conn, question, vec, include_history)
+        named_hits = _named_document_hits(
+            conn, question, vec, include_history, function_ids
+        )
         if strategies is not None and named_hits:
             strategies.append("named_document")
         # Sorted only here (#1141): vector-only callers keep arm order above.
