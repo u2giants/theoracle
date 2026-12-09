@@ -1581,8 +1581,8 @@ def _select_chunks(
         # #768 Q4: the arms decide membership only; the vector rank fed to RRF
         # is pure similarity. Arm order used to rank every authoritative and
         # edge-source hit above a closer open-corpus chunk, double-counting
-        # authority (already applied as a multiplier in ``_fuse``).
-        vector_hits.sort(key=lambda item: (distances[item["id"]], item["id"]))
+        # authority (already applied as a multiplier in ``_fuse``). The sort
+        # itself runs just before ``_fuse``, after the vector-only return.
         lexical_hits: list[dict[str, Any]] = []
         fired: list[str] = []
         if question:
@@ -1596,6 +1596,8 @@ def _select_chunks(
             strategies.extend(name for name in fired if name not in strategies)
         if not question:
             return order_by_authority_rules(vector_hits, matching_rules)
+        # Sorted only here (#1141): vector-only callers keep arm order above.
+        vector_hits.sort(key=lambda item: (distances[item["id"]], item["id"]))
         fused = _fuse(vector_hits, lexical_hits, matching_rules)
         # #768 Step 8.2: bounded usage-learning tie-breaker (no-op while off).
         return apply_learning_tiebreaker(question, fused, conn=conn)
@@ -1824,6 +1826,12 @@ def _quotes_for(
     # #768/#1119: interleave sources (best chunk first within each) so the
     # quotes tier cap keeps a citable quote from every retained source.
     lanes = list(by_source.values())
+    # #1130: each source leads with its smallest quote, so the cap never
+    # admits a repeat quote while an unrepresented source still has one that fits.
+    for lane in lanes:
+        lane.insert(
+            0, lane.pop(min(range(len(lane)), key=lambda i: _tokens(lane[i]["quote"])))
+        )
     for depth in range(max((len(lane) for lane in lanes), default=0)):
         quotes.extend(lane[depth] for lane in lanes if depth < len(lane))
     return quotes
