@@ -765,3 +765,36 @@ def test_is_billing_error_markers() -> None:
     assert not _is_billing_error(
         httpx.HTTPStatusError("429", request=request, response=rate)
     )
+
+
+@pytest.mark.parametrize(("flex", "expected"), [("true", 15), ("false", 20)])
+def test_flex_relations_bundle_claims_few_siblings(
+    db: Any, monkeypatch: pytest.MonkeyPatch, flex: str, expected: int
+) -> None:
+    """#993: flex bundles claim at most 15 sibling jobs; batch keeps 400."""
+    from brain.extract import relations as rel_mod
+
+    monkeypatch.setenv("BRAIN_RELATIONS_FLEX", flex)
+    get_settings.cache_clear()
+    try:
+        settings = get_settings()
+        limit = rel_mod._sibling_claim_limit(settings)
+        assert limit == (15 if flex == "true" else rel_mod.MAX_COALESCED_MESSAGE_JOBS)
+        db.execute("UPDATE cmap.job SET state = 'done' WHERE kind = 'relations'")
+        for idx in range(20):
+            sid = db.execute(
+                "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin) "
+                "VALUES ('transcript', %s, %s, %s, 30, 'email') RETURNING id::text",
+                (f"Flex {idx}", f"cmap/flex/{flex}/{idx}", f"sha-flex-{flex}-{idx}"),
+            ).fetchone()[0]
+            db.execute(
+                "INSERT INTO cmap.job (kind, payload, state) VALUES ('relations', %s, 'queued')",
+                (Json({"source_id": sid}),),
+            )
+        db.commit()
+
+        claimed = rel_mod._claim_sibling_message_jobs(limit)
+
+        assert len(claimed) == expected
+    finally:
+        get_settings.cache_clear()
