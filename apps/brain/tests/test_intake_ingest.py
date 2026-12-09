@@ -318,13 +318,13 @@ def test_sorting_spend_counts_against_the_same_run_cap(
     def _gate_spends_almost_all(
         conn: Any, settings: Any, **kwargs: Any
     ) -> dict[str, Any]:
-        assert kwargs["budget"].try_charge(4.999)
+        assert kwargs["budget"].try_charge(4.9995)
         return {"judged": 0, "errors": 0}
 
     monkeypatch.setattr(ingest, "gate_pending_threads", _gate_spends_almost_all)
     out = ingest.run(get_settings())
     get_settings.cache_clear()
-    assert out["gate_usd"] == pytest.approx(4.999)
+    assert out["gate_usd"] == pytest.approx(4.9995)
     assert out["created"] == 0 and out.get("stopped_at_cap") is True
     assert db.execute("SELECT count(*) FROM cmap.source").fetchone()[0] == 0
 
