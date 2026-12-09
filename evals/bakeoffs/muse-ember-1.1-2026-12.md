@@ -1,7 +1,7 @@
 ---
-summary: "Comprehensive 38-function, 1,140-pair bake-off of Meta Muse Ember 1.1 against Oracle production models (GPT-6 Luna, Claude Haiku 5.5, GLM-5.3-Flash), blind-judged by Claude Opus 5.5 medium and Gemini 4 Neon."
+summary: "38-function, 1,140-pair blind bake-off of Meta Muse Ember 1.1 vs Oracle incumbents (GPT-6 Luna, Haiku 5.5, GLM-5.3-Flash), judged by Opus 5.5 and Gemini 4."
 kind: archive
-status: open
+status: done
 read-when: evaluating Muse Ember 1.1 for any Oracle model seat or reviewing December 2026 model bake-off evidence
 ---
 
