@@ -202,6 +202,7 @@ def claim_next_job(
     respect_drain: bool = False,
     prefer_priority: bool = True,
     kinds: tuple[str, ...] | None = None,
+    exclude_kinds: tuple[str, ...] = (),
 ) -> dict[str, Any] | None:
     """Take the next queued job of ``lane``, or None when empty.
 
@@ -218,6 +219,7 @@ def claim_next_job(
     priority_kinds = ("read_source",) if kinds == READER_KINDS else PRIORITY_KINDS
     priority_order = "(kind = ANY(%s)) DESC, " if prefer_priority else ""
     kind_clause = "AND kind = ANY(%s) " if kinds else ""
+    exclude_clause = "AND NOT (kind = ANY(%s)) " if exclude_kinds else ""
     drain_clause = (
         "AND NOT COALESCE((SELECT draining FROM cmap.worker_setting WHERE id), false) "
         if respect_drain
@@ -229,13 +231,14 @@ def claim_next_job(
             cur.execute(
                 "SELECT id, kind, payload, attempts FROM cmap.job "
                 "WHERE state = 'queued' AND run_after <= now() AND lane = %s "
-                f"{kind_clause}{drain_clause}"
+                f"{kind_clause}{exclude_clause}{drain_clause}"
                 f"ORDER BY {priority_order}created_at, id "
                 "FOR UPDATE SKIP LOCKED "
                 "LIMIT 1",
                 (
                     lane,
                     *([list(kinds)] if kinds else []),
+                    *([list(exclude_kinds)] if exclude_kinds else []),
                     *([list(priority_kinds)] if prefer_priority else []),
                 ),
             )
@@ -429,6 +432,10 @@ def run_worker(
     started = time.monotonic()
     booted_at: Any = None
     prefer_priority = True
+    # The linker owns resolve. On the main worker a second resolve only waited
+    # on the linker's entity-write lock, and whole-map jobs such as the
+    # directory sync waited behind it (#768, 2026-12-08).
+    exclude = LINKER_KINDS if main else ()
     orphans_swept = False
     while not stop.is_set():
         now = time.monotonic()
@@ -461,6 +468,7 @@ def run_worker(
                     respect_drain=True,
                     kinds=PRIORITY_KINDS,
                     prefer_priority=False,
+                    exclude_kinds=exclude,
                 )
             except Exception as exc:
                 logger.warning("priority job claim failed: %s", exc)
@@ -543,6 +551,7 @@ def run_worker(
                     respect_drain=True,
                     kinds=kinds,
                     prefer_priority=prefer_priority,
+                    exclude_kinds=exclude,
                 )
             except Exception as exc:
                 logger.warning("job claim failed: %s", exc)

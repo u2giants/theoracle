@@ -417,3 +417,21 @@ def test_reader_claims_read_source_before_older_classify_extract(db: Any) -> Non
 
     first = worker.claim_next_job(MAIN_LANE, kinds=worker.READER_KINDS)
     assert first is not None and str(first["id"]) == read_id
+
+
+def test_excluded_kind_is_not_claimed(db: Any) -> None:
+    """#768: the main worker leaves resolve to the linker."""
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane, created_at) "
+        "VALUES ('resolve', '{}', %s, now() - interval '1 day')",
+        (MAIN_LANE,),
+    )
+    sync_id = db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane) "
+        "VALUES ('directory_sync', '{}', %s) RETURNING id::text",
+        (MAIN_LANE,),
+    ).fetchone()[0]
+    db.commit()
+
+    job = worker.claim_next_job(MAIN_LANE, exclude_kinds=worker.LINKER_KINDS)
+    assert job is not None and str(job["id"]) == sync_id
