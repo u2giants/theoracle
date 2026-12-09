@@ -373,6 +373,58 @@ def test_cjk_simple_fts_matches_entity_and_chunk(db: Any) -> None:
     assert "entity_lexical" in strategies
 
 
+def _titled_source(db: Any, title: str, origin: str | None) -> str:
+    row = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, read_state, "
+        "origin, ingest_tier, map_eligible, authority_tier) "
+        "VALUES ('pdf', %s, %s, %s, 10, 'read', %s, 'full', true, 'standard') "
+        "RETURNING id::text",
+        (title, f"test/{title}", hashlib.sha256(title.encode()).hexdigest(), origin),
+    ).fetchone()
+    db.commit()
+    return str(row[0])
+
+
+def test_named_document_joins_candidates_below_both_cutoffs(db: Any) -> None:
+    """#768: a question naming an uploaded document retrieves it even when its
+    text is far below the cosine floor, shares no word with the question and
+    is outside the routed functions. A thread with a matching subject does not.
+    """
+    ids = _seed_functions(db)
+    sop = _titled_source(db, "1791309313471-SOP_Packaging_creating___saving.pdf", None)
+    sop_chunk = _chunk(db, sop, "Save the master file in the shared drive.", theta=FAR)
+    thread = _titled_source(db, "RE: packaging SOP question", "email")
+    thread_chunk = _chunk(db, thread, "Thanks, will check tomorrow.", theta=FAR)
+    other = _titled_source(db, "Unrelated_handbook.pdf", None)
+    other_chunk = _chunk(db, other, "Holiday calendar for the office.", theta=FAR)
+    question = "How does the packaging SOP compare with actual practice?"
+    strategies: list[str] = []
+    hits = answer_mod._select_chunks(
+        _q(), [], False, [ids["licensing"]], question, strategies
+    )
+    found = {hit["id"]: hit for hit in hits}
+    assert sop_chunk in found
+    assert "named_document" in found[sop_chunk]["arms"]
+    assert "named_document" in strategies
+    assert thread_chunk not in found
+    assert other_chunk not in found
+
+
+def test_named_document_skips_superseded_upload(db: Any) -> None:
+    """A superseded upload stays out of current answers through the named arm."""
+    old = _titled_source(db, "Pop_Creations_Flow.png", None)
+    old_chunk = _chunk(db, old, "Old lane layout.", theta=FAR)
+    new = _titled_source(db, "Flow chart full reading", None)
+    db.execute(
+        "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, decided_at) "
+        "VALUES (%s, %s, 'admin', now())",
+        (new, old),
+    )
+    db.commit()
+    hits = answer_mod._select_chunks(_q(), [], False, None, "What does the flow show?")
+    assert old_chunk not in [hit["id"] for hit in hits]
+
+
 def test_answer_trace_records_kept_and_dropped_items(
     answer_env: None,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,

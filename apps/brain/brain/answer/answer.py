@@ -1294,6 +1294,15 @@ EVIDENCE_RESERVE_SHARE = 0.35
 QUOTE_RESERVE_SHARE = 0.25
 MAX_CHUNKS_PER_SOURCE_PRIMARY = 3
 NEIGHBOR_SHARE_OF_RESERVE = 0.25
+# #768 answer quality: a curated uploaded document whose title shares a word
+# with the question (the packaging SOP, the meeting transcript, the
+# business-process document) joins the candidates even when its text sits
+# below the vector and lexical cut-offs. Live 2026-12-09: 19 of 40 expected
+# sources were never retrieved; e.g. a named mockup SOP scored 0.54 cosine
+# against a 0.67 cut-off set by email threads.
+NAMED_DOC_SOURCES = 5
+NAMED_DOC_CHUNKS_PER_SOURCE = 2
+_TITLE_TSV = "to_tsvector('english', regexp_replace(s.title, '[_.-]+', ' ', 'g'))"
 
 
 def _configure_hnsw_scan(conn: Any) -> None:
@@ -1456,10 +1465,70 @@ def _diversify_by_source(
     return primary + overflow
 
 
+def _named_document_hits(
+    conn: Any,
+    question: str,
+    vec: str,
+    include_history: bool,
+) -> list[dict[str, Any]]:
+    """Best chunks of uploaded documents whose title shares a question word.
+
+    Only curated uploads (``origin IS NULL``) qualify, so thread subjects never
+    match. The routed-function scope is skipped (the question named the
+    document); visibility, supersession and retraction rules still apply.
+    Sources are ranked by their closest chunk; each keeps its closest
+    ``NAMED_DOC_CHUNKS_PER_SOURCE`` chunks. Ordered best source first.
+    """
+    words = lexical.english_query(question)
+    if not words:
+        return []
+    superseded_sql, where, params = _retrieval_filters(include_history, None)
+    columns = _CHUNK_COLUMNS.format(superseded=superseded_sql).replace(
+        " FROM cmap.chunk c",
+        ", (c.embedding <=> %s::vector) AS distance FROM cmap.chunk c",
+        1,
+    )
+    sql = (
+        "WITH hit AS ("
+        + columns
+        + "WHERE c.embedding IS NOT NULL AND s.origin IS NULL AND "
+        + _TITLE_TSV
+        + " @@ to_tsquery('english', %s)"
+        + where
+        + "), ranked AS (SELECT hit.*, row_number() OVER "
+        "(PARTITION BY hit.source_id ORDER BY hit.distance, hit.id) AS rn, "
+        "min(hit.distance) OVER (PARTITION BY hit.source_id) AS best FROM hit) "
+        "SELECT * FROM ranked WHERE rn <= %s ORDER BY best, source_id, rn"
+    )
+    try:
+        rows = conn.execute(
+            sql, [vec, words, *params, NAMED_DOC_CHUNKS_PER_SOURCE]
+        ).fetchall()
+    except PostgresError as exc:
+        conn.rollback()
+        logger.warning(
+            "named-document arm failed (%s, SQLSTATE %s); continuing without it",
+            type(exc).__name__,
+            exc.sqlstate,
+        )
+        return []
+    hits: list[dict[str, Any]] = []
+    sources: list[str] = []
+    for row in rows:
+        item = _chunk_row(row)
+        if item["source_id"] not in sources:
+            if len(sources) >= NAMED_DOC_SOURCES:
+                break
+            sources.append(item["source_id"])
+        hits.append(item)
+    return hits
+
+
 def _fuse(
     vector_hits: list[dict[str, Any]],
     lexical_hits: list[dict[str, Any]],
     matching_rules: list[dict[str, Any]] | None = None,
+    named_hits: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Reciprocal Rank Fusion scaled by authority and gentle recency, diversified by source.
 
@@ -1470,8 +1539,10 @@ def _fuse(
     """
     vec_rank = {item["id"]: index for index, item in enumerate(vector_hits, start=1)}
     lex_rank = {item["id"]: index for index, item in enumerate(lexical_hits, start=1)}
+    named = named_hits or []
+    named_rank = {item["id"]: index for index, item in enumerate(named, start=1)}
     merged: dict[str, dict[str, Any]] = {}
-    for item in vector_hits + lexical_hits:
+    for item in vector_hits + lexical_hits + named:
         merged.setdefault(item["id"], item)
     for chunk_id, item in merged.items():
         arms = []
@@ -1479,6 +1550,8 @@ def _fuse(
             arms.append("vector")
         if chunk_id in lex_rank:
             arms.append("lexical")
+        if chunk_id in named_rank:
+            arms.append("named_document")
         item["arms"] = arms
         authority_score = effective_authority_multiplier(
             item.get("authority_tier"),
@@ -1489,7 +1562,13 @@ def _fuse(
         )
         recency_factor = 0.85 + 0.15 * recency_multiplier(item.get("effective_date"))
         item["score"] = (
-            lexical.rrf([vec_rank.get(chunk_id), lex_rank.get(chunk_id)])
+            lexical.rrf(
+                [
+                    vec_rank.get(chunk_id),
+                    lex_rank.get(chunk_id),
+                    named_rank.get(chunk_id),
+                ]
+            )
             * authority_score
             * recency_factor
         )
@@ -1596,9 +1675,12 @@ def _select_chunks(
             strategies.extend(name for name in fired if name not in strategies)
         if not question:
             return order_by_authority_rules(vector_hits, matching_rules)
+        named_hits = _named_document_hits(conn, question, vec, include_history)
+        if strategies is not None and named_hits:
+            strategies.append("named_document")
         # Sorted only here (#1141): vector-only callers keep arm order above.
         vector_hits.sort(key=lambda item: (distances[item["id"]], item["id"]))
-        fused = _fuse(vector_hits, lexical_hits, matching_rules)
+        fused = _fuse(vector_hits, lexical_hits, matching_rules, named_hits)
         # #768 Step 8.2: bounded usage-learning tie-breaker (no-op while off).
         return apply_learning_tiebreaker(question, fused, conn=conn)
 
