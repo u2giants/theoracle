@@ -56,10 +56,12 @@ import logging
 import re
 import time
 import uuid
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 from contextvars import ContextVar
 from pathlib import Path
+from threading import Semaphore
 from typing import Any
 
 import httpx
@@ -297,18 +299,28 @@ def parse_model_json(content: str, list_fields: tuple[str, ...]) -> dict[str, An
     raise AnswerError(f"answer response is not JSON: {content[:300]!r}")
 
 
+_RESERVE_MAP_RETRY: ContextVar[Callable[[], None] | None] = ContextVar(
+    "reserve_map_retry", default=None
+)
+
+
 def _ask(prompt: str, settings: Settings, usage: dict[str, int]) -> dict[str, Any]:
     """One JSON answer from the frontier model, retrying transient failures.
 
-    An answer cut off at the output cap is asked again; only when every
-    attempt is cut off is the best salvaged answer returned (#768).
+    Retry an answer cut off at the output cap while attempts and budget remain.
+    Return the best salvaged answer when no complete response is available.
     """
     last_error: Exception | None = None
     salvaged: dict[str, Any] | None = None
-    for _attempt in range(ASK_ATTEMPTS):
+    reserve_retry = _RESERVE_MAP_RETRY.get()
+    for attempt in range(ASK_ATTEMPTS):
         try:
+            if attempt and reserve_retry is not None:
+                reserve_retry()
             result = _ask_once(prompt, settings, usage)
         except AnswerCapReached:
+            if salvaged is not None:
+                return salvaged
             raise
         except (AnswerError, httpx.HTTPError) as exc:
             logger.warning("answer call failed: %s", exc)
@@ -2894,13 +2906,18 @@ def _map_batch(
     batch: list[dict[str, Any]],
     batch_idx: int,
     settings: Settings,
+    reserve_retry: Callable[[], None],
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """One map call for one batch, with its own private usage counter."""
     usage: dict[str, int] = {}
     prompt = template.replace("{{question}}", question).replace(
         "{{reports}}", _reports_context(batch)
     )
-    raw = _ask(prompt, settings, usage)
+    token = _RESERVE_MAP_RETRY.set(reserve_retry)
+    try:
+        raw = _ask(prompt, settings, usage)
+    finally:
+        _RESERVE_MAP_RETRY.reset(token)
     shown = {
         str(source_id)
         for report in batch
@@ -2944,11 +2961,11 @@ def _map_points(
     settings: Settings,
     usage: dict[str, int],
 ) -> list[dict[str, Any]]:
-    """Map step: one frontier call per 10 reports, up to 4 batches at once.
+    """Map step: batches of 10 reports, up to 4 batches at once.
 
-    #768 Step 5.4: each worker gets a private usage dict, merged afterwards;
-    the frontier-call cap is checked up front so parallel calls cannot overrun
-    it; ties keep a fixed order (relevance desc, batch asc, point asc).
+    Each batch has a reserved first call and draws retries from the remaining
+    job budget. Private usage counters are merged after the workers finish.
+    Ties keep a fixed order (relevance desc, batch asc, point asc).
     """
     template = MAP_PROMPT_PATH.read_text(encoding="utf-8")
     batches = [
@@ -2960,10 +2977,18 @@ def _map_points(
     cap = settings.brain_max_frontier_calls_per_job
     if cap is None:
         cap = DEFAULT_MAX_FRONTIER_CALLS
-    if usage.get("frontier_calls", 0) + len(batches) > cap:
-        raise AnswerCapReached(
-            f"BRAIN_MAX_FRONTIER_CALLS_PER_JOB cap of {cap} reached while answering"
-        )
+    remaining = cap - usage.get("frontier_calls", 0) - len(batches)
+    cap_message = (
+        f"BRAIN_MAX_FRONTIER_CALLS_PER_JOB cap of {cap} reached while answering"
+    )
+    if remaining < 0:
+        raise AnswerCapReached(cap_message)
+    retry_slots = Semaphore(remaining)
+
+    def reserve_retry() -> None:
+        if not retry_slots.acquire(blocking=False):
+            raise AnswerCapReached(cap_message)
+
     results: list[tuple[list[dict[str, Any]], dict[str, int]] | None] = [None] * len(
         batches
     )
@@ -2977,6 +3002,7 @@ def _map_points(
                 batch,
                 batch_idx,
                 settings,
+                reserve_retry,
             ): batch_idx
             for batch_idx, batch in enumerate(batches)
         }
