@@ -375,3 +375,82 @@ def test_describe_uses_geometric_threshold(
     resolve_mod.run_resolve()
     assert len(describe_calls) == 2
     get_settings.cache_clear()
+
+
+def test_phase2_exact_uses_lateral_only_for_alias_misses(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """Rule 2 exact SQL runs ``CROSS JOIN LATERAL`` only for alias misses (#768)."""
+    monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier-model")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-or-key")
+    get_settings.cache_clear()
+
+    source_id = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes) "
+        "VALUES ('text', 'phase2', 'cmap/phase2/a.txt', 'sha-phase2', 10) "
+        "RETURNING id::text"
+    ).fetchone()[0]
+    chunk_id = db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 0, '{}'::jsonb, 'phase2 text', 5) RETURNING id::text",
+        (source_id,),
+    ).fetchone()[0]
+
+    # Entity A: linked mention WITHOUT an entity_alias row -> Rule 2 exact match.
+    exact_eid = db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name, description) "
+        "VALUES ('System', 'LegacyTool', 'existing') RETURNING id::text"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, quote, entity_id) "
+        "VALUES (%s, 'System', 'LegacyTool', 'legacytool', 'LegacyTool runs.', %s)",
+        (chunk_id, exact_eid),
+    )
+
+    # Entity B: WITH an entity_alias row -> Rule 1 alias match (skipped from Phase 2 SQL).
+    alias_eid = db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name, description) "
+        "VALUES ('System', 'KnownTool', 'existing') RETURNING id::text"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, lang, source) "
+        "VALUES (%s, 'System', 'knowntool', 'en', 'resolve')",
+        (alias_eid,),
+    )
+
+    # Unresolved mentions for both.
+    m_exact = db.execute(
+        "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, quote) "
+        "VALUES (%s, 'System', 'LegacyTool', 'legacytool', 'LegacyTool again.') RETURNING id::text",
+        (chunk_id,),
+    ).fetchone()[0]
+    m_alias = db.execute(
+        "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, quote) "
+        "VALUES (%s, 'System', 'KnownTool', 'knowntool', 'KnownTool again.') RETURNING id::text",
+        (chunk_id,),
+    ).fetchone()[0]
+    db.commit()
+
+    monkeypatch.setattr(
+        embed_mod,
+        "_post_embeddings",
+        lambda texts, settings: ([[0.01] * settings.brain_embed_dims for _ in texts], {}),
+    )
+    monkeypatch.setattr(
+        resolve_mod,
+        "embed_names",
+        lambda names, settings, usage: [_unit(n) for n in names],
+    )
+
+    stats = resolve_mod.run_resolve()
+    assert stats.get("exact", 0) >= 1
+    assert stats.get("alias", 0) >= 1
+    got_exact = db.execute(
+        "SELECT entity_id::text FROM cmap.mention WHERE id = %s", (m_exact,)
+    ).fetchone()[0]
+    got_alias = db.execute(
+        "SELECT entity_id::text FROM cmap.mention WHERE id = %s", (m_alias,)
+    ).fetchone()[0]
+    assert got_exact == exact_eid
+    assert got_alias == alias_eid
+    get_settings.cache_clear()

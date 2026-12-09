@@ -130,9 +130,9 @@ class Settings(BaseSettings):
     brain_intake_backfill_workers: int = Field(default=1, ge=1, le=6)
     # Parallelism inside a single resolve batch (#768): wave size, concurrent
     # frontier judge/describe HTTP calls, and concurrent 64-text embed batches.
-    brain_resolve_judge_workers: int = Field(default=24, ge=1, le=64)
-    brain_resolve_embed_workers: int = Field(default=4, ge=1, le=16)
-    brain_resolve_wave_size: int = Field(default=64, ge=1, le=256)
+    brain_resolve_judge_workers: int = Field(default=64, ge=1, le=64)
+    brain_resolve_embed_workers: int = Field(default=8, ge=1, le=16)
+    brain_resolve_wave_size: int = Field(default=192, ge=1, le=256)
     brain_web_base_url: str | None = None
     brain_import_dir: str = "/data/import"
     # Project-manager message intake (plan_pm_message_intake.md). Intake
