@@ -245,6 +245,11 @@ def test_parallel_waves_unlock_during_judge_and_preserve_flex(
         return [pinned.get(n, _unit(f"fallback:{n}")) for n in names]
 
     monkeypatch.setattr(resolve_mod, "embed_names", fake_embed_names)
+    monkeypatch.setattr(
+        embed_mod,
+        "_post_embeddings",
+        lambda texts, settings: ([[0.01] * settings.brain_embed_dims for _ in texts], {}),
+    )
 
     seen_bg: list[bool] = []
     lock_acquired_during_judge = {"ok": False}
@@ -255,7 +260,21 @@ def test_parallel_waves_unlock_during_judge_and_preserve_flex(
     def fake_post_chat(
         messages: list[dict[str, Any]], settings: Any, max_tokens: int = 4000
     ) -> dict[str, Any]:
-        del messages, settings, max_tokens
+        del settings, max_tokens
+        prompt = str(messages[-1]["content"])
+        if "CANDIDATES:" not in prompt:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"canonical_name": "SapphireERP", "description": "Desc."}
+                            )
+                        }
+                    }
+                ],
+                "usage": {"total_tokens": 10},
+            }
         seen_bg.append(llm.is_background())
         barrier.wait()
         with judge_lock:
