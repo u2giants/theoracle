@@ -1700,6 +1700,11 @@ def _run_message_batch(
 
 
 MAX_COALESCED_MESSAGE_JOBS = 400
+# #993: on flex every round runs inside the job at FLEX_CONCURRENCY, and no
+# row is written until a bundle's three rounds finish. A 400-job bundle took
+# hours and a release restart lost it, so flex bundles stay small and land
+# results minutes after a job starts. The batch path keeps 400.
+FLEX_COALESCED_MESSAGE_JOBS = 15
 # Owner ruling 2026-12-03 7:20 PM EST (#768): email/Teams relations keep the
 # batch discount. OpenAI flex is billed at the batch rate (owner ruling
 # 2026-12-08, #768), so after 30 minutes the batch is cancelled and its
@@ -1728,6 +1733,13 @@ def _message_model_call(
         parse=parse_relations_json,
         **MESSAGE_BATCH_WAIT,
     )
+
+
+def _sibling_claim_limit(settings: Settings) -> int:
+    """How many queued sibling jobs to bundle with this one (#993)."""
+    if settings.brain_relations_flex:
+        return FLEX_COALESCED_MESSAGE_JOBS
+    return MAX_COALESCED_MESSAGE_JOBS
 
 
 def _claim_sibling_message_jobs(
@@ -1867,7 +1879,9 @@ def handle_relations(job: dict[str, Any]) -> None:
             )
         else:
             assert model is not None
-            sibling_jobs = _claim_sibling_message_jobs()
+            sibling_jobs = _claim_sibling_message_jobs(
+                _sibling_claim_limit(settings)
+            )
             unsettled_siblings: dict[str, Any] = {
                 str(sib_jid): sib_jid for sib_jid, _sib_sid in sibling_jobs
             }
