@@ -145,6 +145,7 @@ def test_unrouted_chunk_selection_applies_authority_rules(
         lambda: SimpleNamespace(connection=lambda: nullcontext(conn)),
     )
     monkeypatch.setattr(answer_mod, "_lexical_arms", lambda *_: ([], []))
+    monkeypatch.setattr(answer_mod, "_named_document_hits", lambda *_: [])
     monkeypatch.setattr(answer_mod, "_configure_hnsw_scan", lambda _conn: None)
     chunks = answer_mod._select_chunks(
         [1.0],
@@ -153,6 +154,52 @@ def test_unrouted_chunk_selection_applies_authority_rules(
         nodes=[{"type": "Concept", "name": "Sample status"}],
     )
     assert [chunk["id"] for chunk in chunks] == expected
+
+
+def test_rule_designated_operational_record_outranks_process_email() -> None:
+    """#768: a rule-designated ``rag_only`` system of record ranks in the process tier."""
+
+    def hit(chunk_id: str, origin: str, rag_only: bool) -> dict[str, Any]:
+        return {
+            "id": chunk_id,
+            "source_id": chunk_id,
+            "origin": origin,
+            "source_role": None,
+            "kind": "text",
+            "authority_tier": "standard",
+            "effective_date": None,
+            "rag_only": rag_only,
+        }
+
+    def fused(rules: list[dict[str, Any]]) -> list[str]:
+        # The email is the better lexical match; the ERP record and a
+        # non-designated operational email come after it.
+        lexical_hits = [
+            hit("email", "email", False),
+            hit("erp", "order_history", True),
+            hit("ops-mail", "email", True),
+        ]
+        return [item["id"] for item in answer_mod._fuse([], lexical_hits, rules)]
+
+    erp_rule = {
+        "scope_kind": "concept",
+        "scope_key": "sales order",
+        "authoritative_origin": "order_history",
+        "weight_multiplier": 8.0,
+        "active": True,
+    }
+    assert fused([]) == ["email", "erp", "ops-mail"]
+    # The rule lets the ERP record compete inside the process tier and win;
+    # undesignated operational records still rank after every process hit.
+    assert fused([erp_rule]) == ["erp", "email", "ops-mail"]
+    assert fused([{**erp_rule, "active": False}]) == ["email", "erp", "ops-mail"]
+    # DesignFlow rules name the connector origins that sources actually carry.
+    plm_rule = {**erp_rule, "authoritative_origin": "designflow_plm"}
+    lexical_hits = [hit("email", "email", False), hit("plm", "designflow_plm", True)]
+    assert [item["id"] for item in answer_mod._fuse([], lexical_hits, [plm_rule])] == [
+        "plm",
+        "email",
+    ]
 
 
 @pytest.mark.parametrize("edit", [False, True])

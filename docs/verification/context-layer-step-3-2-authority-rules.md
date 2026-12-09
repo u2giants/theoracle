@@ -63,3 +63,8 @@ Read-only SQL on production. Counts only. Result: **no conflict can be won by a 
 - Live rules: 9 active (unchanged).
 
 Next step, tracked on #768 (PR #1170): rank rule-designated system-of-record records inside the process tier instead of after it. Re-check: a sales-order question whose evidence includes an `order_history` chunk and a map-eligible email chunk.
+
+## Ranking fix and rule origins (2026-12-09)
+
+- **Ranking:** `answer._fuse` now ranks a `rag_only` chunk inside the process tier when a matching active rule names its source as the system of record (`rule_matches_source`), so the rule's multiplier competes with process evidence. Undesignated `rag_only` chunks still rank after every process hit. Test: `test_rule_designated_operational_record_outranks_process_email`.
+- **Gap found:** `designflow_licensing` chunks: 3,035, with 0 function tags, so any function-routed answer filters them out before ranking (fix: PR #1177). `order_history`: 1,003 of 1,140 chunks tagged at weight ≥ 0.3; `designflow_plm`: 6 of 6.
