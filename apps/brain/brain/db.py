@@ -140,6 +140,27 @@ def release_entity_write_lock(conn: psycopg.Connection) -> None:
     conn.commit()
 
 
+def yield_entity_write_lock(conn: psycopg.Connection) -> bool:
+    """Let a queued entity-lock waiter go first, then take the lock back.
+
+    For a holder of the session lock between its own commits. A resolve run
+    holds the lock for hours, so the directory sync (and role lifting) behind
+    it never ran (#768, 2026-12-09). Returns whether it yielded.
+    """
+    (waiting,) = conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
+        "AND classid = 0 AND objid = %s AND objsubid = 1 AND NOT granted)",
+        (ENTITY_WRITE_LOCK,),
+    ).fetchone()
+    conn.commit()
+    if not waiting:
+        return False
+    release_entity_write_lock(conn)
+    # A queued waiter makes the try-lock fail until it has finished.
+    try_entity_write_lock(conn, wait_seconds=float("inf"))
+    return True
+
+
 def enqueue_job(
     kind: str,
     payload: dict,
