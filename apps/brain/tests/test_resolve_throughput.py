@@ -262,7 +262,7 @@ def test_parallel_waves_unlock_during_judge_and_preserve_flex(
             if not checked_lock["done"]:
                 checked_lock["done"] = True
                 # Verify ENTITY_WRITE_LOCK is free while judge calls are in flight!
-                with db.connection() if hasattr(db, "connection") else _direct_conn() as other:
+                with _direct_conn() as other:
                     lock_entity_writes(other)
                     other.rollback()
                     lock_acquired_during_judge["ok"] = True
