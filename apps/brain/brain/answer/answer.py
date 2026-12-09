@@ -131,7 +131,10 @@ CHUNKS_UNRESTRICTED = 10
 COMPRESS_MIN_TOKENS = 6000
 MAP_BATCH = 10
 HISTORY_TURNS = 6
-MAX_TOKENS = 8000
+# #768: thinking tokens count against this cap. Live 2026-12-09 the answer
+# seat used ~7,000 of 8,000 on a normal answer and hit the cap on a rerun of
+# the same question, cutting the JSON so 14 of 20 citations were lost.
+MAX_TOKENS = 16000
 ASK_ATTEMPTS = 3
 
 # C4 function scoping (tune on the approved set; plan §9 C4).
@@ -294,16 +297,31 @@ def parse_model_json(content: str, list_fields: tuple[str, ...]) -> dict[str, An
 
 
 def _ask(prompt: str, settings: Settings, usage: dict[str, int]) -> dict[str, Any]:
-    """One JSON answer from the frontier model, retrying transient failures."""
+    """One JSON answer from the frontier model, retrying transient failures.
+
+    An answer cut off at the output cap is asked again; only when every
+    attempt is cut off is the best salvaged answer returned (#768).
+    """
     last_error: Exception | None = None
+    salvaged: dict[str, Any] | None = None
     for _attempt in range(ASK_ATTEMPTS):
         try:
-            return _ask_once(prompt, settings, usage)
+            result = _ask_once(prompt, settings, usage)
         except AnswerCapReached:
             raise
         except (AnswerError, httpx.HTTPError) as exc:
             logger.warning("answer call failed: %s", exc)
             last_error = exc
+            continue
+        if not result.get("truncated"):
+            return result
+        logger.warning("answer cut off at the output cap; asking again")
+        if salvaged is None or len(result.get("citations") or []) > len(
+            salvaged.get("citations") or []
+        ):
+            salvaged = result
+    if salvaged is not None:
+        return salvaged
     raise AnswerError("frontier answer failed after retries") from last_error
 
 
@@ -325,6 +343,7 @@ def _ask_once(prompt: str, settings: Settings, usage: dict[str, int]) -> dict[st
         content = body["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError) as exc:
         raise AnswerError("frontier answer response has no message content") from exc
+    cut_off = body["choices"][0].get("finish_reason") in ("length", "max_tokens")
     if isinstance(content, list):
         content = "".join(
             str(part.get("text", "")) for part in content if isinstance(part, dict)
@@ -333,7 +352,10 @@ def _ask_once(prompt: str, settings: Settings, usage: dict[str, int]) -> dict[st
         raise AnswerError("frontier answer response has no message content")
     if not isinstance(content, str):
         raise AnswerError("frontier answer response has no message content")
-    return parse_model_json(content, ("citations", "unknowns", "points"))
+    parsed = parse_model_json(content, ("citations", "unknowns", "points"))
+    if cut_off:
+        parsed["truncated"] = True
+    return parsed
 
 
 # ------------------------------------------------------- flat support checks
