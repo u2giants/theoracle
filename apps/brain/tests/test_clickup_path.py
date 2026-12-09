@@ -217,3 +217,71 @@ def test_paths_route_rejects_non_admin(
 ):
     response = client.post("/intake/clickup/paths", headers=user_headers)
     assert response.status_code == 403
+
+
+def test_history_writeback_bounded_and_never_completes(db: psycopg.Connection):
+    """#768 Step 8: persist official status history for incomplete tasks only."""
+    from brain.intake.clickup_history_recovery import writeback_incomplete_page
+
+    db.execute(
+        "INSERT INTO cmap.clickup_process_capture (task_id, complete, suppressed) VALUES "
+        "('h1', false, false), ('h2', NULL, false), ('h3', true, false), ('h4', false, true)"
+    )
+    db.commit()
+    seen: list[list[str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        ids = req.url.params.get_list("task_ids")
+        seen.append(ids)
+        hist = {
+            "status_history": [
+                {"status": "open", "total_time": {"since": "1790000000000"}},
+                {"status": "done", "total_time": {"since": "1790100000000"}},
+                {"status": "no-time", "total_time": {}},
+            ]
+        }
+        return httpx.Response(200, json={t: hist for t in ids})
+
+    c = httpx.Client(transport=httpx.MockTransport(handler))
+    page = writeback_incomplete_page(db, c, limit=1)
+    assert page["next_after"] == "h1"
+    assert page["counts"]["events_written"] == 2
+    out = writeback_incomplete_page(db, c, after=page["next_after"], limit=1)
+    assert out["counts"]["events_written"] == 2
+    assert writeback_incomplete_page(db, c, after="h2", limit=1)["counts"]["tasks"] == 0
+    # Complete and suppressed tasks are never probed.
+    assert [i for batch in seen for i in batch] == ["h1", "h2"]
+    # Idempotent repeat writes nothing new.
+    again = writeback_incomplete_page(db, c, limit=10)
+    assert again["counts"]["events_written"] == 0
+    assert again["counts"].get("boundary_complete_claimed", 0) == 0
+    assert again["gap_reasons"] == {"unverified_oldest_boundary": 2}
+    rows = db.execute(
+        "SELECT kind, raw->'recovery'->>'boundary_complete', "
+        "raw->'recovery'->>'gap_reason', raw->'recovery'->>'provenance' "
+        "FROM cmap.clickup_task_event ORDER BY task_id, at"
+    ).fetchall()
+    assert len(rows) == 4
+    assert set(rows) == {("history", "false", "unverified_oldest_boundary", "observed")}
+    caps = dict(
+        db.execute(
+            "SELECT task_id, complete FROM cmap.clickup_process_capture"
+        ).fetchall()
+    )
+    assert caps == {"h1": False, "h2": None, "h3": True, "h4": False}
+
+
+def test_history_writeback_task_ids_filter(db: psycopg.Connection):
+    from brain.intake.clickup_history_recovery import writeback_incomplete_page
+
+    db.execute(
+        "INSERT INTO cmap.clickup_process_capture (task_id, complete) VALUES "
+        "('a1', false), ('a2', false)"
+    )
+    db.commit()
+    c = httpx.Client(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, json={}))
+    )
+    out = writeback_incomplete_page(db, c, task_ids=["a2", "zz"])
+    assert out["counts"]["tasks"] == 1
+    assert out["counts"]["events_written"] == 0

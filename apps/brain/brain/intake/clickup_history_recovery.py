@@ -57,10 +57,7 @@ def assess_event_uncertainty(event: dict[str, Any]) -> dict[str, Any]:
         actor_certainty = "unknown"
 
     held = bool(
-        event.get("held")
-        or raw.get("held")
-        or actor_ambiguous
-        or relative_flag
+        event.get("held") or raw.get("held") or actor_ambiguous or relative_flag
     )
     out = dict(event)
     out["provenance"] = provenance
@@ -156,8 +153,14 @@ def merge_task_history(
     boundary_complete = bool(
         (existing_complete or has_observed_creation) and not has_relative_gap
     )
-    gap_reason = None if boundary_complete else (
-        "relative_unanchored_time" if has_relative_gap else "unverified_oldest_boundary"
+    gap_reason = (
+        None
+        if boundary_complete
+        else (
+            "relative_unanchored_time"
+            if has_relative_gap
+            else "unverified_oldest_boundary"
+        )
     )
     return {
         "task_id": task_id,
@@ -228,7 +231,9 @@ def audit_incomplete_cohort_readonly(
             tbody = body.get(tid) or {}
             evs = list(history_events(tid, tbody))
             new_evs = [
-                ev for ev in evs if ev["event_key"] not in existing_keys_by_tid.get(tid, set())
+                ev
+                for ev in evs
+                if ev["event_key"] not in existing_keys_by_tid.get(tid, set())
             ]
             if new_evs:
                 tasks_with_new_history += 1
@@ -259,4 +264,104 @@ def audit_incomplete_cohort_readonly(
             "residual_top_statuses": residual_buckets.most_common(10),
         },
         "private_tasks": per_task_private,
+    }
+
+
+def _uncertainty_raw(event: dict[str, Any], gap_reason: str | None) -> dict[str, Any]:
+    raw = dict(event.get("raw") or {}) if isinstance(event.get("raw"), dict) else {}
+    raw["recovery"] = {
+        "source": "bulk_time_in_status",
+        "provenance": event["provenance"],
+        "time_precision": event["time_precision"],
+        "actor_certainty": event["actor_certainty"],
+        "held": event["held"],
+        # Status history never shows the creation minute: the oldest boundary
+        # stays unverified and the capture row's complete flag is untouched.
+        "boundary_complete": False,
+        "gap_reason": gap_reason,
+    }
+    return raw
+
+
+def writeback_incomplete_page(
+    conn: Any,
+    client: httpx.Client,
+    *,
+    after: str | None = None,
+    limit: int = 200,
+    task_ids: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Persist official status history for one bounded page of the incomplete cohort.
+
+    Idempotent (``ON CONFLICT (event_key) DO NOTHING``). Writes only
+    ``cmap.clickup_task_event`` rows of kind ``history``, each carrying its
+    uncertainty assessment; never sets ``clickup_process_capture.complete``.
+    """
+    from brain.intake.clickup_path import insert_events
+
+    params: dict[str, Any] = {"after": after or "", "limit": limit}
+    sql = (
+        "SELECT cap.task_id FROM cmap.clickup_process_capture cap "
+        "WHERE cap.complete IS NOT TRUE AND NOT COALESCE(cap.suppressed, false) "
+        "AND cap.task_id > %(after)s "
+    )
+    if task_ids:
+        sql += "AND cap.task_id = ANY(%(ids)s::text[]) "
+        params["ids"] = list(task_ids)
+    sql += "ORDER BY cap.task_id LIMIT %(limit)s"
+    ids = [str(r[0]) for r in conn.execute(sql, params).fetchall()]
+
+    counts: Counter[str] = Counter()
+    gap_reasons: Counter[str] = Counter()
+    api_errors: Counter[str] = Counter()
+    for i in range(0, len(ids), 100):
+        batch = ids[i : i + 100]
+        try:
+            resp = get_retry(
+                client,
+                f"{CLICKUP}/task/bulk_time_in_status/task_ids",
+                params=[("task_ids", t) for t in batch],
+            )
+            body = resp.json() or {}
+        except httpx.HTTPStatusError as exc:
+            api_errors[f"http_{exc.response.status_code}"] += 1
+            continue
+        for tid in batch:
+            evs = list(history_events(tid, body.get(tid) or {}))
+            merged = merge_task_history(tid, evs, [], existing_complete=False)
+            gap = merged["gap_reason"]
+            gap_reasons[str(gap)] += 1
+            counts["held_events"] += len(merged["held_events"])
+            counts["inferred_rejected"] += len(merged["inferred_events"])
+            counts["duplicates_skipped"] += merged["duplicates_skipped"]
+            to_write = [
+                {
+                    "event_key": ev["event_key"],
+                    "task_id": tid,
+                    "kind": ev["kind"],
+                    "field": ev.get("field"),
+                    "before": ev.get("before"),
+                    "after": ev.get("after"),
+                    "actor_ref": ev.get("actor_ref"),
+                    "at": ev["at"],
+                    "raw": _uncertainty_raw(ev, gap),
+                }
+                for ev in (*merged["observed_events"], *merged["held_events"])
+                if ev.get("at") is not None
+            ]
+            counts["official_events"] += len(to_write)
+            written = insert_events(conn, to_write)
+            counts["events_written"] += written
+            if written:
+                counts["tasks_with_new_events"] += 1
+            if merged["boundary_complete"]:
+                counts["boundary_complete_claimed"] += 1
+        conn.commit()
+    counts["tasks"] = len(ids)
+    return {
+        "next_after": ids[-1] if len(ids) == limit else None,
+        "counts": dict(counts),
+        "gap_reasons": dict(gap_reasons),
+        "history_api_errors": dict(api_errors),
+        "newly_complete_verified": 0,
     }

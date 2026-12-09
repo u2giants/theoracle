@@ -389,6 +389,36 @@ def clickup_process_snapshots(
     return refresh_snapshots(get_settings(), body.after, body.limit)
 
 
+class ClickUpHistoryRecoveryPage(BaseModel):
+    after: ActivityRef | None = None
+    limit: Annotated[int, Field(ge=1, le=200)] = 100
+    task_ids: Annotated[list[ActivityRef], Field(max_length=200)] | None = None
+
+
+@router.post("/intake/clickup/history-recovery")
+def clickup_history_recovery(
+    user: Annotated[User, Depends(require_admin)], body: ClickUpHistoryRecoveryPage
+) -> dict[str, Any]:
+    """Persist official status history for one bounded page of incomplete tasks (#768 Step 8).
+
+    Never marks a task's history complete and never writes to ClickUp.
+    """
+    import httpx
+
+    from brain.intake.clickup_history_recovery import writeback_incomplete_page
+
+    token = get_settings().clickup_api_token
+    if not token:
+        raise HTTPException(status_code=503, detail="CLICKUP_API_TOKEN is not set")
+    with (
+        get_pool().connection() as conn,
+        httpx.Client(headers={"Authorization": token}, timeout=60) as c,
+    ):
+        return writeback_incomplete_page(
+            conn, c, after=body.after, limit=body.limit, task_ids=body.task_ids
+        )
+
+
 class ClickUpProductLink(BaseModel):
     task_id: ActivityRef
     product_id: UUID
