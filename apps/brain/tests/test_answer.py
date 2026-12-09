@@ -1507,3 +1507,57 @@ def test_reports_exclude_a_function_dropped_by_a_completed_build(
 
     assert [report["title"] for report in _load_reports()] == ["Licensing", "Company"]
     assert _load_reports(level=1, function_ids=[retired_id]) == []
+
+
+def test_drop_hidden_findings_strips_retracted_source_ids_and_writes_trace(
+    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#768: mixed-source findings strip hidden/retracted IDs so answers still trace."""
+    from brain.answer.answer import flush_traces
+
+    fake_embeds(monkeypatch, {})
+    visible_id = _seed_text(db, "Approved licensing process.", "visible-finding-src")
+    retracted_id = _seed_text(db, "Old retracted licensing note.", "retracted-finding-src")
+    db.execute(
+        "UPDATE cmap.source SET retracted_at = now() WHERE id = %s",
+        (retracted_id,),
+    )
+    db.execute(
+        "INSERT INTO cmap.community (level, parent_id, title, report_md, "
+        "findings, entity_ids, graph_version) "
+        "VALUES (2, NULL, %s, %s, %s, %s, 1)",
+        (
+            "Company",
+            "# Company\n\nSummary.\n\n## Findings",
+            json.dumps(
+                [
+                    {
+                        "text": "Licensing process requires sign-off",
+                        "kind": "process",
+                        "stance": "report",
+                        "source_ids": [visible_id, retracted_id],
+                    }
+                ]
+            ),
+            [],
+        ),
+    )
+    db.commit()
+
+    fake = fake_answer(monkeypatch)
+    fake_compress(monkeypatch)
+    fake.override = {
+        "answer_md": "Licensing process requires sign-off [1].",
+        "citations": [{"source_id": visible_id}],
+        "unknowns": [],
+    }
+    result = answer_question("What does licensing require?", "global", [])
+    flush_traces()
+
+    assert all(retracted_id not in prompt for prompt in fake.prompts)
+    row = db.execute(
+        "SELECT source_ids::text[] FROM cmap.answer_trace WHERE id = %s::uuid",
+        (result["trace_id"],),
+    ).fetchone()
+    assert row is not None
+    assert set(row[0]) == {visible_id}
