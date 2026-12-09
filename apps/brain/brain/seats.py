@@ -42,10 +42,13 @@ STAGES = (
     "process",
     "reports",
     "answer",
+    "answer_global",
     "recommend",
     "grade",
     "contradictions",
     "converse",
+    "interview_helper",
+    "interview_clarify",
     "intake_gate",
 )
 
@@ -205,8 +208,14 @@ def env_model(settings: Settings, stage: str) -> str | None:
         return settings.brain_vision_model
     if stage == "embed":
         return settings.brain_embed_model
-    if stage in {"answer", "converse"}:
-        # The interview composer (#604) defaults to the seat follow-ups used.
+    if stage in {
+        "answer",
+        "answer_global",
+        "interview_helper",
+        "converse",
+        "interview_clarify",
+    }:
+        # The interview composer (#604) and Muse Ember sub-seats share the chat default.
         return settings.brain_chat_model or settings.brain_frontier_model
     if stage == "grade":
         return settings.brain_eval_model or settings.brain_frontier_model
@@ -249,6 +258,18 @@ def _resolve_stage(
         if settings.brain_message_relations_model:
             return settings.brain_message_relations_model, "env"
         return settings.brain_frontier_model, "env"
+    if stage in {"answer_global", "interview_helper"}:
+        if seats.get(stage):
+            return seats[stage], "page"
+        if seats.get("answer"):
+            return seats["answer"], "page"
+        return env_model(settings, stage), "env"
+    if stage == "interview_clarify":
+        if seats.get("interview_clarify"):
+            return seats["interview_clarify"], "page"
+        if seats.get("converse"):
+            return seats["converse"], "page"
+        return env_model(settings, stage), "env"
     if seats.get(stage):
         return seats[stage], "page"
     return env_model(settings, stage), "env"

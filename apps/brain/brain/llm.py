@@ -129,6 +129,7 @@ _META_ALLOWED_PARAMS = frozenset(
         "response_format",
     }
 )
+_META_EMBER_MIN_TOKENS = 16000
 _OPENAI_ALLOWED_PARAMS = frozenset(
     {
         *(_META_ALLOWED_PARAMS - {"max_tokens"}),
@@ -335,6 +336,28 @@ def gate_payload_for_provider(payload: dict[str, Any], base_url: str) -> dict[st
                 and isinstance(schema.get("schema"), dict)
             ):
                 allowed = allowed - {"response_format"}
+        else:
+            model = strip_provider_prefix(str(payload.get("model") or ""), base_url)
+            if model.lower().startswith("muse-ember"):
+                # Ember 1.1 defaults to max reasoning effort (>30s timeouts) and counts
+                # reasoning tokens inside max_tokens, returning empty content on small caps.
+                allowed = allowed | {"reasoning_effort"}
+                normalized = dict(payload)
+                reasoning = normalized.pop("reasoning", None)
+                if (
+                    "reasoning_effort" not in normalized
+                    and isinstance(reasoning, dict)
+                    and isinstance(reasoning.get("effort"), str)
+                ):
+                    normalized["reasoning_effort"] = reasoning["effort"]
+                normalized.setdefault("reasoning_effort", "low")
+                max_tokens = normalized.get("max_tokens")
+                if (
+                    isinstance(max_tokens, int)
+                    and not isinstance(max_tokens, bool)
+                    and max_tokens < _META_EMBER_MIN_TOKENS
+                ):
+                    normalized["max_tokens"] = _META_EMBER_MIN_TOKENS
     elif base_url == OPENAI_BASE_URL:
         allowed = _OPENAI_ALLOWED_PARAMS
         normalized = dict(payload)

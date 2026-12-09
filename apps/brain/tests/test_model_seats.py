@@ -380,3 +380,65 @@ def test_shared_ai_partial_snapshot_uses_retry_ttl(
         assert seats_mod._shared_next_attempt_at == pytest.approx(clock[0] + seats_mod._SHARED_CACHE_SECONDS)
     finally:
         seats_mod.clear_cache()
+
+
+def test_muse_ember_sub_seats_fallback_and_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sub-seats inherit answer/converse by default and override independently."""
+    from brain import seats as seats_mod
+    from brain.config import Settings
+
+    settings = Settings(
+        _env_file=None,
+        brain_chat_model="anthropic/claude-haiku-5.5",
+        brain_frontier_model="openai/gpt-6-luna",
+    )
+    seats_mod.clear_cache()
+    try:
+        # 1. With only parent seats configured, sub-seats inherit their parent.
+        monkeypatch.setattr(
+            seats_mod,
+            "_db_seats",
+            lambda: {
+                "answer": "anthropic/claude-haiku-5.5",
+                "converse": "anthropic/claude-sonnet-5.5",
+            },
+        )
+        assert stage_model(settings, "answer_global") == "anthropic/claude-haiku-5.5"
+        assert stage_model(settings, "interview_helper") == "anthropic/claude-haiku-5.5"
+        assert stage_model(settings, "interview_clarify") == "anthropic/claude-sonnet-5.5"
+
+        # 2. When no DB seat exists at all, env chat model backs all five chat stages.
+        seats_mod.clear_cache()
+        monkeypatch.setattr(seats_mod, "_db_seats", lambda: {})
+        for st in (
+            "answer",
+            "answer_global",
+            "interview_helper",
+            "converse",
+            "interview_clarify",
+        ):
+            assert stage_model(settings, st) == "anthropic/claude-haiku-5.5"
+
+        # 3. With Ember sub-seats configured, local answer and clarify stay on Haiku.
+        seats_mod.clear_cache()
+        monkeypatch.setattr(
+            seats_mod,
+            "_db_seats",
+            lambda: {
+                "answer": "anthropic/claude-haiku-5.5",
+                "answer_global": "meta-model-api/muse-ember-1.1",
+                "interview_helper": "meta-model-api/muse-ember-1.1",
+                "converse": "meta-model-api/muse-ember-1.1",
+                "interview_clarify": "anthropic/claude-haiku-5.5",
+            },
+        )
+        assert stage_model(settings, "answer") == "anthropic/claude-haiku-5.5"
+        assert stage_model(settings, "answer_global") == "meta-model-api/muse-ember-1.1"
+        assert stage_model(settings, "interview_helper") == "meta-model-api/muse-ember-1.1"
+        assert stage_model(settings, "converse") == "meta-model-api/muse-ember-1.1"
+        assert stage_model(settings, "interview_clarify") == "anthropic/claude-haiku-5.5"
+    finally:
+        seats_mod.clear_cache()
+
