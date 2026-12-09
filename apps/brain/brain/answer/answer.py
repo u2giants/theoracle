@@ -2767,9 +2767,8 @@ def _load_reports(
 ) -> list[dict[str, Any]]:
     """The current map's community reports (C3: level 1 per function, 2 company).
 
-    Each function's newest report and the newest company report are read, so
-    a newer build that has not finished (or failed part-way) never leaves an
-    answer without reports. Older copies of the same report never reach an
+    The newest report for each eligible function and for the company keeps
+    reports available during unfinished builds. Older copies never reach an
     answer; a legacy function-less level-1 report counts only at the newest
     report version. ``level`` and ``function_ids`` narrow the load (scoped
     mode reads just the routed functions' reports). D2: findings whose only
@@ -2787,7 +2786,19 @@ def _load_reports(
         rows = conn.execute(
             "SELECT c.id::text, c.level, c.title, c.report_md, c.findings, "
             "c.function_id::text FROM cmap.community c "
-            f"WHERE {where} AND c.graph_version = CASE "
+            f"WHERE {where} "
+            # Match the active buckets and map-visible entities in the builder.
+            "AND (c.level <> 1 OR c.function_id IS NULL OR EXISTS ("
+            " SELECT 1 FROM cmap.function f "
+            " JOIN cmap.entity_function ef ON ef.function_id = f.id "
+            " JOIN cmap.mention m ON m.entity_id = ef.entity_id "
+            " JOIN cmap.chunk ch ON ch.id = m.chunk_id "
+            " JOIN cmap.source s ON s.id = ch.source_id "
+            " WHERE f.id = c.function_id AND f.active AND s.map_eligible "
+            " AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace' "
+            " AND ch.source_id NOT IN (SELECT supersedes_source_id "
+            " FROM cmap.source_version WHERE decided_at IS NOT NULL))) "
+            "AND c.graph_version = CASE "
             "WHEN c.level = 1 AND c.function_id IS NULL THEN "
             "(SELECT MAX(n.graph_version) FROM cmap.community n "
             " WHERE n.level IN (1, 2)) "
