@@ -1530,18 +1530,31 @@ def _resolve_batch(
 
         # Phase 2: deterministic fast-path (Rule 0 correction, Rule 1 alias, batched Rule 2 exact).
         phase2_pairs = list(
-            {(m.entity_type, m.normalized_name) for m in mentions if m.normalized_name}
+            {
+                (m.entity_type, m.normalized_name)
+                for m in mentions
+                if m.normalized_name
+                and (
+                    (m.entity_type, m.normalized_name) not in index.alias_map
+                    or corrections.has_blocking_pair(
+                        mention_key(m.normalized_name, m.entity_type)
+                    )
+                )
+            }
         )
         exact_map: dict[tuple[str, str], str] = {}
         if phase2_pairs:
             rows = conn.execute(
-                "SELECT DISTINCT ON (q.entity_type, q.normalized_name) "
-                "q.entity_type, q.normalized_name, m.entity_id::text "
+                "SELECT q.entity_type, q.normalized_name, m.entity_id::text "
                 "FROM unnest(%s::text[], %s::text[]) AS q(entity_type, normalized_name) "
-                "JOIN cmap.mention m "
-                "ON m.entity_type = q.entity_type "
-                "AND m.normalized_name = q.normalized_name "
-                "AND m.entity_id IS NOT NULL",
+                "CROSS JOIN LATERAL ("
+                "  SELECT entity_id "
+                "  FROM cmap.mention "
+                "  WHERE entity_type = q.entity_type "
+                "    AND normalized_name = q.normalized_name "
+                "    AND entity_id IS NOT NULL "
+                "  LIMIT 1"
+                ") m",
                 ([p[0] for p in phase2_pairs], [p[1] for p in phase2_pairs]),
             ).fetchall()
             exact_map = {(str(r[0]), str(r[1])): str(r[2]) for r in rows}
