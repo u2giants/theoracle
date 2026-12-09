@@ -36,4 +36,5 @@ Role lifting writes `cmap.person_role_map` rows and flow-step role links, not `c
 - `048_role_lifting_and_authority_rules.sql` is re-applied on every brain start; 3.2 and 3.3 append their DDL below the Step 3.1 section and add their tables to `EXPECTED_TABLES`.
 - `cmap.accountable_role_v` covers flow steps only; Step 4.1 (`049`) must `CREATE OR REPLACE` it adding `decision_record.decider_role_entity_id`.
 - Lifting runs inside `run_resolve` (under the entity-write lock); admin overrides are rows with `origin='admin'` and are never touched.
+- Lifting also runs in every `directory_sync` (a priority job, #1126). A long resolve run hands the entity-write lock to a queued waiter every 30 s (#1135), and only the linker worker runs resolve (#1133), so the sync is not starved. Live: the sync waited 37 s and lifted a former Design Project Manager on 2026-12-09.
 - `gap_target` now returns `(department, employee name or None, employee_id or None)`.

@@ -89,6 +89,11 @@ Release steps (updated 2026-12-01 with the durable worker drain switch in `cmap.
 7. **Confirm resumed:** poll `GET /worker/drain` (or `cmap.job`) to verify queued and scheduled jobs
    resume claiming and running.
 
+> **A drain outlives the session that set it.** If release tooling dies after Step 1 (a script crash, a
+> killed tool call), the drain stays on: on 2026-12-09 every worker lane sat drained from 12:34 AM to
+> 11:41 AM EST after a release script died before Step 6. Whoever drained must confirm `GET /worker/drain`
+> shows `"draining": false` before ending the session, even when the release itself failed.
+
 ### Database
 
 Database migrations are also manual today:
