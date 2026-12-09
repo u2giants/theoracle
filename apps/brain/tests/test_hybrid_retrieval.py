@@ -387,12 +387,19 @@ def _titled_source(db: Any, title: str, origin: str | None) -> str:
 
 def test_named_document_joins_candidates_below_both_cutoffs(db: Any) -> None:
     """#768: a question naming an uploaded document retrieves it even when its
-    text is far below the cosine floor, shares no word with the question and
-    is outside the routed functions. A thread with a matching subject does not.
+    text is far below the cosine floor and shares no word with the question.
+    A thread with a matching subject does not; the routed-function scope holds.
     """
     ids = _seed_functions(db)
     sop = _titled_source(db, "1791309313471-SOP_Packaging_creating___saving.pdf", None)
-    sop_chunk = _chunk(db, sop, "Save the master file in the shared drive.", theta=FAR)
+    sop_chunk = _chunk(
+        db,
+        sop,
+        "Save the master file in the shared drive.",
+        theta=FAR,
+        function_id=ids["licensing"],
+    )
+    scoped_out = _chunk(db, sop, "Pallet labels go on two sides.", ordinal=1, theta=FAR)
     thread = _titled_source(db, "RE: packaging SOP question", "email")
     thread_chunk = _chunk(db, thread, "Thanks, will check tomorrow.", theta=FAR)
     other = _titled_source(db, "Unrelated_handbook.pdf", None)
@@ -408,6 +415,7 @@ def test_named_document_joins_candidates_below_both_cutoffs(db: Any) -> None:
     assert "named_document" in strategies
     assert thread_chunk not in found
     assert other_chunk not in found
+    assert scoped_out not in found
 
 
 def test_named_document_skips_superseded_upload(db: Any) -> None:
