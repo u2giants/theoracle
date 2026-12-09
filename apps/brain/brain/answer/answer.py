@@ -1889,6 +1889,10 @@ def order_by_authority_rules(
     )
 
 
+def _serialize_quote(quote: dict[str, str]) -> str:
+    return json.dumps(quote, ensure_ascii=False)
+
+
 def _quotes_for(
     chunks: list[dict[str, Any]], include_history: bool = False
 ) -> list[dict[str, str]]:
@@ -1938,12 +1942,13 @@ def _quotes_for(
     # #768/#1119: interleave sources (best chunk first within each) so the
     # quotes tier cap keeps a citable quote from every retained source.
     lanes = list(by_source.values())
-    # #1130: each source leads with its smallest quote, so the cap never
+    # #1130: each source leads with its cheapest serialized quote, so the cap never
     # admits a repeat quote while an unrepresented source still has one that fits.
     for lane in lanes:
-        lane.insert(
-            0, lane.pop(min(range(len(lane)), key=lambda i: _tokens(lane[i]["quote"])))
+        cheapest = min(
+            range(len(lane)), key=lambda i: _tokens(_serialize_quote(lane[i]))
         )
+        lane.insert(0, lane.pop(cheapest))
     for depth in range(max((len(lane) for lane in lanes), default=0)):
         quotes.extend(lane[depth] for lane in lanes if depth < len(lane))
     return quotes
@@ -2473,7 +2478,7 @@ def _local_answer(
     # Priority (plan C4 step 4): function report → company report (hybrid
     # only) → ordered flow → relations → quotes → passages. Reserve 35% of the
     # context budget for direct quotes and passages when evidence exists.
-    quote_items = [json.dumps(quote, ensure_ascii=False) for quote in quotes]
+    quote_items = [_serialize_quote(quote) for quote in quotes]
     evidence_reserve_cap = (
         (
             {"function_reports", "company", "flow", "decisions", "graph"},
