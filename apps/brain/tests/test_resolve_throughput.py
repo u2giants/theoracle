@@ -196,8 +196,15 @@ def test_parallel_waves_unlock_during_judge_and_preserve_flex(
         )
         pinned[f"Target System {i:02d}"] = _unit(f"name-target-{i}")
 
-    for i in range(6):
-        surf = f"CandidateTool{i}"
+    tool_names = (
+        "SapphireERP",
+        "CobaltWMS",
+        "EmeraldCRM",
+        "QuartzPLM",
+        "ObsidianHR",
+        "TopazBI",
+    )
+    for i, surf in enumerate(tool_names):
         t_name_vec = pinned[f"Target System {i:02d}"]
         o_vec = _unit(f"ortho-{i}")
         dot = sum(a * b for a, b in zip(t_name_vec, o_vec, strict=True))
@@ -217,8 +224,14 @@ def test_parallel_waves_unlock_during_judge_and_preserve_flex(
     for _ in range(2):
         db.execute(
             "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, quote, embedding) "
-            "VALUES (%s, 'System', 'CandidateTool0', 'candidatetool0', 'We use CandidateTool0 daily.', %s::vector)",
-            (chunk_id, vector_literal(_unit("cluster-0"))),
+            "VALUES (%s, 'System', %s, %s, %s, %s::vector)",
+            (
+                chunk_id,
+                tool_names[0],
+                tool_names[0].casefold(),
+                f"We use {tool_names[0]} daily.",
+                vector_literal(_unit("cluster-0")),
+            ),
         )
     db.commit()
 
