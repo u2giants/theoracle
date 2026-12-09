@@ -144,6 +144,7 @@ SIMILARITY_FLOOR = 0.25
 # runs the top function's scope plus the company report in ONE prompt.
 ROUTE_MIN_WEIGHT = 0.5
 _LENS: ContextVar[str | None] = ContextVar("answer_lens", default=None)
+_ANSWER_STAGE: ContextVar[str] = ContextVar("answer_stage", default="answer")
 # Relations that carry work across a function boundary (one hop only).
 HANDOFF_REL_TYPES = frozenset({"HANDS_OFF_TO", "PRECEDES"})
 # Alias seeding: word-boundary matches only, and never for short aliases.
@@ -237,7 +238,7 @@ class AnswerCapReached(AnswerError):
 
 def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, Any]:
     """POST one frontier chat-completions request in JSON mode."""
-    model = stage_model(settings, "answer")
+    model = stage_model(settings, _ANSWER_STAGE.get())
     if model is None:
         raise AnswerError("BRAIN_CHAT_MODEL or BRAIN_FRONTIER_MODEL is not set")
     return post_chat_with_rescue(
@@ -2913,7 +2914,11 @@ def _global_answer(
         .replace("{{question}}", question)
         .replace("{{reports}}", context)
     )
-    raw = _ask(prompt, settings, usage)
+    stage_token = _ANSWER_STAGE.set("answer_global")
+    try:
+        raw = _ask(prompt, settings, usage)
+    finally:
+        _ANSWER_STAGE.reset(stage_token)
     answer_md = str(raw.get("answer_md") or "")
     raw_citations = [
         item for item in (raw.get("citations") or []) if isinstance(item, dict)

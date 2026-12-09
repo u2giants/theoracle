@@ -556,7 +556,7 @@ def _post_proactive(
 
 def _translate_question(question: str, settings: Settings) -> str:
     """One zh-CN translation of an interview question via the answer seat."""
-    model = stage_model(settings, "answer")
+    model = stage_model(settings, "interview_helper")
     if not has_provider_key(model, settings):
         return ""
     prompt = (

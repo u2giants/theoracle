@@ -164,9 +164,13 @@ def extracted_facts(conn: Any, source_ids: list[str]) -> list[str]:
 
 
 def _call(
-    prompt: str, settings: Settings, max_tokens: int, label: str
+    prompt: str,
+    settings: Settings,
+    max_tokens: int,
+    label: str,
+    stage: str = "converse",
 ) -> dict[str, Any]:
-    model = stage_model(settings, "converse")
+    model = stage_model(settings, stage)
     if not has_provider_key(model, settings):
         return {}
     body = post_chat_with_rescue(
@@ -470,7 +474,14 @@ def _clarified(
         try:
             text = " ".join(
                 str(
-                    _call(prompt, settings, 300, "interview clarify").get("text") or ""
+                    _call(
+                        prompt,
+                        settings,
+                        300,
+                        "interview clarify",
+                        stage="interview_clarify",
+                    ).get("text")
+                    or ""
                 ).split()
             )
         except Exception as exc:  # noqa: BLE001 - restate instead

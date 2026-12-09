@@ -514,6 +514,45 @@ def test_rescue_for_meta_model_sends_no_reasoning_parameter(
     assert seen[1]["max_tokens"] == 8000 and "reasoning" not in seen[1]
 
 
+def test_provider_gate_configures_muse_ember_without_affecting_spark() -> None:
+    """Muse Ember gets low reasoning_effort and >=16k tokens; Spark stays untouched."""
+    ember_payload = {
+        "model": "muse-ember-1.1",
+        "messages": [{"role": "user", "content": "hi"}],
+        "temperature": 0,
+        "max_tokens": 300,
+    }
+    gated_ember = llm.gate_payload_for_provider(ember_payload, llm.META_BASE_URL)
+    assert gated_ember["reasoning_effort"] == "low"
+    assert gated_ember["max_tokens"] == 16000
+    assert gated_ember["temperature"] == 0
+    assert "reasoning" not in gated_ember
+
+    # Explicit reasoning.effort translates, and higher max_tokens is preserved.
+    ember_explicit = llm.gate_payload_for_provider(
+        {
+            "model": "muse-ember-1.1",
+            "messages": [],
+            "max_tokens": 20000,
+            "reasoning": {"effort": "high"},
+        },
+        llm.META_BASE_URL,
+    )
+    assert ember_explicit["reasoning_effort"] == "high"
+    assert ember_explicit["max_tokens"] == 20000
+    assert "reasoning" not in ember_explicit
+
+    # Muse Spark does not receive reasoning_effort or a 16k token floor.
+    spark_payload = {
+        "model": "muse-spark-1.3-contributor",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 300,
+    }
+    gated_spark = llm.gate_payload_for_provider(spark_payload, llm.META_BASE_URL)
+    assert "reasoning_effort" not in gated_spark
+    assert gated_spark["max_tokens"] == 300
+
+
 # ------------------------------------------------- per-provider gating (#590)
 
 

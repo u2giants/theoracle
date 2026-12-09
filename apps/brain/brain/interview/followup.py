@@ -215,7 +215,7 @@ def map_context(conn: Any, employee_text: str) -> list[str]:
 
 def _call_model(messages: list[dict[str, str]]) -> str:
     settings = get_settings()
-    model = stage_model(settings, "answer")
+    model = stage_model(settings, "interview_helper")
     if not has_provider_key(model, settings):
         return ""
     body = post_chat_with_rescue(

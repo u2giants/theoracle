@@ -155,7 +155,7 @@ def is_profile_answer(text: str) -> bool:
 
 def _split(text: str) -> tuple[str | None, str | None]:
     settings = get_settings()
-    model = stage_model(settings, "answer")
+    model = stage_model(settings, "interview_helper")
     if not has_provider_key(model, settings):
         return None, None
     try:
