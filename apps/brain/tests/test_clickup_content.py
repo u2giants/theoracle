@@ -2281,6 +2281,82 @@ def test_content_recovery_assign_functions_no_clickup_token(
     assert cnt == 1
 
 
+def test_content_recovery_assign_functions_targets_task_threads(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With task_ids, assign_functions also tags those task threads' untagged chunks only."""
+    from brain import function_assign as fa_mod
+    from brain.config import Settings, get_settings
+    from brain.intake import collect
+    from brain.migrate import migrate
+
+    migrate()
+    db.execute(
+        "INSERT INTO cmap.connector_state (origin, status, cursor) "
+        "VALUES ('clickup', 'healthy', '{}'::jsonb) "
+        "ON CONFLICT (origin) DO UPDATE SET cursor = '{}'::jsonb"
+    )
+    ids = {}
+    for key in ("T_FN_A", "T_FN_B"):
+        sid = db.execute(
+            "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, read_state) "
+            "VALUES ('transcript', 'Synthetic Task', %s, %s, 50, 'clickup', 'read') RETURNING id::text",
+            (f"cmap/test/{key}.json", f"sha-{key}"),
+        ).fetchone()[0]
+        ids[key] = sid
+        db.execute(
+            "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+            "VALUES (%s, 0, '{}'::jsonb, 'Task name: Synthetic sample request', 6)",
+            (sid,),
+        )
+        db.execute(
+            "INSERT INTO cmap.intake_thread (origin, thread_key, title, verdict, source_id) "
+            "VALUES ('clickup', %s, 'Synthetic Task', 'kept', %s::uuid)",
+            (key, sid),
+        )
+    db.commit()
+
+    def fake_post_rescue(payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        del payload
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {"functions": [{"key": "production-quality", "weight": 0.9}]}
+                        )
+                    }
+                }
+            ],
+            "usage": {"total_tokens": 10},
+        }
+
+    monkeypatch.setattr(fa_mod, "post_chat_with_rescue", fake_post_rescue)
+    settings = Settings(
+        database_url=str(db.info.dsn),
+        clickup_api_token=None,
+        brain_frontier_model="test/frontier",
+    )
+    get_settings.cache_clear()
+    rep = collect.run_clickup_content(
+        settings,
+        include_docs=False,
+        include_files=False,
+        include_fields_refresh=False,
+        assign_functions=True,
+        task_ids=["T_FN_A"],
+    )
+    assert rep["error"] is None
+    assert rep["functions_assigned"] == {"classified": 1, "sources": 1}
+    tagged = dict(
+        db.execute(
+            "SELECT c.source_id::text, count(cf.chunk_id) FROM cmap.chunk c "
+            "LEFT JOIN cmap.chunk_function cf ON cf.chunk_id = c.id GROUP BY 1"
+        ).fetchall()
+    )
+    assert tagged == {ids["T_FN_A"]: 1, ids["T_FN_B"]: 0}
+
+
 def test_targeted_fields_refresh_versions_source_with_acl(
     db: Any, storage: Any
 ) -> None:

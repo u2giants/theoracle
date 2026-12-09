@@ -900,6 +900,24 @@ def run_clickup_content(
                         ") ORDER BY 1"
                     ).fetchall()
                     unassigned_ids = [str(r[0]) for r in unassigned_rows if r and r[0]]
+                    if target_task_ids:
+                        # Targeted task threads (e.g. re-versioned with v2 fields)
+                        # whose chunks were never tagged stay invisible to routed
+                        # answers; tag them without re-reading (#768 Track C).
+                        thread_rows = conn.execute(
+                            "SELECT DISTINCT s.id::text FROM cmap.intake_thread t "
+                            "JOIN cmap.source s ON s.id = t.source_id "
+                            "AND s.retracted_at IS NULL "
+                            "JOIN cmap.chunk c ON c.source_id = s.id "
+                            "WHERE t.origin = 'clickup' AND t.thread_key = ANY(%s) "
+                            "AND NOT EXISTS ("
+                            "  SELECT 1 FROM cmap.chunk_function cf WHERE cf.chunk_id = c.id"
+                            ") ORDER BY 1",
+                            (target_task_ids,),
+                        ).fetchall()
+                        unassigned_ids = sorted(
+                            set(unassigned_ids) | {str(r[0]) for r in thread_rows}
+                        )
                     if unassigned_ids:
                         report["functions_assigned"] = (
                             function_assign.assign_sources_functions(
