@@ -97,7 +97,9 @@ def test_trimmed_chunk_never_falls_back_to_source_citation(
     ids = _seed_functions(db)
     texts = _texts()
     chunk_ids = [
-        _seed_function_chunk(db, ids["licensing"], text, f"d{index}")
+        # Distinct similarity so the last chunk is reliably the one trimmed
+        # (equal scores tie-break on random chunk ids since #1141).
+        _seed_function_chunk(db, ids["licensing"], text, f"d{index}", 0.05 * index)
         for index, text in enumerate(texts)
     ]
     fake = fake_answer(monkeypatch)
