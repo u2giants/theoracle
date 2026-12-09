@@ -196,8 +196,15 @@ def test_parallel_waves_unlock_during_judge_and_preserve_flex(
         )
         pinned[f"Target System {i:02d}"] = _unit(f"name-target-{i}")
 
-    for i in range(6):
-        surf = f"CandidateTool{i}"
+    tool_names = (
+        "SapphireERP",
+        "CobaltWMS",
+        "EmeraldCRM",
+        "QuartzPLM",
+        "ObsidianHR",
+        "TopazBI",
+    )
+    for i, surf in enumerate(tool_names):
         t_name_vec = pinned[f"Target System {i:02d}"]
         o_vec = _unit(f"ortho-{i}")
         dot = sum(a * b for a, b in zip(t_name_vec, o_vec, strict=True))
@@ -217,8 +224,14 @@ def test_parallel_waves_unlock_during_judge_and_preserve_flex(
     for _ in range(2):
         db.execute(
             "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, quote, embedding) "
-            "VALUES (%s, 'System', 'CandidateTool0', 'candidatetool0', 'We use CandidateTool0 daily.', %s::vector)",
-            (chunk_id, vector_literal(_unit("cluster-0"))),
+            "VALUES (%s, 'System', %s, %s, %s, %s::vector)",
+            (
+                chunk_id,
+                tool_names[0],
+                tool_names[0].casefold(),
+                f"We use {tool_names[0]} daily.",
+                vector_literal(_unit("cluster-0")),
+            ),
         )
     db.commit()
 
@@ -232,6 +245,11 @@ def test_parallel_waves_unlock_during_judge_and_preserve_flex(
         return [pinned.get(n, _unit(f"fallback:{n}")) for n in names]
 
     monkeypatch.setattr(resolve_mod, "embed_names", fake_embed_names)
+    monkeypatch.setattr(
+        embed_mod,
+        "_post_embeddings",
+        lambda texts, settings: ([[0.01] * settings.brain_embed_dims for _ in texts], {}),
+    )
 
     seen_bg: list[bool] = []
     lock_acquired_during_judge = {"ok": False}
@@ -242,14 +260,28 @@ def test_parallel_waves_unlock_during_judge_and_preserve_flex(
     def fake_post_chat(
         messages: list[dict[str, Any]], settings: Any, max_tokens: int = 4000
     ) -> dict[str, Any]:
-        del messages, settings, max_tokens
+        del settings, max_tokens
+        prompt = str(messages[-1]["content"])
+        if "CANDIDATES:" not in prompt:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"canonical_name": "SapphireERP", "description": "Desc."}
+                            )
+                        }
+                    }
+                ],
+                "usage": {"total_tokens": 10},
+            }
         seen_bg.append(llm.is_background())
         barrier.wait()
         with judge_lock:
             if not checked_lock["done"]:
                 checked_lock["done"] = True
                 # Verify ENTITY_WRITE_LOCK is free while judge calls are in flight!
-                with db.connection() if hasattr(db, "connection") else _direct_conn() as other:
+                with _direct_conn() as other:
                     lock_entity_writes(other)
                     other.rollback()
                     lock_acquired_during_judge["ok"] = True
