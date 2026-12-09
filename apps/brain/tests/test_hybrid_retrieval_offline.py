@@ -124,3 +124,26 @@ def test_hybrid_budget_caps_shown_records_and_binds_citations(
     assert [cite["quote"] for cite in result["citations"]] == [
         item["text"] for item in records
     ]
+
+
+def test_exact_code_operational_record_leads() -> None:
+    """#768: an operational record titled with the question's exact code leads."""
+    items = [{"id": f"p{i}", "title": "Process walkthrough"} for i in range(20)]
+    items += [
+        {"id": "other", "title": "ABC12XY02 Other mat", "rag_only": True},
+        {"id": "hit", "title": "ABC12XY05 Synthetic mat 18x30", "rag_only": True},
+    ]
+    out = answer._promote_exact_code_records("Sample field on ABC12XY05?", items)
+    assert [i["id"] for i in out] == ["hit"] + [
+        i["id"] for i in items if i["id"] != "hit"
+    ]
+    # No code, no title match, or only a substring: order is unchanged.
+    for question in ("How do samples work?", "Status of ZZZ999?", "ABC12XY0?"):
+        assert answer._promote_exact_code_records(question, items) == items
+    # At most OPERATIONAL_CAP records move ahead of the process sources.
+    many = [{"id": "p", "title": "Process"}] + [
+        {"id": f"r{i}", "title": f"Q1Z{i} mat", "rag_only": True} for i in range(9)
+    ]
+    question = " ".join(f"Q1Z{i}" for i in range(9))
+    out = answer._promote_exact_code_records(question, many)
+    assert out[answer.OPERATIONAL_CAP]["id"] == "p"

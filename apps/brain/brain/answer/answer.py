@@ -1599,7 +1599,38 @@ def _select_chunks(
         vector_hits.sort(key=lambda item: (distances[item["id"]], item["id"]))
         fused = _fuse(vector_hits, lexical_hits, matching_rules)
         # #768 Step 8.2: bounded usage-learning tie-breaker (no-op while off).
-        return apply_learning_tiebreaker(question, fused, conn=conn)
+        return _promote_exact_code_records(
+            question, apply_learning_tiebreaker(question, fused, conn=conn)
+        )
+
+
+def _promote_exact_code_records(
+    question: str, items: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Lead with the operational records whose title names a code the question names.
+
+    Operational (``rag_only``) records rank after process sources, so a
+    question about one exact item code could lose that item's own record to
+    the passage budget (#768). At most ``OPERATIONAL_CAP`` exact-title matches
+    move to the front; everything else keeps its fused order.
+    """
+    codes = lexical.code_tokens(question)
+    if not codes:
+        return items
+    patterns = [
+        re.compile(rf"(^|[^A-Za-z0-9]){re.escape(code)}([^A-Za-z0-9]|$)", re.I)
+        for code in codes
+    ]
+    promoted = [
+        item
+        for item in items
+        if item.get("rag_only")
+        and any(p.search(str(item.get("title") or "")) for p in patterns)
+    ][:OPERATIONAL_CAP]
+    if not promoted:
+        return items
+    ids = {item["id"] for item in promoted}
+    return promoted + [item for item in items if item["id"] not in ids]
 
 
 def _matching_rules(
