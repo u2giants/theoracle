@@ -242,6 +242,20 @@ def test_rrf_respects_function_scope_and_supersession(db: Any) -> None:
     assert lexical.rrf([1, 1]) == pytest.approx(2 / 61)
 
 
+def test_vector_rank_is_similarity_not_arm_order(db: Any) -> None:
+    """#768 Q4: a closer open-corpus chunk outranks a farther edge-source chunk.
+
+    The edge-source arm runs before the open-corpus arm; its hits must not
+    take the better vector ranks just because their query ran first.
+    """
+    edge_src = _source(db, "edge")
+    edge = _chunk(db, edge_src, "Farther graph-linked passage.", theta=0.9)
+    near = _chunk(db, _source(db, "open"), "Closer open-corpus passage.", theta=0.2)
+    fused = answer_mod._select_chunks(_q(), [edge_src], False, None, "zzqxv")
+    order = [hit["id"] for hit in fused]
+    assert order.index(near) < order.index(edge)
+
+
 def test_parent_thread_expansion_preserves_adjacent_caveat(db: Any) -> None:
     """The next message in a Teams thread (a caveat) is pulled in with provenance."""
     src = _source(db, "thread", kind="transcript", origin="teams_chat", tier="rag_only")
