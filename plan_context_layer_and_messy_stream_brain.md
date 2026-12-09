@@ -298,6 +298,8 @@ Everything below is verified directly in the repository at `e3ef5584`. Do **not*
 - **What changed:** `apps/brain/brain/llm.py` now routes `openai/*` directly to `https://api.openai.com/v1` whenever `OPENAI_API_KEY` or `BRAIN_OPENAI_API_KEY` is configured (removing `GPT-6 Luna` from Oracle's \$30/day OpenRouter cap), translates `max_tokens` → `max_completion_tokens` and `reasoning.effort` → `reasoning_effort`, and strips unsupported non-default `temperature`/`top_p` on reasoning models (`gpt-5*`, `gpt-6*`, `o1*`, `o3*`, `o4*`).
 
 #### Step 0.2 — Consolidate triage/classification on `liquid/d1.3-ultra` (`BRAIN_DECISION_MODEL`) & drop `scaledown.ai`
+
+- **Follow-up, 2026-12-08:** Albert kept Liquid D1.3 Ultra after the [matched public decision-model comparison](evals/bakeoffs/subq-2026-12.md#decision-models-on-public-oracle-examples--2026-12-08). Liquid scored 133/145, Gemini 131/145 and Snap 126/145. Private message sorting and Teams judgments still need matched evidence.
 - **Role:** `lead-only` (authorized by Albert on 2026-12-01 after head-to-head benchmark comparison).
 - **Decision rules (enforced):**
   - **Wired to OpenRouter `/api/alpha/decisions` (`BRAIN_DECISION_MODEL`, configured in Coolify as `liquid/d1.3-ultra`, never hard-coded):** `extract/flat.py` passage classification, `function_assign.py` 13-function assignment (`>= brain_decision_function_threshold`, default `0.10`), `intake/gate.py` 4-way gate + 4 `noul` safety guardrails, `interview/inbound.py` (`classify_reply`, `_judge_intent`), `interview/profile.py` (`is_profile_answer`), and `read/dates.py` `noul` printed-date pre-screen (`< 0.35` skips flat-seat chat call; `>= 0.35` falls through to `flat` seat `z-ai/glm-5.3-flash`).
