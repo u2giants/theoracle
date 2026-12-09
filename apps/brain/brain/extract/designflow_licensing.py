@@ -274,6 +274,35 @@ def ingest_item(conn: Any, item: Item, function_id: str | None = None) -> dict[s
     return counts
 
 
+def tag_licensing_function(conn: Any, function_id: str | None) -> int:
+    """Tag every live licensing chunk and source with the Licensing function.
+
+    The records are Licensing by construction, so no model call is needed.
+    Function-routed answers filter on ``chunk_function``; untagged records
+    never reach a licensing question. Idempotent, and it also backfills
+    records stored before tagging existed. Existing rows (admin or auto) are
+    left as they are. Returns the number of chunk rows added. Does not commit.
+    """
+    if function_id is None:
+        return 0
+    added = conn.execute(
+        "INSERT INTO cmap.chunk_function (chunk_id, function_id, weight, origin) "
+        "SELECT c.id, %s, 1.0, 'auto' FROM cmap.chunk c "
+        "JOIN cmap.source s ON s.id = c.source_id "
+        "WHERE s.origin = %s AND s.retracted_at IS NULL "
+        "ON CONFLICT (chunk_id, function_id) DO NOTHING",
+        (function_id, ORIGIN),
+    ).rowcount
+    conn.execute(
+        "INSERT INTO cmap.source_function (source_id, function_id, weight, origin) "
+        "SELECT s.id, %s, 1.0, 'auto' FROM cmap.source s "
+        "WHERE s.origin = %s AND s.retracted_at IS NULL "
+        "ON CONFLICT (source_id, function_id) DO NOTHING",
+        (function_id, ORIGIN),
+    )
+    return added
+
+
 def _function_id(conn: Any, name: str = "Licensing") -> str | None:
     row = conn.execute("SELECT id::text FROM cmap.function WHERE name = %s", (name,)).fetchone()
     return row[0] if row else None
@@ -303,6 +332,8 @@ def run_designflow_licensing_sync(settings: Settings | None = None) -> dict[str,
             result["unchanged"] += counts["skipped"]
             result["undated"] += counts["undated"]
             conn.commit()
+        result["tagged"] = tag_licensing_function(conn, fn)
+        conn.commit()
     return result
 
 
