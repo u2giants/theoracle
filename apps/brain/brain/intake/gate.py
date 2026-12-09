@@ -37,6 +37,7 @@ from brain.intake.clean import (
     portal_template_domain,
     sender_domain,
 )
+from brain.intake.spend import RunBudget, usd_per_token
 from brain.llm import message_content, post_chat_json_body
 from brain.llm_batch import (
     BatchError,
@@ -242,7 +243,9 @@ def parse_gate_response(text: str) -> dict[str, Any]:
     try:
         data = json.loads(raw)
     except ValueError as exc:
-        raise IntakeGateError(f"gate response is not valid JSON: {raw[:200]!r}") from exc
+        raise IntakeGateError(
+            f"gate response is not valid JSON: {raw[:200]!r}"
+        ) from exc
     if not isinstance(data, dict):
         raise IntakeGateError("gate response is not a JSON object")
     category = str(data.get("category") or "").strip()
@@ -506,11 +509,14 @@ def gate_pending_threads(
     thread_prefix: str | None = None,
     since: datetime | None = None,
     recheck_prompt: bool = False,
-) -> dict[str, int]:
+    budget: RunBudget | None = None,
+) -> dict[str, Any]:
     """Classify pending threads via Decisions or chat, with batch when eligible.
 
     Batch failures get a synchronous chat retry. A failed Decisions request
     or synchronous chat call leaves the thread ``pending`` for a later run.
+    With ``budget``, each thread reserves its worst-case cost first; threads
+    that would pass the run's cap are not sent and stay ``pending`` (#768).
     """
     # See PR #897 for the #768 bake-off behind intake_gate seat precedence.
     seat_model = stage_model(settings, "intake_gate")
@@ -537,7 +543,7 @@ def gate_pending_threads(
     # End the read transaction before the model calls: a batch can wait a long
     # time, and an open transaction must not sit idle across it (#768).
     conn.commit()
-    stats: dict[str, int] = {
+    stats: dict[str, Any] = {
         "judged": 0,
         "kept": 0,
         "dropped": 0,
@@ -560,12 +566,17 @@ def gate_pending_threads(
     prepared: list[tuple[str, dict[str, Any], dict[str, Any], list[str], str]] = []
     for idx, cand in enumerate(candidates):
         cid = f"t{idx}"
-        header = thread_metadata_header(
-            cand["origin"], cand["title"], cand["items"]
-        )
+        header = thread_metadata_header(cand["origin"], cand["title"], cand["items"])
         sliced = gate_slices([str(it["body_text"]) for it in cand["items"]])
         prompt = "" if use_decisions else build_gate_prompt(header, sliced)
         prepared.append((cid, cand, header, sliced, prompt))
+
+    if budget is not None:
+        prepared, stats["usd"], stats["left_at_cap"] = _fit_budget(
+            prepared, effective_model, use_decisions, budget
+        )
+        if not prepared:
+            return stats
 
     parsed_by_cid: dict[str, dict[str, Any]] = {}
     saved: set[str] = set()
@@ -579,6 +590,7 @@ def gate_pending_threads(
             saved.add(cid)
             cand, header = by_cid[cid]
             _save_one(conn, cand, header, parsed, prompt_hash, effective_model, stats)
+
     if use_decisions:
         with ThreadPoolExecutor(
             max_workers=min(SYNC_GATE_WORKERS, len(prepared))
@@ -665,7 +677,10 @@ def gate_pending_threads(
                         parsed_by_cid[cid] = res.payload
                     else:
                         logger.warning(
-                            "intake_gate batch item %s %s: %s", cid, res.status, res.error
+                            "intake_gate batch item %s %s: %s",
+                            cid,
+                            res.status,
+                            res.error,
                         )
             except BatchError as exc:
                 logger.warning(
@@ -682,7 +697,9 @@ def gate_pending_threads(
                 max_workers=min(SYNC_GATE_WORKERS, len(missing))
             ) as pool:
                 futs = {
-                    pool.submit(_gate_sync_one, cid, prompt, effective_model, settings): cid
+                    pool.submit(
+                        _gate_sync_one, cid, prompt, effective_model, settings
+                    ): cid
                     for cid, _cand, _hdr, _sliced, prompt in missing
                 }
                 for fut in as_completed(futs):
@@ -696,6 +713,41 @@ def gate_pending_threads(
 
     save_parsed()
     return stats
+
+
+def _fit_budget(
+    prepared: list[tuple[str, dict[str, Any], dict[str, Any], list[str], str]],
+    model: str,
+    use_decisions: bool,
+    budget: RunBudget,
+) -> tuple[
+    list[tuple[str, dict[str, Any], dict[str, Any], list[str], str]], float, int
+]:
+    """Keep threads, in order, while each one's worst-case cost fits the budget."""
+    prompt_price, completion_price = usd_per_token(model)
+    overhead = (
+        count_tokens(json.dumps(_gate_decision_questions())) if use_decisions else 0
+    )
+    kept: list[tuple[str, dict[str, Any], dict[str, Any], list[str], str]] = []
+    reserved = 0.0
+    for item in prepared:
+        _cid, _cand, header, sliced, prompt = item
+        text = prompt or (json.dumps(header, default=str) + "\n".join(sliced))
+        cost = (count_tokens(text) + overhead) * prompt_price + (
+            GATE_MAX_OUTPUT_TOKENS * completion_price
+        )
+        if not budget.try_charge(cost):
+            break
+        reserved += cost
+        kept.append(item)
+    left = len(prepared) - len(kept)
+    if left:
+        logger.info(
+            "intake_gate: run cap reached after %d threads; %d left pending",
+            len(kept),
+            left,
+        )
+    return kept, round(reserved, 4), left
 
 
 def _keep_ok_then(
@@ -736,7 +788,13 @@ def _save_one(
     }
     try:
         _save_verdict(
-            conn, cand, verdict, tier, scores_payload, prompt_hash, parsed,
+            conn,
+            cand,
+            verdict,
+            tier,
+            scores_payload,
+            prompt_hash,
+            parsed,
             effective_model,
         )
     except psycopg.Error as exc:
@@ -878,14 +936,16 @@ def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--probe", type=int, default=200)
     ap.add_argument("--max-calls", type=int, default=0)
-    ap.add_argument("--run", action="store_true", help="run Tier 1 LLM gate on pending threads")
+    ap.add_argument(
+        "--run", action="store_true", help="run Tier 1 LLM gate on pending threads"
+    )
     ap.add_argument("--origin", choices=["clickup", "teams_chat", "email"])
     ap.add_argument("--limit", type=int)
     ap.add_argument("--recheck", action="store_true")
     a = ap.parse_args(argv)
     settings = get_settings()
     if a.run:
-        intake_spend_cap(settings)  # refuses to run without a cap
+        cap = intake_spend_cap(settings)  # refuses to run without a cap
         with psycopg.connect(settings.database_url) as conn:
             stats = gate_pending_threads(
                 conn,
@@ -893,6 +953,7 @@ def main(argv: list[str] | None = None) -> None:
                 origin=a.origin,
                 limit=a.limit,
                 recheck_prompt=a.recheck,
+                budget=RunBudget(cap),
             )
         print("# intake_gate", stats)
         return
@@ -910,7 +971,9 @@ def main(argv: list[str] | None = None) -> None:
     questions = classify_questions()
 
     def classify(text: str) -> tuple[str | None, dict[str, float]]:
-        ans = (post_decision(text, questions, settings=settings).get("answers") or {}).get("passage_kind") or {}
+        ans = (
+            post_decision(text, questions, settings=settings).get("answers") or {}
+        ).get("passage_kind") or {}
         probs = ans.get("probabilities") or {}
         return ans.get("choice"), {str(k): float(v) for k, v in probs.items()}
 
