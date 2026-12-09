@@ -35,6 +35,8 @@ from psycopg.types.json import Json
 from brain.config import Settings, get_settings
 from brain.db import get_pool
 from brain.decisions import decision_model, decisions_available, post_decision
+from brain.extract.designflow_licensing import LICENSING_FUNCTION_KEY
+from brain.extract.designflow_licensing import ORIGIN as DESIGNFLOW_LICENSING_ORIGIN
 from brain.llm import message_content, post_chat_with_rescue
 from brain.seats import message_relations_chosen, stage_model
 
@@ -337,6 +339,9 @@ def _classify_chunk_with_model(
     known = {item["key"]: item["id"] for item in functions}
     if not known:
         raise FunctionAssignError("no active functions to classify against")
+    if origin == DESIGNFLOW_LICENSING_ORIGIN:
+        weights = {LICENSING_FUNCTION_KEY: 1.0} if LICENSING_FUNCTION_KEY in known else {}
+        return weights, "deterministic"
     decision_res = _call_decision_classify(chunk_text, functions, settings)
     if decision_res is not None:
         scores, used_model = decision_res

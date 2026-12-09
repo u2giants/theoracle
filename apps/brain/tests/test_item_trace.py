@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from psycopg.types.json import Jsonb
 
+from brain import function_assign
 from brain.extract import designflow_licensing as dl
 from brain.extract.events import upsert_event
 from brain.extract.order_history import Order, ingest_order
@@ -76,11 +77,14 @@ def test_shared_item_number_is_never_linked(db: Any) -> None:
     assert counts["links"] == 0
 
 
-def test_licensing_records_are_tagged_with_the_licensing_function(db: Any) -> None:
+def test_licensing_records_are_tagged_with_the_licensing_function(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     fn = db.execute(
-        "INSERT INTO cmap.function (key, name) VALUES ('licensing', 'Licensing') "
+        "INSERT INTO cmap.function (key, name) VALUES ('licensing', 'Brand Approvals') "
         "RETURNING id::text"
     ).fetchone()[0]
+    assert dl._function_id(db) == fn
     dl.ingest_item(db, _item())
     # Stored before tagging existed: the sync's tag pass backfills it.
     assert dl.tag_licensing_function(db, fn) == 1
@@ -90,6 +94,15 @@ def test_licensing_records_are_tagged_with_the_licensing_function(db: Any) -> No
     dl.ingest_item(db, changed)
     assert dl.tag_licensing_function(db, fn) == 1
     db.commit()
+
+    def unexpected_model_call(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("DesignFlow licensing assignment must bypass the model")
+
+    monkeypatch.setattr(function_assign, "stage_model", lambda *_: "test/model")
+    monkeypatch.setattr(function_assign, "_call_decision_classify", unexpected_model_call)
+    monkeypatch.setattr(function_assign, "_post_chat", unexpected_model_call)
+    function_assign.handle_function_assign({})
+
     tags = db.execute(
         "SELECT count(*) FILTER (WHERE s.retracted_at IS NULL), "
         "count(*) FILTER (WHERE cf.weight >= 0.2) FROM cmap.chunk_function cf "

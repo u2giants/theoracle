@@ -37,6 +37,7 @@ from brain.extract.events import (
 logger = logging.getLogger(__name__)
 
 ORIGIN = "designflow_licensing"
+LICENSING_FUNCTION_KEY = "licensing"
 SCOPE = "pop-erp"  # same namespace as the ERP SKUs it links to
 FAMILY = "licensing"
 MAPPING_VERSION = "designflow_licensing:v1"
@@ -303,8 +304,11 @@ def tag_licensing_function(conn: Any, function_id: str | None) -> int:
     return added
 
 
-def _function_id(conn: Any, name: str = "Licensing") -> str | None:
-    row = conn.execute("SELECT id::text FROM cmap.function WHERE name = %s", (name,)).fetchone()
+def _function_id(conn: Any) -> str | None:
+    row = conn.execute(
+        "SELECT id::text FROM cmap.function WHERE key = %s AND active",
+        (LICENSING_FUNCTION_KEY,),
+    ).fetchone()
     return row[0] if row else None
 
 
