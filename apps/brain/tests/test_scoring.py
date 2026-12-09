@@ -350,3 +350,45 @@ def test_fuse_diversifies_chunks_per_source() -> None:
     assert set(ids[4:]) == {"c_heavy_3", "c_heavy_4", "c_heavy_5"}
 
 
+def test_passage_text_exposes_chunk_id_for_verbatim_citation(db: Any) -> None:
+    from brain.answer.answer import _finalize_local, _passage_text
+
+    del db
+    chunk = {
+        "id": "00000000-0000-4000-8000-000000000901",
+        "source_id": "00000000-0000-4000-8000-000000000902",
+        "title": "Synthetic SOP Doc",
+        "locator": {"page": "SOP"},
+        "text": "Sample approval requires buyer sign-off before PO confirmation.",
+        "source_role": "reference",
+        "authority_tier": "standard",
+        "effective_date": date(2026, 4, 2),
+        "rag_only": False,
+        "superseded": False,
+    }
+    rendered = _passage_text(chunk)
+    assert rendered.startswith(f"[chunk_id: {chunk['id']}] [REFERENCE — 2026-04-02] ")
+    assert chunk["text"] in rendered
+
+    md_ok, cits_ok = _finalize_local(
+        "Buyer sign-off happens first [1].",
+        [{"chunk_id": chunk["id"], "quote": "buyer sign-off before PO confirmation."}],
+        [chunk],
+        prompt_text=rendered,
+    )
+    assert "[1]" in md_ok
+    assert len(cits_ok) == 1
+    assert cits_ok[0]["chunk_id"] == chunk["id"]
+
+    # Copying the prefix tag must be rejected by verbatim check.
+    md_bad, cits_bad = _finalize_local(
+        "Buyer sign-off happens first [1].",
+        [{"chunk_id": chunk["id"], "quote": rendered}],
+        [chunk],
+        prompt_text=rendered,
+    )
+    assert cits_bad == []
+    assert "(uncited)" in md_bad
+
+
+
