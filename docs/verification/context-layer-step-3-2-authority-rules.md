@@ -68,3 +68,14 @@ Next step, tracked on #768 (PR #1170): rank rule-designated system-of-record rec
 
 - **Ranking:** `answer._fuse` now ranks a `rag_only` chunk inside the process tier when a matching active rule names its source as the system of record (`rule_matches_source`), so the rule's multiplier competes with process evidence. Undesignated `rag_only` chunks still rank after every process hit. Test: `test_rule_designated_operational_record_outranks_process_email`.
 - **Gap found:** `designflow_licensing` chunks: 3,035, with 0 function tags, so any function-routed answer filters them out before ranking (fix: PR #1177). `order_history`: 1,003 of 1,140 chunks tagged at weight ≥ 0.3; `designflow_plm`: 6 of 6.
+
+## Live conflict proof (2026-12-09, 5:41 PM EST) — passed
+
+Same sales-order question (names one customer PO that appears in ERP and in email), asked live through `POST /answer` as an admin, before and after release `08e8346f` (#1170, #1177; also live in `cb47ce0c`). Routed function: sales-customer-accounts. Counts only, from `cmap.answer_trace` candidate order joined to source origin.
+
+| | ERP `order_history` (rag_only) ranks | map-eligible email ranks | ERP chunks kept in context | ERP chunks cited |
+|---|---|---|---|---|
+| Before (4:52 PM EST, trace `6963e654`) | 29–38 (10 chunks) | 2–28 and later (29 chunks) | 0 | 0 |
+| After (5:41 PM EST, trace `61e46c9d`) | 1–10 (10 chunks) | 12–38 (27 chunks) | 1 | 1 of 2 chunk citations |
+
+The `sales order` concept rule (×8, origin `order_history`) now lifts the ERP records into the process tier, ahead of every map-eligible email chunk. Non-designated `rag_only` email still ranks last (39–52).
