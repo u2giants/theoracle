@@ -1725,10 +1725,11 @@ def _expand_parent_threads(
 
 
 def _passage_text(chunk: dict[str, Any]) -> str:
-    """One passage as shown to the model: source tag, labels, verbatim text."""
+    """One passage as shown to the model: chunk_id, source tag, labels, verbatim text."""
     operational = f"{OPERATIONAL_PREFIX} " if chunk.get("rag_only") else ""
+    chunk_tag = f"[chunk_id: {chunk['id']}] " if chunk.get("id") else ""
     return (
-        f"{operational}"
+        f"{chunk_tag}{operational}"
         f"{format_source_tag(chunk.get('source_role'), chunk.get('authority_tier'), chunk.get('effective_date'))} "
         f"{_HISTORY_PREFIX if chunk.get('superseded') else ''}"
         f"{chunk['text']}"
