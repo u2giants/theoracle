@@ -14,7 +14,7 @@ class WorkerPriorityTest(unittest.TestCase):
         handled = []
         drain_checks = []
 
-        def claim(lane, *, respect_drain, kinds, prefer_priority):
+        def claim(lane, *, respect_drain, kinds, prefer_priority, exclude_kinds=()):
             drain_checks.append(respect_drain)
             eligible = [k for k in pending if kinds is None or k in kinds]
             if not eligible:
@@ -54,7 +54,7 @@ class PriorityBeforeSchedulingTest(unittest.TestCase):
         stop = threading.Event()
         events = []
 
-        def claim(lane, *, respect_drain, kinds, prefer_priority):
+        def claim(lane, *, respect_drain, kinds, prefer_priority, exclude_kinds=()):
             if kinds is not None and "resolve" in kinds and "resolve" not in events:
                 return {"id": 1, "kind": "resolve"}
             return None
@@ -89,3 +89,26 @@ class DirectorySyncPriorityTest(unittest.TestCase):
     def test_directory_sync_is_a_priority_kind(self):
         """#768: role lifting must not wait a day behind the read backlog."""
         self.assertIn("directory_sync", worker.PRIORITY_KINDS)
+
+
+class MainWorkerLeavesResolveTest(unittest.TestCase):
+    def test_main_worker_never_claims_resolve(self):
+        """#768: the linker owns resolve; the main worker must not wait on its lock."""
+        stop = threading.Event()
+        excluded = []
+
+        def claim(lane, *, respect_drain, kinds, prefer_priority, exclude_kinds=()):
+            excluded.append(exclude_kinds)
+            stop.set()
+            return None
+
+        with (
+            patch.object(worker, "is_draining", return_value=False),
+            patch.object(worker, "boot_time", return_value=0),
+            patch.object(worker.time, "monotonic", return_value=0),
+            patch.object(worker, "claim_next_job", side_effect=claim),
+        ):
+            worker.run_worker(stop)
+
+        self.assertTrue(excluded)
+        self.assertTrue(all("resolve" in e for e in excluded))

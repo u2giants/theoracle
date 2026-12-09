@@ -251,7 +251,12 @@ def seed_directory_entities(
         if active_primary_locals is not None
         else _active_primary_locals(conn, rows)
     )
-    lock_entity_writes(conn)  # never interleaves with resolve's writes (#604)
+    # Never interleaves with resolve's writes (#604). A resolve run holds the
+    # lock for minutes, so the wait alone outlived the 2-minute statement limit
+    # and the sync (and role lifting) never ran (#768, 2026-12-08).
+    conn.execute("SET LOCAL statement_timeout = '25min'")
+    lock_entity_writes(conn)
+    conn.execute("SET LOCAL statement_timeout = DEFAULT")
     live = [r for r in rows if _is_seedable(r, primary)]
     first_counts: dict[str, int] = {}
     for r in live:
