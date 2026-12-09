@@ -392,3 +392,30 @@ def test_passage_text_exposes_chunk_id_for_verbatim_citation(db: Any) -> None:
 
 
 
+
+
+def test_quotes_interleave_sources(monkeypatch: Any) -> None:
+    """#1119: the quotes cap keeps one quote per source before a second from any."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from brain.answer import answer as answer_mod
+
+    chunks = [
+        {"id": "a1", "source_id": "A", "title": "A"},
+        {"id": "a2", "source_id": "A", "title": "A"},
+        {"id": "b1", "source_id": "B", "title": "B"},
+    ]
+    conn = Mock()
+    conn.execute.side_effect = [
+        Mock(**{"fetchall.return_value": [("a1", "q1"), ("a2", "q2"), ("b1", "q3")]}),
+        Mock(**{"fetchall.return_value": []}),
+    ]
+    monkeypatch.setattr(
+        answer_mod,
+        "get_pool",
+        lambda: SimpleNamespace(connection=lambda: nullcontext(conn)),
+    )
+    quotes = answer_mod._quotes_for(chunks)
+    assert [quote["chunk_id"] for quote in quotes] == ["a1", "b1", "a2"]

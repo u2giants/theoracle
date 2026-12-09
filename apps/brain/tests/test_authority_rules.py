@@ -144,6 +144,7 @@ def test_unrouted_chunk_selection_applies_authority_rules(
         lambda: SimpleNamespace(connection=lambda: nullcontext(conn)),
     )
     monkeypatch.setattr(answer_mod, "_lexical_arms", lambda *_: ([], []))
+    monkeypatch.setattr(answer_mod, "_configure_hnsw_scan", lambda _conn: None)
     chunks = answer_mod._select_chunks(
         [1.0],
         [],
