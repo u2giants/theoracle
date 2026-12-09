@@ -1527,7 +1527,13 @@ def _select_chunks(
     superseded_sql, where, function_params = _retrieval_filters(
         include_history, function_ids
     )
-    columns = _CHUNK_COLUMNS.format(superseded=superseded_sql)
+    # The cosine distance rides as a trailing column so the three arms can be
+    # merged into one similarity order (``_chunk_row`` reads only columns 0–12).
+    columns = _CHUNK_COLUMNS.format(superseded=superseded_sql).replace(
+        " FROM cmap.chunk c",
+        ", (c.embedding <=> %s::vector) AS distance FROM cmap.chunk c",
+        1,
+    )
     floor_sql = " AND 1 - (c.embedding <=> %s::vector) >= %s"
     tail = " ORDER BY c.embedding <=> %s::vector LIMIT %s"
     vec = vector_literal(vector)
@@ -1538,7 +1544,7 @@ def _select_chunks(
             + where
             + floor_sql
             + tail,
-            function_params + [vec, SIMILARITY_FLOOR, vec, 10],
+            [vec] + function_params + [vec, SIMILARITY_FLOOR, vec, 10],
         )
     ]
     if source_ids:
@@ -1549,7 +1555,7 @@ def _select_chunks(
                 + where
                 + floor_sql
                 + tail,
-                [source_ids]
+                [vec, source_ids]
                 + function_params
                 + [vec, SIMILARITY_FLOOR, vec, CHUNKS_RESTRICTED],
             )
@@ -1557,9 +1563,10 @@ def _select_chunks(
     queries.append(
         (
             columns + "WHERE c.embedding IS NOT NULL" + where + floor_sql + tail,
-            function_params + [vec, SIMILARITY_FLOOR, vec, CHUNKS_UNRESTRICTED],
+            [vec] + function_params + [vec, SIMILARITY_FLOOR, vec, CHUNKS_UNRESTRICTED],
         )
     )
+    distances: dict[str, float] = {}
     with get_pool().connection() as conn:
         _configure_hnsw_scan(conn)
         for sql, params in queries:
@@ -1568,7 +1575,13 @@ def _select_chunks(
                 if item["id"] in seen:
                     continue
                 seen.add(item["id"])
+                distances[item["id"]] = float(row[13])
                 vector_hits.append(item)
+        # #768 Q4: the arms decide membership only; the vector rank fed to RRF
+        # is pure similarity. Arm order used to rank every authoritative and
+        # edge-source hit above a closer open-corpus chunk, double-counting
+        # authority (already applied as a multiplier in ``_fuse``).
+        vector_hits.sort(key=lambda item: (distances[item["id"]], item["id"]))
         lexical_hits: list[dict[str, Any]] = []
         fired: list[str] = []
         if question:
