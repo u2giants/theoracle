@@ -67,7 +67,7 @@ def model(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     outputs: list[dict[str, Any]] = []
 
     def _call(
-        prompt: str, settings: Any, max_tokens: int, label: str
+        prompt: str, settings: Any, max_tokens: int, label: str, **_: Any
     ) -> dict[str, Any]:
         del prompt, settings, max_tokens, label
         return outputs.pop(0) if outputs else {}
