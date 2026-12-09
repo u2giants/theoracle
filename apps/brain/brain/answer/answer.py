@@ -91,7 +91,6 @@ from brain.function_assign import (
 )
 from brain.graph.communities import EDGE_KIND_WEIGHTS, _tokens, edge_rank
 from brain.graph.project import connect as connect_graph
-from brain.graph.version import current_graph_version
 from brain.item_journey import (
     add_designflow_citations,
     is_journey_question,
@@ -2632,31 +2631,34 @@ def _load_reports(
 ) -> list[dict[str, Any]]:
     """The current map's community reports (C3: level 1 per function, 2 company).
 
-    Only rows stamped with the current graph version are read: older builds'
-    reports stay in the table for a while and must never reach an answer.
-    ``level`` and ``function_ids`` narrow the load (scoped mode reads just the
-    routed functions' reports). D2: findings whose only sources are superseded
-    are dropped unless the question is about the past.
+    Each function's newest report and the newest company report are read, so
+    a newer build that has not finished (or failed part-way) never leaves an
+    answer without reports. Older copies of the same report never reach an
+    answer; a legacy function-less level-1 report counts only at the newest
+    report version. ``level`` and ``function_ids`` narrow the load (scoped
+    mode reads just the routed functions' reports). D2: findings whose only
+    sources are superseded are dropped unless the question is about the past.
     """
-    where = "graph_version = %s"
+    where = "c.level IN (1, 2)"
     params: list[Any] = []
+    if level is not None:
+        where = "c.level = %s"
+        params.append(level)
+    if function_ids is not None:
+        where += " AND c.function_id = ANY(%s::uuid[])"
+        params.append(function_ids)
     with get_pool().connection() as conn:
-        version = current_graph_version(conn)
-        if version is None:
-            return []
-        params.append(version)
-        if level is not None:
-            where += " AND level = %s"
-            params.append(level)
-        else:
-            where += " AND level IN (1, 2)"
-        if function_ids is not None:
-            where += " AND function_id = ANY(%s::uuid[])"
-            params.append(function_ids)
         rows = conn.execute(
-            "SELECT id::text, level, title, report_md, findings, function_id::text "
-            f"FROM cmap.community WHERE {where} "
-            "ORDER BY level, title",
+            "SELECT c.id::text, c.level, c.title, c.report_md, c.findings, "
+            "c.function_id::text FROM cmap.community c "
+            f"WHERE {where} AND c.graph_version = CASE "
+            "WHEN c.level = 1 AND c.function_id IS NULL THEN "
+            "(SELECT MAX(n.graph_version) FROM cmap.community n "
+            " WHERE n.level IN (1, 2)) "
+            "ELSE (SELECT MAX(n.graph_version) FROM cmap.community n "
+            " WHERE n.level = c.level "
+            " AND n.function_id IS NOT DISTINCT FROM c.function_id) END "
+            "ORDER BY c.level, c.title",
             params,
         ).fetchall()
     reports: list[dict[str, Any]] = []
