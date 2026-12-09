@@ -193,6 +193,10 @@ PRIORITY_KINDS: tuple[str, ...] = (
     # The staff directory sync (about 7 s) lifts people onto roles; it waited
     # over 24 hours behind the read backlog (#768, 2026-12-08).
     "directory_sync",
+    # The hourly healer queues reads for stranded sources; behind the
+    # decisions backlog it last ran 12-07 and 3,457 email/Teams sources sat
+    # unread with no job (#768, 2026-12-09).
+    "ensure_chain",
 )
 
 
