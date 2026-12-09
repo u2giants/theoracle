@@ -115,8 +115,9 @@ def test_unrouted_chunk_selection_applies_authority_rules(
 ) -> None:
     chunk_fields = (None, "Sample status", False, None, None, None, "full")
     rows = [
-        ("a", "email", "email", *chunk_fields, "email", "text", 0),
-        ("b", "pdf", "pdf", *chunk_fields, None, "pdf", 0),
+        # Trailing column: cosine distance (equal, so the tie breaks on id).
+        ("a", "email", "email", *chunk_fields, "email", "text", 0, 0.1),
+        ("b", "pdf", "pdf", *chunk_fields, None, "pdf", 0, 0.1),
     ]
     rule = (
         "rule",
