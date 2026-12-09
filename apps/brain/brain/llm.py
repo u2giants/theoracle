@@ -8,9 +8,9 @@ doubles the token budget and asks for low hidden reasoning; a second empty
 response raises the caller's error class.
 
 Provider routing (issue #426):
-- ``meta-model-api/*`` goes to Meta's direct API with ``BRAIN_META_API_KEY``.
-- ``openai-api/*`` and ``openai/*`` go to OpenAI's direct API when ``BRAIN_OPENAI_API_KEY`` / ``OPENAI_API_KEY`` is set, with ``openai/*`` falling back to OpenRouter only when no OpenAI key is configured.
-- ``anthropic/*`` and ``claude-*`` go to Anthropic's direct API when ``BRAIN_ANTHROPIC_API_KEY`` / ``ANTHROPIC_API_KEY`` is set (else OpenRouter).
+- ``meta-model-api/*`` and ``meta-direct/*`` go to Meta's direct API with ``BRAIN_META_API_KEY``.
+- ``openai-api/*``, ``openai-direct/*``, and ``openai/*`` go to OpenAI's direct API when ``BRAIN_OPENAI_API_KEY`` / ``OPENAI_API_KEY`` is set, with ``openai/*`` falling back to OpenRouter only when no OpenAI key is configured.
+- ``anthropic-direct/*`` goes directly to Anthropic with ``BRAIN_ANTHROPIC_API_KEY`` / ``ANTHROPIC_API_KEY``; ``anthropic/*`` and ``claude-*`` go to Anthropic's direct API when a key is set (else OpenRouter).
 - ``z-ai/*`` (GLM) uses the GLM subscription first when a key is configured
   (``BRAIN_GLM_API_KEY`` / ``GLM_API_KEY``). OpenRouter handles GLM requests
   when the key is absent or the subscription call fails, with price sorting
@@ -92,14 +92,15 @@ _GLM_RATE_LIMIT_RETRY_SECONDS = 2.0
 _OPENAI_RATE_LIMIT_RETRIES = 4
 _OPENAI_RATE_LIMIT_MAX_DELAY = 30.0
 _RATE_RESET_RE = re.compile(r"^(\d+(?:\.\d+)?)(ms|s)$")
+_ANTHROPIC_DIRECT_PREFIX = "anthropic-direct/"
 _ANTHROPIC_OPENROUTER_PREFIX = "anthropic/"
 # OpenRouter writes Claude versions with dots (claude-haiku-5.5); Anthropic's
 # API writes them with dashes (claude-haiku-5-5).
 _CLAUDE_VERSION_DOT = re.compile(r"(?<=\d)\.(?=\d)")
 # GLM requests sent to OpenRouter default to its cheapest provider.
 _CHEAPEST_PROVIDER: dict[str, Any] = {"sort": "price"}
-_META_PROVIDER_PREFIX = "meta-model-api/"
-_OPENAI_PROVIDER_PREFIX = "openai-api/"
+_META_PROVIDER_PREFIXES = ("meta-model-api/", "meta-direct/")
+_OPENAI_PROVIDER_PREFIXES = ("openai-api/", "openai-direct/")
 _OPENAI_OPENROUTER_PREFIX = "openai/"
 _ANTHROPIC_PREFIXES = ("anthropic/", "claude-")
 
@@ -196,14 +197,16 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
     """Return ``(base_url, api_key)`` for the model's provider.
 
     Dual routing rule for OpenAI models:
-    - ``openai-api/*`` always routes directly to ``OPENAI_BASE_URL`` with
-      ``openai_api_key(settings)``.
+    - ``openai-api/*`` and ``openai-direct/*`` always route directly to
+      ``OPENAI_BASE_URL`` with ``openai_api_key(settings)``.
     - ``openai/*`` routes directly to ``OPENAI_BASE_URL`` whenever
       ``openai_api_key(settings)`` is set (stripping ``openai/`` via
       ``strip_provider_prefix``). When no direct OpenAI key is configured, it
       falls back to ``OPENROUTER_BASE_URL`` with ``settings.openrouter_api_key``.
-    - ``anthropic/*`` and ``claude-*`` route to ``ANTHROPIC_BASE_URL`` when
-      ``anthropic_api_key(settings)`` is set, else ``OPENROUTER_BASE_URL``.
+    - ``anthropic-direct/*`` always routes directly to ``ANTHROPIC_BASE_URL`` with
+      ``anthropic_api_key(settings)``; ``anthropic/*`` and ``claude-*`` route to
+      ``ANTHROPIC_BASE_URL`` when ``anthropic_api_key(settings)`` is set, else
+      ``OPENROUTER_BASE_URL``.
     - ``z-ai/*`` routes to ``GLM_BASE_URL`` when ``glm_api_key(settings)`` is
       set, else ``OPENROUTER_BASE_URL`` (see ``provider_chain`` for fallback).
     - Empty/``None`` models route to ``OPENROUTER_BASE_URL``.
@@ -211,14 +214,16 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
       ``google/*``, ``meta-llama/*``) route to ``STRAITLY_BASE_URL`` with
       ``straitly_api_key(settings)``.
     """
-    if model and model.startswith(_META_PROVIDER_PREFIX):
+    if model and model.startswith(_META_PROVIDER_PREFIXES):
         return META_BASE_URL, settings.brain_meta_api_key
-    if model and model.startswith(_OPENAI_PROVIDER_PREFIX):
+    if model and model.startswith(_OPENAI_PROVIDER_PREFIXES):
         return OPENAI_BASE_URL, openai_api_key(settings)
     if model and model.startswith(_OPENAI_OPENROUTER_PREFIX):
         if direct_key := openai_api_key(settings):
             return OPENAI_BASE_URL, direct_key
         return OPENROUTER_BASE_URL, settings.openrouter_api_key
+    if model and model.startswith(_ANTHROPIC_DIRECT_PREFIX):
+        return ANTHROPIC_BASE_URL, anthropic_api_key(settings)
     if model and model.startswith(_ANTHROPIC_PREFIXES):
         if direct_key := anthropic_api_key(settings):
             return ANTHROPIC_BASE_URL, direct_key
@@ -262,19 +267,22 @@ def has_provider_key(model: str | None, settings: Settings) -> bool:
 
 
 def strip_provider_prefix(model: str, base_url: str | None = None) -> str:
-    """Strip ``meta-model-api/``, ``openai-api/``, or (on direct OpenAI) ``openai/``."""
-    if model.startswith(_META_PROVIDER_PREFIX):
-        return model[len(_META_PROVIDER_PREFIX) :]
-    if model.startswith(_OPENAI_PROVIDER_PREFIX):
-        return model[len(_OPENAI_PROVIDER_PREFIX) :]
+    """Strip POP Admin or legacy direct prefixes before calling a provider API."""
+    for prefix in _META_PROVIDER_PREFIXES:
+        if model.startswith(prefix):
+            return model[len(prefix) :]
+    for prefix in _OPENAI_PROVIDER_PREFIXES:
+        if model.startswith(prefix):
+            return model[len(prefix) :]
     if base_url == OPENAI_BASE_URL and model.startswith(_OPENAI_OPENROUTER_PREFIX):
         return model[len(_OPENAI_OPENROUTER_PREFIX) :]
     if base_url == ANTHROPIC_BASE_URL:
-        bare = (
-            model[len(_ANTHROPIC_OPENROUTER_PREFIX) :]
-            if model.startswith(_ANTHROPIC_OPENROUTER_PREFIX)
-            else model
-        )
+        if model.startswith(_ANTHROPIC_DIRECT_PREFIX):
+            bare = model[len(_ANTHROPIC_DIRECT_PREFIX) :]
+        elif model.startswith(_ANTHROPIC_OPENROUTER_PREFIX):
+            bare = model[len(_ANTHROPIC_OPENROUTER_PREFIX) :]
+        else:
+            bare = model
         return _CLAUDE_VERSION_DOT.sub("-", bare)
     if base_url == GLM_BASE_URL and model.startswith(_GLM_PREFIX):
         return model[len(_GLM_PREFIX) :]

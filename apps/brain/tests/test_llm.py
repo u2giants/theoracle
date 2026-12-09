@@ -553,6 +553,51 @@ def test_provider_gate_configures_muse_ember_without_affecting_spark() -> None:
     assert gated_spark["max_tokens"] == 300
 
 
+def test_pop_admin_direct_prefixes_route_and_strip() -> None:
+    """POP Admin *-direct/ model IDs route to direct providers and strip cleanly."""
+    from brain import llm_batch
+
+    s = Settings(
+        openrouter_api_key="k",
+        straitly_api_key="sk",
+        brain_meta_api_key="mk",
+        brain_openai_api_key="ok",
+        brain_anthropic_api_key="ak",
+    )
+
+    assert llm.resolve_provider("meta-direct/muse-ember-1.1", s) == (llm.META_BASE_URL, "mk")
+    assert llm.strip_provider_prefix("meta-direct/muse-ember-1.1", llm.META_BASE_URL) == "muse-ember-1.1"
+    ember_gated = llm.gate_payload_for_provider(
+        {"model": "meta-direct/muse-ember-1.1", "messages": [], "max_tokens": 300},
+        llm.META_BASE_URL,
+    )
+    assert ember_gated["reasoning_effort"] == "low"
+    assert ember_gated["max_tokens"] == 16000
+
+    assert llm.resolve_provider("meta-direct/muse-spark-1.3-contributor", s) == (llm.META_BASE_URL, "mk")
+    assert (
+        llm.strip_provider_prefix("meta-direct/muse-spark-1.3-contributor", llm.META_BASE_URL)
+        == "muse-spark-1.3-contributor"
+    )
+    spark_gated = llm.gate_payload_for_provider(
+        {"model": "meta-direct/muse-spark-1.3-contributor", "messages": [], "max_tokens": 300},
+        llm.META_BASE_URL,
+    )
+    assert "reasoning_effort" not in spark_gated
+    assert spark_gated["max_tokens"] == 300
+
+    assert llm.resolve_provider("openai-direct/gpt-6-luna", s) == (llm.OPENAI_BASE_URL, "ok")
+    assert llm.strip_provider_prefix("openai-direct/gpt-6-luna", llm.OPENAI_BASE_URL) == "gpt-6-luna"
+    assert llm_batch.is_openai_batch_model("openai-direct/gpt-6-luna") is True
+    assert llm_batch.openai_model_name("openai-direct/gpt-6-luna") == "gpt-6-luna"
+
+    assert llm.resolve_provider("anthropic-direct/claude-haiku-5-5", s) == (llm.ANTHROPIC_BASE_URL, "ak")
+    assert (
+        llm.strip_provider_prefix("anthropic-direct/claude-haiku-5-5", llm.ANTHROPIC_BASE_URL)
+        == "claude-haiku-5-5"
+    )
+
+
 # ------------------------------------------------- per-provider gating (#590)
 
 
