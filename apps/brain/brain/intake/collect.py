@@ -347,6 +347,7 @@ def run_collect(
         "skipped_origins": {},
         "threads_written": 0,
         "retracted": 0,
+        "retractions_deferred": 0,
     }
     with get_pool(settings).connection() as conn:
         seed_roster_if_empty(conn, settings)
@@ -404,12 +405,31 @@ def run_collect(
                     if status in ("auth_expired", "rate_limited"):
                         break  # the whole origin is unavailable; others still run
                     continue
-                for ext in res.deleted:
-                    if retract_intake_item(conn, origin, ext):
-                        report["retracted"] += 1
-                conn.commit()
-                seen |= res.seen
                 report["threads_written"] += res.threads_written
+                try:
+                    retracted = 0
+                    for ext in res.deleted:
+                        if retract_intake_item(conn, origin, ext):
+                            retracted += 1
+                    conn.commit()
+                except Exception as exc:  # noqa: BLE001 - one partition never stops others
+                    # Retraction waits on the shared intake lock; a long holder
+                    # (ingest, ClickUp projection) can hit the statement timeout
+                    # (#768, 2026-12-08). The fetched items are already committed.
+                    # Leave this partition's watermark so its deletions are seen
+                    # again next delta; every other partition still collects.
+                    conn.rollback()
+                    logger.warning(
+                        "intake_collect %s retraction deferred: %s",
+                        origin,
+                        type(exc).__name__,
+                    )
+                    report["retractions_deferred"] += 1
+                    full_pass = False
+                    backfill_complete = False
+                    continue
+                report["retracted"] += retracted
+                seen |= res.seen
                 _advance_partition(conn, origin, person.employee_id, now)
                 ok += 1
             report["partitions_ok"] += ok
@@ -419,7 +439,15 @@ def run_collect(
             elif ok or no_acct:
                 _record_success(conn, origin)
                 if origin == "clickup" and mode == "delta" and full_pass:
-                    _clickup_tombstones(conn, seen, report)
+                    try:
+                        _clickup_tombstones(conn, seen, report)
+                    except Exception as exc:  # noqa: BLE001 - next full pass retries
+                        conn.rollback()
+                        logger.warning(
+                            "intake_collect clickup tombstones deferred: %s",
+                            type(exc).__name__,
+                        )
+                        report["retractions_deferred"] += 1
             _refresh_watermark(conn, origin)
         if mode == "backfill" and backfill_complete:
             # A roster edit during collection may require a different backfill.
