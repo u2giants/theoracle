@@ -184,6 +184,33 @@ def test_partial_partition_failure_does_not_advance_shared_watermark(
     assert st["status"] == "degraded" and st["error"] == "HTTP 503"
 
 
+def test_retraction_lock_timeout_defers_one_partition_not_the_job(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # #768 2026-12-08: a retraction waiting on the shared intake lock hit the
+    # statement timeout and failed the whole delta job.
+    _roster(db, EMP_A, ["teams_chat"])
+    _roster(db, EMP_B, ["teams_chat"])
+    _cursor(db, "teams_chat", **{EMP_A: T0, EMP_B: T0})
+
+    def fetch(conn: Any, person: Any, since: datetime) -> PartitionResult:
+        gone = ["gone"] if person.employee_id == EMP_A else []
+        return PartitionResult(threads_written=1, deleted=gone)
+
+    def retract(conn: Any, origin: str, ext: str) -> bool:
+        raise RuntimeError("canceling statement due to statement timeout")
+
+    _fetchers(monkeypatch, teams_chat=fetch)
+    monkeypatch.setattr(collect, "retract_intake_item", retract)
+    report = collect.run_collect(_settings())
+    st = _state(db, "teams_chat")
+    assert report["retractions_deferred"] == 1 and report["partitions_ok"] == 1
+    assert report["threads_written"] == 2
+    assert datetime.fromisoformat(st["cursor"][EMP_A]) == T0  # retried next delta
+    assert datetime.fromisoformat(st["cursor"][EMP_B]) > T0
+    assert st["status"] == "healthy"
+
+
 def test_auth_expired_pauses_without_advancing_watermark(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
