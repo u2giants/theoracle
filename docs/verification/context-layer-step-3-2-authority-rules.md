@@ -51,3 +51,15 @@ Entered through `POST /authority-rules` as an admin user (no SQL). `GET /authori
 ## Live conflict check
 
 No conflict can show a preference yet: production has 0 sources with origin `order_history` (the ERP order import has not loaded rows yet) and 0 with origin `designflow` (no DesignFlow PLM document connector exists; current origins are email, teams_chat, clickup). The rules take effect automatically when those sources arrive. Re-check: a concept such as `sales order` with evidence from both `order_history` and `email`.
+
+## Live conflict check, rerun (2026-12-09, 4:20 PM EST)
+
+Read-only SQL on production. Counts only. Result: **no conflict can be won by a rule yet. The blocker has moved.** The cause is no longer "no sources". The rules cannot reach the sources that now exist.
+
+- **Sources now exist.** Live (not retracted) sources by origin: `order_history` 797 (1,140 counting retracted revisions), `designflow_licensing` 3,035, `designflow_plm` 3. Every one is `rag_only` and `map_eligible = false`, with 0 embedded chunks, 0 mentions and 0 relations. All their chunks carry full-text search (797, 3,035 and 3).
+- **Map and reports: unreachable.** Projection (`graph/project.py`) only reads relations from map-eligible sources. ERP and DesignFlow records have none, so the 9 rules cannot change any map edge.
+- **Answers: limited reach.** The lexical arm can find these chunks. In `answer._fuse`, though, every `rag_only` hit ranks after every process (map-eligible) hit, before the authority score is used. A ×8 ERP rule therefore beats only other `rag_only` evidence (for example, rag-only email). It never beats a map-eligible email or ClickUp passage about the same sales order.
+- **DesignFlow rules match nothing.** The 3 DesignFlow rules name origin `designflow`. No source has that origin; the connectors write `designflow_licensing` and `designflow_plm`. `rule_matches_source` compares the strings exactly, so the product-design and licensing rules never fire.
+- Live rules: 9 active (unchanged).
+
+Next step, tracked on #768: point the DesignFlow rules at the real origins through `PATCH /authority-rules`, and decide whether system-of-record records should be ranked inside the process tier instead of after it. The second point changes answer ranking, so it needs its own change and tests. Re-check: a sales-order question whose evidence includes an `order_history` chunk and a map-eligible email chunk.
