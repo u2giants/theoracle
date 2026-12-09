@@ -93,7 +93,6 @@ def test_hybrid_budget_caps_shown_records_and_binds_citations(
         "_select_entities": lambda *_: [],
         "_graph_context": lambda *_: (nodes, []),
         "_select_chunks": select_chunks,
-        "_select_operational": lambda *_: [],
         "_expand_parent_threads": lambda *_: [neighbour],
         "_quotes_for": lambda *_: [],
         "disagreement_lines": lambda *_: [],
@@ -147,3 +146,63 @@ def test_exact_code_operational_record_leads() -> None:
     question = " ".join(f"Q1Z{i}" for i in range(9))
     out = answer._promote_exact_code_records(question, many)
     assert out[answer.OPERATIONAL_CAP]["id"] == "p"
+
+
+def test_targeted_sales_order_record_outranks_primary_emails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    emails = [
+        {"id": f"email-{index}", "source_id": f"email-{index}", "origin": "email"}
+        for index in range(10)
+    ]
+    erp = {
+        "id": "erp",
+        "source_id": "erp",
+        "title": "Order history",
+        "origin": "order_history",
+        "rag_only": True,
+    }
+    rule = {
+        "scope_kind": "concept",
+        "scope_key": "sales order",
+        "authoritative_origin": "order_history",
+        "weight_multiplier": 8.0,
+    }
+    conn = Mock()
+    conn.execute.return_value.fetchall.return_value = []
+    monkeypatch.setattr(
+        answer,
+        "get_pool",
+        lambda: SimpleNamespace(connection=lambda: nullcontext(conn)),
+    )
+    monkeypatch.setattr(
+        answer,
+        "_lexical_arms",
+        lambda *_, **kwargs: (
+            [erp] if kwargs.get("extra_where") else emails,
+            ["lexical_simple"],
+        ),
+    )
+    monkeypatch.setattr(answer, "_named_document_hits", lambda *_: [])
+    monkeypatch.setattr(answer, "_matching_rules", lambda *_: [rule])
+    monkeypatch.setattr(answer, "apply_learning_tiebreaker", lambda _, hits, **kw: hits)
+
+    strategies: list[str] = []
+    hits = answer._select_chunks(
+        [1.0],
+        [],
+        question="What shipped on sales order SO-9001?",
+        strategies=strategies,
+    )
+
+    assert hits[0]["id"] == "erp"
+    assert hits[0]["rule_backed"]
+    assert hits[0]["operational"]
+    assert [hit["id"] for hit in hits[1:]] == [email["id"] for email in emails]
+    assert "rag_only_lookup" in strategies
+
+    monkeypatch.setattr(answer, "_tokens", lambda text: len(text.split()))
+    rendered, _, _ = answer._assemble_context(
+        [("passages", [hit["id"] for hit in hits], "\n\n".join)], ceiling=4
+    )
+    assert rendered["passages"] == "erp"

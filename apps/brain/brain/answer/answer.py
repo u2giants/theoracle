@@ -57,6 +57,7 @@ import re
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
@@ -1609,11 +1610,15 @@ def _fuse(
             * recency_factor
         )
 
+    return _rank_fused_chunks(list(merged.values()))
+
+
+def _rank_fused_chunks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     def operational_tier(item: dict[str, Any]) -> bool:
         return bool(item.get("rag_only")) and not item["rule_backed"]
 
     ranked = sorted(
-        merged.values(),
+        items,
         key=lambda item: (operational_tier(item), -item["score"], item["id"]),
     )
     process_hits = [item for item in ranked if not operational_tier(item)]
@@ -1639,8 +1644,9 @@ def _select_chunks(
     CJK on ``fts_simple``, no cosine floor. C4: every arm is restricted to the
     routed functions at weight ≥ the floor. D2: superseded sources are left
     out unless ``include_history``; every chunk is flagged ``superseded``.
-    Retracted sources never appear. Fired arm names are appended to
-    ``strategies`` when given.
+    Retracted sources never appear. For operational lookups, targeted hits
+    join the primary hits under the same authority ranking. Fired arm names
+    are appended to ``strategies`` when given.
     """
     vector_hits: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -1723,6 +1729,21 @@ def _select_chunks(
         # Sorted only here (#1141): vector-only callers keep arm order above.
         vector_hits.sort(key=lambda item: (distances[item["id"]], item["id"]))
         fused = _fuse(vector_hits, lexical_hits, matching_rules, named_hits)
+        full_count = sum(1 for chunk in fused if not chunk.get("rag_only"))
+        if _is_operational_lookup(question, full_count):
+            operational = _select_operational(
+                question,
+                vector,
+                function_ids,
+                include_history,
+                {chunk["id"] for chunk in fused},
+                matching_rules=matching_rules,
+                conn=conn,
+            )
+            if operational:
+                if strategies is not None:
+                    strategies.append("rag_only_lookup")
+                fused = _rank_fused_chunks(fused + operational)
         # #768 Step 8.2: bounded usage-learning tie-breaker (no-op while off).
         return _promote_exact_code_records(
             question, apply_learning_tiebreaker(question, fused, conn=conn)
@@ -1793,6 +1814,9 @@ def _select_operational(
     function_ids: list[str] | None,
     include_history: bool,
     exclude_ids: set[str],
+    *,
+    matching_rules: list[dict[str, Any]] | None = None,
+    conn: Any = None,
 ) -> list[dict[str, Any]]:
     """Targeted ``rag_only`` lookup: at most ``OPERATIONAL_CAP`` operational records.
 
@@ -1808,7 +1832,7 @@ def _select_operational(
     tier = " AND s.ingest_tier = 'rag_only'"
     columns = _CHUNK_COLUMNS.format(superseded=superseded_sql)
     vec = vector_literal(vector)
-    with get_pool().connection() as conn:
+    with (get_pool().connection() if conn is None else nullcontext(conn)) as conn:
         _configure_hnsw_scan(conn)
         rows = conn.execute(
             columns
@@ -1831,7 +1855,7 @@ def _select_operational(
         )
     fused = [
         item
-        for item in _fuse(vector_hits, lexical_hits)
+        for item in _fuse(vector_hits, lexical_hits, matching_rules)
         if item["id"] not in exclude_ids
     ]
     for item in fused:
@@ -2468,16 +2492,6 @@ def _local_answer(
         strategies,
         nodes=nodes,
     )
-    # #768 5.1: targeted operational lookup — exact code/date, or too little
-    # process evidence. Capped, tagged, ranked after every process chunk.
-    full_count = sum(1 for chunk in chunks if not chunk.get("rag_only"))
-    if _is_operational_lookup(question, full_count):
-        operational = _select_operational(
-            question, vector, function_ids, include_history, {c["id"] for c in chunks}
-        )
-        if operational:
-            strategies.append("rag_only_lookup")
-            chunks = chunks + operational
     ceiling = settings.brain_answer_context_tokens
     with get_pool().connection() as conn:
         neighbours = _expand_parent_threads(
