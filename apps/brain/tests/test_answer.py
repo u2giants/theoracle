@@ -1422,24 +1422,30 @@ def test_rag_only_chunk_remains_searchable_by_answer(
     assert "VDC83DYMM14 retail routine shipment confirmed for Ross." in hits[0]["text"]
 
 
-def test_reports_survive_an_unfinished_newer_build(db: Any) -> None:
-    """#768: a build that only got as far as level 0 must not blank the reports.
-
-    Each function keeps its newest report and the company keeps its newest
-    one; older copies of the same report stay out.
-    """
-    from brain.answer.answer import _load_reports
-
+@pytest.fixture()
+def report_functions(db: Any) -> dict[str, str]:
     functions = _seed_functions(db)
-    rows = (
-        (0, None, "Cluster from the unfinished build", 5),
-        (1, functions["licensing"], "Licensing (old copy)", 2),
-        (1, functions["licensing"], "Licensing", 4),
-        (1, functions["logistics"], "Logistics", 3),
-        (1, None, "Legacy function-less report", 1),
-        (2, None, "Company (old copy)", 2),
-        (2, None, "Company", 3),
+    source_id = _seed_text(db, "Review shipment papers.", "report-functions")
+    (entity_id,) = db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name, description) "
+        "VALUES ('Step', 'Review shipment papers', '') RETURNING id"
+    ).fetchone()
+    db.execute(
+        "INSERT INTO cmap.mention "
+        "(chunk_id, entity_type, surface_name, normalized_name, quote, entity_id) "
+        "SELECT id, 'Step', text, lower(text), text, %s FROM cmap.chunk WHERE source_id = %s",
+        (entity_id, source_id),
     )
+    for function_id in functions.values():
+        db.execute(
+            "INSERT INTO cmap.entity_function (entity_id, function_id, weight) VALUES (%s, %s, 1)",
+            (entity_id, function_id),
+        )
+    db.commit()
+    return functions
+
+
+def _seed_reports(db: Any, rows: tuple[tuple[int, str | None, str, int], ...]) -> None:
     for level, function_id, title, version in rows:
         db.execute(
             "INSERT INTO cmap.community (level, parent_id, title, report_md, "
@@ -1448,6 +1454,28 @@ def test_reports_survive_an_unfinished_newer_build(db: Any) -> None:
             (level, title, f"# {title} report", [], version, function_id),
         )
     db.commit()
+
+
+def test_reports_survive_an_unfinished_newer_build(
+    db: Any, report_functions: dict[str, str]
+) -> None:
+    """#768: a build that only got as far as level 0 must not blank the reports.
+
+    Each function keeps its newest report and the company keeps its newest
+    one; older copies of the same report stay out.
+    """
+    from brain.answer.answer import _load_reports
+
+    functions = report_functions
+    _seed_reports(db, (
+        (0, None, "Cluster from the unfinished build", 5),
+        (1, functions["licensing"], "Licensing (old copy)", 2),
+        (1, functions["licensing"], "Licensing", 4),
+        (1, functions["logistics"], "Logistics", 3),
+        (1, None, "Legacy function-less report", 1),
+        (2, None, "Company (old copy)", 2),
+        (2, None, "Company", 3),
+    ))
 
     assert [report["title"] for report in _load_reports()] == [
         "Licensing",
@@ -1458,3 +1486,24 @@ def test_reports_survive_an_unfinished_newer_build(db: Any) -> None:
         report["title"]
         for report in _load_reports(level=1, function_ids=[functions["logistics"]])
     ] == ["Logistics"]
+
+
+@pytest.mark.parametrize("deactivate", [True, False], ids=["inactive", "unassigned"])
+def test_reports_exclude_a_function_dropped_by_a_completed_build(
+    db: Any, report_functions: dict[str, str], deactivate: bool
+) -> None:
+    from brain.answer.answer import _load_reports
+
+    retired_id = report_functions["logistics"]
+    if deactivate:
+        db.execute("UPDATE cmap.function SET active = false WHERE id = %s", (retired_id,))
+    else:
+        db.execute("DELETE FROM cmap.entity_function WHERE function_id = %s", (retired_id,))
+    _seed_reports(db, (
+        (1, retired_id, "Logistics from the previous build", 3),
+        (1, report_functions["licensing"], "Licensing", 4),
+        (2, None, "Company", 4),
+    ))
+
+    assert [report["title"] for report in _load_reports()] == ["Licensing", "Company"]
+    assert _load_reports(level=1, function_ids=[retired_id]) == []
