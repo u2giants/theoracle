@@ -9,6 +9,7 @@ from test_flat import _seed_text
 
 from brain.chain import MAX_COLAB_DEFER_SECONDS, run_ensure_chain
 from brain.config import get_settings
+from brain.worker import claim_next_job, finish_job
 
 
 def _seed_colab_offload_extracting(
@@ -227,21 +228,35 @@ def test_rag_only_source_with_empty_function_extraction_stops_requeue(
     )
 
 
-def test_healed_read_keeps_its_source_date(db: Any) -> None:
-    """#768: a stranded source's healed read is dated like the source, ahead of newer backlogs."""
+def test_healed_read_claims_first_and_counts_toward_spend_today(
+    db: Any, client: Any, admin_headers: dict[str, str]
+) -> None:
     source_id = db.execute(
         "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, "
         "read_state, created_at) VALUES ('transcript', 'Stranded', 'cmap/heal/1', "
         "'sha-heal-1', 30, 'email', 'queued', now() - interval '1 day') RETURNING id::text"
     ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload) VALUES "
+        "('read_source', '{\"source_id\": \"newer-backlog\"}'::jsonb)"
+    )
     db.commit()
 
     assert run_ensure_chain()["read_source"] == 1
 
+    job = claim_next_job(kinds=("read_source",))
+    assert job is not None
+    assert job["payload"]["source_id"] == source_id
+    db.execute(
+        "UPDATE cmap.job SET payload = payload || "
+        "'{\"usage\": {\"embedding_tokens\": 42}}'::jsonb WHERE id = %s",
+        (job["id"],),
+    )
     db.commit()
-    age = db.execute(
-        "SELECT now() - created_at > interval '23 hours' FROM cmap.job "
-        "WHERE kind = 'read_source' AND payload->>'source_id' = %s",
-        (source_id,),
-    ).fetchone()[0]
-    assert age is True
+    finish_job(job["id"], None)
+
+    response = client.get("/sources/health", headers=admin_headers)
+    assert response.status_code == 200
+    spend = response.json()["spend_today"]
+    assert spend["tokens"] == 42
+    assert spend["usage"]["embedding_tokens"] == 42

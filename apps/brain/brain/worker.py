@@ -210,7 +210,8 @@ def claim_next_job(
 ) -> dict[str, Any] | None:
     """Take the next queued job of ``lane``, or None when empty.
 
-    Priority kinds go first when requested. All ties use creation time then id.
+    Priority kinds go first when requested. Sort by claim order time then id.
+    Healed reads use their source's timestamp. Other jobs use creation time.
 
     Pass ``respect_drain=True`` (used by ``run_worker``) to return ``None``
     atomically while ``cmap.worker_setting.draining`` is enabled. Leaving the
@@ -241,7 +242,9 @@ def claim_next_job(
                 "SELECT id, kind, payload, attempts FROM cmap.job "
                 "WHERE state = 'queued' AND run_after <= now() AND lane = %s "
                 f"{kind_clause}{exclude_clause}{drain_clause}"
-                f"ORDER BY {priority_order}created_at, id "
+                f"ORDER BY {priority_order}COALESCE("
+                "CASE WHEN kind = 'read_source' "
+                "THEN (payload->>'claim_order_at')::timestamptz END, created_at), id "
                 "FOR UPDATE SKIP LOCKED "
                 "LIMIT 1",
                 (

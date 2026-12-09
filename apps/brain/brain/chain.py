@@ -122,11 +122,11 @@ def _heal_sources(conn: Any, stats: dict[str, int]) -> None:
     ).fetchall()
     for (source_id,) in unread:
         conn.execute(
-            # Dated like its source, so a healed read is not put behind
-            # newer backlogs (3,432 email threads from 12-08 waited, #768).
-            "INSERT INTO cmap.job (kind, payload, created_at) "
-            "SELECT 'read_source', jsonb_build_object('source_id', %s::text), "
-            "LEAST(now(), s.created_at) FROM cmap.source s WHERE s.id::text = %s",
+            # Keep the source's place in the queue and record today's enqueue time.
+            "INSERT INTO cmap.job (kind, payload) "
+            "SELECT 'read_source', jsonb_build_object("
+            "'source_id', %s::text, 'claim_order_at', LEAST(now(), s.created_at)) "
+            "FROM cmap.source s WHERE s.id::text = %s",
             (source_id, source_id),
         )
         stats["read_source"] += 1
