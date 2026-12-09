@@ -156,6 +156,13 @@ class Corrections:
                 return True
         return False
 
+    def has_blocking_pair(self, name_key: str) -> bool:
+        """True when any active ``reject`` or ``split`` pair names ``name_key``."""
+        return any(
+            corr.action in {"reject", "split"} and name_key in pair
+            for pair, corr in self.pairs.items()
+        )
+
     def merge_partner(self, name_key: str) -> str | None:
         """The counterpart key of a merge pair holding ``name_key``, if any."""
         for pair, corr in self.pairs.items():

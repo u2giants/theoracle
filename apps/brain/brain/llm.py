@@ -89,6 +89,9 @@ _SUBQ_MIN_TIMEOUT_SECONDS = 600.0
 _GLM_SUBSCRIPTION_SLOTS = BoundedSemaphore(6)
 _GLM_SLOT_WAIT_SECONDS = 45.0
 _GLM_RATE_LIMIT_RETRY_SECONDS = 2.0
+_OPENAI_RATE_LIMIT_RETRIES = 4
+_OPENAI_RATE_LIMIT_MAX_DELAY = 30.0
+_RATE_RESET_RE = re.compile(r"^(\d+(?:\.\d+)?)(ms|s)$")
 _ANTHROPIC_OPENROUTER_PREFIX = "anthropic/"
 # OpenRouter writes Claude versions with dots (claude-haiku-5.5); Anthropic's
 # API writes them with dashes (claude-haiku-5-5).
@@ -687,6 +690,72 @@ def post_chat_with_rescue(
     raise error_cls(f"{label}: no provider for model {model!r}")
 
 
+def _openai_error_info(response: Any) -> tuple[str, str, str]:
+    """Extract lowercase ``(type, code, message)`` from an OpenAI error response."""
+    try:
+        data = response.json()
+    except Exception:  # noqa: BLE001
+        text = getattr(response, "text", "") or ""
+        return "", "", str(text).lower()
+    err = data.get("error") if isinstance(data, dict) else None
+    if not isinstance(err, dict):
+        return "", "", ""
+    return (
+        str(err.get("type") or "").strip().lower(),
+        str(err.get("code") or "").strip().lower(),
+        str(err.get("message") or "").strip().lower(),
+    )
+
+
+def _is_insufficient_quota(response: Any) -> bool:
+    """True when an OpenAI 429 is billing/credit exhaustion (retrying won't help)."""
+    if getattr(response, "status_code", None) != 429:
+        return False
+    err_type, err_code, err_msg = _openai_error_info(response)
+    return (
+        err_type == "insufficient_quota"
+        or err_code == "insufficient_quota"
+        or "no credits remaining" in err_msg
+        or "exceeded your current quota" in err_msg
+    )
+
+
+def _is_openai_rate_limit(response: Any) -> bool:
+    """True when an OpenAI 429 is a transient RPM/TPM limit worth backing off on."""
+    if getattr(response, "status_code", None) != 429 or _is_insufficient_quota(response):
+        return False
+    err_type, err_code, _ = _openai_error_info(response)
+    if err_type == "rate_limit_exceeded" or err_code == "rate_limit_exceeded":
+        return True
+    if _extract_response_header(response, "retry-after") is not None:
+        return True
+    return (
+        _extract_response_header(response, "x-ratelimit-remaining-requests") == "0"
+        or _extract_response_header(response, "x-ratelimit-remaining-tokens") == "0"
+    )
+
+
+def _parse_retry_after(response: Any, cap: float = _OPENAI_RATE_LIMIT_MAX_DELAY) -> float | None:
+    """Parse ``Retry-After`` or ``x-ratelimit-reset-*`` seconds, capped at ``cap``."""
+    raw = _extract_response_header(response, "retry-after")
+    if raw is not None:
+        try:
+            return min(max(float(raw), 0.0), cap)
+        except ValueError:
+            pass
+    for hdr in ("x-ratelimit-reset-requests", "x-ratelimit-reset-tokens"):
+        val = _extract_response_header(response, hdr)
+        if val is None:
+            continue
+        match = _RATE_RESET_RE.match(val.strip().lower())
+        if match:
+            secs = float(match.group(1))
+            if match.group(2) == "ms":
+                secs /= 1000.0
+            return min(max(secs, 0.0), cap)
+    return None
+
+
 def _post_glm_subscription(
     url: str, *, headers: dict[str, str], body: dict[str, Any], timeout: float
 ) -> httpx.Response:
@@ -822,19 +891,43 @@ def _post_chat_to(
                 provider_options=body.get("provider"),
             )
             raise
-        if response.status_code == 429 and body.get("service_tier") == _FLEX_TIER:
-            # Flex capacity is not guaranteed; finish the call at the standard
-            # tier rather than failing the job.
-            logger.warning(
-                "%s: flex tier unavailable (429); retrying at standard tier", label
-            )
-            body = {k: v for k, v in body.items() if k != "service_tier"}
-            response = httpx.post(
-                request_url,
-                headers={"Authorization": f"Bearer {api_key}"},
-                json=body,
-                timeout=timeout,
-            )
+        if response.status_code == 429:
+            if base_url == OPENAI_BASE_URL and _is_insufficient_quota(response):
+                # Billing/credit exhaustion will not clear on retry or tier fallback.
+                pass
+            else:
+                if (
+                    body.get("service_tier") == _FLEX_TIER
+                    and not (base_url == OPENAI_BASE_URL and _is_openai_rate_limit(response))
+                ):
+                    # Flex capacity is not guaranteed; finish the call at the standard
+                    # tier rather than failing the job.
+                    logger.warning(
+                        "%s: flex tier unavailable (429); retrying at standard tier", label
+                    )
+                    body = {k: v for k, v in body.items() if k != "service_tier"}
+                    response = httpx.post(
+                        request_url,
+                        headers={"Authorization": f"Bearer {api_key}"},
+                        json=body,
+                        timeout=timeout,
+                    )
+                if base_url == OPENAI_BASE_URL and _is_openai_rate_limit(response):
+                    for retry in range(_OPENAI_RATE_LIMIT_RETRIES):
+                        delay = _parse_retry_after(response)
+                        if delay is None:
+                            delay = min(_OPENAI_RATE_LIMIT_MAX_DELAY, 1.0 * 2**retry) * (
+                                0.5 + random.random() / 2
+                            )
+                        time.sleep(delay)
+                        response = httpx.post(
+                            request_url, headers=headers, json=body, timeout=timeout
+                        )
+                        if (
+                            response.status_code != 429
+                            or not _is_openai_rate_limit(response)
+                        ):
+                            break
         if response.status_code != 200:
             log_openrouter_call(
                 model=model,

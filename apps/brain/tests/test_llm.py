@@ -1272,3 +1272,70 @@ def test_main_readers_allow_sixteen() -> None:
     assert Settings(brain_main_readers=16).brain_main_readers == 16
     with pytest.raises(ValueError):
         Settings(brain_main_readers=17)
+
+
+def test_openai_rate_limit_retries_with_retry_after_and_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+    delays: list[float] = []
+
+    def fake_post(url: str, **kwargs: Any) -> llm.httpx.Response:
+        del url
+        calls.append(kwargs["json"])
+        if len(calls) < 3:
+            return llm.httpx.Response(
+                429,
+                json={"error": {"type": "rate_limit_exceeded", "message": "RPM"}},
+                headers={"Retry-After": "1.5"},
+            )
+        return llm.httpx.Response(200, json=_body("ok"))
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    monkeypatch.setattr(llm.time, "sleep", delays.append)
+    with llm.background_pricing():
+        out = llm.post_chat_with_rescue(
+            {"model": "openai/gpt-6-luna", "messages": []},
+            settings=_direct_settings(),
+            timeout=5,
+            error_cls=_Boom,
+            label="t",
+        )
+    assert llm.message_content(out) == "ok"
+    assert len(calls) == 3
+    assert delays == [1.5, 1.5]
+    assert all(c.get("service_tier") == "flex" for c in calls)
+
+
+def test_openai_insufficient_quota_fails_fast_without_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+    delays: list[float] = []
+
+    def fake_post(url: str, **kwargs: Any) -> llm.httpx.Response:
+        del url
+        calls.append(kwargs["json"])
+        return llm.httpx.Response(
+            429,
+            json={
+                "error": {
+                    "message": "You have no credits remaining.",
+                    "type": "insufficient_quota",
+                }
+            },
+        )
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    monkeypatch.setattr(llm.time, "sleep", delays.append)
+    with llm.background_pricing():
+        with pytest.raises(_Boom, match="HTTP 429"):
+            llm.post_chat_with_rescue(
+                {"model": "openai/gpt-6-luna", "messages": []},
+                settings=_direct_settings(),
+                timeout=5,
+                error_cls=_Boom,
+                label="t",
+            )
+    assert len(calls) == 1
+    assert delays == []

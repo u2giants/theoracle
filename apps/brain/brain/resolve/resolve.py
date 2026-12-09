@@ -32,20 +32,29 @@ description and canonical name (``prompts/entity_describe.md``).
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import logging
+import random
 import re
 import threading
 import time
+from collections import OrderedDict
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import httpx
+import numpy as np
 import psycopg
 
+from brain import embed as embed_mod
 from brain.config import Settings, get_settings
 from brain.corrections import (
     Corrections,
@@ -66,6 +75,12 @@ from brain.embed import embed_texts, vector_literal
 from brain.extract.relations import DEFAULT_MAX_FRONTIER_CALLS, _complete_items
 from brain.lang import detect_language
 from brain.llm import post_chat_with_rescue
+from brain.resolve.index import (
+    EntityVectorCache,
+    ResolveIndex,
+    fetch_mention_vectors,
+    get_entity_vector_cache,
+)
 from brain.seats import stage_model
 from brain.text_util import simplified_fold
 from brain.translate import upsert_translation
@@ -142,9 +157,19 @@ class Candidate:
     cosine: float
 
 
+@lru_cache(maxsize=4)
+def _cached_prompt(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
 def prompt_hash(path: Path) -> str:
     """Hash of one prompt file (plan §8: prompts are versioned by hash)."""
-    return hashlib.sha256(path.read_text(encoding="utf-8").encode("utf-8")).hexdigest()
+    return hashlib.sha256(_cached_prompt(path).encode("utf-8")).hexdigest()
+
+
+_NAME_VECTOR_CACHE_MAX = 50000
+_NAME_VECTOR_CACHE: OrderedDict[tuple[str, int, str], list[float]] = OrderedDict()
+_NAME_CACHE_LOCK = threading.Lock()
 
 
 def _post_chat(
@@ -191,11 +216,68 @@ class _Frontier:
 
     def name_vectors_for(self, names: list[str]) -> list[list[float]]:
         """Name-only embeddings, embedding each distinct name once per job."""
-        missing = list(dict.fromkeys(n for n in names if n not in self.name_vectors))
-        if missing:
-            vectors = embed_names(missing, self.settings, self.usage)
-            self.name_vectors.update(zip(missing, vectors, strict=True))
-        return [self.name_vectors[n] for n in names]
+        unique = list(dict.fromkeys(names))
+        use_global_cache = (
+            embed_names is _DEFAULT_EMBED_NAMES
+            and embed_mod._post_embeddings is embed_mod._DEFAULT_POST_EMBEDDINGS
+        )
+        if not use_global_cache:
+            with self._lock:
+                missing = [n for n in unique if n not in self.name_vectors]
+            if missing:
+                vectors = embed_names(missing, self.settings, self.usage)
+                with self._lock:
+                    self.name_vectors.update(zip(missing, vectors, strict=True))
+            with self._lock:
+                return [self.name_vectors[n] for n in names]
+
+        embed_model = stage_model(self.settings, "embed") or ""
+        dims = self.settings.brain_embed_dims
+        missing_global: list[str] = []
+        with self._lock:
+            for n in unique:
+                if n not in self.name_vectors:
+                    missing_global.append(n)
+        if missing_global:
+            still_missing: list[str] = []
+            cached_hits: dict[str, list[float]] = {}
+            with _NAME_CACHE_LOCK:
+                for n in missing_global:
+                    key = (embed_model, dims, n)
+                    vec = _NAME_VECTOR_CACHE.get(key)
+                    if vec is not None:
+                        _NAME_VECTOR_CACHE.move_to_end(key)
+                        cached_hits[n] = vec
+                    else:
+                        still_missing.append(n)
+            if cached_hits:
+                with self._lock:
+                    self.name_vectors.update(cached_hits)
+            if still_missing:
+                batch_usage: dict[str, int] = {}
+                vectors = embed_names(still_missing, self.settings, batch_usage)
+                with _NAME_CACHE_LOCK:
+                    for n, vec in zip(still_missing, vectors, strict=True):
+                        key = (embed_model, dims, n)
+                        _NAME_VECTOR_CACHE[key] = vec
+                        _NAME_VECTOR_CACHE.move_to_end(key)
+                    while len(_NAME_VECTOR_CACHE) > _NAME_VECTOR_CACHE_MAX:
+                        _NAME_VECTOR_CACHE.popitem(last=False)
+                with self._lock:
+                    self.name_vectors.update(zip(still_missing, vectors, strict=True))
+                    for k, v in batch_usage.items():
+                        self.usage[k] = self.usage.get(k, 0) + v
+        with self._lock:
+            return [self.name_vectors[n] for n in names]
+
+    def cap_reached_error(self) -> FrontierCapReached:
+        cap = self.settings.brain_max_frontier_calls_per_job
+        if cap is None:
+            cap = DEFAULT_MAX_FRONTIER_CALLS
+        return FrontierCapReached(
+            f"BRAIN_MAX_FRONTIER_CALLS_PER_JOB cap of {cap} reached; "
+            "rerun the resolve job to continue (resolved mentions are skipped)"
+        )
 
     def calls_left(self) -> int:
         """Frontier calls still allowed under the per-job cap."""
@@ -207,15 +289,22 @@ class _Frontier:
 
     def ask(self, prompt: str) -> dict[str, Any]:
         """One JSON answer, retrying transient provider failures."""
-        last_error: ResolveError | None = None
-        for _attempt in range(ASK_ATTEMPTS):
+        last_error: Exception | None = None
+        for attempt in range(ASK_ATTEMPTS):
             try:
                 return self._ask_once(prompt)
             except FrontierCapReached:
                 raise
             except (ResolveError, httpx.HTTPError) as exc:
+                msg = str(exc)
+                if "insufficient_quota" in msg.lower():
+                    raise
                 logger.warning("frontier call failed: %s", exc)
                 last_error = exc
+                if attempt + 1 < ASK_ATTEMPTS and (
+                    isinstance(exc, httpx.HTTPError) or "HTTP 429" in msg
+                ):
+                    time.sleep(0.5 * (2**attempt) * (0.5 + random.random() / 2))
         raise last_error if last_error is not None else ResolveError("no attempt")
 
     def _ask_once(self, prompt: str) -> dict[str, Any]:
@@ -543,7 +632,12 @@ def embed_names(
     names: list[str], settings: Settings, usage: dict[str, int]
 ) -> list[list[float]]:
     """Embed bare names (no quote); tests swap this for fixed vectors."""
-    return embed_texts(names, settings, usage)
+    return embed_texts(
+        names, settings, usage, max_workers=settings.brain_resolve_embed_workers
+    )
+
+
+_DEFAULT_EMBED_NAMES = embed_names
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
@@ -676,7 +770,11 @@ def _blocker(conn: psycopg.Connection, corrections: Corrections, name_key: str) 
 
 
 def build_judge_prompt(
-    conn: psycopg.Connection, mention: Mention, candidates: list[Candidate]
+    conn: psycopg.Connection | None,
+    mention: Mention,
+    candidates: list[Candidate],
+    *,
+    sample_quotes: dict[str, list[str]] | None = None,
 ) -> str:
     mention_json = json.dumps(
         {
@@ -693,14 +791,18 @@ def build_judge_prompt(
                 "id": item.id,
                 "canonical_name": item.canonical_name,
                 "description": item.description or "",
-                "sample_quotes": _sample_quotes(conn, item.id),
+                "sample_quotes": (
+                    sample_quotes.get(item.id, [])
+                    if sample_quotes is not None
+                    else _sample_quotes(conn, item.id)
+                ),
             }
             for item in candidates
         ],
         ensure_ascii=False,
     )
     return (
-        JUDGE_PROMPT_PATH.read_text(encoding="utf-8")
+        _cached_prompt(JUDGE_PROMPT_PATH)
         .replace("{{mention_json}}", mention_json)
         .replace("{{candidates_json}}", candidates_json)
     )
@@ -863,76 +965,993 @@ def describe_fields(result: dict[str, Any]) -> tuple[str, str, str]:
     return description, description_en, description_zh
 
 
-def _describe(conn: psycopg.Connection, frontier: _Frontier) -> int:
-    """Rewrite description and canonical name for entities with ≥3 new-count mentions.
+def _describe_template() -> str:
+    return _cached_prompt(DESCRIBE_PROMPT_PATH)
 
-    Candidates are selected corpus-wide, not from this run's touched entities,
-    so a run interrupted by the frontier cap finishes describing on the next run.
+
+def _commit_chunk_size(frontier: _Frontier) -> int:
+    workers = frontier.settings.brain_resolve_judge_workers
+    left = frontier.calls_left()
+    return max(1, min(workers, left)) if left > 0 else 0
+
+
+@contextmanager
+def _describe_conn(
+    conn: psycopg.Connection | None, *, lock: bool = False
+) -> Iterator[psycopg.Connection]:
+    """Use caller's ``conn``, or borrow a pooled connection (optionally locked)."""
+    if conn is not None:
+        yield conn
+        return
+    with get_pool().connection() as pooled:
+        if lock:
+            try_entity_write_lock(pooled, wait_seconds=float("inf"))
+            try:
+                yield pooled
+            finally:
+                release_entity_write_lock(pooled)
+        else:
+            yield pooled
+
+
+def _describe(
+    conn: psycopg.Connection | None,
+    frontier: _Frontier,
+    vec_cache: EntityVectorCache | None = None,
+) -> int:
+    """Rewrite description and canonical name for entities with ≥3 mentions.
+
+    Describes at first threshold (3 mentions) and refreshes when mention count
+    doubles, running frontier calls and embeddings in parallel batches outside
+    the entity write lock.
     """
-    rows = conn.execute(
-        "SELECT id, entity_type, mention_count FROM cmap.entity "
-        "WHERE mention_count >= %s "
-        "AND described_at_count IS DISTINCT FROM mention_count",
-        (DESCRIBE_MIN_MENTIONS,),
-    ).fetchall()
-    template = DESCRIBE_PROMPT_PATH.read_text(encoding="utf-8")
-    written = 0
-    for entity_id, entity_type, mention_count in rows:
-        mentions = conn.execute(
-            "SELECT DISTINCT ON (quote) surface_name, quote FROM cmap.mention "
-            "WHERE entity_id = %s ORDER BY quote, id",
-            (entity_id,),
+    with _describe_conn(conn) as rconn:
+        rows = rconn.execute(
+            "SELECT id::text, entity_type, mention_count, canonical_name, description "
+            "FROM cmap.entity "
+            "WHERE mention_count >= %s "
+            "AND (described_at_count IS NULL OR mention_count >= described_at_count * 2) "
+            "ORDER BY id",
+            (DESCRIBE_MIN_MENTIONS,),
         ).fetchall()
-        names = sorted({str(row[0]) for row in mentions})
-        quotes = "\n".join(f"- {row[1]}" for row in mentions[:DESCRIBE_MAX_QUOTES])
-        prompt = (
-            template.replace("{{entity_type}}", str(entity_type))
-            .replace("{{names_json}}", json.dumps(names, ensure_ascii=False))
-            .replace("{{quotes}}", quotes)
-        )
-        try:
-            result = frontier.ask(prompt)
-        except FrontierCapReached:
-            raise
-        except ResolveError as exc:
-            # A description is an enhancement over the mention quote; a call
-            # the provider keeps failing leaves this entity for the next run
-            # (the pass is already resumable, see the docstring).
-            logger.warning("describe skipped for entity %s: %s", entity_id, exc)
-            continue
-        name = str(result.get("canonical_name") or "").strip()
-        description, description_en, description_zh = describe_fields(result)
-        canonical_description = description_en or description
-        row = conn.execute(
-            "UPDATE cmap.entity SET canonical_name = COALESCE(NULLIF(%s, ''), canonical_name), "
-            "description = COALESCE(NULLIF(%s, ''), description), described_at_count = %s "
-            "WHERE id = %s RETURNING canonical_name, description",
-            (name, canonical_description, mention_count, entity_id),
-        ).fetchone()
-        # The embedding follows the rewritten text, one entity per call so a
-        # cap-hit interruption cannot leave a described entity stale (step-6
-        # drift note on #240).
-        vector = embed_texts(
-            [f"{str(row[0])} — {str(row[1] or '')}"],
-            frontier.settings,
-            frontier.usage,
-        )[0]
-        conn.execute(
-            "UPDATE cmap.entity SET embedding = %s::vector WHERE id = %s",
-            (vector_literal(vector), entity_id),
-        )
-        conn.commit()
-        upsert_translation(
-            "entity", entity_id, "description", "en", canonical_description
-        )
-        if description_zh:
-            upsert_translation(
-                "entity", entity_id, "description", "zh-CN", description_zh
+    if not rows:
+        return 0
+    template = _describe_template()
+    written = 0
+    offset = 0
+    while offset < len(rows):
+        chunk_len = _commit_chunk_size(frontier)
+        if chunk_len <= 0:
+            raise frontier.cap_reached_error()
+        chunk = rows[offset : offset + chunk_len]
+        offset += len(chunk)
+        chunk_ids = [str(r[0]) for r in chunk]
+        with _describe_conn(conn) as qconn:
+            quote_rows = qconn.execute(
+                "SELECT c.cid::text, q.surface_name, q.quote "
+                "FROM unnest(%s::uuid[]) AS c(cid) "
+                "CROSS JOIN LATERAL ("
+                "  SELECT DISTINCT ON (quote) surface_name, quote "
+                "  FROM cmap.mention WHERE entity_id = c.cid ORDER BY quote, id"
+                ") q",
+                (chunk_ids,),
+            ).fetchall()
+        by_eid: dict[str, list[tuple[str, str]]] = {cid: [] for cid in chunk_ids}
+        for cid, sname, quote in quote_rows:
+            by_eid[str(cid)].append((str(sname), str(quote)))
+
+        prompts: list[tuple[str, str, int, str, str | None, str]] = []
+        for eid, etype, mcount, old_name, old_desc in chunk:
+            eid_s = str(eid)
+            mentions = by_eid.get(eid_s, [])
+            names = sorted({s for s, _ in mentions})
+            quotes = "\n".join(f"- {q}" for _, q in mentions[:DESCRIBE_MAX_QUOTES])
+            prompt = (
+                template.replace("{{entity_type}}", str(etype))
+                .replace("{{names_json}}", json.dumps(names, ensure_ascii=False))
+                .replace("{{quotes}}", quotes)
             )
-        elif detect_language(description) == "zh":
-            upsert_translation("entity", entity_id, "description", "zh-CN", description)
-        written += 1
+            prompts.append(
+                (eid_s, str(etype), int(mcount), str(old_name), old_desc, prompt)
+            )
+
+        results: list[tuple[str, str, int, str, str | None, dict[str, Any]]] = []
+        cap_exc: FrontierCapReached | None = None
+        if len(prompts) == 1:
+            eid_s, etype, mcount, old_name, old_desc, prompt = prompts[0]
+            try:
+                results.append(
+                    (eid_s, etype, mcount, old_name, old_desc, frontier.ask(prompt))
+                )
+            except FrontierCapReached as exc:
+                cap_exc = exc
+            except ResolveError as exc:
+                logger.warning("describe skipped for entity %s: %s", eid_s, exc)
+        else:
+            max_w = min(frontier.settings.brain_resolve_judge_workers, len(prompts))
+            with ThreadPoolExecutor(max_workers=max_w) as pool:
+                futures = [
+                    (
+                        item,
+                        pool.submit(
+                            contextvars.copy_context().run, frontier.ask, item[5]
+                        ),
+                    )
+                    for item in prompts
+                ]
+                for (eid_s, etype, mcount, old_name, old_desc, _prompt), fut in futures:
+                    try:
+                        res = fut.result()
+                    except FrontierCapReached as exc:
+                        if cap_exc is None:
+                            cap_exc = exc
+                    except ResolveError as exc:
+                        logger.warning(
+                            "describe skipped for entity %s: %s", eid_s, exc
+                        )
+                    else:
+                        results.append((eid_s, etype, mcount, old_name, old_desc, res))
+
+        if results:
+            prepared: list[
+                tuple[str, str, int, str, str, str, str, str]
+            ] = []
+            embed_inputs: list[str] = []
+            for eid_s, etype, mcount, old_name, old_desc, res in results:
+                name = str(res.get("canonical_name") or "").strip()
+                desc, desc_en, desc_zh = describe_fields(res)
+                canon_desc = desc_en or desc
+                final_name = name or old_name
+                final_desc = canon_desc or (old_desc or "")
+                prepared.append(
+                    (eid_s, etype, mcount, name, canon_desc, desc, desc_zh, final_name)
+                )
+                embed_inputs.append(f"{final_name} — {final_desc}")
+
+            vectors = embed_texts(
+                embed_inputs,
+                frontier.settings,
+                frontier.usage,
+                max_workers=frontier.settings.brain_resolve_embed_workers,
+            )
+            eids_u = [p[0] for p in prepared]
+            names_u = [p[3] for p in prepared]
+            descs_u = [p[4] for p in prepared]
+            counts_u = [p[2] for p in prepared]
+            vecs_u = [vector_literal(v) for v in vectors]
+
+            with _describe_conn(conn, lock=True) as wconn:
+                updated_rows = wconn.execute(
+                    "UPDATE cmap.entity AS e SET "
+                    "canonical_name = COALESCE(NULLIF(v.name, ''), e.canonical_name), "
+                    "description = COALESCE(NULLIF(v.descr, ''), e.description), "
+                    "described_at_count = v.mcount, "
+                    "embedding = v.vec "
+                    "FROM unnest(%s::uuid[], %s::text[], %s::text[], %s::int[], %s::vector[]) "
+                    "AS v(id, name, descr, mcount, vec) "
+                    "WHERE e.id = v.id "
+                    "RETURNING e.id::text, e.entity_type, e.updated_at, e.described_at_count",
+                    (eids_u, names_u, descs_u, counts_u, vecs_u),
+                ).fetchall()
+                wconn.commit()
+
+            if vec_cache is not None and updated_rows:
+                vec_by_id = dict(zip(eids_u, vectors, strict=True))
+                cache_entries = []
+                for uid, utype, uat, ucount in updated_rows:
+                    raw_v = vec_by_id.get(str(uid))
+                    if raw_v is not None:
+                        arr = np.asarray(raw_v, dtype=np.float32)
+                        norm = float(np.linalg.norm(arr))
+                        if norm:
+                            cache_entries.append(
+                                (str(uid), str(utype), (uat, ucount), arr / norm)
+                            )
+                if cache_entries:
+                    vec_cache.add_vectors(cache_entries)
+
+            for eid_s, _et, _mc, _nm, canon_desc, desc, desc_zh, _fn in prepared:
+                upsert_translation(
+                    "entity", eid_s, "description", "en", canon_desc
+                )
+                if desc_zh:
+                    upsert_translation(
+                        "entity", eid_s, "description", "zh-CN", desc_zh
+                    )
+                elif detect_language(desc) == "zh":
+                    upsert_translation(
+                        "entity", eid_s, "description", "zh-CN", desc
+                    )
+            written += len(prepared)
+        if cap_exc is not None:
+            raise cap_exc
     return written
+
+
+def _blocker_for(
+    corrections: Corrections, name_key: str, index: ResolveIndex
+) -> Any:
+    """Zero-DB blocking predicate backed by ``ResolveIndex``."""
+    if not corrections.has_blocking_pair(name_key):
+        return lambda _eid: False
+    cache: dict[str, bool] = {}
+
+    def blocked(entity_id: str) -> bool:
+        if entity_id not in cache:
+            meta = index.entity_meta.get(entity_id)
+            canonical = entity_key(meta[1], meta[0]) if meta else None
+            keys = index.entity_keys.get(entity_id, set())
+            cache[entity_id] = corrections.blocks_join(name_key, canonical, keys)
+        return cache[entity_id]
+
+    return blocked
+
+
+def _entity_by_key_in_index(index: ResolveIndex, key: str) -> str | None:
+    norm, etype = key.rsplit("|", 1)
+    eid = index.by_alias(etype, norm)
+    if eid is not None:
+        return eid
+    for candidate_id, (meta_type, cname, _) in index.entity_meta.items():
+        if meta_type == etype and entity_key(cname, etype) == key:
+            return candidate_id
+    return None
+
+
+def _try_deterministic_match(
+    mention: Mention,
+    index: ResolveIndex,
+    corrections: Corrections,
+    exact_map: dict[tuple[str, str], str],
+) -> tuple[str, str] | None:
+    """Rules 0–3 (except multi-candidate Person name_part) using in-memory index."""
+    name_key = mention_key(mention.normalized_name, mention.entity_type)
+    partner = corrections.merge_partner(name_key)
+    if partner is not None:
+        forced = _entity_by_key_in_index(index, partner)
+        if forced is not None:
+            return "correction", forced
+    blocked = _blocker_for(corrections, name_key, index)
+    eid = index.by_alias(mention.entity_type, mention.normalized_name)
+    if eid is not None and not blocked(eid):
+        return "alias", eid
+    eid = exact_map.get((mention.entity_type, mention.normalized_name))
+    if eid is not None and not blocked(eid):
+        return "exact", eid
+    for cand_id in index.by_compact_candidates(
+        mention.entity_type, mention.normalized_name
+    ):
+        if not blocked(cand_id):
+            return "compact", cand_id
+    if mention.entity_type == "Person" and (
+        len(mention.normalized_name.split()) == 1 or is_initials(mention.surface_name)
+    ):
+        cands = [
+            eid
+            for eid, cname in index.person_entities
+            if name_part_matches(mention.surface_name, mention.normalized_name, cname)
+            and not blocked(eid)
+        ]
+        if len(cands) == 1:
+            return "name_part", cands[0]
+    return None
+
+
+def _conflicts_with_wave(
+    mention: Mention,
+    m_vec: np.ndarray | None,
+    wave: list[tuple[Mention, np.ndarray | None]],
+) -> bool:
+    cm = compact_name(mention.normalized_name)
+    m_person_part = mention.entity_type == "Person" and (
+        len(mention.normalized_name.split()) == 1 or is_initials(mention.surface_name)
+    )
+    for peer, p_vec in wave:
+        if len(cm) >= LEXICAL_MIN_COMPACT and cm == compact_name(peer.normalized_name):
+            return True
+        if names_related(mention.normalized_name, peer.normalized_name):
+            return True
+        if mention.entity_type == "Person":
+            if m_person_part and name_part_matches(
+                mention.surface_name, mention.normalized_name, peer.surface_name
+            ):
+                return True
+            p_person_part = (
+                len(peer.normalized_name.split()) == 1
+                or is_initials(peer.surface_name)
+            )
+            if p_person_part and name_part_matches(
+                peer.surface_name, peer.normalized_name, mention.surface_name
+            ):
+                return True
+        if m_vec is not None and p_vec is not None and float(m_vec @ p_vec) >= JUDGE_COSINE:
+            return True
+    return False
+
+
+def _commit_wave(
+    assignments: list[tuple[Mention, str, str]],
+    new_items: list[tuple[Mention, list[Mention]]],
+    decision_rows: list[tuple[str, str, bool, str]],
+    mention_vecs: dict[str, np.ndarray],
+    index: ResolveIndex,
+    vec_cache: EntityVectorCache,
+    corrections: Corrections,
+    touched: set[str],
+    stats: dict[str, int],
+) -> None:
+    """Persist one resolved batch/wave under a short ``ENTITY_WRITE_LOCK``."""
+    if not assignments and not new_items and not decision_rows:
+        return
+
+    with get_pool().connection() as conn:
+        try_entity_write_lock(conn, wait_seconds=float("inf"))
+        try:
+            # Verify any pre-resolved entity targets still exist (drop_orphaned safety).
+            target_ids = sorted({eid for _, _, eid in assignments})
+            if target_ids:
+                existing = {
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT id::text FROM cmap.entity WHERE id = ANY(%s::uuid[])",
+                        (target_ids,),
+                    ).fetchall()
+                }
+            else:
+                existing = set()
+
+            kept_assignments: list[tuple[Mention, str, str]] = []
+            for m, rule, eid in assignments:
+                if eid in existing:
+                    kept_assignments.append((m, rule, eid))
+            if len(kept_assignments) != len(assignments):
+                # Re-group demoted items cleanly by (entity_type, normalized_name).
+                by_key: dict[tuple[str, str], tuple[Mention, list[Mention]]] = {}
+                for m, _rule, eid in assignments:
+                    if eid in existing:
+                        continue
+                    key = (m.entity_type, m.normalized_name)
+                    if key not in by_key:
+                        by_key[key] = (m, [])
+                    else:
+                        by_key[key][1].append(m)
+                new_items = list(new_items) + list(by_key.values())
+
+            # Re-check cmap.entity_alias for new_items in case another writer added one.
+            remaining_new: list[tuple[Mention, list[Mention]]] = []
+            if new_items:
+                check_pairs = list(
+                    {(m.entity_type, m.normalized_name) for m, _ in new_items}
+                )
+                alias_hits = dict(
+                    (
+                        (str(r[0]), str(r[1])),
+                        str(r[2]),
+                    )
+                    for r in conn.execute(
+                        "SELECT a.entity_type, a.normalized_name, a.entity_id::text "
+                        "FROM unnest(%s::text[], %s::text[]) AS q(entity_type, normalized_name) "
+                        "JOIN cmap.entity_alias a "
+                        "ON a.entity_type = q.entity_type AND a.normalized_name = q.normalized_name",
+                        (
+                            [p[0] for p in check_pairs],
+                            [p[1] for p in check_pairs],
+                        ),
+                    ).fetchall()
+                )
+                for leader, followers in new_items:
+                    hit = alias_hits.get((leader.entity_type, leader.normalized_name))
+                    if hit is not None:
+                        name_key = mention_key(
+                            leader.normalized_name, leader.entity_type
+                        )
+                        blocked = _blocker_for(corrections, name_key, index)
+                        if not blocked(hit):
+                            kept_assignments.append((leader, "alias", hit))
+                            for f in followers:
+                                kept_assignments.append((f, "alias", hit))
+                            continue
+                    remaining_new.append((leader, followers))
+
+            if decision_rows:
+                conn.execute(
+                    "INSERT INTO cmap.resolve_decision "
+                    "(mention_id, candidate_entity_id, decided_same, reason) "
+                    "SELECT v.mid, v.cid, v.same, v.reason "
+                    "FROM unnest(%s::uuid[], %s::uuid[], %s::boolean[], %s::text[]) "
+                    "AS v(mid, cid, same, reason) "
+                    "ON CONFLICT (mention_id, candidate_entity_id) DO NOTHING",
+                    (
+                        [d[0] for d in decision_rows],
+                        [d[1] for d in decision_rows],
+                        [d[2] for d in decision_rows],
+                        [d[3] for d in decision_rows],
+                    ),
+                )
+
+            created_meta: list[tuple[Mention, list[Mention], str, str, str, Any, Any]] = []
+            if remaining_new:
+                ords = list(range(len(remaining_new)))
+                etypes = [m.entity_type for m, _ in remaining_new]
+                cnames = [
+                    (
+                        m.surface_name.strip()
+                        if m.entity_type == "Person"
+                        else title_case(m.surface_name.strip())
+                    )
+                    for m, _ in remaining_new
+                ]
+                descs = [m.description or m.quote for m, _ in remaining_new]
+                mids = [m.id for m, _ in remaining_new]
+                inserted = conn.execute(
+                    "INSERT INTO cmap.entity (entity_type, canonical_name, description, embedding) "
+                    "SELECT q.entity_type, q.canonical_name, q.description, m.embedding "
+                    "FROM unnest(%s::int[], %s::text[], %s::text[], %s::text[], %s::uuid[]) "
+                    "AS q(ord, entity_type, canonical_name, description, mention_id) "
+                    "LEFT JOIN cmap.mention m ON m.id = q.mention_id "
+                    "ORDER BY q.ord "
+                    "RETURNING id::text, updated_at, described_at_count",
+                    (ords, etypes, cnames, descs, mids),
+                ).fetchall()
+                for (leader, followers), cname, desc, (new_id, uat, dcount) in zip(
+                    remaining_new, cnames, descs, inserted, strict=True
+                ):
+                    new_id_s = str(new_id)
+                    kept_assignments.append((leader, "new", new_id_s))
+                    for f in followers:
+                        kept_assignments.append((f, "alias", new_id_s))
+                    created_meta.append(
+                        (leader, followers, new_id_s, cname, desc, uat, dcount)
+                    )
+
+            if kept_assignments:
+                conn.execute(
+                    "UPDATE cmap.mention AS m SET entity_id = v.entity_id "
+                    "FROM unnest(%s::uuid[], %s::uuid[]) AS v(id, entity_id) "
+                    "WHERE m.id = v.id AND m.entity_id IS NULL",
+                    (
+                        [m.id for m, _, _ in kept_assignments],
+                        [eid for _, _, eid in kept_assignments],
+                    ),
+                )
+                alias_dedup: dict[tuple[str, str], str] = {}
+                for m, _, eid in kept_assignments:
+                    if m.normalized_name:
+                        alias_dedup.setdefault(
+                            (m.entity_type, m.normalized_name), eid
+                        )
+                if alias_dedup:
+                    a_eids: list[str] = []
+                    a_types: list[str] = []
+                    a_norms: list[str] = []
+                    a_langs: list[str] = []
+                    for (etype, norm), eid in alias_dedup.items():
+                        lang = "zh-CN" if detect_language(norm) == "zh" else "en"
+                        a_eids.append(eid)
+                        a_types.append(etype)
+                        a_norms.append(norm)
+                        a_langs.append(lang)
+                    conn.execute(
+                        "INSERT INTO cmap.entity_alias "
+                        "(entity_id, entity_type, normalized_name, lang, source) "
+                        "SELECT v.entity_id, v.entity_type, v.normalized_name, v.lang, 'resolve' "
+                        "FROM unnest(%s::uuid[], %s::text[], %s::text[], %s::text[]) "
+                        "AS v(entity_id, entity_type, normalized_name, lang) "
+                        "ON CONFLICT (entity_type, normalized_name) DO NOTHING",
+                        (a_eids, a_types, a_norms, a_langs),
+                    )
+            conn.commit()
+        finally:
+            release_entity_write_lock(conn)
+
+    # Update in-memory caches and stats only after commit succeeded.
+    vec_entries: list[tuple[str, str, Any, np.ndarray]] = []
+    for leader, _followers, new_id_s, cname, desc, uat, dcount in created_meta:
+        index.add_entity(new_id_s, leader.entity_type, cname, desc)
+        mvec = mention_vecs.get(leader.id)
+        if mvec is not None:
+            vec_entries.append((new_id_s, leader.entity_type, (uat, dcount), mvec))
+    if vec_entries:
+        vec_cache.add_vectors(vec_entries)
+
+    for m, rule, eid in kept_assignments:
+        touched.add(eid)
+        stats[rule] = stats.get(rule, 0) + 1
+        index.add_alias(eid, m.entity_type, m.normalized_name)
+
+
+def _score_wave_candidates(
+    mentions: list[Mention],
+    cand_lists: list[list[str]],
+    frontier: _Frontier,
+    index: ResolveIndex,
+) -> list[list[Candidate]]:
+    """Compute name-only cosine scores for every mention's candidate IDs in one batch."""
+    all_names: list[str] = []
+    for m, cids in zip(mentions, cand_lists, strict=True):
+        if not cids:
+            continue
+        all_names.append(m.surface_name.strip())
+        for cid in cids:
+            meta = index.entity_meta.get(cid)
+            if meta is not None:
+                all_names.append(meta[1])
+    if not all_names:
+        return [[] for _ in mentions]
+
+    frontier.name_vectors_for(all_names)
+    with frontier._lock:
+        vec_map = {
+            n: np.asarray(frontier.name_vectors[n], dtype=np.float32)
+            for n in dict.fromkeys(all_names)
+        }
+    norm_map: dict[str, np.ndarray] = {}
+    for n, v in vec_map.items():
+        norm = float(np.linalg.norm(v))
+        norm_map[n] = (v / norm) if norm else v
+
+    out: list[list[Candidate]] = []
+    for m, cids in zip(mentions, cand_lists, strict=True):
+        if not cids:
+            out.append([])
+            continue
+        mv = norm_map[m.surface_name.strip()]
+        m_zero = not float(np.linalg.norm(mv))
+        scored: list[Candidate] = []
+        for cid in cids:
+            meta = index.entity_meta.get(cid)
+            if meta is None:
+                continue
+            _, cname, desc = meta
+            cv = norm_map[cname]
+            cos = 0.0 if (m_zero or not float(np.linalg.norm(cv))) else float(mv @ cv)
+            scored.append(Candidate(id=cid, canonical_name=cname, description=desc, cosine=cos))
+        scored.sort(key=lambda item: -item.cosine)
+        out.append(scored)
+    return out
+
+
+def _resolve_batch(
+    cfg: Settings,
+    frontier: _Frontier,
+    stats: dict[str, int],
+    corrections: Corrections,
+    limit: int,
+) -> int:
+    """Resolve up to ``limit`` mentions using in-memory indexing and parallel waves."""
+    with get_pool().connection() as conn:
+        mentions = _load_unresolved(conn, limit=limit)
+        loaded = len(mentions)
+        if not mentions:
+            return 0
+        index = ResolveIndex.load(conn)
+        vec_cache = get_entity_vector_cache(cfg)
+        vec_cache.sync(conn, index.entity_updated_at)
+
+        # Phase 2: deterministic fast-path (Rule 0 correction, Rule 1 alias, batched Rule 2 exact).
+        phase2_pairs = list(
+            {(m.entity_type, m.normalized_name) for m in mentions if m.normalized_name}
+        )
+        exact_map: dict[tuple[str, str], str] = {}
+        if phase2_pairs:
+            rows = conn.execute(
+                "SELECT DISTINCT ON (q.entity_type, q.normalized_name) "
+                "q.entity_type, q.normalized_name, m.entity_id::text "
+                "FROM unnest(%s::text[], %s::text[]) AS q(entity_type, normalized_name) "
+                "JOIN cmap.mention m "
+                "ON m.entity_type = q.entity_type "
+                "AND m.normalized_name = q.normalized_name "
+                "AND m.entity_id IS NOT NULL",
+                ([p[0] for p in phase2_pairs], [p[1] for p in phase2_pairs]),
+            ).fetchall()
+            exact_map = {(str(r[0]), str(r[1])): str(r[2]) for r in rows}
+
+    touched: set[str] = set()
+    try:
+        deterministic: list[tuple[Mention, str, str]] = []
+        remaining: list[Mention] = []
+        for m in mentions:
+            hit = _try_deterministic_match(m, index, corrections, exact_map)
+            if hit is not None:
+                rule, eid = hit
+                deterministic.append((m, rule, eid))
+            else:
+                remaining.append(m)
+
+        # Commit deterministic matches in bounded chunks under short lock holds.
+        for start in range(0, len(deterministic), 1000):
+            _commit_wave(
+                deterministic[start : start + 1000],
+                [],
+                [],
+                {},
+                index,
+                vec_cache,
+                corrections,
+                touched,
+                stats,
+            )
+
+        if not remaining:
+            return loaded
+
+        # Phase 3: intra-batch deduplication by (entity_type, normalized_name).
+        work_items: list[tuple[Mention, list[Mention]]] = []
+        grouped: dict[tuple[str, str], int] = {}
+        for m in remaining:
+            name_key = mention_key(m.normalized_name, m.entity_type)
+            can_group = (
+                bool(m.normalized_name)
+                and not corrections.has_blocking_pair(name_key)
+                and corrections.merge_partner(name_key) is None
+            )
+            gkey = (m.entity_type, m.normalized_name)
+            if can_group and gkey in grouped:
+                work_items[grouped[gkey]][1].append(m)
+            else:
+                idx = len(work_items)
+                work_items.append((m, []))
+                if can_group:
+                    grouped[gkey] = idx
+
+        # Phase 4: conflict-free parallel waves per entity_type.
+        items_by_type: dict[str, list[tuple[Mention, list[Mention]]]] = {}
+        type_order: list[str] = []
+        for item in work_items:
+            et = item[0].entity_type
+            if et not in items_by_type:
+                items_by_type[et] = []
+                type_order.append(et)
+            items_by_type[et].append(item)
+
+        for etype in type_order:
+            type_items = items_by_type[etype]
+            emb_ids = [m.id for m, _ in type_items if m.has_embedding]
+            mention_vecs: dict[str, np.ndarray] = {}
+            if emb_ids:
+                with get_pool().connection() as conn:
+                    mention_vecs = fetch_mention_vectors(conn, emb_ids)
+
+            max_wave = (
+                1
+                if index.entity_count(etype) < SHORTLIST_K * 2
+                else cfg.brain_resolve_wave_size
+            )
+            pending = list(type_items)
+            while pending:
+                wave: list[tuple[Mention, list[Mention]]] = []
+                wave_vecs: list[tuple[Mention, np.ndarray | None]] = []
+                next_pending: list[tuple[Mention, list[Mention]]] = []
+                for leader, followers in pending:
+                    mvec = mention_vecs.get(leader.id)
+                    if len(wave) < max_wave and not _conflicts_with_wave(
+                        leader, mvec, wave_vecs
+                    ):
+                        wave.append((leader, followers))
+                        wave_vecs.append((leader, mvec))
+                    else:
+                        next_pending.append((leader, followers))
+                pending = next_pending
+
+                # Step 1: re-check index against entities created in earlier waves.
+                wave_assignments: list[tuple[Mention, str, str]] = []
+                wave_new: list[tuple[Mention, list[Mention]]] = []
+                wave_decisions: list[tuple[str, str, bool, str]] = []
+                unresolved_wave: list[tuple[Mention, list[Mention]]] = []
+                for leader, followers in wave:
+                    hit = _try_deterministic_match(leader, index, corrections, {})
+                    if hit is not None:
+                        rule, eid = hit
+                        wave_assignments.append((leader, rule, eid))
+                        for f in followers:
+                            wave_assignments.append((f, "alias", eid))
+                    else:
+                        unresolved_wave.append((leader, followers))
+
+                if unresolved_wave:
+                    # Step 2: shortlist + lexical + multi-candidate Person name_part.
+                    name_part_items: list[tuple[Mention, list[Mention], list[str]]] = []
+                    regular_items: list[tuple[Mention, list[Mention]]] = []
+                    for leader, followers in unresolved_wave:
+                        name_key = mention_key(leader.normalized_name, leader.entity_type)
+                        blocked = _blocker_for(corrections, name_key, index)
+                        np_cands: list[str] = []
+                        if leader.entity_type == "Person" and (
+                            len(leader.normalized_name.split()) == 1
+                            or is_initials(leader.surface_name)
+                        ):
+                            np_cands = [
+                                eid
+                                for eid, cname in index.person_entities
+                                if name_part_matches(
+                                    leader.surface_name, leader.normalized_name, cname
+                                )
+                                and not blocked(eid)
+                            ]
+                        if len(np_cands) > 1:
+                            name_part_items.append((leader, followers, np_cands))
+                        else:
+                            regular_items.append((leader, followers))
+
+                    # Vector shortlist for regular items with stored embeddings.
+                    vec_positions: list[int] = []
+                    vec_rows: list[np.ndarray] = []
+                    for pos, (leader, _) in enumerate(regular_items):
+                        mv = mention_vecs.get(leader.id)
+                        if mv is not None:
+                            vec_positions.append(pos)
+                            vec_rows.append(mv)
+                    shortlists_by_pos: dict[int, list[str]] = {}
+                    if vec_rows:
+                        batch_shortlists = vec_cache.shortlist_batch(
+                            etype, np.stack(vec_rows, axis=0), SHORTLIST_K
+                        )
+                        for pos, cids in zip(
+                            vec_positions, batch_shortlists, strict=True
+                        ):
+                            shortlists_by_pos[pos] = cids
+
+                    # Score name_part_items and regular_items via batched name_vectors_for.
+                    score_mentions: list[Mention] = []
+                    score_cand_lists: list[list[str]] = []
+                    regular_meta: list[tuple[list[str], list[str], Any]] = []
+
+                    for leader, _, np_cands in name_part_items:
+                        score_mentions.append(leader)
+                        score_cand_lists.append(np_cands)
+
+                    for pos, (leader, _) in enumerate(regular_items):
+                        name_key = mention_key(leader.normalized_name, leader.entity_type)
+                        blocked = _blocker_for(corrections, name_key, index)
+                        raw_short = [
+                            cid
+                            for cid in shortlists_by_pos.get(pos, [])
+                            if not blocked(cid)
+                        ]
+                        raw_lex = [
+                            cid
+                            for cid in index.lexical_candidates(
+                                leader.entity_type,
+                                leader.normalized_name,
+                                names_related,
+                            )
+                            if not blocked(cid)
+                        ]
+                        regular_meta.append((raw_short, raw_lex, blocked))
+                        union_cids = list(dict.fromkeys([*raw_short, *raw_lex]))
+                        score_mentions.append(leader)
+                        score_cand_lists.append(union_cids)
+
+                    scored_all = _score_wave_candidates(
+                        score_mentions, score_cand_lists, frontier, index
+                    )
+
+                    needs_judge: list[
+                        tuple[Mention, list[Mention], list[Candidate]]
+                    ] = []
+                    # Unpack name_part_items first.
+                    for (leader, followers, _), cands in zip(
+                        name_part_items, scored_all[: len(name_part_items)], strict=True
+                    ):
+                        surface = leader.surface_name.strip()
+                        if cands and not (surface and surface not in leader.quote):
+                            needs_judge.append((leader, followers, cands))
+                        else:
+                            wave_new.append((leader, followers))
+
+                    # Unpack regular_items.
+                    reg_scored = scored_all[len(name_part_items) :]
+                    for (leader, followers), (raw_short, raw_lex, _), all_scored in zip(
+                        regular_items, regular_meta, reg_scored, strict=True
+                    ):
+                        by_id = {c.id: c for c in all_scored}
+                        nearest = sorted(
+                            [by_id[cid] for cid in raw_short if cid in by_id],
+                            key=lambda item: -item.cosine,
+                        )[:EMBED_TOP_K]
+                        if (
+                            nearest
+                            and nearest[0].cosine >= ASSIGN_COSINE
+                            and leader.entity_type not in JUDGE_ONLY_TYPES
+                            and names_overlap(
+                                leader.normalized_name, nearest[0].canonical_name
+                            )
+                        ):
+                            eid = nearest[0].id
+                            wave_assignments.append((leader, "embedding", eid))
+                            for f in followers:
+                                wave_assignments.append((f, "alias", eid))
+                            continue
+
+                        band = sorted(
+                            [by_id[cid] for cid in raw_lex if cid in by_id],
+                            key=lambda item: -item.cosine,
+                        )
+                        band_ids = {item.id for item in band}
+                        band += [
+                            item
+                            for item in nearest
+                            if item.cosine >= JUDGE_COSINE and item.id not in band_ids
+                        ]
+                        band = band[:JUDGE_MAX_CANDIDATES]
+                        surface = leader.surface_name.strip()
+                        if band and not (surface and surface not in leader.quote):
+                            needs_judge.append((leader, followers, band))
+                        else:
+                            wave_new.append((leader, followers))
+
+                    # Step 4: batch-fetch past decisions & candidate quotes, then parallel judge.
+                    cap_exc: FrontierCapReached | None = None
+                    if needs_judge:
+                        judge_mids = [m.id for m, _, _ in needs_judge]
+                        cand_ids_needed = sorted(
+                            {c.id for _, _, cands in needs_judge for c in cands}
+                        )
+                        with get_pool().connection() as jconn:
+                            past_rows = jconn.execute(
+                                "SELECT mention_id::text, candidate_entity_id::text, decided_same "
+                                "FROM cmap.resolve_decision WHERE mention_id = ANY(%s::uuid[])",
+                                (judge_mids,),
+                            ).fetchall()
+                            quote_rows = (
+                                jconn.execute(
+                                    "SELECT c.cid::text, q.quote "
+                                    "FROM unnest(%s::uuid[]) AS c(cid) "
+                                    "CROSS JOIN LATERAL ("
+                                    "  SELECT quote FROM cmap.mention "
+                                    "  WHERE entity_id = c.cid ORDER BY id LIMIT %s"
+                                    ") q",
+                                    (cand_ids_needed, CANDIDATE_SAMPLE_QUOTES),
+                                ).fetchall()
+                                if cand_ids_needed
+                                else []
+                            )
+                        past_by_mid: dict[str, dict[str, bool]] = {
+                            mid: {} for mid in judge_mids
+                        }
+                        for mid, cid, same in past_rows:
+                            past_by_mid[str(mid)][str(cid)] = bool(same)
+                        quotes_by_cid: dict[str, list[str]] = {
+                            cid: [] for cid in cand_ids_needed
+                        }
+                        for cid, qtext in quote_rows:
+                            quotes_by_cid[str(cid)].append(str(qtext))
+
+                        to_judge: list[
+                            tuple[Mention, list[Mention], list[Candidate], str]
+                        ] = []
+                        for leader, followers, band in needs_judge:
+                            past = past_by_mid.get(leader.id, {})
+                            prior_hit = next(
+                                (c.id for c in band if past.get(c.id)), None
+                            )
+                            if prior_hit is not None:
+                                wave_assignments.append((leader, "judge", prior_hit))
+                                for f in followers:
+                                    wave_assignments.append((f, "alias", prior_hit))
+                                continue
+                            fresh = [
+                                c for c in band if c.id not in past
+                            ][:JUDGE_MAX_CANDIDATES]
+                            if not fresh:
+                                wave_new.append((leader, followers))
+                                continue
+                            prompt = build_judge_prompt(
+                                None,
+                                leader,
+                                fresh,
+                                sample_quotes=quotes_by_cid,
+                            )
+                            to_judge.append((leader, followers, fresh, prompt))
+
+                        if to_judge:
+                            left = frontier.calls_left()
+                            if left <= 0:
+                                cap_exc = frontier.cap_reached_error()
+                                to_judge = []
+                            elif len(to_judge) > left:
+                                cap_exc = frontier.cap_reached_error()
+                                to_judge = to_judge[:left]
+
+                        if to_judge:
+                            verdicts: list[
+                                tuple[
+                                    Mention,
+                                    list[Mention],
+                                    list[Candidate],
+                                    dict[str, Any],
+                                ]
+                            ] = []
+                            if len(to_judge) == 1:
+                                leader, followers, fresh, prompt = to_judge[0]
+                                try:
+                                    verdicts.append(
+                                        (
+                                            leader,
+                                            followers,
+                                            fresh,
+                                            frontier.ask(prompt),
+                                        )
+                                    )
+                                except FrontierCapReached as exc:
+                                    cap_exc = exc
+                            else:
+                                max_jw = min(
+                                    cfg.brain_resolve_judge_workers, len(to_judge)
+                                )
+                                with ThreadPoolExecutor(max_workers=max_jw) as pool:
+                                    futs = [
+                                        (
+                                            item,
+                                            pool.submit(
+                                                contextvars.copy_context().run,
+                                                frontier.ask,
+                                                item[3],
+                                            ),
+                                        )
+                                        for item in to_judge
+                                    ]
+                                    for (leader, followers, fresh, _p), fut in futs:
+                                        try:
+                                            verdicts.append(
+                                                (leader, followers, fresh, fut.result())
+                                            )
+                                        except FrontierCapReached as exc:
+                                            if cap_exc is None:
+                                                cap_exc = exc
+
+                            for leader, followers, fresh, verdict in verdicts:
+                                same_as = verdict.get("same_as")
+                                reason = str(verdict.get("reason") or "")
+                                try:
+                                    confidence = float(verdict.get("confidence") or 0)
+                                except (TypeError, ValueError):
+                                    confidence = 0.0
+                                chosen: str | None = None
+                                for candidate in fresh:
+                                    same = (
+                                        candidate.id == same_as
+                                        and confidence >= JUDGE_MIN_CONFIDENCE
+                                    )
+                                    if same:
+                                        chosen = candidate.id
+                                    wave_decisions.append(
+                                        (leader.id, candidate.id, same, reason)
+                                    )
+                                with frontier._lock:
+                                    frontier.usage["judge_calls"] = (
+                                        frontier.usage.get("judge_calls", 0) + 1
+                                    )
+                                if chosen is not None:
+                                    wave_assignments.append((leader, "judge", chosen))
+                                    for f in followers:
+                                        wave_assignments.append((f, "alias", chosen))
+                                else:
+                                    wave_new.append((leader, followers))
+
+                _commit_wave(
+                    wave_assignments,
+                    wave_new,
+                    wave_decisions,
+                    mention_vecs,
+                    index,
+                    vec_cache,
+                    corrections,
+                    touched,
+                    stats,
+                )
+                if cap_exc is not None:
+                    raise cap_exc
+    finally:
+        if touched:
+            with get_pool().connection() as conn:
+                try_entity_write_lock(conn, wait_seconds=float("inf"))
+                try:
+                    _refresh_counts(conn, touched)
+                    conn.commit()
+                finally:
+                    release_entity_write_lock(conn)
+    return loaded
 
 
 def _resolve_loop(
@@ -985,15 +2004,17 @@ def run_resolve(settings: Settings | None = None) -> dict[str, int]:
     frontier = _Frontier(cfg)
     stats: dict[str, int] = {}
     with get_pool().connection() as conn:
+        corrections = load_corrections(conn)
+    loaded = _resolve_batch(
+        cfg, frontier, stats, corrections, limit=RESOLVE_BATCH_MENTIONS
+    )
+    stats["more_pending"] = int(loaded >= RESOLVE_BATCH_MENTIONS)
+    vec_cache = get_entity_vector_cache(cfg)
+    stats["described"] = _describe(None, frontier, vec_cache=vec_cache)
+    with get_pool().connection() as conn:
         # The write phase never interleaves with drop_orphaned (#604 Step 4).
         try_entity_write_lock(conn, wait_seconds=float("inf"))
         try:
-            corrections = load_corrections(conn)
-            loaded = _resolve_loop(
-                conn, frontier, stats, corrections, limit=RESOLVE_BATCH_MENTIONS
-            )
-            stats["more_pending"] = int(loaded >= RESOLVE_BATCH_MENTIONS)
-            stats["described"] = _describe(conn, frontier)
             # G1: a rename correction wins over the describer's rewrite and over
             # whatever names extraction produced (human corrections always win).
             stats["renamed"] = apply_renames(conn, corrections)
