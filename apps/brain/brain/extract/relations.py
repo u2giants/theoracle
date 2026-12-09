@@ -1705,6 +1705,12 @@ MAX_COALESCED_MESSAGE_JOBS = 400
 # hours and a release restart lost it, so flex bundles stay small and land
 # results minutes after a job starts. The batch path keeps 400.
 FLEX_COALESCED_MESSAGE_JOBS = 15
+# A flex bundle also stops at this many windows. On 2026-12-09 each 16-job
+# bundle carried one 465-970 chunk thread, so the 15 small siblings stayed
+# 'running' for over an hour, nothing was marked read and every release drain
+# timed out (#768). A larger thread runs alone; a sibling that would overflow
+# the bundle goes straight back to the queue.
+FLEX_BUNDLE_MAX_WINDOWS = 48
 # Owner ruling 2026-12-03 7:20 PM EST (#768): email/Teams relations keep the
 # batch discount. OpenAI flex is billed at the batch rate (owner ruling
 # 2026-12-08, #768), so after 30 minutes the batch is cancelled and its
@@ -1879,9 +1885,13 @@ def handle_relations(job: dict[str, Any]) -> None:
             )
         else:
             assert model is not None
-            sibling_jobs = _claim_sibling_message_jobs(
-                _sibling_claim_limit(settings)
+            window_cap = (
+                FLEX_BUNDLE_MAX_WINDOWS if settings.brain_relations_flex else None
             )
+            sibling_limit = _sibling_claim_limit(settings)
+            if window_cap is not None and len(pending) >= window_cap:
+                sibling_limit = 0
+            sibling_jobs = _claim_sibling_message_jobs(sibling_limit)
             unsettled_siblings: dict[str, Any] = {
                 str(sib_jid): sib_jid for sib_jid, _sib_sid in sibling_jobs
             }
@@ -1902,6 +1912,12 @@ def handle_relations(job: dict[str, Any]) -> None:
                     sib_mentions = _load_mentions(sib_sid)
                     sib_done = _load_done(sib_sid, prompt_hash)
                     sib_pending = message_windows(sib_chunks, sib_mentions, sib_done)
+                    if window_cap is not None and (
+                        len(combined_pending) + len(sib_pending) > window_cap
+                    ):
+                        _finish_sibling_job(sib_jid, requeue=True)
+                        unsettled_siblings.pop(str(sib_jid), None)
+                        continue
                     if not sib_done:
                         _clear_relations(sib_sid)
                     sib_claimed = _load_identity_index(sib_sid)

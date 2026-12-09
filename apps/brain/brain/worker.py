@@ -216,7 +216,12 @@ def claim_next_job(
     Pass ``kinds`` to claim only those job kinds (used by the extra reader
     workers, which take per-source work only).
     """
-    priority_kinds = ("read_source",) if kinds == READER_KINDS else PRIORITY_KINDS
+    if kinds == READER_KINDS:
+        priority_kinds: tuple[str, ...] = ("read_source",)
+    elif kinds == CLASSIFY_READER_KINDS:
+        priority_kinds = ("classify_extract",)
+    else:
+        priority_kinds = PRIORITY_KINDS
     priority_order = "(kind = ANY(%s)) DESC, " if prefer_priority else ""
     kind_clause = "AND kind = ANY(%s) " if kinds else ""
     exclude_clause = "AND NOT (kind = ANY(%s)) " if exclude_kinds else ""
@@ -397,6 +402,11 @@ def requeue_orphans(started_before: Any) -> int:
 # Per-source job kinds that extra main-lane reader workers may run in
 # parallel (#768). Whole-map jobs stay on the single main worker.
 READER_KINDS: tuple[str, ...] = ("read_source", "classify_extract")
+# Every other general reader drains classify_extract first: with readers that
+# always took read_source first, an endless read backlog starved
+# classify_extract (0 finished 12:57-4:40 PM EST 2026-12-09, #768), so no new
+# source ever reached relations.
+CLASSIFY_READER_KINDS: tuple[str, ...] = ("classify_extract", "read_source")
 RELATIONS_KINDS: tuple[str, ...] = ("relations",)
 # Linking has its own worker: on the main worker it waited behind a 45-minute
 # intake run after the 2026-12-08 release (#768).

@@ -1098,3 +1098,69 @@ def test_message_relations_run_on_flex_by_default(
         "openai/gpt-6-luna", items, settings=Settings(brain_relations_flex=False)
     )
     assert calls == ["flex", "batch"]
+
+
+def test_flex_bundle_stops_at_window_cap(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#768: a sibling that would overflow a flex bundle goes back to the queue."""
+    from psycopg.types.json import Json
+
+    from tests.conftest import fake_embeddings
+
+    fake_embeddings(monkeypatch)
+    monkeypatch.setattr(rel_mod, "after_source_relations", lambda _sid: None)
+    monkeypatch.setattr(rel_mod, "FLEX_BUNDLE_MAX_WINDOWS", 2)
+    monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier")
+    monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("BRAIN_RELATIONS_FLEX", "true")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-flex-cap")
+    get_settings.cache_clear()
+
+    sids: list[str] = []
+    jids: list[Any] = []
+    for idx in range(3):
+        sid = db.execute(
+            "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, read_state) "
+            "VALUES ('transcript', %s, %s, %s, 30, 'email', 'extracting') RETURNING id::text",
+            (f"Cap {idx}", f"cmap/cap/{idx}", f"sha-cap-{idx}"),
+        ).fetchone()[0]
+        db.execute(
+            "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+            "VALUES (%s, 0, %s, %s, 10)",
+            (sid, Json({"turn": 1}), f"Alex: Approve tooling spec {idx}."),
+        )
+        state = "running" if idx == 0 else "queued"
+        jid = db.execute(
+            "INSERT INTO cmap.job (kind, payload, state, created_at) "
+            "VALUES ('relations', %s, %s, now() + make_interval(secs => %s)) RETURNING id",
+            (Json({"source_id": sid}), state, idx),
+        ).fetchone()[0]
+        sids.append(str(sid))
+        jids.append(jid)
+    db.commit()
+
+    rounds: list[int] = []
+
+    def fake_flex(model: str, items: list[BatchItem], **_kw: Any) -> dict[str, BatchResult]:
+        rounds.append(len(items))
+        return {
+            item.custom_id: BatchResult(
+                custom_id=item.custom_id,
+                status="ok",
+                payload={"relations": [], "new_mentions": []},
+                usage={},
+            )
+            for item in items
+        }
+
+    monkeypatch.setattr(rel_mod, "run_flex", fake_flex)
+    rel_mod.handle_relations({"id": jids[0], "payload": {"source_id": sids[0]}})
+    get_settings.cache_clear()
+
+    assert rounds and max(rounds) == 2, "bundle held at the 2-window cap"
+    states = db.execute(
+        "SELECT state FROM cmap.job WHERE id = ANY(%s) ORDER BY created_at",
+        ([jids[1], jids[2]],),
+    ).fetchall()
+    assert states == [("done",), ("queued",)]

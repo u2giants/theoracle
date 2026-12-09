@@ -12,6 +12,7 @@ from brain.db import INTAKE_BACKFILL_LANE, INTAKE_LANE, INTERVIEW_LANE, MAIN_LAN
 from brain.main import app
 from brain.migrate import migrate
 from brain.worker import (
+    CLASSIFY_READER_KINDS,
     FRESH_READER_KINDS,
     LINKER_KINDS,
     READER_KINDS,
@@ -21,6 +22,13 @@ from brain.worker import (
 
 HOST = "0.0.0.0"
 PORT = 8000
+
+
+def _reader_kinds(n: int) -> tuple[str, ...]:
+    """Reader 0 reads new sources; odd readers read first, even ones classify first."""
+    if n == 0:
+        return FRESH_READER_KINDS
+    return READER_KINDS if n % 2 else CLASSIFY_READER_KINDS
 
 
 def main() -> None:
@@ -61,8 +69,9 @@ def main() -> None:
         threading.Thread(
             target=run_worker,
             # Reader 0 only reads new sources, so slow classify_extract
-            # backlogs never stop fresh mail from being read (#768).
-            args=(stop, MAIN_LANE, FRESH_READER_KINDS if n == 0 else READER_KINDS),
+            # backlogs never stop fresh mail from being read (#768). Even
+            # readers drain classify_extract first so it never starves.
+            args=(stop, MAIN_LANE, _reader_kinds(n)),
             name=f"brain-reader-{n}",
             daemon=True,
         )

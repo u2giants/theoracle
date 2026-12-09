@@ -435,3 +435,21 @@ def test_excluded_kind_is_not_claimed(db: Any) -> None:
 
     job = worker.claim_next_job(MAIN_LANE, exclude_kinds=worker.LINKER_KINDS)
     assert job is not None and str(job["id"]) == sync_id
+
+
+def test_classify_reader_claims_classify_extract_before_newer_read_source(db: Any) -> None:
+    """#768: classify-first readers keep classify_extract moving under a read backlog."""
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane, created_at) "
+        "VALUES ('read_source', '{}', %s, now() - interval '1 day')",
+        (MAIN_LANE,),
+    )
+    classify_id = db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane, created_at) "
+        "VALUES ('classify_extract', '{}', %s, now()) RETURNING id::text",
+        (MAIN_LANE,),
+    ).fetchone()[0]
+    db.commit()
+
+    first = worker.claim_next_job(MAIN_LANE, kinds=worker.CLASSIFY_READER_KINDS)
+    assert first is not None and str(first["id"]) == classify_id
