@@ -268,19 +268,31 @@ _ENTITY_REF_COLUMNS = (
 
 
 def _repoint_references(conn: Any, key: str, into: str) -> None:
-    """Move every row that points at ``key`` onto ``into`` before ``key`` is
-    deleted, so the merge loses no functions, roles, decisions or flow steps."""
+    """Move assignments and dependent references before deleting ``key``."""
     conn.execute(
-        "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
-        "SELECT %s, function_id, weight, origin FROM cmap.entity_function WHERE entity_id = %s ON CONFLICT DO NOTHING",
+        "INSERT INTO cmap.entity_function AS dest (entity_id, function_id, weight, origin) "
+        "SELECT %s, function_id, weight, origin FROM cmap.entity_function WHERE entity_id = %s "
+        "ON CONFLICT (entity_id, function_id) DO UPDATE SET "
+        "weight = EXCLUDED.weight, origin = EXCLUDED.origin "
+        "WHERE EXCLUDED.origin = 'admin' AND dest.origin = 'auto'",
         (into, key),
     )
-    # The destination keeps its own role row; take the source's only if it has none.
+    # Keep the destination on ties. Admin overrides outrank directory and extraction.
     conn.execute(
-        "UPDATE cmap.person_role_map SET person_entity_id = %s "
-        "WHERE person_entity_id = %s AND NOT EXISTS ("
-        "  SELECT 1 FROM cmap.person_role_map WHERE person_entity_id = %s)",
-        (into, key, into),
+        "INSERT INTO cmap.person_role_map AS dest "
+        "(person_entity_id, role_entity_id, origin, confidence, updated_at, "
+        "previous_role_entity_id, role_changed_at) "
+        "SELECT %s, role_entity_id, origin, confidence, updated_at, "
+        "previous_role_entity_id, role_changed_at FROM cmap.person_role_map "
+        "WHERE person_entity_id = %s "
+        "ON CONFLICT (person_entity_id) DO UPDATE SET "
+        "role_entity_id = EXCLUDED.role_entity_id, origin = EXCLUDED.origin, "
+        "confidence = EXCLUDED.confidence, updated_at = EXCLUDED.updated_at, "
+        "previous_role_entity_id = EXCLUDED.previous_role_entity_id, "
+        "role_changed_at = EXCLUDED.role_changed_at "
+        "WHERE (EXCLUDED.origin = 'admin' AND dest.origin <> 'admin') "
+        "OR (EXCLUDED.origin = 'directory' AND dest.origin = 'extracted')",
+        (into, key),
     )
     for table, column in _ENTITY_REF_COLUMNS:
         conn.execute(
@@ -291,6 +303,11 @@ def _repoint_references(conn: Any, key: str, into: str) -> None:
         "UPDATE cmap.flow_step SET observed_person_entity_ids = ARRAY("
         "  SELECT DISTINCT unnest(array_replace(observed_person_entity_ids, "
         "  %s::uuid, %s::uuid))) WHERE %s::uuid = ANY(observed_person_entity_ids)",
+        (key, into, key),
+    )
+    conn.execute(
+        "UPDATE cmap.open_question SET entity_ids = array_replace(entity_ids, %s::uuid, %s::uuid) "
+        "WHERE %s::uuid = ANY(entity_ids)",
         (key, into, key),
     )
 
@@ -319,8 +336,27 @@ def merge_entity(
         )
     reason = (body.reason or "").strip() or None
     with get_pool().connection() as conn:
+        # Serialize merges sharing either entity before checking for flow conflicts.
+        conn.execute(
+            "SELECT id FROM cmap.entity WHERE id IN (%s, %s) ORDER BY id FOR UPDATE",
+            (key, into),
+        )
         src_name, src_type = _entity_row(conn, key)
         dest_name, dest_type = _entity_row(conn, into)
+        if src_type != dest_type:
+            raise HTTPException(
+                status_code=400, detail="merge requires entities of the same type"
+            )
+        if src_type == "Process":
+            flows = conn.execute(
+                "SELECT count(DISTINCT process_entity_id) FROM cmap.process_flow "
+                "WHERE process_entity_id IN (%s, %s)",
+                (key, into),
+            ).fetchone()[0]
+            if flows == 2:
+                raise HTTPException(
+                    status_code=409, detail="both processes already have flows"
+                )
         src_key = entity_key(src_name, src_type)
         dest_key = entity_key(dest_name, dest_type)
         names = {src_key} | _alias_keys(conn, key)
