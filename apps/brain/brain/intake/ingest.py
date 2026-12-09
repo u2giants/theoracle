@@ -11,8 +11,9 @@ A thread that gained messages since it was ingested becomes a NEW source
 that supersedes the old one (``cmap.source_version``, origin
 ``intake_update``); an unchanged thread is skipped.
 
-Spend: refuses to run without BRAIN_INTAKE_MAX_USD, and stops queueing once
-the estimated downstream cost of this run reaches the cap.
+Spend: refuses to run without BRAIN_INTAKE_MAX_USD. That cap is the whole
+run's AI spend: sorting (the gate) is charged first, and ingest stops queueing
+once sorting plus the estimated downstream cost reaches it (#768 task 5).
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ from brain.config import Settings, get_settings, intake_spend_cap, openai_api_ke
 from brain.db import enqueue_job, get_pool
 from brain.intake.gate import gate_pending_threads
 from brain.intake.retract import lock_intake_source_changes, thread_source_ids
+from brain.intake.spend import RunBudget
 from brain.read.chunk import WINDOW_TOKENS, count_tokens
 from brain.seats import message_relations_chosen
 from brain.visibility import enforce_map_eligibility, normalize_visibility
@@ -325,7 +327,7 @@ def run(
         raise ValueError("the thread prefix must not be empty")
     if days is not None and days <= 0:
         raise ValueError("days must be positive")
-    cap = intake_spend_cap(settings)
+    budget = RunBudget(intake_spend_cap(settings))
     now = datetime.now(UTC)
     since = now - timedelta(days=days) if days is not None else None
     counts: dict[str, Any] = {"estimated_usd": 0.0}
@@ -340,9 +342,15 @@ def run(
                 limit=limit,
                 thread_prefix=thread_prefix,
                 since=since,
+                budget=budget,
             )
             if gate_stats["judged"] or gate_stats["errors"]:
                 counts["gate"] = gate_stats
+            if gate_stats.get("left_at_cap"):
+                counts["stopped_at_cap"] = True
+            counts["gate_usd"] = round(budget.spent, 4)
+        # Extraction gets what sorting left of this run's cap.
+        cap = budget.remaining
         for th_origin, key, title, tier in _threads(
             conn, origin, limit, thread_prefix, since=since
         ):

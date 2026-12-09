@@ -306,6 +306,29 @@ def test_spend_cap_stops_queueing(
     assert db.execute("SELECT count(*) FROM cmap.source").fetchone()[0] == 1
 
 
+def test_sorting_spend_counts_against_the_same_run_cap(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#768 task 5: the cap is the whole run; sorting spend leaves less for extraction."""
+    monkeypatch.setenv("BRAIN_INTAKE_MAX_USD", "5")
+    get_settings.cache_clear()
+    for k in ("run-a", "run-b"):
+        _seed(db, k, [f"The vendor needs the final artwork approved first ({k})."])
+
+    def _gate_spends_almost_all(
+        conn: Any, settings: Any, **kwargs: Any
+    ) -> dict[str, Any]:
+        assert kwargs["budget"].try_charge(4.999)
+        return {"judged": 0, "errors": 0}
+
+    monkeypatch.setattr(ingest, "gate_pending_threads", _gate_spends_almost_all)
+    out = ingest.run(get_settings())
+    get_settings.cache_clear()
+    assert out["gate_usd"] == pytest.approx(4.999)
+    assert out["created"] == 0 and out.get("stopped_at_cap") is True
+    assert db.execute("SELECT count(*) FROM cmap.source").fetchone()[0] == 0
+
+
 def test_no_cap_no_run(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("BRAIN_INTAKE_MAX_USD", raising=False)
     get_settings.cache_clear()
