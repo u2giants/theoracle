@@ -31,6 +31,7 @@ from brain.db import (
     lock_entity_writes,
     release_entity_write_lock,
     try_entity_write_lock,
+    yield_entity_write_lock,
 )
 from brain.extract import relations as relations_mod
 from brain.interview import conversation as conv_mod
@@ -220,3 +221,32 @@ def test_clarify_retries_once_when_a_name_is_flagged_and_sees_the_reply(
     text = converse._clarified(db, qid, "en", get_settings(), "that's vague")
     assert text.startswith("Which person signs off")
     assert len(prompts) == 2 and "that's vague" in prompts[0]
+
+
+def test_resolve_yields_lock_to_a_waiter(db: Any) -> None:
+    """#768: a long resolve run lets a queued directory sync go first."""
+    other = _second()
+    try:
+        assert try_entity_write_lock(other, 0.6)
+        assert not yield_entity_write_lock(other)  # nobody waiting
+        done = threading.Event()
+
+        def _sync() -> None:
+            with _second() as c:
+                lock_entity_writes(c)
+                done.set()
+                c.commit()
+
+        t = threading.Thread(target=_sync)
+        t.start()
+        t.join(0.8)
+        assert not done.is_set()
+        assert yield_entity_write_lock(other)
+        t.join(5)
+        assert done.is_set()
+        with _second() as c:  # the resolve holder has the lock back
+            assert not try_entity_write_lock(c, 0.6)
+    finally:
+        release_entity_write_lock(other)
+        other.close()
+        db.rollback()

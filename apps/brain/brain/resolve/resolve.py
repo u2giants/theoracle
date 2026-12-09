@@ -37,6 +37,7 @@ import json
 import logging
 import re
 import threading
+import time
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -55,7 +56,12 @@ from brain.corrections import (
     load_corrections,
     mention_key,
 )
-from brain.db import get_pool, release_entity_write_lock, try_entity_write_lock
+from brain.db import (
+    get_pool,
+    release_entity_write_lock,
+    try_entity_write_lock,
+    yield_entity_write_lock,
+)
 from brain.embed import embed_texts, vector_literal
 from brain.extract.relations import DEFAULT_MAX_FRONTIER_CALLS, _complete_items
 from brain.lang import detect_language
@@ -318,6 +324,8 @@ def name_part_matches(surface: str, normalized: str, canonical: str) -> bool:
 # releases the entity-write lock and queues the next batch (#768: a
 # 1.1M-mention backlog held the lock for hours and never finished).
 RESOLVE_BATCH_MENTIONS = 5000
+# How often a resolve run lets queued entity-lock waiters go first.
+RESOLVE_YIELD_SECONDS = 30.0
 # Consecutive timed-out lookups before a batch gives up (database is down).
 RESOLVE_MAX_SLOW_IN_A_ROW = 10
 
@@ -941,7 +949,11 @@ def _resolve_loop(
         mentions = _load_unresolved(conn, source_id, limit)
         loaded = len(mentions)
         slow_in_a_row = 0
+        last_yield = time.monotonic()
         for mention in mentions:
+            if time.monotonic() - last_yield >= RESOLVE_YIELD_SECONDS:
+                yield_entity_write_lock(conn)
+                last_yield = time.monotonic()
             try:
                 rule, entity_id = resolve_mention(conn, mention, frontier, corrections)
             except psycopg.errors.QueryCanceled:
