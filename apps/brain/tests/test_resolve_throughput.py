@@ -302,7 +302,7 @@ def test_parallel_waves_unlock_during_judge_and_preserve_flex(
     with llm.background_pricing():
         stats = resolve_mod.run_resolve()
 
-    assert len(embed_calls) == 1  # All names in the wave embedded in 1 batched call!
+    assert len(embed_calls) <= 2  # Leader names + candidate names embedded in <=2 batches!
     assert seen_bg == [True] * 6
     assert lock_acquired_during_judge["ok"] is True
     assert stats["new"] == 6
@@ -453,4 +453,110 @@ def test_phase2_exact_uses_lateral_only_for_alias_misses(
     ).fetchone()[0]
     assert got_exact == exact_eid
     assert got_alias == alias_eid
+    get_settings.cache_clear()
+
+
+def test_cross_type_packing_and_name_only_wave_conflicts(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """Identical context embeddings but orthogonal names pack into one cross-type wave."""
+    monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("BRAIN_OPENAI_API_KEY", "test-oa-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-or-key")
+    get_settings.cache_clear()
+
+    source_id = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes) "
+        "VALUES ('text', 'xtype', 'cmap/xtype/a.txt', 'sha-xtype', 10) "
+        "RETURNING id::text"
+    ).fetchone()[0]
+    chunk_id = db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 0, '{}'::jsonb, 'xtype text', 5) RETURNING id::text",
+        (source_id,),
+    ).fetchone()[0]
+
+    pinned: dict[str, list[float]] = {}
+    shared_prod_ctx = _unit("shared-prod-ctx")
+    shared_art_ctx = _unit("shared-art-ctx")
+    for etype, shared_ctx in (("Product", shared_prod_ctx), ("Artifact", shared_art_ctx)):
+        for i in range(55):
+            v = shared_ctx if i == 0 else _unit(f"{etype}-bg-{i}")
+            cname = f"Existing {etype} {i:02d}"
+            eid = db.execute(
+                "INSERT INTO cmap.entity (entity_type, canonical_name, description, embedding) "
+                "VALUES (%s, %s, 'existing', %s::vector) RETURNING id::text",
+                (etype, cname, vector_literal(v)),
+            ).fetchone()[0]
+            db.execute(
+                "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, lang, source) "
+                "VALUES (%s, %s, %s, 'en', 'resolve')",
+                (eid, etype, cname.casefold()),
+            )
+            pinned[cname] = _unit(f"name-{etype}-{i}")
+
+    def near_cosine(base: list[float], cos: float, seed: str) -> list[float]:
+        o = _unit(seed)
+        dot = sum(a * b for a, b in zip(base, o, strict=True))
+        ortho = [x - dot * b for x, b in zip(o, base, strict=True)]
+        onorm = math.sqrt(sum(x * x for x in ortho))
+        return [
+            cos * b + math.sqrt(1 - cos * cos) * x / onorm
+            for b, x in zip(base, ortho, strict=True)
+        ]
+
+    # 4 Products sharing the IDENTICAL stored mention context embedding, plus 2 Artifacts.
+    prod_names = ("AlphaWidget", "BravoGadget", "CharlieDevice", "DeltaModule")
+    art_names = ("EchoSpec", "FoxtrotSheet")
+    for idx, surf in enumerate(prod_names):
+        pinned[surf] = near_cosine(pinned["Existing Product 00"], 0.75, f"p-name-{idx}")
+        db.execute(
+            "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, quote, embedding) "
+            "VALUES (%s, 'Product', %s, %s, %s, %s::vector)",
+            (chunk_id, surf, surf.casefold(), f"We ship {surf}.", vector_literal(shared_prod_ctx)),
+        )
+    for idx, surf in enumerate(art_names):
+        pinned[surf] = near_cosine(pinned["Existing Artifact 00"], 0.75, f"a-name-{idx}")
+        db.execute(
+            "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, quote, embedding) "
+            "VALUES (%s, 'Artifact', %s, %s, %s, %s::vector)",
+            (chunk_id, surf, surf.casefold(), f"See {surf}.", vector_literal(shared_art_ctx)),
+        )
+    db.commit()
+
+    monkeypatch.setattr(
+        embed_mod,
+        "_post_embeddings",
+        lambda texts, settings: ([[0.01] * settings.brain_embed_dims for _ in texts], {}),
+    )
+    monkeypatch.setattr(
+        resolve_mod,
+        "embed_names",
+        lambda names, settings, usage: [pinned.get(n, _unit(f"fb:{n}")) for n in names],
+    )
+
+    barrier = threading.Barrier(6, timeout=5)
+
+    def fake_post_chat(
+        messages: list[dict[str, Any]], settings: Any, max_tokens: int = 4000
+    ) -> dict[str, Any]:
+        del settings, max_tokens
+        prompt = str(messages[-1]["content"])
+        if "CANDIDATES:" not in prompt:
+            return {
+                "choices": [{"message": {"content": json.dumps({"canonical_name": "X", "description": "D"})}}],
+                "usage": {"total_tokens": 10},
+            }
+        barrier.wait()
+        return {
+            "choices": [{"message": {"content": json.dumps({"same_as": None, "confidence": 0.0, "reason": "diff"})}}],
+            "usage": {"total_tokens": 10},
+        }
+
+    monkeypatch.setattr(resolve_mod, "_post_chat", fake_post_chat)
+
+    stats = resolve_mod.run_resolve()
+    assert stats["new"] == 6
+    assert stats["judge_calls"] == 6
+    assert db.execute("SELECT count(*) FROM cmap.mention WHERE entity_id IS NULL").fetchone()[0] == 0
     get_settings.cache_clear()
