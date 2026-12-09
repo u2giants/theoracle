@@ -54,7 +54,7 @@ DEFAULT_MAX_BACKOFF_SECONDS = 30.0
 DEFAULT_HTTP_TIMEOUT_SECONDS = 60.0
 FLEX_CONCURRENCY = 8
 
-_OPENAI_PREFIXES: tuple[str, ...] = ("openai-api/", "openai/")
+_OPENAI_PREFIXES: tuple[str, ...] = ("openai-api/", "openai-direct/", "openai/")
 _VALID_REMOTE_ID = re.compile(r"^[A-Za-z0-9_-]{3,200}$")
 
 
@@ -104,7 +104,7 @@ def is_openai_batch_model(model: str | None) -> bool:
 
 
 def openai_model_name(model: str) -> str:
-    """Strip ``openai/`` or ``openai-api/`` so OpenAI's API sees its bare model id."""
+    """Strip ``openai/``, ``openai-api/``, or ``openai-direct/`` so OpenAI's API sees its bare model id."""
     for prefix in _OPENAI_PREFIXES:
         if model.startswith(prefix):
             bare = model[len(prefix) :].strip()
