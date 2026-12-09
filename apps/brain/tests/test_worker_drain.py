@@ -453,3 +453,21 @@ def test_classify_reader_claims_classify_extract_before_newer_read_source(db: An
 
     first = worker.claim_next_job(MAIN_LANE, kinds=worker.CLASSIFY_READER_KINDS)
     assert first is not None and str(first["id"]) == classify_id
+
+
+def test_ensure_chain_claimed_before_older_backlog(db: Any) -> None:
+    """#768: the healer is not stuck behind days of decisions jobs."""
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane, created_at) "
+        "VALUES ('decisions', '{}', %s, now() - interval '4 days')",
+        (MAIN_LANE,),
+    )
+    chain_id = db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane) "
+        "VALUES ('ensure_chain', '{}', %s) RETURNING id::text",
+        (MAIN_LANE,),
+    ).fetchone()[0]
+    db.commit()
+
+    first = worker.claim_next_job(MAIN_LANE)
+    assert first is not None and str(first["id"]) == chain_id

@@ -30,7 +30,7 @@ from zoneinfo import ZoneInfo
 
 from brain import storage as storage_mod
 from brain.config import Settings, get_settings, intake_spend_cap, openai_api_key
-from brain.db import enqueue_job, get_pool
+from brain.db import get_pool, insert_job
 from brain.intake.gate import gate_pending_threads
 from brain.intake.retract import lock_intake_source_changes, thread_source_ids
 from brain.intake.spend import RunBudget
@@ -331,7 +331,6 @@ def run(
     now = datetime.now(UTC)
     since = now - timedelta(days=days) if days is not None else None
     counts: dict[str, Any] = {"estimated_usd": 0.0}
-    queued: list[str] = []
     pool = get_pool(settings)
     with pool.connection() as conn:
         if run_gate:
@@ -377,13 +376,13 @@ def run(
                     "WHERE origin = %s AND thread_key = %s",
                     (th_origin, key),
                 ).fetchone()[0]
-                queued.append(sid)
+                # Queued with the source in one commit: a run killed mid-loop
+                # (every release) left 3,432 sources with no read job (#768).
+                insert_job(conn, "read_source", {"source_id": sid})
             elif passages > 0:
                 counts["estimated_usd"] += cost
             conn.commit()
             counts[outcome] = counts.get(outcome, 0) + 1
-    for sid in queued:
-        enqueue_job("read_source", {"source_id": sid}, settings)
     counts["estimated_usd"] = round(counts["estimated_usd"], 4)
     return counts
 

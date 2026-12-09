@@ -225,3 +225,23 @@ def test_rag_only_source_with_empty_function_extraction_stops_requeue(
         ).fetchone()[0]
         == 0
     )
+
+
+def test_healed_read_keeps_its_source_date(db: Any) -> None:
+    """#768: a stranded source's healed read is dated like the source, ahead of newer backlogs."""
+    source_id = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, "
+        "read_state, created_at) VALUES ('transcript', 'Stranded', 'cmap/heal/1', "
+        "'sha-heal-1', 30, 'email', 'queued', now() - interval '1 day') RETURNING id::text"
+    ).fetchone()[0]
+    db.commit()
+
+    assert run_ensure_chain()["read_source"] == 1
+
+    db.commit()
+    age = db.execute(
+        "SELECT now() - created_at > interval '23 hours' FROM cmap.job "
+        "WHERE kind = 'read_source' AND payload->>'source_id' = %s",
+        (source_id,),
+    ).fetchone()[0]
+    assert age is True
