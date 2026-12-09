@@ -2802,10 +2802,22 @@ def _drop_hidden_findings(
     for report in reports:
         kept: list[dict[str, Any]] = []
         for finding in report["findings"]:
-            ids = [str(item) for item in (finding.get("source_ids") or []) if _parse_uuid(item)]
-            if ids and not any(sid in visible for sid in ids):
+            ids = [
+                parsed
+                for item in (finding.get("source_ids") or [])
+                if (parsed := _parse_uuid(item))
+            ]
+            if not ids:
+                kept.append(finding)
                 continue
-            kept.append(finding)
+            live_ids = [sid for sid in ids if sid in visible]
+            if not live_ids:
+                continue
+            kept.append(
+                finding
+                if len(live_ids) == len(ids)
+                else {**finding, "source_ids": live_ids}
+            )
         report["findings"] = kept
     return reports
 
