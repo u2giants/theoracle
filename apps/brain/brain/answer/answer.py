@@ -103,6 +103,7 @@ from brain.scoring import (
     effective_authority_multiplier,
     format_source_tag,
     recency_multiplier,
+    rule_matches_source,
 )
 from brain.seats import stage_model
 from brain.text_util import fold_key, sentence_slices
@@ -1533,8 +1534,11 @@ def _fuse(
 
     ``rrf = 1/(60 + rank_vec) + 1/(60 + rank_lex)``; a chunk found only by a
     verified lexical hit survives even below the cosine floor. Operational
-    (``rag_only``) records always rank after process sources so they never
-    override an authoritative rule. Ties break on chunk id (deterministic).
+    (``rag_only``) records rank after process sources so they never override
+    an authoritative rule, unless a matching authority rule names their source
+    as the system of record: those rank inside the process tier, where the
+    rule's multiplier competes with process evidence. Ties break on chunk id
+    (deterministic).
     """
     vec_rank = {item["id"]: index for index, item in enumerate(vector_hits, start=1)}
     lex_rank = {item["id"]: index for index, item in enumerate(lexical_hits, start=1)}
@@ -1559,6 +1563,16 @@ def _fuse(
             matching_rules,
             source_kind=item.get("kind"),
         )
+        item["rule_backed"] = any(
+            rule.get("active", True) is not False
+            and rule_matches_source(
+                rule,
+                item.get("origin"),
+                item.get("source_role"),
+                source_kind=item.get("kind"),
+            )
+            for rule in matching_rules or []
+        )
         recency_factor = 0.85 + 0.15 * recency_multiplier(item.get("effective_date"))
         item["score"] = (
             lexical.rrf(
@@ -1571,12 +1585,16 @@ def _fuse(
             * authority_score
             * recency_factor
         )
+
+    def operational_tier(item: dict[str, Any]) -> bool:
+        return bool(item.get("rag_only")) and not item["rule_backed"]
+
     ranked = sorted(
         merged.values(),
-        key=lambda item: (bool(item.get("rag_only")), -item["score"], item["id"]),
+        key=lambda item: (operational_tier(item), -item["score"], item["id"]),
     )
-    process_hits = [item for item in ranked if not item.get("rag_only")]
-    rag_hits = [item for item in ranked if item.get("rag_only")]
+    process_hits = [item for item in ranked if not operational_tier(item)]
+    rag_hits = [item for item in ranked if operational_tier(item)]
     return _diversify_by_source(process_hits) + _diversify_by_source(rag_hits)
 
 
