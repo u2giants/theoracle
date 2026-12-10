@@ -148,6 +148,92 @@ def test_exact_code_operational_record_leads() -> None:
     assert out[answer.OPERATIONAL_CAP]["id"] == "p"
 
 
+def test_promotion_compares_complete_codes() -> None:
+    process = {"id": "policy", "title": "Purchase order policy"}
+    revisions = [
+        {"id": suffix, "title": f"PO-123{suffix}", "rag_only": True}
+        for suffix in ("-REV2", "_REV3", "/REV4", ".REV5", "#REV6")
+    ]
+    exact = {"id": "exact", "title": "Order (po-123).", "rag_only": True}
+
+    assert answer._promote_exact_code_records(
+        "What shipped on PO-123?", [process, *revisions, exact]
+    ) == [exact, process, *revisions]
+
+
+@pytest.mark.parametrize("qualifier", ["2026", "12.5", "2026-01-15"])
+def test_numeric_terms_do_not_promote_operational_records(qualifier: str) -> None:
+    items = [
+        {"id": "policy", "title": "Sample approval policy"},
+        {"id": "record", "title": f"Sample log {qualifier}", "rag_only": True},
+    ]
+    question = f"What was the sample approval policy in {qualifier}?"
+    assert answer._promote_exact_code_records(question, items) == items
+
+
+def test_targeted_exact_code_reaches_prompt_under_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = {
+        "id": "policy",
+        "source_id": "policy",
+        "title": "Purchase order policy",
+        "text": "Process evidence explains standard purchasing procedures.",
+    }
+    record = {
+        "id": "order",
+        "source_id": "order",
+        "title": "Order PO-123",
+        "text": "Exact order shipped.",
+        "rag_only": True,
+        "operational": True,
+    }
+    other_process = {**process, "id": "other-policy", "source_id": "other-policy"}
+    conn = Mock()
+    conn.execute.return_value.fetchall.return_value = []
+    ask = Mock(return_value={})
+    targeted_lookup = Mock(return_value=([], [record]))
+    stubs = {
+        "get_pool": lambda: SimpleNamespace(connection=lambda: nullcontext(conn)),
+        "embed_texts": lambda *_: [[1.0]],
+        "_select_entities": lambda *_: [],
+        "_graph_context": lambda *_: ([], []),
+        "_lexical_arms": lambda *_: ([process, other_process], ["lexical_en"]),
+        "_named_document_hits": lambda *_: [],
+        "_matching_rules": lambda *_: [],
+        "_select_operational": targeted_lookup,
+        "apply_learning_tiebreaker": lambda _, hits, **__: hits,
+        "_expand_parent_threads": lambda *_: [],
+        "_quotes_for": lambda *_: [],
+        "disagreement_lines": lambda *_: [],
+        "_function_report_items": lambda *_, **__: ([], [], []),
+        "item_trace_items": lambda *_: ([], []),
+        "_flow_items": lambda *_: [],
+        "_select_decisions": lambda *_: ([], []),
+        "_tokens": lambda text: len(text.split()),
+        "_ask": ask,
+    }
+    for name, stub in stubs.items():
+        monkeypatch.setattr(answer, name, stub)
+
+    # Two graph headers and one passage each carry three tokens of overhead.
+    ceiling = 9 + answer._tokens(answer._render_graph([], [])) + max(
+        answer._tokens(answer._passage_text(chunk)) for chunk in (process, record)
+    )
+    result = answer._local_answer(
+        "What shipped on PO-123?",
+        [],
+        SimpleNamespace(brain_answer_context_tokens=ceiling),
+        {},
+    )
+
+    targeted_lookup.assert_called_once()
+    assert result["context_tokens"] <= ceiling
+    prompt = ask.call_args.args[0]
+    assert record["text"] in prompt
+    assert process["text"] not in prompt
+
+
 def test_targeted_sales_order_record_outranks_primary_emails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

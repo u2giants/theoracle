@@ -53,7 +53,7 @@ def question_terms(question: str) -> list[str]:
     return terms[:MAX_TERMS]
 
 
-def code_tokens(question: str) -> list[str]:
+def code_tokens(question: str, *, limit: int | None = MAX_CODES) -> list[str]:
     """Code-like tokens: any token containing a digit (SKU, PO, ticket, date)."""
     codes: list[str] = []
     for match in _CODE.finditer(question):
@@ -62,7 +62,7 @@ def code_tokens(question: str) -> list[str]:
             continue
         if token.lower() not in codes:
             codes.append(token.lower())
-    return codes[:MAX_CODES]
+    return codes[:limit]
 
 
 def cjk_bigrams(question: str) -> list[str]:
