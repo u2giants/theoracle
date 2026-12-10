@@ -187,6 +187,16 @@ vision tiers (including cheaper flash/lite vision models) on the two-fixture
 test above; the winner must be no worse on node/edge recall.
 ```
 
+**2026-12-10 whole-document comparison (#768).** Keep GPT-6 Luna as the single
+document reader. Seven generative candidates each received the same 105 complete
+Oracle files (251 pages, including 61 multi-page originals). Direct Muse Ember
+1.1 and direct GPT-6 Luna both returned all pages for all 105 files and scored
+69.8% and 69.9% respectively on embedded-text accuracy. On the one annotated
+workflow, Luna recovered 58 of 67 directed connections and added four incorrect
+ones. Ember recovered 53 and added 12. The diagram result covers one workflow,
+and the sample excluded documents over 16 pages. No production assignment
+changed. [Full results and limitations](https://github.com/u2giants/theoracle/issues/768#issuecomment-7598213056).
+
 ### 4.2 Embeddings
 
 ```
