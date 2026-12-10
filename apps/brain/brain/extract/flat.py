@@ -186,6 +186,7 @@ class FlatProgress:
     relations_source_id: str | None = None
     generation: str | None = None
     claimed_at: datetime | None = None
+    did_work: bool = False
 
 
 def load_flat_prompt() -> str:
@@ -723,33 +724,38 @@ def handle_classify_extract(
     after = (
         checkpoint.get("ordinal", -1) if checkpoint.get("prompts") == prompts else -1
     )
-    chunks = _load_chunks(source_id, after, CLAIM_CHUNKS + 1 if sliced else None)
-    has_more = sliced and len(chunks) > CLAIM_CHUNKS
-    if has_more:
-        chunks = chunks[:CLAIM_CHUNKS]
-    done_ids, classify_payloads = _load_done_state(
-        [chunk_id for chunk_id, _, _ in chunks]
-    )
     prior_calls = int(checkpoint.get("frontier_calls", 0))
     counters = _CallCounters(settings, prior_calls)
 
     header = _clickup_header_chunk(source_id)
-    pending: list[tuple[str, str, int, dict[str, Any] | None]] = []
-    for chunk_id, text, ordinal in chunks:
-        if chunk_id in done_ids:
-            continue
-        if header is not None and chunk_id == header[0]:
-            # Step 2.1: the structured header lines are mapped without a model;
-            # only the rest of the passage (description/comments) goes to flat.
-            if not header[1]:
+    while True:
+        chunks = _load_chunks(source_id, after, CLAIM_CHUNKS + 1 if sliced else None)
+        has_more = sliced and len(chunks) > CLAIM_CHUNKS
+        if has_more:
+            chunks = chunks[:CLAIM_CHUNKS]
+        done_ids, classify_payloads = _load_done_state(
+            [chunk_id for chunk_id, _, _ in chunks]
+        )
+        pending: list[tuple[str, str, int, dict[str, Any] | None]] = []
+        for chunk_id, text, ordinal in chunks:
+            if chunk_id in done_ids:
                 continue
-            text = header[1]
-        classify_done = classify_payloads.get(chunk_id)
-        if classify_done is not None:
-            top_label, scores = _classify_half(classify_done)
-            if is_chatter(top_label, scores):
-                continue
-        pending.append((chunk_id, text, ordinal, classify_done))
+            if header is not None and chunk_id == header[0]:
+                # The structured header is mapped without a model.
+                if not header[1]:
+                    continue
+                text = header[1]
+            classify_done = classify_payloads.get(chunk_id)
+            if classify_done is not None:
+                top_label, scores = _classify_half(classify_done)
+                if is_chatter(top_label, scores):
+                    continue
+            pending.append((chunk_id, text, ordinal, classify_done))
+        if pending or not has_more or (should_pause is not None and should_pause()):
+            break
+        # Replaying a frontier cap retry may start with many completed pages.
+        # Traverse them without waiting for new job claims or repeating calls.
+        after = chunks[-1][2]
 
     outcomes: list[ChunkOutcome] = []
     failed = 0
@@ -815,6 +821,7 @@ def handle_classify_extract(
                 "prompts": prompts,
                 "frontier_calls": prior_calls + counters.usage.get("frontier_calls", 0),
             },
+            did_work=bool(outcomes or failed),
         )
 
     if sliced and _source_generation(source_id) != generation:

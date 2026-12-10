@@ -645,8 +645,6 @@ def test_flat_frontier_cap_survives_a_yield_until_the_real_retry(db, monkeypatch
     db.commit()
 
     claimed = worker.claim_next_job(kinds=("classify_extract",))
-    assert worker.record_result(job_id, None, worker.run_handler(claimed)) == "queued"
-    claimed = worker.claim_next_job(kinds=("classify_extract",))
     assert worker.record_result(job_id, None, worker.run_handler(claimed)) == "done"
     assert calls == ["First passage", "Second passage"]
     assert db.execute(

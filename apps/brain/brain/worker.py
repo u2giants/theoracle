@@ -381,13 +381,13 @@ def _finish_flat_claim(job_id: Any, progress: FlatProgress) -> str | None:
             conn.execute(
                 "UPDATE cmap.job j SET payload = %s, state = 'queued', "
                 "attempts = GREATEST(attempts - 1, 0), started_at = NULL, "
-                "run_after = CASE WHEN j.lane = %s AND EXISTS ("
+                "run_after = CASE WHEN %s AND j.lane = %s AND EXISTS ("
                 " SELECT 1 FROM cmap.job next WHERE next.id <> j.id AND next.lane = j.lane "
                 " AND next.kind IN ('classify_extract', 'read_source') "
                 " AND next.state = 'queued' AND next.run_after <= now()"
                 ") THEN now() + interval '3 seconds' ELSE now() END, "
                 "error = NULL WHERE id = %s",
-                (Json(payload), MAIN_LANE, job_id),
+                (Json(payload), progress.did_work, MAIN_LANE, job_id),
             )
             conn.commit()
             return "queued"
