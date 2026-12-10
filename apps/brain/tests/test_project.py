@@ -547,6 +547,13 @@ def test_edge_load_raises_statement_timeout_only_for_its_query(db: Any) -> None:
         project_mod.EDGE_LOAD_TIMEOUT
     )
 
+    db.execute("SET LOCAL statement_timeout = '2min'")
+    seen.clear()
+    edges = project_mod._load_edges(_Spy(), [entity_a, entity_b])
+    assert [e["descriptions"] for e in edges] == [["timeout edge"]]
+    assert seen == ["2min"]
+    assert db.execute("SHOW statement_timeout").fetchone()[0] == "2min"
+
 
 def test_cypher_control_chars_and_injection_sanitized(db: Any) -> None:
     """Context-layer Step 2.2: control bytes stripped; Cypher text stays data."""
