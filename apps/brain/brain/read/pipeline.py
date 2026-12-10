@@ -8,6 +8,8 @@ approval: a source either becomes chunks or fails with its error recorded.
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
+from threading import BoundedSemaphore
 from typing import Any
 
 from psycopg.types.json import Json
@@ -54,6 +56,9 @@ from brain.read.vision import start_read_notes
 logger = logging.getLogger(__name__)
 
 MAX_READ_ERROR_CHARS = 2000
+# Attachment batches can retain several large decoded images or documents at once.
+# Limit that phase independently of the worker count used for text and extraction.
+_clickup_attachment_slots = BoundedSemaphore(2)
 
 
 def _decode_text(data: bytes) -> str:
@@ -163,12 +168,16 @@ def handle_read_source(job: dict[str, Any]) -> None:
     with pool.connection() as conn:
         row = conn.execute(
             "SELECT id, kind, original_filename, storage_path, effective_date, "
-            "date_origin, created_at FROM cmap.source WHERE id = %s",
+            "date_origin, created_at, origin, ingest_tier, provider_item_type "
+            "FROM cmap.source WHERE id = %s",
             (source_id,),
         ).fetchone()
     if row is None:
         raise ValueError(f"source {source_id} not found")
     kind, storage_path = row[1], row[3]
+    origin, source_tier, provider_item_type = row[7:]
+    is_message_source = bool(origin)
+    ingest_tier = str(source_tier or "full")
     usage: dict[str, int] = {}
     with pool.connection() as conn:
         # D1: a source is never left undated, even when reading fails later.
@@ -186,28 +195,26 @@ def handle_read_source(job: dict[str, Any]) -> None:
     set_read_state(source_id, "reading", None)
     notes = start_read_notes()
     try:
-        data = storage_mod.get_storage().download(storage_path)
-        with pool.connection() as conn:
-            origin_row = conn.execute(
-                "SELECT origin, ingest_tier FROM cmap.source WHERE id = %s",
-                (source_id,),
-            ).fetchone()
-        is_message_source = bool(origin_row is not None and origin_row[0])
-        ingest_tier = (
-            str(origin_row[1] or "full") if origin_row is not None else "full"
+        slot = (
+            _clickup_attachment_slots
+            if origin == "clickup" and provider_item_type == "attachment"
+            else nullcontext()
         )
-        if is_message_source and kind == KIND_TRANSCRIPT:
-            # Message threads are packed into full passages (intake plan 1.6).
-            chunks = read_message_thread(_decode_text(data))
-        else:
-            chunks = read_chunks(read_kind(kind, storage_path), data, usage)
-        _record_read_notes(source_id, notes)
-        pairs = _store_chunks(source_id, chunks)
-        with pool.connection() as conn:
-            resolve_and_store(
-                conn, row, data=data, settings=get_settings(), usage=usage
-            )
-            conn.commit()
+        with slot:
+            data = storage_mod.get_storage().download(storage_path)
+            if is_message_source and kind == KIND_TRANSCRIPT:
+                # Message threads are packed into full passages (intake plan 1.6).
+                chunks = read_message_thread(_decode_text(data))
+            else:
+                chunks = read_chunks(read_kind(kind, storage_path), data, usage)
+            _record_read_notes(source_id, notes)
+            pairs = _store_chunks(source_id, chunks)
+            with pool.connection() as conn:
+                resolve_and_store(
+                    conn, row[:7], data=data, settings=get_settings(), usage=usage
+                )
+                conn.commit()
+            del data
         if not pairs:
             # Nothing to extract: never show an empty source as read.
             set_read_state(source_id, "failed", NO_CONTENT_ERROR)
