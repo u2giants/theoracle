@@ -1,12 +1,13 @@
 import json
 
+import httpx
 import pytest
 
 from brain.config import Settings
-from brain.llm import OPENROUTER_BASE_URL, resolve_provider, strip_provider_prefix
+from brain import llm
 from brain.read import vision
 
-WORKFLOW_MODEL = "openrouter/anthropic/claude-haiku-5.5"
+WORKFLOW_MODEL = "anthropic-direct/claude-haiku-5-5"
 
 
 def reply(diagram):
@@ -38,7 +39,7 @@ def test_workflow_route_only_reads_detected_flowcharts(monkeypatch, kind):
     if kind == "flowchart":
         assert visual["diagram"] == enhanced
         assert calls[0]["model"] == WORKFLOW_MODEL
-        assert calls[0]["reasoning"]["effort"] == "medium"
+        assert calls[0]["_anthropic_effort"] == "medium"
         assert usage == {"vision_calls": 2, "vision_tokens": 40}
     else:
         assert visual["diagram"] == base
@@ -61,7 +62,39 @@ def test_missing_workflow_arrows_preserves_general_read_with_warning(monkeypatch
         vision._UNREADABLE.set(None)
 
 
-def test_explicit_workflow_route_uses_gateway_even_if_direct_key_exists():
-    settings = Settings(anthropic_api_key="direct", openrouter_api_key="gateway")
-    assert resolve_provider(WORKFLOW_MODEL, settings) == (OPENROUTER_BASE_URL, "gateway")
-    assert strip_provider_prefix(WORKFLOW_MODEL, OPENROUTER_BASE_URL) == "anthropic/claude-haiku-5.5"
+def test_workflow_native_anthropic_preserves_medium_effort(monkeypatch):
+    def post(url, *, headers, json, timeout):
+        assert url == "https://api.anthropic.com/v1/messages"
+        assert headers["x-api-key"] == "direct"
+        assert json["model"] == "claude-haiku-5-5"
+        assert json["thinking"] == {"type": "adaptive"}
+        assert json["output_config"] == {"effort": "medium"}
+        assert json["messages"][0]["content"][0]["source"]["type"] == "base64"
+        return httpx.Response(
+            200,
+            json={
+                "content": [{"type": "text", "text": "{}"}],
+                "usage": {"input_tokens": 11, "output_tokens": 9},
+            },
+        )
+
+    monkeypatch.setattr(llm, "is_background", lambda: False)
+    monkeypatch.setattr(llm.httpx, "post", post)
+    out = vision._send_vision(
+        {
+            "model": WORKFLOW_MODEL,
+            "max_tokens": 16384,
+            "_anthropic_effort": "medium",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,aW1hZ2U="}}
+                    ],
+                }
+            ],
+        },
+        Settings(anthropic_api_key="direct", openrouter_api_key="gateway"),
+    )
+    assert out["usage"]["total_tokens"] == 20
+    assert out["choices"][0]["message"]["content"] == "{}"

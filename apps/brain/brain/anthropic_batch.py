@@ -20,7 +20,8 @@ from typing import Any
 
 import httpx
 
-BATCHES_URL = "https://api.anthropic.com/v1/messages/batches"
+MESSAGES_URL = "https://api.anthropic.com/v1/messages"
+BATCHES_URL = f"{MESSAGES_URL}/batches"
 ANTHROPIC_VERSION = "2023-06-01"
 # Standing rule: no automated wait longer than 30 minutes.
 MAX_WAIT_SECONDS = 1800.0
@@ -35,7 +36,7 @@ class AnthropicBatchError(RuntimeError):
 def _native_request(body: dict[str, Any]) -> dict[str, Any]:
     """Chat-completions body -> Anthropic Messages params."""
     if body.keys() - {"model", "messages", "max_tokens", "max_completion_tokens",
-                      "response_format", "stop", "stream"} or body.get("stream"):
+                      "response_format", "stop", "stream", "reasoning_effort"} or body.get("stream"):
         raise AnthropicBatchError("unsupported batch request parameter")
     system_parts: list[str] = []
     messages: list[dict[str, Any]] = []
@@ -76,6 +77,9 @@ def _native_request(body: dict[str, Any]) -> dict[str, Any]:
     if body.get("response_format"):
         schema = body["response_format"]["json_schema"]["schema"]
         params["output_config"] = {"format": {"type": "json_schema", "schema": schema}}
+    if effort := body.get("reasoning_effort"):
+        params["thinking"] = {"type": "adaptive"}
+        params.setdefault("output_config", {})["effort"] = effort
     if system_parts:
         params["system"] = "\n\n".join(system_parts)
     stop = body.get("stop")
@@ -84,13 +88,15 @@ def _native_request(body: dict[str, Any]) -> dict[str, Any]:
     return params
 
 
-def _as_chat_completion(message: dict[str, Any]) -> dict[str, Any]:
+def _as_chat_completion(message: dict[str, Any], *, batch: bool = True) -> dict[str, Any]:
     text = "".join(
         str(block.get("text", ""))
         for block in message.get("content") or []
         if isinstance(block, dict) and block.get("type") == "text"
     )
     usage = message.get("usage") or {}
+    input_tokens = int(usage.get("input_tokens") or 0)
+    output_tokens = int(usage.get("output_tokens") or 0)
     return {
         "id": message.get("id"),
         "model": message.get("model"),
@@ -101,10 +107,11 @@ def _as_chat_completion(message: dict[str, Any]) -> dict[str, Any]:
             }
         ],
         "usage": {
-            "prompt_tokens": int(usage.get("input_tokens") or 0),
-            "completion_tokens": int(usage.get("output_tokens") or 0),
+            "prompt_tokens": input_tokens,
+            "completion_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens,
         },
-        "batch": True,
+        "batch": batch,
     }
 
 
