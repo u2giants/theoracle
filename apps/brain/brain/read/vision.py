@@ -20,7 +20,12 @@ import httpx
 from PIL import Image
 
 from brain.config import Settings, get_settings
-from brain.llm import ANTHROPIC_BASE_URL, OPENROUTER_BASE_URL, post_chat_with_rescue, resolve_provider
+from brain.llm import (
+    ANTHROPIC_BASE_URL,
+    OPENROUTER_BASE_URL,
+    post_chat_with_rescue,
+    resolve_provider,
+)
 from brain.seats import stage_model
 
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "read_visual.md"

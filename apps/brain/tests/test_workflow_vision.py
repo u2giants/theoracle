@@ -3,8 +3,8 @@ import json
 import httpx
 import pytest
 
-from brain.config import Settings
 from brain import llm
+from brain.config import Settings
 from brain.read import vision
 
 WORKFLOW_MODEL = "anthropic-direct/claude-haiku-5-5"
