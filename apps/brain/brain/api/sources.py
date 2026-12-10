@@ -989,6 +989,7 @@ def retry_partial_extractions(
             "JOIN cmap.chunk c ON c.id = e.chunk_id "
             "JOIN cmap.source s ON s.id = c.source_id "
             "WHERE e.error IS NOT NULL "
+            "AND s.retracted_at IS NULL "
             "AND s.read_state IN ('partial', 'failed') "
             "AND (%s::text[] IS NULL OR s.origin = ANY(%s::text[])) "
             "GROUP BY s.id, s.origin, s.created_at "
@@ -1023,6 +1024,11 @@ def retry_partial_extractions(
             jobs_to_insert.append((kind, Json({"source_id": source_id}), MAIN_LANE))
 
         if not opts.dry_run and jobs_to_insert:
+            conn.execute(
+                "UPDATE cmap.source SET read_state = 'extracting', read_error = NULL "
+                "WHERE id = ANY(%s::uuid[])",
+                ([source_id for source_id, _, _ in eligible],),
+            )
             with conn.cursor() as cur:
                 cur.executemany(
                     "INSERT INTO cmap.job (kind, payload, lane) VALUES (%s, %s, %s)",
