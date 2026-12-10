@@ -13,7 +13,9 @@ import socket
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
+from threading import Event, Lock
 from typing import Any
 
 import httpx
@@ -603,6 +605,64 @@ def test_five_fixtures_reach_read_state(
         "SELECT count(*) FROM cmap.chunk WHERE embedding IS NOT NULL"
     ).fetchone()
     assert embedded[0] == sum(per_kind.values())
+
+
+def test_clickup_attachment_reads_limit_download_concurrency(
+    db: psycopg.Connection,
+    storage: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_embeddings(monkeypatch)
+    ids = []
+    for i in range(3):
+        path = f"test/attachment-{i}.txt"
+        text = f"Minimum order quantity for product {i} is 24 pieces.".encode()
+        storage.upload(path, text, "text/plain")
+        source_id = db.execute(
+            "INSERT INTO cmap.source "
+            "(kind, title, storage_path, sha256, bytes, origin, provider_item_type) "
+            "VALUES ('text', 'attachment', %s, %s, %s, 'clickup', 'attachment') RETURNING id",
+            (path, f"attachment-{i}", len(text)),
+        ).fetchone()[0]
+        ids.append(str(source_id))
+    db.commit()
+
+    download = storage.download
+    slots_in_use = 0
+    slots_filled = Event()
+    exceeded_limit = Event()
+    release_downloads = Event()
+    lock = Lock()
+
+    def held_download(key: str) -> bytes:
+        nonlocal slots_in_use
+        with lock:
+            slots_in_use += 1
+            if slots_in_use == 2:
+                slots_filled.set()
+            if slots_in_use > 2:
+                exceeded_limit.set()
+        try:
+            assert release_downloads.wait(timeout=5)
+            return download(key)
+        finally:
+            with lock:
+                slots_in_use -= 1
+
+    monkeypatch.setattr(storage, "download", held_download)
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        jobs = [
+            executor.submit(handle_read_source, {"payload": {"source_id": source_id}})
+            for source_id in ids
+        ]
+        try:
+            assert slots_filled.wait(timeout=5)
+            assert not exceeded_limit.wait(timeout=1)
+        finally:
+            release_downloads.set()
+        for job in jobs:
+            job.result(timeout=10)
+    assert db.execute("SELECT count(DISTINCT source_id) FROM cmap.chunk").fetchone()[0] == 3
 
 
 def test_source_with_no_content_is_failed_not_read(
