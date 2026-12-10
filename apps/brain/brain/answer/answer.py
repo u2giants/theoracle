@@ -59,6 +59,7 @@ from brain.answer import lexical
 from brain.answer.impact import scenario_subject, trace_impact
 from brain.answer.lenses import apply_prior, default_lens_trace, lens_block, lens_keys
 from brain.authority import load_active_rules, rules_for
+from brain.clickup_durations import clickup_duration_items
 from brain.config import Settings, get_settings
 from brain.constitution import framing_block
 from brain.contradictions import disagreement_evidence, disagreement_lines
@@ -2677,6 +2678,7 @@ def _local_answer(
     item_lines, item_evidence = item_trace_items(question)
     company_lines = item_lines + company_lines
     company_evidence = item_evidence + company_evidence
+    duration_lines, duration_evidence = clickup_duration_items(question)
     flow_lines = _flow_items(function_ids, include_history)
     decision_lines, decision_rows = _select_decisions(
         vector, function_ids, include_history, settings
@@ -2687,7 +2689,7 @@ def _local_answer(
     quote_items = [_serialize_quote(quote) for quote in quotes]
     evidence_reserve_cap = (
         (
-            {"function_reports", "company", "flow", "decisions", "graph"},
+            {"clickup_duration", "function_reports", "company", "flow", "decisions", "graph"},
             int(ceiling * (1 - EVIDENCE_RESERVE_SHARE)),
         )
         if (quote_items or texts)
@@ -2695,6 +2697,7 @@ def _local_answer(
     )
     rendered, context_tokens, kept = _assemble_context(
         [
+            ("clickup_duration", duration_lines, "\n".join),
             ("function_reports", report_lines, "\n".join),
             ("company", company_lines, "\n".join),
             ("flow", flow_lines, "\n".join),
@@ -2716,6 +2719,8 @@ def _local_answer(
             else None
         ),
     )
+    duration_kept, *kept = kept
+    company_text = "\n".join(filter(None, (rendered["clickup_duration"], rendered["company"])))
     passages_text = rendered["passages"]
     if passages_text and _tokens(passages_text) > COMPRESS_MIN_TOKENS:
         passages_text = _compress_passages(
@@ -2727,6 +2732,7 @@ def _local_answer(
         and not report_lines
         and not flow_lines
         and not company_lines
+        and not duration_kept
         and not decision_lines
     ):
         empty = _dont_know(question, functions_consulted or [], mode_used)
@@ -2739,7 +2745,7 @@ def _local_answer(
         .replace("{{history}}", _render_history(history))
         .replace("{{question}}", question)
         .replace("{{function_reports}}", rendered["function_reports"] or "(none)")
-        .replace("{{company}}", rendered["company"] or "(none)")
+        .replace("{{company}}", company_text or "(none)")
         .replace("{{flow}}", rendered["flow"] or "(none)")
         .replace("{{decisions}}", rendered["decisions"] or "(none)")
         .replace("{{graph}}", rendered["graph"] or "(none)")
@@ -2754,7 +2760,7 @@ def _local_answer(
     unknowns = [str(item) for item in (raw.get("unknowns") or []) if str(item).strip()]
     report_kept = set(kept[0])
     company_kept = set(kept[1])
-    evidence = [
+    evidence = [duration_evidence[index] for index in duration_kept] + [
         item
         for index, item in enumerate(report_evidence)
         if index in report_kept and item is not None
@@ -2790,7 +2796,7 @@ def _local_answer(
             "strategies_fired": strategies,
             "source_ids": _trace_source_ids(
                 [*chunks, *decision_rows],
-                [*report_evidence, *company_evidence],
+                [*duration_evidence, *report_evidence, *company_evidence],
             ),
             "candidates_retrieved": candidates,
             "items_kept_in_budget": [
@@ -3231,6 +3237,9 @@ def _global_answer(
     item_lines, item_evidence = item_trace_items(question)
     company_lines = item_lines + company_lines
     company_evidence = item_evidence + company_evidence
+    duration_lines, duration_evidence = clickup_duration_items(question)
+    company_lines = duration_lines + company_lines
+    company_evidence = duration_evidence + company_evidence
     point_items = [
         f"- [{point.get('relevance', '')}] {point.get('text', '')} "
         f"(sources: {', '.join(point['source_ids'])})"

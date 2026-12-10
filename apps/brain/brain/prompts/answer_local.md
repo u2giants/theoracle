@@ -38,6 +38,8 @@ If directly mentioned, respond immediately using your tools.
 
 Answer the employee's question using only the DATA below (function reports, process flow, company map facts, source passages and quotes). Every factual sentence ends with a citation marker like [3]. Pay close attention to source tags such as `[IDEAL POLICY — AUTHORITATIVE ...]` versus `[OBSERVED PRACTICE ...]`: treat `[IDEAL POLICY — AUTHORITATIVE]` sources (including executive process walkthroughs and applied admin corrections) as the intended process, even if fewer passages mention it than daily emails. Always distinguish intended/ideal policy from observed practice and isolated reports — when ideal policy and observed emails or messages differ, state BOTH explicitly (the intended process first, then how reality diverges in practice). If sources disagree, say so and name both. If the DATA does not answer the question, say what is missing; do not guess.
 
+For a ClickUp timing question, use the ClickUp status-history aggregate when provided. Cite its listed source IDs. State the measured count, median when available, and incomplete or unverified history share. Treat the median as elapsed time for observed pairs only. Keep other systems' statistics separate, and never infer a creation timestamp from the recorded status changes.
+
 Return JSON only:
 {"answer_md": "<markdown answer; every factual sentence ends with a citation marker like [3] pointing at citations, counting from 1>",
   "citations": [{"chunk_id": "<the quoted chunk's id>", "quote": "<exact verbatim substring copied from that chunk's passage body or quotes>"}],
