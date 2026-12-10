@@ -29,6 +29,11 @@ Resume at Steps 5 and 10 for attachment reading. The workspace collection sweep 
 
 ## 2. Application
 
+The Step 11 timing follow-up uses observed ClickUp concept submission and approval
+timestamps for a bounded cohort. It reports the measured count and median alongside
+unverified history boundaries, including recovery flags, and cites example activity
+sources. See #768 for the release and non-admin acceptance receipt.
+
 POP Creations employees use The Oracle to search business records and understand relationships and workflows. Source text is split into passages, checked for relevance, and used in search or the Company Map. Relationships must retain exact source evidence. The Next.js web app runs on Vercel, the Python brain runs on Coolify, and Supabase holds source records. Work in u2giants/theoracle from current upstream main. See [release policy](docs/agents/13-deployment.md) and [intake plan](plan_pm_message_intake.md).
 
 ## 3. Trigger and reproduction

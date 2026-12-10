@@ -1,0 +1,168 @@
+"""Bounded evidence for aggregate ClickUp concept approval questions."""
+
+from __future__ import annotations
+
+import logging
+import re
+from typing import Any
+
+import psycopg
+
+from brain.db import get_pool
+from brain.visibility import source_visible_sql
+
+_LOG = logging.getLogger(__name__)
+_SUBMITTED = "Licensing approval: concp subm"
+_APPROVED = "Licensing approval: concp apprv"
+_TASK_LIMIT = 400
+_EVENT_LIMIT = 4_000
+_SUBMISSION = re.compile(r"\b(?:concept|concp)[\s-]+subm(?:itted|ission|it)?\b", re.I)
+_APPROVAL = re.compile(
+    r"\b(?:concept|concp)[\s-]+appr(?:oved|oval|ove|v)\b|\b(?:and|to)\s+approval\b",
+    re.I,
+)
+_AGGREGATE = re.compile(
+    r"\b(?:how long|how much time|duration\w*|median|average|typically|typical|usually|"
+    r"time\s+(?:between|from|to)|how complete|history coverage)\b",
+    re.I,
+)
+_OPEN = re.compile(r"\b(?:open|active|unclosed|not closed)\b", re.I)
+
+
+def clickup_duration_items(
+    question: str,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    if not (
+        _AGGREGATE.search(question)
+        and _SUBMISSION.search(question)
+        and _APPROVAL.search(question)
+    ):
+        return [], []
+
+    open_only = bool(_OPEN.search(question))
+    # Shared workspace evidence gives every employee the same eligible cohort
+    # and keeps restricted material out of aggregate counts as well as citations.
+    event_visibility, _ = source_visible_sql("s")
+    task_visibility, _ = source_visible_sql("task_source")
+    # A complete creation boundary is not required to subtract two observed
+    # timestamps. Keep it as a separate coverage measure instead.
+    sql = f"""
+        WITH recent_events AS MATERIALIZED (
+            SELECT id, activity, scope_key, source_id, occurred_at, attributes
+            FROM cmap.process_event
+            WHERE retracted_at IS NULL AND origin = 'clickup' AND activity IN (%s, %s)
+            ORDER BY occurred_at DESC, id DESC
+            LIMIT %s
+        ), events AS MATERIALIZED (
+            SELECT cap.task_id, e.scope_key, e.id, e.source_id,
+                   e.activity, e.occurred_at,
+                   (e.attributes->>'source_kind' = 'activity'
+                    AND e.attributes->>'timestamp_semantics' IN ('exact', 'observed_minute')
+                    AND e.attributes->>'ordering_uncertain' = 'false'
+                    AND e.attributes->>'tied_timestamp' = 'false') AS usable
+            FROM recent_events e
+            JOIN cmap.clickup_process_capture cap ON cap.source_id = e.source_id
+                AND cap.suppressed IS NOT TRUE
+            JOIN cmap.source s ON s.id = e.source_id AND {event_visibility}
+        ), recent_tasks AS MATERIALIZED (
+            SELECT task_id, source_id, max(occurred_at) AS last_seen
+            FROM events GROUP BY task_id, source_id
+            ORDER BY last_seen DESC, task_id
+            LIMIT %s
+        ), cohort AS MATERIALIZED (
+            SELECT r.*, cap.complete
+            FROM recent_tasks r
+            LEFT JOIN cmap.clickup_process_capture cap ON cap.task_id = r.task_id
+            LEFT JOIN LATERAL (
+                SELECT raw #>> '{{status,type}}' AS status_type,
+                       raw->>'archived' AS archived, retracted_at
+                FROM cmap.intake_item
+                WHERE origin = 'clickup' AND external_id = 'task:' || r.task_id || ':header'
+                LIMIT 1
+            ) h ON true
+            WHERE h.retracted_at IS NULL AND h.archived IS DISTINCT FROM 'true'
+              AND (NOT %s OR coalesce(h.status_type, cap.context #>> '{{status,type}}')
+                   IN ('open', 'custom'))
+              AND NOT EXISTS (
+                  SELECT 1 FROM cmap.intake_thread t
+                  JOIN cmap.source task_source ON task_source.id = t.source_id
+                  WHERE t.origin = 'clickup' AND t.thread_key = r.task_id
+                    AND NOT ({task_visibility})
+              )
+        ), steps AS (
+            SELECT e.*,
+                   lag(activity) OVER timeline AS previous_activity,
+                   lag(occurred_at) OVER timeline AS previous_at,
+                   lag(usable) OVER timeline AS previous_usable
+            FROM events e JOIN cohort c USING (task_id, source_id)
+            WINDOW timeline AS (PARTITION BY task_id, scope_key ORDER BY occurred_at, id)
+        ), durations AS (
+            SELECT DISTINCT ON (task_id) task_id,
+                   extract(epoch FROM (occurred_at - previous_at)) / 3600 AS hours
+            FROM steps
+            WHERE activity = %s AND previous_activity = %s AND usable AND previous_usable
+              AND occurred_at > previous_at
+            ORDER BY task_id, occurred_at DESC, id DESC
+        ), samples AS MATERIALIZED (
+            SELECT d.hours, c.source_id, c.last_seen,
+                   (c.complete IS NOT TRUE OR EXISTS (
+                       SELECT 1 FROM cmap.clickup_task_event r
+                       WHERE r.task_id = c.task_id AND r.kind = 'history'
+                         AND r.raw #>> '{{recovery,boundary_complete}}' = 'false'
+                   )) AS incomplete
+            FROM cohort c LEFT JOIN durations d USING (task_id)
+        )
+        SELECT count(*), count(hours), percentile_cont(0.5) WITHIN GROUP (ORDER BY hours),
+               count(*) FILTER (WHERE incomplete),
+               count(hours) FILTER (WHERE incomplete),
+               (array_agg(source_id::text ORDER BY (hours IS NULL), last_seen DESC, source_id))[1:3]
+        FROM samples
+    """
+    params = [
+        _SUBMITTED,
+        _APPROVED,
+        _EVENT_LIMIT,
+        _TASK_LIMIT,
+        open_only,
+        _APPROVED,
+        _SUBMITTED,
+    ]
+    try:
+        with get_pool().connection() as conn, conn.transaction():
+            conn.execute("SET LOCAL statement_timeout = '5s'")
+            total, measured, median, incomplete, measured_incomplete, sources = (
+                conn.execute(sql, params).fetchone()
+            )
+    except psycopg.Error as exc:
+        _LOG.warning("ClickUp duration evidence unavailable (%s)", exc.sqlstate)
+        return [], []
+
+    if not total:
+        return [], []
+    scope = "recorded as open " if open_only else ""
+    findings = [
+        f"ClickUp concept submission to approval cohort: {total:,} licensing tasks {scope}"
+        f"from the {_TASK_LIMIT:,} most recent candidates in Oracle's latest "
+        f"{_EVENT_LIMIT:,} matching status events.",
+        f"ClickUp coverage: {incomplete:,} of {total:,} histories ({incomplete / total:.1%}) "
+        "have an incomplete or unverified oldest boundary.",
+    ]
+    timings = f"ClickUp timing: {measured:,} of {total:,} had a usable submission-to-approval interval."
+    if measured:
+        timings += f" Median observed elapsed time: {median:,.1f} hours."
+        findings.append(
+            f"ClickUp measured intervals: {measured_incomplete:,} of {measured:,} measured tasks "
+            f"({measured_incomplete / measured:.1%}) have an incomplete or unverified oldest boundary."
+        )
+    findings.insert(0, timings)
+    findings.extend(
+        [
+            "ClickUp timing uses one observed pair per task, the latest measurable approval and its "
+            "preceding submission. Elapsed time can include intermediate statuses or revisions.",
+            "ClickUp timing excludes tasks without usable pairs. The timestamps establish no task "
+            "creation boundary. The cited activity records are examples from the cohort.",
+        ]
+    )
+    return [f"{text} (sources: {', '.join(sources)})" for text in findings], [
+        {"text": text, "source_ids": sources} for text in findings
+    ]
