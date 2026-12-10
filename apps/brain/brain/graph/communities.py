@@ -65,7 +65,7 @@ from brain.contradictions import (
     disagreement_lines,
     gap_target,
 )
-from brain.db import enqueue_job, get_pool
+from brain.db import get_pool
 from brain.embed import embed_texts, vector_literal
 from brain.graph.project import _enqueue_communities, _load_edges, _load_entities
 from brain.lang import detect_language, looks_english
@@ -3028,6 +3028,24 @@ def prune_old_versions(
     return len(doomed)
 
 
+def _enqueue_recommend() -> None:
+    """Queue one empty-payload ``recommend`` job unless one is already queued."""
+    with get_pool().connection() as conn:
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('cmap.enqueue_recommend'))"
+        )
+        conn.execute(
+            "INSERT INTO cmap.job (kind, payload) "
+            "SELECT 'recommend', '{}'::jsonb "
+            "WHERE NOT EXISTS ("
+            "  SELECT 1 FROM cmap.job "
+            "  WHERE kind = 'recommend' AND state = 'queued' "
+            "  AND payload = '{}'::jsonb"
+            ")"
+        )
+        conn.commit()
+
+
 def handle_communities(job: dict[str, Any]) -> None:
     """Job ``communities``: Leiden levels 0-2 and one report per community."""
     stats = run_communities()
@@ -3047,4 +3065,4 @@ def handle_communities(job: dict[str, Any]) -> None:
     ):
         _enqueue_communities({"continuation_of": str(job_id), "l0_remaining": remaining})
     # Step 13: recommendations run after every communities pass.
-    enqueue_job("recommend", {})
+    _enqueue_recommend()

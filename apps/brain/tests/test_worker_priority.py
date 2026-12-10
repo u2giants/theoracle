@@ -97,6 +97,12 @@ class CommunitiesPriorityTest(unittest.TestCase):
         self.assertIn("communities", worker.PRIORITY_KINDS)
 
 
+class RecommendPriorityTest(unittest.TestCase):
+    def test_recommend_is_a_priority_kind(self):
+        """#1297: recommendation refreshes must not starve behind decisions."""
+        self.assertIn("recommend", worker.PRIORITY_KINDS)
+
+
 class MainWorkerLeavesResolveTest(unittest.TestCase):
     def test_main_worker_never_claims_resolve(self):
         """#768: the linker owns resolve; the main worker must not wait on its lock."""

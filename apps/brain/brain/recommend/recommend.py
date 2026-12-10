@@ -21,10 +21,9 @@ import psycopg
 
 from brain.config import Settings, get_settings
 from brain.constitution import framing_block
-from brain.db import get_pool
+from brain.db import LIVE_SOURCE_SQL, get_pool
 from brain.embed import embed_texts
 from brain.graph.communities import _cosine, _fit
-from brain.graph.version import current_graph_version
 from brain.resolve.resolve import FrontierCapReached, _Frontier
 
 logger = logging.getLogger(__name__)
@@ -208,14 +207,33 @@ def _normalise(
 
 
 def _candidates(conn: psycopg.Connection) -> list[dict[str, Any]]:
-    """Qualifying findings from the current level-1 and company reports."""
-    version = current_graph_version(conn)
-    if version is None:
-        return []
+    """Qualifying findings from each active level-1 report and the company report.
+
+    Reads the newest version per ``(level, function_id)`` (matching
+    ``answer._load_reports``) rather than ``MAX(graph_version)`` across all
+    levels, so an incomplete level-0-only build never hides the latest reports.
+    """
     rows = conn.execute(
-        "SELECT id, level, title, report_md, findings, entity_ids FROM cmap.community "
-        "WHERE level IN (1, 2) AND graph_version = %s ORDER BY level DESC, title",
-        (version,),
+        "SELECT c.id, c.level, c.title, c.report_md, c.findings, c.entity_ids "
+        "FROM cmap.community c "
+        "WHERE c.level IN (1, 2) "
+        "AND (c.level <> 1 OR c.function_id IS NULL OR EXISTS ("
+        "  SELECT 1 FROM cmap.function f "
+        "  JOIN cmap.entity_function ef ON ef.function_id = f.id "
+        "  JOIN cmap.mention m ON m.entity_id = ef.entity_id "
+        "  JOIN cmap.chunk ch ON ch.id = m.chunk_id "
+        "  JOIN cmap.source s ON s.id = ch.source_id "
+        f"  WHERE f.id = c.function_id AND f.active AND s.map_eligible AND {LIVE_SOURCE_SQL}"
+        ")) "
+        "AND c.graph_version = CASE "
+        "  WHEN c.level = 1 AND c.function_id IS NULL THEN "
+        "    (SELECT MAX(n.graph_version) FROM cmap.community n WHERE n.level IN (1, 2)) "
+        "  ELSE "
+        "    (SELECT MAX(n.graph_version) FROM cmap.community n "
+        "     WHERE n.level = c.level "
+        "     AND n.function_id IS NOT DISTINCT FROM c.function_id) "
+        "END "
+        "ORDER BY c.level DESC, c.title",
     ).fetchall()
     out: list[dict[str, Any]] = []
     for community_id, level, title, report_md, findings, entity_ids in rows:
@@ -227,6 +245,8 @@ def _candidates(conn: psycopg.Connection) -> list[dict[str, Any]]:
                 continue
             sources = sorted({str(item) for item in finding.get("source_ids") or []})
             if len(sources) < MIN_SOURCES:
+                continue
+            if len(_titles(conn, sources)) != len(sources):
                 continue
             out.append(
                 {
@@ -274,7 +294,8 @@ def _quotes(
 
 def _titles(conn: psycopg.Connection, source_ids: list[str]) -> dict[str, str]:
     rows = conn.execute(
-        "SELECT id::text, title FROM cmap.source WHERE id = ANY(%s::uuid[])",
+        f"SELECT s.id::text, s.title FROM cmap.source s "
+        f"WHERE s.id = ANY(%s::uuid[]) AND s.map_eligible AND {LIVE_SOURCE_SQL}",
         (source_ids,),
     ).fetchall()
     return {str(row[0]): str(row[1]) for row in rows}
@@ -371,6 +392,8 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
         )
         for candidate in candidates:
             titles = _titles(conn, candidate["source_ids"])
+            if len(titles) != len(candidate["source_ids"]):
+                continue
             quotes = _quotes(conn, candidate)
             evidence = [str(candidate["finding"].get("text") or "")]
             evidence.extend(item["quote"] for item in quotes)
@@ -411,8 +434,37 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
     return stats
 
 
+def _collapse_queued_duplicates(job: dict[str, Any]) -> int:
+    """Drop redundant queued empty-payload ``recommend`` jobs before running."""
+    if job.get("payload") or {}:
+        return 0
+    job_id = job.get("id")
+    with get_pool().connection() as conn:
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('cmap.enqueue_recommend'))"
+        )
+        if job_id is None:
+            cur = conn.execute(
+                "DELETE FROM cmap.job "
+                "WHERE kind = 'recommend' AND state = 'queued' "
+                "AND payload = '{}'::jsonb"
+            )
+        else:
+            cur = conn.execute(
+                "DELETE FROM cmap.job "
+                "WHERE kind = 'recommend' AND state = 'queued' "
+                "AND payload = '{}'::jsonb AND id <> %s::uuid",
+                (job_id,),
+            )
+        conn.commit()
+        return int(cur.rowcount or 0)
+
+
 def handle_recommend(job: dict[str, Any]) -> None:
     """Job ``recommend``: recommendations for the current map's problems."""
+    collapsed = _collapse_queued_duplicates(job)
+    if collapsed:
+        logger.info("collapsed %d duplicate queued recommend job(s)", collapsed)
     stats = run_recommend()
     job_id = job.get("id")
     if job_id is not None:

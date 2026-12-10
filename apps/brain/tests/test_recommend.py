@@ -376,11 +376,129 @@ def test_api_sorted_hides_rejected_and_admin_status(
 
 
 def test_communities_queues_recommend(monkeypatch: pytest.MonkeyPatch, db: Any) -> None:
-    """The ``recommend`` job runs after ``communities``."""
+    """The ``recommend`` job runs after ``communities`` and deduplicates queued copies."""
     from brain.graph import communities as communities_mod
 
     monkeypatch.setattr(communities_mod, "run_communities", lambda: {"reports": 0})
     communities_mod.handle_communities({"id": None})
-    kinds = [row[0] for row in db.execute("SELECT kind FROM cmap.job").fetchall()]
-    assert kinds == ["recommend"]
+    communities_mod.handle_communities({"id": None})
+    rows = db.execute("SELECT id, state FROM cmap.job WHERE kind = 'recommend'").fetchall()
+    assert len(rows) == 1 and rows[0][1] == "queued"
+
+    # A running recommend job still allows one queued refresh, but never two.
+    db.execute("UPDATE cmap.job SET state = 'running' WHERE id = %s", (rows[0][0],))
+    db.commit()
+    communities_mod.handle_communities({"id": None})
+    communities_mod.handle_communities({"id": None})
+    queued = db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'recommend' AND state = 'queued'"
+    ).fetchone()[0]
+    assert queued == 1
     get_settings.cache_clear()
+
+
+def test_recommend_priority_over_decisions_and_collapses_duplicates(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#1297: recommend claims ahead of decisions and collapses queued {} copies."""
+    from brain.recommend import recommend as recommend_mod
+    from brain.worker import claim_next_job, record_result, run_handler
+
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, created_at) "
+        "VALUES ('decisions', '{\"source_id\": \"s1\"}', now() - interval '1 hour')"
+    )
+    first_id = db.execute(
+        "INSERT INTO cmap.job (kind, payload, created_at) "
+        "VALUES ('recommend', '{}', now() - interval '30 minutes') RETURNING id"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, created_at) "
+        "VALUES ('recommend', '{}', now() - interval '20 minutes'), "
+        "('recommend', '{}', now() - interval '10 minutes')"
+    )
+    db.commit()
+
+    claimed = claim_next_job()
+    assert claimed is not None
+    assert claimed["id"] == first_id
+    assert claimed["kind"] == "recommend"
+
+    monkeypatch.setattr(
+        recommend_mod,
+        "run_recommend",
+        lambda: {"candidates": 0, "recommendations": 0},
+    )
+    run_handler(claimed)
+    record_result(claimed["id"], None)
+
+    rows = db.execute(
+        "SELECT id, state FROM cmap.job WHERE kind = 'recommend'"
+    ).fetchall()
+    assert rows == [(first_id, "done")]
+    decisions_state = db.execute(
+        "SELECT state FROM cmap.job WHERE kind = 'decisions'"
+    ).fetchone()[0]
+    assert decisions_state == "queued"
+
+
+def test_candidates_ignore_newer_level0_only_version(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#1297: level-0-only partial build must not hide the latest level-1/2 reports."""
+    _seed(db, monkeypatch)
+    current = db.execute("SELECT MAX(graph_version) FROM cmap.community").fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.graph_version (version, node_count, edge_count, note) "
+        "VALUES (%s, 1, 0, 'partial')",
+        (current + 1,),
+    )
+    db.execute(
+        "INSERT INTO cmap.community (level, title, report_md, findings, entity_ids, graph_version) "
+        "VALUES (0, 'Partial level 0', 'Summary', '[]'::jsonb, '{}'::uuid[], %s)",
+        (current + 1,),
+    )
+    db.commit()
+
+    candidates = rec_mod._candidates(db)
+    assert candidates
+    assert {item["level"] for item in candidates} == {1, 2}
+
+
+def test_candidates_exclude_active_function_without_assignments(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#1297: an active function with no remaining entity assignments is skipped."""
+    ids = _seed(db, monkeypatch)
+    function_id = ids["licensing_function_id"]
+    assert any(item["community_id"] == function_id for item in rec_mod._candidates(db))
+
+    db.execute("DELETE FROM cmap.entity_function WHERE function_id = %s", (function_id,))
+    db.commit()
+
+    candidates = rec_mod._candidates(db)
+    assert all(item["community_id"] != function_id for item in candidates)
+    assert any(item["level"] == 2 for item in candidates)
+
+
+@pytest.mark.parametrize("source_update", ["restricted", "retracted"])
+def test_candidates_exclude_findings_with_ineligible_sources(
+    monkeypatch: pytest.MonkeyPatch, db: Any, source_update: str
+) -> None:
+    """#1297: restricted or retracted sources do not feed recommendations."""
+    ids = _seed(db, monkeypatch)
+    source_id = ids["transcript_id"]
+    assert any(source_id in item["source_ids"] for item in rec_mod._candidates(db))
+
+    if source_update == "restricted":
+        db.execute(
+            "UPDATE cmap.source SET visibility_scope = 'restricted' WHERE id = %s",
+            (source_id,),
+        )
+    else:
+        db.execute(
+            "UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (source_id,)
+        )
+    db.commit()
+
+    assert all(source_id not in item["source_ids"] for item in rec_mod._candidates(db))
