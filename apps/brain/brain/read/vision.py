@@ -20,7 +20,7 @@ import httpx
 from PIL import Image
 
 from brain.config import Settings, get_settings
-from brain.llm import post_chat_with_rescue
+from brain.llm import ANTHROPIC_BASE_URL, OPENROUTER_BASE_URL, post_chat_with_rescue, resolve_provider
 from brain.seats import stage_model
 
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "read_visual.md"
@@ -185,18 +185,14 @@ def visual_read(
     diagram = visual.get("diagram")
     if model and isinstance(diagram, dict) and str(diagram.get("kind")).casefold() == "flowchart":
         try:
-            workflow = _decode_visual(
-                _send_vision(
-                    {
-                        "model": model,
-                        "messages": messages,
-                        "max_tokens": 16384,
-                        "_anthropic_effort": "medium",
-                    },
-                    cfg,
-                ),
-                usage,
-            )
+            payload: dict[str, Any] = {"model": model, "messages": messages, "max_tokens": 16384}
+            base_url, _ = resolve_provider(model, cfg)
+            if base_url == ANTHROPIC_BASE_URL:
+                payload["_anthropic_effort"] = "medium"
+            elif base_url == OPENROUTER_BASE_URL:
+                payload["reasoning"] = {"effort": "medium", "exclude": True}
+                payload["provider"] = {"require_parameters": True}
+            workflow = _decode_visual(_send_vision(payload, cfg), usage)
             updated = workflow.get("diagram")
             if not isinstance(updated, dict) or updated.get("kind") != "flowchart" or not updated.get("edges"):
                 raise VisionError("workflow reader did not return flowchart arrows")

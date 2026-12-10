@@ -210,7 +210,7 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
       ``OPENROUTER_BASE_URL``.
     - ``z-ai/*`` routes to ``GLM_BASE_URL`` when ``glm_api_key(settings)`` is
       set, else ``OPENROUTER_BASE_URL`` (see ``provider_chain`` for fallback).
-    - Empty/``None`` models route to ``OPENROUTER_BASE_URL``.
+    - ``openrouter/*`` and empty/``None`` models route to ``OPENROUTER_BASE_URL``.
     - All other models (e.g. ``deepseek/*``, ``qwen/*``,
       ``google/*``, ``meta-llama/*``) route to ``STRAITLY_BASE_URL`` with
       ``straitly_api_key(settings)``.
@@ -235,7 +235,7 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
         return OPENROUTER_BASE_URL, settings.openrouter_api_key
     if model and model.startswith(_SUBQ_PREFIX):
         return SUBQ_BASE_URL, subq_api_key(settings)
-    if not model:
+    if not model or model.startswith("openrouter/"):
         return OPENROUTER_BASE_URL, settings.openrouter_api_key
     return STRAITLY_BASE_URL, straitly_api_key(settings)
 
@@ -269,6 +269,8 @@ def has_provider_key(model: str | None, settings: Settings) -> bool:
 
 def strip_provider_prefix(model: str, base_url: str | None = None) -> str:
     """Strip POP Admin or legacy direct prefixes before calling a provider API."""
+    if base_url == OPENROUTER_BASE_URL and model.startswith("openrouter/"):
+        return model.removeprefix("openrouter/")
     for prefix in _META_PROVIDER_PREFIXES:
         if model.startswith(prefix):
             return model[len(prefix) :]
