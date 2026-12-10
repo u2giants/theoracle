@@ -7,6 +7,7 @@ fixtures (CI has Postgres).
 from __future__ import annotations
 
 import json
+from collections import deque
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import Mock
@@ -335,6 +336,21 @@ def test_no_cap_no_run(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(RuntimeError):
         ingest.run(get_settings())
     get_settings.cache_clear()
+
+
+def test_only_hourly_sweeps_record_costs(monkeypatch: pytest.MonkeyPatch) -> None:
+    costs = {"gate_usd": 0.03, "estimated_usd": 0.07}
+    monkeypatch.setattr(ingest, "run", Mock(return_value=costs))
+    monkeypatch.setattr(ingest, "_recent_cost_logs", deque(maxlen=100))
+
+    ingest.handle_intake_ingest({"payload": {"hourly_sweep": True}})
+    records = ingest.recent_intake_cost_logs()
+    assert len(records) == 1
+    assert {field: records[0][field] for field in costs} == costs
+
+    # Delta and ClickUp collectors enqueue ingest with an empty payload.
+    ingest.handle_intake_ingest({"payload": {}})
+    assert ingest.recent_intake_cost_logs() == records
 
 
 def test_sweep_disabled_by_default() -> None:

@@ -428,7 +428,7 @@ def handle_intake_ingest(job: dict[str, Any]) -> None:
         days=days,
     )
     logger.info("intake_ingest: %s", counts)
-    if not payload and "gate_usd" in counts and "estimated_usd" in counts:
+    if payload.get("hourly_sweep") is True and "gate_usd" in counts and "estimated_usd" in counts:
         with _cost_logs_lock:
             _recent_cost_logs.append({
                 "timestamp": datetime.now(UTC).isoformat(),
@@ -444,7 +444,8 @@ def maybe_queue_intake(settings: Settings | None = None) -> bool:
         return False
     with get_pool(cfg).connection() as conn:
         row = conn.execute(
-            "INSERT INTO cmap.job (kind, payload) SELECT 'intake_ingest', '{}'::jsonb "
+            "INSERT INTO cmap.job (kind, payload) "
+            "SELECT 'intake_ingest', jsonb_build_object('hourly_sweep', true) "
             "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'intake_ingest' "
             "AND (state IN ('queued', 'running') "
             "OR finished_at > now() - make_interval(secs => %s))) RETURNING id",

@@ -32,7 +32,7 @@ def test_cost_log_credential_reads_only_hourly_costs(monkeypatch: pytest.MonkeyP
     )
     ingest.handle_intake_ingest({"payload": {"origin": "email"}})
     assert ingest.recent_intake_cost_logs() == []
-    ingest.handle_intake_ingest({"payload": {}})
+    ingest.handle_intake_ingest({"payload": {"hourly_sweep": True}})
     path = "/intake/cost-logs"
     with TestClient(app) as client:
         assert client.get(path, params={"token": token}).status_code == 401
