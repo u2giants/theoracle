@@ -462,4 +462,43 @@ def test_candidates_ignore_newer_level0_only_version(
 
     candidates = rec_mod._candidates(db)
     assert candidates
-    assert all(item["level"] in (1, 2) for item in candidates)
+    assert {item["level"] for item in candidates} == {1, 2}
+
+
+def test_candidates_exclude_active_function_without_assignments(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#1297: an active function with no remaining entity assignments is skipped."""
+    ids = _seed(db, monkeypatch)
+    function_id = ids["licensing_function_id"]
+    assert any(item["community_id"] == function_id for item in rec_mod._candidates(db))
+
+    db.execute("DELETE FROM cmap.entity_function WHERE function_id = %s", (function_id,))
+    db.commit()
+
+    candidates = rec_mod._candidates(db)
+    assert all(item["community_id"] != function_id for item in candidates)
+    assert any(item["level"] == 2 for item in candidates)
+
+
+@pytest.mark.parametrize("source_update", ["restricted", "retracted"])
+def test_candidates_exclude_findings_with_ineligible_sources(
+    monkeypatch: pytest.MonkeyPatch, db: Any, source_update: str
+) -> None:
+    """#1297: restricted or retracted sources do not feed recommendations."""
+    ids = _seed(db, monkeypatch)
+    source_id = ids["transcript_id"]
+    assert any(source_id in item["source_ids"] for item in rec_mod._candidates(db))
+
+    if source_update == "restricted":
+        db.execute(
+            "UPDATE cmap.source SET visibility_scope = 'restricted' WHERE id = %s",
+            (source_id,),
+        )
+    else:
+        db.execute(
+            "UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (source_id,)
+        )
+    db.commit()
+
+    assert all(source_id not in item["source_ids"] for item in rec_mod._candidates(db))

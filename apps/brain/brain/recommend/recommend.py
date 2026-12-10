@@ -21,7 +21,7 @@ import psycopg
 
 from brain.config import Settings, get_settings
 from brain.constitution import framing_block
-from brain.db import get_pool
+from brain.db import LIVE_SOURCE_SQL, get_pool
 from brain.embed import embed_texts
 from brain.graph.communities import _cosine, _fit
 from brain.resolve.resolve import FrontierCapReached, _Frontier
@@ -218,7 +218,12 @@ def _candidates(conn: psycopg.Connection) -> list[dict[str, Any]]:
         "FROM cmap.community c "
         "WHERE c.level IN (1, 2) "
         "AND (c.level <> 1 OR c.function_id IS NULL OR EXISTS ("
-        "  SELECT 1 FROM cmap.function f WHERE f.id = c.function_id AND f.active"
+        "  SELECT 1 FROM cmap.function f "
+        "  JOIN cmap.entity_function ef ON ef.function_id = f.id "
+        "  JOIN cmap.mention m ON m.entity_id = ef.entity_id "
+        "  JOIN cmap.chunk ch ON ch.id = m.chunk_id "
+        "  JOIN cmap.source s ON s.id = ch.source_id "
+        f"  WHERE f.id = c.function_id AND f.active AND s.map_eligible AND {LIVE_SOURCE_SQL}"
         ")) "
         "AND c.graph_version = CASE "
         "  WHEN c.level = 1 AND c.function_id IS NULL THEN "
@@ -240,6 +245,8 @@ def _candidates(conn: psycopg.Connection) -> list[dict[str, Any]]:
                 continue
             sources = sorted({str(item) for item in finding.get("source_ids") or []})
             if len(sources) < MIN_SOURCES:
+                continue
+            if len(_titles(conn, sources)) != len(sources):
                 continue
             out.append(
                 {
@@ -287,7 +294,8 @@ def _quotes(
 
 def _titles(conn: psycopg.Connection, source_ids: list[str]) -> dict[str, str]:
     rows = conn.execute(
-        "SELECT id::text, title FROM cmap.source WHERE id = ANY(%s::uuid[])",
+        f"SELECT s.id::text, s.title FROM cmap.source s "
+        f"WHERE s.id = ANY(%s::uuid[]) AND s.map_eligible AND {LIVE_SOURCE_SQL}",
         (source_ids,),
     ).fetchall()
     return {str(row[0]): str(row[1]) for row in rows}
@@ -384,6 +392,8 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
         )
         for candidate in candidates:
             titles = _titles(conn, candidate["source_ids"])
+            if len(titles) != len(candidate["source_ids"]):
+                continue
             quotes = _quotes(conn, candidate)
             evidence = [str(candidate["finding"].get("text") or "")]
             evidence.extend(item["quote"] for item in quotes)
