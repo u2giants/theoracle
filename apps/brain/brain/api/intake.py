@@ -6,12 +6,15 @@ message text.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import re
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from psycopg.types.json import Json
 from pydantic import AwareDatetime, BaseModel, Field, JsonValue, StringConstraints
 
@@ -19,10 +22,31 @@ from brain.api.deps import User, require_admin
 from brain.config import get_settings
 from brain.db import INTAKE_BACKFILL_LANE, get_pool
 from brain.intake.collect import ORIGINS
+from brain.intake.ingest import recent_intake_cost_logs
 
 router = APIRouter()
 
 VERDICTS = frozenset({"pending", "kept", "dropped"})
+
+
+@router.get("/intake/cost-logs", include_in_schema=False)
+def hourly_intake_cost_logs(
+    request: Request, response: Response
+) -> dict[str, list[dict[str, str | float]]]:
+    """A dedicated credential can read only the cost fields from hourly intake logs."""
+    verifier = get_settings().brain_intake_log_reader_sha256
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    if (
+        not re.fullmatch(r"[a-f0-9]{64}", verifier or "")
+        or scheme != "Bearer"
+        or not re.fullmatch(r"[a-zA-Z0-9]{48}", token)
+        or not hmac.compare_digest(hashlib.sha256(token.encode("ascii")).hexdigest(), verifier)
+    ):
+        raise HTTPException(
+            status_code=401, detail="Unauthorized", headers={"Cache-Control": "no-store"}
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return {"runs": recent_intake_cost_logs()}
 
 
 @router.get("/intake/threads")

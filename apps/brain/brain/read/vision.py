@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import base64
 import io
-import logging
 import json
+import logging
 import re
 from contextvars import ContextVar
 from pathlib import Path

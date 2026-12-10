@@ -23,8 +23,10 @@ import hashlib
 import json
 import logging
 import uuid
+from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from threading import Lock
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -49,6 +51,14 @@ EST_USD_PER_PASSAGE_BATCH_3PASS = 0.0018
 EST_USD_PER_PASSAGE_SYNC_3PASS = 0.0032
 EST_USD_PER_PASSAGE_RAG_ONLY = 0.0002
 INTAKE_SWEEP_SECONDS = 3600
+_recent_cost_logs: deque[dict[str, str | float]] = deque(maxlen=100)
+_cost_logs_lock = Lock()
+
+
+def recent_intake_cost_logs() -> list[dict[str, str | float]]:
+    """Return only the approved fields from this process's hourly intake log events."""
+    with _cost_logs_lock:
+        return list(_recent_cost_logs)
 
 
 def estimated_usd_per_passage(settings: Settings) -> float:
@@ -418,6 +428,13 @@ def handle_intake_ingest(job: dict[str, Any]) -> None:
         days=days,
     )
     logger.info("intake_ingest: %s", counts)
+    if not payload and "gate_usd" in counts and "estimated_usd" in counts:
+        with _cost_logs_lock:
+            _recent_cost_logs.append({
+                "timestamp": datetime.now(UTC).isoformat(),
+                "gate_usd": counts["gate_usd"],
+                "estimated_usd": counts["estimated_usd"],
+            })
 
 
 def maybe_queue_intake(settings: Settings | None = None) -> bool:
