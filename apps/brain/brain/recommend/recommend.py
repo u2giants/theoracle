@@ -213,12 +213,22 @@ def _candidates(conn: psycopg.Connection) -> list[dict[str, Any]]:
     ``answer._load_reports``) rather than ``MAX(graph_version)`` across all
     levels, so an incomplete level-0-only build never hides the latest reports.
     """
+    # Report prose has no complete source attribution. Only load findings,
+    # whose citations can be checked before their text reaches the model.
     rows = conn.execute(
-        "SELECT c.id, c.level, c.title, c.report_md, c.findings, c.entity_ids "
+        "SELECT c.id, c.level, c.findings, c.entity_ids "
         "FROM cmap.community c "
         "WHERE c.level IN (1, 2) "
         "AND (c.level <> 1 OR c.function_id IS NULL OR EXISTS ("
-        "  SELECT 1 FROM cmap.function f WHERE f.id = c.function_id AND f.active"
+        "  SELECT 1 FROM cmap.function f "
+        "  JOIN cmap.entity_function ef ON ef.function_id = f.id "
+        "  JOIN cmap.mention m ON m.entity_id = ef.entity_id "
+        "  JOIN cmap.chunk ch ON ch.id = m.chunk_id "
+        "  JOIN cmap.source s ON s.id = ch.source_id "
+        "  WHERE f.id = c.function_id AND f.active AND s.map_eligible "
+        "  AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace' "
+        "  AND ch.source_id NOT IN (SELECT supersedes_source_id "
+        "  FROM cmap.source_version WHERE decided_at IS NOT NULL)"
         ")) "
         "AND c.graph_version = CASE "
         "  WHEN c.level = 1 AND c.function_id IS NULL THEN "
@@ -231,7 +241,7 @@ def _candidates(conn: psycopg.Connection) -> list[dict[str, Any]]:
         "ORDER BY c.level DESC, c.title",
     ).fetchall()
     out: list[dict[str, Any]] = []
-    for community_id, level, title, report_md, findings, entity_ids in rows:
+    for community_id, level, findings, entity_ids in rows:
         items = findings if isinstance(findings, list) else json.loads(findings or "[]")
         for finding in items:
             if not isinstance(finding, dict):
@@ -241,12 +251,12 @@ def _candidates(conn: psycopg.Connection) -> list[dict[str, Any]]:
             sources = sorted({str(item) for item in finding.get("source_ids") or []})
             if len(sources) < MIN_SOURCES:
                 continue
+            if len(_eligible_titles(conn, sources)) != len(sources):
+                continue
             out.append(
                 {
                     "community_id": str(community_id),
                     "level": int(level),
-                    "title": str(title or ""),
-                    "report_md": str(report_md or ""),
                     "entity_ids": [str(item) for item in entity_ids or []],
                     "finding": finding,
                     "source_ids": sources,
@@ -285,9 +295,12 @@ def _quotes(
     return picked[:MAX_QUOTES]
 
 
-def _titles(conn: psycopg.Connection, source_ids: list[str]) -> dict[str, str]:
+def _eligible_titles(conn: psycopg.Connection, source_ids: list[str]) -> dict[str, str]:
     rows = conn.execute(
-        "SELECT id::text, title FROM cmap.source WHERE id = ANY(%s::uuid[])",
+        "SELECT id::text, title FROM cmap.source WHERE id = ANY(%s::uuid[]) "
+        "AND map_eligible AND retracted_at IS NULL AND visibility_scope = 'workspace' "
+        "AND id NOT IN (SELECT supersedes_source_id FROM cmap.source_version "
+        "WHERE decided_at IS NOT NULL)",
         (source_ids,),
     ).fetchall()
     return {str(row[0]): str(row[1]) for row in rows}
@@ -310,8 +323,6 @@ def _context(
     lines.append("QUOTES:")
     for item in quotes:
         lines.append(f'- [{item["source_id"]}] "{item["quote"]}"')
-    lines.append(f"AREA REPORT ({candidate['title']}):")
-    lines.append(candidate["report_md"])
     context, cut = _fit(lines, frontier)
     if cut:
         logger.warning(
@@ -383,8 +394,10 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
             embed_texts(existing_problems, cfg) if existing_problems else []
         )
         for candidate in candidates:
-            titles = _titles(conn, candidate["source_ids"])
             quotes = _quotes(conn, candidate)
+            titles = _eligible_titles(conn, candidate["source_ids"])
+            if len(titles) != len(candidate["source_ids"]):
+                continue
             evidence = [str(candidate["finding"].get("text") or "")]
             evidence.extend(item["quote"] for item in quotes)
             try:

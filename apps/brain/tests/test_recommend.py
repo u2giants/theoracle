@@ -137,6 +137,11 @@ def test_fixture_licensing_stall_recommendation(
 ) -> None:
     """Done-when: the licensing approval stall gets >= 2 explanations and "no change"."""
     ids = _seed(db, monkeypatch)
+    db.execute(
+        "UPDATE cmap.community SET report_md = 'Unattributed report prose' "
+        "WHERE level IN (1, 2)"
+    )
+    db.commit()
     fake = FakeRecommend()
     monkeypatch.setattr(resolve_mod, "_post_chat", fake)
     stats = run_recommend()
@@ -157,6 +162,7 @@ def test_fixture_licensing_stall_recommendation(
         assert cited, "explanations cite no source"
     # Only level-1 and company findings with >= 2 distinct sources were asked about.
     assert all("SOURCES (cite these ids)" in prompt for prompt in fake.prompts)
+    assert all("Unattributed report prose" not in prompt for prompt in fake.prompts)
     assert any(ids["transcript_id"] in prompt for prompt in fake.prompts)
     levels = {
         int(row[0])
@@ -205,10 +211,7 @@ def test_no_numbers_without_metric_source(
     assert stats["recommendations"] >= 1, stats
     for prompt in fake.prompts:
         data = UUID_RE.sub("", prompt.split("DATA:\n<<<\n", 1)[1].split("\n>>>", 1)[0])
-        evidence = (
-            data.split("SOURCES", 1)[0]
-            + data.split("QUOTES:", 1)[1].split("AREA REPORT", 1)[0]
-        )
+        evidence = data.split("SOURCES", 1)[0] + data.split("QUOTES:", 1)[1]
         assert not re.search(r"\d", evidence), evidence
     rows = _rows(db)
     assert rows
@@ -463,3 +466,47 @@ def test_candidates_ignore_newer_level0_only_version(
     candidates = rec_mod._candidates(db)
     assert candidates
     assert all(item["level"] in (1, 2) for item in candidates)
+
+
+def test_candidates_exclude_active_function_without_assignments(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    ids = _seed(db, monkeypatch)
+    function_id = ids["licensing_function_id"]
+    assert any(
+        item["community_id"] == function_id for item in rec_mod._candidates(db)
+    )
+
+    db.execute("DELETE FROM cmap.entity_function WHERE function_id = %s", (function_id,))
+
+    assert db.execute(
+        "SELECT active FROM cmap.function WHERE id = %s", (function_id,)
+    ).fetchone() == (True,)
+    candidates = rec_mod._candidates(db)
+    assert all(item["community_id"] != function_id for item in candidates)
+    assert any(item["level"] == 2 for item in candidates)
+
+
+@pytest.mark.parametrize("source_update", ["restricted", "retracted"])
+def test_candidates_exclude_findings_with_ineligible_sources(
+    monkeypatch: pytest.MonkeyPatch, db: Any, source_update: str
+) -> None:
+    ids = _seed(db, monkeypatch)
+    source_id = ids["transcript_id"]
+    assert any(
+        source_id in item["source_ids"] for item in rec_mod._candidates(db)
+    )
+
+    if source_update == "restricted":
+        db.execute(
+            "UPDATE cmap.source SET visibility_scope = 'restricted' WHERE id = %s",
+            (source_id,),
+        )
+    else:
+        db.execute(
+            "UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (source_id,)
+        )
+
+    assert all(
+        source_id not in item["source_ids"] for item in rec_mod._candidates(db)
+    )

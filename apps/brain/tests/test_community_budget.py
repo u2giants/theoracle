@@ -28,10 +28,10 @@ def test_continuation_requires_progress(monkeypatch, completed, remaining, prior
     queue = MagicMock()
     monkeypatch.setattr(communities, "_enqueue_communities", queue)
     recommend = MagicMock()
-    monkeypatch.setattr(communities, "enqueue_job", recommend)
+    monkeypatch.setattr(communities, "_enqueue_recommend", recommend)
     communities.handle_communities({"id": "source", "payload": {"l0_remaining": prior}})
     if continues:
         queue.assert_called_once_with({"continuation_of": "source", "l0_remaining": remaining})
     else:
         queue.assert_not_called()
-    recommend.assert_called_once_with("recommend", {})
+    recommend.assert_called_once_with()
