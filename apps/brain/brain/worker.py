@@ -397,6 +397,29 @@ ORPHAN_FAIL_KINDS: tuple[str, ...] = ("read_source",)
 ORPHAN_FAILED_ERROR = "stopped: the brain restarted during this read 3 times"
 
 
+def _sweep_orphans_after_grace(stop: threading.Event) -> None:
+    """Requeue a dead process's jobs once the grace has passed.
+
+    Runs on its own thread: in the main loop the sweep waited behind whatever
+    long job the main worker claimed first, so a crash's relations jobs stayed
+    'running' for over 20 minutes (2026-12-10 12:25 AM EST, #768).
+    """
+    while True:
+        try:
+            booted_at = boot_time()
+            break
+        except Exception as exc:
+            logger.warning("orphaned job sweep failed: %s", exc)
+            if stop.wait(POLL_SECONDS):
+                return
+    if stop.wait(ORPHAN_GRACE_SECONDS):
+        return
+    try:
+        requeue_orphans(booted_at)
+    except Exception as exc:
+        logger.warning("orphaned job sweep failed: %s", exc)
+
+
 def requeue_orphans(started_before: Any) -> int:
     """Requeue jobs left 'running' by a process that no longer exists.
 
@@ -470,25 +493,20 @@ def run_worker(
     # the cadence to ~45 minutes and failed the 24-hour check (#768).
     intake_scheduler = lane == INTAKE_LANE and kinds is None
     last_schedule_check = 0.0
-    started = time.monotonic()
-    booted_at: Any = None
     prefer_priority = True
     # The linker owns resolve. On the main worker a second resolve only waited
     # on the linker's entity-write lock, and whole-map jobs such as the
     # directory sync waited behind it (#768, 2026-12-08).
     exclude = LINKER_KINDS if main else ()
-    orphans_swept = False
+    if main:
+        threading.Thread(
+            target=_sweep_orphans_after_grace,
+            args=(stop,),
+            name="brain-orphan-sweep",
+            daemon=True,
+        ).start()
     while not stop.is_set():
         now = time.monotonic()
-        if main and not orphans_swept:
-            try:
-                if booted_at is None:
-                    booted_at = boot_time()
-                if now - started >= ORPHAN_GRACE_SECONDS:
-                    requeue_orphans(booted_at)
-                    orphans_swept = True
-            except Exception as exc:
-                logger.warning("orphaned job sweep failed: %s", exc)
         try:
             draining = is_draining()
         except Exception as exc:
