@@ -43,12 +43,25 @@ def test_global_citations_follow_trimmed_findings_points_and_disagreements(monke
     monkeypatch.setattr(answer, "_load_reports", lambda *_: [company, function])
     monkeypatch.setattr(answer, "_map_points", lambda *_: points)
     monkeypatch.setattr(answer, "_tokens", lambda text: len(text.split()))
-    ask = Mock(
-        return_value={
+    def draft(prompt, *_args):
+        dispute = next(
+            line.removeprefix("- ").rsplit(" (sources: ", 1)[0]
+            for line in prompt.splitlines()
+            if line.startswith("- ") and sources[4] in line
+        )
+        findings = [
+            "Shown finding", long_text, "Shown point", long_text,
+            dispute, dispute, long_text,
+        ]
+        return {
             "answer_md": " ".join(f"Claim [{i}]." for i in range(1, 8)),
-            "citations": [{"source_id": source} for source in sources],
+            "citations": [
+                {"source_id": source, "finding": finding}
+                for source, finding in zip(sources, findings, strict=True)
+            ],
         }
-    )
+
+    ask = Mock(side_effect=draft)
     monkeypatch.setattr(answer, "_ask", ask)
 
     settings = SimpleNamespace(brain_answer_context_tokens=60)

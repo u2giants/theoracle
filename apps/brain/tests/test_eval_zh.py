@@ -104,4 +104,4 @@ def test_eval_detects_broken_citations_zh(
         item for item in run["results"] if ZH_QUESTION in str(item.get("question"))
     ]
     assert zh_results
-    assert any("(uncited)" in str(item["answer_md"]) for item in zh_results)
+    assert any(item["missing"] for item in zh_results)

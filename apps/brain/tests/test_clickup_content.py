@@ -1734,7 +1734,7 @@ def test_clickup_answer_requires_matching_source(
         # answer composer must keep only what was visible and valid.
         payload = json.dumps(
             {
-                "answer": "Pre-production dispatch requires written licensor signoff [1].",
+                "answer_md": "Pre-production dispatch requires written licensor signoff [1].",
                 "citations": [
                     {"n": 1, "source_id": pub_sid, "chunk_id": pub_cid, "quote": quote_ok},
                     {"n": 2, "source_id": res_sid, "chunk_id": res_cid, "quote": "Confidential executive override code OMEGA-99."},
@@ -1745,6 +1745,10 @@ def test_clickup_answer_requires_matching_source(
         return {"choices": [{"message": {"content": payload}}], "usage": {"total_tokens": 50}}
 
     monkeypatch.setattr(ans_mod, "post_chat_with_rescue", fake_chat)
+    monkeypatch.setattr(
+        ans_mod, "_run_checks",
+        lambda planned, _: ({index: "supported" for index, *_ in planned}, 0),
+    )
 
     resp = client.post(
         "/answer",

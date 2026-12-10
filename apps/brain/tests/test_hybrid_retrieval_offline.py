@@ -71,7 +71,7 @@ def test_hybrid_budget_caps_shown_records_and_binds_citations(
         }
 
     oversized = chunk("large", "oversized " * 300)
-    records = [chunk(f"r{i}", f"Record {i} shipped.") for i in range(5)]
+    records = [chunk(f"r{i}", f"Shipment record number {i} was dispatched today.") for i in range(5)]
     neighbour = chunk("adjacent", "A neighboring approval.", neighbor_of="r0")
     raw_citations = [
         {"chunk_id": item["id"], "quote": item["text"]}

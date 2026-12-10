@@ -175,7 +175,10 @@ def test_constitution_never_creates_fake_citations(
     fake = fake_answer(monkeypatch)
     fake.override = {
         "answer_md": "Acme makes decor [1]. The release stalls at sign-off [2].",
-        "citations": [{"source_id": "constitution"}, {"source_id": seen}],
+        "citations": [
+            {"source_id": "constitution", "finding": "Acme makes decor"},
+            {"source_id": seen, "finding": "Sign-off stalls the release"},
+        ],
         "unknowns": [],
     }
     result = answer_question("What stalls the sign-off?", "global", [])
@@ -185,7 +188,8 @@ def test_constitution_never_creates_fake_citations(
     assert "Licensor approval of artwork." in prompt
     assert "Not yet approved." not in prompt  # proposed terms never frame
     assert [c["source_id"] for c in result["citations"]] == [seen]
-    assert "Acme makes decor. (uncited)" in result["answer_md"]
+    assert "Acme makes decor" not in result["answer_md"]
+    assert any("Acme makes decor" in topic for topic in result["unknowns"])
 
 
 # ------------------------------------------------------------------ glossary

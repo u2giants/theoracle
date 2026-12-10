@@ -219,7 +219,6 @@ def journey_items() -> tuple[list[str], list[dict[str, Any] | None]]:
         lines.append(line)
         item: dict[str, Any] = {"text": text, "source_ids": stage["source_ids"]}
         if stage.get("designflow_source_id"):
-            item["text"] = line
             item["designflow_source_id"] = stage["designflow_source_id"]
             item["stage_name"] = stage["name"]
         evidence.append(item)
@@ -233,6 +232,8 @@ def add_designflow_citations(
     answer_md: str,
     citations: list[dict[str, Any]],
     evidence: list[dict[str, Any]],
+    *,
+    one_stage_per_sentence: bool = False,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Cite every DesignFlow stage record the answer was shown but left uncited.
 
@@ -267,6 +268,9 @@ def add_designflow_citations(
         added.append(f"{stage_name} [{len(out)}]")
     if not added:
         return answer_md, citations
+    if one_stage_per_sentence:
+        stages = "\n".join(f"- DesignFlow PLM record for {stage}." for stage in added)
+        return answer_md.rstrip() + "\n\n" + stages, out
     return answer_md.rstrip() + "\n\nDesignFlow PLM records: " + "; ".join(added) + ".", out
 
 

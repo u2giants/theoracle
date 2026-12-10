@@ -13,6 +13,7 @@ import pytest
 from test_answer import (
     _seed_function_chunk,
     _seed_functions,
+    _seed_text,
     _wrap,
     answer_env,  # noqa: F401  (pytest fixture)
     fake_answer,
@@ -33,6 +34,101 @@ def _texts() -> list[str]:
         * 4
         for index in range(8)
     ]
+
+
+def test_verbatim_fragment_is_too_short_to_cite() -> None:
+    quote = "The repair desk logs each approved change."
+    chunk = {
+        "id": "chunk",
+        "source_id": "source",
+        "title": "Repair records",
+        "locator": None,
+        "text": quote,
+    }
+    _, citations = answer_mod._finalize_citations(
+        "A short excerpt [1]. A complete excerpt [2].",
+        [
+            {"chunk_id": "chunk", "quote": "The repair desk"},
+            {"chunk_id": "chunk", "quote": quote},
+        ],
+        [chunk],
+        prompt_text=quote,
+    )
+    assert [cite["quote"] for cite in citations] == [quote]
+
+
+def test_failed_rewrite_moves_topic_to_unknowns(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        answer_mod, "_run_checks", lambda *_: ({0: "supported", 1: "not"}, 0)
+    )
+    monkeypatch.setattr(answer_mod, "_rewrite_sentence", lambda *_: (None, 0))
+    result = answer_mod._verify_support(
+        {
+            "answer_md": "The desk logs changes. [1] Robots approve changes. [2]",
+            "citations": [{"quote": "the repair desk logs changes"}, {"quote": "robots"}],
+            "unknowns": [],
+        },
+        get_settings(),
+        {},
+    )
+    assert result["answer_md"] == "The desk logs changes. [1]"
+    assert len(result["citations"]) == 1
+    assert any("Robots approve changes" in topic for topic in result["unknowns"])
+
+
+def test_global_citations_bind_to_findings_and_cap_markers(db: Any) -> None:
+    sources = [
+        _seed_text(db, f"Source evidence {index}.", f"global-{index}")
+        for index in range(4)
+    ]
+    findings = [f"The review desk recorded decision {index}." for index in range(4)]
+    evidence = [
+        {"text": finding, "source_ids": [source]}
+        for source, finding in zip(sources, findings, strict=True)
+    ]
+    citations = [{"source_id": sources[1], "finding": findings[0]}] + [
+        {"source_id": source, "finding": finding}
+        for source, finding in zip(sources, findings, strict=True)
+    ]
+    md, kept = answer_mod._finalize_global(
+        "The desk kept records [1][2][3][4][5]. Other details [5].",
+        citations,
+        evidence,
+    )
+    assert md == "The desk kept records. [1] [2] [3] Other details. [4]"
+    assert [(cite["source_id"], cite["quote"]) for cite in kept] == list(
+        zip(sources, findings, strict=True)
+    )
+
+
+def test_abstention_gives_a_next_contact() -> None:
+    result = answer_mod._verify_support(
+        {
+            "answer_md": "The date is Tuesday. (uncited)",
+            "citations": [],
+            "_abstention": "I couldn't verify the date. Ask the scheduling lead.",
+        },
+        get_settings(),
+        {},
+    )
+    assert result["answer_md"] == "I couldn't verify the date. Ask the scheduling lead."
+    assert result["supported_share"] == 0
+    assert "_abstention" not in result
+
+
+def test_dropped_list_item_leaves_no_dangling_number(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        answer_mod, "_run_checks",
+        lambda planned, _: ({index: "supported" for index, *_ in planned}, 0),
+    )
+    md = answer_mod._renumber("1. Unverified date [1]\n2. Confirmed date [2]", {2: 1})
+    result = answer_mod._verify_support(
+        {"answer_md": md, "citations": [{"quote": "The schedule confirms the date."}]},
+        get_settings(),
+        {},
+    )
+    assert result["answer_md"] == "2. Confirmed date [1]"
+    assert result["unknowns"] == ["Could not verify: 1. Unverified date"]
 
 
 def test_trimmed_and_compressed_chunks_rejected_from_citations(
@@ -82,7 +178,7 @@ def test_trimmed_and_compressed_chunks_rejected_from_citations(
     cited = [item["chunk_id"] for item in result["citations"]]
     assert set(cited) == shown  # trimmed chunks never cited
     assert all(len(item["quote"]) == 40 for item in result["citations"])
-    assert "(uncited)" in result["answer_md"]
+    assert any("Claim" in topic for topic in result["unknowns"])
 
 
 def test_trimmed_chunk_never_falls_back_to_source_citation(
@@ -171,15 +267,16 @@ def test_parallel_map_points_merges_usage_validates_batch_sources_and_preserves_
         points = [
             # Equal relevance everywhere: order must be batch asc, point asc.
             {
-                "text": f"p{first}-a",
+                "text": f"finding {first}",
                 "source_ids": [f"s{first}", "s-foreign"],
                 "relevance": 5,
             },
-            {"text": f"p{first}-b", "source_ids": [f"s{present[-1]}"], "relevance": 5},
+            {"text": f"finding {present[-1]}", "source_ids": [f"s{present[-1]}"], "relevance": 5},
         ]
         if first == 10:
-            points.append({"text": "top", "source_ids": ["s12"], "relevance": 9})
-            points.append({"text": "stolen", "source_ids": ["s0"], "relevance": 7})
+            points.append({"text": "finding 12", "source_ids": ["s12"], "relevance": 9})
+            points.append({"text": "finding 11", "source_ids": ["s12"], "relevance": 7})
+            points.append({"text": "stolen", "source_ids": ["s12"], "relevance": 7})
         with lock:
             active["now"] -= 1
         return _wrap({"points": points})
@@ -197,20 +294,18 @@ def test_parallel_map_points_merges_usage_validates_batch_sources_and_preserves_
     assert usage == {"frontier_calls": 5, "frontier_tokens": 7 + 4 * 50}
     texts = [point["text"] for point in points]
     assert texts == [
-        "top",
-        "stolen",
-        "p0-a",
-        "p0-b",
-        "p10-a",
-        "p10-b",
-        "p20-a",
-        "p20-b",
-        "p30-a",
-        "p30-b",
+        "finding 12",
+        "finding 0",
+        "finding 9",
+        "finding 10",
+        "finding 19",
+        "finding 20",
+        "finding 29",
+        "finding 30",
+        "finding 34",
     ]
     by_text = {point["text"]: point for point in points}
-    assert by_text["p0-a"]["source_ids"] == ["s0"]  # s-foreign dropped
-    assert by_text["stolen"]["source_ids"] == []  # s0 was not in batch 2
+    assert by_text["finding 0"]["source_ids"] == ["s0"]  # s-foreign dropped
     assert all("_order" not in point for point in points)
 
 

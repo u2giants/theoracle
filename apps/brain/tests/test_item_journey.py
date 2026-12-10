@@ -58,7 +58,7 @@ def test_designflow_records_cited_first_for_design_and_licensing(monkeypatch):
         item_journey, "get_pool", lambda: SimpleNamespace(connection=lambda: nullcontext(conn))
     )
     lines, evidence = item_journey.journey_items()
-    assert evidence[2]["text"] == lines[2]
+    assert evidence[2]["text"] == lines[2].removeprefix("- ").rsplit(" (sources: ", 1)[0]
     assert lines[2].endswith("(sources: df-design, s1)")
 
 
@@ -160,9 +160,14 @@ def test_journey_answer_includes_and_cites_stage(monkeypatch, journey_source, mo
     def ask(prompt, _settings, _usage):
         assert item_journey.JOURNEY_TITLE in prompt
         assert f"Review PO; Order intake (sources: {journey_source})" in prompt
+        finding = next(
+            line.removeprefix("- ").rsplit(" (sources: ", 1)[0]
+            for line in prompt.splitlines()
+            if f"Review PO; Order intake (sources: {journey_source})" in line
+        )
         return {
             "answer_md": "The buyer handles the purchase order. [1]",
-            "citations": [{"source_id": journey_source}],
+            "citations": [{"source_id": journey_source, "finding": finding}],
         }
 
     monkeypatch.setattr(answer_mod, "_ask", ask)
@@ -240,5 +245,7 @@ def test_uncited_designflow_stage_records_are_added(monkeypatch):
 
     monkeypatch.setattr(answer_mod, "_run_checks", check_support)
     result = answer_mod._verify_support({"answer_md": md, "citations": cites}, None, {})
-    assert result["answer_md"].endswith("(verifying)")
-    assert result["supported_share"] == 0.3333
+    assert result["answer_md"] == "Design. [1]"
+    assert [item["source_id"] for item in result["citations"]] == [design]
+    assert any("Licensor concept approval" in topic for topic in result["unknowns"])
+    assert result["supported_share"] == 1.0

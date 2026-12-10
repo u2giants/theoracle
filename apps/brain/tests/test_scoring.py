@@ -372,7 +372,7 @@ def test_passage_text_exposes_chunk_id_for_verbatim_citation(db: Any) -> None:
 
     md_ok, cits_ok = _finalize_local(
         "Buyer sign-off happens first [1].",
-        [{"chunk_id": chunk["id"], "quote": "buyer sign-off before PO confirmation."}],
+        [{"chunk_id": chunk["id"], "quote": chunk["text"]}],
         [chunk],
         prompt_text=rendered,
     )

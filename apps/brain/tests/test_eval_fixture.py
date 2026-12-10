@@ -273,7 +273,7 @@ def test_eval_detects_broken_citations(
     monkeypatch.setattr(answer_mod, "_finalize_local", broken_finalize)
     run = run_eval()
     assert run["mean_score"] < 0.8
-    assert any("(uncited)" in item["answer_md"] for item in run["results"])
+    assert any(item["missing"] for item in run["results"] if not item["abstention"])
 
 
 def test_eval_records_retrieval_and_budget_survival_recall(
