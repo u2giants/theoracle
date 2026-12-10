@@ -215,8 +215,6 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
       ``google/*``, ``meta-llama/*``) route to ``STRAITLY_BASE_URL`` with
       ``straitly_api_key(settings)``.
     """
-    if model and model.startswith("openrouter/"):
-        return OPENROUTER_BASE_URL, settings.openrouter_api_key
     if model and model.startswith(_META_PROVIDER_PREFIXES):
         return META_BASE_URL, settings.brain_meta_api_key
     if model and model.startswith(_OPENAI_PROVIDER_PREFIXES):
@@ -271,8 +269,6 @@ def has_provider_key(model: str | None, settings: Settings) -> bool:
 
 def strip_provider_prefix(model: str, base_url: str | None = None) -> str:
     """Strip POP Admin or legacy direct prefixes before calling a provider API."""
-    if base_url == OPENROUTER_BASE_URL and model.startswith("openrouter/"):
-        return model.removeprefix("openrouter/")
     for prefix in _META_PROVIDER_PREFIXES:
         if model.startswith(prefix):
             return model[len(prefix) :]
@@ -860,12 +856,17 @@ def _post_chat_to(
         raise error_cls(f"{label}: no API key for provider {provider} model {model!r}")
     body = dict(payload)
     body["model"] = strip_provider_prefix(model, base_url)
+    native_effort = body.pop("_anthropic_effort", None)
+    if native_effort and base_url != ANTHROPIC_BASE_URL:
+        raise error_cls(f"{label}: native Anthropic reasoning requires an Anthropic route")
     if base_url == OPENROUTER_BASE_URL:
         try:
             body = apply_to_payload(body, task_scopes)
         except ProviderRegistryUnavailable as exc:
             raise error_cls(str(exc)) from exc
     body = gate_payload_for_provider(body, base_url)
+    if native_effort:
+        body["reasoning_effort"] = native_effort
     if base_url == OPENAI_BASE_URL and is_background():
         body.setdefault("service_tier", _FLEX_TIER)
 
@@ -885,7 +886,10 @@ def _post_chat_to(
         try:
             if before_send is not None:
                 before_send(body)
-            data = anthropic_batch.run_one(body, api_key=api_key, timeout=max(timeout, 60.0))
+            batch_options = {"wait_seconds": timeout} if native_effort else {}
+            data = anthropic_batch.run_one(
+                body, api_key=api_key, timeout=max(timeout, 60.0), **batch_options
+            )
         except (httpx.HTTPError, anthropic_batch.AnthropicBatchError, ValueError) as exc:
             logger.warning(
                 "%s: Anthropic batch failed; falling back to a normal call: %s",
@@ -906,6 +910,9 @@ def _post_chat_to(
                 return data
     request_url = f"{base_url}/chat/completions"
     headers = {"Authorization": f"Bearer {api_key}"}
+    if native_effort:
+        request_url = anthropic_batch.MESSAGES_URL
+        headers = {"x-api-key": api_key, "anthropic-version": anthropic_batch.ANTHROPIC_VERSION}
     for attempt in range(2):
         started = time.monotonic()
         try:
@@ -920,6 +927,13 @@ def _post_chat_to(
                     body=body,
                     timeout=max(timeout, _SUBQ_MIN_TIMEOUT_SECONDS),
                     post=post,
+                )
+            elif native_effort:
+                response = post(
+                    request_url,
+                    headers=headers,
+                    json=anthropic_batch._native_request(body),
+                    timeout=timeout,
                 )
             else:
                 response = post(request_url, headers=headers, json=body, timeout=timeout)
@@ -1007,6 +1021,8 @@ def _post_chat_to(
                 f"HTTP {response.status_code} with a non-JSON body: "
                 f"{response.text[:200]}"
             ) from exc
+        if native_effort:
+            data = anthropic_batch._as_chat_completion(data, batch=False)
         has_content = bool(message_content(data))
         log_openrouter_call(
             model=model,
@@ -1034,7 +1050,9 @@ def _post_chat_to(
             # rejects it with a 400, which turned every empty reply into a
             # failed passage (seen in production 2026-11-11). The gate above
             # strips it again for Meta, keeping one seam for every parameter.
-            if base_url != OPENAI_BASE_URL or _is_openai_reasoning_model(model):
+            if not native_effort and (
+                base_url != OPENAI_BASE_URL or _is_openai_reasoning_model(model)
+            ):
                 rescue.setdefault("reasoning", dict(_RESCUE_REASONING))
             if base_url == OPENROUTER_BASE_URL:
                 try:
@@ -1042,6 +1060,8 @@ def _post_chat_to(
                 except ProviderRegistryUnavailable as exc:
                     raise error_cls(str(exc)) from exc
             body = gate_payload_for_provider(rescue, base_url)
+            if native_effort:
+                body["reasoning_effort"] = native_effort
     raise error_cls(
         f"{label} response has no message content (provider {provider}, "
         f"model {model!r})"

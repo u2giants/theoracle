@@ -110,7 +110,10 @@ The [synthetic inputs and answer key](synthetic-inputs.zip) preserve the exact g
 ## Runtime configuration
 
 In the Brain runtime, set `BRAIN_WORKFLOW_VISION_MODEL` to
-`openrouter/anthropic/claude-haiku-5.5` with the existing OpenRouter credential.
+`anthropic-direct/claude-haiku-5-5` with the existing Anthropic credential.
+The earlier benchmark used OpenRouter and repeated the company workflow
+through native Anthropic. The production OpenRouter key rejects Haiku by
+model policy, so the workflow reader uses the verified Anthropic route.
 The general image reader identifies flowcharts, then the workflow reader
 extracts their arrows at medium reasoning effort. When the workflow read fails,
 the general read remains available and the source records a read warning.
