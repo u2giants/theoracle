@@ -83,10 +83,12 @@ from brain.db import get_pool
 from brain.embed import embed_texts, vector_literal
 from brain.extract.relations import DEFAULT_MAX_FRONTIER_CALLS, _complete_items
 from brain.function_assign import (
-    build_prompt as build_function_prompt,
+    _call_decision_classify,
+    load_functions,
+    scores_to_weights,
 )
 from brain.function_assign import (
-    load_functions,
+    build_prompt as build_function_prompt,
 )
 from brain.function_assign import (
     validate_response as validate_function_response,
@@ -660,6 +662,13 @@ def _verify_support(
 # ------------------------------------------------------------------- routing
 
 
+def _route_functions_via_decision(
+    passage: str, functions: list[dict[str, Any]], settings: Settings
+) -> tuple[dict[str, Any], str] | None:
+    """Classify a question against the active functions via OpenRouter Decisions."""
+    return _call_decision_classify(passage, functions, settings)
+
+
 def _route_functions(
     question: str,
     history: list[dict[str, str]],
@@ -668,9 +677,9 @@ def _route_functions(
 ) -> list[dict[str, Any]]:
     """Classify the question (with its history) to 0–3 functions (C2's classifier).
 
-    Reuses the C2 classifier verbatim: the ``function_assign`` prompt and the
-    same 0–3 keyed picks with clamped weights. The conversation history is part
-    of the passage so a follow-up inherits the scope of what preceded it.
+    Uses the deterministic OpenRouter Decisions classifier when available,
+    scaling multi-function softmax weights so even 2-way or 3-way splits keep
+    their full routing strength; falls back to the chat classifier otherwise.
     With no active function vocabulary there is nothing to route to, and no
     model call is made.
     """
@@ -679,11 +688,23 @@ def _route_functions(
     if not functions:
         return []
     passage = f"QUESTION:\n{question}\n\n{_render_history(history)}"
-    prompt = build_function_prompt(passage, functions)
-    usage["route_calls"] = usage.get("route_calls", 0) + 1
-    payload = _ask(prompt, settings, usage)
     known = {item["key"]: item["id"] for item in functions}
-    weights = validate_function_response(payload, known)
+    usage["route_calls"] = usage.get("route_calls", 0) + 1
+    decision_res = _route_functions_via_decision(passage, functions, settings)
+    if decision_res is not None:
+        scores, _used_model = decision_res
+        threshold = getattr(
+            settings, "brain_decision_function_threshold", FUNCTION_WEIGHT_FLOOR
+        )
+        raw_weights = scores_to_weights(scores, known, threshold=threshold)
+        count = len(raw_weights)
+        weights = {
+            key: round(min(1.0, val * count), 4) for key, val in raw_weights.items()
+        }
+    else:
+        prompt = build_function_prompt(passage, functions)
+        payload = _ask(prompt, settings, usage)
+        weights = validate_function_response(payload, known)
     names = {item["key"]: item["name"] for item in functions}
     routed = [
         {
@@ -1764,16 +1785,44 @@ def _select_chunks(
             for chunk in vector_hits + lexical_hits + named_hits
             if not chunk.get("rag_only")
         })
-        rule_origins = {
-            (rule.get("authoritative_origin") or rule.get("authoritative_system") or "")
-            .strip()
-            .lower()
-            for rule in matching_rules
-        }
-        operational_origins = sorted(rule_origins - {"", "document", "transcript"})
-        if _is_operational_lookup(question, full_count) or operational_origins:
+        is_op_lookup = _is_operational_lookup(question, full_count)
+        targeted_rule_origins = sorted(
+            {
+                (
+                    rule.get("authoritative_origin")
+                    or rule.get("authoritative_system")
+                    or ""
+                )
+                .strip()
+                .lower()
+                for rule in matching_rules
+                if rule.get("scope_kind") != "function"
+            }
+            - {"", "document", "transcript"}
+        )
+        all_rule_origins = sorted(
+            {
+                (
+                    rule.get("authoritative_origin")
+                    or rule.get("authoritative_system")
+                    or ""
+                )
+                .strip()
+                .lower()
+                for rule in matching_rules
+            }
+            - {"", "document", "transcript"}
+        )
+        operational_origins = all_rule_origins if is_op_lookup else targeted_rule_origins
+        if is_op_lookup or operational_origins:
             operational_vectors, operational_lexical = _select_operational(
-                question, vec, function_ids, include_history, operational_origins, conn
+                question,
+                vec,
+                function_ids,
+                include_history,
+                operational_origins,
+                conn,
+                include_general=is_op_lookup,
             )
             if operational_vectors or operational_lexical:
                 if strategies is not None:
@@ -1866,6 +1915,8 @@ def _select_operational(
     include_history: bool,
     origins: list[str],
     conn: Any,
+    *,
+    include_general: bool = True,
 ) -> tuple[list[tuple[dict[str, Any], float]], list[dict[str, Any]]]:
     """Retrieve bounded operational candidates for fusion with primary hits."""
     superseded_sql, where, function_params = _retrieval_filters(
@@ -1879,7 +1930,8 @@ def _select_operational(
     )
     vector_hits: list[tuple[dict[str, Any], float]] = []
     lexical_hits: dict[str, dict[str, Any]] = {}
-    for origin in [None, *origins]:
+    targets = ([None] if include_general else []) + list(origins)
+    for origin in targets:
         # Each designated origin gets its own candidate budget. A lexical
         # rollback may have cleared the transaction-local HNSW settings.
         _configure_hnsw_scan(conn)
@@ -1906,6 +1958,7 @@ def _select_operational(
             where,
             params,
             extra_where=tier + origin_filter,
+            limit=OPERATIONAL_CAP if origin is not None else lexical.LEXICAL_TOP_N,
         )
         for item in hits:
             item["operational"] = True
@@ -3509,15 +3562,15 @@ def _answer_core(
             _global_answer(text, turns, cfg, counters), cfg, counters
         )
     if mode == "auto" and low_confidence:
-        # Low routing confidence: the top function's scope plus the company
+        # Low routing confidence: the routed functions' scope plus the company
         # report in ONE prompt — never two answers concatenated (C4 step 5).
         result = _local_answer(
             text,
             turns,
             cfg,
             counters,
-            function_ids=[routed[0]["id"]],
-            functions_consulted=routed[:1],
+            function_ids=routed_ids,
+            functions_consulted=routed,
             mode_used="hybrid",
             with_company_report=True,
         )

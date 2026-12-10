@@ -285,6 +285,7 @@ class FakeAnswer:
 def fake_answer(monkeypatch: pytest.MonkeyPatch) -> FakeAnswer:
     """Replay frontier answer calls through the answer module's HTTP seam."""
     fake = FakeAnswer()
+    monkeypatch.setattr(answer_mod, "_route_functions_via_decision", lambda *_a: None)
     monkeypatch.setattr(answer_mod, "_post_chat", fake)
     monkeypatch.setattr(answer_mod, "_post_flat", fake.support)
     return fake
