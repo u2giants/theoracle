@@ -1522,33 +1522,37 @@ def _named_document_hits(
     Only curated uploads (``origin IS NULL``) qualify, so thread subjects never
     match. The same routed-function scope (C4), visibility, supersession and
     retraction rules apply as on every other arm.
-    Sources are ranked by their closest chunk; each keeps its closest
-    ``NAMED_DOC_CHUNKS_PER_SOURCE`` chunks. Ordered best source first.
+    Sources are ranked by distinct matching title lexemes, then by their
+    closest chunk. Each keeps its closest ``NAMED_DOC_CHUNKS_PER_SOURCE`` chunks.
     """
-    words = lexical.english_query(question)
+    words = lexical.question_terms(question)
     if not words:
         return []
     superseded_sql, where, params = _retrieval_filters(include_history, function_ids)
     columns = _CHUNK_COLUMNS.format(superseded=superseded_sql).replace(
         " FROM cmap.chunk c",
-        ", (c.embedding <=> %s::vector) AS distance FROM cmap.chunk c",
+        ", (c.embedding <=> %s::vector) AS distance, "
+        "cardinality(ARRAY("
+        f"SELECT unnest(tsvector_to_array({_TITLE_TSV})) INTERSECT "
+        "SELECT unnest(tsvector_to_array(to_tsvector('english', %s)))"
+        ")) AS title_matches FROM cmap.chunk c",
         1,
     )
     sql = (
         "WITH hit AS ("
         + columns
-        + "WHERE c.embedding IS NOT NULL AND s.origin IS NULL AND "
-        + _TITLE_TSV
-        + " @@ to_tsquery('english', %s)"
+        + "WHERE c.embedding IS NOT NULL AND s.origin IS NULL"
         + where
         + "), ranked AS (SELECT hit.*, row_number() OVER "
         "(PARTITION BY hit.source_id ORDER BY hit.distance, hit.id) AS rn, "
-        "min(hit.distance) OVER (PARTITION BY hit.source_id) AS best FROM hit) "
-        "SELECT * FROM ranked WHERE rn <= %s ORDER BY best, source_id, rn"
+        "min(hit.distance) OVER (PARTITION BY hit.source_id) AS best "
+        "FROM hit WHERE title_matches > 0) "
+        "SELECT * FROM ranked WHERE rn <= %s "
+        "ORDER BY title_matches DESC, best, source_id, rn"
     )
     try:
         rows = conn.execute(
-            sql, [vec, words, *params, NAMED_DOC_CHUNKS_PER_SOURCE]
+            sql, [vec, " ".join(words), *params, NAMED_DOC_CHUNKS_PER_SOURCE]
         ).fetchall()
     except PostgresError as exc:
         conn.rollback()

@@ -427,6 +427,15 @@ def test_named_document_joins_candidates_below_both_cutoffs(db: Any) -> None:
     thread_chunk = _chunk(db, thread, "Thanks, will check tomorrow.", theta=FAR)
     other = _titled_source(db, "Unrelated_handbook.pdf", None)
     other_chunk = _chunk(db, other, "Holiday calendar for the office.", theta=FAR)
+    for index in range(6):
+        competitor = _titled_source(db, f"Safety SOP {index}.pdf", None)
+        _chunk(
+            db,
+            competitor,
+            "Wear protective equipment.",
+            theta=1.35,  # Closer than the named SOP, but still below the vector floor.
+            function_id=ids["licensing"],
+        )
     question = "How does the packaging SOP compare with actual practice?"
     strategies: list[str] = []
     hits = answer_mod._select_chunks(
