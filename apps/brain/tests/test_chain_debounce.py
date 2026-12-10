@@ -101,11 +101,9 @@ def pipeline_env(monkeypatch: pytest.MonkeyPatch):
 
 
 def _drain(monkeypatch: pytest.MonkeyPatch, kinds: tuple[str, ...]) -> list[str]:
-    """Run claim→handle→finish over the queue; stop on a job outside ``kinds``."""
+    """Run claim→handle→finish over the queue for ``kinds``."""
     ran: list[str] = []
-    while (job := claim_next_job()) is not None:
-        if job["kind"] not in kinds:
-            break
+    while (job := claim_next_job(kinds=kinds)) is not None:
         error: str | None = None
         progress = None
         try:

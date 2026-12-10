@@ -203,6 +203,9 @@ PRIORITY_KINDS: tuple[str, ...] = (
     # The report build that follows each graph rebuild sat queued two days
     # behind about 10,000 reads while function reports went stale (#1165).
     "communities",
+    # Recommendations follow each report build; behind the decisions backlog
+    # they starved while duplicate refreshes piled up (#1297).
+    "recommend",
 )
 
 
