@@ -1642,12 +1642,21 @@ def _resolve_batch(
         while pending:
             wave: list[tuple[Mention, list[Mention]]] = []
             wave_by_type: dict[str, list[tuple[Mention, np.ndarray | None]]] = {}
+            wave_keys: set[str] = set()
             next_pending: list[tuple[Mention, list[Mention]]] = []
             for leader, followers in pending:
                 if len(wave) >= cfg.brain_resolve_wave_size:
                     next_pending.append((leader, followers))
                     continue
                 et = leader.entity_type
+                name_key = mention_key(leader.normalized_name, et)
+                # Resolve the second name against the aliases committed by the first.
+                if corrections.pairs and any(
+                    frozenset({name_key, peer_key}) in corrections.pairs
+                    for peer_key in wave_keys
+                ):
+                    next_pending.append((leader, followers))
+                    continue
                 peers = wave_by_type.get(et, ())
                 if index.entity_count(et) < SHORTLIST_K * 2:
                     if peers:
@@ -1662,6 +1671,7 @@ def _resolve_batch(
                         next_pending.append((leader, followers))
                         continue
                 wave.append((leader, followers))
+                wave_keys.add(name_key)
                 wave_by_type.setdefault(et, []).append((leader, cvec))
             pending = next_pending
 
