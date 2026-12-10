@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -70,6 +71,7 @@ def post_decision(
     label: str = "decision",
     model: str | None = None,
     task_scopes: tuple[str, ...] = ("text",),
+    before_send: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """POST one payload to OpenRouter ``/api/alpha/decisions`` and validate ``answers``."""
     chosen = (model or decision_model(settings) or "").strip()
@@ -97,6 +99,8 @@ def post_decision(
 
     last_exc: Exception | None = None
     for attempt in range(2):
+        if before_send is not None:
+            before_send(payload)
         started = time.monotonic()
         try:
             response = httpx.post(

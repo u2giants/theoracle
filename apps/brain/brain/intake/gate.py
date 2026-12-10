@@ -42,6 +42,7 @@ from brain.llm import message_content, post_chat_json_body
 from brain.llm_batch import (
     BatchError,
     BatchItem,
+    build_responses_batch_jsonl,
     is_openai_batch_model,
     openai_batch_key,
     run_flex,
@@ -351,12 +352,18 @@ def _gate_decision_questions() -> dict[str, Any]:
     }
 
 
+class _GateBudgetExhausted(RuntimeError):
+    """A request could not be reserved before dispatch."""
+
+
 def _gate_decision_one(
     cid: str,
     header: dict[str, Any],
     sliced: Sequence[str],
     model: str,
     settings: Settings,
+    *,
+    before_send: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     body = "\n\n---\n\n".join(s for s in sliced if s.strip())
     state = (
@@ -371,6 +378,7 @@ def _gate_decision_one(
         error_cls=IntakeGateError,
         label="intake gate decision",
         model=model,
+        before_send=before_send,
     )
     ans = raw.get("answers") or {}
     cat_ans = ans.get("category") or {}
@@ -402,7 +410,12 @@ def _gate_decision_one(
 
 
 def _gate_sync_one(
-    cid: str, prompt: str, model: str, settings: Settings
+    cid: str,
+    prompt: str,
+    model: str,
+    settings: Settings,
+    *,
+    before_send: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     payload = {
         "model": model,
@@ -419,6 +432,7 @@ def _gate_sync_one(
         error_cls=IntakeGateError,
         label="intake gate",
         parse=parse_gate_response,
+        before_send=before_send,
     )
     return cid, parse_gate_response(message_content(body))
 
@@ -515,8 +529,8 @@ def gate_pending_threads(
 
     Batch failures get a synchronous chat retry. A failed Decisions request
     or synchronous chat call leaves the thread ``pending`` for a later run.
-    With ``budget``, each thread reserves its worst-case cost first; threads
-    that would pass the run's cap are not sent and stay ``pending`` (#768).
+    With ``budget``, each attempt reserves its cost before dispatch. Threads
+    that cannot be judged within the cap stay ``pending`` (#768).
     """
     # See PR #897 for the #768 bake-off behind intake_gate seat precedence.
     seat_model = stage_model(settings, "intake_gate")
@@ -571,12 +585,26 @@ def gate_pending_threads(
         prompt = "" if use_decisions else build_gate_prompt(header, sliced)
         prepared.append((cid, cand, header, sliced, prompt))
 
-    if budget is not None:
-        prepared, stats["usd"], stats["left_at_cap"] = _fit_budget(
-            prepared, effective_model, use_decisions, budget
-        )
-        if not prepared:
-            return stats
+    prices = usd_per_token(effective_model) if budget is not None else None
+    if budget is not None and prices is None:
+        logger.warning("intake_gate: no verified price for %s; left pending", effective_model)
+        stats.update(usd=0.0, left_unpriced=len(prepared), left_at_cap=0)
+        return stats
+
+    initial_spend = budget.spent if budget is not None else 0.0
+    left_at_cap = 0
+
+    def reserve(body: dict[str, Any]) -> bool:
+        if budget is None or prices is None:
+            return True
+        return budget.try_charge(_request_cost(body, prices))
+
+    def before_send(body: dict[str, Any]) -> None:
+        if not reserve(body):
+            raise _GateBudgetExhausted
+
+    sync_options = {"before_send": before_send} if budget is not None else {}
+    flex_options = {"reserve_flex": reserve} if budget is not None else {}
 
     parsed_by_cid: dict[str, dict[str, Any]] = {}
     saved: set[str] = set()
@@ -603,6 +631,7 @@ def gate_pending_threads(
                     sliced,
                     effective_model,
                     settings,
+                    **sync_options,
                 ): cid
                 for cid, _cand, header, sliced, _prompt in prepared
             }
@@ -611,6 +640,8 @@ def gate_pending_threads(
                 try:
                     _cid, parsed = fut.result()
                     parsed_by_cid[cid] = parsed
+                except _GateBudgetExhausted:
+                    left_at_cap += 1
                 except Exception as exc:  # noqa: BLE001 - leave pending on failure
                     stats["errors"] += 1
                     logger.warning("intake_gate thread %s failed: %s", cid, exc)
@@ -638,9 +669,12 @@ def gate_pending_threads(
         if use_flex:
 
             def keep_and_save(res: Any) -> None:
+                nonlocal left_at_cap
                 if res.status == "ok" and res.payload is not None:
                     parsed_by_cid[res.custom_id] = res.payload
                     save_parsed()
+                elif res.status == "capped":
+                    left_at_cap += 1
                 else:
                     # Left pending: the next hourly run retries it on flex,
                     # never at full price.
@@ -659,10 +693,15 @@ def gate_pending_threads(
                     settings=settings,
                     parse=parse_gate_response,
                     on_result=keep_and_save,
+                    **flex_options,
                 )
             except BatchError as exc:
                 logger.warning("intake_gate flex failed (%s); left pending", exc)
-        if use_batch:
+        if use_batch and budget is not None:
+            batch_items, left_at_cap = _fit_batch_budget(effective_model, batch_items, reserve)
+            admitted = {item.custom_id for item in batch_items}
+            prepared = [item for item in prepared if item[0] in admitted]
+        if use_batch and batch_items:
             try:
                 batch_results = submit_and_wait_batch(
                     effective_model,
@@ -671,6 +710,7 @@ def gate_pending_threads(
                     parse=parse_gate_response,
                     salvage_with_flex=True,
                     on_partial=_keep_ok_then(parsed_by_cid, save_parsed),
+                    **flex_options,
                 )
                 for cid, res in batch_results.items():
                     if res.status == "ok" and res.payload is not None:
@@ -698,7 +738,7 @@ def gate_pending_threads(
             ) as pool:
                 futs = {
                     pool.submit(
-                        _gate_sync_one, cid, prompt, effective_model, settings
+                        _gate_sync_one, cid, prompt, effective_model, settings, **sync_options
                     ): cid
                     for cid, _cand, _hdr, _sliced, prompt in missing
                 }
@@ -707,47 +747,44 @@ def gate_pending_threads(
                     try:
                         _cid, parsed = fut.result()
                         parsed_by_cid[cid] = parsed
+                    except _GateBudgetExhausted:
+                        left_at_cap += 1
                     except Exception as exc:  # noqa: BLE001 - leave pending on failure
                         stats["errors"] += 1
                         logger.warning("intake_gate thread %s failed: %s", cid, exc)
 
     save_parsed()
+    if budget is not None:
+        stats.update(usd=round(budget.spent - initial_spend, 4), left_at_cap=left_at_cap)
     return stats
 
 
-def _fit_budget(
-    prepared: list[tuple[str, dict[str, Any], dict[str, Any], list[str], str]],
-    model: str,
-    use_decisions: bool,
-    budget: RunBudget,
-) -> tuple[
-    list[tuple[str, dict[str, Any], dict[str, Any], list[str], str]], float, int
-]:
-    """Keep threads, in order, while each one's worst-case cost fits the budget."""
-    prompt_price, completion_price = usd_per_token(model)
-    overhead = (
-        count_tokens(json.dumps(_gate_decision_questions())) if use_decisions else 0
+def _request_cost(body: dict[str, Any], prices: tuple[float, float]) -> float:
+    """Bound text tokens by request bytes, with room for provider framing."""
+    messages = body.get("messages") or body.get("input") or []
+    input_bound = len(json.dumps(body, ensure_ascii=False).encode("utf-8"))
+    input_bound += 256 + 64 * len(messages)
+    # Decisions uses a single forward pass and generates no completion tokens.
+    output_limit = (
+        body.get("max_completion_tokens") or body.get("max_output_tokens")
+        or body.get("max_tokens") or 0
     )
-    kept: list[tuple[str, dict[str, Any], dict[str, Any], list[str], str]] = []
-    reserved = 0.0
-    for item in prepared:
-        _cid, _cand, header, sliced, prompt = item
-        text = prompt or (json.dumps(header, default=str) + "\n".join(sliced))
-        cost = (count_tokens(text) + overhead) * prompt_price + (
-            GATE_MAX_OUTPUT_TOKENS * completion_price
-        )
-        if not budget.try_charge(cost):
+    return input_bound * prices[0] + output_limit * prices[1]
+
+
+def _fit_batch_budget(
+    model: str,
+    items: list[BatchItem],
+    reserve: Callable[[dict[str, Any]], bool],
+) -> tuple[list[BatchItem], int]:
+    """Reserve each item submitted in the initial batch, in candidate order."""
+    requests = build_responses_batch_jsonl(model, items).splitlines()
+    kept = []
+    for item, request in zip(items, requests, strict=True):
+        if not reserve(json.loads(request)["body"]):
             break
-        reserved += cost
         kept.append(item)
-    left = len(prepared) - len(kept)
-    if left:
-        logger.info(
-            "intake_gate: run cap reached after %d threads; %d left pending",
-            len(kept),
-            left,
-        )
-    return kept, round(reserved, 4), left
+    return kept, len(items) - len(kept)
 
 
 def _keep_ok_then(
