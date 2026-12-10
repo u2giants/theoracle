@@ -759,12 +759,163 @@ def test_is_billing_error_markers() -> None:
     assert _is_billing_error(
         httpx.HTTPStatusError("429", request=request, response=quota)
     )
+    assert _is_billing_error(
+        RelationsError(
+            "provider openai returned HTTP 429: You have no credits remaining."
+        )
+    )
     assert _is_billing_error(RelationsError("403 Key limit exceeded (daily limit)"))
     assert not _is_billing_error(RelationsError("upstream 500"))
     rate = httpx.Response(429, request=request, json={"error": {"code": "rate_limit"}})
     assert not _is_billing_error(
         httpx.HTTPStatusError("429", request=request, response=rate)
     )
+
+
+@pytest.mark.parametrize(
+    ("fail_pass", "batch_error"),
+    [
+        (1, "HTTP 429: You have no credits remaining."),
+        (2, "HTTP 429: You have no credits remaining."),
+        (3, "HTTP 429: You have no credits remaining."),
+        (2, None),
+    ],
+)
+def test_message_batch_billing_error_aborts_without_failing_chunks_or_siblings(
+    db: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    fail_pass: int,
+    batch_error: str | None,
+) -> None:
+    """Billing 429s in Pass 1/2/3 retry instead of marking chunks failed or partial (#768)."""
+    from brain.extract import relations as rel_mod
+    from brain.llm_batch import BatchItem, BatchResult
+
+    fake_embeddings(monkeypatch)
+    monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier")
+    monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-bill-batch")
+    monkeypatch.setenv("BRAIN_RELATIONS_FLEX", "true")
+    get_settings.cache_clear()
+
+    try:
+        sids: list[str] = []
+        jids: list[Any] = []
+        for idx in range(2):
+            sid = db.execute(
+                "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, read_state) "
+                "VALUES ('transcript', %s, %s, %s, 30, 'email', 'extracting') RETURNING id::text",
+                (
+                    f"Bill {fail_pass}-{idx}",
+                    f"cmap/bill/{fail_pass}/{idx}",
+                    f"sha-bill-{fail_pass}-{idx}",
+                ),
+            ).fetchone()[0]
+            db.execute(
+                "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+                "VALUES (%s, 0, %s, %s, 10)",
+                (sid, Json({"turn": 1}), f"Alex: Approve spec {idx}."),
+            )
+            jid = db.execute(
+                "INSERT INTO cmap.job (kind, payload, state) "
+                "VALUES ('relations', %s, %s) RETURNING id",
+                (Json({"source_id": sid}), "running" if idx == 0 else "queued"),
+            ).fetchone()[0]
+            sids.append(str(sid))
+            jids.append(jid)
+        db.commit()
+
+        round_num = 0
+        p1_ok = {
+            "relations": [
+                {
+                    "from": "x1",
+                    "to": "x2",
+                    "type": "APPLIES_TO",
+                    "description": "Approve spec 0.",
+                    "stance": "report",
+                    "confidence": 0.9,
+                    "quote": "Approve spec 0.",
+                }
+            ],
+            "new_mentions": [
+                {
+                    "key": "x1",
+                    "type": "Decision",
+                    "name": "dec 0",
+                    "quote": "Approve spec 0.",
+                },
+                {
+                    "key": "x2",
+                    "type": "Artifact",
+                    "name": "spec 0",
+                    "quote": "Approve spec 0.",
+                },
+            ],
+        }
+
+        def fake_flex(
+            model: str, items: list[BatchItem], **_kw: Any
+        ) -> dict[str, BatchResult]:
+            nonlocal round_num
+            del model
+            round_num += 1
+            if round_num == fail_pass:
+                return {
+                    item.custom_id: BatchResult(
+                        custom_id=item.custom_id,
+                        status="error",
+                        payload=None,
+                        error=batch_error,
+                    )
+                    for item in items
+                }
+            return {
+                item.custom_id: BatchResult(
+                    custom_id=item.custom_id,
+                    status="ok",
+                    payload=p1_ok,
+                    usage={
+                        "prompt_tokens": 5,
+                        "completion_tokens": 5,
+                        "total_tokens": 10,
+                    },
+                )
+                for item in items
+            }
+
+        monkeypatch.setattr(rel_mod, "run_flex", fake_flex)
+        monkeypatch.setattr(
+            rel_mod,
+            "_post_chat",
+            lambda *_a, **_k: (_ for _ in ()).throw(
+                RelationsError(
+                    "provider openai returned HTTP 429: You have no credits remaining."
+                )
+            ),
+        )
+
+        with pytest.raises(RelationsError, match="credit or key-limit"):
+            rel_mod.handle_relations({"id": jids[0], "payload": {"source_id": sids[0]}})
+
+        failed_chunks = db.execute(
+            "SELECT count(*) FROM cmap.extraction e JOIN cmap.chunk c ON c.id = e.chunk_id "
+            "WHERE c.source_id = ANY(%s) AND e.error IS NOT NULL",
+            (sids,),
+        ).fetchone()[0]
+        assert failed_chunks == 0
+
+        states = db.execute(
+            "SELECT read_state FROM cmap.source WHERE id = ANY(%s)", (sids,)
+        ).fetchall()
+        assert all(row[0] == "extracting" for row in states)
+
+        sib_state = db.execute(
+            "SELECT state FROM cmap.job WHERE id = %s", (jids[1],)
+        ).fetchone()[0]
+        assert sib_state == "queued"
+    finally:
+        get_settings.cache_clear()
 
 
 @pytest.mark.parametrize(("flex", "expected"), [("true", 15), ("false", 20)])
