@@ -47,6 +47,7 @@ from PIL import Image
 from pypdfium2 import PdfTextPage
 
 from brain.read import detect, office, vision
+from brain.read.attachment_relevance import is_routine_design_attachment
 from brain.read.chunk import WINDOW_TOKENS, pack_units
 from brain.read.image import read_image
 from brain.read.office import PICTURE_GAP, read_docx, read_pptx, read_xlsx
@@ -713,6 +714,59 @@ def test_clickup_attachment_reads_limit_download_concurrency(
         for job in jobs:
             job.result(timeout=10)
     assert db.execute("SELECT count(DISTINCT source_id) FROM cmap.chunk").fetchone()[0] == 3
+
+
+
+@pytest.mark.parametrize(
+    ("filename", "parents", "skip"),
+    [
+        ("Tech-Pack.pdf", ["Product design"], True),
+        ("Retail mockup.png", ["Seasonal assortment"], True),
+        ("Packaging label.pdf", ["Retail artwork"], True),
+        ("Workflow mockup.ai", ["Retail artwork"], False),
+        ("Tech pack review.pdf", ["Product design"], False),
+        ("Artwork.pdf", ["Artwork creation", "Approval handoff"], False),
+        ("Logo.ai", [None], False),
+        ("Logo.ai", [], False),
+        ("v06.ai", ["Product design"], False),
+        ("v06.ai", ["Retail artwork"], True),
+        ("Attachment.pdf", ["Retail artwork"], False),
+    ],
+)
+def test_clickup_design_filter_uses_filename_and_all_parent_context(
+    filename, parents, skip
+) -> None:
+    assert is_routine_design_attachment(filename, parents) is skip
+
+
+def test_clickup_design_filter_skips_before_storage_download(db, storage, monkeypatch) -> None:
+    source_id = db.execute(
+        "INSERT INTO cmap.source "
+        "(kind, title, original_filename, storage_path, sha256, bytes, origin, provider_item_type) "
+        "VALUES ('pdf', 'attachment', 'Tech Pack.pdf', 'test/design.pdf', 'design-sha', "
+        "42, 'clickup', 'attachment') RETURNING id"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, title) "
+        "VALUES ('clickup', 'test-design-task', 'Product design')"
+    )
+    db.execute(
+        "INSERT INTO cmap.source_parent_link "
+        "(source_id, origin, workspace_id, parent_type, parent_id, surface) "
+        "VALUES (%s, 'clickup', 'test', 'task', 'test-design-task', 'task_attachment')",
+        (source_id,),
+    )
+    db.commit()
+
+    def unexpected_download(path: str) -> bytes:
+        pytest.fail(f"Design file was downloaded: {path}")
+
+    monkeypatch.setattr(storage, "download", unexpected_download)
+    handle_read_source({"payload": {"source_id": source_id}})
+    assert db.execute(
+        "SELECT read_state, read_error FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone() == ("skipped", "dropped:clickup_design_asset")
+    assert db.execute("SELECT count(*) FROM cmap.chunk").fetchone()[0] == 0
 
 
 def test_source_with_no_content_is_failed_not_read(
