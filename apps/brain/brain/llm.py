@@ -660,11 +660,14 @@ def post_chat_with_rescue(
     error_cls: type[Exception],
     label: str,
     task_scopes: tuple[str, ...] = ("text",),
+    before_send: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """POST one chat-completions payload; retry once when content is empty.
 
     GLM requests sent to OpenRouter default to price sorting, both when
     the subscription key is absent and when a subscription call fails.
+    If supplied, ``before_send`` receives each provider-translated request body
+    just before dispatch. It can raise to block the request.
     """
     model = str(payload.get("model") or "")
     chain = provider_chain(model, settings)
@@ -687,6 +690,7 @@ def post_chat_with_rescue(
                 error_cls=error_cls,
                 label=label,
                 task_scopes=task_scopes,
+                before_send=before_send,
             )
         except (httpx.HTTPError, error_cls) as exc:
             if is_last:
@@ -769,14 +773,20 @@ def _parse_retry_after(response: Any, cap: float = _OPENAI_RATE_LIMIT_MAX_DELAY)
 
 
 def _post_glm_subscription(
-    url: str, *, headers: dict[str, str], body: dict[str, Any], timeout: float
+    url: str,
+    *,
+    headers: dict[str, str],
+    body: dict[str, Any],
+    timeout: float,
+    post: Callable[..., httpx.Response] | None = None,
 ) -> httpx.Response:
     """Keep concurrent readers from overwhelming the subscription endpoint."""
     slot_wait = min(_GLM_SLOT_WAIT_SECONDS, max(0.0, timeout))
     if not _GLM_SUBSCRIPTION_SLOTS.acquire(timeout=slot_wait):
         raise httpx.PoolTimeout("Timed out waiting for a Z.ai subscription slot")
+    send = post or httpx.post
     try:
-        response = httpx.post(url, headers=headers, json=body, timeout=timeout)
+        response = send(url, headers=headers, json=body, timeout=timeout)
         if response.status_code != 429:
             return response
         try:
@@ -799,20 +809,26 @@ def _post_glm_subscription(
         else:
             retry_seconds = _GLM_RATE_LIMIT_RETRY_SECONDS
         time.sleep(retry_seconds)
-        return httpx.post(url, headers=headers, json=body, timeout=timeout)
+        return send(url, headers=headers, json=body, timeout=timeout)
     finally:
         _GLM_SUBSCRIPTION_SLOTS.release()
 
 
 def _post_subq(
-    url: str, *, headers: dict[str, str], body: dict[str, Any], timeout: float
+    url: str,
+    *,
+    headers: dict[str, str],
+    body: dict[str, Any],
+    timeout: float,
+    post: Callable[..., httpx.Response] | None = None,
 ) -> httpx.Response:
     """Hold one of SubQ's 10 slots; back off with jitter on 429 (no Retry-After)."""
     if not _SUBQ_SLOTS.acquire(timeout=_SUBQ_SLOT_WAIT_SECONDS):
         raise httpx.PoolTimeout("Timed out waiting for a SubQ slot")
+    send = post or httpx.post
     try:
         for attempt in range(_SUBQ_RATE_LIMIT_RETRIES + 1):
-            response = httpx.post(url, headers=headers, json=body, timeout=timeout)
+            response = send(url, headers=headers, json=body, timeout=timeout)
             if response.status_code != 429 or attempt == _SUBQ_RATE_LIMIT_RETRIES:
                 return response
             time.sleep(min(60.0, 5.0 * 2**attempt) * (0.5 + random.random() / 2))
@@ -831,6 +847,7 @@ def _post_chat_to(
     error_cls: type[Exception],
     label: str,
     task_scopes: tuple[str, ...],
+    before_send: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """POST to one provider; retry once when content is empty."""
     model = str(payload.get("model") or "")
@@ -847,6 +864,14 @@ def _post_chat_to(
     body = gate_payload_for_provider(body, base_url)
     if base_url == OPENAI_BASE_URL and is_background():
         body.setdefault("service_tier", _FLEX_TIER)
+
+    def post(
+        url: str, *, headers: dict[str, str], json: dict[str, Any], timeout: float
+    ) -> httpx.Response:
+        if before_send is not None:
+            before_send(json)
+        return httpx.post(url, headers=headers, json=json, timeout=timeout)
+
     if (
         base_url == ANTHROPIC_BASE_URL
         and is_background()
@@ -854,6 +879,8 @@ def _post_chat_to(
     ):
         started = time.monotonic()
         try:
+            if before_send is not None:
+                before_send(body)
             data = anthropic_batch.run_one(body, api_key=api_key, timeout=max(timeout, 60.0))
         except (httpx.HTTPError, anthropic_batch.AnthropicBatchError, ValueError) as exc:
             logger.warning(
@@ -880,7 +907,7 @@ def _post_chat_to(
         try:
             if base_url == GLM_BASE_URL:
                 response = _post_glm_subscription(
-                    request_url, headers=headers, body=body, timeout=timeout
+                    request_url, headers=headers, body=body, timeout=timeout, post=post
                 )
             elif base_url == SUBQ_BASE_URL:
                 response = _post_subq(
@@ -888,9 +915,10 @@ def _post_chat_to(
                     headers=headers,
                     body=body,
                     timeout=max(timeout, _SUBQ_MIN_TIMEOUT_SECONDS),
+                    post=post,
                 )
             else:
-                response = httpx.post(request_url, headers=headers, json=body, timeout=timeout)
+                response = post(request_url, headers=headers, json=body, timeout=timeout)
         except httpx.HTTPError as exc:
             log_openrouter_call(
                 model=model,
@@ -918,7 +946,7 @@ def _post_chat_to(
                         "%s: flex tier unavailable (429); retrying at standard tier", label
                     )
                     body = {k: v for k, v in body.items() if k != "service_tier"}
-                    response = httpx.post(
+                    response = post(
                         request_url,
                         headers={"Authorization": f"Bearer {api_key}"},
                         json=body,
@@ -932,7 +960,7 @@ def _post_chat_to(
                                 0.5 + random.random() / 2
                             )
                         time.sleep(delay)
-                        response = httpx.post(
+                        response = post(
                             request_url, headers=headers, json=body, timeout=timeout
                         )
                         if (
@@ -1025,6 +1053,7 @@ def post_chat_json_body(
     label: str,
     parse: Callable[[str], Any],
     task_scopes: tuple[str, ...] = ("text",),
+    before_send: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """POST one chat-completions payload whose reply content must be JSON.
 
@@ -1048,6 +1077,7 @@ def post_chat_json_body(
         error_cls=error_cls,
         label=label,
         task_scopes=task_scopes,
+        before_send=before_send,
     )
     content = message_content(body)
     try:
@@ -1079,6 +1109,7 @@ def post_chat_json_body(
         error_cls=error_cls,
         label=label,
         task_scopes=task_scopes,
+        before_send=before_send,
     )
     retry_content = message_content(retry_body)
     try:

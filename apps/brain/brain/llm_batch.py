@@ -85,7 +85,7 @@ class BatchResult:
     """Reconciled outcome for one ``custom_id``."""
 
     custom_id: str
-    status: str  # "ok" | "truncated" | "malformed" | "error"
+    status: str  # "ok" | "truncated" | "malformed" | "error" | "capped"
     payload: dict[str, Any] | None
     usage: dict[str, int] = field(default_factory=dict)
     error: str | None = None
@@ -402,6 +402,7 @@ def _post_flex_response(
     base_url: str,
     parse: Callable[[str], dict[str, Any]],
     timeout: float,
+    reserve_flex: Callable[[dict[str, Any]], bool] | None = None,
 ) -> BatchResult:
     """Complete one stalled batch tail item via ``/v1/responses`` ``service_tier='flex'``."""
     bare_model = openai_model_name(model)
@@ -421,6 +422,8 @@ def _post_flex_response(
     resp: httpx.Response | None = None
     last_exc: Exception | None = None
     for attempt in range(3):
+        if reserve_flex is not None and not reserve_flex(body):
+            return BatchResult(custom_id=item.custom_id, status="capped", payload=None)
         try:
             resp = httpx.post(
                 f"{base_url}/responses",
@@ -642,6 +645,7 @@ def run_flex(
     parse: Callable[[str], dict[str, Any]],
     on_result: Callable[[BatchResult], None] | None = None,
     timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
+    reserve_flex: Callable[[dict[str, Any]], bool] | None = None,
 ) -> dict[str, BatchResult]:
     """Run each item on ``service_tier='flex'``: batch price, no batch queue (#768).
 
@@ -664,6 +668,7 @@ def run_flex(
                 base_url=OPENAI_BASE_URL,
                 parse=parse,
                 timeout=timeout,
+                reserve_flex=reserve_flex,
             )
             for item in items
         ]
@@ -692,6 +697,7 @@ def submit_and_wait_batch(
     sleep_fn: Callable[[float], None] = time.sleep,
     clock_fn: Callable[[], float] = time.monotonic,
     on_partial: Callable[[dict[str, BatchResult]], None] | None = None,
+    reserve_flex: Callable[[dict[str, Any]], bool] | None = None,
 ) -> dict[str, BatchResult]:
     """Run ``items`` as OpenAI batches, reusing any batch already sent for them.
 
@@ -712,6 +718,7 @@ def submit_and_wait_batch(
         "sleep_fn": sleep_fn,
         "clock_fn": clock_fn,
         "on_partial": on_partial,
+        "reserve_flex": reserve_flex,
     }
     if not items:
         return _submit_and_wait_one(model, items, **kwargs)
@@ -754,6 +761,7 @@ def _submit_and_wait_one(
     clock_fn: Callable[[], float] = time.monotonic,
     on_partial: Callable[[dict[str, BatchResult]], None] | None = None,
     resume: dict[str, Any] | None = None,
+    reserve_flex: Callable[[dict[str, Any]], bool] | None = None,
 ) -> dict[str, BatchResult]:
     """Upload ``items`` as an OpenAI ``/v1/responses`` batch, poll, and reconcile.
 
@@ -1074,6 +1082,7 @@ def _submit_and_wait_one(
                         base_url=base_url,
                         parse=parse,
                         timeout=timeout,
+                        reserve_flex=reserve_flex,
                     )
                     for cid in missing_ids
                 ]
