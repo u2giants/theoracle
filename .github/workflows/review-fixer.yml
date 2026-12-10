@@ -36,7 +36,13 @@ permissions:
 
 jobs:
   fix:
-    if: github.event_name != 'issues' || github.event.label.name == 'review-finding'
+    # Fork PRs never invoke the trusted fixer with base-repo write tokens
+    # (same guard as u2giants/popdam3). Repository Actions policy 29328 allows
+    # pull_request_target for this workflow only (GitHub blocks it on public
+    # repositories by default since 2026-12-02).
+    if: >-
+      (github.event_name != 'issues' || github.event.label.name == 'review-finding') &&
+      (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.fork == false)
     uses: popcre/ai-devops/.github/workflows/review-fixer.yml@main
     with:
       issue: ${{ github.event.issue.number || inputs.issue }}
