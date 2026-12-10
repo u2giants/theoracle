@@ -458,7 +458,9 @@ def test_resume_words_inside_a_conversation_are_not_a_command(
     assert "Who signs off step 0?" in reply["reply"]
 
 
+@pytest.mark.parametrize("orphaned", [False, True])
 def test_processing_failure_still_moves_on(
+    orphaned: bool,
     db: Any,
     enabled: None,
     sent: list[dict[str, Any]],
@@ -472,8 +474,27 @@ def test_processing_failure_still_moves_on(
     (source_id,) = db.execute(
         "SELECT source_id::text FROM cmap.interview_turn WHERE source_id IS NOT NULL"
     ).fetchone()
-    assert conv_mod.source_chain_ended(source_id, failed=True)
-    run_interview_reply(cid, processing_failed=True)
+    if orphaned:
+        from brain.worker import boot_time, requeue_orphans
+
+        db.execute(
+            "INSERT INTO cmap.job (kind, payload, state, started_at, attempts) "
+            "VALUES ('read_source', jsonb_build_object('source_id', %s::text, "
+            "'orphan_recoveries', 2), 'running', now() - interval '1 hour', 3)",
+            (source_id,),
+        )
+        db.commit()
+        assert requeue_orphans(boot_time()) == 0
+    else:
+        assert conv_mod.source_chain_ended(source_id, failed=True)
+
+    db.commit()
+    reply = db.execute(
+        "SELECT payload FROM cmap.job WHERE kind = 'interview_reply' AND state = 'queued'"
+    ).fetchone()[0]
+    assert reply["source_id"] == source_id
+    assert reply["processing_failed"] is True
+    run_interview_reply(cid, processing_failed=reply["processing_failed"])
     assert sent[-1]["text"].startswith(strings("en").processing_failed)
     assert "Who signs off step 1?" in sent[-1]["text"]
 

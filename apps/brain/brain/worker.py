@@ -394,35 +394,51 @@ def boot_time() -> Any:
 # every restart, each crash took all relations work down with it, and the
 # sweep requeued them forever (attempts reached 7, #768).
 ORPHAN_FAIL_KINDS: tuple[str, ...] = ("read_source",)
-ORPHAN_FAILED_ERROR = "stopped: the brain restarted during this read 3 times"
+MAX_READ_INTERRUPTS = 3
+ORPHAN_FAILED_ERROR = f"stopped: the brain restarted during this read {MAX_READ_INTERRUPTS} times"
 
 
 def requeue_orphans(started_before: Any) -> int:
     """Requeue jobs left 'running' by a process that no longer exists.
 
-    A read killed by restarts ``MAX_ATTEMPTS`` times fails instead, and its
+    A read killed by restarts ``MAX_READ_INTERRUPTS`` times fails instead, and its
     source is marked failed, so one file cannot crash the brain forever.
     """
     with get_pool().connection() as conn:
         failed = conn.execute(
             "UPDATE cmap.job SET state = 'failed', finished_at = now(), error = %s "
             "WHERE state = 'running' AND started_at < %s AND kind = ANY(%s) "
-            "AND attempts >= %s RETURNING payload->>'source_id'",
-            (ORPHAN_FAILED_ERROR, started_before, list(ORPHAN_FAIL_KINDS), MAX_ATTEMPTS),
+            "AND COALESCE((payload->>'orphan_recoveries')::int, 0) >= %s "
+            "RETURNING payload->>'source_id'",
+            (
+                ORPHAN_FAILED_ERROR,
+                started_before,
+                list(ORPHAN_FAIL_KINDS),
+                MAX_READ_INTERRUPTS - 1,
+            ),
         ).fetchall()
         source_ids = [sid for (sid,) in failed if sid]
+        failed_sources = []
         if source_ids:
-            conn.execute(
+            failed_sources = conn.execute(
                 "UPDATE cmap.source SET read_state = 'failed', read_error = %s "
-                "WHERE id::text = ANY(%s) AND read_state IN ('queued', 'reading')",
+                "WHERE id::text = ANY(%s) AND read_state IN ('queued', 'reading') "
+                "RETURNING id::text",
                 (ORPHAN_FAILED_ERROR, source_ids),
-            )
+            ).fetchall()
         rows = conn.execute(
-            "UPDATE cmap.job SET state = 'queued', started_at = NULL "
+            "UPDATE cmap.job SET state = 'queued', started_at = NULL, "
+            "payload = CASE WHEN kind = ANY(%s) THEN jsonb_set(payload, '{orphan_recoveries}', "
+            "to_jsonb(COALESCE((payload->>'orphan_recoveries')::int, 0) + 1)) "
+            "ELSE payload END "
             "WHERE state = 'running' AND started_at < %s RETURNING id",
-            (started_before,),
+            (list(ORPHAN_FAIL_KINDS), started_before),
         ).fetchall()
         conn.commit()
+    for (source_id,) in failed_sources:
+        after_job_failed(
+            {"kind": "read_source", "payload": {"source_id": source_id}}, "failed"
+        )
     if failed:
         logger.warning("failed %d read(s) orphaned by restarts too often", len(failed))
     if rows:
