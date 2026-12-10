@@ -625,3 +625,52 @@ def test_route_functions_uses_decision_classifier_and_scales_multi_function_weig
     )
     routed_fb = answer._route_functions("How do samples work?", [], SimpleNamespace(), {})
     assert [(r["key"], r["weight"]) for r in routed_fb] == [("sampling", 0.8)]
+
+
+def test_assemble_context_item_token_cap_protects_process_passages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#768: oversized rag_only chunks cannot starve process passages in budget."""
+    monkeypatch.setattr(answer, "_tokens", lambda text: len(text.split()))
+    giant_rag = " ".join(["erp"] * 40)
+    small_rag = " ".join(["log"] * 10)
+    proc_1 = " ".join(["policy"] * 12)
+    proc_2 = " ".join(["rule"] * 12)
+    passages = [giant_rag, small_rag, proc_1, proc_2]
+    rendered, total, kept = answer._assemble_context(
+        [("passages", passages, "\n\n".join)],
+        ceiling=120,
+        item_cap=("passages", {0, 1}, answer.OPERATIONAL_CAP),
+        item_token_cap=("passages", {0, 1}, 25),
+    )
+    assert total <= 120
+    # giant_rag (cost 43 > 25) is skipped without burning item_cap, small_rag (13) fits, both process survive.
+    assert kept[0] == [1, 2, 3]
+    assert "policy" in rendered["passages"] and "rule" in rendered["passages"]
+
+
+def test_evidence_reserve_share_gives_passages_at_least_40_percent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#768: summaries/graph/quotes cannot squeeze passages below 40% of ceiling."""
+    monkeypatch.setattr(answer, "_tokens", lambda text: len(text.split()))
+    passage_share = answer.EVIDENCE_RESERVE_SHARE * (1 - answer.QUOTE_RESERVE_SHARE)
+    assert passage_share >= 0.40
+    ceiling = 1000
+    summary_items = [" ".join(["summary"] * 100) for _ in range(10)]
+    quote_items = ['{"q": "' + " ".join(["quote"] * 40) + '"}' for _ in range(10)]
+    passage_items = [" ".join(["passage"] * 90) for _ in range(6)]
+    rendered, total, kept = answer._assemble_context(
+        [
+            ("function_reports", summary_items, "\n".join),
+            ("quotes", quote_items, lambda items: "[" + ",".join(items) + "]"),
+            ("passages", passage_items, "\n\n".join),
+        ],
+        ceiling=ceiling,
+        group_cap=({"function_reports"}, int(ceiling * (1 - answer.EVIDENCE_RESERVE_SHARE))),
+        tier_caps={"quotes": int(ceiling * answer.EVIDENCE_RESERVE_SHARE * answer.QUOTE_RESERVE_SHARE)},
+    )
+    assert total <= ceiling
+    assert len(kept[2]) >= 4
+    assert answer._tokens(rendered["passages"]) >= 360
+
