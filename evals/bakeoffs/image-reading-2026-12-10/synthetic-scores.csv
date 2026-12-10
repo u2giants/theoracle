@@ -1,0 +1,1409 @@
+case,setting,cost,edge_false,edge_hits,edge_true,estimated_cost,num_refs,reasoning,recall,row,seconds,unsupported_codes,unsupported_nodes,usable
+control-001,6-Luna low,0.0002943468,0,11,11,,13,146,1.0,,4.578,0,0,True
+control-001,6-Luna medium,0.0002988018,0,11,11,,13,155,1.0,,9.546,0,0,True
+control-001,DeepSeek V4.1 Flash 1017,0.0012356388,0,11,11,,13,1039,1.0,,9.031,0,0,True
+control-001,GLM 5.3 Flash,0.000700722,0,11,11,,13,583,1.0,,3.188,0,0,True
+control-001,Gemini 3.7 Flash,0.0051833925,0,11,11,,13,519,1.0,,5.453,0,0,True
+control-001,Gemini 3.8 Flash,0.0076856175,0,11,11,,13,1182,1.0,,35.688,0,0,True
+control-001,Haiku 5.5 low,0.000612315,0,11,11,,13,0,1.0,,3.187,0,0,True
+control-001,Haiku 5.5 medium,0.00077913,0,11,11,,13,334,1.0,,4.125,0,0,True
+control-001,Muse Ember 1.1 low,0.0006855,0,11,11,True,13,370,1.0,,2.797,0,0,True
+control-001,Muse Ember 1.1 medium,0.000758,0,11,11,True,13,515,1.0,,3.485,0,0,True
+control-001,Muse Spark 1.3 Contributor,0.0003195225,0,11,11,,13,1000,1.0,,8.219,0,0,True
+control-001,Qwen3.7 Flash,0.000303237,0,11,11,,13,1107,1.0,,11.735,0,0,True
+control-001,Qwen3.7 Plus,0.002801522592,0,11,11,,13,2147,1.0,,48.891,0,0,True
+control-001,Qwen3.8 Flash,0.000764577,0,11,11,,13,405,1.0,,28.141,0,0,True
+control-001,Qwen3.8 Max,0.00815166,0,11,11,,13,742,1.0,,22.547,0,0,True
+control-001,Sonnet 5.5 low,0.0110088,0,11,11,,13,0,1.0,,4.078,0,0,True
+control-002,6-Luna low,0.0004138695,0,5,5,,7,92,1.0,,8.531,0,0,True
+control-002,6-Luna medium,0.0004153545,0,5,5,,7,95,1.0,,2.875,0,0,True
+control-002,DeepSeek V4.1 Flash 1017,0.00030425472,0,5,5,,7,429,1.0,,6.922,0,0,True
+control-002,GLM 5.3 Flash,0.00027999675,0,5,5,,7,134,1.0,,2.219,0,0,True
+control-002,Gemini 3.7 Flash,0.0043666425,0,5,5,,7,593,1.0,,6.61,0,0,True
+control-002,Gemini 3.8 Flash,0.003509055,0,5,5,,7,350,1.0,,13.922,0,0,True
+control-002,Haiku 5.5 low,0.00044055,0,5,5,,7,0,1.0,,2.219,0,0,True
+control-002,Haiku 5.5 medium,0.00044055,0,5,5,,7,0,1.0,,2.187,0,0,True
+control-002,Muse Ember 1.1 low,0.000488,0,5,5,True,7,231,1.0,,2.672,0,0,True
+control-002,Muse Ember 1.1 medium,0.000572,0,5,5,True,7,399,1.0,,2.844,0,0,True
+control-002,Muse Spark 1.3 Contributor,0.000530937,0,5,5,,7,1214,1.0,,9.531,0,0,True
+control-002,Qwen3.7 Flash,0.0001862487,0,5,5,,7,618,1.0,,7.125,0,0,True
+control-002,Qwen3.7 Plus,0.001573052184,0,5,5,,7,917,1.0,,24.062,0,0,True
+control-002,Qwen3.8 Flash,0.000548262,0,5,5,,7,223,1.0,,16.062,0,0,True
+control-002,Qwen3.8 Max,0.00726462,0,5,5,,7,334,1.0,,11.39,0,0,True
+control-002,Sonnet 5.5 low,0.0080982,0,5,5,,7,0,1.0,,2.875,0,0,True
+control-003,6-Luna low,0.0004178295,0,5,5,,7,98,1.0,,2.5,0,0,True
+control-003,6-Luna medium,0.0004257495,0,5,5,,7,114,1.0,,2.969,0,0,True
+control-003,DeepSeek V4.1 Flash 1017,0.0002797344,0,5,5,,7,258,1.0,,3.172,0,0,True
+control-003,GLM 5.3 Flash,0.000452133,0,5,5,,7,176,1.0,,2.329,0,0,True
+control-003,Gemini 3.7 Flash,0.0034236675,0,5,5,,7,331,1.0,,6.687,0,0,True
+control-003,Gemini 3.8 Flash,0.0035647425,0,5,5,,7,375,1.0,,7.687,0,0,True
+control-003,Haiku 5.5 low,0.00044253,0,5,5,,7,0,1.0,,2.657,0,0,True
+control-003,Haiku 5.5 medium,0.00044253,0,5,5,,7,0,1.0,,2.391,0,0,True
+control-003,Muse Ember 1.1 low,0.00047,0,5,5,True,7,198,1.0,,2.203,0,0,True
+control-003,Muse Ember 1.1 medium,0.000527,0,5,5,True,7,305,1.0,,2.688,0,0,True
+control-003,Muse Spark 1.3 Contributor,0.000424611,0,5,5,,7,669,1.0,,6.594,0,0,True
+control-003,Qwen3.7 Flash,0.0002744082,0,5,5,,7,1300,1.0,,12.282,0,0,True
+control-003,Qwen3.7 Plus,0.001988992368,0,5,5,,7,1389,1.0,,30.313,0,0,True
+control-003,Qwen3.8 Flash,0.000527967,0,5,5,,7,177,1.0,,15.047,0,0,True
+control-003,Qwen3.8 Max,0.00630828,0,5,5,,7,169,1.0,,9.188,0,0,True
+control-003,Sonnet 5.5 low,0.0081378,0,5,5,,7,0,1.0,,2.688,0,0,True
+control-004,6-Luna low,0.0004262445,0,6,6,,7,101,1.0,,2.781,0,0,True
+control-004,6-Luna medium,0.0004237695,0,6,6,,7,96,1.0,,2.718,0,0,True
+control-004,DeepSeek V4.1 Flash 1017,0.000261558,0,6,6,,7,445,1.0,,4.594,0,0,True
+control-004,GLM 5.3 Flash,0.00034454475,0,6,6,,7,0,1.0,,1.328,0,0,True
+control-004,Gemini 3.7 Flash,0.00360558,0,6,6,,7,359,1.0,,5.5,0,0,True
+control-004,Gemini 3.8 Flash,0.0035350425,0,6,6,,7,346,1.0,,5.86,0,0,True
+control-004,Haiku 5.5 low,0.000452925,0,6,6,,7,0,1.0,,2.062,0,0,True
+control-004,Haiku 5.5 medium,0.000452925,0,6,6,,7,0,1.0,,2.125,0,0,True
+control-004,Muse Ember 1.1 low,0.000505,0,6,6,True,7,244,1.0,,2.578,0,0,True
+control-004,Muse Ember 1.1 medium,0.0005705,0,6,6,True,7,375,1.0,,3.047,0,0,True
+control-004,Muse Spark 1.3 Contributor,0.00046054602,0,6,6,,7,878,1.0,,6.171,0,0,True
+control-004,Qwen3.7 Flash,0.0002405601,0,6,6,,7,1008,1.0,,9.922,0,0,True
+control-004,Qwen3.7 Plus,0.002497363704,0,6,6,,7,1944,1.0,,39.625,0,0,True
+control-004,Qwen3.8 Flash,0.000521532,0,6,6,,7,171,1.0,,14.875,0,0,True
+control-004,Qwen3.8 Max,0.00870804,0,6,6,,7,556,1.0,,17.187,0,0,True
+control-004,Sonnet 5.5 low,0.0082962,0,6,6,,7,0,1.0,,2.813,0,0,True
+control-005,6-Luna low,0.0005430645,0,13,13,,13,137,1.0,,4.484,0,0,True
+control-005,6-Luna medium,0.0005697945,0,13,13,,13,191,1.0,,4.125,0,0,True
+control-005,DeepSeek V4.1 Flash 1017,0.0007819218,0,13,13,,13,973,1.0,,8.672,0,0,True
+control-005,GLM 5.3 Flash,0.0005938812,0,13,13,,13,246,1.0,,2.328,0,0,True
+control-005,Gemini 3.7 Flash,0.0059704425,1,12,13,,13,654,1.0,,9.125,0,1,True
+control-005,Gemini 3.8 Flash,0.0090369675,0,13,13,,13,1502,1.0,,13.0,0,0,True
+control-005,Haiku 5.5 low,0.00063162,0,13,13,,13,0,1.0,,3.172,0,0,True
+control-005,Haiku 5.5 medium,0.000841005,0,13,13,,13,415,1.0,,4.484,0,0,True
+control-005,Muse Ember 1.1 low,0.0006945,0,13,13,True,13,350,1.0,,3.063,0,0,True
+control-005,Muse Ember 1.1 medium,0.000789,0,13,13,True,13,539,1.0,,3.985,0,0,True
+control-005,Muse Spark 1.3 Contributor,0.00058508802,0,13,13,,13,1246,1.0,,8.656,0,0,True
+control-005,Qwen3.7 Flash,0.0003387582,0,13,13,,13,1311,1.0,,15.5,0,0,True
+control-005,Qwen3.7 Plus,0.002282853672,0,12,13,,13,1302,1.0,,35.704,0,0,True
+control-005,Qwen3.8 Flash,0.000704682,0,13,13,,13,240,1.0,,25.032,0,0,True
+control-005,Qwen3.8 Max,0.01255122,0,13,13,,13,921,1.0,,24.703,0,0,True
+control-005,Sonnet 5.5 low,0.0113652,0,13,13,,13,0,1.0,,4.078,0,0,True
+control-006,6-Luna low,0.0004005045,0,5,5,,7,65,1.0,,4.328,0,0,True
+control-006,6-Luna medium,0.0004212945,0,5,5,,7,107,1.0,,3.125,0,0,True
+control-006,DeepSeek V4.1 Flash 1017,0.0006162156,0,5,5,,7,280,1.0,,3.625,0,0,True
+control-006,GLM 5.3 Flash,0.0004736655,0,5,5,,7,235,1.0,,3.594,0,0,True
+control-006,Gemini 3.7 Flash,0.006300855,0,5,5,,7,1083,1.0,,10.485,0,1,True
+control-006,Gemini 3.8 Flash,0.0063862425,0,5,5,,7,1123,1.0,,10.578,0,0,True
+control-006,Haiku 5.5 low,0.00044154,0,5,5,,7,0,1.0,,2.125,0,0,True
+control-006,Haiku 5.5 medium,0.00044154,0,5,5,,7,0,1.0,,2.36,0,0,True
+control-006,Muse Ember 1.1 low,0.000475,0,5,5,True,7,202,1.0,,2.031,0,0,True
+control-006,Muse Ember 1.1 medium,0.0005815,0,5,5,True,7,424,1.0,,2.781,0,0,True
+control-006,Muse Spark 1.3 Contributor,0.00040510602,0,5,5,,7,619,1.0,,5.078,0,0,True
+control-006,Qwen3.7 Flash,0.0002867634,0,5,5,,7,1381,1.0,,12.453,0,0,True
+control-006,Qwen3.7 Plus,0.002340405144,0,5,5,,7,1796,1.0,,36.625,0,0,True
+control-006,Qwen3.8 Flash,0.000497277,0,5,5,,7,144,1.0,,13.688,0,0,True
+control-006,Qwen3.8 Max,0.00738936,0,5,5,,7,355,1.0,,13.515,0,0,True
+control-006,Sonnet 5.5 low,0.008118,0,5,5,,7,0,1.0,,2.687,0,0,True
+control-007,6-Luna low,0.0004009995,0,5,5,,7,66,1.0,,2.579,0,0,True
+control-007,6-Luna medium,0.0004094145,0,5,5,,7,83,1.0,,2.329,0,0,True
+control-007,DeepSeek V4.1 Flash 1017,0.0005578848,0,5,5,,7,259,1.0,,3.61,0,0,True
+control-007,GLM 5.3 Flash,0.000424017,0,5,5,,7,146,1.0,,1.672,0,0,True
+control-007,Gemini 3.7 Flash,0.0030895425,0,5,5,,7,249,1.0,,5.297,0,0,True
+control-007,Gemini 3.8 Flash,0.0032825925,0,5,5,,7,301,1.0,,4.703,0,0,True
+control-007,Haiku 5.5 low,0.00044253,0,5,5,,7,0,1.0,,2.172,0,0,True
+control-007,Haiku 5.5 medium,0.00044253,0,5,5,,7,0,1.0,,2.157,0,0,True
+control-007,Muse Ember 1.1 low,0.00049,0,5,5,True,7,235,1.0,,2.438,0,0,True
+control-007,Muse Ember 1.1 medium,0.0007005,0,5,5,True,7,656,1.0,,2.891,0,0,True
+control-007,Muse Spark 1.3 Contributor,0.00045381402,0,5,5,,7,882,1.0,,7.281,0,0,True
+control-007,Qwen3.7 Flash,0.000226017,0,5,5,,7,900,1.0,,9.953,0,0,True
+control-007,Qwen3.7 Plus,0.002461612032,0,5,5,,7,1935,1.0,,38.937,0,0,True
+control-007,Qwen3.8 Flash,0.000464112,0,5,5,,7,88,1.0,,11.516,0,0,True
+control-007,Qwen3.8 Max,0.00591624,0,5,5,,7,107,1.0,,8.157,0,0,True
+control-007,Sonnet 5.5 low,0.0081378,0,5,5,,7,0,1.0,,2.812,0,0,True
+control-008,6-Luna low,0.0004039695,0,5,5,,7,70,1.0,,2.375,0,0,True
+control-008,6-Luna medium,0.0004242645,0,5,5,,7,111,1.0,,2.469,0,0,True
+control-008,DeepSeek V4.1 Flash 1017,0.0002800017,0,5,5,,7,403,1.0,,2.157,0,0,True
+control-008,GLM 5.3 Flash,0.0004168692,0,5,5,,7,139,1.0,,1.516,0,0,True
+control-008,Gemini 3.7 Flash,0.003033855,0,5,5,,7,224,1.0,,4.812,0,0,True
+control-008,Gemini 3.8 Flash,0.0032157675,0,5,5,,7,281,1.0,,5.765,0,0,True
+control-008,Haiku 5.5 low,0.00044055,0,5,5,,7,0,1.0,,2.312,0,0,True
+control-008,Haiku 5.5 medium,0.00044055,0,5,5,,7,0,1.0,,2.593,0,0,True
+control-008,Muse Ember 1.1 low,0.0004875,0,5,5,True,7,228,1.0,,1.906,0,0,True
+control-008,Muse Ember 1.1 medium,0.000485,0,5,5,True,7,223,1.0,,1.922,0,0,True
+control-008,Muse Spark 1.3 Contributor,0.00048232602,0,5,5,,7,1014,1.0,,7.797,0,0,True
+control-008,Qwen3.7 Flash,0.0001713195,0,5,5,,7,487,1.0,,5.953,0,0,True
+control-008,Qwen3.7 Plus,0.002147694912,0,5,5,,7,1573,1.0,,33.234,0,0,True
+control-008,Qwen3.8 Flash,0.000518067,0,5,5,,7,174,1.0,,15.156,0,0,True
+control-008,Qwen3.8 Max,0.00737748,0,5,5,,7,351,1.0,,13.781,0,0,True
+control-008,Sonnet 5.5 low,0.0080982,0,5,5,,7,0,1.0,,2.89,0,0,True
+control-009,6-Luna low,0.0005648445,0,13,13,,13,181,1.0,,4.656,0,0,True
+control-009,6-Luna medium,0.0006019695,0,13,13,,13,256,1.0,,6.219,0,0,True
+control-009,DeepSeek V4.1 Flash 1017,0.000753984,0,13,13,,13,1895,1.0,,12.219,0,0,True
+control-009,GLM 5.3 Flash,0.00048658995,0,13,13,,13,140,1.0,,2.859,0,0,True
+control-009,Gemini 3.7 Flash,0.0062154675,1,12,13,,13,717,1.0,,9.25,0,1,True
+control-009,Gemini 3.8 Flash,0.0080345925,0,13,13,,13,1208,1.0,,12.39,0,1,True
+control-009,Haiku 5.5 low,0.00063558,0,13,13,,13,0,1.0,,2.844,0,0,True
+control-009,Haiku 5.5 medium,0.000808335,0,13,13,,13,347,1.0,,5.437,0,0,True
+control-009,Muse Ember 1.1 low,0.0007265,0,13,13,True,13,414,1.0,,3.125,0,0,True
+control-009,Muse Ember 1.1 medium,0.000815,0,13,13,True,13,591,1.0,,3.75,0,0,True
+control-009,Muse Spark 1.3 Contributor,0.00057499002,0,13,13,,13,1195,1.0,,8.671,0,0,True
+control-009,Qwen3.7 Flash,0.0004155921,0,13,13,,13,1920,1.0,,18.157,0,0,True
+control-009,Qwen3.7 Plus,0.003643161192,0,13,13,,13,2832,1.0,,60.563,0,0,True
+control-009,Qwen3.8 Flash,0.002228292,1,12,13,,13,3081,1.0,,87.219,0,0,True
+control-009,Qwen3.8 Max,0.01154736,0,13,13,,13,675,1.0,,24.703,0,0,True
+control-009,Sonnet 5.5 low,0.0113652,0,13,13,,13,0,1.0,,4.016,0,0,True
+control-010,6-Luna low,0.0004024845,0,5,5,,7,69,1.0,,2.078,0,0,True
+control-010,6-Luna medium,0.0004059495,0,5,5,,7,76,1.0,,2.125,0,0,True
+control-010,DeepSeek V4.1 Flash 1017,0.00029086596,0,5,5,,7,381,1.0,,4.718,0,0,True
+control-010,GLM 5.3 Flash,0.0005351049,0,5,5,,7,172,1.0,,1.672,0,0,True
+control-010,Gemini 3.7 Flash,0.00316008,0,5,5,,7,268,1.0,,5.438,0,0,True
+control-010,Gemini 3.8 Flash,0.00330858,0,5,5,,7,307,1.0,,5.437,0,0,True
+control-010,Haiku 5.5 low,0.00044055,0,5,5,,7,0,1.0,,2.094,0,0,True
+control-010,Haiku 5.5 medium,0.000443025,0,5,5,,7,0,1.0,,2.109,0,0,True
+control-010,Muse Ember 1.1 low,0.0005365,0,5,5,True,7,332,1.0,,2.734,0,0,True
+control-010,Muse Ember 1.1 medium,0.0005365,0,5,5,True,7,326,1.0,,2.468,0,0,True
+control-010,Muse Spark 1.3 Contributor,0.00039916602,0,5,5,,7,603,1.0,,23.25,0,0,True
+control-010,Qwen3.7 Flash,0.0002189385,0,5,5,,7,849,1.0,,8.203,0,0,True
+control-010,Qwen3.7 Plus,0.002156414832,0,5,5,,7,1584,1.0,,33.187,0,0,True
+control-010,Qwen3.8 Flash,0.000553707,0,5,5,,7,238,1.0,,17.265,0,0,True
+control-010,Qwen3.8 Max,0.00693792,0,5,5,,7,229,1.0,,12.156,0,0,True
+control-010,Sonnet 5.5 low,0.0081279,0,5,5,,7,0,1.0,,2.656,0,0,True
+control-011,6-Luna low,0.0003965445,0,5,5,,7,57,1.0,,3.14,0,0,True
+control-011,6-Luna medium,0.0004118895,0,5,5,,7,88,1.0,,2.188,0,0,True
+control-011,DeepSeek V4.1 Flash 1017,0.0005835258,0,5,5,,7,294,1.0,,4.61,0,0,True
+control-011,GLM 5.3 Flash,0.0005436585,0,5,5,,7,124,1.0,,2.203,0,0,True
+control-011,Gemini 3.7 Flash,0.003419955,0,5,5,,7,338,1.0,,5.984,0,0,True
+control-011,Gemini 3.8 Flash,0.003033855,0,5,5,,7,232,1.0,,5.906,0,0,True
+control-011,Haiku 5.5 low,0.00044154,0,5,5,,7,0,1.0,,3.047,0,0,True
+control-011,Haiku 5.5 medium,0.00044154,0,5,5,,7,0,1.0,,2.078,0,0,True
+control-011,Muse Ember 1.1 low,0.000616,0,5,5,True,7,493,1.0,,2.703,0,0,True
+control-011,Muse Ember 1.1 medium,0.00049,0,5,5,True,7,241,1.0,,6.344,0,0,True
+control-011,Muse Spark 1.3 Contributor,0.000396297,0,5,5,,7,559,1.0,,4.485,0,0,True
+control-011,Qwen3.7 Flash,0.0002441637,0,5,5,,7,1068,1.0,,11.5,0,0,True
+control-011,Qwen3.7 Plus,0.001399525776,0,5,5,,7,717,1.0,,19.328,0,0,True
+control-011,Qwen3.8 Flash,0.000453222,0,5,5,,7,55,1.0,,11.719,0,0,True
+control-011,Qwen3.8 Max,0.00636768,0,5,5,,7,184,1.0,,8.985,0,0,True
+control-011,Sonnet 5.5 low,0.008118,0,5,5,,7,0,1.0,,2.61,0,0,True
+control-012,6-Luna low,0.0003990195,0,5,5,,7,62,1.0,,2.907,0,0,True
+control-012,6-Luna medium,0.0004074345,0,5,5,,7,79,1.0,,2.453,0,0,True
+control-012,DeepSeek V4.1 Flash 1017,0.0003182256,0,5,5,,7,477,1.0,,6.015,0,0,True
+control-012,GLM 5.3 Flash,0.00034319835,0,5,5,,7,3,1.0,,1.407,0,0,True
+control-012,Gemini 3.7 Flash,0.003048705,0,5,5,,7,236,1.0,,4.421,0,0,True
+control-012,Gemini 3.8 Flash,0.00476388,0,5,5,,7,696,1.0,,8.063,0,0,True
+control-012,Haiku 5.5 low,0.000441045,0,5,5,,7,0,1.0,,2.109,0,0,True
+control-012,Haiku 5.5 medium,0.00044352,0,5,5,,7,0,1.0,,1.922,0,0,True
+control-012,Muse Ember 1.1 low,0.0004735,0,5,5,True,7,202,1.0,,1.765,0,0,True
+control-012,Muse Ember 1.1 medium,0.000494,0,5,5,True,7,240,1.0,,2.312,0,0,True
+control-012,Muse Spark 1.3 Contributor,0.000427185,0,5,5,,7,682,1.0,,5.313,0,0,True
+control-012,Qwen3.7 Flash,0.0002282049,0,5,5,,7,943,1.0,,9.219,0,0,True
+control-012,Qwen3.7 Plus,0.00145794924,0,5,5,,7,784,1.0,,20.453,0,0,True
+control-012,Qwen3.8 Flash,0.000518067,0,5,5,,7,197,1.0,,14.359,0,0,True
+control-012,Qwen3.8 Max,0.0088506,0,5,5,,7,548,1.0,,17.657,0,0,True
+control-012,Sonnet 5.5 low,0.0081378,0,5,5,,7,0,1.0,,2.797,0,0,True
+control-013,6-Luna low,0.0005430645,0,13,13,,13,137,1.0,,5.14,0,0,True
+control-013,6-Luna medium,0.0005821695,0,13,13,,13,216,1.0,,5.109,0,0,True
+control-013,DeepSeek V4.1 Flash 1017,0.001946835,0,13,13,,13,1443,1.0,,7.906,0,0,True
+control-013,GLM 5.3 Flash,0.0007505685,0,13,13,,13,220,1.0,,3.562,0,0,True
+control-013,Gemini 3.7 Flash,0.0057402675,0,13,13,,13,614,1.0,,8.015,0,0,True
+control-013,Gemini 3.8 Flash,0.007444305,0,13,13,,13,1085,1.0,,11.532,0,0,True
+control-013,Haiku 5.5 low,0.000630135,0,13,13,,13,0,1.0,,3.047,0,0,True
+control-013,Haiku 5.5 medium,0.00080487,0,13,13,,13,340,1.0,,4.219,0,0,True
+control-013,Muse Ember 1.1 low,0.000696,0,13,13,True,13,366,1.0,,3.125,0,0,True
+control-013,Muse Ember 1.1 medium,0.000769,0,13,13,True,13,499,1.0,,3.938,0,0,True
+control-013,Muse Spark 1.3 Contributor,0.00059855202,0,13,13,,13,1312,1.0,,9.25,0,0,True
+control-013,Qwen3.7 Flash,0.0004957722,0,13,13,,13,2540,1.0,,22.484,0,0,True
+control-013,Qwen3.7 Plus,0.002816512776,0,13,13,,13,1885,1.0,,45.484,0,0,True
+control-013,Qwen3.8 Flash,0.000739827,0,13,13,,13,323,1.0,,25.219,0,0,True
+control-013,Qwen3.8 Max,0.0118503,0,13,13,,13,804,1.0,,23.015,0,0,True
+control-013,Sonnet 5.5 low,0.0113652,0,13,13,,13,0,1.0,,3.984,0,0,True
+control-014,6-Luna low,0.0004113945,0,6,6,,7,71,1.0,,3.719,0,0,True
+control-014,6-Luna medium,0.0004351545,0,6,6,,7,119,1.0,,4.078,0,0,True
+control-014,DeepSeek V4.1 Flash 1017,0.000282348,0,6,6,,7,515,1.0,,4.641,0,0,True
+control-014,GLM 5.3 Flash,0.00036036495,0,6,6,,7,47,1.0,,1.625,0,0,True
+control-014,Gemini 3.7 Flash,0.0034979175,0,6,6,,7,336,1.0,,5.25,0,0,True
+control-014,Gemini 3.8 Flash,0.0039062925,0,6,6,,7,440,1.0,,6.907,0,0,True
+control-014,Haiku 5.5 low,0.00045342,0,6,6,,7,0,1.0,,1.922,0,0,True
+control-014,Haiku 5.5 medium,0.00045342,0,6,6,,7,0,1.0,,2.156,0,0,True
+control-014,Muse Ember 1.1 low,0.000515,0,6,6,True,7,264,1.0,,2.219,0,0,True
+control-014,Muse Ember 1.1 medium,0.0006205,0,6,6,True,7,475,1.0,,3.0,0,0,True
+control-014,Muse Spark 1.3 Contributor,0.00048787002,0,6,6,,7,1065,1.0,,9.031,0,0,True
+control-014,Qwen3.7 Flash,0.0003504699,0,6,6,,7,1848,1.0,,17.218,0,0,True
+control-014,Qwen3.7 Plus,0.00170646696,0,6,6,,7,1037,1.0,,25.063,0,0,True
+control-014,Qwen3.8 Flash,0.000547272,0,6,6,,7,204,1.0,,15.015,0,0,True
+control-014,Qwen3.8 Max,0.00796554,0,6,6,,7,431,1.0,,13.797,0,0,True
+control-014,Sonnet 5.5 low,0.0083061,0,6,6,,7,0,1.0,,2.875,0,0,True
+control-015,6-Luna low,0.0004059495,0,5,5,,7,74,1.0,,2.75,0,0,True
+control-015,6-Luna medium,0.0004277295,0,5,5,,7,118,1.0,,2.359,0,0,True
+control-015,DeepSeek V4.1 Flash 1017,0.000303633,0,5,5,,7,329,1.0,,14.421,0,0,True
+control-015,GLM 5.3 Flash,0.00033882255,0,5,5,,7,0,1.0,,1.531,0,0,True
+control-015,Gemini 3.7 Flash,0.00405108,0,5,5,,7,500,1.0,,5.282,0,0,True
+control-015,Gemini 3.8 Flash,0.003568455,0,5,5,,7,376,1.0,,6.11,0,0,True
+control-015,Haiku 5.5 low,0.000442035,0,5,5,,7,0,1.0,,2.031,0,0,True
+control-015,Haiku 5.5 medium,0.000442035,0,5,5,,7,0,1.0,,2.141,0,0,True
+control-015,Muse Ember 1.1 low,0.0005025,0,5,5,True,7,256,1.0,,2.281,0,0,True
+control-015,Muse Ember 1.1 medium,0.0005815,0,5,5,True,7,414,1.0,,2.735,0,0,True
+control-015,Muse Spark 1.3 Contributor,0.00045817002,0,5,5,,7,898,1.0,,6.75,0,0,True
+control-015,Qwen3.7 Flash,0.0001731213,0,5,5,,7,590,1.0,,11.844,0,0,True
+control-015,Qwen3.7 Plus,0.001848601656,0,5,5,,7,1229,1.0,,27.75,0,0,True
+control-015,Qwen3.8 Flash,0.000503217,0,5,5,,7,134,1.0,,12.062,0,0,True
+control-015,Qwen3.8 Max,0.00645084,0,5,5,,7,193,1.0,,9.953,0,0,True
+control-015,Sonnet 5.5 low,0.0081279,0,5,5,,7,0,1.0,,2.625,0,0,True
+control-016,6-Luna low,0.0004074345,0,5,5,,7,79,1.0,,2.75,0,0,True
+control-016,6-Luna medium,0.0004316895,0,5,5,,7,128,1.0,,2.625,0,0,True
+control-016,DeepSeek V4.1 Flash 1017,0.0004472127,0,5,5,,7,341,1.0,,3.704,0,0,True
+control-016,GLM 5.3 Flash,0.0004538556,0,5,5,,7,176,1.0,,2.656,0,0,True
+control-016,Gemini 3.7 Flash,0.0046116675,0,5,5,,7,645,1.0,,6.812,0,0,True
+control-016,Gemini 3.8 Flash,0.0032231925,0,5,5,,7,285,1.0,,6.016,0,0,True
+control-016,Haiku 5.5 low,0.000443025,0,5,5,,7,0,1.0,,2.11,0,0,True
+control-016,Haiku 5.5 medium,0.000442035,0,5,5,,7,0,1.0,,2.094,0,0,True
+control-016,Muse Ember 1.1 low,0.000487,0,5,5,True,7,224,1.0,,3.297,0,0,True
+control-016,Muse Ember 1.1 medium,0.000542,0,5,5,True,7,337,1.0,,2.281,0,0,True
+control-016,Muse Spark 1.3 Contributor,0.00040530402,0,5,5,,7,625,1.0,,5.594,0,0,True
+control-016,Qwen3.7 Flash,0.0002433915,0,5,5,,7,1052,1.0,,8.921,0,0,True
+control-016,Qwen3.7 Plus,0.001818953928,0,5,5,,7,1196,1.0,,27.781,0,0,True
+control-016,Qwen3.8 Flash,0.000842292,0,5,5,,7,699,1.0,,27.75,0,0,True
+control-016,Qwen3.8 Max,0.00680724,0,5,5,,7,208,1.0,,10.454,0,0,True
+control-016,Sonnet 5.5 low,0.008514,0,5,5,,7,0,1.0,,2.891,0,0,True
+control-017,6-Luna low,0.0005410845,0,13,13,,13,133,1.0,,3.75,0,0,True
+control-017,6-Luna medium,0.0005836545,0,13,13,,13,219,1.0,,5.359,0,0,True
+control-017,DeepSeek V4.1 Flash 1017,0.000671715,0,13,13,,13,1440,1.0,,5.812,0,0,True
+control-017,GLM 5.3 Flash,0.00046975995,0,12,13,,13,112,1.0,,2.406,0,0,True
+control-017,Gemini 3.7 Flash,0.0056660175,0,13,13,,13,577,1.0,,8.375,0,1,True
+control-017,Gemini 3.8 Flash,0.0070247925,0,13,13,,13,940,1.0,,9.532,0,0,True
+control-017,Haiku 5.5 low,0.00063558,0,13,13,,13,0,1.0,,2.906,0,0,True
+control-017,Haiku 5.5 medium,0.000896445,0,13,13,,13,525,1.0,,4.766,0,0,True
+control-017,Muse Ember 1.1 low,0.000731,0,13,13,True,13,433,1.0,,3.172,0,0,True
+control-017,Muse Ember 1.1 medium,0.0007595,0,13,13,True,13,480,1.0,,3.344,0,0,True
+control-017,Muse Spark 1.3 Contributor,0.00053123202,0,13,13,,13,978,1.0,,7.031,0,0,True
+control-017,Qwen3.7 Flash,0.0003082563,0,13,13,,13,1123,1.0,,11.859,0,0,True
+control-017,Qwen3.7 Plus,0.002503467648,0,13,13,,13,1527,1.0,,39.75,0,0,True
+control-017,Qwen3.8 Flash,0.000831897,0,12,13,,13,487,1.0,,25.141,0,0,True
+control-017,Qwen3.8 Max,0.01195128,0,13,13,,13,745,1.0,,23.406,0,0,True
+control-017,Sonnet 5.5 low,0.0113652,0,13,13,,13,0,1.0,,4.172,0,0,True
+control-018,6-Luna low,0.0003945645,0,5,5,,7,53,1.0,,5.594,0,0,True
+control-018,6-Luna medium,0.0004108995,0,5,5,,7,86,1.0,,4.985,0,0,True
+control-018,DeepSeek V4.1 Flash 1017,0.000813087,0,5,5,,7,858,1.0,,5.609,0,0,True
+control-018,GLM 5.3 Flash,0.00084444525,0,5,5,,7,140,1.0,,2.875,0,0,True
+control-018,Gemini 3.7 Flash,0.00316008,0,5,5,,7,266,1.0,,5.25,0,0,True
+control-018,Gemini 3.8 Flash,0.003093255,0,5,5,,7,250,1.0,,5.797,0,0,True
+control-018,Haiku 5.5 low,0.00043857,0,5,5,,7,0,1.0,,1.86,0,0,True
+control-018,Haiku 5.5 medium,0.00043857,0,5,5,,7,0,1.0,,2.047,0,0,True
+control-018,Muse Ember 1.1 low,0.000456,0,5,5,True,7,164,1.0,,1.813,0,0,True
+control-018,Muse Ember 1.1 medium,0.000511,0,5,5,True,7,277,1.0,,3.047,0,0,True
+control-018,Muse Spark 1.3 Contributor,0.00041381802,0,5,5,,7,667,1.0,,4.484,0,0,True
+control-018,Qwen3.7 Flash,0.0002776257,0,5,5,,7,1309,1.0,,13.11,0,0,True
+control-018,Qwen3.7 Plus,0.001907897112,0,5,5,,7,1300,1.0,,29.375,0,0,True
+control-018,Qwen3.8 Flash,0.000558657,0,5,5,,7,239,1.0,,14.016,0,0,True
+control-018,Qwen3.8 Max,0.00652212,0,5,5,,7,210,1.0,,9.86,0,0,True
+control-018,Sonnet 5.5 low,0.0080586,0,5,5,,7,0,1.0,,2.656,0,0,True
+control-019,6-Luna low,0.0004104045,0,6,6,,7,71,1.0,,2.266,0,0,True
+control-019,6-Luna medium,0.0004168395,0,6,6,,7,84,1.0,,3.125,0,0,True
+control-019,DeepSeek V4.1 Flash 1017,0.0005970294,0,6,6,,7,337,1.0,,3.109,0,0,True
+control-019,GLM 5.3 Flash,0.0004659138,0,6,6,,7,187,1.0,,2.921,0,0,True
+control-019,Gemini 3.7 Flash,0.0034979175,0,6,6,,7,338,1.0,,14.89,0,0,True
+control-019,Gemini 3.8 Flash,0.004875255,0,6,6,,7,709,1.0,,15.984,0,0,True
+control-019,Haiku 5.5 low,0.000451935,0,6,6,,7,0,1.0,,2.266,0,0,True
+control-019,Haiku 5.5 medium,0.000451935,0,6,6,,7,0,1.0,,2.141,0,0,True
+control-019,Muse Ember 1.1 low,0.000492,0,6,6,True,7,220,1.0,,2.062,0,0,True
+control-019,Muse Ember 1.1 medium,0.0005385,0,6,6,True,7,313,1.0,,2.359,0,0,True
+control-019,Muse Spark 1.3 Contributor,0.00043460802,0,6,6,,7,753,1.0,,5.203,0,0,True
+control-019,Qwen3.7 Flash,0.0002224134,0,6,6,,7,850,1.0,,10.406,0,0,True
+control-019,Qwen3.7 Plus,0.00184162572,0,6,6,,7,1194,1.0,,27.532,0,0,True
+control-019,Qwen3.8 Flash,0.000509157,0,6,6,,7,141,1.0,,11.25,0,0,True
+control-019,Qwen3.8 Max,0.007128,0,6,6,,7,292,1.0,,11.109,0,0,True
+control-019,Sonnet 5.5 low,0.0082764,0,6,6,,7,0,1.0,,2.687,0,0,True
+control-020,6-Luna low,0.0004039695,0,5,5,,7,72,1.0,,2.484,0,0,True
+control-020,6-Luna medium,0.0004044645,0,5,5,,7,73,1.0,,5.141,0,0,True
+control-020,DeepSeek V4.1 Flash 1017,0.001058508,0,5,5,,7,371,1.0,,2.688,0,0,True
+control-020,GLM 5.3 Flash,0.0005392629,0,5,5,,7,179,1.0,,1.765,0,0,True
+control-020,Gemini 3.7 Flash,0.0040844925,0,5,5,,7,513,1.0,,7.312,0,0,True
+control-020,Gemini 3.8 Flash,0.00323433,0,5,5,,7,286,1.0,,5.234,0,0,True
+control-020,Haiku 5.5 low,0.000441045,0,5,5,,7,0,1.0,,2.266,0,0,True
+control-020,Haiku 5.5 medium,0.000441045,0,5,5,,7,0,1.0,,1.985,0,0,True
+control-020,Muse Ember 1.1 low,0.0004865,0,5,5,True,7,223,1.0,,1.922,0,0,True
+control-020,Muse Ember 1.1 medium,0.00061,0,5,5,True,7,473,1.0,,2.844,0,0,True
+control-020,Muse Spark 1.3 Contributor,0.00047123802,0,5,5,,7,954,1.0,,6.61,0,0,True
+control-020,Qwen3.7 Flash,0.000241461,0,5,5,,7,1045,1.0,,15.313,0,0,True
+control-020,Qwen3.7 Plus,0.001524220632,0,5,5,,7,858,1.0,,21.672,0,0,True
+control-020,Qwen3.8 Flash,0.000522027,0,5,5,,7,185,1.0,,11.156,0,0,True
+control-020,Qwen3.8 Max,0.00621918,0,5,5,,7,156,1.0,,9.015,0,0,True
+control-020,Sonnet 5.5 low,0.0081081,0,5,5,,7,0,1.0,,2.609,0,0,True
+control-021,6-Luna low,0.0005470245,0,11,11,,13,173,1.0,,5.266,0,0,True
+control-021,6-Luna medium,0.0005435595,0,11,11,,13,166,1.0,,7.782,0,0,True
+control-021,DeepSeek V4.1 Flash 1017,0.00235818,0,11,11,,13,1271,1.0,,7.89,0,0,True
+control-021,GLM 5.3 Flash,0.00046538415,0,10,11,,13,131,1.0,,2.484,0,0,True
+control-021,Gemini 3.7 Flash,0.004830705,0,11,11,,13,423,1.0,,7.844,0,0,True
+control-021,Gemini 3.8 Flash,0.00651618,0,11,11,,13,880,1.0,,10.875,0,0,True
+control-021,Haiku 5.5 low,0.000612315,0,11,11,,13,0,1.0,,2.718,0,0,True
+control-021,Haiku 5.5 medium,0.00061281,0,11,11,,13,0,1.0,,2.938,0,0,True
+control-021,Muse Ember 1.1 low,0.000682,0,11,11,True,13,363,1.0,,3.39,0,0,True
+control-021,Muse Ember 1.1 medium,0.0007095,0,11,11,True,13,418,1.0,,3.25,0,0,True
+control-021,Muse Spark 1.3 Contributor,0.00064092402,0,11,11,,13,1542,1.0,,11.078,0,0,True
+control-021,Qwen3.7 Flash,0.0003769821,0,11,11,,13,1709,1.0,,15.297,0,0,True
+control-021,Qwen3.7 Plus,0.002503467648,0,11,11,,13,1587,1.0,,40.453,0,0,True
+control-021,Qwen3.8 Flash,0.000724482,0,11,11,,13,297,1.0,,19.453,0,0,True
+control-021,Qwen3.8 Max,0.01038906,0,11,11,,13,524,1.0,,20.25,0,0,True
+control-021,Sonnet 5.5 low,0.0110583,0,11,11,,13,0,1.0,,3.875,0,0,True
+control-022,6-Luna low,0.0003975345,0,5,5,,7,57,1.0,,2.375,0,0,True
+control-022,6-Luna medium,0.0004128795,0,5,5,,7,88,1.0,,2.984,0,0,True
+control-022,DeepSeek V4.1 Flash 1017,0.0006651612,0,5,5,,7,460,1.0,,3.719,0,0,True
+control-022,GLM 5.3 Flash,0.0005095629,0,5,5,,7,143,1.0,,1.812,0,0,True
+control-022,Gemini 3.7 Flash,0.002722005,0,5,5,,7,148,1.0,,4.297,0,0,True
+control-022,Gemini 3.8 Flash,0.00333828,0,5,5,,7,314,1.0,,5.203,0,0,True
+control-022,Haiku 5.5 low,0.000440055,0,5,5,,7,0,1.0,,2.047,0,0,True
+control-022,Haiku 5.5 medium,0.000440055,0,5,5,,7,0,1.0,,2.016,0,0,True
+control-022,Muse Ember 1.1 low,0.0005145,0,5,5,True,7,279,1.0,,2.297,0,0,True
+control-022,Muse Ember 1.1 medium,0.000517,0,5,5,True,7,287,1.0,,2.141,0,0,True
+control-022,Muse Spark 1.3 Contributor,0.00042154002,0,5,5,,7,707,1.0,,5.25,0,0,True
+control-022,Qwen3.7 Flash,0.0001847043,0,5,5,,7,605,1.0,,7.844,0,0,True
+control-022,Qwen3.7 Plus,0.002043055872,0,5,5,,7,1453,1.0,,31.125,0,0,True
+control-022,Qwen3.8 Flash,0.000522027,0,5,5,,7,163,1.0,,11.422,0,0,True
+control-022,Qwen3.8 Max,0.00625482,0,5,5,,7,162,1.0,,8.906,0,0,True
+control-022,Sonnet 5.5 low,0.0080883,0,5,5,,7,0,1.0,,2.797,0,0,True
+control-023,6-Luna low,0.0003975345,0,5,5,,7,59,1.0,,2.203,0,0,True
+control-023,6-Luna medium,0.0004059495,0,5,5,,7,76,1.0,,2.968,0,0,True
+control-023,DeepSeek V4.1 Flash 1017,0.000384912,0,5,5,,7,292,1.0,,2.796,0,0,True
+control-023,GLM 5.3 Flash,0.0005309469,0,5,5,,7,167,1.0,,3.172,0,0,True
+control-023,Gemini 3.7 Flash,0.002781405,0,5,5,,7,160,1.0,,4.688,0,0,True
+control-023,Gemini 3.8 Flash,0.0041364675,0,5,5,,7,525,1.0,,6.0,0,0,True
+control-023,Haiku 5.5 low,0.000440055,0,5,5,,7,0,1.0,,2.032,0,0,True
+control-023,Haiku 5.5 medium,0.000440055,0,5,5,,7,0,1.0,,2.297,0,0,True
+control-023,Muse Ember 1.1 low,0.0004755,0,5,5,True,7,206,1.0,,1.813,0,0,True
+control-023,Muse Ember 1.1 medium,0.000574,0,5,5,True,7,403,1.0,,2.516,0,0,True
+control-023,Muse Spark 1.3 Contributor,0.00039421602,0,5,5,,7,588,1.0,,4.157,0,0,True
+control-023,Qwen3.7 Flash,0.0001816155,0,5,5,,7,581,1.0,,7.0,0,0,True
+control-023,Qwen3.7 Plus,0.001260007056,0,5,5,,7,557,1.0,,16.765,0,0,True
+control-023,Qwen3.8 Flash,0.000489357,0,5,5,,7,128,1.0,,9.906,0,0,True
+control-023,Qwen3.8 Max,0.00670626,0,5,5,,7,192,1.0,,9.968,0,0,True
+control-023,Sonnet 5.5 low,0.0081378,0,5,5,,7,0,1.0,,2.579,0,0,True
+control-024,6-Luna low,0.0004207995,0,6,6,,7,92,1.0,,4.328,0,0,True
+control-024,6-Luna medium,0.0004396095,0,6,6,,7,130,1.0,,2.766,0,0,True
+control-024,DeepSeek V4.1 Flash 1017,0.0003697056,0,6,6,,7,244,1.0,,2.328,0,0,True
+control-024,GLM 5.3 Flash,0.00045236268,0,6,6,,7,190,1.0,,3.375,0,0,True
+control-024,Gemini 3.7 Flash,0.0048121425,0,6,6,,7,692,1.0,,7.0,0,0,True
+control-024,Gemini 3.8 Flash,0.005855355,0,6,6,,7,971,1.0,,11.281,0,0,True
+control-024,Haiku 5.5 low,0.000454905,0,6,6,,7,0,1.0,,2.172,0,0,True
+control-024,Haiku 5.5 medium,0.000454905,0,6,6,,7,0,1.0,,2.86,0,0,True
+control-024,Muse Ember 1.1 low,0.0004885,0,6,6,True,7,217,1.0,,1.906,0,0,True
+control-024,Muse Ember 1.1 medium,0.000578,0,6,6,True,7,390,1.0,,3.578,0,0,True
+control-024,Muse Spark 1.3 Contributor,0.00044866602,0,6,6,,7,836,1.0,,6.453,0,0,True
+control-024,Qwen3.7 Flash,0.0003101868,0,6,6,,7,1549,1.0,,14.093,0,0,True
+control-024,Qwen3.7 Plus,0.001852961616,0,6,6,,7,1205,1.0,,27.688,0,0,True
+control-024,Qwen3.8 Flash,0.000477972,0,6,6,,7,83,1.0,,9.312,0,0,True
+control-024,Qwen3.8 Max,0.00756162,0,6,6,,7,363,1.0,,13.203,0,0,True
+control-024,Sonnet 5.5 low,0.0083358,0,6,6,,7,0,1.0,,3.016,0,0,True
+control-025,6-Luna low,0.0005381145,0,12,12,,13,141,1.0,,3.437,0,0,True
+control-025,6-Luna medium,0.0005366295,0,12,12,,13,138,1.0,,4.562,0,0,True
+control-025,DeepSeek V4.1 Flash 1017,0.0005770116,0,12,12,,13,1529,1.0,,16.297,0,0,True
+control-025,GLM 5.3 Flash,0.0007802685,0,12,12,,13,312,1.0,,4.781,0,0,True
+control-025,Gemini 3.7 Flash,0.0054655425,0,12,12,,13,572,1.0,,13.578,0,0,True
+control-025,Gemini 3.8 Flash,0.0057402675,0,12,12,,13,648,1.0,,10.25,0,0,True
+control-025,Haiku 5.5 low,0.000624195,0,12,12,,13,0,1.0,,2.953,0,0,True
+control-025,Haiku 5.5 medium,0.000840015,0,12,12,,13,434,1.0,,4.25,0,0,True
+control-025,Muse Ember 1.1 low,0.000631,0,12,12,True,13,255,1.0,,2.625,0,0,True
+control-025,Muse Ember 1.1 medium,0.0007415,0,12,12,True,13,463,1.0,,3.641,0,0,True
+control-025,Muse Spark 1.3 Contributor,0.00049915602,0,12,12,,13,824,1.0,,7.281,0,0,True
+control-025,Qwen3.7 Flash,0.0002899809,0,12,12,,13,963,1.0,,12.594,0,0,True
+control-025,Qwen3.7 Plus,0.00256973904,0,12,12,,13,1631,1.0,,40.922,0,0,True
+control-025,Qwen3.8 Flash,0.000728937,0,12,12,,13,321,1.0,,19.032,0,0,True
+control-025,Qwen3.8 Max,0.01335312,0,12,12,,13,1075,1.0,,27.797,0,0,True
+control-025,Sonnet 5.5 low,0.011187,0,12,12,,13,0,1.0,,4.531,0,0,True
+control-026,6-Luna low,0.0004024845,0,5,5,,7,67,1.0,,2.328,0,0,True
+control-026,6-Luna medium,0.0004212945,0,5,5,,7,105,1.0,,2.563,0,0,True
+control-026,DeepSeek V4.1 Flash 1017,0.00048807,0,5,5,,7,525,1.0,,2.469,0,0,True
+control-026,GLM 5.3 Flash,0.0005911785,0,5,5,,7,195,1.0,,2.406,0,0,True
+control-026,Gemini 3.7 Flash,0.0034979175,0,5,5,,7,355,1.0,,5.719,0,0,True
+control-026,Gemini 3.8 Flash,0.005083155,0,5,5,,7,782,1.0,,9.532,0,0,True
+control-026,Haiku 5.5 low,0.000440055,0,5,5,,7,0,1.0,,1.953,0,0,True
+control-026,Haiku 5.5 medium,0.000440055,0,5,5,,7,0,1.0,,6.734,0,0,True
+control-026,Muse Ember 1.1 low,0.000508,0,5,5,True,7,269,1.0,,2.234,0,0,True
+control-026,Muse Ember 1.1 medium,0.000631,0,5,5,True,7,515,1.0,,3.938,0,0,True
+control-026,Muse Spark 1.3 Contributor,0.00048589002,0,5,5,,7,1031,1.0,,6.922,0,0,True
+control-026,Qwen3.7 Flash,0.0002885652,0,5,5,,7,1383,1.0,,11.656,0,0,True
+control-026,Qwen3.7 Plus,0.00207706356,0,5,5,,7,1492,1.0,,31.813,0,0,True
+control-026,Qwen3.8 Flash,0.000928422,0,5,5,,7,898,1.0,,28.562,0,0,True
+control-026,Qwen3.8 Max,0.00719928,0,5,5,,7,321,1.0,,12.875,0,0,True
+control-026,Sonnet 5.5 low,0.0080883,0,5,5,,7,0,1.0,,2.703,0,0,True
+control-027,6-Luna low,0.0003965445,0,5,5,,7,57,1.0,,2.188,0,0,True
+control-027,6-Luna medium,0.0004108995,0,5,5,,7,86,1.0,,3.297,0,0,True
+control-027,DeepSeek V4.1 Flash 1017,0.000214335,0,5,5,,7,144,1.0,,1.515,0,0,True
+control-027,GLM 5.3 Flash,0.00034016895,0,5,5,,7,0,1.0,,2.266,0,0,True
+control-027,Gemini 3.7 Flash,0.0030969675,0,5,5,,7,245,1.0,,4.656,0,0,True
+control-027,Gemini 3.8 Flash,0.004934655,0,5,5,,7,744,1.0,,8.453,0,0,True
+control-027,Haiku 5.5 low,0.00044352,0,5,5,,7,0,1.0,,2.422,0,0,True
+control-027,Haiku 5.5 medium,0.00044352,0,5,5,,7,0,1.0,,2.015,0,0,True
+control-027,Muse Ember 1.1 low,0.0004505,0,5,5,True,7,154,1.0,,1.766,0,0,True
+control-027,Muse Ember 1.1 medium,0.000494,0,5,5,True,7,241,1.0,,2.328,0,0,True
+control-027,Muse Spark 1.3 Contributor,0.00044450802,0,5,5,,7,824,1.0,,5.828,0,0,True
+control-027,Qwen3.7 Flash,0.0002509848,0,5,5,,7,1119,1.0,,10.531,0,0,True
+control-027,Qwen3.7 Plus,0.001713442896,0,5,5,,7,1075,1.0,,25.125,0,0,True
+control-027,Qwen3.8 Flash,0.000494307,0,5,5,,7,174,1.0,,9.719,0,0,True
+control-027,Qwen3.8 Max,0.00634392,0,5,5,,7,177,1.0,,9.875,0,0,True
+control-027,Sonnet 5.5 low,0.0085437,0,5,5,,7,0,1.0,,2.813,0,0,True
+control-028,6-Luna low,0.0004064445,0,5,5,,7,77,1.0,,3.516,0,0,True
+control-028,6-Luna medium,0.0004227795,0,5,5,,7,110,1.0,,2.187,0,0,True
+control-028,DeepSeek V4.1 Flash 1017,0.00028650006,0,5,5,,7,305,1.0,,4.766,0,0,True
+control-028,GLM 5.3 Flash,0.00035127675,0,5,5,,7,41,1.0,,1.406,0,0,True
+control-028,Gemini 3.7 Flash,0.0046265175,0,5,5,,7,661,1.0,,6.875,0,0,True
+control-028,Gemini 3.8 Flash,0.00351648,0,5,5,,7,364,1.0,,6.313,0,0,True
+control-028,Haiku 5.5 low,0.00044055,0,5,5,,7,0,1.0,,2.062,0,0,True
+control-028,Haiku 5.5 medium,0.00044055,0,5,5,,7,0,1.0,,2.094,0,0,True
+control-028,Muse Ember 1.1 low,0.0004775,0,5,5,True,7,210,1.0,,1.969,0,0,True
+control-028,Muse Ember 1.1 medium,0.0005785,0,5,5,True,7,409,1.0,,2.718,0,0,True
+control-028,Muse Spark 1.3 Contributor,0.00045421002,0,5,5,,7,875,1.0,,7.547,0,0,True
+control-028,Qwen3.7 Flash,0.0002186811,0,5,5,,7,842,1.0,,9.563,0,0,True
+control-028,Qwen3.7 Plus,0.00204654384,0,5,5,,7,1459,1.0,,31.219,0,0,True
+control-028,Qwen3.8 Flash,0.000543312,0,5,5,,7,213,1.0,,11.454,0,0,True
+control-028,Qwen3.8 Max,0.00698544,0,5,5,,7,287,1.0,,11.265,0,0,True
+control-028,Sonnet 5.5 low,0.0080982,0,5,5,,7,0,1.0,,2.516,0,0,True
+control-029,6-Luna low,0.0005707845,0,14,14,,13,179,1.0,,6.328,0,0,True
+control-029,6-Luna medium,0.0005895945,0,14,14,,13,217,1.0,,4.281,0,0,True
+control-029,DeepSeek V4.1 Flash 1017,0.0011336688,0,14,14,,13,2744,1.0,,10.391,0,0,True
+control-029,GLM 5.3 Flash,0.00050476635,0,14,14,,13,178,1.0,,2.625,0,0,True
+control-029,Gemini 3.7 Flash,0.0098759925,0,14,14,,13,1679,1.0,,11.375,0,1,True
+control-029,Gemini 3.8 Flash,0.0066683925,0,14,14,,13,854,1.0,,8.187,0,0,True
+control-029,Haiku 5.5 low,0.000646965,0,14,14,,13,0,1.0,,3.11,0,0,True
+control-029,Haiku 5.5 medium,0.00085635,0,14,14,,13,421,1.0,,4.516,0,0,True
+control-029,Muse Ember 1.1 low,0.0007295,0,14,14,True,13,411,1.0,,4.078,0,0,True
+control-029,Muse Ember 1.1 medium,0.0008845,0,14,14,True,13,724,1.0,,4.265,0,0,True
+control-029,Muse Spark 1.3 Contributor,0.00058211802,0,14,14,,13,1214,1.0,,8.86,0,0,True
+control-029,Qwen3.7 Flash,0.0004121172,0,14,14,,13,1860,1.0,,19.203,0,0,True
+control-029,Qwen3.7 Plus,0.00253921932,0,14,14,,13,1536,1.0,,40.359,0,0,True
+control-029,Qwen3.8 Flash,0.000803682,0,14,14,,13,424,1.0,,24.188,0,0,True
+control-029,Qwen3.8 Max,0.01120878,0,14,14,,13,676,1.0,,20.937,0,0,True
+control-029,Sonnet 5.5 low,0.0115929,0,14,14,,13,0,1.0,,4.141,0,0,True
+control-030,6-Luna low,0.0004024845,0,5,5,,7,67,1.0,,2.344,0,0,True
+control-030,6-Luna medium,0.0004212945,0,5,5,,7,105,1.0,,2.5,0,0,True
+control-030,DeepSeek V4.1 Flash 1017,0.000661716,0,5,5,,7,594,1.0,,4.406,0,0,True
+control-030,GLM 5.3 Flash,0.00033949575,0,5,5,,7,0,1.0,,1.312,0,0,True
+control-030,Gemini 3.7 Flash,0.0038468925,0,5,5,,7,394,1.0,,5.39,0,0,True
+control-030,Gemini 3.8 Flash,0.0034310925,0,5,5,,7,339,1.0,,6.25,0,0,True
+control-030,Haiku 5.5 low,0.000441045,0,5,5,,7,0,1.0,,1.828,0,0,True
+control-030,Haiku 5.5 medium,0.000441045,0,5,5,,7,0,1.0,,2.25,0,0,True
+control-030,Muse Ember 1.1 low,0.0004945,0,5,5,True,7,239,1.0,,2.5,0,0,True
+control-030,Muse Ember 1.1 medium,0.0006315,0,5,5,True,7,516,1.0,,4.625,0,0,True
+control-030,Muse Spark 1.3 Contributor,0.00045698202,0,5,5,,7,884,1.0,,7.078,0,0,True
+control-030,Qwen3.7 Flash,0.000298089,0,5,5,,7,1485,1.0,,13.109,0,0,True
+control-030,Qwen3.7 Plus,0.002084911488,0,5,5,,7,1501,1.0,,32.61,0,0,True
+control-030,Qwen3.8 Flash,0.000545292,0,5,5,,7,229,1.0,,11.562,0,0,True
+control-030,Qwen3.8 Max,0.00741906,0,5,5,,7,358,1.0,,13.016,0,0,True
+control-030,Sonnet 5.5 low,0.0081081,0,5,5,,7,0,1.0,,3.25,0,0,True
+control-031,6-Luna low,0.0004054545,0,5,5,,7,75,1.0,,3.61,0,0,True
+control-031,6-Luna medium,0.0004128795,0,5,5,,7,90,1.0,,2.422,0,0,True
+control-031,DeepSeek V4.1 Flash 1017,0.0004542912,0,5,5,,7,438,1.0,,3.469,0,0,True
+control-031,GLM 5.3 Flash,0.0004982769,0,5,5,,7,126,1.0,,1.36,0,0,True
+control-031,Gemini 3.7 Flash,0.003598155,0,5,5,,7,380,1.0,,5.39,0,0,True
+control-031,Gemini 3.8 Flash,0.00324918,0,5,5,,7,290,1.0,,5.406,0,0,True
+control-031,Haiku 5.5 low,0.000439065,0,5,5,,7,0,1.0,,2.063,0,0,True
+control-031,Haiku 5.5 medium,0.000439065,0,5,5,,7,0,1.0,,2.047,0,0,True
+control-031,Muse Ember 1.1 low,0.0005225,0,5,5,True,7,300,1.0,,6.437,0,0,True
+control-031,Muse Ember 1.1 medium,0.0005865,0,5,5,True,7,425,1.0,,2.937,0,0,True
+control-031,Muse Spark 1.3 Contributor,0.00044886402,0,5,5,,7,889,1.0,,6.953,0,0,True
+control-031,Qwen3.7 Flash,0.0002527866,0,5,5,,7,1108,1.0,,10.25,0,0,True
+control-031,Qwen3.7 Plus,0.001565204256,0,5,5,,7,907,1.0,,22.532,0,0,True
+control-031,Qwen3.8 Flash,0.000540837,0,5,5,,7,208,1.0,,10.937,0,0,True
+control-031,Qwen3.8 Max,0.00661122,0,5,5,,7,224,1.0,,10.218,0,0,True
+control-031,Sonnet 5.5 low,0.0080685,0,5,5,,7,0,1.0,,2.547,0,0,True
+control-032,6-Luna low,0.0004059495,0,5,5,,7,74,1.0,,2.469,0,0,True
+control-032,6-Luna medium,0.0004138695,0,5,5,,7,90,1.0,,3.578,0,0,True
+control-032,DeepSeek V4.1 Flash 1017,0.00049664538,0,5,5,,7,1086,1.0,,9.719,0,0,True
+control-032,GLM 5.3 Flash,0.00028296675,0,5,5,,7,156,1.0,,2.484,0,0,True
+control-032,Gemini 3.7 Flash,0.0036167175,0,5,5,,7,389,1.0,,5.907,0,0,True
+control-032,Gemini 3.8 Flash,0.003642705,0,5,5,,7,396,1.0,,5.75,0,0,True
+control-032,Haiku 5.5 low,0.00044154,0,5,5,,7,0,1.0,,2.016,0,0,True
+control-032,Haiku 5.5 medium,0.00044154,0,5,5,,7,0,1.0,,1.969,0,0,True
+control-032,Muse Ember 1.1 low,0.0004795,0,5,5,True,7,210,1.0,,1.734,0,0,True
+control-032,Muse Ember 1.1 medium,0.000516,0,5,5,True,7,283,1.0,,5.219,0,0,True
+control-032,Muse Spark 1.3 Contributor,0.00042787602,0,5,5,,7,737,1.0,,6.109,0,0,True
+control-032,Qwen3.7 Flash,0.0002212551,0,5,5,,7,888,1.0,,9.5,0,0,True
+control-032,Qwen3.7 Plus,0.001807618032,0,5,5,,7,1181,1.0,,27.36,0,0,True
+control-032,Qwen3.8 Flash,0.000502227,0,5,5,,7,121,1.0,,12.359,0,0,True
+control-032,Qwen3.8 Max,0.00820908,0,5,5,,7,440,1.0,,14.984,0,0,True
+control-032,Sonnet 5.5 low,0.008118,0,5,5,,7,0,1.0,,2.765,0,0,True
+control-033,6-Luna low,0.0005168295,0,0,0,,34,77,1.0,1,3.875,0,,True
+control-033,6-Luna medium,0.0005242545,0,0,0,,34,92,1.0,1,3.969,0,,True
+control-033,DeepSeek V4.1 Flash 1017,0.0012792384,0,0,0,,34,1657,1.0,1,10.594,0,,True
+control-033,GLM 5.3 Flash,0.00048681468,0,0,0,,34,320,1.0,1,3.86,0,,True
+control-033,Gemini 3.7 Flash,0.00394713,0,0,0,,34,568,1.0,1,6.031,0,,True
+control-033,Gemini 3.8 Flash,0.00464508,0,0,0,,34,722,1.0,1,9.297,0,,True
+control-033,Haiku 5.5 low,0.00038214,0,0,0,,34,0,1.0,1,1.828,0,,True
+control-033,Haiku 5.5 medium,0.00038214,0,0,0,,34,0,1.0,1,1.812,0,,True
+control-033,Muse Ember 1.1 low,0.0009725,0,0,0,True,34,610,1.0,1,7.844,0,,True
+control-033,Muse Ember 1.1 medium,0.000933,0,0,0,True,34,541,1.0,1,4.672,0,,True
+control-033,Muse Spark 1.3 Contributor,0.00056231802,0,0,0,,34,1520,1.0,1,12.109,0,,True
+control-033,Qwen3.7 Flash,0.0003621816,0,0,0,,34,2151,1.0,1,17.828,0,,True
+control-033,Qwen3.7 Plus,0.002908071936,0,0,0,,34,2657,1.0,1,47.093,0,,True
+control-033,Qwen3.8 Flash,0.000492327,0,0,0,,34,202,1.0,0,11.563,0,,True
+control-033,Qwen3.8 Max,0.00713988,0,0,0,,34,345,1.0,0,11.297,0,,True
+control-033,Sonnet 5.5 low,0.0075339,0,0,0,,34,0,1.0,1,2.485,0,,True
+control-034,6-Luna low,0.0005336595,0,0,0,,34,111,1.0,1,4.094,0,,True
+control-034,6-Luna medium,0.0005569245,0,0,0,,34,160,1.0,1,6.64,0,,True
+control-034,DeepSeek V4.1 Flash 1017,0.002171664,0,0,0,,34,2641,1.0,1,15.344,0,,True
+control-034,GLM 5.3 Flash,0.0006717645,0,0,0,,34,626,1.0,1,7.031,0,,True
+control-034,Gemini 3.7 Flash,0.0030301425,0,0,0,,34,323,1.0,1,4.593,0,,True
+control-034,Gemini 3.8 Flash,0.0060298425,0,0,0,,34,1131,1.0,1,12.985,0,,True
+control-034,Haiku 5.5 low,0.000381645,0,0,0,,34,0,1.0,1,1.719,0,,True
+control-034,Haiku 5.5 medium,0.00038214,0,0,0,,34,0,1.0,1,1.796,0,,True
+control-034,Muse Ember 1.1 low,0.0008945,0,0,0,True,34,451,1.0,1,6.828,0,,True
+control-034,Muse Ember 1.1 medium,0.001171,0,0,0,True,34,1017,1.0,1,6.187,0,,True
+control-034,Muse Spark 1.3 Contributor,0.00071596602,0,0,0,,34,1602,1.0,1,12.547,0,,True
+control-034,Qwen3.7 Flash,0.0003596076,0,0,0,,34,1266,1.0,1,18.718,0,,True
+control-034,Qwen3.7 Plus,0.0029882952,0,0,0,,34,2724,1.0,0,48.531,0,,True
+control-034,Qwen3.8 Flash,0.000682902,0,0,0,,34,134,1.0,0,17.0,0,,True
+control-034,Qwen3.8 Max,0.00720522,0,0,0,,34,359,1.0,0,12.719,0,,True
+control-034,Sonnet 5.5 low,0.0109494,0,0,0,,34,0,1.0,1,3.86,0,,True
+control-035,6-Luna low,0.0005138595,0,0,0,,34,71,1.0,1,3.547,0,,True
+control-035,6-Luna medium,0.0005415795,0,0,0,,34,127,1.0,1,10.437,0,,True
+control-035,DeepSeek V4.1 Flash 1017,0.00071435826,0,0,0,,34,1340,1.0,1,15.453,0,,True
+control-035,GLM 5.3 Flash,0.001184473125,0,0,0,,34,697,1.0,1,3.828,0,,True
+control-035,Gemini 3.7 Flash,0.003419955,0,0,0,,34,427,1.0,1,5.594,0,,True
+control-035,Gemini 3.8 Flash,0.005305905,0,0,0,,34,935,1.0,1,9.266,0,,True
+control-035,Haiku 5.5 low,0.000381645,0,0,0,,34,0,1.0,1,1.781,0,,True
+control-035,Haiku 5.5 medium,0.00038214,0,0,0,,34,0,1.0,1,1.937,0,,True
+control-035,Muse Ember 1.1 low,0.000975,0,0,0,True,34,615,1.0,1,9.313,0,,True
+control-035,Muse Ember 1.1 medium,0.000841,0,0,0,True,34,741,1.0,1,4.797,0,,True
+control-035,Muse Spark 1.3 Contributor,0.00069715602,0,0,0,,34,1890,1.0,1,14.0,0,,True
+control-035,Qwen3.7 Flash,0.000384318,0,0,0,,34,2324,1.0,1,18.672,0,,True
+control-035,Qwen3.7 Plus,0.002655194256,0,0,0,,34,2352,1.0,0,42.406,0,,True
+control-035,Qwen3.8 Flash,0.000494802,0,0,0,,34,218,1.0,1,9.532,0,,True
+control-035,Qwen3.8 Max,0.01772496,0,0,0,,34,2109,1.0,0,50.109,0,,True
+control-035,Sonnet 5.5 low,0.0075339,0,0,0,,34,0,1.0,1,2.375,0,,True
+control-036,6-Luna low,0.0005084145,0,0,0,,33,74,1.0,1,3.75,0,,True
+control-036,6-Luna medium,0.0005430645,0,0,0,,33,130,1.0,1,4.234,0,,True
+control-036,DeepSeek V4.1 Flash 1017,0.001197504,0,0,0,,33,1515,1.0,1,9.343,0,,True
+control-036,GLM 5.3 Flash,0.0008337285,0,0,0,,33,460,1.0,1,4.922,0,,True
+control-036,Gemini 3.7 Flash,0.004147605,0,0,0,,33,624,1.0,1,6.031,0,,True
+control-036,Gemini 3.8 Flash,0.0047750175,0,0,0,,33,793,1.0,1,14.782,0,,True
+control-036,Haiku 5.5 low,0.00038214,0,0,0,,33,0,1.0,1,1.766,0,,True
+control-036,Haiku 5.5 medium,0.000379665,0,0,0,,33,0,1.0,1,1.735,0,,True
+control-036,Muse Ember 1.1 low,0.000744,0,0,0,True,33,547,1.0,1,5.469,0,,True
+control-036,Muse Ember 1.1 medium,0.0010755,0,0,0,True,33,816,1.0,1,5.5,0,,True
+control-036,Muse Spark 1.3 Contributor,0.00060528402,0,0,0,,33,1732,1.0,1,12.281,0,,True
+control-036,Qwen3.7 Flash,0.0003432627,0,0,0,,33,2019,1.0,1,18.781,0,,True
+control-036,Qwen3.7 Plus,0.003031022808,0,0,0,,33,2788,1.0,1,49.39,0,,True
+control-036,Qwen3.8 Flash,0.000866547,0,0,0,,33,290,1.0,0,31.609,0,,True
+control-036,Qwen3.8 Max,0.00744876,0,0,0,,33,399,1.0,0,13.859,0,,True
+control-036,Sonnet 5.5 low,0.0075339,0,0,0,,33,0,1.0,1,2.5,0,,True
+control-037,6-Luna low,0.0005267295,0,0,0,,34,97,1.0,1,3.938,0,,True
+control-037,6-Luna medium,0.0005400945,0,0,0,,34,124,1.0,1,5.516,0,,True
+control-037,DeepSeek V4.1 Flash 1017,0.0008952768,0,0,0,,34,1374,1.0,1,6.421,0,,True
+control-037,GLM 5.3 Flash,0.0006734871,0,0,0,,34,655,1.0,1,4.656,0,,True
+control-037,Gemini 3.7 Flash,0.0043889175,0,0,0,,34,656,1.0,1,6.985,0,,True
+control-037,Gemini 3.8 Flash,0.00621918,0,0,0,,34,1183,1.0,1,11.031,0,,True
+control-037,Haiku 5.5 low,0.00038214,0,0,0,,34,0,1.0,1,1.938,0,,True
+control-037,Haiku 5.5 medium,0.000381645,0,0,0,,34,0,1.0,1,1.766,0,,True
+control-037,Muse Ember 1.1 low,0.000991,0,0,0,True,34,657,1.0,1,5.156,0,,True
+control-037,Muse Ember 1.1 medium,0.0010365,0,0,0,True,34,748,1.0,1,5.422,0,,True
+control-037,Muse Spark 1.3 Contributor,0.00050687802,0,0,0,,34,1256,1.0,1,8.328,0,,True
+control-037,Qwen3.7 Flash,0.0004738932,0,0,0,,34,3016,1.0,1,23.484,0,,True
+control-037,Qwen3.7 Plus,0.00386464716,0,0,0,,34,3708,1.0,1,64.719,0,,True
+control-037,Qwen3.8 Flash,0.000562122,0,0,0,,34,236,1.0,0,16.906,0,,True
+control-037,Qwen3.8 Max,0.00717552,0,0,0,,34,355,1.0,0,12.984,0,,True
+control-037,Sonnet 5.5 low,0.0084744,0,0,0,,34,0,1.0,1,3.828,0,,True
+control-038,6-Luna low,0.0005425695,0,0,0,,34,131,1.0,1,4.234,0,,True
+control-038,6-Luna medium,0.0005628645,0,0,0,,34,179,1.0,0,4.875,0,,True
+control-038,DeepSeek V4.1 Flash 1017,0.001323432,0,0,0,,34,1772,1.0,1,11.25,0,,True
+control-038,GLM 5.3 Flash,0.0009283428,0,0,0,,34,717,1.0,1,10.61,0,,True
+control-038,Gemini 3.7 Flash,0.00454113,0,0,0,,34,731,1.0,1,6.64,0,,True
+control-038,Gemini 3.8 Flash,0.005142555,0,0,0,,34,845,1.0,0,41.047,0,,True
+control-038,Haiku 5.5 low,0.00038115,0,0,0,,34,0,1.0,1,1.828,0,,True
+control-038,Haiku 5.5 medium,0.00038115,0,0,0,,34,0,1.0,1,1.735,0,,True
+control-038,Muse Ember 1.1 low,0.000904,0,0,0,True,34,475,1.0,1,4.563,0,,True
+control-038,Muse Ember 1.1 medium,0.001236,0,0,0,True,34,1149,1.0,1,7.109,0,,True
+control-038,Muse Spark 1.3 Contributor,0.00049975002,0,0,0,,34,1220,1.0,1,13.594,0,,True
+control-038,Qwen3.7 Flash,0.0002419758,0,0,0,,34,375,1.0,1,9.89,0,,True
+control-038,Qwen3.7 Plus,0.004366914552,0,0,0,,34,4316,1.0,1,73.907,0,,True
+control-038,Qwen3.8 Flash,0.000853677,0,0,0,,34,75,1.0,0,30.313,0,,True
+control-038,Qwen3.8 Max,0.01283634,0,0,0,,34,1308,1.0,0,36.079,0,,True
+control-038,Sonnet 5.5 low,0.007524,0,0,0,,34,0,1.0,1,2.453,0,,True
+control-039,6-Luna low,0.0005272245,0,0,0,,34,98,1.0,1,4.296,0,,True
+control-039,6-Luna medium,0.0005960295,0,0,0,,34,204,1.0,1,4.563,0,,True
+control-039,DeepSeek V4.1 Flash 1017,0.001159983,0,0,0,,34,3515,1.0,0,20.328,0,,True
+control-039,GLM 5.3 Flash,0.0005790312,0,0,0,,34,412,1.0,0,4.797,0,,True
+control-039,Gemini 3.7 Flash,0.0032974425,0,0,0,,34,391,1.0,1,4.797,0,,True
+control-039,Gemini 3.8 Flash,0.0055843425,0,0,0,,34,1007,1.0,1,11.547,0,,True
+control-039,Haiku 5.5 low,0.00038214,0,0,0,,34,0,1.0,1,1.828,0,,True
+control-039,Haiku 5.5 medium,0.00038313,0,0,0,,34,0,1.0,1,1.906,0,,True
+control-039,Muse Ember 1.1 low,0.000851,0,0,0,True,34,377,1.0,1,4.703,0,,True
+control-039,Muse Ember 1.1 medium,0.0010595,0,0,0,True,34,784,1.0,1,7.047,0,,True
+control-039,Muse Spark 1.3 Contributor,0.00069121602,0,0,0,,34,1892,1.0,1,18.922,0,,True
+control-039,Qwen3.7 Flash,0.0004014351,0,0,0,,34,2468,1.0,1,20.141,0,,True
+control-039,Qwen3.7 Plus,0.003597817608,0,0,0,,34,3006,1.0,1,60.094,0,,True
+control-039,Qwen3.8 Flash,0.000919512,0,0,0,,34,170,1.0,0,34.688,0,,True
+control-039,Qwen3.8 Max,0.00984258,0,0,0,,34,779,1.0,0,21.625,0,,True
+control-039,Sonnet 5.5 low,0.0075339,0,0,0,,34,0,1.0,1,2.468,0,,True
+control-040,6-Luna low,0.0005252445,0,0,0,,34,61,1.0,1,3.563,0,,True
+control-040,6-Luna medium,0.0005376195,0,0,0,,34,119,1.0,1,6.172,0,,True
+control-040,DeepSeek V4.1 Flash 1017,0.001986336,0,0,0,,34,3163,1.0,1,17.438,0,,True
+control-040,GLM 5.3 Flash,0.0008895348,0,0,0,,34,969,1.0,1,11.766,0,,True
+control-040,Gemini 3.7 Flash,0.00314523,0,0,0,,34,351,1.0,1,4.656,0,,True
+control-040,Gemini 3.8 Flash,0.0045374175,0,0,0,,34,726,1.0,1,7.422,0,,True
+control-040,Haiku 5.5 low,0.000381645,0,0,0,,34,0,1.0,1,1.968,0,,True
+control-040,Haiku 5.5 medium,0.000381645,0,0,0,,34,0,1.0,1,1.984,0,,True
+control-040,Muse Ember 1.1 low,0.0007885,0,0,0,True,34,242,1.0,0,3.453,0,,True
+control-040,Muse Ember 1.1 medium,0.0010965,0,0,0,True,34,868,1.0,1,6.953,0,,True
+control-040,Muse Spark 1.3 Contributor,0.00066983202,0,0,0,,34,1388,1.0,1,12.25,0,,True
+control-040,Qwen3.7 Flash,0.0002471238,0,0,0,,34,1270,1.0,1,13.296,0,,True
+control-040,Qwen3.7 Plus,0.002463356016,0,0,0,,34,2128,1.0,1,39.016,0,,True
+control-040,Qwen3.8 Flash,0.000584397,0,0,0,,34,351,1.0,0,16.828,0,,True
+control-040,Qwen3.8 Max,0.014032260000000001,0,0,0,,34,422,1.0,0,41.36,0,,True
+control-040,Sonnet 5.5 low,0.0075339,0,0,0,,34,0,1.0,1,2.438,0,,True
+control-041,6-Luna low,0.0005074245,0,0,0,,34,67,1.0,0,3.844,0,,True
+control-041,6-Luna medium,0.0005584095,0,0,0,,34,170,1.0,0,6.515,0,,True
+control-041,DeepSeek V4.1 Flash 1017,0.00153485442,0,0,0,,34,1592,1.0,1,10.422,0,,True
+control-041,GLM 5.3 Flash,0.00043340715,0,0,0,,34,4,1.0,1,1.766,0,,True
+control-041,Gemini 3.7 Flash,0.00394713,0,0,0,,34,569,1.0,1,4.484,0,,True
+control-041,Gemini 3.8 Flash,0.0075222675,0,0,0,,34,1532,1.0,1,13.235,0,,True
+control-041,Haiku 5.5 low,0.000381645,0,0,0,,34,0,1.0,1,2.109,0,,True
+control-041,Haiku 5.5 medium,0.000381645,0,0,0,,34,0,1.0,1,1.718,0,,True
+control-041,Muse Ember 1.1 low,0.0009955,0,0,0,True,34,658,1.0,1,6.093,0,,True
+control-041,Muse Ember 1.1 medium,0.001148,0,0,0,True,34,973,1.0,1,5.953,0,,True
+control-041,Muse Spark 1.3 Contributor,0.00078764202,0,0,0,,34,1955,1.0,1,15.375,0,,True
+control-041,Qwen3.7 Flash,0.0003818727,0,0,0,,34,2318,1.0,1,21.312,0,,True
+control-041,Qwen3.7 Plus,0.002730185568,0,0,0,,34,2442,1.0,1,44.157,0,,True
+control-041,Qwen3.8 Flash,0.000724482,0,0,0,,34,222,1.0,0,22.344,0,,True
+control-041,Qwen3.8 Max,0.00942084,0,0,0,,34,730,1.0,0,20.969,0,,True
+control-041,Sonnet 5.5 low,0.0075735,0,0,0,,34,0,1.0,1,2.484,0,,True
+control-042,6-Luna low,0.0005247495,0,0,0,,34,91,1.0,1,4.0,0,,True
+control-042,6-Luna medium,0.0005173245,0,0,0,,34,76,1.0,1,3.922,0,,True
+control-042,DeepSeek V4.1 Flash 1017,0.001144242,0,0,0,,34,2934,1.0,1,17.906,0,,True
+control-042,GLM 5.3 Flash,0.00040311315,0,0,0,,34,0,1.0,0,1.782,0,,True
+control-042,Gemini 3.7 Flash,0.0042849675,0,0,0,,34,661,1.0,1,8.109,0,,True
+control-042,Gemini 3.8 Flash,0.0050571675,0,0,0,,34,835,1.0,1,9.453,0,,True
+control-042,Haiku 5.5 low,0.000382635,0,0,0,,34,0,1.0,1,1.907,0,,True
+control-042,Haiku 5.5 medium,0.00038214,0,0,0,,34,0,1.0,1,1.703,0,,True
+control-042,Muse Ember 1.1 low,0.000892,0,0,0,True,34,457,1.0,1,5.219,0,,True
+control-042,Muse Ember 1.1 medium,0.001089,0,0,0,True,34,841,1.0,1,5.391,0,,True
+control-042,Muse Spark 1.3 Contributor,0.00060449202,0,0,0,,34,1726,1.0,1,17.39,0,,True
+control-042,Qwen3.7 Flash,0.0003453219,0,0,0,,34,2034,1.0,1,18.688,0,,True
+control-042,Qwen3.7 Plus,0.003383307576,0,0,0,,34,2336,1.0,1,55.859,0,,True
+control-042,Qwen3.8 Flash,0.000862092,0,0,0,,34,57,1.0,0,24.25,0,,True
+control-042,Qwen3.8 Max,0.00781704,0,0,0,,34,462,1.0,0,13.703,0,,True
+control-042,Sonnet 5.5 low,0.0084546,0,0,0,,34,0,1.0,1,2.797,0,,True
+control-043,6-Luna low,0.0005098995,0,0,0,,34,63,1.0,1,3.813,0,,True
+control-043,6-Luna medium,0.0005272245,0,0,0,,34,105,1.0,0,3.625,0,,True
+control-043,DeepSeek V4.1 Flash 1017,0.00096758046,0,0,0,,34,2211,1.0,1,20.718,0,,True
+control-043,GLM 5.3 Flash,0.0006862185,0,0,0,,34,198,1.0,1,3.609,0,,True
+control-043,Gemini 3.7 Flash,0.004236705,0,0,0,,34,650,1.0,1,6.75,0,,True
+control-043,Gemini 3.8 Flash,0.0044928675,0,0,0,,34,712,1.0,1,6.922,0,,True
+control-043,Haiku 5.5 low,0.000381645,0,0,0,,34,0,1.0,1,1.797,0,,True
+control-043,Haiku 5.5 medium,0.00038214,0,0,0,,34,0,1.0,1,1.922,0,,True
+control-043,Muse Ember 1.1 low,0.0009085,0,0,0,True,34,492,1.0,1,4.563,0,,True
+control-043,Muse Ember 1.1 medium,0.001112,0,0,0,True,34,889,1.0,1,5.844,0,,True
+control-043,Muse Spark 1.3 Contributor,0.00072903402,0,0,0,,34,2032,1.0,1,16.39,0,,True
+control-043,Qwen3.7 Flash,0.0004197105,0,0,0,,34,2601,1.0,1,21.641,0,,True
+control-043,Qwen3.7 Plus,0.0029446956,0,0,0,,34,2685,1.0,1,47.75,0,,True
+control-043,Qwen3.8 Flash,0.000939312,0,0,0,,34,720,1.0,0,25.453,0,,True
+control-043,Qwen3.8 Max,0.01257498,0,0,0,,34,1264,1.0,0,30.594,0,,True
+control-043,Sonnet 5.5 low,0.0075339,0,0,0,,34,0,1.0,1,2.687,0,,True
+control-044,6-Luna low,0.0005262345,0,0,0,,34,96,1.0,1,3.968,0,,True
+control-044,6-Luna medium,0.0005554395,0,0,0,,34,138,1.0,0,4.266,0,,True
+control-044,DeepSeek V4.1 Flash 1017,0.0012251646,0,0,0,,34,1654,1.0,1,14.578,0,,True
+control-044,GLM 5.3 Flash,0.0007008309,0,0,0,,34,210,1.0,1,2.437,0,,True
+control-044,Gemini 3.7 Flash,0.0042923925,0,0,0,,34,661,1.0,1,4.813,0,,True
+control-044,Gemini 3.8 Flash,0.004459455,0,0,0,,34,706,1.0,1,7.875,0,,True
+control-044,Haiku 5.5 low,0.00038016,0,0,0,,34,0,1.0,1,1.484,0,,True
+control-044,Haiku 5.5 medium,0.00038214,0,0,0,,34,0,1.0,1,1.625,0,,True
+control-044,Muse Ember 1.1 low,0.0008825,0,0,0,True,34,430,1.0,0,4.953,0,,True
+control-044,Muse Ember 1.1 medium,0.001059,0,0,0,True,34,783,1.0,1,6.344,0,,True
+control-044,Muse Spark 1.3 Contributor,0.00072151002,0,0,0,,34,1621,1.0,1,13.719,0,,True
+control-044,Qwen3.7 Flash,0.0003531726,0,0,0,,34,1212,1.0,1,17.219,0,,True
+control-044,Qwen3.7 Plus,0.003186237384,0,0,0,,34,2948,1.0,0,52.781,0,,True
+control-044,Qwen3.8 Flash,0.000861597,0,0,0,,34,66,1.0,1,30.953,0,,True
+control-044,Qwen3.8 Max,0.00891594,0,0,0,,34,645,1.0,0,17.156,0,,True
+control-044,Sonnet 5.5 low,0.0084447,0,0,0,,34,0,1.0,1,2.859,0,,True
+control-045,6-Luna low,0.0005173245,0,0,0,,34,80,1.0,1,3.594,0,,True
+control-045,6-Luna medium,0.0005569245,0,0,0,,34,174,1.0,1,4.031,0,,True
+control-045,DeepSeek V4.1 Flash 1017,0.0013790106,0,0,0,,34,1130,1.0,1,9.0,0,,True
+control-045,GLM 5.3 Flash,0.000654625125,0,0,0,,34,500,1.0,1,3.906,0,,True
+control-045,Gemini 3.7 Flash,0.0032900175,0,0,0,,34,393,1.0,1,5.094,0,,True
+control-045,Gemini 3.8 Flash,0.004504005,0,0,0,,34,720,1.0,1,7.157,0,,True
+control-045,Haiku 5.5 low,0.000381645,0,0,0,,34,0,1.0,1,1.781,0,,True
+control-045,Haiku 5.5 medium,0.000381645,0,0,0,,34,0,1.0,1,1.782,0,,True
+control-045,Muse Ember 1.1 low,0.0009155,0,0,0,True,34,498,1.0,1,4.969,0,,True
+control-045,Muse Ember 1.1 medium,0.001074,0,0,0,True,34,815,1.0,1,6.14,0,,True
+control-045,Muse Spark 1.3 Contributor,0.00079100802,0,0,0,,34,1971,1.0,1,19.421,0,,True
+control-045,Qwen3.7 Flash,0.0003890799,0,0,0,,34,2361,1.0,1,19.719,0,,True
+control-045,Qwen3.7 Plus,0.003208909176,0,0,0,,34,2992,1.0,1,52.735,0,,True
+control-045,Qwen3.8 Flash,0.000636372,0,0,0,,34,57,1.0,1,18.891,0,,True
+control-045,Qwen3.8 Max,0.009207,0,0,0,,34,677,1.0,0,19.844,0,,True
+control-045,Sonnet 5.5 low,0.0084348,0,0,0,,34,0,1.0,1,2.781,0,,True
+control-046,6-Luna low,0.0006331545,0,0,0,,34,78,1.0,1,10.109,0,,True
+control-046,6-Luna medium,0.0005554395,0,0,0,,34,157,1.0,1,5.75,0,,True
+control-046,DeepSeek V4.1 Flash 1017,0.0006733485,0,0,0,,34,1182,1.0,0,6.281,0,,True
+control-046,GLM 5.3 Flash,0.00041725035,0,0,0,,34,0,1.0,1,1.719,0,,True
+control-046,Gemini 3.7 Flash,0.003078405,0,0,0,,34,338,1.0,1,5.141,0,,True
+control-046,Gemini 3.8 Flash,0.0048789675,0,0,0,,34,823,1.0,1,13.297,0,,True
+control-046,Haiku 5.5 low,0.00038115,0,0,0,,34,0,1.0,1,1.843,0,,True
+control-046,Haiku 5.5 medium,0.00038115,0,0,0,,34,0,1.0,1,1.656,0,,True
+control-046,Muse Ember 1.1 low,0.0006785,0,0,0,True,34,418,1.0,1,5.469,0,,True
+control-046,Muse Ember 1.1 medium,0.0010455,0,0,0,True,34,758,1.0,1,5.828,0,,True
+control-046,Muse Spark 1.3 Contributor,0.00081021402,0,0,0,,34,2071,1.0,1,15.531,0,,True
+control-046,Qwen3.7 Flash,0.0003351546,0,0,0,,34,1939,1.0,1,16.813,0,,True
+control-046,Qwen3.7 Plus,0.002814768792,0,0,0,,34,2536,1.0,1,45.437,0,,True
+control-046,Qwen3.8 Flash,0.000742797,0,0,0,,34,261,1.0,0,19.234,0,,True
+control-046,Qwen3.8 Max,0.00691416,0,0,0,,34,312,1.0,0,11.016,0,,True
+control-046,Sonnet 5.5 low,0.007524,0,0,0,,34,0,1.0,1,2.641,0,,True
+control-047,6-Luna low,0.0005282145,0,0,0,,34,100,1.0,1,5.64,0,,True
+control-047,6-Luna medium,0.0005282145,0,0,0,,34,100,1.0,1,5.063,0,,True
+control-047,DeepSeek V4.1 Flash 1017,0.0007707744,0,0,0,,34,1151,1.0,1,6.922,0,,True
+control-047,GLM 5.3 Flash,0.0009081864,0,0,0,,34,729,1.0,1,5.094,0,,True
+control-047,Gemini 3.7 Flash,0.003182355,0,0,0,,34,363,1.0,1,4.875,0,,True
+control-047,Gemini 3.8 Flash,0.0054729675,0,0,0,,34,932,1.0,0,10.265,0,,True
+control-047,Haiku 5.5 low,0.000383625,0,0,0,,34,0,1.0,1,1.812,0,,True
+control-047,Haiku 5.5 medium,0.00038115,0,0,0,,34,0,1.0,1,1.938,0,,True
+control-047,Muse Ember 1.1 low,0.000859,0,0,0,True,34,393,1.0,1,4.875,0,,True
+control-047,Muse Ember 1.1 medium,0.0011385,0,0,0,True,34,949,1.0,1,6.203,0,,True
+control-047,Muse Spark 1.3 Contributor,0.00054568602,0,0,0,,34,1438,1.0,1,10.391,0,,True
+control-047,Qwen3.7 Flash,0.000398475,0,0,0,,34,2428,1.0,1,20.219,0,,True
+control-047,Qwen3.7 Plus,0.00191574504,0,0,0,,34,1502,1.0,1,29.094,0,,True
+control-047,Qwen3.8 Flash,0.000531432,0,0,0,,34,31,1.0,0,9.781,0,,True
+control-047,Qwen3.8 Max,0.00908226,0,0,0,,34,655,1.0,0,19.093,0,,True
+control-047,Sonnet 5.5 low,0.0075339,0,0,0,,34,0,1.0,1,2.485,0,,True
+control-048,6-Luna low,0.0005341545,0,0,0,,34,91,1.0,1,5.125,0,,True
+control-048,6-Luna medium,0.0006608745,0,0,0,,34,116,1.0,1,5.328,0,,True
+control-048,DeepSeek V4.1 Flash 1017,0.0007912872,0,0,0,,34,1957,1.0,1,8.172,0,,True
+control-048,GLM 5.3 Flash,0.00039062925,0,0,0,,34,289,1.0,1,4.235,0,,True
+control-048,Gemini 3.7 Flash,0.0030969675,0,0,0,,34,339,1.0,1,3.813,0,,True
+control-048,Gemini 3.8 Flash,0.0048269925,0,0,0,,34,805,1.0,1,7.219,0,,True
+control-048,Haiku 5.5 low,0.00038016,0,0,0,,34,0,1.0,1,1.75,0,,True
+control-048,Haiku 5.5 medium,0.000382635,0,0,0,,34,0,1.0,1,1.672,0,,True
+control-048,Muse Ember 1.1 low,0.000935,0,0,0,True,34,533,1.0,1,4.563,0,,True
+control-048,Muse Ember 1.1 medium,0.001141,0,0,0,True,34,945,1.0,1,5.516,0,,True
+control-048,Muse Spark 1.3 Contributor,0.00064231002,0,0,0,,34,1922,1.0,1,16.734,0,,True
+control-048,Qwen3.7 Flash,0.000332838,0,0,0,,34,1918,1.0,1,18.781,0,,True
+control-048,Qwen3.7 Plus,0.002127639096,0,0,0,,34,1744,1.0,1,32.718,0,,True
+control-048,Qwen3.8 Flash,0.000695277,0,0,0,,34,162,1.0,0,14.344,0,,True
+control-048,Qwen3.8 Max,0.0070686,0,0,0,,34,333,1.0,0,11.781,0,,True
+control-048,Sonnet 5.5 low,0.0109692,0,0,0,,34,0,1.0,1,3.875,0,,True
+control-049,6-Luna low,0.0005262345,0,0,0,,34,96,1.0,1,3.89,0,,True
+control-049,6-Luna medium,0.0006187995,0,0,0,,34,257,1.0,0,6.735,0,,True
+control-049,DeepSeek V4.1 Flash 1017,0.00097340166,0,0,0,,34,2231,1.0,1,20.469,0,,True
+control-049,GLM 5.3 Flash,0.0008083449,0,0,0,,34,397,1.0,1,3.063,0,,True
+control-049,Gemini 3.7 Flash,0.0034607925,0,0,0,,34,438,1.0,1,6.391,0,,True
+control-049,Gemini 3.8 Flash,0.0046190925,0,0,0,,34,750,1.0,1,8.141,0,,True
+control-049,Haiku 5.5 low,0.00038214,0,0,0,,34,0,1.0,1,1.859,0,,True
+control-049,Haiku 5.5 medium,0.00038214,0,0,0,,34,0,1.0,1,1.907,0,,True
+control-049,Muse Ember 1.1 low,0.0010775,0,0,0,True,34,817,1.0,1,5.64,0,,True
+control-049,Muse Ember 1.1 medium,0.0010925,0,0,0,True,34,860,1.0,1,5.813,0,,True
+control-049,Muse Spark 1.3 Contributor,0.00060013602,0,0,0,,34,1712,1.0,1,13.313,0,,True
+control-049,Qwen3.7 Flash,0.0004444209,0,0,0,,34,1869,1.0,1,20.797,0,,True
+control-049,Qwen3.7 Plus,0.002901096,0,0,0,,34,2641,1.0,1,47.031,0,,True
+control-049,Qwen3.8 Flash,0.000495792,0,0,0,,34,215,1.0,1,12.469,0,,True
+control-049,Qwen3.8 Max,0.00775764,0,0,0,,34,451,1.0,0,15.0,0,,True
+control-049,Sonnet 5.5 low,0.0075339,0,0,0,,34,0,1.0,1,2.625,0,,True
+control-050,6-Luna low,0.0005113845,0,0,0,,34,66,1.0,1,3.438,0,,True
+control-050,6-Luna medium,0.0005212845,0,0,0,,34,100,1.0,1,5.094,0,,True
+control-050,DeepSeek V4.1 Flash 1017,0.00076267422,0,0,0,,34,1507,1.0,1,15.765,0,,True
+control-050,GLM 5.3 Flash,0.0009099189,0,0,0,,34,586,1.0,0,3.672,0,,True
+control-050,Gemini 3.7 Flash,0.0034013925,0,0,0,,34,423,1.0,1,4.969,0,,True
+control-050,Gemini 3.8 Flash,0.004637655,0,0,0,,34,708,1.0,0,7.906,0,,True
+control-050,Haiku 5.5 low,0.00038214,0,0,0,,34,0,1.0,1,1.813,0,,True
+control-050,Haiku 5.5 medium,0.00038214,0,0,0,,34,0,1.0,1,1.75,0,,True
+control-050,Muse Ember 1.1 low,0.000785,0,0,0,True,34,245,1.0,1,3.531,0,,True
+control-050,Muse Ember 1.1 medium,0.001208,0,0,0,True,34,1091,1.0,1,6.5,0,,True
+control-050,Muse Spark 1.3 Contributor,0.00071656002,0,0,0,,34,1595,1.0,1,13.437,0,,True
+control-050,Qwen3.7 Flash,0.0002704185,0,0,0,,34,1434,1.0,1,12.094,0,,True
+control-050,Qwen3.7 Plus,0.003237684912,0,0,0,,34,3019,1.0,1,53.078,0,,True
+control-050,Qwen3.8 Flash,0.000662112,0,0,0,,34,166,1.0,1,16.093,0,,True
+control-050,Qwen3.8 Max,0.00640332,0,0,0,,34,199,1.0,0,10.437,0,,True
+control-050,Sonnet 5.5 low,0.0075339,0,0,0,,34,0,1.0,1,2.703,0,,True
+control-051,6-Luna low,0.0005212845,0,0,0,,34,104,1.0,1,3.594,0,,True
+control-051,6-Luna medium,0.0005782095,0,0,0,,34,205,1.0,1,4.563,0,,True
+control-051,DeepSeek V4.1 Flash 1017,0.0003443616,0,0,0,,34,658,1.0,1,3.328,0,,True
+control-051,GLM 5.3 Flash,0.00030819195,0,0,0,,34,0,1.0,1,1.422,0,,True
+control-051,Gemini 3.7 Flash,0.004103055,0,0,0,,34,615,1.0,1,5.734,0,,True
+control-051,Gemini 3.8 Flash,0.010102455,0,0,0,,34,2231,1.0,1,22.171,0,,True
+control-051,Haiku 5.5 low,0.00038115,0,0,0,,34,0,1.0,1,1.719,0,,True
+control-051,Haiku 5.5 medium,0.00038115,0,0,0,,34,0,1.0,1,1.828,0,,True
+control-051,Muse Ember 1.1 low,0.0009395,0,0,0,True,34,548,1.0,1,5.094,0,,True
+control-051,Muse Ember 1.1 medium,0.001037,0,0,0,True,34,743,1.0,1,4.984,0,,True
+control-051,Muse Spark 1.3 Contributor,0.00071121402,0,0,0,,34,1576,1.0,1,12.516,0,,True
+control-051,Qwen3.7 Flash,0.0004491828,0,0,0,,34,2834,1.0,1,22.578,0,,True
+control-051,Qwen3.7 Plus,0.002288085624,0,0,0,,34,1908,1.0,1,35.688,0,,True
+control-051,Qwen3.8 Flash,0.000487377,0,0,0,,34,197,1.0,0,11.453,0,,True
+control-051,Qwen3.8 Max,0.00790614,0,0,0,,34,460,1.0,0,14.234,0,,True
+control-051,Sonnet 5.5 low,0.0075141,0,0,0,,34,0,1.0,1,2.813,0,,True
+control-052,6-Luna low,0.0005089095,0,0,0,,34,73,1.0,1,3.609,0,,True
+control-052,6-Luna medium,0.0005212845,0,0,0,,34,84,1.0,1,3.64,0,,True
+control-052,DeepSeek V4.1 Flash 1017,0.00175824,0,0,0,,34,1943,1.0,1,12.719,0,,True
+control-052,GLM 5.3 Flash,0.00040513275,0,0,0,,34,0,1.0,1,1.531,0,,True
+control-052,Gemini 3.7 Flash,0.0048492675,0,0,0,,34,779,1.0,1,6.953,0,,True
+control-052,Gemini 3.8 Flash,0.0039879675,0,0,0,,34,581,1.0,1,7.313,0,,True
+control-052,Haiku 5.5 low,0.000382635,0,0,0,,34,0,1.0,1,1.797,0,,True
+control-052,Haiku 5.5 medium,0.00038214,0,0,0,,34,0,1.0,1,1.954,0,,True
+control-052,Muse Ember 1.1 low,0.000891,0,0,0,True,34,445,1.0,1,4.172,0,,True
+control-052,Muse Ember 1.1 medium,0.001014,0,0,0,True,34,691,1.0,1,5.438,0,,True
+control-052,Muse Spark 1.3 Contributor,0.00069577002,0,0,0,,34,2170,1.0,1,22.203,0,,True
+control-052,Qwen3.7 Flash,0.0003992472,0,0,0,,34,1997,1.0,1,21.531,0,,True
+control-052,Qwen3.7 Plus,0.002043055872,0,0,0,,34,1649,1.0,1,31.25,0,,True
+control-052,Qwen3.8 Flash,0.000640332,0,0,0,,34,37,1.0,0,16.547,0,,True
+control-052,Qwen3.8 Max,0.00711612,0,0,0,,34,344,1.0,0,12.187,0,,True
+control-052,Sonnet 5.5 low,0.0109692,0,0,0,,34,0,1.0,1,3.875,0,,True
+control-053,6-Luna low,0.0005084145,0,0,0,,34,64,1.0,1,3.578,0,,True
+control-053,6-Luna medium,0.0005163345,0,0,0,,34,87,1.0,0,3.563,0,,True
+control-053,DeepSeek V4.1 Flash 1017,0.0005031378,0,0,0,,34,1175,1.0,1,5.75,0,,True
+control-053,GLM 5.3 Flash,0.0011980485,0,0,0,,34,787,1.0,1,10.5,0,,True
+control-053,Gemini 3.7 Flash,0.0033048675,0,0,0,,34,400,1.0,1,4.594,0,,True
+control-053,Gemini 3.8 Flash,0.0079232175,0,0,0,,34,1644,1.0,1,16.266,0,,True
+control-053,Haiku 5.5 low,0.00038115,0,0,0,,34,0,1.0,1,1.937,0,,True
+control-053,Haiku 5.5 medium,0.00038115,0,0,0,,34,0,1.0,1,1.969,0,,True
+control-053,Muse Ember 1.1 low,0.00086,0,0,0,True,34,389,1.0,1,4.562,0,,True
+control-053,Muse Ember 1.1 medium,0.0012095,0,0,0,True,34,1040,1.0,1,6.797,0,,True
+control-053,Muse Spark 1.3 Contributor,0.00078883002,0,0,0,,34,1968,1.0,1,17.625,0,,True
+control-053,Qwen3.7 Flash,0.0004350258,0,0,0,,34,2723,1.0,1,22.125,0,,True
+control-053,Qwen3.7 Plus,0.004185540216,0,0,0,,34,4115,1.0,1,73.485,0,,True
+control-053,Qwen3.8 Flash,0.000646272,0,0,0,,34,66,1.0,0,14.062,0,,True
+control-053,Qwen3.8 Max,0.01373922,0,0,0,,34,1086,1.0,0,31.968,0,,True
+control-053,Sonnet 5.5 low,0.0075141,0,0,0,,34,0,1.0,1,2.469,0,,True
+control-054,6-Luna low,0.0003445695,0,0,0,,8,98,1.0,,2.359,0,,True
+control-054,6-Luna medium,0.0003519945,0,0,0,,8,113,1.0,,1.969,0,,True
+control-054,DeepSeek V4.1 Flash 1017,0.0001568358,0,0,0,,8,140,1.0,,1.156,0,,True
+control-054,GLM 5.3 Flash,0.000352539,0,0,0,,8,173,1.0,,1.469,0,,True
+control-054,Gemini 3.7 Flash,0.00183843,0,0,0,,8,126,1.0,,2.609,0,,True
+control-054,Gemini 3.8 Flash,0.00209088,0,0,0,,8,208,1.0,,3.938,0,,True
+control-054,Haiku 5.5 low,0.000295515,0,0,0,,8,0,1.0,,1.375,0,,True
+control-054,Haiku 5.5 medium,0.00029502,0,0,0,,8,0,1.0,,1.219,0,,True
+control-054,Muse Ember 1.1 low,0.0003945,0,0,0,True,8,252,1.0,,5.359,0,,True
+control-054,Muse Ember 1.1 medium,0.0004625,0,0,0,True,8,388,1.0,,2.031,0,,True
+control-054,Muse Spark 1.3 Contributor,0.00031363002,0,0,0,,8,386,1.0,,3.531,0,,True
+control-054,Qwen3.7 Flash,0.0001638549,0,0,0,,8,758,1.0,,7.563,0,,True
+control-054,Qwen3.7 Plus,0.00105247296,0,0,0,,8,655,1.0,,13.125,0,,True
+control-054,Qwen3.8 Flash,0.000344817,0,0,0,,8,50,1.0,,3.875,0,,True
+control-054,Qwen3.8 Max,0.0047223,0,0,0,,8,104,1.0,,5.109,0,,True
+control-054,Sonnet 5.5 low,0.0058014,0,0,0,,8,0,1.0,,1.687,0,,True
+control-055,6-Luna low,0.0003282345,0,0,0,,8,65,1.0,,1.656,0,,True
+control-055,6-Luna medium,0.0003267495,0,0,0,,8,62,1.0,,1.703,0,,True
+control-055,DeepSeek V4.1 Flash 1017,0.0003555288,0,0,0,,8,115,1.0,,2.485,0,,True
+control-055,GLM 5.3 Flash,0.0003937329,0,0,0,,8,157,1.0,,1.203,0,,True
+control-055,Gemini 3.7 Flash,0.002202255,0,0,0,,8,234,1.0,,3.141,0,,True
+control-055,Gemini 3.8 Flash,0.001741905,0,0,0,,8,114,1.0,,3.282,0,,True
+control-055,Haiku 5.5 low,0.000295515,0,0,0,,8,0,1.0,,1.297,0,,True
+control-055,Haiku 5.5 medium,0.00029502,0,0,0,,8,0,1.0,,1.234,0,,True
+control-055,Muse Ember 1.1 low,0.000416,0,0,0,True,8,292,1.0,,1.969,0,,True
+control-055,Muse Ember 1.1 medium,0.000406,0,0,0,True,8,275,1.0,,1.562,0,,True
+control-055,Muse Spark 1.3 Contributor,0.00031125402,0,0,0,,8,375,1.0,,2.578,0,,True
+control-055,Qwen3.7 Flash,0.0001522719,0,0,0,,8,662,1.0,,6.39,0,,True
+control-055,Qwen3.7 Plus,0.000844066872,0,0,0,,8,416,1.0,,9.203,0,,True
+control-055,Qwen3.8 Flash,0.000344817,0,0,0,,8,57,1.0,,4.156,0,,True
+control-055,Qwen3.8 Max,0.00514998,0,0,0,,8,175,1.0,,7.062,0,,True
+control-055,Sonnet 5.5 low,0.0058509,0,0,0,,8,0,1.0,,1.641,0,,True
+control-056,6-Luna low,0.0003307095,0,0,0,,8,70,1.0,,2.375,0,,True
+control-056,6-Luna medium,0.0003529845,0,0,0,,8,115,1.0,,2.39,0,,True
+control-056,DeepSeek V4.1 Flash 1017,0.0001656567,0,0,0,,8,221,1.0,,1.312,0,,True
+control-056,GLM 5.3 Flash,0.0003645774,0,0,0,,8,205,1.0,,1.594,0,,True
+control-056,Gemini 3.7 Flash,0.0018421425,0,0,0,,8,127,1.0,,2.891,0,,True
+control-056,Gemini 3.8 Flash,0.00241758,0,0,0,,8,282,1.0,,4.812,0,,True
+control-056,Haiku 5.5 low,0.000295515,0,0,0,,8,0,1.0,,1.297,0,,True
+control-056,Haiku 5.5 medium,0.000295515,0,0,0,,8,0,1.0,,1.406,0,,True
+control-056,Muse Ember 1.1 low,0.000358,0,0,0,True,8,179,1.0,,1.562,0,,True
+control-056,Muse Ember 1.1 medium,0.000505,0,0,0,True,8,473,1.0,,2.25,0,,True
+control-056,Muse Spark 1.3 Contributor,0.00029977002,0,0,0,,8,315,1.0,,7.703,0,,True
+control-056,Qwen3.7 Flash,0.0002100582,0,0,0,,8,1117,1.0,,10.234,0,,True
+control-056,Qwen3.7 Plus,0.00060775704,0,0,0,,8,145,1.0,,5.313,0,,True
+control-056,Qwen3.8 Flash,0.000383922,0,0,0,,8,122,1.0,,5.187,0,,True
+control-056,Qwen3.8 Max,0.00613008,0,0,0,,8,340,1.0,,11.484,0,,True
+control-056,Sonnet 5.5 low,0.0058014,0,0,0,,8,0,1.0,,1.687,0,,True
+control-057,6-Luna low,0.0004346595,0,0,0,,8,125,1.0,,2.844,0,,True
+control-057,6-Luna medium,0.0003920895,0,0,0,,8,194,1.0,,4.719,0,,True
+control-057,DeepSeek V4.1 Flash 1017,0.00011781,0,0,0,,8,126,1.0,,2.422,0,,True
+control-057,GLM 5.3 Flash,0.0004584789,0,0,0,,8,265,1.0,,1.688,0,,True
+control-057,Gemini 3.7 Flash,0.0022430925,0,0,0,,8,236,1.0,,3.844,0,,True
+control-057,Gemini 3.8 Flash,0.0028742175,0,0,0,,8,420,1.0,,4.735,0,,True
+control-057,Haiku 5.5 low,0.00029502,0,0,0,,8,0,1.0,,1.188,0,,True
+control-057,Haiku 5.5 medium,0.000295515,0,0,0,,8,0,1.0,,1.469,0,,True
+control-057,Muse Ember 1.1 low,0.0003805,0,0,0,True,8,221,1.0,,2.188,0,,True
+control-057,Muse Ember 1.1 medium,0.0004565,0,0,0,True,8,376,1.0,,1.719,0,,True
+control-057,Muse Spark 1.3 Contributor,0.00033798402,0,0,0,,8,510,1.0,,6.047,0,,True
+control-057,Qwen3.7 Flash,0.0001338678,0,0,0,,8,527,1.0,,5.032,0,,True
+control-057,Qwen3.7 Plus,0.001049856984,0,0,0,,8,653,1.0,,13.157,0,,True
+control-057,Qwen3.8 Flash,0.000341352,0,0,0,,8,46,1.0,,3.75,0,,True
+control-057,Qwen3.8 Max,0.00538164,0,0,0,,8,216,1.0,,7.766,0,,True
+control-057,Sonnet 5.5 low,0.0058014,0,0,0,,8,0,1.0,,1.766,0,,True
+control-058,6-Luna low,0.0003485295,0,0,0,,8,99,1.0,,1.891,0,,True
+control-058,6-Luna medium,0.0003787245,0,0,0,,8,167,1.0,,2.828,0,,True
+control-058,DeepSeek V4.1 Flash 1017,0.0001614096,0,0,0,,8,144,1.0,,1.422,0,,True
+control-058,GLM 5.3 Flash,0.0004733685,0,0,0,,8,182,1.0,,1.813,0,,True
+control-058,Gemini 3.7 Flash,0.0026291925,0,0,0,,8,339,1.0,,3.953,0,,True
+control-058,Gemini 3.8 Flash,0.0020723175,0,0,0,,8,189,1.0,,4.454,0,,True
+control-058,Haiku 5.5 low,0.000295515,0,0,0,,8,0,1.0,,1.219,0,,True
+control-058,Haiku 5.5 medium,0.000295515,0,0,0,,8,0,1.0,,1.39,0,,True
+control-058,Muse Ember 1.1 low,0.000333,0,0,0,True,8,129,1.0,,1.312,0,,True
+control-058,Muse Ember 1.1 medium,0.0004225,0,0,0,True,8,308,1.0,,1.547,0,,True
+control-058,Muse Spark 1.3 Contributor,0.00033659802,0,0,0,,8,504,1.0,,3.031,0,,True
+control-058,Qwen3.7 Flash,0.0002252448,0,0,0,,8,1234,1.0,,11.765,0,,True
+control-058,Qwen3.7 Plus,0.00110915244,0,0,0,,8,720,1.0,,14.141,0,,True
+control-058,Qwen3.8 Flash,0.000337887,0,0,0,,8,36,1.0,,3.063,0,,True
+control-058,Qwen3.8 Max,0.00539352,0,0,0,,8,217,1.0,,7.11,0,,True
+control-058,Sonnet 5.5 low,0.0058014,0,0,0,,8,0,1.0,,1.844,0,,True
+control-059,6-Luna low,0.0002950695,0,0,0,,8,0,1.0,,1.39,0,,True
+control-059,6-Luna medium,0.0003529845,0,0,0,,8,115,1.0,,2.422,0,,True
+control-059,DeepSeek V4.1 Flash 1017,0.000124047,0,0,0,,8,147,1.0,,2.594,0,,True
+control-059,GLM 5.3 Flash,0.00027015615,0,0,0,,8,6,1.0,,1.094,0,,True
+control-059,Gemini 3.7 Flash,0.00222453,0,0,0,,8,230,1.0,,3.156,0,,True
+control-059,Gemini 3.8 Flash,0.002543805,0,0,0,,8,316,1.0,,4.578,0,,True
+control-059,Haiku 5.5 low,0.00029502,0,0,0,,8,0,1.0,,1.297,0,,True
+control-059,Haiku 5.5 medium,0.000295515,0,0,0,,8,0,1.0,,1.375,0,,True
+control-059,Muse Ember 1.1 low,0.0004445,0,0,0,True,8,352,1.0,,2.157,0,,True
+control-059,Muse Ember 1.1 medium,0.000433,0,0,0,True,8,329,1.0,,2.797,0,,True
+control-059,Muse Spark 1.3 Contributor,0.00032372802,0,0,0,,8,437,1.0,,18.812,0,,True
+control-059,Qwen3.7 Flash,0.0001747944,0,0,0,,8,842,1.0,,7.5,0,,True
+control-059,Qwen3.7 Plus,0.001131824232,0,0,0,,8,746,1.0,,14.781,0,,True
+control-059,Qwen3.8 Flash,0.000350262,0,0,0,,8,55,1.0,,3.625,0,,True
+control-059,Qwen3.8 Max,0.00511434,0,0,0,,8,170,1.0,,6.578,0,,True
+control-059,Sonnet 5.5 low,0.0058014,0,0,0,,8,0,1.0,,1.719,0,,True
+control-060,6-Luna low,0.0002950695,0,0,0,,8,0,1.0,,1.156,0,,True
+control-060,6-Luna medium,0.0004311945,0,0,0,,8,195,1.0,,3.281,0,,True
+control-060,DeepSeek V4.1 Flash 1017,0.0001966932,0,0,0,,8,267,1.0,,2.079,0,,True
+control-060,GLM 5.3 Flash,0.0004456485,0,0,0,,8,121,1.0,,1.406,0,,True
+control-060,Gemini 3.7 Flash,0.002217105,0,0,0,,8,228,1.0,,3.547,0,,True
+control-060,Gemini 3.8 Flash,0.00234333,0,0,0,,8,262,1.0,,25.922,0,,True
+control-060,Haiku 5.5 low,0.000295515,0,0,0,,8,0,1.0,,1.516,0,,True
+control-060,Haiku 5.5 medium,0.000295515,0,0,0,,8,0,1.0,,1.328,0,,True
+control-060,Muse Ember 1.1 low,0.0004845,0,0,0,True,8,432,1.0,,2.594,0,,True
+control-060,Muse Ember 1.1 medium,0.0004935,0,0,0,True,8,450,1.0,,2.234,0,,True
+control-060,Muse Spark 1.3 Contributor,0.00030511602,0,0,0,,8,364,1.0,,2.5,0,,True
+control-060,Qwen3.7 Flash,0.0001548459,0,0,0,,8,689,1.0,,6.75,0,,True
+control-060,Qwen3.7 Plus,0.00114839208,0,0,0,,8,758,1.0,,18.453,0,,True
+control-060,Qwen3.8 Flash,0.000338877,0,0,0,,8,37,1.0,,3.171,0,,True
+control-060,Qwen3.8 Max,0.00522126,0,0,0,,8,179,1.0,,6.921,0,,True
+control-060,Sonnet 5.5 low,0.0058509,0,0,0,,8,0,1.0,,1.625,0,,True
+control-061,6-Luna low,0.0003302145,0,0,0,,8,69,1.0,,1.828,0,,True
+control-061,6-Luna medium,0.0003381345,0,0,0,,8,85,1.0,,2.875,0,,True
+control-061,DeepSeek V4.1 Flash 1017,0.000151173,0,0,0,,8,142,1.0,,3.687,0,,True
+control-061,GLM 5.3 Flash,0.00026544375,0,0,0,,8,0,1.0,,0.86,0,,True
+control-061,Gemini 3.7 Flash,0.0022802175,0,0,0,,8,245,1.0,,4.312,0,,True
+control-061,Gemini 3.8 Flash,0.0022356675,0,0,0,,8,233,1.0,,4.688,0,,True
+control-061,Haiku 5.5 low,0.000295515,0,0,0,,8,0,1.0,,1.188,0,,True
+control-061,Haiku 5.5 medium,0.000295515,0,0,0,,8,0,1.0,,1.25,0,,True
+control-061,Muse Ember 1.1 low,0.000387,0,0,0,True,8,234,1.0,,2.672,0,,True
+control-061,Muse Ember 1.1 medium,0.0005465,0,0,0,True,8,556,1.0,,4.297,0,,True
+control-061,Muse Spark 1.3 Contributor,0.00032570802,0,0,0,,8,447,1.0,,3.203,0,,True
+control-061,Qwen3.7 Flash,0.0001762101,0,0,0,,8,854,1.0,,9.39,0,,True
+control-061,Qwen3.7 Plus,0.00082139508,0,0,0,,8,383,1.0,,8.796,0,,True
+control-061,Qwen3.8 Flash,0.000345807,0,0,0,,8,52,1.0,,3.328,0,,True
+control-061,Qwen3.8 Max,0.00495396,0,0,0,,8,142,1.0,,6.016,0,,True
+control-061,Sonnet 5.5 low,0.0058014,0,0,0,,8,0,1.0,,1.656,0,,True
+control-062,6-Luna low,0.0003589245,0,0,0,,8,49,1.0,,2.563,0,,True
+control-062,6-Luna medium,0.0004455495,0,0,0,,8,224,1.0,,3.343,0,,True
+control-062,DeepSeek V4.1 Flash 1017,0.000127611,0,0,0,,8,162,1.0,,2.735,0,,True
+control-062,GLM 5.3 Flash,0.00021341925,0,0,0,,8,87,1.0,,1.266,0,,True
+control-062,Gemini 3.7 Flash,0.00228393,0,0,0,,8,246,1.0,,3.609,0,,True
+control-062,Gemini 3.8 Flash,0.002707155,0,0,0,,8,360,1.0,,4.36,0,,True
+control-062,Haiku 5.5 low,0.000295515,0,0,0,,8,0,1.0,,1.437,0,,True
+control-062,Haiku 5.5 medium,0.000295515,0,0,0,,8,0,1.0,,1.265,0,,True
+control-062,Muse Ember 1.1 low,0.000375,0,0,0,True,8,213,1.0,,1.672,0,,True
+control-062,Muse Ember 1.1 medium,0.000438,0,0,0,True,8,339,1.0,,2.25,0,,True
+control-062,Muse Spark 1.3 Contributor,0.00034630002,0,0,0,,8,555,1.0,,3.469,0,,True
+control-062,Qwen3.7 Flash,0.0001915254,0,0,0,,8,973,1.0,,8.797,0,,True
+control-062,Qwen3.7 Plus,0.0009609138,0,0,0,,8,550,1.0,,11.594,0,,True
+control-062,Qwen3.8 Flash,0.000376497,0,0,0,,8,113,1.0,,3.859,0,,True
+control-062,Qwen3.8 Max,0.00539352,0,0,0,,8,216,1.0,,8.125,0,,True
+control-062,Sonnet 5.5 low,0.0058014,0,0,0,,8,0,1.0,,1.703,0,,True
+control-063,6-Luna low,0.0003747645,0,0,0,,8,81,1.0,,2.656,0,,True
+control-063,6-Luna medium,0.0003777345,0,0,0,,8,165,1.0,,2.157,0,,True
+control-063,DeepSeek V4.1 Flash 1017,0.0002656368,0,0,0,,8,193,1.0,,1.828,0,,True
+control-063,GLM 5.3 Flash,0.00072861525,0,0,0,,8,201,1.0,,1.844,0,,True
+control-063,Gemini 3.7 Flash,0.0025846425,0,0,0,,8,342,1.0,,4.016,0,,True
+control-063,Gemini 3.8 Flash,0.002365605,0,0,0,,8,269,1.0,,4.469,0,,True
+control-063,Haiku 5.5 low,0.000295515,0,0,0,,8,0,1.0,,1.25,0,,True
+control-063,Haiku 5.5 medium,0.000295515,0,0,0,,8,0,1.0,,1.359,0,,True
+control-063,Muse Ember 1.1 low,0.0004115,0,0,0,True,8,286,1.0,,1.766,0,,True
+control-063,Muse Ember 1.1 medium,0.000484,0,0,0,True,8,431,1.0,,3.984,0,,True
+control-063,Muse Spark 1.3 Contributor,0.00032650002,0,0,0,,8,452,1.0,,3.796,0,,True
+control-063,Qwen3.7 Flash,0.0001596078,0,0,0,,8,727,1.0,,10.313,0,,True
+control-063,Qwen3.7 Plus,0.001112640408,0,0,0,,8,725,1.0,,14.328,0,,True
+control-063,Qwen3.8 Flash,0.000347787,0,0,0,,8,64,1.0,,3.265,0,,True
+control-063,Qwen3.8 Max,0.00542322,0,0,0,,8,223,1.0,,9.453,0,,True
+control-063,Sonnet 5.5 low,0.0058212,0,0,0,,8,0,1.0,,1.781,0,,True
+control-064,6-Luna low,0.0002950695,0,0,0,,8,0,1.0,,1.375,0,,True
+control-064,6-Luna medium,0.0003663495,0,0,0,,8,142,1.0,,2.938,0,,True
+control-064,DeepSeek V4.1 Flash 1017,0.000119592,0,0,0,,8,135,1.0,,2.734,0,,True
+control-064,GLM 5.3 Flash,0.0004481235,0,0,0,,8,131,1.0,,1.922,0,,True
+control-064,Gemini 3.7 Flash,0.0021762675,0,0,0,,8,218,1.0,,4.046,0,,True
+control-064,Gemini 3.8 Flash,0.0019535175,0,0,0,,8,158,1.0,,43.656,0,,True
+control-064,Haiku 5.5 low,0.00029502,0,0,0,,8,0,1.0,,1.188,0,,True
+control-064,Haiku 5.5 medium,0.00029502,0,0,0,,8,0,1.0,,1.531,0,,True
+control-064,Muse Ember 1.1 low,0.0003485,0,0,0,True,8,160,1.0,,1.187,0,,True
+control-064,Muse Ember 1.1 medium,0.0004185,0,0,0,True,8,297,1.0,,1.844,0,,True
+control-064,Muse Spark 1.3 Contributor,0.00032768802,0,0,0,,8,457,1.0,,3.094,0,,True
+control-064,Qwen3.7 Flash,0.0001583208,0,0,0,,8,716,1.0,,7.422,0,,True
+control-064,Qwen3.7 Plus,0.000961785792,0,0,0,,8,545,1.0,,11.86,0,,True
+control-064,Qwen3.8 Flash,0.000349767,0,0,0,,8,61,1.0,,3.328,0,,True
+control-064,Qwen3.8 Max,0.0051975,0,0,0,,8,184,1.0,,6.781,0,,True
+control-064,Sonnet 5.5 low,0.0058014,0,0,0,,8,0,1.0,,2.109,0,,True
+hard-001,6-Luna low,0.00105724575,0,25,25,,21,516,1.0,,8.61,0,0,True
+hard-001,6-Luna medium,0.00143988075,0,25,25,,21,1289,1.0,,17.657,0,0,True
+hard-001,DeepSeek V4.1 Flash 1017,0.01279494612,0,0,25,,21,16384,0.0,,171.37400000000002,0,0,False
+hard-001,GLM 5.3 Flash,0.00495168795,1,24,25,,21,2311,1.0,,34.985,0,0,True
+hard-001,Gemini 3.7 Flash,0.0153972225,0,24,25,,21,2608,1.0,,21.031,0,0,True
+hard-001,Gemini 3.8 Flash,0.09308277000000001,0,0,25,,21,15728,0.0,,194.844,0,0,False
+hard-001,Haiku 5.5 low,0.001083456,0,25,25,,21,0,1.0,,5.422,0,0,True
+hard-001,Haiku 5.5 medium,0.001474011,0,25,25,,21,919,1.0,,8.0,0,0,True
+hard-001,Muse Ember 1.1 low,0.0012579000000000002,0,25,25,True,21,767,1.0,,7.407,0,0,True
+hard-001,Muse Ember 1.1 medium,0.0014529,0,25,25,True,21,1157,1.0,,7.579,0,0,True
+hard-001,Muse Spark 1.3 Contributor,0.000856845,0,25,25,,21,1579,1.0,,11.828,0,0,True
+hard-001,Qwen3.7 Flash,0.0007676757,0,25,25,,21,4089,1.0,,29.562,0,0,True
+hard-001,Qwen3.7 Plus,0.006476315472,0,24,25,,21,5572,1.0,,109.547,0,0,True
+hard-001,Qwen3.8 Flash,0.002183049,0,25,25,,21,2381,1.0,,79.594,0,0,True
+hard-001,Qwen3.8 Max,0.0904662,0,0,25,,21,5130,0.0,,262.875,0,0,False
+hard-001,Sonnet 5.5 low,0.01858032,0,25,25,,21,0,1.0,,6.422,0,0,True
+hard-002,6-Luna low,0.00117456075,2,26,28,,21,717,1.0,,11.125,0,0,True
+hard-002,6-Luna medium,0.00185122575,1,28,28,,21,2070,1.0,,20.437,0,0,True
+hard-002,DeepSeek V4.1 Flash 1017,0.008223177600000001,0,0,28,,21,16384,0.0,,85.67099999999999,0,0,False
+hard-002,GLM 5.3 Flash,0.009357579000000001,0,0,28,,21,16384,0.0,,90.827,0,0,False
+hard-002,Gemini 3.7 Flash,0.059751945,1,27,28,,21,6052,1.0,,88.985,0,0,True
+hard-002,Gemini 3.8 Flash,0.09308277000000001,0,0,28,,21,15729,0.0,,272.0,0,0,False
+hard-002,Haiku 5.5 low,0.001156716,4,27,28,,21,0,1.0,,6.016,0,0,True
+hard-002,Haiku 5.5 medium,0.001871496,0,28,28,,21,1578,1.0,,11.171,0,0,True
+hard-002,Muse Ember 1.1 low,0.0019394000000000002,0,28,28,True,21,2095,1.0,,12.594,0,0,True
+hard-002,Muse Ember 1.1 medium,0.0022304,0,28,28,True,21,2696,1.0,,14.141,0,0,True
+hard-002,Muse Spark 1.3 Contributor,0.001567863,0,28,28,,21,5002,1.0,,39.375,0,0,True
+hard-002,Qwen3.7 Flash,0.0008123346,1,27,28,,21,4396,1.0,,31.156,0,0,True
+hard-002,Qwen3.7 Plus,0.00580400964,1,24,28,,21,4406,1.0,,98.312,0,0,True
+hard-002,Qwen3.8 Flash,0.0069450480000000005,3,25,28,,21,2904,1.0,,258.01599999999996,0,0,True
+hard-002,Qwen3.8 Max,0.10643292,0,0,28,,21,8192,0.0,,323.828,0,0,False
+hard-002,Sonnet 5.5 low,0.01924362,0,28,28,,21,0,1.0,,6.984,0,0,True
+hard-003,6-Luna low,0.00124930575,0,25,25,,21,902,1.0,,12.328,0,0,True
+hard-003,6-Luna medium,0.00149779575,0,24,25,,21,1418,1.0,,15.329,0,0,True
+hard-003,DeepSeek V4.1 Flash 1017,0.0020866032,3,22,25,,21,2065,1.0,,12.938,0,0,True
+hard-003,GLM 5.3 Flash,0.0100022472,0,0,25,,21,16384,0.0,,85.85900000000001,0,0,False
+hard-003,Gemini 3.7 Flash,0.017569035,1,24,25,,21,3188,1.0,,30.657,0,0,True
+hard-003,Gemini 3.8 Flash,0.059365845,1,24,25,,21,5971,1.0,,126.76599999999999,0,0,True
+hard-003,Haiku 5.5 low,0.001049301,2,24,25,,21,0,1.0,,4.641,0,0,True
+hard-003,Haiku 5.5 medium,0.001558161,0,25,25,,21,1007,1.0,,8.141,0,0,True
+hard-003,Muse Ember 1.1 low,0.0014949000000000002,0,25,25,True,21,1300,1.0,,7.891,0,0,True
+hard-003,Muse Ember 1.1 medium,0.0015999,0,25,25,True,21,1451,1.0,,8.954,0,0,True
+hard-003,Muse Spark 1.3 Contributor,0.00100722402,0,25,25,,21,2372,1.0,,18.234,0,0,True
+hard-003,Qwen3.7 Flash,0.0009118197,2,22,25,,21,4870,1.0,,38.344,0,0,True
+hard-003,Qwen3.7 Plus,0.007560201528,1,24,25,,21,6796,1.0,,129.375,0,0,True
+hard-003,Qwen3.8 Flash,0.001914264,2,24,25,,21,1827,1.0,,67.344,0,0,True
+hard-003,Qwen3.8 Max,0.08251848,0,25,25,,21,4498,1.0,,235.0,0,0,True
+hard-003,Sonnet 5.5 low,0.01845162,0,25,25,,21,0,1.0,,6.265,0,0,True
+hard-004,6-Luna low,0.00110328075,0,26,26,,21,665,1.0,,9.625,0,0,True
+hard-004,6-Luna medium,0.00151809075,0,26,26,,21,1439,1.0,,14.125,0,0,True
+hard-004,DeepSeek V4.1 Flash 1017,0.007943463000000001,0,0,26,,21,16384,0.0,,97.719,0,0,False
+hard-004,GLM 5.3 Flash,0.0120670209,0,0,26,,21,16384,0.0,,135.89000000000001,0,0,False
+hard-004,Gemini 3.7 Flash,0.011287485,0,26,26,,21,1484,1.0,,14.203,0,0,True
+hard-004,Gemini 3.8 Flash,0.0224361225,0,26,26,,21,4487,1.0,,38.203,0,0,True
+hard-004,Haiku 5.5 low,0.001065141,2,25,26,,21,0,1.0,,5.016,0,0,True
+hard-004,Haiku 5.5 medium,0.001672506,0,26,26,,21,1136,1.0,,9.046,0,0,True
+hard-004,Muse Ember 1.1 low,0.0013209,1,26,26,True,21,865,1.0,,7.704,0,0,True
+hard-004,Muse Ember 1.1 medium,0.0017459,0,26,26,True,21,1789,1.0,,11.032,0,0,True
+hard-004,Muse Spark 1.3 Contributor,0.00092881602,0,26,26,,21,1925,1.0,,17.875,0,0,True
+hard-004,Qwen3.7 Flash,0.0009376884,3,24,26,,21,4988,1.0,,37.656,0,0,True
+hard-004,Qwen3.7 Plus,0.003931842816,0,25,26,,21,2643,1.0,,62.906,0,0,True
+hard-004,Qwen3.8 Flash,0.002298879,0,26,26,,21,2601,0.8571428571428571,,77.968,0,0,True
+hard-004,Qwen3.8 Max,0.04926042,0,26,26,,21,6227,1.0,,131.907,0,0,True
+hard-004,Sonnet 5.5 low,0.01871892,0,26,26,,21,0,1.0,,6.453,0,0,True
+hard-005,6-Luna low,0.00115971075,0,28,28,,21,689,1.0,,9.875,0,0,True
+hard-005,6-Luna medium,0.00149730075,0,28,28,,21,1371,1.0,,16.766,0,0,True
+hard-005,DeepSeek V4.1 Flash 1017,0.0120122937,0,0,28,,21,16384,0.0,,93.39099999999999,0,0,False
+hard-005,GLM 5.3 Flash,0.00744334965,0,0,28,,21,16383,0.0,,149.468,0,0,False
+hard-005,Gemini 3.7 Flash,0.0140161725,2,24,28,,21,2235,1.0,,21.016,0,0,True
+hard-005,Gemini 3.8 Flash,0.061266645,0,27,28,,21,6484,1.0,,106.125,0,0,True
+hard-005,Haiku 5.5 low,0.001151271,2,27,28,,21,0,1.0,,5.64,0,0,True
+hard-005,Haiku 5.5 medium,0.001686366,0,28,28,,21,1073,1.0,,8.953,0,0,True
+hard-005,Muse Ember 1.1 low,0.0012114,0,28,28,True,21,659,1.0,,5.86,0,0,True
+hard-005,Muse Ember 1.1 medium,0.0015569000000000002,0,28,28,True,21,1350,1.0,,19.906,0,0,True
+hard-005,Muse Spark 1.3 Contributor,0.00098841402,0,28,28,,21,2193,1.0,,17.421,0,0,True
+hard-005,Qwen3.7 Flash,0.0007711506,3,25,28,,21,3667,1.0,,31.14,0,0,True
+hard-005,Qwen3.7 Plus,0.007642168776,1,27,28,,21,6423,1.0,,130.657,0,0,True
+hard-005,Qwen3.8 Flash,0.002237004,2,26,28,,21,2451,1.0,,79.766,0,0,True
+hard-005,Qwen3.8 Max,0.04462722,0,28,28,,21,5326,1.0,,120.406,0,0,True
+hard-005,Sonnet 5.5 low,0.01899612,0,28,28,,21,0,1.0,,6.406,0,0,True
+hard-006,6-Luna low,0.00109981575,0,23,23,,21,632,1.0,,9.766,0,0,True
+hard-006,6-Luna medium,0.00155521575,0,23,23,,21,1552,1.0,,16.328,0,0,True
+hard-006,DeepSeek V4.1 Flash 1017,0.007943463000000001,0,0,23,,21,16384,0.0,,98.65700000000001,0,0,False
+hard-006,GLM 5.3 Flash,0.0055962769499999995,1,21,23,,21,4174,1.0,,38.796,0,0,True
+hard-006,Gemini 3.7 Flash,0.017390835,1,22,23,,21,3155,1.0,,20.406,0,0,True
+hard-006,Gemini 3.8 Flash,0.027889785,0,23,23,,21,6018,1.0,,58.031,0,0,True
+hard-006,Haiku 5.5 low,0.001031976,1,23,23,,21,0,1.0,,5.047,0,0,True
+hard-006,Haiku 5.5 medium,0.001571031,0,23,23,,21,1066,1.0,,8.328,0,0,True
+hard-006,Muse Ember 1.1 low,0.0014529,0,23,23,True,21,1215,1.0,,9.875,0,0,True
+hard-006,Muse Ember 1.1 medium,0.0019549000000000003,0,23,23,True,21,2261,1.0,,11.594,0,0,True
+hard-006,Muse Spark 1.3 Contributor,0.00091634202,0,23,23,,21,1921,1.0,,17.063,0,0,True
+hard-006,Qwen3.7 Flash,0.0007286796,1,20,23,,21,3916,1.0,,30.438,0,0,True
+hard-006,Qwen3.7 Plus,0.005605195464,3,20,23,,21,4607,1.0,,93.39,0,0,True
+hard-006,Qwen3.8 Flash,0.001619739,2,20,23,,21,1298,1.0,,42.969,0,0,True
+hard-006,Qwen3.8 Max,0.09938808,0,0,23,,21,7209,0.0,,325.454,0,0,False
+hard-006,Sonnet 5.5 low,0.01837242,0,23,23,,21,0,1.0,,6.484,0,0,True
+hard-007,6-Luna low,0.00112951575,1,24,25,,21,666,1.0,,10.828,0,0,True
+hard-007,6-Luna medium,0.00142503075,2,25,25,,21,1235,1.0,,12.75,0,0,True
+hard-007,DeepSeek V4.1 Flash 1017,0.01092720024,0,0,25,,21,16384,0.0,,169.281,0,0,False
+hard-007,GLM 5.3 Flash,0.0079830036,0,0,25,,21,16384,0.0,,161.125,0,0,False
+hard-007,Gemini 3.7 Flash,0.0157387725,1,24,25,,21,2703,1.0,,27.5,0,0,True
+hard-007,Gemini 3.8 Flash,0.09308277000000001,0,0,25,,21,15730,0.0,,210.125,0,0,False
+hard-007,Haiku 5.5 low,0.001083456,3,25,25,,21,0,1.0,,5.094,0,0,True
+hard-007,Haiku 5.5 medium,0.001666566,0,25,25,,21,1267,1.0,,9.079,0,0,True
+hard-007,Muse Ember 1.1 low,0.0014069,0,25,25,True,21,1066,1.0,,7.593,0,0,True
+hard-007,Muse Ember 1.1 medium,0.0020889000000000003,0,25,25,True,21,2449,1.0,,12.687,0,0,True
+hard-007,Muse Spark 1.3 Contributor,0.00114899202,0,25,25,,21,3029,1.0,,22.359,0,0,True
+hard-007,Qwen3.7 Flash,0.0008129781,1,23,25,,21,4487,1.0,,34.703,0,0,True
+hard-007,Qwen3.7 Plus,0.014750678448,1,24,25,,21,6104,1.0,,251.985,0,0,True
+hard-007,Qwen3.8 Flash,0.004450644,0,0,25,,21,,0.0,,124.594,0,0,False
+hard-007,Qwen3.8 Max,0.10776348,0,0,25,,21,6944,0.0,,314.85900000000004,0,0,False
+hard-007,Sonnet 5.5 low,0.01846152,0,25,25,,21,0,1.0,,6.531,0,0,True
+hard-008,6-Luna low,0.00114733575,0,28,28,,21,652,1.0,,9.609,0,0,True
+hard-008,6-Luna medium,0.00142998075,2,25,28,,21,1237,1.0,,13.578,0,0,True
+hard-008,DeepSeek V4.1 Flash 1017,0.00738138456,0,0,28,,21,16384,0.0,,155.78199999999998,0,0,False
+hard-008,GLM 5.3 Flash,0.01543447125,0,0,28,,21,16384,0.0,,138.641,0,0,False
+hard-008,Gemini 3.7 Flash,0.0171866475,1,26,28,,21,3035,1.0,,21.297,0,0,True
+hard-008,Gemini 3.8 Flash,0.09308277000000001,0,0,28,,21,15727,0.0,,179.453,0,0,False
+hard-008,Haiku 5.5 low,0.001148796,2,27,28,,21,0,1.0,,5.625,0,0,True
+hard-008,Haiku 5.5 medium,0.001920996,0,27,28,,21,1646,1.0,,11.438,0,0,True
+hard-008,Muse Ember 1.1 low,0.0014164000000000002,0,28,28,True,21,1021,1.0,,6.938,0,0,True
+hard-008,Muse Ember 1.1 medium,0.0019014000000000001,0,28,28,True,21,2034,1.0,,10.125,0,0,True
+hard-008,Muse Spark 1.3 Contributor,0.00126660402,0,28,28,,21,3549,1.0,,24.14,0,0,True
+hard-008,Qwen3.7 Flash,0.0007303527,1,27,28,,21,3333,1.0,,30.953,0,0,True
+hard-008,Qwen3.7 Plus,0.006396092208,0,27,28,,21,5413,1.0,,107.922,0,0,True
+hard-008,Qwen3.8 Flash,0.006713388000000001,2,28,28,,21,2419,1.0,,256.344,0,0,True
+hard-008,Qwen3.8 Max,0.10842876,0,28,28,,21,7093,1.0,,339.062,0,0,True
+hard-008,Sonnet 5.5 low,0.01917432,0,28,28,,21,0,1.0,,6.672,0,0,True
+hard-009,6-Luna low,0.00102606075,0,24,24,,21,469,1.0,,8.891,0,0,True
+hard-009,6-Luna medium,0.00143839575,0,24,24,,21,1302,1.0,,14.328,0,0,True
+hard-009,DeepSeek V4.1 Flash 1017,0.0126875826,0,0,24,,21,14173,0.0,,102.078,0,0,False
+hard-009,GLM 5.3 Flash,0.0101834568,0,0,24,,21,16384,0.0,,112.39099999999999,0,0,False
+hard-009,Gemini 3.7 Flash,0.016767135,2,22,24,,21,3012,1.0,,28.187,0,0,True
+hard-009,Gemini 3.8 Flash,0.020821185,0,24,24,,21,3991,1.0,,31.75,0,0,True
+hard-009,Haiku 5.5 low,0.001531926,0,24,24,,21,1012,1.0,,8.047,0,0,True
+hard-009,Haiku 5.5 medium,0.001635381,0,24,24,,21,1221,1.0,,8.657,0,0,True
+hard-009,Muse Ember 1.1 low,0.0012609000000000001,0,24,24,True,21,796,1.0,,6.422,0,0,True
+hard-009,Muse Ember 1.1 medium,0.0014919,0,24,24,True,21,1274,1.0,,6.969,0,0,True
+hard-009,Muse Spark 1.3 Contributor,0.00107137602,0,24,24,,21,2701,1.0,,20.343,0,0,True
+hard-009,Qwen3.7 Flash,0.0008163243,2,21,24,,21,4547,1.0,,32.218,0,0,True
+hard-009,Qwen3.7 Plus,0.00518925528,0,23,24,,21,4124,1.0,,86.109,0,0,True
+hard-009,Qwen3.8 Flash,0.006739623,0,24,24,,21,2608,1.0,,255.39,0,0,True
+hard-009,Qwen3.8 Max,0.033561,0,24,24,,21,3650,1.0,,83.156,0,0,True
+hard-009,Sonnet 5.5 low,0.01834272,0,24,24,,21,0,1.0,,6.25,0,0,True
+hard-010,6-Luna low,0.00119040075,1,25,25,,21,773,1.0,,10.5,0,0,True
+hard-010,6-Luna medium,0.00160273575,0,25,25,,21,1620,1.0,,17.734,0,0,True
+hard-010,DeepSeek V4.1 Flash 1017,0.015661499040000002,0,0,25,,21,16384,0.0,,179.703,0,0,False
+hard-010,GLM 5.3 Flash,0.0046618605,2,20,25,,21,6146,1.0,,53.985,0,0,True
+hard-010,Gemini 3.7 Flash,0.01787346,2,23,25,,21,3243,1.0,,31.11,0,0,True
+hard-010,Gemini 3.8 Flash,0.09308277000000001,0,0,25,,21,15727,0.0,,156.781,0,0,False
+hard-010,Haiku 5.5 low,0.001725966,0,25,25,,21,1382,1.0,,10.11,0,0,True
+hard-010,Haiku 5.5 medium,0.001858131,0,25,25,,21,1664,1.0,,11.141,0,0,True
+hard-010,Muse Ember 1.1 low,0.0017699,0,25,25,True,21,1851,1.0,,11.219,0,0,True
+hard-010,Muse Ember 1.1 medium,0.0024034,0,25,25,True,21,3118,1.0,,16.937,0,0,True
+hard-010,Muse Spark 1.3 Contributor,0.00120997602,0,25,25,,21,3381,1.0,,28.218,0,0,True
+hard-010,Qwen3.7 Flash,0.0009298377,2,25,25,,21,5340,1.0,,36.718,0,0,True
+hard-010,Qwen3.7 Plus,0.006971606928,4,19,25,,21,5741,1.0,,118.516,0,0,True
+hard-010,Qwen3.8 Flash,0.002170674,1,25,25,,21,2276,1.0,,86.64,0,0,True
+hard-010,Qwen3.8 Max,0.11069783999999999,0,25,25,,21,7544,1.0,,357.249,0,0,True
+hard-010,Sonnet 5.5 low,0.01968912,0,25,25,,21,0,1.0,,7.375,0,0,True
+hard-011,6-Luna low,0.00119683575,2,25,28,,21,776,1.0,,11.281,0,0,True
+hard-011,6-Luna medium,0.00191508075,0,28,28,,21,2213,1.0,,22.062,0,0,True
+hard-011,DeepSeek V4.1 Flash 1017,0.01383391746,0,0,28,,21,16384,0.0,,146.189,0,0,False
+hard-011,GLM 5.3 Flash,0.0103456584,0,0,28,,21,16384,0.0,,163.593,0,0,False
+hard-011,Gemini 3.7 Flash,0.01668546,1,27,28,,21,2899,1.0,,22.062,0,0,True
+hard-011,Gemini 3.8 Flash,0.09308277000000001,0,0,28,,21,15727,0.0,,171.203,0,0,False
+hard-011,Haiku 5.5 low,0.001157211,4,26,28,,21,0,1.0,,5.875,0,0,True
+hard-011,Haiku 5.5 medium,0.001744281,0,28,28,,21,1187,1.0,,10.61,0,0,True
+hard-011,Muse Ember 1.1 low,0.0013834000000000001,0,28,28,True,21,991,1.0,,7.157,0,0,True
+hard-011,Muse Ember 1.1 medium,0.0018204,0,28,28,True,21,1849,1.0,,9.937,0,0,True
+hard-011,Muse Spark 1.3 Contributor,0.00096089202,0,28,28,,21,2050,1.0,,18.265,0,0,True
+hard-011,Qwen3.7 Flash,0.0008145225,2,26,28,,21,4006,1.0,,34.937,0,0,True
+hard-011,Qwen3.7 Plus,0.014036516999999998,2,25,28,,21,4940,1.0,,238.82799999999997,0,0,True
+hard-011,Qwen3.8 Flash,0.002589444,2,25,28,,21,3156,1.0,,82.328,0,0,True
+hard-011,Qwen3.8 Max,0.1029105,0,0,28,,21,8192,0.0,,339.907,0,0,False
+hard-011,Sonnet 5.5 low,0.01957032,0,28,28,,21,0,1.0,,7.203,0,0,True
+hard-012,6-Luna low,0.00114238575,0,26,26,,21,742,1.0,,8.938,0,0,True
+hard-012,6-Luna medium,0.00157501575,0,26,26,,21,1552,1.0,,20.031,0,0,True
+hard-012,DeepSeek V4.1 Flash 1017,0.009488239200000002,0,0,26,,21,16384,0.0,,95.438,0,0,False
+hard-012,GLM 5.3 Flash,0.013158585,0,0,26,,21,16384,0.0,,154.39100000000002,0,0,False
+hard-012,Gemini 3.7 Flash,0.0133701975,0,26,26,,21,2019,1.0,,17.438,0,0,True
+hard-012,Gemini 3.8 Flash,0.01993761,2,24,26,,21,3811,1.0,,32.625,0,0,True
+hard-012,Haiku 5.5 low,0.001099791,2,26,26,,21,0,1.0,,5.109,0,0,True
+hard-012,Haiku 5.5 medium,0.001772496,0,26,26,,21,1456,1.0,,9.985,0,0,True
+hard-012,Muse Ember 1.1 low,0.0013589000000000001,0,26,26,True,21,975,1.0,,7.782,0,0,True
+hard-012,Muse Ember 1.1 medium,0.0016974000000000002,0,26,26,True,21,1649,1.0,,8.953,0,0,True
+hard-012,Muse Spark 1.3 Contributor,0.00105335802,0,26,26,,21,2539,1.0,,20.078,0,0,True
+hard-012,Qwen3.7 Flash,0.0009125919,3,25,26,,21,5174,1.0,,34.562,0,0,True
+hard-012,Qwen3.7 Plus,0.014244923088,1,26,26,,21,5575,1.0,,242.422,0,0,True
+hard-012,Qwen3.8 Flash,0.001879614,2,22,26,,21,1768,1.0,,50.0,0,0,True
+hard-012,Qwen3.8 Max,0.04705668,0,25,26,,21,5791,1.0,,125.078,0,0,True
+hard-012,Sonnet 5.5 low,0.01865952,0,26,26,,21,0,1.0,,6.297,0,0,True
+hard-013,6-Luna low,0.00114486075,2,27,27,,21,641,1.0,,9.422,0,0,True
+hard-013,6-Luna medium,0.00178192575,0,27,27,,21,1956,1.0,,18.609,0,0,True
+hard-013,DeepSeek V4.1 Flash 1017,0.0076940919,0,0,27,,21,16384,0.0,,122.641,0,0,False
+hard-013,GLM 5.3 Flash,0.010156719375,0,27,27,,21,12314,1.0,,87.40700000000001,0,0,True
+hard-013,Gemini 3.7 Flash,0.023256585,2,25,27,,21,4683,1.0,,33.641,0,0,True
+hard-013,Gemini 3.8 Flash,0.09308277000000001,0,0,27,,21,15726,0.0,,373.14,0,0,False
+hard-013,Haiku 5.5 low,0.001671516,0,27,27,,21,1183,1.0,,9.344,0,0,True
+hard-013,Haiku 5.5 medium,0.001710126,0,27,27,,21,1305,1.0,,9.078,0,0,True
+hard-013,Muse Ember 1.1 low,0.0013629,0,27,27,True,21,965,1.0,,7.062,0,0,True
+hard-013,Muse Ember 1.1 medium,0.0019299,0,27,27,True,21,2083,1.0,,10.718,0,0,True
+hard-013,Muse Spark 1.3 Contributor,0.00089594802,0,27,27,,21,1757,1.0,,15.735,0,0,True
+hard-013,Qwen3.7 Flash,0.0010179972,4,26,27,,21,5946,1.0,,43.0,0,0,True
+hard-013,Qwen3.7 Plus,0.013686848208,3,26,27,,21,4830,1.0,,232.796,0,0,True
+hard-013,Qwen3.8 Flash,0.002600334,0,27,27,,21,3212,1.0,,61.954,0,0,True
+hard-013,Qwen3.8 Max,0.04162752,0,27,27,,21,4948,1.0,,109.594,0,0,True
+hard-013,Sonnet 5.5 low,0.01996632,0,27,27,,21,0,1.0,,6.891,0,0,True
+hard-014,6-Luna low,0.00116466075,0,28,28,,21,685,1.0,,10.625,0,0,True
+hard-014,6-Luna medium,0.00149482575,0,28,28,,21,1352,1.0,,13.906,0,0,True
+hard-014,DeepSeek V4.1 Flash 1017,0.01734617313,0,0,28,,21,14145,0.0,,119.173,0,0,False
+hard-014,GLM 5.3 Flash,0.009357579000000001,0,0,28,,21,16384,0.0,,103.094,0,0,False
+hard-014,Gemini 3.7 Flash,0.0241587225,1,25,28,,21,4908,1.0,,35.516,0,0,True
+hard-014,Gemini 3.8 Flash,0.09308277000000001,0,0,28,,21,15727,0.0,,193.281,0,0,False
+hard-014,Haiku 5.5 low,0.001132461,4,26,28,,21,0,1.0,,5.422,0,0,True
+hard-014,Haiku 5.5 medium,0.001724481,0,28,28,,21,1275,1.0,,10.547,0,0,True
+hard-014,Muse Ember 1.1 low,0.0013489,0,28,28,True,21,892,1.0,,5.625,0,0,True
+hard-014,Muse Ember 1.1 medium,0.0018349,0,28,28,True,21,1931,1.0,,11.656,0,0,True
+hard-014,Muse Spark 1.3 Contributor,0.00109592802,0,28,28,,21,2706,1.0,,21.313,0,0,True
+hard-014,Qwen3.7 Flash,0.0008788725,3,27,28,,21,4851,1.0,,32.766,0,0,True
+hard-014,Qwen3.7 Plus,0.014576280048,2,26,28,,21,5510,1.0,,248.954,0,0,True
+hard-014,Qwen3.8 Flash,0.001505394,4,26,28,,21,962,1.0,,31.938,0,0,True
+hard-014,Qwen3.8 Max,0.10027907999999999,0,28,28,,21,5802,1.0,,337.672,0,0,True
+hard-014,Sonnet 5.5 low,0.01956042,0,28,28,,21,0,1.0,,7.906,0,0,True
+hard-015,6-Luna low,0.00111070575,0,27,27,,21,656,1.0,,9.656,0,0,True
+hard-015,6-Luna medium,0.00142008075,0,27,27,,21,1217,1.0,,13.485,0,0,True
+hard-015,DeepSeek V4.1 Flash 1017,0.0071320134599999994,0,0,27,,21,16384,0.0,,178.687,0,0,False
+hard-015,GLM 5.3 Flash,0.008058463875,0,0,27,,21,7619,0.0,,57.39,0,0,False
+hard-015,Gemini 3.7 Flash,0.0213891975,0,27,27,,21,4171,1.0,,30.25,0,0,True
+hard-015,Gemini 3.8 Flash,0.0294972975,1,26,27,,21,6247,1.0,,53.343,0,0,True
+hard-015,Haiku 5.5 low,0.001088406,1,27,27,,21,0,1.0,,5.219,0,0,True
+hard-015,Haiku 5.5 medium,0.001534401,0,27,27,,21,1004,1.0,,7.984,0,0,True
+hard-015,Muse Ember 1.1 low,0.0012224,0,27,27,True,21,656,1.0,,5.75,0,0,True
+hard-015,Muse Ember 1.1 medium,0.0015409,0,27,27,True,21,1357,1.0,,7.703,0,0,True
+hard-015,Muse Spark 1.3 Contributor,0.00088327602,0,27,27,,21,1725,1.0,,14.016,0,0,True
+hard-015,Qwen3.7 Flash,0.0008219871,4,24,27,,21,4053,1.0,,35.187,0,0,True
+hard-015,Qwen3.7 Plus,0.006491139336,0,27,27,,21,5532,1.0,,109.688,0,0,True
+hard-015,Qwen3.8 Flash,0.002557764,0,27,27,,21,3088,1.0,,59.625,0,0,True
+hard-015,Qwen3.8 Max,0.04270266,0,27,27,,21,5095,1.0,,148.781,0,0,True
+hard-015,Sonnet 5.5 low,0.01885752,0,27,27,,21,0,1.0,,6.515,0,0,True
+hard-016,6-Luna low,0.00112654575,0,26,28,,21,706,1.0,,9.812,0,0,True
+hard-016,6-Luna medium,0.00159778575,1,28,28,,21,1552,1.0,,19.063,0,0,True
+hard-016,DeepSeek V4.1 Flash 1017,0.008409654,0,0,28,,21,16384,0.0,,170.703,0,0,False
+hard-016,GLM 5.3 Flash,0.0120670209,0,0,28,,21,16384,0.0,,108.844,0,0,False
+hard-016,Gemini 3.7 Flash,0.0194141475,3,25,28,,21,3638,1.0,,30.25,0,0,True
+hard-016,Gemini 3.8 Flash,0.09308277000000001,0,0,28,,21,15728,0.0,,343.812,0,0,False
+hard-016,Haiku 5.5 low,0.001611621,0,28,28,,21,1081,1.0,,9.156,0,0,True
+hard-016,Haiku 5.5 medium,0.001641816,0,28,28,,21,1140,1.0,,8.782,0,0,True
+hard-016,Muse Ember 1.1 low,0.0017654,0,28,28,True,21,1727,1.0,,9.781,0,0,True
+hard-016,Muse Ember 1.1 medium,0.0026924,0,28,28,True,21,3581,1.0,,24.828,0,0,True
+hard-016,Muse Spark 1.3 Contributor,0.00116681202,0,28,28,,21,3103,1.0,,24.609,0,0,True
+hard-016,Qwen3.7 Flash,0.0010912275,2,25,28,,21,6207,1.0,,45.969,0,0,True
+hard-016,Qwen3.7 Plus,0.007084965888,0,26,28,,21,6191,1.0,,120.641,0,0,True
+hard-016,Qwen3.8 Flash,0.002269674,1,22,28,,21,2582,1.0,,61.594,0,0,True
+hard-016,Qwen3.8 Max,0.04666464,0,28,28,,21,5658,1.0,,174.391,0,0,True
+hard-016,Sonnet 5.5 low,0.01907532,0,28,28,,21,0,1.0,,6.562,0,0,True
+hard-017,6-Luna low,0.00108942075,0,28,28,,21,601,1.0,,14.406,0,0,True
+hard-017,6-Luna medium,0.00159877575,1,28,28,,21,1552,1.0,,16.719,0,0,True
+hard-017,DeepSeek V4.1 Flash 1017,0.0072825695712,0,0,28,,21,16384,0.0,,161.562,0,0,False
+hard-017,GLM 5.3 Flash,0.0046891845,3,25,28,,21,6145,1.0,,38.938,0,0,True
+hard-017,Gemini 3.7 Flash,0.01616571,3,25,28,,21,2750,1.0,,21.656,0,0,True
+hard-017,Gemini 3.8 Flash,0.0924999075,1,27,28,,21,14874,1.0,,194.219,0,0,True
+hard-017,Haiku 5.5 low,0.001103256,1,27,28,,21,0,1.0,,5.265,0,0,True
+hard-017,Haiku 5.5 medium,0.001684386,0,28,28,,21,1290,1.0,,8.953,0,0,True
+hard-017,Muse Ember 1.1 low,0.0019884,0,28,28,True,21,2177,1.0,,13.234,0,0,True
+hard-017,Muse Ember 1.1 medium,0.0020064,0,28,28,True,21,2270,1.0,,11.734,0,0,True
+hard-017,Muse Spark 1.3 Contributor,0.00100663002,0,28,28,,21,2285,1.0,,18.156,0,0,True
+hard-017,Qwen3.7 Flash,0.0021958398,3,26,28,,21,6305,1.0,,98.999,0,0,True
+hard-017,Qwen3.7 Plus,0.006616706184,2,26,28,,21,5652,1.0,,112.063,0,0,True
+hard-017,Qwen3.8 Flash,0.004450644,0,0,28,,21,,0.0,,128.188,0,0,False
+hard-017,Qwen3.8 Max,0.11040678000000001,0,28,28,,21,7344,1.0,,391.657,0,0,True
+hard-017,Sonnet 5.5 low,0.01930302,0,28,28,,21,0,1.0,,6.641,0,0,True
+hard-018,6-Luna low,0.00114684075,2,23,24,,21,757,1.0,,10.063,0,0,True
+hard-018,6-Luna medium,0.00158590575,0,24,24,,21,1594,1.0,,18.547,0,0,True
+hard-018,DeepSeek V4.1 Flash 1017,0.00917652582,0,0,24,,21,16384,0.0,,151.563,0,0,False
+hard-018,GLM 5.3 Flash,0.00246290715,2,22,24,,21,5112,1.0,,23.016,0,0,True
+hard-018,Gemini 3.7 Flash,0.0146027475,0,24,24,,21,2407,1.0,,23.079,0,0,True
+hard-018,Gemini 3.8 Flash,0.030310335,1,23,24,,21,6704,1.0,,55.078,0,0,True
+hard-018,Haiku 5.5 low,0.001549251,0,24,24,,21,1101,1.0,,7.937,0,0,True
+hard-018,Haiku 5.5 medium,0.001610631,1,24,24,,21,1113,1.0,,8.719,0,0,True
+hard-018,Muse Ember 1.1 low,0.0013159,0,24,24,True,21,916,1.0,,13.657,0,0,True
+hard-018,Muse Ember 1.1 medium,0.0018074,0,24,24,True,21,1899,1.0,,10.313,0,0,True
+hard-018,Muse Spark 1.3 Contributor,0.00125650602,0,24,24,,21,3577,1.0,,29.047,0,0,True
+hard-018,Qwen3.7 Flash,0.0010161954,2,22,24,,21,5673,1.0,,42.016,0,0,True
+hard-018,Qwen3.7 Plus,0.00746079444,1,24,24,,21,6678,1.0,,128.453,0,0,True
+hard-018,Qwen3.8 Flash,0.002254329,1,23,24,,21,2548,1.0,,99.40599999999999,0,0,True
+hard-018,Qwen3.8 Max,0.04525686,0,24,24,,21,5606,1.0,,157.25,0,0,True
+hard-018,Sonnet 5.5 low,0.01831302,0,24,24,,21,0,1.0,,6.171,0,0,True
+hard-019,6-Luna low,0.00113991075,0,27,27,,21,657,1.0,,11.234,0,0,True
+hard-019,6-Luna medium,0.00153442575,0,27,27,,21,1454,1.0,,15.453,0,0,True
+hard-019,DeepSeek V4.1 Flash 1017,0.01219226184,0,0,27,,21,16384,0.0,,182.76600000000002,0,0,False
+hard-019,GLM 5.3 Flash,0.0093034656,0,27,27,,21,13317,1.0,,65.344,0,0,True
+hard-019,Gemini 3.7 Flash,0.0467841825,1,26,27,,21,2577,1.0,,61.687000000000005,0,0,True
+hard-019,Gemini 3.8 Flash,0.0508753575,1,26,27,,21,3694,1.0,,98.25,0,0,True
+hard-019,Haiku 5.5 low,0.001667061,1,26,27,,21,1268,1.0,,9.954,0,0,True
+hard-019,Haiku 5.5 medium,0.001649736,0,27,27,,21,1125,1.0,,8.875,0,0,True
+hard-019,Muse Ember 1.1 low,0.0012979,0,27,27,True,21,829,1.0,,6.469,0,0,True
+hard-019,Muse Ember 1.1 medium,0.0015829000000000001,0,27,27,True,21,1418,1.0,,7.985,0,0,True
+hard-019,Muse Spark 1.3 Contributor,0.00097396002,0,27,27,,21,2162,1.0,,15.782,0,0,True
+hard-019,Qwen3.7 Flash,0.0010706355,2,24,27,,21,6043,1.0,,43.437,0,0,True
+hard-019,Qwen3.7 Plus,0.00555985188,0,26,27,,21,4086,1.0,,92.781,0,0,True
+hard-019,Qwen3.8 Flash,0.0,0,0,27,,21,,0.0,,5.061999999999999,0,0,False
+hard-019,Qwen3.8 Max,0.08993952,0,27,27,,21,6273,1.0,,312.937,0,0,True
+hard-019,Sonnet 5.5 low,0.01889712,0,27,27,,21,0,1.0,,6.937,0,0,True
+hard-020,6-Luna low,0.00110526075,2,26,27,,21,637,1.0,,10.657,0,0,True
+hard-020,6-Luna medium,0.00183934575,0,27,27,,21,2070,1.0,,20.266,0,0,True
+hard-020,DeepSeek V4.1 Flash 1017,0.0226017396,0,0,27,,21,16384,0.0,,98.59400000000001,0,0,False
+hard-020,GLM 5.3 Flash,0.00253662255,0,27,27,,21,5284,1.0,,21.234,0,0,True
+hard-020,Gemini 3.7 Flash,0.013425885,1,26,27,,21,2011,1.0,,15.891,0,0,True
+hard-020,Gemini 3.8 Flash,0.091189395,0,27,27,,21,14538,1.0,,275.079,0,0,True
+hard-020,Haiku 5.5 low,0.001109196,3,26,27,,21,0,1.0,,5.109,0,0,True
+hard-020,Haiku 5.5 medium,0.001746756,0,27,27,,21,1402,1.0,,10.25,0,0,True
+hard-020,Muse Ember 1.1 low,0.0014174,0,27,27,True,21,1052,1.0,,6.734,0,0,True
+hard-020,Muse Ember 1.1 medium,0.0016974000000000002,0,27,27,True,21,1661,1.0,,8.703,0,0,True
+hard-020,Muse Spark 1.3 Contributor,0.00102167802,0,27,27,,21,2361,1.0,,16.781,0,0,True
+hard-020,Qwen3.7 Flash,0.0008024247,2,26,27,,21,3906,1.0,,31.016,0,0,True
+hard-020,Qwen3.7 Plus,0.014292010656,2,26,27,,21,5604,1.0,,243.90699999999998,0,0,True
+hard-020,Qwen3.8 Flash,0.002225619,0,26,27,,21,2453,1.0,,85.828,0,0,True
+hard-020,Qwen3.8 Max,0.09908514,0,27,27,,21,5519,1.0,,338.26599999999996,0,0,True
+hard-020,Sonnet 5.5 low,0.01881792,0,27,27,,21,0,1.0,,6.641,0,0,True
+hard-021,6-Luna low,0.00083697075,0,0,0,,53,160,1.0,1,7.125,0,,True
+hard-021,6-Luna medium,0.00101319075,0,0,0,,53,516,1.0,1,7.797,0,,True
+hard-021,DeepSeek V4.1 Flash 1017,0.00058464252,0,0,0,,53,1258,1.0,1,10.937,0,,True
+hard-021,GLM 5.3 Flash,0.0007357878,0,0,0,,53,579,1.0,1,5.89,0,,True
+hard-021,Gemini 3.7 Flash,0.0042374475,0,0,0,,53,509,1.0,1,6.328,0,,True
+hard-021,Gemini 3.8 Flash,0.006877035,0,0,0,,53,1220,1.0,1,9.454,0,,True
+hard-021,Haiku 5.5 low,0.000583011,0,0,0,,53,0,1.0,1,2.484,0,,True
+hard-021,Haiku 5.5 medium,0.000588456,0,0,0,,53,0,1.0,1,2.625,0,,True
+hard-021,Muse Ember 1.1 low,0.0013674000000000002,0,0,0,True,53,582,1.0,1,6.735,0,,True
+hard-021,Muse Ember 1.1 medium,0.0017519,0,0,0,True,53,1356,1.0,1,13.766,0,,True
+hard-021,Muse Spark 1.3 Contributor,0.00066646602,0,0,0,,53,1405,1.0,1,12.375,0,,True
+hard-021,Qwen3.7 Flash,0.0003851793,0,0,0,,53,1313,1.0,1,16.062,0,,True
+hard-021,Qwen3.7 Plus,0.003481894944,0,0,0,,53,2947,1.0,1,54.438,0,,True
+hard-021,Qwen3.8 Flash,0.001067814,0,0,0,,53,246,1.0,1,29.109,0,,True
+hard-021,Qwen3.8 Max,0.010989,0,0,0,,53,561,1.0,0,24.328,0,,True
+hard-021,Sonnet 5.5 low,0.01132362,0,0,0,,53,0,1.0,1,3.375,0,,True
+hard-022,6-Luna low,0.00083053575,0,0,0,,53,147,1.0,1,5.469,0,,True
+hard-022,6-Luna medium,0.00099685575,0,0,0,,53,483,1.0,1,8.046,0,,True
+hard-022,DeepSeek V4.1 Flash 1017,0.0016188876,0,0,0,,53,2000,1.0,1,11.641,0,,True
+hard-022,GLM 5.3 Flash,0.0009872676,0,0,0,,53,698,1.0,1,4.234,0,,True
+hard-022,Gemini 3.7 Flash,0.005941485,0,0,0,,53,899,1.0,1,7.579,0,,True
+hard-022,Gemini 3.8 Flash,0.00770121,0,0,0,,53,1439,1.0,1,11.156,0,,True
+hard-022,Haiku 5.5 low,0.000571626,0,0,0,,53,0,1.0,1,3.031,0,,True
+hard-022,Haiku 5.5 medium,0.000571626,0,0,0,,53,0,1.0,1,2.344,0,,True
+hard-022,Muse Ember 1.1 low,0.0013964000000000001,0,0,0,True,53,643,1.0,1,6.719,0,,True
+hard-022,Muse Ember 1.1 medium,0.0016609,0,0,0,True,53,1172,1.0,1,7.578,0,,True
+hard-022,Muse Spark 1.3 Contributor,0.00076447602,0,0,0,,53,1883,1.0,1,12.609,0,,True
+hard-022,Qwen3.7 Flash,0.0004209579,0,0,0,,53,2248,1.0,1,19.407,0,,True
+hard-022,Qwen3.7 Plus,0.00248172012,0,0,0,,53,1798,1.0,1,36.187,0,,True
+hard-022,Qwen3.8 Flash,0.001179684,0,0,0,,53,523,1.0,0,44.718,0,,True
+hard-022,Qwen3.8 Max,0.0114048,0,0,0,,53,610,1.0,0,25.813,0,,True
+hard-022,Sonnet 5.5 low,0.01132362,0,0,0,,53,0,1.0,1,3.234,0,,True
+hard-023,6-Luna low,0.00081618075,0,0,0,,53,114,1.0,1,6.234,0,,True
+hard-023,6-Luna medium,0.00100923075,0,0,0,,53,504,1.0,1,8.031,0,,True
+hard-023,DeepSeek V4.1 Flash 1017,0.0015135516,0,0,0,,53,2799,1.0,1,20.468,0,,True
+hard-023,GLM 5.3 Flash,0.0009921681,0,0,0,,53,848,1.0,1,10.703,0,,True
+hard-023,Gemini 3.7 Flash,0.0058560975,0,0,0,,53,938,1.0,1,6.875,0,,True
+hard-023,Gemini 3.8 Flash,0.006817635,0,0,0,,53,1197,1.0,1,11.657,0,,True
+hard-023,Haiku 5.5 low,0.000584991,0,0,0,,53,0,1.0,1,2.5,0,,True
+hard-023,Haiku 5.5 medium,0.000592416,0,0,0,,53,0,1.0,1,2.641,0,,True
+hard-023,Muse Ember 1.1 low,0.0013269,0,0,0,True,53,497,1.0,1,5.484,0,,True
+hard-023,Muse Ember 1.1 medium,0.0017019000000000001,0,0,0,True,53,1250,1.0,1,7.671,0,,True
+hard-023,Muse Spark 1.3 Contributor,0.00075279402,0,0,0,,53,1284,1.0,1,12.468,0,,True
+hard-023,Qwen3.7 Flash,0.0005168394,0,0,0,,53,3002,1.0,1,24.328,0,,True
+hard-023,Qwen3.7 Plus,0.003208089456,0,0,0,,53,2599,1.0,0,49.359,0,,True
+hard-023,Qwen3.8 Flash,0.000896049,0,0,0,,53,606,1.0,0,20.203,0,,True
+hard-023,Qwen3.8 Max,0.01116126,0,0,0,,53,564,1.0,0,23.562,0,,True
+hard-023,Sonnet 5.5 low,0.01134342,0,0,0,,53,0,1.0,1,3.282,0,,True
+hard-024,6-Luna low,0.00080479575,0,0,0,,53,87,1.0,1,5.172,0,,True
+hard-024,6-Luna medium,0.00099487575,0,0,0,,53,471,1.0,1,7.359,0,,True
+hard-024,DeepSeek V4.1 Flash 1017,0.0006074046,0,0,0,,53,1306,1.0,1,5.344,0,,True
+hard-024,GLM 5.3 Flash,0.0008877825,0,0,0,,53,347,1.0,1,3.219,0,,True
+hard-024,Gemini 3.7 Flash,0.00639441,0,0,0,,53,1018,1.0,1,7.266,0,,True
+hard-024,Gemini 3.8 Flash,0.0067990725,0,0,0,,53,1193,1.0,1,9.719,0,,True
+hard-024,Haiku 5.5 low,0.000573606,0,0,0,,53,0,1.0,1,2.36,0,,True
+hard-024,Haiku 5.5 medium,0.000573111,0,0,0,,53,0,1.0,1,2.39,0,,True
+hard-024,Muse Ember 1.1 low,0.0010119,0,0,0,True,53,504,1.0,0,4.438,0,,True
+hard-024,Muse Ember 1.1 medium,0.0017164,0,0,0,True,53,1277,1.0,1,8.0,0,,True
+hard-024,Muse Spark 1.3 Contributor,0.00069418602,0,0,0,,53,1546,1.0,1,11.656,0,,True
+hard-024,Qwen3.7 Flash,0.0007898121,0,0,0,,53,5109,1.0,1,37.907,0,,True
+hard-024,Qwen3.7 Plus,0.002911612176,0,0,0,,53,2259,1.0,0,44.078,0,,True
+hard-024,Qwen3.8 Flash,0.000747549,0,0,0,,53,291,1.0,1,11.266,0,,True
+hard-024,Qwen3.8 Max,0.01108998,0,0,0,,53,553,1.0,0,22.672,0,,True
+hard-024,Sonnet 5.5 low,0.01136322,0,0,0,,53,0,1.0,1,3.406,0,,True
