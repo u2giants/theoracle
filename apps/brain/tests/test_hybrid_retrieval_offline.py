@@ -151,37 +151,55 @@ def test_exact_code_operational_record_leads() -> None:
 def test_targeted_sales_order_record_outranks_primary_emails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    emails = [
-        {"id": f"email-{index}", "source_id": f"email-{index}", "origin": "email"}
-        for index in range(10)
-    ]
-    erp = {
-        "id": "erp",
-        "source_id": "erp",
-        "title": "Order history",
-        "origin": "order_history",
-        "rag_only": True,
-    }
+    emails = [f"email-{index}" for index in range(10)]
     rule = {
         "scope_kind": "concept",
         "scope_key": "sales order",
         "authoritative_origin": "order_history",
         "weight_multiplier": 8.0,
     }
-    conn = Mock()
-    conn.execute.return_value.fetchall.return_value = []
+
+    def row(chunk_id: str, origin: str, tier: str) -> tuple:
+        return (
+            chunk_id, chunk_id, chunk_id, None, "shipped", False,
+            None, None, None, tier, origin, "text", 0,
+        )
+
+    order = row("erp", "order_history", "rag_only")
+    competitors = [row(f"chat-{i}", "teams_chat", "rag_only") for i in range(10)]
+    process = [row(email, "email", "full") for email in emails]
+
+    def execute(sql: str, params: list | None = None) -> Mock:
+        if "c.embedding <=>" in sql:
+            assert "ORDER BY c.embedding <=> %s::vector LIMIT %s" in sql
+            assert sql.count("%s") == len(params)
+            # The order is already present in the primary vector arm.
+            rows = [(*order, 0.0)] if "s.ingest_tier = 'rag_only'" not in sql else []
+            if "lower(btrim(s.origin)) = %s" in sql:
+                assert "order_history" in params
+                rows = [(*order, 0.0)]
+            elif "s.ingest_tier = 'rag_only'" in sql:
+                rows = [(*hit, 0.0) for hit in competitors[:params[-1]]]
+        elif "ts_rank_cd" in sql:
+            assert sql.count("%s") == len(params)
+            if "lower(btrim(s.origin)) = %s" in sql:
+                assert "order_history" in params
+                candidates = [order]
+            elif "s.ingest_tier = 'rag_only'" in sql:
+                candidates = [*competitors, order]
+                assert params[-1] == lexical.LEXICAL_TOP_N
+            else:
+                candidates = process
+            rows = [(1.0, *hit) for hit in candidates[:params[-1]]]
+        else:
+            rows = []
+        return Mock(**{"fetchall.return_value": rows})
+
+    conn = SimpleNamespace(execute=execute)
     monkeypatch.setattr(
         answer,
         "get_pool",
         lambda: SimpleNamespace(connection=lambda: nullcontext(conn)),
-    )
-    monkeypatch.setattr(
-        answer,
-        "_lexical_arms",
-        lambda *_, **kwargs: (
-            [erp] if kwargs.get("extra_where") else emails,
-            ["lexical_simple"],
-        ),
     )
     monkeypatch.setattr(answer, "_named_document_hits", lambda *_: [])
     monkeypatch.setattr(answer, "_matching_rules", lambda *_: [rule])
@@ -198,7 +216,9 @@ def test_targeted_sales_order_record_outranks_primary_emails(
     assert hits[0]["id"] == "erp"
     assert hits[0]["rule_backed"]
     assert hits[0]["operational"]
-    assert [hit["id"] for hit in hits[1:]] == [email["id"] for email in emails]
+    assert hits[0]["arms"] == ["vector", "lexical"]
+    assert [hit["id"] for hit in hits[1:] if not hit["rag_only"]] == emails
+    assert {"chat-5", "chat-9"} <= {hit["id"] for hit in hits}
     assert "rag_only_lookup" in strategies
 
     monkeypatch.setattr(answer, "_tokens", lambda text: len(text.split()))

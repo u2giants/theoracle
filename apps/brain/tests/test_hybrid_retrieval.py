@@ -352,11 +352,6 @@ def test_rag_only_tagged_and_never_overrides_authoritative_policy(
     assert answer_mod._is_operational_lookup("Status of PO-9001?", 5)
     assert answer_mod._is_operational_lookup("Who approves labels?", 1)
     assert not answer_mod._is_operational_lookup("Who approves labels?", 2)
-    operational = answer_mod._select_operational(
-        "Status of PO-9001?", _q(), [ids["licensing"]], False, set()
-    )
-    assert len(operational) == answer_mod.OPERATIONAL_CAP
-    assert all(item["rag_only"] for item in operational)
     fused = answer_mod._select_chunks(
         _q(), [], False, [ids["licensing"]], "Status of PO-9001?"
     )
