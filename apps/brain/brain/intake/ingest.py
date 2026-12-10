@@ -473,7 +473,7 @@ def maybe_queue_intake(settings: Settings | None = None) -> bool:
             "INSERT INTO cmap.job (kind, payload) "
             "SELECT 'intake_ingest', jsonb_build_object('hourly_sweep', true) "
             "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'intake_ingest' "
-            "AND state IN ('queued', 'running')) RETURNING id"
+            "AND state IN ('queued', 'running') AND payload = '{}'::jsonb) RETURNING id"
         ).fetchone()
         conn.commit()
     return row is not None

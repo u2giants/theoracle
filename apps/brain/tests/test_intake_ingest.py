@@ -387,6 +387,29 @@ def test_hourly_sweep_reuses_pending_unscoped_collection(db: Any) -> None:
     db.commit()
 
 
+def test_pending_scoped_job_does_not_suppress_hourly_sweep(db: Any) -> None:
+    settings = get_settings().model_copy(
+        update={"brain_intake_enabled": True, "brain_intake_max_usd": 5.0}
+    )
+    scoped_payload = {"origin": "teams_chat", "thread_prefix": "thread-123"}
+    scoped_id = db.execute(
+        "INSERT INTO cmap.job (kind, payload) VALUES ('intake_ingest', %s::jsonb) RETURNING id",
+        (json.dumps(scoped_payload),),
+    ).fetchone()[0]
+    db.commit()
+
+    assert ingest.maybe_queue_intake(settings) is True
+    assert ingest.maybe_queue_intake(settings) is False
+    assert db.execute(
+        "SELECT state, payload FROM cmap.job WHERE id = %s", (scoped_id,)
+    ).fetchone() == ("queued", scoped_payload)
+    assert db.execute(
+        "SELECT payload FROM cmap.job WHERE kind = 'intake_ingest' AND state = 'queued' "
+        "AND id <> %s",
+        (scoped_id,),
+    ).fetchall() == [({"hourly_sweep": True},)]
+
+
 def test_recent_collector_completion_does_not_suppress_hourly_sweep(db: Any) -> None:
     settings = get_settings().model_copy(
         update={"brain_intake_enabled": True, "brain_intake_max_usd": 5.0}
