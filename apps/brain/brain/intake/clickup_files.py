@@ -40,6 +40,7 @@ from brain.intake.clickup_inventory import (
 )
 from brain.intake.retract import quarantine_or_revoke_source
 from brain.intake.sizing import CLICKUP, task_comments
+from brain.read.attachment_relevance import reconsider_design_skip
 from brain.read.detect import DetectError, detect_kind
 from brain.read.pdfium_lock import pdfium_lock
 from brain.visibility import (
@@ -1002,7 +1003,10 @@ def ingest_attachment_candidate(
         status_reason=qreason,
         source_id=source_id,
     )
-    if enqueue_reads and outcome in ("created", "versioned") and vis != "quarantined":
-        insert_job(conn, "read_source", {"source_id": source_id}, lane=MAIN_LANE)
+    if enqueue_reads and vis != "quarantined":
+        if outcome in ("created", "versioned"):
+            insert_job(conn, "read_source", {"source_id": source_id}, lane=MAIN_LANE)
+        else:
+            reconsider_design_skip(conn, source_id)
 
     return {"status": outcome, "source_id": source_id, "sha256": sha}

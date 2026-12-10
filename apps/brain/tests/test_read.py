@@ -721,8 +721,13 @@ def test_clickup_attachment_reads_limit_download_concurrency(
     ("filename", "parents", "skip"),
     [
         ("Tech-Pack.pdf", ["Product design"], True),
-        ("Retail mockup.png", ["Seasonal assortment"], True),
+        ("Retail mockup.png", ["Seasonal assortment"], False),
+        ("Retail mockup.png", ["Product design"], True),
         ("Packaging label.pdf", ["Retail artwork"], True),
+        ("Packaging specification.xlsx", ["Retail launch"], False),
+        ("Packaging.xlsx", ["Retail artwork"], False),
+        ("Logo.ai", ["审批"], False),
+        ("Logo.ai", ["Artwork 审批"], False),
         ("Workflow mockup.ai", ["Retail artwork"], False),
         ("Tech pack review.pdf", ["Product design"], False),
         ("Artwork.pdf", ["Artwork creation", "Approval handoff"], False),
@@ -767,6 +772,77 @@ def test_clickup_design_filter_skips_before_storage_download(db, storage, monkey
         "SELECT read_state, read_error FROM cmap.source WHERE id = %s", (source_id,)
     ).fetchone() == ("skipped", "dropped:clickup_design_asset")
     assert db.execute("SELECT count(*) FROM cmap.chunk").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("context_change", ["new_parent", "renamed_task"])
+def test_clickup_attachment_reads_after_context_changes(
+    db, storage, monkeypatch, context_change
+) -> None:
+    from brain.intake import clickup, clickup_files
+
+    fake_embeddings(monkeypatch)
+    pdf_bytes = (FIXTURES_DIR / "licensing-approval-procedure.pdf").read_bytes()
+
+    def ingest(task_id: str) -> str:
+        candidate = clickup_files.AttachmentCandidate(
+            workspace_id="W1",
+            provider_id=f"attachment-{task_id}",
+            surface="task_attachment",
+            parent_type="task",
+            parent_id=task_id,
+            task_id=task_id,
+            filename="Artwork.pdf",
+            url="https://cdn.p.clickup-attachments.com/artwork.pdf",
+            visibility_scope="workspace",
+        )
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, content=pdf_bytes))
+        with httpx.Client(transport=transport) as client:
+            result = clickup_files.ingest_attachment_candidate(
+                db, client, candidate, resolver=lambda _host, _port: ["93.184.216.34"]
+            )
+        return result["source_id"]
+
+    def read_next_job(source_id: str) -> None:
+        jobs = db.execute(
+            "SELECT id, payload FROM cmap.job WHERE kind = 'read_source' AND state = 'queued'"
+        ).fetchall()
+        assert len(jobs) == 1
+        job_id, payload = jobs[0]
+        assert payload["source_id"] == source_id
+        db.execute("UPDATE cmap.job SET state = 'running' WHERE id = %s", (job_id,))
+        db.commit()
+        handle_read_source({"id": job_id, "payload": payload})
+        db.execute("UPDATE cmap.job SET state = 'done' WHERE id = %s", (job_id,))
+        db.commit()
+
+    clickup.store_task(db, {"id": "design", "name": "Artwork creation"}, [])
+    source_id = ingest("design")
+    read_next_job(source_id)
+    assert db.execute(
+        "SELECT read_state, read_error FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone() == ("skipped", "dropped:clickup_design_asset")
+
+    assert ingest("design") == source_id
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'read_source' AND state = 'queued'"
+    ).fetchone()[0] == 0
+
+    task_id = "approval" if context_change == "new_parent" else "design"
+    task = {"id": task_id, "name": "Approval handoff"}
+    clickup.store_task(db, task, [])
+    if context_change == "new_parent":
+        assert ingest(task_id) == source_id
+        assert ingest(task_id) == source_id
+    else:
+        clickup.store_task(db, task, [])
+
+    assert db.execute(
+        "SELECT read_state, read_error FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone() == ("queued", None)
+    read_next_job(source_id)
+    assert db.execute(
+        "SELECT count(*) FROM cmap.chunk WHERE source_id = %s", (source_id,)
+    ).fetchone()[0] > 0
 
 
 def test_source_with_no_content_is_failed_not_read(

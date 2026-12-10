@@ -199,6 +199,9 @@ def handle_read_source(job: dict[str, Any]) -> None:
         conn.commit()
     if origin == "clickup" and provider_item_type == "attachment":
         with pool.connection() as conn:
+            conn.execute(
+                "SELECT id FROM cmap.source WHERE id = %s FOR NO KEY UPDATE", (source_id,)
+            )
             parents = conn.execute(TASK_CONTEXT_SQL, (source_id,)).fetchall()
             if is_routine_design_attachment(row[2] or "", (p[0] for p in parents)):
                 skipped = conn.execute(
