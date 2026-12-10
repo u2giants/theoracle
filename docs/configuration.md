@@ -205,7 +205,7 @@ Read by `apps/brain/brain/config.py`, passed through `apps/brain/deploy/compose.
 | `BRAIN_PROCESS_MINING_ENABLED` | `false` | #768 Step 9.1. Builds the "how work really flows" view for each slice that has at least 30 complete cases. At most once per slice per 30 minutes, only when new records arrived. |
 
 Admin actions added by Phase A (brain API, reached through the web proxy and the sources page):
-`POST /sources/reread-all`, `POST /sources/{id}/reread`, `POST /jobs/retry-failed`.
+`POST /sources/reread-all`, `POST /sources/{id}/reread`, `POST /jobs/retry-failed`, `POST /jobs/retry-partial-extractions`.
 A source's `read_state` is one of `queued`, `reading`, `extracting`, `read`, `partial`, `failed`
 (`apps/brain/brain/read/state.py`). The hourly `ensure_chain` job (`apps/brain/brain/chain.py`)
 re-queues pipeline work left behind.
