@@ -13,8 +13,9 @@ Action contracts:
 * merge — ``merge`` pair correction(s): the source entity's canonical key and
   each of its alias keys pair with the destination's key, so every name of the
   source steers to the destination on every resolution re-run. Immediately the
-  mentions move to the destination, the alias rows follow and the source row
-  goes away.
+  mentions move to the destination, the alias rows and every other reference
+  (functions, role rows, decisions, flow steps, process events) follow, and
+  the source row goes away.
 * split — chosen mentions move to the destination (existing entity or a new
   one), and a ``split`` pair correction separates the two sides' names so
   resolution never rejoins them. Names only the moved mentions used follow the
@@ -247,6 +248,53 @@ def _str_list(value: Any) -> list[str]:
     return [str(item) for item in value]
 
 
+# Columns whose foreign key to cmap.entity would cascade-delete or null the
+# row when the merged-away entity is deleted; none sits in a unique key.
+_ENTITY_REF_COLUMNS = (
+    ("decision_record", "decider_person_entity_id"),
+    ("decision_record", "decider_role_entity_id"),
+    ("decision_record", "subject_entity_id"),
+    ("flow_step", "performer_entity_id"),
+    ("flow_step", "performer_role_entity_id"),
+    ("flow_step", "system_entity_id"),
+    ("flow_step", "step_entity_id"),
+    ("process_event", "actor_person_entity_id"),
+    ("process_event", "actor_role_entity_id"),
+    ("process_event_object", "entity_id"),
+    ("process_flow", "process_entity_id"),
+    ("person_role_map", "role_entity_id"),
+    ("person_role_map", "previous_role_entity_id"),
+)
+
+
+def _repoint_references(conn: Any, key: str, into: str) -> None:
+    """Move every row that points at ``key`` onto ``into`` before ``key`` is
+    deleted, so the merge loses no functions, roles, decisions or flow steps."""
+    conn.execute(
+        "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
+        "SELECT %s, function_id, weight, origin FROM cmap.entity_function WHERE entity_id = %s ON CONFLICT DO NOTHING",
+        (into, key),
+    )
+    # The destination keeps its own role row; take the source's only if it has none.
+    conn.execute(
+        "UPDATE cmap.person_role_map SET person_entity_id = %s "
+        "WHERE person_entity_id = %s AND NOT EXISTS ("
+        "  SELECT 1 FROM cmap.person_role_map WHERE person_entity_id = %s)",
+        (into, key, into),
+    )
+    for table, column in _ENTITY_REF_COLUMNS:
+        conn.execute(
+            f"UPDATE cmap.{table} SET {column} = %s WHERE {column} = %s",  # noqa: S608
+            (into, key),
+        )
+    conn.execute(
+        "UPDATE cmap.flow_step SET observed_person_entity_ids = ARRAY("
+        "  SELECT DISTINCT unnest(array_replace(observed_person_entity_ids, "
+        "  %s::uuid, %s::uuid))) WHERE %s::uuid = ANY(observed_person_entity_ids)",
+        (key, into, key),
+    )
+
+
 # ------------------------------------------------------------------ actions
 
 
@@ -306,6 +354,7 @@ def merge_entity(
             "UPDATE cmap.entity_alias SET entity_id = %s WHERE entity_id = %s",
             (into, key),
         )
+        _repoint_references(conn, key, into)
         conn.execute(
             "DELETE FROM cmap.translation WHERE kind = 'entity' AND ref_id = %s", (key,)
         )

@@ -884,6 +884,69 @@ def test_blocking_pair_cannot_share_wave_candidate(
     assert _entity_of(db, second) != candidate
 
 
+def test_admin_merge_moves_references(
+    db: Any, client: Any, admin_headers: dict[str, str]
+) -> None:
+    """A merge moves functions, role rows and flow references onto the
+    destination instead of letting the entity delete cascade or null them."""
+    src = _admin_entity(db, "Person", "J. Smith")
+    dest = _admin_entity(db, "Person", "Jessica Smith")
+    role = _admin_entity(db, "Role", "Buyer")
+    proc = _admin_entity(db, "Process", "Licensing approval")
+    f1, f2 = (
+        str(
+            db.execute(
+                "INSERT INTO cmap.function (key, name) VALUES (%s, %s) RETURNING id",
+                (k, k),
+            ).fetchone()[0]
+        )
+        for k in ("merge_f1", "merge_f2")
+    )
+    db.execute(
+        "INSERT INTO cmap.entity_function (entity_id, function_id, weight) "
+        "VALUES (%s, %s, 1), (%s, %s, 1), (%s, %s, 1)",
+        (src, f1, src, f2, dest, f1),
+    )
+    db.execute(
+        "INSERT INTO cmap.person_role_map (person_entity_id, role_entity_id, origin) "
+        "VALUES (%s, %s, 'admin')",
+        (src, role),
+    )
+    flow = db.execute(
+        "INSERT INTO cmap.process_flow (process_entity_id, title) "
+        "VALUES (%s, 'Approval') RETURNING id",
+        (proc,),
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.flow_step (flow_id, ordinal, performer_entity_id, "
+        "observed_person_entity_ids) VALUES (%s, 1, %s, ARRAY[%s, %s]::uuid[])",
+        (flow, src, src, dest),
+    )
+    db.commit()
+
+    body = client.post(
+        f"/entities/{src}/merge", headers=admin_headers, json={"into": dest}
+    )
+    assert body.status_code == 200, body.text
+
+    functions = db.execute(
+        "SELECT function_id::text FROM cmap.entity_function WHERE entity_id = %s",
+        (dest,),
+    ).fetchall()
+    assert sorted(r[0] for r in functions) == sorted([f1, f2])
+    assert db.execute(
+        "SELECT role_entity_id::text FROM cmap.person_role_map "
+        "WHERE person_entity_id = %s",
+        (dest,),
+    ).fetchone() == (role,)
+    step = db.execute(
+        "SELECT performer_entity_id::text, observed_person_entity_ids::text[] "
+        "FROM cmap.flow_step WHERE flow_id = %s",
+        (flow,),
+    ).fetchone()
+    assert step == (dest, [dest])
+
+
 def test_never_merge_respected(
     monkeypatch: pytest.MonkeyPatch,
     db: Any,
