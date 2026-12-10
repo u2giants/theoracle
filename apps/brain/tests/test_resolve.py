@@ -21,7 +21,7 @@ from conftest import fake_embeddings, fake_scaledown
 from test_flat import TRANSCRIPT_FIXTURE, _seed_fixture, _seed_text
 
 from brain.config import get_settings
-from brain.corrections import entity_key
+from brain.corrections import entity_key, record_correction
 from brain.embed import vector_literal
 from brain.extract.flat import handle_classify_extract
 from brain.extract.normalize import normalize_name
@@ -822,6 +822,66 @@ def test_admin_merge_survives_rerun(
     again_b = _mention(db, reread, "Person", "J. Smith", _unit("jsmith"))
     run_resolve()
     assert _entity_of(db, again_a) == _entity_of(db, again_b)
+
+
+def test_cross_type_merge_correction_on_full_reread(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+) -> None:
+    fake_embeddings(monkeypatch)
+    _fake(monkeypatch)
+    # A full re-read starts with the correction and no entity rows.
+    record_correction(
+        db,
+        target_kind="entity",
+        target_key=entity_key("Bravo Gadget", "Product"),
+        action="merge",
+        payload={"pair": entity_key("Alpha Spec", "Artifact")},
+    )
+    source = _seed_text(db, "Alpha Spec and Bravo Gadget.", "cross-type-reread")
+    artifact = _mention(db, source, "Artifact", "Alpha Spec", None)
+    product = _mention(db, source, "Product", "Bravo Gadget", None)
+
+    stats = run_resolve()
+
+    assert stats["new"] == 1
+    assert _entity_of(db, artifact) == _entity_of(db, product)
+
+
+@pytest.mark.parametrize("action", ["reject", "split"])
+def test_blocking_pair_cannot_share_wave_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+    db: Any,
+    frontier_env,
+    name_vectors: dict[str, list[float]],
+    action: str,
+) -> None:
+    fake_embeddings(monkeypatch)
+    first_name, second_name, candidate_name = "Alpha Widget", "Beta Kit", "Lineup"
+    _fake(monkeypatch, same={first_name: candidate_name, second_name: candidate_name})
+    shared_context = _unit("shared-context")
+    candidate = _admin_entity(db, "Product", candidate_name, shared_context)
+    for i in range(resolve_mod.SHORTLIST_K * 2 - 1):
+        _admin_entity(db, "Product", f"Background {i}")
+    candidate_vector = _unit("candidate-name")
+    name_vectors[candidate_name] = candidate_vector
+    name_vectors[first_name] = _at_cosine(candidate_vector, 0.75, "first-name")
+    name_vectors[second_name] = _at_cosine(candidate_vector, 0.75, "second-name")
+    record_correction(
+        db,
+        target_kind="entity",
+        target_key=entity_key(first_name, "Product"),
+        action=action,
+        payload={"pair": entity_key(second_name, "Product")},
+    )
+    source = _seed_text(db, "Alpha Widget and Beta Kit.", f"wave-{action}")
+    first = _mention(db, source, "Product", first_name, shared_context)
+    second = _mention(db, source, "Product", second_name, shared_context)
+
+    stats = run_resolve()
+
+    assert stats["new"] == 1
+    assert _entity_of(db, first) == candidate
+    assert _entity_of(db, second) != candidate
 
 
 def test_never_merge_respected(
