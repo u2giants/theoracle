@@ -187,9 +187,14 @@ def test_blank_pdf_page_uses_vision(monkeypatch) -> None:
     assert "Approved by J. Smith 2026-03-14" in chunks[1].text
 
 
-def test_pdf_control_codes_use_vision_without_corrupted_text(monkeypatch) -> None:
-    # A malformed character map can exceed the ordinary native-text threshold.
-    scrambled_text = "\x05\x94\x08 " * 80 + "˜·"
+@pytest.mark.parametrize(
+    "scrambled_text",
+    ["\x05\x94\x08 " * 80 + "˜·", "1" + "\x05\x94\x08 " * 200 + "˜·"],
+    ids=["symbols-only", "page-number-with-padding"],
+)
+def test_pdf_control_codes_use_vision_without_corrupted_text(
+    monkeypatch, scrambled_text: str
+) -> None:
     monkeypatch.setattr(PdfTextPage, "get_text_range", lambda self: scrambled_text)
     calls = fake_vision(monkeypatch, "vision_flowchart.json")
 
