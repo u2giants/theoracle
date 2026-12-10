@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import base64
 import io
+import logging
 import json
 import re
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
+import httpx
 from PIL import Image
 
 from brain.config import Settings, get_settings
@@ -25,6 +27,7 @@ PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "read_visual.md"
 
 
 MAX_NOTE_CHARS = 500
+logger = logging.getLogger(__name__)
 
 _UNREADABLE: ContextVar[list[dict[str, Any]] | None] = ContextVar(
     "read_unreadable_regions", default=None
@@ -94,12 +97,12 @@ def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
     model = stage_model(settings, "vision")
     if model is None:
         raise VisionError("BRAIN_VISION_MODEL is not set")
+    return _send_vision({"model": model, "messages": messages, "temperature": 0}, settings)
+
+
+def _send_vision(payload: dict[str, Any], settings: Settings) -> dict[str, Any]:
     return post_chat_with_rescue(
-        {
-            "model": model,
-            "messages": messages,
-            "temperature": 0,
-        },
+        payload,
         settings=settings,
         timeout=120.0,
         error_cls=VisionError,
@@ -177,7 +180,41 @@ def visual_read(
             ],
         }
     ]
-    body = _post_chat(messages, cfg)
+    visual = _decode_visual(_post_chat(messages, cfg), usage)
+    model = (cfg.brain_workflow_vision_model or "").strip()
+    diagram = visual.get("diagram")
+    if model and isinstance(diagram, dict) and str(diagram.get("kind")).casefold() == "flowchart":
+        try:
+            workflow = _decode_visual(
+                _send_vision(
+                    {
+                        "model": model,
+                        "messages": messages,
+                        "max_tokens": 16384,
+                        "reasoning": {"effort": "medium", "exclude": True},
+                        "provider": {"require_parameters": True},
+                    },
+                    cfg,
+                ),
+                usage,
+            )
+            updated = workflow.get("diagram")
+            if not isinstance(updated, dict) or updated.get("kind") != "flowchart" or not updated.get("edges"):
+                raise VisionError("workflow reader did not return flowchart arrows")
+            visual["diagram"] = updated
+            visual["unreadable_regions"] = (
+                unreadable_notes(visual.get("unreadable_regions"))
+                + unreadable_notes(workflow.get("unreadable_regions"))
+            )
+        except (VisionError, httpx.HTTPError) as exc:
+            logger.warning("workflow diagram read failed (%s); keeping first pass", type(exc).__name__)
+            note_unreadable(locator, "The workflow-specific read failed. The general read was retained.")
+    for note in unreadable_notes(visual.get("unreadable_regions")):
+        note_unreadable(locator, note)
+    return visual
+
+
+def _decode_visual(body: dict[str, Any], usage: dict[str, int] | None) -> dict[str, Any]:
     try:
         content = body["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError) as exc:
@@ -190,10 +227,7 @@ def visual_read(
         tokens = reported.get("total_tokens")
         if isinstance(tokens, int):
             usage["vision_tokens"] = usage.get("vision_tokens", 0) + tokens
-    visual = parse_visual_json(content)
-    for note in unreadable_notes(visual.get("unreadable_regions")):
-        note_unreadable(locator, note)
-    return visual
+    return parse_visual_json(content)
 
 
 def render_diagram(diagram: dict[str, Any]) -> str:

@@ -215,6 +215,8 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
       ``google/*``, ``meta-llama/*``) route to ``STRAITLY_BASE_URL`` with
       ``straitly_api_key(settings)``.
     """
+    if model and model.startswith("openrouter/"):
+        return OPENROUTER_BASE_URL, settings.openrouter_api_key
     if model and model.startswith(_META_PROVIDER_PREFIXES):
         return META_BASE_URL, settings.brain_meta_api_key
     if model and model.startswith(_OPENAI_PROVIDER_PREFIXES):
@@ -269,6 +271,8 @@ def has_provider_key(model: str | None, settings: Settings) -> bool:
 
 def strip_provider_prefix(model: str, base_url: str | None = None) -> str:
     """Strip POP Admin or legacy direct prefixes before calling a provider API."""
+    if base_url == OPENROUTER_BASE_URL and model.startswith("openrouter/"):
+        return model.removeprefix("openrouter/")
     for prefix in _META_PROVIDER_PREFIXES:
         if model.startswith(prefix):
             return model[len(prefix) :]
