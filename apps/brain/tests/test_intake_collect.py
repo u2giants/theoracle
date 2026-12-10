@@ -617,6 +617,29 @@ def test_backoff_survives_very_long_outage(
     assert st["failures"] == 5001 and st["backoff_until"] is not None
 
 
+def test_delta_cadence_runs_start_to_start(db: Any) -> None:
+    # #768 2026-12-09: timing from the last finish stretched 30 min to ~34,
+    # below the 40-a-day bar. A long run must not push the next one back.
+    _roster(db, EMP_A, ["email"])
+    db.execute("TRUNCATE cmap.job")
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, state, created_at, finished_at) "
+        "VALUES ('intake_collect', '{\"mode\": \"delta\"}'::jsonb, 'done', "
+        "now() - interval '31 minutes', now() - interval '2 minutes')"
+    )
+    db.commit()
+    assert collect.maybe_queue_intake_collect(_settings())
+    db.execute("UPDATE cmap.job SET state = 'done' WHERE state = 'queued'")
+    db.commit()
+    # One created 29 minutes ago still holds the cadence.
+    db.execute(
+        "UPDATE cmap.job SET created_at = now() - interval '29 minutes' "
+        "WHERE kind = 'intake_collect' AND created_at > now() - interval '1 minute'"
+    )
+    db.commit()
+    assert not collect.maybe_queue_intake_collect(_settings())
+
+
 def test_delta_and_backfill_run_on_their_own_lanes(db: Any) -> None:
     """A long backfill never occupies the main lane or the delta lane."""
     _roster(db, EMP_A, ["email"], backfilled=True)

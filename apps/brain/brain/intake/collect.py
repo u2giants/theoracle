@@ -979,6 +979,9 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
 def maybe_queue_intake_collect(settings: Settings | None = None) -> bool:
     """Queue the delta job on its cadence and one backfill per newly enabled employee.
 
+    The delta cadence runs start to start (``created_at``), not from the last
+    finish, so a 3-minute run no longer stretches 30 minutes to 34 (#768).
+
     No-op unless BRAIN_INTAKE_COLLECT_ENABLED and BRAIN_INTAKE_MAX_USD > 0.
     Delta and backfill jobs have independent existence checks, so neither
     ever waits on the other. Returns True when anything was queued.
@@ -1005,7 +1008,7 @@ def maybe_queue_intake_collect(settings: Settings | None = None) -> bool:
                 "  SELECT 1 FROM cmap.job WHERE kind = 'intake_collect' "
                 "  AND payload->>'mode' = 'delta' "
                 "  AND (state IN ('queued', 'running') "
-                "       OR finished_at > now() - make_interval(secs => %s))"
+                "       OR created_at > now() - make_interval(secs => %s))"
                 ") RETURNING id",
                 (Json({"mode": "delta"}), INTAKE_LANE, interval),
             ).fetchone()
