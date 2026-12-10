@@ -193,3 +193,25 @@ class BusyMainLaneSchedulingTest(unittest.TestCase):
             finally:
                 stop.set()
                 thread.join(timeout=5.0)
+
+    def test_schedule_steps_stop_when_drain_is_enabled_mid_pass(self):
+        """#1281: enabling drain while a step runs prevents subsequent steps."""
+        draining = False
+        second_called = False
+
+        def first_step() -> None:
+            nonlocal draining
+            draining = True
+
+        def second_step() -> None:
+            nonlocal second_called
+            second_called = True
+
+        with (
+            patch.object(worker, "is_draining", side_effect=lambda: draining),
+            patch.object(worker, "maybe_queue_interview_tick", side_effect=first_step),
+            patch.object(worker, "maybe_queue_directory_sync", side_effect=second_step),
+        ):
+            worker._run_main_schedules(threading.Event())
+
+        self.assertFalse(second_called)
