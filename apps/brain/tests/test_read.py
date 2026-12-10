@@ -168,6 +168,37 @@ def test_blank_pdf_page_uses_vision(monkeypatch) -> None:
     assert "Approved by J. Smith 2026-03-14" in chunks[1].text
 
 
+def test_pdfium_uses_one_lock_but_releases_it_for_vision(monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from brain.intake.clickup_files import _extract_oversized_pdf_markdown
+    from brain.read import dates, pdf
+    from brain.read.pdfium_lock import pdfium_lock
+
+    data = (FIXTURES_DIR / "licensing-approval-procedure.pdf").read_bytes()
+    open_pdf = pdf.pdfium.PdfDocument
+
+    def locked_open(raw):
+        assert pdfium_lock.locked()
+        return open_pdf(raw)
+
+    monkeypatch.setattr(pdf.pdfium, "PdfDocument", locked_open)
+    monkeypatch.setattr(pdf, "PAGE_VISION_MIN_CHARS", 10_000)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        def read_picture(*args, **kwargs):
+            assert not pdfium_lock.locked()
+            executor.submit(dates.file_metadata_date, "pdf", data).result(timeout=5)
+            compact = executor.submit(
+                _extract_oversized_pdf_markdown, "artwork.ai", data
+            ).result(timeout=5)
+            assert compact is not None
+            return {"page_text": "Synthetic visual text."}
+
+        monkeypatch.setattr(pdf, "visual_read", read_picture)
+        assert all(chunk.locator["visual"] for chunk in read_pdf(data))
+
+
 MIXED_PAGE_LINES = [
     "Sample hand-off between the design room and the licensing desk.",
     "The designer uploads the artwork and records the style number.",

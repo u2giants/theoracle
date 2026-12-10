@@ -42,6 +42,7 @@ from brain.read.detect import (
     KIND_XLSX,
     read_kind,
 )
+from brain.read.pdfium_lock import pdfium_lock
 from brain.read.transcript import meeting_start_date
 from brain.seats import stage_model
 
@@ -147,14 +148,15 @@ def _office_core_date(data: bytes) -> date | None:
 
 def _pdf_info_date(data: bytes) -> date | None:
     """Return the CreationDate/ModDate in a PDF's document info."""
-    try:
-        document = pdfium.PdfDocument(data)
-    except Exception:
-        return None
-    try:
-        info = document.get_metadata_dict()
-    finally:
-        document.close()
+    with pdfium_lock:
+        try:
+            document = pdfium.PdfDocument(data)
+        except Exception:
+            return None
+        try:
+            info = document.get_metadata_dict()
+        finally:
+            document.close()
     if not isinstance(info, dict):
         return None
     for key in ("CreationDate", "ModDate"):

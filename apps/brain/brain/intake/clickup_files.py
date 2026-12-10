@@ -41,6 +41,7 @@ from brain.intake.clickup_inventory import (
 from brain.intake.retract import quarantine_or_revoke_source
 from brain.intake.sizing import CLICKUP, task_comments
 from brain.read.detect import DetectError, detect_kind
+from brain.read.pdfium_lock import pdfium_lock
 from brain.visibility import (
     normalize_visibility,
     upsert_parent_link,
@@ -750,28 +751,33 @@ def _extract_oversized_pdf_markdown(
     """Extract per-page native text as Markdown when a PDF exceeds Storage's upload limit."""
     import pypdfium2 as pdfium  # noqa: PLC0415
 
-    doc = None
-    try:
-        doc = pdfium.PdfDocument(raw_bytes)
-        total_pages = min(len(doc), MAX_PDF_EXTRACT_PAGES)
-        sections: list[str] = []
-        for idx in range(total_pages):
-            tp = doc[idx].get_textpage()
-            try:
-                text = tp.get_text_bounded().strip()
-            finally:
-                tp.close()
-            if text:
-                sections.append(f"## Page {idx + 1}\n{text}")
-        if not sections:
+    with pdfium_lock:
+        doc = None
+        try:
+            doc = pdfium.PdfDocument(raw_bytes)
+            total_pages = min(len(doc), MAX_PDF_EXTRACT_PAGES)
+            sections: list[str] = []
+            for idx in range(total_pages):
+                page = doc[idx]
+                try:
+                    tp = page.get_textpage()
+                    try:
+                        text = tp.get_text_bounded().strip()
+                    finally:
+                        tp.close()
+                finally:
+                    page.close()
+                if text:
+                    sections.append(f"## Page {idx + 1}\n{text}")
+            if not sections:
+                return None
+            md = f"# {filename}\n\n" + "\n\n".join(sections) + "\n"
+            return md.encode("utf-8"), len(doc)
+        except Exception:  # noqa: BLE001 - corrupt/unsupported oversized PDF skips cleanly
             return None
-        md = f"# {filename}\n\n" + "\n\n".join(sections) + "\n"
-        return md.encode("utf-8"), len(doc)
-    except Exception:  # noqa: BLE001 - corrupt/unsupported oversized PDF skips cleanly
-        return None
-    finally:
-        if doc is not None:
-            doc.close()
+        finally:
+            if doc is not None:
+                doc.close()
 
 
 def ingest_attachment_candidate(

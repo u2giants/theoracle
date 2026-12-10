@@ -6,7 +6,6 @@ from typing import Any
 from unittest.mock import Mock
 
 import httpx
-
 import pytest
 
 from brain import decisions, llm, llm_batch
@@ -216,7 +215,7 @@ def test_gate_leaves_unpriced_threads_pending(
 
 def test_request_cost_bounds_unicode_input_and_chat_framing() -> None:
     body = {"messages": [{"role": "user", "content": "题🙂"}], "max_tokens": 1200}
-    assert gate._request_cost(body, (1.0, 1.0)) > 1200 + len("题🙂".encode("utf-8"))
+    assert gate._request_cost(body, (1.0, 1.0)) > 1200 + len("题🙂".encode())
 
 
 @pytest.mark.parametrize("flex", [False, True], ids=["decisions", "flex"])
