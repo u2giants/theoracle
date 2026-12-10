@@ -54,6 +54,7 @@ _ACTIVE_FUNCTION_MODEL: ContextVar[str | None] = ContextVar(
 PRIOR_WEIGHT = 0.5
 MAX_MODEL_FUNCTIONS = 3
 MAX_TOKENS = 2000
+ENTITY_FUNCTION_BATCH_SIZE = 5_000
 # A source whose chunks carry no function at all still lands in one function
 # (the live gate is "every source has >= 1 function"); this is the vocabulary's
 # company-wide bucket, written at a low weight and logged, never silent.
@@ -545,14 +546,24 @@ def _aggregate_entities(conn: Any) -> int:
     survive; entities with no matching chunks simply keep none.
     """
     conn.execute("DELETE FROM cmap.entity_function WHERE origin = 'auto'")
-    conn.execute(
-        "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
-        "SELECT m.entity_id, cf.function_id, max(cf.weight), 'auto' "
-        "FROM cmap.mention m JOIN cmap.chunk_function cf ON cf.chunk_id = m.chunk_id "
-        "WHERE m.entity_id IS NOT NULL "
-        "GROUP BY m.entity_id, cf.function_id "
-        "ON CONFLICT (entity_id, function_id) DO NOTHING"
-    )
+    # Stream the rollup once and bound each insert's FK and index work. Keep the
+    # delete and inserts in the caller's transaction so a retry sees the old rollup.
+    with conn.cursor(name="entity_function_rollup") as rollup:
+        rollup.execute(
+            "SELECT m.entity_id, cf.function_id, max(cf.weight) "
+            "FROM cmap.mention m JOIN cmap.chunk_function cf ON cf.chunk_id = m.chunk_id "
+            "WHERE m.entity_id IS NOT NULL "
+            "GROUP BY m.entity_id, cf.function_id"
+        )
+        while rows := rollup.fetchmany(ENTITY_FUNCTION_BATCH_SIZE):
+            entity_ids, function_ids, weights = zip(*rows, strict=True)
+            conn.execute(
+                "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
+                "SELECT entity_id, function_id, weight, 'auto' "
+                "FROM unnest(%s::uuid[], %s::uuid[], %s::real[]) AS v(entity_id, function_id, weight) "
+                "ON CONFLICT (entity_id, function_id) DO NOTHING",
+                (list(entity_ids), list(function_ids), list(weights)),
+            )
     return int(
         conn.execute(
             "SELECT count(DISTINCT entity_id) FROM cmap.entity_function"
