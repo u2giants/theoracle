@@ -16,6 +16,7 @@ import pypdfium2 as pdfium
 from PIL import Image
 
 from brain.read.chunk import Chunk, window_chunks
+from brain.read.pdfium_lock import pdfium_lock
 from brain.read.vision import (
     VisionError,
     build_visual_text,
@@ -48,10 +49,13 @@ def _render_page_png(page: pdfium.PdfPage) -> bytes:
     """Render one PDF page to PNG bytes at 150 dpi."""
     scale = RENDER_DPI / 72.0
     bitmap = page.render(scale=scale)
-    image: Image.Image = bitmap.to_pil()
-    buffer = io.BytesIO()
-    image.save(buffer, format="PNG")
-    return buffer.getvalue()
+    try:
+        image: Image.Image = bitmap.to_pil()
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        return buffer.getvalue()
+    finally:
+        bitmap.close()
 
 
 def graphic_share(page: pdfium.PdfPage) -> float:
@@ -88,7 +92,7 @@ def _new_lines(vision_text: str, native: str) -> str:
 
 
 def _read_mixed_page(
-    page: pdfium.PdfPage,
+    png: bytes,
     native: str,
     locator: dict[str, object],
     usage: dict[str, int] | None,
@@ -101,7 +105,7 @@ def _read_mixed_page(
     """
     try:
         visual = visual_read(
-            _render_page_png(page), "image/png", usage=usage, locator=dict(locator)
+            png, "image/png", usage=usage, locator=dict(locator)
         )
     except VisionError as exc:
         note_unreadable(
@@ -118,7 +122,8 @@ def _read_mixed_page(
 def read_pdf(data: bytes, usage: dict[str, int] | None = None) -> list[Chunk]:
     """Read every page of ``data`` into chunks with page locators."""
     try:
-        document = pdfium.PdfDocument(data)
+        with pdfium_lock:
+            document = pdfium.PdfDocument(data)
     except Exception as exc:
         msg = str(exc).lower()
         if "password" in msg or "encrypt" in msg:
@@ -126,43 +131,47 @@ def read_pdf(data: bytes, usage: dict[str, int] | None = None) -> list[Chunk]:
         if b"/Encrypt" in data[:65536]:
             raise PdfReadError("encrypted PDF cannot be read") from exc
         raise PdfReadError("PDF could not be opened") from exc
-    if len(document) > MAX_PDF_PAGES:
-        total_pages = len(document)
-        document.close()
-        raise PdfReadError(
-            f"PDF exceeds page limit ({total_pages} > {MAX_PDF_PAGES})"
-        )
     chunks: list[Chunk] = []
     try:
-        for page_number in range(len(document)):
-            page = document[page_number]
-            try:
-                textpage = page.get_textpage()
+        with pdfium_lock:
+            total_pages = len(document)
+        if total_pages > MAX_PDF_PAGES:
+            raise PdfReadError(
+                f"PDF exceeds page limit ({total_pages} > {MAX_PDF_PAGES})"
+            )
+        for page_number in range(total_pages):
+            with pdfium_lock:
+                page = document[page_number]
                 try:
-                    native = textpage.get_text_range()
-                finally:
-                    textpage.close()
-                locator: dict[str, object] = {"page": page_number + 1}
-                if len(native.strip()) < PAGE_VISION_MIN_CHARS:
-                    png = _render_page_png(page)
-                    visual = visual_read(
-                        png, "image/png", usage=usage, locator=dict(locator)
+                    textpage = page.get_textpage()
+                    try:
+                        native = textpage.get_text_range()
+                    finally:
+                        textpage.close()
+                    needs_vision = len(native.strip()) < PAGE_VISION_MIN_CHARS
+                    has_diagram = not needs_vision and (
+                        graphic_share(page) > PAGE_VISION_MIN_GRAPHIC_SHARE
                     )
-                    text = build_visual_text(visual, native)
-                    locator["visual"] = True
-                elif graphic_share(page) > PAGE_VISION_MIN_GRAPHIC_SHARE:
-                    text = _read_mixed_page(page, native, locator, usage)
-                else:
-                    text = native
-                chunks.extend(window_chunks(text, locator))
-            finally:
-                page.close()
-    except PdfReadError:
+                    png = _render_page_png(page) if needs_vision or has_diagram else None
+                finally:
+                    page.close()
+            locator: dict[str, object] = {"page": page_number + 1}
+            if png is None:
+                text = native
+            elif needs_vision:
+                visual = visual_read(png, "image/png", usage=usage, locator=dict(locator))
+                text = build_visual_text(visual, native)
+                locator["visual"] = True
+            else:
+                text = _read_mixed_page(png, native, locator, usage)
+            chunks.extend(window_chunks(text, locator))
+    except (PdfReadError, VisionError):
         raise
     except Exception as exc:
         raise PdfReadError("PDF text extraction failed") from exc
     finally:
-        document.close()
+        with pdfium_lock:
+            document.close()
     return chunks
 
 
