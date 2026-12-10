@@ -28,14 +28,15 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from psycopg import Connection
-from pydantic import BaseModel
+from psycopg.types.json import Json
+from pydantic import BaseModel, Field
 from starlette.datastructures import UploadFile
 
 from brain import storage as storage_mod
 from brain import versions as versions_mod
 from brain.api.deps import User, admin_or_service, current_user, require_admin
 from brain.config import get_settings
-from brain.db import enqueue_job, get_pool, insert_job, lock_entity_writes
+from brain.db import MAIN_LANE, enqueue_job, get_pool, insert_job, lock_entity_writes
 from brain.intake.retract import retract_or_delete_source_data
 from brain.read.cleanup import drop_orphaned, touched_entities
 from brain.read.dates import (
@@ -107,6 +108,14 @@ class SupersessionConfirmBody(BaseModel):
     """One-click confirm: ``source_id`` is a newer version of ``supersedes_source_id``."""
 
     supersedes_source_id: UUID
+
+
+class RetryPartialExtractionsBody(BaseModel):
+    """Scoped retry for partial/failed sources with failed chunk extractions."""
+
+    origins: list[str] | None = None
+    limit: int | None = Field(default=None, ge=1)
+    dry_run: bool = False
 
 
 def _safe_name(filename: str) -> str:
@@ -938,6 +947,95 @@ def retry_failed_jobs(
         "requeued": len(requeue),
         "by_kind": kinds,
         "superseded": len(superseded_ids),
+    }
+
+
+_RETRY_PARTIAL_LOCK_ID = 768_0001
+_ACTIVE_PIPELINE_KINDS = ("read_source", "classify_extract", "relations")
+
+
+@router.post("/jobs/retry-partial-extractions")
+def retry_partial_extractions(
+    user: Annotated[User, Depends(require_admin)],
+    body: RetryPartialExtractionsBody | None = None,
+) -> dict[str, Any]:
+    """Queue resumable extraction retries for ``partial``/``failed`` sources.
+
+    Targets only sources in ``partial`` or ``failed`` state that have failed
+    ``cmap.extraction`` rows (never deleting chunks, and scoped to ``origins``
+    when provided). Skips any source with a ``queued`` or ``running``
+    ``read_source``, ``classify_extract``, or ``relations`` job.
+    """
+    del user
+    opts = body or RetryPartialExtractionsBody()
+    origins = (
+        [str(origin) for origin in opts.origins] if opts.origins is not None else None
+    )
+    with get_pool().connection() as conn:
+        if not opts.dry_run:
+            # Serialize concurrent retries so two requests never double-queue.
+            conn.execute("SELECT pg_advisory_xact_lock(%s)", (_RETRY_PARTIAL_LOCK_ID,))
+        active_rows = conn.execute(
+            "SELECT DISTINCT payload->>'source_id' FROM cmap.job "
+            "WHERE state IN ('queued', 'running') AND kind = ANY(%s) "
+            "AND payload ? 'source_id'",
+            (list(_ACTIVE_PIPELINE_KINDS),),
+        ).fetchall()
+        active_ids = {str(row[0]) for row in active_rows if row[0] is not None}
+
+        candidate_rows = conn.execute(
+            "SELECT s.id::text, s.origin, bool_or(e.stage = 'flat') AS has_failed_flat "
+            "FROM cmap.extraction e "
+            "JOIN cmap.chunk c ON c.id = e.chunk_id "
+            "JOIN cmap.source s ON s.id = c.source_id "
+            "WHERE e.error IS NOT NULL "
+            "AND s.read_state IN ('partial', 'failed') "
+            "AND (%s::text[] IS NULL OR s.origin = ANY(%s::text[])) "
+            "GROUP BY s.id, s.origin, s.created_at "
+            "ORDER BY s.created_at, s.id",
+            (origins, origins),
+        ).fetchall()
+
+        skipped_active = 0
+        eligible: list[tuple[str, str | None, bool]] = []
+        for source_id, origin, has_failed_flat in candidate_rows:
+            if str(source_id) in active_ids:
+                skipped_active += 1
+                continue
+            eligible.append((str(source_id), origin, bool(has_failed_flat)))
+
+        if opts.limit is not None:
+            eligible = eligible[: opts.limit]
+
+        classify_queued = 0
+        relations_queued = 0
+        by_origin: dict[str, int] = {}
+        jobs_to_insert: list[tuple[str, Json, str]] = []
+        for source_id, origin, has_failed_flat in eligible:
+            if has_failed_flat:
+                kind = "classify_extract"
+                classify_queued += 1
+            else:
+                kind = "relations"
+                relations_queued += 1
+            origin_key = str(origin) if origin is not None else "unknown"
+            by_origin[origin_key] = by_origin.get(origin_key, 0) + 1
+            jobs_to_insert.append((kind, Json({"source_id": source_id}), MAIN_LANE))
+
+        if not opts.dry_run and jobs_to_insert:
+            with conn.cursor() as cur:
+                cur.executemany(
+                    "INSERT INTO cmap.job (kind, payload, lane) VALUES (%s, %s, %s)",
+                    jobs_to_insert,
+                )
+            conn.commit()
+
+    return {
+        "dry_run": opts.dry_run,
+        "classify_extract_queued": classify_queued,
+        "relations_queued": relations_queued,
+        "skipped_active": skipped_active,
+        "by_origin": by_origin,
     }
 
 
