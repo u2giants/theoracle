@@ -389,15 +389,42 @@ def boot_time() -> Any:
         return conn.execute("SELECT now()").fetchone()[0]
 
 
+# A read that was in flight when the process died this many times is treated
+# as the cause: on 2026-12-09 a few 7-30 MB ClickUp files crashed the brain on
+# every restart, each crash took all relations work down with it, and the
+# sweep requeued them forever (attempts reached 7, #768).
+ORPHAN_FAIL_KINDS: tuple[str, ...] = ("read_source",)
+ORPHAN_FAILED_ERROR = "stopped: the brain restarted during this read 3 times"
+
+
 def requeue_orphans(started_before: Any) -> int:
-    """Requeue jobs left 'running' by a process that no longer exists."""
+    """Requeue jobs left 'running' by a process that no longer exists.
+
+    A read killed by restarts ``MAX_ATTEMPTS`` times fails instead, and its
+    source is marked failed, so one file cannot crash the brain forever.
+    """
     with get_pool().connection() as conn:
+        failed = conn.execute(
+            "UPDATE cmap.job SET state = 'failed', finished_at = now(), error = %s "
+            "WHERE state = 'running' AND started_at < %s AND kind = ANY(%s) "
+            "AND attempts >= %s RETURNING payload->>'source_id'",
+            (ORPHAN_FAILED_ERROR, started_before, list(ORPHAN_FAIL_KINDS), MAX_ATTEMPTS),
+        ).fetchall()
+        source_ids = [sid for (sid,) in failed if sid]
+        if source_ids:
+            conn.execute(
+                "UPDATE cmap.source SET read_state = 'failed', read_error = %s "
+                "WHERE id::text = ANY(%s) AND read_state IN ('queued', 'reading')",
+                (ORPHAN_FAILED_ERROR, source_ids),
+            )
         rows = conn.execute(
             "UPDATE cmap.job SET state = 'queued', started_at = NULL "
             "WHERE state = 'running' AND started_at < %s RETURNING id",
             (started_before,),
         ).fetchall()
         conn.commit()
+    if failed:
+        logger.warning("failed %d read(s) orphaned by restarts too often", len(failed))
     if rows:
         logger.warning("requeued %d job(s) orphaned by a restart", len(rows))
     return len(rows)
