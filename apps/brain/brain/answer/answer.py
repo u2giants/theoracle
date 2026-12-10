@@ -1486,20 +1486,28 @@ def _diversify_by_source(
     items: list[dict[str, Any]],
     max_per_source: int = MAX_CHUNKS_PER_SOURCE_PRIMARY,
 ) -> list[dict[str, Any]]:
-    """Keep at most ``max_per_source`` primary chunks per source; place extras after."""
-    counts: dict[str, int] = {}
-    primary: list[dict[str, Any]] = []
+    """Interleave distinct sources round-robin up to ``max_per_source``; place extras after."""
+    lanes: list[list[dict[str, Any]]] = []
+    lane_by_source: dict[str, list[dict[str, Any]]] = {}
     overflow: list[dict[str, Any]] = []
     for item in items:
         sid = str(item.get("source_id") or "")
-        seen_cnt = counts.get(sid, 0)
-        if sid and seen_cnt >= max_per_source:
+        if not sid:
+            lanes.append([item])
+            continue
+        lane = lane_by_source.get(sid)
+        if lane is None:
+            lane = []
+            lane_by_source[sid] = lane
+            lanes.append(lane)
+        if len(lane) >= max_per_source:
             overflow.append(item)
         else:
-            if sid:
-                counts[sid] = seen_cnt + 1
-            primary.append(item)
-    return primary + overflow
+            lane.append(item)
+    interleaved: list[dict[str, Any]] = []
+    for depth in range(max((len(lane) for lane in lanes), default=0)):
+        interleaved.extend(lane[depth] for lane in lanes if depth < len(lane))
+    return interleaved + overflow
 
 
 def _named_document_hits(
@@ -1700,9 +1708,15 @@ def _select_chunks(
                 + [vec, SIMILARITY_FLOOR, vec, CHUNKS_RESTRICTED],
             )
         )
+    open_tier = " AND s.ingest_tier != 'rag_only'" if question else ""
     queries.append(
         (
-            columns + "WHERE c.embedding IS NOT NULL" + where + floor_sql + tail,
+            columns
+            + "WHERE c.embedding IS NOT NULL"
+            + open_tier
+            + where
+            + floor_sql
+            + tail,
             [vec] + function_params + [vec, SIMILARITY_FLOOR, vec, CHUNKS_UNRESTRICTED],
         )
     )
