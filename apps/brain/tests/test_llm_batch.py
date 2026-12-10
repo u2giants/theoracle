@@ -1180,6 +1180,9 @@ def test_long_flex_thread_runs_one_slice_per_job(
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier")
     monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-6-luna")
     monkeypatch.setenv("BRAIN_RELATIONS_FLEX", "true")
+    # One window per chunk, so three chunks make three windows.
+    monkeypatch.setattr(rel_mod, "MESSAGE_INTACT_MAX_CHUNKS", 1)
+    monkeypatch.setattr(rel_mod, "MESSAGE_SPLIT_MAX_CHUNKS", 1)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-flex-slice")
     get_settings.cache_clear()
 
