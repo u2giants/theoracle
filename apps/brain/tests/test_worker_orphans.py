@@ -27,6 +27,35 @@ def test_jobs_running_before_boot_are_requeued(db: Any) -> None:
     assert states[mine] == "running"
 
 
+def test_read_killed_by_restarts_too_often_fails(db: Any) -> None:
+    """#768: a file that crashes the brain is not requeued forever."""
+    db.execute("DELETE FROM cmap.job")
+    sid = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, read_state) "
+        "VALUES ('pdf', 'Huge', 'cmap/orphan/huge', 'sha-orphan-huge', 30, 'reading') "
+        "RETURNING id::text"
+    ).fetchone()[0]
+    poison = db.execute(
+        "INSERT INTO cmap.job (kind, payload, state, started_at, attempts) "
+        "VALUES ('read_source', jsonb_build_object('source_id', %s::text), 'running', "
+        "now() - interval '1 hour', 3) RETURNING id",
+        (sid,),
+    ).fetchone()[0]
+    first = db.execute(
+        "INSERT INTO cmap.job (kind, payload, state, started_at, attempts) "
+        "VALUES ('read_source', '{}', 'running', now() - interval '1 hour', 1) RETURNING id"
+    ).fetchone()[0]
+    db.commit()
+
+    assert requeue_orphans(boot_time()) == 1
+    states = dict(db.execute("SELECT id, state FROM cmap.job").fetchall())
+    assert states[poison] == "failed"
+    assert states[first] == "queued"
+    assert db.execute(
+        "SELECT read_state FROM cmap.source WHERE id::text = %s", (sid,)
+    ).fetchone()[0] == "failed"
+
+
 def test_failed_job_retried_with_backoff(db: Any) -> None:
     """Repair A2: a job that raises is retried twice, later each time, before
     it is marked failed; its error text is kept throughout."""
