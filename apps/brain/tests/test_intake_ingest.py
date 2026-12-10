@@ -16,7 +16,7 @@ import pytest
 from conftest import fake_embeddings
 
 from brain.config import get_settings
-from brain.intake import ingest
+from brain.intake import collect, ingest
 from brain.read.pipeline import handle_read_source
 from brain.read.transcript import parse_turns, read_message_thread
 
@@ -355,6 +355,51 @@ def test_only_hourly_sweeps_record_costs(monkeypatch: pytest.MonkeyPatch) -> Non
 
 def test_sweep_disabled_by_default() -> None:
     assert ingest.maybe_queue_intake() is False
+
+
+def test_hourly_sweep_reuses_pending_unscoped_collection(db: Any) -> None:
+    settings = get_settings().model_copy(
+        update={"brain_intake_enabled": True, "brain_intake_max_usd": 5.0}
+    )
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, state, finished_at) VALUES "
+        "('intake_ingest', '{}'::jsonb, 'done', now())"
+    )
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload) VALUES "
+        "('intake_ingest', jsonb_build_object('origin', 'email'))"
+    )
+    global_id = db.execute(
+        "INSERT INTO cmap.job (kind, payload) VALUES ('intake_ingest', '{}'::jsonb) RETURNING id"
+    ).fetchone()[0]
+    db.commit()
+
+    assert ingest.maybe_queue_intake(settings) is True
+    assert ingest.maybe_queue_intake(settings) is False
+    collect._queue_unscoped_ingest(db)
+    assert db.execute(
+        "SELECT id, payload FROM cmap.job WHERE kind = 'intake_ingest' AND state = 'queued' "
+        "AND payload->>'origin' IS NULL"
+    ).fetchall() == [(global_id, {"hourly_sweep": True})]
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE payload = jsonb_build_object('origin', 'email')"
+    ).fetchone()[0] == 1
+    db.commit()
+
+
+def test_recent_collector_completion_does_not_suppress_hourly_sweep(db: Any) -> None:
+    settings = get_settings().model_copy(
+        update={"brain_intake_enabled": True, "brain_intake_max_usd": 5.0}
+    )
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, state, finished_at) VALUES "
+        "('intake_ingest', '{}'::jsonb, 'done', now())"
+    )
+    db.commit()
+    assert ingest.maybe_queue_intake(settings) is True
+    db.execute("UPDATE cmap.job SET state = 'done', finished_at = now() WHERE state = 'queued'")
+    db.commit()
+    assert ingest.maybe_queue_intake(settings) is False
 
 
 def test_days_window_and_3pass_cost_rate(

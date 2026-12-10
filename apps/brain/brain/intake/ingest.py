@@ -438,18 +438,42 @@ def handle_intake_ingest(job: dict[str, Any]) -> None:
 
 
 def maybe_queue_intake(settings: Settings | None = None) -> bool:
-    """Queue one ``intake_ingest`` an hour; does nothing unless BRAIN_INTAKE_ENABLED."""
+    """Schedule hourly intake, reusing an unclaimed collector sweep when available."""
     cfg = settings if settings is not None else get_settings()
     if not cfg.brain_intake_enabled or not cfg.brain_intake_max_usd:
         return False
     with get_pool(cfg).connection() as conn:
+        if not conn.execute(
+            "SELECT pg_try_advisory_xact_lock(hashtext('cmap.intake.hourly_sweep'))"
+        ).fetchone()[0]:
+            return False
+        already_scheduled = conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'intake_ingest' "
+            "AND payload @> jsonb_build_object('hourly_sweep', true) "
+            "AND (state IN ('queued', 'running') "
+            "OR finished_at > now() - make_interval(secs => %s)))",
+            (INTAKE_SWEEP_SECONDS,),
+        ).fetchone()[0]
+        if already_scheduled:
+            return False
+
+        # Only the scheduler can mark a sweep as hourly. An unclaimed
+        # collector sweep runs the same unscoped intake and can do that work.
+        row = conn.execute(
+            "UPDATE cmap.job SET payload = jsonb_build_object('hourly_sweep', true) "
+            "WHERE id = (SELECT id FROM cmap.job WHERE kind = 'intake_ingest' "
+            "AND state = 'queued' AND payload = '{}'::jsonb "
+            "ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id"
+        ).fetchone()
+        if row is not None:
+            conn.commit()
+            return True
+
         row = conn.execute(
             "INSERT INTO cmap.job (kind, payload) "
             "SELECT 'intake_ingest', jsonb_build_object('hourly_sweep', true) "
             "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'intake_ingest' "
-            "AND (state IN ('queued', 'running') "
-            "OR finished_at > now() - make_interval(secs => %s))) RETURNING id",
-            (INTAKE_SWEEP_SECONDS,),
+            "AND state IN ('queued', 'running')) RETURNING id"
         ).fetchone()
         conn.commit()
     return row is not None
