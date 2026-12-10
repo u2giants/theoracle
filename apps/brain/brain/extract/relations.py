@@ -150,6 +150,7 @@ class FrontierCapReached(RelationsError):
 _BILLING_MARKERS = (
     "insufficient_quota",
     "insufficient credits",
+    "no credits remaining",
     "requires more credits",
     "key limit exceeded",
     "billing",
@@ -178,6 +179,20 @@ def _is_billing_error(exc: BaseException) -> bool:
             return True
         seen = seen.__cause__ or seen.__context__
     return False
+
+
+def _raise_if_billing_error(exc: BaseException) -> None:
+    """Abort the job for retry when a provider refuses for credit/key limits (#992)."""
+    if _is_billing_error(exc):
+        raise RelationsError(
+            f"provider credit or key-limit error; job will retry: {exc}"
+        ) from exc
+
+
+def _raise_if_batch_billing_error(res: BatchResult) -> None:
+    """Abort before fallback if a batch/flex item failed for credit/key limits (#992)."""
+    if res.error:
+        _raise_if_billing_error(RelationsError(res.error))
 
 
 @dataclass
@@ -1463,6 +1478,7 @@ def _run_message_batch(
             if res.status == "ok" and res.payload is not None:
                 p1_payloads[cid] = res.payload
                 continue
+            _raise_if_batch_billing_error(res)
             try:
                 p1_payloads[cid] = _call_with_retries(
                     build_message_prompt(
@@ -1474,6 +1490,7 @@ def _run_message_batch(
             except FrontierCapReached as exc:
                 cap_error = exc
             except Exception as exc:  # noqa: BLE001
+                _raise_if_billing_error(exc)
                 failed += 1
                 failed_ids.add(cid)
                 logger.warning("relations chunk %s failed in Pass 1: %s", cid, exc)
@@ -1515,6 +1532,7 @@ def _run_message_batch(
                     if res.status == "ok" and res.payload is not None:
                         p2_payloads[cid] = res.payload
                         continue
+                    _raise_if_batch_billing_error(res)
                     try:
                         p2_payloads[cid] = _call_with_retries(
                             build_message_audit_prompt(
@@ -1526,6 +1544,7 @@ def _run_message_batch(
                     except FrontierCapReached as exc:
                         cap_error = exc
                     except Exception as exc:  # noqa: BLE001
+                        _raise_if_billing_error(exc)
                         failed += 1
                         failed_ids.add(cid)
                         logger.warning(
@@ -1607,6 +1626,7 @@ def _run_message_batch(
                     if res.status == "ok" and res.payload is not None:
                         p3_out_map[scid] = res.payload
                         continue
+                    _raise_if_batch_billing_error(res)
                     try:
                         p3_out_map[scid] = _call_with_retries(
                             item.prompt, parent_cid, counters
@@ -1614,6 +1634,7 @@ def _run_message_batch(
                     except FrontierCapReached as exc:
                         cap_error = exc
                     except Exception as exc:  # noqa: BLE001
+                        _raise_if_billing_error(exc)
                         if parent_cid not in failed_ids:
                             failed += 1
                             failed_ids.add(parent_cid)
@@ -1686,6 +1707,7 @@ def _run_message_batch(
                 )
                 _write_result(result, prompt_hash, model, target_claimed)
             except Exception as exc:  # noqa: BLE001
+                _raise_if_billing_error(exc)
                 failed += 1
                 failed_ids.add(cid)
                 logger.warning("relations chunk %s failed on write: %s", cid, exc)
