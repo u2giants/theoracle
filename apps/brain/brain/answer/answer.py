@@ -29,22 +29,11 @@ Both modes assemble their context under a hard token ceiling
 report → ordered process flow (E2) → relations → quotes → passages — and never
 exceed it. Every answer returns ``functions_consulted`` and ``context_tokens``.
 
-Citations are validated: a quote must be a substring of its chunk or the
-citation is dropped (a report citation may name only sources present in the
-prompt, quoting that prompt's evidence text), and a sentence left without any
-citation is marked ``(uncited)`` rather than deleted. History is the request's
-last turns only — there is no server-side session store.
-
-H1 — every sentence supported or marked. After drafting, each sentence's
-cited quotes are checked on the flat seat (``prompts/support_check.md``) for
-support: ``supported`` / ``partly`` / ``not``. A sentence that is not fully
-supported is rewritten once with that evidence (``prompts/support_rewrite.md``;
-the rewrite is adopted only when a re-check finds it supported) and otherwise
-shown with ``(unsupported — my inference)``; a sentence whose check did not run
-is shown with ``(verifying)``. The supported share is returned with the answer
-as ``supported_share`` and scored by B2 (``supported_share_of``). Company-wide
-citations may name only sources present in the prompt and show the supporting
-evidence text from that prompt, never the nearest chunk.
+Citations require substantial verbatim text from the prompt. Company-wide
+citations identify an exact finding and one of that finding's sources.
+After drafting, each cited sentence is checked against its evidence. A failed
+sentence gets one rewrite attempt. The answer keeps verified sentences and
+lists unverified topics as unknowns. History is supplied by the caller.
 """
 
 from __future__ import annotations
@@ -110,7 +99,7 @@ from brain.scoring import (
     rule_matches_source,
 )
 from brain.seats import stage_model
-from brain.text_util import fold_key, sentence_slices
+from brain.text_util import count_units, fold_key, sentence_slices
 from brain.versions import superseded_source_ids
 from brain.visibility import source_visible_sql
 
@@ -160,8 +149,9 @@ _ALIAS_EDGE = r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])"
 
 # H1 sentence support checks (plan Phase H): one flat-seat call per sentence,
 # run in parallel. Above SUPPORT_PARALLEL_MAX checked sentences the staged
-# path checks sentences carrying numbers, names or negations first and marks
-# the rest ``(verifying)`` when the p95 budget (plan §13) is spent.
+# path checks sentences carrying numbers, names or negations first.
+MIN_CITATION_UNITS = 6
+GLOBAL_CITATIONS_PER_SENTENCE = 3
 SUPPORT_ATTEMPTS = 3
 SUPPORT_MAX_TOKENS = 400
 SUPPORT_PARALLEL = 8
@@ -542,9 +532,7 @@ def _run_checks(
 
     The simple parallel path ships for up to ``SUPPORT_PARALLEL_MAX`` checked
     sentences. Above that, sentences carrying numbers, names or negations are
-    checked first and the rest only while the p95 budget holds; anything
-    unchecked is marked ``(verifying)`` (the visible fallback — no background
-    job fills it in later).
+    checked first and the rest only while the p95 budget holds.
     """
     if len(items) <= SUPPORT_PARALLEL_MAX:
         return _check_wave(items, settings)
@@ -564,16 +552,7 @@ def _run_checks(
 def _verify_support(
     result: dict[str, Any], settings: Settings, usage: dict[str, int]
 ) -> dict[str, Any]:
-    """H1: check every cited sentence, rewrite once, mark what stays unsupported.
-
-    Policy: a sentence the cited quotes do not fully support (``partly`` or
-    ``not``) is rewritten once with that evidence; the rewrite is adopted only
-    when a re-check finds it ``supported``, otherwise the original sentence is
-    shown with ``(unsupported — my inference)`` (never deleted — the marks are
-    the contract the docstring promises). Sentences without citations were
-    already marked ``(uncited)`` by ``_renumber``; a sentence whose check did
-    not complete is marked ``(verifying)`` and never counted supported.
-    """
+    """Keep verified sentences and move unresolved topics to unknowns."""
     answer_md = str(result.get("answer_md") or "")
     citations = [
         item for item in (result.get("citations") or []) if isinstance(item, dict)
@@ -585,9 +564,9 @@ def _verify_support(
             continue
         found = [int(value) for value in _MARKER.findall(sentence)]
         quotes = [
-            str(citations[value - 1].get("quote") or "")
+            str(citations[value - 1]["quote"])
             for value in found
-            if 1 <= value <= len(citations)
+            if 1 <= value <= len(citations) and citations[value - 1].get("quote")
         ]
         if not quotes:
             continue
@@ -640,17 +619,32 @@ def _verify_support(
                 if recheck_verdicts.get(index) == "supported":
                     adopted[index] = rewritten
     pieces: list[str] = []
+    unknowns = list(result.get("unknowns") or [])
+    abstention = result.pop("_abstention", None)
     for index, (sentence, separator) in enumerate(slices):
         if index in adopted:
             pieces.append(adopted[index] + separator)
-        elif index in failed and index not in adopted:
-            pieces.append(sentence + " " + UNSUPPORTED_TAG + separator)
-        elif planned and index in sentence_by_index and verdicts.get(index) is None:
-            pieces.append(sentence + " " + VERIFYING_TAG + separator)
+        elif verdicts.get(index) != "supported" and (
+            index in sentence_by_index or UNCITED_TAG in sentence or _MARKER.search(sentence)
+        ):
+            topic = _MARKER.sub("", sentence.removesuffix(UNCITED_TAG)).strip()
+            if _has_words(topic):
+                unknowns.append(f"Could not verify: {topic}")
+            if pieces and "\n" in separator:
+                pieces[-1] = pieces[-1].rstrip() + separator
         else:
             pieces.append(sentence + separator)
-    result["answer_md"] = "".join(pieces)
-    result["supported_share"] = supported_share_of(result["answer_md"], citations)
+    verified_md = "".join(pieces).strip()
+    verified_md, result["citations"] = _keep_referenced_citations(
+        verified_md, citations
+    )
+    result["supported_share"] = supported_share_of(verified_md, result["citations"])
+    if not _has_words(verified_md):
+        verified_md = abstention or (
+            "I couldn't verify an answer. Ask your manager who can confirm it."
+        )
+    result["answer_md"] = verified_md
+    result["unknowns"] = list(dict.fromkeys(unknowns))
     usage["support_calls"] = (
         usage.get("support_calls", 0) + len(planned) + len(rechecks)
     )
@@ -723,8 +717,20 @@ def _route_functions(
 
 
 def _sentence_slices(text: str) -> list[tuple[str, str]]:
-    """Split into ``(sentence, separator)`` pairs, keeping the whitespace."""
-    return sentence_slices(text)
+    """Keep Markdown list items with their sentences, including unpunctuated lines."""
+    out: list[tuple[str, str]] = []
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        newline = line[len(body):]
+        number = re.match(r"\s*\d+[.)][ \t]+", body)
+        prefix = number[0] if number else ""
+        sentences = sentence_slices(body[len(prefix):]) or [("", "")]
+        first, first_separator = sentences[0]
+        sentences[0] = prefix + first, first_separator
+        last, last_separator = sentences[-1]
+        sentences[-1] = last, last_separator + newline
+        out.extend(sentences)
+    return out
 
 
 def _support_slices(text: str) -> list[tuple[str, str]]:
@@ -753,13 +759,14 @@ def _support_slices(text: str) -> list[tuple[str, str]]:
     return [(sentence, separator) for sentence, separator in out]
 
 
-def _renumber(answer_md: str, old_to_new: dict[int, int]) -> str:
+def _renumber(
+    answer_md: str, old_to_new: dict[int, int], *, marker_limit: int | None = None
+) -> str:
     """Rewrite [n] markers to the filtered citation numbers.
 
     A marker whose citation was dropped disappears; a sentence left without
-    any citation at all is marked ``(uncited)`` rather than deleted (plan
-    step 9.6, H1). Fragment runs without letters (list numbering) are not
-    sentences and pass through untouched.
+    any citation is flagged for the support pass. Fragment runs without
+    letters (list numbering) pass through untouched.
     """
     pieces: list[str] = []
     for sentence, separator in _support_slices(answer_md):
@@ -770,15 +777,34 @@ def _renumber(answer_md: str, old_to_new: dict[int, int]) -> str:
             else:
                 pieces.append(sentence + separator)
             continue
-        kept = [value for value in found if value in old_to_new]
+        kept = list(dict.fromkeys(old_to_new[value] for value in found if value in old_to_new))
+        kept = kept[:marker_limit]
         stripped = re.sub(r"\s*\[\d+\]", "", sentence)
         stripped = re.sub(r"\s{2,}", " ", stripped).strip()
         if kept:
-            markers = "".join(f" [{old_to_new[value]}]" for value in kept)
+            markers = "".join(f" [{value}]" for value in kept)
             pieces.append(stripped + markers + separator)
         else:
             pieces.append(stripped + " " + UNCITED_TAG + separator)
     return "".join(pieces)
+
+
+def _keep_referenced_citations(
+    answer_md: str, citations: list[dict[str, Any]]
+) -> tuple[str, list[dict[str, Any]]]:
+    """Compact citation numbers after a sentence or marker was removed."""
+    used = sorted(
+        {
+            int(marker)
+            for marker in _MARKER.findall(answer_md)
+            if 1 <= int(marker) <= len(citations)
+        }
+    )
+    old_to_new = {old: f"[{new}]" for new, old in enumerate(used, start=1)}
+    return (
+        _MARKER.sub(lambda match: old_to_new.get(int(match[1]), ""), answer_md),
+        [citations[old - 1] for old in used],
+    )
 
 
 def _finalize_citations(
@@ -789,13 +815,14 @@ def _finalize_citations(
     *,
     prompt_text: str | None = None,
     employee_id: str | None = None,
+    bind_findings: bool = False,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Validate citations against what the prompt showed; renumber markers.
 
     A citation with a ``chunk_id`` must quote its chunk verbatim (the locked
     rule). A citation with only a ``source_id`` follows the company-wide rule:
     the source must be present in the prompt's evidence and its quote is that
-    evidence text. Anything else is dropped.
+    evidence text. Global citations also name the exact finding.
     """
     by_id = {chunk["id"]: chunk for chunk in chunks}
     allowed: set[str] = set()
@@ -816,7 +843,11 @@ def _finalize_citations(
             quote = str(cite.get("quote") or "")
             if chunk_id:
                 chunk = by_id.get(chunk_id)
-                if chunk is None or not quote or quote not in chunk["text"]:
+                if (
+                    chunk is None
+                    or count_units(" ".join(re.findall(r"[^\W_]+", quote))) < MIN_CITATION_UNITS
+                    or quote not in chunk["text"]
+                ):
                     continue
                 # #768 5.4: the quote must also be in the final prompt text. A
                 # bad chunk citation never falls back to a source-level one.
@@ -835,6 +866,11 @@ def _finalize_citations(
                 continue
             source_id = str(cite.get("source_id") or "")
             if source_id not in allowed:
+                continue
+            finding = str(cite.get("finding") or "")
+            if bind_findings and (
+                not finding.strip() or finding not in texts_by_source[source_id]
+            ):
                 continue
             try:
                 uuid.UUID(source_id)
@@ -862,13 +898,23 @@ def _finalize_citations(
                     "source_id": source_id,
                     "title": str(row[0]),
                     "chunk_id": None,
-                    "quote": _supporting_text(paragraph, texts_by_source[source_id]),
+                    "quote": finding if bind_findings else _supporting_text(
+                        paragraph, texts_by_source[source_id]
+                    ),
                     "locator": None,
                 }
             )
             old_to_new[index] = len(kept)
+        marker_limit = GLOBAL_CITATIONS_PER_SENTENCE if bind_findings else None
+        answer_md = _renumber(answer_md, old_to_new, marker_limit=marker_limit)
+        if bind_findings:
+            answer_md, kept = _keep_referenced_citations(answer_md, kept)
         return add_designflow_citations(
-            conn, _renumber(answer_md, old_to_new), kept, evidence or []
+            conn,
+            answer_md,
+            kept,
+            evidence or [],
+            one_stage_per_sentence=bind_findings,
         )
 
 
@@ -918,7 +964,7 @@ def _finalize_global(
     quote is that prompt's supporting evidence text — never the nearest
     chunk of the source, which was never shown to the model.
     """
-    return _finalize_citations(answer_md, raw_citations, [], evidence)
+    return _finalize_citations(answer_md, raw_citations, [], evidence, bind_findings=True)
 
 
 # -------------------------------------------------------------------- local
@@ -2537,7 +2583,7 @@ def _dont_know(
     return {
         "answer_md": (
             "I don't know — nothing in the company map is close enough to "
-            "this question to answer from it."
+            "this question to answer from it. Ask your manager who can confirm it."
         ),
         "citations": [],
         "mode_used": mode_used,
@@ -2755,6 +2801,7 @@ def _local_answer(
             ],
         },
         "answer_md": final_md,
+        "_abstention": str(raw.get("abstention") or "").strip(),
         "citations": citations,
         "mode_used": mode_used,
         "entities": entities,
@@ -3021,12 +3068,14 @@ def _map_batch(
         raw = _ask(prompt, settings, usage)
     finally:
         _RESERVE_MAP_RETRY.reset(token)
-    shown = {
-        str(source_id)
-        for report in batch
-        for finding in report.get("findings") or []
-        for source_id in (finding.get("source_ids") or [])
-    }
+    sources_by_finding: dict[str, set[str]] = {}
+    for report in batch:
+        for finding in report.get("findings") or []:
+            text = str(finding.get("text") or "").strip()
+            if text:
+                sources_by_finding.setdefault(text, set()).update(
+                    str(source_id) for source_id in finding.get("source_ids") or []
+                )
     points: list[dict[str, Any]] = []
     for point_idx, item in enumerate(raw.get("points") or []):
         if not isinstance(item, dict):
@@ -3035,15 +3084,18 @@ def _map_batch(
             relevance = float(item.get("relevance") or 0)
         except (TypeError, ValueError):
             relevance = 0.0
-        # #768 5.4: a point may name only sources of the reports in its batch.
+        text = str(item.get("text") or "").strip()
+        shown = sources_by_finding.get(text, set())
         source_ids = [
             str(source_id)
             for source_id in (item.get("source_ids") or [])
-            if str(source_id).strip() and str(source_id) in shown
+            if str(source_id) in shown
         ]
+        if not source_ids:
+            continue
         points.append(
             {
-                "text": str(item.get("text") or ""),
+                "text": text,
                 "source_ids": source_ids,
                 "relevance": relevance,
                 "_order": (batch_idx, point_idx),
@@ -3300,6 +3352,7 @@ def _global_answer(
             ],
         },
         "answer_md": final_md,
+        "_abstention": str(raw.get("abstention") or "").strip(),
         "citations": citations,
         "mode_used": "global",
         "entities": [],

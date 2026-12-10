@@ -238,7 +238,7 @@ class FakeAnswer:
         for position, item in enumerate(points, start=1):
             markers = ""
             for source_id in sorted(set(item["source_ids"])):
-                citations.append({"source_id": source_id})
+                citations.append({"source_id": source_id, "finding": item["text"]})
                 markers += f"[{len(citations)}]"
             lines.append(f"{position}. {item['text']} {markers}")
         payload: dict[str, Any] = {
@@ -534,7 +534,7 @@ def test_global_answer_ranks_licensing_delay_top(
 def test_invalid_citation_dropped(
     answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any
 ) -> None:
-    """A fabricated quote is dropped and its sentence is marked (uncited)."""
+    """A fabricated quote and its sentence are dropped."""
     fake_embeds(monkeypatch, {})
     source_id, chunk_id, _entity_id = _seed_minimal(db)
     run_project()
@@ -555,8 +555,8 @@ def test_invalid_citation_dropped(
         "The sign-off stalls at the licensor review step."
     ]
     assert result["citations"][0]["source_id"] == source_id
-    assert "(uncited)" in result["answer_md"]
-    assert "pretends evidence. (uncited)" in result["answer_md"]
+    assert "pretends evidence" not in result["answer_md"]
+    assert any("pretends evidence" in topic for topic in result["unknowns"])
     assert "these words appear in no chunk at all" not in result["answer_md"]
     assert "stalls at the licensor review step. [1]" in result["answer_md"]
 
@@ -775,15 +775,10 @@ def test_global_ignores_superseded_reports(
 # ------------------------------- H1: every sentence supported or marked
 
 
-def test_unsupported_sentence_marked(
+def test_unsupported_sentence_omitted(
     answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any
 ) -> None:
-    """H1 gate: a sentence its quotes do not support is rewritten once, then marked.
-
-    Policy: the rewrite is adopted only when a re-check finds it supported;
-    otherwise the original sentence is shown with
-    ``(unsupported \u2014 my inference)`` (shown, never deleted).
-    """
+    """A sentence that still fails after its rewrite moves to unknowns."""
     fake_embeds(monkeypatch, {})
     _seed_minimal(db)
     run_project()
@@ -799,11 +794,9 @@ def test_unsupported_sentence_marked(
         "unknowns": [],
     }
     result = answer_question(STALL_QUESTION, "local", [])
-    assert (
-        "A robot army halts the sign-off step. [1] (unsupported \u2014 my inference)"
-        in result["answer_md"]
-    )
-    assert result["supported_share"] == pytest.approx(0.5)
+    assert "robot army" not in result["answer_md"]
+    assert any("robot army" in topic for topic in result["unknowns"])
+    assert result["supported_share"] == pytest.approx(1.0)
     assert len(fake.support.check_prompts) == 3  # two checks plus the re-check
     assert len(fake.support.rewrite_prompts) == 1
 
@@ -835,10 +828,10 @@ def test_unsupported_sentence_rewrite_adopted(
     assert result["supported_share"] == pytest.approx(1.0)
 
 
-def test_uncited_sentence_marked(
+def test_uncited_sentence_omitted(
     answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any
 ) -> None:
-    """H1 gate: a sentence with no citation is marked (uncited), never passed through."""
+    """A sentence with no citation moves to unknowns."""
     fake_embeds(monkeypatch, {})
     _seed_minimal(db)
     run_project()
@@ -852,11 +845,9 @@ def test_uncited_sentence_marked(
         "unknowns": [],
     }
     result = answer_question(STALL_QUESTION, "local", [])
-    assert (
-        "A bare claim floats without any source at all. (uncited)"
-        in result["answer_md"]
-    )
-    assert result["supported_share"] == pytest.approx(0.5)
+    assert "A bare claim" not in result["answer_md"]
+    assert any("A bare claim" in topic for topic in result["unknowns"])
+    assert result["supported_share"] == pytest.approx(1.0)
 
 
 def test_global_cannot_cite_unseen_source(
@@ -893,7 +884,10 @@ def test_global_cannot_cite_unseen_source(
         "answer_md": (
             "The release stalls at sign-off [1]. A side process hides the truth [2]."
         ),
-        "citations": [{"source_id": seen}, {"source_id": unseen}],
+        "citations": [
+            {"source_id": seen, "finding": "Sign-off stalls the release"},
+            {"source_id": unseen, "finding": "Sign-off stalls the release"},
+        ],
         "unknowns": [],
     }
     result = answer_question("What stalls the release?", "global", [])
@@ -901,14 +895,15 @@ def test_global_cannot_cite_unseen_source(
     # H1: the quote is the prompt's supporting evidence text, not a chunk.
     assert result["citations"][0]["quote"] == "Sign-off stalls the release"
     assert result["citations"][0]["chunk_id"] is None
-    assert "A side process hides the truth. (uncited)" in result["answer_md"]
-    assert result["supported_share"] == pytest.approx(0.5)
+    assert "A side process hides the truth" not in result["answer_md"]
+    assert any("A side process hides the truth" in topic for topic in result["unknowns"])
+    assert result["supported_share"] == pytest.approx(1.0)
 
 
-def test_staged_check_marks_leftovers_verifying(
+def test_staged_check_omits_unchecked_claims(
     answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any
 ) -> None:
-    """Plan §13 staged path: past the budget, non-priority sentences show (verifying)."""
+    """Past the support budget, unchecked sentences move to unknowns."""
     fake_embeds(monkeypatch, {})
     _seed_minimal(db)
     run_project()
@@ -926,9 +921,9 @@ def test_staged_check_marks_leftovers_verifying(
     }
     result = answer_question(STALL_QUESTION, "local", [])
     assert "The count reached 5 in 2026. [1]" in result["answer_md"]
-    assert "plain claim alpha. [1] (verifying)" in result["answer_md"]
-    assert "plain claim beta. [1] (verifying)" in result["answer_md"]
-    assert result["supported_share"] == pytest.approx(round(1 / 3, 4))
+    assert "plain claim" not in result["answer_md"]
+    assert sum("plain claim" in topic for topic in result["unknowns"]) == 2
+    assert result["supported_share"] == pytest.approx(1.0)
 
 
 # ------------------------------- C4: function-scoped answering with a budget

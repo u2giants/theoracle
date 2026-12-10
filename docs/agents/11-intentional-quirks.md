@@ -10,6 +10,14 @@ read-when: code looks wrong, duplicated or odd and you are about to change it
 
 ## 11. Intentional quirks and non-obvious decisions
 
+### Answer support
+
+For #768, the answer verifier supersedes the original H1 display rule. A
+sentence without verified support moves to the answer's unknowns after at most
+one rewrite. The answer retains citations only for sentences that remain.
+Company-wide citations pair a source with the exact finding supplied to the
+model and are limited to three per sentence.
+
 Oracle 2 and the old workers were removed in #398 (2026-11-04); quirks that described the deleted code were removed.
 
 ### One employee can have many auth identities
