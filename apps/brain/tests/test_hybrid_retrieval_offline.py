@@ -336,3 +336,74 @@ def test_route_functions_tie_breaks_by_key(
 
     routed = answer._route_functions("How do approvals work?", [], SimpleNamespace(), {})
     assert [item["key"] for item in routed] == ["it-systems", "licensing", "sampling"]
+
+
+def test_open_corpus_vector_excludes_rag_only_only_for_question_queries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#768: hybrid questions exclude rag_only on open-corpus vector; vector-only keeps it."""
+    def _run_select(question: str | None) -> list[str]:
+        conn = Mock()
+        conn.execute.return_value.fetchall.return_value = []
+        monkeypatch.setattr(
+            answer,
+            "get_pool",
+            lambda: SimpleNamespace(connection=lambda: nullcontext(conn)),
+        )
+        monkeypatch.setattr(answer, "_lexical_arms", lambda *_, **__: ([], []))
+        monkeypatch.setattr(answer, "_named_document_hits", lambda *_: [])
+        monkeypatch.setattr(answer, "_matching_rules", lambda *_: [])
+        monkeypatch.setattr(answer, "_select_operational", lambda *_, **__: ([], []))
+        monkeypatch.setattr(answer, "apply_learning_tiebreaker", lambda _, hits, **kw: hits)
+        answer._select_chunks([1.0], [], question=question)
+        return [
+            call.args[0]
+            for call in conn.execute.call_args_list
+            if "WHERE c.embedding IS NOT NULL" in call.args[0]
+        ]
+
+    q_sqls = _run_select("How do licensing approvals work?")
+    assert any("AND s.ingest_tier != 'rag_only'" in sql for sql in q_sqls)
+
+    v_sqls = _run_select(None)
+    assert v_sqls and all("!= 'rag_only'" not in sql for sql in v_sqls)
+
+
+def test_diversify_by_source_interleaves_round_robin() -> None:
+    """#768: distinct sources lead round-robin before any source claims extra slots."""
+    items = [
+        {"id": "A1", "source_id": "A"},
+        {"id": "A2", "source_id": "A"},
+        {"id": "A3", "source_id": "A"},
+        {"id": "A4", "source_id": "A"},
+        {"id": "B1", "source_id": "B"},
+        {"id": "B2", "source_id": "B"},
+        {"id": "C1", "source_id": "C"},
+    ]
+    out = answer._diversify_by_source(items, max_per_source=3)
+    assert [item["id"] for item in out] == ["A1", "B1", "C1", "A2", "B2", "A3", "A4"]
+
+
+def test_function_assign_build_prompt_includes_aliases() -> None:
+    """#768: build_prompt serializes non-empty aliases and omits blank ones."""
+    from brain.function_assign import build_prompt  # noqa: PLC0415
+
+    prompt = build_prompt(
+        "Sample routing check",
+        [
+            {
+                "key": "licensing",
+                "name": "Licensing",
+                "description": "Brand deals",
+                "aliases": [" Brand Licensing ", "", "  "],
+            },
+            {
+                "key": "it-systems",
+                "name": "IT & Systems",
+                "description": "Tools",
+                "aliases": ["", "   "],
+            },
+        ],
+    )
+    assert '"aliases": ["Brand Licensing"]' in prompt
+    assert prompt.count('"aliases"') == 1

@@ -125,17 +125,26 @@ def function_assign_prompt_hash() -> str:
     return hashlib.sha256(f"function_assign:{prompt_sha}".encode()).hexdigest()
 
 
+def _function_prompt_entry(item: dict[str, Any]) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "key": item["key"],
+        "name": item["name"],
+        "description": item["description"],
+    }
+    aliases = [
+        str(alias).strip()
+        for alias in (item.get("aliases") or [])
+        if str(alias).strip()
+    ]
+    if aliases:
+        entry["aliases"] = aliases
+    return entry
+
+
 def build_prompt(chunk_text: str, functions: list[dict[str, Any]]) -> str:
     """Fill ``prompts/function_assign.md`` for one chunk."""
     functions_json = json.dumps(
-        [
-            {
-                "key": item["key"],
-                "name": item["name"],
-                "description": item["description"],
-            }
-            for item in functions
-        ],
+        [_function_prompt_entry(item) for item in functions],
         ensure_ascii=False,
     )
     return (
