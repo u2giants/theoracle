@@ -497,6 +497,12 @@ def _run_main_schedules(stop: threading.Event | None = None) -> None:
         if stop is not None and stop.is_set():
             return
         try:
+            if is_draining():
+                return
+        except Exception as exc:
+            logger.warning("drain state check failed: %s", exc)
+            return
+        try:
             fn()
         except Exception as exc:
             logger.warning("%s failed: %s", label, exc)
