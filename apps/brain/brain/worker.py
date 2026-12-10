@@ -473,6 +473,51 @@ LINKER_KINDS: tuple[str, ...] = ("resolve",)
 FRESH_READER_KINDS: tuple[str, ...] = ("read_source", "intake_ingest")
 
 
+def _run_main_schedules(stop: threading.Event | None = None) -> None:
+    """Queue any due main-lane periodic jobs and sweep stale conversations."""
+    steps = (
+        ("interview tick scheduling", maybe_queue_interview_tick),
+        ("directory sync scheduling", maybe_queue_directory_sync),
+        ("order history sync scheduling", maybe_queue_order_history_sync),
+        ("designflow journey sync scheduling", maybe_queue_designflow_journey_sync),
+        ("designflow licensing sync scheduling", maybe_queue_designflow_licensing_sync),
+        ("process mining scheduling", maybe_queue_process_mining),
+        ("structured backfill scheduling", maybe_queue_structured_backfill),
+        ("message intake scheduling", maybe_queue_intake),
+        ("meeting sweep scheduling", maybe_queue_meeting_sweep),
+        ("chain healing scheduling", maybe_queue_ensure_chain),
+        ("glossary drift scheduling", maybe_queue_glossary_drift),
+        ("eval draft scheduling", maybe_queue_eval_draft),
+        ("proactive tick scheduling", maybe_queue_proactive_tick),
+        ("usage learning scheduling", maybe_queue_curate_learnings),
+        ("teams intake sweep", close_stale_threads),
+        ("interview conversation sweep", conversation_mod.sweep_conversations),
+    )
+    for label, fn in steps:
+        if stop is not None and stop.is_set():
+            return
+        try:
+            fn()
+        except Exception as exc:
+            logger.warning("%s failed: %s", label, exc)
+
+
+def _schedule_main_loop(stop: threading.Event) -> None:
+    """Run main-lane schedule checks on their own interval while not draining.
+
+    Runs on its own thread so a busy main worker (long whole-map jobs or a
+    priority-job stream) never starves 6-hourly syncs (#768).
+    """
+    while not stop.wait(SCHEDULE_CHECK_SECONDS):
+        try:
+            if is_draining():
+                continue
+        except Exception as exc:
+            logger.warning("drain state check failed: %s", exc)
+            continue
+        _run_main_schedules(stop)
+
+
 def run_worker(
     stop: threading.Event,
     lane: str = MAIN_LANE,
@@ -481,12 +526,13 @@ def run_worker(
     """Claim, run and record jobs until ``stop`` is set; sleep 2 s when idle.
 
     A job that raises is retried with backoff before it is marked failed.
-    About once a minute it also queues the hourly ``ensure_chain`` (heals work
-    left behind), queues the hourly ``interview_tick`` (a no-op
-    while ``BRAIN_INTERVIEW_ENABLED`` is false), queues ``directory_sync`` when
-    configured, closes Teams intake threads quiet for 20 minutes and heals
-    interview conversations (#604). Only the main lane schedules; the
-    interview lane (``lane='interview'``) only claims its own jobs.
+    About once a minute the main lane also queues the hourly ``ensure_chain``
+    (heals work left behind), queues the hourly ``interview_tick`` (a no-op
+    while ``BRAIN_INTERVIEW_ENABLED`` is false), queues ``directory_sync`` and
+    6-hourly ERP/DesignFlow syncs when configured, closes Teams intake threads
+    quiet for 20 minutes and heals interview conversations (#604). Only the
+    main lane schedules; the interview lane (``lane='interview'``) only claims
+    its own jobs.
     """
     # Only the one unrestricted main worker schedules and sweeps; reader
     # workers (``kinds`` set) only claim their own per-source jobs.
@@ -501,6 +547,7 @@ def run_worker(
     # on the linker's entity-write lock, and whole-map jobs such as the
     # directory sync waited behind it (#768, 2026-12-08).
     exclude = LINKER_KINDS if main else ()
+    scheduler_thread: threading.Thread | None = None
     if main:
         threading.Thread(
             target=_sweep_orphans_after_grace,
@@ -508,131 +555,75 @@ def run_worker(
             name="brain-orphan-sweep",
             daemon=True,
         ).start()
-    while not stop.is_set():
-        now = time.monotonic()
-        try:
-            draining = is_draining()
-        except Exception as exc:
-            logger.warning("drain state check failed: %s", exc)
-            stop.wait(POLL_SECONDS)
-            continue
-        if draining:
-            stop.wait(POLL_SECONDS)
-            continue
-        # A queued priority job (one linking pass, a scheduled sync) goes
-        # before the scheduling pass, which took over 15 minutes on a
-        # disk-bound database and held linking back (2026-12-08).
-        job: dict[str, Any] | None = None
-        if main and prefer_priority:
+        scheduler_thread = threading.Thread(
+            target=_schedule_main_loop,
+            args=(stop,),
+            name="brain-main-scheduler",
+            daemon=True,
+        )
+        scheduler_thread.start()
+    try:
+        while not stop.is_set():
+            now = time.monotonic()
             try:
-                job = claim_next_job(
-                    lane,
-                    respect_drain=True,
-                    kinds=PRIORITY_KINDS,
-                    prefer_priority=False,
-                    exclude_kinds=exclude,
-                )
+                draining = is_draining()
             except Exception as exc:
-                logger.warning("priority job claim failed: %s", exc)
-        if job is None and main and now - last_schedule_check >= SCHEDULE_CHECK_SECONDS:
-            last_schedule_check = now
-            try:
-                maybe_queue_interview_tick()
-            except Exception as exc:
-                logger.warning("interview tick scheduling failed: %s", exc)
-            try:
-                maybe_queue_directory_sync()
-            except Exception as exc:
-                logger.warning("directory sync scheduling failed: %s", exc)
-            try:
-                maybe_queue_order_history_sync()
-            except Exception as exc:
-                logger.warning("order history sync scheduling failed: %s", exc)
-            try:
-                maybe_queue_designflow_journey_sync()
-            except Exception as exc:
-                logger.warning("designflow journey sync scheduling failed: %s", exc)
-            try:
-                maybe_queue_designflow_licensing_sync()
-            except Exception as exc:
-                logger.warning("designflow licensing sync scheduling failed: %s", exc)
-            try:
-                maybe_queue_process_mining()
-            except Exception as exc:
-                logger.warning("process mining scheduling failed: %s", exc)
-            try:
-                maybe_queue_structured_backfill()
-            except Exception as exc:
-                logger.warning("structured backfill scheduling failed: %s", exc)
-            try:
-                maybe_queue_intake()
-            except Exception as exc:
-                logger.warning("message intake scheduling failed: %s", exc)
-            try:
-                maybe_queue_meeting_sweep()
-            except Exception as exc:
-                logger.warning("meeting sweep scheduling failed: %s", exc)
-            try:
-                maybe_queue_ensure_chain()
-            except Exception as exc:
-                logger.warning("chain healing scheduling failed: %s", exc)
-            try:
-                maybe_queue_glossary_drift()
-            except Exception as exc:
-                logger.warning("glossary drift scheduling failed: %s", exc)
-            try:
-                maybe_queue_eval_draft()
-            except Exception as exc:
-                logger.warning("eval draft scheduling failed: %s", exc)
-            try:
-                maybe_queue_proactive_tick()
-            except Exception as exc:
-                logger.warning("proactive tick scheduling failed: %s", exc)
-            try:
-                maybe_queue_curate_learnings()
-            except Exception as exc:
-                logger.warning("usage learning scheduling failed: %s", exc)
-            try:
-                close_stale_threads()
-            except Exception as exc:
-                logger.warning("teams intake sweep failed: %s", exc)
-            try:
-                conversation_mod.sweep_conversations()
-            except Exception as exc:
-                logger.warning("interview conversation sweep failed: %s", exc)
-        if intake_scheduler and now - last_schedule_check >= SCHEDULE_CHECK_SECONDS:
-            last_schedule_check = now
-            try:
-                maybe_queue_intake_collect()
-            except Exception as exc:
-                logger.warning("intake collection scheduling failed: %s", exc)
-        if job is None:
-            try:
-                job = claim_next_job(
-                    lane,
-                    respect_drain=True,
-                    kinds=kinds,
-                    prefer_priority=prefer_priority,
-                    exclude_kinds=exclude,
-                )
-            except Exception as exc:
-                logger.warning("job claim failed: %s", exc)
+                logger.warning("drain state check failed: %s", exc)
                 stop.wait(POLL_SECONDS)
                 continue
-        if job is None:
-            stop.wait(POLL_SECONDS)
-            continue
-        # After a scheduled job, give the oldest eligible job the next turn.
-        prefer_priority = job["kind"] not in PRIORITY_KINDS
-        error: str | None = None
-        token = current_lane.set(lane)
-        try:
-            run_handler(job)
-        except Exception as exc:
-            logger.exception("job %s failed", job["id"])
-            error = str(exc)
-        finally:
-            current_lane.reset(token)
-        state = record_result(job["id"], error)
-        if error is not None:
-            after_job_failed(job, state)
+            if draining:
+                stop.wait(POLL_SECONDS)
+                continue
+            # A queued priority job (one linking pass, a scheduled sync) goes
+            # before any non-priority work (#768, 2026-12-08).
+            job: dict[str, Any] | None = None
+            if main and prefer_priority:
+                try:
+                    job = claim_next_job(
+                        lane,
+                        respect_drain=True,
+                        kinds=PRIORITY_KINDS,
+                        prefer_priority=False,
+                        exclude_kinds=exclude,
+                    )
+                except Exception as exc:
+                    logger.warning("priority job claim failed: %s", exc)
+            if intake_scheduler and now - last_schedule_check >= SCHEDULE_CHECK_SECONDS:
+                last_schedule_check = now
+                try:
+                    maybe_queue_intake_collect()
+                except Exception as exc:
+                    logger.warning("intake collection scheduling failed: %s", exc)
+            if job is None:
+                try:
+                    job = claim_next_job(
+                        lane,
+                        respect_drain=True,
+                        kinds=kinds,
+                        prefer_priority=prefer_priority,
+                        exclude_kinds=exclude,
+                    )
+                except Exception as exc:
+                    logger.warning("job claim failed: %s", exc)
+                    stop.wait(POLL_SECONDS)
+                    continue
+            if job is None:
+                stop.wait(POLL_SECONDS)
+                continue
+            # After a scheduled job, give the oldest eligible job the next turn.
+            prefer_priority = job["kind"] not in PRIORITY_KINDS
+            error: str | None = None
+            token = current_lane.set(lane)
+            try:
+                run_handler(job)
+            except Exception as exc:
+                logger.exception("job %s failed", job["id"])
+                error = str(exc)
+            finally:
+                current_lane.reset(token)
+            state = record_result(job["id"], error)
+            if error is not None:
+                after_job_failed(job, state)
+    finally:
+        if scheduler_thread is not None:
+            scheduler_thread.join(timeout=5.0)

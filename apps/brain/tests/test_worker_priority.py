@@ -118,3 +118,78 @@ class MainWorkerLeavesResolveTest(unittest.TestCase):
 
         self.assertTrue(excluded)
         self.assertTrue(all("resolve" in e for e in excluded))
+
+
+class BusyMainLaneSchedulingTest(unittest.TestCase):
+    def test_scheduled_syncs_queue_while_main_lane_is_busy(self):
+        """#768: a busy main lane (held job or priority stream) still queues due syncs."""
+        stop = threading.Event()
+        licensing_queued = threading.Event()
+        order_history_queued = threading.Event()
+        schedulers = {
+            name: (lambda *_a, **_k: None)
+            for name in dir(worker)
+            if name.startswith("maybe_queue_")
+        }
+        schedulers["maybe_queue_designflow_licensing_sync"] = (
+            lambda: licensing_queued.set() or True
+        )
+        schedulers["maybe_queue_order_history_sync"] = (
+            lambda: order_history_queued.set() or True
+        )
+
+        def claim(lane, *, respect_drain, kinds, prefer_priority, exclude_kinds=()):
+            # Always return a priority job so the main lane is never idle.
+            return {"id": 1, "kind": "project"}
+
+        with (
+            patch.multiple(worker, **schedulers),
+            patch.object(worker, "close_stale_threads"),
+            patch.object(worker.conversation_mod, "sweep_conversations"),
+            patch.object(worker, "SCHEDULE_CHECK_SECONDS", 0.02),
+            patch.object(worker, "ORPHAN_GRACE_SECONDS", 3600.0),
+            patch.object(worker, "is_draining", return_value=False),
+            patch.object(worker, "boot_time", return_value=0),
+            patch.object(worker, "claim_next_job", side_effect=claim),
+            patch.object(worker, "run_handler", side_effect=lambda _job: stop.wait(5.0)),
+            patch.object(worker, "record_result"),
+        ):
+            thread = threading.Thread(target=worker.run_worker, args=(stop,), daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(
+                    licensing_queued.wait(2.0),
+                    "designflow_licensing_sync check ran while main lane held a job",
+                )
+                self.assertTrue(
+                    order_history_queued.wait(2.0),
+                    "order_history_sync check ran while main lane held a job",
+                )
+            finally:
+                stop.set()
+                thread.join(timeout=5.0)
+
+    def test_reader_worker_does_not_run_main_scheduler(self):
+        """#768: reader workers (kinds set) never run main-lane schedule checks."""
+        stop = threading.Event()
+        called = threading.Event()
+
+        with (
+            patch.object(worker, "maybe_queue_designflow_licensing_sync", side_effect=lambda: called.set()),
+            patch.object(worker, "SCHEDULE_CHECK_SECONDS", 0.01),
+            patch.object(worker, "POLL_SECONDS", 0.01),
+            patch.object(worker, "is_draining", return_value=False),
+            patch.object(worker, "claim_next_job", return_value=None),
+        ):
+            thread = threading.Thread(
+                target=worker.run_worker,
+                args=(stop,),
+                kwargs={"kinds": worker.READER_KINDS},
+                daemon=True,
+            )
+            thread.start()
+            try:
+                self.assertFalse(called.wait(0.08))
+            finally:
+                stop.set()
+                thread.join(timeout=5.0)
