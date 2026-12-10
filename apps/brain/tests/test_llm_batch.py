@@ -1164,3 +1164,74 @@ def test_flex_bundle_stops_at_window_cap(
         ([jids[1], jids[2]],),
     ).fetchall()
     assert states == [("done",), ("queued",)]
+
+
+def test_long_flex_thread_runs_one_slice_per_job(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#768: a thread over the window cap saves one slice and queues the rest."""
+    from psycopg.types.json import Json
+
+    from tests.conftest import fake_embeddings
+
+    fake_embeddings(monkeypatch)
+    monkeypatch.setattr(rel_mod, "after_source_relations", lambda _sid: None)
+    monkeypatch.setattr(rel_mod, "FLEX_BUNDLE_MAX_WINDOWS", 2)
+    monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier")
+    monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("BRAIN_RELATIONS_FLEX", "true")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-flex-slice")
+    get_settings.cache_clear()
+
+    sid = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, read_state) "
+        "VALUES ('transcript', 'Long', 'cmap/slice/0', 'sha-slice-0', 30, 'email', "
+        "'extracting') RETURNING id::text",
+    ).fetchone()[0]
+    for ordinal in range(3):
+        db.execute(
+            "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+            "VALUES (%s, %s, %s, %s, 10)",
+            (sid, ordinal, Json({"turn": ordinal + 1}), f"Alex: Approve spec {ordinal}."),
+        )
+    jid = db.execute(
+        "INSERT INTO cmap.job (kind, payload, state) "
+        "VALUES ('relations', %s, 'running') RETURNING id",
+        (Json({"source_id": sid}),),
+    ).fetchone()[0]
+    db.commit()
+
+    rounds: list[int] = []
+
+    def fake_flex(model: str, items: list[BatchItem], **_kw: Any) -> dict[str, BatchResult]:
+        rounds.append(len(items))
+        return {
+            item.custom_id: BatchResult(
+                custom_id=item.custom_id,
+                status="ok",
+                payload={"relations": [], "new_mentions": []},
+                usage={},
+            )
+            for item in items
+        }
+
+    monkeypatch.setattr(rel_mod, "run_flex", fake_flex)
+    rel_mod.handle_relations({"id": jid, "payload": {"source_id": sid}})
+
+    assert rounds and max(rounds) == 2, "one slice at the 2-window cap"
+    nxt = db.execute(
+        "SELECT j.id FROM cmap.job j JOIN cmap.job o ON o.id = %s "
+        "WHERE j.kind = 'relations' AND j.state = 'queued' "
+        "AND j.payload->>'source_id' = %s AND j.created_at = o.created_at",
+        (jid, sid),
+    ).fetchall()
+    assert len(nxt) == 1, "the rest is queued in the job's place"
+    assert db.execute(
+        "SELECT read_state FROM cmap.source WHERE id = %s", (sid,)
+    ).fetchone()[0] == "extracting", "source not finished after the first slice"
+
+    rel_mod.handle_relations({"id": nxt[0][0], "payload": {"source_id": sid}})
+    get_settings.cache_clear()
+    assert db.execute(
+        "SELECT read_state FROM cmap.source WHERE id = %s", (sid,)
+    ).fetchone()[0] != "extracting", "last slice finishes the source"

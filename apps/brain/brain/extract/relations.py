@@ -1800,6 +1800,17 @@ def _finish_sibling_job(job_id: Any, *, requeue: bool = False) -> None:
         conn.commit()
 
 
+def _queue_next_slice(job_id: Any) -> None:
+    """Queue this relations job again for the thread's next slice, keeping its place."""
+    with get_pool().connection() as conn:
+        conn.execute(
+            "INSERT INTO cmap.job (kind, payload, lane, created_at) "
+            "SELECT kind, payload, lane, created_at FROM cmap.job WHERE id = %s",
+            (job_id,),
+        )
+        conn.commit()
+
+
 def _is_colab_offload(source_id: str) -> bool:
     """True when ``cmap.source.colab_offload`` is enabled for ``source_id``."""
     with get_pool().connection() as conn:
@@ -1873,6 +1884,7 @@ def handle_relations(job: dict[str, Any]) -> None:
     billing_error: Exception | None = None
 
     sync_pending = pending
+    more_left = False
     if (
         message_mode
         and pending
@@ -1891,6 +1903,12 @@ def handle_relations(job: dict[str, Any]) -> None:
             window_cap = (
                 FLEX_BUNDLE_MAX_WINDOWS if settings.brain_relations_flex else None
             )
+            if window_cap is not None and len(pending) > window_cap:
+                # A long thread runs one bundle-sized slice per job and queues
+                # the rest, so its finished windows are saved every few minutes
+                # and a restart loses one slice, not hours (#768).
+                pending = pending[:window_cap]
+                more_left = True
             sibling_limit = _sibling_claim_limit(settings)
             if window_cap is not None and len(pending) >= window_cap:
                 sibling_limit = 0
@@ -2059,6 +2077,9 @@ def handle_relations(job: dict[str, Any]) -> None:
     if failed and not written:
         # Every chunk failed: never finish done with nothing written (#992).
         raise RelationsError(f"all {failed} relations chunks failed; job will retry")
+    if more_left:
+        _queue_next_slice(job.get("id"))
+        return
     state = finish_source(source_id)
     logger.info(
         "relations source=%s finished as %s (failed chunks=%d)",
