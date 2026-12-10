@@ -1803,18 +1803,22 @@ def _promote_exact_code_records(
     the passage budget (#768). At most ``OPERATIONAL_CAP`` exact-title matches
     move to the front; everything else keeps its fused order.
     """
-    codes = lexical.code_tokens(question)
+    # Bare numbers, dates and numeric quantities are useful lexical terms,
+    # but promotion requires an identifier containing both letters and digits.
+    codes = {
+        code
+        for code in lexical.code_tokens(question, limit=None)
+        if any(ch.isalpha() for ch in code)
+    }
     if not codes:
         return items
-    patterns = [
-        re.compile(rf"(^|[^A-Za-z0-9]){re.escape(code)}([^A-Za-z0-9]|$)", re.I)
-        for code in codes
-    ]
     promoted = [
         item
         for item in items
         if item.get("rag_only")
-        and any(p.search(str(item.get("title") or "")) for p in patterns)
+        and codes.intersection(
+            lexical.code_tokens(str(item.get("title") or ""), limit=None)
+        )
     ][:OPERATIONAL_CAP]
     if not promoted:
         return items
