@@ -79,3 +79,9 @@ Same sales-order question (names one customer PO that appears in ERP and in emai
 | After (5:41 PM EST, trace `61e46c9d`) | 1–10 (10 chunks) | 12–38 (27 chunks) | 1 | 1 of 2 chunk citations |
 
 The `sales order` concept rule (×8, origin `order_history`) now lifts the ERP records into the process tier, ahead of every map-eligible email chunk. Non-designated `rag_only` email still ranks last (39–52).
+
+## Licensing tagging & scheduler verification (2026-12-10, 5:31 PM EST) — passed
+
+- **Tagging backfill live:** `designflow_licensing_sync` job `55223cd5-4e1f-4835-a5c6-b3f5cc951682` finished `done` (`2:48 PM – 2:49 PM EST`); all `3,035 / 3,035` live `designflow_licensing` chunks and `3,035` sources carry `licensing` tags (`cmap.chunk_function` / `cmap.source_function`).
+- **Scheduler decoupling live:** PR `#1280` (`889ddc1e`, `brain-main-scheduler` thread so main-lane sync checks run independently of `job is None` or held jobs) and PR `#1284` (`0aab5f09`, closes `#1281` by rechecking `is_draining()` between schedule steps) released to `oracle-brain` (`0aab5f09b59b26f316f834dd13cb2bc479c0f9ff`). Health `200`, workers resumed (`directory_sync`, `process_mining`, `intake_ingest` `done`).
+
