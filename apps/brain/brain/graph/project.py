@@ -189,6 +189,9 @@ def _rule_boost(
     ) / authority_multiplier(authority_tier)
 
 
+EDGE_LOAD_TIMEOUT = "10min"
+
+
 def _load_edges(
     conn: psycopg.Connection, entity_ids: list[str] | None = None
 ) -> list[dict[str, Any]]:
@@ -202,6 +205,9 @@ def _load_edges(
     if entity_ids is not None:
         scope = " AND fm.entity_id = ANY(%s::uuid[]) AND tm.entity_id = ANY(%s::uuid[])"
         params = (entity_ids, entity_ids)
+    # One whole-corpus read: on a busy or freshly restarted database it passed
+    # the role's 2-minute limit and failed every communities run (#1165).
+    conn.execute(f"SET LOCAL statement_timeout = '{EDGE_LOAD_TIMEOUT}'")
     rows = conn.execute(
         "SELECT fm.entity_id AS from_id, tm.entity_id AS to_id, r.rel_type, "
         "ch.source_id, r.description, r.stance, r.confidence, r.quote, r.chunk_id, "
@@ -222,6 +228,7 @@ def _load_edges(
         " AND r.valid_to IS NULL AND r.retracted_at IS NULL" + scope,
         params,
     ).fetchall()
+    conn.execute("SET LOCAL statement_timeout = DEFAULT")
     groups: dict[tuple[str, str, str], dict[str, Any]] = {}
     # #768 Step 3.2: concept-level authority rules boost the designated
     # system of record for the edge's functions, entity types and concepts.

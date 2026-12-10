@@ -245,8 +245,12 @@ def test_burst_of_sources_runs_the_chain_once(
     chain_kinds = _drain(
         monkeypatch, ("resolve", "project", "function_assign", "communities")
     )
-    assert chain_kinds[0] == "resolve" and chain_kinds[-1] == "communities"
-    assert sorted(chain_kinds[1:-1]) == ["function_assign", "project"]
+    # #1165: ``communities`` is a priority kind like ``project``, so it may
+    # run before ``function_assign``; its content hash covers function
+    # assignments, so the next build picks up any assignment that lands later.
+    assert chain_kinds[0] == "resolve"
+    assert chain_kinds.index("project") < chain_kinds.index("communities")
+    assert sorted(chain_kinds[1:]) == ["communities", "function_assign", "project"]
     done = db.execute(
         "SELECT kind, state FROM cmap.job "
         "WHERE kind IN ('resolve', 'project', 'function_assign', 'communities')"
