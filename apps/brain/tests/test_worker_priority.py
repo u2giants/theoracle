@@ -120,6 +120,35 @@ class MainWorkerLeavesResolveTest(unittest.TestCase):
         self.assertTrue(all("resolve" in e for e in excluded))
 
 
+class MainScheduleDrainTest(unittest.TestCase):
+    def test_drain_enabled_during_a_step_blocks_the_next_step(self):
+        stop = threading.Event()
+        draining = threading.Event()
+        first_step_started = threading.Event()
+        release_first_step = threading.Event()
+
+        def first_step():
+            first_step_started.set()
+            release_first_step.wait(5.0)
+
+        with (
+            patch.object(worker, "is_draining", side_effect=draining.is_set),
+            patch.object(worker, "maybe_queue_interview_tick", side_effect=first_step),
+            patch.object(worker, "maybe_queue_directory_sync", side_effect=stop.set) as next_step,
+        ):
+            thread = threading.Thread(target=worker._run_main_schedules, args=(stop,), daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(first_step_started.wait(2.0))
+                draining.set()
+            finally:
+                release_first_step.set()
+                thread.join(timeout=5.0)
+
+            self.assertFalse(thread.is_alive())
+            next_step.assert_not_called()
+
+
 class BusyMainLaneSchedulingTest(unittest.TestCase):
     def test_scheduled_syncs_queue_while_main_lane_is_busy(self):
         """#768: a busy main lane (held job or priority stream) still queues due syncs."""
