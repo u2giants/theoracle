@@ -206,3 +206,113 @@ def test_targeted_sales_order_record_outranks_primary_emails(
         [("passages", [hit["id"] for hit in hits], "\n\n".join)], ceiling=4
     )
     assert rendered["passages"] == "erp"
+
+
+def test_lexical_arms_defaults_to_non_rag_only_and_length_normalized() -> None:
+    """#768: primary lexical queries exclude rag_only and normalize by chunk length."""
+    conn = Mock()
+    conn.execute.return_value.fetchall.return_value = []
+
+    answer._lexical_arms(conn, "approval workflow", "false", "", [])
+    default_sql = conn.execute.call_args.args[0]
+    assert "s.ingest_tier != 'rag_only'" in default_sql
+    assert "ts_rank_cd(c.fts_en, q.query, 1)" in default_sql
+
+    conn.execute.reset_mock()
+    answer._lexical_arms(
+        conn,
+        "approval workflow",
+        "false",
+        "",
+        [],
+        extra_where=" AND s.ingest_tier = 'rag_only'",
+    )
+    op_sql = conn.execute.call_args.args[0]
+    assert "s.ingest_tier = 'rag_only'" in op_sql
+    assert "!= 'rag_only'" not in op_sql
+
+
+def test_authority_rule_triggers_operational_lookup_without_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#768/#1170: a rule naming an operational origin still searches rag_only without a code."""
+    process_hits = [
+        {"id": f"email-{index}", "source_id": f"email-{index}", "origin": "email"}
+        for index in range(3)
+    ]
+    erp = {
+        "id": "erp",
+        "source_id": "erp",
+        "title": "Order history",
+        "origin": "order_history",
+        "rag_only": True,
+    }
+    rule = {
+        "scope_kind": "concept",
+        "scope_key": "sales order",
+        "authoritative_origin": "order_history",
+        "weight_multiplier": 8.0,
+    }
+    conn = Mock()
+    conn.execute.return_value.fetchall.return_value = []
+    monkeypatch.setattr(
+        answer,
+        "get_pool",
+        lambda: SimpleNamespace(connection=lambda: nullcontext(conn)),
+    )
+    monkeypatch.setattr(
+        answer,
+        "_lexical_arms",
+        lambda *_, **kwargs: (
+            [erp] if kwargs.get("extra_where") else process_hits,
+            ["lexical_en"],
+        ),
+    )
+    monkeypatch.setattr(answer, "_named_document_hits", lambda *_: [])
+    monkeypatch.setattr(answer, "_matching_rules", lambda *_: [rule])
+    monkeypatch.setattr(answer, "apply_learning_tiebreaker", lambda _, hits, **kw: hits)
+
+    strategies: list[str] = []
+    hits = answer._select_chunks(
+        [1.0],
+        [],
+        question="Which shipment rule applies to customer orders?",
+        strategies=strategies,
+    )
+
+    assert hits[0]["id"] == "erp"
+    assert "rag_only_lookup" in strategies
+
+
+def test_route_functions_tie_breaks_by_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#768: equal routing weights break deterministically by function key."""
+    functions = [
+        {"id": "2", "key": "sampling", "name": "Sampling", "description": "Samples"},
+        {"id": "1", "key": "licensing", "name": "Licensing", "description": "Licenses"},
+        {"id": "3", "key": "it-systems", "name": "IT", "description": "Systems"},
+        {"id": "4", "key": "finance", "name": "Finance", "description": "Money"},
+    ]
+    conn = Mock()
+    monkeypatch.setattr(
+        answer,
+        "get_pool",
+        lambda: SimpleNamespace(connection=lambda: nullcontext(conn)),
+    )
+    monkeypatch.setattr(answer, "load_functions", lambda _c: functions)
+    monkeypatch.setattr(answer, "build_function_prompt", lambda *_a: "prompt")
+    monkeypatch.setattr(
+        answer,
+        "_ask",
+        lambda *_a: {
+            "functions": [
+                {"key": "sampling", "weight": 0.6},
+                {"key": "licensing", "weight": 0.6},
+                {"key": "it-systems", "weight": 0.6},
+            ]
+        },
+    )
+
+    routed = answer._route_functions("How do approvals work?", [], SimpleNamespace(), {})
+    assert [item["key"] for item in routed] == ["it-systems", "licensing", "sampling"]
