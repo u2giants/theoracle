@@ -1,0 +1,469 @@
+case,setting,tp,want,wrong,reverse,conditions,expected_conditions,found_nodes,target_nodes,classified,usable,status,seconds,cost,finish,f1
+workflow-001,6-Luna low,23,23,0,0,0,0,16,16,True,True,ok,8.234000000000378,0.00104536575,stop,1.0
+workflow-001,6-Luna medium,23,23,0,0,0,0,16,16,True,True,ok,17.110000000000582,0.00168342075,stop,1.0
+workflow-001,GPT-6.1 Terra low,23,23,0,0,0,0,16,16,True,True,ok,11.031000000000859,0.0083301075,stop,1.0
+workflow-001,GPT-6.1 Terra medium,23,23,0,0,0,0,16,16,True,True,ok,15.468000000000757,0.0101566575,stop,1.0
+workflow-001,Haiku 5.5 medium,23,23,0,0,0,0,16,16,True,True,ok,8.45299999999952,0.001630926,stop,1.0
+workflow-001,Muse Ember 1.1 medium,23,23,0,0,0,0,16,16,True,True,ok,12.25,0.0019174,stop,1.0
+workflow-001,Muse Spark 1.3 Contributor,23,23,0,0,0,0,16,16,True,True,ok,20.09400000000096,0.00104345802,stop,1.0
+workflow-001,Qwen3-VL 235B A22B,19,23,10,9,0,0,16,16,True,True,ok,96.65600000000086,0.0018429444,stop,0.7307692307692307
+workflow-001,Qwen3-VL 30B A3B,14,23,9,4,0,0,16,16,True,True,ok,59.78099999999904,0.0010696455,stop,0.6086956521739131
+workflow-001,Qwen3.7 Flash,22,23,0,0,0,0,16,16,True,True,ok,41.32799999999952,0.0009804168,stop,0.9777777777777777
+workflow-001,Qwen3.8 Max,23,23,0,0,0,0,16,16,True,True,ok,172.57799999999952,0.05845554,stop,1.0
+workflow-001,Sonnet 5.5 low,22,23,1,0,0,0,16,16,True,True,ok,6.906000000000859,0.01854072,stop,0.9565217391304348
+workflow-001,SubQ Savant 1.4,19,23,1,1,0,0,16,16,True,True,ok,89.875,0,stop,0.8837209302325582
+workflow-002,6-Luna low,25,25,1,1,0,0,16,16,True,True,ok,9.875,0.00116317575,stop,0.9803921568627451
+workflow-002,6-Luna medium,25,25,0,0,0,0,16,16,True,True,ok,14.65599999999904,0.00144582075,stop,1.0
+workflow-002,GPT-6.1 Terra low,25,25,0,0,0,0,16,16,True,True,ok,20.25,0.0085776075,stop,1.0
+workflow-002,GPT-6.1 Terra medium,25,25,0,0,0,0,16,16,True,True,ok,17.89099999999962,0.0106764075,stop,1.0
+workflow-002,Haiku 5.5 medium,25,25,0,0,0,0,16,16,True,True,ok,9.765999999999622,0.001827441,stop,1.0
+workflow-002,Muse Ember 1.1 medium,25,25,0,0,0,0,16,16,True,True,ok,10.20299999999952,0.0017569,stop,1.0
+workflow-002,Muse Spark 1.3 Contributor,25,25,0,0,0,0,16,16,True,True,ok,20.40599999999904,0.00104167602,stop,1.0
+workflow-002,Qwen3-VL 235B A22B,19,25,6,5,0,0,16,16,True,True,ok,87.29700000000048,0.0017427564,stop,0.76
+workflow-002,Qwen3-VL 30B A3B,11,25,13,8,0,0,16,16,True,True,ok,152.46900000000096,0.0017604081,stop,0.4489795918367347
+workflow-002,Qwen3.7 Flash,22,25,2,2,0,0,16,16,True,True,ok,37.82800000000134,0.0009061569,stop,0.8979591836734694
+workflow-002,Qwen3.8 Max,25,25,0,0,0,0,16,16,True,True,ok,160.79700000000048,0.0530442,stop,1.0
+workflow-002,Sonnet 5.5 low,25,25,0,0,0,0,16,16,True,True,ok,6.234000000000378,0.01852092,stop,1.0
+workflow-002,SubQ Savant 1.4,18,25,3,2,0,0,16,16,True,True,ok,66.75,0,stop,0.782608695652174
+workflow-003,6-Luna low,26,26,1,0,0,0,16,16,True,True,ok,12.171999999998661,0.00126811575,stop,0.9811320754716981
+workflow-003,6-Luna medium,26,26,0,0,0,0,16,16,True,True,ok,19.21899999999914,0.00172203075,stop,1.0
+workflow-003,GPT-6.1 Terra low,26,26,0,0,0,0,16,16,True,True,ok,32.5,0.0086370075,stop,1.0
+workflow-003,GPT-6.1 Terra medium,26,26,0,0,0,0,16,16,True,True,ok,15.936999999999898,0.0105081075,stop,1.0
+workflow-003,Haiku 5.5 medium,26,26,0,0,0,0,16,16,True,True,ok,8.70299999999952,0.001587861,stop,1.0
+workflow-003,Muse Ember 1.1 medium,26,26,0,0,0,0,16,16,True,True,ok,9.71900000000096,0.0017839000000000002,stop,1.0
+workflow-003,Muse Spark 1.3 Contributor,26,26,0,0,0,0,16,16,True,True,ok,39.26599999999962,0.00141312402,stop,1.0
+workflow-003,Qwen3-VL 235B A22B,20,26,7,2,0,0,16,16,True,True,ok,74.875,0.0017880588,stop,0.7547169811320755
+workflow-003,Qwen3-VL 30B A3B,14,26,11,4,0,0,16,16,True,True,ok,195.14099999999962,0.0021633381,stop,0.5490196078431373
+workflow-003,Qwen3.7 Flash,22,26,1,1,0,0,16,16,True,True,ok,48.84399999999914,0.0010630422,stop,0.8979591836734694
+workflow-003,Qwen3.8 Max,0,26,0,0,0,0,0,16,False,False,ok,134.84400000000096,0.0471339,stop,0.0
+workflow-003,Sonnet 5.5 low,26,26,0,0,0,0,16,16,True,True,ok,6.32799999999952,0.01879812,stop,1.0
+workflow-003,SubQ Savant 1.4,19,26,3,3,0,0,16,16,True,True,ok,109.42199999999866,0,stop,0.7916666666666666
+workflow-004,6-Luna low,26,26,0,0,0,0,16,16,True,True,ok,8.656000000000859,0.00104437575,stop,1.0
+workflow-004,6-Luna medium,26,26,0,0,0,0,16,16,True,True,ok,13.468999999999141,0.00155868075,stop,1.0
+workflow-004,GPT-6.1 Terra low,26,26,0,0,0,0,16,16,True,True,ok,11.593000000000757,0.0082954575,stop,1.0
+workflow-004,GPT-6.1 Terra medium,26,26,0,0,0,0,16,16,True,True,ok,33.46900000000096,0.0104239575,stop,1.0
+workflow-004,Haiku 5.5 medium,26,26,0,0,0,0,16,16,True,True,ok,8.906000000000859,0.001619046,stop,1.0
+workflow-004,Muse Ember 1.1 medium,26,26,0,0,0,0,16,16,True,True,ok,9.57799999999952,0.0016414,stop,1.0
+workflow-004,Muse Spark 1.3 Contributor,26,26,0,0,0,0,16,16,True,True,ok,21.09399999999914,0.001019997,stop,1.0
+workflow-004,Qwen3-VL 235B A22B,23,26,3,1,0,0,16,16,True,True,ok,73.42199999999866,0.0017680212,stop,0.8846153846153846
+workflow-004,Qwen3-VL 30B A3B,17,26,6,4,0,0,16,16,True,True,ok,185.6720000000023,0.0019158381,stop,0.6938775510204082
+workflow-004,Qwen3.7 Flash,24,26,2,0,0,0,16,16,True,True,ok,46.10900000000038,0.0009616266,stop,0.9230769230769231
+workflow-004,Qwen3.8 Max,26,26,0,0,0,0,16,16,True,True,ok,156.31299999999828,0.0539352,stop,1.0
+workflow-004,Sonnet 5.5 low,26,26,0,0,0,0,16,16,True,True,ok,6.125,0.01860012,stop,1.0
+workflow-004,SubQ Savant 1.4,20,26,0,0,0,0,16,16,True,True,ok,143.375,0,stop,0.8695652173913043
+workflow-005,6-Luna low,27,28,1,1,0,0,16,16,True,True,ok,10.656000000000859,0.00121069575,stop,0.9642857142857143
+workflow-005,6-Luna medium,28,28,0,0,0,0,16,16,True,True,ok,17.04699999999866,0.00176361075,stop,1.0
+workflow-005,GPT-6.1 Terra low,28,28,0,0,0,0,16,16,True,True,ok,42.60900000000038,0.0087805575,stop,1.0
+workflow-005,GPT-6.1 Terra medium,28,28,0,0,0,0,16,16,True,True,ok,16.938000000000102,0.0107605575,stop,1.0
+workflow-005,Haiku 5.5 medium,28,28,0,0,0,0,16,16,True,True,ok,9.140999999999622,0.001605681,stop,1.0
+workflow-005,Muse Ember 1.1 medium,28,28,0,0,0,0,16,16,True,True,ok,8.561999999999898,0.0015389000000000002,stop,1.0
+workflow-005,Muse Spark 1.3 Contributor,28,28,0,0,0,0,16,16,True,True,ok,20.84399999999914,0.001060983,stop,1.0
+workflow-005,Qwen3-VL 235B A22B,19,28,10,7,0,0,16,16,True,True,ok,65.17199999999866,0.0015937812,stop,0.6666666666666666
+workflow-005,Qwen3-VL 30B A3B,15,28,9,5,0,0,16,16,True,True,ok,157.78100000000086,0.0017604081,stop,0.5769230769230769
+workflow-005,Qwen3.7 Flash,26,28,3,0,0,0,16,16,True,True,ok,31.46899999999914,0.0007255908,stop,0.9122807017543859
+workflow-005,Qwen3.8 Max,28,28,0,0,0,0,16,16,True,True,ok,137.98500000000058,0.04637358,stop,1.0
+workflow-005,Sonnet 5.5 low,27,28,1,0,0,0,16,16,True,True,ok,7.04700000000048,0.01981782,stop,0.9642857142857143
+workflow-005,SubQ Savant 1.4,0,28,0,0,0,0,0,16,False,False,ReadTimeout,292.0470000000023,,,0.0
+workflow-006,6-Luna low,23,23,0,0,0,0,16,16,True,True,ok,8.75,0.00106566075,stop,1.0
+workflow-006,6-Luna medium,23,23,0,0,0,0,16,16,True,True,ok,10.71900000000096,0.00129732075,stop,1.0
+workflow-006,GPT-6.1 Terra low,23,23,0,0,0,0,16,16,True,True,ok,11.625,0.0083746575,stop,1.0
+workflow-006,GPT-6.1 Terra medium,23,23,0,0,0,0,16,16,True,True,ok,15.359000000000378,0.0099141075,stop,1.0
+workflow-006,Haiku 5.5 medium,23,23,0,0,0,0,16,16,True,True,ok,8.09400000000096,0.001566081,stop,1.0
+workflow-006,Muse Ember 1.1 medium,23,23,0,0,0,0,16,16,True,True,ok,7.0,0.0013709,stop,1.0
+workflow-006,Muse Spark 1.3 Contributor,23,23,0,0,0,0,16,16,True,True,ok,17.014999999999418,0.00082882602,stop,1.0
+workflow-006,Qwen3-VL 235B A22B,17,23,2,1,0,0,16,16,True,True,ok,70.875,0.0016173036,stop,0.8095238095238095
+workflow-006,Qwen3-VL 30B A3B,17,23,7,0,0,0,16,16,True,True,ok,64.5,0.0010833075,stop,0.723404255319149
+workflow-006,Qwen3.7 Flash,22,23,0,0,0,0,16,16,True,True,ok,27.15599999999904,0.0006387183,stop,0.9777777777777777
+workflow-006,Qwen3.8 Max,23,23,0,0,0,0,16,16,True,True,ok,141.92200000000048,0.04762098,stop,1.0
+workflow-006,Sonnet 5.5 low,23,23,0,0,0,0,16,16,True,True,ok,6.21900000000096,0.01862982,stop,1.0
+workflow-006,SubQ Savant 1.4,0,23,0,0,0,0,0,16,False,False,ReadTimeout,292.0470000000023,,,0.0
+workflow-007,6-Luna low,27,27,0,0,0,0,16,16,True,True,ok,10.28099999999904,0.00118941075,stop,1.0
+workflow-007,6-Luna medium,27,27,0,0,0,0,16,16,True,True,ok,18.061999999999898,0.00173440575,stop,1.0
+workflow-007,GPT-6.1 Terra low,27,27,0,0,0,0,16,16,True,True,ok,44.45299999999952,0.0083202075,stop,1.0
+workflow-007,GPT-6.1 Terra medium,27,27,0,0,0,0,16,16,True,True,ok,13.406999999999243,0.0092310075,stop,1.0
+workflow-007,Haiku 5.5 medium,27,27,0,0,0,0,16,16,True,True,ok,10.265000000001237,0.001722006,stop,1.0
+workflow-007,Muse Ember 1.1 medium,27,27,0,0,0,0,16,16,True,True,ok,20.71899999999914,0.0024809000000000003,stop,1.0
+workflow-007,Muse Spark 1.3 Contributor,27,27,0,0,0,0,16,16,True,True,ok,30.20300000000134,0.00130303602,stop,1.0
+workflow-007,Qwen3-VL 235B A22B,0,27,0,0,0,0,0,16,False,False,ok,76.21899999999914,0.00150579,stop,0.0
+workflow-007,Qwen3-VL 30B A3B,17,27,7,3,0,0,16,16,True,True,ok,151.64099999999962,0.0017534781,stop,0.6666666666666666
+workflow-007,Qwen3.7 Flash,24,27,3,1,0,0,16,16,True,True,ok,41.39099999999962,0.0009904554,stop,0.8888888888888888
+workflow-007,Qwen3.8 Max,27,27,0,0,0,0,16,16,True,True,ok,186.90699999999924,0.05695272,stop,1.0
+workflow-007,Sonnet 5.5 low,27,27,0,0,0,0,16,16,True,True,ok,6.686999999999898,0.01909512,stop,1.0
+workflow-007,SubQ Savant 1.4,17,27,4,4,0,0,16,16,True,True,ok,5.202999999997701,0,stop,0.7083333333333334
+workflow-008,6-Luna low,25,25,0,0,0,0,16,16,True,True,ok,9.29700000000048,0.00104536575,stop,1.0
+workflow-008,6-Luna medium,25,25,0,0,0,0,16,16,True,True,ok,15.921999999998661,0.00155670075,stop,1.0
+workflow-008,GPT-6.1 Terra low,25,25,0,0,0,0,16,16,True,True,ok,11.51600000000144,0.0081766575,stop,1.0
+workflow-008,GPT-6.1 Terra medium,25,25,0,0,0,0,16,16,True,True,ok,12.95299999999952,0.0089983575,stop,1.0
+workflow-008,Haiku 5.5 medium,25,25,0,0,0,0,16,16,True,True,ok,8.406000000000859,0.001577961,stop,1.0
+workflow-008,Muse Ember 1.1 medium,25,25,0,0,0,0,16,16,True,True,ok,10.563000000000102,0.0017104000000000002,stop,1.0
+workflow-008,Muse Spark 1.3 Contributor,25,25,0,0,0,0,16,16,True,True,ok,20.59399999999914,0.00109850202,stop,1.0
+workflow-008,Qwen3-VL 235B A22B,20,25,8,2,0,0,16,16,True,True,ok,104.01599999999962,0.0018560124,stop,0.7547169811320755
+workflow-008,Qwen3-VL 30B A3B,17,25,4,1,0,0,16,16,True,True,ok,137.29699999999866,0.0018336681,stop,0.7391304347826086
+workflow-008,Qwen3.7 Flash,24,25,1,0,0,0,16,16,True,True,ok,33.42100000000028,0.0008152947,stop,0.96
+workflow-008,Qwen3.8 Max,25,25,0,0,0,0,16,16,True,True,ok,85.32799999999952,0.03107214,stop,1.0
+workflow-008,Sonnet 5.5 low,25,25,0,0,0,0,16,16,True,True,ok,6.125,0.01856052,stop,1.0
+workflow-008,SubQ Savant 1.4,22,25,0,0,0,0,16,16,True,True,ok,103.70300000000134,0,stop,0.9361702127659575
+workflow-009,6-Luna low,26,26,1,1,0,0,16,16,True,True,ok,9.79700000000048,0.00111268575,stop,0.9811320754716981
+workflow-009,6-Luna medium,26,26,0,0,0,0,16,16,True,True,ok,15.531000000000859,0.00157105575,stop,1.0
+workflow-009,GPT-6.1 Terra low,26,26,0,0,0,0,16,16,True,True,ok,10.781999999999243,0.0081964575,stop,1.0
+workflow-009,GPT-6.1 Terra medium,26,26,0,0,0,0,16,16,True,True,ok,16.15599999999904,0.0104190075,stop,1.0
+workflow-009,Haiku 5.5 medium,26,26,0,0,0,0,16,16,True,True,ok,9.515999999999622,0.001718046,stop,1.0
+workflow-009,Muse Ember 1.1 medium,26,26,0,0,0,0,16,16,True,True,ok,11.515000000001237,0.0017934000000000001,stop,1.0
+workflow-009,Muse Spark 1.3 Contributor,26,26,0,0,0,0,16,16,True,True,ok,17.73399999999856,0.00095970402,stop,1.0
+workflow-009,Qwen3-VL 235B A22B,0,26,0,0,0,0,0,16,False,False,ok,65.26500000000124,0.0013733676,stop,0.0
+workflow-009,Qwen3-VL 30B A3B,19,26,3,0,0,0,16,16,True,True,ok,48.76599999999962,0.0010464795,stop,0.7916666666666666
+workflow-009,Qwen3.7 Flash,24,26,3,0,0,0,16,16,True,True,ok,46.625,0.0011311245,stop,0.9056603773584906
+workflow-009,Qwen3.8 Max,26,26,0,0,0,0,16,16,True,True,ok,167.68699999999808,0.05416686,stop,1.0
+workflow-009,Sonnet 5.5 low,26,26,0,0,0,0,16,16,True,True,ok,6.70299999999952,0.01904562,stop,1.0
+workflow-009,SubQ Savant 1.4,23,26,0,0,0,0,16,16,True,True,ok,74.53099999999904,0,stop,0.9387755102040817
+workflow-010,6-Luna low,25,25,1,1,0,0,16,16,True,True,ok,8.54700000000048,0.00105922575,stop,0.9803921568627451
+workflow-010,6-Luna medium,25,25,1,0,0,0,16,16,True,True,ok,17.53100000000086,0.00161412075,stop,0.9803921568627451
+workflow-010,GPT-6.1 Terra low,25,25,0,0,0,0,16,16,True,True,ok,12.125,0.0086320575,stop,1.0
+workflow-010,GPT-6.1 Terra medium,25,25,0,0,0,0,16,16,True,True,ok,16.45299999999952,0.0102853575,stop,1.0
+workflow-010,Haiku 5.5 medium,25,25,0,0,0,0,16,16,True,True,ok,9.54700000000048,0.001681416,stop,1.0
+workflow-010,Muse Ember 1.1 medium,25,25,0,0,0,0,16,16,True,True,ok,13.968999999999141,0.0019819,stop,1.0
+workflow-010,Muse Spark 1.3 Contributor,25,25,0,0,0,0,16,16,True,True,ok,15.063000000000102,0.00086862402,stop,1.0
+workflow-010,Qwen3-VL 235B A22B,19,25,10,4,0,0,16,16,True,True,ok,92.14099999999962,0.0018359748,stop,0.7037037037037037
+workflow-010,Qwen3-VL 30B A3B,15,25,8,5,0,0,16,16,True,True,ok,53.0,0.0010660815,stop,0.625
+workflow-010,Qwen3.7 Flash,22,25,2,0,0,0,16,16,True,True,ok,32.6869999999999,0.0007725663,stop,0.8979591836734694
+workflow-010,Qwen3.8 Max,25,25,0,0,0,0,16,16,True,True,ok,147.88999999999942,0.04800114,stop,1.0
+workflow-010,Sonnet 5.5 low,25,25,0,0,0,0,16,16,True,True,ok,6.17200000000048,0.01853082,stop,1.0
+workflow-010,SubQ Savant 1.4,0,25,0,0,0,0,0,16,False,False,ReadTimeout,292.04699999999866,,,0.0
+workflow-011,6-Luna low,27,27,1,1,0,0,16,16,True,True,ok,10.468999999999141,0.00114387075,stop,0.9818181818181818
+workflow-011,6-Luna medium,27,27,0,0,0,0,16,16,True,True,ok,20.82799999999952,0.00175519575,stop,1.0
+workflow-011,GPT-6.1 Terra low,27,27,0,0,0,0,16,16,True,True,ok,21.75,0.0086716575,stop,1.0
+workflow-011,GPT-6.1 Terra medium,27,27,0,0,0,0,16,16,True,True,ok,13.656999999999243,0.0090874575,stop,1.0
+workflow-011,Haiku 5.5 medium,26,27,0,0,0,0,16,16,True,True,ok,8.890999999999622,0.001626966,stop,0.9811320754716981
+workflow-011,Muse Ember 1.1 medium,27,27,0,0,0,0,16,16,True,True,ok,11.453000000001339,0.0018274,stop,1.0
+workflow-011,Muse Spark 1.3 Contributor,27,27,0,0,0,0,16,16,True,True,ok,21.73399999999856,0.00088466202,stop,1.0
+workflow-011,Qwen3-VL 235B A22B,21,27,6,5,0,0,16,16,True,True,ok,90.64000000000124,0.0017854452,stop,0.7777777777777778
+workflow-011,Qwen3-VL 30B A3B,22,27,4,1,0,0,16,16,True,True,ok,78.06299999999828,0.0019316781,stop,0.8301886792452831
+workflow-011,Qwen3.7 Flash,25,27,2,0,0,0,16,16,True,True,ok,37.03199999999924,0.0008916138,stop,0.9259259259259259
+workflow-011,Qwen3.8 Max,27,27,0,0,0,0,16,16,True,True,ok,130.78099999999904,0.04593996,stop,1.0
+workflow-011,Sonnet 5.5 low,27,27,0,0,0,0,16,16,True,True,ok,6.515000000001237,0.01921392,stop,1.0
+workflow-011,SubQ Savant 1.4,20,27,1,1,0,0,16,16,True,True,ok,49.98500000000058,0,stop,0.8333333333333334
+workflow-012,6-Luna low,24,25,3,2,0,0,16,16,True,True,ok,11.42200000000048,0.00122059575,stop,0.9230769230769231
+workflow-012,6-Luna medium,25,25,0,0,0,0,16,16,True,True,ok,15.07799999999952,0.00159877575,stop,1.0
+workflow-012,GPT-6.1 Terra low,25,25,0,0,0,0,16,16,True,True,ok,21.936999999999898,0.0082261575,stop,1.0
+workflow-012,GPT-6.1 Terra medium,25,25,0,0,0,0,16,16,True,True,ok,27.811999999999898,0.0101022075,stop,1.0
+workflow-012,Haiku 5.5 medium,24,25,4,1,0,0,16,16,True,True,ok,5.703000000001339,0.001106721,stop,0.9056603773584906
+workflow-012,Muse Ember 1.1 medium,25,25,0,0,0,0,16,16,True,True,ok,10.0,0.0016434000000000002,stop,1.0
+workflow-012,Muse Spark 1.3 Contributor,25,25,0,0,0,0,16,16,True,True,ok,15.79700000000048,0.00100187802,stop,1.0
+workflow-012,Qwen3-VL 235B A22B,16,25,4,3,0,0,16,16,True,True,ok,76.20399999999972,0.0014874948,stop,0.7111111111111111
+workflow-012,Qwen3-VL 30B A3B,15,25,9,4,0,0,16,16,True,True,ok,48.03100000000268,0.0010809315,stop,0.6122448979591837
+workflow-012,Qwen3.7 Flash,23,25,4,2,0,0,16,16,True,True,ok,33.10900000000038,0.0007735959,stop,0.8846153846153846
+workflow-012,Qwen3.8 Max,0,25,0,0,0,0,0,16,False,False,ok,158.29699999999866,0.05022864,stop,0.0
+workflow-012,Sonnet 5.5 low,25,25,0,0,0,0,16,16,True,True,ok,6.218000000000757,0.01857042,stop,1.0
+workflow-012,SubQ Savant 1.4,20,25,1,1,0,0,16,16,True,True,ok,75.23400000000038,0,stop,0.8695652173913043
+workflow-013,6-Luna low,27,27,0,0,0,0,16,16,True,True,ok,9.171999999998661,0.00112951575,stop,1.0
+workflow-013,6-Luna medium,27,27,0,0,0,0,16,16,True,True,ok,18.811999999999898,0.00144384075,stop,1.0
+workflow-013,GPT-6.1 Terra low,27,27,0,0,0,0,16,16,True,True,ok,12.438000000000102,0.0086964075,stop,1.0
+workflow-013,GPT-6.1 Terra medium,27,27,0,0,0,0,16,16,True,True,ok,16.031999999999243,0.0105526575,stop,1.0
+workflow-013,Haiku 5.5 medium,27,27,0,0,0,0,16,16,True,True,ok,9.296999999998661,0.001660131,stop,1.0
+workflow-013,Muse Ember 1.1 medium,27,27,0,0,0,0,16,16,True,True,ok,13.25,0.0018804000000000002,stop,1.0
+workflow-013,Muse Spark 1.3 Contributor,27,27,0,0,0,0,16,16,True,True,ok,16.82799999999952,0.00099950202,stop,1.0
+workflow-013,Qwen3-VL 235B A22B,0,27,0,0,0,0,0,16,False,False,ok,65.03199999999924,0.0016774164,stop,0.0
+workflow-013,Qwen3-VL 30B A3B,14,27,13,4,0,0,16,16,True,True,ok,51.14099999999962,0.0012674475,stop,0.5185185185185185
+workflow-013,Qwen3.7 Flash,26,27,0,0,0,0,16,16,True,True,ok,48.95299999999952,0.0011671605,stop,0.9811320754716981
+workflow-013,Qwen3.8 Max,0,27,0,0,0,0,0,16,False,False,ok,114.67099999999846,0.0405405,stop,0.0
+workflow-013,Sonnet 5.5 low,26,27,1,0,0,0,16,16,True,True,ok,8.0,0.02202552,stop,0.9629629629629629
+workflow-013,SubQ Savant 1.4,21,27,2,2,0,0,16,16,True,True,ok,66.73399999999674,0,stop,0.84
+workflow-014,6-Luna low,26,26,0,0,0,0,16,16,True,True,ok,10.311999999999898,0.00109635075,stop,1.0
+workflow-014,6-Luna medium,26,26,0,0,0,0,16,16,True,True,ok,15.563000000000102,0.00157699575,stop,1.0
+workflow-014,GPT-6.1 Terra low,26,26,0,0,0,0,16,16,True,True,ok,12.156999999999243,0.0086766075,stop,1.0
+workflow-014,GPT-6.1 Terra medium,26,26,0,0,0,0,16,16,True,True,ok,13.57799999999952,0.0094488075,stop,1.0
+workflow-014,Haiku 5.5 medium,25,26,2,0,0,0,16,16,True,True,ok,5.156000000000859,0.001106226,stop,0.9433962264150944
+workflow-014,Muse Ember 1.1 medium,26,26,0,0,0,0,16,16,True,True,ok,11.921999999998661,0.0018619,stop,1.0
+workflow-014,Muse Spark 1.3 Contributor,26,26,0,0,0,0,16,16,True,True,ok,18.875,0.00096227802,stop,1.0
+workflow-014,Qwen3-VL 235B A22B,21,26,8,1,0,0,16,16,True,True,ok,85.20300000000134,0.0018351036,stop,0.7636363636363637
+workflow-014,Qwen3-VL 30B A3B,17,26,12,5,0,0,16,16,True,True,ok,54.375,0.0011355795,stop,0.6181818181818182
+workflow-014,Qwen3.7 Flash,26,26,0,0,0,0,16,16,True,True,ok,32.46900000000096,0.0007909704,stop,1.0
+workflow-014,Qwen3.8 Max,0,26,0,0,0,0,0,16,False,False,ok,230.53099999999904,0.06945642,stop,0.0
+workflow-014,Sonnet 5.5 low,26,26,0,0,0,0,16,16,True,True,ok,6.29700000000048,0.01868922,stop,1.0
+workflow-014,SubQ Savant 1.4,24,26,1,1,0,0,16,16,True,True,ok,54.84400000000096,0,stop,0.9411764705882353
+workflow-015,6-Luna low,24,25,1,0,0,0,16,16,True,True,ok,9.421000000000276,0.00110476575,stop,0.96
+workflow-015,6-Luna medium,24,25,1,0,0,0,16,16,True,True,ok,19.81300000000192,0.00188785575,stop,0.96
+workflow-015,GPT-6.1 Terra low,25,25,0,0,0,0,16,16,True,True,ok,11.32799999999952,0.0081816075,stop,1.0
+workflow-015,GPT-6.1 Terra medium,25,25,0,0,0,0,16,16,True,True,ok,13.828999999999724,0.0091864575,stop,1.0
+workflow-015,Haiku 5.5 medium,25,25,0,0,0,0,16,16,True,True,ok,8.95299999999952,0.001629936,stop,1.0
+workflow-015,Muse Ember 1.1 medium,25,25,0,0,0,0,16,16,True,True,ok,18.20299999999952,0.0021454,stop,1.0
+workflow-015,Muse Spark 1.3 Contributor,25,25,0,0,0,0,16,16,True,True,ok,27.734999999998763,0.00120859002,stop,1.0
+workflow-015,Qwen3-VL 235B A22B,19,25,2,0,0,0,16,16,True,True,ok,73.20299999999952,0.0016617348,stop,0.8260869565217391
+workflow-015,Qwen3-VL 30B A3B,13,25,9,6,0,0,16,16,True,True,ok,46.09399999999732,0.0010476675,stop,0.5531914893617021
+workflow-015,Qwen3.7 Flash,24,25,0,0,0,0,16,16,True,True,ok,38.6399999999976,0.0008621415,stop,0.9795918367346939
+workflow-015,Qwen3.8 Max,0,25,0,0,0,0,0,16,False,False,ok,221.5,0.06567264,stop,0.0
+workflow-015,Sonnet 5.5 low,25,25,0,0,0,0,16,16,True,True,ok,6.7039999999997235,0.01937232,stop,1.0
+workflow-015,SubQ Savant 1.4,20,25,1,0,0,0,16,16,True,True,ok,119.98500000000058,0,stop,0.8695652173913043
+workflow-016,6-Luna low,27,27,1,0,0,0,16,16,True,True,ok,8.8279999999977,0.00109783575,stop,0.9818181818181818
+workflow-016,6-Luna medium,27,27,0,0,0,0,16,16,True,True,ok,15.7970000000023,0.00168738075,stop,1.0
+workflow-016,GPT-6.1 Terra low,27,27,0,0,0,0,16,16,True,True,ok,21.71900000000096,0.0083697075,stop,1.0
+workflow-016,GPT-6.1 Terra medium,27,27,0,0,0,0,16,16,True,True,ok,14.0779999999977,0.0092904075,stop,1.0
+workflow-016,Haiku 5.5 medium,27,27,0,0,0,0,16,16,True,True,ok,11.062000000001717,0.001830411,stop,1.0
+workflow-016,Muse Ember 1.1 medium,27,27,0,0,0,0,16,16,True,True,ok,9.906000000000859,0.0015639,stop,1.0
+workflow-016,Muse Spark 1.3 Contributor,27,27,0,0,0,0,16,16,True,True,ok,21.139999999999418,0.00103256802,stop,1.0
+workflow-016,Qwen3-VL 235B A22B,19,27,2,1,0,0,16,16,True,True,ok,91.68799999999828,0.0016443108,stop,0.7916666666666666
+workflow-016,Qwen3-VL 30B A3B,14,27,7,6,0,0,16,16,True,True,ok,95.53099999999904,0.0018257481,stop,0.5833333333333334
+workflow-016,Qwen3.7 Flash,26,27,2,1,0,0,16,16,True,True,ok,39.70300000000134,0.0009174825,stop,0.9454545454545454
+workflow-016,Qwen3.8 Max,0,27,0,0,0,0,0,16,False,False,ok,187.10900000000038,0.05793876,stop,0.0
+workflow-016,Sonnet 5.5 low,27,27,0,0,0,0,16,16,True,True,ok,7.407000000001062,0.02037222,stop,1.0
+workflow-016,SubQ Savant 1.4,20,27,0,0,0,0,16,16,True,True,ok,9.125,0,stop,0.851063829787234
+workflow-017,6-Luna low,28,28,0,0,0,0,16,16,True,True,ok,10.2029999999977,0.00116664075,stop,1.0
+workflow-017,6-Luna medium,28,28,0,0,0,0,16,16,True,True,ok,19.0779999999977,0.00168738075,stop,1.0
+workflow-017,GPT-6.1 Terra low,28,28,0,0,0,0,16,16,True,True,ok,11.703000000001339,0.0085974075,stop,1.0
+workflow-017,GPT-6.1 Terra medium,28,28,0,0,0,0,16,16,True,True,ok,14.53099999999904,0.0096913575,stop,1.0
+workflow-017,Haiku 5.5 medium,28,28,0,0,0,0,16,16,True,True,ok,12.954000000001543,0.001959111,stop,1.0
+workflow-017,Muse Ember 1.1 medium,28,28,0,0,0,0,16,16,True,True,ok,16.640000000001237,0.0022159000000000002,stop,1.0
+workflow-017,Muse Spark 1.3 Contributor,28,28,0,0,0,0,16,16,True,True,ok,27.062000000001717,0.00118364202,stop,1.0
+workflow-017,Qwen3-VL 235B A22B,21,28,1,1,0,0,16,16,True,True,ok,63.17099999999846,0.00152757,stop,0.84
+workflow-017,Qwen3-VL 30B A3B,17,28,4,4,0,0,16,16,True,True,ok,39.90599999999904,0.0010138095,stop,0.6938775510204082
+workflow-017,Qwen3.7 Flash,27,28,1,1,0,0,16,16,True,True,ok,32.96799999999712,0.0008140077,stop,0.9642857142857143
+workflow-017,Qwen3.8 Max,0,28,0,0,0,0,0,16,False,False,ok,215.56300000000192,0.06373026,stop,0.0
+workflow-017,Sonnet 5.5 low,28,28,0,0,0,0,16,16,True,True,ok,6.75,0.01953072,stop,1.0
+workflow-017,SubQ Savant 1.4,20,28,3,3,0,0,16,16,True,True,ok,17.625,0,stop,0.7843137254901961
+workflow-018,6-Luna low,27,27,0,0,0,0,16,16,True,True,ok,8.68800000000192,0.00111912075,stop,1.0
+workflow-018,6-Luna medium,27,27,0,0,0,0,16,16,True,True,ok,14.3279999999977,0.00141859575,stop,1.0
+workflow-018,GPT-6.1 Terra low,27,27,0,0,0,0,16,16,True,True,ok,11.360000000000582,0.0083202075,stop,1.0
+workflow-018,GPT-6.1 Terra medium,27,27,0,0,0,0,16,16,True,True,ok,13.312999999998283,0.0091221075,stop,1.0
+workflow-018,Haiku 5.5 medium,27,27,0,0,0,0,16,16,True,True,ok,8.171999999998661,0.001540836,stop,1.0
+workflow-018,Muse Ember 1.1 medium,27,27,0,0,0,0,16,16,True,True,ok,13.17200000000048,0.0019129000000000001,stop,1.0
+workflow-018,Muse Spark 1.3 Contributor,27,27,0,0,0,0,16,16,True,True,ok,17.46900000000096,0.00101316402,stop,1.0
+workflow-018,Qwen3-VL 235B A22B,23,27,4,3,0,0,16,16,True,True,ok,87.5,0.0016556364,stop,0.8518518518518519
+workflow-018,Qwen3-VL 30B A3B,16,27,6,2,0,0,16,16,True,True,ok,42.2970000000023,0.0010547955,stop,0.6530612244897959
+workflow-018,Qwen3.7 Flash,24,27,3,0,0,0,16,16,True,True,ok,32.54699999999866,0.0007294518,stop,0.8888888888888888
+workflow-018,Qwen3.8 Max,0,27,0,0,0,0,0,16,False,False,ok,125.23500000000058,0.04411638,stop,0.0
+workflow-018,Sonnet 5.5 low,27,27,0,0,0,0,16,16,True,True,ok,6.514999999999418,0.01894662,stop,1.0
+workflow-018,SubQ Savant 1.4,19,27,0,0,0,0,16,16,True,True,ok,49.34400000000096,0,stop,0.8260869565217391
+workflow-019,6-Luna low,27,27,0,0,0,0,16,16,True,True,ok,8.875,0.00109387575,stop,1.0
+workflow-019,6-Luna medium,25,27,1,0,0,0,16,16,True,True,ok,13.796999999998661,0.00152452575,stop,0.9433962264150944
+workflow-019,GPT-6.1 Terra low,27,27,0,0,0,0,16,16,True,True,ok,22.045999999998457,0.0088597575,stop,1.0
+workflow-019,GPT-6.1 Terra medium,27,27,0,0,0,0,16,16,True,True,ok,24.48400000000038,0.0094290075,stop,1.0
+workflow-019,Haiku 5.5 medium,27,27,0,0,0,0,16,16,True,True,ok,9.28099999999904,0.001645281,stop,1.0
+workflow-019,Muse Ember 1.1 medium,27,27,0,0,0,0,16,16,True,True,ok,8.813000000000102,0.0015424000000000002,stop,1.0
+workflow-019,Muse Spark 1.3 Contributor,27,27,0,0,0,0,16,16,True,True,ok,23.46900000000096,0.00106741602,stop,1.0
+workflow-019,Qwen3-VL 235B A22B,17,27,8,6,0,0,16,16,True,True,ok,81.75,0.0017384004,stop,0.6538461538461539
+workflow-019,Qwen3-VL 30B A3B,0,27,0,0,0,0,0,16,False,False,ok,469.6090000000004,0.0101198295,length,0.0
+workflow-019,Qwen3.7 Flash,23,27,7,3,0,0,16,16,True,True,ok,40.0,0.0008735958,stop,0.8070175438596491
+workflow-019,Qwen3.8 Max,0,27,0,0,0,0,0,16,False,False,ok,147.21900000000096,0.05069196,stop,0.0
+workflow-019,Sonnet 5.5 low,27,27,0,0,0,0,16,16,True,True,ok,6.485000000000582,0.01881792,stop,1.0
+workflow-019,SubQ Savant 1.4,21,27,6,1,0,0,16,16,True,True,ok,72.59300000000076,0,stop,0.7777777777777778
+workflow-020,6-Luna low,27,28,0,0,0,0,16,16,True,True,ok,7.90599999999904,0.00110229075,stop,0.9818181818181818
+workflow-020,6-Luna medium,28,28,0,0,0,0,16,16,True,True,ok,16.514999999999418,0.00175123575,stop,1.0
+workflow-020,GPT-6.1 Terra low,28,28,0,0,0,0,16,16,True,True,ok,12.96900000000096,0.0081964575,stop,1.0
+workflow-020,GPT-6.1 Terra medium,28,28,0,0,0,0,16,16,True,True,ok,23.875,0.0091815075,stop,1.0
+workflow-020,Haiku 5.5 medium,28,28,0,0,0,0,16,16,True,True,ok,9.15599999999904,0.001688346,stop,1.0
+workflow-020,Muse Ember 1.1 medium,28,28,0,0,0,0,16,16,True,True,ok,16.79700000000048,0.0016249,stop,1.0
+workflow-020,Muse Spark 1.3 Contributor,28,28,0,0,0,0,16,16,True,True,ok,27.2970000000023,0.00105692202,stop,1.0
+workflow-020,Qwen3-VL 235B A22B,20,28,4,3,0,0,16,16,True,True,ok,103.34400000000096,0.0017183628,stop,0.7692307692307693
+workflow-020,Qwen3-VL 30B A3B,14,28,7,5,0,0,16,16,True,True,ok,50.89099999999962,0.0011718135,stop,0.5714285714285714
+workflow-020,Qwen3.7 Flash,25,28,1,1,0,0,16,16,True,True,ok,35.98500000000058,0.0008075727,stop,0.9259259259259259
+workflow-020,Qwen3.8 Max,0,28,0,0,0,0,0,16,False,False,ok,146.07800000000134,0.05101866,stop,0.0
+workflow-020,Sonnet 5.5 low,28,28,0,0,0,0,16,16,True,True,ok,6.438000000001921,0.01892682,stop,1.0
+workflow-020,SubQ Savant 1.4,0,28,0,0,0,0,0,16,False,False,ReadTimeout,292.04599999999846,,,0.0
+workflow-021,6-Luna low,24,24,0,0,0,0,16,16,True,True,ok,9.546999999998661,0.00117753075,stop,1.0
+workflow-021,6-Luna medium,23,24,1,1,0,0,16,16,True,True,ok,8.907000000002881,0.00110278575,stop,0.9583333333333334
+workflow-021,GPT-6.1 Terra low,24,24,0,0,0,0,16,16,True,True,ok,12.015999999999622,0.0084538575,stop,1.0
+workflow-021,GPT-6.1 Terra medium,24,24,0,0,0,0,16,16,True,True,ok,13.078000000001339,0.0087855075,stop,1.0
+workflow-021,Haiku 5.5 medium,24,24,0,0,0,0,16,16,True,True,ok,7.875,0.001555191,stop,1.0
+workflow-021,Muse Ember 1.1 medium,24,24,0,0,0,0,16,16,True,True,ok,26.04700000000048,0.0029469,stop,1.0
+workflow-021,Muse Spark 1.3 Contributor,24,24,0,0,0,0,16,16,True,True,ok,21.0470000000023,0.00105850602,stop,1.0
+workflow-021,Qwen3-VL 235B A22B,17,24,2,2,0,0,16,16,True,True,ok,80.51499999999942,0.0015981372,stop,0.7906976744186046
+workflow-021,Qwen3-VL 30B A3B,14,24,8,3,0,0,16,16,True,True,ok,39.125,0.0010482615,stop,0.6086956521739131
+workflow-021,Qwen3.7 Flash,24,24,3,0,0,0,16,16,True,True,ok,39.29699999999866,0.0009255906,stop,0.9411764705882353
+workflow-021,Qwen3.8 Max,0,24,0,0,0,0,0,16,False,False,ok,220.85900000000038,0.06954552,stop,0.0
+workflow-021,Sonnet 5.5 low,24,24,0,0,0,0,16,16,True,True,ok,6.0,0.01824372,stop,1.0
+workflow-021,SubQ Savant 1.4,0,24,0,0,0,0,0,16,False,False,ReadTimeout,292.03199999999924,,,0.0
+workflow-022,6-Luna low,25,26,0,0,0,0,16,16,True,True,ok,10.406000000002678,0.00116020575,stop,0.9803921568627451
+workflow-022,6-Luna medium,26,26,0,0,0,0,16,16,True,True,ok,13.906000000002678,0.00151858575,stop,1.0
+workflow-022,GPT-6.1 Terra low,26,26,0,0,0,0,16,16,True,True,ok,12.671999999998661,0.0082855575,stop,1.0
+workflow-022,GPT-6.1 Terra medium,26,26,0,0,0,0,16,16,True,True,ok,33.43699999999808,0.0103794075,stop,1.0
+workflow-022,Haiku 5.5 medium,26,26,0,0,0,0,16,16,True,True,ok,10.687999999998283,0.001828431,stop,1.0
+workflow-022,Muse Ember 1.1 medium,24,26,2,0,0,0,16,16,True,True,ok,24.57799999999952,0.0028534000000000003,stop,0.9230769230769231
+workflow-022,Muse Spark 1.3 Contributor,26,26,0,0,0,0,16,16,True,True,ok,20.295999999998457,0.00103534002,stop,1.0
+workflow-022,Qwen3-VL 235B A22B,20,26,8,5,0,0,16,16,True,True,ok,100.01599999999962,0.00181071,stop,0.7407407407407407
+workflow-022,Qwen3-VL 30B A3B,16,26,8,4,0,0,16,16,True,True,ok,39.34299999999712,0.0010779615,stop,0.64
+workflow-022,Qwen3.7 Flash,25,26,0,0,0,0,16,16,True,True,ok,26.5,0.0006647157,stop,0.9803921568627451
+workflow-022,Qwen3.8 Max,26,26,0,0,0,0,16,16,True,True,ok,212.98500000000058,0.06855354,stop,1.0
+workflow-022,Sonnet 5.5 low,26,26,0,0,0,0,16,16,True,True,ok,6.609000000000378,0.01877832,stop,1.0
+workflow-022,SubQ Savant 1.4,17,26,0,0,0,0,16,16,True,True,ok,89.875,0,stop,0.7906976744186046
+workflow-023,6-Luna low,23,25,0,0,0,0,16,16,True,True,ok,10.5,0.00110229075,stop,0.9583333333333334
+workflow-023,6-Luna medium,24,25,2,2,0,0,16,16,True,True,ok,19.375,0.00181954575,stop,0.9411764705882353
+workflow-023,GPT-6.1 Terra low,25,25,0,0,0,0,16,16,True,True,ok,27.5779999999977,0.0081519075,stop,1.0
+workflow-023,GPT-6.1 Terra medium,25,25,0,0,0,0,16,16,True,True,ok,13.532000000002881,0.0090528075,stop,1.0
+workflow-023,Haiku 5.5 medium,25,25,0,0,0,0,16,16,True,True,ok,11.389999999999418,0.001909116,stop,1.0
+workflow-023,Muse Ember 1.1 medium,25,25,0,0,0,0,16,16,True,True,ok,11.906999999999243,0.0017124,stop,1.0
+workflow-023,Muse Spark 1.3 Contributor,25,25,0,0,0,0,16,16,True,True,ok,20.860000000000582,0.00107137602,stop,1.0
+workflow-023,Qwen3-VL 235B A22B,0,25,0,0,0,0,0,16,False,False,429,4.110000000000582,,,0.0
+workflow-023,Qwen3-VL 30B A3B,14,25,4,2,0,0,16,16,True,True,ok,35.84299999999712,0.0010096515,stop,0.6511627906976745
+workflow-023,Qwen3.7 Flash,23,25,1,0,0,0,16,16,True,True,ok,30.9220000000023,0.0007925148,stop,0.9387755102040817
+workflow-023,Qwen3.8 Max,25,25,0,0,0,0,16,16,True,True,ok,346.9220000000023,0.09565182,stop,1.0
+workflow-023,Sonnet 5.5 low,25,25,0,0,0,0,16,16,True,True,ok,6.515999999999622,0.01888722,stop,1.0
+workflow-023,SubQ Savant 1.4,21,25,0,0,0,0,16,16,True,True,ok,71.13999999999942,0,stop,0.9130434782608695
+workflow-024,6-Luna low,23,23,0,0,0,0,16,16,True,True,ok,8.7970000000023,0.00107209575,stop,1.0
+workflow-024,6-Luna medium,23,23,0,0,0,0,16,16,True,True,ok,15.546999999998661,0.00159333075,stop,1.0
+workflow-024,GPT-6.1 Terra low,23,23,0,0,0,0,16,16,True,True,ok,13.484000000000378,0.0093201075,stop,1.0
+workflow-024,GPT-6.1 Terra medium,23,23,0,0,0,0,16,16,True,True,ok,15.609000000000378,0.0102309075,stop,1.0
+workflow-024,Haiku 5.5 medium,23,23,0,0,0,0,16,16,True,True,ok,8.78099999999904,0.001607661,stop,1.0
+workflow-024,Muse Ember 1.1 medium,23,23,0,0,0,0,16,16,True,True,ok,9.29700000000048,0.0014304,stop,1.0
+workflow-024,Muse Spark 1.3 Contributor,23,23,0,0,0,0,16,16,True,True,ok,14.81300000000192,0.00089317602,stop,1.0
+workflow-024,Qwen3-VL 235B A22B,17,23,4,2,0,0,16,16,True,True,ok,75.01599999999962,0.001510146,stop,0.7727272727272727
+workflow-024,Qwen3-VL 30B A3B,14,23,7,4,0,0,16,16,True,True,ok,42.4220000000023,0.0010429155,stop,0.6363636363636364
+workflow-024,Qwen3.7 Flash,20,23,3,1,0,0,16,16,True,True,ok,36.11000000000058,0.0009352431,stop,0.8695652173913043
+workflow-024,Qwen3.8 Max,0,23,0,0,0,0,0,16,False,False,ok,139.4220000000023,0.04702698,stop,0.0
+workflow-024,Sonnet 5.5 low,23,23,0,0,0,0,16,16,True,True,ok,7.077999999997701,0.01897632,stop,1.0
+workflow-024,SubQ Savant 1.4,18,23,2,1,0,0,16,16,True,True,ok,67.6720000000023,0,stop,0.8372093023255814
+workflow-025,6-Luna low,9,9,0,0,4,4,8,8,True,True,ok,3.813000000000102,0.00049096575,stop,1.0
+workflow-025,6-Luna medium,9,9,0,0,4,4,8,8,True,True,ok,4.125,0.00050284575,stop,1.0
+workflow-025,GPT-6.1 Terra low,9,9,0,0,4,4,8,8,True,True,ok,14.234000000000378,0.0041721075,stop,1.0
+workflow-025,GPT-6.1 Terra medium,9,9,0,0,4,4,8,8,True,True,ok,10.17200000000048,0.0058303575,stop,1.0
+workflow-025,Haiku 5.5 medium,9,9,0,0,4,4,8,8,True,True,ok,5.29700000000048,0.000821799,stop,1.0
+workflow-025,Muse Ember 1.1 medium,9,9,0,0,4,4,8,8,True,True,ok,6.515999999999622,0.0009586,stop,1.0
+workflow-025,Muse Spark 1.3 Contributor,9,9,0,0,4,4,8,8,True,True,ok,6.765999999999622,0.000441936,stop,1.0
+workflow-025,Qwen3-VL 235B A22B,9,9,0,0,4,4,8,8,True,True,ok,49.75,0.00075438,stop,1.0
+workflow-025,Qwen3-VL 30B A3B,9,9,0,0,4,4,8,8,True,True,ok,27.23400000000038,0.000495099,stop,1.0
+workflow-025,Qwen3.7 Flash,9,9,0,0,4,4,8,8,True,True,ok,15.265999999999622,0.0003303333,stop,1.0
+workflow-025,Qwen3.8 Max,0,9,0,0,0,4,0,8,False,False,ok,113.53100000000086,0.0339273,stop,0.0
+workflow-025,Sonnet 5.5 low,9,9,0,0,4,4,8,8,True,True,ok,3.5,0.00927828,stop,1.0
+workflow-025,SubQ Savant 1.4,9,9,0,0,4,4,8,8,True,True,ok,119.17200000000048,0,stop,1.0
+workflow-026,6-Luna low,8,8,0,0,4,4,8,8,True,True,ok,3.686999999999898,0.00046077075,stop,1.0
+workflow-026,6-Luna medium,8,8,0,0,4,4,8,8,True,True,ok,7.984000000000378,0.00069837075,stop,1.0
+workflow-026,GPT-6.1 Terra low,8,8,0,0,4,4,8,8,True,True,ok,5.828000000001339,0.0045285075,stop,1.0
+workflow-026,GPT-6.1 Terra medium,8,8,0,0,4,4,8,8,True,True,ok,8.311999999999898,0.0055779075,stop,1.0
+workflow-026,Haiku 5.5 medium,8,8,0,0,4,4,8,8,True,True,ok,3.9680000000007567,0.000677259,stop,1.0
+workflow-026,Muse Ember 1.1 medium,8,8,0,0,4,4,8,8,True,True,ok,4.359000000000378,0.0006761,stop,1.0
+workflow-026,Muse Spark 1.3 Contributor,8,8,0,0,4,4,8,8,True,True,ok,9.468000000000757,0.000519552,stop,1.0
+workflow-026,Qwen3-VL 235B A22B,8,8,0,0,4,4,8,8,True,True,ok,35.32799999999952,0.000649836,stop,1.0
+workflow-026,Qwen3-VL 30B A3B,8,8,1,0,4,4,8,8,True,True,ok,32.70299999999952,0.000496287,stop,0.9411764705882353
+workflow-026,Qwen3.7 Flash,8,8,0,0,4,4,8,8,True,True,ok,19.85900000000038,0.0004069098,stop,1.0
+workflow-026,Qwen3.8 Max,8,8,0,0,4,4,8,8,True,True,ok,53.70300000000134,0.01752696,stop,1.0
+workflow-026,Sonnet 5.5 low,8,8,0,0,4,4,8,8,True,True,ok,3.42200000000048,0.00913968,stop,1.0
+workflow-026,SubQ Savant 1.4,8,8,0,0,4,4,8,8,True,True,ok,10.610000000000582,0,stop,1.0
+workflow-027,6-Luna low,9,9,0,0,4,4,8,8,True,True,ok,3.688000000000102,0.00048403575,stop,1.0
+workflow-027,6-Luna medium,9,9,0,0,4,4,8,8,True,True,ok,6.57799999999952,0.00066916575,stop,1.0
+workflow-027,GPT-6.1 Terra low,9,9,0,0,4,4,8,8,True,True,ok,5.156999999999243,0.0039246075,stop,1.0
+workflow-027,GPT-6.1 Terra medium,9,9,0,0,4,4,8,8,True,True,ok,6.625,0.0046176075,stop,1.0
+workflow-027,Haiku 5.5 medium,9,9,0,0,4,4,8,8,True,True,ok,5.063000000000102,0.000852984,stop,1.0
+workflow-027,Muse Ember 1.1 medium,9,9,0,0,4,4,8,8,True,True,ok,6.4210000000002765,0.0009476,stop,1.0
+workflow-027,Muse Spark 1.3 Contributor,9,9,0,0,4,4,8,8,True,True,ok,7.906999999999243,0.00046995102,stop,1.0
+workflow-027,Qwen3-VL 235B A22B,9,9,0,0,4,4,8,8,True,True,ok,34.75,0.000649836,stop,1.0
+workflow-027,Qwen3-VL 30B A3B,9,9,0,0,4,4,8,8,True,True,ok,27.313000000000102,0.000495099,stop,1.0
+workflow-027,Qwen3.7 Flash,9,9,0,0,4,4,8,8,True,True,ok,33.76599999999962,0.0006192648,stop,1.0
+workflow-027,Qwen3.8 Max,9,9,0,0,4,4,8,8,True,True,ok,42.28199999999924,0.0153648,stop,1.0
+workflow-027,Sonnet 5.5 low,9,9,0,0,4,4,8,8,True,True,ok,3.4069999999992433,0.00924858,stop,1.0
+workflow-027,SubQ Savant 1.4,9,9,0,0,4,4,8,8,True,True,ok,36.38999999999942,0,stop,1.0
+workflow-028,6-Luna low,9,9,0,0,4,4,8,8,True,True,ok,3.79700000000048,0.00047413575,stop,1.0
+workflow-028,6-Luna medium,9,9,0,0,4,4,8,8,True,True,ok,8.78099999999904,0.00074935575,stop,1.0
+workflow-028,GPT-6.1 Terra low,9,9,0,0,4,4,8,8,True,True,ok,16.546000000000276,0.0042909075,stop,1.0
+workflow-028,GPT-6.1 Terra medium,9,9,0,0,4,4,8,8,True,True,ok,10.031000000000859,0.0063847575,stop,1.0
+workflow-028,Haiku 5.5 medium,9,9,0,0,4,4,8,8,True,True,ok,5.375,0.000843579,stop,1.0
+workflow-028,Muse Ember 1.1 medium,9,9,0,0,4,4,8,8,True,True,ok,6.57799999999952,0.0009536,stop,1.0
+workflow-028,Muse Spark 1.3 Contributor,9,9,0,0,4,4,8,8,True,True,ok,21.125,0.000831996,stop,1.0
+workflow-028,Qwen3-VL 235B A22B,9,9,0,0,4,4,8,8,True,True,ok,39.96900000000096,0.0007552512,stop,1.0
+workflow-028,Qwen3-VL 30B A3B,9,9,0,0,4,4,8,8,True,True,ok,31.60900000000038,0.000496287,stop,1.0
+workflow-028,Qwen3.7 Flash,8,9,0,0,4,4,8,8,True,True,ok,19.45299999999952,0.0004111569,stop,0.9411764705882353
+workflow-028,Qwen3.8 Max,9,9,0,0,4,4,8,8,True,True,ok,97.59399999999914,0.03003066,stop,1.0
+workflow-028,Sonnet 5.5 low,9,9,0,0,4,4,8,8,True,True,ok,3.7340000000003783,0.00954558,stop,1.0
+workflow-028,SubQ Savant 1.4,9,9,0,0,4,4,8,8,True,True,ok,75.23500000000058,0,stop,1.0
+workflow-029,6-Luna low,9,9,0,0,4,4,8,8,True,True,ok,4.515999999999622,0.00050482575,stop,1.0
+workflow-029,6-Luna medium,9,9,0,0,4,4,8,8,True,True,ok,5.343000000000757,0.00063996075,stop,1.0
+workflow-029,GPT-6.1 Terra low,9,9,0,0,4,4,8,8,True,True,ok,4.79700000000048,0.0039246075,stop,1.0
+workflow-029,GPT-6.1 Terra medium,9,9,0,0,4,4,8,8,True,True,ok,34.84399999999914,0.0071173575,stop,1.0
+workflow-029,Haiku 5.5 medium,9,9,0,0,4,4,8,8,True,True,ok,5.718999999999141,0.000895059,stop,1.0
+workflow-029,Muse Ember 1.1 medium,9,9,0,0,4,4,8,8,True,True,ok,6.593000000000757,0.0009066,stop,1.0
+workflow-029,Muse Spark 1.3 Contributor,9,9,0,0,4,4,8,8,True,True,ok,7.42200000000048,0.00046203102,stop,1.0
+workflow-029,Qwen3-VL 235B A22B,9,9,0,0,4,4,8,8,True,True,ok,31.70299999999952,0.0006507072,stop,1.0
+workflow-029,Qwen3-VL 30B A3B,9,9,0,0,4,4,8,8,True,True,ok,38.96800000000076,0.000556875,stop,1.0
+workflow-029,Qwen3.7 Flash,8,9,0,0,4,4,8,8,True,True,ok,20.25,0.000472032,stop,0.9411764705882353
+workflow-029,Qwen3.8 Max,9,9,0,0,4,4,8,8,True,True,ok,95.54700000000048,0.02826054,stop,1.0
+workflow-029,Sonnet 5.5 low,9,9,0,0,4,4,8,8,True,True,ok,3.3909999999996217,0.00932778,stop,1.0
+workflow-029,SubQ Savant 1.4,9,9,0,0,4,4,8,8,True,True,ok,18.84399999999914,0,stop,1.0
+workflow-030,6-Luna low,8,8,0,0,4,4,8,8,True,True,ok,3.25,0.00045730575,stop,1.0
+workflow-030,6-Luna medium,8,8,0,0,4,4,8,8,True,True,ok,6.71900000000096,0.00070282575,stop,1.0
+workflow-030,GPT-6.1 Terra low,8,8,0,0,4,4,8,8,True,True,ok,5.32799999999952,0.0038553075,stop,1.0
+workflow-030,GPT-6.1 Terra medium,8,8,0,0,4,4,8,8,True,True,ok,6.436999999999898,0.0045186075,stop,1.0
+workflow-030,Haiku 5.5 medium,8,8,0,0,4,4,8,8,True,True,ok,3.6409999999996217,0.000652509,stop,1.0
+workflow-030,Muse Ember 1.1 medium,8,8,0,0,4,4,8,8,True,True,ok,4.109000000000378,0.0006516,stop,1.0
+workflow-030,Muse Spark 1.3 Contributor,8,8,0,0,4,4,8,8,True,True,ok,10.421999999998661,0.00056142702,stop,1.0
+workflow-030,Qwen3-VL 235B A22B,8,8,0,0,4,4,8,8,True,True,ok,44.79700000000048,0.0007334712,stop,1.0
+workflow-030,Qwen3-VL 30B A3B,8,8,0,0,4,4,8,8,True,True,ok,25.375,0.000485001,stop,1.0
+workflow-030,Qwen3.7 Flash,8,8,0,0,4,4,8,8,True,True,ok,20.938000000000102,0.0004507965,stop,1.0
+workflow-030,Qwen3.8 Max,8,8,0,0,4,4,8,8,True,True,ok,30.561999999999898,0.01104642,stop,1.0
+workflow-030,Sonnet 5.5 low,8,8,0,0,4,4,8,8,True,True,ok,3.4689999999991414,0.00910008,stop,1.0
+workflow-030,SubQ Savant 1.4,8,8,0,0,4,4,8,8,True,True,ok,14.70299999999952,0,stop,1.0
+workflow-031,6-Luna low,9,9,0,0,4,4,8,8,True,True,ok,3.561999999999898,0.00047859075,stop,1.0
+workflow-031,6-Luna medium,9,9,0,0,4,4,8,8,True,True,ok,3.735000000000582,0.00052363575,stop,1.0
+workflow-031,GPT-6.1 Terra low,9,9,0,0,4,4,8,8,True,True,ok,4.860000000000582,0.0039246075,stop,1.0
+workflow-031,GPT-6.1 Terra medium,9,9,0,0,4,4,8,8,True,True,ok,6.593000000000757,0.0048007575,stop,1.0
+workflow-031,Haiku 5.5 medium,9,9,0,0,4,4,8,8,True,True,ok,5.296999999998661,0.000840114,stop,1.0
+workflow-031,Muse Ember 1.1 medium,9,9,0,0,4,4,8,8,True,True,ok,11.984000000000378,0.0011986,stop,1.0
+workflow-031,Muse Spark 1.3 Contributor,9,9,0,0,4,4,8,8,True,True,ok,12.561999999999898,0.00061013502,stop,1.0
+workflow-031,Qwen3-VL 235B A22B,9,9,0,0,4,4,8,8,True,True,ok,41.25,0.0007395696,stop,1.0
+workflow-031,Qwen3-VL 30B A3B,9,9,0,0,4,4,8,8,True,True,ok,62.71899999999914,0.0008881686,stop,1.0
+workflow-031,Qwen3.7 Flash,8,9,0,0,4,4,8,8,True,True,ok,20.03100000000086,0.0004621221,stop,0.9411764705882353
+workflow-031,Qwen3.8 Max,9,9,0,0,4,4,8,8,True,True,ok,111.15600000000086,0.0325611,stop,1.0
+workflow-031,Sonnet 5.5 low,9,9,0,0,4,4,8,8,True,True,ok,3.42200000000048,0.00932778,stop,1.0
+workflow-031,SubQ Savant 1.4,9,9,0,0,4,4,8,8,True,True,ok,63.96899999999914,0,stop,1.0
+workflow-032,6-Luna low,9,9,0,0,4,4,8,8,True,True,ok,4.733999999998559,0.00052462575,stop,1.0
+workflow-032,6-Luna medium,9,9,0,0,4,4,8,8,True,True,ok,6.640999999999622,0.00066768075,stop,1.0
+workflow-032,GPT-6.1 Terra low,9,9,0,0,4,4,8,8,True,True,ok,4.406000000000859,0.0039246075,stop,1.0
+workflow-032,GPT-6.1 Terra medium,9,9,0,0,4,4,8,8,True,True,ok,13.609000000000378,0.0064392075,stop,1.0
+workflow-032,Haiku 5.5 medium,9,9,0,0,4,4,8,8,True,True,ok,4.485000000000582,0.000781704,stop,1.0
+workflow-032,Muse Ember 1.1 medium,9,9,0,0,4,4,8,8,True,True,ok,9.78099999999904,0.0008606,stop,1.0
+workflow-032,Muse Spark 1.3 Contributor,9,9,0,0,4,4,8,8,True,True,ok,9.265999999999622,0.00052341102,stop,1.0
+workflow-032,Qwen3-VL 235B A22B,9,9,0,0,4,4,8,8,True,True,ok,38.4380000000001,0.0007395696,stop,1.0
+workflow-032,Qwen3-VL 30B A3B,9,9,0,0,4,4,8,8,True,True,ok,63.73399999999856,0.0008881686,stop,1.0
+workflow-032,Qwen3.7 Flash,9,9,0,0,4,4,8,8,True,True,ok,22.313000000000102,0.00046431,stop,1.0
+workflow-032,Qwen3.8 Max,9,9,0,0,4,4,8,8,True,True,ok,76.3119999999999,0.02392434,stop,1.0
+workflow-032,Sonnet 5.5 low,9,9,0,0,4,4,8,8,True,True,ok,3.67200000000048,0.01022868,stop,1.0
+workflow-032,SubQ Savant 1.4,9,9,0,0,4,4,8,8,True,True,ok,19.875,0,stop,1.0
+workflow-033,6-Luna low,9,9,0,0,4,4,8,8,True,True,ok,4.438000000000102,0.00049591575,stop,1.0
+workflow-033,6-Luna medium,9,9,0,0,4,4,8,8,True,True,ok,5.171999999998661,0.00064639575,stop,1.0
+workflow-033,GPT-6.1 Terra low,8,9,0,0,3,4,8,8,True,True,ok,6.953000000001339,0.0047067075,stop,0.9411764705882353
+workflow-033,GPT-6.1 Terra medium,9,9,0,0,4,4,8,8,True,True,ok,20.093000000000757,0.0056224575,stop,1.0
+workflow-033,Haiku 5.5 medium,9,9,0,0,4,4,8,8,True,True,ok,5.531000000000859,0.000897534,stop,1.0
+workflow-033,Muse Ember 1.1 medium,9,9,0,0,4,4,8,8,True,True,ok,5.17200000000048,0.0008181,stop,1.0
+workflow-033,Muse Spark 1.3 Contributor,9,9,0,0,4,4,8,8,True,True,ok,8.67200000000048,0.00041965902,stop,1.0
+workflow-033,Qwen3-VL 235B A22B,9,9,0,0,4,4,8,8,True,True,ok,41.70399999999972,0.0007386984,stop,1.0
+workflow-033,Qwen3-VL 30B A3B,9,9,0,0,4,4,8,8,True,True,ok,55.70399999999972,0.0008861886,stop,1.0
+workflow-033,Qwen3.7 Flash,9,9,0,0,4,4,8,8,True,True,ok,20.20299999999952,0.000457875,stop,1.0
+workflow-033,Qwen3.8 Max,9,9,0,0,4,4,8,8,True,True,ok,125.0619999999999,0.03543012,stop,1.0
+workflow-033,Sonnet 5.5 low,9,9,0,0,4,4,8,8,True,True,ok,3.4059999999990396,0.00918918,stop,1.0
+workflow-033,SubQ Savant 1.4,9,9,0,0,4,4,8,8,True,True,ok,24.73400000000038,0,stop,1.0
+workflow-034,6-Luna low,8,8,0,0,4,4,8,8,True,True,ok,3.264999999999418,0.00045879075,stop,1.0
+workflow-034,6-Luna medium,8,8,0,0,4,4,8,8,True,True,ok,4.515000000001237,0.00054739575,stop,1.0
+workflow-034,GPT-6.1 Terra low,8,8,0,0,4,4,8,8,True,True,ok,4.718999999999141,0.0038553075,stop,1.0
+workflow-034,GPT-6.1 Terra medium,8,8,0,0,4,4,8,8,True,True,ok,7.20299999999952,0.0050482575,stop,1.0
+workflow-034,Haiku 5.5 medium,8,8,0,0,4,4,8,8,True,True,ok,3.7809999999990396,0.000648054,stop,1.0
+workflow-034,Muse Ember 1.1 medium,8,8,0,0,4,4,8,8,True,True,ok,4.093999999999141,0.0007081,stop,1.0
+workflow-034,Muse Spark 1.3 Contributor,8,8,0,0,4,4,8,8,True,True,ok,5.686999999999898,0.00039114702,stop,1.0
+workflow-034,Qwen3-VL 235B A22B,7,8,1,1,4,4,8,8,True,True,ok,28.28099999999904,0.0006341544,stop,0.875
+workflow-034,Qwen3-VL 30B A3B,8,8,1,1,4,4,8,8,True,True,ok,61.20299999999952,0.0008743086,stop,0.9411764705882353
+workflow-034,Qwen3.7 Flash,8,8,0,0,4,4,8,8,True,True,ok,39.0630000000001,0.000614889,stop,1.0
+workflow-034,Qwen3.8 Max,0,8,0,0,0,4,0,8,False,False,ok,40.95300000000134,0.0151272,stop,0.0
+workflow-034,Sonnet 5.5 low,8,8,0,0,4,4,8,8,True,True,ok,3.2190000000009604,0.00909018,stop,1.0
+workflow-034,SubQ Savant 1.4,8,8,0,0,4,4,8,8,True,True,ok,126.84399999999914,0,stop,1.0
+workflow-035,6-Luna low,9,9,0,0,4,4,8,8,True,True,ok,3.5310000000008586,0.00047215575,stop,1.0
+workflow-035,6-Luna medium,9,9,0,0,4,4,8,8,True,True,ok,5.313000000000102,0.00060085575,stop,1.0
+workflow-035,GPT-6.1 Terra low,9,9,0,0,4,4,8,8,True,True,ok,9.718999999999141,0.0040582575,stop,1.0
+workflow-035,GPT-6.1 Terra medium,9,9,0,0,4,4,8,8,True,True,ok,8.29700000000048,0.0051522075,stop,1.0
+workflow-035,Haiku 5.5 medium,9,9,0,0,4,4,8,8,True,True,ok,6.34400000000096,0.000980199,stop,1.0
+workflow-035,Muse Ember 1.1 medium,9,9,0,0,4,4,8,8,True,True,ok,8.578999999999724,0.0010876,stop,1.0
+workflow-035,Muse Spark 1.3 Contributor,9,9,0,0,4,4,8,8,True,True,ok,8.375,0.00050083902,stop,1.0
+workflow-035,Qwen3-VL 235B A22B,9,9,0,0,4,4,8,8,True,True,ok,28.20300000000134,0.000649836,stop,1.0
+workflow-035,Qwen3-VL 30B A3B,9,9,0,0,4,4,8,8,True,True,ok,57.89100000000144,0.0008861886,stop,1.0
+workflow-035,Qwen3.7 Flash,8,9,0,0,4,4,8,8,True,True,ok,22.04700000000048,0.0004922379,stop,0.9411764705882353
+workflow-035,Qwen3.8 Max,9,9,0,0,4,4,8,8,True,True,ok,98.75,0.02953764,stop,1.0
+workflow-035,Sonnet 5.5 low,9,9,0,0,4,4,8,8,True,True,ok,3.125,0.00922878,stop,1.0
+workflow-035,SubQ Savant 1.4,9,9,0,0,4,4,8,8,True,True,ok,20.468000000000757,0,stop,1.0
+workflow-036,6-Luna low,9,9,0,0,4,4,8,8,True,True,ok,3.2189999999991414,0.00047215575,stop,1.0
+workflow-036,6-Luna medium,9,9,0,0,4,4,8,8,True,True,ok,6.40599999999904,0.00064392075,stop,1.0
+workflow-036,GPT-6.1 Terra low,9,9,0,0,4,4,8,8,True,True,ok,5.936999999999898,0.0042711075,stop,1.0
+workflow-036,GPT-6.1 Terra medium,9,9,0,0,4,4,8,8,True,True,ok,22.735000000000582,0.0056868075,stop,1.0
+workflow-036,Haiku 5.5 medium,9,9,0,0,4,4,8,8,True,True,ok,5.265999999999622,0.000864369,stop,1.0
+workflow-036,Muse Ember 1.1 medium,9,9,0,0,4,4,8,8,True,True,ok,5.20299999999952,0.0008346,stop,1.0
+workflow-036,Muse Spark 1.3 Contributor,9,9,0,0,4,4,8,8,True,True,ok,7.78099999999904,0.00043945902,stop,1.0
+workflow-036,Qwen3-VL 235B A22B,9,9,0,0,4,4,8,8,True,True,ok,19.218000000000757,0.000649836,stop,1.0
+workflow-036,Qwen3-VL 30B A3B,9,9,0,0,4,4,8,8,True,True,ok,35.125,0.000495099,stop,1.0
+workflow-036,Qwen3.7 Flash,9,9,0,0,4,4,8,8,True,True,ok,18.60900000000038,0.0003953268,stop,1.0
+workflow-036,Qwen3.8 Max,0,9,0,0,0,4,0,8,False,False,ok,111.48500000000058,0.03099888,stop,0.0
+workflow-036,Sonnet 5.5 low,9,9,0,0,4,4,8,8,True,True,ok,3.188000000000102,0.00920898,stop,1.0
+workflow-036,SubQ Savant 1.4,9,9,0,0,4,4,8,8,True,True,ok,26.938000000000102,0,stop,1.0

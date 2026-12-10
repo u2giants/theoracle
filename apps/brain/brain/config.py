@@ -88,6 +88,7 @@ class Settings(BaseSettings):
     # #768: background (non-live) Anthropic calls use the Message Batches API.
     brain_anthropic_batch_enabled: bool = True
     brain_vision_model: str | None = None
+    brain_workflow_vision_model: str | None = None
     brain_embed_model: str | None = None
     brain_embed_dims: int = 1024
     # OpenRouter Decisions API model (e.g. liquid/d1.3-ultra) for high-volume
