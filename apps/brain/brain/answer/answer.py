@@ -58,7 +58,6 @@ import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from threading import Semaphore
@@ -987,7 +986,7 @@ def _select_entities(
             "WITH near AS MATERIALIZED ("
             "SELECT e.id, e.embedding <=> %s::vector AS distance "
             "FROM cmap.entity e WHERE e.embedding IS NOT NULL" + scope + " "
-            "ORDER BY distance, e.id LIMIT %s"
+            "ORDER BY distance LIMIT %s"
             ") SELECT e.id::text, e.entity_type, e.canonical_name, e.description, "
             "e.mention_count, e.source_count "
             "FROM near JOIN cmap.entity e ON e.id = near.id "
@@ -1676,7 +1675,7 @@ def _select_chunks(
         1,
     )
     floor_sql = " AND 1 - (c.embedding <=> %s::vector) >= %s"
-    tail = " ORDER BY c.embedding <=> %s::vector, c.id LIMIT %s"
+    tail = " ORDER BY c.embedding <=> %s::vector LIMIT %s"
     vec = vector_literal(vector)
     queries: list[tuple[str, list[Any]]] = [
         (
@@ -1711,7 +1710,8 @@ def _select_chunks(
     with get_pool().connection() as conn:
         _configure_hnsw_scan(conn)
         for sql, params in queries:
-            for row in conn.execute(sql, params).fetchall():
+            rows = conn.execute(sql, params).fetchall()
+            for row in sorted(rows, key=lambda row: (row[13], row[0])):
                 item = _chunk_row(row)
                 if item["id"] in seen:
                     continue
@@ -1741,31 +1741,38 @@ def _select_chunks(
         )
         if strategies is not None and named_hits:
             strategies.append("named_document")
-        # Sorted only here (#1141): vector-only callers keep arm order above.
-        vector_hits.sort(key=lambda item: (distances[item["id"]], item["id"]))
-        fused = _fuse(vector_hits, lexical_hits, matching_rules, named_hits)
-        full_count = sum(1 for chunk in fused if not chunk.get("rag_only"))
-        has_operational_rule = any(
+        full_count = len({
+            chunk["id"]
+            for chunk in vector_hits + lexical_hits + named_hits
+            if not chunk.get("rag_only")
+        })
+        rule_origins = {
             (rule.get("authoritative_origin") or rule.get("authoritative_system") or "")
             .strip()
             .lower()
-            not in ("", "document", "transcript")
             for rule in matching_rules
-        )
-        if _is_operational_lookup(question, full_count) or has_operational_rule:
-            operational = _select_operational(
-                question,
-                vector,
-                function_ids,
-                include_history,
-                {chunk["id"] for chunk in fused},
-                matching_rules=matching_rules,
-                conn=conn,
+        }
+        operational_origins = sorted(rule_origins - {"", "document", "transcript"})
+        if _is_operational_lookup(question, full_count) or operational_origins:
+            operational_vectors, operational_lexical = _select_operational(
+                question, vec, function_ids, include_history, operational_origins, conn
             )
-            if operational:
+            if operational_vectors or operational_lexical:
                 if strategies is not None:
                     strategies.append("rag_only_lookup")
-                fused = _rank_fused_chunks(fused + operational)
+                targeted_ids = {item["id"] for item in operational_lexical}
+                targeted_ids.update(item["id"] for item, _ in operational_vectors)
+                for item in vector_hits:
+                    if item["id"] in targeted_ids:
+                        item["operational"] = True
+                for item, distance in operational_vectors:
+                    if item["id"] not in distances:
+                        distances[item["id"]] = distance
+                        vector_hits.append(item)
+                lexical_hits.extend(operational_lexical)
+        # Vector-only callers keep arm order. Hybrid rank uses global distance.
+        vector_hits.sort(key=lambda item: (distances[item["id"]], item["id"]))
+        fused = _fuse(vector_hits, lexical_hits, matching_rules, named_hits)
         # #768 Step 8.2: bounded usage-learning tie-breaker (no-op while off).
         return _promote_exact_code_records(
             question, apply_learning_tiebreaker(question, fused, conn=conn)
@@ -1832,57 +1839,56 @@ def _is_operational_lookup(question: str, full_chunks: int) -> bool:
 
 def _select_operational(
     question: str,
-    vector: list[float],
+    vec: str,
     function_ids: list[str] | None,
     include_history: bool,
-    exclude_ids: set[str],
-    *,
-    matching_rules: list[dict[str, Any]] | None = None,
-    conn: Any = None,
-) -> list[dict[str, Any]]:
-    """Targeted ``rag_only`` lookup: at most ``OPERATIONAL_CAP`` operational records.
-
-    One bounded lexical + vector query over non-retracted ``rag_only`` chunks
-    in the routed function scope. The records are prefixed
-    ``OPERATIONAL_PREFIX`` by the caller so they can be cited as execution
-    records but never read as a process rule (and never reach FalkorDB:
-    retrieval writes nothing).
-    """
+    origins: list[str],
+    conn: Any,
+) -> tuple[list[tuple[dict[str, Any], float]], list[dict[str, Any]]]:
+    """Retrieve bounded operational candidates for fusion with primary hits."""
     superseded_sql, where, function_params = _retrieval_filters(
         include_history, function_ids
     )
     tier = " AND s.ingest_tier = 'rag_only'"
-    columns = _CHUNK_COLUMNS.format(superseded=superseded_sql)
-    vec = vector_literal(vector)
-    with (get_pool().connection() if conn is None else nullcontext(conn)) as conn:
+    columns = _CHUNK_COLUMNS.format(superseded=superseded_sql).replace(
+        " FROM cmap.chunk c",
+        ", (c.embedding <=> %s::vector) AS distance FROM cmap.chunk c",
+        1,
+    )
+    vector_hits: list[tuple[dict[str, Any], float]] = []
+    lexical_hits: dict[str, dict[str, Any]] = {}
+    for origin in [None, *origins]:
+        # Each designated origin gets its own candidate budget. A lexical
+        # rollback may have cleared the transaction-local HNSW settings.
         _configure_hnsw_scan(conn)
+        origin_filter = " AND lower(btrim(s.origin)) = %s" if origin else ""
+        params = [*function_params, *([origin] if origin else [])]
         rows = conn.execute(
             columns
             + "WHERE c.embedding IS NOT NULL"
             + where
             + tier
+            + origin_filter
             + " AND 1 - (c.embedding <=> %s::vector) >= %s"
-            + " ORDER BY c.embedding <=> %s::vector, c.id LIMIT %s",
-            function_params + [vec, SIMILARITY_FLOOR, vec, OPERATIONAL_CAP],
+            + " ORDER BY c.embedding <=> %s::vector LIMIT %s",
+            [vec, *params, vec, SIMILARITY_FLOOR, vec, OPERATIONAL_CAP],
         ).fetchall()
-        vector_hits = [_chunk_row(row) for row in rows]
-        lexical_hits, _ = _lexical_arms(
+        for row in rows:
+            item = _chunk_row(row)
+            item["operational"] = True
+            vector_hits.append((item, float(row[13])))
+        hits, _ = _lexical_arms(
             conn,
             question,
             superseded_sql,
             where,
-            function_params,
-            extra_where=tier,
-            limit=OPERATIONAL_CAP,
+            params,
+            extra_where=tier + origin_filter,
         )
-    fused = [
-        item
-        for item in _fuse(vector_hits, lexical_hits, matching_rules)
-        if item["id"] not in exclude_ids
-    ]
-    for item in fused:
-        item["operational"] = True
-    return fused[:OPERATIONAL_CAP]
+        for item in hits:
+            item["operational"] = True
+            lexical_hits.setdefault(item["id"], item)
+    return vector_hits, list(lexical_hits.values())
 
 
 def _is_thread_source(chunk: dict[str, Any]) -> bool:
