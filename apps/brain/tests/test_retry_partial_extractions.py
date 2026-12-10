@@ -127,8 +127,17 @@ def test_retry_partial_scopes_origins_routes_stages_and_preserves_chunks(
         minute=6,
         failed_stages=(),
     )
+    retracted, _ = _seed_source(db, "email-retracted", minute=7)
+    db.execute(
+        "UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (retracted,)
+    )
+    db.execute(
+        "UPDATE cmap.source SET read_error = 'transient 429' WHERE id = ANY(%s::uuid[])",
+        ([email_rel, teams_both, retracted],),
+    )
     db.commit()
 
+    state_query = "SELECT read_state, read_error FROM cmap.source WHERE id = %s"
     dry = client.post(
         "/jobs/retry-partial-extractions",
         headers=admin_headers,
@@ -143,6 +152,14 @@ def test_retry_partial_scopes_origins_routes_stages_and_preserves_chunks(
         "by_origin": {"email": 1, "teams_chat": 1},
     }
     assert db.execute("SELECT count(*) FROM cmap.job").fetchone()[0] == 1
+    assert db.execute(state_query, (email_rel,)).fetchone() == (
+        "partial",
+        "transient 429",
+    )
+    assert db.execute(state_query, (teams_both,)).fetchone() == (
+        "failed",
+        "transient 429",
+    )
 
     run = client.post(
         "/jobs/retry-partial-extractions",
@@ -167,7 +184,13 @@ def test_retry_partial_scopes_origins_routes_stages_and_preserves_chunks(
         ("classify_extract", teams_both, "main"),
         ("relations", email_rel, "main"),
     ]
-    # Chunks remain intact; clickup/read/no-err sources get no jobs.
+    assert db.execute(state_query, (email_rel,)).fetchone() == ("extracting", None)
+    assert db.execute(state_query, (teams_both,)).fetchone() == ("extracting", None)
+    assert db.execute(state_query, (retracted,)).fetchone() == (
+        "partial",
+        "transient 429",
+    )
+    # Chunks remain intact; ineligible sources get no jobs.
     assert (
         db.execute(
             "SELECT count(*) FROM cmap.chunk WHERE id = %s", (email_rel_chunk,)
@@ -175,12 +198,12 @@ def test_retry_partial_scopes_origins_routes_stages_and_preserves_chunks(
         == 1
     )
     untouched = db.execute(
-        "SELECT count(*) FROM cmap.job WHERE payload->>'source_id' IN (%s, %s, %s)",
-        (clickup_src, already_read, no_err_partial),
+        "SELECT count(*) FROM cmap.job WHERE payload->>'source_id' IN (%s, %s, %s, %s)",
+        (clickup_src, already_read, no_err_partial, retracted),
     ).fetchone()[0]
     assert untouched == 0
 
-    # Immediate re-run skips the newly queued jobs as active.
+    # Newly queued sources are now extracting and no longer candidates.
     second = client.post(
         "/jobs/retry-partial-extractions",
         headers=admin_headers,
@@ -191,7 +214,7 @@ def test_retry_partial_scopes_origins_routes_stages_and_preserves_chunks(
         "dry_run": False,
         "classify_extract_queued": 0,
         "relations_queued": 0,
-        "skipped_active": 3,
+        "skipped_active": 1,
         "by_origin": {},
     }
 
@@ -222,6 +245,6 @@ def test_retry_partial_respects_limit_and_empty_body(
         "dry_run": False,
         "classify_extract_queued": 0,
         "relations_queued": 1,
-        "skipped_active": 1,
+        "skipped_active": 0,
         "by_origin": {"clickup": 1},
     }
