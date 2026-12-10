@@ -1709,8 +1709,11 @@ FLEX_COALESCED_MESSAGE_JOBS = 15
 # bundle carried one 465-970 chunk thread, so the 15 small siblings stayed
 # 'running' for over an hour, nothing was marked read and every release drain
 # timed out (#768). A larger thread runs alone; a sibling that would overflow
-# the bundle goes straight back to the queue.
-FLEX_BUNDLE_MAX_WINDOWS = 48
+# the bundle goes straight back to the queue. One wave of FLEX_CONCURRENCY:
+# at 48 windows (six waves x three rounds of multi-minute flex calls) bundles
+# ran 28-39 minutes with eight relations workers and wrote nothing until the
+# end, so every crash lost them (2026-12-09 9:30 PM EST, #768).
+FLEX_BUNDLE_MAX_WINDOWS = 8
 # Owner ruling 2026-12-03 7:20 PM EST (#768): email/Teams relations keep the
 # batch discount. OpenAI flex is billed at the batch rate (owner ruling
 # 2026-12-08, #768), so after 30 minutes the batch is cancelled and its
