@@ -63,6 +63,7 @@ from brain.provider_registry import (
     apply_to_payload,
     provider_ignore_tags,
     provider_sort,
+    provider_tag_for_name,
     report_observation,
 )
 
@@ -618,27 +619,30 @@ def log_openrouter_call(
             outcome = "timeout"
         elif http_status is not None and http_status >= 400:
             outcome = "http_error"
-        provider_slug = "unknown"
+        provider_name_seen: str | None = None
         if isinstance(data, dict) and isinstance(data.get("provider"), str):
-            provider_slug = data["provider"].strip() or "unknown"
-        if provider_slug == "unknown" and response is not None:
-            header_provider = _extract_response_header(
+            provider_name_seen = data["provider"].strip() or None
+        if provider_name_seen is None and response is not None:
+            provider_name_seen = _extract_response_header(
                 response, "x-openrouter-provider"
             ) or _extract_response_header(response, "openrouter-provider")
-            if header_provider:
-                provider_slug = header_provider
-        if provider_slug == "unknown" and response is not None:
+        if provider_name_seen is None and response is not None:
             try:
                 err_body = response.json()
                 error = err_body.get("error", {}) if isinstance(err_body, dict) else {}
                 metadata = error.get("metadata", {}) if isinstance(error, dict) else {}
-                candidate = metadata.get("provider_name") or metadata.get(
-                    "provider_slug"
+                candidate = metadata.get("provider_slug") or metadata.get(
+                    "provider_name"
                 )
                 if isinstance(candidate, str) and candidate.strip():
-                    provider_slug = candidate.strip()
+                    provider_name_seen = candidate.strip()
             except Exception:  # noqa: BLE001 - reporting is best effort
                 pass
+        provider_slug = "unknown"
+        try:
+            provider_slug = provider_tag_for_name(model, provider_name_seen) or "unknown"
+        except Exception:  # noqa: BLE001 - reporting is best effort
+            pass
         report_observation(
             model=model,
             provider_slug=provider_slug,

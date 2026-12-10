@@ -34,6 +34,8 @@ _TIP_KEYS = frozenset({"image_as_base64", "no_strict_schema"})
 PRICE_FRESHNESS = timedelta(hours=8)
 _ENDPOINT_LOCK = threading.Lock()
 _ENDPOINT_CACHE: dict[str, tuple[float, list[str]]] = {}
+# OpenRouter reports the serving host by display name ("Relace"); map it to a tag.
+_PROVIDER_NAME_CACHE: dict[str, dict[str, str]] = {}
 _OBSERVATION_WARNING_INTERVAL = 60.0
 _OBSERVATION_WARNING_LOCK = threading.Lock()
 _observation_next_warning = 0.0
@@ -240,14 +242,19 @@ def endpoint_tags(model: str) -> list[str]:
         data = body.get("data") if isinstance(body, dict) else None
         endpoints = data.get("endpoints") if isinstance(data, dict) else None
         tags: list[str] = []
+        by_name: dict[str, list[str]] = {}
         priced = [e for e in endpoints or [] if isinstance(e, dict)]
         for endpoint in sorted(priced, key=_endpoint_price):
             tag = endpoint.get("tag") or endpoint.get("provider_slug")
             if _valid_slug(tag):
                 tags.append(tag)
+                name = endpoint.get("provider_name")
+                if isinstance(name, str) and name.strip():
+                    by_name.setdefault(name.strip().lower(), []).append(tag)
         tags = list(dict.fromkeys(tags))
         with _ENDPOINT_LOCK:
             _ENDPOINT_CACHE[key] = (time.monotonic(), tags)
+            _PROVIDER_NAME_CACHE[key] = _name_to_tag(by_name)
         return list(tags)
     except Exception as exc:  # noqa: BLE001 - this must never break a business call
         logger.debug("OpenRouter endpoint tags unavailable for model %s: %s", key, type(exc).__name__)
@@ -255,6 +262,31 @@ def endpoint_tags(model: str) -> list[str]:
             tags = _ENDPOINT_CACHE.get(key, (0.0, []))[1]
             _ENDPOINT_CACHE[key] = (time.monotonic(), tags)
         return list(tags)
+
+
+def _name_to_tag(by_name: dict[str, list[str]]) -> dict[str, str]:
+    """One tag per provider name, or ``family/*`` when the name has several endpoints."""
+    mapping: dict[str, str] = {}
+    for name, tags in by_name.items():
+        unique = list(dict.fromkeys(tags))
+        families = {tag.split("/", 1)[0] for tag in unique}
+        if len(unique) == 1:
+            mapping[name] = unique[0]
+        elif len(families) == 1:
+            mapping[name] = f"{families.pop()}/*"
+    return mapping
+
+
+def provider_tag_for_name(model: str, provider: Any) -> str | None:
+    """Map OpenRouter's serving-provider name to the registry tag for observations (#1493)."""
+    if not isinstance(provider, str) or not provider.strip():
+        return None
+    provider = provider.strip()
+    if _valid_slug(provider):
+        return provider
+    endpoint_tags(model)
+    with _ENDPOINT_LOCK:
+        return _PROVIDER_NAME_CACHE.get(_model_key(model), {}).get(provider.lower())
 
 
 def _apply_tips(payload: dict[str, Any], tips: dict[str, Any]) -> dict[str, Any]:

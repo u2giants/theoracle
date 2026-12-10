@@ -450,3 +450,39 @@ def test_validated_status_is_tried_first_like_prefer():
     policy, _ = provider_registry.resolve_directive("z-ai/glm-5.3-flash", ["text"], None, rules, tags, now=_NOW)
     assert policy["order"] == ["wafer/us", "deepinfra/fp4"]
     assert policy["allow_fallbacks"] is True
+
+
+def test_provider_tag_for_name_maps_display_names(monkeypatch):
+    provider_registry._ENDPOINT_CACHE.clear()
+    provider_registry._PROVIDER_NAME_CACHE.clear()
+    body = {"data": {"endpoints": [
+        {"tag": "relace/fp4", "provider_name": "Relace", "pricing": {}},
+        {"tag": "pareto-inference/nvfp4", "provider_name": "Pareto Inference", "pricing": {}},
+        {"tag": "wafer/us", "provider_name": "Wafer", "pricing": {}},
+        {"tag": "wafer/nvfp4", "provider_name": "Wafer", "pricing": {}},
+        {"tag": "reka", "provider_name": "Reka", "pricing": {}},
+    ]}}
+    monkeypatch.setattr(
+        provider_registry.httpx, "get",
+        lambda *a, **k: provider_registry.httpx.Response(200, json=body, request=provider_registry.httpx.Request("GET", "https://x")),
+    )
+    tag = provider_registry.provider_tag_for_name
+    assert tag("z-ai/test-names", "Relace") == "relace/fp4"
+    assert tag("z-ai/test-names", "Pareto Inference") == "pareto-inference/nvfp4"
+    assert tag("z-ai/test-names", "Wafer") == "wafer/*"
+    assert tag("z-ai/test-names", "Reka") == "reka"
+    assert tag("z-ai/test-names", "deepinfra/fp4") == "deepinfra/fp4"
+    assert tag("z-ai/test-names", "Nobody") is None
+    assert tag("z-ai/test-names", None) is None
+
+
+def test_empty_answer_observation_carries_serving_host(monkeypatch):
+    seen = []
+    monkeypatch.setattr(llm, "report_observation", lambda **kwargs: seen.append(kwargs))
+    monkeypatch.setattr(llm, "provider_tag_for_name", lambda model, name: {"Relace": "relace/fp4"}.get(name))
+    llm.log_openrouter_call(
+        model="z-ai/test", caller="t", started=0.0,
+        data={"provider": "Relace", "choices": [{"message": {"content": ""}}]},
+        error_class="empty", base_url=llm.OPENROUTER_BASE_URL,
+    )
+    assert seen and seen[0]["provider_slug"] == "relace/fp4"
