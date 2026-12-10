@@ -27,6 +27,11 @@ from brain.read.archive import (
     read_psd,
     read_zip_archive,
 )
+from brain.read.attachment_relevance import (
+    DESIGN_SKIP_REASON,
+    TASK_CONTEXT_SQL,
+    is_routine_design_attachment,
+)
 from brain.read.chunk import Chunk, window_chunks
 from brain.read.cleanup import drop_orphaned, touched_entities
 from brain.read.dates import resolve_and_store, upload_floor
@@ -192,6 +197,19 @@ def handle_read_source(job: dict[str, Any]) -> None:
             (upload_floor(row[6]), source_id),
         )
         conn.commit()
+    if origin == "clickup" and provider_item_type == "attachment":
+        with pool.connection() as conn:
+            parents = conn.execute(TASK_CONTEXT_SQL, (source_id,)).fetchall()
+            if is_routine_design_attachment(row[2] or "", (p[0] for p in parents)):
+                skipped = conn.execute(
+                    "UPDATE cmap.source SET read_state = 'skipped', read_error = %s "
+                    "WHERE id = %s AND NOT EXISTS "
+                    "(SELECT 1 FROM cmap.chunk WHERE source_id = %s) RETURNING id",
+                    (DESIGN_SKIP_REASON, source_id, source_id),
+                ).fetchone()
+                conn.commit()
+                if skipped is not None:
+                    return
     set_read_state(source_id, "reading", None)
     notes = start_read_notes()
     try:
