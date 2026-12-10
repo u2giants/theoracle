@@ -467,6 +467,8 @@ def test_provider_tag_for_name_maps_display_names(monkeypatch):
         lambda *a, **k: provider_registry.httpx.Response(200, json=body, request=provider_registry.httpx.Request("GET", "https://x")),
     )
     tag = provider_registry.provider_tag_for_name
+    assert tag("z-ai/test-names", "Relace") is None
+    provider_registry.endpoint_tags("z-ai/test-names")
     assert tag("z-ai/test-names", "Relace") == "relace/fp4"
     assert tag("z-ai/test-names", "Pareto Inference") == "pareto-inference/nvfp4"
     assert tag("z-ai/test-names", "Wafer") == "wafer/*"

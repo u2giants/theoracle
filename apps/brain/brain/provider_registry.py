@@ -278,13 +278,12 @@ def _name_to_tag(by_name: dict[str, list[str]]) -> dict[str, str]:
 
 
 def provider_tag_for_name(model: str, provider: Any) -> str | None:
-    """Map OpenRouter's serving-provider name to the registry tag for observations (#1493)."""
+    """Resolve the serving provider using cached endpoint metadata without I/O."""
     if not isinstance(provider, str) or not provider.strip():
         return None
     provider = provider.strip()
     if _valid_slug(provider):
         return provider
-    endpoint_tags(model)
     with _ENDPOINT_LOCK:
         return _PROVIDER_NAME_CACHE.get(_model_key(model), {}).get(provider.lower())
 
