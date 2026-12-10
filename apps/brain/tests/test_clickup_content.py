@@ -1793,7 +1793,7 @@ def test_content_recovery_admin_endpoints(
     assert len(body["recent_jobs"]) == 1
     assert body["recent_jobs"][0]["state"] == "queued"
 
-    # Sequential file backfill uses intake_backfill; targeted task_ids / non-file passes use intake.
+    # Every content pass uses intake_backfill, so none holds back the delta (#768).
     bf_lane = db.execute(
         "SELECT lane FROM cmap.job WHERE id = %s::uuid", (r1.json()["job_id"],)
     ).fetchone()[0]
@@ -1808,7 +1808,7 @@ def test_content_recovery_admin_endpoints(
     t_lane = db.execute(
         "SELECT lane FROM cmap.job WHERE id = %s::uuid", (r_targeted.json()["job_id"],)
     ).fetchone()[0]
-    assert t_lane == "intake"
+    assert t_lane == "intake_backfill"
 
     db.execute("UPDATE cmap.job SET state = 'done' WHERE id = %s::uuid", (r_targeted.json()["job_id"],))
     db.commit()
@@ -1821,7 +1821,7 @@ def test_content_recovery_admin_endpoints(
     d_lane = db.execute(
         "SELECT lane FROM cmap.job WHERE id = %s::uuid", (r_docs_only.json()["job_id"],)
     ).fetchone()[0]
-    assert d_lane == "intake"
+    assert d_lane == "intake_backfill"
 
 
 def test_storage_upload_sends_upsert_header() -> None:

@@ -17,7 +17,7 @@ from pydantic import AwareDatetime, BaseModel, Field, JsonValue, StringConstrain
 
 from brain.api.deps import User, require_admin
 from brain.config import get_settings
-from brain.db import INTAKE_BACKFILL_LANE, INTAKE_LANE, get_pool
+from brain.db import INTAKE_BACKFILL_LANE, get_pool
 from brain.intake.collect import ORIGINS
 
 router = APIRouter()
@@ -526,19 +526,21 @@ def queue_clickup_content_recovery(
         cleaned_ids = [t.strip() for t in cfg.task_ids if t and t.strip()]
         if cleaned_ids:
             payload["task_ids"] = cleaned_ids
-    target_lane = (
-        INTAKE_LANE
-        if (payload.get("task_ids") or not cfg.include_files)
-        else INTAKE_BACKFILL_LANE
+    # Every content pass runs on the backfill lane: on the intake lane a
+    # 25-minute sweep held back the 30-minute delta (#768, 2026-12-09). A
+    # targeted or no-files pass still queues beside a full file sweep.
+    payload["pass"] = (
+        "targeted" if (payload.get("task_ids") or not cfg.include_files) else "full"
     )
     with get_pool().connection() as conn:
         row = conn.execute(
             "INSERT INTO cmap.job (kind, payload, lane) "
             "SELECT 'intake_collect', %s, %s WHERE NOT EXISTS ("
             "  SELECT 1 FROM cmap.job WHERE kind = 'intake_collect' "
-            "  AND payload->>'mode' = 'clickup_content' AND lane = %s "
+            "  AND payload->>'mode' = 'clickup_content' "
+            "  AND COALESCE(payload->>'pass', 'full') = %s "
             "  AND state IN ('queued', 'running')) RETURNING id::text",
-            (Json(payload), target_lane, target_lane),
+            (Json(payload), INTAKE_BACKFILL_LANE, payload["pass"]),
         ).fetchone()
         conn.commit()
     return {"queued": row is not None, "job_id": row[0] if row else None}
