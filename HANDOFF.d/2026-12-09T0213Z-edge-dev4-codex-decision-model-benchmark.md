@@ -35,7 +35,7 @@ Liquid led the public comparison overall and on the date screening. Snap led on 
 
 ## 6. Exact next steps
 
-1. Recheck an approved zero-retention Gemini route with a generic test prompt. Confirm the exact account, endpoint and privacy terms before any private examples are sent. If Gemini is still ineligible, leave the private three-way test open.
+1. Verify the authorized Gemini account and endpoint with a generic test prompt, then run the private comparison. Albert withdrew the zero-retention prerequisite on December 10.
 2. Locate the prior frozen and labeled cases in approved private custody using the prior [message qualification proof](https://github.com/u2giants/theoracle/blob/main/docs/verification/2026-11-21-pm-intake-step-2-3-qualification.md). If new examples are needed, obtain policy-permitted access to a dedicated SELECT-only benchmark reader through the owning workflow. Verify the reader, target, and transaction mode. A metadata read does not authorize extracting private content.
 3. Freeze matching inputs and expected labels before calling providers. Score message sorting with its category and safety checks from [the app's intake logic](https://github.com/u2giants/theoracle/blob/main/apps/brain/brain/intake/gate.py), and score interview reply, stop/resume and profile judgments using [interview intake](https://github.com/u2giants/theoracle/blob/main/apps/brain/brain/interview/inbound.py) and [profile logic](https://github.com/u2giants/theoracle/blob/main/apps/brain/brain/interview/profile.py). Add a private date sample only after the same access checks. Record per-job correct/total, important false negatives and call errors. Publish only totals and limitations.
 
@@ -49,4 +49,4 @@ Use the protected 1Password injection described in [Oracle credentials guidance]
 
 ## 9. Open work
 
-- [ ] live proof — Score the remaining jobs on identically labeled private Oracle cases once both provider privacy and benchmark access are verified. Attach aggregate evidence to [issue #768](https://github.com/u2giants/theoracle/issues/768).
+- [ ] live proof — Score the remaining jobs on identically labeled private Oracle cases once the authorized endpoint and benchmark access are verified. Attach aggregate evidence to [issue #768](https://github.com/u2giants/theoracle/issues/768).
