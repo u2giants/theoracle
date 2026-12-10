@@ -53,11 +53,10 @@ class PdfReadError(ValueError):
 
 def _clean_native_text(raw: str) -> str:
     native = raw.translate(_NATIVE_CONTROL_CHARS)
-    # A malformed character map can emit mostly control codes and a few
-    # stray symbols. Let vision supply that page's text without the debris.
-    stripped = native.strip()
-    if len(raw) - len(native) > len(stripped) and not any(
-        char.isalnum() for char in stripped
+    # A malformed character map can emit mostly control codes, whitespace,
+    # and a few readable characters. Let vision supply the page's text.
+    if len(raw) - len(native) > sum(not char.isspace() for char in native) and (
+        sum(char.isalnum() for char in native) < PAGE_VISION_MIN_CHARS
     ):
         return ""
     return native
