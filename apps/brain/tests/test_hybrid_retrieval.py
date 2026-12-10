@@ -138,6 +138,34 @@ def test_code_token_matched_on_simple_config_inside_long_question(db: Any) -> No
     assert "lexical_simple" in strategies
 
 
+def test_lexical_arm_excludes_long_rag_only_from_process_top_n(db: Any) -> None:
+    """#768: long rag_only chunks cannot crowd a process chunk out of lexical top-N."""
+    ids = _seed_functions(db)
+    for index in range(12):
+        _chunk(
+            db,
+            _source(db, f"rag-{index}", origin="email", tier="rag_only"),
+            (" ".join(["packaging"] * 120)) + f" thread note {index}.",
+            theta=FAR,
+            function_id=ids["licensing"],
+        )
+    process_chunk = _chunk(
+        db,
+        _source(db, "proc-sop", tier="full"),
+        "Standard packaging SOP specifies carton seal.",
+        theta=FAR,
+        function_id=ids["licensing"],
+    )
+    hits = answer_mod._select_chunks(
+        _q(),
+        [],
+        False,
+        [ids["licensing"]],
+        "What is the packaging SOP carton seal?",
+    )
+    assert process_chunk in [hit["id"] for hit in hits]
+
+
 # ------------------------------------------------------------ the named gate
 
 

@@ -695,7 +695,7 @@ def _route_functions(
         }
         for key, weight in weights.items()
     ]
-    routed.sort(key=lambda item: item["weight"], reverse=True)
+    routed.sort(key=lambda item: (-item["weight"], item["key"]))
     return routed[:3]
 
 
@@ -987,12 +987,12 @@ def _select_entities(
             "WITH near AS MATERIALIZED ("
             "SELECT e.id, e.embedding <=> %s::vector AS distance "
             "FROM cmap.entity e WHERE e.embedding IS NOT NULL" + scope + " "
-            "ORDER BY distance LIMIT %s"
+            "ORDER BY distance, e.id LIMIT %s"
             ") SELECT e.id::text, e.entity_type, e.canonical_name, e.description, "
             "e.mention_count, e.source_count "
             "FROM near JOIN cmap.entity e ON e.id = near.id "
             "WHERE 1 - near.distance >= %s" + live + " "
-            "ORDER BY near.distance LIMIT %s",
+            "ORDER BY near.distance, e.id LIMIT %s",
             near_params,
         ).fetchall()
         # #768 5.1: lexical arm on entity names/descriptions ('simple' config,
@@ -1192,7 +1192,9 @@ def _graph_context(
     def _score(entity_id: str) -> float:
         return sims.get(entity_id, 0.0) * kind_score.get(entity_id, 1.0)
 
-    ranked = sorted(seen, key=_score, reverse=True)[:GRAPH_NODE_CAP]
+    ranked = sorted(seen, key=lambda entity_id: (-_score(entity_id), entity_id))[
+        :GRAPH_NODE_CAP
+    ]
     ranked_ids = set(ranked)
     nodes: list[dict[str, Any]] = []
     for entity in entities:
@@ -1443,14 +1445,15 @@ def _lexical_arms(
     simple = lexical.simple_query_sql(question)
     if simple is not None:
         arms.append(("lexical_simple", "c.fts_simple", simple[0], simple[1]))
+    tier_where = extra_where or " AND s.ingest_tier != 'rag_only'"
     for name, column, query_sql, query_params in arms:
-        rank_sql = f"ts_rank_cd({column}, q.query)"
+        rank_sql = f"ts_rank_cd({column}, q.query, 1)"
         sql = (
             f"SELECT {rank_sql} AS lex_rank, {select_rest}"
             f"CROSS JOIN (SELECT {query_sql} AS query) q "
             f"WHERE {column} @@ q.query AND {rank_sql} > 0"
             + where
-            + extra_where
+            + tier_where
             + " ORDER BY lex_rank DESC, c.id LIMIT %s"
         )
         try:
@@ -1673,7 +1676,7 @@ def _select_chunks(
         1,
     )
     floor_sql = " AND 1 - (c.embedding <=> %s::vector) >= %s"
-    tail = " ORDER BY c.embedding <=> %s::vector LIMIT %s"
+    tail = " ORDER BY c.embedding <=> %s::vector, c.id LIMIT %s"
     vec = vector_literal(vector)
     queries: list[tuple[str, list[Any]]] = [
         (
@@ -1742,7 +1745,14 @@ def _select_chunks(
         vector_hits.sort(key=lambda item: (distances[item["id"]], item["id"]))
         fused = _fuse(vector_hits, lexical_hits, matching_rules, named_hits)
         full_count = sum(1 for chunk in fused if not chunk.get("rag_only"))
-        if _is_operational_lookup(question, full_count):
+        has_operational_rule = any(
+            (rule.get("authoritative_origin") or rule.get("authoritative_system") or "")
+            .strip()
+            .lower()
+            not in ("", "document", "transcript")
+            for rule in matching_rules
+        )
+        if _is_operational_lookup(question, full_count) or has_operational_rule:
             operational = _select_operational(
                 question,
                 vector,
@@ -1852,7 +1862,7 @@ def _select_operational(
             + where
             + tier
             + " AND 1 - (c.embedding <=> %s::vector) >= %s"
-            + " ORDER BY c.embedding <=> %s::vector LIMIT %s",
+            + " ORDER BY c.embedding <=> %s::vector, c.id LIMIT %s",
             function_params + [vec, SIMILARITY_FLOOR, vec, OPERATIONAL_CAP],
         ).fetchall()
         vector_hits = [_chunk_row(row) for row in rows]
