@@ -44,6 +44,7 @@ from fixtures.build_office_fixtures import build_docx as build_office_docx
 from fixtures.build_office_fixtures import build_pptx as build_office_pptx
 from fixtures.build_office_fixtures import build_xlsx as build_office_xlsx
 from PIL import Image
+from pypdfium2 import PdfTextPage
 
 from brain.read import detect, office, vision
 from brain.read.chunk import WINDOW_TOKENS, pack_units
@@ -184,6 +185,34 @@ def test_blank_pdf_page_uses_vision(monkeypatch) -> None:
     assert "native text" in chunks[0].text
     assert chunks[1].locator == {"page": 2, "visual": True}
     assert "Approved by J. Smith 2026-03-14" in chunks[1].text
+
+
+def test_pdf_control_codes_use_vision_without_corrupted_text(monkeypatch) -> None:
+    # A malformed character map can exceed the ordinary native-text threshold.
+    scrambled_text = "\x05\x94\x08 " * 80 + "˜·"
+    monkeypatch.setattr(PdfTextPage, "get_text_range", lambda self: scrambled_text)
+    calls = fake_vision(monkeypatch, "vision_flowchart.json")
+
+    chunks = read_pdf(build_pdf([["Fixture page"]]))
+
+    assert len(calls) == len(chunks) == 1
+    assert chunks[0].locator == {"page": 1, "visual": True}
+    assert "FLOWCHART (swimlanes:" in chunks[0].text
+    assert all(char not in chunks[0].text for char in "\x05\x94\x08˜·")
+
+
+def test_pdf_preserves_multilingual_native_text_and_punctuation(monkeypatch) -> None:
+    native_text = (
+        "法律条款 §5.1：尺寸 ≥ 3mm — Maße ±0,2 mm.\n"
+        "Citation (42 U.S.C. § 1983)\t— €0.50\n"
+    ) * 4
+    monkeypatch.setattr(PdfTextPage, "get_text_range", lambda self: native_text + "\x01")
+    calls = fake_vision(monkeypatch, "vision_flowchart.json")
+
+    chunks = read_pdf(build_pdf([["Fixture page"]]))
+
+    assert calls == []
+    assert len(chunks) == 1 and chunks[0].text == native_text.strip()
 
 
 def test_pdfium_uses_one_lock_but_releases_it_for_vision(monkeypatch) -> None:

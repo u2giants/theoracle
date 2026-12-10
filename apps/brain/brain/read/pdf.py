@@ -39,10 +39,28 @@ GRAPHIC_OBJECT_TYPES = (
 RENDER_DPI = 150
 MAX_PDF_PAGES = 200
 MAX_RENDER_DIM = 12_000
+# Keep whitespace controls used for line and paragraph breaks.
+_NATIVE_CONTROL_CHARS = dict.fromkeys(
+    code
+    for code in (*range(0x20), *range(0x7F, 0xA0))
+    if not chr(code).isspace()
+)
 
 
 class PdfReadError(ValueError):
     """Raised when a PDF cannot be opened or read."""
+
+
+def _clean_native_text(raw: str) -> str:
+    native = raw.translate(_NATIVE_CONTROL_CHARS)
+    # A malformed character map can emit mostly control codes and a few
+    # stray symbols. Let vision supply that page's text without the debris.
+    stripped = native.strip()
+    if len(raw) - len(native) > len(stripped) and not any(
+        char.isalnum() for char in stripped
+    ):
+        return ""
+    return native
 
 
 def _render_page_png(page: pdfium.PdfPage) -> bytes:
@@ -145,7 +163,7 @@ def read_pdf(data: bytes, usage: dict[str, int] | None = None) -> list[Chunk]:
                 try:
                     textpage = page.get_textpage()
                     try:
-                        native = textpage.get_text_range()
+                        native = _clean_native_text(textpage.get_text_range())
                     finally:
                         textpage.close()
                     needs_vision = len(native.strip()) < PAGE_VISION_MIN_CHARS
