@@ -36,6 +36,7 @@ from brain.intake.sizing import (
     task_comments,
     window_tasks,
 )
+from brain.read.attachment_relevance import reconsider_task_design_skips
 from brain.read.chunk import count_tokens
 
 ORIGIN = "clickup"
@@ -230,17 +231,26 @@ def store_task(conn: psycopg.Connection, task: dict, items: list[dict]) -> None:
     for it in items:
         conn.execute(_UPSERT_ITEM, {**it, "raw": Jsonb(it["raw"])})
     times = [it["sent_at"] for it in items if it["sent_at"]]
+    task_id = str(task["id"])
+    title = task.get("name")
+    previous = conn.execute(
+        "SELECT title FROM cmap.intake_thread WHERE origin = 'clickup' AND thread_key = %s "
+        "FOR NO KEY UPDATE",
+        (task_id,),
+    ).fetchone()
     conn.execute(
         _UPSERT_THREAD,
         {
-            "thread_key": str(task["id"]),
-            "title": task.get("name"),
+            "thread_key": task_id,
+            "title": title,
             "started_at": min(times, default=None),
             "ended_at": max(times, default=None),
             "item_count": len(items),
             "token_count": sum(count_tokens(it["body_text"]) for it in items),
         },
     )
+    if previous is None or previous[0] != title:
+        reconsider_task_design_skips(conn, task_id)
 
 
 def workspace_tasks(c: httpx.Client, team_id: str) -> Iterator[dict]:
