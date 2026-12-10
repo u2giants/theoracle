@@ -218,5 +218,7 @@ def pack_units(
         while cursor - back - 1 >= index and shared < OVERLAP_TOKENS:
             back += 1
             shared += counts[cursor - back] + 1
-        index = cursor - back
+        # If the overlap would repeat the entire chunk, drop enough of it
+        # to advance. A single row can otherwise be packed forever.
+        index = max(index + 1, cursor - back)
     return chunks
