@@ -346,7 +346,7 @@ def test_fuse_diversifies_chunks_per_source() -> None:
     }
     fused = _fuse(heavy + [second], [])
     ids = [item["id"] for item in fused]
-    assert ids[:4] == ["c_heavy_0", "c_heavy_1", "c_heavy_2", "c_second"]
+    assert ids[:4] == ["c_heavy_0", "c_second", "c_heavy_1", "c_heavy_2"]
     assert set(ids[4:]) == {"c_heavy_3", "c_heavy_4", "c_heavy_5"}
 
 
