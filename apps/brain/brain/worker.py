@@ -6,12 +6,15 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
+
+from psycopg.types.json import Json
 
 from brain.chain import handle_ensure_chain, maybe_queue_ensure_chain
 from brain.contradictions import handle_contradictions
 from brain.correction_triage import handle_triage_correction_note
-from brain.db import INTAKE_LANE, MAIN_LANE, current_lane, get_pool
+from brain.db import INTAKE_LANE, MAIN_LANE, current_lane, get_pool, insert_job
 from brain.directory_sync import handle_directory_sync, maybe_queue_directory_sync
 from brain.eval.draft import handle_eval_draft, maybe_queue_eval_draft
 from brain.eval.run import handle_evaluate
@@ -24,7 +27,7 @@ from brain.extract.designflow_licensing import (
     handle_designflow_licensing_sync,
     maybe_queue_designflow_licensing_sync,
 )
-from brain.extract.flat import handle_classify_extract
+from brain.extract.flat import FlatProgress, handle_classify_extract
 from brain.extract.order_history import (
     handle_order_history_sync,
     maybe_queue_order_history_sync,
@@ -262,15 +265,17 @@ def claim_next_job(
             cur.execute(
                 "UPDATE cmap.job "
                 "SET state = 'running', attempts = attempts + 1, started_at = now() "
-                "WHERE id = %s",
+                "WHERE id = %s RETURNING started_at",
                 (job_id,),
             )
+            started_at = cur.fetchone()[0]
         conn.commit()
     job = {
         "id": job_id,
         "kind": kind,
         "payload": payload,
         "attempts": int(attempts) + 1,
+        "started_at": started_at,
     }
     return job
 
@@ -279,7 +284,7 @@ def claim_next_job(
 LIVE_KINDS = frozenset({"interview_reply"})
 
 
-def run_handler(job: dict[str, Any]) -> None:
+def run_handler(job: dict[str, Any]) -> FlatProgress | None:
     """Run the handler registered for this job kind."""
     handler = HANDLERS.get(job["kind"])
     if handler is None:
@@ -288,7 +293,12 @@ def run_handler(job: dict[str, Any]) -> None:
         handler(job)
         return
     with background_pricing():
+        if handler is handle_classify_extract:
+            progress = handle_classify_extract(job, should_pause=is_draining)
+            if progress is not None:
+                return replace(progress, claimed_at=job["started_at"])
         handler(job)
+    return None
 
 
 MAX_ATTEMPTS = 3
@@ -329,6 +339,10 @@ def finish_job(job_id: Any, error: str | None) -> str:
             "  ELSE run_after END, "
             "started_at = CASE WHEN attempts < %s THEN NULL ELSE started_at END, "
             "finished_at = CASE WHEN attempts < %s THEN NULL ELSE now() END, "
+            "payload = CASE WHEN kind = 'classify_extract' AND payload ? 'flat_checkpoint' "
+            "THEN jsonb_set(payload, '{flat_checkpoint}', "
+            "(payload->'flat_checkpoint') - 'ordinal' - 'frontier_calls') "
+            "ELSE payload END, "
             "error = %s WHERE id = %s RETURNING state",
             (
                 MAX_ATTEMPTS,
@@ -348,7 +362,66 @@ def finish_job(job_id: Any, error: str | None) -> str:
 FINISH_ATTEMPTS = 3
 
 
-def record_result(job_id: Any, error: str | None) -> str | None:
+def _finish_flat_claim(job_id: Any, progress: FlatProgress) -> str | None:
+    """Publish a checkpoint or a terminal relations job in one transaction."""
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            "SELECT payload FROM cmap.job WHERE id = %s AND state = 'running' "
+            "AND started_at = %s FOR UPDATE",
+            (job_id, progress.claimed_at),
+        ).fetchone()
+        if row is None:
+            return None
+        payload = row[0]
+        usage = payload.setdefault("usage", {})
+        for key, count in progress.usage.items():
+            usage[key] = usage.get(key, 0) + count
+        if progress.checkpoint is not None:
+            payload["flat_checkpoint"] = progress.checkpoint
+            conn.execute(
+                "UPDATE cmap.job j SET payload = %s, state = 'queued', "
+                "attempts = GREATEST(attempts - 1, 0), started_at = NULL, "
+                "run_after = CASE WHEN %s AND j.lane = %s AND EXISTS ("
+                " SELECT 1 FROM cmap.job next WHERE next.id <> j.id AND next.lane = j.lane "
+                " AND next.kind IN ('classify_extract', 'read_source') "
+                " AND next.state = 'queued' AND next.run_after <= now()"
+                ") THEN now() + interval '3 seconds' ELSE now() END, "
+                "error = NULL WHERE id = %s",
+                (Json(payload), progress.did_work, MAIN_LANE, job_id),
+            )
+            conn.commit()
+            return "queued"
+        payload.pop("flat_checkpoint", None)
+        if progress.relations_source_id is not None:
+            source_id = progress.relations_source_id
+            live = conn.execute(
+                "SELECT 1 FROM cmap.source s WHERE s.id = %s AND s.retracted_at IS NULL "
+                "AND (SELECT c.id::text FROM cmap.chunk c WHERE c.source_id = s.id "
+                "ORDER BY c.ordinal LIMIT 1) IS NOT DISTINCT FROM %s FOR UPDATE",
+                (source_id, progress.generation),
+            ).fetchone()
+            if (
+                live
+                and conn.execute(
+                    "SELECT 1 FROM cmap.job WHERE kind IN ('read_source', 'relations') "
+                    "AND payload->>'source_id' = %s AND state IN ('queued', 'running') LIMIT 1",
+                    (source_id,),
+                ).fetchone()
+                is None
+            ):
+                insert_job(conn, "relations", {"source_id": source_id})
+        conn.execute(
+            "UPDATE cmap.job SET payload = %s, state = 'done', "
+            "finished_at = now(), error = NULL WHERE id = %s",
+            (Json(payload), job_id),
+        )
+        conn.commit()
+        return "done"
+
+
+def record_result(
+    job_id: Any, error: str | None, progress: FlatProgress | None = None
+) -> str | None:
     """Write the job's result, retrying a failed write (repair plan A7).
 
     If every try fails the job stays ``running`` and the orphan sweep puts it
@@ -356,6 +429,8 @@ def record_result(job_id: Any, error: str | None) -> str | None:
     """
     for attempt in range(1, FINISH_ATTEMPTS + 1):
         try:
+            if progress is not None:
+                return _finish_flat_claim(job_id, progress)
             return finish_job(job_id, error)
         except Exception as exc:
             logger.warning(
@@ -434,7 +509,12 @@ def requeue_orphans(started_before: Any) -> int:
             "UPDATE cmap.job SET state = 'failed', finished_at = now(), error = %s "
             "WHERE state = 'running' AND started_at < %s AND kind = ANY(%s) "
             "AND attempts >= %s RETURNING payload->>'source_id'",
-            (ORPHAN_FAILED_ERROR, started_before, list(ORPHAN_FAIL_KINDS), MAX_ATTEMPTS),
+            (
+                ORPHAN_FAILED_ERROR,
+                started_before,
+                list(ORPHAN_FAIL_KINDS),
+                MAX_ATTEMPTS,
+            ),
         ).fetchall()
         source_ids = [sid for (sid,) in failed if sid]
         if source_ids:
@@ -619,15 +699,16 @@ def run_worker(
             # After a scheduled job, give the oldest eligible job the next turn.
             prefer_priority = job["kind"] not in PRIORITY_KINDS
             error: str | None = None
+            progress = None
             token = current_lane.set(lane)
             try:
-                run_handler(job)
+                progress = run_handler(job)
             except Exception as exc:
                 logger.exception("job %s failed", job["id"])
                 error = str(exc)
             finally:
                 current_lane.reset(token)
-            state = record_result(job["id"], error)
+            state = record_result(job["id"], error, progress)
             if error is not None:
                 after_job_failed(job, state)
     finally:

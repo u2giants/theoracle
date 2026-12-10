@@ -493,3 +493,194 @@ def test_classify_questions_includes_all_labels() -> None:
     questions = classify_questions()
     criteria = questions["passage_kind"]["criteria"]
     assert set(criteria) == {item["name"] for item in CLASSIFY_LABELS}
+
+
+def test_flat_drain_finishes_admitted_wave_and_queues_remainder(db, monkeypatch):
+    from brain import worker
+    from brain.extract import flat
+
+    source_id = _seed_text(db, "First passage", "flat-drain")
+    db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 1, '{}'::jsonb, 'Second passage', 4)",
+        (source_id,),
+    )
+    job_id = db.execute(
+        "INSERT INTO cmap.job (kind, payload) "
+        "VALUES ('classify_extract', %s) RETURNING id",
+        (Json({"source_id": source_id}),),
+    ).fetchone()[0]
+    db.commit()
+    calls = []
+
+    def process(chunk_id, passage, *_args):
+        calls.append(passage)
+        if len(calls) == 1:
+            worker.set_draining(True, reason="test", updated_by="test")
+        return flat.ChunkOutcome(chunk_id)
+
+    monkeypatch.setattr(flat, "CONCURRENCY", 1)
+    monkeypatch.setattr(flat, "_process_chunk", process)
+    monkeypatch.setattr(flat, "_write_outcome", lambda _outcome: None)
+    job = worker.claim_next_job(kinds=("classify_extract",), respect_drain=True)
+    assert job is not None and job["id"] == job_id
+    progress = worker.run_handler(job)
+    assert calls == ["First passage"]
+    assert worker.record_result(job_id, None, progress) == "queued"
+    assert worker.get_drain_state()["running"] == 0
+    assert db.execute(
+        "SELECT attempts FROM cmap.job WHERE id = %s", (job_id,)
+    ).fetchone() == (0,)
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'relations'"
+    ).fetchone() == (0,)
+
+    worker.set_draining(False)
+    db.execute("UPDATE cmap.job SET run_after = now() WHERE id = %s", (job_id,))
+    db.commit()
+    job = worker.claim_next_job(kinds=("classify_extract",), respect_drain=True)
+    assert job is not None
+    assert worker.record_result(job_id, None, progress) is None
+    progress = worker.run_handler(job)
+    assert calls == ["First passage", "Second passage"]
+    assert worker.record_result(job_id, None, progress) == "done"
+    assert worker.record_result(job_id, None, progress) is None
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'relations'"
+    ).fetchone() == (1,)
+
+
+def test_flat_claim_limit_yields_to_ready_source(db, monkeypatch):
+    from brain import worker
+    from brain.extract import flat
+
+    source = _seed_text(db, "First passage", "large")
+    short = _seed_text(db, "Short passage", "short")
+    db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 1, '{}'::jsonb, 'Second passage', 4)",
+        (source,),
+    )
+    calls = []
+
+    def process(chunk_id, passage, *_args):
+        calls.append(passage)
+        return flat.ChunkOutcome(chunk_id)
+
+    monkeypatch.setattr(flat, "CLAIM_CHUNKS", 1)
+    monkeypatch.setattr(flat, "_process_chunk", process)
+    large_job = worker.insert_job(db, "classify_extract", {"source_id": source})
+    db.commit()
+    short_job = worker.insert_job(db, "classify_extract", {"source_id": short})
+    db.commit()
+    claimed = worker.claim_next_job(kinds=("classify_extract",))
+    assert str(claimed["id"]) == large_job
+    assert (
+        worker.record_result(claimed["id"], None, worker.run_handler(claimed))
+        == "queued"
+    )
+    claimed = worker.claim_next_job(kinds=("classify_extract",))
+    assert str(claimed["id"]) == short_job
+    assert (
+        worker.record_result(claimed["id"], None, worker.run_handler(claimed)) == "done"
+    )
+    assert calls == ["First passage", "Short passage"]
+
+    # A reread uses new chunk IDs. The old verdict must not advance the new chain.
+    db.execute("DELETE FROM cmap.chunk WHERE source_id = %s", (source,))
+    db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 0, '{}'::jsonb, 'Replacement passage', 4)",
+        (source,),
+    )
+    db.execute("UPDATE cmap.job SET run_after = now() WHERE id = %s", (large_job,))
+    db.commit()
+    claimed = worker.claim_next_job(kinds=("classify_extract",))
+    assert str(claimed["id"]) == large_job
+    assert (
+        worker.record_result(claimed["id"], None, worker.run_handler(claimed)) == "done"
+    )
+    assert calls == ["First passage", "Short passage"]
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'relations' AND payload->>'source_id' = %s",
+        (source,),
+    ).fetchone() == (0,)
+
+
+def test_flat_frontier_cap_survives_a_yield_until_the_real_retry(db, monkeypatch):
+    from brain import worker
+    from brain.extract import flat
+
+    monkeypatch.setenv("BRAIN_MAX_FRONTIER_CALLS_PER_JOB", "1")
+    get_settings.cache_clear()
+    source = _seed_text(db, "First passage", "flat-cap")
+    db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 1, '{}'::jsonb, 'Second passage', 4)",
+        (source,),
+    )
+    job_id = worker.insert_job(db, "classify_extract", {"source_id": source})
+    db.commit()
+    calls = []
+
+    def process(chunk_id, passage, counters, _classification):
+        counters.frontier_allowed()
+        calls.append(passage)
+        return flat.ChunkOutcome(
+            chunk_id,
+            records=[flat.ModelRecord("fixture", flat.frontier_prompt_hash(), {})],
+        )
+
+    monkeypatch.setattr(flat, "CLAIM_CHUNKS", 1)
+    monkeypatch.setattr(flat, "_process_chunk", process)
+    claimed = worker.claim_next_job(kinds=("classify_extract",))
+    assert worker.record_result(job_id, None, worker.run_handler(claimed)) == "queued"
+
+    claimed = worker.claim_next_job(kinds=("classify_extract",))
+    with pytest.raises(flat.FlatCapReached) as exc:
+        worker.run_handler(claimed)
+    assert calls == ["First passage"]
+    assert worker.record_result(job_id, str(exc.value)) == "queued"
+    db.execute("UPDATE cmap.job SET run_after = now() WHERE id = %s", (job_id,))
+    db.commit()
+
+    claimed = worker.claim_next_job(kinds=("classify_extract",))
+    assert worker.record_result(job_id, None, worker.run_handler(claimed)) == "done"
+    assert calls == ["First passage", "Second passage"]
+    assert db.execute(
+        "SELECT payload #>> '{usage,frontier_calls}' FROM cmap.job WHERE id = %s",
+        (job_id,),
+    ).fetchone() == ("2",)
+
+
+def test_flat_yield_preserves_terminal_and_deferred_passages(db, monkeypatch):
+    from brain import worker
+    from brain.extract import flat
+
+    source = _seed_text(db, "Unprocessable passage", "terminal")
+    db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 1, '{}'::jsonb, 'Processable passage', 4)",
+        (source,),
+    )
+    job_id = worker.insert_job(db, "classify_extract", {"source_id": source})
+    db.commit()
+    calls = []
+
+    def process(chunk_id, passage, *_args):
+        calls.append(passage)
+        if passage == "Unprocessable passage":
+            raise ValueError("synthetic terminal failure")
+        return flat.ChunkOutcome(chunk_id)
+
+    monkeypatch.setattr(flat, "CLAIM_CHUNKS", 1)
+    monkeypatch.setattr(flat, "_process_chunk", process)
+    monkeypatch.setattr(flat, "with_retries", lambda call, *_args, **_kwargs: call())
+    first = worker.claim_next_job(kinds=("classify_extract",))
+    assert worker.record_result(job_id, None, worker.run_handler(first)) == "queued"
+    second = worker.claim_next_job(kinds=("classify_extract",))
+    assert worker.record_result(job_id, None, worker.run_handler(second)) == "done"
+    assert calls == ["Unprocessable passage", "Processable passage"]
+    assert db.execute(
+        "SELECT count(*) FROM cmap.extraction WHERE stage = 'flat' AND prompt_hash = 'failed'"
+    ).fetchone() == (1,)

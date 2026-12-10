@@ -23,7 +23,7 @@ from brain.extract import relations as relations_mod
 from brain.extract.relations import _enqueue_resolve
 from brain.migrate import migrate
 from brain.resolve import resolve as resolve_mod
-from brain.worker import claim_next_job, finish_job, run_handler
+from brain.worker import claim_next_job, record_result, run_handler
 
 JESSICA = "Marco: Jessica is the only licensing manager we have."
 
@@ -107,11 +107,12 @@ def _drain(monkeypatch: pytest.MonkeyPatch, kinds: tuple[str, ...]) -> list[str]
         if job["kind"] not in kinds:
             break
         error: str | None = None
+        progress = None
         try:
-            run_handler(job)
+            progress = run_handler(job)
         except Exception as exc:  # the worker records failures the same way
             error = str(exc)
-        finish_job(job["id"], error)
+        record_result(job["id"], error, progress)
         assert error is None, error
         ran.append(job["kind"])
     return ran

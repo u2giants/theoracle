@@ -18,9 +18,11 @@ import hashlib
 import json
 import logging
 import threading
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +49,10 @@ logger = logging.getLogger(__name__)
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "flat_extract.md"
 
 CONCURRENCY = 8
+# Keep a long source from owning the job indefinitely. Drain is checked
+# before each wave, independently of this per-claim limit.
+CLAIM_CHUNKS = 64
+CLAIM_SECONDS = 120
 CHATTER_SKIP_SCORE = 0.8
 MIN_MENTION_CONFIDENCE = 0.5
 
@@ -169,6 +175,18 @@ class ChunkOutcome:
     records: list[ModelRecord] = field(default_factory=list)
     skipped_chatter: bool = False
     extract_done: bool = False
+
+
+@dataclass(frozen=True)
+class FlatProgress:
+    """Durable worker transition after a bounded classification claim."""
+
+    usage: dict[str, int]
+    checkpoint: dict[str, Any] | None = None
+    relations_source_id: str | None = None
+    generation: str | None = None
+    claimed_at: datetime | None = None
+    did_work: bool = False
 
 
 def load_flat_prompt() -> str:
@@ -369,10 +387,11 @@ def is_chatter(top_label: str | None, scores: dict[str, float]) -> bool:
 class _CallCounters:
     """Thread-safe call counters shared by the chunk workers."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, prior_frontier_calls: int = 0) -> None:
         self.settings = settings
         self.lock = threading.Lock()
         self.usage: dict[str, int] = {}
+        self.prior_frontier_calls = prior_frontier_calls
 
     def bump(self, key: str, amount: int = 1) -> None:
         with self.lock:
@@ -385,7 +404,7 @@ class _CallCounters:
             return
         with self.lock:
             used = self.usage.get("frontier_calls", 0)
-            if used >= cap:
+            if self.prior_frontier_calls + used >= cap:
                 raise FlatCapReached(
                     f"BRAIN_MAX_FRONTIER_CALLS_PER_JOB cap of {cap} reached; "
                     "the job can be resumed once the cap is raised"
@@ -505,19 +524,22 @@ def _process_chunk(
     return outcome
 
 
-def _load_chunks(source_id: str) -> list[tuple[str, str]]:
-    """Return ``(chunk_id, text)`` for one source in ordinal order."""
+def _load_chunks(
+    source_id: str, after: int = -1, limit: int | None = None
+) -> list[tuple[str, str, int]]:
+    """Read a bounded page in source order (direct callers may read all)."""
     pool = get_pool()
     with pool.connection() as conn:
         rows = conn.execute(
-            "SELECT id, text FROM cmap.chunk WHERE source_id = %s ORDER BY ordinal",
-            (source_id,),
+            "SELECT id, text, ordinal FROM cmap.chunk WHERE source_id = %s "
+            "AND ordinal > %s ORDER BY ordinal LIMIT %s",
+            (source_id, after, limit),
         ).fetchall()
-    return [(str(row[0]), str(row[1])) for row in rows]
+    return [(str(chunk_id), text, ordinal) for chunk_id, text, ordinal in rows]
 
 
 def _load_done_state(
-    source_id: str,
+    chunk_ids: list[str],
 ) -> tuple[set[str], dict[str, dict[str, Any]]]:
     """Return chunks already extracted and the classify payloads already stored."""
     classify_hash = classify_prompt_hash()
@@ -527,9 +549,8 @@ def _load_done_state(
     with pool.connection() as conn:
         rows = conn.execute(
             "SELECT e.chunk_id, e.prompt_hash, e.payload FROM cmap.extraction e "
-            "JOIN cmap.chunk c ON c.id = e.chunk_id "
-            "WHERE c.source_id = %s AND e.stage = 'flat'",
-            (source_id,),
+            "WHERE e.chunk_id = ANY(%s::uuid[]) AND e.stage = 'flat'",
+            (chunk_ids,),
         ).fetchall()
     done: set[str] = set()
     classify_payloads: dict[str, dict[str, Any]] = {}
@@ -617,12 +638,22 @@ def _write_outcome(outcome: ChunkOutcome) -> None:
         conn.commit()
 
 
-def _record_usage(job_id: Any, usage: dict[str, int]) -> None:
+def _record_usage(job_id: Any, usage: dict[str, int], *, add: bool = False) -> None:
     """Log the job's model usage into ``cmap.job.payload.usage`` (plan §11)."""
     if not usage:
         return
     pool = get_pool()
     with pool.connection() as conn:
+        if add:
+            row = conn.execute(
+                "SELECT payload->'usage' FROM cmap.job WHERE id = %s FOR UPDATE",
+                (job_id,),
+            ).fetchone()
+            prior = row[0] or {} if row else {}
+            usage = {
+                **prior,
+                **{key: prior.get(key, 0) + count for key, count in usage.items()},
+            }
         conn.execute(
             "UPDATE cmap.job SET payload = jsonb_set(payload, '{usage}', %s::jsonb) "
             "WHERE id = %s",
@@ -659,34 +690,72 @@ def _map_clickup_header(source_id: str, chunk_id: str, text: str) -> None:
     logger.info("clickup header source=%s chunk=%s: %s", source_id, chunk_id, counts)
 
 
-def handle_classify_extract(job: dict[str, Any]) -> None:
+def _source_generation(source_id: str) -> tuple[str | None] | None:
+    """A reread replaces the source's first chunk along with the remainder."""
+    with get_pool().connection() as conn:
+        return conn.execute(
+            "SELECT (SELECT c.id::text FROM cmap.chunk c WHERE c.source_id = s.id "
+            "ORDER BY c.ordinal LIMIT 1) FROM cmap.source s "
+            "WHERE s.id = %s AND s.retracted_at IS NULL",
+            (source_id,),
+        ).fetchone()
+
+
+def handle_classify_extract(
+    job: dict[str, Any], *, should_pause: Callable[[], bool] | None = None
+) -> FlatProgress | None:
     """Classify every chunk of one source and extract its flat mentions."""
     payload = job.get("payload") or {}
     source_id = str(payload.get("source_id") or "")
     if not source_id:
         raise ValueError("classify_extract job has no source_id")
     settings = get_settings()
-    chunks = _load_chunks(source_id)
-    done_ids, classify_payloads = _load_done_state(source_id)
-    counters = _CallCounters(settings)
+    sliced = should_pause is not None
+    checkpoint = (payload.get("flat_checkpoint") or {}) if sliced else {}
+    generation = _source_generation(source_id) if sliced else None
+    if sliced and (
+        generation is None
+        or ("generation" in checkpoint and checkpoint["generation"] != generation[0])
+    ):
+        # Retraction ends this claim. Rereads replace chunk IDs and enqueue the
+        # new chain, which must not inherit an older chain's ordinal.
+        return FlatProgress({})
+    prompts = [classify_prompt_hash(), extract_prompt_hash(), frontier_prompt_hash()]
+    after = (
+        checkpoint.get("ordinal", -1) if checkpoint.get("prompts") == prompts else -1
+    )
+    prior_calls = int(checkpoint.get("frontier_calls", 0))
+    counters = _CallCounters(settings, prior_calls)
 
     header = _clickup_header_chunk(source_id)
-    pending: list[tuple[str, str, dict[str, Any] | None]] = []
-    for chunk_id, text in chunks:
-        if chunk_id in done_ids:
-            continue
-        if header is not None and chunk_id == header[0]:
-            # Step 2.1: the structured header lines are mapped without a model;
-            # only the rest of the passage (description/comments) goes to flat.
-            if not header[1]:
+    while True:
+        chunks = _load_chunks(source_id, after, CLAIM_CHUNKS + 1 if sliced else None)
+        has_more = sliced and len(chunks) > CLAIM_CHUNKS
+        if has_more:
+            chunks = chunks[:CLAIM_CHUNKS]
+        done_ids, classify_payloads = _load_done_state(
+            [chunk_id for chunk_id, _, _ in chunks]
+        )
+        pending: list[tuple[str, str, int, dict[str, Any] | None]] = []
+        for chunk_id, text, ordinal in chunks:
+            if chunk_id in done_ids:
                 continue
-            text = header[1]
-        classify_done = classify_payloads.get(chunk_id)
-        if classify_done is not None:
-            top_label, scores = _classify_half(classify_done)
-            if is_chatter(top_label, scores):
-                continue
-        pending.append((chunk_id, text, classify_done))
+            if header is not None and chunk_id == header[0]:
+                # The structured header is mapped without a model.
+                if not header[1]:
+                    continue
+                text = header[1]
+            classify_done = classify_payloads.get(chunk_id)
+            if classify_done is not None:
+                top_label, scores = _classify_half(classify_done)
+                if is_chatter(top_label, scores):
+                    continue
+            pending.append((chunk_id, text, ordinal, classify_done))
+        if pending or not has_more or (should_pause is not None and should_pause()):
+            break
+        # Replaying a frontier cap retry may start with many completed pages.
+        # Traverse them without waiting for new job claims or repeating calls.
+        after = chunks[-1][2]
 
     outcomes: list[ChunkOutcome] = []
     failed = 0
@@ -705,24 +774,58 @@ def handle_classify_extract(job: dict[str, Any]) -> None:
         _write_outcome(outcome)
         return outcome
 
+    last_ordinal = after
+    paused = False
+    deadline = time.monotonic() + CLAIM_SECONDS
     with ThreadPoolExecutor(max_workers=CONCURRENCY) as pool:
-        futures = {
-            pool.submit(_one, chunk_id, text, classify_done): chunk_id
-            for chunk_id, text, classify_done in pending
-        }
-        for future in as_completed(futures):
-            try:
-                outcomes.append(future.result())
-            except FlatCapReached as exc:
-                # Not the chunk's fault: the job is resumed once the cap allows.
-                cap_error = exc
-            except Exception as exc:
-                # One bad chunk never costs the source its other chunks.
-                failed += 1
-                logger.warning(
-                    "flat chunk %s failed for good: %s", futures[future], exc
-                )
-                record_chunk_failure(futures[future], "flat", str(exc))
+        for start in range(0, len(pending), CONCURRENCY):
+            if should_pause is not None and (
+                should_pause() or (start > 0 and time.monotonic() >= deadline)
+            ):
+                paused = True
+                break
+            wave = pending[start : start + CONCURRENCY]
+            futures = {
+                pool.submit(_one, chunk_id, text, classify_done): chunk_id
+                for chunk_id, text, _, classify_done in wave
+            }
+            for future in as_completed(futures):
+                try:
+                    outcomes.append(future.result())
+                except FlatCapReached as exc:
+                    # Cap-deferred work remains eligible on a retry.
+                    cap_error = exc
+                except Exception as exc:
+                    # One bad chunk never costs the source its other chunks.
+                    failed += 1
+                    logger.warning(
+                        "flat chunk %s failed for good: %s", futures[future], exc
+                    )
+                    record_chunk_failure(futures[future], "flat", str(exc))
+            if cap_error is not None:
+                break
+            last_ordinal = wave[-1][2]
+
+    if cap_error is not None:
+        _record_usage(job.get("id"), counters.usage, add=sliced)
+        raise cap_error
+    if paused or has_more:
+        if not paused:
+            last_ordinal = chunks[-1][2]
+        assert generation is not None
+        return FlatProgress(
+            counters.usage,
+            {
+                "generation": generation[0],
+                "ordinal": last_ordinal,
+                "prompts": prompts,
+                "frontier_calls": prior_calls + counters.usage.get("frontier_calls", 0),
+            },
+            did_work=bool(outcomes or failed),
+        )
+
+    if sliced and _source_generation(source_id) != generation:
+        return FlatProgress(counters.usage)
 
     if header is not None:
         _map_clickup_header(source_id, header[0], header[2])
@@ -734,7 +837,6 @@ def handle_classify_extract(job: dict[str, Any]) -> None:
         tabular = {"chunks": 0}
     if tabular["chunks"]:
         logger.info("structured mapping source=%s: %s", source_id, tabular)
-    _record_usage(job.get("id"), counters.usage)
     logger.info(
         "classify_extract source=%s chunks=%d mentions=%d failed=%d usage=%s",
         source_id,
@@ -743,10 +845,15 @@ def handle_classify_extract(job: dict[str, Any]) -> None:
         failed,
         counters.usage,
     )
-    if cap_error is not None:
-        raise cap_error
+    if sliced:
+        assert generation is not None
+        return FlatProgress(
+            counters.usage, relations_source_id=source_id, generation=generation[0]
+        )
+    _record_usage(job.get("id"), counters.usage)
     if job.get("id") is not None:
         enqueue_job("relations", {"source_id": source_id})
+    return None
 
 
 def _embed_outcomes(outcomes: list[ChunkOutcome], counters: _CallCounters) -> None:
