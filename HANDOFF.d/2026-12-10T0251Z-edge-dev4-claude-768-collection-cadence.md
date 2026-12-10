@@ -40,7 +40,7 @@ Check results:
 
 Fixes:
 - **#1129, merged and live:** a retraction lock timeout defers one partition instead of failing the whole delta. https://github.com/u2giants/theoracle/pull/1129, merge https://github.com/u2giants/theoracle/commit/4bb71a8368d792ffeefcdca61296d6c9f6f5ac2c, released in brain image `4bb71a83` at 11:32 PM EST 2026-12-08.
-- **#1217, merged, NOT yet released:** the delta cadence runs start to start, and ClickUp content-recovery jobs go to the `intake_backfill` lane. https://github.com/u2giants/theoracle/pull/1217, merge https://github.com/u2giants/theoracle/commit/474ad9d7f83f95f9fbb3b7fd8c9be0d403ef91cc. All checks were green. The coordinator gave the release to the "768-stuck-jobs" session, which bundles it with #1220.
+- **#1217, merged; release set for about 10:01 PM EST 2026-12-09:** the delta cadence runs start to start, and ClickUp content-recovery jobs go to the `intake_backfill` lane. https://github.com/u2giants/theoracle/pull/1217, merge https://github.com/u2giants/theoracle/commit/474ad9d7f83f95f9fbb3b7fd8c9be0d403ef91cc. All checks were green. The coordinator gave the release to the "768-stuck-jobs" session, which bundles it with #1220.
 
 ## 4. What did NOT work / wrong turns
 
@@ -60,15 +60,14 @@ Fixes:
 
 ## 6. Exact next steps
 
-1. **2-hour delta-gap proof**, after 768-stuck-jobs posts "Released" on #768 with an image at or after `474ad9d7`. Confirm first: `GET https://oracle-brain.designflow.app/health` returns ok/db, and Coolify `BRAIN_IMAGE_TAG` is at or after 474ad9d7. Two hours after the release, run:
+1. **2-hour delta-gap proof: owned and run by this session itself, not handed off.** The combined release (#1220 + #1217) went live at about 10:01 PM EST 2026-12-09, and gaps are checked until 12:05 AM EST 2026-12-10. The result is posted on #768 as "delta-gap proof". If no such post exists, run this and post the gaps (≤ 35 min each = pass):
    ```sql
    select created_at, started_at, finished_at, state,
           started_at - lag(started_at) over (order by started_at) as gap
    from cmap.job where kind='intake_collect' and payload->>'mode'='delta'
-     and created_at > '<release time UTC>' order by created_at;
+     and created_at > '2026-12-10 03:01Z' order by created_at;
    ```
-   Post the gaps on #768 (times in EST). *You'll know it worked when* every gap is ≤ 35 min and every row is `done`.
-2. **Time-gated 24-hour PASS: run the §4B SQL after 11:41 AM EST 2026-12-10**, and also at least 24 h after the #1217 release, since only then is the full window on the new cadence. Post PASS/FAIL with counts on #768. *You'll know it worked when* `clean = true`. If it fails on `delta_done` only, count the release drains in the window (each costs ~1 delta) and report the number.
+2. **Time-gated 24-hour PASS: run the §4B SQL after 11:41 AM EST 2026-12-10** (the coordinator's gate). If it fails only on `delta_done`, run it again after 10:05 PM EST 2026-12-10, when the whole window is on the new cadence. Post PASS/FAIL with counts on #768. *You'll know it worked when* `clean = true`. If it fails on `delta_done` only, count the release drains in the window (each costs ~1 delta) and report the number.
 3. When step 2 PASSes, delete this file in a docs PR (successor rule), and tell the coordinator.
 
 ## 7. Constraints and gotchas
