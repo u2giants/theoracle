@@ -313,7 +313,10 @@ def test_handoff_entity_in_two_functions(
     db: Any, monkeypatch: pytest.MonkeyPatch, assign_env: None
 ) -> None:
     """A hand-off step mentioned in two functions' passages carries both."""
+    from brain import function_assign as fa_mod
+
     del assign_env
+    monkeypatch.setattr(fa_mod, "ENTITY_FUNCTION_BATCH_SIZE", 1)
     migrate()
     source = _seed_source(db)
     chunk_a = _seed_chunk(db, source, "The licensing team signs off the package.", 0)
