@@ -1824,6 +1824,31 @@ def test_content_recovery_admin_endpoints(
     assert d_lane == "intake_backfill"
 
 
+@pytest.mark.parametrize("state", ["queued", "running"])
+def test_content_recovery_dedupes_legacy_targeted_pass(
+    client: Any, admin_headers: dict[str, str], db: Any, state: str
+) -> None:
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane, state) "
+        "VALUES ('intake_collect', %s::jsonb, 'intake', %s)",
+        (json.dumps({"mode": "clickup_content", "task_ids": ["T1"]}), state),
+    )
+    db.commit()
+
+    targeted = client.post(
+        "/intake/clickup/content-recovery",
+        headers=admin_headers,
+        json={"task_ids": ["T1"]},
+    )
+    assert targeted.status_code == 200
+    assert targeted.json() == {"queued": False, "job_id": None}
+
+    full = client.post("/intake/clickup/content-recovery", headers=admin_headers, json={})
+    assert full.status_code == 200
+    assert full.json()["queued"] is True
+    assert full.json()["job_id"]
+
+
 def test_storage_upload_sends_upsert_header() -> None:
     """SupabaseStorage.upload sends x-upsert=true so content-addressed re-uploads stay idempotent."""
     from brain.storage import SupabaseStorage

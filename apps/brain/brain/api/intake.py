@@ -17,7 +17,7 @@ from pydantic import AwareDatetime, BaseModel, Field, JsonValue, StringConstrain
 
 from brain.api.deps import User, require_admin
 from brain.config import get_settings
-from brain.db import INTAKE_BACKFILL_LANE, get_pool
+from brain.db import INTAKE_BACKFILL_LANE, INTAKE_LANE, get_pool
 from brain.intake.collect import ORIGINS
 
 router = APIRouter()
@@ -532,15 +532,17 @@ def queue_clickup_content_recovery(
     payload["pass"] = (
         "targeted" if (payload.get("task_ids") or not cfg.include_files) else "full"
     )
+    # Legacy jobs recorded the pass class in their lane.
     with get_pool().connection() as conn:
         row = conn.execute(
             "INSERT INTO cmap.job (kind, payload, lane) "
             "SELECT 'intake_collect', %s, %s WHERE NOT EXISTS ("
             "  SELECT 1 FROM cmap.job WHERE kind = 'intake_collect' "
             "  AND payload->>'mode' = 'clickup_content' "
-            "  AND COALESCE(payload->>'pass', 'full') = %s "
+            "  AND COALESCE(payload->>'pass', "
+            "    CASE WHEN lane = %s THEN 'targeted' ELSE 'full' END) = %s "
             "  AND state IN ('queued', 'running')) RETURNING id::text",
-            (Json(payload), INTAKE_BACKFILL_LANE, payload["pass"]),
+            (Json(payload), INTAKE_BACKFILL_LANE, INTAKE_LANE, payload["pass"]),
         ).fetchone()
         conn.commit()
     return {"queued": row is not None, "job_id": row[0] if row else None}
