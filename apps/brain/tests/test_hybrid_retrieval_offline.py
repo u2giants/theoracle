@@ -493,3 +493,135 @@ def test_function_assign_build_prompt_includes_aliases() -> None:
     )
     assert '"aliases": ["Brand Licensing"]' in prompt
     assert prompt.count('"aliases"') == 1
+
+
+def test_function_scoped_authority_rule_does_not_flood_general_process_query(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#768: function-scoped rules stay passive on general process queries; concept rules stay targeted."""
+    process_hits = [
+        {"id": f"doc-{index}", "source_id": f"doc-{index}", "origin": None}
+        for index in range(3)
+    ]
+    fn_rule = {
+        "scope_kind": "function",
+        "scope_key": "licensing",
+        "authoritative_origin": "designflow_plm",
+        "weight_multiplier": 3.0,
+    }
+    concept_rule = {
+        "scope_kind": "concept",
+        "scope_key": "sales order",
+        "authoritative_origin": "order_history",
+        "weight_multiplier": 8.0,
+    }
+    conn = Mock()
+    conn.execute.return_value.fetchall.return_value = []
+    monkeypatch.setattr(
+        answer,
+        "get_pool",
+        lambda: SimpleNamespace(connection=lambda: nullcontext(conn)),
+    )
+    monkeypatch.setattr(
+        answer, "_lexical_arms", lambda *_, **__: (process_hits, ["lexical_en"])
+    )
+    monkeypatch.setattr(answer, "_named_document_hits", lambda *_: [])
+    monkeypatch.setattr(answer, "apply_learning_tiebreaker", lambda _, hits, **kw: hits)
+
+    op_calls: list[tuple[list[str], bool]] = []
+    real_select_op = answer._select_operational
+
+    def _fake_op(_q, _vec, _fids, _hist, origins, _conn, *, include_general=True):
+        op_calls.append((list(origins), include_general))
+        return [], []
+
+    monkeypatch.setattr(answer, "_select_operational", _fake_op)
+    monkeypatch.setattr(answer, "_matching_rules", lambda *_: [fn_rule])
+    answer._select_chunks(
+        [1.0], [], question="What do buyers and licensors disagree on about approvals?"
+    )
+    assert op_calls == []
+
+    monkeypatch.setattr(answer, "_matching_rules", lambda *_: [fn_rule, concept_rule])
+    answer._select_chunks(
+        [1.0], [], question="Which shipment rule applies to customer orders?"
+    )
+    assert op_calls == [(["order_history"], False)]
+
+    # Verify _select_operational itself caps designated origin lexical search at OPERATIONAL_CAP
+    # and skips origin=None when include_general=False.
+    lex_calls: list[tuple[str | None, int | None]] = []
+
+    def _rec_lex(_c, _q, _s, _w, _p, *, extra_where="", limit=None):
+        lex_calls.append((extra_where, limit))
+        return [], []
+
+    monkeypatch.setattr(answer, "_lexical_arms", _rec_lex)
+    monkeypatch.setattr(answer, "_select_operational", real_select_op)
+    answer._select_operational(
+        "Which shipment rule applies?",
+        "[1.0]",
+        None,
+        False,
+        ["order_history"],
+        conn,
+        include_general=False,
+    )
+    assert lex_calls == [
+        (
+            " AND s.ingest_tier = 'rag_only' AND lower(btrim(s.origin)) = %s",
+            answer.OPERATIONAL_CAP,
+        )
+    ]
+
+
+def test_route_functions_uses_decision_classifier_and_scales_multi_function_weights(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#768: decision routing scales multi-function softmax weights and falls back to _ask."""
+    functions = [
+        {"id": "1", "key": "licensing", "name": "Licensing", "description": "Deals"},
+        {"id": "2", "key": "it-systems", "name": "IT", "description": "Systems"},
+        {"id": "3", "key": "sampling", "name": "Sampling", "description": "Samples"},
+    ]
+    conn = Mock()
+    monkeypatch.setattr(
+        answer,
+        "get_pool",
+        lambda: SimpleNamespace(connection=lambda: nullcontext(conn)),
+    )
+    monkeypatch.setattr(answer, "load_functions", lambda _c: functions)
+
+    # 2-way split (0.26, 0.24) scales to (0.52, 0.48)
+    monkeypatch.setattr(
+        answer,
+        "_route_functions_via_decision",
+        lambda *_a: ({"licensing": 0.26, "it-systems": 0.24, "sampling": 0.05}, "liquid"),
+    )
+    routed_two = answer._route_functions(
+        "Who owns portal setup?", [], SimpleNamespace(brain_decision_function_threshold=0.2), {}
+    )
+    assert [(r["key"], r["weight"]) for r in routed_two] == [
+        ("licensing", 0.52),
+        ("it-systems", 0.48),
+    ]
+
+    # Single pick stays unscaled (0.25 * 1 == 0.25 -> hybrid)
+    monkeypatch.setattr(
+        answer,
+        "_route_functions_via_decision",
+        lambda *_a: ({"licensing": 0.25, "it-systems": 0.1}, "liquid"),
+    )
+    routed_one = answer._route_functions(
+        "Who approves?", [], SimpleNamespace(brain_decision_function_threshold=0.2), {}
+    )
+    assert [(r["key"], r["weight"]) for r in routed_one] == [("licensing", 0.25)]
+
+    # None from decision falls back to _ask
+    monkeypatch.setattr(answer, "_route_functions_via_decision", lambda *_a: None)
+    monkeypatch.setattr(answer, "build_function_prompt", lambda *_a: "prompt")
+    monkeypatch.setattr(
+        answer, "_ask", lambda *_a: {"functions": [{"key": "sampling", "weight": 0.8}]}
+    )
+    routed_fb = answer._route_functions("How do samples work?", [], SimpleNamespace(), {})
+    assert [(r["key"], r["weight"]) for r in routed_fb] == [("sampling", 0.8)]

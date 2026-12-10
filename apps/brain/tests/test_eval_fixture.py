@@ -181,6 +181,7 @@ def _fixture_corpus(db: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
 def _replay(monkeypatch: pytest.MonkeyPatch) -> tuple[EvalAnswers, KeywordGrader]:
     answers = EvalAnswers()
     grader = KeywordGrader()
+    monkeypatch.setattr(answer_mod, "_route_functions_via_decision", lambda *_a: None)
     monkeypatch.setattr(answer_mod, "_post_chat", answers)
     monkeypatch.setattr(answer_mod, "_post_flat", FakeSupport())
     monkeypatch.setattr(eval_mod, "_post_chat", grader)
