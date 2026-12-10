@@ -18,6 +18,7 @@ from brain.worker import (
     READER_KINDS,
     RELATIONS_KINDS,
     run_worker,
+    wait_for_boot_time,
 )
 
 HOST = "0.0.0.0"
@@ -44,6 +45,10 @@ def main() -> None:
     migrate()
     logging.getLogger(__name__).info("cmap schema applied")
     stop = threading.Event()
+    # The sweep must use a cutoff older than every claim in this process.
+    booted_at = wait_for_boot_time(stop)
+    if booted_at is None:
+        return
     # Two workers: the main lane, and the interview fast lane that processes
     # one employee answer at a time without waiting behind rebuilds (#604).
     # Continuous intake (#768) adds its delta and backfill lanes when enabled.
@@ -58,6 +63,7 @@ def main() -> None:
         threading.Thread(
             target=run_worker,
             args=(stop, lane),
+            kwargs={"booted_at": booted_at} if lane == MAIN_LANE else {},
             name=f"brain-worker-{lane}-{n}",
             daemon=True,
         )

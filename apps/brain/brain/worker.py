@@ -389,6 +389,17 @@ def boot_time() -> Any:
         return conn.execute("SELECT now()").fetchone()[0]
 
 
+def wait_for_boot_time(stop: threading.Event) -> Any:
+    """Capture the database cutoff before claiming jobs, retrying until stopped."""
+    while not stop.is_set():
+        try:
+            return boot_time()
+        except Exception as exc:
+            logger.warning("could not capture orphan sweep cutoff: %s", exc)
+            stop.wait(POLL_SECONDS)
+    return None
+
+
 # A read that was in flight when the process died this many times is treated
 # as the cause: on 2026-12-09 a few 7-30 MB ClickUp files crashed the brain on
 # every restart, each crash took all relations work down with it, and the
@@ -397,27 +408,22 @@ ORPHAN_FAIL_KINDS: tuple[str, ...] = ("read_source",)
 ORPHAN_FAILED_ERROR = "stopped: the brain restarted during this read 3 times"
 
 
-def _sweep_orphans_after_grace(stop: threading.Event) -> None:
+def _sweep_orphans_after_grace(stop: threading.Event, booted_at: Any) -> None:
     """Requeue a dead process's jobs once the grace has passed.
 
     Runs on its own thread: in the main loop the sweep waited behind whatever
     long job the main worker claimed first, so a crash's relations jobs stayed
     'running' for over 20 minutes (2026-12-10 12:25 AM EST, #768).
     """
-    while True:
-        try:
-            booted_at = boot_time()
-            break
-        except Exception as exc:
-            logger.warning("orphaned job sweep failed: %s", exc)
-            if stop.wait(POLL_SECONDS):
-                return
     if stop.wait(ORPHAN_GRACE_SECONDS):
         return
-    try:
-        requeue_orphans(booted_at)
-    except Exception as exc:
-        logger.warning("orphaned job sweep failed: %s", exc)
+    while not stop.is_set():
+        try:
+            requeue_orphans(booted_at)
+            return
+        except Exception as exc:
+            logger.warning("orphaned job sweep failed: %s", exc)
+            stop.wait(POLL_SECONDS)
 
 
 def requeue_orphans(started_before: Any) -> int:
@@ -474,6 +480,8 @@ def run_worker(
     stop: threading.Event,
     lane: str = MAIN_LANE,
     kinds: tuple[str, ...] | None = None,
+    *,
+    booted_at: Any = None,
 ) -> None:
     """Claim, run and record jobs until ``stop`` is set; sleep 2 s when idle.
 
@@ -499,9 +507,13 @@ def run_worker(
     # directory sync waited behind it (#768, 2026-12-08).
     exclude = LINKER_KINDS if main else ()
     if main:
+        if booted_at is None:
+            booted_at = wait_for_boot_time(stop)
+            if booted_at is None:
+                return
         threading.Thread(
             target=_sweep_orphans_after_grace,
-            args=(stop,),
+            args=(stop, booted_at),
             name="brain-orphan-sweep",
             daemon=True,
         ).start()
