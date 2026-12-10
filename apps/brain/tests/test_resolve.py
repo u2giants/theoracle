@@ -909,7 +909,7 @@ def test_admin_merge_moves_references(
     )
     db.execute(
         "INSERT INTO cmap.person_role_map (person_entity_id, role_entity_id, origin) "
-        "VALUES (%s, %s, 'test')",
+        "VALUES (%s, %s, 'admin')",
         (src, role),
     )
     flow = db.execute(
