@@ -91,6 +91,12 @@ class DirectorySyncPriorityTest(unittest.TestCase):
         self.assertIn("directory_sync", worker.PRIORITY_KINDS)
 
 
+class CommunitiesPriorityTest(unittest.TestCase):
+    def test_communities_is_a_priority_kind(self):
+        """#1165: the report build must not wait days behind the read backlog."""
+        self.assertIn("communities", worker.PRIORITY_KINDS)
+
+
 class MainWorkerLeavesResolveTest(unittest.TestCase):
     def test_main_worker_never_claims_resolve(self):
         """#768: the linker owns resolve; the main worker must not wait on its lock."""

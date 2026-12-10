@@ -197,6 +197,9 @@ PRIORITY_KINDS: tuple[str, ...] = (
     # decisions backlog it last ran 12-07 and 3,457 email/Teams sources sat
     # unread with no job (#768, 2026-12-09).
     "ensure_chain",
+    # The report build that follows each graph rebuild sat queued two days
+    # behind about 10,000 reads while function reports went stale (#1165).
+    "communities",
 )
 
 

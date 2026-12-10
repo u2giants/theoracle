@@ -514,6 +514,40 @@ def test_map_eligible_false_excluded_from_projection(db: Any) -> None:
     assert [e["descriptions"] for e in edges] == [["kept edge"]]
 
 
+def test_edge_load_raises_statement_timeout_only_for_its_query(db: Any) -> None:
+    """#1165: the whole-corpus edge read outlived the 2-minute role limit."""
+    source = _seed_text(db, "Buyer approves the licensing step.", "tmo")
+    entity_a = _entity(db, "Process", "Licensing Step")
+    entity_b = _entity(db, "Role", "Timeout Buyer")
+    _relation(
+        db,
+        source,
+        _mention(db, source, "Process", "Licensing Step", entity_a),
+        _mention(db, source, "Role", "Buyer", entity_b),
+        "DEPENDS_ON",
+        "timeout edge",
+    )
+    db.execute("SET LOCAL statement_timeout = '2min'")
+    seen: list[str] = []
+
+    class _Spy:
+        def execute(self, query: Any, *args: Any, **kwargs: Any) -> Any:
+            if "FROM cmap.relation r" in str(query):
+                seen.append(db.execute("SHOW statement_timeout").fetchone()[0])
+            return db.execute(query, *args, **kwargs)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(db, name)
+
+    edges = project_mod._load_edges(_Spy())
+    assert [e["descriptions"] for e in edges] == [["timeout edge"]]
+    assert seen == [project_mod.EDGE_LOAD_TIMEOUT]
+    # Restored afterwards: later statements keep the role's own limit.
+    assert db.execute("SHOW statement_timeout").fetchone()[0] != (
+        project_mod.EDGE_LOAD_TIMEOUT
+    )
+
+
 def test_cypher_control_chars_and_injection_sanitized(db: Any) -> None:
     """Context-layer Step 2.2: control bytes stripped; Cypher text stays data."""
     from brain.graph.project import _sanitize_cypher_str
