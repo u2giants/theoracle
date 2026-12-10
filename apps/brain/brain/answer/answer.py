@@ -1394,8 +1394,9 @@ OPERATIONAL_PREFIX = "[OPERATIONAL RECORD — NOT PROCESS RULE]"
 OPERATIONAL_CAP = 5
 THREAD_ORIGINS = frozenset({"clickup", "teams_chat", "email"})
 EXPAND_TOP_HITS = 5
-EVIDENCE_RESERVE_SHARE = 0.35
-QUOTE_RESERVE_SHARE = 0.25
+EVIDENCE_RESERVE_SHARE = 0.50
+QUOTE_RESERVE_SHARE = 0.20
+OPERATIONAL_PASSAGE_TOKEN_SHARE = 0.30
 MAX_CHUNKS_PER_SOURCE_PRIMARY = 3
 NEIGHBOR_SHARE_OF_RESERVE = 0.25
 # #768 answer quality: a curated uploaded document whose title shares a word
@@ -2466,6 +2467,7 @@ def _assemble_context(
     *,
     group_cap: tuple[set[str], int] | None = None,
     item_cap: tuple[str, set[int], int] | None = None,
+    item_token_cap: tuple[str, set[int], int] | None = None,
     tier_caps: dict[str, int] | None = None,
 ) -> tuple[dict[str, str], int, list[list[int]]]:
     """Fill each tier's items in priority order under a hard token ceiling.
@@ -2474,9 +2476,10 @@ def _assemble_context(
     array); items that do not fit are skipped (a later, smaller item still
     can). Optional ``group_cap`` limits a set of tiers (e.g. summaries + graph)
     to a share of ``ceiling`` so verbatim quotes and passages are never starved.
-    Optional ``item_cap`` limits how many indexed items from a tier may fit.
-    Optional ``tier_caps`` limits total tokens spent by a named tier so one
-    evidence tier (e.g. ``quotes``) cannot starve ``passages``.
+    Optional ``item_cap`` limits how many indexed items from a tier may fit, and
+    ``item_token_cap`` limits the combined token budget spent by those indexed
+    items. Optional ``tier_caps`` limits total tokens spent by a named tier so
+    one evidence tier (e.g. ``quotes``) cannot starve ``passages``.
     The rendered total is re-measured exactly and, on the worst case,
     the lowest-priority items are dropped until the ceiling holds. Never
     exceeds. Returns the rendered text per tier, its exact token count and
@@ -2487,11 +2490,17 @@ def _assemble_context(
     group_used = 0
     cap_names, cap_limit = group_cap if group_cap is not None else (set(), 0)
     capped_tier, capped_indices, item_limit = item_cap or ("", set(), 0)
+    capped_tok_tier, capped_tok_indices, item_token_limit = item_token_cap or (
+        "",
+        set(),
+        0,
+    )
     for (name, items, _render), bucket in zip(tiers, kept, strict=True):
         is_capped = group_cap is not None and name in cap_names
         tier_limit = (tier_caps or {}).get(name)
         tier_used = 0
         capped_count = 0
+        capped_tokens = 0
         for index, item in enumerate(items):
             cost = _tokens(item) + 3
             if used + cost > ceiling:
@@ -2500,10 +2509,16 @@ def _assemble_context(
                 continue
             if tier_limit is not None and tier_used + cost > tier_limit:
                 continue
-            if name == capped_tier and index in capped_indices:
-                if capped_count >= item_limit:
-                    continue
+            in_item_cap = name == capped_tier and index in capped_indices
+            in_token_cap = name == capped_tok_tier and index in capped_tok_indices
+            if in_item_cap and capped_count >= item_limit:
+                continue
+            if in_token_cap and capped_tokens + cost > item_token_limit:
+                continue
+            if in_item_cap:
                 capped_count += 1
+            if in_token_cap:
+                capped_tokens += cost
             bucket.append(index)
             used += cost
             tier_used += cost
@@ -2684,9 +2699,26 @@ def _local_answer(
         vector, function_ids, include_history, settings
     )
     # Priority (plan C4 step 4): function report → company report (hybrid
-    # only) → ordered flow → relations → quotes → passages. Reserve 35% of the
+    # only) → ordered flow → relations → quotes → passages. Reserve 50% of the
     # context budget for direct quotes and passages when evidence exists.
     quote_items = [_serialize_quote(quote) for quote in quotes]
+    rag_indices = {
+        index for index, chunk in enumerate(chunks) if chunk.get("rag_only")
+    }
+    passage_reserve = int(
+        ceiling * EVIDENCE_RESERVE_SHARE * (1 - QUOTE_RESERVE_SHARE)
+    )
+    rag_token_cap = (
+        (
+            "passages",
+            rag_indices,
+            int(passage_reserve * OPERATIONAL_PASSAGE_TOKEN_SHARE),
+        )
+        if rag_indices
+        and len(rag_indices) < len(chunks)
+        and not _is_operational_lookup(question, len(chunks) - len(rag_indices))
+        else None
+    )
     evidence_reserve_cap = (
         (
             {"clickup_duration", "function_reports", "company", "flow", "decisions", "graph"},
@@ -2710,9 +2742,10 @@ def _local_answer(
         group_cap=evidence_reserve_cap,
         item_cap=(
             "passages",
-            {index for index, chunk in enumerate(chunks) if chunk.get("rag_only")},
+            rag_indices,
             OPERATIONAL_CAP,
         ),
+        item_token_cap=rag_token_cap,
         tier_caps=(
             {"quotes": int(ceiling * EVIDENCE_RESERVE_SHARE * QUOTE_RESERVE_SHARE)}
             if texts
