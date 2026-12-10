@@ -69,6 +69,17 @@ class PartitionResult:
 Fetcher = Callable[[Any, Person, datetime], PartitionResult]
 
 
+def _queue_unscoped_ingest(conn: Any) -> None:
+    """Queue collected work unless a regular or hourly sweep will already pick it up."""
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext('cmap.intake.hourly_sweep'))")
+    conn.execute(
+        "INSERT INTO cmap.job (kind, payload) SELECT 'intake_ingest', '{}'::jsonb "
+        "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'intake_ingest' "
+        "AND state = 'queued' "
+        "AND payload IN ('{}'::jsonb, jsonb_build_object('hourly_sweep', true)))"
+    )
+
+
 def backoff_seconds(failures: int) -> int:
     """``min(30 min, 5 min x 2^failures)`` for the failure count before this one."""
     return int(min(MAX_BACKOFF_SECONDS, BASE_BACKOFF_SECONDS * 2 ** max(failures, 0)))
@@ -463,11 +474,7 @@ def run_collect(
             and settings.brain_intake_enabled
             and settings.brain_intake_max_usd
         ):
-            conn.execute(
-                "INSERT INTO cmap.job (kind, payload) SELECT 'intake_ingest', '{}'::jsonb "
-                "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'intake_ingest' "
-                "AND state = 'queued' AND payload = '{}'::jsonb)"
-            )
+            _queue_unscoped_ingest(conn)
             conn.commit()
     return report
 
@@ -508,11 +515,7 @@ def run_clickup_workspace(settings: Settings) -> dict[str, Any]:
     }
     if written and settings.brain_intake_enabled and settings.brain_intake_max_usd:
         with get_pool(settings).connection() as conn:
-            conn.execute(
-                "INSERT INTO cmap.job (kind, payload) SELECT 'intake_ingest', '{}'::jsonb "
-                "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'intake_ingest' "
-                "AND state = 'queued' AND payload = '{}'::jsonb)"
-            )
+            _queue_unscoped_ingest(conn)
             conn.commit()
     return report
 
@@ -882,11 +885,7 @@ def run_clickup_content(
                         and settings.brain_intake_enabled
                         and settings.brain_intake_max_usd
                     ):
-                        conn.execute(
-                            "INSERT INTO cmap.job (kind, payload) SELECT 'intake_ingest', '{}'::jsonb "
-                            "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'intake_ingest' "
-                            "AND state = 'queued' AND payload = '{}'::jsonb)"
-                        )
+                        _queue_unscoped_ingest(conn)
                         conn.commit()
 
                 if assign_functions:
