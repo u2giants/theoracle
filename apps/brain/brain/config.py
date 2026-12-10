@@ -140,6 +140,7 @@ class Settings(BaseSettings):
     # refuses to start without a spend cap (step 0.1 gate).
     brain_intake_enabled: bool = False
     brain_intake_max_usd: float | None = None
+    brain_intake_log_reader_sha256: str | None = None
     # Continuous incremental collection (#768 Step 1.2). The interval is a
     # cadence, capped at 1800 s in code so configuration can never create a
     # hold over 30 minutes. The initial roster is a comma-separated list of

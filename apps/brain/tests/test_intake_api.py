@@ -2,10 +2,55 @@
 
 from __future__ import annotations
 
+import hashlib
+from collections import deque
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+
+
+def test_cost_log_credential_reads_only_hourly_costs(monkeypatch: pytest.MonkeyPatch) -> None:
+    from brain.intake import ingest
+    from brain.main import app
+
+    token = "R" * 48
+    headers = {"Authorization": f"Bearer {token}"}
+    settings = SimpleNamespace(
+        brain_intake_log_reader_sha256=hashlib.sha256(token.encode()).hexdigest(),
+        brain_shared_token="a different test token",
+    )
+    monkeypatch.setattr("brain.api.intake.get_settings", lambda: settings)
+    monkeypatch.setattr("brain.api.deps.get_settings", lambda: settings)
+    monkeypatch.setattr(ingest, "get_settings", lambda: settings)
+    monkeypatch.setattr(ingest, "_recent_cost_logs", deque(maxlen=100))
+    monkeypatch.setattr(
+        ingest, "run", lambda *args, **kwargs: {
+            "gate_usd": 0.03, "estimated_usd": 0.07, "diagnostic": "private",
+        },
+    )
+    ingest.handle_intake_ingest({"payload": {"origin": "email"}})
+    assert ingest.recent_intake_cost_logs() == []
+    ingest.handle_intake_ingest({"payload": {}})
+    path = "/intake/cost-logs"
+    with TestClient(app) as client:
+        assert client.get(path, params={"token": token}).status_code == 401
+        assert client.get(path, headers={"Authorization": f"Bearer {'W' * 48}"}).status_code == 401
+        assert client.get("/intake/threads", headers=headers).status_code == 401
+        assert client.get("/worker/drain", headers=headers).status_code == 401
+        assert client.get("/worker/drain", headers={"x-brain-token": token}).status_code == 401
+        response = client.get(path, headers=headers)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        records = response.json()["runs"]
+        assert len(records) == 1
+        assert set(records[0]) == {"timestamp", "gate_usd", "estimated_usd"}
+        assert records[0]["gate_usd"] == 0.03
+        assert records[0]["estimated_usd"] == 0.07
+        assert "private" not in response.text
+        settings.brain_intake_log_reader_sha256 = None
+        assert client.get(path, headers=headers).status_code == 401
 
 
 def test_listing_is_admin_only_and_has_no_text(
