@@ -46,7 +46,7 @@ from fixtures.build_office_fixtures import build_xlsx as build_office_xlsx
 from PIL import Image
 
 from brain.read import detect, office, vision
-from brain.read.chunk import WINDOW_TOKENS
+from brain.read.chunk import WINDOW_TOKENS, pack_units
 from brain.read.image import read_image
 from brain.read.office import PICTURE_GAP, read_docx, read_pptx, read_xlsx
 from brain.read.pdf import read_pdf
@@ -128,6 +128,22 @@ def build_blank_page_pdf(first_page: str) -> bytes:
     """Return a two-page PDF whose second page has no text at all."""
     lines = [first_page[index : index + 60] for index in range(0, len(first_page), 60)]
     return build_pdf([lines, []])
+
+
+
+def test_table_chunk_overlap_advances_when_two_rows_cannot_fit() -> None:
+    rows = ["item " * 320, "quantity " * 120]
+    spans: list[tuple[int, int]] = []
+
+    def locator(first: int, last: int) -> dict[str, int]:
+        # Fail immediately if the old regression attempts an infinite overlap.
+        assert not spans or first > spans[-1][0]
+        spans.append((first, last))
+        return {"row": first + 1}
+
+    chunks = pack_units(rows, locator)
+    assert spans == [(0, 0), (1, 1)]
+    assert [chunk.text for chunk in chunks] == [row.strip() for row in rows]
 
 
 def test_pdf_yields_page_chunks() -> None:
