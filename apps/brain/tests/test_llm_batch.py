@@ -1172,6 +1172,7 @@ def test_long_flex_thread_runs_one_slice_per_job(
     """#768: a thread over the window cap saves one slice and queues the rest."""
     from psycopg.types.json import Json
 
+    from brain.worker import claim_next_job
     from tests.conftest import fake_embeddings
 
     fake_embeddings(monkeypatch)
@@ -1188,7 +1189,8 @@ def test_long_flex_thread_runs_one_slice_per_job(
         "VALUES ('transcript', 'Long', 'cmap/slice/0', 'sha-slice-0', 30, 'email', "
         "'extracting') RETURNING id::text",
     ).fetchone()[0]
-    for ordinal in range(3):
+    # The split limit is 16 chunks, so this makes three windows.
+    for ordinal in range(33):
         db.execute(
             "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
             "VALUES (%s, %s, %s, %s, 10)",
@@ -1218,7 +1220,7 @@ def test_long_flex_thread_runs_one_slice_per_job(
     monkeypatch.setattr(rel_mod, "run_flex", fake_flex)
     rel_mod.handle_relations({"id": jid, "payload": {"source_id": sid}})
 
-    assert rounds and max(rounds) == 2, "one slice at the 2-window cap"
+    assert rounds == [2, 2], "one extraction and audit for each of the first two windows"
     nxt = db.execute(
         "SELECT j.id FROM cmap.job j JOIN cmap.job o ON o.id = %s "
         "WHERE j.kind = 'relations' AND j.state = 'queued' "
@@ -1230,8 +1232,11 @@ def test_long_flex_thread_runs_one_slice_per_job(
         "SELECT read_state FROM cmap.source WHERE id = %s", (sid,)
     ).fetchone()[0] == "extracting", "source not finished after the first slice"
 
-    rel_mod.handle_relations({"id": nxt[0][0], "payload": {"source_id": sid}})
+    continuation = claim_next_job(kinds=("relations",))
+    assert continuation is not None and continuation["id"] == nxt[0][0]
+    rel_mod.handle_relations(continuation)
     get_settings.cache_clear()
+    assert rounds == [2, 2, 1, 1], "the final window is extracted and audited once"
     assert db.execute(
         "SELECT read_state FROM cmap.source WHERE id = %s", (sid,)
-    ).fetchone()[0] != "extracting", "last slice finishes the source"
+    ).fetchone()[0] == "read", "last slice finishes the source"
