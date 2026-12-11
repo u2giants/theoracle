@@ -533,7 +533,7 @@ def compactable_xlsx():
     sheet = "xl/worksheets/sheet1.xml"
     with zipfile.ZipFile(io.BytesIO(fixture)) as source:
         entries = {name: source.read(name) for name in source.namelist()}
-    row = b'<row r="8000" hidden="1"><c r="A8000" s="0"><f>1+2</f><v>3</v></c></row>'
+    row = b'<row r="8000" hidden="1"><c r="A8000" s="0" t="n"><f>1+2</f><v>3</v></c></row>'
     worksheet = entries[sheet].replace(b"</sheetData>", row + b"</sheetData>")
     assert worksheet != entries[sheet]
     budget = sum(map(len, entries.values())) + 512
@@ -546,7 +546,7 @@ def compactable_xlsx():
         return archive.getvalue()
 
     empty = b"".join(
-        f'<row r="{number}" spans="1:1"><c r="A{number}" s="0"/></row>'.encode()
+        f'<row r="{number}" spans="1:1"><c r="A{number}" s="0" t="n"/></row>'.encode()
         for number in range(20, 7500)
     )
     oversized = worksheet.replace(row, empty + row)
@@ -565,6 +565,36 @@ def test_read_xlsx_compacts_only_empty_layout_rows(compactable_xlsx, monkeypatch
     with zipfile.ZipFile(io.BytesIO(prepared)) as archive:
         assert archive.read(sheet) == worksheet
         assert row in archive.read(sheet)
+
+
+def test_oversized_xlsx_upload_reaches_bounded_reader(
+    compactable_xlsx, client, admin_headers, monkeypatch, db
+) -> None:
+    package, _, worksheet, oversized, _, budget = compactable_xlsx
+    expected = read_xlsx(package(worksheet))
+    monkeypatch.setattr(detect, "MAX_OFFICE_UNCOMPRESSED_BYTES", budget)
+    monkeypatch.setattr(office, "MAX_EXPANDED_BYTES", budget)
+    fake_embeddings(monkeypatch)
+
+    def upload(xml: bytes):
+        return client.post(
+            "/sources", headers=admin_headers, files={"file": ("workbook.xlsx", package(xml))}
+        )
+
+    assert upload(oversized[:-13]).status_code == 413
+    response = upload(oversized)
+    assert response.status_code == 200, response.text
+    job_id, source_id = db.execute(
+        "SELECT id::text, payload->>'source_id' FROM cmap.job WHERE kind = 'read_source'"
+    ).fetchone()
+    handle_read_source(
+        {"id": job_id, "kind": "read_source", "payload": {"source_id": source_id}}
+    )
+    chunks = db.execute(
+        "SELECT text, locator FROM cmap.chunk WHERE source_id = %s ORDER BY ordinal",
+        (source_id,),
+    ).fetchall()
+    assert chunks == [(chunk.text, chunk.locator) for chunk in expected]
 
 
 @pytest.mark.parametrize(

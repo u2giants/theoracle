@@ -16,7 +16,7 @@ _LAYOUT_ROW_ATTRIBUTES = {
     "spans",
     "http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac}dyDescent",
 }
-_LAYOUT_CELL_ATTRIBUTES = {"r", "s"}
+_LAYOUT_CELL_ATTRIBUTES = {"r", "s", "t"}
 _ROW_NUMBER = re.compile(r"[1-9][0-9]{0,6}\Z")
 _CELL_REF = re.compile(r"([A-Z]{1,3})([1-9][0-9]{0,6})\Z")
 _CLOSING_ROW = re.compile(rb"</(?:[^<>:\s]+:)?row\s*>")
@@ -87,7 +87,9 @@ def compact_worksheet(
                         raise WorksheetCompactionError(
                             "worksheet cell coordinates unsupported"
                         )
-                    discard_row = not (attrs.keys() - _LAYOUT_CELL_ATTRIBUTES)
+                    discard_row = attrs.get("t", "n") == "n" and not (
+                        attrs.keys() - _LAYOUT_CELL_ATTRIBUTES
+                    )
             else:
                 # A value, formula, inline string, or other payload keeps the row.
                 discard_row = False

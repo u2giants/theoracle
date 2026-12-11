@@ -287,8 +287,8 @@ def verify_office_zip(stream: BinaryIO, kind: str) -> None:
 
     ``stream`` must be seekable and ``kind`` one of docx/xlsx/pptx. Raises
     :class:`DetectError` when the archive does not hold that kind of document,
-    or when the members declare more than ``MAX_OFFICE_UNCOMPRESSED_BYTES``
-    of uncompressed data, excluding XLSX drawing media.
+    or when its expansion budget is exceeded. XLSX drawing media is
+    excluded, and a workbook above the limit must pass the bounded reader.
     """
     prefix = _ZIP_MEMBER_PREFIX.get(kind)
     if prefix is None:
@@ -305,13 +305,24 @@ def verify_office_zip(stream: BinaryIO, kind: str) -> None:
             if kind == KIND_XLSX and is_xlsx_media_part(info.filename):
                 continue
             total_uncompressed += info.file_size
-        if total_uncompressed > MAX_OFFICE_UNCOMPRESSED_BYTES:
-            raise DetectError(
-                "office file expands to more than "
-                f"{MAX_OFFICE_UNCOMPRESSED_BYTES // (1024 * 1024)} MB"
-            )
-        if not any(name.startswith(prefix) for name in names):
-            raise DetectError(
-                f"zip container does not hold the {kind} document its extension claims"
-            )
+        expected_kind = any(name.startswith(prefix) for name in names)
+    if total_uncompressed > MAX_OFFICE_UNCOMPRESSED_BYTES:
+        size_error = DetectError(
+            "office file expands to more than "
+            f"{MAX_OFFICE_UNCOMPRESSED_BYTES // (1024 * 1024)} MB"
+        )
+        if kind != KIND_XLSX or not expected_kind:
+            raise size_error
+        # The office reader imports the normal limits from this module.
+        from brain.read.office import OfficeReadError, read_xlsx
+
+        stream.seek(0)
+        try:
+            read_xlsx(stream.read())
+        except OfficeReadError as exc:
+            raise size_error from exc
+    elif not expected_kind:
+        raise DetectError(
+            f"zip container does not hold the {kind} document its extension claims"
+        )
     stream.seek(0)
