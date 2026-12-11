@@ -9,7 +9,7 @@ whole-unit so their locators keep pointing at real rows and paragraphs.
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -180,6 +180,14 @@ def pack_units(
     units: Sequence[str],
     locator_for: Callable[[int, int], dict[str, Any]],
 ) -> list[Chunk]:
+    """Collect the whole-unit chunks from ``iter_packed_units``."""
+    return list(iter_packed_units(units, locator_for))
+
+
+def iter_packed_units(
+    units: Sequence[str],
+    locator_for: Callable[[int, int], dict[str, Any]],
+) -> Iterator[Chunk]:
     """Pack whole ``units`` into chunks of at most 400 tokens.
 
     ``locator_for(first, last)`` receives inclusive unit indices. Consecutive
@@ -188,14 +196,11 @@ def pack_units(
     is split with :func:`window_chunks` instead.
     """
     counts = [count_tokens(unit) for unit in units]
-    chunks: list[Chunk] = []
     total = len(units)
     index = 0
     while index < total:
         if counts[index] > WINDOW_TOKENS:
-            chunks.extend(
-                window_chunks(units[index], locator_for(index, index)),
-            )
+            yield from window_chunks(units[index], locator_for(index, index))
             index += 1
             continue
         cursor = index
@@ -208,9 +213,7 @@ def pack_units(
             cursor += 1
         text = "\n".join(units[index:cursor]).strip()
         if text:
-            chunks.append(
-                Chunk(locator_for(index, cursor - 1), text, count_tokens(text))
-            )
+            yield Chunk(locator_for(index, cursor - 1), text, count_tokens(text))
         if cursor >= total:
             break
         back = 0
@@ -221,4 +224,3 @@ def pack_units(
         # If the overlap would repeat the entire chunk, drop enough of it
         # to advance. A single row can otherwise be packed forever.
         index = max(index + 1, cursor - back)
-    return chunks

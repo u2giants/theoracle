@@ -9,8 +9,9 @@ import pytest
 from brain.read import detect, office
 
 
-@pytest.mark.parametrize("last_index", [0, 1])
-def test_oversized_xlsx_validates_repeated_shared_strings(monkeypatch, last_index):
+@pytest.mark.parametrize("case", ["accepted", "invalid index", "expanded text"])
+def test_oversized_xlsx_validates_repeated_shared_strings(monkeypatch, case):
+    last_index = int(case == "invalid index")
     fixture = Path(__file__).parent / "fixtures" / "open-po-exceptions.xlsx"
     sheet = "xl/worksheets/sheet1.xml"
     with zipfile.ZipFile(fixture) as source:
@@ -42,9 +43,28 @@ def test_oversized_xlsx_validates_repeated_shared_strings(monkeypatch, last_inde
         pytest.fail("admission must not render spreadsheet chunks")
 
     monkeypatch.setattr(office, "_grid_chunks", unexpected_render)
-    if last_index:
+    if case == "invalid index":
         with pytest.raises(detect.DetectError, match="invalid shared string index"):
             detect.verify_office_zip(stream, detect.KIND_XLSX)
+    elif case == "expanded text":
+        monkeypatch.setattr(office, "MAX_COMPACTED_XLSX_TEXT_CHARS", 100_000)
+        with pytest.raises(detect.DetectError, match="compacted workbook text exceeds"):
+            detect.verify_office_zip(stream, detect.KIND_XLSX)
+        with pytest.raises(office.OfficeReadError, match="compacted workbook text exceeds"):
+            office.read_xlsx(stream.getvalue())
     else:
         detect.verify_office_zip(stream, detect.KIND_XLSX)
         assert stream.tell() == 0
+
+
+def test_xlsx_repeated_headers_count_toward_chunk_budget(monkeypatch):
+    monkeypatch.setattr(office, "MAX_COMPACTED_XLSX_TEXT_CHARS", 1_000)
+    units = ["short row"] * 150
+    header = "heading " * 45
+    with pytest.raises(office.OfficeReadError, match="compacted workbook text exceeds"):
+        office._pack_with_headers(
+            units,
+            [header] * len(units),
+            lambda first, last: {"range": f"A{first}:A{last}"},
+            office._XlsxTextBudget(),
+        )
