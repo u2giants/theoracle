@@ -26,6 +26,7 @@ from brain.llm import (
     post_chat_with_rescue,
     resolve_provider,
 )
+from brain.read.attachment_batch import MODEL as ATTACHMENT_MODEL
 from brain.read.attachment_batch import active_batch
 from brain.seats import stage_model
 
@@ -98,9 +99,11 @@ def load_visual_prompt() -> str:
     return PROMPT_PATH.read_text(encoding="utf-8")
 
 
-def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, Any]:
+def _post_chat(
+    messages: list[dict[str, Any]], settings: Settings, *, model: str | None = None
+) -> dict[str, Any]:
     """POST one chat-completions request and return the response body."""
-    model = stage_model(settings, "vision")
+    model = model or stage_model(settings, "vision")
     if model is None:
         raise VisionError("BRAIN_VISION_MODEL is not set")
     return _send_vision({"model": model, "messages": messages, "temperature": 0}, settings)
@@ -194,22 +197,31 @@ def visual_read(
             messages[0]["content"][0]["text"], messages[0]["content"][1]["image_url"]["url"],
             optional=optional,
         )
-        if result is None:
+        if result is not None:
+            visual = _decode_batch_visual(result, usage)
+        elif batch.collect_only:
+            visual = _decode_visual(_post_chat(messages, cfg, model=ATTACHMENT_MODEL), usage)
+        else:
             return {}
-        visual = _decode_batch_visual(result, usage)
     else:
         visual = _decode_visual(_post_chat(messages, cfg), usage)
     model = (cfg.brain_workflow_vision_model or "").strip()
     diagram = visual.get("diagram")
     if model and isinstance(diagram, dict) and str(diagram.get("kind")).casefold() == "flowchart":
         try:
+            result = None
             if batch is not None:
                 result = batch.request(
                     messages[0]["content"][0]["text"], messages[0]["content"][1]["image_url"]["url"],
                     workflow=True,
                 )
-                workflow = _decode_batch_visual(result, usage) if result is not None else visual
+            if result is not None:
+                workflow = _decode_batch_visual(result, usage)
+            elif batch is not None and not batch.collect_only:
+                workflow = visual
             else:
+                if batch is not None:
+                    model = ATTACHMENT_MODEL
                 payload: dict[str, Any] = {"model": model, "messages": messages, "max_tokens": 16384}
                 base_url, _ = resolve_provider(model, cfg)
                 if base_url == ANTHROPIC_BASE_URL:

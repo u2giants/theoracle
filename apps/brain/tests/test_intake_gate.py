@@ -331,7 +331,7 @@ def test_gate_pending_threads_batch_and_db_persistence(
     db.commit()
 
     def _fake_batch(model: str, items: Any, **kwargs: Any) -> dict[str, BatchResult]:
-        assert model == "openai/gpt-6-luna"
+        assert model == "openai/gpt-5.2"
         out: dict[str, BatchResult] = {}
         for pos, it in enumerate(items):
             if pos == 0:
@@ -358,7 +358,7 @@ def test_gate_pending_threads_batch_and_db_persistence(
         return out
 
     monkeypatch.setattr(gate, "submit_and_wait_batch", _fake_batch)
-    monkeypatch.setenv("BRAIN_INTAKE_GATE_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("BRAIN_INTAKE_GATE_MODEL", "openai/gpt-5.2")
     monkeypatch.setenv("BRAIN_INTAKE_GATE_FLEX", "false")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     get_settings.cache_clear()
@@ -499,7 +499,7 @@ def test_gate_pending_threads_sync_fallback_error_counting(
 
     monkeypatch.setattr(gate, "submit_and_wait_batch", _fake_batch)
     monkeypatch.setattr(gate, "_gate_sync_one", _fake_sync)
-    monkeypatch.setenv("BRAIN_INTAKE_GATE_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("BRAIN_INTAKE_GATE_MODEL", "openai/gpt-5.2")
     monkeypatch.setenv("BRAIN_INTAKE_GATE_FLEX", "false")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     get_settings.cache_clear()
@@ -571,7 +571,7 @@ def test_gate_one_failed_verdict_save_keeps_the_others(
 
     monkeypatch.setattr(gate, "submit_and_wait_batch", _fake_batch)
     monkeypatch.setattr(gate, "_save_verdict", _save)
-    monkeypatch.setenv("BRAIN_INTAKE_GATE_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("BRAIN_INTAKE_GATE_MODEL", "openai/gpt-5.2")
     monkeypatch.setenv("BRAIN_INTAKE_GATE_FLEX", "false")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     get_settings.cache_clear()
@@ -589,7 +589,7 @@ def test_gate_one_failed_verdict_save_keeps_the_others(
 
 def test_gate_run_is_bounded_when_no_limit_given(monkeypatch: pytest.MonkeyPatch) -> None:
     settings = Settings(
-        brain_intake_gate_model="openai/gpt-6-luna",
+        brain_intake_gate_model="openai/gpt-5.2",
         brain_openai_api_key="test-openai-key",
     )
     monkeypatch.setattr(seats, "_effective_seats", lambda _: {})
@@ -638,7 +638,7 @@ def test_gate_runs_on_flex_and_leaves_failures_pending(
     saved_before_next: list[int] = []
 
     def _fake_flex(model: str, items: Any, *, on_result: Any, **kwargs: Any) -> dict:
-        assert model == "openai/gpt-6-luna"
+        assert model == "openai/gpt-5.2"
         out = {}
         for pos, it in enumerate(items):
             res = (
@@ -668,7 +668,7 @@ def test_gate_runs_on_flex_and_leaves_failures_pending(
     monkeypatch.setattr(gate, "submit_and_wait_batch", _no_batch)
     monkeypatch.setattr(gate, "_gate_sync_one", _no_sync)
     monkeypatch.setattr(gate, "BATCH_MIN_THREADS", 1)
-    monkeypatch.setenv("BRAIN_INTAKE_GATE_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("BRAIN_INTAKE_GATE_MODEL", "openai/gpt-5.2")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     get_settings.cache_clear()
     try:
