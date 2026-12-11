@@ -18,7 +18,7 @@ follow-up, then (at Albert's request "resolve all") resolve them.
   (Recall MCP: new key from Albert works), #399 (merge name compare, PR #403),
   #413 (vision seat), #418 (transparent images flattened to white, PR #420).
 - New vision bake-off, 10 models x 7 diagrams:
-  https://github.com/u2giants/theoracle/blob/main/docs/verification/company-map/bake-off/2026-11-04-stage-1-vision-round2.md
+  https://github.com/u2giants/theoracle/blob/main/evals/bakeoffs/company-map-2026-11/2026-11-04-stage-1-vision-round2.md
   Sonnet 5.5 0.991, Gemini 3.8 Flash 0.976, GPT-6 Luna 0.966, MiniMax M3.1
   Flash 0.957, Haiku 5.5 0.951. The coordinator decided to seat Sonnet 5.5.
   Seated through the page route (`PUT /models/vision`), and `GET /models` shows

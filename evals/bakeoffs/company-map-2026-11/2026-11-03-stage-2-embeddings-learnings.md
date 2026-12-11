@@ -8,7 +8,7 @@ read-when: re-running the embeddings comparison
 # Stage 2 — Embeddings bake-off: full learnings and reproduction notes
 
 Companion to the results report
-[`2026-11-03-stage-2-embeddings.md`](https://github.com/u2giants/theoracle/blob/main/docs/verification/company-map/bake-off/2026-11-03-stage-2-embeddings.md)
+[`2026-11-03-stage-2-embeddings.md`](https://github.com/u2giants/theoracle/blob/main/evals/bakeoffs/company-map-2026-11/2026-11-03-stage-2-embeddings.md)
 and its JSON twin. Results merged in
 [u2giants/theoracle#328](https://github.com/u2giants/theoracle/pull/328).
 Run window: 11:39 AM – 11:45 AM EST, 2026-11-03, on the test services host.

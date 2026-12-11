@@ -82,7 +82,7 @@ Haiku 5.5 answer setup. The trial made no runtime or database changes.
 In a separate drafting test, each model received the same 22 POP workflow
 questions and the same fixed evidence, drawn from the
 [published workflow and SOP transcriptions](2026-11-03-stage-1-vision.json).
-Four questions came from the [existing evaluation bank](../../../../apps/brain/eval/questions.b1.json).
+Four questions came from the [existing evaluation bank](../../../apps/brain/eval/questions.b1.json).
 An answer passed when it was complete and its material claims had supporting
 citations. A clear admission of missing information passed when the supplied
 evidence could not answer the question.

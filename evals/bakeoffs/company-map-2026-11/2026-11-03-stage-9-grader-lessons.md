@@ -8,8 +8,8 @@ read-when: re-running or questioning the grader model choice
 # Stage 9 grader bake-off — what we learned (2026-11-03)
 
 Companion to the results in
-[2026-11-03-stage-9-grader.md](https://github.com/u2giants/theoracle/blob/main/docs/verification/company-map/bake-off/2026-11-03-stage-9-grader.md)
-and [its JSON](https://github.com/u2giants/theoracle/blob/main/docs/verification/company-map/bake-off/2026-11-03-stage-9-grader.json).
+[2026-11-03-stage-9-grader.md](https://github.com/u2giants/theoracle/blob/main/evals/bakeoffs/company-map-2026-11/2026-11-03-stage-9-grader.md)
+and [its JSON](https://github.com/u2giants/theoracle/blob/main/evals/bakeoffs/company-map-2026-11/2026-11-03-stage-9-grader.json).
 This file records the reasoning, the method details that are not in the results
 table, the owner decisions, and the pitfalls hit along the way, so the next
 grader bake-off can be run cold.

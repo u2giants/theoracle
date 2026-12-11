@@ -252,7 +252,7 @@ New in this combined wrap-up (2026-11-09):
   fixture noise, NOT a quality number — the real instrument is the 20 owner
   questions (task 6). Global mode works but is worse (quality 0.59 vs local 0.72,
   ~6× tokens, ~7 min/answer) — prefer local mode for the rerun (evidence:
-  https://github.com/u2giants/theoracle/blob/main/docs/verification/company-map/bake-off/2026-11-04-bake-off-followups.md ).
+  https://github.com/u2giants/theoracle/blob/main/evals/bakeoffs/company-map-2026-11/2026-11-04-bake-off-followups.md ).
 - **GitHub Packages deletion needed no token at all** when done through the
   owner's signed-in browser (Package settings → Delete this package → type the
   name). UIA automation works: `chrome.exe <url>` opens a tab in the running
