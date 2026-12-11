@@ -652,7 +652,6 @@ def _verify_support(
     verified_md, result["citations"] = _keep_referenced_citations(
         verified_md, citations
     )
-    result["supported_share"] = supported_share_of(verified_md, result["citations"])
     if not _has_factual_content(verified_md):
         verified_md = "I couldn't verify an answer. Ask your manager who can confirm it."
     elif abstained:
@@ -661,6 +660,7 @@ def _verify_support(
             f"the remaining details.\n\n{verified_md}"
         )
     result["answer_md"] = verified_md
+    result["supported_share"] = supported_share_of(verified_md, result["citations"])
     result["unknowns"] = list(dict.fromkeys(unknowns))
     usage["support_calls"] = (
         usage.get("support_calls", 0) + len(planned) + len(rechecks)
@@ -2510,6 +2510,8 @@ def _function_report_items(
     function_ids: list[str] | None,
     include_history: bool,
     level: int,
+    *,
+    prioritize: bool = False,
 ) -> tuple[list[str], list[dict[str, Any]], list[Any]]:
     """One function report per routed function (C3: level 1, id = function id).
 
@@ -2518,8 +2520,34 @@ def _function_report_items(
     ``level=2`` loads the company report.
     """
     reports = _load_reports(include_history, level=level, function_ids=function_ids)
+    if prioritize and function_ids:
+        order = {function_id: index for index, function_id in enumerate(function_ids)}
+        reports.sort(key=lambda report: order[report["function_id"]])
     lines, evidence = _report_items(reports)
     return lines, reports, evidence
+
+
+def _operational_passage_caps(
+    chunks: list[dict[str, Any]],
+    passage_reserve: int,
+    is_operational_lookup: bool,
+) -> tuple[tuple[str, set[int], int], tuple[str, set[int], int] | None]:
+    rag_indices = {index for index, chunk in enumerate(chunks) if chunk.get("rag_only")}
+    capped_rag_indices = {
+        index for index in rag_indices if not chunks[index].get("rule_backed")
+    }
+    token_cap = (
+        (
+            "passages",
+            capped_rag_indices,
+            int(passage_reserve * OPERATIONAL_PASSAGE_TOKEN_SHARE),
+        )
+        if capped_rag_indices
+        and len(rag_indices) < len(chunks)
+        and not is_operational_lookup
+        else None
+    )
+    return ("passages", rag_indices, OPERATIONAL_CAP), token_cap
 
 
 def _assemble_context(
@@ -2681,6 +2709,7 @@ def _local_answer(
     functions_consulted: list[dict[str, Any]] | None = None,
     mode_used: str = "local",
     with_company_report: bool = False,
+    prioritized_report_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Scoped mode: function-restricted retrieval under a hard token budget.
 
@@ -2738,7 +2767,10 @@ def _local_answer(
             f"- {line}" for line in disagreements
         )
     report_lines, report_rows, report_evidence = _function_report_items(
-        function_ids, include_history, level=1
+        prioritized_report_ids or function_ids,
+        include_history,
+        level=1,
+        prioritize=prioritized_report_ids is not None,
     )
     company_lines: list[str] = []
     company_evidence: list[Any] = []
@@ -2765,25 +2797,11 @@ def _local_answer(
     # only) → ordered flow → relations → quotes → passages. Reserve 50% of the
     # context budget for direct quotes and passages when evidence exists.
     quote_items = [_serialize_quote(quote) for quote in quotes]
-    rag_indices = {
-        index for index, chunk in enumerate(chunks) if chunk.get("rag_only")
-    }
-    capped_rag_indices = {
-        index for index in rag_indices if not chunks[index].get("rule_backed")
-    }
     passage_reserve = int(
         ceiling * EVIDENCE_RESERVE_SHARE * (1 - QUOTE_RESERVE_SHARE)
     )
-    rag_token_cap = (
-        (
-            "passages",
-            capped_rag_indices,
-            int(passage_reserve * OPERATIONAL_PASSAGE_TOKEN_SHARE),
-        )
-        if capped_rag_indices
-        and len(rag_indices) < len(chunks)
-        and not retrieval.is_operational_lookup
-        else None
+    passage_cap, rag_token_cap = _operational_passage_caps(
+        chunks, passage_reserve, retrieval.is_operational_lookup
     )
     evidence_reserve_cap = (
         (
@@ -2806,11 +2824,7 @@ def _local_answer(
         ],
         ceiling,
         group_cap=evidence_reserve_cap,
-        item_cap=(
-            "passages",
-            rag_indices,
-            OPERATIONAL_CAP,
-        ),
+        item_cap=passage_cap,
         item_token_cap=rag_token_cap,
         tier_caps=(
             {"quotes": int(ceiling * EVIDENCE_RESERVE_SHARE * QUOTE_RESERVE_SHARE)}
@@ -3309,6 +3323,7 @@ def _global_passages(
     include_history: bool,
     settings: Settings,
     usage: dict[str, int],
+    retrieval: _ChunkRetrieval,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]], list[str]]:
     """Retrieve map-wide verbatim chunks and quotes to ground global answers."""
     vector = embed_texts([question], settings, usage)[0]
@@ -3320,6 +3335,7 @@ def _global_passages(
         None,
         question,
         strategies,
+        retrieval=retrieval,
     )
     ceiling = settings.brain_answer_context_tokens
     with get_pool().connection() as conn:
@@ -3386,12 +3402,18 @@ def _global_answer(
         f"- {item['text']} (sources: {', '.join(item['source_ids'])})"
         for item in conflicts
     ]
+    retrieval = _ChunkRetrieval()
     chunks, quotes, chunk_strategies = _global_passages(
-        question, include_history, settings, usage
+        question, include_history, settings, usage, retrieval
     )
     quote_items = [_serialize_quote(quote) for quote in quotes]
     texts = [_passage_text(chunk) for chunk in chunks]
     ceiling = settings.brain_answer_context_tokens
+    report_cap = int(ceiling * 0.60)
+    quote_cap = int(ceiling * 0.15)
+    passage_cap, rag_token_cap = _operational_passage_caps(
+        chunks, ceiling - report_cap - quote_cap, retrieval.is_operational_lookup
+    )
     has_chunks = bool(quote_items or texts)
     rendered, context_tokens, kept = _assemble_context(
         [
@@ -3417,11 +3439,13 @@ def _global_answer(
         ],
         ceiling,
         group_cap=(
-            ({"company", "points", "disagreements"}, int(ceiling * 0.60))
+            ({"company", "points", "disagreements"}, report_cap)
             if has_chunks
             else None
         ),
-        tier_caps={"quotes": int(ceiling * 0.15)} if texts else None,
+        item_cap=passage_cap,
+        item_token_cap=rag_token_cap,
+        tier_caps={"quotes": quote_cap} if texts else None,
     )
     company_kept = set(kept[0])
     points_kept = set(kept[1])
@@ -3799,6 +3823,9 @@ def _answer_core(
     routed_ids = [item["id"] for item in routed]
     only_company_wide = [item["key"] for item in routed] == ["executive-company-wide"]
     scoped_ids = None if (low_confidence or only_company_wide) else (routed_ids or None)
+    prioritized_report_ids = (
+        routed_ids if lens_trace and lens_trace["prior_applied"] else None
+    )
     if mode == "auto" and not routed:
         return _verify_support(
             _global_answer(text, turns, cfg, counters), cfg, counters
@@ -3815,6 +3842,7 @@ def _answer_core(
             functions_consulted=routed,
             mode_used="hybrid",
             with_company_report=True,
+            prioritized_report_ids=prioritized_report_ids,
         )
         return _with_trace(_verify_support(result, cfg, counters), lens_trace)
     result = _local_answer(
@@ -3825,6 +3853,7 @@ def _answer_core(
         function_ids=scoped_ids,
         functions_consulted=routed,
         mode_used="local",
+        prioritized_report_ids=prioritized_report_ids,
     )
     return _with_trace(_verify_support(result, cfg, counters), lens_trace)
 
