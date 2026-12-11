@@ -191,6 +191,9 @@ PRIORITY_KINDS: tuple[str, ...] = (
     "process_mining",
     # One entity-linking pass must not wait days behind a per-source backlog.
     "resolve",
+    # The whole-map function rollup after linking also waits behind per-source
+    # decisions unless it gets a turn in the existing priority group (#768).
+    "function_assign",
     # New mail and chats become sources (bounded runs) ahead of a read backlog
     # that drains at about 36 an hour (#768, 2026-12-08).
     "intake_ingest",

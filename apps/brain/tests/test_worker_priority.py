@@ -8,9 +8,9 @@ from brain import worker
 
 
 class WorkerPriorityTest(unittest.TestCase):
-    def test_overrunning_priority_job_gives_oldest_source_a_turn(self):
+    def test_function_assignment_gets_a_turn_without_starving_older_work(self):
         stop = threading.Event()
-        pending = ["read_source", "process_mining"]
+        pending = ["decisions", "function_assign"]
         handled = []
         drain_checks = []
 
@@ -20,8 +20,8 @@ class WorkerPriorityTest(unittest.TestCase):
             if not eligible:
                 return None
             kind = (
-                "process_mining"
-                if prefer_priority and "process_mining" in eligible
+                "function_assign"
+                if prefer_priority and "function_assign" in eligible
                 else eligible[0]
             )
             pending.remove(kind)
@@ -29,8 +29,8 @@ class WorkerPriorityTest(unittest.TestCase):
 
         def handle(job):
             handled.append(job["kind"])
-            if job["kind"] == "process_mining":
-                pending.append("process_mining")
+            if job["kind"] == "function_assign":
+                pending.append("function_assign")
             if len(handled) == 3:
                 stop.set()
 
@@ -45,7 +45,7 @@ class WorkerPriorityTest(unittest.TestCase):
             worker.run_worker(stop)
 
         self.assertTrue(all(drain_checks))
-        self.assertEqual(handled, ["process_mining", "read_source", "process_mining"])
+        self.assertEqual(handled, ["function_assign", "decisions", "function_assign"])
 
 
 class PriorityBeforeSchedulingTest(unittest.TestCase):
