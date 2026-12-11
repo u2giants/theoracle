@@ -1107,13 +1107,21 @@ def _record_usage(job_id: Any, usage: dict[str, int]) -> None:
         conn.commit()
 
 
-def _record_drop_reasons(source_id: str, drops: dict[str, int], resuming: bool) -> None:
+def _record_drop_reasons(
+    source_id: str,
+    drops: dict[str, int],
+    resuming: bool,
+    *,
+    generation: tuple[str | None],
+) -> None:
     """Store the run's drop-reason counts under ``read_notes`` (plan E1).
 
     A resumed run (some anchors were already done) adds to the counts already
     there; a fresh run (a new prompt hash, or a new source) replaces them.
     """
     with get_pool().connection() as conn:
+        if not lock_source_generation(conn, source_id, generation[0]):
+            return
         row = conn.execute(
             "SELECT read_notes FROM cmap.source WHERE id = %s", (source_id,)
         ).fetchone()
@@ -2047,7 +2055,9 @@ def handle_relations(job: dict[str, Any]) -> None:
                         _finish_sibling_job(sib_jid, requeue=True)
                         unsettled_siblings.pop(str(sib_jid), None)
                         continue
-                    _record_drop_reasons(sib_sid, sib_drops, resuming=sib_resuming)
+                    _record_drop_reasons(
+                        sib_sid, sib_drops, resuming=sib_resuming, generation=sib_generation
+                    )
                     sib_state = finish_source(sib_sid, generation=sib_generation)
                     if sib_state is None:
                         _finish_sibling_job(sib_jid, requeue=False)
@@ -2128,7 +2138,9 @@ def handle_relations(job: dict[str, Any]) -> None:
                 written += 1
                 relation_count += len(result.relations)
     _record_usage(job.get("id"), counters.usage)
-    _record_drop_reasons(source_id, counters.drops, resuming=bool(done))
+    _record_drop_reasons(
+        source_id, counters.drops, resuming=bool(done), generation=generation
+    )
     logger.info(
         "relations source=%s chunks=%d pending=%d written=%d relations=%d drops=%s usage=%s",
         source_id,

@@ -103,14 +103,18 @@ def lock_source_generation(
         is None
     ):
         return False
+    # A failed reread can leave the previous chunks in place. The empty-source
+    # completion is the exception so it can still send its failure reply.
     return conn.execute(
         "SELECT (SELECT c.id::text FROM cmap.chunk c WHERE c.source_id = s.id "
         "ORDER BY c.ordinal LIMIT 1) IS NOT DISTINCT FROM %s "
+        "AND (s.read_state <> 'failed' "
+        "OR (%s::text IS NULL AND s.read_error IS NOT DISTINCT FROM %s)) "
         "AND NOT (s.read_state IN ('queued', 'reading') AND EXISTS ("
         " SELECT 1 FROM cmap.job j WHERE j.kind = 'read_source' "
         " AND j.payload->>'source_id' = s.id::text AND j.state IN ('queued', 'running')"
         ")) FROM cmap.source s WHERE s.id = %s",
-        (first_chunk_id, source_id),
+        (first_chunk_id, first_chunk_id, NO_CONTENT_ERROR, source_id),
     ).fetchone()[0]
 
 
