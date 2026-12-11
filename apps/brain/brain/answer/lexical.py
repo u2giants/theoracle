@@ -14,7 +14,7 @@ import re
 from typing import Any
 
 RRF_K = 60
-LEXICAL_TOP_N = 10
+LEXICAL_TOP_N = 20
 MAX_TERMS = 24
 MAX_CODES = 8
 MAX_CJK_GRAMS = 16

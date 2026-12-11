@@ -323,3 +323,89 @@ def test_parallel_map_respects_frontier_cap_before_calling(
     with pytest.raises(AnswerCapReached):
         answer_mod._map_points("Q?", _reports(35), get_settings(), {})
     assert calls == []
+
+
+def test_abstained_flag_prepends_gap_and_contact_even_with_background(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        answer_mod, "_run_checks", lambda *_: ({0: "supported"}, 0)
+    )
+    result = answer_mod._verify_support(
+        {
+            "answer_md": "The workflow covers sheet creation steps. [1]",
+            "citations": [{"quote": "The workflow covers sheet creation steps in DesignFlow."}],
+            "unknowns": ["No end-to-end duration recorded"],
+            "_abstained": True,
+            "_abstention": "The documents do not state the end-to-end duration; ask IT & Systems.",
+        },
+        get_settings(),
+        {},
+    )
+    assert result["answer_md"].startswith(
+        "The documents do not state the end-to-end duration; ask IT & Systems."
+    )
+    assert "[1]" in result["answer_md"]
+    assert len(result["citations"]) == 1
+    assert "_abstained" not in result
+
+
+def test_global_answer_includes_and_verifies_map_wide_passages(
+    answer_env: None,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    db: Any,
+) -> None:
+    fake_embeds(monkeypatch, {})
+    source_id = _seed_text(
+        db,
+        "Product cost and wholesale price are agreed before the purchase order is cut.",
+        "business-process",
+    )
+    chunk_id = str(
+        db.execute(
+            "SELECT id::text FROM cmap.chunk WHERE source_id = %s",
+            (source_id,),
+        ).fetchone()[0]
+    )
+    fake = fake_answer(monkeypatch)
+    fake.override = {
+        "answer_md": "Product cost and wholesale price are agreed before the purchase order [1].",
+        "citations": [
+            {
+                "chunk_id": chunk_id,
+                "quote": "Product cost and wholesale price are agreed before the purchase order is cut.",
+            }
+        ],
+        "unknowns": [],
+    }
+    result = answer_question("How do product cost and wholesale price move?", "global", [])
+    assert result["mode_used"] == "global"
+    assert "PASSAGES (verbatim source text" in fake.prompts[-1]
+    assert len(result["citations"]) == 1
+    assert result["citations"][0]["chunk_id"] == chunk_id
+    assert result["supported_share"] == pytest.approx(1.0)
+
+
+def test_company_wide_only_routing_searches_all_functions(
+    answer_env: None,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    db: Any,
+) -> None:
+    fake_embeds(monkeypatch, {})
+    ids = _seed_functions(db)
+    db.execute(
+        "INSERT INTO cmap.function (key, name, active) VALUES ('executive-company-wide', 'Executive/Company-wide', true)"
+    )
+    db.commit()
+    _seed_function_chunk(
+        db,
+        ids["licensing"],
+        "Packaging SOP files are saved under the shared server packaging folder.",
+        "pkg-sop",
+    )
+    fake = fake_answer(monkeypatch)
+    fake.route_functions = [{"key": "executive-company-wide", "weight": 0.9}]
+    result = answer_question("How do packaging files get saved?", "local", [])
+    assert [f["key"] for f in result["functions_consulted"]] == ["executive-company-wide"]
+    assert "shared server packaging folder" in fake.prompts[-1]
+

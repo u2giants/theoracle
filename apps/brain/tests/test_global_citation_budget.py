@@ -42,6 +42,7 @@ def test_global_citations_follow_trimmed_findings_points_and_disagreements(monke
     monkeypatch.setattr(answer, "get_pool", lambda: pool)
     monkeypatch.setattr(answer, "_load_reports", lambda *_: [company, function])
     monkeypatch.setattr(answer, "_map_points", lambda *_: points)
+    monkeypatch.setattr(answer, "_global_passages", lambda *_: ([], [], []))
     monkeypatch.setattr(answer, "_tokens", lambda text: len(text.split()))
     def draft(prompt, *_args):
         dispute = next(

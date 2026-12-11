@@ -121,7 +121,7 @@ NEAREST_ENTITY_POOL = 200
 GRAPH_NODE_CAP = 60
 GRAPH_EDGE_CAP = 150
 CHUNKS_RESTRICTED = 20
-CHUNKS_UNRESTRICTED = 10
+CHUNKS_UNRESTRICTED = 25
 COMPRESS_MIN_TOKENS = 6000
 MAP_BATCH = 10
 HISTORY_TURNS = 6
@@ -154,7 +154,7 @@ _ALIAS_EDGE = r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])"
 MIN_CITATION_UNITS = 6
 GLOBAL_CITATIONS_PER_SENTENCE = 3
 SUPPORT_ATTEMPTS = 3
-SUPPORT_MAX_TOKENS = 400
+SUPPORT_MAX_TOKENS = 800
 SUPPORT_PARALLEL = 8
 SUPPORT_PARALLEL_MAX = 24
 SUPPORT_BUDGET_S = 12.0
@@ -621,6 +621,7 @@ def _verify_support(
                     adopted[index] = rewritten
     pieces: list[str] = []
     unknowns = list(result.get("unknowns") or [])
+    abstained = bool(result.pop("_abstained", False))
     abstention = result.pop("_abstention", None)
     for index, (sentence, separator) in enumerate(slices):
         if index in adopted:
@@ -644,6 +645,12 @@ def _verify_support(
         verified_md = abstention or (
             "I couldn't verify an answer. Ask your manager who can confirm it."
         )
+    elif (
+        abstained
+        and abstention
+        and abstention.casefold()[:40] not in verified_md.casefold()
+    ):
+        verified_md = f"{abstention}\n\n{verified_md}"
     result["answer_md"] = verified_md
     result["unknowns"] = list(dict.fromkeys(unknowns))
     usage["support_calls"] = (
@@ -691,7 +698,9 @@ def _route_functions(
         threshold = getattr(
             settings, "brain_decision_function_threshold", FUNCTION_WEIGHT_FLOOR
         )
-        raw_weights = scores_to_weights(scores, known, threshold=threshold)
+        raw_weights = scores_to_weights(
+            scores, known, threshold=threshold, max_functions=5
+        )
         count = len(raw_weights)
         weights = {
             key: round(min(1.0, val * count), 4) for key, val in raw_weights.items()
@@ -711,7 +720,7 @@ def _route_functions(
         for key, weight in weights.items()
     ]
     routed.sort(key=lambda item: (-item["weight"], item["key"]))
-    return routed[:3]
+    return routed[:5]
 
 
 # ---------------------------------------------------------------- citations
@@ -957,15 +966,26 @@ def _finalize_global(
     answer_md: str,
     raw_citations: list[dict[str, Any]],
     evidence: list[dict[str, Any]],
+    chunks: list[dict[str, Any]] | None = None,
+    prompt_text: str | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Keep only citations to sources the prompt showed; quote the evidence.
 
     H1: a company-wide citation may name only a source present in the prompt
     (the ``source_ids`` of the rendered findings or mapped points) and its
     quote is that prompt's supporting evidence text — never the nearest
-    chunk of the source, which was never shown to the model.
+    chunk of the source, which was never shown to the model. When verbatim
+    ``chunks`` from ``_global_passages`` are shown in ``PASSAGES``/``QUOTES``,
+    ``chunk_id`` citations are verified against them just like local mode.
     """
-    return _finalize_citations(answer_md, raw_citations, [], evidence, bind_findings=True)
+    return _finalize_citations(
+        answer_md,
+        raw_citations,
+        chunks or [],
+        evidence,
+        prompt_text=prompt_text,
+        bind_findings=True,
+    )
 
 
 # -------------------------------------------------------------------- local
@@ -1397,7 +1417,7 @@ EXPAND_TOP_HITS = 5
 EVIDENCE_RESERVE_SHARE = 0.50
 QUOTE_RESERVE_SHARE = 0.20
 OPERATIONAL_PASSAGE_TOKEN_SHARE = 0.30
-MAX_CHUNKS_PER_SOURCE_PRIMARY = 3
+MAX_CHUNKS_PER_SOURCE_PRIMARY = 4
 NEIGHBOR_SHARE_OF_RESERVE = 0.25
 # #768 answer quality: a curated uploaded document whose title shares a word
 # with the question (the packaging SOP, the meeting transcript, the
@@ -1405,8 +1425,8 @@ NEIGHBOR_SHARE_OF_RESERVE = 0.25
 # below the vector and lexical cut-offs. Live 2026-12-09: 19 of 40 expected
 # sources were never retrieved; e.g. a named mockup SOP scored 0.54 cosine
 # against a 0.67 cut-off set by email threads.
-NAMED_DOC_SOURCES = 5
-NAMED_DOC_CHUNKS_PER_SOURCE = 2
+NAMED_DOC_SOURCES = 10
+NAMED_DOC_CHUNKS_PER_SOURCE = 3
 _TITLE_TSV = "to_tsvector('english', regexp_replace(s.title, '[_.-]+', ' ', 'g'))"
 
 
@@ -2840,6 +2860,7 @@ def _local_answer(
             ],
         },
         "answer_md": final_md,
+        "_abstained": bool(raw.get("abstained")),
         "_abstention": str(raw.get("abstention") or "").strip(),
         "citations": citations,
         "mode_used": mode_used,
@@ -3237,6 +3258,35 @@ def _consulted_functions(reports: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _global_passages(
+    question: str,
+    include_history: bool,
+    settings: Settings,
+    usage: dict[str, int],
+) -> tuple[list[dict[str, Any]], list[dict[str, str]], list[str]]:
+    """Retrieve map-wide verbatim chunks and quotes to ground global answers."""
+    vector = embed_texts([question], settings, usage)[0]
+    strategies: list[str] = []
+    chunks = _select_chunks(
+        vector,
+        [],
+        include_history,
+        None,
+        question,
+        strategies,
+    )
+    ceiling = settings.brain_answer_context_tokens
+    with get_pool().connection() as conn:
+        neighbours = _expand_parent_threads(
+            chunks, conn, int(ceiling * EVIDENCE_RESERVE_SHARE), include_history
+        )
+    if neighbours:
+        strategies.append("parent_thread_expansion")
+        chunks = chunks + neighbours
+    quotes = _quotes_for(chunks, include_history)
+    return chunks, quotes, strategies
+
+
 def _global_answer(
     question: str,
     history: list[dict[str, str]],
@@ -3249,7 +3299,8 @@ def _global_answer(
     step keeps the points the question needs) — never only above a one-call
     token budget. The company report is included unconditionally (budget
     permitting). D2: superseded findings reach an answer only for questions
-    explicitly about the past.
+    explicitly about the past. Grounded map-wide passages supplement findings
+    so cross-company detail questions still cite verbatim source text.
     """
     include_history = is_history_question(question)
     reports = _load_reports(include_history)
@@ -3289,7 +3340,13 @@ def _global_answer(
         f"- {item['text']} (sources: {', '.join(item['source_ids'])})"
         for item in conflicts
     ]
+    chunks, quotes, chunk_strategies = _global_passages(
+        question, include_history, settings, usage
+    )
+    quote_items = [_serialize_quote(quote) for quote in quotes]
+    texts = [_passage_text(chunk) for chunk in chunks]
     ceiling = settings.brain_answer_context_tokens
+    has_chunks = bool(quote_items or texts)
     rendered, context_tokens, kept = _assemble_context(
         [
             (
@@ -3309,8 +3366,16 @@ def _global_answer(
                     ("SOURCES DISAGREE:\n" + "\n".join(items)) if items else ""
                 ),
             ),
+            ("quotes", quote_items, lambda items: "[" + ",".join(items) + "]"),
+            ("passages", texts, "\n\n".join),
         ],
         ceiling,
+        group_cap=(
+            ({"company", "points", "disagreements"}, int(ceiling * 0.60))
+            if has_chunks
+            else None
+        ),
+        tier_caps={"quotes": int(ceiling * 0.15)} if texts else None,
     )
     company_kept = set(kept[0])
     points_kept = set(kept[1])
@@ -3324,7 +3389,23 @@ def _global_answer(
         if index in points_kept and item is not None
     ]
     evidence.extend(conflicts[index] for index in kept[2])
-    context = "\n\n".join(text for text in rendered.values() if text)
+    passages_text = rendered["passages"]
+    if passages_text and _tokens(passages_text) > COMPRESS_MIN_TOKENS:
+        passages_text = _compress_passages(
+            rendered["passages"].split("\n\n"), question, settings, usage
+        )
+    kept_chunk_ids = {chunks[index]["id"] for index in kept[4]} | {
+        quotes[index]["chunk_id"] for index in kept[3]
+    }
+    surviving_chunks = [chunk for chunk in chunks if chunk["id"] in kept_chunk_ids]
+    prompt_evidence = "\n".join(
+        [passages_text or ""] + [str(quotes[index]["quote"]) for index in kept[3]]
+    )
+    context = "\n\n".join(
+        text
+        for key in ("company", "points", "disagreements")
+        if (text := rendered[key])
+    )
     template = GLOBAL_PROMPT_PATH.read_text(encoding="utf-8")
     prompt = (
         (lens_block(_LENS.get()) + template)
@@ -3332,6 +3413,8 @@ def _global_answer(
         .replace("{{history}}", _render_history(history))
         .replace("{{question}}", question)
         .replace("{{reports}}", context)
+        .replace("{{passages}}", passages_text or "(none)")
+        .replace("{{quotes}}", rendered["quotes"] or "[]")
     )
     stage_token = _ANSWER_STAGE.set("answer_global")
     try:
@@ -3343,7 +3426,13 @@ def _global_answer(
         item for item in (raw.get("citations") or []) if isinstance(item, dict)
     ]
     unknowns = [str(item) for item in (raw.get("unknowns") or []) if str(item).strip()]
-    final_md, citations = _finalize_global(answer_md, raw_citations, evidence)
+    final_md, citations = _finalize_global(
+        answer_md,
+        raw_citations,
+        evidence,
+        chunks=surviving_chunks,
+        prompt_text=prompt_evidence,
+    )
     report_items = [
         {
             "id": str(report["id"]),
@@ -3365,11 +3454,12 @@ def _global_answer(
         }
         for index, point in enumerate(points)
     ]
+    chunk_trace = [_trace_item(chunk) for chunk in chunks]
     return {
         "_trace": {
-            "strategies_fired": ["global_map_reduce"],
+            "strategies_fired": ["global_map_reduce"] + chunk_strategies,
             "source_ids": _trace_source_ids(
-                [],
+                chunks,
                 [
                     finding
                     for report in function_reports
@@ -3379,9 +3469,10 @@ def _global_answer(
                 + points
                 + conflicts,
             ),
-            "candidates_retrieved": report_items + point_trace,
+            "candidates_retrieved": report_items + point_trace + chunk_trace,
             "items_kept_in_budget": kept_reports
-            + [item for index, item in enumerate(point_trace) if index in points_kept],
+            + [item for index, item in enumerate(point_trace) if index in points_kept]
+            + [item for item in chunk_trace if item["id"] in kept_chunk_ids],
             "items_dropped_by_budget": [
                 item
                 for index, item in enumerate(report_items)
@@ -3391,9 +3482,11 @@ def _global_answer(
                 item
                 for index, item in enumerate(point_trace)
                 if index not in points_kept
-            ],
+            ]
+            + [item for item in chunk_trace if item["id"] not in kept_chunk_ids],
         },
         "answer_md": final_md,
+        "_abstained": bool(raw.get("abstained")),
         "_abstention": str(raw.get("abstention") or "").strip(),
         "citations": citations,
         "mode_used": "global",
@@ -3652,19 +3745,21 @@ def _answer_core(
             vocabulary = load_functions(conn)
         routed, lens_trace = apply_prior(lens, routed, vocabulary, ROUTE_MIN_WEIGHT)
     routed_ids = [item["id"] for item in routed]
+    only_company_wide = [item["key"] for item in routed] == ["executive-company-wide"]
+    scoped_ids = None if (low_confidence or only_company_wide) else (routed_ids or None)
     if mode == "auto" and not routed:
         return _verify_support(
             _global_answer(text, turns, cfg, counters), cfg, counters
         )
     if mode == "auto" and low_confidence:
-        # Low routing confidence: the routed functions' scope plus the company
-        # report in ONE prompt — never two answers concatenated (C4 step 5).
+        # Low routing confidence: map-wide retrieval plus the company report in
+        # ONE prompt — never two answers concatenated (C4 step 5).
         result = _local_answer(
             text,
             turns,
             cfg,
             counters,
-            function_ids=routed_ids,
+            function_ids=scoped_ids,
             functions_consulted=routed,
             mode_used="hybrid",
             with_company_report=True,
@@ -3675,7 +3770,7 @@ def _answer_core(
         turns,
         cfg,
         counters,
-        function_ids=routed_ids or None,
+        function_ids=scoped_ids,
         functions_consulted=routed,
         mode_used="local",
     )
