@@ -44,7 +44,7 @@ from brain.eval.gate import run_gate
 from brain.eval.metrics import run_mean
 from brain.llm import post_chat_with_rescue
 from brain.relation_quality import relation_mix
-from brain.seats import seat_report, stage_model
+from brain.seats import CODEX_PREFIX, grade_api_model, seat_report, stage_model
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +84,6 @@ class EvalError(RuntimeError):
 # ------------------------------------------------------------------ model IO
 
 
-CODEX_PREFIX = "codex-cli/"
 CODEX_TIMEOUT_SECONDS = 300
 
 
@@ -99,6 +98,13 @@ def _post_codex(messages: list[dict[str, Any]], model: str) -> dict[str, Any]:
                 [
                     shutil.which("codex") or "codex",
                     "exec", "--ephemeral", "--skip-git-repo-check",
+                    "--ignore-user-config",
+                    "--disable", "shell_tool", "--disable", "view_image",
+                    "--disable", "apps", "--disable", "plugins",
+                    "--disable", "browser_use", "--disable", "in_app_browser",
+                    "--disable", "image_generation",
+                    "--disable", "multi_agent", "--disable", "multi_agent_v2",
+                    "-c", 'web_search="disabled"',
                     "-s", "read-only", "-m", model, "-o", str(out), "-",
                 ],
                 input=prompt, cwd=work, capture_output=True, text=True,
@@ -128,7 +134,7 @@ def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
             return _post_codex(messages, bare)
         except EvalError as exc:
             logger.warning("codex grader unavailable, using OpenAI API: %s", exc)
-            model = f"openai/{bare}"
+            model = grade_api_model(model)
     return post_chat_with_rescue(
         {
             "model": model,

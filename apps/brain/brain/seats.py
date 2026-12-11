@@ -328,6 +328,16 @@ def stage_model(settings: Settings, stage: str) -> str | None:
     return model
 
 
+CODEX_PREFIX = "codex-cli/"
+
+
+def grade_api_model(model: str | None) -> str | None:
+    """Resolve the API equivalent of a subscription-only grade seat."""
+    if model and model.startswith(CODEX_PREFIX):
+        return "openai/" + model.removeprefix(CODEX_PREFIX)
+    return model
+
+
 def message_relations_chosen(settings: Settings) -> bool:
     """Whether a dedicated message-relations seat or env model is configured (#607)."""
     return (
