@@ -313,6 +313,13 @@ def provider_chain(
     """
     first = resolve_provider(model, settings)
     chain = [first]
+    if (
+        first[0] == ANTHROPIC_BASE_URL
+        and is_background()
+        and getattr(settings, "brain_anthropic_batch_enabled", True)
+    ):
+        # Owner ruling 2026-12-11: Haiku batch work stays on Anthropic direct, never Straitly.
+        return chain
     from brain.seats import shared_model_fallbacks, shared_model_routes  # noqa: PLC0415
 
     if model and _route_value(shared_model_routes(settings), model):

@@ -133,3 +133,12 @@ def test_portal_fallback_endpoint_drives_chain(
     fallbacks["claude-haiku-5-5"] = "straitly-direct"
     assert llm.provider_chain("anthropic/claude-haiku-5.5", _settings()) == [
         (ANTHROPIC_BASE_URL, "anthropic-test"), (STRAITLY_BASE_URL, "straitly-test")]
+
+
+def test_background_anthropic_never_falls_back_to_straitly(
+    routes: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Owner ruling 2026-12-11: Haiku batch stays on Anthropic direct."""
+    monkeypatch.setattr(llm, "is_background", lambda: True)
+    assert llm.provider_chain("anthropic/claude-haiku-5.5", _settings()) == [
+        (ANTHROPIC_BASE_URL, "anthropic-test")]
