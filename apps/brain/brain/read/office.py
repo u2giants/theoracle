@@ -35,7 +35,11 @@ from brain.read.chunk import (
     pack_units,
     window_chunks,
 )
-from brain.read.detect import KIND_TSV, MAX_OFFICE_UNCOMPRESSED_BYTES
+from brain.read.detect import (
+    KIND_TSV,
+    MAX_OFFICE_UNCOMPRESSED_BYTES,
+    is_xlsx_media_part,
+)
 from brain.read.vision import VisionError, build_visual_text, visual_read
 
 logger = logging.getLogger(__name__)
@@ -132,7 +136,7 @@ class _Package:
             lowered = name.lower()
             # The XLSX reader never reads drawing media. Exclude those parts
             # from the byte budget and from the namespace that can be opened.
-            if omit_xlsx_media and lowered.startswith("xl/media/"):
+            if omit_xlsx_media and is_xlsx_media_part(name):
                 media.add(name)
             else:
                 total += info.file_size

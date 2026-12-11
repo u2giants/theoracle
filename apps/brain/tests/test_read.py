@@ -455,16 +455,20 @@ def test_xlsx_ignores_drawing_media_in_expansion_budget(monkeypatch) -> None:
     expected = read_xlsx(data)
     with zipfile.ZipFile(io.BytesIO(data)) as original:
         essential_bytes = sum(info.file_size for info in original.infolist())
+    monkeypatch.setattr(detect, "MAX_OFFICE_UNCOMPRESSED_BYTES", essential_bytes)
     monkeypatch.setattr(office, "MAX_EXPANDED_BYTES", essential_bytes)
 
     with_media = io.BytesIO(data)
     with zipfile.ZipFile(with_media, "a", compression=zipfile.ZIP_STORED) as archive:
         archive.writestr("xl/media/image1.png", b"synthetic unused media" * 200)
+    detect.verify_office_zip(with_media, detect.KIND_XLSX)
     assert read_xlsx(with_media.getvalue()) == expected
 
     # Worksheet bytes still count against the limit.
     with zipfile.ZipFile(with_media, "a", compression=zipfile.ZIP_STORED) as archive:
         archive.writestr("xl/worksheets/sheet2.xml", b"<worksheet/>")
+    with pytest.raises(detect.DetectError, match="office file expands"):
+        detect.verify_office_zip(with_media, detect.KIND_XLSX)
     with pytest.raises(office.OfficeReadError, match="package expansion limit exceeded"):
         read_xlsx(with_media.getvalue())
 
