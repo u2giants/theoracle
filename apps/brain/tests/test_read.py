@@ -6,6 +6,7 @@ proof the step-2 page walkthrough was deferred to (plan step 3 done-when).
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import re
@@ -420,6 +421,50 @@ def test_image_flowchart_renders_edges(monkeypatch) -> None:
     assert "Jessica" in text
     assert "FLOWCHART (swimlanes: Design, Licensing, Buyer)." in text
     assert chunks[0].locator == {"image": True, "visual": True}
+
+
+def test_oversized_jpeg_preserves_orientation_and_whole_image(monkeypatch) -> None:
+    calls = fake_vision(monkeypatch, "vision_flowchart.json")
+    with Image.new("RGB", (15_000, 60), "red") as image, io.BytesIO() as original:
+        image.paste("blue", (7_500, 0, 15_000, 60))
+        exif = image.getexif()
+        exif[274] = 6  # Rotate the displayed image 90 degrees clockwise.
+        image.save(original, format="JPEG", exif=exif)
+        chunks = read_image(original.getvalue())
+
+    assert len(calls) == 1
+    media, encoded = calls[0][0]["content"][1]["image_url"]["url"].split(",", 1)
+    assert media == "data:image/jpeg;base64"
+    with Image.open(io.BytesIO(base64.b64decode(encoded))) as image:
+        assert image.size == (48, 12_000)
+        assert image.getpixel((24, 100))[0] > 240
+        assert image.getpixel((24, 11_900))[2] > 240
+    assert chunks[0].locator == {"image": True, "visual": True}
+
+
+def test_jpeg_at_existing_edge_limit_is_sent_unchanged(monkeypatch) -> None:
+    calls = fake_vision(monkeypatch, "vision_flowchart.json")
+    with Image.new("RGB", (12_000, 60)) as image, io.BytesIO() as original:
+        image.save(original, format="JPEG")
+        data = original.getvalue()
+    read_image(data)
+    assert calls[0][0]["content"][1]["image_url"]["url"] == (
+        "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
+    )
+
+
+def test_oversized_jpeg_still_rejects_excess_pixels(monkeypatch) -> None:
+    calls = fake_vision(monkeypatch, "vision_flowchart.json")
+    monkeypatch.setattr(detect, "MAX_IMAGE_PIXELS", 600_000)
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 600_000)
+    with Image.new("RGB", (15_000, 60)) as image, io.BytesIO() as original:
+        image.save(original, format="JPEG")
+        with (
+            pytest.warns(Image.DecompressionBombWarning),
+            pytest.raises(detect.DetectError, match="image pixels 900000 exceed 600000 cap"),
+        ):
+            read_image(original.getvalue())
+    assert calls == []
 
 
 def test_docx_paragraphs_chunked() -> None:
