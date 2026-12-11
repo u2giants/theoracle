@@ -1,7 +1,8 @@
 """POP Admin Model Endpoints override provider routing (popcre/shared-db#7623)."""
+import httpx
 import pytest
 
-from brain import seats
+from brain import llm, seats
 from brain.config import Settings
 from brain.llm import (
     ANTHROPIC_BASE_URL,
@@ -51,8 +52,52 @@ def test_no_portal_route_keeps_prefix_routing(routes: dict[str, str]) -> None:
     assert is_openai_batch_model("openai/gpt-6-luna")
 
 
-def test_portal_route_can_send_a_model_elsewhere(routes: dict[str, str]) -> None:
+def test_portal_route_can_send_a_model_elsewhere(
+    routes: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     routes["claude-haiku-5-5"] = "anthropic-direct"
-    assert resolve_provider("openrouter/claude-haiku-5-5", _settings())[0] == ANTHROPIC_BASE_URL
+
+    def post(url: str, *, headers: dict, json: dict, timeout: float) -> httpx.Response:
+        assert url == f"{ANTHROPIC_BASE_URL}/chat/completions"
+        assert headers["Authorization"] == "Bearer anthropic-test"
+        assert json["model"] == "claude-haiku-5-5"
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    monkeypatch.setattr(llm, "log_openrouter_call", lambda **_: None)
+    llm.post_chat_with_rescue(
+        {"model": "openrouter/claude-haiku-5-5", "messages": []},
+        settings=_settings(),
+        timeout=1.0,
+        error_cls=RuntimeError,
+        label="portal route test",
+    )
     routes["gpt-6"] = "openai-direct"
     assert is_openai_batch_model("openai/gpt-6")
+
+
+@pytest.mark.parametrize("prefix", ["meta-direct/", "meta-model-api/"])
+def test_portal_route_overrides_meta_prefix(routes: dict[str, str], prefix: str) -> None:
+    routes["muse-ember-1.1"] = "straitly-direct"
+    model = f"{prefix}muse-ember-1.1"
+    assert resolve_provider(model, _settings()) == (STRAITLY_BASE_URL, "straitly-test")
+    assert strip_provider_prefix(model, STRAITLY_BASE_URL) == "muse-ember-1.1"
+
+
+@pytest.mark.parametrize(
+    ("publisher", "model_id"),
+    [("deepseek", "deepseek-v4.1-flash"), ("qwen", "qwen3.8-flash"), ("meta-llama", "muse-spark-1.3")],
+)
+def test_portal_route_matches_publisher_namespaces(
+    routes: dict[str, str], publisher: str, model_id: str
+) -> None:
+    routes[model_id] = "openrouter"
+    model = f"{publisher}/{model_id}"
+    assert resolve_provider(model, _settings())[0] == llm.OPENROUTER_BASE_URL
+    assert strip_provider_prefix(model, llm.OPENROUTER_BASE_URL) == model
+
+
+def test_portal_google_direct_route_raises(routes: dict[str, str]) -> None:
+    routes["gemini-3.8-flash"] = "google-direct"
+    with pytest.raises(ValueError, match="Unsupported POP Admin endpoint 'google-direct'"):
+        resolve_provider("google/gemini-3.8-flash", _settings())
