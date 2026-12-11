@@ -19,7 +19,8 @@ Provider routing (issue #426):
   ``SUBQ_API_KEY``. SubQ allows 10 concurrent Savant requests per organization
   and sends no ``Retry-After``, so calls share an 8-slot gate and back off on 429.
 - A POP Admin "Model Endpoints" choice for the bare model id (global or
-  Oracle-specific, popcre/shared-db#7623) overrides every prefix rule below.
+  Oracle-specific, popcre/shared-db#7623) overrides the built-in routes.
+  GPT Luna defaults to Straitly when POP Admin has no endpoint for it.
   Straitly has no batch or flex tier, so a model routed away from OpenAI
   skips the OpenAI batch paths and runs synchronously.
 - An unset model goes to OpenRouter.
@@ -129,13 +130,18 @@ def bare_model_id(model: str) -> str:
     return _strip_model_prefixes(model.strip(), _ROUTE_PREFIXES).lower()
 
 
-def portal_endpoint(model: str | None, settings: Settings) -> str | None:
-    """The POP Admin Model Endpoints choice for this model, if any (#7623)."""
+def model_endpoint(model: str | None, settings: Settings) -> str | None:
+    """The POP Admin endpoint or Oracle's default for this model, if set."""
     if not model:
         return None
     from brain.seats import shared_model_routes  # noqa: PLC0415 - seats imports llm users
 
-    return shared_model_routes(settings).get(bare_model_id(model))
+    model_id = bare_model_id(model)
+    if endpoint := shared_model_routes(settings).get(model_id):
+        return endpoint
+    if re.fullmatch(r"gpt-[\d.]+-luna(?:-[\w.-]+)?", model_id):
+        return "straitly-direct"
+    return None
 
 _PROVIDER_NAMES: dict[str, str] = {
     OPENROUTER_BASE_URL: "openrouter",
@@ -247,7 +253,7 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
       ``google/*``, ``meta-llama/*``) route to ``STRAITLY_BASE_URL`` with
       ``straitly_api_key(settings)``.
     """
-    endpoint = portal_endpoint(model, settings)
+    endpoint = model_endpoint(model, settings)
     if endpoint == "straitly-direct":
         return STRAITLY_BASE_URL, straitly_api_key(settings)
     if endpoint == "openai-direct":
