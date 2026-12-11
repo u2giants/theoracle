@@ -7,7 +7,7 @@ read-when: reviewing how GPT-6 Luna qualified for message-intake relations (step
 
 # Message intake step 2.3 — three-pass `GPT-6 Luna` qualification and `#664` SFT manifest
 
-This document records the aggregate-only qualification evidence for step 2.3 of [`plan_pm_message_intake.md`](../../plan_pm_message_intake.md) ([issue #607](https://github.com/u2giants/theoracle/issues/607)). Every experiment ran inside `oracle-sandbox-private` (`quote-tools` and isolated ephemeral Postgres/FalkorDB containers, zero raw text or quotes exported, zero frontier models in the pipeline, production untouched).
+This document records the aggregate-only qualification evidence for step 2.3 of [`plan_pm_message_intake.md`](../../../plan_pm_message_intake.md) ([issue #607](https://github.com/u2giants/theoracle/issues/607)). Every experiment ran inside `oracle-sandbox-private` (`quote-tools` and isolated ephemeral Postgres/FalkorDB containers, zero raw text or quotes exported, zero frontier models in the pipeline, production untouched).
 
 ## 1. Cloud fine-tuning availability check (`OpenAI /v1/fine_tuning/jobs`)
 
@@ -15,7 +15,7 @@ Probing OpenAI's fine-tuning endpoint (`POST https://api.openai.com/v1/fine_tuni
 
 > *"OpenAI is winding down the fine-tuning platform and your organization is no longer able to create new fine-tuning training jobs."*
 
-Accordingly, weight-level fine-tuning is routed exclusively to prepaid Google Colab GPUs via companion plan [`plan_colab_gpu_offload.md`](../../plan_colab_gpu_offload.md) ([issue #664](https://github.com/u2giants/theoracle/issues/664)), while cloud qualification uses multi-pass structured inference on `openai/gpt-6-luna` (`medium` effort, JSON mode).
+Accordingly, weight-level fine-tuning is routed exclusively to prepaid Google Colab GPUs via companion plan [`plan_colab_gpu_offload.md`](../../../plan_colab_gpu_offload.md) ([issue #664](https://github.com/u2giants/theoracle/issues/664)), while cloud qualification uses multi-pass structured inference on `openai/gpt-6-luna` (`medium` effort, JSON mode).
 
 ## 2. Iterative multi-pass tuning on the 50 tuning threads (zero held-out access)
 
@@ -75,6 +75,6 @@ Building three full Company Maps (`resolve` → `function_assign` → `project` 
 
 ## 6. Runtime wiring landed in `apps/brain` (production kept off until pilot)
 
-- [`apps/brain/brain/sql/040_message_relations_seat.sql`](../../apps/brain/brain/sql/040_message_relations_seat.sql) — idempotently widens `cmap.model_seat`'s `model_seat_stage_check` to include `relations_messages` and all stages in `brain.seats.STAGES`.
-- [`apps/brain/brain/seats.py`](../../apps/brain/brain/seats.py), [`apps/brain/brain/config.py`](../../apps/brain/brain/config.py), [`apps/brain/brain/api/models.py`](../../apps/brain/brain/api/models.py) — adds `relations_messages` stage and `BRAIN_MESSAGE_RELATIONS_MODEL` fallback (`message_relations_chosen()`), keeping document/meeting `relations` completely unchanged when unset.
-- [`apps/brain/brain/prompts/relations_messages.md`](../../apps/brain/brain/prompts/relations_messages.md), [`relations_messages_audit.md`](../../apps/brain/brain/prompts/relations_messages_audit.md), [`relations_messages_gate.md`](../../apps/brain/brain/prompts/relations_messages_gate.md), and [`apps/brain/brain/extract/relations.py`](../../apps/brain/brain/extract/relations.py) — runs the qualified three-pass extract → audit/rewrite → precision-gatekeeper flow plus `_sanitize_message_payload` on `origin IS NOT NULL` sources whenever `message_relations_chosen(settings)` is true (`668 / 668` `pytest` tests passing).
+- [`apps/brain/brain/sql/040_message_relations_seat.sql`](../../../apps/brain/brain/sql/040_message_relations_seat.sql) — idempotently widens `cmap.model_seat`'s `model_seat_stage_check` to include `relations_messages` and all stages in `brain.seats.STAGES`.
+- [`apps/brain/brain/seats.py`](../../../apps/brain/brain/seats.py), [`apps/brain/brain/config.py`](../../../apps/brain/brain/config.py), [`apps/brain/brain/api/models.py`](../../../apps/brain/brain/api/models.py) — adds `relations_messages` stage and `BRAIN_MESSAGE_RELATIONS_MODEL` fallback (`message_relations_chosen()`), keeping document/meeting `relations` completely unchanged when unset.
+- [`apps/brain/brain/prompts/relations_messages.md`](../../../apps/brain/brain/prompts/relations_messages.md), [`relations_messages_audit.md`](../../../apps/brain/brain/prompts/relations_messages_audit.md), [`relations_messages_gate.md`](../../../apps/brain/brain/prompts/relations_messages_gate.md), and [`apps/brain/brain/extract/relations.py`](../../../apps/brain/brain/extract/relations.py) — runs the qualified three-pass extract → audit/rewrite → precision-gatekeeper flow plus `_sanitize_message_payload` on `origin IS NOT NULL` sources whenever `message_relations_chosen(settings)` is true (`668 / 668` `pytest` tests passing).

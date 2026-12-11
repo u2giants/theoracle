@@ -8,8 +8,8 @@ read-when: re-running or questioning the diagram-reading model choice
 # Stage 1 vision bake-off: what we learned (2026-11-03)
 
 This is the companion to the
-[stage 1 results](https://github.com/u2giants/theoracle/blob/main/docs/verification/company-map/bake-off/2026-11-03-stage-1-vision.md)
-([JSON](https://github.com/u2giants/theoracle/blob/main/docs/verification/company-map/bake-off/2026-11-03-stage-1-vision.json)),
+[stage 1 results](https://github.com/u2giants/theoracle/blob/main/evals/bakeoffs/company-map-2026-11/2026-11-03-stage-1-vision.md)
+([JSON](https://github.com/u2giants/theoracle/blob/main/evals/bakeoffs/company-map-2026-11/2026-11-03-stage-1-vision.json)),
 merged in u2giants/theoracle#330. The results file has the scores. This file covers
 the findings, the method, the problems we hit and the open decisions, so the
 coordinator and any later bake-off can reuse them without repeating the work.

@@ -8,9 +8,9 @@ read-when: re-running the flat-extraction comparison
 # Stage 3 flat extraction: what the 2026-11-03 session learned
 
 Session ran 11:39 AM – 5:05 PM EST on 2026-11-03 on the test services host. Owner: Albert Hazan. Raw numbers and method are in
-[2026-11-03-stage-3-flat-extraction.md](https://github.com/u2giants/theoracle/blob/main/docs/verification/company-map/bake-off/2026-11-03-stage-3-flat-extraction.md)
+[2026-11-03-stage-3-flat-extraction.md](https://github.com/u2giants/theoracle/blob/main/evals/bakeoffs/company-map-2026-11/2026-11-03-stage-3-flat-extraction.md)
 and the machine-readable
-[.json](https://github.com/u2giants/theoracle/blob/main/docs/verification/company-map/bake-off/2026-11-03-stage-3-flat-extraction.json).
+[.json](https://github.com/u2giants/theoracle/blob/main/evals/bakeoffs/company-map-2026-11/2026-11-03-stage-3-flat-extraction.json).
 This file explains what those numbers mean, what was decided, and what to watch.
 
 ## 1. Decisions and current state

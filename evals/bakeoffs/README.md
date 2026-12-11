@@ -1,0 +1,53 @@
+---
+summary: "Index of every bake-off record in this repo."
+kind: index
+status: current
+read-when: looking for any model or tool comparison result
+---
+
+# Bake-off register
+
+All model and tool bake-off results live here. Other docs link here instead of holding results.
+
+- [MODEL_BAKEOFF_SPEC.md](MODEL_BAKEOFF_SPEC.md) — July 2026 protocol for empirically choosing a model for each pass of the retired macro-first pipeline; superseded by the Company Map job brief.
+- [company-map-2026-11/2026-11-01-fixture-micro-evals.md](company-map-2026-11/2026-11-01-fixture-micro-evals.md) — Fixture micro-evaluation outputs of 2026-11-01 that feed the model bake-off results table.
+- [company-map-2026-11/2026-11-03-stage-1-vision-lessons.md](company-map-2026-11/2026-11-03-stage-1-vision-lessons.md) — Lessons from the stage 1 vision bake-off of 2026-11-03: method, traps and what to change on a re-run.
+- [company-map-2026-11/2026-11-03-stage-1-vision.md](company-map-2026-11/2026-11-03-stage-1-vision.md) — Results of the stage 1 vision transcription bake-off of 2026-11-03: candidates, scores and winner for BRAIN_VISION_MODEL.
+- [company-map-2026-11/2026-11-03-stage-2-embeddings-learnings.md](company-map-2026-11/2026-11-03-stage-2-embeddings-learnings.md) — Learnings and reproduction notes from the stage 2 embeddings bake-off of 2026-11-03.
+- [company-map-2026-11/2026-11-03-stage-2-embeddings.md](company-map-2026-11/2026-11-03-stage-2-embeddings.md) — Results of the stage 2 embeddings bake-off of 2026-11-03: candidates, availability, price and scores.
+- [company-map-2026-11/2026-11-03-stage-3-flat-extraction.md](company-map-2026-11/2026-11-03-stage-3-flat-extraction.md) — Results of the stage 3 flat-extraction fallback bake-off of 2026-11-03: candidates, pricing and scores.
+- [company-map-2026-11/2026-11-03-stage-3-learnings.md](company-map-2026-11/2026-11-03-stage-3-learnings.md) — What the stage 3 flat-extraction bake-off session of 2026-11-03 learned about method and pitfalls.
+- [company-map-2026-11/2026-11-03-stage-4-relations-lessons.md](company-map-2026-11/2026-11-03-stage-4-relations-lessons.md) — Lessons from the stage 4 relationship-extraction bake-off of 2026-11-03.
+- [company-map-2026-11/2026-11-03-stage-4-relations.md](company-map-2026-11/2026-11-03-stage-4-relations.md) — Results of the stage 4 relationship-extraction bake-off of 2026-11-03: winner Muse Spark, runner-up GLM, with recall and precision.
+- [company-map-2026-11/2026-11-03-stage-5-resolve-lessons.md](company-map-2026-11/2026-11-03-stage-5-resolve-lessons.md) — Lessons from the stage 5 entity-resolution bake-off of 2026-11-03, including how resolve works for future evaluations.
+- [company-map-2026-11/2026-11-03-stage-5-resolve.md](company-map-2026-11/2026-11-03-stage-5-resolve.md) — Results of the stage 5 entity-resolution bake-off of 2026-11-03: four candidates, winner GPT-6 Luna.
+- [company-map-2026-11/2026-11-03-stage-6-community-reports.md](company-map-2026-11/2026-11-03-stage-6-community-reports.md) — Results of the stage 6 community-reports bake-off of 2026-11-03: six candidates graded on twelve reports.
+- [company-map-2026-11/2026-11-03-stage-6-learnings.md](company-map-2026-11/2026-11-03-stage-6-learnings.md) — Learnings from the stage 6 community-reports bake-off, chiefly the 4,000-token output cap finding.
+- [company-map-2026-11/2026-11-03-stage-7-answer-lessons.md](company-map-2026-11/2026-11-03-stage-7-answer-lessons.md) — Lessons from the stage 7 question-answering bake-off of 2026-11-03 and what a re-run should do differently.
+- [company-map-2026-11/2026-11-03-stage-7-answer.md](company-map-2026-11/2026-11-03-stage-7-answer.md) — Results of the stage 7 question-answering bake-off of 2026-11-03 for BRAIN_CHAT_MODEL on twenty draft questions.
+- [company-map-2026-11/2026-11-03-stage-8-recommend-learnings.md](company-map-2026-11/2026-11-03-stage-8-recommend-learnings.md) — Method lessons, traps and costs from the stage 8 recommendations bake-off of 2026-11-03.
+- [company-map-2026-11/2026-11-03-stage-8-recommend.md](company-map-2026-11/2026-11-03-stage-8-recommend.md) — Results of the stage 8 recommendations bake-off of 2026-11-03: winner GPT-6 Luna, runner-up GLM 5.3 Flash.
+- [company-map-2026-11/2026-11-03-stage-9-grader-lessons.md](company-map-2026-11/2026-11-03-stage-9-grader-lessons.md) — Reasoning and method details from the stage 9 evaluation-grader bake-off of 2026-11-03.
+- [company-map-2026-11/2026-11-03-stage-9-grader.md](company-map-2026-11/2026-11-03-stage-9-grader.md) — Results of the stage 9 evaluation-grader bake-off of 2026-11-03 for BRAIN_EVAL_MODEL.
+- [company-map-2026-11/2026-11-04-bake-off-followups.md](company-map-2026-11/2026-11-04-bake-off-followups.md) — Follow-up measurements of 2026-11-04 for the nine-stage bake-off: larger samples and repeat runs on cloned databases.
+- [company-map-2026-11/2026-11-04-stage-1-second-diagram.md](company-map-2026-11/2026-11-04-stage-1-second-diagram.md) — Stage 1 vision check on a second dense real diagram (2026-11-04) to test whether the ranking held.
+- [company-map-2026-11/2026-11-04-stage-1-vision-round2.md](company-map-2026-11/2026-11-04-stage-1-vision-round2.md) — Round 2 of the stage 1 vision bake-off (2026-11-04): seven diagrams, ten candidate models, production prompt.
+- [company-map-model-stage-results.md](company-map-model-stage-results.md) — Company Map model bake-off results: the 2026-11-03 per-stage winners, runners-up and scores, and the 2026-12-10 document-reader comparison (Muse Ember 1.1 vs GPT-6 Luna).
+- [decision-model-consolidation-2026-12.md](decision-model-consolidation-2026-12.md) — Live 2026-12-01 benchmark results behind consolidating Decisions on OpenRouter liquid/d1.3-ultra and retiring scaledown.ai: accuracy, latency, reliability, price per candidate function.
+- [image-reading-2026-12-10/results.md](image-reading-2026-12-10/results.md) — General image-reading bake-off results, metrics, generated fixtures, and answer keys.
+- [muse-ember-1.1-2026-12.md](muse-ember-1.1-2026-12.md) — 38-function, 1,140-pair blind bake-off of Meta Muse Ember 1.1 vs Oracle incumbents (GPT-6 Luna, Haiku 5.5, GLM-5.3-Flash), judged by Opus 5.5 and Gemini 4.
+- [pm-intake-2026-11/2026-11-19-pm-intake-flat-extraction.md](pm-intake-2026-11/2026-11-19-pm-intake-flat-extraction.md) — Step 2.2 results for GLM-5.3 Flash and two ScaleDown Extract configurations on the private intake reference.
+- [pm-intake-2026-11/2026-11-20-pm-intake-relations.md](pm-intake-2026-11/2026-11-20-pm-intake-relations.md) — Step 2.3 archive replay results for four relations candidates and the GLM-to-Luna fallback in the private intake sandbox.
+- [pm-intake-2026-11/2026-11-21-pm-intake-step-2-3-qualification.md](pm-intake-2026-11/2026-11-21-pm-intake-step-2-3-qualification.md) — Step 2.3 protected blind-review calibration, live call-shape variant and fallback results, and 350-thread forecast for issue 607.
+- [pm-intake-2026-11/2026-11-21-pm-intake-tuning-and-frontier-check.md](pm-intake-2026-11/2026-11-21-pm-intake-tuning-and-frontier-check.md) — Step 2.3 addendum (#607): blind scores across 11 routes (incl. frontier diagnostics), message-prompt tuning, and flat-mention bottleneck.
+- [pm-intake-2026-11/2026-11-22-pm-intake-luna-v7-qualification.md](pm-intake-2026-11/2026-11-22-pm-intake-luna-v7-qualification.md) — Step 2.3 qualification proof (#607): three-pass GPT-6 Luna clears correctness, recall, quote, truncation, and 15-question brain/eval gates.
+- [pm-intake-2026-11/2026-11-22-pm-intake-step-2-4-and-2-5-proof.md](pm-intake-2026-11/2026-11-22-pm-intake-step-2-4-and-2-5-proof.md) — Steps 2.4 & 2.5 proof (#607): OpenAI native /v1/batches + prefix-cache measurement on 100 passages, and ScaleDown vs GPT-6 Luna function sorting.
+- [pm-intake-2026-11/2026-11-colab-openweight-tuning.md](pm-intake-2026-11/2026-11-colab-openweight-tuning.md) — Step 1.3 sandbox proof: zero-shot open-weight vLLM guided-JSON bake-off on 50 tuning threads across Qwen2.5-32B, Qwen3-32B, and Qwen2.5-14B (#664).
+- [pm-intake-2026-11/2026-11-colab-relations-qualification.md](pm-intake-2026-11/2026-11-colab-relations-qualification.md) — Phase 2 proof: holdout-isolated QLoRA adapter training on tuning_50 and blind held-out evaluation on 30 frozen Step 2.1 gold threads across A100 and L4 (#664).
+- [pm-intake-cloud-candidate-results-2026-11.md](pm-intake-cloud-candidate-results-2026-11.md) — November 2026 cloud-candidate results for message intake relations and function assignment: zero-shot L8 candidates vs the correctness gate, and ScaleDown classify vs gpt-6-luna cost and accuracy.
+- [subq-2026-12.md](subq-2026-12.md) — December 2026 bake-off of SubQ Savant 1.4 / Snap 1.2 against Oracle's current batch-stage models on real production inputs; verdict and rerun recipe.
+- [subq-feedback-for-subq.md](subq-feedback-for-subq.md) — Feedback written for SubQ (the vendor) on Savant 1.4 and Snap 1.2: how Oracle uses Savant, the concurrency we need, strengths, weaknesses, comparison with GPT-6 Luna and Claude Haiku, and what we want from their models.
+- [subq-free-week.md](subq-free-week.md) — Owner rule: use SubQ Savant as much as possible until Sunday 2026-12-13 (free week) and log detailed feedback on where it falls short; includes how to call it and the running feedback log.
+- [test-code-extraction-model-comparison-2026-06.md](test-code-extraction-model-comparison-2026-06.md) — June 2026 extraction model bake-off on the diagram test document (gpt-4o-mini, gpt-4.1-mini, Gemini 2.5 Flash variants, Gemini 3.1 Flash Lite) and the vision side-finding.
+- [workflow-diagrams-2026-12-10/results.md](workflow-diagrams-2026-12-10/results.md) — Workflow diagram model comparison, selected model, and reproducible synthetic evidence.
+- [workflow-read.md](workflow-read.md) — Record of the August 2026 workflow-read model bake-off for the responsibility reader of the retired pipeline: candidates, scores, decision.

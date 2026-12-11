@@ -42,7 +42,7 @@ def frontier_env(monkeypatch: pytest.MonkeyPatch):
 
 ALIAS_PAIRS = (
     Path(__file__).resolve().parents[3]
-    / "docs/verification/company-map/bake-off/2026-11-04-stage-2-alias-pairs.json"
+    / "evals/bakeoffs/company-map-2026-11/2026-11-04-stage-2-alias-pairs.json"
 )
 
 

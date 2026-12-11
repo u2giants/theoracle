@@ -134,7 +134,7 @@ Landed on `main` this session (all MERGED, verified via `gh pr view`):
   134 brain tests.
 - **PR #311** https://github.com/u2giants/theoracle/pull/311 (merge
   `abf708eb`) — bake-off fixture micro-eval results file
-  https://github.com/u2giants/theoracle/blob/main/docs/verification/company-map/bake-off/2026-11-01-fixture-micro-evals.md
+  https://github.com/u2giants/theoracle/blob/main/evals/bakeoffs/company-map-2026-11/2026-11-01-fixture-micro-evals.md
   and the job brief §5 results table filled with eval_run ids.
 - **PR #315** https://github.com/u2giants/theoracle/pull/315 (merge
   `f994bec9`) — first real-corpus run evidence
@@ -175,7 +175,7 @@ Live evidence recorded:
   identical seating (eval_run `269558df-9300-48e5-91f3-241505c257d4`).
 - **Bake-off fixture micro-evals (grader frozen on claude-sonnet-4.5):** full
   matrix in
-  https://github.com/u2giants/theoracle/blob/main/docs/verification/company-map/bake-off/2026-11-01-fixture-micro-evals.md
+  https://github.com/u2giants/theoracle/blob/main/evals/bakeoffs/company-map-2026-11/2026-11-01-fixture-micro-evals.md
   — heavy seat: sonnet baseline 0.5333 (530 relations), glm-5.3-flash 0.6
   (495 rels, eval_run `4f88dd04-96d5-48c4-939a-490934b5a1f9`) = finalist,
   gemini-3.1-flash-lite 0.5333 (423 rels, `b21c92a6-f507-4aaf-a65d-5c056bc68814`)
