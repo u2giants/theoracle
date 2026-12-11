@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
+from uuid import UUID
 
 from psycopg.types.json import Json
 
@@ -266,11 +267,28 @@ def claim_next_job(
                 conn.rollback()
                 return None
             job_id, kind, payload, attempts = row
+            updated_payload = None
+            if kind == "relations" and "generation" not in payload:
+                # Pending rows from earlier images have no generation yet.
+                # Bind it once so retries and continuations cannot adopt a reread.
+                try:
+                    source_id = UUID(str(payload.get("source_id") or ""))
+                except ValueError:
+                    source_id = None
+                cur.execute(
+                    "SELECT id::text FROM cmap.chunk WHERE source_id = %s "
+                    "ORDER BY ordinal LIMIT 1",
+                    (source_id,),
+                )
+                first = cur.fetchone()
+                payload["generation"] = first[0] if first else None
+                updated_payload = Json(payload)
             cur.execute(
                 "UPDATE cmap.job "
-                "SET state = 'running', attempts = attempts + 1, started_at = now() "
+                "SET state = 'running', attempts = attempts + 1, started_at = now(), "
+                "payload = COALESCE(%s::jsonb, payload) "
                 "WHERE id = %s RETURNING started_at",
-                (job_id,),
+                (updated_payload, job_id),
             )
             started_at = cur.fetchone()[0]
         conn.commit()

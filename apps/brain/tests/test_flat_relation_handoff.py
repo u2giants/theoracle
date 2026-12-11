@@ -181,3 +181,40 @@ def test_message_sibling_keeps_its_claimed_generation_across_requeue_and_next_sl
     assert db.execute(
         "SELECT DISTINCT payload->>'generation' FROM cmap.job WHERE kind = 'relations'"
     ).fetchall() == [(generation,)]
+
+
+def test_legacy_relation_claim_stays_fenced_after_a_reread(db):
+    source_id, generation = _source(db)
+    job_id = worker.insert_job(db, "relations", {"source_id": source_id})
+    conversation_id = db.execute(
+        "INSERT INTO cmap.interview_conversation (employee_id, state) "
+        "VALUES (%s, 'processing') RETURNING id",
+        (uuid4(),),
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.interview_turn (conversation_id, seq, direction, kind, source_id) "
+        "VALUES (%s, 1, 'in', 'answer', %s)",
+        (conversation_id, source_id),
+    )
+    db.commit()
+
+    claim = worker.claim_next_job(kinds=("relations",))
+    assert claim["payload"]["generation"] == generation
+    db.execute("DELETE FROM cmap.chunk WHERE source_id = %s", (source_id,))
+    replacement = db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 0, '{}'::jsonb, 'Replacement passage', 4) RETURNING id::text",
+        (source_id,),
+    ).fetchone()[0]
+    db.commit()
+    assert replacement != generation
+
+    worker.after_job_failed(claim, "failed")
+    assert db.execute("SELECT processed FROM cmap.interview_turn").fetchone() == (False,)
+    relations._queue_next_slice(job_id)
+    continuation = worker.claim_next_job(kinds=("relations",))
+    assert continuation["payload"]["generation"] == generation
+    worker.run_handler(continuation)
+    assert db.execute(
+        "SELECT read_state FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone() == ("extracting",)
