@@ -450,6 +450,34 @@ def test_xlsx_sheet_range_chunks() -> None:
     assert "PO-24213" in chunks[1].text
 
 
+def test_xlsx_ignores_drawing_media_in_expansion_budget(monkeypatch) -> None:
+    data = (FIXTURES_DIR / "open-po-exceptions.xlsx").read_bytes()
+    expected = read_xlsx(data)
+    with zipfile.ZipFile(io.BytesIO(data)) as original:
+        essential_bytes = sum(info.file_size for info in original.infolist())
+    monkeypatch.setattr(office, "MAX_EXPANDED_BYTES", essential_bytes)
+
+    with_media = io.BytesIO(data)
+    with zipfile.ZipFile(with_media, "a", compression=zipfile.ZIP_STORED) as archive:
+        archive.writestr("xl/media/image1.png", b"synthetic unused media" * 200)
+    assert read_xlsx(with_media.getvalue()) == expected
+
+    # Worksheet bytes still count against the limit.
+    with zipfile.ZipFile(with_media, "a", compression=zipfile.ZIP_STORED) as archive:
+        archive.writestr("xl/worksheets/sheet2.xml", b"<worksheet/>")
+    with pytest.raises(office.OfficeReadError, match="package expansion limit exceeded"):
+        read_xlsx(with_media.getvalue())
+
+
+def test_xlsx_ignored_media_still_enforces_bomb_check() -> None:
+    data = (FIXTURES_DIR / "open-po-exceptions.xlsx").read_bytes()
+    archive_bytes = io.BytesIO(data)
+    with zipfile.ZipFile(archive_bytes, "a", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("xl/media/image1.png", b"x" * (1024 * 1024 + 1))
+    with pytest.raises(office.OfficeReadError, match="package expansion limit exceeded"):
+        read_xlsx(archive_bytes.getvalue())
+
+
 def test_pptx_slide_chunks() -> None:
     """PPTX text is chunked per slide with slide locators."""
     data = build_pptx(
