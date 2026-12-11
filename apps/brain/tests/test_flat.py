@@ -684,3 +684,61 @@ def test_flat_yield_preserves_terminal_and_deferred_passages(db, monkeypatch):
     assert db.execute(
         "SELECT count(*) FROM cmap.extraction WHERE stage = 'flat' AND prompt_hash = 'failed'"
     ).fetchone() == (1,)
+
+
+@pytest.mark.parametrize(
+    "hash_function",
+    ("classify_prompt_hash", "extract_prompt_hash", "frontier_prompt_hash"),
+)
+def test_flat_changed_prompt_replays_checkpointed_passage(
+    db, monkeypatch, hash_function
+):
+    from brain import worker
+    from brain.extract import flat
+
+    source_id = _seed_text(db, "First passage", "checkpoint-prompt")
+    db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 1, '{}'::jsonb, 'Second passage', 4)",
+        (source_id,),
+    )
+    job_id = worker.insert_job(db, "classify_extract", {"source_id": source_id})
+    db.commit()
+    calls = []
+
+    def process(chunk_id, passage, counters, _classification):
+        calls.append(passage)
+        counters.bump("fixture_calls")
+        return flat.ChunkOutcome(
+            chunk_id,
+            records=[
+                flat.ModelRecord(
+                    "fixture",
+                    getattr(flat, hash_function)(),
+                    {"top_label": "chatter", "scores": {"chatter": 1}},
+                )
+            ],
+        )
+
+    monkeypatch.setattr(flat, "CLAIM_CHUNKS", 1)
+    monkeypatch.setattr(flat, "_process_chunk", process)
+
+    def run_claim():
+        claim = worker.claim_next_job(kinds=("classify_extract",))
+        assert claim is not None and str(claim["id"]) == job_id
+        return worker.record_result(job_id, None, worker.run_handler(claim))
+
+    assert run_claim() == "queued"
+    assert calls == ["First passage"]
+    monkeypatch.setattr(flat, hash_function, lambda: "replacement-fixture-prompt")
+    assert run_claim() == "queued"
+    assert run_claim() == "done"
+    assert calls == ["First passage", "First passage", "Second passage"]
+    assert db.execute(
+        "SELECT payload #>> '{usage,fixture_calls}', attempts FROM cmap.job WHERE id = %s",
+        (job_id,),
+    ).fetchone() == ("3", 1)
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'relations' AND payload->>'source_id' = %s",
+        (source_id,),
+    ).fetchone() == (1,)

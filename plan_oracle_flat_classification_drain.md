@@ -11,14 +11,14 @@ read-when: a large classify_extract job blocks a Brain release or Oracle passage
 
 Oracle should keep processing a large document over time while making room to install updates safely. An employee should receive the same evidence and answers after an update as if the document had run without an interruption. If a step conflicts with this goal, the goal wins — stop and flag it.
 
-Start at step 1 from current upstream. [Planning handoff](HANDOFF.d/2026-12-10T2209Z-edge-dev4-codex-flat-classification-drain.md). Track delivery and release on [#768](https://github.com/u2giants/theoracle/issues/768).
+Start at steps 3 and 4 from current upstream. [Planning handoff](HANDOFF.d/2026-12-10T2209Z-edge-dev4-codex-flat-classification-drain.md). Track delivery and release on [#768](https://github.com/u2giants/theoracle/issues/768).
 
 | Step | Status, 2026-12-10 | Verification |
 |---|---|---|
 | 1. Bound the work and document the state contract | Done | The isolated old-handler reproduction and debate evidence are recorded below. |
 | 2. Implement resumable classification | Done | Implementation on [#1288](https://github.com/u2giants/theoracle/pull/1288). The four flat checkpoint regressions in `apps/brain/tests/test_flat.py` passed. |
-| 3. Exercise the drain and measure quality/capacity | Partial | 1,553 tests and Ruff passed on the isolated stores. The drain fixture below confirmed bounded admission. Measure the provider and terminal mapping tail on the live candidate. |
-| 4. Release and prove it | Open | Exact healthy Brain image, resumed large document, and non-admin answer |
+| 3. Exercise the drain and measure quality/capacity | Partial | 1,553 tests and Ruff passed on the isolated stores. The drain fixture below confirmed bounded admission. A read-only production sample observed two stored checkpoints and one same-job advance with its attempt count unchanged. Measure the provider and terminal mapping tail on the live candidate. |
+| 4. Release and prove it | Partial | [The 7:04 PM EST release](https://github.com/u2giants/theoracle/issues/768#issuecomment-7604839756) served image `57406938`, which contains #1288. Controlled drain timing, correct downstream handoff, and repeatable non-admin answers still need proof. |
 
 ## 2. Application
 
@@ -94,7 +94,7 @@ The Windows checkout is under `D:/repos/oracle`. Use GitHub account `u2giants`. 
 - [ ] Live large-source proof verifies release safety and the original employee answer with correct counts, median, uncertainty and usable citations. Update the STATUS and check off the same #768 proof.
 - [ ] Record any remaining longest job class and its progress. A release blocked by a whole-map or provider-owned stage remains visibly blocked despite passing the flat-specific implementation check.
 
-Performance risks include repeated input rescans and starvation by a repeatedly yielded old row. Reliability risks include a duplicate handoff, stale chunk identity, untallied usage and a late stage marked done too early. Prove these before release. Roll back using the previous immutable image through the normal drain, verifying old handlers accept queued continuations or flag that state as forward-only before deployment. Preserve stored per-passage outputs. No actual throughput improvement is claimed without a measured run.
+Performance risks include repeated input rescans and starvation by a repeatedly yielded old row. Reliability risks include a duplicate handoff, stale chunk identity, untallied usage and a late stage marked done too early. Prove these before release. For rollback with queued checkpoints, use an image containing #1288 through the normal drain. In isolation, the pre-#1288 handler could resume stored passages and queue relations but overwrote accumulated usage on the parked job. Preserve stored per-passage outputs and their accounting. No actual throughput improvement is claimed without a measured run.
 
 An isolated 9,217-passage rehearsal on December 10 opened drain during the first
 wave of eight simulated slow calls. The existing calls finished, zero claims
@@ -102,6 +102,17 @@ remained running after 0.18 seconds, and the same job returned to the queue.
 This measures the worker checkpoint. Real provider delays and terminal table
 mapping still need live evidence. The separate [ClickUp answer receipt](https://github.com/u2giants/theoracle/issues/768#issuecomment-7602727632)
 shows one successful employee answer and variation on subsequent checks.
+
+A follow-up rehearsal exercised 9,217 passages against isolated PostgreSQL and
+FalkorDB. Eight admitted tasks each received one simulated 429 and then
+succeeded. All eight stored outputs survived and the running count reached zero
+in 0.373 seconds. With remaining passages preseeded, the real table mapper
+processed 9,217 rows and links in 37.998 seconds. The claim finished in
+38.693 seconds and produced one relations job despite submitting the terminal
+result twice. The prompt-change regression in
+`apps/brain/tests/test_flat.py` independently covers all three prompt hashes.
+On the running release, a read-only comparison found two checkpoints. The
+same active job moved from ordinal 88 to 97 with its attempt count unchanged.
 
 ### Debate record
 

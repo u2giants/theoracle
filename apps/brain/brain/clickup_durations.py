@@ -46,6 +46,8 @@ def clickup_duration_items(
     task_visibility, _ = source_visible_sql("task_source")
     # A complete creation boundary is not required to subtract two observed
     # timestamps. Keep it as a separate coverage measure instead.
+    # Compute the windowed duration pairs once before joining the cohort back.
+    # Inlining that CTE can run the pairing plan once for every cohort row.
     sql = f"""
         WITH recent_events AS MATERIALIZED (
             SELECT id, activity, scope_key, source_id, occurred_at, attributes
@@ -96,7 +98,7 @@ def clickup_duration_items(
                    lag(usable) OVER timeline AS previous_usable
             FROM events e JOIN cohort c USING (task_id, source_id)
             WINDOW timeline AS (PARTITION BY task_id, scope_key ORDER BY occurred_at, id)
-        ), durations AS (
+        ), durations AS MATERIALIZED (
             SELECT DISTINCT ON (task_id) task_id,
                    extract(epoch FROM (occurred_at - previous_at)) / 3600 AS hours
             FROM steps

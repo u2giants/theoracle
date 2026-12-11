@@ -126,3 +126,13 @@ def test_unrelated_question_skips_query(monkeypatch):
 
     monkeypatch.setattr("brain.clickup_durations.get_pool", unexpected)
     assert clickup_duration_items("Who approves concepts?") == ([], [])
+
+
+def test_duration_pairs_keep_the_open_filter_separate_from_visibility(duration_sources):
+    open_findings, _ = clickup_duration_items(QUESTION)
+    all_findings, _ = clickup_duration_items(QUESTION.replace("open licensing", "licensing"))
+
+    assert "2 of 3 had a usable submission-to-approval interval" in open_findings[0]
+    assert "Median observed elapsed time: 6.0 hours" in open_findings[0]
+    assert "3 of 4 had a usable submission-to-approval interval" in all_findings[0]
+    assert "Median observed elapsed time: 8.0 hours" in all_findings[0]

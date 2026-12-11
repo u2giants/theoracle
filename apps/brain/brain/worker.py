@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
+from uuid import UUID
 
 from psycopg.types.json import Json
 
@@ -57,6 +58,7 @@ from brain.read.attachment_batch import POLL_SECONDS as ATTACHMENT_BATCH_POLL_SE
 from brain.read.attachment_batch import AttachmentReadDeferred
 from brain.read.dates import handle_backfill_dates
 from brain.read.pipeline import handle_read_source
+from brain.read.state import lock_source_generation
 from brain.recommend.recommend import handle_recommend
 from brain.reembed import handle_reembed
 from brain.resolve.resolve import handle_resolve
@@ -267,11 +269,32 @@ def claim_next_job(
                 conn.rollback()
                 return None
             job_id, kind, payload, attempts = row
+            updated_payload = None
+            if (
+                kind == "relations"
+                and isinstance(payload, dict)
+                and "generation" not in payload
+            ):
+                # Pending rows from earlier images have no generation yet.
+                # Bind it once so retries and continuations cannot adopt a reread.
+                try:
+                    source_id = UUID(str(payload.get("source_id") or ""))
+                except ValueError:
+                    source_id = None
+                cur.execute(
+                    "SELECT id::text FROM cmap.chunk WHERE source_id = %s "
+                    "ORDER BY ordinal LIMIT 1",
+                    (source_id,),
+                )
+                first = cur.fetchone()
+                payload["generation"] = first[0] if first else None
+                updated_payload = Json(payload)
             cur.execute(
                 "UPDATE cmap.job "
-                "SET state = 'running', attempts = attempts + 1, started_at = now() "
+                "SET state = 'running', attempts = attempts + 1, started_at = now(), "
+                "payload = COALESCE(%s::jsonb, payload) "
                 "WHERE id = %s RETURNING started_at",
-                (job_id,),
+                (updated_payload, job_id),
             )
             started_at = cur.fetchone()[0]
         conn.commit()
@@ -373,13 +396,13 @@ def _finish_flat_claim(job_id: Any, progress: FlatProgress) -> str | None:
     """Publish a checkpoint or a terminal relations job in one transaction."""
     with get_pool().connection() as conn:
         row = conn.execute(
-            "SELECT payload FROM cmap.job WHERE id = %s AND state = 'running' "
+            "SELECT payload, lane FROM cmap.job WHERE id = %s AND state = 'running' "
             "AND started_at = %s FOR UPDATE",
             (job_id, progress.claimed_at),
         ).fetchone()
         if row is None:
             return None
-        payload = row[0]
+        payload, lane = row
         usage = payload.setdefault("usage", {})
         for key, count in progress.usage.items():
             usage[key] = usage.get(key, 0) + count
@@ -401,22 +424,25 @@ def _finish_flat_claim(job_id: Any, progress: FlatProgress) -> str | None:
         payload.pop("flat_checkpoint", None)
         if progress.relations_source_id is not None:
             source_id = progress.relations_source_id
-            live = conn.execute(
-                "SELECT 1 FROM cmap.source s WHERE s.id = %s AND s.retracted_at IS NULL "
-                "AND (SELECT c.id::text FROM cmap.chunk c WHERE c.source_id = s.id "
-                "ORDER BY c.ordinal LIMIT 1) IS NOT DISTINCT FROM %s FOR UPDATE",
-                (source_id, progress.generation),
-            ).fetchone()
+            live = lock_source_generation(conn, source_id, progress.generation)
             if (
                 live
                 and conn.execute(
-                    "SELECT 1 FROM cmap.job WHERE kind IN ('read_source', 'relations') "
-                    "AND payload->>'source_id' = %s AND state IN ('queued', 'running') LIMIT 1",
-                    (source_id,),
+                    "SELECT 1 FROM cmap.job WHERE kind = 'relations' "
+                    "AND payload->>'source_id' = %s AND state IN ('queued', 'running') "
+                    "AND (CASE WHEN payload ? 'generation' "
+                    "THEN payload->>'generation' IS NOT DISTINCT FROM %s "
+                    "ELSE state = 'queued' END) LIMIT 1",
+                    (source_id, progress.generation),
                 ).fetchone()
                 is None
             ):
-                insert_job(conn, "relations", {"source_id": source_id})
+                insert_job(
+                    conn,
+                    "relations",
+                    {"source_id": source_id, "generation": progress.generation},
+                    lane=lane,
+                )
         conn.execute(
             "UPDATE cmap.job SET payload = %s, state = 'done', "
             "finished_at = now(), error = NULL WHERE id = %s",
@@ -462,11 +488,19 @@ def after_job_failed(job: dict[str, Any], state: str | None) -> None:
     """A chain job that failed for good still gets the employee a reply."""
     if state != "failed" or job["kind"] not in CHAIN_KINDS:
         return
-    source_id = str((job.get("payload") or {}).get("source_id") or "")
+    payload = job.get("payload") or {}
+    source_id = str(payload.get("source_id") or "")
     if not source_id:
         return
     try:
-        conversation_mod.source_chain_ended(source_id, failed=True)
+        if job["kind"] == "relations" and "generation" in payload:
+            conversation_mod.source_chain_ended(
+                source_id,
+                failed=True,
+                generation=(payload["generation"],),
+            )
+        else:
+            conversation_mod.source_chain_ended(source_id, failed=True)
     except Exception as exc:
         logger.warning(
             "interview reply after failed %s not queued: %s", job["kind"], exc

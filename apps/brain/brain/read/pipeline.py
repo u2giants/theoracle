@@ -124,6 +124,10 @@ def _store_chunks(source_id: str, chunks: list[Chunk]) -> list[tuple[str, str]]:
         touched = touched_entities(conn, source_id)
         if touched:
             lock_entity_writes(conn)  # before the deletes: no deadlock with resolve
+        # Serialize a complete generation replacement with terminal writers.
+        conn.execute(
+            "SELECT id FROM cmap.source WHERE id = %s FOR NO KEY UPDATE", (source_id,)
+        )
         conn.execute("DELETE FROM cmap.chunk WHERE source_id = %s", (source_id,))
         drop_orphaned(conn, touched)
         for ordinal, chunk in enumerate(chunks):

@@ -20,6 +20,7 @@ from psycopg import errors as pg_errors
 from psycopg.types.json import Json
 
 from brain.db import INTERVIEW_LANE, get_pool, lane_for
+from brain.read.state import lock_source_generation
 
 logger = logging.getLogger(__name__)
 
@@ -334,7 +335,11 @@ def awaits_reply(source_id: str) -> bool:
 
 
 def source_chain_ended(
-    source_id: str, *, failed: bool, resolve: str | None = None
+    source_id: str,
+    *,
+    failed: bool,
+    resolve: str | None = None,
+    generation: tuple[str | None] | None = None,
 ) -> bool:
     """The answer's processing finished (or failed for good): queue the reply.
 
@@ -342,6 +347,10 @@ def source_chain_ended(
     Does nothing for sources that are not a conversation's answer.
     """
     with get_pool().connection() as conn:
+        if generation is not None and not lock_source_generation(
+            conn, source_id, generation[0]
+        ):
+            return False
         row = conn.execute(
             "SELECT c.id::text FROM cmap.interview_turn t "
             "JOIN cmap.interview_conversation c ON c.id = t.conversation_id "
@@ -359,7 +368,8 @@ def source_chain_ended(
             "meta = meta || %s::jsonb WHERE source_id = %s",
             (Json(meta), source_id),
         )
-        conn.commit()
+        if generation is None:
+            conn.commit()
         payload: dict[str, Any] = {
             "conversation_id": conversation_id,
             "source_id": source_id,

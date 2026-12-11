@@ -91,19 +91,51 @@ def failed_chunk_count(conn: Any, source_id: str) -> tuple[int, int]:
     return int(row[0]), int(row[1])
 
 
-def finish_source(source_id: str) -> str:
-    """Set the final state after relationship extraction; return it."""
+def lock_source_generation(
+    conn: Any, source_id: str, first_chunk_id: str | None
+) -> bool:
+    """Keep replacement reads from racing a generation's terminal writes."""
+    if (
+        conn.execute(
+            "SELECT 1 FROM cmap.source WHERE id = %s AND retracted_at IS NULL FOR NO KEY UPDATE",
+            (source_id,),
+        ).fetchone()
+        is None
+    ):
+        return False
+    return conn.execute(
+        "SELECT (SELECT c.id::text FROM cmap.chunk c WHERE c.source_id = s.id "
+        "ORDER BY c.ordinal LIMIT 1) IS NOT DISTINCT FROM %s "
+        "AND NOT (s.read_state IN ('queued', 'reading') AND EXISTS ("
+        " SELECT 1 FROM cmap.job j WHERE j.kind = 'read_source' "
+        " AND j.payload->>'source_id' = s.id::text AND j.state IN ('queued', 'running')"
+        ")) FROM cmap.source s WHERE s.id = %s",
+        (first_chunk_id, source_id),
+    ).fetchone()[0]
+
+
+def finish_source(
+    source_id: str, *, generation: tuple[str | None] | None = None
+) -> str | None:
+    """Finish the current source, or return None if a reread superseded it."""
     with get_pool().connection() as conn:
+        if generation is not None and not lock_source_generation(
+            conn, source_id, generation[0]
+        ):
+            return None
         failed, total = failed_chunk_count(conn, source_id)
-    if total == 0:
-        set_read_state(source_id, "failed", NO_CONTENT_ERROR)
-        return "failed"
-    if failed:
-        set_read_state(
-            source_id,
-            "partial",
-            f"{failed} of {total} passages could not be read; retry to try them again",
+        if total == 0:
+            state, error = "failed", NO_CONTENT_ERROR
+        elif failed:
+            state, error = (
+                "partial",
+                f"{failed} of {total} passages could not be read; retry to try them again",
+            )
+        else:
+            state, error = "read", None
+        conn.execute(
+            "UPDATE cmap.source SET read_state = %s, read_error = %s WHERE id = %s",
+            (state, error, source_id),
         )
-        return "partial"
-    set_read_state(source_id, "read", None)
-    return "read"
+        conn.commit()
+    return state

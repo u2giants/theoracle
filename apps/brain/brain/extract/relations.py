@@ -42,7 +42,7 @@ from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
 from brain.contradictions import after_source_relations
-from brain.db import get_pool
+from brain.db import current_lane, get_pool
 from brain.embed import embed_texts, vector_literal
 from brain.extract.flat import ENTITY_TYPES
 from brain.extract.normalize import normalize_name
@@ -65,6 +65,7 @@ from brain.read import transcript as transcript_read
 from brain.read.state import (
     clear_chunk_failure,
     finish_source,
+    lock_source_generation,
     record_chunk_failure,
     with_retries,
 )
@@ -968,7 +969,9 @@ def _load_identity_index(source_id: str) -> _IdentityIndex:
     return _IdentityIndex(seen)
 
 
-def _clear_relations(source_id: str) -> None:
+def _clear_relations(
+    source_id: str, *, generation: tuple[str | None] | None = None
+) -> bool:
     """Drop every relation of a source before a fresh extraction (plan A8).
 
     A window is extracted again only when the prompt changed (or the source is
@@ -976,6 +979,10 @@ def _clear_relations(source_id: str) -> None:
     once per source because one window's relations now live on several chunks.
     """
     with get_pool().connection() as conn:
+        if generation is not None and not lock_source_generation(
+            conn, source_id, generation[0]
+        ):
+            return False
         conn.execute(
             "DELETE FROM cmap.relation WHERE chunk_id IN "
             "(SELECT id FROM cmap.chunk WHERE source_id = %s) "
@@ -985,6 +992,7 @@ def _clear_relations(source_id: str) -> None:
             (source_id,),
         )
         conn.commit()
+    return True
 
 
 def _write_result(
@@ -1775,32 +1783,39 @@ def _sibling_claim_limit(settings: Settings) -> int:
 
 def _claim_sibling_message_jobs(
     limit: int = MAX_COALESCED_MESSAGE_JOBS,
-) -> list[tuple[Any, str]]:
+) -> list[tuple[Any, str, str | None]]:
     """Atomically claim queued message-source ``relations`` jobs to batch together."""
     if limit <= 0:
         return []
     with get_pool().connection() as conn:
         rows = conn.execute(
-            "SELECT j.id, j.payload->>'source_id' "
+            "SELECT j.id, j.payload->>'source_id', generation.id "
             "FROM cmap.job j "
             "JOIN cmap.source s ON s.id::text = j.payload->>'source_id' "
+            "LEFT JOIN LATERAL (SELECT c.id::text FROM cmap.chunk c "
+            " WHERE c.source_id = s.id ORDER BY c.ordinal LIMIT 1) generation ON true "
             "WHERE j.kind = 'relations' AND j.state = 'queued' AND j.run_after <= now() "
+            "  AND j.lane = %s "
             "  AND s.origin IS NOT NULL AND NOT COALESCE(s.colab_offload, false) "
+            "  AND (NOT (j.payload ? 'generation') OR j.payload->>'generation' "
+            "       IS NOT DISTINCT FROM generation.id) "
             "ORDER BY j.created_at "
             "FOR UPDATE OF j SKIP LOCKED "
             "LIMIT %s",
-            (limit,),
+            (current_lane.get(), limit),
         ).fetchall()
-        claimed_jobs: list[tuple[Any, str]] = []
-        for jid, sid in rows:
+        claimed_jobs: list[tuple[Any, str, str | None]] = []
+        for jid, sid, first_chunk in rows:
             if not sid:
                 continue
             conn.execute(
                 "UPDATE cmap.job SET state = 'running', attempts = attempts + 1, "
-                "started_at = now() WHERE id = %s",
-                (jid,),
+                "started_at = now(), "
+                "payload = payload || jsonb_build_object('generation', %s::text) "
+                "WHERE id = %s",
+                (first_chunk, jid),
             )
-            claimed_jobs.append((jid, str(sid)))
+            claimed_jobs.append((jid, str(sid), first_chunk))
         conn.commit()
     return claimed_jobs
 
@@ -1849,6 +1864,10 @@ def handle_relations(job: dict[str, Any]) -> None:
     source_id = str(payload.get("source_id") or "")
     if not source_id:
         raise ValueError("relations job has no source_id")
+    source_kind, chunks = _load_chunks(source_id)
+    generation = (chunks[0][0] if chunks else None,)
+    if "generation" in payload and payload["generation"] != generation[0]:
+        return
     settings = get_settings()
     defer_to_colab = (
         settings.brain_colab_lease_enabled
@@ -1864,7 +1883,6 @@ def handle_relations(job: dict[str, Any]) -> None:
     prompt_hash = (
         message_relations_prompt_hash() if message_mode else relations_prompt_hash()
     )
-    source_kind, chunks = _load_chunks(source_id)
     mentions = _load_mentions(source_id)
     done = _load_done(source_id, prompt_hash)
     counters = _Counters(settings)
@@ -1888,7 +1906,8 @@ def handle_relations(job: dict[str, Any]) -> None:
     if not done:
         # A fresh extraction (first run, or a new prompt hash): replace the
         # source's old relations rather than adding to them (repair plan A8).
-        _clear_relations(source_id)
+        if not _clear_relations(source_id, generation=generation):
+            return
     if defer_to_colab and pending:
         logger.info(
             "relations source=%s deferred %d pending chunks to /colab/lease",
@@ -1936,7 +1955,8 @@ def handle_relations(job: dict[str, Any]) -> None:
                 sibling_limit = 0
             sibling_jobs = _claim_sibling_message_jobs(sibling_limit)
             unsettled_siblings: dict[str, Any] = {
-                str(sib_jid): sib_jid for sib_jid, _sib_sid in sibling_jobs
+                str(sib_jid): sib_jid
+                for sib_jid, _sib_sid, _first_chunk in sibling_jobs
             }
             try:
                 combined_pending = list(pending)
@@ -1948,10 +1968,15 @@ def handle_relations(job: dict[str, Any]) -> None:
                     cid: primary_drops for cid, _w in pending
                 }
                 sibling_meta: list[
-                    tuple[Any, str, bool, list[str], dict[str, int]]
+                    tuple[Any, str, bool, list[str], dict[str, int], tuple[str | None]]
                 ] = []
-                for sib_jid, sib_sid in sibling_jobs:
+                for sib_jid, sib_sid, first_chunk in sibling_jobs:
                     _sk, sib_chunks = _load_chunks(sib_sid)
+                    sib_generation = (sib_chunks[0][0] if sib_chunks else None,)
+                    if sib_generation[0] != first_chunk:
+                        _finish_sibling_job(sib_jid, requeue=False)
+                        unsettled_siblings.pop(str(sib_jid), None)
+                        continue
                     sib_mentions = _load_mentions(sib_sid)
                     sib_done = _load_done(sib_sid, prompt_hash)
                     sib_pending = message_windows(sib_chunks, sib_mentions, sib_done)
@@ -1961,8 +1986,13 @@ def handle_relations(job: dict[str, Any]) -> None:
                         _finish_sibling_job(sib_jid, requeue=True)
                         unsettled_siblings.pop(str(sib_jid), None)
                         continue
-                    if not sib_done:
-                        _clear_relations(sib_sid)
+                    if not sib_done and not _clear_relations(
+                        sib_sid,
+                        generation=sib_generation,
+                    ):
+                        _finish_sibling_job(sib_jid, requeue=False)
+                        unsettled_siblings.pop(str(sib_jid), None)
+                        continue
                     sib_claimed = _load_identity_index(sib_sid)
                     sib_drops = dict.fromkeys(DROP_REASONS, 0)
                     sib_cids: list[str] = []
@@ -1972,7 +2002,14 @@ def handle_relations(job: dict[str, Any]) -> None:
                         drops_by_chunk[scid] = sib_drops
                         sib_cids.append(scid)
                     sibling_meta.append(
-                        (sib_jid, sib_sid, bool(sib_done), sib_cids, sib_drops)
+                        (
+                            sib_jid,
+                            sib_sid,
+                            bool(sib_done),
+                            sib_cids,
+                            sib_drops,
+                            sib_generation,
+                        )
                     )
 
                 (
@@ -1998,17 +2035,29 @@ def handle_relations(job: dict[str, Any]) -> None:
                 if b_cap is not None:
                     cap_error = b_cap
 
-                for sib_jid, sib_sid, sib_resuming, sib_cids, sib_drops in sibling_meta:
+                for (
+                    sib_jid,
+                    sib_sid,
+                    sib_resuming,
+                    sib_cids,
+                    sib_drops,
+                    sib_generation,
+                ) in sibling_meta:
                     if any(scid in rem_ids for scid in sib_cids):
                         _finish_sibling_job(sib_jid, requeue=True)
                         unsettled_siblings.pop(str(sib_jid), None)
                         continue
                     _record_drop_reasons(sib_sid, sib_drops, resuming=sib_resuming)
-                    sib_state = finish_source(sib_sid)
+                    sib_state = finish_source(sib_sid, generation=sib_generation)
+                    if sib_state is None:
+                        _finish_sibling_job(sib_jid, requeue=False)
+                        unsettled_siblings.pop(str(sib_jid), None)
+                        continue
                     source_chain_ended(
                         sib_sid,
                         failed=(sib_state == "failed"),
                         resolve=_resolve_interview_answer(sib_sid),
+                        generation=sib_generation,
                     )
                     if sib_state != "failed":
                         any_sibling_succeeded = True
@@ -2102,7 +2151,9 @@ def handle_relations(job: dict[str, Any]) -> None:
     if more_left:
         _queue_next_slice(job.get("id"))
         return
-    state = finish_source(source_id)
+    state = finish_source(source_id, generation=generation)
+    if state is None:
+        return
     logger.info(
         "relations source=%s finished as %s (failed chunks=%d)",
         source_id,
@@ -2115,6 +2166,7 @@ def handle_relations(job: dict[str, Any]) -> None:
         source_id,
         failed=(state == "failed"),
         resolve=_resolve_interview_answer(source_id),
+        generation=generation,
     )
     if state != "failed" or any_sibling_succeeded:
         _enqueue_resolve()
