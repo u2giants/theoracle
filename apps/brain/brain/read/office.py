@@ -866,6 +866,12 @@ def _compact_xlsx_package(data: bytes) -> bytes:
         original.zip.close()
 
 
+def prepare_oversized_xlsx(data: bytes) -> bytes:
+    """Validate and compact an oversized workbook with one preparation at a time."""
+    with _XLSX_COMPACTION_SLOT:
+        return _compact_xlsx_package(data)
+
+
 def read_xlsx(data: bytes, usage: dict[str, int] | None = None) -> list[Chunk]:
     """Read an XLSX into per-sheet Markdown-table chunks.
 
@@ -877,8 +883,7 @@ def read_xlsx(data: bytes, usage: dict[str, int] | None = None) -> list[Chunk]:
     try:
         package = _Package(data, omit_xlsx_media=True)
     except _PackageExpansionError:
-        with _XLSX_COMPACTION_SLOT:
-            package = _Package(_compact_xlsx_package(data), omit_xlsx_media=True)
+        package = _Package(prepare_oversized_xlsx(data), omit_xlsx_media=True)
     try:
         package.require_type(
             "xl/workbook.xml",
