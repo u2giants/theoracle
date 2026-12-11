@@ -16,7 +16,13 @@ For #768, the answer verifier supersedes the original H1 display rule. A
 sentence without verified support moves to the answer's unknowns after at most
 one rewrite. The answer retains citations only for sentences that remain.
 Company-wide citations pair a source with the exact finding supplied to the
-model and are limited to three per sentence.
+model and are limited to three per sentence. Since PR #1305, `_global_answer`
+also retrieves map-wide verbatim `PASSAGES`/`QUOTES` (`_global_passages`) so
+cross-company detail queries cite verbatim chunks alongside report findings,
+`_verify_support` preserves `_abstention` at the top when `abstained` is true
+even if cited background sentences also remain, and local/hybrid routing
+searches map-wide when confidence is low or only `executive-company-wide`
+matched.
 
 Oracle 2 and the old workers were removed in #398 (2026-11-04); quirks that described the deleted code were removed.
 
