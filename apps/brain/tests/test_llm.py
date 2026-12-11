@@ -113,7 +113,7 @@ def _direct_settings() -> Settings:
 
 def test_resolve_provider_routes_by_provider_with_direct_keys() -> None:
     s = _direct_settings()
-    assert llm.resolve_provider("anthropic/claude-haiku-5.5", s) == (llm.ANTHROPIC_BASE_URL, "ak")
+    assert llm.resolve_provider("anthropic/claude-opus-5.5", s) == (llm.ANTHROPIC_BASE_URL, "ak")
     assert llm.resolve_provider("claude-sonnet-5-5", s) == (llm.ANTHROPIC_BASE_URL, "ak")
     assert llm.resolve_provider("openai/gpt-5.2", s) == (llm.OPENAI_BASE_URL, "ok")
     assert llm.resolve_provider("z-ai/glm-5.3-flash", s) == (llm.GLM_BASE_URL, "gk")
@@ -139,7 +139,7 @@ def test_glm_single_provider_chain(glm_key, router_key, expected) -> None:
 
 
 def test_strip_prefix_for_direct_anthropic_and_glm() -> None:
-    assert llm.strip_provider_prefix("anthropic/claude-haiku-5.5", llm.ANTHROPIC_BASE_URL) == "claude-haiku-5-5"
+    assert llm.strip_provider_prefix("anthropic/claude-opus-5.5", llm.ANTHROPIC_BASE_URL) == "claude-opus-5-5"
     assert llm.strip_provider_prefix("claude-sonnet-5-5", llm.ANTHROPIC_BASE_URL) == "claude-sonnet-5-5"
     assert llm.strip_provider_prefix("z-ai/glm-5.3-flash", llm.GLM_BASE_URL) == "glm-5.3-flash"
     assert llm.strip_provider_prefix("z-ai/glm-5.3-flash", llm.OPENROUTER_BASE_URL) == "z-ai/glm-5.3-flash"
@@ -151,7 +151,7 @@ def test_provider_chain_only_glm_has_openrouter_fallback() -> None:
         (llm.GLM_BASE_URL, "gk"),
         (llm.OPENROUTER_BASE_URL, "k"),
     ]
-    assert llm.provider_chain("anthropic/claude-haiku-5.5", s) == [(llm.ANTHROPIC_BASE_URL, "ak")]
+    assert llm.provider_chain("anthropic/claude-opus-5.5", s) == [(llm.ANTHROPIC_BASE_URL, "ak")]
     assert llm.provider_chain("openai/gpt-5.2", s) == [(llm.OPENAI_BASE_URL, "ok")]
 
 
@@ -166,12 +166,12 @@ def test_anthropic_direct_call_sends_bare_dashed_model_and_no_reasoning(
 
     monkeypatch.setattr(llm.httpx, "post", fake_post)
     llm.post_chat_with_rescue(
-        {"model": "anthropic/claude-haiku-5.5", "messages": [], "reasoning": {"effort": "low"}},
+        {"model": "anthropic/claude-opus-5.5", "messages": [], "reasoning": {"effort": "low"}},
         settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
     )
     url, body = calls[0]
     assert url == f"{llm.ANTHROPIC_BASE_URL}/chat/completions"
-    assert body["model"] == "claude-haiku-5-5"
+    assert body["model"] == "claude-opus-5-5"
     assert "reasoning" not in body
 
 
@@ -358,7 +358,7 @@ def test_non_glm_failure_does_not_fall_back(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(llm.httpx, "post", fake_post)
     with pytest.raises(_Boom):
         llm.post_chat_with_rescue(
-            {"model": "anthropic/claude-haiku-5.5", "messages": []},
+            {"model": "anthropic/claude-opus-5.5", "messages": []},
             settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
         )
     assert urls == [f"{llm.ANTHROPIC_BASE_URL}/chat/completions"]
@@ -591,10 +591,10 @@ def test_pop_admin_direct_prefixes_route_and_strip() -> None:
     assert llm_batch.is_openai_batch_model("openai-direct/gpt-5.2") is True
     assert llm_batch.openai_model_name("openai-direct/gpt-5.2") == "gpt-5.2"
 
-    assert llm.resolve_provider("anthropic-direct/claude-haiku-5-5", s) == (llm.ANTHROPIC_BASE_URL, "ak")
+    assert llm.resolve_provider("anthropic-direct/claude-opus-5-5", s) == (llm.ANTHROPIC_BASE_URL, "ak")
     assert (
-        llm.strip_provider_prefix("anthropic-direct/claude-haiku-5-5", llm.ANTHROPIC_BASE_URL)
-        == "claude-haiku-5-5"
+        llm.strip_provider_prefix("anthropic-direct/claude-opus-5-5", llm.ANTHROPIC_BASE_URL)
+        == "claude-opus-5-5"
     )
 
 
@@ -1122,7 +1122,7 @@ def test_anthropic_sends_strict_schema(monkeypatch: pytest.MonkeyPatch) -> None:
     post = Mock(return_value=_Resp(_body("{}")))
     monkeypatch.setattr(llm.httpx, "post", post)
     llm.post_chat_with_rescue(
-        {"model": "anthropic/claude-haiku-5.5", "response_format": schema,
+        {"model": "anthropic/claude-opus-5.5", "response_format": schema,
          "messages": [{"role": "user", "content": "Return an empty object."}]},
         settings=_direct_settings(), timeout=5, error_cls=_Boom, label="test",
     )
@@ -1131,7 +1131,7 @@ def test_anthropic_sends_strict_schema(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize("content", ['Here is the result: {"entities":[]}', '```json\n{"entities":[]}\n```'])
 def test_anthropic_flat_extract_parses_wrapped_json(monkeypatch: pytest.MonkeyPatch, content: str) -> None:
-    monkeypatch.setattr(flat, "stage_model", lambda *_: "anthropic/claude-haiku-5.5")
+    monkeypatch.setattr(flat, "stage_model", lambda *_: "anthropic/claude-opus-5.5")
     post = Mock(return_value=_Resp(_body(content)))
     monkeypatch.setattr(llm.httpx, "post", post)
     assert flat._frontier_flat("test", flat._CallCounters(_direct_settings())) == {"entities": []}
@@ -1165,7 +1165,7 @@ def test_background_openai_calls_use_flex_and_live_calls_do_not(
     llm.post_chat_with_rescue(payload, **kw)
     with llm.background_pricing():
         llm.post_chat_with_rescue(payload, **kw)
-        llm.post_chat_with_rescue({"model": "anthropic/claude-haiku-5.5", "messages": []}, **kw)
+        llm.post_chat_with_rescue({"model": "anthropic/claude-opus-5.5", "messages": []}, **kw)
     assert "service_tier" not in calls[0]
     assert calls[1]["service_tier"] == "flex"
     assert "service_tier" not in calls[2]
@@ -1221,7 +1221,7 @@ def test_background_anthropic_calls_use_message_batches(
     monkeypatch.setattr(
         llm.httpx, "post", lambda url, **kw: (sync_calls.append(url), _Resp(_body("sync")))[1]
     )
-    payload = {"model": "anthropic/claude-haiku-5.5", "messages": [{"role": "user", "content": "hi"}]}
+    payload = {"model": "anthropic/claude-opus-5.5", "messages": [{"role": "user", "content": "hi"}]}
     kw = dict(settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t")
     assert llm.message_content(llm.post_chat_with_rescue(payload, **kw)) == "sync"
     with llm.background_pricing():
@@ -1241,7 +1241,7 @@ def test_anthropic_batch_failure_falls_back_to_normal_call(
     monkeypatch.setattr(llm.httpx, "post", lambda url, **kw: _Resp(_body("sync")))
     with llm.background_pricing():
         out = llm.post_chat_with_rescue(
-            {"model": "anthropic/claude-haiku-5.5", "messages": [{"role": "user", "content": "x"}]},
+            {"model": "anthropic/claude-opus-5.5", "messages": [{"role": "user", "content": "x"}]},
             settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
         )
     assert llm.message_content(out) == "sync"
