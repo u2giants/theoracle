@@ -174,10 +174,10 @@ def test_journey_answer_includes_and_cites_stage(monkeypatch, journey_source, mo
     monkeypatch.setattr(
         answer_mod, "_run_checks", lambda planned, _: ({index: "supported" for index, *_ in planned}, 0)
     )
+    monkeypatch.setattr(
+        answer_mod, "embed_texts", lambda _texts, settings, _usage: [[1.0] * settings.brain_embed_dims]
+    )
     if mode == "local":
-        monkeypatch.setattr(
-            answer_mod, "embed_texts", lambda _texts, settings, _usage: [[1.0] * settings.brain_embed_dims]
-        )
         monkeypatch.setattr(answer_mod, "_graph_context", lambda *_: ([], []))
 
     result = answer_mod.answer_question("How does an item go from idea to customer?", mode=mode)
