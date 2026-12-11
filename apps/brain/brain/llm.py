@@ -20,7 +20,8 @@ Provider routing (issue #426):
   and sends no ``Retry-After``, so calls share an 8-slot gate and back off on 429.
 - A POP Admin "Model Endpoints" choice for the bare model id (global or
   Oracle-specific, popcre/shared-db#7623) overrides the built-in routes.
-  GPT Luna and Claude Haiku default to Straitly when POP Admin has no endpoint for it.
+  OpenAI and Anthropic direct calls fall back to Straitly when they fail
+  (owner ruling 2026-12-11: use the direct monthly allotment first).
   Straitly has no batch or flex tier, so a model routed away from OpenAI
   skips the OpenAI batch paths and runs synchronously.
 - An unset model goes to OpenRouter.
@@ -139,8 +140,6 @@ def model_endpoint(model: str | None, settings: Settings) -> str | None:
     model_id = bare_model_id(model)
     if endpoint := shared_model_routes(settings).get(model_id):
         return endpoint
-    if re.fullmatch(r"gpt-[\d.]+-luna(?:-[\w.-]+)?|claude-haiku[\w.-]*", model_id):
-        return "straitly-direct"
     return None
 
 _PROVIDER_NAMES: dict[str, str] = {
@@ -307,6 +306,8 @@ def provider_chain(
     """
     first = resolve_provider(model, settings)
     chain = [first]
+    if first[0] in (OPENAI_BASE_URL, ANTHROPIC_BASE_URL) and (straitly := straitly_api_key(settings)):
+        chain.append((STRAITLY_BASE_URL, straitly))
     if (
         model
         and model.startswith(_GLM_PREFIX)
@@ -330,6 +331,8 @@ def strip_provider_prefix(model: str, base_url: str | None = None) -> str:
             return _CLAUDE_VERSION_DOT.sub("-", model)
     elif base_url == STRAITLY_BASE_URL:
         model = _strip_model_prefixes(model.strip(), (*_ENDPOINT_PREFIXES, _OPENAI_OPENROUTER_PREFIX))
+        if model.lower().startswith("anthropic/claude-"):
+            model = _CLAUDE_VERSION_DOT.sub("-", model[len("anthropic/") :])
     elif base_url == OPENROUTER_BASE_URL:
         model = _strip_model_prefixes(model.strip(), _ENDPOINT_PREFIXES)
     else:
@@ -740,6 +743,8 @@ def post_chat_with_rescue(
         except (httpx.HTTPError, error_cls) as exc:
             if is_last:
                 raise
+            if chain[index + 1][0] == STRAITLY_BASE_URL and not _is_credit_exhausted(str(exc)):
+                raise  # Straitly backs up direct accounts only when credit runs out
             logger.warning(
                 "%s: provider %s failed for model %s; falling back to %s: %s",
                 label,
@@ -749,6 +754,20 @@ def post_chat_with_rescue(
                 str(exc)[:200],
             )
     raise error_cls(f"{label}: no provider for model {model!r}")
+
+
+_CREDIT_EXHAUSTED_MARKERS = (
+    "insufficient_quota",
+    "no credits remaining",
+    "credit balance is too low",
+    "exceeded your current quota",
+)
+
+
+def _is_credit_exhausted(message: str) -> bool:
+    """True when a direct OpenAI/Anthropic error says the account is out of credit."""
+    text = message.lower()
+    return any(marker in text for marker in _CREDIT_EXHAUSTED_MARKERS)
 
 
 def _openai_error_info(response: Any) -> tuple[str, str, str]:

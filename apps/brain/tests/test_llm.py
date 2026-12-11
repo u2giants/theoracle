@@ -151,8 +151,10 @@ def test_provider_chain_only_glm_has_openrouter_fallback() -> None:
         (llm.GLM_BASE_URL, "gk"),
         (llm.OPENROUTER_BASE_URL, "k"),
     ]
-    assert llm.provider_chain("anthropic/claude-opus-5.5", s) == [(llm.ANTHROPIC_BASE_URL, "ak")]
-    assert llm.provider_chain("openai/gpt-5.2", s) == [(llm.OPENAI_BASE_URL, "ok")]
+    assert llm.provider_chain("anthropic/claude-opus-5.5", s) == [
+        (llm.ANTHROPIC_BASE_URL, "ak"), (llm.STRAITLY_BASE_URL, "sk")]
+    assert llm.provider_chain("openai/gpt-5.2", s) == [
+        (llm.OPENAI_BASE_URL, "ok"), (llm.STRAITLY_BASE_URL, "sk")]
 
 
 def test_anthropic_direct_call_sends_bare_dashed_model_and_no_reasoning(
@@ -1382,5 +1384,5 @@ def test_openai_insufficient_quota_fails_fast_without_retry(
                 error_cls=_Boom,
                 label="t",
             )
-    assert len(calls) == 1
+    assert len(calls) == 2  # direct once, then Straitly once (credit fallback)
     assert delays == []

@@ -47,17 +47,15 @@ def test_portal_straitly_route_wins(routes: dict[str, str], model: str) -> None:
     assert not is_openai_batch_model(model)
 
 
-@pytest.mark.parametrize("prefix", ["", "openai/", "openai-api/", "openai-direct/", "openrouter/openai/"])
-def test_luna_defaults_to_straitly(routes: dict[str, str], prefix: str) -> None:
-    model = f"{prefix}gpt-6-luna"
-    assert resolve_provider(model, _settings()) == (STRAITLY_BASE_URL, "straitly-test")
-    assert strip_provider_prefix(model, STRAITLY_BASE_URL) == "gpt-6-luna"
-    assert not is_openai_batch_model(model)
+@pytest.mark.parametrize("model", ["openai/gpt-6-luna", "anthropic/claude-haiku-5.5"])
+def test_direct_first_then_straitly(routes: dict[str, str], model: str) -> None:
+    chain = llm.provider_chain(model, _settings())
+    assert chain[0][0] in (OPENAI_BASE_URL, ANTHROPIC_BASE_URL)
+    assert chain[-1] == (STRAITLY_BASE_URL, "straitly-test")
+    assert len(chain) == 2
 
 
-def test_portal_choice_overrides_luna_default(routes: dict[str, str]) -> None:
-    routes["gpt-6-luna"] = "openai-direct"
-    assert resolve_provider("openai/gpt-6-luna", _settings())[0] == OPENAI_BASE_URL
+def test_luna_stays_batch_eligible_by_default(routes: dict[str, str]) -> None:
     assert is_openai_batch_model("openai/gpt-6-luna")
 
 
@@ -117,8 +115,7 @@ def test_portal_google_direct_route_raises(routes: dict[str, str]) -> None:
         resolve_provider("google/gemini-3.8-flash", _settings())
 
 
-@pytest.mark.parametrize(
-    "model", ["claude-haiku-5.5", "anthropic/claude-haiku-5.5", "anthropic-direct/claude-haiku-5-5"]
-)
-def test_haiku_defaults_to_straitly(routes: dict[str, str], model: str) -> None:
-    assert resolve_provider(model, _settings())[0] == STRAITLY_BASE_URL
+
+def test_straitly_gets_plain_claude_names() -> None:
+    assert strip_provider_prefix("anthropic/claude-haiku-5.5", STRAITLY_BASE_URL) == "claude-haiku-5-5"
+    assert strip_provider_prefix("openai/gpt-6-luna", STRAITLY_BASE_URL) == "gpt-6-luna"
