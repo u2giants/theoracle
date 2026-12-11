@@ -5,6 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import UUID
 
+import pytest
+
 from brain.answer import answer
 
 
@@ -79,3 +81,36 @@ def test_global_citations_follow_trimmed_findings_points_and_disagreements(monke
     for item in result["citations"]:
         assert item["source_id"] in prompt
         assert item["quote"] in prompt
+
+
+@pytest.mark.parametrize(
+    "question, expected_records",
+    [("What happened to PO-123?", 5), ("How does shipping work?", 1)],
+)
+def test_global_caps_operational_passages(monkeypatch, question, expected_records):
+    chunks = [
+        {
+            "id": f"chunk-{index}",
+            "source_id": f"source-{index}",
+            "title": f"Shipping evidence {index}",
+            "text": "The shipping desk recorded the dispatch.",
+            "rag_only": index < 8,
+        }
+        for index in range(10)
+    ]
+    pool = SimpleNamespace(connection=lambda: nullcontext(None))
+    monkeypatch.setattr(answer, "get_pool", lambda: pool)
+    monkeypatch.setattr(answer, "_load_reports", lambda *_: [])
+    monkeypatch.setattr(answer, "disagreement_evidence", lambda *_: [])
+    monkeypatch.setattr(answer, "_global_passages", lambda *_: (chunks, [], []))
+    monkeypatch.setattr(answer, "_tokens", lambda text: len(text.split()))
+    ask = Mock(return_value={})
+    monkeypatch.setattr(answer, "_ask", ask)
+
+    settings = SimpleNamespace(brain_answer_context_tokens=300)
+    answer._global_answer(question, [], settings, {})
+
+    prompt = ask.call_args.args[0]
+    assert prompt.count(answer.OPERATIONAL_PREFIX) == expected_records
+    assert "[chunk_id: chunk-8]" in prompt
+    assert "[chunk_id: chunk-9]" in prompt

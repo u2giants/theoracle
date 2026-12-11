@@ -337,16 +337,17 @@ def test_abstained_flag_prepends_gap_and_contact_even_with_background(
             "citations": [{"quote": "The workflow covers sheet creation steps in DesignFlow."}],
             "unknowns": ["No end-to-end duration recorded"],
             "_abstained": True,
-            "_abstention": "The documents do not state the end-to-end duration; ask IT & Systems.",
+            "_abstention": "Ask IT & Systems to confirm the undocumented end-to-end duration.",
         },
         get_settings(),
         {},
     )
     assert result["answer_md"].startswith(
-        "The documents do not state the end-to-end duration; ask IT & Systems."
+        "Ask IT & Systems to confirm the undocumented end-to-end duration."
     )
     assert "[1]" in result["answer_md"]
     assert len(result["citations"]) == 1
+    assert result["supported_share"] == 0.5
     assert "_abstained" not in result
 
 

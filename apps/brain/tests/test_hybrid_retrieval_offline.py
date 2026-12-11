@@ -22,6 +22,30 @@ def test_english_query_keeps_content_verbs() -> None:
     assert lexical.english_query("& |") is None
 
 
+def test_lens_prior_scopes_hybrid_reports_and_keeps_passage_search_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logistics = {
+        "id": "log", "key": "logistics-shipping", "name": "Logistics", "weight": 0.3,
+    }
+    licensing = {"id": "lic", "key": "licensing", "name": "Licensing"}
+    pool = SimpleNamespace(connection=lambda: nullcontext(None))
+    monkeypatch.setattr(answer, "get_pool", lambda: pool)
+    monkeypatch.setattr(answer, "_route_functions", lambda *_: [logistics])
+    monkeypatch.setattr(answer, "load_functions", lambda *_: [licensing])
+    local = Mock(return_value={"answer_md": "Answer"})
+    monkeypatch.setattr(answer, "_local_answer", local)
+
+    result = answer._answer_question_inner(
+        "Where is it stuck?", settings=SimpleNamespace(), lens="licensing"
+    )
+
+    assert result["lens_trace"]["prior_applied"] is True
+    assert local.call_args.kwargs["report_function_ids"] == ["lic", "log"]
+    assert local.call_args.kwargs["function_ids"] is None
+    assert local.call_args.kwargs["with_company_report"] is True
+
+
 def test_lexical_database_failure_preserves_other_arm(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

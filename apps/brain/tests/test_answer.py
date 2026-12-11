@@ -722,17 +722,27 @@ def test_global_word_source_id_dropped(answer_env: None, db: Any) -> None:
     assert "(uncited)" in md
 
 
+@pytest.mark.parametrize(
+    "supersede_source", [False, True], ids=["report-only", "source-too"]
+)
 def test_global_ignores_superseded_reports(
-    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any
+    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any, supersede_source: bool
 ) -> None:
     """Repair A1: a company-wide answer reads only the current map version.
 
     Two builds left contradictory company reports behind. The answer must be
-    built from, and cite, only the newer one.
+    built from, and cite, only the newer report. Passages follow source lifecycle.
     """
     fake_embeds(monkeypatch, {})
     old = _seed_text(db, "Approvals take two days.", "old")
     new = _seed_text(db, "Approvals take three weeks.", "new")
+    if supersede_source:
+        db.execute(
+            "INSERT INTO cmap.source_version "
+            "(source_id, supersedes_source_id, origin, decided_at) "
+            "VALUES (%s, %s, 'admin', now())",
+            (new, old),
+        )
     for version, title, text, source in (
         (1, "Company (old build)", "Approvals are fast, two days", old),
         (2, "Company", "Approvals are slow, three weeks", new),
@@ -769,7 +779,15 @@ def test_global_ignores_superseded_reports(
     assert "two days" not in result["answer_md"]
     assert {item["source_id"] for item in result["citations"]} == {new}
     assert all("old build" not in item["title"] for item in result["communities"])
-    assert all("two days" not in prompt for prompt in fake.prompts)
+    assert all("Approvals are fast, two days" not in prompt for prompt in fake.prompts)
+    final_prompt = next(
+        prompt for prompt in fake.prompts if "PASSAGES (verbatim" in prompt
+    )
+    reports, _, evidence = final_prompt.partition("PASSAGES (verbatim")
+    assert "Approvals are slow, three weeks" in reports
+    passages = evidence.partition("QUOTES (verbatim")[0]
+    assert "Approvals take three weeks." in passages
+    assert ("Approvals take two days." in passages) == (not supersede_source)
 
 
 # ------------------------------- H1: every sentence supported or marked
