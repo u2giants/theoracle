@@ -200,6 +200,16 @@ def retract_or_delete_source_data(
         "WHERE id = ANY(%(ids)s::uuid[])",
         p,
     )
+    # Keep only the remote cleanup receipt for an attachment being read.
+    conn.execute(
+        "UPDATE cmap.job SET payload = payload #- '{attachment_vision_batch,results}', "
+        "state = CASE WHEN state = 'failed' THEN 'queued' ELSE state END, "
+        "run_after = CASE WHEN state IN ('queued', 'failed') THEN now() ELSE run_after END, "
+        "attempts = CASE WHEN state = 'failed' THEN 0 ELSE attempts END "
+        "WHERE kind = 'read_source' AND payload ? 'attachment_vision_batch' "
+        "AND payload->>'source_id' = ANY(%(ids)s::text[])",
+        p,
+    )
     if have_projection:
         from brain.intake.clickup_projection import prune_direct_actor_evidence
 

@@ -28,6 +28,7 @@ from brain.read.archive import (
     read_zip_archive,
 )
 from brain.read.attachment_batch import (
+    CHECKPOINT,
     AttachmentBatch,
     AttachmentReadDeferred,
     use_batch,
@@ -187,6 +188,9 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
             (source_id,),
         ).fetchone()
     if row is None:
+        if payload.get(CHECKPOINT) is not None:
+            batch = AttachmentBatch(job, get_settings())
+            return None if batch.abandon() else AttachmentReadDeferred()
         raise ValueError(f"source {source_id} not found")
     kind, storage_path = row[1], row[3]
     origin, source_tier, provider_item_type, retracted_at = row[7:]
@@ -207,8 +211,9 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
         )
         conn.commit()
     batch = AttachmentBatch(job, get_settings()) if provider_item_type == "attachment" else None
-    # Finish collecting an already-authorized provider batch before reevaluating
-    # the metadata, so changed context does not strand a provider file.
+    if batch is not None and retracted_at is not None:
+        return None if batch.abandon() else AttachmentReadDeferred()
+    # Finish collecting already-authorized work before reevaluating design context.
     if batch is not None:
         try:
             if not batch.collect(parse_visual_json):
@@ -217,8 +222,6 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
             if retracted_at is None:
                 set_read_state(source_id, "failed", str(exc)[:MAX_READ_ERROR_CHARS])
             raise
-    if batch is not None and retracted_at is not None:
-        return None
     if origin == "clickup" and provider_item_type == "attachment":
         with pool.connection() as conn:
             conn.execute(
