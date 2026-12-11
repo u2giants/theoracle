@@ -48,6 +48,7 @@ import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Semaphore
 from typing import Any
@@ -1773,6 +1774,11 @@ def _rank_fused_chunks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return _diversify_by_source(process_hits) + _diversify_by_source(rag_hits)
 
 
+@dataclass
+class _ChunkRetrieval:
+    is_operational_lookup: bool = False
+
+
 def _select_chunks(
     vector: list[float],
     source_ids: list[str],
@@ -1782,6 +1788,7 @@ def _select_chunks(
     strategies: list[str] | None = None,
     *,
     nodes: list[dict[str, Any]] | None = None,
+    retrieval: _ChunkRetrieval | None = None,
 ) -> list[dict[str, Any]]:
     """Hybrid lexical + vector chunk retrieval, fused by RRF (#768 Step 5.1).
 
@@ -1886,6 +1893,8 @@ def _select_chunks(
             if not chunk.get("rag_only")
         })
         is_op_lookup = _is_operational_lookup(question, full_count)
+        if retrieval is not None:
+            retrieval.is_operational_lookup = is_op_lookup
         targeted_rule_origins = sorted(
             {
                 (
@@ -2700,6 +2709,7 @@ def _local_answer(
             if ref["source_id"]
         }
     )
+    retrieval = _ChunkRetrieval()
     chunks = _select_chunks(
         vector,
         edge_sources,
@@ -2708,6 +2718,7 @@ def _local_answer(
         question,
         strategies,
         nodes=nodes,
+        retrieval=retrieval,
     )
     ceiling = settings.brain_answer_context_tokens
     with get_pool().connection() as conn:
@@ -2757,18 +2768,21 @@ def _local_answer(
     rag_indices = {
         index for index, chunk in enumerate(chunks) if chunk.get("rag_only")
     }
+    capped_rag_indices = {
+        index for index in rag_indices if not chunks[index].get("rule_backed")
+    }
     passage_reserve = int(
         ceiling * EVIDENCE_RESERVE_SHARE * (1 - QUOTE_RESERVE_SHARE)
     )
     rag_token_cap = (
         (
             "passages",
-            rag_indices,
+            capped_rag_indices,
             int(passage_reserve * OPERATIONAL_PASSAGE_TOKEN_SHARE),
         )
-        if rag_indices
+        if capped_rag_indices
         and len(rag_indices) < len(chunks)
-        and not _is_operational_lookup(question, len(chunks) - len(rag_indices))
+        and not retrieval.is_operational_lookup
         else None
     )
     evidence_reserve_cap = (

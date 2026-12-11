@@ -338,20 +338,38 @@ def test_lexical_arms_defaults_to_non_rag_only_and_length_normalized() -> None:
     assert "!= 'rag_only'" not in op_sql
 
 
-def test_authority_rule_triggers_operational_lookup_without_code(
+@pytest.mark.parametrize(
+    "with_rule", [True, False], ids=["authority-rule", "thread-neighbor"]
+)
+def test_operational_evidence_reaches_prompt_without_code(
     monkeypatch: pytest.MonkeyPatch,
+    with_rule: bool,
 ) -> None:
-    """#768/#1170: a rule naming an operational origin still searches rag_only without a code."""
     process_hits = [
-        {"id": f"email-{index}", "source_id": f"email-{index}", "origin": "email"}
-        for index in range(3)
+        {
+            "id": f"email-{index}",
+            "source_id": f"email-{index}",
+            "title": "Shipping policy thread",
+            "origin": "email",
+            "text": "Process evidence describes the shipping policy.",
+        }
+        for index in range(2 if with_rule else 1)
     ]
+    neighbours = []
+    if not with_rule:
+        neighbours.append({
+            **process_hits[0],
+            "id": "adjacent",
+            "neighbor_of": "email-0",
+            "text": "The adjacent email discusses shipment timing.",
+        })
     erp = {
         "id": "erp",
         "source_id": "erp",
         "title": "Order history",
         "origin": "order_history",
         "rag_only": True,
+        "text": "ERP shipment history. " * 25,
     }
     rule = {
         "scope_kind": "concept",
@@ -375,19 +393,43 @@ def test_authority_rule_triggers_operational_lookup_without_code(
         ),
     )
     monkeypatch.setattr(answer, "_named_document_hits", lambda *_: [])
-    monkeypatch.setattr(answer, "_matching_rules", lambda *_: [rule])
+    monkeypatch.setattr(answer, "_matching_rules", lambda *_: [rule] if with_rule else [])
     monkeypatch.setattr(answer, "apply_learning_tiebreaker", lambda _, hits, **kw: hits)
 
-    strategies: list[str] = []
-    hits = answer._select_chunks(
-        [1.0],
+    ask = Mock(return_value={})
+    stubs = {
+        "embed_texts": lambda *_: [[1.0]],
+        "_select_entities": lambda *_: [],
+        "_graph_context": lambda *_: ([], []),
+        "_expand_parent_threads": lambda *_: neighbours,
+        "_quotes_for": lambda *_: [],
+        "disagreement_lines": lambda *_: [],
+        "_function_report_items": lambda *_, **__: ([], [], []),
+        "item_trace_items": lambda *_: ([], []),
+        "_flow_items": lambda *_: [],
+        "_select_decisions": lambda *_: ([], []),
+        "_tokens": lambda text: len(text.split()),
+        "_ask": ask,
+    }
+    for name, stub in stubs.items():
+        monkeypatch.setattr(answer, name, stub)
+
+    # The ERP passage exceeds the operational token cap but fits the prompt.
+    result = answer._local_answer(
+        "Which shipment rule applies to customer orders?",
         [],
-        question="Which shipment rule applies to customer orders?",
-        strategies=strategies,
+        SimpleNamespace(brain_answer_context_tokens=200),
+        {},
     )
 
-    assert hits[0]["id"] == "erp"
-    assert "rag_only_lookup" in strategies
+    trace = result["_trace"]
+    assert "rag_only_lookup" in trace["strategies_fired"]
+    prompt = ask.call_args.args[0]
+    assert erp["text"].strip() in prompt
+    if with_rule:
+        assert trace["candidates_retrieved"][0]["id"] == "erp"
+    else:
+        assert neighbours[0]["text"] in prompt
 
 
 def test_route_functions_tie_breaks_by_key(
