@@ -30,6 +30,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from psycopg import Connection
 from psycopg.types.json import Json
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 
 from brain import storage as storage_mod
@@ -478,7 +479,7 @@ async def create_source(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if kind in _ZIP_KINDS:
         try:
-            verify_office_zip(io.BytesIO(data), kind)
+            await run_in_threadpool(verify_office_zip, io.BytesIO(data), kind)
         except DetectError as exc:
             raise HTTPException(status_code=413, detail=str(exc)) from exc
 
