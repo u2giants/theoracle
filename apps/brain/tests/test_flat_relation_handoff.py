@@ -11,7 +11,9 @@ from brain.config import get_settings
 from brain.db import INTERVIEW_LANE
 from brain.extract import relations
 from brain.extract.flat import FlatProgress
+from brain.read.pipeline import handle_read_source
 from brain.read.state import finish_source
+from brain.storage import StorageError
 
 
 def _source(db):
@@ -67,6 +69,50 @@ def test_flat_handoff_ignores_a_running_relation_from_an_old_generation(db):
     assert db.execute(
         "SELECT payload->>'generation' FROM cmap.job WHERE kind = 'relations' AND state = 'queued'"
     ).fetchall() == [(generation,)]
+
+
+def test_failed_reread_keeps_its_error_when_old_relations_finish(db, storage):
+    source_id, generation = _source(db)
+    worker.insert_job(db, "relations", {"source_id": source_id})
+    worker.insert_job(db, "read_source", {"source_id": source_id})
+    db.commit()
+
+    relation_claim = worker.claim_next_job(kinds=("relations",))
+    assert relation_claim["payload"]["generation"] == generation
+    read_claim = worker.claim_next_job(kinds=("read_source",))
+    with pytest.raises(StorageError, match="no such key: fixture") as error:
+        handle_read_source(read_claim)
+    worker.record_result(read_claim["id"], str(error.value))
+
+    assert db.execute(
+        "SELECT id::text FROM cmap.chunk WHERE source_id = %s", (source_id,)
+    ).fetchall() == [(generation,)]
+    assert finish_source(
+        source_id, generation=(relation_claim["payload"]["generation"],)
+    ) is None
+    assert db.execute(
+        "SELECT read_state, read_error FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone() == ("failed", str(error.value))
+
+
+def test_stale_relation_diagnostics_leave_replacement_notes_intact(db):
+    source_id, generation = _source(db)
+    notes = {"unreadable_regions": [{"page": 3}]}
+    db.execute(
+        "UPDATE cmap.source SET read_notes = %s WHERE id = %s", (Json(notes), source_id)
+    )
+    db.commit()
+
+    relations._record_drop_reasons(source_id, {}, False, generation=(str(uuid4()),))
+    assert db.execute(
+        "SELECT read_notes FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone() == (notes,)
+
+    relations._record_drop_reasons(source_id, {}, False, generation=(generation,))
+    (updated,) = db.execute(
+        "SELECT read_notes FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone()
+    assert updated == {**notes, "drop_reasons": dict.fromkeys(relations.DROP_REASONS, 0)}
 
 
 @pytest.mark.parametrize(
