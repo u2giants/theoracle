@@ -607,11 +607,8 @@ def test_handle_relations_sibling_failure_propagates_to_source_chain_ended(
 
     fake_embeddings(monkeypatch)
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier")
-    monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-6-sol")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-sib")
-    monkeypatch.setattr(
-        "brain.seats.shared_model_routes", lambda _: {"gpt-6-luna": "openai-direct"}
-    )
     monkeypatch.setenv("BRAIN_RELATIONS_FLEX", "false")
     get_settings.cache_clear()
 
