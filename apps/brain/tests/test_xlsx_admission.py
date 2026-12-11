@@ -9,7 +9,9 @@ import pytest
 from brain.read import detect, office
 
 
-@pytest.mark.parametrize("case", ["accepted", "invalid index", "expanded text"])
+@pytest.mark.parametrize(
+    "case", ["accepted", "invalid index", "expanded text", "chunk output"]
+)
 def test_oversized_xlsx_validates_repeated_shared_strings(monkeypatch, case):
     last_index = int(case == "invalid index")
     fixture = Path(__file__).parent / "fixtures" / "open-po-exceptions.xlsx"
@@ -39,15 +41,14 @@ def test_oversized_xlsx_validates_repeated_shared_strings(monkeypatch, case):
         for name, data in entries.items():
             archive.writestr(name, data)
 
-    def unexpected_render(*args):
-        pytest.fail("admission must not render spreadsheet chunks")
-
-    monkeypatch.setattr(office, "_grid_chunks", unexpected_render)
     if case == "invalid index":
         with pytest.raises(detect.DetectError, match="invalid shared string index"):
             detect.verify_office_zip(stream, detect.KIND_XLSX)
-    elif case == "expanded text":
-        monkeypatch.setattr(office, "MAX_COMPACTED_XLSX_TEXT_CHARS", 100_000)
+    elif case in {"expanded text", "chunk output"}:
+        # The 64 shared values and table padding fit at 1.15M characters.
+        # Repeating headers and overlapping the split rows exceeds that limit.
+        limit = 100_000 if case == "expanded text" else 1_150_000
+        monkeypatch.setattr(office, "MAX_COMPACTED_XLSX_TEXT_CHARS", limit)
         with pytest.raises(detect.DetectError, match="compacted workbook text exceeds"):
             detect.verify_office_zip(stream, detect.KIND_XLSX)
         with pytest.raises(office.OfficeReadError, match="compacted workbook text exceeds"):

@@ -423,12 +423,16 @@ def _pack_with_headers(
     headers: Sequence[str | None],
     locator_for: Callable[[int, int], dict[str, Any]],
     text_budget: _XlsxTextBudget | None = None,
+    *,
+    render: bool = True,
 ) -> list[Chunk]:
     """Pack whole units and repeat each table's header in every chunk.
 
     ``headers[i]`` is the Markdown header block of the table that unit ``i``
     is a row of, or ``None`` for ordinary text. Packing is ``pack_units``:
     a row is never split unless it alone is larger than the window.
+    With ``render=False``, packing still charges the output budget and skips
+    building the final header-prefixed chunks.
     """
 
     def spanned(first: int, last: int) -> dict[str, Any]:
@@ -445,6 +449,8 @@ def _pack_with_headers(
             header = headers[first]
             if text_budget is not None:
                 text_budget.charge(len(chunk.text) + (len(header) + 1 if header else 0))
+            if not render:
+                continue
             text = f"{header}\n{chunk.text}" if header else chunk.text
         else:
             lines: list[str] = []
@@ -455,6 +461,8 @@ def _pack_with_headers(
                 lines.append(units[index])
             if text_budget is not None:
                 text_budget.charge(sum(len(line) + 1 for line in lines))
+            if not render:
+                continue
             text = "\n".join(lines).strip()
         chunks.append(Chunk(locator, text, count_tokens(text)))
     return chunks
@@ -466,6 +474,8 @@ def _grid_chunks(
     column_names: Sequence[str],
     base_locator: dict[str, Any],
     text_budget: _XlsxTextBudget | None = None,
+    *,
+    render: bool = True,
 ) -> list[Chunk]:
     """Chunk one grid (a sheet or a delimited file) as header-repeating tables.
 
@@ -489,9 +499,13 @@ def _grid_chunks(
         text = header or ""
         if text_budget is not None:
             text_budget.charge(len(text))
+        if not render:
+            return []
         only = f"{first_column}{numbers[0]}:{last_column}{numbers[0]}"
         return [Chunk({**base_locator, "range": only}, text, count_tokens(text))]
-    return _pack_with_headers(units, [header] * len(units), locator, text_budget)
+    return _pack_with_headers(
+        units, [header] * len(units), locator, text_budget, render=render
+    )
 
 
 # --------------------------------------------------------------------------
@@ -916,7 +930,7 @@ def read_xlsx(data: bytes, usage: dict[str, int] | None = None) -> list[Chunk]:
 
 
 def validate_xlsx(data: bytes) -> None:
-    """Check the workbook and cell references without rendering table text."""
+    """Check workbook structure, cell references, and compacted text budgets."""
     _read_xlsx(data, render=False)
 
 
@@ -927,8 +941,7 @@ def _read_xlsx(data: bytes, *, render: bool) -> list[Chunk]:
     except _PackageExpansionError:
         package = _Package(prepare_oversized_xlsx(data), omit_xlsx_media=True)
         text_budget = _XlsxTextBudget()
-        if render:
-            output_budget = _XlsxTextBudget()
+        output_budget = _XlsxTextBudget()
     try:
         package.require_type(
             "xl/workbook.xml",
@@ -958,13 +971,20 @@ def _read_xlsx(data: bytes, *, render: bool) -> list[Chunk]:
             if text_budget is not None:
                 width = len(columns)
                 text_budget.charge((3 * width + 2) * len(rows) + 6 * width + 2)
-            if not render:
+            if not render and output_budget is None:
                 continue
             grid = [[row.get(column, "") for column in columns] for row in rows]
             letters = [_column_letters(column) for column in columns]
             name = sheet.get("name", "")
             chunks.extend(
-                _grid_chunks(grid, row_numbers, letters, {"sheet": name}, output_budget)
+                _grid_chunks(
+                    grid,
+                    row_numbers,
+                    letters,
+                    {"sheet": name},
+                    output_budget,
+                    render=render,
+                )
             )
     finally:
         package.zip.close()
