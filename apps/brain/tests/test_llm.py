@@ -116,6 +116,7 @@ def test_resolve_provider_routes_by_provider_with_direct_keys() -> None:
     assert llm.resolve_provider("anthropic/claude-opus-5.5", s) == (llm.ANTHROPIC_BASE_URL, "ak")
     assert llm.resolve_provider("claude-sonnet-5-5", s) == (llm.ANTHROPIC_BASE_URL, "ak")
     assert llm.resolve_provider("openai/gpt-5.2", s) == (llm.OPENAI_BASE_URL, "ok")
+    assert llm.resolve_provider("gpt-6-luna", s) == (llm.OPENAI_BASE_URL, "ok")
     assert llm.resolve_provider("z-ai/glm-5.3-flash", s) == (llm.GLM_BASE_URL, "gk")
     assert llm.resolve_provider("qwen/qwen3.8-flash", s) == (llm.STRAITLY_BASE_URL, "sk")
 
@@ -350,23 +351,37 @@ def test_glm_without_subscription_key_uses_cheapest_openrouter(
     assert body["provider"]["sort"] == "price"
 
 
-def test_direct_failure_falls_back_to_straitly(monkeypatch: pytest.MonkeyPatch) -> None:
-    urls: list[str] = []
+@pytest.mark.parametrize("model", [
+    "anthropic/claude-opus-5.5", "anthropic-direct/claude-opus-5.5", "claude-opus-5.5",
+])
+def test_direct_failure_falls_back_to_straitly(
+    monkeypatch: pytest.MonkeyPatch, model: str,
+) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
 
     def fake_post(url: str, **kw: Any) -> _Resp:
-        urls.append(url)
-        return _Resp({"error": "x"}, status_code=500)
+        calls.append((url, kw["json"]))
+        if url == llm.anthropic_batch.MESSAGES_URL:
+            return _Resp({"error": "x"}, status_code=500)
+        return _Resp(_body("ok"))
 
     monkeypatch.setattr(llm.httpx, "post", fake_post)
-    with pytest.raises(_Boom):
-        llm.post_chat_with_rescue(
-            {"model": "anthropic/claude-opus-5.5", "messages": []},
-            settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
-        )
-    assert urls == [
-        f"{llm.ANTHROPIC_BASE_URL}/chat/completions",
+    out = llm.post_chat_with_rescue(
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": "Read the flowchart."}],
+            "max_tokens": 16384,
+            "_anthropic_effort": "medium",
+        },
+        settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
+    )
+    assert llm.message_content(out) == "ok"
+    assert [url for url, _ in calls] == [
+        llm.anthropic_batch.MESSAGES_URL,
         f"{llm.STRAITLY_BASE_URL}/chat/completions",
     ]
+    assert calls[1][1]["model"] == "claude-opus-5-5"
+    assert calls[1][1]["reasoning"] == {"effort": "medium", "exclude": True}
 
 
 def test_first_attempt_untouched_when_content_present(
@@ -980,7 +995,7 @@ def test_openai_request_errors_do_not_switch_accounts(monkeypatch, status: int) 
     with pytest.raises(_Boom, match=f"provider openai returned HTTP {status}"):
         llm.post_chat_with_rescue(
             {"model": "openai/gpt-5.2", "messages": []},
-            settings=_direct_settings(),
+            settings=Settings(openai_api_key="ok"),
             timeout=5,
             error_cls=_Boom,
             label="openai direct",
@@ -1107,7 +1122,13 @@ def test_has_provider_key_checks_resolved_provider() -> None:
     assert not llm.has_provider_key(None, s)
     assert not llm.has_provider_key("", s)
     assert not llm.has_provider_key("qwen/qwen3.8-flash", Settings(openrouter_api_key="or-k"))
-    assert not llm.has_provider_key("anthropic/claude-sonnet-5-5", Settings(straitly_api_key="sk"))
+
+
+@pytest.mark.parametrize("model", ["openai/gpt-6-luna", "anthropic/claude-haiku-5.5"])
+def test_provider_chain_with_only_straitly_key(model: str) -> None:
+    settings = Settings(straitly_api_key="sk")
+    assert llm.has_provider_key(model, settings)
+    assert llm.provider_chain(model, settings) == [(llm.STRAITLY_BASE_URL, "sk")]
 
 
 @pytest.mark.parametrize("fmt", [
@@ -1382,7 +1403,7 @@ def test_openai_insufficient_quota_fails_fast_without_retry(
         with pytest.raises(_Boom, match="HTTP 429"):
             llm.post_chat_with_rescue(
                 {"model": "openai/gpt-5.2", "messages": []},
-                settings=_direct_settings(),
+                settings=Settings(openai_api_key="ok"),
                 timeout=5,
                 error_cls=_Boom,
                 label="t",

@@ -9,8 +9,10 @@ response raises the caller's error class.
 
 Provider routing (issue #426):
 - ``meta-model-api/*`` and ``meta-direct/*`` go to Meta's direct API with ``BRAIN_META_API_KEY``.
-- ``openai-api/*``, ``openai-direct/*``, and ``openai/*`` go to OpenAI's direct API when ``BRAIN_OPENAI_API_KEY`` / ``OPENAI_API_KEY`` is set, with ``openai/*`` falling back to OpenRouter only when no OpenAI key is configured.
-- ``anthropic-direct/*`` goes directly to Anthropic with ``BRAIN_ANTHROPIC_API_KEY`` / ``ANTHROPIC_API_KEY``; ``anthropic/*`` and ``claude-*`` go to Anthropic's direct API when a key is set (else OpenRouter).
+- ``openai-api/*``, ``openai-direct/*``, ``openai/*``, and bare ``gpt-6-luna`` use OpenAI's direct API when keyed.
+- ``anthropic-direct/*``, ``anthropic/*``, and ``claude-*`` use Anthropic's direct API when keyed.
+- Without a direct key, ``openai/*``, ``anthropic/*``, and ``claude-*`` use
+  OpenRouter if keyed, otherwise Straitly if keyed.
 - ``z-ai/*`` (GLM) uses the GLM subscription first when a key is configured
   (``BRAIN_GLM_API_KEY`` / ``GLM_API_KEY``). OpenRouter handles GLM requests
   when the key is absent or the subscription call fails, with price sorting
@@ -240,11 +242,12 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
     - ``openai/*`` routes directly to ``OPENAI_BASE_URL`` whenever
       ``openai_api_key(settings)`` is set (stripping ``openai/`` via
       ``strip_provider_prefix``). When no direct OpenAI key is configured, it
-      falls back to ``OPENROUTER_BASE_URL`` with ``settings.openrouter_api_key``.
+      uses OpenRouter if keyed, otherwise Straitly if keyed.
+    - Bare ``gpt-6-luna`` also uses OpenAI when keyed.
     - ``anthropic-direct/*`` always routes directly to ``ANTHROPIC_BASE_URL`` with
       ``anthropic_api_key(settings)``; ``anthropic/*`` and ``claude-*`` route to
       ``ANTHROPIC_BASE_URL`` when ``anthropic_api_key(settings)`` is set, else
-      ``OPENROUTER_BASE_URL``.
+      OpenRouter if keyed, otherwise Straitly if keyed.
     - ``z-ai/*`` routes to ``GLM_BASE_URL`` when ``glm_api_key(settings)`` is
       set, else ``OPENROUTER_BASE_URL`` (see ``provider_chain`` for fallback).
     - ``openrouter/*`` and empty/``None`` models route to ``OPENROUTER_BASE_URL``.
@@ -273,16 +276,19 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
         return META_BASE_URL, settings.brain_meta_api_key
     if model and model.startswith(_OPENAI_PROVIDER_PREFIXES):
         return OPENAI_BASE_URL, openai_api_key(settings)
-    if model and model.startswith(_OPENAI_OPENROUTER_PREFIX):
-        if direct_key := openai_api_key(settings):
-            return OPENAI_BASE_URL, direct_key
+    if model == "gpt-6-luna" and (direct_key := openai_api_key(settings)):
+        return OPENAI_BASE_URL, direct_key
+    if model and model.startswith((_OPENAI_OPENROUTER_PREFIX, *_ANTHROPIC_PREFIXES)):
+        is_openai = model.startswith(_OPENAI_OPENROUTER_PREFIX)
+        direct_url = OPENAI_BASE_URL if is_openai else ANTHROPIC_BASE_URL
+        direct_key = openai_api_key(settings) if is_openai else anthropic_api_key(settings)
+        if direct_key:
+            return direct_url, direct_key
+        if not settings.openrouter_api_key and (straitly := straitly_api_key(settings)):
+            return STRAITLY_BASE_URL, straitly
         return OPENROUTER_BASE_URL, settings.openrouter_api_key
     if model and model.startswith(_ANTHROPIC_DIRECT_PREFIX):
         return ANTHROPIC_BASE_URL, anthropic_api_key(settings)
-    if model and model.startswith(_ANTHROPIC_PREFIXES):
-        if direct_key := anthropic_api_key(settings):
-            return ANTHROPIC_BASE_URL, direct_key
-        return OPENROUTER_BASE_URL, settings.openrouter_api_key
     if model and model.startswith(_GLM_PREFIX):
         if glm_key := glm_api_key(settings):
             return GLM_BASE_URL, glm_key
@@ -301,8 +307,8 @@ def provider_chain(
 
     GLM models try the subscription first when its key is configured and
     can fall back to OpenRouter when its key is available. Without a
-    subscription key, OpenRouter is the sole GLM target. Every other model
-    has exactly one target.
+    subscription key, OpenRouter is the sole GLM target. OpenAI and Anthropic
+    direct routes can fall back to Straitly when its key is configured.
     """
     first = resolve_provider(model, settings)
     chain = [first]
@@ -332,7 +338,9 @@ def strip_provider_prefix(model: str, base_url: str | None = None) -> str:
     elif base_url == STRAITLY_BASE_URL:
         model = _strip_model_prefixes(model.strip(), (*_ENDPOINT_PREFIXES, _OPENAI_OPENROUTER_PREFIX))
         if model.lower().startswith("anthropic/claude-"):
-            model = _CLAUDE_VERSION_DOT.sub("-", model[len("anthropic/") :])
+            model = model[len("anthropic/") :]
+        if model.lower().startswith("claude-"):
+            model = _CLAUDE_VERSION_DOT.sub("-", model)
     elif base_url == OPENROUTER_BASE_URL:
         model = _strip_model_prefixes(model.strip(), _ENDPOINT_PREFIXES)
     else:
@@ -905,6 +913,9 @@ def _post_chat_to(
     body = dict(payload)
     body["model"] = strip_provider_prefix(model, base_url)
     native_effort = body.pop("_anthropic_effort", None)
+    if native_effort and base_url == STRAITLY_BASE_URL:
+        body["reasoning"] = {"effort": native_effort, "exclude": True}
+        native_effort = None
     if native_effort and base_url != ANTHROPIC_BASE_URL:
         raise error_cls(f"{label}: native Anthropic reasoning requires an Anthropic route")
     if base_url == OPENROUTER_BASE_URL:
