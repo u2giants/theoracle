@@ -36,8 +36,9 @@ from brain.db import get_pool, insert_job
 from brain.intake.gate import gate_pending_threads
 from brain.intake.retract import lock_intake_source_changes, thread_source_ids
 from brain.intake.spend import RunBudget
+from brain.llm_batch import is_openai_batch_model
 from brain.read.chunk import WINDOW_TOKENS, count_tokens
-from brain.seats import message_relations_chosen
+from brain.seats import message_relations_chosen, stage_model
 from brain.visibility import enforce_map_eligibility, normalize_visibility
 
 logger = logging.getLogger(__name__)
@@ -65,7 +66,11 @@ def estimated_usd_per_passage(settings: Settings) -> float:
     """Conservative per-passage dollar ceiling for the active message route."""
     if not message_relations_chosen(settings):
         return EST_USD_PER_PASSAGE
-    if settings.brain_relations_batch_enabled and openai_api_key(settings):
+    if (
+        settings.brain_relations_batch_enabled
+        and openai_api_key(settings)
+        and is_openai_batch_model(stage_model(settings, "relations_messages"))
+    ):
         return EST_USD_PER_PASSAGE_BATCH_3PASS
     return EST_USD_PER_PASSAGE_SYNC_3PASS
 

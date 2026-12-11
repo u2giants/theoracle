@@ -402,11 +402,11 @@ def test_recent_collector_completion_does_not_suppress_hourly_sweep(db: Any) -> 
     assert ingest.maybe_queue_intake(settings) is False
 
 
-def test_days_window_and_3pass_cost_rate(
+def test_days_window(
     db: Any, storage: Any, capped: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """--days filters staged threads by recency so the 14-day pilot never drains
-    older staged backlog, and estimated_usd_per_passage reflects 3-pass batch vs sync."""
+    older staged backlog."""
     del storage
     _seed(db, "old-thread", ["Old factory tooling note."])
     db.execute(
@@ -421,23 +421,34 @@ def test_days_window_and_3pass_cost_rate(
     )
     db.commit()
 
+    out = ingest.run(capped, days=14)
+    assert out["created"] == 1
+    assert db.execute("SELECT external_ref FROM cmap.source").fetchall() == [
+        ("recent-thread",)
+    ]
+
+
+def test_3pass_cost_rate(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("brain.seats._effective_seats", lambda _: {})
     monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("BRAIN_RELATIONS_BATCH_ENABLED", "true")
+    monkeypatch.delenv("BRAIN_OPENAI_API_KEY", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-batch")
     get_settings.cache_clear()
     s_batch = get_settings()
+    monkeypatch.setattr("brain.seats.shared_model_routes", lambda _: {})
+    assert ingest.estimated_usd_per_passage(s_batch) == pytest.approx(0.0032)
+
+    monkeypatch.setattr(
+        "brain.seats.shared_model_routes", lambda _: {"gpt-6-luna": "openai-direct"}
+    )
     assert ingest.estimated_usd_per_passage(s_batch) == pytest.approx(0.0018)
 
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     get_settings.cache_clear()
     s_sync = get_settings()
     assert ingest.estimated_usd_per_passage(s_sync) == pytest.approx(0.0032)
-
-    out = ingest.run(capped, days=14)
     get_settings.cache_clear()
-    assert out["created"] == 1
-    assert db.execute("SELECT external_ref FROM cmap.source").fetchall() == [
-        ("recent-thread",)
-    ]
 
 
 def test_spend_cap_never_uploads_orphan_objects(
