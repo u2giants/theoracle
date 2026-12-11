@@ -22,11 +22,14 @@ _APPROVAL = re.compile(
     re.I,
 )
 _AGGREGATE = re.compile(
-    r"\b(?:how long|how much time|duration\w*|median|average|typically|typical|usually|"
+    r"\b(?:how long|how much time|duration\w*|median|average|arithmetic mean|typically|typical|usually|"
     r"time\s+(?:between|from|to)|how complete|history coverage)\b",
     re.I,
 )
-_OPEN = re.compile(r"\b(?:open|active|unclosed|not closed)\b", re.I)
+_NOT_CLOSED = re.compile(r"\bnot\s+closed\b", re.I)
+_OPEN = re.compile(r"\b(?:open|active|unclosed)\b", re.I)
+_UNSUPPORTED_COHORT = re.compile(r"\b(?:closed|not\s+open|inactive)\b", re.I)
+_MEAN = re.compile(r"\b(?:average|arithmetic mean)\b", re.I)
 
 
 def clickup_duration_items(
@@ -39,36 +42,38 @@ def clickup_duration_items(
     ):
         return [], []
 
-    open_only = bool(_OPEN.search(question))
+    if _UNSUPPORTED_COHORT.search(_NOT_CLOSED.sub("", question)):
+        return [], []
+
+    open_only = bool(_OPEN.search(question) or _NOT_CLOSED.search(question))
+    mean_requested = bool(_MEAN.search(question))
+    statistic = (
+        "avg(hours)" if mean_requested else "percentile_cont(0.5) WITHIN GROUP (ORDER BY hours)"
+    )
+    statistic_label = "Arithmetic mean" if mean_requested else "Median"
     # Shared workspace evidence gives every employee the same eligible cohort
     # and keeps restricted material out of aggregate counts as well as citations.
     event_visibility, _ = source_visible_sql("s")
     task_visibility, _ = source_visible_sql("task_source")
     # A complete creation boundary is not required to subtract two observed
     # timestamps. Keep it as a separate coverage measure instead.
+    # Recovery rows describe an earlier incomplete capture, so use the current receipt.
     # Compute the windowed duration pairs once before joining the cohort back.
     # Inlining that CTE can run the pairing plan once for every cohort row.
     sql = f"""
         WITH recent_events AS MATERIALIZED (
-            SELECT id, activity, scope_key, source_id, occurred_at, attributes
+            SELECT source_id, occurred_at
             FROM cmap.process_event
             WHERE retracted_at IS NULL AND origin = 'clickup' AND activity IN (%s, %s)
             ORDER BY occurred_at DESC, id DESC
             LIMIT %s
-        ), events AS MATERIALIZED (
-            SELECT cap.task_id, e.scope_key, e.id, e.source_id,
-                   e.activity, e.occurred_at,
-                   (e.attributes->>'source_kind' = 'activity'
-                    AND e.attributes->>'timestamp_semantics' IN ('exact', 'observed_minute')
-                    AND e.attributes->>'ordering_uncertain' = 'false'
-                    AND e.attributes->>'tied_timestamp' = 'false') AS usable
+        ), recent_tasks AS MATERIALIZED (
+            SELECT cap.task_id, e.source_id, max(e.occurred_at) AS last_seen
             FROM recent_events e
             JOIN cmap.clickup_process_capture cap ON cap.source_id = e.source_id
                 AND cap.suppressed IS NOT TRUE
             JOIN cmap.source s ON s.id = e.source_id AND {event_visibility}
-        ), recent_tasks AS MATERIALIZED (
-            SELECT task_id, source_id, max(occurred_at) AS last_seen
-            FROM events GROUP BY task_id, source_id
+            GROUP BY cap.task_id, e.source_id
             ORDER BY last_seen DESC, task_id
             LIMIT %s
         ), cohort AS MATERIALIZED (
@@ -91,12 +96,21 @@ def clickup_duration_items(
                   WHERE t.origin = 'clickup' AND t.thread_key = r.task_id
                     AND NOT ({task_visibility})
               )
+        ), events AS (
+            SELECT c.task_id, e.scope_key, e.id, e.activity, e.occurred_at,
+                   (e.attributes->>'source_kind' = 'activity'
+                    AND e.attributes->>'timestamp_semantics' IN ('exact', 'observed_minute')
+                    AND e.attributes->>'ordering_uncertain' = 'false'
+                    AND e.attributes->>'tied_timestamp' = 'false') AS usable
+            FROM cohort c
+            JOIN cmap.process_event e ON e.source_id = c.source_id
+            WHERE e.retracted_at IS NULL AND e.origin = 'clickup' AND e.activity IN (%s, %s)
         ), steps AS (
             SELECT e.*,
                    lag(activity) OVER timeline AS previous_activity,
                    lag(occurred_at) OVER timeline AS previous_at,
                    lag(usable) OVER timeline AS previous_usable
-            FROM events e JOIN cohort c USING (task_id, source_id)
+            FROM events e
             WINDOW timeline AS (PARTITION BY task_id, scope_key ORDER BY occurred_at, id)
         ), durations AS MATERIALIZED (
             SELECT DISTINCT ON (task_id) task_id,
@@ -107,14 +121,10 @@ def clickup_duration_items(
             ORDER BY task_id, occurred_at DESC, id DESC
         ), samples AS MATERIALIZED (
             SELECT d.hours, c.source_id, c.last_seen,
-                   (c.complete IS NOT TRUE OR EXISTS (
-                       SELECT 1 FROM cmap.clickup_task_event r
-                       WHERE r.task_id = c.task_id AND r.kind = 'history'
-                         AND r.raw #>> '{{recovery,boundary_complete}}' = 'false'
-                   )) AS incomplete
+                   (c.complete IS NOT TRUE) AS incomplete
             FROM cohort c LEFT JOIN durations d USING (task_id)
         )
-        SELECT count(*), count(hours), percentile_cont(0.5) WITHIN GROUP (ORDER BY hours),
+        SELECT count(*), count(hours), {statistic},
                count(*) FILTER (WHERE incomplete),
                count(hours) FILTER (WHERE incomplete),
                (array_agg(source_id::text ORDER BY (hours IS NULL), last_seen DESC, source_id))[1:3]
@@ -126,13 +136,15 @@ def clickup_duration_items(
         _EVENT_LIMIT,
         _TASK_LIMIT,
         open_only,
+        _SUBMITTED,
+        _APPROVED,
         _APPROVED,
         _SUBMITTED,
     ]
     try:
         with get_pool().connection() as conn, conn.transaction():
             conn.execute("SET LOCAL statement_timeout = '5s'")
-            total, measured, median, incomplete, measured_incomplete, sources = (
+            total, measured, elapsed, incomplete, measured_incomplete, sources = (
                 conn.execute(sql, params).fetchone()
             )
     except psycopg.Error as exc:
@@ -151,7 +163,7 @@ def clickup_duration_items(
     ]
     timings = f"ClickUp timing: {measured:,} of {total:,} had a usable submission-to-approval interval."
     if measured:
-        timings += f" Median observed elapsed time: {median:,.1f} hours."
+        timings += f" {statistic_label} observed elapsed time: {elapsed:,.1f} hours."
         findings.append(
             f"ClickUp measured intervals: {measured_incomplete:,} of {measured:,} measured tasks "
             f"({measured_incomplete / measured:.1%}) have an incomplete or unverified oldest boundary."
