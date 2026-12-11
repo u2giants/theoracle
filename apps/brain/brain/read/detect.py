@@ -122,8 +122,10 @@ def _psd_dimensions(head: bytes) -> tuple[int, int] | None:
     return width, height
 
 
-def check_image_bounds(data: bytes) -> tuple[int, int] | None:
-    """Verify raster/PSD dimensions stay within pixel & edge bounds before decode."""
+def check_image_bounds(
+    data: bytes, *, allow_oversized_edge: bool = False
+) -> tuple[int, int] | None:
+    """Check pixel bounds before decode and edge bounds unless the reader resizes."""
     if _is_psd(data):
         dims = _psd_dimensions(data)
         if dims is None:
@@ -144,7 +146,7 @@ def check_image_bounds(data: bytes) -> tuple[int, int] | None:
 
     if width <= 0 or height <= 0:
         raise DetectError("image has non-positive dimensions")
-    if width > MAX_IMAGE_DIM or height > MAX_IMAGE_DIM:
+    if not allow_oversized_edge and max(width, height) > MAX_IMAGE_DIM:
         raise DetectError(
             f"image dimension {width}x{height} exceeds {MAX_IMAGE_DIM}px cap"
         )

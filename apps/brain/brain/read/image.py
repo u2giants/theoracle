@@ -8,10 +8,13 @@ picture being sent to a model.
 
 from __future__ import annotations
 
+import io
 import re
 
+from PIL import Image, ImageOps
+
 from brain.read.chunk import Chunk, window_chunks
-from brain.read.detect import check_image_bounds
+from brain.read.detect import MAX_IMAGE_DIM, check_image_bounds
 from brain.read.vision import build_visual_text, visual_read
 
 _SVG_TEXT = re.compile(r"<(?:text|tspan)[^>]*>(.*?)</(?:text|tspan)>", re.DOTALL)
@@ -46,10 +49,17 @@ def read_image(data: bytes, usage: dict[str, int] | None = None) -> list[Chunk]:
         head.lower().startswith(b"<?xml") and b"<svg" in data[:4096].lower()
     ):
         return window_chunks(_svg_text(data), {"image": True})
-    check_image_bounds(data)
-    visual = visual_read(
-        data, _media_type(data[:16]), usage=usage, locator={"image": True}
-    )
+    media_type = _media_type(data[:16])
+    dimensions = check_image_bounds(data, allow_oversized_edge=media_type == "image/jpeg")
+    if dimensions is not None and max(dimensions) > MAX_IMAGE_DIM:
+        # Resize only the JPEG sent for reading. Storage and citations retain the original.
+        with Image.open(io.BytesIO(data)) as image, io.BytesIO() as resized:
+            ImageOps.exif_transpose(image, in_place=True)
+            image.thumbnail((MAX_IMAGE_DIM, MAX_IMAGE_DIM), Image.Resampling.LANCZOS)
+            with image.convert("RGB") as rgb:
+                rgb.save(resized, format="JPEG", quality=94, subsampling=0, optimize=True)
+            data = resized.getvalue()
+    visual = visual_read(data, media_type, usage=usage, locator={"image": True})
     return window_chunks(
         build_visual_text(visual),
         {"image": True, "visual": True},
