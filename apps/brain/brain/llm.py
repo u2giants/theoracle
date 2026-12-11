@@ -118,6 +118,10 @@ _ROUTE_PREFIXES = (
 )
 
 
+# Luna and Haiku go through Straitly unless POP Admin picks another endpoint.
+_STRAITLY_DEFAULT_MODELS = re.compile(r"luna|haiku")
+
+
 def _strip_model_prefixes(model: str, prefixes: tuple[str, ...]) -> str:
     while (prefix := next((p for p in prefixes if model.lower().startswith(p)), None)):
         model = model[len(prefix) :]
@@ -135,7 +139,11 @@ def portal_endpoint(model: str | None, settings: Settings) -> str | None:
         return None
     from brain.seats import shared_model_routes  # noqa: PLC0415 - seats imports llm users
 
-    return shared_model_routes(settings).get(bare_model_id(model))
+    bare = bare_model_id(model)
+    chosen = shared_model_routes(settings).get(bare)
+    if chosen is None and _STRAITLY_DEFAULT_MODELS.search(bare):
+        return "straitly-direct"  # owner ruling 2026-12-11: Luna and Haiku via Straitly
+    return chosen
 
 _PROVIDER_NAMES: dict[str, str] = {
     OPENROUTER_BASE_URL: "openrouter",
