@@ -27,6 +27,11 @@ from brain.read.archive import (
     read_psd,
     read_zip_archive,
 )
+from brain.read.attachment_batch import (
+    AttachmentBatch,
+    AttachmentReadDeferred,
+    use_batch,
+)
 from brain.read.attachment_relevance import (
     DESIGN_SKIP_REASON,
     TASK_CONTEXT_SQL,
@@ -56,7 +61,7 @@ from brain.read.office import read_delimited, read_docx, read_pptx, read_xlsx
 from brain.read.pdf import read_pdf
 from brain.read.state import NO_CONTENT_ERROR, set_read_state
 from brain.read.transcript import read_message_thread, read_transcript
-from brain.read.vision import start_read_notes
+from brain.read.vision import parse_visual_json, start_read_notes
 
 logger = logging.getLogger(__name__)
 
@@ -167,7 +172,7 @@ def _record_read_notes(source_id: str, notes: list[dict[str, Any]]) -> None:
         conn.commit()
 
 
-def handle_read_source(job: dict[str, Any]) -> None:
+def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
     """Read one source: chunk, embed, mark extracting, queue extraction."""
     payload = job.get("payload") or {}
     source_id = str(payload.get("source_id") or "")
@@ -177,14 +182,14 @@ def handle_read_source(job: dict[str, Any]) -> None:
     with pool.connection() as conn:
         row = conn.execute(
             "SELECT id, kind, original_filename, storage_path, effective_date, "
-            "date_origin, created_at, origin, ingest_tier, provider_item_type "
+            "date_origin, created_at, origin, ingest_tier, provider_item_type, retracted_at "
             "FROM cmap.source WHERE id = %s",
             (source_id,),
         ).fetchone()
     if row is None:
         raise ValueError(f"source {source_id} not found")
     kind, storage_path = row[1], row[3]
-    origin, source_tier, provider_item_type = row[7:]
+    origin, source_tier, provider_item_type, retracted_at = row[7:]
     is_message_source = bool(origin)
     ingest_tier = str(source_tier or "full")
     usage: dict[str, int] = {}
@@ -201,6 +206,19 @@ def handle_read_source(job: dict[str, Any]) -> None:
             (upload_floor(row[6]), source_id),
         )
         conn.commit()
+    batch = AttachmentBatch(job, get_settings()) if provider_item_type == "attachment" else None
+    # Finish collecting an already-authorized provider batch before reevaluating
+    # the metadata, so changed context does not strand a provider file.
+    if batch is not None:
+        try:
+            if not batch.collect(parse_visual_json):
+                return AttachmentReadDeferred()
+        except Exception as exc:
+            if retracted_at is None:
+                set_read_state(source_id, "failed", str(exc)[:MAX_READ_ERROR_CHARS])
+            raise
+    if batch is not None and retracted_at is not None:
+        return None
     if origin == "clickup" and provider_item_type == "attachment":
         with pool.connection() as conn:
             conn.execute(
@@ -231,7 +249,11 @@ def handle_read_source(job: dict[str, Any]) -> None:
                 # Message threads are packed into full passages (intake plan 1.6).
                 chunks = read_message_thread(_decode_text(data))
             else:
-                chunks = read_chunks(read_kind(kind, storage_path), data, usage)
+                with use_batch(batch) if batch is not None else nullcontext():
+                    chunks = read_chunks(read_kind(kind, storage_path), data, usage)
+                if batch is not None and batch.incomplete:
+                    batch.submit()
+                    return AttachmentReadDeferred()
             _record_read_notes(source_id, notes)
             pairs = _store_chunks(source_id, chunks)
             with pool.connection() as conn:
