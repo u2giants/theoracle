@@ -69,18 +69,18 @@ def test_no_portal_route_keeps_other_models_on_prefix_routing(routes: dict[str, 
 def test_portal_route_can_send_a_model_elsewhere(
     routes: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    routes["claude-haiku-5-5"] = "anthropic-direct"
+    routes["claude-opus-5-5"] = "anthropic-direct"
 
     def post(url: str, *, headers: dict, json: dict, timeout: float) -> httpx.Response:
         assert url == f"{ANTHROPIC_BASE_URL}/chat/completions"
         assert headers["Authorization"] == "Bearer anthropic-test"
-        assert json["model"] == "claude-haiku-5-5"
+        assert json["model"] == "claude-opus-5-5"
         return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
 
     monkeypatch.setattr(llm.httpx, "post", post)
     monkeypatch.setattr(llm, "log_openrouter_call", lambda **_: None)
     llm.post_chat_with_rescue(
-        {"model": "openrouter/claude-haiku-5-5", "messages": []},
+        {"model": "openrouter/claude-opus-5-5", "messages": []},
         settings=_settings(),
         timeout=1.0,
         error_cls=RuntimeError,
@@ -115,3 +115,10 @@ def test_portal_google_direct_route_raises(routes: dict[str, str]) -> None:
     routes["gemini-3.8-flash"] = "google-direct"
     with pytest.raises(ValueError, match="Unsupported POP Admin endpoint 'google-direct'"):
         resolve_provider("google/gemini-3.8-flash", _settings())
+
+
+@pytest.mark.parametrize(
+    "model", ["claude-haiku-5.5", "anthropic/claude-haiku-5.5", "anthropic-direct/claude-haiku-5-5"]
+)
+def test_haiku_defaults_to_straitly(routes: dict[str, str], model: str) -> None:
+    assert resolve_provider(model, _settings())[0] == STRAITLY_BASE_URL

@@ -20,7 +20,7 @@ Provider routing (issue #426):
   and sends no ``Retry-After``, so calls share an 8-slot gate and back off on 429.
 - A POP Admin "Model Endpoints" choice for the bare model id (global or
   Oracle-specific, popcre/shared-db#7623) overrides the built-in routes.
-  GPT Luna defaults to Straitly when POP Admin has no endpoint for it.
+  GPT Luna and Claude Haiku default to Straitly when POP Admin has no endpoint for it.
   Straitly has no batch or flex tier, so a model routed away from OpenAI
   skips the OpenAI batch paths and runs synchronously.
 - An unset model goes to OpenRouter.
@@ -139,7 +139,7 @@ def model_endpoint(model: str | None, settings: Settings) -> str | None:
     model_id = bare_model_id(model)
     if endpoint := shared_model_routes(settings).get(model_id):
         return endpoint
-    if re.fullmatch(r"gpt-[\d.]+-luna(?:-[\w.-]+)?", model_id):
+    if re.fullmatch(r"gpt-[\d.]+-luna(?:-[\w.-]+)?|claude-haiku[\w.-]*", model_id):
         return "straitly-direct"
     return None
 

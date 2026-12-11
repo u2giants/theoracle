@@ -7,7 +7,7 @@ from brain import llm
 from brain.config import Settings
 from brain.read import vision
 
-WORKFLOW_MODEL = "anthropic-direct/claude-haiku-5-5"
+WORKFLOW_MODEL = "anthropic-direct/claude-opus-5-5"
 
 
 def reply(diagram):
@@ -71,7 +71,7 @@ def test_workflow_openrouter_preserves_medium_effort(monkeypatch):
     def post(url, *, headers, json, timeout):
         assert url == f"{llm.OPENROUTER_BASE_URL}/chat/completions"
         assert headers["Authorization"] == "Bearer gateway"
-        assert json["model"] == "anthropic/claude-haiku-5.5"
+        assert json["model"] == "anthropic/claude-opus-5.5"
         assert json["reasoning"] == {"effort": "medium", "exclude": True}
         assert json["provider"] == {"require_parameters": True}
         assert "_anthropic_effort" not in json
@@ -79,7 +79,7 @@ def test_workflow_openrouter_preserves_medium_effort(monkeypatch):
 
     monkeypatch.setattr(llm.httpx, "post", post)
     settings = Settings(
-        brain_workflow_vision_model="openrouter/anthropic/claude-haiku-5.5",
+        brain_workflow_vision_model="openrouter/anthropic/claude-opus-5.5",
         anthropic_api_key="direct",
         openrouter_api_key="gateway",
     )
@@ -90,7 +90,7 @@ def test_workflow_native_anthropic_preserves_medium_effort(monkeypatch):
     def post(url, *, headers, json, timeout):
         assert url == "https://api.anthropic.com/v1/messages"
         assert headers["x-api-key"] == "direct"
-        assert json["model"] == "claude-haiku-5-5"
+        assert json["model"] == "claude-opus-5-5"
         assert json["thinking"] == {"type": "adaptive"}
         assert json["output_config"] == {"effort": "medium"}
         assert json["messages"][0]["content"][0]["source"]["type"] == "base64"
