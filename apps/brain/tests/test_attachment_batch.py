@@ -1,6 +1,6 @@
 """Attachment vision uses asynchronous Luna Batch, including its workflow pass."""
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 import httpx
@@ -219,7 +219,7 @@ def test_partial_results_only_resubmit_missing_pages(monkeypatch, status):
 def test_retracted_during_collect_stops_before_rereading_or_uploading(monkeypatch):
     from brain.read import pipeline
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     job = {
         "id": 1,
         "started_at": now,
