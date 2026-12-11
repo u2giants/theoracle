@@ -98,7 +98,6 @@ _OPENAI_RATE_LIMIT_RETRIES = 4
 _OPENAI_RATE_LIMIT_MAX_DELAY = 30.0
 _RATE_RESET_RE = re.compile(r"^(\d+(?:\.\d+)?)(ms|s)$")
 _ANTHROPIC_DIRECT_PREFIX = "anthropic-direct/"
-_ANTHROPIC_OPENROUTER_PREFIX = "anthropic/"
 # OpenRouter writes Claude versions with dots (claude-haiku-5.5); Anthropic's
 # API writes them with dashes (claude-haiku-5-5).
 _CLAUDE_VERSION_DOT = re.compile(r"(?<=\d)\.(?=\d)")
@@ -108,25 +107,26 @@ _META_PROVIDER_PREFIXES = ("meta-model-api/", "meta-direct/")
 _OPENAI_PROVIDER_PREFIXES = ("openai-api/", "openai-direct/")
 _OPENAI_OPENROUTER_PREFIX = "openai/"
 _ANTHROPIC_PREFIXES = ("anthropic/", "claude-")
-# Every prefix POP Admin or older config may put before a model name.
-_ROUTE_PREFIXES = (
-    "openai-api/", "openai-direct/", "anthropic-direct/", "meta-direct/", "meta-model-api/",
+# Routing aliases are internal. Aggregators still need the publisher namespace.
+_ENDPOINT_PREFIXES = (
+    *_OPENAI_PROVIDER_PREFIXES, *_META_PROVIDER_PREFIXES, _ANTHROPIC_DIRECT_PREFIX,
     "google-direct/", "straitly-direct/", "subq-direct/", "zai-coding/", "openrouter/",
-    "openai/", "anthropic/", "google/", "z-ai/", "subq/",
 )
+_ROUTE_PREFIXES = (
+    *_ENDPOINT_PREFIXES,
+    "openai/", "anthropic/", "google/", "z-ai/", "subq/", "deepseek/", "qwen/", "meta-llama/",
+)
+
+
+def _strip_model_prefixes(model: str, prefixes: tuple[str, ...]) -> str:
+    while (prefix := next((p for p in prefixes if model.lower().startswith(p)), None)):
+        model = model[len(prefix) :]
+    return model
 
 
 def bare_model_id(model: str) -> str:
     """``gpt-6-luna`` from ``openai/gpt-6-luna``, ``openai-direct/gpt-6-luna``, etc."""
-    bare = model.strip().lower()
-    changed = True
-    while changed:
-        changed = False
-        for prefix in _ROUTE_PREFIXES:
-            if bare.startswith(prefix):
-                bare = bare[len(prefix) :]
-                changed = True
-    return bare
+    return _strip_model_prefixes(model.strip(), _ROUTE_PREFIXES).lower()
 
 
 def portal_endpoint(model: str | None, settings: Settings) -> str | None:
@@ -247,8 +247,6 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
       ``google/*``, ``meta-llama/*``) route to ``STRAITLY_BASE_URL`` with
       ``straitly_api_key(settings)``.
     """
-    if model and model.startswith(_META_PROVIDER_PREFIXES):
-        return META_BASE_URL, settings.brain_meta_api_key
     endpoint = portal_endpoint(model, settings)
     if endpoint == "straitly-direct":
         return STRAITLY_BASE_URL, straitly_api_key(settings)
@@ -264,6 +262,10 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
         return GLM_BASE_URL, glm_api_key(settings)
     if endpoint == "openrouter":
         return OPENROUTER_BASE_URL, settings.openrouter_api_key
+    if endpoint == "google-direct":
+        raise ValueError(f"Unsupported POP Admin endpoint {endpoint!r} for model {model!r}")
+    if model and model.startswith(_META_PROVIDER_PREFIXES):
+        return META_BASE_URL, settings.brain_meta_api_key
     if model and model.startswith(_OPENAI_PROVIDER_PREFIXES):
         return OPENAI_BASE_URL, openai_api_key(settings)
     if model and model.startswith(_OPENAI_OPENROUTER_PREFIX):
@@ -315,35 +317,17 @@ def has_provider_key(model: str | None, settings: Settings) -> bool:
 
 
 def strip_provider_prefix(model: str, base_url: str | None = None) -> str:
-    """Strip POP Admin or legacy direct prefixes before calling a provider API."""
-    if base_url == OPENROUTER_BASE_URL and model.startswith("openrouter/"):
-        return model.removeprefix("openrouter/")
-    for prefix in _META_PROVIDER_PREFIXES:
-        if model.startswith(prefix):
-            return model[len(prefix) :]
-    for prefix in _OPENAI_PROVIDER_PREFIXES:
-        if model.startswith(prefix):
-            return model[len(prefix) :]
-    if base_url == STRAITLY_BASE_URL and model.startswith(
-        ("straitly-direct/", "anthropic-direct/", "google-direct/", "zai-coding/")
-    ):
-        return model.split("/", 1)[1]
-    if base_url in (OPENAI_BASE_URL, STRAITLY_BASE_URL) and model.startswith(
-        _OPENAI_OPENROUTER_PREFIX
-    ):
-        return model[len(_OPENAI_OPENROUTER_PREFIX) :]
-    if base_url == ANTHROPIC_BASE_URL:
-        if model.startswith(_ANTHROPIC_DIRECT_PREFIX):
-            bare = model[len(_ANTHROPIC_DIRECT_PREFIX) :]
-        elif model.startswith(_ANTHROPIC_OPENROUTER_PREFIX):
-            bare = model[len(_ANTHROPIC_OPENROUTER_PREFIX) :]
-        else:
-            bare = model
-        return _CLAUDE_VERSION_DOT.sub("-", bare)
-    if base_url == GLM_BASE_URL and model.startswith(_GLM_PREFIX):
-        return model[len(_GLM_PREFIX) :]
-    if base_url == SUBQ_BASE_URL and model.startswith(_SUBQ_PREFIX):
-        return model[len(_SUBQ_PREFIX) :]
+    """Translate a configured model name into the selected provider's model ID."""
+    if base_url in (META_BASE_URL, OPENAI_BASE_URL, ANTHROPIC_BASE_URL, GLM_BASE_URL, SUBQ_BASE_URL):
+        model = _strip_model_prefixes(model.strip(), _ROUTE_PREFIXES)
+        if base_url == ANTHROPIC_BASE_URL:
+            return _CLAUDE_VERSION_DOT.sub("-", model)
+    elif base_url == STRAITLY_BASE_URL:
+        model = _strip_model_prefixes(model.strip(), (*_ENDPOINT_PREFIXES, _OPENAI_OPENROUTER_PREFIX))
+    elif base_url == OPENROUTER_BASE_URL:
+        model = _strip_model_prefixes(model.strip(), _ENDPOINT_PREFIXES)
+    else:
+        model = _strip_model_prefixes(model, (*_META_PROVIDER_PREFIXES, *_OPENAI_PROVIDER_PREFIXES))
     return model
 
 
