@@ -18,10 +18,10 @@ Provider routing (issue #426):
 - ``subq/*`` goes to SubQ's direct API with ``BRAIN_SUBQ_API_KEY`` /
   ``SUBQ_API_KEY``. SubQ allows 10 concurrent Savant requests per organization
   and sends no ``Retry-After``, so calls share an 8-slot gate and back off on 429.
-- Every Luna model (``*luna*`` under any OpenAI prefix) goes to Straitly
-  with the bare model id (owner ruling 2026-12-11, Albert: "switch it
-  EVERYWHERE in this app"). Straitly has no batch or flex tier, so the
-  OpenAI batch paths skip Luna and run it synchronously.
+- A POP Admin "Model Endpoints" choice for the bare model id (global or
+  Oracle-specific, popcre/shared-db#7623) overrides every prefix rule below.
+  Straitly has no batch or flex tier, so a model routed away from OpenAI
+  skips the OpenAI batch paths and runs synchronously.
 - An unset model goes to OpenRouter.
 - Everything else (DeepSeek, Qwen, Gemini, etc.) goes to Straitly with ``BRAIN_STRAITLY_API_KEY`` / ``STRAITLY_API_KEY``.
 
@@ -108,19 +108,34 @@ _META_PROVIDER_PREFIXES = ("meta-model-api/", "meta-direct/")
 _OPENAI_PROVIDER_PREFIXES = ("openai-api/", "openai-direct/")
 _OPENAI_OPENROUTER_PREFIX = "openai/"
 _ANTHROPIC_PREFIXES = ("anthropic/", "claude-")
-_ALL_OPENAI_PREFIXES = (*_OPENAI_PROVIDER_PREFIXES, _OPENAI_OPENROUTER_PREFIX)
+# Every prefix POP Admin or older config may put before a model name.
+_ROUTE_PREFIXES = (
+    "openai-api/", "openai-direct/", "anthropic-direct/", "meta-direct/", "meta-model-api/",
+    "google-direct/", "straitly-direct/", "subq-direct/", "zai-coding/", "openrouter/",
+    "openai/", "anthropic/", "google/", "z-ai/", "subq/",
+)
 
 
-def is_luna_model(model: str | None) -> bool:
-    """True for any GPT Luna model; those always run through Straitly."""
+def bare_model_id(model: str) -> str:
+    """``gpt-6-luna`` from ``openai/gpt-6-luna``, ``openai-direct/gpt-6-luna``, etc."""
+    bare = model.strip().lower()
+    changed = True
+    while changed:
+        changed = False
+        for prefix in _ROUTE_PREFIXES:
+            if bare.startswith(prefix):
+                bare = bare[len(prefix) :]
+                changed = True
+    return bare
+
+
+def portal_endpoint(model: str | None, settings: Settings) -> str | None:
+    """The POP Admin Model Endpoints choice for this model, if any (#7623)."""
     if not model:
-        return False
-    bare = model
-    for prefix in _ALL_OPENAI_PREFIXES:
-        if bare.startswith(prefix):
-            bare = bare[len(prefix) :]
-            break
-    return "luna" in bare.casefold() and "/" not in bare
+        return None
+    from brain.seats import shared_model_routes  # noqa: PLC0415 - seats imports llm users
+
+    return shared_model_routes(settings).get(bare_model_id(model))
 
 _PROVIDER_NAMES: dict[str, str] = {
     OPENROUTER_BASE_URL: "openrouter",
@@ -234,8 +249,21 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
     """
     if model and model.startswith(_META_PROVIDER_PREFIXES):
         return META_BASE_URL, settings.brain_meta_api_key
-    if is_luna_model(model):
+    endpoint = portal_endpoint(model, settings)
+    if endpoint == "straitly-direct":
         return STRAITLY_BASE_URL, straitly_api_key(settings)
+    if endpoint == "openai-direct":
+        return OPENAI_BASE_URL, openai_api_key(settings)
+    if endpoint == "anthropic-direct":
+        return ANTHROPIC_BASE_URL, anthropic_api_key(settings)
+    if endpoint == "meta-direct":
+        return META_BASE_URL, settings.brain_meta_api_key
+    if endpoint == "subq-direct":
+        return SUBQ_BASE_URL, subq_api_key(settings)
+    if endpoint == "zai-coding":
+        return GLM_BASE_URL, glm_api_key(settings)
+    if endpoint == "openrouter":
+        return OPENROUTER_BASE_URL, settings.openrouter_api_key
     if model and model.startswith(_OPENAI_PROVIDER_PREFIXES):
         return OPENAI_BASE_URL, openai_api_key(settings)
     if model and model.startswith(_OPENAI_OPENROUTER_PREFIX):
@@ -296,6 +324,10 @@ def strip_provider_prefix(model: str, base_url: str | None = None) -> str:
     for prefix in _OPENAI_PROVIDER_PREFIXES:
         if model.startswith(prefix):
             return model[len(prefix) :]
+    if base_url == STRAITLY_BASE_URL and model.startswith(
+        ("straitly-direct/", "anthropic-direct/", "google-direct/", "zai-coding/")
+    ):
+        return model.split("/", 1)[1]
     if base_url in (OPENAI_BASE_URL, STRAITLY_BASE_URL) and model.startswith(
         _OPENAI_OPENROUTER_PREFIX
     ):

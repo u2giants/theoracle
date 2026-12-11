@@ -28,6 +28,7 @@ _SHARED_CACHE_SECONDS = 3600.0
 _SHARED_ERROR_RETRY_SECONDS = 60.0
 _shared_cache: dict[str, str] = {}
 _shared_provider_rules_cache: list[dict[str, Any]] | None = None
+_shared_model_routes: dict[str, str] = {}
 _shared_cache_at = 0.0
 _shared_next_attempt_at = 0.0
 _shared_lock = threading.Lock()
@@ -71,6 +72,7 @@ def clear_cache() -> None:
     with _shared_lock:
         _shared_cache.clear()
         _shared_provider_rules_cache = None
+        _shared_model_routes.clear()
         _shared_cache_at = 0.0
         _shared_next_attempt_at = 0.0
 
@@ -91,7 +93,19 @@ def _fetch_shared_ai_payload(supabase_url: str, service_role_key: str) -> dict[s
         },
     )
     with urllib.request.urlopen(req, timeout=5.0) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        payload = json.loads(resp.read().decode("utf-8"))
+    try:
+        routes_req = urllib.request.Request(
+            f"{supabase_url.rstrip('/')}/rest/v1/rpc/get_ai_model_routes",
+            data=body,
+            method="POST",
+            headers=dict(req.headers),
+        )
+        with urllib.request.urlopen(routes_req, timeout=5.0) as resp:
+            payload["model_routes"] = json.loads(resp.read().decode("utf-8"))
+    except Exception:  # noqa: BLE001 - older shared database: keep prefix routing
+        pass
+    return payload
 
 
 def _shared_backend_config(settings: Settings) -> tuple[str | None, str, str] | None:
@@ -141,7 +155,16 @@ def _shared_ai_seats(settings: Settings) -> dict[str, str]:
             else None
         )
         complete_snapshot = isinstance(assignments, list) and provider_rules is not None
+        routes_payload = payload.get("model_routes")
+        next_routes = {
+            str(row.get("model_id") or "").strip().lower(): str(row.get("provider_endpoint") or "").strip().lower()
+            for row in (routes_payload if isinstance(routes_payload, list) else [])
+            if isinstance(row, dict) and row.get("model_id") and row.get("provider_endpoint")
+        }
         with _shared_lock:
+            if isinstance(routes_payload, list):
+                _shared_model_routes.clear()
+                _shared_model_routes.update(next_routes)
             if isinstance(assignments, list):
                 _shared_cache.clear()
                 _shared_cache.update(next_seats)
@@ -156,6 +179,13 @@ def _shared_ai_seats(settings: Settings) -> dict[str, str]:
         with _shared_lock:
             _shared_next_attempt_at = time.monotonic() + _SHARED_ERROR_RETRY_SECONDS
             return dict(_shared_cache)
+
+
+def shared_model_routes(settings: Settings) -> dict[str, str]:
+    """POP Admin endpoint per bare model id for Oracle (popcre/shared-db#7623)."""
+    _shared_ai_seats(settings)
+    with _shared_lock:
+        return dict(_shared_model_routes)
 
 
 def shared_provider_rules(settings: Settings) -> list[dict[str, Any]] | None:
