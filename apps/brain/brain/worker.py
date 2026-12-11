@@ -55,6 +55,7 @@ from brain.process_mining import handle_process_mining, maybe_queue_process_mini
 from brain.process_pass import handle_process_pass
 from brain.read.dates import handle_backfill_dates
 from brain.read.pipeline import handle_read_source
+from brain.read.state import lock_source_generation
 from brain.recommend.recommend import handle_recommend
 from brain.reembed import handle_reembed
 from brain.resolve.resolve import handle_resolve
@@ -369,13 +370,13 @@ def _finish_flat_claim(job_id: Any, progress: FlatProgress) -> str | None:
     """Publish a checkpoint or a terminal relations job in one transaction."""
     with get_pool().connection() as conn:
         row = conn.execute(
-            "SELECT payload FROM cmap.job WHERE id = %s AND state = 'running' "
+            "SELECT payload, lane FROM cmap.job WHERE id = %s AND state = 'running' "
             "AND started_at = %s FOR UPDATE",
             (job_id, progress.claimed_at),
         ).fetchone()
         if row is None:
             return None
-        payload = row[0]
+        payload, lane = row
         usage = payload.setdefault("usage", {})
         for key, count in progress.usage.items():
             usage[key] = usage.get(key, 0) + count
@@ -397,22 +398,25 @@ def _finish_flat_claim(job_id: Any, progress: FlatProgress) -> str | None:
         payload.pop("flat_checkpoint", None)
         if progress.relations_source_id is not None:
             source_id = progress.relations_source_id
-            live = conn.execute(
-                "SELECT 1 FROM cmap.source s WHERE s.id = %s AND s.retracted_at IS NULL "
-                "AND (SELECT c.id::text FROM cmap.chunk c WHERE c.source_id = s.id "
-                "ORDER BY c.ordinal LIMIT 1) IS NOT DISTINCT FROM %s FOR UPDATE",
-                (source_id, progress.generation),
-            ).fetchone()
+            live = lock_source_generation(conn, source_id, progress.generation)
             if (
                 live
                 and conn.execute(
-                    "SELECT 1 FROM cmap.job WHERE kind IN ('read_source', 'relations') "
-                    "AND payload->>'source_id' = %s AND state IN ('queued', 'running') LIMIT 1",
-                    (source_id,),
+                    "SELECT 1 FROM cmap.job WHERE kind = 'relations' "
+                    "AND payload->>'source_id' = %s AND state IN ('queued', 'running') "
+                    "AND (CASE WHEN payload ? 'generation' "
+                    "THEN payload->>'generation' IS NOT DISTINCT FROM %s "
+                    "ELSE state = 'queued' END) LIMIT 1",
+                    (source_id, progress.generation),
                 ).fetchone()
                 is None
             ):
-                insert_job(conn, "relations", {"source_id": source_id})
+                insert_job(
+                    conn,
+                    "relations",
+                    {"source_id": source_id, "generation": progress.generation},
+                    lane=lane,
+                )
         conn.execute(
             "UPDATE cmap.job SET payload = %s, state = 'done', "
             "finished_at = now(), error = NULL WHERE id = %s",
@@ -447,11 +451,19 @@ def after_job_failed(job: dict[str, Any], state: str | None) -> None:
     """A chain job that failed for good still gets the employee a reply."""
     if state != "failed" or job["kind"] not in CHAIN_KINDS:
         return
-    source_id = str((job.get("payload") or {}).get("source_id") or "")
+    payload = job.get("payload") or {}
+    source_id = str(payload.get("source_id") or "")
     if not source_id:
         return
     try:
-        conversation_mod.source_chain_ended(source_id, failed=True)
+        if job["kind"] == "relations" and "generation" in payload:
+            conversation_mod.source_chain_ended(
+                source_id,
+                failed=True,
+                generation=(payload["generation"],),
+            )
+        else:
+            conversation_mod.source_chain_ended(source_id, failed=True)
     except Exception as exc:
         logger.warning(
             "interview reply after failed %s not queued: %s", job["kind"], exc

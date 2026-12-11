@@ -671,13 +671,13 @@ def test_handle_relations_sibling_failure_propagates_to_source_chain_ended(
         monkeypatch.setattr(
             rel_mod,
             "finish_source",
-            lambda sid: "failed" if sid == sids[1] else "read",
+            lambda sid, **_kwargs: "failed" if sid == sids[1] else "read",
         )
         chain_calls: list[tuple[str, bool]] = []
         monkeypatch.setattr(
             rel_mod,
             "source_chain_ended",
-            lambda sid, *, failed, resolve=None: chain_calls.append((sid, failed))
+            lambda sid, *, failed, **_kwargs: chain_calls.append((sid, failed))
             or False,
         )
         after_calls: list[str] = []

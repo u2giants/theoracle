@@ -1,0 +1,183 @@
+from __future__ import annotations
+
+from threading import Event
+from uuid import UUID, uuid4
+
+import pytest
+from psycopg.types.json import Json
+
+from brain import worker
+from brain.config import get_settings
+from brain.db import INTERVIEW_LANE
+from brain.extract import relations
+from brain.extract.flat import FlatProgress
+from brain.read.state import finish_source
+
+
+def _source(db):
+    source_id = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, read_state) "
+        "VALUES ('text', 'Fixture', 'fixture', 'fixture', 10, 'extracting') RETURNING id::text"
+    ).fetchone()[0]
+    generation = db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 0, '{}'::jsonb, 'Current passage', 4) RETURNING id::text",
+        (source_id,),
+    ).fetchone()[0]
+    db.commit()
+    return source_id, generation
+
+
+def _finish_flat(db, source_id, generation):
+    worker.insert_job(db, "classify_extract", {"source_id": source_id})
+    db.commit()
+    claim = worker.claim_next_job(kinds=("classify_extract",))
+    assert claim is not None
+    return worker.record_result(
+        claim["id"],
+        None,
+        FlatProgress(
+            {},
+            relations_source_id=source_id,
+            generation=generation,
+            claimed_at=claim["started_at"],
+        ),
+    )
+
+
+def test_flat_handoff_ignores_a_running_relation_from_an_old_generation(db):
+    source_id, generation = _source(db)
+    old_generation = str(uuid4())
+    db.execute(
+        "INSERT INTO cmap.job (kind, state, payload) VALUES ('relations', 'running', %s)",
+        (Json({"source_id": source_id, "generation": old_generation}),),
+    )
+    db.commit()
+
+    assert _finish_flat(db, source_id, generation) == "done"
+    # A stale result must neither finish the replacement source nor prevent its own job.
+    relations.handle_relations(
+        {"payload": {"source_id": source_id, "generation": old_generation}}
+    )
+    assert finish_source(source_id, generation=(old_generation,)) is None
+    assert db.execute(
+        "SELECT read_state FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone() == ("extracting",)
+    assert _finish_flat(db, source_id, generation) == "done"
+    assert db.execute(
+        "SELECT payload->>'generation' FROM cmap.job WHERE kind = 'relations' AND state = 'queued'"
+    ).fetchall() == [(generation,)]
+
+
+@pytest.mark.parametrize(
+    ("source_state", "expected_count"),
+    [("extracting", 1), ("reading", 0)],
+)
+def test_flat_handoff_distinguishes_a_producing_read_from_a_replacement(
+    db,
+    source_state,
+    expected_count,
+):
+    source_id, generation = _source(db)
+    db.execute(
+        "UPDATE cmap.source SET read_state = %s WHERE id = %s",
+        (source_state, source_id),
+    )
+    db.execute(
+        "INSERT INTO cmap.job (kind, state, payload) VALUES ('read_source', 'running', %s)",
+        (Json({"source_id": source_id}),),
+    )
+    db.commit()
+    assert _finish_flat(db, source_id, generation) == "done"
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'relations' AND state = 'queued'"
+    ).fetchone() == (expected_count,)
+
+
+def test_interview_flat_handoff_keeps_the_interview_lane_in_the_worker_loop(
+    db, monkeypatch
+):
+    monkeypatch.setenv("BRAIN_INTERVIEW_LANE_ENABLED", "true")
+    get_settings.cache_clear()
+    source_id, generation = _source(db)
+    worker.insert_job(
+        db, "classify_extract", {"source_id": source_id}, lane=INTERVIEW_LANE
+    )
+    db.commit()
+    stop = Event()
+
+    def run_handler(claim):
+        stop.set()
+        return FlatProgress(
+            {},
+            relations_source_id=source_id,
+            generation=generation,
+            claimed_at=claim["started_at"],
+        )
+
+    monkeypatch.setattr(worker, "run_handler", run_handler)
+    worker.run_worker(stop, lane=INTERVIEW_LANE)
+    assert db.execute(
+        "SELECT lane FROM cmap.job WHERE kind = 'relations' AND state = 'queued'"
+    ).fetchall() == [(INTERVIEW_LANE,)]
+
+    # Even eligible message input must stay in its own lane.
+    db.execute("UPDATE cmap.source SET origin = 'email' WHERE id = %s", (source_id,))
+    db.commit()
+    assert relations._claim_sibling_message_jobs() == []
+
+
+def test_stale_tagged_relation_failure_cannot_notify_a_replacement_interview(db):
+    source_id, generation = _source(db)
+    conversation_id = db.execute(
+        "INSERT INTO cmap.interview_conversation (employee_id, state) "
+        "VALUES (%s, 'processing') RETURNING id",
+        (uuid4(),),
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.interview_turn (conversation_id, seq, direction, kind, source_id) "
+        "VALUES (%s, 1, 'in', 'answer', %s)",
+        (conversation_id, source_id),
+    )
+    db.commit()
+
+    job = {
+        "kind": "relations",
+        "payload": {
+            "source_id": source_id,
+            "generation": str(uuid4()),
+        },
+    }
+    worker.after_job_failed(job, "failed")
+    assert db.execute("SELECT processed, meta FROM cmap.interview_turn").fetchone() == (
+        False,
+        {},
+    )
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'interview_reply'"
+    ).fetchone() == (0,)
+
+    job["payload"]["generation"] = generation
+    worker.after_job_failed(job, "failed")
+    assert db.execute("SELECT processed, meta FROM cmap.interview_turn").fetchone() == (
+        True,
+        {"processing_failed": True},
+    )
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'interview_reply'"
+    ).fetchone() == (1,)
+
+
+def test_message_sibling_keeps_its_claimed_generation_across_requeue_and_next_slice(db):
+    source_id, generation = _source(db)
+    db.execute("UPDATE cmap.source SET origin = 'email' WHERE id = %s", (source_id,))
+    job_id = worker.insert_job(db, "relations", {"source_id": source_id})
+    db.commit()
+
+    assert relations._claim_sibling_message_jobs() == [(UUID(job_id), source_id, generation)]
+    relations._finish_sibling_job(job_id, requeue=True)
+    assert relations._claim_sibling_message_jobs() == [(UUID(job_id), source_id, generation)]
+    relations._queue_next_slice(job_id)
+    assert db.execute(
+        "SELECT DISTINCT payload->>'generation' FROM cmap.job WHERE kind = 'relations'"
+    ).fetchall() == [(generation,)]
