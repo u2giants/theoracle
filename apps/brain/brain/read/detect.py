@@ -277,13 +277,18 @@ def read_kind(kind: str, filename: str) -> str:
     return kind
 
 
+def is_xlsx_media_part(name: str) -> bool:
+    """Return whether the XLSX reader skips this package part."""
+    return name.lower().startswith("xl/media/")
+
+
 def verify_office_zip(stream: BinaryIO, kind: str) -> None:
     """Check an office container for the expected parts and zip-bomb sizes.
 
     ``stream`` must be seekable and ``kind`` one of docx/xlsx/pptx. Raises
     :class:`DetectError` when the archive does not hold that kind of document,
     or when the members declare more than ``MAX_OFFICE_UNCOMPRESSED_BYTES``
-    of uncompressed data.
+    of uncompressed data, excluding XLSX drawing media.
     """
     prefix = _ZIP_MEMBER_PREFIX.get(kind)
     if prefix is None:
@@ -297,6 +302,8 @@ def verify_office_zip(stream: BinaryIO, kind: str) -> None:
         names = archive.namelist()
         total_uncompressed = 0
         for info in archive.infolist():
+            if kind == KIND_XLSX and is_xlsx_media_part(info.filename):
+                continue
             total_uncompressed += info.file_size
         if total_uncompressed > MAX_OFFICE_UNCOMPRESSED_BYTES:
             raise DetectError(
