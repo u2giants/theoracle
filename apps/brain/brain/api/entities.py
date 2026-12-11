@@ -250,32 +250,75 @@ def _str_list(value: Any) -> list[str]:
 
 # Columns whose foreign key to cmap.entity would cascade-delete or null the
 # row when the merged-away entity is deleted; none sits in a unique key.
-_ENTITY_REF_COLUMNS = (
+_TYPED_ENTITY_REF_COLUMNS = (
     ("decision_record", "decider_person_entity_id"),
     ("decision_record", "decider_role_entity_id"),
-    ("decision_record", "subject_entity_id"),
     ("flow_step", "performer_entity_id"),
     ("flow_step", "performer_role_entity_id"),
     ("flow_step", "system_entity_id"),
     ("flow_step", "step_entity_id"),
     ("process_event", "actor_person_entity_id"),
     ("process_event", "actor_role_entity_id"),
-    ("process_event_object", "entity_id"),
     ("process_flow", "process_entity_id"),
     ("person_role_map", "role_entity_id"),
     ("person_role_map", "previous_role_entity_id"),
 )
+_ENTITY_REF_COLUMNS = _TYPED_ENTITY_REF_COLUMNS + (
+    ("decision_record", "subject_entity_id"),
+    ("process_event_object", "entity_id"),
+)
+
+
+def _check_merge_references(conn: Any, key: str, into: str, same_type: bool) -> None:
+    if not same_type:
+        for table, column in _TYPED_ENTITY_REF_COLUMNS + (
+            ("person_role_map", "person_entity_id"),
+        ):
+            if conn.execute(
+                f"SELECT 1 FROM cmap.{table} WHERE {column} = %s LIMIT 1",  # noqa: S608
+                (key,),
+            ).fetchone():
+                raise HTTPException(
+                    status_code=409,
+                    detail="cannot merge across types while the source has type-specific references",
+                )
+        if conn.execute(
+            "SELECT 1 FROM cmap.flow_step WHERE %s::uuid = ANY(observed_person_entity_ids) LIMIT 1",
+            (key,),
+        ).fetchone():
+            raise HTTPException(
+                status_code=409,
+                detail="cannot merge across types while the source is an observed performer",
+            )
+    if conn.execute(
+        "SELECT 1 FROM cmap.process_flow WHERE process_entity_id = %s "
+        "AND EXISTS (SELECT 1 FROM cmap.process_flow WHERE process_entity_id = %s) LIMIT 1",
+        (key, into),
+    ).fetchone():
+        raise HTTPException(
+            status_code=409, detail="both entities already have process flows"
+        )
 
 
 def _repoint_references(conn: Any, key: str, into: str) -> None:
     """Move every row that points at ``key`` onto ``into`` before ``key`` is
     deleted, so the merge loses no functions, roles, decisions or flow steps."""
     conn.execute(
-        "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
-        "SELECT %s, function_id, weight, origin FROM cmap.entity_function WHERE entity_id = %s ON CONFLICT DO NOTHING",
+        "INSERT INTO cmap.entity_function AS dest (entity_id, function_id, weight, origin) "
+        "SELECT %s, function_id, weight, origin FROM cmap.entity_function WHERE entity_id = %s "
+        "ON CONFLICT (entity_id, function_id) DO UPDATE "
+        "SET weight = EXCLUDED.weight, origin = EXCLUDED.origin "
+        "WHERE EXCLUDED.origin = 'admin' AND dest.origin = 'auto'",
         (into, key),
     )
-    # The destination keeps its own role row; take the source's only if it has none.
+    # Move the whole higher-priority role row, keeping the destination on ties.
+    conn.execute(
+        "DELETE FROM cmap.person_role_map AS dest USING cmap.person_role_map AS src "
+        "WHERE dest.person_entity_id = %s AND src.person_entity_id = %s "
+        "AND array_position(ARRAY['extracted', 'directory', 'admin'], src.origin) "
+        "  > array_position(ARRAY['extracted', 'directory', 'admin'], dest.origin)",
+        (into, key),
+    )
     conn.execute(
         "UPDATE cmap.person_role_map SET person_entity_id = %s "
         "WHERE person_entity_id = %s AND NOT EXISTS ("
@@ -291,6 +334,11 @@ def _repoint_references(conn: Any, key: str, into: str) -> None:
         "UPDATE cmap.flow_step SET observed_person_entity_ids = ARRAY("
         "  SELECT DISTINCT unnest(array_replace(observed_person_entity_ids, "
         "  %s::uuid, %s::uuid))) WHERE %s::uuid = ANY(observed_person_entity_ids)",
+        (key, into, key),
+    )
+    conn.execute(
+        "UPDATE cmap.open_question SET entity_ids = array_replace(entity_ids, %s::uuid, %s::uuid) "
+        "WHERE %s::uuid = ANY(entity_ids)",
         (key, into, key),
     )
 
@@ -319,8 +367,14 @@ def merge_entity(
         )
     reason = (body.reason or "").strip() or None
     with get_pool().connection() as conn:
+        # Serialize merges that share either entity, including merges into the same target.
+        conn.execute(
+            "SELECT id FROM cmap.entity WHERE id = ANY(%s::uuid[]) ORDER BY id FOR UPDATE",
+            ([key, into],),
+        )
         src_name, src_type = _entity_row(conn, key)
         dest_name, dest_type = _entity_row(conn, into)
+        _check_merge_references(conn, key, into, src_type == dest_type)
         src_key = entity_key(src_name, src_type)
         dest_key = entity_key(dest_name, dest_type)
         names = {src_key} | _alias_keys(conn, key)
