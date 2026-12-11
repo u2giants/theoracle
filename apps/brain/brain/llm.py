@@ -743,6 +743,8 @@ def post_chat_with_rescue(
         except (httpx.HTTPError, error_cls) as exc:
             if is_last:
                 raise
+            if chain[index + 1][0] == STRAITLY_BASE_URL and not _is_credit_exhausted(str(exc)):
+                raise  # Straitly backs up direct accounts only when credit runs out
             logger.warning(
                 "%s: provider %s failed for model %s; falling back to %s: %s",
                 label,
@@ -752,6 +754,20 @@ def post_chat_with_rescue(
                 str(exc)[:200],
             )
     raise error_cls(f"{label}: no provider for model {model!r}")
+
+
+_CREDIT_EXHAUSTED_MARKERS = (
+    "insufficient_quota",
+    "no credits remaining",
+    "credit balance is too low",
+    "exceeded your current quota",
+)
+
+
+def _is_credit_exhausted(message: str) -> bool:
+    """True when a direct OpenAI/Anthropic error says the account is out of credit."""
+    text = message.lower()
+    return any(marker in text for marker in _CREDIT_EXHAUSTED_MARKERS)
 
 
 def _openai_error_info(response: Any) -> tuple[str, str, str]:

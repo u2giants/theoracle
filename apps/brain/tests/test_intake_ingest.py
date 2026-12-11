@@ -437,7 +437,7 @@ def test_3pass_cost_rate(monkeypatch: pytest.MonkeyPatch) -> None:
     get_settings.cache_clear()
     s_batch = get_settings()
     monkeypatch.setattr("brain.seats.shared_model_routes", lambda _: {})
-    assert ingest.estimated_usd_per_passage(s_batch) == pytest.approx(0.0032)
+    assert ingest.estimated_usd_per_passage(s_batch) == pytest.approx(0.0018)
 
     monkeypatch.setattr(
         "brain.seats.shared_model_routes", lambda _: {"gpt-6-luna": "openai-direct"}

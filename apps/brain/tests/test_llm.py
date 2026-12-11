@@ -350,7 +350,7 @@ def test_glm_without_subscription_key_uses_cheapest_openrouter(
     assert body["provider"]["sort"] == "price"
 
 
-def test_direct_failure_falls_back_to_straitly(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_non_glm_failure_does_not_fall_back(monkeypatch: pytest.MonkeyPatch) -> None:
     urls: list[str] = []
 
     def fake_post(url: str, **kw: Any) -> _Resp:
@@ -363,10 +363,7 @@ def test_direct_failure_falls_back_to_straitly(monkeypatch: pytest.MonkeyPatch) 
             {"model": "anthropic/claude-opus-5.5", "messages": []},
             settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
         )
-    assert urls == [
-        f"{llm.ANTHROPIC_BASE_URL}/chat/completions",
-        f"{llm.STRAITLY_BASE_URL}/chat/completions",
-    ]
+    assert urls == [f"{llm.ANTHROPIC_BASE_URL}/chat/completions"]
 
 
 def test_first_attempt_untouched_when_content_present(
@@ -1387,5 +1384,5 @@ def test_openai_insufficient_quota_fails_fast_without_retry(
                 error_cls=_Boom,
                 label="t",
             )
-    assert len(calls) == 1
+    assert len(calls) == 2  # direct once, then Straitly once (credit fallback)
     assert delays == []
