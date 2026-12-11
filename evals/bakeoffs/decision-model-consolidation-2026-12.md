@@ -1,5 +1,5 @@
 ---
-summary: "Live 2026-12-01 benchmark results behind consolidating Decisions on OpenRouter liquid/d1.3-ultra and retiring scaledown.ai: accuracy, latency, reliability, price per candidate function."
+summary: "December 2026 Decisions benchmark: accuracy, latency, reliability and cost behind choosing liquid/d1.3-ultra and retiring scaledown.ai."
 kind: archive
 status: done
 read-when: a decision or plan cites the 2026-12-01 decision-model benchmark or the scaledown.ai retirement evidence

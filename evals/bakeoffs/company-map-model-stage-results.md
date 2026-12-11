@@ -1,5 +1,5 @@
 ---
-summary: "Company Map model bake-off results: the 2026-11-03 per-stage winners, runners-up and scores, and the 2026-12-10 document-reader comparison (Muse Ember 1.1 vs GPT-6 Luna)."
+summary: "Company Map model bake-off results: November 2026 stage winners and scores, plus the December document-reader comparison of Muse Ember 1.1 and GPT-6 Luna."
 kind: archive
 status: done
 read-when: a decision or handoff cites a Company Map model stage result, seat winner, or the 2026-12-10 document reader comparison

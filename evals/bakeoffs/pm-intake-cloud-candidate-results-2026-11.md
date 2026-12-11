@@ -1,5 +1,5 @@
 ---
-summary: "November 2026 cloud-candidate results for message intake relations and function assignment: zero-shot L8 candidates vs the correctness gate, and ScaleDown classify vs gpt-6-luna cost and accuracy."
+summary: "November 2026 PM intake results: zero-shot cloud candidates against the relations gate, and ScaleDown vs GPT-6 Luna for function assignment."
 kind: archive
 status: done
 read-when: a plan or handoff cites why cheap cloud routes failed the Step 2.3 gate, or why message function assignment routes to gpt-6-luna

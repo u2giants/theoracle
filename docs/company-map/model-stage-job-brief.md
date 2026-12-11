@@ -797,7 +797,7 @@ right after the midnight-UTC reset.
 **Provenance.** Every eval run records `models` (answer, grade, vision, embed,
 scaledown flag, extraction model counts). The results table below is filled
 from those rows — no number enters it without an eval_run id or a micro-eval
-output file under `docs/verification/company-map/bake-off/`.
+output file in the appropriate run folder under [`evals/bakeoffs/`](../../evals/bakeoffs/README.md).
 
 Bake-off results (2026-11-03 cycle): see [evals/bakeoffs/company-map-model-stage-results.md](../../evals/bakeoffs/company-map-model-stage-results.md).
 
