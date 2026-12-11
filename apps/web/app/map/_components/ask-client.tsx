@@ -190,6 +190,16 @@ function AnswerView({ answer, isAdmin }: { answer: Answer; isAdmin: boolean }) {
           {answer.answer_md}
         </ReactMarkdown>
       </div>
+      {answer.unknowns && answer.unknowns.length > 0 && (
+        <div className="space-y-1 text-sm">
+          <p className="font-medium">Unresolved topics</p>
+          <ul className="list-disc pl-5">
+            {answer.unknowns.map((topic) => (
+              <li key={topic}>{topic}</li>
+            ))}
+          </ul>
+        </div>
+      )}
       {answer.citations.length > 0 && (
         <ol className="list-decimal space-y-1 pl-5 text-xs">
           {answer.citations.map((cite, index) => (

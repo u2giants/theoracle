@@ -106,12 +106,14 @@ def test_abstention_gives_a_next_contact() -> None:
         {
             "answer_md": "The date is Tuesday. (uncited)",
             "citations": [],
-            "_abstention": "I couldn't verify the date. Ask the scheduling lead.",
+            "_abstention": "Ask Jane, who owns scheduling.",
         },
         get_settings(),
         {},
     )
-    assert result["answer_md"] == "I couldn't verify the date. Ask the scheduling lead."
+    assert result["answer_md"] == (
+        "I couldn't verify an answer. Ask your manager who can confirm it."
+    )
     assert result["supported_share"] == 0
     assert "_abstention" not in result
 
@@ -129,6 +131,45 @@ def test_dropped_list_item_leaves_no_dangling_number(monkeypatch: pytest.MonkeyP
     )
     assert result["answer_md"] == "2. Confirmed date [1]"
     assert result["unknowns"] == ["Could not verify: 1. Unverified date"]
+
+
+def test_soft_wrap_keeps_qualification_with_citation(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = []
+
+    def check(planned, _settings):
+        seen.extend(sentence for _, sentence, _ in planned)
+        return {index: "supported" for index, *_ in planned}, 0
+
+    monkeypatch.setattr(answer_mod, "_run_checks", check)
+    draft = "- For orders above $500,\n  manager approval is required [1].\n- Shipping time"
+    result = answer_mod._verify_support(
+        {"answer_md": answer_mod._renumber(draft, {1: 1}), "citations": [{"quote": draft}]},
+        get_settings(),
+        {},
+    )
+    assert len(seen) == 1 and "For orders above $500," in seen[0]
+    assert "manager approval is required" in seen[0]
+    assert result["answer_md"] == "- For orders above $500, manager approval is required. [1]"
+    assert result["unknowns"] == ["Could not verify: - Shipping time"]
+
+
+@pytest.mark.parametrize("draft", ["250 [1]", "250 [1]."])
+def test_numeric_answers_require_support(monkeypatch: pytest.MonkeyPatch, draft: str) -> None:
+    monkeypatch.setattr(
+        answer_mod, "_run_checks",
+        lambda planned, _: ({index: "supported" for index, *_ in planned}, 0),
+    )
+    md = answer_mod._renumber(f"{draft}\n\n300", {1: 1})
+    result = answer_mod._verify_support(
+        {"answer_md": md, "citations": [{"quote": "The order total is 250 units."}]},
+        get_settings(),
+        {},
+    )
+    assert result["answer_md"] == draft
+    assert result["supported_share"] == 1
+    assert result["unknowns"] == ["Could not verify: 300"]
+    assert not answer_mod._has_factual_content("1.")
+    assert not answer_mod._has_factual_content("[1]")
 
 
 def test_trimmed_and_compressed_chunks_rejected_from_citations(
@@ -343,7 +384,8 @@ def test_abstained_flag_prepends_gap_and_contact_even_with_background(
         {},
     )
     assert result["answer_md"].startswith(
-        "The documents do not state the end-to-end duration; ask IT & Systems."
+        "I couldn't verify a complete answer. Ask your manager who can confirm "
+        "the remaining details."
     )
     assert "[1]" in result["answer_md"]
     assert len(result["citations"]) == 1

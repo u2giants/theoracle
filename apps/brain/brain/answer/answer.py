@@ -466,9 +466,21 @@ def _rewrite_sentence(
     return _flat_ask(prompt, settings, "sentence")
 
 
-def _has_words(text: str) -> bool:
-    """True when the text holds letters or CJK — a real sentence, not a marker run."""
-    return any(ch.isalpha() for ch in text)
+_LIST_MARKER = r"[ \t]*(?:[-+*]|[0-9]{1,9}[.)])(?:[ \t]+|(?=\r?$))"
+_LIST_PREFIX = re.compile(_LIST_MARKER, re.MULTILINE)
+_MARKDOWN_BOUNDARY = re.compile(
+    rf"(\r?\n(?:[ \t]*\r?\n)+|\r?\n(?={_LIST_MARKER}))",
+    re.MULTILINE,
+)
+
+
+def _has_factual_content(text: str) -> bool:
+    """Count words and numbers, excluding bare list and citation markers."""
+    text = text.strip()
+    marker = _LIST_PREFIX.match(text)
+    if marker:
+        text = text[marker.end():]
+    return any(ch.isalnum() for ch in _MARKER.sub("", text))
 
 
 def _needs_priority(sentence: str) -> bool:
@@ -488,11 +500,10 @@ def supported_share_of(answer_md: str, citations: list[dict[str, Any]]) -> float
     A sentence counts as supported when it carries a kept ``[n]`` marker and
     none of H1's marks (``(unsupported — my inference)`` after the rewrite
     attempt, ``(uncited)`` when it has no citation, ``(verifying)`` when the
-    check did not run). Fragment runs without letters (list numbering) are
-    not sentences and stay out of the count. This is what B2's
-    ``supported_sentence_share`` seam reads.
+    check did not run). Bare list and citation markers stay out of the count.
+    This is what B2's ``supported_sentence_share`` seam reads.
     """
-    sentences = [s for s, _sep in _support_slices(answer_md) if _has_words(s)]
+    sentences = [s for s, _sep in _support_slices(answer_md) if _has_factual_content(s)]
     if not sentences:
         return 0.0
     kept = len(citations)
@@ -561,7 +572,7 @@ def _verify_support(
     slices = _support_slices(answer_md)
     planned: list[tuple[int, str, list[str]]] = []
     for index, (sentence, _separator) in enumerate(slices):
-        if not _has_words(sentence):
+        if not _has_factual_content(sentence):
             continue
         found = [int(value) for value in _MARKER.findall(sentence)]
         quotes = [
@@ -622,7 +633,7 @@ def _verify_support(
     pieces: list[str] = []
     unknowns = list(result.get("unknowns") or [])
     abstained = bool(result.pop("_abstained", False))
-    abstention = result.pop("_abstention", None)
+    result.pop("_abstention", None)
     for index, (sentence, separator) in enumerate(slices):
         if index in adopted:
             pieces.append(adopted[index] + separator)
@@ -630,7 +641,7 @@ def _verify_support(
             index in sentence_by_index or UNCITED_TAG in sentence or _MARKER.search(sentence)
         ):
             topic = _MARKER.sub("", sentence.removesuffix(UNCITED_TAG)).strip()
-            if _has_words(topic):
+            if _has_factual_content(sentence.removesuffix(UNCITED_TAG)):
                 unknowns.append(f"Could not verify: {topic}")
             if pieces and "\n" in separator:
                 pieces[-1] = pieces[-1].rstrip() + separator
@@ -641,16 +652,13 @@ def _verify_support(
         verified_md, citations
     )
     result["supported_share"] = supported_share_of(verified_md, result["citations"])
-    if not _has_words(verified_md):
-        verified_md = abstention or (
-            "I couldn't verify an answer. Ask your manager who can confirm it."
+    if not _has_factual_content(verified_md):
+        verified_md = "I couldn't verify an answer. Ask your manager who can confirm it."
+    elif abstained:
+        verified_md = (
+            "I couldn't verify a complete answer. Ask your manager who can confirm "
+            f"the remaining details.\n\n{verified_md}"
         )
-    elif (
-        abstained
-        and abstention
-        and abstention.casefold()[:40] not in verified_md.casefold()
-    ):
-        verified_md = f"{abstention}\n\n{verified_md}"
     result["answer_md"] = verified_md
     result["unknowns"] = list(dict.fromkeys(unknowns))
     usage["support_calls"] = (
@@ -727,18 +735,19 @@ def _route_functions(
 
 
 def _sentence_slices(text: str) -> list[tuple[str, str]]:
-    """Keep Markdown list items with their sentences, including unpunctuated lines."""
+    """Split paragraphs and list items into sentences, keeping soft wraps intact."""
     out: list[tuple[str, str]] = []
-    for line in text.splitlines(keepends=True):
-        body = line.rstrip("\r\n")
-        newline = line[len(body):]
-        number = re.match(r"\s*\d+[.)][ \t]+", body)
-        prefix = number[0] if number else ""
+    blocks = _MARKDOWN_BOUNDARY.split(text)
+    for index in range(0, len(blocks), 2):
+        body = blocks[index]
+        boundary = blocks[index + 1] if index + 1 < len(blocks) else ""
+        marker = _LIST_PREFIX.match(body)
+        prefix = marker[0] if marker else body[: len(body) - len(body.lstrip())]
         sentences = sentence_slices(body[len(prefix):]) or [("", "")]
         first, first_separator = sentences[0]
         sentences[0] = prefix + first, first_separator
         last, last_separator = sentences[-1]
-        sentences[-1] = last, last_separator + newline
+        sentences[-1] = last, last_separator + boundary
         out.extend(sentences)
     return out
 
@@ -775,14 +784,15 @@ def _renumber(
     """Rewrite [n] markers to the filtered citation numbers.
 
     A marker whose citation was dropped disappears; a sentence left without
-    any citation is flagged for the support pass. Fragment runs without
-    letters (list numbering) pass through untouched.
+    any citation is flagged for the support pass. Bare list markers pass
+    through untouched.
     """
     pieces: list[str] = []
     for sentence, separator in _support_slices(answer_md):
+        has_content = _has_factual_content(sentence)
         found = [int(value) for value in _MARKER.findall(sentence)]
         if not found:
-            if _has_words(sentence):
+            if has_content:
                 pieces.append(sentence + " " + UNCITED_TAG + separator)
             else:
                 pieces.append(sentence + separator)
@@ -791,10 +801,17 @@ def _renumber(
         kept = kept[:marker_limit]
         stripped = re.sub(r"\s*\[\d+\]", "", sentence)
         stripped = re.sub(r"\s{2,}", " ", stripped).strip()
+        numeric_stop = has_content and re.fullmatch(r"[0-9]{1,9}[.)]", stripped)
         if kept:
             markers = "".join(f" [{value}]" for value in kept)
-            pieces.append(stripped + markers + separator)
+            if numeric_stop:
+                # Keep the citation before the stop so Markdown renders the number as text.
+                pieces.append(stripped[:-1] + markers + stripped[-1] + separator)
+            else:
+                pieces.append(stripped + markers + separator)
         else:
+            if numeric_stop:
+                stripped = stripped[:-1]
             pieces.append(stripped + " " + UNCITED_TAG + separator)
     return "".join(pieces)
 
