@@ -21,7 +21,6 @@ from brain.config import get_settings
 from brain.db import enqueue_job, get_pool, lock_entity_writes
 from brain.embed import embed_and_store
 from brain.interview.conversation import source_chain_ended
-from brain.llm_batch import is_openai_batch_model
 from brain.read.archive import (
     read_ai_postscript,
     read_keynote,
@@ -34,7 +33,6 @@ from brain.read.attachment_batch import (
     AttachmentReadDeferred,
     use_batch,
 )
-from brain.read.attachment_batch import MODEL as ATTACHMENT_BATCH_MODEL
 from brain.read.attachment_relevance import (
     DESIGN_SKIP_REASON,
     TASK_CONTEXT_SQL,
@@ -214,16 +212,15 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
         conn.commit()
     # Luna vision runs through Straitly (no batch tier, owner ruling 2026-12-11);
     # a batch already submitted before the switch is still collected.
-    batch = (
-        AttachmentBatch(job, get_settings())
-        if provider_item_type == "attachment"
-        and (is_openai_batch_model(ATTACHMENT_BATCH_MODEL) or payload.get(CHECKPOINT) is not None)
-        else None
-    )
-    if batch is not None and retracted_at is not None:
+    is_attachment = provider_item_type == "attachment"
+    if is_attachment and retracted_at is not None:
+        if payload.get(CHECKPOINT) is None:
+            return None
+        batch = AttachmentBatch(job, get_settings())
         return None if batch.abandon() else AttachmentReadDeferred()
+    batch = AttachmentBatch(job, get_settings(), collect_only=True) if is_attachment else None
     # Finish collecting already-authorized work before reevaluating design context.
-    if batch is not None:
+    if batch is not None and payload.get(CHECKPOINT) is not None:
         try:
             collected = batch.collect(parse_visual_json)
             if collected is None:
@@ -266,9 +263,6 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
             else:
                 with use_batch(batch) if batch is not None else nullcontext():
                     chunks = read_chunks(read_kind(kind, storage_path), data, usage)
-                if batch is not None and batch.incomplete:
-                    batch.submit()
-                    return AttachmentReadDeferred()
             _record_read_notes(source_id, notes)
             pairs = _store_chunks(source_id, chunks)
             with pool.connection() as conn:

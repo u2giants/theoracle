@@ -63,6 +63,7 @@ class AttachmentBatch:
     optional_requests: set[str] = field(default_factory=set)
     input_bytes: int = 0
     incomplete: bool = False
+    collect_only: bool = False
 
     @property
     def checkpoint(self) -> dict[str, Any]:
@@ -105,15 +106,15 @@ class AttachmentBatch:
             f"{MODEL}\0{workflow}\0{prompt}\0{image_url}".encode()
         ).hexdigest()
         results = self.checkpoint.get("results", {})
-        if optional and not workflow:
+        if optional and not workflow and key not in results:
             # Separate mixed-page failures from required reads of the same image.
             # Reuse successful results saved under the original key.
-            if key in results:
-                return results[key]
             key = hashlib.sha256(f"{key}:optional".encode()).hexdigest()
         result = results.get(key)
-        if result is not None:
+        if result is not None and not (self.collect_only and result.get("error")):
             return result
+        if self.collect_only:
+            return None
         self.incomplete = True
         if key in self.requests:
             return None
@@ -200,8 +201,19 @@ class AttachmentBatch:
             return True
         with self._client() as client:
             if "id" not in pending:
-                self._create(client, pending)
-                return False
+                if not self.collect_only:
+                    self._create(client, pending)
+                    return False
+                batch_id = self._find_existing(client, pending)
+                if batch_id is None:
+                    deleted = client.delete(f"files/{pending['file']}")
+                    if deleted.status_code != 404:
+                        deleted.raise_for_status()
+                    results = self.checkpoint.get("results", {})
+                    return True if self._save({"results": results}) else None
+                pending = {**pending, "id": batch_id}
+                if not self._save({**self.checkpoint, "pending": pending}):
+                    return None
             response = client.get(f"batches/{pending['id']}")
             response.raise_for_status()
             batch = response.json()
@@ -245,6 +257,8 @@ class AttachmentBatch:
                 item = recovered.get(key)
                 if item is not None and item.status == "ok":
                     results[key] = {"payload": item.payload, "usage": item.usage}
+                elif self.collect_only:
+                    continue
                 elif key in optional:
                     error = errors.get(key) or (item.error if item is not None else None)
                     results[key] = {"error": error or missing_page_error}
