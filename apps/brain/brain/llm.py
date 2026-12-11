@@ -306,15 +306,16 @@ def provider_chain(
 ) -> list[tuple[str, str | None]]:
     """Every ``(base_url, api_key)`` to try for ``model``, in order.
 
-    GLM models try the subscription first when its key is configured and
-    can fall back to OpenRouter when its key is available. Without a
-    subscription key, OpenRouter is the sole GLM target. Every other model
-    has exactly one target.
+    POP Admin controls fallback for models it routes. Otherwise, direct OpenAI
+    and Anthropic can fall back to Straitly, and GLM can fall back to OpenRouter.
+    Background Haiku with batching enabled stays on Anthropic direct.
     """
     first = resolve_provider(model, settings)
     chain = [first]
     if (
         first[0] == ANTHROPIC_BASE_URL
+        and model
+        and bare_model_id(model).startswith("claude-haiku-")
         and is_background()
         and getattr(settings, "brain_anthropic_batch_enabled", True)
     ):
@@ -330,7 +331,7 @@ def provider_chain(
     elif first[0] in (OPENAI_BASE_URL, ANTHROPIC_BASE_URL) and (straitly := straitly_api_key(settings)):
         # Default until POP Admin routes the model: direct first, Straitly after.
         chain.append((STRAITLY_BASE_URL, straitly))
-    if (
+    elif (
         model
         and model.startswith(_GLM_PREFIX)
         and first[0] == GLM_BASE_URL

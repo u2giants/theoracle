@@ -142,3 +142,31 @@ def test_background_anthropic_never_falls_back_to_straitly(
     monkeypatch.setattr(llm, "is_background", lambda: True)
     assert llm.provider_chain("anthropic/claude-haiku-5.5", _settings()) == [
         (ANTHROPIC_BASE_URL, "anthropic-test")]
+
+
+def test_background_opus_keeps_portal_fallback(
+    routes: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    routes["claude-opus-5-5"] = "anthropic-direct"
+    monkeypatch.setattr(seats, "shared_model_fallbacks", lambda _: {
+        "claude-opus-5-5": "straitly-direct",
+    })
+    with llm.background_pricing():
+        assert llm.provider_chain("anthropic/claude-opus-5.5", _settings()) == [
+            (ANTHROPIC_BASE_URL, "anthropic-test"), (STRAITLY_BASE_URL, "straitly-test"),
+        ]
+
+
+@pytest.mark.parametrize("fallback", ["", "openrouter"])
+def test_portal_glm_uses_only_configured_fallback(
+    routes: dict[str, str], monkeypatch: pytest.MonkeyPatch, fallback: str,
+) -> None:
+    routes["glm-5.4"] = "zai-coding"
+    monkeypatch.setattr(seats, "shared_model_fallbacks", lambda _: {"glm-5.4": fallback})
+    settings = Settings(
+        _env_file=None, brain_glm_api_key="glm-test", openrouter_api_key="openrouter-test",
+    )
+    expected = [(llm.GLM_BASE_URL, "glm-test")]
+    if fallback:
+        expected.append((llm.OPENROUTER_BASE_URL, "openrouter-test"))
+    assert llm.provider_chain("z-ai/glm-5.4", settings) == expected
