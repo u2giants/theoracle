@@ -892,6 +892,7 @@ def test_admin_merge_moves_references(
     src = _admin_entity(db, "Person", "J. Smith")
     dest = _admin_entity(db, "Person", "Jessica Smith")
     role = _admin_entity(db, "Role", "Buyer")
+    inferred_role = _admin_entity(db, "Role", "Reviewer")
     proc = _admin_entity(db, "Process", "Licensing approval")
     f1, f2 = (
         str(
@@ -903,14 +904,14 @@ def test_admin_merge_moves_references(
         for k in ("merge_f1", "merge_f2")
     )
     db.execute(
-        "INSERT INTO cmap.entity_function (entity_id, function_id, weight) "
-        "VALUES (%s, %s, 1), (%s, %s, 1), (%s, %s, 1)",
+        "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
+        "VALUES (%s, %s, 0.75, 'admin'), (%s, %s, 1, 'auto'), (%s, %s, 0.25, 'auto')",
         (src, f1, src, f2, dest, f1),
     )
     db.execute(
         "INSERT INTO cmap.person_role_map (person_entity_id, role_entity_id, origin) "
-        "VALUES (%s, %s, 'admin')",
-        (src, role),
+        "VALUES (%s, %s, 'admin'), (%s, %s, 'extracted')",
+        (src, role, dest, inferred_role),
     )
     flow = db.execute(
         "INSERT INTO cmap.process_flow (process_entity_id, title) "
@@ -922,6 +923,11 @@ def test_admin_merge_moves_references(
         "observed_person_entity_ids) VALUES (%s, 1, %s, ARRAY[%s, %s]::uuid[])",
         (flow, src, src, dest),
     )
+    question = db.execute(
+        "INSERT INTO cmap.open_question (question, why, entity_ids) "
+        "VALUES ('Who approves?', 'Missing owner', ARRAY[%s]::uuid[]) RETURNING id",
+        (src,),
+    ).fetchone()[0]
     db.commit()
 
     body = client.post(
@@ -930,21 +936,75 @@ def test_admin_merge_moves_references(
     assert body.status_code == 200, body.text
 
     functions = db.execute(
-        "SELECT function_id::text FROM cmap.entity_function WHERE entity_id = %s",
+        "SELECT function_id::text, weight, origin FROM cmap.entity_function WHERE entity_id = %s",
         (dest,),
     ).fetchall()
-    assert sorted(r[0] for r in functions) == sorted([f1, f2])
+    assert set(functions) == {(f1, 0.75, "admin"), (f2, 1, "auto")}
     assert db.execute(
-        "SELECT role_entity_id::text FROM cmap.person_role_map "
+        "SELECT role_entity_id::text, origin FROM cmap.person_role_map "
         "WHERE person_entity_id = %s",
         (dest,),
-    ).fetchone() == (role,)
+    ).fetchone() == (role, "admin")
     step = db.execute(
         "SELECT performer_entity_id::text, observed_person_entity_ids::text[] "
         "FROM cmap.flow_step WHERE flow_id = %s",
         (flow,),
     ).fetchone()
     assert step == (dest, [dest])
+    assert db.execute(
+        "SELECT entity_ids::text[] FROM cmap.open_question WHERE id = %s", (question,)
+    ).fetchone() == ([dest],)
+
+
+def test_admin_merge_rejects_two_process_flows(
+    db: Any, client: Any, admin_headers: dict[str, str]
+) -> None:
+    src = _admin_entity(db, "Process", "Approval")
+    dest = _admin_entity(db, "Process", "Licensing approval")
+    db.execute(
+        "INSERT INTO cmap.process_flow (process_entity_id, title) "
+        "VALUES (%s, 'Approval'), (%s, 'Licensing approval')",
+        (src, dest),
+    )
+    db.commit()
+
+    body = client.post(
+        f"/entities/{src}/merge", headers=admin_headers, json={"into": dest}
+    )
+    assert body.status_code == 409, body.text
+    assert set(
+        db.execute("SELECT process_entity_id::text FROM cmap.process_flow").fetchall()
+    ) == {(src,), (dest,)}
+    assert db.execute("SELECT 1 FROM cmap.correction").fetchone() is None
+
+
+def test_admin_merge_rejects_cross_type_observed_person(
+    db: Any, client: Any, admin_headers: dict[str, str]
+) -> None:
+    src = _admin_entity(db, "Person", "J. Smith")
+    dest = _admin_entity(db, "Role", "Buyer")
+    proc = _admin_entity(db, "Process", "Approval")
+    flow = db.execute(
+        "INSERT INTO cmap.process_flow (process_entity_id, title) "
+        "VALUES (%s, 'Approval') RETURNING id",
+        (proc,),
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.flow_step (flow_id, ordinal, observed_person_entity_ids) "
+        "VALUES (%s, 1, ARRAY[%s]::uuid[])",
+        (flow, src),
+    )
+    db.commit()
+
+    body = client.post(
+        f"/entities/{src}/merge", headers=admin_headers, json={"into": dest}
+    )
+    assert body.status_code == 409, body.text
+    assert db.execute(
+        "SELECT observed_person_entity_ids::text[] FROM cmap.flow_step WHERE flow_id = %s",
+        (flow,),
+    ).fetchone() == ([src],)
+    assert db.execute("SELECT 1 FROM cmap.entity WHERE id = %s", (src,)).fetchone()
 
 
 def test_never_merge_respected(
