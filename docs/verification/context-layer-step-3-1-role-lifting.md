@@ -39,3 +39,13 @@ Role lifting writes `cmap.person_role_map` rows and flow-step role links, not `c
 - Lifting also runs in every `directory_sync` (a priority job, #1126). A long resolve run hands the entity-write lock to a queued waiter every 30 s (#1135), and only the linker worker runs resolve (#1133), so the sync is not starved. Live: the sync waited 37 s and lifted a former Design Project Manager on 2026-12-09.
 - `gap_target` now returns `(department, employee name or None, employee_id or None)`.
 - After any role change, re-run the ClickUp actors-only refresh only once the brain's ClickUp catalog is fresh (30 minutes after the change, or after a restart); an earlier refresh reuses the old roles. A title correction (not a real job change) must also clear `role_changed_at` and `previous_role_entity_id`, or every step before the correction loses its role (2026-12-09).
+
+## Entity merge regression
+
+The [December 9 merge proof](https://github.com/u2giants/theoracle/issues/768#issuecomment-7566414360)
+used a manual copy to preserve 12 function assignments and one decision
+reference before merging the duplicate. [#1189](https://github.com/u2giants/theoracle/pull/1189)
+now repoints references in the normal merge and has a passing integration
+test. Use `directory`, `extracted`, or `admin` for role-map fixture origins.
+For the next owner-approved real merge, verify the kept entity's function
+assignments against the distinct union of the two pre-merge sets.
