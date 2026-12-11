@@ -763,14 +763,16 @@ def test_global_ignores_superseded_reports(
     db.commit()
     fake = fake_answer(monkeypatch)
     fake_compress(monkeypatch)
-    monkeypatch.setattr(answer_mod, "_global_passages", lambda *_: ([], [], []))
     result = answer_question("How long do approvals take?", "global", [])
     assert result["mode_used"] == "global"
     assert "three weeks" in result["answer_md"]
     assert "two days" not in result["answer_md"]
     assert {item["source_id"] for item in result["citations"]} == {new}
     assert all("old build" not in item["title"] for item in result["communities"])
-    assert all("two days" not in prompt for prompt in fake.prompts)
+    report_section, passages = fake.prompts[-1].split("\nPASSAGES (", 1)
+    assert "Approvals are fast, two days" not in report_section
+    assert "Approvals take two days." in passages
+    assert all("Company (old build)" not in prompt for prompt in fake.prompts)
 
 
 # ------------------------------- H1: every sentence supported or marked

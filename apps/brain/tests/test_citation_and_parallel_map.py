@@ -390,6 +390,7 @@ def test_abstained_flag_prepends_gap_and_contact_even_with_background(
     assert "[1]" in result["answer_md"]
     assert len(result["citations"]) == 1
     assert "_abstained" not in result
+    assert result["supported_share"] == pytest.approx(0.3333)
 
 
 def test_global_answer_includes_and_verifies_map_wide_passages(
@@ -403,6 +404,14 @@ def test_global_answer_includes_and_verifies_map_wide_passages(
         "Product cost and wholesale price are agreed before the purchase order is cut.",
         "business-process",
     )
+    old_passage = "Product cost and wholesale price were set after the purchase order."
+    old_source = _seed_text(db, old_passage, "superseded-business-process")
+    db.execute(
+        "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, decided_at) "
+        "VALUES (%s, %s, 'admin', now())",
+        (source_id, old_source),
+    )
+    db.commit()
     chunk_id = str(
         db.execute(
             "SELECT id::text FROM cmap.chunk WHERE source_id = %s",
@@ -423,6 +432,7 @@ def test_global_answer_includes_and_verifies_map_wide_passages(
     result = answer_question("How do product cost and wholesale price move?", "global", [])
     assert result["mode_used"] == "global"
     assert "PASSAGES (verbatim source text" in fake.prompts[-1]
+    assert old_passage not in fake.prompts[-1]
     assert len(result["citations"]) == 1
     assert result["citations"][0]["chunk_id"] == chunk_id
     assert result["supported_share"] == pytest.approx(1.0)

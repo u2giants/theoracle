@@ -10,6 +10,7 @@ import pytest
 from psycopg.errors import UndefinedColumn
 
 from brain.answer import answer, lexical
+from brain.config import Settings
 
 
 def test_english_query_keeps_content_verbs() -> None:
@@ -767,3 +768,77 @@ def test_evidence_reserve_share_gives_passages_at_least_40_percent(
     assert len(kept[2]) >= 4
     assert answer._tokens(rendered["passages"]) >= 360
 
+
+
+@pytest.mark.parametrize("operational_lookup,expected_records", [(True, 5), (False, 1)])
+def test_global_budget_caps_operational_passages(
+    monkeypatch: pytest.MonkeyPatch, operational_lookup: bool, expected_records: int
+) -> None:
+    records = [
+        {
+            "id": f"record-{i}",
+            "source_id": f"source-{i}",
+            "title": "Record",
+            "text": " ".join(["record"] * 15),
+            "rag_only": True,
+        }
+        for i in range(8)
+    ]
+    process = {
+        "id": "process",
+        "source_id": "process-source",
+        "title": "Process",
+        "text": "Purchase approval requires sign-off.",
+    }
+
+    def select_chunks(*_args, retrieval):
+        retrieval.is_operational_lookup = operational_lookup
+        return [*records[:-1], process]
+
+    ask = Mock(return_value={})
+    stubs = {
+        "get_pool": lambda: SimpleNamespace(connection=lambda: nullcontext(None)),
+        "_load_reports": lambda *_: [],
+        "disagreement_evidence": lambda *_: [],
+        "embed_texts": lambda *_: [[1.0]],
+        "_select_chunks": select_chunks,
+        "_expand_parent_threads": lambda *_: [records[-1]],
+        "_quotes_for": lambda *_: [],
+        "_tokens": lambda text: len(text.split()),
+        "_ask": ask,
+    }
+    for name, stub in stubs.items():
+        monkeypatch.setattr(answer, name, stub)
+
+    settings = SimpleNamespace(brain_answer_context_tokens=400)
+    answer._global_answer("What happened?", [], settings, {})
+
+    prompt = ask.call_args.args[0]
+    assert prompt.count(answer.OPERATIONAL_PREFIX) == expected_records
+    assert process["text"] in prompt
+
+
+def test_lens_prior_scopes_reports_without_scoping_passages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    licensing = {"id": "licensing-id", "key": "licensing", "name": "Licensing"}
+    logistics = {"id": "logistics-id", "key": "logistics", "name": "Logistics"}
+    local_answer = Mock(return_value={})
+    pool = SimpleNamespace(connection=lambda: nullcontext(None))
+    monkeypatch.setattr(answer, "get_pool", lambda: pool)
+    monkeypatch.setattr(answer, "load_functions", lambda _: [licensing, logistics])
+    monkeypatch.setattr(
+        answer, "_route_functions", lambda *_: [dict(logistics, weight=0.3)]
+    )
+    monkeypatch.setattr(answer, "_local_answer", local_answer)
+    monkeypatch.setattr(answer, "_verify_support", lambda result, *_: result)
+
+    result = answer._answer_core(
+        "Where is it stuck?", "auto", [], Settings(), {}, "licensing"
+    )
+
+    assert result["lens_trace"]["prior_applied"] is True
+    kwargs = local_answer.call_args.kwargs
+    assert kwargs["prioritized_report_ids"] == ["licensing-id", "logistics-id"]
+    assert kwargs["function_ids"] is None
+    assert kwargs["with_company_report"] is True
