@@ -151,8 +151,10 @@ def test_provider_chain_only_glm_has_openrouter_fallback() -> None:
         (llm.GLM_BASE_URL, "gk"),
         (llm.OPENROUTER_BASE_URL, "k"),
     ]
-    assert llm.provider_chain("anthropic/claude-opus-5.5", s) == [(llm.ANTHROPIC_BASE_URL, "ak")]
-    assert llm.provider_chain("openai/gpt-5.2", s) == [(llm.OPENAI_BASE_URL, "ok")]
+    assert llm.provider_chain("anthropic/claude-opus-5.5", s) == [
+        (llm.ANTHROPIC_BASE_URL, "ak"), (llm.STRAITLY_BASE_URL, "sk")]
+    assert llm.provider_chain("openai/gpt-5.2", s) == [
+        (llm.OPENAI_BASE_URL, "ok"), (llm.STRAITLY_BASE_URL, "sk")]
 
 
 def test_anthropic_direct_call_sends_bare_dashed_model_and_no_reasoning(
@@ -348,7 +350,7 @@ def test_glm_without_subscription_key_uses_cheapest_openrouter(
     assert body["provider"]["sort"] == "price"
 
 
-def test_non_glm_failure_does_not_fall_back(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_direct_failure_falls_back_to_straitly(monkeypatch: pytest.MonkeyPatch) -> None:
     urls: list[str] = []
 
     def fake_post(url: str, **kw: Any) -> _Resp:
@@ -361,7 +363,10 @@ def test_non_glm_failure_does_not_fall_back(monkeypatch: pytest.MonkeyPatch) -> 
             {"model": "anthropic/claude-opus-5.5", "messages": []},
             settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
         )
-    assert urls == [f"{llm.ANTHROPIC_BASE_URL}/chat/completions"]
+    assert urls == [
+        f"{llm.ANTHROPIC_BASE_URL}/chat/completions",
+        f"{llm.STRAITLY_BASE_URL}/chat/completions",
+    ]
 
 
 def test_first_attempt_untouched_when_content_present(
