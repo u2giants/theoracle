@@ -880,6 +880,15 @@ def read_xlsx(data: bytes, usage: dict[str, int] | None = None) -> list[Chunk]:
     cells are ISO dates. Locators carry the sheet and cell range.
     """
     del usage
+    return _read_xlsx(data, render=True)
+
+
+def validate_xlsx(data: bytes) -> None:
+    """Check the workbook and cell references without rendering table text."""
+    _read_xlsx(data, render=False)
+
+
+def _read_xlsx(data: bytes, *, render: bool) -> list[Chunk]:
     try:
         package = _Package(data, omit_xlsx_media=True)
     except _PackageExpansionError:
@@ -900,7 +909,6 @@ def read_xlsx(data: bytes, usage: dict[str, int] | None = None) -> list[Chunk]:
         seen: set[str] = set()
         chunks: list[Chunk] = []
         for sheet in workbook.findall("s:sheets/s:sheet", NS):
-            name = sheet.get("name", "")
             part = package.target("xl/workbook.xml", sheet.get(_R_ID, ""))
             if part in seen:
                 raise OfficeReadError("duplicate worksheet target")
@@ -911,8 +919,11 @@ def read_xlsx(data: bytes, usage: dict[str, int] | None = None) -> list[Chunk]:
             columns = sorted({column for row in rows for column in row})
             if len(rows) * len(columns) > MAX_TABLE_CELLS:
                 raise OfficeReadError("table is too large or too sparse to read")
+            if not render:
+                continue
             grid = [[row.get(column, "") for column in columns] for row in rows]
             letters = [_column_letters(column) for column in columns]
+            name = sheet.get("name", "")
             chunks.extend(_grid_chunks(grid, row_numbers, letters, {"sheet": name}))
     finally:
         package.zip.close()
