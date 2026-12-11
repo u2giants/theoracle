@@ -47,9 +47,23 @@ def test_portal_straitly_route_wins(routes: dict[str, str], model: str) -> None:
     assert not is_openai_batch_model(model)
 
 
-def test_no_portal_route_keeps_prefix_routing(routes: dict[str, str]) -> None:
+@pytest.mark.parametrize("prefix", ["", "openai/", "openai-api/", "openai-direct/", "openrouter/openai/"])
+def test_luna_defaults_to_straitly(routes: dict[str, str], prefix: str) -> None:
+    model = f"{prefix}gpt-6-luna"
+    assert resolve_provider(model, _settings()) == (STRAITLY_BASE_URL, "straitly-test")
+    assert strip_provider_prefix(model, STRAITLY_BASE_URL) == "gpt-6-luna"
+    assert not is_openai_batch_model(model)
+
+
+def test_portal_choice_overrides_luna_default(routes: dict[str, str]) -> None:
+    routes["gpt-6-luna"] = "openai-direct"
     assert resolve_provider("openai/gpt-6-luna", _settings())[0] == OPENAI_BASE_URL
     assert is_openai_batch_model("openai/gpt-6-luna")
+
+
+def test_no_portal_route_keeps_other_models_on_prefix_routing(routes: dict[str, str]) -> None:
+    assert resolve_provider("openai/gpt-6", _settings())[0] == OPENAI_BASE_URL
+    assert is_openai_batch_model("openai/gpt-6")
 
 
 def test_portal_route_can_send_a_model_elsewhere(
