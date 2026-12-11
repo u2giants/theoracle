@@ -1,5 +1,5 @@
 ---
-summary: "June 2026 extraction model bake-off on the diagram test document (gpt-4o-mini, gpt-4.1-mini, Gemini 2.5 Flash variants, Gemini 3.1 Flash Lite) and the vision side-finding."
+summary: "June 2026 diagram extraction bake-off comparing GPT-4o mini, GPT-4.1 mini and Gemini Flash variants, with a vision finding."
 kind: archive
 status: done
 read-when: a handoff or the test-code plan cites the 2026-06-26 extraction bake-off or why Gemini 2.5 Flash won extraction
