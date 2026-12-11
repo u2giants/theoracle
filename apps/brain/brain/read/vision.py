@@ -162,6 +162,8 @@ def visual_read(
     settings: Settings | None = None,
     usage: dict[str, int] | None = None,
     locator: dict[str, Any] | None = None,
+    *,
+    optional: bool = False,
 ) -> dict[str, Any]:
     """Transcribe one page image.
 
@@ -189,7 +191,8 @@ def visual_read(
     batch = active_batch()
     if batch is not None:
         result = batch.request(
-            messages[0]["content"][0]["text"], messages[0]["content"][1]["image_url"]["url"]
+            messages[0]["content"][0]["text"], messages[0]["content"][1]["image_url"]["url"],
+            optional=optional,
         )
         if result is None:
             return {}

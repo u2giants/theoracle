@@ -216,7 +216,10 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
     # Finish collecting already-authorized work before reevaluating design context.
     if batch is not None:
         try:
-            if not batch.collect(parse_visual_json):
+            collected = batch.collect(parse_visual_json)
+            if collected is None:
+                return None
+            if not collected:
                 return AttachmentReadDeferred()
         except Exception as exc:
             if retracted_at is None:
