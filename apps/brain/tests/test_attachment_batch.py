@@ -17,6 +17,7 @@ def _image(tmp_path):
 def _saved_state(monkeypatch):
     def save(self, state):
         self.job["payload"][attachment_batch.CHECKPOINT] = state
+        return True
 
     monkeypatch.setattr(attachment_batch.AttachmentBatch, "_save", save)
 
@@ -131,3 +132,83 @@ def test_pending_provider_batch_releases_claim_without_using_an_attempt(db):
     db.commit()
     assert worker.finish_job(job_id, None) == "done"
     assert db.execute("SELECT payload FROM cmap.job WHERE id=%s", (job_id,)).fetchone() == ({},)
+
+
+def test_checkpoint_writes_jsonb_and_deleted_source_cleans_remote_file(db, monkeypatch):
+    from brain.intake.retract import retract_or_delete_source_data
+    from brain.read.pipeline import handle_read_source
+
+    source_id = db.execute(
+        "INSERT INTO cmap.source (kind, title, original_filename, storage_path, sha256, bytes, "
+        "origin, provider_item_type) VALUES ('image', 'test', 'scan.png', 'test/scan.png', "
+        "'batch-test-sha', 10, 'clickup', 'attachment') RETURNING id"
+    ).fetchone()[0]
+    payload = {"source_id": str(source_id)}
+    job_id, started_at = db.execute(
+        "INSERT INTO cmap.job (kind, payload, state, started_at) "
+        "VALUES ('read_source', jsonb_build_object('source_id', %s::text), 'running', now()) "
+        "RETURNING id, started_at", (str(source_id),),
+    ).fetchone()
+    db.commit()
+    job = {"id": job_id, "started_at": started_at, "payload": payload}
+    batch = attachment_batch.AttachmentBatch(job, Settings())
+    assert batch._save({"pending": {"file": "file_input"}, "results": {"page": {"payload": "text"}}})
+    assert db.execute(
+        "SELECT payload->'attachment_vision_batch'->'results' FROM cmap.job WHERE id=%s",
+        (job_id,),
+    ).fetchone() == ({"page": {"payload": "text"}},)
+    db.commit()
+    retract_or_delete_source_data(db, [str(source_id)], hard_delete=True)
+    db.commit()
+    job["payload"] = db.execute("SELECT payload FROM cmap.job WHERE id=%s", (job_id,)).fetchone()[0]
+    db.commit()
+    assert job["payload"][attachment_batch.CHECKPOINT] == {"pending": {"file": "file_input"}}
+    calls = []
+
+    def provider(request):
+        calls.append((request.method, request.url.path))
+        return httpx.Response(200)
+
+    monkeypatch.setattr(
+        attachment_batch.AttachmentBatch, "_client",
+        lambda _: httpx.Client(base_url="https://example.test/v1", transport=httpx.MockTransport(provider)),
+    )
+    assert handle_read_source(job) is None
+    assert calls == [("DELETE", "/v1/files/file_input")]
+
+
+def test_partial_results_only_resubmit_missing_pages(monkeypatch):
+    import pytest
+
+    job = {"payload": {}}
+    batch = attachment_batch.AttachmentBatch(job, Settings())
+    _saved_state(monkeypatch)
+    batch.request("Return JSON", "data:image/png;base64,first")
+    batch.request("Return JSON", "data:image/png;base64,second")
+    first, second = list(batch.requests)
+    batch._save({"pending": {"file": "file_input", "id": "batch_initial", "requests": [first, second]}})
+
+    def provider(request):
+        if request.method == "DELETE":
+            return httpx.Response(200)
+        if request.url.path.endswith("/batch_initial"):
+            return httpx.Response(200, json={"status": "expired", "output_file_id": "file_output"})
+        return httpx.Response(200, text=json.dumps({
+            "custom_id": first,
+            "response": {"status_code": 200, "body": {
+                "output": [{"type": "message", "content": [
+                    {"type": "output_text", "text": '{"page_text":"saved"}'}
+                ]}],
+            }},
+        }))
+
+    monkeypatch.setattr(
+        attachment_batch.AttachmentBatch, "_client",
+        lambda _: httpx.Client(base_url="https://example.test/v1", transport=httpx.MockTransport(provider)),
+    )
+    with pytest.raises(attachment_batch.AttachmentBatchError, match="did not complete"):
+        batch.collect(vision.parse_visual_json)
+    resumed = attachment_batch.AttachmentBatch(job, Settings())
+    assert resumed.request("Return JSON", "data:image/png;base64,first")["payload"] == {"page_text": "saved"}
+    assert resumed.request("Return JSON", "data:image/png;base64,second") is None
+    assert list(resumed.requests) == [second]

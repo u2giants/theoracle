@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
-from psycopg.types.json import Json
+from psycopg.types.json import Jsonb
 
 from brain.config import Settings
 from brain.db import get_pool
@@ -67,17 +67,24 @@ class AttachmentBatch:
     def checkpoint(self) -> dict[str, Any]:
         return (self.job.get("payload") or {}).get(CHECKPOINT) or {}
 
-    def _save(self, state: dict[str, Any]) -> None:
+    def _save(self, state: dict[str, Any]) -> bool:
         with get_pool().connection() as conn:
+            active = conn.execute(
+                "SELECT 1 FROM cmap.source WHERE id = %s AND retracted_at IS NULL FOR SHARE",
+                (self.job["payload"]["source_id"],),
+            ).fetchone() is not None
+            if not active:
+                state = {"pending": state["pending"]} if state.get("pending") else {}
             changed = conn.execute(
                 "UPDATE cmap.job SET payload = jsonb_set(payload, %s, %s) "
                 "WHERE id = %s AND state = 'running' AND started_at = %s",
-                ([CHECKPOINT], Json(state), self.job["id"], self.job["started_at"]),
+                ([CHECKPOINT], Jsonb(state), self.job["id"], self.job["started_at"]),
             ).rowcount
             if changed != 1:
                 raise AttachmentBatchError("Attachment batch lost its current job claim")
             conn.commit()
         self.job["payload"][CHECKPOINT] = state
+        return active
 
     def _client(self) -> httpx.Client:
         key = openai_batch_key(self.settings)
@@ -110,12 +117,10 @@ class AttachmentBatch:
             self.input_bytes += size
         return None
 
-    def _create(self, client: httpx.Client, pending: dict[str, Any]) -> None:
-        file_id = pending["file"]
+    def _find_existing(self, client: httpx.Client, pending: dict[str, Any]) -> str | None:
         # A previous claim may have died after the provider accepted this file.
         # Recover by input-file ID before issuing another creation request.
         after = None
-        batch_id = None
         while pending.get("creating"):
             params = {"limit": 100}
             if after:
@@ -124,27 +129,57 @@ class AttachmentBatch:
             listing.raise_for_status()
             body = listing.json()
             entries = body.get("data", [])
-            existing = next((b for b in entries if b.get("input_file_id") == file_id), None)
+            existing = next((b for b in entries if b.get("input_file_id") == pending["file"]), None)
             if existing:
-                batch_id = existing["id"]
-                break
+                return existing["id"]
             if not body.get("has_more") or not entries or (
                 entries[-1].get("created_at", 0) < pending["uploaded_at"]
             ):
                 break
             after = entries[-1]["id"]
+        return None
+
+    def _create(self, client: httpx.Client, pending: dict[str, Any]) -> None:
+        batch_id = self._find_existing(client, pending)
         if batch_id is None:
-            if not pending.get("creating"):
-                pending = {**pending, "creating": True}
-                self._save({**self.checkpoint, "pending": pending})
+            pending = {**pending, "creating": True}
+            if not self._save({**self.checkpoint, "pending": pending}):
+                return
             response = client.post(
                 "batches",
-                json={"input_file_id": file_id, "endpoint": OPENAI_RESPONSES_ENDPOINT,
+                json={"input_file_id": pending["file"], "endpoint": OPENAI_RESPONSES_ENDPOINT,
                       "completion_window": "24h", "metadata": {"purpose": "oracle-attachment-vision"}},
             )
             response.raise_for_status()
             batch_id = response.json()["id"]
         self._save({**self.checkpoint, "pending": {**pending, "id": batch_id}})
+
+    def abandon(self) -> bool:
+        """Clear a deleted source's provider files without submitting or reading it."""
+        pending = self.checkpoint.get("pending")
+        if pending is None:
+            return True
+        with self._client() as client:
+            batch_id = pending.get("id") or self._find_existing(client, pending)
+            files = [pending["file"]]
+            if batch_id:
+                response = client.get(f"batches/{batch_id}")
+                if response.status_code != 404:
+                    response.raise_for_status()
+                    batch = response.json()
+                    if batch["status"] in _ACTIVE:
+                        if batch["status"] != "cancelling":
+                            client.post(f"batches/{batch_id}/cancel").raise_for_status()
+                        self._save({"pending": {**pending, "id": batch_id}})
+                        return False
+                    files.extend([batch.get("output_file_id"), batch.get("error_file_id")])
+            for file_id in files:
+                if file_id:
+                    deleted = client.delete(f"files/{file_id}")
+                    if deleted.status_code != 404:
+                        deleted.raise_for_status()
+            self._save({})
+        return True
 
     def collect(self, parse: Callable[[str], dict[str, Any]]) -> bool:
         """Poll once. False means the same claim should return to the queue."""
@@ -191,12 +226,13 @@ class AttachmentBatch:
                 ):
                     errors[row["custom_id"]] = "Luna Batch: OpenAI reported no credits remaining"
             results = dict(self.checkpoint.get("results", {}))
+            unsuccessful = []
             for key in ids:
                 item = recovered.get(key)
                 if item is not None and item.status == "ok":
                     results[key] = {"payload": item.payload, "usage": item.usage}
                 else:
-                    results[key] = {"error": errors.get(key, "Luna Batch could not read this attachment page")}
+                    unsuccessful.append(key)
             # Commit page results before deleting files, so retries never repay for these pages.
             self._save({"results": results})
             for file_id in (pending["file"], *files):
@@ -205,6 +241,10 @@ class AttachmentBatch:
                         client.delete(f"files/{file_id}")
                     except httpx.HTTPError:
                         pass
+        if unsuccessful:
+            raise AttachmentBatchError(
+                next(iter(errors.values()), "Luna Batch did not complete every attachment page")
+            )
         return True
 
     def submit(self) -> None:
@@ -222,5 +262,5 @@ class AttachmentBatch:
             upload = response.json()
             pending = {"file": upload["id"], "uploaded_at": upload["created_at"],
                        "requests": list(self.requests)}
-            self._save({**self.checkpoint, "pending": pending})
-            self._create(client, pending)
+            if self._save({**self.checkpoint, "pending": pending}):
+                self._create(client, pending)
