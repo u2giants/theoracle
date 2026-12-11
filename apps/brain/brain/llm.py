@@ -18,6 +18,10 @@ Provider routing (issue #426):
 - ``subq/*`` goes to SubQ's direct API with ``BRAIN_SUBQ_API_KEY`` /
   ``SUBQ_API_KEY``. SubQ allows 10 concurrent Savant requests per organization
   and sends no ``Retry-After``, so calls share an 8-slot gate and back off on 429.
+- Every Luna model (``*luna*`` under any OpenAI prefix) goes to Straitly
+  with the bare model id (owner ruling 2026-12-11, Albert: "switch it
+  EVERYWHERE in this app"). Straitly has no batch or flex tier, so the
+  OpenAI batch paths skip Luna and run it synchronously.
 - An unset model goes to OpenRouter.
 - Everything else (DeepSeek, Qwen, Gemini, etc.) goes to Straitly with ``BRAIN_STRAITLY_API_KEY`` / ``STRAITLY_API_KEY``.
 
@@ -104,6 +108,19 @@ _META_PROVIDER_PREFIXES = ("meta-model-api/", "meta-direct/")
 _OPENAI_PROVIDER_PREFIXES = ("openai-api/", "openai-direct/")
 _OPENAI_OPENROUTER_PREFIX = "openai/"
 _ANTHROPIC_PREFIXES = ("anthropic/", "claude-")
+_ALL_OPENAI_PREFIXES = (*_OPENAI_PROVIDER_PREFIXES, _OPENAI_OPENROUTER_PREFIX)
+
+
+def is_luna_model(model: str | None) -> bool:
+    """True for any GPT Luna model; those always run through Straitly."""
+    if not model:
+        return False
+    bare = model
+    for prefix in _ALL_OPENAI_PREFIXES:
+        if bare.startswith(prefix):
+            bare = bare[len(prefix) :]
+            break
+    return "luna" in bare.casefold() and "/" not in bare
 
 _PROVIDER_NAMES: dict[str, str] = {
     OPENROUTER_BASE_URL: "openrouter",
@@ -217,6 +234,8 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
     """
     if model and model.startswith(_META_PROVIDER_PREFIXES):
         return META_BASE_URL, settings.brain_meta_api_key
+    if is_luna_model(model):
+        return STRAITLY_BASE_URL, straitly_api_key(settings)
     if model and model.startswith(_OPENAI_PROVIDER_PREFIXES):
         return OPENAI_BASE_URL, openai_api_key(settings)
     if model and model.startswith(_OPENAI_OPENROUTER_PREFIX):
@@ -277,7 +296,9 @@ def strip_provider_prefix(model: str, base_url: str | None = None) -> str:
     for prefix in _OPENAI_PROVIDER_PREFIXES:
         if model.startswith(prefix):
             return model[len(prefix) :]
-    if base_url == OPENAI_BASE_URL and model.startswith(_OPENAI_OPENROUTER_PREFIX):
+    if base_url in (OPENAI_BASE_URL, STRAITLY_BASE_URL) and model.startswith(
+        _OPENAI_OPENROUTER_PREFIX
+    ):
         return model[len(_OPENAI_OPENROUTER_PREFIX) :]
     if base_url == ANTHROPIC_BASE_URL:
         if model.startswith(_ANTHROPIC_DIRECT_PREFIX):

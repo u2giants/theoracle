@@ -98,8 +98,13 @@ def openai_batch_key(settings: Settings) -> str | None:
 
 
 def is_openai_batch_model(model: str | None) -> bool:
-    """True when ``model`` names an OpenAI model eligible for ``/v1/batches``."""
+    """True when ``model`` names an OpenAI model eligible for ``/v1/batches``.
+
+    Luna runs through Straitly, which has no batch tier (owner ruling 2026-12-11).
+    """
     if not model:
+        return False
+    if "luna" in model.casefold():
         return False
     return any(model.startswith(prefix) for prefix in _OPENAI_PREFIXES)
 
