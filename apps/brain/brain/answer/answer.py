@@ -671,12 +671,20 @@ def _verify_support(
 
 # ------------------------------------------------------------------- routing
 
+_COMPANY_WIDE_ROUTE = "__company_wide__"
+
 
 def _route_functions_via_decision(
     passage: str, functions: list[dict[str, Any]], settings: Settings
 ) -> tuple[dict[str, Any], str] | None:
     """Classify a question against the active functions via OpenRouter Decisions."""
-    return _call_decision_classify(passage, functions, settings)
+    company_wide = {
+        "key": _COMPANY_WIDE_ROUTE,
+        "name": "Company-wide",
+        "description": "Questions about the company as a whole, such as its biggest "
+        "bottlenecks, that need a broad view across business functions.",
+    }
+    return _call_decision_classify(passage, [*functions, company_wide], settings)
 
 
 def _route_functions(
@@ -684,12 +692,12 @@ def _route_functions(
     history: list[dict[str, str]],
     settings: Settings,
     usage: dict[str, int],
-) -> list[dict[str, Any]]:
-    """Classify the question (with its history) to 0–3 functions (C2's classifier).
+) -> list[dict[str, Any]] | None:
+    """Classify the question and its history. None selects company-wide retrieval.
 
     Uses the deterministic OpenRouter Decisions classifier when available,
-    scaling multi-function softmax weights so even 2-way or 3-way splits keep
-    their full routing strength; falls back to the chat classifier otherwise.
+    scaling multi-function softmax weights without changing their order.
+    Falls back to the chat classifier otherwise.
     With no active function vocabulary there is nothing to route to, and no
     model call is made.
     """
@@ -703,16 +711,23 @@ def _route_functions(
     decision_res = _route_functions_via_decision(passage, functions, settings)
     if decision_res is not None:
         scores, _used_model = decision_res
+        if _COMPANY_WIDE_ROUTE in scores:
+            choices = scores_to_weights(
+                scores, {**known, _COMPANY_WIDE_ROUTE: ""}, threshold=0.0
+            )
+            if max(choices, key=choices.get, default=None) == _COMPANY_WIDE_ROUTE:
+                return None
         threshold = getattr(
             settings, "brain_decision_function_threshold", FUNCTION_WEIGHT_FLOOR
         )
         raw_weights = scores_to_weights(
             scores, known, threshold=threshold, max_functions=5
         )
-        count = len(raw_weights)
-        weights = {
-            key: round(min(1.0, val * count), 4) for key, val in raw_weights.items()
-        }
+        scale = float(len(raw_weights))
+        strongest = max(raw_weights.values(), default=0.0)
+        if strongest * scale > 1.0:
+            scale = 1.0 / strongest
+        weights = {key: val * scale for key, val in raw_weights.items()}
     else:
         prompt = build_function_prompt(passage, functions)
         payload = _ask(prompt, settings, usage)
@@ -3755,6 +3770,12 @@ def _answer_core(
         )
         return _verify_support(result, cfg, counters)
     routed = _route_functions(text, turns, cfg, counters)
+    if routed is None:
+        if mode == "auto":
+            return _verify_support(
+                _global_answer(text, turns, cfg, counters), cfg, counters
+            )
+        routed = []
     low_confidence = not routed or routed[0]["weight"] < ROUTE_MIN_WEIGHT
     lens_trace: dict[str, Any] | None = None
     if lens is not None:

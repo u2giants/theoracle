@@ -334,6 +334,7 @@ def seed_eval(db: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     db.execute("UPDATE cmap.eval_question SET approved_at = now()")
     db.commit()
     monkeypatch.setattr(answer_mod, "_post_chat", EvalAnswers())
+    monkeypatch.setattr(answer_mod, "_route_functions_via_decision", lambda *_a: None)
     monkeypatch.setattr(answer_mod, "_post_flat", FakeSupport())
     monkeypatch.setattr(eval_mod, "_post_chat", KeywordGrader())
     fake_compress(monkeypatch)
