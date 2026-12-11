@@ -97,23 +97,24 @@ class OfficeReadError(ValueError):
 class _Package:
     """An OOXML zip package checked for safe, bounded expansion."""
 
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes, *, omit_xlsx_media: bool = False) -> None:
         try:
             self.zip = zipfile.ZipFile(io.BytesIO(data))
         except (zipfile.BadZipFile, ValueError) as exc:
             raise OfficeReadError("invalid OOXML package") from exc
         try:
-            self._validate()
+            self._validate(omit_xlsx_media=omit_xlsx_media)
         except Exception:
             self.zip.close()
             raise
 
-    def _validate(self) -> None:
+    def _validate(self, *, omit_xlsx_media: bool) -> None:
         parts = self.zip.infolist()
         names = [info.filename for info in parts]
         if len(parts) > MAX_PARTS or len(names) != len(set(names)):
             raise OfficeReadError("duplicate or excessive package parts")
         total = 0
+        media: set[str] = set()
         for info in parts:
             name = info.filename
             unsafe = (
@@ -128,18 +129,25 @@ class _Package:
                 raise OfficeReadError("encrypted package unsupported")
             if (info.external_attr >> 16) & 0o170000 == 0o120000:
                 raise OfficeReadError("package symlink denied")
-            total += info.file_size
+            lowered = name.lower()
+            # The XLSX reader never reads drawing media. Exclude those parts
+            # from the byte budget and from the namespace that can be opened.
+            if omit_xlsx_media and lowered.startswith("xl/media/"):
+                media.add(name)
+            else:
+                total += info.file_size
             ratio_bomb = info.file_size > 1024 * 1024 and info.file_size > 200 * max(
                 1, info.compress_size
             )
             if total > MAX_EXPANDED_BYTES or ratio_bomb:
                 raise OfficeReadError("package expansion limit exceeded")
-            lowered = name.lower()
             if any(x in lowered for x in ("vbaproject", "activex/")):
                 raise OfficeReadError("active content unsupported")
         # Embedded objects (a chart's workbook, an OLE file) are skipped: they
         # count toward the size limits above but are never opened or parsed.
-        self.names = {name for name in names if "embeddings/" not in name.lower()}
+        self.names = {
+            name for name in names if name not in media and "embeddings/" not in name.lower()
+        }
         self.xml("[Content_Types].xml")
 
     def read(self, name: str) -> bytes:
@@ -765,7 +773,7 @@ def read_xlsx(data: bytes, usage: dict[str, int] | None = None) -> list[Chunk]:
     cells are ISO dates. Locators carry the sheet and cell range.
     """
     del usage
-    package = _Package(data)
+    package = _Package(data, omit_xlsx_media=True)
     try:
         package.require_type(
             "xl/workbook.xml",
