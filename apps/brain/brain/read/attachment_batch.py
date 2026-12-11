@@ -1,0 +1,226 @@
+"""Restartable OpenAI Batch transport for attachment vision."""
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+from psycopg.types.json import Json
+
+from brain.config import Settings
+from brain.db import get_pool
+from brain.llm_batch import (
+    OPENAI_BASE_URL,
+    OPENAI_RESPONSES_ENDPOINT,
+    BatchItem,
+    build_responses_batch_jsonl,
+    openai_batch_key,
+    reconcile_batch_results,
+)
+
+MODEL = "gpt-6-luna"
+POLL_SECONDS = 90
+MAX_BATCH_BYTES = 24_000_000
+MAX_SINGLE_REQUEST_BYTES = 68_000_000
+CHECKPOINT = "attachment_vision_batch"
+_ACTIVE = {"validating", "in_progress", "finalizing", "cancelling"}
+_TERMINAL = {"completed", "failed", "expired", "cancelled"}
+_current: ContextVar[AttachmentBatch | None] = ContextVar("attachment_batch", default=None)
+
+
+class AttachmentBatchError(RuntimeError):
+    """A batch request could not be recovered or read."""
+
+
+@dataclass(frozen=True)
+class AttachmentReadDeferred:
+    """The provider is working while the Oracle worker is free."""
+
+
+def active_batch() -> AttachmentBatch | None:
+    return _current.get()
+
+
+@contextmanager
+def use_batch(batch: AttachmentBatch) -> Iterator[None]:
+    token = _current.set(batch)
+    try:
+        yield
+    finally:
+        _current.reset(token)
+
+
+@dataclass
+class AttachmentBatch:
+    job: dict[str, Any]
+    settings: Settings
+    requests: dict[str, BatchItem] = field(default_factory=dict)
+    input_bytes: int = 0
+    incomplete: bool = False
+
+    @property
+    def checkpoint(self) -> dict[str, Any]:
+        return (self.job.get("payload") or {}).get(CHECKPOINT) or {}
+
+    def _save(self, state: dict[str, Any]) -> None:
+        with get_pool().connection() as conn:
+            changed = conn.execute(
+                "UPDATE cmap.job SET payload = jsonb_set(payload, %s, %s) "
+                "WHERE id = %s AND state = 'running' AND started_at = %s",
+                ([CHECKPOINT], Json(state), self.job["id"], self.job["started_at"]),
+            ).rowcount
+            if changed != 1:
+                raise AttachmentBatchError("Attachment batch lost its current job claim")
+            conn.commit()
+        self.job["payload"][CHECKPOINT] = state
+
+    def _client(self) -> httpx.Client:
+        key = openai_batch_key(self.settings)
+        if not key:
+            raise AttachmentBatchError("OpenAI key is required for attachment Batch")
+        return httpx.Client(
+            base_url=OPENAI_BASE_URL,
+            headers={"Authorization": f"Bearer {key}"},
+            timeout=30.0,
+        )
+
+    def request(self, prompt: str, image_url: str, *, workflow: bool = False) -> dict[str, Any] | None:
+        """Return a saved result, or prepare the next bounded batch of page images."""
+        key = hashlib.sha256(
+            f"{MODEL}\0{workflow}\0{prompt}\0{image_url}".encode()
+        ).hexdigest()
+        result = self.checkpoint.get("results", {}).get(key)
+        if result is not None:
+            return result
+        self.incomplete = True
+        if key in self.requests:
+            return None
+        size = len(image_url) + len(prompt.encode()) + 1024
+        if size > MAX_SINGLE_REQUEST_BYTES:
+            raise AttachmentBatchError("One attachment page exceeds the vision Batch size limit")
+        if not self.requests or self.input_bytes + size <= MAX_BATCH_BYTES:
+            self.requests[key] = BatchItem(
+                key, prompt, reasoning_effort="medium" if workflow else None, image_url=image_url
+            )
+            self.input_bytes += size
+        return None
+
+    def _create(self, client: httpx.Client, pending: dict[str, Any]) -> None:
+        file_id = pending["file"]
+        # A previous claim may have died after the provider accepted this file.
+        # Recover by input-file ID before issuing another creation request.
+        after = None
+        batch_id = None
+        while pending.get("creating"):
+            params = {"limit": 100}
+            if after:
+                params["after"] = after
+            listing = client.get("batches", params=params)
+            listing.raise_for_status()
+            body = listing.json()
+            entries = body.get("data", [])
+            existing = next((b for b in entries if b.get("input_file_id") == file_id), None)
+            if existing:
+                batch_id = existing["id"]
+                break
+            if not body.get("has_more") or not entries or (
+                entries[-1].get("created_at", 0) < pending["uploaded_at"]
+            ):
+                break
+            after = entries[-1]["id"]
+        if batch_id is None:
+            if not pending.get("creating"):
+                pending = {**pending, "creating": True}
+                self._save({**self.checkpoint, "pending": pending})
+            response = client.post(
+                "batches",
+                json={"input_file_id": file_id, "endpoint": OPENAI_RESPONSES_ENDPOINT,
+                      "completion_window": "24h", "metadata": {"purpose": "oracle-attachment-vision"}},
+            )
+            response.raise_for_status()
+            batch_id = response.json()["id"]
+        self._save({**self.checkpoint, "pending": {**pending, "id": batch_id}})
+
+    def collect(self, parse: Callable[[str], dict[str, Any]]) -> bool:
+        """Poll once. False means the same claim should return to the queue."""
+        pending = self.checkpoint.get("pending")
+        if pending is None:
+            return True
+        with self._client() as client:
+            if "id" not in pending:
+                self._create(client, pending)
+                return False
+            response = client.get(f"batches/{pending['id']}")
+            response.raise_for_status()
+            batch = response.json()
+            status = batch["status"]
+            if status in _ACTIVE:
+                return False
+            if status not in _TERMINAL:
+                raise AttachmentBatchError("Unrecognized attachment vision Batch status")
+            files = [batch.get("output_file_id"), batch.get("error_file_id")]
+            rows = []
+            for file_id in files:
+                if file_id:
+                    download = client.get(f"files/{file_id}/content")
+                    download.raise_for_status()
+                    rows.extend(json.loads(line) for line in download.text.splitlines() if line.strip())
+            ids = pending["requests"]
+            present = {row.get("custom_id") for row in rows}
+            if status == "completed" or rows:
+                recovered = reconcile_batch_results(
+                    [key for key in ids if key in present] if status != "completed" else ids,
+                    [row for row in rows if row.get("response") is not None],
+                    [row for row in rows if row.get("response") is None],
+                    parse=parse,
+                )
+            else:
+                recovered = {}
+            errors = {}
+            for row in rows:
+                body = (row.get("response") or {}).get("body") or {}
+                error = row.get("error") or body.get("error") or {}
+                if isinstance(error, dict) and (
+                    error.get("code") == "insufficient_quota"
+                    or "no credits remaining" in str(error.get("message", "")).lower()
+                ):
+                    errors[row["custom_id"]] = "Luna Batch: OpenAI reported no credits remaining"
+            results = dict(self.checkpoint.get("results", {}))
+            for key in ids:
+                item = recovered.get(key)
+                if item is not None and item.status == "ok":
+                    results[key] = {"payload": item.payload, "usage": item.usage}
+                else:
+                    results[key] = {"error": errors.get(key, "Luna Batch could not read this attachment page")}
+            # Commit page results before deleting files, so retries never repay for these pages.
+            self._save({"results": results})
+            for file_id in (pending["file"], *files):
+                if file_id:
+                    try:
+                        client.delete(f"files/{file_id}")
+                    except httpx.HTTPError:
+                        pass
+        return True
+
+    def submit(self) -> None:
+        if not self.requests:
+            raise AttachmentBatchError("No attachment page fit in the Batch")
+        data = build_responses_batch_jsonl(MODEL, list(self.requests.values()))
+        if len(data) > MAX_SINGLE_REQUEST_BYTES:
+            raise AttachmentBatchError("Attachment vision Batch exceeded its size limit")
+        with self._client() as client:
+            response = client.post(
+                "files", data={"purpose": "batch"},
+                files={"file": ("oracle-attachment-vision.jsonl", data, "application/jsonl")},
+            )
+            response.raise_for_status()
+            upload = response.json()
+            pending = {"file": upload["id"], "uploaded_at": upload["created_at"],
+                       "requests": list(self.requests)}
+            self._save({**self.checkpoint, "pending": pending})
+            self._create(client, pending)

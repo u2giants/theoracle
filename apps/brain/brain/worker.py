@@ -53,6 +53,8 @@ from brain.meetings.sweep import handle_meeting_sweep, maybe_queue_meeting_sweep
 from brain.proactive import handle_proactive_tick, maybe_queue_proactive_tick
 from brain.process_mining import handle_process_mining, maybe_queue_process_mining
 from brain.process_pass import handle_process_pass
+from brain.read.attachment_batch import POLL_SECONDS as ATTACHMENT_BATCH_POLL_SECONDS
+from brain.read.attachment_batch import AttachmentReadDeferred
 from brain.read.dates import handle_backfill_dates
 from brain.read.pipeline import handle_read_source
 from brain.recommend.recommend import handle_recommend
@@ -287,7 +289,7 @@ def claim_next_job(
 LIVE_KINDS = frozenset({"interview_reply"})
 
 
-def run_handler(job: dict[str, Any]) -> FlatProgress | None:
+def run_handler(job: dict[str, Any]) -> FlatProgress | AttachmentReadDeferred | None:
     """Run the handler registered for this job kind."""
     handler = HANDLERS.get(job["kind"])
     if handler is None:
@@ -300,6 +302,8 @@ def run_handler(job: dict[str, Any]) -> FlatProgress | None:
             progress = handle_classify_extract(job, should_pause=is_draining)
             if progress is not None:
                 return replace(progress, claimed_at=job["started_at"])
+        if handler is handle_read_source:
+            return handle_read_source(job)
         handler(job)
     return None
 
@@ -328,8 +332,8 @@ def finish_job(job_id: Any, error: str | None) -> str:
     with pool.connection() as conn:
         if error is None:
             conn.execute(
-                "UPDATE cmap.job SET state = 'done', error = NULL, finished_at = now() "
-                "WHERE id = %s",
+                "UPDATE cmap.job SET state = 'done', error = NULL, finished_at = now(), "
+                "payload = payload - 'attachment_vision_batch' WHERE id = %s",
                 (job_id,),
             )
             conn.commit()
@@ -423,7 +427,7 @@ def _finish_flat_claim(job_id: Any, progress: FlatProgress) -> str | None:
 
 
 def record_result(
-    job_id: Any, error: str | None, progress: FlatProgress | None = None
+    job_id: Any, error: str | None, progress: FlatProgress | AttachmentReadDeferred | None = None
 ) -> str | None:
     """Write the job's result, retrying a failed write (repair plan A7).
 
@@ -432,6 +436,17 @@ def record_result(
     """
     for attempt in range(1, FINISH_ATTEMPTS + 1):
         try:
+            if isinstance(progress, AttachmentReadDeferred):
+                with get_pool().connection() as conn:
+                    conn.execute(
+                        "UPDATE cmap.job SET state = 'queued', started_at = NULL, "
+                        "attempts = GREATEST(attempts - 1, 0), "
+                        "run_after = now() + make_interval(secs => %s), error = NULL "
+                        "WHERE id = %s AND state = 'running'",
+                        (ATTACHMENT_BATCH_POLL_SECONDS, job_id),
+                    )
+                    conn.commit()
+                return "queued"
             if progress is not None:
                 return _finish_flat_claim(job_id, progress)
             return finish_job(job_id, error)
