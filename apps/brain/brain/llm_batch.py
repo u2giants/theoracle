@@ -100,11 +100,16 @@ def openai_batch_key(settings: Settings) -> str | None:
 def is_openai_batch_model(model: str | None) -> bool:
     """True when ``model`` names an OpenAI model eligible for ``/v1/batches``.
 
-    Luna runs through Straitly, which has no batch tier (owner ruling 2026-12-11).
+    A POP Admin Model Endpoints choice that sends the model anywhere but
+    OpenAI (e.g. Straitly, which has no batch tier) makes it ineligible (#7623).
     """
     if not model:
         return False
-    if "luna" in model.casefold():
+    from brain.config import get_settings  # noqa: PLC0415
+    from brain.llm import portal_endpoint  # noqa: PLC0415 - llm imports llm_batch users
+
+    endpoint = portal_endpoint(model, get_settings())
+    if endpoint is not None and endpoint != "openai-direct":
         return False
     return any(model.startswith(prefix) for prefix in _OPENAI_PREFIXES)
 

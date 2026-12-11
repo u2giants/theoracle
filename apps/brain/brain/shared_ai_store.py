@@ -76,6 +76,13 @@ def read_runtime_config(database_url: str) -> dict[str, Any]:
             )
         ):
             raise ValueError("Shared Oracle AI settings returned an invalid configuration")
+        try:
+            # popcre/shared-db#7623: per-model endpoint choices from POP Admin.
+            routes = conn.execute("SELECT core.get_ai_model_routes('oracle')").fetchone()
+            config["model_routes"] = routes[0] if routes else []
+        except psycopg.Error:
+            # Older shared database without the function: keep prefix routing.
+            conn.rollback()
         return config
 
 
