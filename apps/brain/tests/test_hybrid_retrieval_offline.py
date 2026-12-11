@@ -606,6 +606,20 @@ def test_route_functions_uses_decision_classifier_and_scales_multi_function_weig
         ("it-systems", 0.48),
     ]
 
+    monkeypatch.setattr(
+        answer,
+        "_route_functions_via_decision",
+        lambda *_a: ({"sampling": 0.50, "licensing": 0.36, "it-systems": 0.14}, "liquid"),
+    )
+    routed_three = answer._route_functions(
+        "Which teams are involved?", [], SimpleNamespace(brain_decision_function_threshold=0.1), {}
+    )
+    assert [(r["key"], r["weight"]) for r in routed_three] == [
+        ("sampling", 1.0),
+        ("licensing", 0.72),
+        ("it-systems", 0.28),
+    ]
+
     # Single pick stays unscaled (0.25 * 1 == 0.25 -> hybrid)
     monkeypatch.setattr(
         answer,
@@ -625,6 +639,43 @@ def test_route_functions_uses_decision_classifier_and_scales_multi_function_weig
     )
     routed_fb = answer._route_functions("How do samples work?", [], SimpleNamespace(), {})
     assert [(r["key"], r["weight"]) for r in routed_fb] == [("sampling", 0.8)]
+
+
+def test_company_wide_decision_uses_global_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    from brain import function_assign
+
+    monkeypatch.setattr(
+        answer, "get_pool", lambda: SimpleNamespace(connection=lambda: nullcontext(Mock()))
+    )
+    monkeypatch.setattr(
+        answer, "load_functions", lambda _conn: [{"key": "licensing", "id": "1"}]
+    )
+    monkeypatch.setattr(function_assign, "decisions_available", lambda _settings: True)
+    monkeypatch.setattr(function_assign, "decision_model", lambda _settings: "liquid")
+
+    def decide(_passage, questions, **_kwargs):
+        criteria = questions["primary_function"]["criteria"]
+        assert set(criteria) == {"licensing", "__company_wide__"}
+        return {
+            "answers": {
+                "primary_function": {
+                    "probabilities": {"__company_wide__": 0.6, "licensing": 0.4}
+                }
+            }
+        }
+
+    monkeypatch.setattr(function_assign, "post_decision", decide)
+    global_answer = Mock(return_value={"mode_used": "global"})
+    monkeypatch.setattr(answer, "_global_answer", global_answer)
+    monkeypatch.setattr(answer, "_verify_support", lambda result, *_args: result)
+
+    question = "What are our biggest company-wide bottlenecks?"
+    settings = SimpleNamespace()
+    usage = {}
+    assert answer._answer_core(question, "auto", [], settings, usage, "executive") == {
+        "mode_used": "global"
+    }
+    global_answer.assert_called_once_with(question, [], settings, usage)
 
 
 def test_assemble_context_item_token_cap_protects_process_passages(
