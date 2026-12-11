@@ -34,7 +34,7 @@ from brain.read.chunk import (
     WINDOW_TOKENS,
     Chunk,
     count_tokens,
-    pack_units,
+    iter_packed_units,
     window_chunks,
 )
 from brain.read.detect import (
@@ -50,6 +50,8 @@ logger = logging.getLogger(__name__)
 # One limit shared by intake (detect.verify_office_zip) and by reading.
 MAX_EXPANDED_BYTES = MAX_OFFICE_UNCOMPRESSED_BYTES
 MAX_XLSX_COMPACTION_BYTES = 192 * 1024 * 1024
+MAX_COMPACTED_XLSX_TEXT_CHARS = 16 * 1024 * 1024
+MAX_COMPACTED_XLSX_ROW_CHARS = 256 * 1024
 _XLSX_COMPACTION_SLOT = BoundedSemaphore()
 MAX_PARTS = 2000
 # Parts held as a whole tree (document, slide, relationships, styles).
@@ -380,6 +382,18 @@ def _md_row(cells: Sequence[str]) -> str:
     return "| " + " | ".join(cells) + " |"
 
 
+class _XlsxTextBudget:
+    """Bound expanded cells and chunk text from the oversized XLSX path."""
+
+    def __init__(self) -> None:
+        self.remaining = MAX_COMPACTED_XLSX_TEXT_CHARS
+
+    def charge(self, characters: int) -> None:
+        self.remaining -= characters
+        if self.remaining < 0:
+            raise OfficeReadError("compacted workbook text exceeds reader limit")
+
+
 def _table_parts(
     rows: Sequence[Sequence[str]],
     fallback: Sequence[str] | None = None,
@@ -408,6 +422,7 @@ def _pack_with_headers(
     units: Sequence[str],
     headers: Sequence[str | None],
     locator_for: Callable[[int, int], dict[str, Any]],
+    text_budget: _XlsxTextBudget | None = None,
 ) -> list[Chunk]:
     """Pack whole units and repeat each table's header in every chunk.
 
@@ -422,12 +437,14 @@ def _pack_with_headers(
         return locator
 
     chunks: list[Chunk] = []
-    for chunk in pack_units(units, spanned):
+    for chunk in iter_packed_units(units, spanned):
         locator = dict(chunk.locator)
         first, last = locator.pop(_SPAN_KEY)
         if first == last and chunk.text != units[first].strip():
             # A piece of one unit that alone is larger than the window.
             header = headers[first]
+            if text_budget is not None:
+                text_budget.charge(len(chunk.text) + (len(header) + 1 if header else 0))
             text = f"{header}\n{chunk.text}" if header else chunk.text
         else:
             lines: list[str] = []
@@ -436,6 +453,8 @@ def _pack_with_headers(
                 if header and (index == first or headers[index - 1] != header):
                     lines.append(header)
                 lines.append(units[index])
+            if text_budget is not None:
+                text_budget.charge(sum(len(line) + 1 for line in lines))
             text = "\n".join(lines).strip()
         chunks.append(Chunk(locator, text, count_tokens(text)))
     return chunks
@@ -446,6 +465,7 @@ def _grid_chunks(
     numbers: Sequence[int],
     column_names: Sequence[str],
     base_locator: dict[str, Any],
+    text_budget: _XlsxTextBudget | None = None,
 ) -> list[Chunk]:
     """Chunk one grid (a sheet or a delimited file) as header-repeating tables.
 
@@ -467,9 +487,11 @@ def _grid_chunks(
 
     if not units:
         text = header or ""
+        if text_budget is not None:
+            text_budget.charge(len(text))
         only = f"{first_column}{numbers[0]}:{last_column}{numbers[0]}"
         return [Chunk({**base_locator, "range": only}, text, count_tokens(text))]
-    return _pack_with_headers(units, [header] * len(units), locator)
+    return _pack_with_headers(units, [header] * len(units), locator, text_budget)
 
 
 # --------------------------------------------------------------------------
@@ -741,6 +763,7 @@ def _sheet_rows(
     shared: list[str],
     date_styles: list[bool],
     date1904: bool,
+    text_budget: _XlsxTextBudget | None,
 ) -> tuple[list[dict[int, str]], list[int]]:
     """Stream one sheet: its non-empty rows as ``{column: text}`` and row numbers.
 
@@ -760,7 +783,7 @@ def _sheet_rows(
             continue
         position += 1
         cells: dict[int, str] = {}
-        column = 0
+        column = row_chars = 0
         for cell in node.findall("s:c", NS):
             ref = cell.get("r")
             if ref is None:
@@ -777,6 +800,15 @@ def _sheet_rows(
             if column > 16384:
                 raise OfficeReadError("invalid cell coordinate")
             value = _cell_value(cell, shared, date_styles, date1904)
+            if text_budget is not None:
+                # A shared value can be referenced again without adding XML bytes.
+                # Charge it before trimming or building the Markdown rows.
+                text_budget.charge(len(value))
+                escapes = value.count("|")
+                text_budget.charge(escapes)
+                row_chars += len(value) + escapes
+                if row_chars > MAX_COMPACTED_XLSX_ROW_CHARS:
+                    raise OfficeReadError("compacted worksheet row exceeds reader text limit")
             if value.strip():
                 cells[column] = value
         if cells:
@@ -889,10 +921,14 @@ def validate_xlsx(data: bytes) -> None:
 
 
 def _read_xlsx(data: bytes, *, render: bool) -> list[Chunk]:
+    text_budget = output_budget = None
     try:
         package = _Package(data, omit_xlsx_media=True)
     except _PackageExpansionError:
         package = _Package(prepare_oversized_xlsx(data), omit_xlsx_media=True)
+        text_budget = _XlsxTextBudget()
+        if render:
+            output_budget = _XlsxTextBudget()
     try:
         package.require_type(
             "xl/workbook.xml",
@@ -914,17 +950,22 @@ def _read_xlsx(data: bytes, *, render: bool) -> list[Chunk]:
                 raise OfficeReadError("duplicate worksheet target")
             seen.add(part)
             rows, row_numbers = _sheet_rows(
-                package, part, shared, date_styles, date1904
+                package, part, shared, date_styles, date1904, text_budget
             )
             columns = sorted({column for row in rows for column in row})
             if len(rows) * len(columns) > MAX_TABLE_CELLS:
                 raise OfficeReadError("table is too large or too sparse to read")
+            if text_budget is not None:
+                width = len(columns)
+                text_budget.charge((3 * width + 2) * len(rows) + 6 * width + 2)
             if not render:
                 continue
             grid = [[row.get(column, "") for column in columns] for row in rows]
             letters = [_column_letters(column) for column in columns]
             name = sheet.get("name", "")
-            chunks.extend(_grid_chunks(grid, row_numbers, letters, {"sheet": name}))
+            chunks.extend(
+                _grid_chunks(grid, row_numbers, letters, {"sheet": name}, output_budget)
+            )
     finally:
         package.zip.close()
     return chunks
