@@ -211,7 +211,7 @@ def test_parse_and_decide_thread_verdict_guards() -> None:
 @pytest.mark.parametrize(
     ("seat_model", "global_model", "expected_model", "decision_status"),
     [
-        ("openai/gpt-6-luna", "liquid/d1.3-ultra", "openai/gpt-6-luna", None),
+        ("openai/gpt-6", "liquid/d1.3-ultra", "openai/gpt-6", None),
         (None, "liquid/d1.3-ultra", "liquid/d1.3-ultra", 200),
         ("liquid/d1.3-ultra", None, "liquid/d1.3-ultra", 200),
         ("liquid/d1.3-ultra", "liquid/d1.3-ultra", "liquid/d1.3-ultra", 200),
