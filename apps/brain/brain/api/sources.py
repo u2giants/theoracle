@@ -905,15 +905,16 @@ def retry_failed_jobs(
         # Lock the candidate rows so two clicks at once cannot both requeue.
         candidates = conn.execute(
             "WITH failed AS ("
-            "  SELECT id, kind, payload, created_at FROM cmap.job "
-            "  WHERE state = 'failed' AND (error IS NULL OR error NOT LIKE 'superseded%') "
+            "  SELECT id, kind, payload - 'attachment_vision_batch' AS payload, created_at "
+            "  FROM cmap.job WHERE state = 'failed' AND (error IS NULL OR error NOT LIKE 'superseded%') "
             "  FOR UPDATE"
             ") "
             "SELECT f.id, f.kind, "
             "  first_value(f.id) OVER (PARTITION BY f.kind, f.payload "
             "    ORDER BY f.created_at DESC, f.id DESC) AS keeper, "
             "  EXISTS (SELECT 1 FROM cmap.job a WHERE a.kind = f.kind "
-            "    AND a.payload = f.payload AND a.state IN ('queued', 'running')) AS active "
+            "    AND a.payload - 'attachment_vision_batch' = f.payload "
+            "    AND a.state IN ('queued', 'running')) AS active "
             "FROM failed f"
         ).fetchall()
         requeue: list[Any] = []
@@ -1065,7 +1066,7 @@ def _job_row(row: tuple) -> dict[str, Any]:
     return {
         "id": str(row[0]),
         "kind": row[1],
-        "payload": row[2],
+        "payload": {key: val for key, val in row[2].items() if key != "attachment_vision_batch"},
         "state": row[3],
         "attempts": int(row[4]),
         "error": row[5],

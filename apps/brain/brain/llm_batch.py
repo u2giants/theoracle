@@ -78,6 +78,7 @@ class BatchItem:
     prompt: str
     max_output_tokens: int = 16000
     reasoning_effort: str | None = "medium"
+    image_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -133,9 +134,15 @@ def build_responses_batch_jsonl(model: str, items: Sequence[BatchItem]) -> bytes
         # the literal word "json" appears in the input messages (#607 dead end).
         if "json" not in content.lower():
             content = f"{content}\n\nReturn JSON only."
+        message_content: str | list[dict[str, Any]] = content
+        if item.image_url is not None:
+            message_content = [
+                {"type": "input_text", "text": content},
+                {"type": "input_image", "image_url": item.image_url},
+            ]
         body: dict[str, Any] = {
             "model": bare_model,
-            "input": [{"role": "user", "content": content}],
+            "input": [{"role": "user", "content": message_content}],
             "max_output_tokens": int(item.max_output_tokens),
             "text": {"format": {"type": "json_object"}},
             "store": False,

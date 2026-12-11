@@ -26,6 +26,7 @@ from brain.llm import (
     post_chat_with_rescue,
     resolve_provider,
 )
+from brain.read.attachment_batch import active_batch
 from brain.seats import stage_model
 
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "read_visual.md"
@@ -185,19 +186,35 @@ def visual_read(
             ],
         }
     ]
-    visual = _decode_visual(_post_chat(messages, cfg), usage)
+    batch = active_batch()
+    if batch is not None:
+        result = batch.request(
+            messages[0]["content"][0]["text"], messages[0]["content"][1]["image_url"]["url"]
+        )
+        if result is None:
+            return {}
+        visual = _decode_batch_visual(result, usage)
+    else:
+        visual = _decode_visual(_post_chat(messages, cfg), usage)
     model = (cfg.brain_workflow_vision_model or "").strip()
     diagram = visual.get("diagram")
     if model and isinstance(diagram, dict) and str(diagram.get("kind")).casefold() == "flowchart":
         try:
-            payload: dict[str, Any] = {"model": model, "messages": messages, "max_tokens": 16384}
-            base_url, _ = resolve_provider(model, cfg)
-            if base_url == ANTHROPIC_BASE_URL:
-                payload["_anthropic_effort"] = "medium"
-            elif base_url == OPENROUTER_BASE_URL:
-                payload["reasoning"] = {"effort": "medium", "exclude": True}
-                payload["provider"] = {"require_parameters": True}
-            workflow = _decode_visual(_send_vision(payload, cfg), usage)
+            if batch is not None:
+                result = batch.request(
+                    messages[0]["content"][0]["text"], messages[0]["content"][1]["image_url"]["url"],
+                    workflow=True,
+                )
+                workflow = _decode_batch_visual(result, usage) if result is not None else visual
+            else:
+                payload: dict[str, Any] = {"model": model, "messages": messages, "max_tokens": 16384}
+                base_url, _ = resolve_provider(model, cfg)
+                if base_url == ANTHROPIC_BASE_URL:
+                    payload["_anthropic_effort"] = "medium"
+                elif base_url == OPENROUTER_BASE_URL:
+                    payload["reasoning"] = {"effort": "medium", "exclude": True}
+                    payload["provider"] = {"require_parameters": True}
+                workflow = _decode_visual(_send_vision(payload, cfg), usage)
             updated = workflow.get("diagram")
             if not isinstance(updated, dict) or updated.get("kind") != "flowchart" or not updated.get("edges"):
                 raise VisionError("workflow reader did not return flowchart arrows")
@@ -212,6 +229,15 @@ def visual_read(
     for note in unreadable_notes(visual.get("unreadable_regions")):
         note_unreadable(locator, note)
     return visual
+
+
+def _decode_batch_visual(result: dict[str, Any], usage: dict[str, int] | None) -> dict[str, Any]:
+    if result.get("error"):
+        raise VisionError(result["error"])
+    if usage is not None:
+        usage["vision_calls"] = usage.get("vision_calls", 0) + 1
+        usage["vision_tokens"] = usage.get("vision_tokens", 0) + result["usage"].get("total_tokens", 0)
+    return dict(result["payload"])
 
 
 def _decode_visual(body: dict[str, Any], usage: dict[str, int] | None) -> dict[str, Any]:
