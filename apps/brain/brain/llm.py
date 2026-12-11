@@ -131,14 +131,19 @@ def bare_model_id(model: str) -> str:
     return _strip_model_prefixes(model.strip(), _ROUTE_PREFIXES).lower()
 
 
+def _route_value(table: dict[str, str], model: str) -> str | None:
+    """POP Admin value for ``model``; Claude ids match with dots or dashes (5.5 / 5-5)."""
+    model_id = bare_model_id(model)
+    return table.get(model_id) or table.get(_CLAUDE_VERSION_DOT.sub("-", model_id))
+
+
 def model_endpoint(model: str | None, settings: Settings) -> str | None:
     """The POP Admin endpoint or Oracle's default for this model, if set."""
     if not model:
         return None
     from brain.seats import shared_model_routes  # noqa: PLC0415 - seats imports llm users
 
-    model_id = bare_model_id(model)
-    if endpoint := shared_model_routes(settings).get(model_id):
+    if endpoint := _route_value(shared_model_routes(settings), model):
         return endpoint
     return None
 
@@ -310,10 +315,9 @@ def provider_chain(
     chain = [first]
     from brain.seats import shared_model_fallbacks, shared_model_routes  # noqa: PLC0415
 
-    model_id = bare_model_id(model) if model else ""
-    if model_id and model_id in shared_model_routes(settings):
+    if model and _route_value(shared_model_routes(settings), model):
         # POP Admin decides the fallback for a model it routes (popcre/shared-db#7649).
-        fallback = _endpoint_target(shared_model_fallbacks(settings).get(model_id, ""), settings)
+        fallback = _endpoint_target(_route_value(shared_model_fallbacks(settings), model) or "", settings)
         if fallback and fallback[1] and fallback[0] != first[0]:
             chain.append(fallback)
     elif first[0] in (OPENAI_BASE_URL, ANTHROPIC_BASE_URL) and (straitly := straitly_api_key(settings)):
