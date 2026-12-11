@@ -763,6 +763,7 @@ def test_global_ignores_superseded_reports(
     db.commit()
     fake = fake_answer(monkeypatch)
     fake_compress(monkeypatch)
+    monkeypatch.setattr(answer_mod, "_global_passages", lambda *_: ([], [], []))
     result = answer_question("How long do approvals take?", "global", [])
     assert result["mode_used"] == "global"
     assert "three weeks" in result["answer_md"]

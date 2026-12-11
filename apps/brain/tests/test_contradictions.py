@@ -863,8 +863,9 @@ def test_global_answer_ignores_malformed_entity_ids(
         return {"answer_md": "Sign-off is disputed.", "citations": [], "unknowns": []}
 
     monkeypatch.setattr(answer_mod, "_ask", fake_ask)
+    monkeypatch.setattr(answer_mod, "_global_passages", lambda *_: ([], [], []))
     monkeypatch.setattr(
-        answer_mod, "_finalize_global", lambda md, raw, ev: (md, [])
+        answer_mod, "_finalize_global", lambda md, raw, ev, **_kw: (md, [])
     )
 
     result = answer_mod._global_answer("Who owns sign-off?", [], get_settings(), {})

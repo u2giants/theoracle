@@ -215,8 +215,9 @@ def scores_to_weights(
     known: dict[str, str],
     *,
     threshold: float,
+    max_functions: int = MAX_MODEL_FUNCTIONS,
 ) -> dict[str, float]:
-    """Convert probability scores into at most the 3 strongest function weights."""
+    """Convert probability scores into at most ``max_functions`` strongest function weights."""
     picked: dict[str, float] = {}
     for key, raw in (scores or {}).items():
         skey = str(key).strip()
@@ -224,8 +225,8 @@ def scores_to_weights(
         if skey not in known or weight is None or weight < threshold:
             continue
         picked[skey] = weight
-    if len(picked) > MAX_MODEL_FUNCTIONS:
-        strongest = sorted(picked, key=picked.get, reverse=True)[:MAX_MODEL_FUNCTIONS]
+    if len(picked) > max_functions:
+        strongest = sorted(picked, key=picked.get, reverse=True)[:max_functions]
         picked = {key: picked[key] for key in strongest}
     return picked
 
