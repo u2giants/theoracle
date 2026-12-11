@@ -23,7 +23,10 @@ import hashlib
 import json
 import logging
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -81,11 +84,51 @@ class EvalError(RuntimeError):
 # ------------------------------------------------------------------ model IO
 
 
+CODEX_PREFIX = "codex-cli/"
+CODEX_TIMEOUT_SECONDS = 300
+
+
+def _post_codex(messages: list[dict[str, Any]], model: str) -> dict[str, Any]:
+    """Grade through ``codex exec`` (ChatGPT subscription); chat-shaped reply."""
+    prompt = "\n\n".join(str(m.get("content", "")) for m in messages)
+    prompt += "\n\nReply with the JSON object only."
+    with tempfile.TemporaryDirectory() as work:
+        out = Path(work) / "reply.txt"
+        try:
+            done = subprocess.run(
+                [
+                    shutil.which("codex") or "codex",
+                    "exec", "--ephemeral", "--skip-git-repo-check",
+                    "-s", "read-only", "-m", model, "-o", str(out), "-",
+                ],
+                input=prompt, cwd=work, capture_output=True, text=True,
+                encoding="utf-8", timeout=CODEX_TIMEOUT_SECONDS, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise EvalError(f"codex exec failed: {exc}") from exc
+        if done.returncode != 0 or not out.exists():
+            tail = (done.stderr or done.stdout or "").strip()[-300:]
+            raise EvalError(f"codex exec exited {done.returncode}: {tail}")
+        content = out.read_text(encoding="utf-8")
+    return {"choices": [{"message": {"content": content}}]}
+
+
 def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, Any]:
-    """POST one frontier grading request in JSON mode."""
+    """POST one frontier grading request in JSON mode.
+
+    A ``codex-cli/<model>`` grade seat runs on the signed-in Codex CLI (ChatGPT
+    subscription); if the CLI fails, the same model is called on the OpenAI API.
+    """
     model = stage_model(settings, "grade")
     if model is None:
         raise EvalError("BRAIN_EVAL_MODEL or BRAIN_FRONTIER_MODEL is not set")
+    if model.startswith(CODEX_PREFIX):
+        bare = model[len(CODEX_PREFIX):]
+        try:
+            return _post_codex(messages, bare)
+        except EvalError as exc:
+            logger.warning("codex grader unavailable, using OpenAI API: %s", exc)
+            model = f"openai/{bare}"
     return post_chat_with_rescue(
         {
             "model": model,
