@@ -29,6 +29,7 @@ _SHARED_ERROR_RETRY_SECONDS = 60.0
 _shared_cache: dict[str, str] = {}
 _shared_provider_rules_cache: list[dict[str, Any]] | None = None
 _shared_model_routes: dict[str, str] = {}
+_shared_model_fallbacks: dict[str, str] = {}
 _shared_cache_at = 0.0
 _shared_next_attempt_at = 0.0
 _shared_lock = threading.Lock()
@@ -73,6 +74,7 @@ def clear_cache() -> None:
         _shared_cache.clear()
         _shared_provider_rules_cache = None
         _shared_model_routes.clear()
+        _shared_model_fallbacks.clear()
         _shared_cache_at = 0.0
         _shared_next_attempt_at = 0.0
 
@@ -161,10 +163,18 @@ def _shared_ai_seats(settings: Settings) -> dict[str, str]:
             for row in (routes_payload if isinstance(routes_payload, list) else [])
             if isinstance(row, dict) and row.get("model_id") and row.get("provider_endpoint")
         }
+        # popcre/shared-db#7649: endpoint retried when the chosen one fails.
+        next_fallbacks = {
+            str(row.get("model_id") or "").strip().lower(): str(row.get("fallback_endpoint") or "").strip().lower()
+            for row in (routes_payload if isinstance(routes_payload, list) else [])
+            if isinstance(row, dict) and row.get("model_id") and row.get("provider_endpoint")
+        }
         with _shared_lock:
             if isinstance(routes_payload, list):
                 _shared_model_routes.clear()
                 _shared_model_routes.update(next_routes)
+                _shared_model_fallbacks.clear()
+                _shared_model_fallbacks.update(next_fallbacks)
             if isinstance(assignments, list):
                 _shared_cache.clear()
                 _shared_cache.update(next_seats)
@@ -186,6 +196,13 @@ def shared_model_routes(settings: Settings) -> dict[str, str]:
     _shared_ai_seats(settings)
     with _shared_lock:
         return dict(_shared_model_routes)
+
+
+def shared_model_fallbacks(settings: Settings) -> dict[str, str]:
+    """POP Admin fallback endpoint per bare model id ('' = none) (popcre/shared-db#7649)."""
+    _shared_ai_seats(settings)
+    with _shared_lock:
+        return dict(_shared_model_fallbacks)
 
 
 def shared_provider_rules(settings: Settings) -> list[dict[str, Any]] | None:

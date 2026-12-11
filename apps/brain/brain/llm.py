@@ -253,22 +253,10 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
       ``straitly_api_key(settings)``.
     """
     endpoint = model_endpoint(model, settings)
-    if endpoint == "straitly-direct":
-        return STRAITLY_BASE_URL, straitly_api_key(settings)
-    if endpoint == "openai-direct":
-        return OPENAI_BASE_URL, openai_api_key(settings)
-    if endpoint == "anthropic-direct":
-        return ANTHROPIC_BASE_URL, anthropic_api_key(settings)
-    if endpoint == "meta-direct":
-        return META_BASE_URL, settings.brain_meta_api_key
-    if endpoint == "subq-direct":
-        return SUBQ_BASE_URL, subq_api_key(settings)
-    if endpoint == "zai-coding":
-        return GLM_BASE_URL, glm_api_key(settings)
-    if endpoint == "openrouter":
-        return OPENROUTER_BASE_URL, settings.openrouter_api_key
     if endpoint == "google-direct":
         raise ValueError(f"Unsupported POP Admin endpoint {endpoint!r} for model {model!r}")
+    if endpoint and (target := _endpoint_target(endpoint, settings)):
+        return target
     if model and model.startswith(_META_PROVIDER_PREFIXES):
         return META_BASE_URL, settings.brain_meta_api_key
     if model and model.startswith(_OPENAI_PROVIDER_PREFIXES):
@@ -294,6 +282,20 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
     return STRAITLY_BASE_URL, straitly_api_key(settings)
 
 
+def _endpoint_target(endpoint: str, settings: Settings) -> tuple[str, str | None] | None:
+    """``(base_url, api_key)`` for a POP Admin endpoint name, or None if unsupported."""
+    targets: dict[str, tuple[str, str | None]] = {
+        "straitly-direct": (STRAITLY_BASE_URL, straitly_api_key(settings)),
+        "openai-direct": (OPENAI_BASE_URL, openai_api_key(settings)),
+        "anthropic-direct": (ANTHROPIC_BASE_URL, anthropic_api_key(settings)),
+        "meta-direct": (META_BASE_URL, settings.brain_meta_api_key),
+        "subq-direct": (SUBQ_BASE_URL, subq_api_key(settings)),
+        "zai-coding": (GLM_BASE_URL, glm_api_key(settings)),
+        "openrouter": (OPENROUTER_BASE_URL, settings.openrouter_api_key),
+    }
+    return targets.get(endpoint)
+
+
 def provider_chain(
     model: str | None, settings: Settings
 ) -> list[tuple[str, str | None]]:
@@ -306,7 +308,16 @@ def provider_chain(
     """
     first = resolve_provider(model, settings)
     chain = [first]
-    if first[0] in (OPENAI_BASE_URL, ANTHROPIC_BASE_URL) and (straitly := straitly_api_key(settings)):
+    from brain.seats import shared_model_fallbacks, shared_model_routes  # noqa: PLC0415
+
+    model_id = bare_model_id(model) if model else ""
+    if model_id and model_id in shared_model_routes(settings):
+        # POP Admin decides the fallback for a model it routes (popcre/shared-db#7649).
+        fallback = _endpoint_target(shared_model_fallbacks(settings).get(model_id, ""), settings)
+        if fallback and fallback[1] and fallback[0] != first[0]:
+            chain.append(fallback)
+    elif first[0] in (OPENAI_BASE_URL, ANTHROPIC_BASE_URL) and (straitly := straitly_api_key(settings)):
+        # Default until POP Admin routes the model: direct first, Straitly after.
         chain.append((STRAITLY_BASE_URL, straitly))
     if (
         model

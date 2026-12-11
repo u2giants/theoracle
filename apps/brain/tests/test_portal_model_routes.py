@@ -119,3 +119,17 @@ def test_portal_google_direct_route_raises(routes: dict[str, str]) -> None:
 def test_straitly_gets_plain_claude_names() -> None:
     assert strip_provider_prefix("anthropic/claude-haiku-5.5", STRAITLY_BASE_URL) == "claude-haiku-5-5"
     assert strip_provider_prefix("openai/gpt-6-luna", STRAITLY_BASE_URL) == "gpt-6-luna"
+
+
+def test_portal_fallback_endpoint_drives_chain(
+    routes: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """popcre/shared-db#7649: POP Admin's fallback decides the second hop."""
+    fallbacks: dict[str, str] = {}
+    monkeypatch.setattr(seats, "shared_model_fallbacks", lambda _settings: dict(fallbacks))
+    routes["claude-haiku-5-5"] = "anthropic-direct"
+    assert llm.provider_chain("anthropic/claude-haiku-5.5", _settings()) == [
+        (ANTHROPIC_BASE_URL, "anthropic-test")]
+    fallbacks["claude-haiku-5-5"] = "straitly-direct"
+    assert llm.provider_chain("anthropic/claude-haiku-5.5", _settings()) == [
+        (ANTHROPIC_BASE_URL, "anthropic-test"), (STRAITLY_BASE_URL, "straitly-test")]
