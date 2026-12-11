@@ -111,9 +111,16 @@ def _direct_settings() -> Settings:
     )
 
 
+@pytest.fixture
+def direct_haiku_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "brain.seats.shared_model_routes", lambda _settings: {"claude-haiku-5-5": "anthropic-direct"}
+    )
+
+
 def test_resolve_provider_routes_by_provider_with_direct_keys() -> None:
     s = _direct_settings()
-    assert llm.resolve_provider("anthropic/claude-haiku-5.5", s) == (llm.ANTHROPIC_BASE_URL, "ak")
+    assert llm.resolve_provider("anthropic/claude-haiku-5.5", s) == (llm.STRAITLY_BASE_URL, "sk")
     assert llm.resolve_provider("claude-sonnet-5-5", s) == (llm.ANTHROPIC_BASE_URL, "ak")
     assert llm.resolve_provider("openai/gpt-5.2", s) == (llm.OPENAI_BASE_URL, "ok")
     assert llm.resolve_provider("z-ai/glm-5.3-flash", s) == (llm.GLM_BASE_URL, "gk")
@@ -145,6 +152,7 @@ def test_strip_prefix_for_direct_anthropic_and_glm() -> None:
     assert llm.strip_provider_prefix("z-ai/glm-5.3-flash", llm.OPENROUTER_BASE_URL) == "z-ai/glm-5.3-flash"
 
 
+@pytest.mark.usefixtures("direct_haiku_route")
 def test_provider_chain_only_glm_has_openrouter_fallback() -> None:
     s = _direct_settings()
     assert llm.provider_chain("z-ai/glm-5.3-flash", s) == [
@@ -155,6 +163,7 @@ def test_provider_chain_only_glm_has_openrouter_fallback() -> None:
     assert llm.provider_chain("openai/gpt-5.2", s) == [(llm.OPENAI_BASE_URL, "ok")]
 
 
+@pytest.mark.usefixtures("direct_haiku_route")
 def test_anthropic_direct_call_sends_bare_dashed_model_and_no_reasoning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -348,6 +357,7 @@ def test_glm_without_subscription_key_uses_cheapest_openrouter(
     assert body["provider"]["sort"] == "price"
 
 
+@pytest.mark.usefixtures("direct_haiku_route")
 def test_non_glm_failure_does_not_fall_back(monkeypatch: pytest.MonkeyPatch) -> None:
     urls: list[str] = []
 
@@ -553,6 +563,7 @@ def test_provider_gate_configures_muse_ember_without_affecting_spark() -> None:
     assert gated_spark["max_tokens"] == 300
 
 
+@pytest.mark.usefixtures("direct_haiku_route")
 def test_pop_admin_direct_prefixes_route_and_strip() -> None:
     """POP Admin *-direct/ model IDs route to direct providers and strip cleanly."""
     from brain import llm_batch
@@ -1114,6 +1125,7 @@ def test_anthropic_omits_unsupported_formats(fmt: Any) -> None:
     assert "response_format" not in llm.gate_payload_for_provider(payload, llm.ANTHROPIC_BASE_URL)
 
 
+@pytest.mark.usefixtures("direct_haiku_route")
 def test_anthropic_sends_strict_schema(monkeypatch: pytest.MonkeyPatch) -> None:
     schema = {"type": "json_schema", "json_schema": {
         "name": "result", "strict": True,
@@ -1130,6 +1142,7 @@ def test_anthropic_sends_strict_schema(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize("content", ['Here is the result: {"entities":[]}', '```json\n{"entities":[]}\n```'])
+@pytest.mark.usefixtures("direct_haiku_route")
 def test_anthropic_flat_extract_parses_wrapped_json(monkeypatch: pytest.MonkeyPatch, content: str) -> None:
     monkeypatch.setattr(flat, "stage_model", lambda *_: "anthropic/claude-haiku-5.5")
     post = Mock(return_value=_Resp(_body(content)))
@@ -1150,6 +1163,7 @@ def test_anthropic_drops_temperature_and_top_p() -> None:
     assert meta["temperature"] == 0.2
 
 
+@pytest.mark.usefixtures("direct_haiku_route")
 def test_background_openai_calls_use_flex_and_live_calls_do_not(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1205,6 +1219,7 @@ def test_worker_marks_background_jobs_but_not_live_replies(
     assert seen == {"bg": True, "live": False}
 
 
+@pytest.mark.usefixtures("direct_haiku_route")
 def test_background_anthropic_calls_use_message_batches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1229,6 +1244,7 @@ def test_background_anthropic_calls_use_message_batches(
     assert len(seen) == 1 and len(sync_calls) == 1
 
 
+@pytest.mark.usefixtures("direct_haiku_route")
 def test_anthropic_batch_failure_falls_back_to_normal_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

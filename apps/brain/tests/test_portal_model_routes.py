@@ -6,7 +6,6 @@ from brain import llm, seats
 from brain.config import Settings
 from brain.llm import (
     ANTHROPIC_BASE_URL,
-    OPENAI_BASE_URL,
     STRAITLY_BASE_URL,
     bare_model_id,
     resolve_provider,
@@ -47,15 +46,17 @@ def test_portal_straitly_route_wins(routes: dict[str, str], model: str) -> None:
     assert not is_openai_batch_model(model)
 
 
-def test_no_portal_route_keeps_prefix_routing(routes: dict[str, str]) -> None:
-    assert resolve_provider("openai/gpt-6-luna", _settings())[0] == OPENAI_BASE_URL
-    assert is_openai_batch_model("openai/gpt-6-luna")
+def test_no_portal_route_sends_luna_to_straitly(routes: dict[str, str]) -> None:
+    assert resolve_provider("openai/gpt-6-luna", _settings())[0] == STRAITLY_BASE_URL
+    assert not is_openai_batch_model("openai/gpt-6-luna")
 
 
+@pytest.mark.parametrize("route_id", ["claude-haiku-5-5", "claude-haiku-5.5"])
+@pytest.mark.parametrize("model", ["openrouter/claude-haiku-5-5", "anthropic/claude-haiku-5.5"])
 def test_portal_route_can_send_a_model_elsewhere(
-    routes: dict[str, str], monkeypatch: pytest.MonkeyPatch
+    routes: dict[str, str], monkeypatch: pytest.MonkeyPatch, route_id: str, model: str
 ) -> None:
-    routes["claude-haiku-5-5"] = "anthropic-direct"
+    routes[route_id] = "anthropic-direct"
 
     def post(url: str, *, headers: dict, json: dict, timeout: float) -> httpx.Response:
         assert url == f"{ANTHROPIC_BASE_URL}/chat/completions"
@@ -66,7 +67,7 @@ def test_portal_route_can_send_a_model_elsewhere(
     monkeypatch.setattr(llm.httpx, "post", post)
     monkeypatch.setattr(llm, "log_openrouter_call", lambda **_: None)
     llm.post_chat_with_rescue(
-        {"model": "openrouter/claude-haiku-5-5", "messages": []},
+        {"model": model, "messages": []},
         settings=_settings(),
         timeout=1.0,
         error_cls=RuntimeError,
