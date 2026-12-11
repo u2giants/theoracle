@@ -60,6 +60,7 @@ class AttachmentBatch:
     job: dict[str, Any]
     settings: Settings
     requests: dict[str, BatchItem] = field(default_factory=dict)
+    optional_requests: set[str] = field(default_factory=set)
     input_bytes: int = 0
     incomplete: bool = False
 
@@ -96,12 +97,21 @@ class AttachmentBatch:
             timeout=30.0,
         )
 
-    def request(self, prompt: str, image_url: str, *, workflow: bool = False) -> dict[str, Any] | None:
+    def request(
+        self, prompt: str, image_url: str, *, workflow: bool = False, optional: bool = False
+    ) -> dict[str, Any] | None:
         """Return a saved result, or prepare the next bounded batch of page images."""
         key = hashlib.sha256(
             f"{MODEL}\0{workflow}\0{prompt}\0{image_url}".encode()
         ).hexdigest()
-        result = self.checkpoint.get("results", {}).get(key)
+        results = self.checkpoint.get("results", {})
+        if optional and not workflow:
+            # Separate mixed-page failures from required reads of the same image.
+            # Reuse successful results saved under the original key.
+            if key in results:
+                return results[key]
+            key = hashlib.sha256(f"{key}:optional".encode()).hexdigest()
+        result = results.get(key)
         if result is not None:
             return result
         self.incomplete = True
@@ -114,6 +124,8 @@ class AttachmentBatch:
             self.requests[key] = BatchItem(
                 key, prompt, reasoning_effort="medium" if workflow else None, image_url=image_url
             )
+            if optional or workflow:
+                self.optional_requests.add(key)
             self.input_bytes += size
         return None
 
@@ -181,8 +193,8 @@ class AttachmentBatch:
             self._save({})
         return True
 
-    def collect(self, parse: Callable[[str], dict[str, Any]]) -> bool:
-        """Poll once. False means the same claim should return to the queue."""
+    def collect(self, parse: Callable[[str], dict[str, Any]]) -> bool | None:
+        """Poll once. False defers the read, and None stops it for an inactive source."""
         pending = self.checkpoint.get("pending")
         if pending is None:
             return True
@@ -209,7 +221,7 @@ class AttachmentBatch:
             present = {row.get("custom_id") for row in rows}
             if status == "completed" or rows:
                 recovered = reconcile_batch_results(
-                    [key for key in ids if key in present] if status != "completed" else ids,
+                    [key for key in ids if key in present],
                     [row for row in rows if row.get("response") is not None],
                     [row for row in rows if row.get("response") is None],
                     parse=parse,
@@ -226,24 +238,31 @@ class AttachmentBatch:
                 ):
                     errors[row["custom_id"]] = "Luna Batch: OpenAI reported no credits remaining"
             results = dict(self.checkpoint.get("results", {}))
+            optional = set(pending.get("optional_requests", ()))
             unsuccessful = []
+            missing_page_error = "Luna Batch did not complete every attachment page"
             for key in ids:
                 item = recovered.get(key)
                 if item is not None and item.status == "ok":
                     results[key] = {"payload": item.payload, "usage": item.usage}
+                elif key in optional:
+                    error = errors.get(key) or (item.error if item is not None else None)
+                    results[key] = {"error": error or missing_page_error}
                 else:
                     unsuccessful.append(key)
             # Commit page results before deleting files, so retries never repay for these pages.
-            self._save({"results": results})
+            active = self._save({"results": results})
             for file_id in (pending["file"], *files):
                 if file_id:
                     try:
                         client.delete(f"files/{file_id}")
                     except httpx.HTTPError:
                         pass
+        if not active:
+            return None
         if unsuccessful:
             raise AttachmentBatchError(
-                next(iter(errors.values()), "Luna Batch did not complete every attachment page")
+                next((errors[key] for key in unsuccessful if key in errors), missing_page_error)
             )
         return True
 
@@ -262,5 +281,7 @@ class AttachmentBatch:
             upload = response.json()
             pending = {"file": upload["id"], "uploaded_at": upload["created_at"],
                        "requests": list(self.requests)}
+            if self.optional_requests:
+                pending["optional_requests"] = sorted(self.optional_requests)
             if self._save({**self.checkpoint, "pending": pending}):
                 self._create(client, pending)

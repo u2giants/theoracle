@@ -122,7 +122,7 @@ def _read_mixed_page(
     """
     try:
         visual = visual_read(
-            png, "image/png", usage=usage, locator=dict(locator)
+            png, "image/png", usage=usage, locator=dict(locator), optional=True
         )
     except VisionError as exc:
         note_unreadable(

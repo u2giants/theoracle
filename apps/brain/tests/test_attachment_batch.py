@@ -1,7 +1,10 @@
 """Attachment vision uses asynchronous Luna Batch, including its workflow pass."""
 import json
+from datetime import datetime, timezone
+from unittest.mock import MagicMock
 
 import httpx
+import pytest
 from PIL import Image
 
 from brain.config import Settings
@@ -177,9 +180,8 @@ def test_checkpoint_writes_jsonb_and_deleted_source_cleans_remote_file(db, monke
     assert calls == [("DELETE", "/v1/files/file_input")]
 
 
-def test_partial_results_only_resubmit_missing_pages(monkeypatch):
-    import pytest
-
+@pytest.mark.parametrize("status", ["completed", "expired"])
+def test_partial_results_only_resubmit_missing_pages(monkeypatch, status):
     job = {"payload": {}}
     batch = attachment_batch.AttachmentBatch(job, Settings())
     _saved_state(monkeypatch)
@@ -192,7 +194,7 @@ def test_partial_results_only_resubmit_missing_pages(monkeypatch):
         if request.method == "DELETE":
             return httpx.Response(200)
         if request.url.path.endswith("/batch_initial"):
-            return httpx.Response(200, json={"status": "expired", "output_file_id": "file_output"})
+            return httpx.Response(200, json={"status": status, "output_file_id": "file_output"})
         return httpx.Response(200, text=json.dumps({
             "custom_id": first,
             "response": {"status_code": 200, "body": {
@@ -212,3 +214,122 @@ def test_partial_results_only_resubmit_missing_pages(monkeypatch):
     assert resumed.request("Return JSON", "data:image/png;base64,first")["payload"] == {"page_text": "saved"}
     assert resumed.request("Return JSON", "data:image/png;base64,second") is None
     assert list(resumed.requests) == [second]
+
+
+def test_retracted_during_collect_stops_before_rereading_or_uploading(monkeypatch):
+    from brain.read import pipeline
+
+    now = datetime.now(timezone.utc)
+    job = {
+        "id": 1,
+        "started_at": now,
+        "payload": {
+            "source_id": "test-source",
+            attachment_batch.CHECKPOINT: {"pending": {
+                "file": "file_input", "id": "batch_id", "requests": ["page"],
+            }},
+        },
+    }
+    pool = MagicMock()
+    conn = pool.connection.return_value.__enter__.return_value
+    retracted = False
+
+    def execute(sql, params):
+        result = MagicMock(rowcount=1)
+        if sql.startswith("SELECT id, kind"):
+            result.fetchone.return_value = (
+                "test-source", "image", "scan.png", "scan.png", None, None, now,
+                "clickup", "full", "attachment", None,
+            )
+        elif sql.startswith("SELECT 1"):
+            result.fetchone.return_value = None if retracted else (1,)
+        return result
+
+    def provider(request):
+        nonlocal retracted
+        assert request.method != "POST", "A retracted attachment must never be uploaded again"
+        if request.method == "DELETE":
+            return httpx.Response(200)
+        if request.url.path.endswith("/batch_id"):
+            return httpx.Response(200, json={"status": "completed", "output_file_id": "file_output"})
+        assert request.url.path.endswith("/content")
+        retracted = True
+        return httpx.Response(200, text=json.dumps({
+            "custom_id": "page",
+            "response": {"status_code": 200, "body": {"output": [{
+                "type": "message", "content": [{"type": "output_text", "text": "{}"}],
+            }]}},
+        }))
+
+    conn.execute.side_effect = execute
+    monkeypatch.setattr(pipeline, "get_pool", lambda: pool)
+    monkeypatch.setattr(attachment_batch, "get_pool", lambda: pool)
+    storage = MagicMock()
+    monkeypatch.setattr(pipeline.storage_mod, "get_storage", lambda: storage)
+    monkeypatch.setattr(
+        attachment_batch.AttachmentBatch, "_client",
+        lambda _: httpx.Client(base_url="https://example.test/v1", transport=httpx.MockTransport(provider)),
+    )
+    assert pipeline.handle_read_source(job) is None
+    assert retracted
+    assert job["payload"][attachment_batch.CHECKPOINT] == {}
+    storage.download.assert_not_called()
+
+
+@pytest.mark.parametrize("workflow", [False, True], ids=["mixed-page", "workflow-pass"])
+def test_optional_batch_errors_reach_reader_fallback(monkeypatch, tmp_path, workflow):
+    from brain.read import pdf
+
+    _saved_state(monkeypatch)
+    img = _image(tmp_path)
+    settings = Settings(brain_workflow_vision_model="workflow-model")
+    monkeypatch.setattr(vision, "get_settings", lambda: settings)
+    job = {"payload": {}}
+    batch = attachment_batch.AttachmentBatch(job, settings)
+    expected = {"page_text": "Native text", "diagram": {
+        "kind": "flowchart", "edges": [{"from": "A", "to": "B"}],
+    }}
+    if workflow:
+        with attachment_batch.use_batch(batch):
+            vision.visual_read(img)
+        first_pass = next(iter(batch.requests))
+        batch._save({"results": {first_pass: {"payload": expected, "usage": {}}}})
+        batch = attachment_batch.AttachmentBatch(job, settings)
+
+    def read():
+        if workflow:
+            return vision.visual_read(img)
+        return pdf._read_mixed_page(img, "Native text", {"page": 1}, None)
+
+    with attachment_batch.use_batch(batch):
+        read()
+    request_id, = batch.requests
+    calls = []
+
+    def provider(request):
+        calls.append(request.method)
+        if request.method == "POST":
+            if request.url.path.endswith("/files"):
+                return httpx.Response(200, json={"id": "file_input", "created_at": 100})
+            return httpx.Response(200, json={"id": "batch_id"})
+        if request.method == "DELETE":
+            return httpx.Response(200)
+        if request.url.path.endswith("/batch_id"):
+            return httpx.Response(200, json={"status": "completed", "error_file_id": "file_error"})
+        return httpx.Response(200, text=json.dumps({
+            "custom_id": request_id, "error": {"message": "Vision request failed"},
+        }))
+
+    monkeypatch.setattr(
+        attachment_batch.AttachmentBatch, "_client",
+        lambda _: httpx.Client(base_url="https://example.test/v1", transport=httpx.MockTransport(provider)),
+    )
+    batch.submit()
+    resumed = attachment_batch.AttachmentBatch(job, settings)
+    assert resumed.collect(vision.parse_visual_json)
+    notes = vision.start_read_notes()
+    with attachment_batch.use_batch(resumed):
+        assert read() == (expected if workflow else "Native text")
+    assert notes
+    assert not resumed.incomplete
+    assert calls.count("POST") == 2
