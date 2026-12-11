@@ -20,10 +20,12 @@ import logging
 import math
 import posixpath
 import re
+import shutil
 import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Callable, Iterator, Sequence
 from datetime import date, timedelta
+from threading import BoundedSemaphore
 from typing import Any
 
 from PIL import Image
@@ -41,11 +43,14 @@ from brain.read.detect import (
     is_xlsx_media_part,
 )
 from brain.read.vision import VisionError, build_visual_text, visual_read
+from brain.read.xlsx_compaction import WorksheetCompactionError, compact_worksheet
 
 logger = logging.getLogger(__name__)
 
 # One limit shared by intake (detect.verify_office_zip) and by reading.
 MAX_EXPANDED_BYTES = MAX_OFFICE_UNCOMPRESSED_BYTES
+MAX_XLSX_COMPACTION_BYTES = 192 * 1024 * 1024
+_XLSX_COMPACTION_SLOT = BoundedSemaphore()
 MAX_PARTS = 2000
 # Parts held as a whole tree (document, slide, relationships, styles).
 MAX_TREE_XML_BYTES = 8 * 1024 * 1024
@@ -98,21 +103,33 @@ class OfficeReadError(ValueError):
     """Raised when an office container cannot be read safely."""
 
 
+class _PackageExpansionError(OfficeReadError):
+    """The package exceeds the aggregate byte budget."""
+
+
 class _Package:
     """An OOXML zip package checked for safe, bounded expansion."""
 
-    def __init__(self, data: bytes, *, omit_xlsx_media: bool = False) -> None:
+    def __init__(
+        self,
+        data: bytes,
+        *,
+        omit_xlsx_media: bool = False,
+        preparing_xlsx: bool = False,
+    ) -> None:
         try:
             self.zip = zipfile.ZipFile(io.BytesIO(data))
         except (zipfile.BadZipFile, ValueError) as exc:
             raise OfficeReadError("invalid OOXML package") from exc
         try:
-            self._validate(omit_xlsx_media=omit_xlsx_media)
+            self._validate(
+                omit_xlsx_media=omit_xlsx_media, preparing_xlsx=preparing_xlsx
+            )
         except Exception:
             self.zip.close()
             raise
 
-    def _validate(self, *, omit_xlsx_media: bool) -> None:
+    def _validate(self, *, omit_xlsx_media: bool, preparing_xlsx: bool) -> None:
         parts = self.zip.infolist()
         names = [info.filename for info in parts]
         if len(parts) > MAX_PARTS or len(names) != len(set(names)):
@@ -143,10 +160,13 @@ class _Package:
             ratio_bomb = info.file_size > 1024 * 1024 and info.file_size > 200 * max(
                 1, info.compress_size
             )
-            if total > MAX_EXPANDED_BYTES or ratio_bomb:
+            if ratio_bomb:
                 raise OfficeReadError("package expansion limit exceeded")
             if any(x in lowered for x in ("vbaproject", "activex/")):
                 raise OfficeReadError("active content unsupported")
+        byte_limit = MAX_XLSX_COMPACTION_BYTES if preparing_xlsx else MAX_EXPANDED_BYTES
+        if total > byte_limit:
+            raise _PackageExpansionError("package expansion limit exceeded")
         # Embedded objects (a chart's workbook, an OLE file) are skipped: they
         # count toward the size limits above but are never opened or parsed.
         self.names = {
@@ -769,6 +789,83 @@ def _sheet_rows(
     return rows, row_numbers
 
 
+def _compact_xlsx_package(data: bytes) -> bytes:
+    """Prepare one oversized referenced worksheet, keeping all other parts intact."""
+    original = _Package(data, preparing_xlsx=True)
+    workbook_part = "xl/workbook.xml"
+    try:
+        # Charge the content-type reads made by validation and require_type.
+        metadata_bytes = 2 * original.zip.getinfo("[Content_Types].xml").file_size
+        metadata_bytes += sum(
+            original.zip.getinfo(name).file_size
+            for name in (workbook_part, "xl/_rels/workbook.xml.rels")
+            if name in original.names
+        )
+        parts = original.zip.infolist()
+        expanded_bytes = sum(part.file_size for part in parts)
+        if expanded_bytes + metadata_bytes > MAX_XLSX_COMPACTION_BYTES:
+            raise _PackageExpansionError("package expansion limit exceeded")
+        original.require_type(
+            workbook_part,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+        )
+        workbook = original.xml(workbook_part)
+        relationships: dict[str, list[str]] = {}
+        for identifier, _, target in original.relations(workbook_part):
+            relationships.setdefault(identifier, []).append(target)
+        targets = []
+        for sheet_node in workbook.findall("s:sheets/s:sheet", NS):
+            matches = relationships.get(sheet_node.get(_R_ID, ""), [])
+            if len(matches) != 1:
+                raise OfficeReadError("ambiguous or missing package relationship")
+            targets.append(matches[0])
+        if len(targets) != len(set(targets)):
+            raise OfficeReadError("duplicate worksheet target")
+        candidates = [
+            original.zip.getinfo(part)
+            for part in targets
+            if part.startswith("xl/worksheets/")
+            and part.endswith(".xml")
+            and original.zip.getinfo(part).file_size > MAX_EXPANDED_BYTES
+        ]
+        if len(candidates) != 1:
+            raise _PackageExpansionError("package expansion limit exceeded")
+        sheet = candidates[0]
+        other_bytes = expanded_bytes - sheet.file_size
+        if other_bytes >= MAX_EXPANDED_BYTES:
+            raise _PackageExpansionError("package expansion limit exceeded")
+        prepared = io.BytesIO()
+        with zipfile.ZipFile(prepared, "w", compression=zipfile.ZIP_STORED) as output:
+            for part in parts:
+                with (
+                    original.zip.open(part) as source,
+                    output.open(part.filename, "w") as dest,
+                ):
+                    if part is sheet:
+                        compact_worksheet(
+                            source,
+                            dest,
+                            input_bytes=sheet.file_size,
+                            output_limit=MAX_EXPANDED_BYTES - other_bytes,
+                            max_depth=MAX_XML_DEPTH,
+                        )
+                    else:
+                        shutil.copyfileobj(source, dest, 64 * 1024)
+                        if source.tell() != part.file_size:
+                            raise OfficeReadError("incomplete package part")
+        return prepared.getvalue()
+    except (
+        WorksheetCompactionError,
+        zipfile.BadZipFile,
+        NotImplementedError,
+        RuntimeError,
+        OSError,
+    ) as exc:
+        raise OfficeReadError("oversized worksheet could not be safely compacted") from exc
+    finally:
+        original.zip.close()
+
+
 def read_xlsx(data: bytes, usage: dict[str, int] | None = None) -> list[Chunk]:
     """Read an XLSX into per-sheet Markdown-table chunks.
 
@@ -777,7 +874,11 @@ def read_xlsx(data: bytes, usage: dict[str, int] | None = None) -> list[Chunk]:
     cells are ISO dates. Locators carry the sheet and cell range.
     """
     del usage
-    package = _Package(data, omit_xlsx_media=True)
+    try:
+        package = _Package(data, omit_xlsx_media=True)
+    except _PackageExpansionError:
+        with _XLSX_COMPACTION_SLOT:
+            package = _Package(_compact_xlsx_package(data), omit_xlsx_media=True)
     try:
         package.require_type(
             "xl/workbook.xml",
