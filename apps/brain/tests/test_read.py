@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
-from threading import Event, Lock
+from threading import Event, Lock, get_ident
 from typing import Any
 
 import httpx
@@ -544,10 +544,11 @@ def compactable_xlsx():
     assert worksheet != entries[sheet]
     budget = sum(map(len, entries.values())) + 512
 
-    def package(xml: bytes) -> bytes:
+    def package(xml: bytes, *, styles: bytes | None = None) -> bytes:
         archive = io.BytesIO()
+        parts = entries if styles is None else entries | {"xl/styles.xml": styles}
         with zipfile.ZipFile(archive, "w") as output:
-            for name, data in entries.items():
+            for name, data in parts.items():
                 output.writestr(name, xml if name == sheet else data)
         return archive.getvalue()
 
@@ -577,41 +578,54 @@ def test_read_xlsx_compacts_only_empty_layout_rows(compactable_xlsx, monkeypatch
         assert row in archive.read(sheet)
 
 
-@pytest.mark.parametrize("compactable", [True, False])
+@pytest.mark.parametrize("case", ["supported", "input limit", "malformed styles"])
 def test_upload_xlsx_validates_oversized_sheet(
-    compactable_xlsx, monkeypatch, compactable
+    compactable_xlsx, monkeypatch, case
 ) -> None:
     package, _, worksheet, oversized, _, budget = compactable_xlsx
     expected = read_xlsx(package(worksheet))
     monkeypatch.setattr(detect, "MAX_OFFICE_UNCOMPRESSED_BYTES", budget)
     monkeypatch.setattr(office, "MAX_EXPANDED_BYTES", budget)
-    if not compactable:
+    if case == "input limit":
         monkeypatch.setattr(office, "MAX_XLSX_COMPACTION_BYTES", budget * 2)
 
     stored = []
+    validation_threads = []
 
     def ingest_bytes(*, kind, data, **_metadata):
         stored.append((kind, data))
         return {"id": "uploaded"}
 
+    def verify(stream, kind):
+        validation_threads.append(get_ident())
+        detect.verify_office_zip(stream, kind)
+
     monkeypatch.setattr(sources, "ingest_bytes", ingest_bytes)
+    monkeypatch.setattr(sources, "verify_office_zip", verify)
     app = FastAPI()
     app.include_router(sources.router)
+
     async def admin():
         return sources.User(auth_user_id="admin", employee_id="employee", is_admin=True)
 
     app.dependency_overrides[sources.require_admin] = admin
-    original = package(oversized)
+    original = package(oversized, styles=b"<styles" if case == "malformed styles" else None)
 
     async def upload():
+        request_thread = get_ident()
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
-            return await client.post("/sources", files={"file": ("oversized.xlsx", original)})
+            response = await client.post(
+                "/sources", files={"file": ("oversized.xlsx", original)}
+            )
+        assert len(validation_threads) == 1
+        assert validation_threads[0] != request_thread
+        return response
 
     response = asyncio.run(upload())
 
-    if compactable:
+    if case == "supported":
         assert response.status_code == 200, response.text
         assert stored == [(detect.KIND_XLSX, original)]
         assert read_chunks(*stored[0]) == expected

@@ -288,8 +288,8 @@ def verify_office_zip(stream: BinaryIO, kind: str) -> None:
     ``stream`` must be seekable and ``kind`` one of docx/xlsx/pptx. Raises
     :class:`DetectError` when the archive does not hold that kind of document,
     or when it exceeds the expansion limit. XLSX drawing media are excluded
-    from the regular limit, and oversized worksheets can qualify through
-    bounded compaction.
+    from the regular limit, and oversized workbooks must pass the bounded
+    reader before admission.
     """
     prefix = _ZIP_MEMBER_PREFIX.get(kind)
     if prefix is None:
@@ -314,11 +314,13 @@ def verify_office_zip(stream: BinaryIO, kind: str) -> None:
         if kind != KIND_XLSX:
             raise DetectError(limit_message)
         # The reader imports the shared Office limits from this module.
-        from brain.read.office import OfficeReadError, prepare_oversized_xlsx
+        from brain.read.office import OfficeReadError, read_xlsx
 
         stream.seek(0)
         try:
-            prepare_oversized_xlsx(stream.read())
+            # Check the worksheets and their styles and strings as well as
+            # the package shape and the compaction limits.
+            read_xlsx(stream.read())
         except OfficeReadError as exc:
             raise DetectError(f"{limit_message}: {exc}") from exc
     if not any(name.startswith(prefix) for name in names):
