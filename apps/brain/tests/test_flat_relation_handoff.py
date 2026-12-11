@@ -174,9 +174,13 @@ def test_message_sibling_keeps_its_claimed_generation_across_requeue_and_next_sl
     job_id = worker.insert_job(db, "relations", {"source_id": source_id})
     db.commit()
 
-    assert relations._claim_sibling_message_jobs() == [(UUID(job_id), source_id, generation)]
+    assert relations._claim_sibling_message_jobs() == [
+        (UUID(job_id), source_id, generation)
+    ]
     relations._finish_sibling_job(job_id, requeue=True)
-    assert relations._claim_sibling_message_jobs() == [(UUID(job_id), source_id, generation)]
+    assert relations._claim_sibling_message_jobs() == [
+        (UUID(job_id), source_id, generation)
+    ]
     relations._queue_next_slice(job_id)
     assert db.execute(
         "SELECT DISTINCT payload->>'generation' FROM cmap.job WHERE kind = 'relations'"
@@ -210,7 +214,9 @@ def test_legacy_relation_claim_stays_fenced_after_a_reread(db):
     assert replacement != generation
 
     worker.after_job_failed(claim, "failed")
-    assert db.execute("SELECT processed FROM cmap.interview_turn").fetchone() == (False,)
+    assert db.execute("SELECT processed FROM cmap.interview_turn").fetchone() == (
+        False,
+    )
     relations._queue_next_slice(job_id)
     continuation = worker.claim_next_job(kinds=("relations",))
     assert continuation["payload"]["generation"] == generation
@@ -218,3 +224,17 @@ def test_legacy_relation_claim_stays_fenced_after_a_reread(db):
     assert db.execute(
         "SELECT read_state FROM cmap.source WHERE id = %s", (source_id,)
     ).fetchone() == ("extracting",)
+
+
+def test_invalid_legacy_relation_payload_still_enters_normal_retries(db):
+    job_id = db.execute(
+        "INSERT INTO cmap.job (kind, payload) VALUES ('relations', %s) RETURNING id",
+        (Json(None),),
+    ).fetchone()[0]
+    db.commit()
+
+    claim = worker.claim_next_job(kinds=("relations",))
+    assert claim["id"] == job_id
+    with pytest.raises(ValueError, match="relations job has no source_id") as error:
+        worker.run_handler(claim)
+    assert worker.record_result(job_id, str(error.value)) == "queued"

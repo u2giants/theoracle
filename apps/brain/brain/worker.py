@@ -268,7 +268,11 @@ def claim_next_job(
                 return None
             job_id, kind, payload, attempts = row
             updated_payload = None
-            if kind == "relations" and "generation" not in payload:
+            if (
+                kind == "relations"
+                and isinstance(payload, dict)
+                and "generation" not in payload
+            ):
                 # Pending rows from earlier images have no generation yet.
                 # Bind it once so retries and continuations cannot adopt a reread.
                 try:
