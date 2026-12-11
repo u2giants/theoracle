@@ -287,8 +287,9 @@ def verify_office_zip(stream: BinaryIO, kind: str) -> None:
 
     ``stream`` must be seekable and ``kind`` one of docx/xlsx/pptx. Raises
     :class:`DetectError` when the archive does not hold that kind of document,
-    or when the members declare more than ``MAX_OFFICE_UNCOMPRESSED_BYTES``
-    of uncompressed data, excluding XLSX drawing media.
+    or when it exceeds the expansion limit. XLSX drawing media are excluded
+    from the regular limit, and oversized worksheets can qualify through
+    bounded compaction.
     """
     prefix = _ZIP_MEMBER_PREFIX.get(kind)
     if prefix is None:
@@ -305,13 +306,23 @@ def verify_office_zip(stream: BinaryIO, kind: str) -> None:
             if kind == KIND_XLSX and is_xlsx_media_part(info.filename):
                 continue
             total_uncompressed += info.file_size
-        if total_uncompressed > MAX_OFFICE_UNCOMPRESSED_BYTES:
-            raise DetectError(
-                "office file expands to more than "
-                f"{MAX_OFFICE_UNCOMPRESSED_BYTES // (1024 * 1024)} MB"
-            )
-        if not any(name.startswith(prefix) for name in names):
-            raise DetectError(
-                f"zip container does not hold the {kind} document its extension claims"
-            )
+    if total_uncompressed > MAX_OFFICE_UNCOMPRESSED_BYTES:
+        limit_message = (
+            "office file expands to more than "
+            f"{MAX_OFFICE_UNCOMPRESSED_BYTES // (1024 * 1024)} MB"
+        )
+        if kind != KIND_XLSX:
+            raise DetectError(limit_message)
+        # The reader imports the shared Office limits from this module.
+        from brain.read.office import OfficeReadError, prepare_oversized_xlsx
+
+        stream.seek(0)
+        try:
+            prepare_oversized_xlsx(stream.read())
+        except OfficeReadError as exc:
+            raise DetectError(f"{limit_message}: {exc}") from exc
+    if not any(name.startswith(prefix) for name in names):
+        raise DetectError(
+            f"zip container does not hold the {kind} document its extension claims"
+        )
     stream.seek(0)

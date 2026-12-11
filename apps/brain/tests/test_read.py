@@ -6,6 +6,7 @@ proof the step-2 page walkthrough was deferred to (plan step 3 done-when).
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -27,6 +28,7 @@ from conftest import (
     fake_embeddings,
     fake_vision,
 )
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from fixtures.build_fixtures import build_pdf
 from fixtures.build_office_fixtures import (
@@ -47,6 +49,7 @@ from fixtures.build_office_fixtures import build_xlsx as build_office_xlsx
 from PIL import Image
 from pypdfium2 import PdfTextPage
 
+from brain.api import sources
 from brain.read import detect, office, vision
 from brain.read.attachment_relevance import is_routine_design_attachment
 from brain.read.chunk import WINDOW_TOKENS, pack_units
@@ -533,7 +536,10 @@ def compactable_xlsx():
     sheet = "xl/worksheets/sheet1.xml"
     with zipfile.ZipFile(io.BytesIO(fixture)) as source:
         entries = {name: source.read(name) for name in source.namelist()}
-    row = b'<row r="8000" hidden="1"><c r="A8000" s="0"><f>1+2</f><v>3</v></c></row>'
+    row = (
+        b'<row r="7999"><c r="A7999" s="0" t="n"><v>2</v></c></row>'
+        b'<row r="8000"><c r="A8000" s="0" t="n"><f>1+2</f><v>3</v></c></row>'
+    )
     worksheet = entries[sheet].replace(b"</sheetData>", row + b"</sheetData>")
     assert worksheet != entries[sheet]
     budget = sum(map(len, entries.values())) + 512
@@ -546,7 +552,11 @@ def compactable_xlsx():
         return archive.getvalue()
 
     empty = b"".join(
-        f'<row r="{number}" spans="1:1"><c r="A{number}" s="0"/></row>'.encode()
+        (
+            f'<row r="{number}" spans="1:1"><c r="A{number}" s="0"'
+            + (' t="n"' if number % 2 else "")
+            + "/></row>"
+        ).encode()
         for number in range(20, 7500)
     )
     oversized = worksheet.replace(row, empty + row)
@@ -565,6 +575,49 @@ def test_read_xlsx_compacts_only_empty_layout_rows(compactable_xlsx, monkeypatch
     with zipfile.ZipFile(io.BytesIO(prepared)) as archive:
         assert archive.read(sheet) == worksheet
         assert row in archive.read(sheet)
+
+
+@pytest.mark.parametrize("compactable", [True, False])
+def test_upload_xlsx_validates_oversized_sheet(
+    compactable_xlsx, monkeypatch, compactable
+) -> None:
+    package, _, worksheet, oversized, _, budget = compactable_xlsx
+    expected = read_xlsx(package(worksheet))
+    monkeypatch.setattr(detect, "MAX_OFFICE_UNCOMPRESSED_BYTES", budget)
+    monkeypatch.setattr(office, "MAX_EXPANDED_BYTES", budget)
+    if not compactable:
+        monkeypatch.setattr(office, "MAX_XLSX_COMPACTION_BYTES", budget * 2)
+
+    stored = []
+
+    def ingest_bytes(*, kind, data, **_metadata):
+        stored.append((kind, data))
+        return {"id": "uploaded"}
+
+    monkeypatch.setattr(sources, "ingest_bytes", ingest_bytes)
+    app = FastAPI()
+    app.include_router(sources.router)
+    async def admin():
+        return sources.User(auth_user_id="admin", employee_id="employee", is_admin=True)
+
+    app.dependency_overrides[sources.require_admin] = admin
+    original = package(oversized)
+
+    async def upload():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            return await client.post("/sources", files={"file": ("oversized.xlsx", original)})
+
+    response = asyncio.run(upload())
+
+    if compactable:
+        assert response.status_code == 200, response.text
+        assert stored == [(detect.KIND_XLSX, original)]
+        assert read_chunks(*stored[0]) == expected
+    else:
+        assert response.status_code == 413, response.text
+        assert not stored
 
 
 @pytest.mark.parametrize(
