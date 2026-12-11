@@ -527,6 +527,72 @@ def test_xlsx_ignored_media_still_enforces_bomb_check() -> None:
         read_xlsx(archive_bytes.getvalue())
 
 
+@pytest.fixture
+def compactable_xlsx():
+    fixture = (FIXTURES_DIR / "open-po-exceptions.xlsx").read_bytes()
+    sheet = "xl/worksheets/sheet1.xml"
+    with zipfile.ZipFile(io.BytesIO(fixture)) as source:
+        entries = {name: source.read(name) for name in source.namelist()}
+    row = b'<row r="8000" hidden="1"><c r="A8000" s="0"><f>1+2</f><v>3</v></c></row>'
+    worksheet = entries[sheet].replace(b"</sheetData>", row + b"</sheetData>")
+    assert worksheet != entries[sheet]
+    budget = sum(map(len, entries.values())) + 512
+
+    def package(xml: bytes) -> bytes:
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as output:
+            for name, data in entries.items():
+                output.writestr(name, xml if name == sheet else data)
+        return archive.getvalue()
+
+    empty = b"".join(
+        f'<row r="{number}" spans="1:1"><c r="A{number}" s="0"/></row>'.encode()
+        for number in range(20, 7500)
+    )
+    oversized = worksheet.replace(row, empty + row)
+    return package, sheet, worksheet, oversized, row, budget
+
+
+def test_read_xlsx_compacts_only_empty_layout_rows(compactable_xlsx, monkeypatch) -> None:
+    package, sheet, worksheet, oversized, row, budget = compactable_xlsx
+    expected = read_xlsx(package(worksheet))
+    assert any("8000" in chunk.locator["range"] for chunk in expected)
+    monkeypatch.setattr(office, "MAX_EXPANDED_BYTES", budget)
+    original = package(oversized)
+
+    assert read_xlsx(original) == expected
+    prepared = office._compact_xlsx_package(original)
+    with zipfile.ZipFile(io.BytesIO(prepared)) as archive:
+        assert archive.read(sheet) == worksheet
+        assert row in archive.read(sheet)
+
+
+@pytest.mark.parametrize(
+    "failure", ["truncated", "too much evidence", "input limit", "entity declaration"]
+)
+def test_read_xlsx_refuses_incomplete_or_unbounded_compaction(
+    compactable_xlsx, monkeypatch, failure
+) -> None:
+    package, _, _, oversized, _, budget = compactable_xlsx
+    monkeypatch.setattr(office, "MAX_EXPANDED_BYTES", budget)
+    if failure == "truncated":
+        data = package(oversized[:-13])
+    elif failure == "too much evidence":
+        data = package(oversized.replace(b' spans="1:1"', b' hidden="1"'))
+    elif failure == "entity declaration":
+        xml = oversized.replace(
+            b"<worksheet", b'<!DOCTYPE worksheet [<!ENTITY marker "a">]><worksheet', 1
+        )
+        assert xml != oversized
+        data = package(xml)
+    else:
+        data = package(oversized)
+        monkeypatch.setattr(office, "MAX_XLSX_COMPACTION_BYTES", budget * 2)
+
+    with pytest.raises(office.OfficeReadError, match="expansion limit|safely compacted"):
+        read_xlsx(data)
+
+
 def test_pptx_slide_chunks() -> None:
     """PPTX text is chunked per slide with slide locators."""
     data = build_pptx(
