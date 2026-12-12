@@ -1104,7 +1104,56 @@ def test_has_provider_key_checks_resolved_provider() -> None:
     assert not llm.has_provider_key(None, s)
     assert not llm.has_provider_key("", s)
     assert not llm.has_provider_key("qwen/qwen3.8-flash", Settings(openrouter_api_key="or-k"))
-    assert not llm.has_provider_key("anthropic/claude-sonnet-5-5", Settings(straitly_api_key="sk"))
+    assert llm.has_provider_key("anthropic/claude-sonnet-5-5", Settings(straitly_api_key="sk"))
+
+
+def test_bare_luna_prefers_openai() -> None:
+    assert llm.resolve_provider("gpt-6-luna", _direct_settings()) == (llm.OPENAI_BASE_URL, "ok")
+
+
+@pytest.mark.parametrize(("model", "wire_model"), [
+    ("openai/gpt-6-luna", "gpt-6-luna"),
+    ("anthropic/claude-haiku-5.5", "claude-haiku-5-5"),
+    ("claude-haiku-5.5", "claude-haiku-5-5"),
+    ("anthropic-direct/claude-haiku-5.5", "claude-haiku-5-5"),
+])
+def test_straitly_model_ids(model: str, wire_model: str) -> None:
+    assert llm.strip_provider_prefix(model, llm.STRAITLY_BASE_URL) == wire_model
+    if not model.startswith("anthropic-direct/"):
+        assert llm.resolve_provider(model, Settings(straitly_api_key="sk")) == (
+            llm.STRAITLY_BASE_URL, "sk"
+        )
+
+
+def test_native_anthropic_effort_survives_straitly_fallback(monkeypatch) -> None:
+    urls: list[str] = []
+
+    def fake_post(url: str, **kwargs: Any) -> llm.httpx.Response:
+        urls.append(url)
+        body = kwargs["json"]
+        assert body["model"] == "claude-opus-5-5"
+        assert "_anthropic_effort" not in body
+        if url == llm.anthropic_batch.MESSAGES_URL:
+            assert body["output_config"] == {"effort": "medium"}
+            return llm.httpx.Response(400, json={"error": {"message": "credit balance is too low"}})
+        assert body["reasoning"] == {"effort": "medium", "exclude": True}
+        return llm.httpx.Response(200, json=_body("ok"))
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    out = llm.post_chat_with_rescue(
+        {
+            "model": "anthropic-direct/claude-opus-5.5",
+            "messages": [{"role": "user", "content": "Read the flowchart."}],
+            "max_tokens": 16384,
+            "_anthropic_effort": "medium",
+        },
+        settings=_direct_settings(),
+        timeout=5,
+        error_cls=_Boom,
+        label="vision",
+    )
+    assert llm.message_content(out) == "ok"
+    assert urls == [llm.anthropic_batch.MESSAGES_URL, f"{llm.STRAITLY_BASE_URL}/chat/completions"]
 
 
 @pytest.mark.parametrize("fmt", [
