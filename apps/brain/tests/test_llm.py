@@ -1125,6 +1125,14 @@ def test_straitly_model_ids(model: str, wire_model: str) -> None:
         )
 
 
+@pytest.mark.parametrize("message", [
+    '{"error": {"code": "billing_hard_limit_reached"}}',
+    "Billing hard limit has been reached",
+])
+def test_openai_billing_hard_limit_counts_as_credit_exhausted(message: str) -> None:
+    assert llm._is_credit_exhausted(message)
+
+
 def test_native_anthropic_effort_survives_straitly_fallback(monkeypatch) -> None:
     urls: list[str] = []
 
