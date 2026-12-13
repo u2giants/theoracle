@@ -251,6 +251,8 @@ def build_item_trace(
     reached = {s["stage"] for s in steps}
     activities = {e["activity"] for e in data["events"]}
     quals = {r["qualifier"] for r in data["line_links"]}
+    lines = line_results(data)
+    has_receipt = any(line["receipts"] for line in lines)
     missing: list[str] = []
     if not data["tasks"]:
         missing.append("No ClickUp design task names this item number in its title.")
@@ -286,15 +288,18 @@ def build_item_trace(
             missing.append("No pick ticket (shipment) for the order line.")
         if "bills" not in quals:
             missing.append("No invoice for the order line.")
-        if RECEIPT not in quals:
+        if not has_receipt:
             missing.append(
-                "No customer-receipt record for any order line; delivery and "
-                "completion stay unknown."
+                "No customer-receipt record for any order line; the quantity "
+                "delivered remains unverified."
             )
-        if LINE_CHAIN <= quals and not complete_lines(data):
+        if {"allocated_to", "fulfills", "bills"} <= quals and not any(
+            line["production_orders"] and line["pick_tickets"] and line["invoices"]
+            for line in lines
+        ):
             missing.append(
-                "No single order line has its own production order, pick ticket, "
-                "invoice and receipt; the split lines are each only partly through."
+                "No single order line has its own production order, pick ticket "
+                "and invoice; those records are split across lines."
             )
     missing.append(
         "No sample-room or costing record is held in Oracle for any item."
@@ -304,13 +309,18 @@ def build_item_trace(
             missing.append(f"No Oracle record shows the '{stage}' stage for this item.")
     return {
         "item_number": number,
-        "end_to_end": is_end_to_end(data, reached),
-        "delivery_status": "unknown",
+        "end_to_end": False,
+        "delivery_status": "receipt_recorded" if has_receipt else "unknown",
         "delivery_basis": (
-            "Oracle holds no customer receipt record; invoices, pick tickets, "
+            (
+                "Oracle holds a customer receipt record for at least one order line. "
+                "Full delivery quantities are unverified."
+            )
+            if has_receipt
+            else "Oracle holds no customer receipt record; invoices, pick tickets, "
             "warehouse arrival and port dates never prove delivery."
         ),
-        "lines": line_results(data),
+        "lines": lines,
         "stages_reached": [s for s in STAGES if s in reached],
         "handoffs": handoffs,
         "steps": steps[:MAX_STEPS],
@@ -349,25 +359,7 @@ def public_trace(trace: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def is_end_to_end(data: dict[str, Any], reached: set[str]) -> bool:
-    """Design, licensing and one order line carrying its own PO, pick, invoice and receipt."""
-    complete_line_objects = {f"order_line:{key}" for key in complete_lines(data)}
-    return (
-        bool(data["tasks"])
-        and "Design" in reached
-        and bool(data["submissions"])
-        and any(
-            event["activity"] == "PO sent to factory" and event["object"] in complete_line_objects
-            for event in data["events"]
-        )
-    )
-
-
-# A line is complete only with its own customer-receipt evidence (#768 B4).
-# A pick ticket is not dispatch and an invoice is not delivery; Oracle holds no
-# receipt feed yet, so no line can be complete until one is connected.
 RECEIPT = "received_by"
-LINE_CHAIN = frozenset({"allocated_to", "fulfills", "bills", RECEIPT})
 
 
 def line_results(data: dict[str, Any]) -> list[dict[str, Any]]:
@@ -387,35 +379,17 @@ def line_results(data: dict[str, Any]) -> list[dict[str, Any]]:
             out[r["from_key"]][name].append(r["to_key"])
         elif r.get("to_type") == "order_line" and r["to_key"] in out:
             out[r["to_key"]][name].append(r["from_key"])
-    complete = set(complete_lines(data))
-    for key, row in out.items():
-        row["chain_complete"] = key in complete
+    for row in out.values():
+        # The trace has no verified line allocation, dispatch or full receipt quantity.
+        row["chain_complete"] = False
         # The ERP links production orders to whole orders with several factory
         # lines, so allocation of this line is not proven at line level.
         row["production_allocation"] = (
             "order_level_unproven_for_line" if row["production_orders"] else "none"
         )
         row["dispatch"] = "unproven"
-        row["delivery_status"] = "received" if row["receipts"] else "unknown"
+        row["delivery_status"] = "receipt_recorded" if row["receipts"] else "unknown"
     return [out[k] for k in sorted(out)]
-
-
-def complete_lines(data: dict[str, Any]) -> list[str]:
-    """Order lines that carry the whole chain themselves (#768 B4).
-
-    Qualifiers are never pooled across lines: a split order where one line was
-    produced and another only invoiced is not complete.
-    """
-    per_line: dict[str, set[str]] = {}
-    for r in data["line_links"]:
-        if r.get("from_type") == "order_line":
-            key = r["from_key"]
-        elif r.get("to_type") == "order_line":
-            key = r["to_key"]
-        else:
-            continue
-        per_line.setdefault(key, set()).add(r["qualifier"])
-    return sorted(k for k, q in per_line.items() if LINE_CHAIN <= q)
 
 
 def item_numbers(text: str) -> list[str]:
