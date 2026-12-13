@@ -314,12 +314,15 @@ def build_item_trace(
 
 def is_end_to_end(data: dict[str, Any], reached: set[str]) -> bool:
     """Design task, licensing records and order → factory PO → shipment → invoice."""
+    complete_line_objects = {f"order_line:{key}" for key in complete_lines(data)}
     return (
         bool(data["tasks"])
         and "Design" in reached
         and bool(data["submissions"])
-        and bool(complete_lines(data))
-        and "Production" in reached
+        and any(
+            event["activity"] == "PO sent to factory" and event["object"] in complete_line_objects
+            for event in data["events"]
+        )
     )
 
 
