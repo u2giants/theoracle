@@ -12,11 +12,7 @@ Tracking issue: https://github.com/u2giants/theoracle/issues/768
 
 ## 0. ⚠️ BUSINESS DECISIONS ONLY THE OWNER CAN MAKE
 
-Put **all** of these to Albert in ONE message before starting work. Each has a recommendation.
-
-**A wrong guess is recoverable:**
-
-1. **Keep ClickUp image reading on Luna with a daily spend cap?** On 2026-12-10 at 1:26 PM EST, vision moved off Sonnet 5.5 to `openai/gpt-6-luna` ([`#768` comment 7596207244](https://github.com/u2giants/theoracle/issues/768#issuecomment-7596207244)); workflow diagrams moved to Haiku 5.5 medium ([`#1260`](https://github.com/u2giants/theoracle/pull/1260), [`#1266`](https://github.com/u2giants/theoracle/pull/1266)), routine ClickUp design assets are filtered ([`#1268`](https://github.com/u2giants/theoracle/pull/1268)), and the brain crash fix ([`#1241`](https://github.com/u2giants/theoracle/pull/1241)) already passed its live proof on 2026-12-10 ([`#1278`](https://github.com/u2giants/theoracle/pull/1278)). *Recommendation: keep ClickUp image reading on with a daily spend cap.*
+None — nothing in this workstream needs the owner.
 
 **Waiting on someone else (not a question):**
 
@@ -24,6 +20,7 @@ Put **all** of these to Albert in ONE message before starting work. Each has a r
 
 **Already settled — do NOT re-ask:**
 
+- Keep ClickUp image reading off (Albert, 2026-12-13; enforced by default via `BRAIN_CLICKUP_IMAGE_READING_ENABLED=false`).
 - Direct OpenAI API funding was restored and verified live on 2026-12-11 9:23 AM EST ([`#768` comment 7623471344](https://github.com/u2giants/theoracle/issues/768#issuecomment-7623471344)). Open task 1 is unblocked and ready to run as soon as the `#768` release slot is free.
 - No other app shared Oracle's old Anthropic key, and the old keys have been deleted in Claude's platform (Albert, 2026-12-11). Oracle's own `ANTHROPIC_API_KEY` was moved to its own Oracle-scoped 1Password field on 2026-12-09 ([`#1252`](https://github.com/u2giants/theoracle/pull/1252)).
 - The current licensing approver stays as is for now (Albert, 2026-12-09: "maybe in the future, but for now, leave [the current approver]").

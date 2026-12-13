@@ -34,6 +34,7 @@ from brain.read.attachment_batch import (
     use_batch,
 )
 from brain.read.attachment_relevance import (
+    CLICKUP_IMAGE_DISABLED_REASON,
     DESIGN_SKIP_REASON,
     TASK_CONTEXT_SQL,
     is_routine_design_attachment,
@@ -232,6 +233,16 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
                 set_read_state(source_id, "failed", str(exc)[:MAX_READ_ERROR_CHARS])
             raise
     if origin == "clickup" and provider_item_type == "attachment":
+        if kind == KIND_IMAGE and not get_settings().brain_clickup_image_reading_enabled:
+            with pool.connection() as conn:
+                conn.execute(
+                    "UPDATE cmap.source SET read_state = 'skipped', read_error = %s "
+                    "WHERE id = %s AND NOT EXISTS "
+                    "(SELECT 1 FROM cmap.chunk WHERE source_id = %s)",
+                    (CLICKUP_IMAGE_DISABLED_REASON, source_id, source_id),
+                )
+                conn.commit()
+            return None
         with pool.connection() as conn:
             conn.execute(
                 "SELECT id FROM cmap.source WHERE id = %s FOR NO KEY UPDATE", (source_id,)

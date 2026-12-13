@@ -2063,6 +2063,61 @@ def test_attachment_unicode_filename_sanitized_in_storage_key(
     assert row_sid == res["source_id"]
 
 
+def test_clickup_image_intake_stores_skipped_source_without_read_job(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from conftest import FIXTURES_DIR
+
+    from brain.config import Settings
+    from brain.intake import clickup_files
+    from brain.read.attachment_relevance import CLICKUP_IMAGE_DISABLED_REASON
+
+    monkeypatch.setattr(clickup_files, "get_settings", lambda: Settings())
+    image_bytes = (FIXTURES_DIR / "licensing-approval-flowchart.png").read_bytes()
+    candidate = clickup_files.AttachmentCandidate(
+        workspace_id="W1",
+        provider_id="att-image-off-1",
+        surface="task_attachment",
+        parent_type="task",
+        parent_id="T_IMAGE_OFF_1",
+        task_id="T_IMAGE_OFF_1",
+        filename="process-chart.png",
+        url="https://cdn.p.clickup-attachments.com/process-chart.png",
+        visibility_scope="workspace",
+    )
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, content=image_bytes, headers={"content-type": "image/png"}
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = clickup_files.ingest_attachment_candidate(
+            db,
+            client,
+            candidate,
+            resolver=lambda _host, _port: ["93.184.216.34"],
+        )
+
+    assert result["status"] == "created"
+    source = db.execute(
+        "SELECT kind, read_state, read_error, storage_path FROM cmap.source "
+        "WHERE id = %s::uuid",
+        (result["source_id"],),
+    ).fetchone()
+    assert source[:3] == ("image", "skipped", CLICKUP_IMAGE_DISABLED_REASON)
+    assert storage.objects[source[3]] == image_bytes
+    assert db.execute(
+        "SELECT count(*) FROM cmap.source_parent_link WHERE source_id = %s::uuid",
+        (result["source_id"],),
+    ).fetchone()[0] == 1
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'read_source' "
+        "AND payload->>'source_id' = %s",
+        (result["source_id"],),
+    ).fetchone()[0] == 0
+
+
 def test_targeted_task_ids_fetches_missing_intake_task(
     db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
