@@ -1330,6 +1330,8 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
         # other thread rows still had live copies.
         report["requeued_wrongly_quarantined"] = requeue_wrongly_quarantined(conn)
         conn.commit()
+        # One-time job: the per-source judgment reads every email thread.
+        conn.execute("SET LOCAL statement_timeout = '10min'")
         rows = conn.execute(
             "SELECT s.id::text FROM cmap.source s "
             "WHERE s.retracted_at IS NULL AND s.visibility_scope <> 'quarantined' "
