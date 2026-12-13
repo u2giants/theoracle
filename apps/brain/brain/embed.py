@@ -46,13 +46,22 @@ def _parse_retry_after_seconds(response: httpx.Response) -> float | None:
     headers = getattr(response, "headers", None)
     if headers is None:
         return None
-    raw = headers.get("retry-after") if callable(getattr(headers, "get", None)) else None
+    raw = (
+        headers.get("retry-after") if callable(getattr(headers, "get", None)) else None
+    )
     if not isinstance(raw, str):
         return None
     try:
         return min(max(float(raw.strip()), 0.0), EMBED_MAX_RETRY_AFTER_SECONDS)
     except ValueError:
         return None
+
+
+# Embeddings have their own scope. Shared "text" rules come from chat
+# completion probes; an embedding-only model always fails those, and
+# applying the resulting block here ignored the only embeddings provider
+# (voyageai) and failed every embed call from 2026-12-11 (#768).
+EMBED_SCOPES = ("embedding",)
 
 
 def vector_literal(vector: Sequence[float]) -> str:
@@ -110,7 +119,7 @@ def _post_embeddings_once(
             error_class=classify_call_error(exc, None),
             base_url=OPENROUTER_BASE_URL,
             request_url=request_url,
-            task_scopes=("text",),
+            task_scopes=EMBED_SCOPES,
             provider_options=provider_options,
         )
         raise
@@ -123,7 +132,7 @@ def _post_embeddings_once(
             error_class=classify_call_error(None, response.status_code),
             base_url=OPENROUTER_BASE_URL,
             request_url=request_url,
-            task_scopes=("text",),
+            task_scopes=EMBED_SCOPES,
             provider_options=provider_options,
         )
         retry_after = (
@@ -146,7 +155,7 @@ def _post_embeddings_once(
             error_class="invalid_json",
             base_url=OPENROUTER_BASE_URL,
             request_url=request_url,
-            task_scopes=("text",),
+            task_scopes=EMBED_SCOPES,
             provider_options=provider_options,
         )
         raise
@@ -164,7 +173,7 @@ def _post_embeddings_once(
             error_class=error_class,
             base_url=OPENROUTER_BASE_URL,
             request_url=request_url,
-            task_scopes=("text",),
+            task_scopes=EMBED_SCOPES,
             provider_options=provider_options,
         )
         raise
@@ -177,13 +186,15 @@ def _post_embeddings_once(
         error_class=None,
         base_url=OPENROUTER_BASE_URL,
         request_url=request_url,
-        task_scopes=("text",),
+        task_scopes=EMBED_SCOPES,
         provider_options=provider_options,
     )
     return parsed
 
 
-def _embeddings_payload(texts: list[str], settings: Settings, model: str) -> dict[str, Any]:
+def _embeddings_payload(
+    texts: list[str], settings: Settings, model: str
+) -> dict[str, Any]:
     """Embeddings request body with the shared provider rules applied."""
     return apply_to_payload(
         {
@@ -193,7 +204,7 @@ def _embeddings_payload(texts: list[str], settings: Settings, model: str) -> dic
             # BRAIN_EMBED_DIMS contract is 1024, so it must be asked for.
             "dimensions": settings.brain_embed_dims,
         },
-        ("text",),
+        EMBED_SCOPES,
     )
 
 
@@ -266,7 +277,9 @@ def embed_texts(
         results = [_post_embeddings(batch, cfg) for batch in batches]
     else:
         with ThreadPoolExecutor(max_workers=min(max_workers, len(batches))) as pool:
-            results = list(pool.map(lambda batch: _post_embeddings(batch, cfg), batches))
+            results = list(
+                pool.map(lambda batch: _post_embeddings(batch, cfg), batches)
+            )
     vectors: list[list[float]] = []
     dims = cfg.brain_embed_dims
     for batch_vectors, batch_usage in results:
