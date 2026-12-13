@@ -10,7 +10,13 @@ chat and channel messages, ClickUp tasks created and last updated), to tell a
 quiet day from a source that returns nothing. A ClickUp task carries only its
 latest update time, so earlier updates of the same task are not counted.
 
-Job payload: ``{"since": "YYYY-MM-DD", "hourly_from": "YYYY-MM-DD"}``. The run stops after a fixed time
+Chats are visited in digest order. ``chats_only`` skips everything else, and
+``chat_after`` resumes after the ``chat_resume_after`` value of the run before;
+each run counts only chats it finished, so counts of successive runs add up.
+Messages sent by apps and bots are counted apart from those of people.
+
+Job payload: ``{"since": "YYYY-MM-DD", "hourly_from": "YYYY-MM-DD",
+"chats_only": false, "chat_after": null}``. The run stops after a fixed time
 budget and reports what it did not finish, so a short count cannot pass as full.
 """
 
@@ -77,14 +83,22 @@ def count_sources(
     since: datetime,
     out_of_time: Callable[[], bool],
     hourly_from: datetime | None = None,
+    chats_only: bool = False,
+    chat_after: str | None = None,
 ) -> dict[str, Any]:
     first = hourly_from or since
-    hourly: dict[str, dict[str, int]] = {"mail": {}, "chat": {}, "channel": {}}
+    hourly: dict[str, dict[str, int]] = {
+        "mail": {},
+        "chat": {},
+        "chat_app": {},
+        "channel": {},
+    }
     stamp = since.strftime("%Y-%m-%dT%H:%M:%SZ")
     errors: dict[str, int] = {}
     mail: set[str] = set()
     chats: set[str] = set()
     chat_messages: set[str] = set()
+    app_messages: set[str] = set()
     teams: set[str] = set()
     channels: set[str] = set()
     channel_messages: set[str] = set()
@@ -133,7 +147,7 @@ def count_sources(
                 _tally(hourly["mail"], _iso(m["receivedDateTime"]), first)
         return {"messages": count, "with_attachments": attached}
 
-    for person in people:
+    for person in [] if chats_only else people:
         row: dict[str, Any] = {}
         try:
             row = mailbox(person)
@@ -152,6 +166,8 @@ def count_sources(
             unfinished["chat_lists"] += 1
         except Exception as exc:  # noqa: BLE001
             fail("chat_list", exc)
+        if chats_only:
+            continue
         try:
             for team in pages(f"{GRAPH}/users/{person}/joinedTeams"):
                 teams.add(team["id"])
@@ -194,18 +210,36 @@ def count_sources(
         except Exception as exc:  # noqa: BLE001
             fail("channel_messages", exc)
 
-    for chat in sorted(chats):
+    queue = sorted((_digest([chat]), chat) for chat in chats)
+    queue = [pair for pair in queue if not chat_after or pair[0] > chat_after]
+    finished = 0
+    resume_after = chat_after
+    for position, (mark, chat) in enumerate(queue):
+        people_part: list[dict] = []
+        app_part: list[dict] = []
         try:
-            for m in pages(f"{GRAPH}/chats/{chat}/messages", {"$top": 50}):
+            params = {"$top": 50, "$orderby": "createdDateTime desc"}
+            for m in pages(f"{GRAPH}/chats/{chat}/messages", params):
                 if m["createdDateTime"] < stamp:
-                    continue
+                    break
                 if m.get("messageType") == "message" and not m.get("deletedDateTime"):
-                    chat_messages.add(f"{chat}/{m['id']}")
-                    _tally(hourly["chat"], _iso(m["createdDateTime"]), first)
+                    app = (m.get("from") or {}).get("application")
+                    (app_part if app else people_part).append(m)
         except _OutOfTime:
-            unfinished["chats"] += 1
+            unfinished["chats"] += len(queue) - position
+            break
         except Exception as exc:  # noqa: BLE001
             fail("chat_messages", exc)
+        else:
+            finished += 1
+            for part, seen, tally in (
+                (people_part, chat_messages, hourly["chat"]),
+                (app_part, app_messages, hourly["chat_app"]),
+            ):
+                for m in part:
+                    seen.add(f"{chat}/{m['id']}")
+                    _tally(tally, _iso(m["createdDateTime"]), first)
+        resume_after = mark
 
     return {
         "since": stamp,
@@ -214,7 +248,11 @@ def count_sources(
         "mail_unique": len(mail),
         "mail_sha256": _digest(mail),
         "chats": len(chats),
+        "chats_only": chats_only,
+        "chats_finished": finished,
+        "chat_resume_after": resume_after,
         "chat_messages": len(chat_messages),
+        "chat_app_messages": len(app_messages),
         "chat_messages_sha256": _digest(chat_messages),
         "teams": len(teams),
         "channels": len(channels),
@@ -284,6 +322,7 @@ def handle_audit_source_coverage(job: dict[str, Any]) -> None:
     first = datetime.fromisoformat(
         payload.get("hourly_from") or DEFAULT_HOURLY_FROM
     ).replace(tzinfo=EST)
+    chats_only = bool(payload.get("chats_only"))
     token = get_settings().clickup_api_token
     with get_pool().connection() as conn:
         people = [r[0] for r in conn.execute(ROSTER_SQL).fetchall()]
@@ -303,13 +342,23 @@ def handle_audit_source_coverage(job: dict[str, Any]) -> None:
     try:
         # ClickUp first: it is short and must not be starved by the mail walk.
         clickup: dict[str, Any] = {"complete": False, "error": "no_token"}
-        if token:
+        if chats_only:
+            clickup = {"complete": True, "skipped": True}
+        elif token:
             with httpx.Client(headers={"Authorization": token}, timeout=60) as client:
                 clickup = count_clickup(client, first, out_of_time)
         with httpx.Client(
             headers={"Authorization": f"Bearer {graph_token()}"}, timeout=60
         ) as client:
-            result = count_sources(client, people, since, out_of_time, first)
+            result = count_sources(
+                client,
+                people,
+                since,
+                out_of_time,
+                first,
+                chats_only=chats_only,
+                chat_after=payload.get("chat_after"),
+            )
         result["clickup"] = clickup
         result["complete"] = result["complete"] and clickup["complete"]
     finally:

@@ -43,7 +43,7 @@ def _respond(request):
             }
         ],
         "/reply-page": [_msg("reply"), _msg("reply2")],
-        "/chats/chat/messages": [_msg("m0", OLD), _msg("m1")],
+        "/chats/chat/messages": [_msg("m1"), _msg("m0", OLD)],
     }
     return httpx.Response(200, json={"value": bodies[path]})
 
@@ -62,6 +62,7 @@ def test_counts_every_surface_and_leaks_nothing():
     assert r["hourly_est"] == {
         "mail": hour,
         "chat": hour,
+        "chat_app": {},
         "channel": {"2026-09-30 19": 2},
     }
     assert "pop.com" not in json.dumps(r) and "secret" not in json.dumps(r)
@@ -97,3 +98,27 @@ def test_clickup_counts_tasks_by_new_york_hour():
     assert r["complete"] and r["tasks"] == 1
     assert r["last_updated_hourly_est"] == {"2026-12-12 10": 1}
     assert "secret" not in json.dumps(r)
+
+
+def test_chats_only_resumes_and_counts_apps_apart():
+    def respond(request):
+        path = request.url.path.removeprefix("/v1.0")
+        if path == "/users/a@pop.com/chats":
+            return httpx.Response(200, json={"value": [{"id": "c1"}, {"id": "c2"}]})
+        assert path.startswith("/chats/"), path
+        assert request.url.params["$orderby"] == "createdDateTime desc"
+        bot = {**_msg("bot"), "from": {"application": {"id": "x"}}}
+        return httpx.Response(200, json={"value": [_msg("m"), bot]})
+
+    def run(**kw):
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            return cov.count_sources(
+                client, ["a@pop.com"], SINCE, lambda: False, chats_only=True, **kw
+            )
+
+    whole = run()
+    assert whole["chats_finished"] == 2 and whole["complete"]
+    assert whole["chat_messages"] == 2 and whole["chat_app_messages"] == 2
+    first_mark = min(cov._digest(["c1"]), cov._digest(["c2"]))
+    rest = run(chat_after=first_mark)
+    assert rest["chats_finished"] == 1 and rest["chat_messages"] == 1
