@@ -80,7 +80,9 @@ def test_metadata_header_and_prompt_contract() -> None:
             "body_text": "OPA submission approved.",
             "raw": {
                 "from": {"emailAddress": {"address": "vendor@disney.com"}},
-                "internetMessageHeaders": [{"name": "Auto-Submitted", "value": "auto-generated"}],
+                "internetMessageHeaders": [
+                    {"name": "Auto-Submitted", "value": "auto-generated"}
+                ],
             },
         },
         {
@@ -96,7 +98,9 @@ def test_metadata_header_and_prompt_contract() -> None:
     assert hdr["portal_template_domain"] == "disney.com"
     assert hdr["has_automated_headers"] is True
 
-    prompt = gate.build_gate_prompt(hdr, gate.gate_slices([i["body_text"] for i in items]))
+    prompt = gate.build_gate_prompt(
+        hdr, gate.gate_slices([i["body_text"] for i in items])
+    )
     assert "disney.com" in prompt
     assert "OPA submission approved." in prompt
 
@@ -115,7 +119,9 @@ def test_designflow_portal_thread_metadata_and_employee_reply() -> None:
             "raw": {"from": {"emailAddress": {"address": "licensing@designflow.app"}}},
         },
     ]
-    hdr = gate.thread_metadata_header("email", "DesignFlow Licensing Feedback", portal_only)
+    hdr = gate.thread_metadata_header(
+        "email", "DesignFlow Licensing Feedback", portal_only
+    )
     assert hdr["sender_mix"] == "external_multi"
     assert hdr["employee_replied"] is False
     assert hdr["external_domains"] == ["designflow.app"]
@@ -166,7 +172,9 @@ def test_main_run_enforces_spend_cap_before_gating(
     monkeypatch.setattr(
         gate,
         "gate_pending_threads",
-        lambda *a, **k: pytest.fail("gate_pending_threads must not run without spend cap"),
+        lambda *a, **k: pytest.fail(
+            "gate_pending_threads must not run without spend cap"
+        ),
     )
     try:
         with pytest.raises(RuntimeError, match="BRAIN_INTAKE_MAX_USD"):
@@ -217,7 +225,13 @@ def test_parse_and_decide_thread_verdict_guards() -> None:
         ("liquid/d1.3-ultra", "liquid/d1.3-ultra", "liquid/d1.3-ultra", 200),
         (None, "liquid/d1.3-ultra", "liquid/d1.3-ultra", 503),
     ],
-    ids=["batch-seat", "empty-seat", "decision-seat-only", "matching-seat", "decision-retry-fails"],
+    ids=[
+        "batch-seat",
+        "empty-seat",
+        "decision-seat-only",
+        "matching-seat",
+        "decision-retry-fails",
+    ],
 )
 def test_gate_pending_threads_model_routing(
     monkeypatch: pytest.MonkeyPatch,
@@ -242,7 +256,12 @@ def test_gate_pending_threads_model_routing(
         "origin": "email",
         "thread_key": "test-thread",
         "title": "QA check",
-        "items": [{"author_ref": "employee@popcre.com", "body_text": "QA sign-off is required."}],
+        "items": [
+            {
+                "author_ref": "employee@popcre.com",
+                "body_text": "QA sign-off is required.",
+            }
+        ],
     }
     load_candidates = Mock(return_value=[candidate])
     monkeypatch.setattr(gate, "_load_gate_candidates", load_candidates)
@@ -258,10 +277,12 @@ def test_gate_pending_threads_model_routing(
     batch = Mock(
         return_value={"t0": BatchResult(custom_id="t0", status="ok", payload=payload)}
     )
-    post = Mock(return_value=httpx.Response(
-        decision_status or 200,
-        json={"answers": {"category": {"choice": "knowledge", "confidence": 0.95}}},
-    ))
+    post = Mock(
+        return_value=httpx.Response(
+            decision_status or 200,
+            json={"answers": {"category": {"choice": "knowledge", "confidence": 0.95}}},
+        )
+    )
     sync = Mock(side_effect=AssertionError("unexpected synchronous chat call"))
     monkeypatch.setattr(gate, "BATCH_MIN_THREADS", 1)
     monkeypatch.setattr(gate, "submit_and_wait_batch", batch)
@@ -301,7 +322,9 @@ def test_gate_pending_threads_model_routing(
             load_candidates.return_value = []
             gate.gate_pending_threads(conn, settings, recheck_prompt=True)
             assert load_candidates.call_args.kwargs["prompt_hash"] == written[3]
-            monkeypatch.setitem(gate.GATE_DECISION_CRITERIA, "knowledge", "Updated criteria.")
+            monkeypatch.setitem(
+                gate.GATE_DECISION_CRITERIA, "knowledge", "Updated criteria."
+            )
             gate.gate_pending_threads(conn, settings, recheck_prompt=True)
             assert load_candidates.call_args.kwargs["prompt_hash"] != written[3]
 
@@ -398,7 +421,11 @@ def test_recheck_excludes_deterministic_too_short_drops(db: Any) -> None:
     )
     for ext, key, body in (
         ("m-short", "th-short", "ok"),
-        ("m-stale", "th-stale", "Updated workflow rule for factory packaging sign-off."),
+        (
+            "m-stale",
+            "th-stale",
+            "Updated workflow rule for factory packaging sign-off.",
+        ),
     ):
         db.execute(
             "INSERT INTO cmap.intake_item (origin, external_id, thread_key, author_ref, "
@@ -491,7 +518,9 @@ def test_gate_pending_threads_sync_fallback_error_counting(
                 )
         return out
 
-    def _fake_sync(cid: str, prompt: str, model: str, settings: Any) -> tuple[str, dict[str, Any]]:
+    def _fake_sync(
+        cid: str, prompt: str, model: str, settings: Any
+    ) -> tuple[str, dict[str, Any]]:
         del prompt, model, settings
         if cid == "t1":
             raise gate.IntakeGateError("sync retry also failed")
@@ -581,13 +610,17 @@ def test_gate_one_failed_verdict_save_keeps_the_others(
         get_settings.cache_clear()
 
     assert stats["judged"] == 19 and stats["errors"] == 1
-    rows = dict(db.execute("SELECT thread_key, verdict FROM cmap.intake_thread").fetchall())
+    rows = dict(
+        db.execute("SELECT thread_key, verdict FROM cmap.intake_thread").fetchall()
+    )
     db.commit()
     assert rows["tk-05"] == "pending"
     assert sum(v == "kept" for v in rows.values()) == 19
 
 
-def test_gate_run_is_bounded_when_no_limit_given(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_gate_run_is_bounded_when_no_limit_given(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     settings = Settings(
         brain_intake_gate_model="openai/gpt-5.2",
         brain_openai_api_key="test-openai-key",
@@ -643,7 +676,10 @@ def test_gate_runs_on_flex_and_leaves_failures_pending(
         for pos, it in enumerate(items):
             res = (
                 BatchResult(
-                    custom_id=it.custom_id, status="error", payload=None, error="flex 429"
+                    custom_id=it.custom_id,
+                    status="error",
+                    payload=None,
+                    error="flex 429",
                 )
                 if pos == 0
                 else BatchResult(custom_id=it.custom_id, status="ok", payload=payload)
@@ -678,7 +714,9 @@ def test_gate_runs_on_flex_and_leaves_failures_pending(
 
     assert stats["judged"] == 2 and stats["errors"] == 1
     assert saved_before_next == [0, 1, 2]
-    rows = dict(db.execute("SELECT thread_key, verdict FROM cmap.intake_thread").fetchall())
+    rows = dict(
+        db.execute("SELECT thread_key, verdict FROM cmap.intake_thread").fetchall()
+    )
     db.commit()
     assert sorted(rows.values()) == ["kept", "kept", "pending"]
 
@@ -730,7 +768,10 @@ def test_gate_flex_credit_exhausted_falls_back_via_sync_chain(
                 )
                 if pos == 0
                 else BatchResult(
-                    custom_id=it.custom_id, status="error", payload=None, error="flex 429"
+                    custom_id=it.custom_id,
+                    status="error",
+                    payload=None,
+                    error="flex 429",
                 )
             )
             out[it.custom_id] = res
@@ -762,6 +803,91 @@ def test_gate_flex_credit_exhausted_falls_back_via_sync_chain(
     assert len(sync_cids) == 1
     assert stats["judged"] == 1
     assert stats["errors"] == 1
-    rows = dict(db.execute("SELECT thread_key, verdict FROM cmap.intake_thread").fetchall())
+    rows = dict(
+        db.execute("SELECT thread_key, verdict FROM cmap.intake_thread").fetchall()
+    )
     db.commit()
     assert sorted(rows.values()) == ["kept", "pending"]
+
+
+def test_reopen_and_reject_stale(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """B3: a late reply reopens a dropped thread; a stale verdict never publishes."""
+    from brain.config import get_settings
+    from brain.intake.reopen import reopen_on_change
+    from brain.migrate import migrate
+
+    migrate()
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread")
+
+    def add(key: str, ext: str, body: str) -> None:
+        db.execute(
+            "INSERT INTO cmap.intake_item (origin, external_id, thread_key, author_ref, "
+            "sent_at, body_text, raw, content_hash) VALUES ('email', %s, %s, "
+            "'a@popcre.com', now(), %s, '{}'::jsonb, md5(%s))",
+            (ext, key, body, body),
+        )
+
+    for key in ("late", "busy"):
+        db.execute(
+            "INSERT INTO cmap.intake_thread (origin, thread_key, title) "
+            "VALUES ('email', %s, 'Subject')",
+            (key,),
+        )
+        add(key, f"{key}-1", "Licensor approved the concept today.")
+    with db.cursor() as cur:
+        # First digest only records it: no mass reopen on rollout.
+        db.execute(
+            "UPDATE cmap.intake_thread SET verdict = 'dropped' WHERE thread_key = 'late'"
+        )
+        assert reopen_on_change(cur, "email", "late") is False
+        assert reopen_on_change(cur, "email", "busy") is False
+        # Unchanged input leaves the decision alone.
+        assert reopen_on_change(cur, "email", "late") is False
+        # Late escalation on the dropped thread reopens it.
+        add("late", "late-2", "Customer escalated: the shipment is two weeks late.")
+        assert reopen_on_change(cur, "email", "late") is True
+    db.commit()
+    assert db.execute(
+        "SELECT verdict FROM cmap.intake_thread WHERE thread_key = 'late'"
+    ).fetchone() == ("pending",)
+    db.commit()
+
+    def _fake_batch(model: str, items: Any, **kwargs: Any) -> dict[str, BatchResult]:
+        # A reply lands on 'busy' while the classifier is still judging it.
+        with db.cursor() as cur:
+            add("busy", "busy-2", "Correction: the factory moved the date.")
+            reopen_on_change(cur, "email", "busy")
+        db.commit()
+        return {
+            it.custom_id: BatchResult(
+                custom_id=it.custom_id,
+                status="ok",
+                payload={
+                    "category": "knowledge",
+                    "has_process_rule_or_role": True,
+                    "has_operational_problem_or_decision": True,
+                    "is_automated_or_bulk_template": False,
+                    "employee_substantively_engaged": True,
+                    "confidence": 0.9,
+                    "reason": "knowledge",
+                },
+            )
+            for it in items
+        }
+
+    monkeypatch.setattr(gate, "submit_and_wait_batch", _fake_batch)
+    monkeypatch.setenv("BRAIN_INTAKE_GATE_MODEL", "openai/gpt-5.2")
+    monkeypatch.setenv("BRAIN_INTAKE_GATE_FLEX", "false")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    get_settings.cache_clear()
+    try:
+        stats = gate.gate_pending_threads(db, get_settings())
+    finally:
+        get_settings.cache_clear()
+
+    rows = dict(
+        db.execute("SELECT thread_key, verdict FROM cmap.intake_thread").fetchall()
+    )
+    db.commit()
+    assert rows == {"late": "kept", "busy": "pending"}
+    assert stats["stale"] == 1 and stats["judged"] == 1

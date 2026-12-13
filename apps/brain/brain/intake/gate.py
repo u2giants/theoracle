@@ -358,6 +358,10 @@ def _gate_decision_questions() -> dict[str, Any]:
     }
 
 
+class StaleVerdict(Exception):
+    """The thread changed after it was judged; the verdict is discarded."""
+
+
 class _GateBudgetExhausted(RuntimeError):
     """A request could not be reserved before dispatch."""
 
@@ -476,7 +480,7 @@ def _load_gate_candidates(
     if since is not None:
         where.append("COALESCE(ended_at, started_at, updated_at) >= %(since)s")
     sql = (
-        "SELECT origin, thread_key, title FROM cmap.intake_thread WHERE "
+        "SELECT origin, thread_key, title, input_digest FROM cmap.intake_thread WHERE "
         + " AND ".join(where)
         + " ORDER BY started_at NULLS LAST, thread_key"
         + (" LIMIT %(limit)s" if limit else "")
@@ -495,7 +499,7 @@ def _load_gate_candidates(
         },
     ).fetchall()
     out: list[dict[str, Any]] = []
-    for th_origin, th_key, th_title in rows:
+    for th_origin, th_key, th_title, th_digest in rows:
         item_rows = conn.execute(
             "SELECT author_ref, body_text, raw FROM cmap.intake_item "
             "WHERE origin = %s AND thread_key = %s "
@@ -506,9 +510,13 @@ def _load_gate_candidates(
         items = []
         for author, body, raw in item_rows:
             if contains_secret(body, raw) or contains_secret(author, None):
-                items.append({"author_ref": None, "body_text": REMOVED_MARKER, "raw": {}})
+                items.append(
+                    {"author_ref": None, "body_text": REMOVED_MARKER, "raw": {}}
+                )
             else:
-                items.append({"author_ref": author, "body_text": body, "raw": raw or {}})
+                items.append(
+                    {"author_ref": author, "body_text": body, "raw": raw or {}}
+                )
         if not items:
             continue
         out.append(
@@ -516,6 +524,7 @@ def _load_gate_candidates(
                 "origin": str(th_origin),
                 "thread_key": str(th_key),
                 "title": th_title,
+                "input_digest": th_digest,
                 "items": items,
             }
         )
@@ -882,6 +891,9 @@ def _save_one(
             parsed,
             effective_model,
         )
+    except StaleVerdict:
+        stats["stale"] = stats.get("stale", 0) + 1
+        return
     except psycopg.Error as exc:
         # One row stuck behind a collector's lock must not throw away every
         # other paid verdict (#768: 4 runs lost ~9k verdicts this way).
@@ -905,11 +917,13 @@ def _save_verdict(
     effective_model: str,
 ) -> None:
     """Write one thread's verdict and commit it on its own."""
-    conn.execute(
+    cur = conn.execute(
         "UPDATE cmap.intake_thread SET verdict = %s, tier = %s, "
         "gate_scores = %s, gate_prompt_hash = %s, gate_reason = %s, "
         "gate_model = %s, updated_at = now() "
-        "WHERE origin = %s AND thread_key = %s",
+        "WHERE origin = %s AND thread_key = %s "
+        # B3 compare-and-set: only the input this verdict judged may publish.
+        "AND input_digest IS NOT DISTINCT FROM %s",
         (
             verdict,
             tier,
@@ -919,9 +933,13 @@ def _save_verdict(
             effective_model,
             cand["origin"],
             cand["thread_key"],
+            cand.get("input_digest"),
         ),
     )
+    stale = cur.rowcount == 0
     conn.commit()
+    if stale:
+        raise StaleVerdict
 
 
 def thread_verdict(
