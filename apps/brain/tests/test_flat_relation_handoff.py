@@ -284,3 +284,19 @@ def test_invalid_legacy_relation_payload_still_enters_normal_retries(db):
     with pytest.raises(ValueError, match="relations job has no source_id") as error:
         worker.run_handler(claim)
     assert worker.record_result(job_id, str(error.value)) == "queued"
+
+
+def test_drained_worker_claims_no_sibling_message_jobs(db):
+    source_id, generation = _source(db)
+    db.execute("UPDATE cmap.source SET origin = 'email' WHERE id = %s", (source_id,))
+    job_id = worker.insert_job(db, "relations", {"source_id": source_id})
+    db.execute("UPDATE cmap.worker_setting SET draining = true")
+    db.commit()
+    try:
+        assert relations._claim_sibling_message_jobs() == []
+    finally:
+        db.execute("UPDATE cmap.worker_setting SET draining = false")
+        db.commit()
+    assert relations._claim_sibling_message_jobs() == [
+        (UUID(job_id), source_id, generation)
+    ]
