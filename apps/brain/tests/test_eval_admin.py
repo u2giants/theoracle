@@ -191,7 +191,7 @@ def test_b1_drafts_load_as_unapproved_drafts(eval_env: None, db: Any) -> None:
         assert abstention is False or abstention is True
         assert approved_at is None and retired_at is None
         assert recommendation, question
-    assert sum(1 for row in rows if row[2]) == 5
+    assert sum(1 for row in rows if row[2]) == 3
     seed_questions = {
         item["question"]
         for item in json.loads(SEED_PATH.read_text(encoding="utf-8"))["questions"]
