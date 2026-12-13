@@ -59,15 +59,15 @@ WINDOW_SQL = (
 
 # B1 loss trace: is an in-window missing message stored under another thread?
 IDENTITY_SQL = (
-    "SELECT DISTINCT lower(trim(both '<> ' from raw->>'internetMessageId')) "
+    "SELECT DISTINCT COALESCE(normalized_internet_id, lower(trim(both '<> ' from raw->>'internetMessageId'))) "
     "FROM cmap.intake_item WHERE origin = 'email' "
-    "AND lower(trim(both '<> ' from raw->>'internetMessageId')) = ANY(%s)"
+    "AND COALESCE(normalized_internet_id, lower(trim(both '<> ' from raw->>'internetMessageId'))) = ANY(%s)"
 )
 # Per normalized internetMessageId: true if any active copy, false if only retracted.
 GLOBAL_SQL = (
-    "SELECT lower(trim(both '<> ' from raw->>'internetMessageId')), "
+    "SELECT COALESCE(normalized_internet_id, lower(trim(both '<> ' from raw->>'internetMessageId'))), "
     "bool_or(retracted_at IS NULL) FROM cmap.intake_item WHERE origin = 'email' "
-    "AND lower(trim(both '<> ' from raw->>'internetMessageId')) = ANY(%s) GROUP BY 1"
+    "AND COALESCE(normalized_internet_id, lower(trim(both '<> ' from raw->>'internetMessageId'))) = ANY(%s) GROUP BY 1"
 )
 # Delta reads use receivedDateTime >= watermark - 15 min.
 LATE_AFTER_SECONDS = 15 * 60
