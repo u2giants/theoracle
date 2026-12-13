@@ -87,6 +87,9 @@ class Stats:
     removed: list[tuple[str, str, str]] = field(default_factory=list)
     # B1: every kept copy as (mailbox, raw message).
     copies: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    # B1: in-window copies the received-date read missed (moved or late), read
+    # from the all-folder inventory.
+    caught_up: int = 0
 
     def skip(self, reason: str) -> None:
         self.skipped[reason] = self.skipped.get(reason, 0) + 1
@@ -272,8 +275,15 @@ def reconcile_mailbox(
     since: datetime,
     stats: Stats,
     tracked: list[tuple],
+    floor: datetime | None = None,
 ) -> tuple[list[Thread], set[str]]:
-    """Read recent bodies and reconcile tracked copies against all current IDs."""
+    """Read recent bodies and reconcile tracked copies against all current IDs.
+
+    With ``floor``, every folder's current inventory is also the change check:
+    an untracked copy received on or after ``floor`` that the received-date
+    read missed (moved in from Junk or Deleted Items, or delivered late) is
+    read and collected (#768 B1).
+    """
     tracked_ids = {
         pid: removed or reason == "permission_loss"
         for pid, _, removed, reason, _ in tracked
@@ -281,7 +291,8 @@ def reconcile_mailbox(
     tracked_external = {ext for _, ext, *_ in tracked}
     url = f"{GRAPH}/users/{mailbox}/messages"
     inventory = graph_pages(
-        client, url, {"$select": "id,internetMessageId,parentFolderId,isDraft", "$top": INVENTORY_PAGE},
+        client, url, {"$select": "id,internetMessageId,parentFolderId,isDraft,receivedDateTime",
+         "$top": INVENTORY_PAGE},
         require_value=True,
     )
     # Check mailbox access before opening individual folders. Only the mailbox
@@ -292,6 +303,7 @@ def reconcile_mailbox(
     recent = {str(m["id"]) for _, m in stats.copies}
     present: set[str] = set()
     pending: list[tuple[str, str, str]] = []
+    missed: list[tuple[str, str, str]] = []
     for m in chain(() if first is None else (first,), inventory):
         pid = str(m["id"])
         ext = m.get("internetMessageId") or pid
@@ -301,11 +313,30 @@ def reconcile_mailbox(
         if folder in excluded or m.get("isDraft"):
             continue
         present.add(pid)
-        if pid in recent or ext not in tracked_external or tracked_ids.get(pid) is False:
+        if pid in recent:
+            continue
+        if ext not in tracked_external:
+            when = m.get("receivedDateTime")
+            if floor is not None and when and _parse(when) >= floor:
+                missed.append((pid, folder, ext))
+            continue
+        if tracked_ids.get(pid) is False:
             continue
         pending.append((pid, folder, ext))
     for i in range(0, len(pending), BATCH):
         stats.copies.extend(_fetch_tracked(client, mailbox, url, pending[i : i + BATCH]))
+    by_key = {t.thread_key: t for t in threads}
+    for i in range(0, len(missed), BATCH):
+        for box, message in _fetch_tracked(client, mailbox, url, missed[i : i + BATCH]):
+            stats.copies.append((box, message))
+            item = _item(message)
+            thread = by_key.get(item.thread_key)
+            if thread is None:
+                thread = by_key[item.thread_key] = Thread(item.thread_key, message.get("subject"))
+                threads.append(thread)
+            thread.items.append(item)
+            thread.items.sort(key=lambda i: i.sent_at)
+            stats.caught_up += 1
     stats.copies = [(box, m) for box, m in stats.copies if str(m["id"]) in present]
     for thread in threads:
         kept = [item for item in thread.items if str(item.raw["id"]) in present]

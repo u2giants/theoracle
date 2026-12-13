@@ -366,3 +366,28 @@ def test_mailbox_failure_keeps_only_graph_error_code() -> None:
     assert graph_error_code(err({"error": {"code": "a b@x"}})) is None
     assert graph_error_code(err({})) is None
     assert graph_error_code(ValueError()) is None
+
+
+def test_inventory_collects_moved_in_window_mail_the_date_read_missed() -> None:
+    """#768 B1: mail older than the delta window but inside the collection
+    window (moved in from another folder, or delivered late) is collected."""
+    moved = mail("moved", "conv", "2026-10-01T00:00:00Z", parentFolderId="inbox")
+    old = mail("old", "conv2", "2026-06-01T00:00:00Z", parentFolderId="inbox")
+    root = f"/v1.0/users/{BOX_A}"
+    client = make_client({
+        f"{root}/messages": [{"value": [moved, old]}],
+        f"{root}/messages/moved": [moved],
+        f"{root}/mailFolders/junkemail": [{"id": "junk"}],
+        f"{root}/mailFolders/deleteditems": [{"id": "deleted"}],
+    })
+    stats = graph_mail.Stats()
+    threads, present = graph_mail.reconcile_mailbox(
+        client, BOX_A, SINCE, stats, [], datetime(2026, 9, 1, tzinfo=UTC)
+    )
+    assert present == {"moved", "old"}
+    assert stats.caught_up == 1
+    assert [i.external_id for t in threads for i in t.items] == [moved["internetMessageId"]]
+    # Without a floor nothing outside the delta window is read.
+    stats = graph_mail.Stats()
+    threads, _ = graph_mail.reconcile_mailbox(client, BOX_A, SINCE, stats, [])
+    assert stats.caught_up == 0 and threads == []
