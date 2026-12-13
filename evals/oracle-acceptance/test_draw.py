@@ -1,3 +1,8 @@
+import json
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
 from draw import draw
@@ -41,3 +46,38 @@ def test_exclusion_recorded_and_duplicate_rejected():
     assert result["excluded"] == [["f0", "rehearsal product"]] and "f0" not in result["selected"]
     with pytest.raises(ValueError):
         draw([RECORDS[0], RECORDS[0]], SPEC, "s")
+
+
+def test_one_slot_can_fill_two_quotas():
+    records = [
+        {"family_id": "f0", "groups": ["first"]},
+        {"family_id": "f1", "groups": ["first", "second"]},
+        {"family_id": "f2", "groups": ["second"]},
+    ]
+    result = draw(records, {"size": 1, "quotas": [["first", 1], ["second", 1]]}, "s")
+    assert result["selected"] == ["f1"]
+    assert result["shortfalls"] == {}
+
+
+def test_cli_carries_forward_prior_partition_locks(tmp_path):
+    inventory = tmp_path / "inventory.jsonl"
+    spec = tmp_path / "spec.json"
+    seed = tmp_path / "seed.txt"
+    seed.write_text("s", encoding="utf-8")
+    command = [sys.executable, str(Path(__file__).with_name("draw.py")), inventory, spec, seed]
+
+    def run_partition(rows, wanted):
+        inventory.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+        spec.write_text(json.dumps(wanted), encoding="utf-8")
+        return json.loads(subprocess.check_output(command))
+
+    pilot = run_partition([{"family_id": "pilot", "links": ["order1"]}], {"size": 1})
+    unseen = run_partition(
+        [
+            {"family_id": "overlap", "links": ["order1"]},
+            {"family_id": "unseen", "links": ["order2"]},
+        ],
+        {"size": 1, "locked_links": pilot["locked_links"]},
+    )
+    assert unseen["selected"] == ["unseen"]
+    assert unseen["locked_links"] == ["order1", "order2"]

@@ -1,6 +1,6 @@
 """Deterministic A2 selection (plan_oracle_evidence_refactor.md, sampling contract).
 
-Algorithm ``a2-draw-1``. Standard library only, so anyone holding the sealed
+Algorithm ``a2-draw-2``. Standard library only, so anyone holding the sealed
 inventory, the quotas and the revealed seed can replay a draw.
 
 Inventory: one JSON object per line, ``family_id`` (stable), ``groups`` (quota
@@ -8,7 +8,9 @@ tags), ``category`` (optional, for capped categories), ``links`` (order or
 conversation keys that must not appear in two selected families) and
 ``excluded`` (a documented reason, when ineligible).
 
-Spec: ``{"size": n, "quotas": [[group, minimum], ...], "caps": {category: n}}``.
+Spec: ``{"size": n, "quotas": [[group, minimum], ...], "caps": {category: n},
+"locked_links": [...]}``. The optional ``locked_links`` carries the cumulative
+locks from the preceding partition.
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ import hashlib
 import json
 import sys
 
-VERSION = "a2-draw-1"
+VERSION = "a2-draw-2"
 
 
 def rank_key(seed: str, family_id: str) -> str:
@@ -33,7 +35,7 @@ def draw(records: list[dict], spec: dict, seed: str, locked: set[str] | None = N
     ids = [r["family_id"] for r in records]
     if len(ids) != len(set(ids)):
         raise ValueError("duplicate family_id in inventory")
-    locked = set(locked or ())
+    locked = set(spec.get("locked_links", ())).union(locked or ())
     excluded = [[r["family_id"], r["excluded"]] for r in records if r.get("excluded")]
     pool = sorted(
         (r for r in records if not r.get("excluded")),
@@ -55,6 +57,7 @@ def draw(records: list[dict], spec: dict, seed: str, locked: set[str] | None = N
         locked.update(r.get("links", []))
 
     quotas = spec.get("quotas", [])
+    counts = dict.fromkeys((group for group, _ in quotas), 0)
     # Most constrained first (supply per required case), then registered order.
     order = sorted(
         range(len(quotas)),
@@ -65,11 +68,18 @@ def draw(records: list[dict], spec: dict, seed: str, locked: set[str] | None = N
     )
     for i in order:
         group, minimum = quotas[i]
-        for r in pool:
-            if len(selected) >= spec["size"] or sum(group in s.get("groups", []) for s in selected) >= minimum:
+        while len(selected) < spec["size"] and counts[group] < minimum:
+            unmet = {tag for tag, target in quotas if counts[tag] < target}
+            candidate = max(
+                (r for r in pool if group in r.get("groups", ()) and fits(r)),
+                key=lambda r: len(unmet.intersection(r.get("groups", ()))),
+                default=None,
+            )
+            if candidate is None:
                 break
-            if group in r.get("groups", []) and fits(r):
-                take(r)
+            take(candidate)
+            for tag in counts.keys() & set(candidate.get("groups", ())):
+                counts[tag] += 1
     for r in pool:
         if len(selected) >= spec["size"]:
             break
