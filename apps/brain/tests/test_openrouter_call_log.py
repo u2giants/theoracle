@@ -326,7 +326,7 @@ def test_log_openrouter_call_tolerates_none_and_missing_status(caplog) -> None:
 _FRESH_RULES = [
     {
         "model_id": "m/embed", "provider_slug": "blocked/x", "status": "block",
-        "task_scope": "text",
+        "task_scope": "embedding",  # embeddings read their own scope (#768)
     },
 ]
 
