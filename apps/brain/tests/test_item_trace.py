@@ -176,7 +176,9 @@ def test_item_trace_end_to_end_with_citations_and_named_gaps(db: Any) -> None:
     ingest_order(db, _order(), PRODUCTION)
     db.commit()
     trace = build_item_trace(NUMBER.lower(), conn=db)
-    assert trace["end_to_end"] is True
+    # No customer-receipt record: a pick ticket and invoice never complete it.
+    assert trace["end_to_end"] is False
+    assert trace["delivery_status"] == "unknown"
     assert [h["to_stage"] for h in trace["handoffs"]] == [
         "Design", "Licensing approval", "Sampling", "Customer", "Production",
         "Shipping", "Customer",
@@ -187,6 +189,7 @@ def test_item_trace_end_to_end_with_citations_and_named_gaps(db: Any) -> None:
     gaps = " ".join(trace["missing_evidence"])
     assert "does not name the factory" in gaps
     assert "port-arrival" in gaps
+    assert "No customer-receipt record" in gaps
     assert "1 ClickUp status changes have no known journey stage" in gaps
     assert trace["records"]["designflow_items"] == ["designflow_item:91001"]
 
@@ -214,6 +217,9 @@ def _split_order(lines: dict[str, set[str]]) -> dict[str, Any]:
         if "bills" in quals:
             links.append({"from_type": "other", "from_key": f"invoice:{line}",
                           "to_type": "order_line", "to_key": line, "qualifier": "bills"})
+        if "received_by" in quals:
+            links.append({"from_type": "other", "from_key": f"receipt:{line}",
+                          "to_type": "order_line", "to_key": line, "qualifier": "received_by"})
     return {
         "tasks": ["t1"],
         "submissions": [{"from_key": "rec-1", "quote": ""}],
@@ -233,7 +239,9 @@ def test_split_order_is_not_complete_when_only_part_is_through() -> None:
     split = _split_order({"SO1:1": {"allocated_to", "fulfills"}, "SO1:2": {"bills"}})
     assert is_end_to_end(split, reached) is False
     # A known valid chain on one line still completes to its last evidenced stage.
-    whole = _split_order({"SO1:1": {"allocated_to", "fulfills", "bills"}, "SO1:2": set()})
+    whole = _split_order(
+        {"SO1:1": {"allocated_to", "fulfills", "bills", "received_by"}, "SO1:2": set()}
+    )
     whole["events"] = [{"object": "order_line:SO1:1", "activity": "PO sent to factory"}]
     assert is_end_to_end(whole, reached) is True
 
@@ -242,11 +250,12 @@ def test_factory_po_must_belong_to_the_line_with_all_three_records() -> None:
     from brain.item_trace import is_end_to_end
 
     data = _split_order({
-        "SO1:1": {"allocated_to", "fulfills", "bills"},
+        "SO1:1": {"allocated_to", "fulfills", "bills", "received_by"},
         "SO1:2": {"allocated_to"},
     })
     data["events"] = [{"object": "order_line:SO1:2", "activity": "PO sent to factory"}]
     assert is_end_to_end(data, {"Design", "Production"}) is False
+
 
 def test_per_line_results_keep_delivery_unknown() -> None:
     """#768 B4: per-line chains are reported, and delivery is never inferred."""
@@ -254,7 +263,27 @@ def test_per_line_results_keep_delivery_unknown() -> None:
 
     data = _split_order({"SO1:1": {"allocated_to", "fulfills", "bills"}, "SO1:2": {"bills"}})
     rows = {r["order_line"]: r for r in line_results(data)}
-    assert rows["SO1:1"]["chain_complete"] is True
+    # Pick ticket + invoice without receipt is never complete.
+    assert rows["SO1:1"]["chain_complete"] is False
+    assert rows["SO1:1"]["production_allocation"] == "order_level_unproven_for_line"
+    assert rows["SO1:1"]["dispatch"] == "unproven"
     assert rows["SO1:2"]["chain_complete"] is False
     assert rows["SO1:2"]["invoices"] == ["invoice:SO1:2"]
     assert {r["delivery_status"] for r in rows.values()} == {"unknown"}
+
+
+def test_no_line_is_complete_without_receipt_evidence() -> None:
+    """#768 B4 auditor finding: completion requires the line's own receipt."""
+    from brain.item_trace import is_end_to_end, line_results
+
+    reached = {"Design", "Production"}
+    without = _split_order({"SO1:1": {"allocated_to", "fulfills", "bills"}})
+    without["events"] = [{"object": "order_line:SO1:1", "activity": "PO sent to factory"}]
+    assert is_end_to_end(without, reached) is False
+    assert line_results(without)[0]["chain_complete"] is False
+    received = _split_order({"SO1:1": {"allocated_to", "fulfills", "bills", "received_by"}})
+    received["events"] = without["events"]
+    assert is_end_to_end(received, reached) is True
+    row = line_results(received)[0]
+    assert row["chain_complete"] is True
+    assert row["delivery_status"] == "received"
