@@ -189,34 +189,26 @@ def email_visibility(
     allowed: list[str] | None,
     qreason: str | None,
 ) -> tuple[str, list[str] | None, str | None]:
-    """B1 fail-closed mail visibility (#768).
+    """B1 Brain-use scope for one email thread (#768, owner ruling 2026-12-13).
 
-    Never infer workspace scope from collection privilege. Readers are the
-    independently authorized holders of the thread's active mailbox copies.
-    Company-wide visibility needs the thread's mailbox on the explicit grant
-    list (empty by default). No authorized reader: quarantine.
+    No user reads raw mail on any route (brain.mail_privacy); scope here only
+    decides whether the Brain may use the thread. Recorded copies all lost or
+    denied: quarantine. Legacy threads without copy records keep their scope
+    until the one-time re-read establishes copies.
     """
     if scope == "quarantined":
         return scope, allowed, qreason
-    rows = conn.execute(
-        "SELECT o.mailbox, unnest(o.allowed_employee_ids)::text FROM cmap.mail_occurrence o "
-        "JOIN cmap.intake_item i ON i.id = o.intake_item_id "
+    total, usable = conn.execute(
+        "SELECT count(*), count(*) FILTER (WHERE o.removed_at IS NULL "
+        "AND COALESCE(f.state, 'fresh') <> 'denied' AND i.retracted_at IS NULL) "
+        "FROM cmap.mail_occurrence o JOIN cmap.intake_item i ON i.id = o.intake_item_id "
         "LEFT JOIN cmap.mailbox_freshness f ON f.tenant_id = o.tenant_id "
-        "AND f.mailbox = o.mailbox "
-        "WHERE i.origin = 'email' AND i.thread_key = %s AND i.retracted_at IS NULL "
-        "AND o.removed_at IS NULL AND COALESCE(f.state, 'fresh') <> 'denied'",
+        "AND f.mailbox = o.mailbox WHERE i.origin = 'email' AND i.thread_key = %s",
         (key,),
-    ).fetchall()
-    grants = {
-        m.strip().lower() for m in get_settings().brain_mail_company_visible_mailboxes
-    }
-    mailboxes = {r[0].lower() for r in rows}
-    if mailboxes and mailboxes <= grants:
-        return "workspace", None, None
-    readers = sorted({r[1] for r in rows})
-    if not readers:
-        return "quarantined", [], "no_authorized_mail_reader"
-    return "restricted", readers, None
+    ).fetchone()
+    if total and not usable:
+        return "quarantined", [], "no_usable_mail_copy"
+    return scope, allowed, qreason
 
 
 def ingest_thread(

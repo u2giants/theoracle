@@ -59,7 +59,7 @@ def test_two_copies_are_one_logical_message(db: Any) -> None:
     b = _copy(db, BOX_B, "pb", EMP_B)
     db.commit()
     assert a == b
-    assert set(mail_copies.readers(db, a)) == {EMP_A, EMP_B}
+    assert mail_copies.usable_copies(db, a) == [BOX_A, BOX_B]
 
 
 def test_surviving_copy_keeps_message_and_narrows_rights(db: Any) -> None:
@@ -72,7 +72,7 @@ def test_surviving_copy_keeps_message_and_narrows_rights(db: Any) -> None:
     db.commit()
     assert outcome == "copy_removed"
     assert _active(db, item)
-    assert mail_copies.readers(db, item) == [EMP_B]
+    assert mail_copies.usable_copies(db, item) == [BOX_B]
     assert mail_copies.current_rights_version(db) > before
 
 
@@ -99,7 +99,7 @@ def test_mandatory_erasure_beats_later_copy(db: Any) -> None:
     again = _copy(db, BOX_B, "pb", EMP_B)
     db.commit()
     assert again == item and not _active(db, item)
-    assert mail_copies.readers(db, item) == []
+    assert mail_copies.usable_copies(db, item) == []
 
 
 def test_mailbox_outage_preserves_authorized_history(db: Any) -> None:
@@ -113,7 +113,7 @@ def test_mailbox_outage_preserves_authorized_history(db: Any) -> None:
         )
     db.commit()
     assert _active(db, item)
-    assert mail_copies.readers(db, item) == [EMP_A]
+    assert mail_copies.usable_copies(db, item) == [BOX_A]
     fresh = mail_copies.freshness(db, TENANT, BOX_A)
     assert fresh["state"] == "stale" and fresh["last_verified_at"] == T0
 
@@ -128,7 +128,7 @@ def test_revocation_during_outage(db: Any) -> None:
         db, TENANT, BOX_A, kind="grant_lost", at=T0 + timedelta(minutes=20)
     )
     db.commit()
-    assert mail_copies.readers(db, item) == [EMP_B]
+    assert mail_copies.usable_copies(db, item) == [BOX_B]
     assert mail_copies.freshness(db, TENANT, BOX_A)["state"] == "denied"
     # Recovery without duplicates once rights are re-verified.
     _copy(db, BOX_A, "pa", EMP_A)
@@ -159,44 +159,71 @@ def test_private_exception_absent_from_shared_results(db: Any) -> None:
     assert not mail_copies.result_publishable(db, built_at)
 
 
-def test_new_email_thread_is_restricted_to_copy_holders(db: Any, storage: Any) -> None:
+def test_users_never_see_raw_mail_only_brain_references(db: Any, storage: Any) -> None:
+    """Owner ruling 2026-12-13: answers cite email as non-raw references."""
     from brain.intake import ingest
+    from brain.mail_privacy import redact_mail
 
-    _copy(db, BOX_A, "pa", EMP_A)
+    _copy(db, BOX_A, "pa", EMP_A, body="private exception terms")
     db.execute(
         "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
         "VALUES ('email', 'conv-1', 'kept', 1)"
     )
     db.commit()
-    outcome, _ = ingest.ingest_thread(db, "email", "conv-1", "t", T0)
+    ingest.ingest_thread(db, "email", "conv-1", "t", T0)
     db.commit()
-    assert outcome == "created"
-    scope, allowed = db.execute(
-        "SELECT s.visibility_scope, s.allowed_employee_ids::text[] FROM cmap.intake_thread t "
-        "JOIN cmap.source s ON s.id = t.source_id WHERE t.thread_key = 'conv-1'"
-    ).fetchone()
-    assert scope == "restricted" and allowed == [EMP_A]
+    src = db.execute(
+        "SELECT source_id::text FROM cmap.intake_thread WHERE thread_key = 'conv-1'"
+    ).fetchone()[0]
+    payload = {
+        "answer": "The partner agreed a late-delivery exception.",
+        "citations": [
+            {
+                "source_id": src,
+                "quote": "private exception terms",
+                "title": "t",
+                "effective_date": "2026-12-01",
+                "finding": "late-delivery exception agreed",
+            }
+        ],
+        "sources": [{"id": src, "title": "t", "storage_path": "x", "origin": "email"}],
+    }
+    out = redact_mail(db, payload)
+    text = str(out)
+    assert "private exception terms" not in text and "storage_path" not in text
+    cite = out["citations"][0]
+    assert cite["reference"] == {
+        "system": "email",
+        "date": "2026-12-01",
+        "established": "late-delivery exception agreed",
+    }
+    assert out["answer"] == payload["answer"]
 
 
-def test_email_thread_without_authorized_reader_is_quarantined(
+def test_brain_api_redacts_mail_on_every_json_route(db: Any, client: Any) -> None:
+    from brain.mail_privacy import MailPrivacyMiddleware
+    from brain.main import app
+
+    assert any(m.cls is MailPrivacyMiddleware for m in app.user_middleware)
+
+
+def test_email_thread_with_all_copies_lost_is_quarantined(
     db: Any, storage: Any
 ) -> None:
     from brain.intake import ingest
 
-    db.execute(
-        "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, body_text, "
-        "content_hash) VALUES ('email', '<legacy@x>', 'conv-2', %s, 'legacy body', 'h')",
-        (T0,),
-    )
+    _copy(db, BOX_A, "pa", EMP_A)
+    _copy(db, BOX_A, "pa2", EMP_A, body="second message")
+    mail_copies.record_failure(db, TENANT, BOX_A, kind="grant_lost", at=T0)
     db.execute(
         "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
-        "VALUES ('email', 'conv-2', 'kept', 1)"
+        "VALUES ('email', 'conv-1', 'kept', 2)"
     )
     db.commit()
-    ingest.ingest_thread(db, "email", "conv-2", "t", T0)
+    ingest.ingest_thread(db, "email", "conv-1", "t", T0)
     db.commit()
     scope = db.execute(
         "SELECT s.visibility_scope FROM cmap.intake_thread t JOIN cmap.source s "
-        "ON s.id = t.source_id WHERE t.thread_key = 'conv-2'"
+        "ON s.id = t.source_id WHERE t.thread_key = 'conv-1'"
     ).fetchone()[0]
     assert scope == "quarantined"

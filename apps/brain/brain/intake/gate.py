@@ -595,7 +595,9 @@ def gate_pending_threads(
 
     prices = usd_per_token(effective_model) if budget is not None else None
     if budget is not None and prices is None:
-        logger.warning("intake_gate: no verified price for %s; left pending", effective_model)
+        logger.warning(
+            "intake_gate: no verified price for %s; left pending", effective_model
+        )
         stats.update(usd=0.0, left_unpriced=len(prepared), left_at_cap=0)
         return stats
 
@@ -729,7 +731,9 @@ def gate_pending_threads(
                 else:
                     logger.warning("intake_gate flex failed (%s); left pending", exc)
         if use_batch and budget is not None:
-            batch_items, left_at_cap = _fit_batch_budget(effective_model, batch_items, reserve)
+            batch_items, left_at_cap = _fit_batch_budget(
+                effective_model, batch_items, reserve
+            )
             admitted = {item.custom_id for item in batch_items}
             prepared = [item for item in prepared if item[0] in admitted]
         if use_batch and batch_items:
@@ -773,7 +777,12 @@ def gate_pending_threads(
             ) as pool:
                 futs = {
                     pool.submit(
-                        _gate_sync_one, cid, prompt, effective_model, settings, **sync_options
+                        _gate_sync_one,
+                        cid,
+                        prompt,
+                        effective_model,
+                        settings,
+                        **sync_options,
                     ): cid
                     for cid, _cand, _hdr, _sliced, prompt in missing
                 }
@@ -790,7 +799,9 @@ def gate_pending_threads(
 
     save_parsed()
     if budget is not None:
-        stats.update(usd=round(budget.spent - initial_spend, 4), left_at_cap=left_at_cap)
+        stats.update(
+            usd=round(budget.spent - initial_spend, 4), left_at_cap=left_at_cap
+        )
     return stats
 
 
@@ -801,8 +812,10 @@ def _request_cost(body: dict[str, Any], prices: tuple[float, float]) -> float:
     input_bound += 256 + 64 * len(messages)
     # Decisions uses a single forward pass and generates no completion tokens.
     output_limit = (
-        body.get("max_completion_tokens") or body.get("max_output_tokens")
-        or body.get("max_tokens") or 0
+        body.get("max_completion_tokens")
+        or body.get("max_output_tokens")
+        or body.get("max_tokens")
+        or 0
     )
     return input_bound * prices[0] + output_limit * prices[1]
 

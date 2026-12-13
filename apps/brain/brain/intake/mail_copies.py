@@ -153,19 +153,23 @@ def record_occurrence(
     return item_id
 
 
-def readers(conn: Any, item_id: str) -> list[str]:
-    """Employees allowed to see this logical message now (fail-closed)."""
+def usable_copies(conn: Any, item_id: str) -> list[str]:
+    """Mailboxes whose copy still lets the Brain use this message (never a user read).
+
+    Owner ruling 2026-12-13: no user reads raw mail. Copies govern only whether
+    the Brain may still USE the message.
+    """
     row = conn.execute(
-        "SELECT retracted_at IS NOT NULL, withdrawal_reason FROM cmap.intake_item WHERE id = %s",
+        "SELECT retracted_at IS NOT NULL FROM cmap.intake_item WHERE id = %s",
         (item_id,),
     ).fetchone()
     if row is None or row[0]:
         return []
     rows = conn.execute(
-        "SELECT DISTINCT unnest(o.allowed_employee_ids)::text AS e FROM cmap.mail_occurrence o "
-        "LEFT JOIN cmap.mailbox_freshness f ON f.tenant_id = o.tenant_id AND f.mailbox = o.mailbox "
-        "WHERE o.intake_item_id = %s AND o.removed_at IS NULL "
-        "AND COALESCE(f.state, 'fresh') <> 'denied' ORDER BY e",
+        "SELECT o.mailbox FROM cmap.mail_occurrence o "
+        "LEFT JOIN cmap.mailbox_freshness f ON f.tenant_id = o.tenant_id "
+        "AND f.mailbox = o.mailbox WHERE o.intake_item_id = %s AND o.removed_at IS NULL "
+        "AND COALESCE(f.state, 'fresh') <> 'denied' ORDER BY o.mailbox",
         (item_id,),
     ).fetchall()
     return [r[0] for r in rows]
