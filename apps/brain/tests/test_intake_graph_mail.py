@@ -349,3 +349,60 @@ def test_health_does_not_wait_on_the_rights_check(monkeypatch: pytest.MonkeyPatc
     request = SimpleNamespace(url=SimpleNamespace(path="/health"))
     response = asyncio.run(MailPrivacyMiddleware(Starlette()).dispatch(request, health))
     assert response.status_code == 200
+
+
+def test_history_changes_hash_and_is_bounded_before_next_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    from brain.intake.clean import MAX_BODY_CHARS
+
+    prefix = "a" * (MAX_BODY_CHARS - 1) + " "
+    first = mail("a", "c", "2026-11-06T10:00:00Z", body={"content": prefix + "first"})
+    second = mail("b", "c", "2026-11-06T09:00:00Z", body={"content": prefix + "other"})
+
+    def messages(*_args):
+        yield first
+        assert len(first["body"]["content"]) == MAX_BODY_CHARS
+        yield second
+
+    monkeypatch.setattr(graph_mail, "graph_pages", messages)
+    collected = graph_mail.mailbox_messages(None, BOX_A, SINCE, graph_mail.Stats())
+    first_item, second_item = map(graph_mail._item, collected)
+    assert first_item.body_text == second_item.body_text
+    assert first["body"]["content"] == second["body"]["content"] == prefix
+    assert first_item.content_hash != second_item.content_hash
+    assert second["capture_gap"]["reason"] == "oversize"
+
+
+@pytest.mark.parametrize("another_copy", [False, True])
+def test_mail_copy_history_refresh_or_conflict(another_copy: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    from brain.intake import mail_copies
+
+    conn = Mock()
+    conn.execute.return_value.fetchone.side_effect = [
+        ("item", "old-reply-hash", None, None, "FYI", {}, None),
+        (False, []),
+        (another_copy,),
+        ("external" if another_copy else "conversation",),
+    ]
+    invalidate = Mock()
+    retract = Mock()
+    reassemble = Mock()
+    monkeypatch.setattr(mail_copies, "_invalidate_item_sources", invalidate)
+    monkeypatch.setattr(mail_copies, "retract_intake_item", retract)
+    monkeypatch.setattr(mail_copies, "queue_thread_reassembly", reassemble)
+    raw = {"body": {"content": "FYI\nFrom: Buyer\nSent: Monday\nApproved to release."}}
+    assert mail_copies.record_occurrence(
+        conn, tenant_id="tenant", mailbox=BOX_A, provider_id="provider", internet_id="external",
+        thread_key="conversation", sender=None, subject=None, sent_at=SINCE, body_text="FYI",
+        folder_id=None, allowed_employee_ids=[], observed_at=SINCE, raw=raw,
+    ) == "item"
+    queries = [call.args[0] for call in conn.execute.call_args_list]
+    if another_copy:
+        assert any("SET restricted_review = true" in sql for sql in queries)
+        retract.assert_called_once_with(conn, "email", "external")
+        reassemble.assert_not_called()
+    else:
+        assert any("SET raw =" in sql for sql in queries)
+        reassemble.assert_called_once_with(conn, "email", "conversation")
+        retract.assert_not_called()

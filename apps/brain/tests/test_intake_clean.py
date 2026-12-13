@@ -567,3 +567,48 @@ def test_apply_changed_threads_in_bounded_pages(db: Any) -> None:
         ).fetchall()
     )
     assert "> quoted" not in bodies["a"] and "> quoted" in bodies["c"]
+
+
+def test_inline_evidence_and_byte_spans_survive_before_reply() -> None:
+    prefix = "Aprobación: sí, liberar la orden."
+    quote = "From: Buyer\nSent: Monday\n" + ASK
+    full = f"{prefix}\n\nFYI\n\n{quote}"
+    text, record = clean.thread_evidence([
+        _row(ASK), _row("FYI", _msg("FYI", full)),
+    ])[1]
+    assert text == f"{prefix}\n\nFYI"
+    assert record is not None
+    first, second = record["spans"]
+    encoded = full.encode()
+    assert encoded[first["start"]:first["end"]].decode().strip() == prefix
+    assert encoded[second["start"]:second["end"]].decode().strip() == quote
+
+
+def test_quote_lines_from_different_messages_do_not_prove_original() -> None:
+    quote = f"From: Buyer\nSent: Monday\n{ASK}\n{APPROVAL}"
+    rows = [_row(ASK), _row(APPROVAL), _row("FYI", _msg("FYI", f"FYI\n\n{quote}"))]
+    text, record = clean.thread_evidence(rows)[2]
+    assert quote in text
+    assert record["spans"][0]["reason"] == "no_accessible_original"
+
+
+def test_forwarded_approval_survives_short_thread_filter_and_duplicate_reply() -> None:
+    rows = [
+        {"thread_key": "c", **_row("FYI")},
+        {"thread_key": "c", **_row("FYI", _msg(
+            "FYI", f"FYI\n\nFrom: Buyer\nSent: Monday\n{APPROVAL}",
+        ))},
+    ]
+    thread = clean.assemble(rows, per_thread=True, email=True)[0]
+    assert thread.drop_reason is None
+    assert all(message.drop_reason is None for message in thread.messages)
+
+
+def test_duplicate_tracking_is_independent_of_other_threads() -> None:
+    rows = [
+        {"thread_key": key, **_row("The order is approved.")}
+        for key in ("a", "b", "a")
+    ]
+    threads = clean.assemble(rows, chain_of=clean.subject_chain, per_thread=True)
+    assert [m.drop_reason for m in threads[0].messages] == [None, "duplicate"]
+    assert [m.drop_reason for m in threads[1].messages] == [None]

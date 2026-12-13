@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import hashlib
 import html
+import json
 import re
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -512,6 +514,9 @@ def assemble(
     items: list[dict[str, Any]],
     signatures: Iterable[str] = (),
     chain_of: Any = None,
+    *,
+    per_thread: bool = False,
+    email: bool = False,
 ) -> list[AssembledThread]:
     """Group cleaned items by ``thread_key`` in the order given (oldest first).
 
@@ -522,31 +527,57 @@ def assemble(
 
     ``chain_of(item)``, when given, names the chain an item belongs to (email:
     ``subject_chain``); inside a chain, long lines repeated from an earlier
-    message are dropped. Items must then be in time order across threads.
+    message are dropped. With ``per_thread``, duplicate tracking is confined to
+    the thread so the same input yields the same result at any page size.
     """
     sigs = tuple(signatures)
-    seen: set[str] = set()
-    chains: dict[str, set[str]] = {}
+    seen: dict[str, set[str]] = {}
+    chains: dict[tuple[str, str], set[str]] = {}
     by_key: dict[str, list[Cleaned]] = {}
     for it in items:
+        scope = it["thread_key"] if per_thread else ""
         lines = None
         if chain_of is not None:
             lines = chains.setdefault(
-                chain_of(it) or f"thread:{it['thread_key']}", set()
+                (scope, chain_of(it) or f"thread:{it['thread_key']}"), set()
             )
         by_key.setdefault(it["thread_key"], []).append(
-            clean_item(it, seen, sigs, lines)
+            clean_item(it, seen.setdefault(scope, set()), sigs, lines)
         )
     out: list[AssembledThread] = []
     for key, msgs in by_key.items():
-        tokens = sum(count_tokens(m.text) for m in msgs if m.text)
+        evidence = []
+        if email:
+            candidates = [
+                {**m.item, "body_text": m.text if m.text is not None else "",
+                 "drop_reason": m.drop_reason}
+                for m in msgs
+            ]
+            for m, candidate in zip(msgs, candidates, strict=True):
+                if m.drop_reason in {"empty", "reaction", "duplicate"}:
+                    # Check history independently before discarding a short reply.
+                    candidate["drop_reason"] = None
+                    text, _ = thread_evidence([candidate])[0]
+                    if text:
+                        m.text, m.drop_reason = "", None
+                    else:
+                        candidate["drop_reason"] = m.drop_reason
+            evidence = thread_evidence(candidates)
+        tokens = sum(count_tokens(text) for text, _ in evidence) if email else sum(
+            count_tokens(m.text) for m in msgs if m.text
+        )
+        has_restored_evidence = any(
+            span["reason"] == "no_accessible_original"
+            for _, record in evidence if record
+            for span in record["spans"]
+        )
         has_structured_fields = any(
             m.text and ("\nField [" in m.text or m.text.startswith("Field ["))
             for m in msgs
         )
         drop_reason = (
             None
-            if has_structured_fields or tokens >= MIN_THREAD_TOKENS
+            if has_structured_fields or has_restored_evidence or tokens >= MIN_THREAD_TOKENS
             else "too_short"
         )
         out.append(AssembledThread(key, msgs, tokens, drop_reason))
@@ -594,7 +625,8 @@ def _apply_page(
         scope = "" if keys is None else " AND thread_key = ANY(%s)"
         cur.execute(
             "SELECT id, thread_key, body_text, raw FROM cmap.intake_item "
-            "WHERE origin = %s AND drop_reason IS NULL" + scope + " ORDER BY sent_at, id",
+            "WHERE origin = %s AND drop_reason IS NULL AND retracted_at IS NULL "
+            "AND NOT restricted_review" + scope + " ORDER BY sent_at, id",
             (origin,) if keys is None else (origin, keys),
         )
         rows = [
@@ -602,7 +634,7 @@ def _apply_page(
             for r in cur.fetchall()
         ]
         chain = subject_chain if origin == "email" else None
-        for th in assemble(rows, signatures, chain):
+        for th in assemble(rows, signatures, chain, per_thread=True, email=origin == "email"):
             for m in th.messages:
                 if m.drop_reason == "secret":
                     cur.execute(
@@ -617,12 +649,10 @@ def _apply_page(
                     )
                 elif m.text != m.item["body_text"]:
                     cur.execute(
-                        "UPDATE cmap.intake_item SET body_text = %s, content_hash = %s WHERE id = %s",
-                        (
-                            m.text,
-                            hashlib.sha256(m.text.encode()).hexdigest(),
-                            m.item["id"],
-                        ),
+                        "UPDATE cmap.intake_item SET body_text = %s, "
+                        "content_hash = CASE WHEN origin = 'email' THEN content_hash ELSE %s END "
+                        "WHERE id = %s",
+                        (m.text, hashlib.sha256(m.text.encode()).hexdigest(), m.item["id"]),
                     )
                 key = m.drop_reason or "kept"
                 counts[key] = counts.get(key, 0) + 1
@@ -649,35 +679,52 @@ def _apply_page(
 
 # --- B2: full-body capture and per-change quote cleaning (#768) ---------------
 
-CLEANER_VERSION = "b2-quotes-1"
+CLEANER_VERSION = "b2-quotes-2"
 MAX_BODY_CHARS = 200_000  # bounded capture; larger bodies keep a visible gap
 
 
 def capture_body(m: dict[str, Any]) -> None:
     """Bound and normalize a provider message's full ``body`` in place.
 
-    ``uniqueBody`` stays the message's own text (its identity hash never
-    changes). The full body is kept beside it only when it adds something;
+    ``uniqueBody`` stays the message's own text. The full body is kept beside
+    it only when it adds something;
     HTML is converted to text and an oversized body is cut with a visible
     ``capture_gap`` so the gap is never silent.
     """
     body = m.get("body")
     if not isinstance(body, dict):
         return
+    if m.get("capture_gap") and body.get("contentType") == "text":
+        return
     full = str(body.get("content") or "")
     if str(body.get("contentType") or "").lower() == "html":
         full = html_to_text(full)
     full = full.replace("\r\n", "\n").strip()
-    unique = (
-        ((m.get("uniqueBody") or {}).get("content") or "").replace("\r\n", "\n").strip()
-    )
+    unique = mail_reply(m)
     if not full or full == unique:
         m.pop("body", None)
         return
     if len(full) > MAX_BODY_CHARS:
-        m["capture_gap"] = {"reason": "oversize", "chars": len(full)}
+        m["capture_gap"] = {
+            "reason": "oversize",
+            "chars": len(full),
+            "sha256": hashlib.sha256(full.encode("utf-8")).hexdigest(),
+        }
         full = full[:MAX_BODY_CHARS]
     m["body"] = {"contentType": "text", "content": full}
+
+
+def mail_reply(raw: dict[str, Any], fallback: str = "") -> str:
+    unique = (raw.get("uniqueBody") or {}).get("content")
+    return fallback if unique is None else unique.replace("\r\n", "\n").strip()
+
+
+def mail_content_hash(body_text: str, raw: dict[str, Any]) -> str:
+    """Fingerprint provider text independently of later reply cleaning."""
+    reply = mail_reply(raw, body_text)
+    full = (raw.get("body") or {}).get("content") or reply
+    payload = json.dumps([reply, full, raw.get("capture_gap")], ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _norm(line: str) -> str:
@@ -711,63 +758,72 @@ def _is_header(line: str) -> bool:
     )
 
 
+def _normalized_body(text: str) -> str:
+    return "\n".join(line for line in map(_norm, text.split("\n")) if line)
+
+
 def thread_evidence(rows: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any] | None]]:
     """Per message: its evidence text and a derived-span record (or None).
 
     The shared per-change cleaner for email. Quoted history from the full body
-    is removed only where an accessible identical original exists (every
-    substantive line of the quoted segment is in another kept message of the
-    thread). Otherwise the segment is kept, so a forwarded approval missing
-    from ``uniqueBody`` survives; if the original later disappears, the next
-    render restores it. Spans carry offsets into the full body, its hash, the
-    rule version and the reason. Pure and deterministic: replays match.
+    is removed only where one accessible message matches the normalized
+    segment. Otherwise a forwarded approval missing from ``uniqueBody``
+    survives. If the original later disappears, the next render restores it.
+    Spans carry UTF-8 byte offsets, the full-body hash, the rule version and
+    the reason.
     """
-    holders: dict[str, int] = {}  # normalized line -> kept messages holding it
-    for r in rows:
-        if r.get("drop_reason") is None:
-            for n in {n for n in map(_norm, (r.get("body_text") or "").split("\n")) if n}:
-                holders[n] = holders.get(n, 0) + 1
+    from brain.intake.screen import contains_secret
+
+    eligible = [
+        r.get("drop_reason") is None and not contains_secret(r.get("body_text"), r.get("raw"))
+        for r in rows
+    ]
+    originals = [
+        _normalized_body(r.get("body_text") or "") if usable else ""
+        for r, usable in zip(rows, eligible, strict=True)
+    ]
+    holders = Counter(originals)
     out: list[tuple[str, dict[str, Any] | None]] = []
-    for r in rows:
+    for i, r in enumerate(rows):
         base = r.get("body_text") or ""
         raw = r.get("raw") or {}
         full = str((raw.get("body") or {}).get("content") or "")
-        if not full or r.get("drop_reason") is not None:
+        if not full or not eligible[i]:
             out.append((base, None))
             continue
-        idx = full.find(base) if base else 0
-        if idx >= 0:
-            start = idx + len(base)
-        else:
-            lines = full.split("\n")
-            cut, pos = len(full), 0
-            for i, ln in enumerate(lines):
-                if _is_header(ln) and (
-                    not _HISTORY_HEADER.match(ln)
-                    or (i + 1 < len(lines) and _HISTORY_HEADER.match(lines[i + 1]))
-                ):
-                    cut = pos
-                    break
-                pos += len(ln) + 1
-            start = cut
-        tail = full[start:]
-        own = {n for n in map(_norm, base.split("\n")) if n}
+        anchor = mail_reply(raw) or base
+        idx = full.find(anchor) if anchor else -1
+        ranges = [(0, idx), (idx + len(anchor), len(full))] if idx >= 0 else [(0, len(full))]
         spans: list[dict[str, Any]] = []
         kept: list[str] = []
-        for a, b in _segments(tail):
-            seg = tail[a:b]
-            body_lines = [
-                _norm(ln) for ln in seg.split("\n") if _norm(ln) and not _is_header(ln)
-            ]
-            # Accessible only when another kept message holds every line.
-            accessible = all(holders.get(n, 0) - (n in own) > 0 for n in body_lines)
-            reason = "accessible_original" if accessible else "no_accessible_original"
-            spans.append({"start": start + a, "end": start + b, "reason": reason})
-            if not accessible:
-                kept.append(seg.strip())
-        text = base
-        if kept:
-            text = "\n\n".join([base, *kept]).strip() if base else "\n\n".join(kept)
+        for start, end in ranges:
+            byte_start = len(full[:start].encode("utf-8"))
+            if idx >= 0 and start == idx + len(anchor):
+                kept.append(base)
+            previous_end = 0
+            for a, b in _segments(full[start:end]):
+                byte_start += len(full[start + previous_end : start + a].encode("utf-8"))
+                seg = full[start + a : start + b]
+                lines = seg.strip().split("\n")
+                header_end = 0
+                while header_end < len(lines) and _is_header(lines[header_end]):
+                    header_end += 1
+                quoted = header_end > 0 or lines[0].lstrip().startswith(">")
+                body = _normalized_body("\n".join(lines[header_end:]))
+                # Match the whole normalized segment against one other message.
+                accessible = quoted and bool(body) and holders[body] > (originals[i] == body)
+                reason = "accessible_original" if accessible else "no_accessible_original"
+                byte_end = byte_start + len(seg.encode("utf-8"))
+                spans.append({"start": byte_start, "end": byte_end, "reason": reason})
+                byte_start = byte_end
+                previous_end = b
+                if not accessible:
+                    kept.append(seg.strip())
+        text = "\n\n".join(part for part in kept if part)
+        if idx < 0 and base and base not in text:
+            text = "\n\n".join(part for part in (base, text) if part)
+        if not text:
+            text = base
         record = {
             "rule": CLEANER_VERSION,
             "original_sha256": hashlib.sha256(full.encode("utf-8")).hexdigest(),
@@ -783,8 +839,6 @@ def load_signatures(path: str | None) -> list[str]:
     """Signature blocks from the private allowlist file (JSON list of strings)."""
     if not path:
         return []
-    import json
-
     with open(path, encoding="utf-8") as f:
         blocks = json.load(f)
     return [b for b in blocks if isinstance(b, str) and b.strip()]

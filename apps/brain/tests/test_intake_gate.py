@@ -765,3 +765,14 @@ def test_gate_flex_credit_exhausted_falls_back_via_sync_chain(
     rows = dict(db.execute("SELECT thread_key, verdict FROM cmap.intake_thread").fetchall())
     db.commit()
     assert sorted(rows.values()) == ["kept", "pending"]
+
+
+def test_gate_candidates_include_forwarded_approval() -> None:
+    conn = Mock()
+    approval = "Approved: please release the proofs."
+    raw = {"body": {"content": f"FYI\n\nFrom: Buyer\nSent: Monday\n{approval}"}}
+    conn.execute.return_value.fetchall.side_effect = [
+        [("email", "conversation", "proofs")], [("sender", "FYI", raw)],
+    ]
+    candidates = gate._load_gate_candidates(conn)
+    assert approval in candidates[0]["items"][0]["body_text"]

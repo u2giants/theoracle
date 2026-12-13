@@ -14,19 +14,19 @@ The caller commits.
 
 from __future__ import annotations
 
-import hashlib
 from datetime import datetime
 from typing import Any
 
 from psycopg.types.json import Json
 
+from brain.intake.clean import mail_content_hash, mail_reply
 from brain.intake.retract import (
     _queue_project,
     lock_intake_source_changes,
     queue_thread_reassembly,
     retract_intake_item,
 )
-from brain.intake.screen import safe_title, screen
+from brain.intake.screen import EMPTY_HASH, safe_title, screen
 
 ORIGIN = "email"
 TEMPORARY = {"throttled", "timeout", "provider_outage", "collector_credential_expired"}
@@ -109,11 +109,8 @@ def record_occurrence(
     lock_intake_source_changes(conn)
     external_id, basis = _identity(tenant_id, internet_id, mailbox, provider_id)
     # B2: screen credentials before anything is written.
-    body_text, raw, digest, drop = screen(
-        body_text,
-        raw if raw is not None else {"subject": safe_title(subject)},
-        hashlib.sha256(body_text.encode("utf-8")).hexdigest(),
-    )
+    raw = raw if raw is not None else {"subject": safe_title(subject)}
+    body_text, raw, digest, drop = screen(body_text, raw, mail_content_hash(body_text, raw))
     row = conn.execute(
         "INSERT INTO cmap.intake_item (origin, external_id, thread_key, author_ref, "
         "sent_at, body_text, raw, content_hash, tenant_id, normalized_internet_id, "
@@ -122,7 +119,8 @@ def record_occurrence(
         "tenant_id = COALESCE(cmap.intake_item.tenant_id, EXCLUDED.tenant_id), "
         "identity_basis = COALESCE(cmap.intake_item.identity_basis, EXCLUDED.identity_basis), "
         "normalized_internet_id = COALESCE(cmap.intake_item.normalized_internet_id, EXCLUDED.normalized_internet_id) "
-        "RETURNING id::text, content_hash, author_ref, withdrawal_reason",
+        "RETURNING id::text, content_hash, author_ref, withdrawal_reason, "
+        "body_text, raw, drop_reason",
         (
             external_id,
             thread_key,
@@ -137,13 +135,38 @@ def record_occurrence(
             drop,
         ),
     ).fetchone()
-    item_id, have_hash, have_sender, withdrawal = row
+    item_id, have_hash, have_sender, withdrawal, have_body, have_raw, have_drop = row
     if withdrawal in STICKY:
         return item_id
-    # Contradictory sender or material body variant: keep, but restricted review.
-    conflict = (have_hash != digest) or (
-        sender and have_sender and have_sender != sender.lower()
-    )
+    prior = conn.execute(
+        "SELECT removed_at IS NOT NULL, allowed_employee_ids::text[] FROM cmap.mail_occurrence "
+        "WHERE tenant_id = %s AND mailbox = %s AND provider_id = %s AND intake_item_id = %s",
+        (tenant_id, mailbox, provider_id, item_id),
+    ).fetchone()
+    # Recompute fingerprints for legacy rows using the captured reply, since
+    # their stored hash may represent only that reply or its cleaned text.
+    previous = have_hash
+    if have_hash != digest:
+        previous = (
+            EMPTY_HASH if have_drop == "secret"
+            else mail_content_hash(have_body or "", have_raw or {})
+        )
+    body_changed = previous != digest
+    sender_changed = sender and have_sender and have_sender != sender.lower()
+    refresh = False
+    if body_changed and not sender_changed and not drop and have_drop != "secret":
+        # A sole copy can refresh its own history. If another active copy
+        # exists, differing content must continue through restricted review.
+        same_copy = prior is not None or (have_raw or {}).get("id") == provider_id
+        same_reply = mail_reply(have_raw or {}, have_body or "") == mail_reply(raw, body_text)
+        if same_copy and same_reply:
+            refresh = not conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM cmap.mail_occurrence "
+                "WHERE intake_item_id = %s AND removed_at IS NULL "
+                "AND (tenant_id, mailbox, provider_id) <> (%s, %s, %s))",
+                (item_id, tenant_id, mailbox, provider_id),
+            ).fetchone()[0]
+    conflict = sender_changed or (body_changed and not refresh)
     if conflict:
         flagged = conn.execute(
             "UPDATE cmap.intake_item SET restricted_review = true "
@@ -153,11 +176,6 @@ def record_occurrence(
         if flagged:
             _invalidate_item_sources(conn, item_id)
             retract_intake_item(conn, ORIGIN, flagged[0])
-    prior = conn.execute(
-        "SELECT removed_at IS NOT NULL, allowed_employee_ids::text[] FROM cmap.mail_occurrence "
-        "WHERE tenant_id = %s AND mailbox = %s AND provider_id = %s",
-        (tenant_id, mailbox, provider_id),
-    ).fetchone()
     conn.execute(
         "INSERT INTO cmap.mail_occurrence (tenant_id, mailbox, provider_id, intake_item_id, "
         "folder_id, allowed_employee_ids, first_seen_at, last_verified_at) "
@@ -198,6 +216,22 @@ def record_occurrence(
         ).fetchone()
         if restored:
             queue_thread_reassembly(conn, ORIGIN, restored[0])
+    if not conflict and (refresh or (have_hash != digest and raw.get("body"))):
+        updated = conn.execute(
+            "UPDATE cmap.intake_item SET raw = %s, content_hash = %s, "
+            "drop_reason = CASE WHEN drop_reason IN ('empty', 'reaction', 'duplicate') "
+            "THEN NULL ELSE drop_reason END "
+            "WHERE id = %s AND NOT restricted_review AND NOT suppress_recollect "
+            "RETURNING thread_key",
+            (Json(raw if refresh else have_raw), digest, item_id),
+        ).fetchone()
+        if updated:
+            conn.execute(
+                "UPDATE cmap.intake_thread SET verdict = 'pending', gate_scores = '{}'::jsonb, updated_at = now() "
+                "WHERE origin = 'email' AND thread_key = %s",
+                (updated[0],),
+            )
+            queue_thread_reassembly(conn, ORIGIN, updated[0])
     return item_id
 
 

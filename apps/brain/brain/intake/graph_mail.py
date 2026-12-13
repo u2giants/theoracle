@@ -22,7 +22,6 @@ AZURE_GRAPH_CLIENT_SECRET.
 from __future__ import annotations
 
 import argparse
-import hashlib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from itertools import chain
@@ -35,7 +34,7 @@ from psycopg.types.json import Json
 
 from brain.config import get_settings
 from brain.graph_ms import GRAPH, GraphPagingError, get_retry, graph_pages, graph_token
-from brain.intake.clean import capture_body
+from brain.intake.clean import capture_body, mail_content_hash, mail_reply
 from brain.intake.screen import safe_title, screen
 from brain.intake.sizing import resolve_people
 from brain.read.chunk import count_tokens
@@ -101,9 +100,7 @@ def _since_param(since: datetime) -> str:
 
 def _item(m: dict[str, Any]) -> Item:
     capture_body(m)  # B2: bounded full-body capture; idempotent
-    body = (
-        ((m.get("uniqueBody") or {}).get("content") or "").replace("\r\n", "\n").strip()
-    )
+    body = mail_reply(m)
     sender = ((m.get("from") or {}).get("emailAddress") or {}).get("address")
     return Item(
         external_id=m.get("internetMessageId") or m["id"],
@@ -112,7 +109,7 @@ def _item(m: dict[str, Any]) -> Item:
         sent_at=_parse(m.get("sentDateTime") or m["receivedDateTime"]),
         body_text=body,
         raw=m,
-        content_hash=hashlib.sha256(body.encode("utf-8")).hexdigest(),
+        content_hash=mail_content_hash(body, m),
     )
 
 
@@ -152,7 +149,7 @@ def mailbox_messages(
         "$select": SELECT,
         "$filter": f"receivedDateTime ge {_since_param(since)}",
         "$orderby": "receivedDateTime desc",
-        "$top": 50,
+        "$top": 20,
     }
     for m in graph_pages(client, f"{GRAPH}/users/{mailbox}/messages", params):
         stats.messages_read += 1
@@ -161,6 +158,7 @@ def mailbox_messages(
         if m.get("isDraft"):
             stats.skip("draft")
             continue
+        capture_body(m)
         kept.append(m)
     if any(m.get("parentFolderId") for m in kept):
         if excluded_folders is None:
@@ -190,16 +188,20 @@ def collect(
 ) -> list[Thread]:
     """Threads by conversationId across the named mailboxes, oldest first inside each."""
     by_key: dict[str, Thread] = {}
-    seen: set[str] = set()
+    seen: dict[str, Item] = {}
     for mailbox, _ in people:
         stats.people += 1
         for m in mailbox_messages(client, mailbox, since, stats, excluded_folders=excluded_folders):
             stats.copies.append((mailbox, m))
             it = _item(m)
-            if it.external_id in seen:
-                stats.skip("in_both_mailboxes")
+            prior = seen.get(it.external_id)
+            if prior is not None:
+                if (it.content_hash, it.author_ref) != (prior.content_hash, prior.author_ref):
+                    stats.skip("conflicting_copy")
+                else:
+                    stats.skip("in_both_mailboxes")
                 continue
-            seen.add(it.external_id)
+            seen[it.external_id] = it
             th = by_key.setdefault(
                 it.thread_key, Thread(it.thread_key, m.get("subject"))
             )
@@ -248,7 +250,9 @@ def _fetch_tracked(
                 if r.get("status") == 404:
                     raise GraphPagingError("mail item changed during inventory")
                 if r.get("status") == 200 and isinstance(r.get("body"), dict):
-                    bodies[items[n][0]] = r["body"]
+                    message = r["body"]
+                    capture_body(message)
+                    bodies[items[n][0]] = message
     except (httpx.HTTPError, ValueError, KeyError, TypeError):
         bodies = {}
     out = []
@@ -261,6 +265,7 @@ def _fetch_tracked(
             or message.get("isDraft")
         ):
             raise GraphPagingError("mail item changed during inventory")
+        capture_body(message)
         out.append((mailbox, message))
     return out
 
@@ -417,6 +422,8 @@ def main(argv: list[str] | None = None) -> None:
     ) as client:
         threads = collect(client, people, since, stats)
     if not a.dry_run:
+        if stats.skipped.get("conflicting_copy"):
+            raise GraphPagingError("conflicting mailbox copies require managed collection")
         with psycopg.connect(get_settings().database_url) as conn:
             store(conn, threads)
     _report(stats, a.dry_run)

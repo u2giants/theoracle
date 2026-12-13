@@ -110,6 +110,10 @@ def safe_time(
 
 def render_thread(rows: list[dict[str, Any]], origin: str, now: datetime) -> str:
     """JSON turn list; a secret-dropped message stays as a marker turn."""
+    return json.dumps(_render_turns(rows, origin, now), ensure_ascii=False, indent=0)
+
+
+def _render_turns(rows: list[dict[str, Any]], origin: str, now: datetime) -> list[dict[str, Any]]:
     turns = []
     evidence = thread_evidence(rows) if origin == "email" else [(None, None)] * len(rows)
     for r, (clean_text, derived) in zip(rows, evidence, strict=True):
@@ -131,7 +135,7 @@ def render_thread(rows: list[dict[str, Any]], origin: str, now: datetime) -> str
                 **({"derived": derived} if derived and not secret else {}),
             }
         )
-    return json.dumps(turns, ensure_ascii=False, indent=0)
+    return turns
 
 
 def estimate_passages(text_tokens: int) -> int:
@@ -243,7 +247,8 @@ def ingest_thread(
     rows = _items(conn, origin, key)
     if not any(r["drop_reason"] is None for r in rows):
         return "empty", 0
-    rendered = render_thread(rows, origin, now)
+    turns = _render_turns(rows, origin, now)
+    rendered = json.dumps(turns, ensure_ascii=False, indent=0)
     data = rendered.encode("utf-8")
     sha = hashlib.sha256(data).hexdigest()
     ingest_tier, raw_map_eligible = _source_routing_for_tier(tier)
@@ -295,7 +300,7 @@ def ingest_thread(
         needs_extract = promoting_to_full and existing_read_state == "read"
         passages = 0
         if needs_extract:
-            text_tokens = sum(count_tokens(r["body_text"] or "") for r in rows)
+            text_tokens = sum(count_tokens(turn["text"] or "") for turn in turns)
             passages = estimate_passages(text_tokens)
             if can_afford is not None and not can_afford(passages):
                 return "capped", passages
@@ -327,7 +332,7 @@ def ingest_thread(
             (existing_id, origin, key),
         )
         return "unchanged", passages
-    text_tokens = sum(count_tokens(r["body_text"] or "") for r in rows)
+    text_tokens = sum(count_tokens(turn["text"] or "") for turn in turns)
     passages = estimate_passages(text_tokens)
     if can_afford is not None and not can_afford(passages):
         return "capped", passages

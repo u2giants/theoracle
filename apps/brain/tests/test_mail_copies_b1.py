@@ -30,7 +30,10 @@ def _reset(db: Any) -> None:
     db.commit()
 
 
-def _copy(db: Any, box: str, pid: str, emp: str, *, body: str = "plan") -> str:
+def _copy(
+    db: Any, box: str, pid: str, emp: str, *, body: str = "plan",
+    raw: dict[str, Any] | None = None,
+) -> str:
     return mail_copies.record_occurrence(
         db,
         tenant_id=TENANT,
@@ -45,6 +48,7 @@ def _copy(db: Any, box: str, pid: str, emp: str, *, body: str = "plan") -> str:
         folder_id="inbox",
         allowed_employee_ids=[emp],
         observed_at=T0,
+        raw=raw,
     )
 
 
@@ -507,3 +511,27 @@ def test_mail_fetch_pages_graph_outside_any_transaction(
     collect._fetch_mail(db, person, T0)
     db.commit()
     assert seen == [TransactionStatus.IDLE]
+
+def test_recollect_history_then_restrict_a_conflicting_mailbox_copy(db: Any) -> None:
+    item = _copy(db, BOX_A, "pa", EMP_A, body="FYI")
+    db.execute(
+        "UPDATE cmap.intake_item SET content_hash = encode(sha256('FYI'::bytea), 'hex') "
+        "WHERE id = %s", (item,),
+    )
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict) VALUES ('email', 'conv-1', 'dropped')"
+    )
+    approved = {"body": {"content": "FYI\n\nApproved to release the proofs."}}
+    assert _copy(db, BOX_A, "pa", EMP_A, body="FYI", raw=approved) == item
+    assert db.execute(
+        "SELECT raw, restricted_review FROM cmap.intake_item WHERE id = %s", (item,),
+    ).fetchone() == (approved, False)
+    assert db.execute(
+        "SELECT verdict FROM cmap.intake_thread WHERE origin = 'email' AND thread_key = 'conv-1'"
+    ).fetchone() == ("pending",)
+
+    rejected = {"body": {"content": "FYI\n\nDo not release the proofs."}}
+    assert _copy(db, BOX_B, "pb", EMP_B, body="FYI", raw=rejected) == item
+    assert db.execute(
+        "SELECT raw, restricted_review FROM cmap.intake_item WHERE id = %s", (item,),
+    ).fetchone() == (approved, True)
