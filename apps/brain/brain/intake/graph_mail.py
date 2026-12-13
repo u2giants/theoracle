@@ -209,6 +209,11 @@ def collect(
     return threads
 
 
+# Graph's largest page for a light listing: 4x fewer round trips for the
+# whole-mailbox inventory that catches moves of old mail (#768 B1).
+INVENTORY_PAGE = 1000
+
+
 def reconcile_mailbox(
     client: httpx.Client,
     mailbox: str,
@@ -224,7 +229,7 @@ def reconcile_mailbox(
     tracked_external = {ext for _, ext, *_ in tracked}
     url = f"{GRAPH}/users/{mailbox}/messages"
     inventory = graph_pages(
-        client, url, {"$select": "id,internetMessageId,parentFolderId,isDraft", "$top": 250},
+        client, url, {"$select": "id,internetMessageId,parentFolderId,isDraft", "$top": INVENTORY_PAGE},
         require_value=True,
     )
     # Check mailbox access before opening individual folders. Only the mailbox

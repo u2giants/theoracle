@@ -211,6 +211,7 @@ def test_inventory_finds_old_move_and_disappearance() -> None:
         (BOX_A, "missing", "<missing@example.test>"),
     ]
     assert "$filter" not in seen[0].url.params
+    assert seen[0].url.params["$top"] == "1000"
 
 
 def test_inventory_rejects_incomplete_page() -> None:
