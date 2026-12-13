@@ -1169,16 +1169,27 @@ def run_clickup_content(
 def requeue_wrongly_quarantined(conn: Any) -> int:
     """Rebuild email sources hidden as b1_no_mailbox_copy that still have a live copy.
 
-    Queues each live thread for re-assembly, which builds a fresh source
-    version from the still-present mail. Returns the threads queued.
+    The hidden version stays quarantined; its content hash is set aside so
+    re-assembly builds a fresh version from the still-present mail instead of
+    matching the hidden one. Returns the threads queued.
     """
     keys = conn.execute(
-        "SELECT DISTINCT t.thread_key FROM cmap.source s "
+        "WITH wrong AS (SELECT DISTINCT s.id FROM cmap.source s "
         "JOIN cmap.intake_thread t ON t.source_id = s.id AND t.origin = 'email' "
         "JOIN cmap.intake_item i ON i.origin = 'email' AND i.thread_key = t.thread_key "
         "WHERE s.quarantine_reason = 'b1_no_mailbox_copy' AND i.retracted_at IS NULL "
         "AND EXISTS (SELECT 1 FROM cmap.mail_occurrence o "
-        "  WHERE o.intake_item_id = i.id AND o.removed_at IS NULL)"
+        "  WHERE o.intake_item_id = i.id AND o.removed_at IS NULL)) "
+        "UPDATE cmap.source s SET sha256 = s.sha256 || ':b1-set-aside', "
+        "quarantine_reason = 'b1_no_mailbox_copy_superseded' FROM wrong "
+        "WHERE s.id = wrong.id RETURNING s.id"
+    ).fetchall()
+    keys = conn.execute(
+        "SELECT DISTINCT t.thread_key FROM cmap.source s "
+        "JOIN cmap.intake_thread t ON t.source_id = s.id AND t.origin = 'email' "
+        "JOIN cmap.intake_item i ON i.origin = 'email' AND i.thread_key = t.thread_key "
+        "WHERE s.id = ANY(%s::uuid[]) AND i.retracted_at IS NULL",
+        ([r[0] for r in keys],),
     ).fetchall()
     for (key,) in keys:
         queue_thread_reassembly(conn, "email", key)
