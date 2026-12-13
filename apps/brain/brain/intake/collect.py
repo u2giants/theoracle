@@ -25,6 +25,7 @@ Logs and job results carry counts only: no names, addresses or message text.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from collections import deque
@@ -150,6 +151,8 @@ def _fetch_teams(conn: Any, person: Person, since: datetime) -> PartitionResult:
         headers={"Authorization": f"Bearer {graph_token()}"}, timeout=60
     ) as client:
         threads = graph_chats.collect(client, _people(person), since, stats)
+    if stats.refused_by:
+        logger.info("intake_collect teams_chat refused %s", json.dumps(stats.refused_by))
     graph_chats.store(conn, threads)
     return PartitionResult(threads_written=len(threads), deleted=list(stats.deleted))
 
