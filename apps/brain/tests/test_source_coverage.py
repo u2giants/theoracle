@@ -36,9 +36,14 @@ def _respond(request):
         "/users/b@pop.com/joinedTeams": [],
         "/teams/team/channels": [{"id": "channel"}],
         "/teams/team/channels/channel/messages": [
-            {**_msg("root", OLD), "replies": [_msg("reply")]}
+            {
+                **_msg("root", OLD),
+                "replies": [_msg("reply")],
+                "replies@odata.nextLink": f"{cov.GRAPH}/reply-page",
+            }
         ],
-        "/chats/chat/messages": [_msg("m1"), _msg("m0", OLD)],
+        "/reply-page": [_msg("reply"), _msg("reply2")],
+        "/chats/chat/messages": [_msg("m0", OLD), _msg("m1")],
     }
     return httpx.Response(200, json={"value": bodies[path]})
 
@@ -51,17 +56,30 @@ def test_counts_every_surface_and_leaks_nothing():
         {"error": "http_403"},
     ]
     assert r["mail_unique"] == 1 and r["chats"] == 1 and r["chat_messages"] == 1
-    assert r["channels"] == 1 and r["channel_messages"] == 1
+    assert r["channels"] == 1 and r["channel_messages"] == 2
     assert r["errors"] == {"mail:http_403": 1} and r["complete"] is False
     hour = {"2026-09-30 19": 1}  # midnight UTC is the evening before in New York
-    assert r["hourly_est"] == {"mail": hour, "chat": hour, "channel": hour}
+    assert r["hourly_est"] == {
+        "mail": hour,
+        "chat": hour,
+        "channel": {"2026-09-30 19": 2},
+    }
     assert "pop.com" not in json.dumps(r) and "secret" not in json.dumps(r)
 
 
 def test_out_of_time_is_reported_as_unfinished():
-    with httpx.Client(transport=httpx.MockTransport(_respond)) as client:
-        r = cov.count_sources(client, ["a@pop.com"], SINCE, lambda: True)
-    assert r["unfinished"]["mailboxes"] == 1 and r["complete"] is False
+    requests = []
+
+    def respond(request):
+        requests.append(request.url.path)
+        return _respond(request)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        r = cov.count_sources(
+            client, ["a@pop.com", "b@pop.com"], SINCE, lambda: bool(requests)
+        )
+    assert requests == ["/v1.0/users/a@pop.com/mailFolders/junkemail"]
+    assert r["unfinished"]["mailboxes"] == 2 and r["complete"] is False
 
 
 def test_clickup_counts_tasks_by_new_york_hour():
