@@ -655,6 +655,18 @@ def test_delta_and_backfill_run_on_their_own_lanes(db: Any) -> None:
     assert lanes == {"delta": "intake", "backfill": "intake_backfill"}
 
 
+def test_collected_mailbox_that_404s_keeps_its_watermark(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#768 B1: mail received during a mailbox outage is read when it returns."""
+    _roster(db, EMP_A, ["email"])
+    _cursor(db, "email", **{EMP_A: T0})
+    _fetchers(monkeypatch, email=_http_error(404))
+    report = collect.run_collect(_settings())
+    assert report["partitions_no_account"] == 1
+    assert _state(db, "email")["cursor"][EMP_A] == T0.isoformat()
+
+
 def test_person_without_account_neither_degrades_origin_nor_blocks_backfill(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
