@@ -27,9 +27,8 @@ from __future__ import annotations
 
 import logging
 import os
-from collections import deque
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -1226,38 +1225,55 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
         # Graph paging dominates and is throttled per mailbox, so several
         # mailboxes are read ahead in threads; every database read and write
         # stays on this one connection, one mailbox at a time.
-        def read_ahead(pool: ThreadPoolExecutor, person: Person, since: datetime) -> Future:
-            mailbox = str(person.email)
-            baseline = _mail_baseline(conn, mailbox)
-            conn.commit()
-            return pool.submit(lambda: (baseline, _read_mail(mailbox, since, baseline[0])))
+        def record_failure(person: Person, exc: Exception) -> None:
+            conn.rollback()
+            _record_mail_failure(conn, person, exc)
+            report["failed"] += 1
 
+        pending = iter(todo)
+        ahead: dict[Future, tuple[Person, datetime, tuple[list[tuple], Any]]] = {}
         with ThreadPoolExecutor(max_workers=REREAD_WORKERS) as pool:
-            ahead = deque(read_ahead(pool, *t) for t in todo[:REREAD_WORKERS])
-            for i, (person, since) in enumerate(todo):
-                future = ahead.popleft()
-                if i + REREAD_WORKERS < len(todo):
-                    ahead.append(read_ahead(pool, *todo[i + REREAD_WORKERS]))
-                try:
-                    _fetch_mail(
-                        conn,
-                        person,
-                        since,
-                        commit_every=REREAD_BATCH,
-                        prefetched=future.result(),
-                    )
-                    conn.execute(
-                        "UPDATE cmap.connector_state SET cursor = jsonb_set(cursor, "
-                        "'{b1_reread_done}', COALESCE(cursor->'b1_reread_done', '[]'::jsonb) "
-                        "|| to_jsonb(%s::text)) WHERE origin = 'email'",
-                        (person.employee_id,),
-                    )
-                    conn.commit()
-                    report["mailboxes"] += 1
-                except Exception as exc:  # noqa: BLE001 - one mailbox never stops the rest
-                    conn.rollback()
-                    _record_mail_failure(conn, person, exc)
-                    report["failed"] += 1
+            while True:
+                while len(ahead) < REREAD_WORKERS and not any(f.done() for f in ahead):
+                    entry = next(pending, None)
+                    if entry is None:
+                        break
+                    person, since = entry
+                    mailbox = str(person.email)
+                    try:
+                        baseline = _mail_baseline(conn, mailbox)
+                        conn.commit()
+                    except Exception as exc:  # noqa: BLE001 - isolate baseline failures
+                        record_failure(person, exc)
+                        continue
+                    future = pool.submit(_read_mail, mailbox, since, baseline[0])
+                    ahead[future] = (person, since, baseline)
+                if not ahead:
+                    break
+
+                completed, _ = wait(ahead, return_when=FIRST_COMPLETED)
+                while completed:
+                    future = completed.pop()
+                    person, since, baseline = ahead.pop(future)
+                    try:
+                        _fetch_mail(
+                            conn,
+                            person,
+                            since,
+                            commit_every=REREAD_BATCH,
+                            prefetched=(baseline, future.result()),
+                        )
+                        conn.execute(
+                            "UPDATE cmap.connector_state SET cursor = jsonb_set(cursor, "
+                            "'{b1_reread_done}', COALESCE(cursor->'b1_reread_done', '[]'::jsonb) "
+                            "|| to_jsonb(%s::text)) WHERE origin = 'email'",
+                            (person.employee_id,),
+                        )
+                        conn.commit()
+                        report["mailboxes"] += 1
+                    except Exception as exc:  # noqa: BLE001 - one mailbox never stops the rest
+                        record_failure(person, exc)
+                    del future
         report["restored"] = restore_false_withdrawals(conn)
         conn.commit()
         if report["failed"] or floor is None:
