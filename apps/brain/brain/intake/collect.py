@@ -177,7 +177,9 @@ def _mail_baseline(conn: Any, mailbox: str) -> tuple[list[tuple], Any]:
     return copies, state
 
 
-def _read_mail(mailbox: str, since: datetime, tracked: list[tuple]) -> tuple[Any, Any, Any]:
+def _read_mail(
+    mailbox: str, since: datetime, tracked: list[tuple], floor: datetime | None = None
+) -> tuple[Any, Any, Any]:
     """Provider paging only; touches no database connection (safe in a thread)."""
     from brain.graph_ms import graph_token
     from brain.intake import graph_mail
@@ -187,7 +189,9 @@ def _read_mail(mailbox: str, since: datetime, tracked: list[tuple]) -> tuple[Any
         headers={"Authorization": f"Bearer {graph_token()}", **graph_mail.TEXT_BODY},
         timeout=60,
     ) as client:
-        threads, present = graph_mail.reconcile_mailbox(client, mailbox, since, stats, tracked)
+        threads, present = graph_mail.reconcile_mailbox(
+            client, mailbox, since, stats, tracked, floor
+        )
     return threads, present, stats
 
 
@@ -210,7 +214,8 @@ def _fetch_mail(
         # Never hold a transaction (or the shared intake lock) open across
         # provider paging; the baseline check below detects concurrent changes.
         conn.commit()
-        threads, present, stats = _read_mail(mailbox, since, baseline[0])
+        floor = datetime.now(UTC) - timedelta(days=person.backfill_days)
+        threads, present, stats = _read_mail(mailbox, since, baseline[0], floor)
     else:
         baseline, (threads, present, stats) = prefetched
     lock_intake_source_changes(conn)

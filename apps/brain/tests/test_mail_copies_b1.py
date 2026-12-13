@@ -380,7 +380,7 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
 
     reads: list[str] = []
 
-    def fake_read(mailbox: str, since: datetime, tracked: list) -> Any:
+    def fake_read(mailbox: str, since: datetime, tracked: list, floor: Any = None) -> Any:
         reads.append(mailbox)
         return ("threads", "present", "stats")
 
@@ -508,7 +508,7 @@ def test_mail_fetch_pages_graph_outside_any_transaction(
     seen: list[Any] = []
 
     def fake_reconcile(
-        client: Any, mailbox: str, since: Any, stats: Any, baseline: Any
+        client: Any, mailbox: str, since: Any, stats: Any, baseline: Any, floor: Any = None
     ):
         seen.append(db.info.transaction_status)
         return [], set()

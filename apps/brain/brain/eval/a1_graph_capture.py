@@ -95,7 +95,8 @@ def _addresses(raw: dict[str, Any]) -> set[str]:
 
 
 def capture(
-    conn: Any, lookup: Lookup, frozen_ids: list[str] | None = None
+    conn: Any, lookup: Lookup, frozen_ids: list[str] | None = None,
+    *, private: bool = False,
 ) -> dict[str, Any]:
     """Compare Graph source copies with Oracle copies for the frozen replay.
 
@@ -132,6 +133,8 @@ def capture(
     # Per message: largest created-minus-received lag and the folders holding it.
     lag: dict[str, float] = {}
     folders: dict[str, set[str]] = {}
+    boxes_of: dict[str, set[str]] = {}
+    graph_ids: dict[str, set[str]] = {}
     windows = {r[0]: (r[1], r[2]) for r in conn.execute(WINDOW_SQL).fetchall()}
     found: set[str] = set()
     incomplete: set[str] = set()
@@ -156,6 +159,9 @@ def capture(
             if when and created:
                 lag[mid] = max(lag.get(mid, 0.0), (created - when).total_seconds())
             folders.setdefault(mid, set()).add(m.get("_folder") or "unknown")
+            boxes_of.setdefault(mid, set()).add(box)
+            if m.get("id"):
+                graph_ids.setdefault(mid, set()).add(str(m["id"]))
             start, mark = windows.get(box, (None, None))
             prev = received.get(mid)
             if prev is None:
@@ -201,7 +207,7 @@ def capture(
     }
     missing = source_ids - active_any - retracted_any
 
-    return {
+    result: dict[str, Any] = {
         "replay_count": len(ids),
         "replay_md5": replay_md5,
         "replay_matches_manifest": (
@@ -226,6 +232,37 @@ def capture(
         "source_sha256": _digest(source_ids),
         "oracle_active_sha256": _digest(oracle_active),
     }
+    if private:
+        # B1 trace: identifiers go to private storage only, never to logs.
+        result["_private_in_window_missing"] = [
+            {
+                "internet_message_id": mid,
+                "graph_ids": sorted(graph_ids.get(mid, ())),
+                "mailboxes": sorted(boxes_of.get(mid, ())),
+                "folders": sorted(folders.get(mid, ())),
+                "received": _iso(received[mid][0]),
+                "window_start": _iso(received[mid][1]),
+                "watermark": _iso(received[mid][2]),
+            }
+            for mid in sorted(_in_window(missing, received))
+        ]
+    return result
+
+
+def _iso(value: Any) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+def _in_window(
+    missing: set[str], received: dict[str, tuple[Any, Any, Any]]
+) -> list[str]:
+    out = []
+    for mid in missing:
+        when, start, mark = received.get(mid, (None, None, None))
+        if when is not None and start is not None and when >= start:
+            if mark is None or when <= mark:
+                out.append(mid)
+    return out
 
 
 def _parse_ts(value: Any) -> Any:
@@ -271,12 +308,7 @@ def _trace(
     folders: dict[str, set[str]],
 ) -> dict[str, Any]:
     """Counts only: why in-window missing mail was not collected."""
-    inside = []
-    for mid in missing:
-        when, start, mark = received.get(mid, (None, None, None))
-        if when is not None and start is not None and when >= start:
-            if mark is None or when <= mark:
-                inside.append(mid)
+    inside = _in_window(missing, received)
     norm = {mid: mid.strip().strip("<>").strip().lower() for mid in inside}
     stored = set()
     if inside:
@@ -364,6 +396,13 @@ def handle_a1_graph_capture(job: dict[str, Any]) -> None:
         ) as client,
         get_pool().connection() as conn,
     ):
-        ids = (job.get("payload") or {}).get("ids")
-        result = capture(conn, _graph_lookup(client), ids)
+        payload = job.get("payload") or {}
+        private = bool(payload.get("private"))
+        result = capture(conn, _graph_lookup(client), payload.get("ids"), private=private)
+        if private:
+            from brain.eval.source_coverage import store_result
+
+            store_result(conn, f"a1_graph_capture:{job.get('id')}", result)
+            result.pop("_private_in_window_missing", None)
+            result["private_result_stored"] = True
     logger.info("a1_graph_capture %s", json.dumps(result, sort_keys=True))

@@ -183,6 +183,11 @@ def test_missing_mail_is_split_by_collection_window():
         "by_folder": {"archive": 1, "inbox": 1},
     }
     assert "lost" not in str(r)
+    p = cap.capture(conn, lambda box, cid: source, private=True)
+    rows = p.pop("_private_in_window_missing")
+    assert [x["internet_message_id"] for x in rows] == ["<Moved>", "<lost>"]
+    assert rows[1]["mailboxes"] == ["a@pop.com"] and rows[1]["folders"] == ["archive"]
+    assert "lost" not in str(p)
 
 
 def test_message_held_under_another_conversation_is_matched():
