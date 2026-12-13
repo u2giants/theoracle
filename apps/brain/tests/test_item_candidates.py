@@ -46,16 +46,16 @@ def test_talk_candidates_carry_no_text_and_split_by_wording() -> None:
             "email",
             "Grogu die-cut block",
             date(2024, 1, 5),
-            "buyer selected the 6x5.3 block",
+            ["buyer selected the 6x5.3 block"],
         ),
         (
             "teams_chat",
             "chat",
             date(2024, 3, 1),
-            "Grogu MDF block failed AQL inspection",
+            ["Grogu MDF block failed AQL inspection"],
         ),
     ]
-    out = classify_talk(key, rows)
+    out = classify_talk(key, rows, date(2024, 2, 1))
     assert [c["source_system"] for c in out["customer_selection"]] == ["mail"]
     assert [c["source_system"] for c in out["qc"]] == ["teams"]
     for cands in out.values():
@@ -69,7 +69,20 @@ def test_talk_candidates_carry_no_text_and_split_by_wording() -> None:
             }
 
 
-def test_window_runs_from_before_first_event_to_first_order() -> None:
+def test_selection_reply_survives_but_unrelated_qc_does_not_match() -> None:
+    key = product_key(TITLE, "MTC6XSWMD01")
+    rows = [
+        (
+            "email",
+            "Updates",
+            date(2024, 1, 5),
+            ["Alice: Grogu die-cut block", "Bob: Buyer selected it.\nSue: Batman clock failed QC"],
+        ),
+    ]
+    assert set(classify_talk(key, rows, date(2024, 2, 1))) == {"customer_selection"}
+
+
+def test_window_includes_post_order_activity_for_qc() -> None:
     data = {
         "events": [
             {"at": datetime(2024, 2, 20), "activity": "Task created"},
@@ -77,8 +90,7 @@ def test_window_runs_from_before_first_event_to_first_order() -> None:
             {"at": datetime(2024, 8, 1), "activity": "Invoiced"},
         ]
     }
-    lo, hi = window(data)
-    assert (lo, hi) == (date(2023, 10, 23), date(2024, 6, 1))
+    assert window(data) == (date(2023, 10, 23), date(2024, 6, 1), date(2024, 8, 1))
 
 
 def test_candidates_never_evidence_a_stage() -> None:
@@ -96,5 +108,8 @@ def test_candidates_never_evidence_a_stage() -> None:
     assert rows["idea"]["status"] == "unknown"
     assert rows["idea"]["evidence_ids"] == []
     assert rows["idea"]["candidate_links"] == [cand]
-    assert rows["idea"]["link_to_next"] == "candidate_by_description"
+    assert rows["idea"]["link_to_next"] == "missing"
     assert "candidate_links" not in rows["design"]
+    events = [{"object": "task:t1", "activity": "Task created", "event_id": "design"}]
+    idea = stage_proof({"events": events, "candidates": {"idea": [cand]}})[0]
+    assert idea["link_to_next"] == "candidate_by_description"

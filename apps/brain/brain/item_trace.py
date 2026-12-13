@@ -176,7 +176,7 @@ def collect(conn: Any, number: str, tasks: list[str] | None = None) -> dict[str,
         + _events(conn, "licensor_submission", sorted({r["from_key"] for r in submissions}))
         + _events(conn, "order_line", line_keys)
     )
-    return {
+    data = {
         "tasks": tasks,
         "submissions": submissions,
         "lines": lines,
@@ -185,6 +185,8 @@ def collect(conn: Any, number: str, tasks: list[str] | None = None) -> dict[str,
         "factories": factories,
         "events": events,
     }
+    data["candidates"] = find_candidates(conn, number, data)
+    return data
 
 
 def _iso(at: datetime | None) -> str | None:
@@ -202,7 +204,6 @@ def build_item_trace(
         with get_pool().connection() as own:
             return build_item_trace(number, own, tasks=tasks)
     data = collect(conn, number, tasks)
-    data["candidates"] = find_candidates(conn, number, data)
     steps: list[dict[str, Any]] = []
     unstaged_status = 0
     staged = [(event, _stage(event)) for event in data["events"]]
@@ -525,10 +526,12 @@ def stage_proof(data: dict[str, Any]) -> list[dict[str, Any]]:
                 row["candidate_links"] = candidates
         out.append(row)
     for row, nxt in zip(out, out[1:], strict=False):
-        if row.get("candidate_links") or nxt.get("candidate_links"):
-            row["link_to_next"] = "candidate_by_description"
-        elif row["status"] != "evidenced" or nxt["status"] != "evidenced":
+        if not (row["evidence_ids"] or row.get("candidate_links")) or not (
+            nxt["evidence_ids"] or nxt.get("candidate_links")
+        ):
             row["link_to_next"] = "missing"
+        elif row.get("candidate_links") or nxt.get("candidate_links"):
+            row["link_to_next"] = "candidate_by_description"
         elif row["stage"] == "purchase_order" and nxt["stage"] == "production":
             # Same order line, but the ERP allocates whole orders to factory POs.
             row["link_to_next"] = "order_level_unproven_for_line"
