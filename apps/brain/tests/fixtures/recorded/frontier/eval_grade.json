@@ -19,7 +19,7 @@
     "The approval is recorded in the Artwork Log": [
       "artwork log"
     ],
-    "Recording the approval comes before the purchase order is created": [
+    "Recording the approval comes before the PO is created": [
       "before",
       "po"
     ],
@@ -43,10 +43,10 @@
     "The procedure calls for escalation when approval is late": [
       "escalat"
     ],
-    "A purchase order cannot be cut until the approval is recorded": [
+    "A PO cannot be cut until the approval is recorded": [
       "cannot cut a po"
     ],
-    "Buyers cannot commit a ship date to the vendor without the purchase order": [
+    "Buyers cannot commit a ship date to the vendor without the PO": [
       "ship date",
       "vendor"
     ],

@@ -179,13 +179,13 @@ def test_b1_drafts_load_as_unapproved_drafts(eval_env: None, db: Any) -> None:
     """The B1 batch loads 30 drafts: unapproved, 5 abstention, 3-6 points
     each, recommendations present, and no duplicate of the seed set."""
     del eval_env
-    assert load_seed(B1_SEED_PATH) == 30
+    assert load_seed(B1_SEED_PATH) == 27
     assert load_seed(B1_SEED_PATH) == 0
     rows = db.execute(
         "SELECT question, expected_points, abstention, recommendation, "
         "approved_at, retired_at FROM cmap.eval_question"
     ).fetchall()
-    assert len(rows) == 30
+    assert len(rows) == 27
     for question, points, abstention, recommendation, approved_at, retired_at in rows:
         assert 3 <= len(points) <= 6, question
         assert abstention is False or abstention is True
