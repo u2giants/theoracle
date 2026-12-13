@@ -21,6 +21,7 @@ from typing import Any
 from psycopg.types.json import Json
 
 from brain.intake.retract import retract_intake_item
+from brain.intake.screen import safe_title, screen
 
 ORIGIN = "email"
 TEMPORARY = {"throttled", "timeout", "provider_outage", "collector_credential_expired"}
@@ -92,11 +93,16 @@ def record_occurrence(
 ) -> str:
     """Store the logical message and this mailbox's copy atomically; return item id."""
     external_id, basis = _identity(tenant_id, internet_id, mailbox, provider_id)
-    digest = hashlib.sha256(body_text.encode("utf-8")).hexdigest()
+    # B2: screen credentials before anything is written.
+    body_text, raw, digest, drop = screen(
+        body_text,
+        raw if raw is not None else {"subject": safe_title(subject)},
+        hashlib.sha256(body_text.encode("utf-8")).hexdigest(),
+    )
     row = conn.execute(
         "INSERT INTO cmap.intake_item (origin, external_id, thread_key, author_ref, "
         "sent_at, body_text, raw, content_hash, tenant_id, normalized_internet_id, "
-        "identity_basis) VALUES ('email', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+        "identity_basis, drop_reason) VALUES ('email', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
         "ON CONFLICT (origin, external_id) DO UPDATE SET collected_at = now() "
         "RETURNING id::text, content_hash, author_ref",
         (
@@ -105,11 +111,12 @@ def record_occurrence(
             sender.lower() if sender else None,
             sent_at,
             body_text,
-            Json(raw or {"subject": subject}),
+            Json(raw),
             digest,
             tenant_id,
             normalized_internet_id(internet_id),
             basis,
+            drop,
         ),
     ).fetchone()
     item_id, have_hash, have_sender = row

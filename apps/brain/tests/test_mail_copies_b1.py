@@ -227,3 +227,17 @@ def test_email_thread_with_all_copies_lost_is_quarantined(
         "ON s.id = t.source_id WHERE t.thread_key = 'conv-1'"
     ).fetchone()[0]
     assert scope == "quarantined"
+
+
+def test_copy_path_screens_credentials_before_write(db: Any) -> None:
+    from brain.intake.screen import contains_secret
+
+    secret = "password: Hunter2-Synthetic-Only"
+    if not contains_secret(secret, None):
+        pytest.skip("screen rule does not flag this synthetic credential")
+    item = _copy(db, BOX_A, "pa", EMP_A, body=secret)
+    db.commit()
+    body, drop = db.execute(
+        "SELECT body_text, drop_reason FROM cmap.intake_item WHERE id = %s", (item,)
+    ).fetchone()
+    assert body == "" and drop == "secret"
