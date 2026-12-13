@@ -426,8 +426,9 @@ def ingest_order(
                 f"{line_key}:shipped",
                 "Shipped to customer",
                 max(dated),
-                f"Sales order {order.key} line {ln}: shipped {shipped} of "
-                f"{line.get('ordered') or line['qty']}, dated by its invoice",
+                # Verbatim line text (it names the shipped quantity): a quote
+                # must occur in the chunk.
+                quote,
                 [("order", order.key, "subject"), ("order_line", line_key, "subject")],
                 {"ship_qty": float(shipped),
                  "ordered_qty": float(line.get("ordered") or line["qty"] or 0),
