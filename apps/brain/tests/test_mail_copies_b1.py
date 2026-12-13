@@ -473,3 +473,27 @@ def test_evidence_restore_overrides_retracted_hash_for_only_message(
         "ON s.id = t.source_id WHERE t.thread_key = 'conv-1'"
     ).fetchone()[0]
     assert live
+
+
+def test_mail_fetch_pages_graph_outside_any_transaction(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1429 follow-up: provider paging never holds a transaction or the intake lock."""
+    from psycopg.pq import TransactionStatus
+
+    from brain.intake import collect, graph_mail
+
+    seen: list[Any] = []
+
+    def fake_reconcile(
+        client: Any, mailbox: str, since: Any, stats: Any, baseline: Any
+    ):
+        seen.append(db.info.transaction_status)
+        return [], set()
+
+    monkeypatch.setattr(graph_mail, "reconcile_mailbox", fake_reconcile)
+    monkeypatch.setattr("brain.graph_ms.graph_token", lambda: "t")
+    person = collect.Person(EMP_A, BOX_A, "Synthetic", ["email"], 90, None, T0)
+    collect._fetch_mail(db, person, T0)
+    db.commit()
+    assert seen == [TransactionStatus.IDLE]

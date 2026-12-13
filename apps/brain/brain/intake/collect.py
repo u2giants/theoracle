@@ -177,9 +177,9 @@ def _fetch_mail(
         return copies, state
 
     baseline = inventory_baseline()
-    if commit_every:
-        # Long re-reads: never hold a transaction open across provider reads.
-        conn.commit()
+    # Never hold a transaction (or the shared intake lock) open across
+    # provider paging; the baseline check below detects concurrent changes.
+    conn.commit()
     stats = graph_mail.Stats()
     with httpx.Client(
         headers={"Authorization": f"Bearer {graph_token()}", **graph_mail.TEXT_BODY},
