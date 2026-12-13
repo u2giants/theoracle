@@ -463,7 +463,7 @@ def test_route_functions_tie_breaks_by_key(
         },
     )
 
-    routed = answer._route_functions("How do approvals work?", [], SimpleNamespace(), {})
+    routed = answer._route_functions("How do approvals work?", [], Settings(), {})
     assert [item["key"] for item in routed] == ["it-systems", "licensing", "sampling"]
 
 
