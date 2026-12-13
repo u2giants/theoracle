@@ -341,6 +341,9 @@ def public_trace(trace: dict[str, Any]) -> dict[str, Any]:
     out = dict(trace)
     out["steps"] = [ref(s) for s in trace["steps"]]
     out["handoffs"] = [ref(h) for h in trace["handoffs"]]
+    for handoff in out["handoffs"]:
+        # Older web releases still read the citation object when rendering.
+        handoff["citation"] = {"event_id": handoff["reference"]["event_id"]}
     return out
 
 

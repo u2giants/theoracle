@@ -241,11 +241,22 @@ type ItemHandoff = {
   at: string | null;
   activity: string;
   who: string | null;
-  reference: { event_id: string; date: string | null; system: string | null; party_role: string | null; established: string };
+  reference?: { event_id: string | null; system: string | null; party_role: string | null };
+  citation?: { event_id: string; system?: string | null };
+  role?: string | null;
 };
 type ItemTrace = {
   item_number: string;
-  end_to_end: boolean;
+  delivery_status?: string;
+  delivery_basis?: string;
+  lines?: {
+    order_line: string;
+    production_orders: string[];
+    pick_tickets: string[];
+    invoices: string[];
+    chain_complete: boolean;
+    delivery_status: string;
+  }[];
   stages_reached: string[];
   handoffs: ItemHandoff[];
   missing_evidence: string[];
@@ -288,25 +299,41 @@ function ItemTraceView() {
       {trace && (
         <>
           <p className="text-sm" data-testid="item-trace-summary">
-            {trace.end_to_end
-              ? 'Traced end to end from Oracle records.'
-              : 'Not traceable end to end yet; see what is missing below.'}{' '}
             Stages seen: {trace.stages_reached.join(', ') || 'none'}.
           </p>
+          <p className="text-sm">
+            Customer delivery: {trace.delivery_status ?? 'unknown'}. {trace.delivery_basis}
+          </p>
+          {!!trace.lines?.length && (
+            <ul className="list-disc space-y-1 pl-6 text-sm">
+              {trace.lines.map((line) => (
+                <li key={line.order_line}>
+                  <strong>{line.order_line}</strong> — {line.chain_complete ? 'Record chain complete' : 'Record chain incomplete'}.
+                  {' '}Production orders: {line.production_orders.join(', ') || 'none recorded'}.
+                  {' '}Pick tickets: {line.pick_tickets.join(', ') || 'none recorded'}.
+                  {' '}Invoices: {line.invoices.join(', ') || 'none recorded'}.
+                  {' '}Delivery: {line.delivery_status}.
+                </li>
+              ))}
+            </ul>
+          )}
           <ol className="list-decimal space-y-1 pl-6 text-sm" data-testid="item-trace-handoffs">
-            {trace.handoffs.map((h) => (
-              <li key={h.reference.event_id} data-testid="item-trace-handoff">
-                <span className="font-medium">
-                  {h.at?.slice(0, 10) ?? '?'} — {h.from_stage ?? 'start'} → {h.to_stage}
-                </span>
-                : {h.activity}
-                {h.who ? ` (${h.who})` : ''}{' '}
-                <span className="text-muted-foreground">
-                  [{h.reference.system ?? 'record'}
-                  {h.reference.party_role ? `, ${h.reference.party_role}` : ''}]
-                </span>
-              </li>
-            ))}
+            {trace.handoffs.map((h, index) => {
+              const role = h.reference?.party_role ?? h.role;
+              return (
+                <li key={h.reference?.event_id ?? h.citation?.event_id ?? index} data-testid="item-trace-handoff">
+                  <span className="font-medium">
+                    {h.at?.slice(0, 10) ?? '?'} — {h.from_stage ?? 'start'} → {h.to_stage}
+                  </span>
+                  : {h.activity}
+                  {h.who ? ` (${h.who})` : ''}{' '}
+                  <span className="text-muted-foreground">
+                    [{h.reference?.system ?? h.citation?.system ?? 'record'}
+                    {role ? `, ${role}` : ''}]
+                  </span>
+                </li>
+              );
+            })}
           </ol>
           <h3 className="text-sm font-semibold">Missing evidence</h3>
           <ul className="list-disc pl-6 text-sm" data-testid="item-trace-gaps">
