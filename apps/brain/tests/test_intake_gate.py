@@ -810,7 +810,9 @@ def test_gate_flex_credit_exhausted_falls_back_via_sync_chain(
     assert sorted(rows.values()) == ["kept", "pending"]
 
 
-def test_reopen_and_reject_stale(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_reopen_and_reject_stale(
+    db: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     """B3: a late reply reopens a dropped thread; a stale verdict never publishes."""
     from brain.config import get_settings
     from brain.intake.reopen import reopen_on_change
@@ -889,5 +891,5 @@ def test_reopen_and_reject_stale(db: Any, monkeypatch: pytest.MonkeyPatch) -> No
         db.execute("SELECT thread_key, verdict FROM cmap.intake_thread").fetchall()
     )
     db.commit()
-    assert rows == {"late": "kept", "busy": "pending"}, stats
+    assert rows == {"late": "kept", "busy": "pending"}, (stats, caplog.text[-2000:])
     assert stats["stale"] == 1 and stats["judged"] == 1
