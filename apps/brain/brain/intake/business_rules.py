@@ -7,7 +7,7 @@ Historical or Unknown), authority, effective date, library commit and a
 permalink, in ``cmap.chunk.locator``.
 
 Policy passages are not observed events: sources are stored already read
-(``read_state = 'read'``) and outside the company map (``map_eligible =
+(``read_state = 'read'``, tier ``full``) and outside the company map (``map_eligible =
 false``), so event, relation, flow and decision extraction never see them.
 See ``docs/business-rules-in-oracle.md``. No LLM calls; embeddings only.
 """
@@ -357,7 +357,7 @@ def store_topic(
         "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, "
         "external_ref, read_state, ingest_tier, map_eligible, source_role, authority_tier, "
         "effective_date, date_origin) "
-        "VALUES ('text', %s, %s, %s, %s, %s, %s, 'read', 'rag_only', false, "
+        "VALUES ('text', %s, %s, %s, %s, %s, %s, 'read', 'full', false, "
         "'ideal_policy', 'standard', %s, 'file_metadata') RETURNING id::text",
         (
             f"POP Business Logic Library — {topic.title}"[:240],
@@ -422,6 +422,12 @@ def sync(
         "skipped": False,
         "todo": [],
     }
+    # Rules are process policy, not operational records: never 'rag_only'
+    # (that tier is ranked last and left out of the open retrieval arm).
+    conn.execute(
+        "UPDATE cmap.source SET ingest_tier = 'full' WHERE origin = %s AND ingest_tier <> 'full'",
+        (ORIGIN,),
+    )
     if not force and library_commit(conn) == commit:
         result["skipped"] = True
         return result

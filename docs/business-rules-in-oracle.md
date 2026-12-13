@@ -31,7 +31,7 @@ plan-ordered work item. It does not copy any rule.
 
 ## Implementation (2026-12-13)
 
-Built as `apps/brain/brain/intake/business_rules.py` (job `business_rules_sync`, every 6 hours; setting `business_rules_sync_enabled`). Differences from the design below: the repository is public, so no token is used; sources are stored already read, `rag_only`, outside the map (`map_eligible = false`) with role `ideal_policy`, so extraction never sees them; each passage's `cmap.chunk.locator` holds the rule status, authority, effective date, commit and permalink; the answer context replaces the generic source tag with the rule tag, and `answer_local.md` says how to use each status. `README.md`, `application-map.md` and `audit-inventory*` are skipped as navigation pages. Tests: `apps/brain/tests/test_business_rules.py`.
+Built as `apps/brain/brain/intake/business_rules.py` (job `business_rules_sync`, every 6 hours; setting `business_rules_sync_enabled`). Differences from the design below: the repository is public, so no token is used; sources are stored already read, tier `full` (not the operational `rag_only` tier), outside the map (`map_eligible = false`) with role `ideal_policy`, so extraction never sees them; each passage's `cmap.chunk.locator` holds the rule status, authority, effective date, commit and permalink; the answer context replaces the generic source tag with the rule tag, and `answer_local.md` says how to use each status. Retrieval never applies the routed-function scope to rules and always offers the closest four rule passages (`POLICY_CHUNKS`). `README.md`, `application-map.md` and `audit-inventory*` are skipped as navigation pages. Tests: `apps/brain/tests/test_business_rules.py`.
 
 ## Design
 
