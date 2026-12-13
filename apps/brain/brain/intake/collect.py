@@ -1166,6 +1166,14 @@ def run_clickup_content(
     return report
 
 
+# Current mailbox rows have an identity basis. Legacy Graph rows retain their
+# provider or internet ID in raw, except when credential screening blanks it.
+_ACTIVE_IMPORTED_MAIL = (
+    "(i.retracted_at IS NULL AND i.drop_reason IS NULL AND i.identity_basis IS NULL "
+    "AND NOT COALESCE(i.raw ?| ARRAY['id', 'internetMessageId'], false))"
+)
+
+
 def requeue_wrongly_quarantined(conn: Any) -> int:
     """Rebuild email sources hidden as b1_no_mailbox_copy that still have a live copy
     or hold imported mail (never read from a mailbox, so absence proves nothing).
@@ -1181,8 +1189,7 @@ def requeue_wrongly_quarantined(conn: Any) -> int:
         "WHERE s.quarantine_reason = 'b1_no_mailbox_copy' AND i.retracted_at IS NULL "
         "AND (EXISTS (SELECT 1 FROM cmap.mail_occurrence o "
         "  WHERE o.intake_item_id = i.id AND o.removed_at IS NULL) "
-        # Imported mail (not read from a mailbox) never has a copy to check.
-        "  OR NOT i.raw ? 'internetMessageId')) "
+        f"  OR {_ACTIVE_IMPORTED_MAIL}) "
         "UPDATE cmap.source s SET sha256 = s.sha256 || ':b1-set-aside', "
         "quarantine_reason = 'b1_no_mailbox_copy_superseded' FROM wrong "
         "WHERE s.id = wrong.id RETURNING s.id"
@@ -1339,7 +1346,8 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
             "AND NOT EXISTS (SELECT 1 FROM cmap.intake_thread t JOIN cmap.intake_item i "
             "  ON i.origin = t.origin AND i.thread_key = t.thread_key "
             "  WHERE t.source_id = s.id AND t.origin = 'email' "
-            "  AND (i.sent_at < %s OR NOT i.raw ? 'internetMessageId' OR EXISTS (SELECT 1 FROM cmap.mail_occurrence o "
+            f"  AND (i.sent_at < %s OR {_ACTIVE_IMPORTED_MAIL} "
+            "  OR EXISTS (SELECT 1 FROM cmap.mail_occurrence o "
             "  WHERE o.intake_item_id = i.id AND o.removed_at IS NULL)))",
             (floor, floor),
         ).fetchall()
