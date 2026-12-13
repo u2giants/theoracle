@@ -100,11 +100,6 @@ def _first_sentence(text: str) -> str:
     return re.split(r"\.\s+(?=[A-Z])", text, maxsplit=1)[0].rstrip(".")
 
 
-def _last_date(text: str | None) -> str | None:
-    dates = _DATE.findall(text or "")
-    return dates[-1] if dates else None
-
-
 def _marker(block: str) -> Status | None:
     """Status, authority and effective date from the first lines of a block."""
     head = "\n".join(block.strip().splitlines()[:6])
@@ -118,7 +113,7 @@ def _marker(block: str) -> Status | None:
     return (
         _norm(m.group(1)),
         authority,
-        (eff.group(1) if eff else _last_date(authority)),
+        eff.group(1) if eff else None,
     )
 
 
@@ -176,7 +171,7 @@ def parse_topic(path: str, md: str) -> Topic:
     authority = (page[1] if page and page[1] else None) or (
         _first_sentence(_clean(page_auth.group(1))) if page_auth else None
     )
-    effective = (page[2] if page else None) or _last_date(authority)
+    effective = page[2] if page else None
     page_status: Status = (page[0] if page else "Unknown", authority, effective)
     topic = Topic(path, title, page[0] if page else None, authority)
 
@@ -332,8 +327,8 @@ def library_commit(conn: Any) -> str | None:
 
 def store_topic(
     conn: Any, topic: Topic, md: str, commit: str, committed: str | None
-) -> tuple[str, list[tuple[str, str]]]:
-    """Store a topic; returns (outcome, [(chunk_id, text)] needing vectors)."""
+) -> str:
+    """Store a topic and return its outcome."""
     data = md.encode()
     digest = hashlib.sha256(data).hexdigest()
     live = conn.execute(
@@ -342,7 +337,7 @@ def store_topic(
         (ORIGIN, topic.path),
     ).fetchall()
     if any(sha == digest for _sid, sha in live):
-        return "unchanged", []
+        return "unchanged"
     from brain.intake.retract import retract_or_delete_source_data  # noqa: PLC0415
 
     if live:
@@ -369,15 +364,13 @@ def store_topic(
             str(committed)[:10] if committed else None,
         ),
     ).fetchone()[0]
-    todo: list[tuple[str, str]] = []
     for ordinal, (text, locator) in enumerate(passages(topic, commit)):
-        cid = conn.execute(
+        conn.execute(
             "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
-            "VALUES (%s, %s, %s, %s, %s) RETURNING id::text",
+            "VALUES (%s, %s, %s, %s, %s)",
             (source_id, ordinal, Json(locator), text, max(1, len(text) // 4)),
-        ).fetchone()[0]
-        todo.append((cid, text))
-    return ("versioned" if live else "created"), todo
+        )
+    return "versioned" if live else "created"
 
 
 def retract_removed(conn: Any, present: set[str]) -> int:
@@ -420,17 +413,23 @@ def sync(
         "unchanged": 0,
         "retracted": 0,
         "skipped": False,
-        "todo": [],
     }
     if not force and library_commit(conn) == commit:
         result["skipped"] = True
-        return result
-    for path, md in sorted(files.items()):
-        outcome, todo = store_topic(conn, parse_topic(path, md), md, commit, committed)
-        result[outcome] += 1
-        result["todo"].extend(todo)
-    result["retracted"] = retract_removed(conn, set(files))
-    mark_commit(conn, commit)
+    else:
+        # Retract old paths before inserting renamed topics with the same hash.
+        result["retracted"] = retract_removed(conn, set(files))
+        for path, md in sorted(files.items()):
+            outcome = store_topic(conn, parse_topic(path, md), md, commit, committed)
+            result[outcome] += 1
+        mark_commit(conn, commit)
+    result["todo"] = conn.execute(
+        "SELECT c.id::text, c.text FROM cmap.chunk c "
+        "JOIN cmap.source s ON s.id = c.source_id "
+        "WHERE s.origin = %s AND s.retracted_at IS NULL AND c.embedding IS NULL "
+        "ORDER BY c.source_id, c.ordinal",
+        (ORIGIN,),
+    ).fetchall()
     return result
 
 

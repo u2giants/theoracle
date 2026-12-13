@@ -15,6 +15,18 @@ type Citation = {
   locator: Record<string, unknown> | null;
 };
 
+function citationHref(cite: Citation): string {
+  const permalink = cite.locator?.permalink;
+  if (
+    cite.locator?.origin === 'business_rules' &&
+    typeof permalink === 'string' &&
+    permalink.startsWith('https://github.com/popcre/shared-db/blob/')
+  ) {
+    return permalink;
+  }
+  return sourceHref(cite.source_id, cite.chunk_id);
+}
+
 type Answer = {
   answer_md: string;
   citations: Citation[];
@@ -72,7 +84,7 @@ function withCitationLinks(children: ReactNode, citations: Citation[]): ReactNod
       return (
         <Link
           key={index}
-          href={sourceHref(cite.source_id, cite.chunk_id)}
+          href={citationHref(cite)}
           data-testid="citation-marker"
           title={`${cite.title}: “${cite.quote}”`}
           className="text-blue-700 underline"
@@ -204,7 +216,7 @@ function AnswerView({ answer, isAdmin }: { answer: Answer; isAdmin: boolean }) {
         <ol className="list-decimal space-y-1 pl-5 text-xs">
           {answer.citations.map((cite, index) => (
             <li key={`${cite.source_id}-${index}`}>
-              <Link href={sourceHref(cite.source_id, cite.chunk_id)} className="underline">
+              <Link href={citationHref(cite)} className="underline">
                 {cite.title}
               </Link>
               : “{cite.quote}”

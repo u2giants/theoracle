@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 from brain.answer.answer import _passage_text
 from brain.intake import business_rules as br
 
@@ -64,6 +66,8 @@ def test_section_status_precedence():
     )
     assert s["What this changes"].status == "Settled"
     assert s["Backwards moves"].status == "Historical"
+    assert s["Backwards moves"].authority == "Albert Hazan, chat 2026-10-25"
+    assert s["Backwards moves"].effective_date is None
     assert s["Pricing (Settled, Albert Hazan, 2026-11-01)"].status == "Settled"
     assert (
         s["Pricing (Settled, Albert Hazan, 2026-11-01)"].effective_date == "2026-11-01"
@@ -118,6 +122,20 @@ def test_answer_context_labels_each_status():
         assert "OPERATIONAL RECORD" not in tag(status)
 
 
+def test_unchanged_snapshot_retries_missing_embeddings():
+    conn = Mock()
+    conn.execute.return_value.fetchone.return_value = ("sha1",)
+    conn.execute.return_value.fetchall.return_value = [("chunk1", "rule text")]
+
+    result = br.sync(conn, "sha1", None, {"docs/business-rules/p.md": PAGE})
+
+    assert result["skipped"] is True
+    assert result["todo"] == [("chunk1", "rule text")]
+    query, params = conn.execute.call_args.args
+    assert "s.retracted_at IS NULL AND c.embedding IS NULL" in query
+    assert params == (br.ORIGIN,)
+
+
 def test_sync_stores_skips_versions_and_retracts(db):
     files = {"docs/business-rules/p.md": PAGE, "docs/business-rules/loose.md": UNMARKED}
     first = br.sync(db, "sha1", "2026-12-13T00:00:00Z", files)
@@ -155,3 +173,15 @@ def test_sync_stores_skips_versions_and_retracts(db):
         ).fetchone()[0]
         == 0
     )
+
+
+def test_sync_renames_unchanged_topic(db):
+    old_path = "docs/business-rules/old.md"
+    new_path = "docs/business-rules/new.md"
+    br.sync(db, "sha1", None, {old_path: PAGE})
+
+    result = br.sync(db, "sha2", None, {new_path: PAGE})
+
+    assert (result["created"], result["retracted"]) == (1, 1)
+    assert result["todo"]
+    assert all(br.permalink("sha2", new_path, "") in text for _, text in result["todo"])

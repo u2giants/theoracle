@@ -86,6 +86,7 @@ from brain.function_assign import (
 )
 from brain.graph.communities import EDGE_KIND_WEIGHTS, _tokens, edge_rank
 from brain.graph.project import connect as connect_graph
+from brain.intake.business_rules import ORIGIN as BUSINESS_RULES_ORIGIN
 from brain.intake.business_rules import rule_tag
 from brain.item_journey import (
     add_designflow_citations,
@@ -1481,6 +1482,11 @@ _CHUNK_COLUMNS = (
 )
 
 
+_PRIMARY_TIER = (
+    f" AND (s.ingest_tier != 'rag_only' OR s.origin = '{BUSINESS_RULES_ORIGIN}')"
+)
+
+
 # Passage text and mention quotes can repeat a historical assertion. A mixed
 # passage is withheld as a whole because its text has no reliable fact offsets.
 _CURRENT_CHUNK = (
@@ -1492,7 +1498,8 @@ _CURRENT_CHUNK = (
 
 def _chunk_row(row: Any) -> dict[str, Any]:
     """One chunk row (``_CHUNK_COLUMNS`` order) as the retrieval dict."""
-    rag_only = str(row[9] or "full") == "rag_only"
+    # Business rules bypass extraction, but count as policy in answer retrieval.
+    rag_only = row[9] == "rag_only" and row[10] != BUSINESS_RULES_ORIGIN
     return {
         "id": str(row[0]),
         "source_id": str(row[1]),
@@ -1532,9 +1539,10 @@ def _retrieval_filters(
     params: list[Any] = list(vis_params)
     if function_ids is not None:
         where += (
-            " AND EXISTS (SELECT 1 FROM cmap.chunk_function cf "
+            f" AND (s.origin IS NOT DISTINCT FROM '{BUSINESS_RULES_ORIGIN}' "
+            "OR EXISTS (SELECT 1 FROM cmap.chunk_function cf "
             "WHERE cf.chunk_id = c.id AND cf.function_id = ANY(%s::uuid[]) "
-            "AND cf.weight >= %s)"
+            "AND cf.weight >= %s))"
         )
         params.extend([function_ids, FUNCTION_WEIGHT_FLOOR])
     return superseded_sql, where, params
@@ -1567,7 +1575,7 @@ def _lexical_arms(
     simple = lexical.simple_query_sql(question)
     if simple is not None:
         arms.append(("lexical_simple", "c.fts_simple", simple[0], simple[1]))
-    tier_where = extra_where or " AND s.ingest_tier != 'rag_only'"
+    tier_where = extra_where or _PRIMARY_TIER
     for name, column, query_sql, query_params in arms:
         rank_sql = f"ts_rank_cd({column}, q.query, 1)"
         sql = (
@@ -1841,7 +1849,7 @@ def _select_chunks(
                 + [vec, SIMILARITY_FLOOR, vec, CHUNKS_RESTRICTED],
             )
         )
-    open_tier = " AND s.ingest_tier != 'rag_only'" if question else ""
+    open_tier = _PRIMARY_TIER if question else ""
     queries.append(
         (
             columns
@@ -2032,7 +2040,10 @@ def _select_operational(
     superseded_sql, where, function_params = _retrieval_filters(
         include_history, function_ids
     )
-    tier = " AND s.ingest_tier = 'rag_only'"
+    tier = (
+        " AND s.ingest_tier = 'rag_only'"
+        f" AND s.origin IS DISTINCT FROM '{BUSINESS_RULES_ORIGIN}'"
+    )
     columns = _CHUNK_COLUMNS.format(superseded=superseded_sql).replace(
         " FROM cmap.chunk c",
         ", (c.embedding <=> %s::vector) AS distance FROM cmap.chunk c",

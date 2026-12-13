@@ -316,13 +316,13 @@ def test_targeted_sales_order_record_outranks_primary_emails(
 
 
 def test_lexical_arms_defaults_to_non_rag_only_and_length_normalized() -> None:
-    """#768: primary lexical queries exclude rag_only and normalize by chunk length."""
+    """Primary lexical queries include business rules and normalize by chunk length."""
     conn = Mock()
     conn.execute.return_value.fetchall.return_value = []
 
     answer._lexical_arms(conn, "approval workflow", "false", "", [])
     default_sql = conn.execute.call_args.args[0]
-    assert "s.ingest_tier != 'rag_only'" in default_sql
+    assert "s.ingest_tier != 'rag_only' OR s.origin = 'business_rules'" in default_sql
     assert "ts_rank_cd(c.fts_en, q.query, 1)" in default_sql
 
     conn.execute.reset_mock()
@@ -471,7 +471,7 @@ def test_route_functions_tie_breaks_by_key(
 def test_open_corpus_vector_excludes_rag_only_only_for_question_queries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#768: hybrid questions exclude rag_only on open-corpus vector; vector-only keeps it."""
+    """Hybrid questions include business rules without opening general record search."""
     def _run_select(question: str | None) -> list[str]:
         conn = Mock()
         conn.execute.return_value.fetchall.return_value = []
@@ -493,7 +493,10 @@ def test_open_corpus_vector_excludes_rag_only_only_for_question_queries(
         ]
 
     q_sqls = _run_select("How do licensing approvals work?")
-    assert any("AND s.ingest_tier != 'rag_only'" in sql for sql in q_sqls)
+    assert any(
+        "s.ingest_tier != 'rag_only' OR s.origin = 'business_rules'" in sql
+        for sql in q_sqls
+    )
 
     v_sqls = _run_select(None)
     assert v_sqls and all("!= 'rag_only'" not in sql for sql in v_sqls)
@@ -613,7 +616,9 @@ def test_function_scoped_authority_rule_does_not_flood_general_process_query(
     )
     assert lex_calls == [
         (
-            " AND s.ingest_tier = 'rag_only' AND lower(btrim(s.origin)) = %s",
+            " AND s.ingest_tier = 'rag_only'"
+            " AND s.origin IS DISTINCT FROM 'business_rules'"
+            " AND lower(btrim(s.origin)) = %s",
             answer.OPERATIONAL_CAP,
         )
     ]
