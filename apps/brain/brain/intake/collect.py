@@ -27,7 +27,9 @@ from __future__ import annotations
 
 import logging
 import os
+from collections import deque
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -152,44 +154,60 @@ def _fetch_teams(conn: Any, person: Person, since: datetime) -> PartitionResult:
     return PartitionResult(threads_written=len(threads), deleted=list(stats.deleted))
 
 
-def _fetch_mail(
-    conn: Any, person: Person, since: datetime, *, commit_every: int | None = None
-) -> PartitionResult:
-    from brain.graph_ms import GraphPagingError, graph_token
-    from brain.intake import graph_mail
-    from brain.intake.retract import lock_intake_source_changes
-
+def _mail_baseline(conn: Any, mailbox: str) -> tuple[list[tuple], Any]:
     tenant = os.environ.get("AZURE_TENANT_ID") or "default"
-    mailbox = str(person.email)
+    copies = conn.execute(
+        "SELECT o.provider_id, i.external_id, o.removed_at IS NOT NULL, "
+        "i.withdrawal_reason, o.revision FROM cmap.mail_occurrence o "
+        "JOIN cmap.intake_item i ON i.id = o.intake_item_id "
+        "WHERE o.tenant_id = %s AND o.mailbox = %s ORDER BY o.provider_id",
+        (tenant, mailbox),
+    ).fetchall()
+    state = conn.execute(
+        "SELECT updated_at FROM cmap.mailbox_freshness WHERE tenant_id = %s AND mailbox = %s",
+        (tenant, mailbox),
+    ).fetchone()
+    return copies, state
 
-    def inventory_baseline() -> tuple[list[tuple], Any]:
-        copies = conn.execute(
-            "SELECT o.provider_id, i.external_id, o.removed_at IS NOT NULL, "
-            "i.withdrawal_reason, o.revision FROM cmap.mail_occurrence o "
-            "JOIN cmap.intake_item i ON i.id = o.intake_item_id "
-            "WHERE o.tenant_id = %s AND o.mailbox = %s ORDER BY o.provider_id",
-            (tenant, mailbox),
-        ).fetchall()
-        state = conn.execute(
-            "SELECT updated_at FROM cmap.mailbox_freshness WHERE tenant_id = %s AND mailbox = %s",
-            (tenant, mailbox),
-        ).fetchone()
-        return copies, state
 
-    baseline = inventory_baseline()
-    # Never hold a transaction (or the shared intake lock) open across
-    # provider paging; the baseline check below detects concurrent changes.
-    conn.commit()
+def _read_mail(mailbox: str, since: datetime, tracked: list[tuple]) -> tuple[Any, Any, Any]:
+    """Provider paging only; touches no database connection (safe in a thread)."""
+    from brain.graph_ms import graph_token
+    from brain.intake import graph_mail
+
     stats = graph_mail.Stats()
     with httpx.Client(
         headers={"Authorization": f"Bearer {graph_token()}", **graph_mail.TEXT_BODY},
         timeout=60,
     ) as client:
-        threads, present = graph_mail.reconcile_mailbox(
-            client, mailbox, since, stats, baseline[0]
-        )
+        threads, present = graph_mail.reconcile_mailbox(client, mailbox, since, stats, tracked)
+    return threads, present, stats
+
+
+def _fetch_mail(
+    conn: Any,
+    person: Person,
+    since: datetime,
+    *,
+    commit_every: int | None = None,
+    prefetched: tuple[Any, Any] | None = None,
+) -> PartitionResult:
+    """``prefetched`` is (baseline, _read_mail result) read ahead by the re-read."""
+    from brain.graph_ms import GraphPagingError
+    from brain.intake import graph_mail
+    from brain.intake.retract import lock_intake_source_changes
+
+    mailbox = str(person.email)
+    if prefetched is None:
+        baseline = _mail_baseline(conn, mailbox)
+        # Never hold a transaction (or the shared intake lock) open across
+        # provider paging; the baseline check below detects concurrent changes.
+        conn.commit()
+        threads, present, stats = _read_mail(mailbox, since, baseline[0])
+    else:
+        baseline, (threads, present, stats) = prefetched
     lock_intake_source_changes(conn)
-    if inventory_baseline() != baseline:
+    if _mail_baseline(conn, mailbox) != baseline:
         raise GraphPagingError("mail inventory superseded by a concurrent collector")
     legacy = _record_mail_copies(
         conn, person, stats, present=present, commit_every=commit_every
@@ -1160,6 +1178,8 @@ def restore_false_withdrawals(conn: Any) -> int:
 
 
 REREAD_BATCH = 200
+# Mailboxes whose provider paging runs ahead in parallel during the re-read.
+REREAD_WORKERS = 4
 
 
 def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
@@ -1192,6 +1212,7 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
             )[0]
             or []
         )
+        todo: list[tuple[Person, datetime]] = []
         for person in _roster(conn):
             if "email" not in person.origins or not person.email:
                 continue
@@ -1200,20 +1221,43 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
             if person.employee_id in done:
                 report["skipped_done"] += 1
                 continue
-            try:
-                _fetch_mail(conn, person, since, commit_every=REREAD_BATCH)
-                conn.execute(
-                    "UPDATE cmap.connector_state SET cursor = jsonb_set(cursor, "
-                    "'{b1_reread_done}', COALESCE(cursor->'b1_reread_done', '[]'::jsonb) "
-                    "|| to_jsonb(%s::text)) WHERE origin = 'email'",
-                    (person.employee_id,),
-                )
-                conn.commit()
-                report["mailboxes"] += 1
-            except Exception as exc:  # noqa: BLE001 - one mailbox never stops the rest
-                conn.rollback()
-                _record_mail_failure(conn, person, exc)
-                report["failed"] += 1
+            todo.append((person, since))
+
+        # Graph paging dominates and is throttled per mailbox, so several
+        # mailboxes are read ahead in threads; every database read and write
+        # stays on this one connection, one mailbox at a time.
+        def read_ahead(pool: ThreadPoolExecutor, person: Person, since: datetime) -> Future:
+            mailbox = str(person.email)
+            baseline = _mail_baseline(conn, mailbox)
+            conn.commit()
+            return pool.submit(lambda: (baseline, _read_mail(mailbox, since, baseline[0])))
+
+        with ThreadPoolExecutor(max_workers=REREAD_WORKERS) as pool:
+            ahead = deque(read_ahead(pool, *t) for t in todo[:REREAD_WORKERS])
+            for i, (person, since) in enumerate(todo):
+                future = ahead.popleft()
+                if i + REREAD_WORKERS < len(todo):
+                    ahead.append(read_ahead(pool, *todo[i + REREAD_WORKERS]))
+                try:
+                    _fetch_mail(
+                        conn,
+                        person,
+                        since,
+                        commit_every=REREAD_BATCH,
+                        prefetched=future.result(),
+                    )
+                    conn.execute(
+                        "UPDATE cmap.connector_state SET cursor = jsonb_set(cursor, "
+                        "'{b1_reread_done}', COALESCE(cursor->'b1_reread_done', '[]'::jsonb) "
+                        "|| to_jsonb(%s::text)) WHERE origin = 'email'",
+                        (person.employee_id,),
+                    )
+                    conn.commit()
+                    report["mailboxes"] += 1
+                except Exception as exc:  # noqa: BLE001 - one mailbox never stops the rest
+                    conn.rollback()
+                    _record_mail_failure(conn, person, exc)
+                    report["failed"] += 1
         report["restored"] = restore_false_withdrawals(conn)
         conn.commit()
         if report["failed"] or floor is None:
