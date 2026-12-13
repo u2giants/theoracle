@@ -20,7 +20,12 @@ from typing import Any
 
 from psycopg.types.json import Json
 
-from brain.intake.retract import retract_intake_item
+from brain.intake.retract import (
+    _queue_project,
+    lock_intake_source_changes,
+    queue_thread_reassembly,
+    retract_intake_item,
+)
 from brain.intake.screen import safe_title, screen
 
 ORIGIN = "email"
@@ -71,7 +76,16 @@ def current_rights_version(conn: Any) -> int:
 
 def result_publishable(conn: Any, built_at_version: int) -> bool:
     """A derived result built under an older rights version is never published."""
-    return built_at_version >= current_rights_version(conn)
+    return built_at_version == current_rights_version(conn)
+
+
+def require_current_report_inputs(conn: Any, built_at_version: int) -> None:
+    """Hold the rights version through the report write's commit."""
+    version = conn.execute(
+        "SELECT version FROM cmap.rights_version WHERE id = 1 FOR SHARE NOWAIT"
+    ).fetchone()[0]
+    if version != built_at_version:
+        raise RuntimeError("mail permissions changed during report generation")
 
 
 def record_occurrence(
@@ -92,6 +106,7 @@ def record_occurrence(
     raw: dict[str, Any] | None = None,
 ) -> str:
     """Store the logical message and this mailbox's copy atomically; return item id."""
+    lock_intake_source_changes(conn)
     external_id, basis = _identity(tenant_id, internet_id, mailbox, provider_id)
     # B2: screen credentials before anything is written.
     body_text, raw, digest, drop = screen(
@@ -103,8 +118,11 @@ def record_occurrence(
         "INSERT INTO cmap.intake_item (origin, external_id, thread_key, author_ref, "
         "sent_at, body_text, raw, content_hash, tenant_id, normalized_internet_id, "
         "identity_basis, drop_reason) VALUES ('email', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
-        "ON CONFLICT (origin, external_id) DO UPDATE SET collected_at = now() "
-        "RETURNING id::text, content_hash, author_ref",
+        "ON CONFLICT (origin, external_id) DO UPDATE SET collected_at = now(), "
+        "tenant_id = COALESCE(cmap.intake_item.tenant_id, EXCLUDED.tenant_id), "
+        "identity_basis = COALESCE(cmap.intake_item.identity_basis, EXCLUDED.identity_basis), "
+        "normalized_internet_id = COALESCE(cmap.intake_item.normalized_internet_id, EXCLUDED.normalized_internet_id) "
+        "RETURNING id::text, content_hash, author_ref, withdrawal_reason",
         (
             external_id,
             thread_key,
@@ -119,15 +137,22 @@ def record_occurrence(
             drop,
         ),
     ).fetchone()
-    item_id, have_hash, have_sender = row
+    item_id, have_hash, have_sender, withdrawal = row
+    if withdrawal in STICKY:
+        return item_id
     # Contradictory sender or material body variant: keep, but restricted review.
-    if (have_hash != digest) or (
+    conflict = (have_hash != digest) or (
         sender and have_sender and have_sender != sender.lower()
-    ):
-        conn.execute(
-            "UPDATE cmap.intake_item SET restricted_review = true WHERE id = %s",
+    )
+    if conflict:
+        flagged = conn.execute(
+            "UPDATE cmap.intake_item SET restricted_review = true "
+            "WHERE id = %s AND NOT restricted_review RETURNING external_id",
             (item_id,),
-        )
+        ).fetchone()
+        if flagged:
+            _invalidate_item_sources(conn, item_id)
+            retract_intake_item(conn, ORIGIN, flagged[0])
     prior = conn.execute(
         "SELECT removed_at IS NOT NULL, allowed_employee_ids::text[] FROM cmap.mail_occurrence "
         "WHERE tenant_id = %s AND mailbox = %s AND provider_id = %s",
@@ -138,6 +163,7 @@ def record_occurrence(
         "folder_id, allowed_employee_ids, first_seen_at, last_verified_at) "
         "VALUES (%s, %s, %s, %s, %s, %s::uuid[], %s, %s) "
         "ON CONFLICT (tenant_id, mailbox, provider_id) DO UPDATE SET "
+        "intake_item_id = EXCLUDED.intake_item_id, "
         "folder_id = EXCLUDED.folder_id, folder_state = 'present', "
         "allowed_employee_ids = EXCLUDED.allowed_employee_ids, "
         "last_verified_at = EXCLUDED.last_verified_at, removed_at = NULL, "
@@ -153,10 +179,25 @@ def record_occurrence(
             observed_at,
         ),
     )
-    if prior is not None and (
-        prior[0] or sorted(prior[1]) != sorted(allowed_employee_ids)
+    if prior is not None and not prior[0] and set(prior[1]) - set(allowed_employee_ids):
+        _invalidate_item_sources(conn, item_id)
+    if (
+        withdrawal in {"last_copy", "permission_loss"}
+        and not conflict
+        and freshness(conn, tenant_id, mailbox)["state"] != "denied"
     ):
-        advance_rights_version(conn)
+        restored = conn.execute(
+            "UPDATE cmap.intake_item SET suppress_recollect = false, retracted_at = NULL, "
+            "withdrawal_evidence = jsonb_build_object('restored_retractions', "
+            "COALESCE(withdrawal_evidence->'restored_retractions', '[]'::jsonb) "
+            "|| jsonb_build_array(retracted_at)), "
+            "withdrawal_reason = NULL, withdrawal_scope = NULL, withdrawal_origin = NULL "
+            "WHERE id = %s AND withdrawal_reason IN ('last_copy', 'permission_loss') "
+            "AND NOT restricted_review RETURNING thread_key",
+            (item_id,),
+        ).fetchone()
+        if restored:
+            queue_thread_reassembly(conn, ORIGIN, restored[0])
     return item_id
 
 
@@ -192,43 +233,69 @@ def remove_occurrence(
     evidence: dict[str, Any],
 ) -> str:
     """Remove one copy at commit. Returns 'unknown', 'copy_removed' or 'last_copy_retracted'."""
+    lock_intake_source_changes(conn)
     row = conn.execute(
         "UPDATE cmap.mail_occurrence SET removed_at = now(), removal_reason = %s, "
         "folder_state = 'removed', allowed_employee_ids = '{}'::uuid[], revision = revision + 1 "
-        "WHERE tenant_id = %s AND mailbox = %s AND provider_id = %s AND removed_at IS NULL "
-        "RETURNING intake_item_id::text",
-        (reason, tenant_id, mailbox, provider_id),
+        "WHERE tenant_id = %s AND mailbox = %s AND provider_id = %s "
+        "AND (removed_at IS NULL OR (%s = 'mandatory_erasure' "
+        "AND removal_reason IS DISTINCT FROM 'mandatory_erasure')) RETURNING intake_item_id::text",
+        (reason, tenant_id, mailbox, provider_id, reason),
     ).fetchone()
     if row is None:
         return "unknown"
     item_id = row[0]
-    advance_rights_version(conn)
-    live = conn.execute(
-        "SELECT count(*) FROM cmap.mail_occurrence WHERE intake_item_id = %s AND removed_at IS NULL",
-        (item_id,),
-    ).fetchone()[0]
+    _invalidate_item_sources(conn, item_id)
+    live = usable_copies(conn, item_id)
     if live and reason != "mandatory_erasure":
-        _invalidate_item_sources(conn, item_id)
         return "copy_removed"
     final_reason = "mandatory_erasure" if reason == "mandatory_erasure" else "last_copy"
-    ext = conn.execute(
+    _withdraw(conn, item_id, final_reason, f"{tenant_id}:{mailbox}", evidence)
+    return "last_copy_retracted"
+
+
+def _withdraw(conn: Any, item_id: str, reason: str, origin: str, evidence: dict[str, Any]) -> None:
+    row = conn.execute(
         "UPDATE cmap.intake_item SET withdrawal_reason = %s, withdrawal_scope = 'message', "
-        "withdrawal_origin = %s, withdrawal_evidence = %s WHERE id = %s RETURNING external_id",
-        (final_reason, f"{tenant_id}:{mailbox}", Json(evidence), item_id),
-    ).fetchone()[0]
-    if final_reason == "mandatory_erasure":
+        "withdrawal_origin = %s, withdrawal_evidence = "
+        "jsonb_strip_nulls(jsonb_build_object('restored_retractions', "
+        "withdrawal_evidence->'restored_retractions')) || %s::jsonb WHERE id = %s "
+        "AND (retracted_at IS NULL OR %s = 'mandatory_erasure') RETURNING external_id",
+        (reason, origin, Json(evidence), item_id, reason),
+    ).fetchone()
+    if row is None:
+        return
+    if reason == "mandatory_erasure":
         conn.execute(
             "UPDATE cmap.mail_occurrence SET removed_at = COALESCE(removed_at, now()), "
             "removal_reason = 'mandatory_erasure', allowed_employee_ids = '{}'::uuid[] "
             "WHERE intake_item_id = %s",
             (item_id,),
         )
-    retract_intake_item(conn, ORIGIN, ext)
-    return "last_copy_retracted"
+    retract_intake_item(conn, ORIGIN, row[0])
 
 
 def _invalidate_item_sources(conn: Any, item_id: str) -> None:
-    """Narrower grant on a still-active message: stamp its sources with the new version."""
+    invalidate_reports(conn)
+    _stamp_item_sources(conn, item_id)
+
+
+def invalidate_reports(conn: Any) -> None:
+    """Withhold shared reports whose stored summaries lack complete mail lineage."""
+    advance_rights_version(conn)
+    conn.execute(
+        "UPDATE cmap.community SET title = NULL, report_md = NULL, findings = NULL, "
+        "content_hash = NULL, incomplete = true "
+        "WHERE content_hash IS NOT NULL OR report_md IS NOT NULL OR findings IS NOT NULL"
+    )
+    conn.execute(
+        "UPDATE cmap.process_reality_snapshot SET invalidated_at = now() "
+        "WHERE invalidated_at IS NULL"
+    )
+    _queue_project(conn, {})
+
+
+def _stamp_item_sources(conn: Any, item_id: str) -> None:
     conn.execute(
         "UPDATE cmap.source s SET rights_version = (SELECT version FROM cmap.rights_version) "
         "FROM cmap.intake_thread t JOIN cmap.intake_item i "
@@ -258,6 +325,7 @@ def record_failure(
         state = "stale"
     else:
         state = "incomplete"
+    lock_intake_source_changes(conn)
     current = conn.execute(
         "SELECT state FROM cmap.mailbox_freshness WHERE tenant_id = %s AND mailbox = %s",
         (tenant_id, mailbox),
@@ -272,13 +340,17 @@ def record_failure(
         (tenant_id, mailbox, state, kind, at),
     )
     if state == "denied" and (current is None or current[0] != "denied"):
-        advance_rights_version(conn)
-        for (item_id,) in conn.execute(
+        items = conn.execute(
             "SELECT DISTINCT intake_item_id::text FROM cmap.mail_occurrence "
             "WHERE tenant_id = %s AND mailbox = %s AND removed_at IS NULL",
             (tenant_id, mailbox),
-        ).fetchall():
-            _invalidate_item_sources(conn, item_id)
+        ).fetchall()
+        if items:
+            invalidate_reports(conn)
+        for (item_id,) in items:
+            _stamp_item_sources(conn, item_id)
+            if not usable_copies(conn, item_id):
+                _withdraw(conn, item_id, "permission_loss", f"{tenant_id}:{mailbox}", {"kind": kind})
     return state
 
 

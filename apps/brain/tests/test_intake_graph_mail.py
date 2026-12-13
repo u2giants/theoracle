@@ -189,6 +189,77 @@ def test_paging_loop_detected() -> None:
         graph_mail.collect(client, [(BOX_A, "a")], SINCE, graph_mail.Stats())
 
 
+def test_inventory_finds_old_move_and_disappearance() -> None:
+    message = mail("immutable", "conv", "2026-10-01T00:00:00Z", parentFolderId="inbox")
+    root = f"/v1.0/users/{BOX_A}"
+    seen: list[httpx.Request] = []
+    client = make_client({
+        f"{root}/messages": [{"value": [message]}],
+        f"{root}/messages/immutable": [message],
+        f"{root}/mailFolders/junkemail": [{"id": "junk"}],
+        f"{root}/mailFolders/deleteditems": [{"id": "deleted"}],
+    }, seen)
+    stats = graph_mail.Stats()
+    _, present = graph_mail.reconcile_mailbox(client, BOX_A, SINCE, stats, [
+        ("legacy-id", message["internetMessageId"], False, None, 1),
+        ("missing", "<missing@example.test>", False, None, 1),
+    ])
+    assert present == {"immutable"}
+    assert stats.copies == [(BOX_A, message)]
+    assert stats.removed == [
+        (BOX_A, "legacy-id", message["internetMessageId"]),
+        (BOX_A, "missing", "<missing@example.test>"),
+    ]
+    assert "$filter" not in seen[0].url.params
+
+
+def test_inventory_rejects_incomplete_page() -> None:
+    client = make_client({f"/v1.0/users/{BOX_A}/messages": [{"value": []}, {}]})
+    with pytest.raises(GraphPagingError):
+        graph_mail.reconcile_mailbox(client, BOX_A, SINCE, graph_mail.Stats(), [])
+
+
+def test_mailbox_404_is_denial_even_when_folders_are_missing() -> None:
+    from brain.intake.collect import mail_failure_kind
+
+    with pytest.raises(httpx.HTTPStatusError) as denied:
+        graph_mail.reconcile_mailbox(make_client({}), BOX_A, SINCE, graph_mail.Stats(), [])
+    assert mail_failure_kind(denied.value) == "grant_lost"
+
+
+def test_report_response_is_withheld_if_rights_change(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from starlette.applications import Starlette
+    from starlette.responses import StreamingResponse
+
+    from brain import db
+    from brain.mail_privacy import MailPrivacyMiddleware
+
+    version = 1
+
+    def execute(query: str) -> Any:
+        assert "cmap.rights_version" in query
+        return SimpleNamespace(fetchone=lambda: (version,))
+
+    async def body():
+        yield b'{"report": "withdrawn evidence"}'
+
+    async def report(request: Any) -> StreamingResponse:
+        nonlocal version
+        version = 2
+        return StreamingResponse(body(), media_type="application/json")
+
+    conn = SimpleNamespace(execute=execute)
+    monkeypatch.setattr(db, "get_pool", lambda: SimpleNamespace(connection=lambda: nullcontext(conn)))
+    middleware = MailPrivacyMiddleware(Starlette())
+    response = asyncio.run(middleware.dispatch(None, report))
+    assert response.status_code == 503
+    assert b"withdrawn evidence" not in response.body
+
+
 def test_store_upserts_are_idempotent(db: Any) -> None:
     migrate()
     threads = [

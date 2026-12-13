@@ -2479,6 +2479,11 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
     reused only while its content hash is unchanged and every child report is
     present; otherwise it is regenerated in place under its stable id.
     """
+    from brain.intake.mail_copies import (
+        current_rights_version,
+        require_current_report_inputs,
+    )
+
     cfg = settings if settings is not None else get_settings()
     frontier = _Frontier(cfg, "reports")
     stats: dict[str, Any] = {
@@ -2496,6 +2501,12 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
     seen_questions: set[str] = set()
     kept_sets: set[frozenset[str]] = set()
     with get_pool().connection() as conn:
+        rights_version = current_rights_version(conn)
+
+        def commit_report() -> None:
+            require_current_report_inputs(conn, rights_version)
+            conn.commit()
+
         run_started = conn.execute("SELECT now()").fetchone()[0]
         nodes = _load_entities(conn)
         if not nodes:
@@ -2623,7 +2634,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             kept_sets.add(frozenset(cluster["member_ids"]))
             stats["reports_reused"] += 1
             stats["reports"] += 1
-        conn.commit()
+        commit_report()
 
         ask_items = [cluster for cluster in clusters if not cluster["reuse"]]
         total_ask = len(ask_items)
@@ -2717,7 +2728,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 seen_questions,
                 departments=departments,
             )
-            conn.commit()
+            commit_report()
             start += len(chunk)
             logger.info(
                 "communities l0 progress: %d/%d",
@@ -2772,7 +2783,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     "UPDATE cmap.community SET graph_version = %s WHERE id = %s",
                     (graph_version, function_id),
                 )
-                conn.commit()
+                commit_report()
                 level1_rows[function_id] = function_id
                 reused_summary = _summary_of(existing)
                 reused_summary["title"] = function_name
@@ -2788,7 +2799,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                         "UPDATE cmap.community SET incomplete = true WHERE id = %s",
                         (function_id,),
                     )
-                    conn.commit()
+                    commit_report()
                 continue
             l1_aliases: dict[str, str] = {}
             context, context_incomplete = _context_reports(
@@ -2806,7 +2817,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                         "UPDATE cmap.community SET incomplete = true WHERE id = %s",
                         (function_id,),
                     )
-                    conn.commit()
+                    commit_report()
                 continue
             partial_function |= not complete or context_incomplete
             _resolve_source_aliases(report, l1_aliases)
@@ -2835,7 +2846,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 seen_questions,
                 departments=departments,
             )
-            conn.commit()
+            commit_report()
             level1_rows[function_id] = row_id
             l1_summary = _summary_of(report)
             l1_summary["title"] = function_name
@@ -2885,7 +2896,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 "UPDATE cmap.community SET graph_version = %s WHERE id = %s",
                 (graph_version, company_row),
             )
-            conn.commit()
+            commit_report()
             stats["reports_reused"] += 1
         else:
             l2_aliases: dict[str, str] = {}
@@ -2925,7 +2936,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 seen_questions,
                 departments=departments,
             )
-            conn.commit()
+            commit_report()
         stats["reports"] += 1
 
         # Wire the tree: level 0 under its function report (unassigned
@@ -2956,7 +2967,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 "UPDATE cmap.community SET parent_id = %s WHERE id = ANY(%s::uuid[])",
                 (company_row, list(level1_rows.values())),
             )
-        conn.commit()
+        commit_report()
         try:
             stats["open_questions_retired"] = _refresh_open_questions(
                 conn, run_started, kept_sets, frontier, cfg, departments=departments
@@ -2974,7 +2985,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             stats["communities_pruned"] = prune_old_versions(
                 conn, graph_version, selected
             )
-            conn.commit()
+            commit_report()
     single_source = sum(1 for n in nodes if int(n.get("source_count") or 0) <= 1)
     stats["source_count_1_entities"] = single_source
     stats["source_count_1_share"] = round(single_source / len(nodes), 4)

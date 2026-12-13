@@ -63,7 +63,7 @@ PAGING_DUPLICATES = [0]
 
 
 def graph_pages(
-    client: httpx.Client, url: str, params: dict | None = None
+    client: httpx.Client, url: str, params: dict | None = None, *, require_value: bool = False
 ) -> Iterator[dict[str, Any]]:
     """Yield every ``value`` item across pages, following ``@odata.nextLink``.
 
@@ -80,6 +80,8 @@ def graph_pages(
             raise GraphPagingError("Graph paging loop: a nextLink repeated")
         seen_links.add(url)
         body = get_retry(client, url, params=params).json()
+        if require_value and not isinstance(body.get("value"), list):
+            raise GraphPagingError("Graph collection page is missing its items")
         params = None  # the nextLink already carries the query
         for item in body.get("value", []):
             item_id = item.get("id") if isinstance(item, dict) else None

@@ -152,19 +152,43 @@ def _fetch_teams(conn: Any, person: Person, since: datetime) -> PartitionResult:
 
 
 def _fetch_mail(conn: Any, person: Person, since: datetime) -> PartitionResult:
-    from brain.graph_ms import graph_token
+    from brain.graph_ms import GraphPagingError, graph_token
     from brain.intake import graph_mail
+    from brain.intake.retract import lock_intake_source_changes
 
+    tenant = os.environ.get("AZURE_TENANT_ID") or "default"
+    mailbox = str(person.email)
+
+    def inventory_baseline() -> tuple[list[tuple], Any]:
+        copies = conn.execute(
+            "SELECT o.provider_id, i.external_id, o.removed_at IS NOT NULL, "
+            "i.withdrawal_reason, o.revision FROM cmap.mail_occurrence o "
+            "JOIN cmap.intake_item i ON i.id = o.intake_item_id "
+            "WHERE o.tenant_id = %s AND o.mailbox = %s ORDER BY o.provider_id",
+            (tenant, mailbox),
+        ).fetchall()
+        state = conn.execute(
+            "SELECT updated_at FROM cmap.mailbox_freshness WHERE tenant_id = %s AND mailbox = %s",
+            (tenant, mailbox),
+        ).fetchone()
+        return copies, state
+
+    baseline = inventory_baseline()
     stats = graph_mail.Stats()
     with httpx.Client(
         headers={"Authorization": f"Bearer {graph_token()}", **graph_mail.TEXT_BODY},
         timeout=60,
     ) as client:
-        threads = graph_mail.collect(client, _people(person), since, stats)
-    graph_mail.store(conn, threads)
-    return PartitionResult(
-        threads_written=len(threads), deleted=_record_mail_copies(conn, person, stats)
-    )
+        threads, present = graph_mail.reconcile_mailbox(
+            client, mailbox, since, stats, baseline[0]
+        )
+    lock_intake_source_changes(conn)
+    if inventory_baseline() != baseline:
+        raise GraphPagingError("mail inventory superseded by a concurrent collector")
+    legacy = _record_mail_copies(conn, person, stats, present=present)
+    graph_mail.store(conn, threads, copies_recorded=True)
+    retracted = sum(retract_intake_item(conn, "email", ext) for ext in legacy)
+    return PartitionResult(threads_written=len(threads), retracted=retracted)
 
 
 def mail_failure_kind(exc: BaseException) -> str:
@@ -196,7 +220,7 @@ def mail_failure_kind(exc: BaseException) -> str:
     return "ambiguous"
 
 
-def _record_mail_failure(conn: Any, person: Person, exc: BaseException) -> None:
+def _record_mail_failure(conn: Any, person: Person, exc: BaseException) -> bool:
     from brain.intake import mail_copies
 
     try:
@@ -208,12 +232,16 @@ def _record_mail_failure(conn: Any, person: Person, exc: BaseException) -> None:
             at=datetime.now(UTC),
         )
         conn.commit()
+        return True
     except Exception:  # noqa: BLE001 - freshness bookkeeping never stops the job
         conn.rollback()
         logger.warning("intake_collect email freshness not recorded")
+        return False
 
 
-def _record_mail_copies(conn: Any, person: Person, stats: Any) -> list[str]:
+def _record_mail_copies(
+    conn: Any, person: Person, stats: Any, *, present: set[str]
+) -> list[str]:
     """B1: store each mailbox copy with its owner's rights; remove copies per mailbox.
 
     Returns the legacy ids (no recorded copy) that still need whole-item retraction.
@@ -223,6 +251,7 @@ def _record_mail_copies(conn: Any, person: Person, stats: Any) -> list[str]:
     tenant = os.environ.get("AZURE_TENANT_ID") or "default"
     now = datetime.now(UTC)
     owner = [str(person.employee_id)]
+    mail_copies.mark_verified(conn, tenant, str(person.email), now)
     for mailbox, m in stats.copies:
         it = graph_mail._item(m)
         mail_copies.record_occurrence(
@@ -251,9 +280,19 @@ def _record_mail_copies(conn: Any, person: Person, stats: Any) -> list[str]:
             reason="folder_removal",
             evidence={"folder": "junk_or_deleted"},
         )
-        if out == "unknown":
+        if out == "unknown" and not conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM cmap.intake_item i "
+            "JOIN cmap.mail_occurrence o ON o.intake_item_id = i.id "
+            "WHERE i.origin = 'email' AND i.external_id = %s)",
+            (internet_id,),
+        ).fetchone()[0]:
             legacy.append(internet_id)
-    mail_copies.mark_verified(conn, tenant, str(person.email), now)
+    conn.execute(
+        "UPDATE cmap.mail_occurrence SET last_verified_at = %s "
+        "WHERE tenant_id = %s AND mailbox = %s AND removed_at IS NULL "
+        "AND provider_id = ANY(%s)",
+        (now, tenant, str(person.email), list(present)),
+    )
     return legacy
 
 
@@ -491,7 +530,10 @@ def run_collect(
                     conn.commit()
                 except Exception as exc:  # noqa: BLE001 - one partition never stops others
                     conn.rollback()
-                    if no_account(exc):
+                    mail_failure_recorded = True
+                    if origin == "email" and person.email:
+                        mail_failure_recorded = _record_mail_failure(conn, person, exc)
+                    if no_account(exc) and mail_failure_recorded:
                         # Nothing to collect for this person; advance so their
                         # backfill completes and the origin stays healthy.
                         logger.info("intake_collect %s partition: no account", origin)
@@ -504,8 +546,6 @@ def run_collect(
                         "intake_collect %s partition failed: %s", origin, error
                     )
                     _record_failure(conn, origin, status, error)
-                    if origin == "email" and person.email:
-                        _record_mail_failure(conn, person, exc)
                     failed += 1
                     full_pass = False
                     if status in ("auth_expired", "rate_limited"):
@@ -513,7 +553,7 @@ def run_collect(
                     continue
                 report["threads_written"] += res.threads_written
                 try:
-                    retracted = 0
+                    retracted = res.retracted
                     for ext in res.deleted:
                         if retract_intake_item(conn, origin, ext):
                             retracted += 1
