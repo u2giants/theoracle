@@ -1,0 +1,216 @@
+"""Auditor source-coverage count (#768): what Microsoft Graph itself holds.
+
+Read-only. For every rostered person it counts mail messages, chat messages and
+channel messages created since a given day. Reads no Oracle answers, copies or
+derived tables (only the roster of people) and writes nothing. Logs counts,
+status codes and SHA-256 digests; never ids, addresses, names or text.
+
+Job payload: ``{"since": "YYYY-MM-DD"}``. The run stops after a fixed time
+budget and reports what it did not finish, so a short count cannot pass as full.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import time
+from collections.abc import Callable, Iterable, Iterator
+from datetime import UTC, datetime
+from threading import get_ident
+from typing import Any
+
+import httpx
+
+from brain.graph_ms import GRAPH, get_retry, graph_pages, graph_token
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_SINCE = "2026-09-10"
+BUDGET_SECONDS = 25 * 60
+_EXCLUDED_FOLDERS = ("junkemail", "deleteditems")
+ROSTER_SQL = (
+    "SELECT lower(email) FROM cmap.intake_roster WHERE active AND email IS NOT NULL"
+    " ORDER BY 1"
+)
+
+
+class _OutOfTime(RuntimeError):
+    pass
+
+
+def _digest(values: Iterable[str]) -> str:
+    return hashlib.sha256("\n".join(sorted(values)).encode()).hexdigest()
+
+
+def _error_key(exc: Exception) -> str:
+    # Never the message: HTTP errors carry the URL, which names a mailbox.
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"http_{exc.response.status_code}"
+    return type(exc).__name__
+
+
+def count_sources(
+    client: httpx.Client,
+    people: list[str],
+    since: datetime,
+    out_of_time: Callable[[], bool],
+) -> dict[str, Any]:
+    stamp = since.strftime("%Y-%m-%dT%H:%M:%SZ")
+    errors: dict[str, int] = {}
+    mail: set[str] = set()
+    chats: set[str] = set()
+    chat_messages: set[str] = set()
+    teams: set[str] = set()
+    channels: set[str] = set()
+    channel_messages: set[str] = set()
+    per_person: list[dict[str, Any]] = []
+    unfinished = dict.fromkeys(
+        ("mailboxes", "chat_lists", "team_lists", "chats", "channels"), 0
+    )
+
+    def fail(area: str, exc: Exception) -> None:
+        key = f"{area}:{_error_key(exc)}"
+        errors[key] = errors.get(key, 0) + 1
+
+    def pages(url: str, params: dict[str, Any] | None = None) -> Iterator[dict]:
+        if out_of_time():
+            raise _OutOfTime
+        for item in graph_pages(client, url, params):
+            yield item
+            if out_of_time():
+                raise _OutOfTime
+
+    def mailbox(person: str) -> dict[str, int]:
+        base = f"{GRAPH}/users/{person}"
+        excluded = {
+            get_retry(
+                client, f"{base}/mailFolders/{folder}", params={"$select": "id"}
+            ).json()["id"]
+            for folder in _EXCLUDED_FOLDERS
+        }
+        count = attached = 0
+        params = {
+            "$select": "id,internetMessageId,isDraft,parentFolderId,hasAttachments",
+            "$filter": f"receivedDateTime ge {stamp}",
+            "$top": 500,
+        }
+        for m in pages(f"{base}/messages", params):
+            if m.get("isDraft") or m.get("parentFolderId") in excluded:
+                continue
+            count += 1
+            attached += bool(m.get("hasAttachments"))
+            mail.add(m.get("internetMessageId") or m["id"])
+        return {"messages": count, "with_attachments": attached}
+
+    for person in people:
+        row: dict[str, Any] = {}
+        try:
+            row = mailbox(person)
+        except _OutOfTime:
+            unfinished["mailboxes"] += 1
+        except Exception as exc:  # noqa: BLE001 - counted, never fatal
+            fail("mail", exc)
+            row = {"error": _error_key(exc)}
+        per_person.append(row)
+
+    for person in people:
+        try:
+            for chat in pages(f"{GRAPH}/users/{person}/chats", {"$top": 50}):
+                chats.add(chat["id"])
+        except _OutOfTime:
+            unfinished["chat_lists"] += 1
+        except Exception as exc:  # noqa: BLE001
+            fail("chat_list", exc)
+        try:
+            for team in pages(f"{GRAPH}/users/{person}/joinedTeams"):
+                teams.add(team["id"])
+        except _OutOfTime:
+            unfinished["team_lists"] += 1
+        except Exception as exc:  # noqa: BLE001
+            fail("team_list", exc)
+
+    # Channels first: they are few and Oracle has never collected them.
+    for team in sorted(teams):
+        try:
+            for channel in pages(f"{GRAPH}/teams/{team}/channels"):
+                channels.add(f"{team}/{channel['id']}")
+        except _OutOfTime:
+            unfinished["channels"] += 1
+        except Exception as exc:  # noqa: BLE001
+            fail("channel_list", exc)
+    for key in sorted(channels):
+        team, channel = key.split("/", 1)
+        url = f"{GRAPH}/teams/{team}/channels/{channel}/messages"
+        try:
+            for root in pages(url, {"$top": 50, "$expand": "replies"}):
+                for m in (root, *(root.get("replies") or [])):
+                    if (
+                        m.get("messageType") == "message"
+                        and not m.get("deletedDateTime")
+                        and m["createdDateTime"] >= stamp
+                    ):
+                        channel_messages.add(f"{key}/{m['id']}")
+        except _OutOfTime:
+            unfinished["channels"] += 1
+        except Exception as exc:  # noqa: BLE001
+            fail("channel_messages", exc)
+
+    for chat in sorted(chats):
+        try:
+            for m in pages(f"{GRAPH}/chats/{chat}/messages", {"$top": 50}):
+                if m["createdDateTime"] < stamp:
+                    break
+                if m.get("messageType") == "message" and not m.get("deletedDateTime"):
+                    chat_messages.add(f"{chat}/{m['id']}")
+        except _OutOfTime:
+            unfinished["chats"] += 1
+        except Exception as exc:  # noqa: BLE001
+            fail("chat_messages", exc)
+
+    return {
+        "since": stamp,
+        "people": len(people),
+        "per_person_mail": per_person,
+        "mail_unique": len(mail),
+        "mail_sha256": _digest(mail),
+        "chats": len(chats),
+        "chat_messages": len(chat_messages),
+        "chat_messages_sha256": _digest(chat_messages),
+        "teams": len(teams),
+        "channels": len(channels),
+        "channel_messages": len(channel_messages),
+        "channel_messages_sha256": _digest(channel_messages),
+        "errors": errors,
+        "unfinished": unfinished,
+        "complete": not errors and not any(unfinished.values()),
+    }
+
+
+def handle_audit_source_coverage(job: dict[str, Any]) -> None:
+    from brain.db import get_pool
+
+    since = datetime.fromisoformat(
+        (job.get("payload") or {}).get("since") or DEFAULT_SINCE
+    ).replace(tzinfo=UTC)
+    with get_pool().connection() as conn:
+        people = [r[0] for r in conn.execute(ROSTER_SQL).fetchall()]
+    deadline = time.monotonic() + BUDGET_SECONDS
+    # HTTPX logs request URLs. Suppress only this job's thread.
+    httpx_logger = logging.getLogger("httpx")
+    thread_id = get_ident()
+
+    def hide_request(record: logging.LogRecord) -> bool:
+        return record.thread != thread_id
+
+    httpx_logger.addFilter(hide_request)
+    try:
+        with httpx.Client(
+            headers={"Authorization": f"Bearer {graph_token()}"}, timeout=60
+        ) as client:
+            result = count_sources(
+                client, people, since, lambda: time.monotonic() > deadline
+            )
+    finally:
+        httpx_logger.removeFilter(hide_request)
+    logger.info("audit_source_coverage %s", json.dumps(result, sort_keys=True))
