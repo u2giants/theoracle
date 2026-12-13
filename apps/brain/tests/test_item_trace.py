@@ -337,3 +337,41 @@ def test_stage_proof_removing_evidence_makes_stage_unknown() -> None:
                                "to_type": "order_line", "to_key": "SO1:1",
                                "qualifier": "received_by"})
     assert {r["stage"]: r for r in stage_proof(data)}["handover"]["status"] == "evidenced"
+
+
+def test_stage_proof_reads_clickup_status_steps_on_the_item_task() -> None:
+    """#768 B4: ClickUp idea, buyer-approval and costing steps evidence their stages."""
+    from brain.item_trace import stage_proof
+
+    data = _proof_data()
+    data["events"] += [
+        {"event_id": 11, "object": "task:t1", "activity": "Design: idea adopted"},
+        {"event_id": 12, "object": "task:t1", "activity": "Customer: buyer approv"},
+        {"event_id": 13, "object": "task:t1", "activity": "Sampling: costing sheet approval"},
+        # A pitch is not a selection, and the step must sit on the item's task.
+        {"event_id": 14, "object": "task:t1", "activity": "Customer: with buyer for approval"},
+        {"event_id": 15, "object": "other:x", "activity": "Customer: buyer approv"},
+    ]
+    rows = {r["stage"]: r for r in stage_proof(data)}
+    assert rows["idea"]["evidence_ids"] == ["11"]
+    assert rows["customer_selection"]["evidence_ids"] == ["12"]
+    assert rows["costing"]["evidence_ids"] == ["13"]
+    for key in ("packaging", "qc", "handover"):
+        assert rows[key]["status"] == "unknown", key
+
+
+def test_packaging_stage_is_the_licensor_packaging_approval_only() -> None:
+    """#768 B4: packaging = licensor approval of the packaging design (owner ruling)."""
+    from brain.item_trace import stage_proof
+
+    data = _proof_data()
+    data["events"] = [
+        {"event_id": 21, "object": "licensor_submission:p1",
+         "activity": "Licensing: Packaging Concept Submitted", "attributes": {}},
+        {"event_id": 22, "object": "licensor_submission:p1",
+         "activity": "Licensing: Packaging Concept Approved", "attributes": {}},
+    ]
+    rows = {r["stage"]: r for r in stage_proof(data)}
+    assert rows["packaging"]["evidence_ids"] == ["22"]
+    # A packaging submission or approval is not the product concept approval.
+    assert rows["licensor_concept"]["status"] == "unknown"
