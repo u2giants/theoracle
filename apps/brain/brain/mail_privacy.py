@@ -132,6 +132,21 @@ class MailPrivacyMiddleware(BaseHTTPMiddleware):
     """Apply ``redact_mail`` to every JSON response. Fail closed on error."""
 
     async def dispatch(self, request: Request, call_next: Any) -> Response:
+        from brain.db import get_pool
+        from brain.intake.mail_copies import current_rights_version, result_publishable
+
+        def unavailable() -> Response:
+            return Response(
+                json.dumps({"detail": "evidence temporarily unavailable"}),
+                status_code=503,
+                media_type="application/json",
+            )
+
+        try:
+            with get_pool().connection() as conn:
+                built_at = current_rights_version(conn)
+        except Exception:  # noqa: BLE001 - never publish evidence with unknown rights
+            return unavailable()
         response = await call_next(request)
         if "application/json" not in response.headers.get("content-type", ""):
             return response
@@ -141,17 +156,13 @@ class MailPrivacyMiddleware(BaseHTTPMiddleware):
         }
         try:
             payload = json.loads(body)
-            from brain.db import get_pool
-
             with get_pool().connection() as conn:
                 payload = redact_mail(conn, payload)
+                if not result_publishable(conn, built_at):
+                    return unavailable()
             body = json.dumps(payload).encode("utf-8")
         except ValueError:
             pass  # not JSON after all: no source references to redact
         except Exception:  # noqa: BLE001 - never leak raw mail when the check fails
-            return Response(
-                json.dumps({"detail": "evidence temporarily unavailable"}),
-                status_code=503,
-                media_type="application/json",
-            )
+            return unavailable()
         return Response(body, status_code=response.status_code, headers=headers)

@@ -23,14 +23,16 @@ import argparse
 import hashlib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from itertools import chain
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import psycopg
 from psycopg.types.json import Json
 
 from brain.config import get_settings
-from brain.graph_ms import GRAPH, graph_pages, graph_token
+from brain.graph_ms import GRAPH, GraphPagingError, get_retry, graph_pages, graph_token
 from brain.intake.screen import safe_title, screen
 from brain.intake.sizing import resolve_people
 from brain.read.chunk import count_tokens
@@ -41,7 +43,7 @@ SELECT = (
     "ccRecipients,receivedDateTime,sentDateTime,isDraft,parentFolderId,"
     "internetMessageHeaders,uniqueBody"
 )
-TEXT_BODY = {"Prefer": 'outlook.body-content-type="text"'}
+TEXT_BODY = {"Prefer": 'outlook.body-content-type="text", IdType="ImmutableId"'}
 _EXCLUDED_FOLDERS = ("junkemail", "deleteditems")
 
 
@@ -110,7 +112,9 @@ def _item(m: dict[str, Any]) -> Item:
     )
 
 
-def _excluded_folder_ids(client: httpx.Client, mailbox: str) -> set[str]:
+def _excluded_folder_ids(
+    client: httpx.Client, mailbox: str, *, strict: bool = False
+) -> set[str]:
     """Return folder ids for Junk Email and Deleted Items (best-effort)."""
     ids: set[str] = set()
     for well_known in _EXCLUDED_FOLDERS:
@@ -119,17 +123,24 @@ def _excluded_folder_ids(client: httpx.Client, mailbox: str) -> set[str]:
                 f"{GRAPH}/users/{mailbox}/mailFolders/{well_known}",
                 params={"$select": "id"},
             )
+            if strict:
+                # A folder 404 is not a mailbox 404.
+                if resp.status_code == 404 or (resp.is_success and not resp.json().get("id")):
+                    raise GraphPagingError("missing excluded mail folder")
+                resp.raise_for_status()
             if resp.status_code == 200:
                 fid = resp.json().get("id")
                 if fid:
                     ids.add(str(fid))
         except Exception:  # noqa: BLE001 - never block collection on folder lookup
-            continue
+            if strict:
+                raise
     return ids
 
 
 def mailbox_messages(
-    client: httpx.Client, mailbox: str, since: datetime, stats: Stats
+    client: httpx.Client, mailbox: str, since: datetime, stats: Stats,
+    *, excluded_folders: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Non-draft, non-junk messages of one mailbox received inside the window."""
     kept: list[dict[str, Any]] = []
@@ -148,7 +159,8 @@ def mailbox_messages(
             continue
         kept.append(m)
     if any(m.get("parentFolderId") for m in kept):
-        excluded_folders = _excluded_folder_ids(client, mailbox)
+        if excluded_folders is None:
+            excluded_folders = _excluded_folder_ids(client, mailbox)
         if excluded_folders:
             filtered: list[dict[str, Any]] = []
             for m in kept:
@@ -169,14 +181,15 @@ def mailbox_messages(
 
 
 def collect(
-    client: httpx.Client, people: list[tuple[str, str]], since: datetime, stats: Stats
+    client: httpx.Client, people: list[tuple[str, str]], since: datetime, stats: Stats,
+    *, excluded_folders: set[str] | None = None,
 ) -> list[Thread]:
     """Threads by conversationId across the named mailboxes, oldest first inside each."""
     by_key: dict[str, Thread] = {}
     seen: set[str] = set()
     for mailbox, _ in people:
         stats.people += 1
-        for m in mailbox_messages(client, mailbox, since, stats):
+        for m in mailbox_messages(client, mailbox, since, stats, excluded_folders=excluded_folders):
             stats.copies.append((mailbox, m))
             it = _item(m)
             if it.external_id in seen:
@@ -194,6 +207,72 @@ def collect(
     stats.messages_kept = sum(len(t.items) for t in threads)
     stats.tokens = sum(t.tokens for t in threads)
     return threads
+
+
+def reconcile_mailbox(
+    client: httpx.Client,
+    mailbox: str,
+    since: datetime,
+    stats: Stats,
+    tracked: list[tuple],
+) -> tuple[list[Thread], set[str]]:
+    """Read recent bodies and reconcile tracked copies against all current IDs."""
+    tracked_ids = {
+        pid: removed or reason == "permission_loss"
+        for pid, _, removed, reason, _ in tracked
+    }
+    tracked_external = {ext for _, ext, *_ in tracked}
+    url = f"{GRAPH}/users/{mailbox}/messages"
+    inventory = graph_pages(
+        client, url, {"$select": "id,internetMessageId,parentFolderId,isDraft", "$top": 250},
+        require_value=True,
+    )
+    # Check mailbox access before opening individual folders. Only the mailbox
+    # request can identify a mailbox 404.
+    first = next(inventory, None)
+    excluded = _excluded_folder_ids(client, mailbox, strict=True)
+    threads = collect(client, [(mailbox, "")], since, stats, excluded_folders=excluded)
+    recent = {str(m["id"]) for _, m in stats.copies}
+    present: set[str] = set()
+    for m in chain(() if first is None else (first,), inventory):
+        pid = str(m["id"])
+        ext = m.get("internetMessageId") or pid
+        folder = m.get("parentFolderId")
+        if not folder:
+            raise GraphPagingError("missing mail folder on inventory item")
+        if folder in excluded or m.get("isDraft"):
+            continue
+        present.add(pid)
+        if pid in recent or ext not in tracked_external or tracked_ids.get(pid) is False:
+            continue
+        try:
+            message = get_retry(
+                client, f"{url}/{quote(pid, safe='')}", params={"$select": SELECT}
+            ).json()
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                raise GraphPagingError("mail item changed during inventory") from exc
+            raise
+        if (
+            str(message.get("id")) != pid
+            or message.get("parentFolderId") != folder
+            or (message.get("internetMessageId") or pid) != ext
+            or message.get("isDraft")
+        ):
+            raise GraphPagingError("mail item changed during inventory")
+        stats.copies.append((mailbox, message))
+    stats.copies = [(box, m) for box, m in stats.copies if str(m["id"]) in present]
+    for thread in threads:
+        kept = [item for item in thread.items if str(item.raw["id"]) in present]
+        if kept and len(kept) != len(thread.items):
+            thread.title = kept[0].raw.get("subject")
+        thread.items = kept
+    stats.removed.extend(
+        (mailbox, pid, ext)
+        for pid, ext, removed, _, _ in tracked
+        if not removed and pid not in present
+    )
+    return [thread for thread in threads if thread.items], present
 
 
 _ITEM_SQL = """
@@ -215,6 +294,7 @@ ON CONFLICT (origin, external_id) DO UPDATE SET
 WHERE cmap.intake_item.drop_reason IS DISTINCT FROM 'secret'
 -- #768 1.2: a retracted item is never restored by re-collection.
   AND NOT cmap.intake_item.suppress_recollect
+  AND cmap.intake_item.identity_basis IS NULL
 """
 
 _THREAD_SQL = """
@@ -232,11 +312,13 @@ ON CONFLICT (origin, thread_key) DO UPDATE SET
 """
 
 
-def store(conn: psycopg.Connection, threads: list[Thread]) -> None:
+def store(
+    conn: psycopg.Connection, threads: list[Thread], *, copies_recorded: bool = False
+) -> None:
     """Upsert threads and their items in one transaction; re-running is harmless."""
     with conn.cursor() as cur:
         for th in threads:
-            for it in th.items:
+            for it in (() if copies_recorded else th.items):
                 # B2: screen credentials before anything is written.
                 body, raw, chash, drop = screen(it.body_text, it.raw, it.content_hash)
                 cur.execute(
@@ -263,7 +345,8 @@ def store(conn: psycopg.Connection, threads: list[Thread]) -> None:
                     "token_count": th.tokens,
                 },
             )
-    conn.commit()
+    if not copies_recorded:
+        conn.commit()
 
 
 def _report(stats: Stats, dry_run: bool) -> None:

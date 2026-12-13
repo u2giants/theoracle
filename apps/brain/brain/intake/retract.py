@@ -341,19 +341,18 @@ def retract_intake_item(conn: Any, origin: str, external_id: str) -> bool:
         (live, origin, thread_key),
     )
     if live:
-        # Clean re-assembly of the surviving siblings as a new source version.
-        conn.execute(
-            "INSERT INTO cmap.job (kind, payload) SELECT 'intake_ingest', %s "
-            "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'intake_ingest' "
-            "AND state = 'queued' AND payload->>'thread_prefix' = %s "
-            "AND payload->>'origin' = %s)",
-            (
-                Json({"origin": origin, "thread_prefix": thread_key}),
-                thread_key,
-                origin,
-            ),
-        )
+        queue_thread_reassembly(conn, origin, thread_key)
     return True
+
+
+def queue_thread_reassembly(conn: Any, origin: str, thread_key: str) -> None:
+    conn.execute(
+        "INSERT INTO cmap.job (kind, payload) SELECT 'intake_ingest', %s "
+        "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'intake_ingest' "
+        "AND state = 'queued' AND payload->>'thread_prefix' = %s "
+        "AND payload->>'origin' = %s)",
+        (Json({"origin": origin, "thread_prefix": thread_key}), thread_key, origin),
+    )
 
 
 def quarantine_or_revoke_source(conn: Any, source_id: str, reason: str) -> list[str]:

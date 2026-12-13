@@ -76,6 +76,32 @@ def test_surviving_copy_keeps_message_and_narrows_rights(db: Any) -> None:
     assert mail_copies.current_rights_version(db) > before
 
 
+def test_repeated_or_unrecognized_removal_preserves_other_copy(db: Any, monkeypatch: Any) -> None:
+    from brain.intake.collect import Person, _record_mail_copies
+    from brain.intake.graph_mail import Stats
+
+    monkeypatch.setenv("AZURE_TENANT_ID", TENANT)
+    person = Person(EMP_A, BOX_A, "Synthetic", ["email"], 90, None)
+    item = _copy(db, BOX_A, "pa", EMP_A)
+    _copy(db, BOX_B, "pb", EMP_B)
+    stats = Stats(removed=[
+        (BOX_A, "pa", "<m1@example.test>"),
+        (BOX_A, "pa", "<m1@example.test>"),
+        (BOX_A, "changed-id", "<m1@example.test>"),
+    ])
+    assert _record_mail_copies(db, person, stats, present=set()) == []
+    assert mail_copies.usable_copies(db, item) == [BOX_B]
+
+
+def test_conflicting_copy_cannot_overwrite_the_original(db: Any) -> None:
+    item = _copy(db, BOX_A, "pa", EMP_A, body="original")
+    assert _copy(db, BOX_B, "pb", EMP_B, body="conflicting") == item
+    assert db.execute(
+        "SELECT body_text, restricted_review FROM cmap.intake_item WHERE id = %s", (item,)
+    ).fetchone() == ("original", True)
+    assert mail_copies.usable_copies(db, item) == []
+
+
 def test_last_copy_loss_retracts_with_reason(db: Any) -> None:
     item = _copy(db, BOX_A, "pa", EMP_A)
     outcome = mail_copies.remove_occurrence(
@@ -148,15 +174,48 @@ def test_incomplete_page_is_not_deletion(db: Any) -> None:
     assert mail_copies.freshness(db, TENANT, BOX_A)["state"] == "incomplete"
 
 
-def test_private_exception_absent_from_shared_results(db: Any) -> None:
-    """Stale-read: a result built before narrowing is rejected at publication."""
+def test_private_exception_absent_from_shared_results(db: Any, monkeypatch: Any) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from brain.api import map as map_api
+
+    monkeypatch.setattr(map_api, "get_pool", lambda: SimpleNamespace(connection=lambda: nullcontext(db)))
     _copy(db, BOX_A, "pa", EMP_A, body="private exception")
-    built_at = mail_copies.current_rights_version(db)
+    _copy(db, BOX_B, "pb", EMP_B, body="private exception")
+    db.execute(
+        "INSERT INTO cmap.community (level, title, report_md, entity_ids, graph_version) "
+        "VALUES (2, 'Company', '# Company' || chr(10) || chr(10) || 'private exception', '{}', 1)"
+    )
+    user = SimpleNamespace(employee_id=EMP_A)
+    assert "private exception" in str(map_api.get_company(user))
     mail_copies.remove_occurrence(
         db, TENANT, BOX_A, "pa", reason="permission_loss", evidence={"probe": 403}
     )
     db.commit()
-    assert not mail_copies.result_publishable(db, built_at)
+    assert "private exception" not in str(map_api.get_company(user))
+
+
+def test_returning_copy_reassembles_a_retracted_thread(db: Any, storage: Any) -> None:
+    from brain.intake import ingest
+
+    item = _copy(db, BOX_A, "pa", EMP_A)
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+        "VALUES ('email', 'conv-1', 'kept', 1)"
+    )
+    assert ingest.ingest_thread(db, "email", "conv-1", "t", T0)[0] == "created"
+
+    for _ in range(2):
+        mail_copies.remove_occurrence(
+            db, TENANT, BOX_A, "pa", reason="folder_removal", evidence={"verified": True}
+        )
+        db.commit()
+        assert not _active(db, item)
+        assert _copy(db, BOX_A, "pa", EMP_A) == item
+        assert _active(db, item)
+        assert ingest.ingest_thread(db, "email", "conv-1", "t", T0)[0] == "versioned"
+        db.commit()
 
 
 def test_users_never_see_raw_mail_only_brain_references(db: Any, storage: Any) -> None:
@@ -207,13 +266,12 @@ def test_brain_api_redacts_mail_on_every_json_route(db: Any, client: Any) -> Non
     assert any(m.cls is MailPrivacyMiddleware for m in app.user_middleware)
 
 
-def test_email_thread_with_all_copies_lost_is_quarantined(
+def test_email_thread_with_no_usable_copy_is_withheld(
     db: Any, storage: Any
 ) -> None:
     from brain.intake import ingest
 
     _copy(db, BOX_A, "pa", EMP_A)
-    _copy(db, BOX_A, "pa2", EMP_A, body="second message")
     mail_copies.record_failure(db, TENANT, BOX_A, kind="grant_lost", at=T0)
     db.execute(
         "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
@@ -222,11 +280,10 @@ def test_email_thread_with_all_copies_lost_is_quarantined(
     db.commit()
     ingest.ingest_thread(db, "email", "conv-1", "t", T0)
     db.commit()
-    scope = db.execute(
-        "SELECT s.visibility_scope FROM cmap.intake_thread t JOIN cmap.source s "
-        "ON s.id = t.source_id WHERE t.thread_key = 'conv-1'"
+    source = db.execute(
+        "SELECT source_id FROM cmap.intake_thread WHERE thread_key = 'conv-1'"
     ).fetchone()[0]
-    assert scope == "quarantined"
+    assert source is None
 
 
 def test_copy_path_screens_credentials_before_write(db: Any) -> None:

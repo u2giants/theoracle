@@ -168,7 +168,7 @@ def _items(conn: Any, origin: str, key: str) -> list[dict[str, Any]]:
         "FROM cmap.intake_item WHERE origin = %s AND thread_key = %s "
         "AND (drop_reason IS NULL OR drop_reason = 'secret') "
         # #768 1.2: a retracted message never re-enters a re-assembled thread.
-        "AND retracted_at IS NULL "
+        "AND retracted_at IS NULL AND NOT restricted_review "
         "ORDER BY sent_at NULLS LAST, id",
         (origin, key),
     ).fetchall()
@@ -265,9 +265,10 @@ def ingest_thread(
         # retracted by such an operation may give way to a clean reassembly.
         item_retraction = conn.execute(
             "SELECT EXISTS (SELECT 1 FROM cmap.intake_item "
-            "WHERE origin = %s AND thread_key = %s AND suppress_recollect "
-            "AND retracted_at = %s)",
-            (origin, key, existing[4]),
+            "WHERE origin = %s AND thread_key = %s AND ("
+            "(suppress_recollect AND retracted_at = %s) OR "
+            "withdrawal_evidence->'restored_retractions' @> jsonb_build_array(%s::timestamptz)))",
+            (origin, key, existing[4], existing[4]),
         ).fetchone()[0]
         if not item_retraction or existing[0] not in thread_source_ids(
             conn, origin, key
