@@ -64,7 +64,7 @@ Release steps (updated 2026-12-01 with the durable worker drain switch in `cmap.
 > and rejects non-admins (`403`); token-only service calls cannot go through `/api/brain/*`.
 
 1. **Drain (`PUT /worker/drain`):** send `PUT https://oracle-brain.designflow.app/worker/drain` with
-   `x-brain-token` and `{"draining": true, "reason": "<release reason>"}` (or call `/api/brain/worker/drain`
+   `x-brain-token` and `{"draining": true, "reason": "<release reason>", "owner": "<release id>"}`; reuse the same `owner` on every later drain call. A drain held by another owner returns `409` (use `"force": true` only to clear a drain whose owner is confirmed dead) (or call `/api/brain/worker/drain`
    as a signed-in admin). Confirm `200` with `"draining": true`. This pauses the main-lane scheduler and
    stops `run_worker` from claiming `queued` jobs on every lane while letting any already-running job finish.
    External enqueuers and failed-job retries can still write `queued` rows while drained; they wait safely

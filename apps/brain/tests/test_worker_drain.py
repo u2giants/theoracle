@@ -6,6 +6,8 @@ import threading
 import time
 from typing import Any
 
+import pytest
+
 from brain import worker
 from brain.db import INTERVIEW_LANE, MAIN_LANE
 from tests.conftest import ADMIN_AUTH_USER_ID, TEST_TOKEN
@@ -471,3 +473,23 @@ def test_ensure_chain_claimed_before_older_backlog(db: Any) -> None:
 
     first = worker.claim_next_job(MAIN_LANE)
     assert first is not None and str(first["id"]) == chain_id
+
+
+def test_drain_owner_refuses_a_different_release(db: Any) -> None:
+    try:
+        worker.set_draining(True, reason="release A", updated_by="service", owner="A")
+        with pytest.raises(worker.DrainOwnerConflict):
+            worker.set_draining(False, updated_by="service", owner="B")
+        with pytest.raises(worker.DrainOwnerConflict):
+            worker.set_draining(False, updated_by="service")
+        assert worker.get_drain_state()["draining"] is True
+        assert worker.get_drain_state()["owner"] == "A"
+        # Same owner can re-assert and release; force overrides a stuck drain.
+        worker.set_draining(True, reason="release A again", owner="A")
+        worker.set_draining(False, owner="A")
+        assert worker.get_drain_state()["owner"] is None
+        worker.set_draining(True, owner="A")
+        worker.set_draining(False, owner="B", force=True)
+        assert worker.get_drain_state()["draining"] is False
+    finally:
+        worker.set_draining(False, force=True)

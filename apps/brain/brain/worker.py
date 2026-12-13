@@ -123,15 +123,15 @@ def get_drain_state() -> dict[str, Any]:
     """Return the durable drain switch state and active ``cmap.job`` counts."""
     with get_pool().connection() as conn:
         row = conn.execute(
-            "SELECT draining, reason, updated_by, updated_at "
+            "SELECT draining, reason, updated_by, updated_at, owner "
             "FROM cmap.worker_setting WHERE id"
         ).fetchone()
         counts = conn.execute(
             "SELECT lane, state, count(*) FROM cmap.job "
             "WHERE state IN ('queued', 'running') GROUP BY lane, state"
         ).fetchall()
-    draining, reason, updated_by, updated_at = (
-        row if row is not None else (False, None, None, None)
+    draining, reason, updated_by, updated_at, owner = (
+        row if row is not None else (False, None, None, None, None)
     )
     lanes: dict[str, dict[str, int]] = {}
     total_queued = 0
@@ -150,6 +150,7 @@ def get_drain_state() -> dict[str, Any]:
         "draining": bool(draining),
         "reason": reason,
         "updated_by": updated_by,
+        "owner": owner,
         "updated_at": updated_at.isoformat() if updated_at is not None else None,
         "queued": total_queued,
         "running": total_running,
@@ -158,26 +159,57 @@ def get_drain_state() -> dict[str, Any]:
     }
 
 
+class DrainOwnerConflict(Exception):
+    """A drain held by one release owner was changed by another."""
+
+    def __init__(self, owner: str) -> None:
+        super().__init__(f"drain is held by {owner!r}")
+        self.owner = owner
+
+
 def set_draining(
     draining: bool,
     *,
     reason: str | None = None,
     updated_by: str | None = None,
+    owner: str | None = None,
+    force: bool = False,
 ) -> dict[str, Any]:
-    """Enable or disable the durable worker drain switch and return its state."""
+    """Enable or disable the durable worker drain switch and return its state.
+
+    An active drain with an owner may only be changed by that same owner
+    unless ``force`` is set (#768: two releases fought over one drain).
+    """
     clean_reason = reason.strip() if isinstance(reason, str) else None
     if clean_reason == "":
         clean_reason = None
+    clean_owner = owner.strip() if isinstance(owner, str) else None
+    if clean_owner == "":
+        clean_owner = None
     with get_pool().connection() as conn:
+        row = conn.execute(
+            "SELECT draining, owner FROM cmap.worker_setting WHERE id FOR UPDATE"
+        ).fetchone()
+        if (
+            row is not None
+            and row[0]
+            and row[1] is not None
+            and row[1] != clean_owner
+            and not force
+        ):
+            conn.rollback()
+            raise DrainOwnerConflict(row[1])
         conn.execute(
-            "INSERT INTO cmap.worker_setting (id, draining, reason, updated_by, updated_at) "
-            "VALUES (true, %s, %s, %s, now()) "
+            "INSERT INTO cmap.worker_setting "
+            "(id, draining, reason, updated_by, owner, updated_at) "
+            "VALUES (true, %s, %s, %s, %s, now()) "
             "ON CONFLICT (id) DO UPDATE SET "
             "draining = EXCLUDED.draining, "
             "reason = EXCLUDED.reason, "
             "updated_by = EXCLUDED.updated_by, "
+            "owner = EXCLUDED.owner, "
             "updated_at = now()",
-            (draining, clean_reason, updated_by),
+            (draining, clean_reason, updated_by, clean_owner if draining else None),
         )
         conn.commit()
     return get_drain_state()
