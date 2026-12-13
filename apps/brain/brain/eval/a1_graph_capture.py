@@ -173,6 +173,9 @@ def capture(
     complete = searched - incomplete
     # One scan for all conversations: a query per conversation rescanned the
     # whole email table each time and took most of an hour in production.
+    # Every Oracle lookup below scans all email rows by raw JSON ids (no index);
+    # give this eval job's transaction room instead of the default timeout.
+    conn.execute("SET LOCAL statement_timeout = '10min'")
     rows = conn.execute(ORACLE_SQL, (sorted(conversations),)).fetchall()
     for cid, mid, retracted in rows:
         if mid:
@@ -187,9 +190,6 @@ def capture(
         return value.strip().strip("<>").strip().lower()
 
     norms = sorted({_norm(s) for s in source_ids})
-    # Both id lookups scan every email row (no index on the raw id); give this
-    # eval job's transaction room instead of the default timeout.
-    conn.execute("SET LOCAL statement_timeout = '10min'")
     held = {
         r[0]: r[1]
         for r in (conn.execute(GLOBAL_SQL, (norms,)).fetchall() if norms else [])
