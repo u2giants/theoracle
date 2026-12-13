@@ -89,6 +89,7 @@ class Settings(BaseSettings):
     brain_anthropic_batch_enabled: bool = True
     brain_vision_model: str | None = None
     brain_workflow_vision_model: str | None = None
+    brain_clickup_image_reading_enabled: bool = False
     brain_embed_model: str | None = None
     brain_embed_dims: int = 1024
     # OpenRouter Decisions API model (e.g. liquid/d1.3-ultra) for high-volume

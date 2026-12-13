@@ -51,7 +51,10 @@ from pypdfium2 import PdfTextPage
 
 from brain.api import sources
 from brain.read import detect, office, vision
-from brain.read.attachment_relevance import is_routine_design_attachment
+from brain.read.attachment_relevance import (
+    CLICKUP_IMAGE_DISABLED_REASON,
+    is_routine_design_attachment,
+)
 from brain.read.chunk import WINDOW_TOKENS, pack_units
 from brain.read.image import read_image
 from brain.read.office import PICTURE_GAP, read_docx, read_pptx, read_xlsx
@@ -982,6 +985,144 @@ def test_clickup_design_filter_skips_before_storage_download(db, storage, monkey
         "SELECT read_state, read_error FROM cmap.source WHERE id = %s", (source_id,)
     ).fetchone() == ("skipped", "dropped:clickup_design_asset")
     assert db.execute("SELECT count(*) FROM cmap.chunk").fetchone()[0] == 0
+
+
+def test_clickup_image_reading_is_disabled_by_default(db, storage, monkeypatch) -> None:
+    from brain.config import Settings
+    from brain.read import pipeline
+
+    monkeypatch.setattr(pipeline, "get_settings", lambda: Settings())
+    calls = fake_vision(monkeypatch, "vision_flowchart.json")
+    source_id = db.execute(
+        "INSERT INTO cmap.source "
+        "(kind, title, original_filename, storage_path, sha256, bytes, origin, provider_item_type) "
+        "VALUES ('image', 'ClickUp image', 'flow.png', 'test/clickup-flow.png', "
+        "'clickup-image-sha', 42, 'clickup', 'attachment') RETURNING id::text"
+    ).fetchone()[0]
+    db.commit()
+    downloads = []
+
+    def unexpected_download(path: str) -> bytes:
+        downloads.append(path)
+        pytest.fail(f"Disabled ClickUp image was downloaded: {path}")
+
+    monkeypatch.setattr(storage, "download", unexpected_download)
+    handle_read_source({"payload": {"source_id": source_id}})
+    assert db.execute(
+        "SELECT read_state, read_error FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone() == ("skipped", CLICKUP_IMAGE_DISABLED_REASON)
+    assert downloads == []
+    assert calls == []
+
+
+def test_disabled_clickup_image_with_chunks_returns_without_wiping_them(
+    db, storage, monkeypatch
+) -> None:
+    from brain.config import Settings
+    from brain.read import pipeline
+
+    monkeypatch.setattr(pipeline, "get_settings", lambda: Settings())
+    calls = fake_vision(monkeypatch, "vision_flowchart.json")
+    source_id = db.execute(
+        "INSERT INTO cmap.source "
+        "(kind, title, original_filename, storage_path, sha256, bytes, origin, provider_item_type) "
+        "VALUES ('image', 'ClickUp image', 'flow.png', 'test/clickup-existing.png', "
+        "'clickup-image-existing-sha', 42, 'clickup', 'attachment') RETURNING id::text"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 0, '{}'::jsonb, 'Previously read image evidence.', 4)",
+        (source_id,),
+    )
+    db.commit()
+
+    def unexpected_download(path: str) -> bytes:
+        pytest.fail(f"Disabled ClickUp image was downloaded: {path}")
+
+    monkeypatch.setattr(storage, "download", unexpected_download)
+    handle_read_source({"payload": {"source_id": source_id}})
+    assert db.execute(
+        "SELECT read_state, read_error FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone() == ("queued", None)
+    assert db.execute(
+        "SELECT text FROM cmap.chunk WHERE source_id = %s", (source_id,)
+    ).fetchone()[0] == "Previously read image evidence."
+    assert calls == []
+
+
+def test_uploaded_image_still_reads_and_clickup_image_can_be_enabled(
+    db, storage, monkeypatch
+) -> None:
+    from brain.config import Settings
+    from brain.read import pipeline
+
+    image_bytes = (FIXTURES_DIR / "licensing-approval-flowchart.png").read_bytes()
+    calls = fake_vision(monkeypatch, "vision_flowchart.json")
+    fake_embeddings(monkeypatch)
+
+    def insert_source(origin: str | None, title: str) -> str:
+        source_id = db.execute(
+            "INSERT INTO cmap.source "
+            "(kind, title, original_filename, storage_path, sha256, bytes, origin, provider_item_type) "
+            "VALUES ('image', %s, 'flow.png', %s, %s, %s, %s, %s) RETURNING id::text",
+            (
+                title,
+                f"test/{title}.png",
+                f"{title}-sha",
+                len(image_bytes),
+                origin,
+                "attachment" if origin == "clickup" else None,
+            ),
+        ).fetchone()[0]
+        storage.upload(f"test/{title}.png", image_bytes, "image/png")
+        db.commit()
+        return source_id
+
+    monkeypatch.setattr(pipeline, "get_settings", lambda: Settings())
+    uploaded_id = insert_source(None, "manual-flow")
+    handle_read_source({"payload": {"source_id": uploaded_id}})
+    assert db.execute(
+        "SELECT read_state FROM cmap.source WHERE id = %s", (uploaded_id,)
+    ).fetchone()[0] == "extracting"
+    assert len(calls) == 1
+
+    monkeypatch.setattr(
+        pipeline,
+        "get_settings",
+        lambda: Settings(brain_clickup_image_reading_enabled=True),
+    )
+    clickup_id = insert_source("clickup", "opted-in-clickup-flow")
+    handle_read_source({"payload": {"source_id": clickup_id}})
+    assert db.execute(
+        "SELECT read_state FROM cmap.source WHERE id = %s", (clickup_id,)
+    ).fetchone()[0] == "extracting"
+    assert len(calls) == 2
+
+
+def test_clickup_pdf_attachment_still_reads(db, storage, monkeypatch) -> None:
+    from brain.config import Settings
+    from brain.read import pipeline
+
+    monkeypatch.setattr(pipeline, "get_settings", lambda: Settings())
+    fake_embeddings(monkeypatch)
+    pdf_bytes = (FIXTURES_DIR / "licensing-approval-procedure.pdf").read_bytes()
+    storage.upload("test/clickup-procedure.pdf", pdf_bytes, "application/pdf")
+    source_id = db.execute(
+        "INSERT INTO cmap.source "
+        "(kind, title, original_filename, storage_path, sha256, bytes, origin, provider_item_type) "
+        "VALUES ('pdf', 'ClickUp PDF', 'procedure.pdf', 'test/clickup-procedure.pdf', "
+        "'clickup-pdf-sha', %s, 'clickup', 'attachment') RETURNING id::text",
+        (len(pdf_bytes),),
+    ).fetchone()[0]
+    db.commit()
+
+    handle_read_source({"payload": {"source_id": source_id}})
+    assert db.execute(
+        "SELECT read_state FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone()[0] == "extracting"
+    assert db.execute(
+        "SELECT count(*) FROM cmap.chunk WHERE source_id = %s", (source_id,)
+    ).fetchone()[0] > 0
 
 
 @pytest.mark.parametrize("context_change", ["new_parent", "renamed_task"])

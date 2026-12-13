@@ -32,6 +32,7 @@ import httpx
 from psycopg.types.json import Jsonb
 
 from brain import storage as storage_mod
+from brain.config import get_settings
 from brain.db import MAIN_LANE, insert_job
 from brain.graph_ms import get_retry
 from brain.intake.clickup_inventory import (
@@ -40,8 +41,11 @@ from brain.intake.clickup_inventory import (
 )
 from brain.intake.retract import quarantine_or_revoke_source
 from brain.intake.sizing import CLICKUP, task_comments
-from brain.read.attachment_relevance import reconsider_design_skip
-from brain.read.detect import DetectError, detect_kind
+from brain.read.attachment_relevance import (
+    CLICKUP_IMAGE_DISABLED_REASON,
+    reconsider_design_skip,
+)
+from brain.read.detect import KIND_IMAGE, DetectError, detect_kind
 from brain.read.pdfium_lock import pdfium_lock
 from brain.visibility import (
     normalize_visibility,
@@ -1025,7 +1029,18 @@ def ingest_attachment_candidate(
         status_reason=qreason,
         source_id=source_id,
     )
-    if enqueue_reads and vis != "quarantined":
+    clickup_image_disabled = (
+        upload_kind == KIND_IMAGE
+        and not get_settings().brain_clickup_image_reading_enabled
+    )
+    if clickup_image_disabled and vis != "quarantined":
+        conn.execute(
+            "UPDATE cmap.source SET read_state = 'skipped', read_error = %s "
+            "WHERE id = %s AND NOT EXISTS "
+            "(SELECT 1 FROM cmap.chunk WHERE source_id = %s)",
+            (CLICKUP_IMAGE_DISABLED_REASON, source_id, source_id),
+        )
+    if enqueue_reads and vis != "quarantined" and not clickup_image_disabled:
         if outcome in ("created", "versioned"):
             insert_job(conn, "read_source", {"source_id": source_id}, lane=MAIN_LANE)
         else:
