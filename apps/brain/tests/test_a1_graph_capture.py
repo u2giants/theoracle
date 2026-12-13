@@ -22,6 +22,8 @@ class _Conn:
             return R(self.replay)
         if sql is cap.ROSTER_SQL:
             return R([(e,) for e in self.roster])
+        if sql is cap.IDENTITY_SQL:
+            return R([(m,) for m in getattr(self, "identity", []) if m in params[0]])
         if sql is cap.WINDOW_SQL:
             return R(getattr(self, "windows", []))
         return R([(c, m, r) for c in params[0] for m, r in self.oracle.get(c, [])])
@@ -141,18 +143,39 @@ def test_missing_mail_is_split_by_collection_window():
     source = [
         {"internetMessageId": "<kept>", "receivedDateTime": "2026-10-01T00:00:00Z"},
         {"internetMessageId": "<old>", "receivedDateTime": "2026-06-01T00:00:00Z"},
-        {"internetMessageId": "<lost>", "receivedDateTime": "2026-10-05T00:00:00Z"},
+        {
+            "internetMessageId": "<lost>",
+            "receivedDateTime": "2026-10-05T00:00:00Z",
+            "createdDateTime": "2026-10-05T02:00:00Z",
+            "_folder": "archive",
+        },
+        {
+            "internetMessageId": "<Moved>",
+            "receivedDateTime": "2026-10-06T00:00:00Z",
+            "createdDateTime": "2026-10-06T00:01:00Z",
+            "_folder": "inbox",
+        },
         {"internetMessageId": "<new>", "receivedDateTime": "2026-12-05T00:00:00Z"},
     ]
+    conn.identity = ["moved"]
     r = cap.capture(conn, lambda box, cid: source)
-    assert r["missing_in_oracle"] == 3
+    assert r["missing_in_oracle"] == 4
     assert (
         r["missing_before_window"],
         r["missing_in_window"],
         r["missing_after_last_pass"],
     ) == (
         1,
-        1,
+        2,
         1,
     )
-    assert r["missing_in_window_by_month"] == {"2026-10": 1}
+    assert r["missing_in_window_by_month"] == {"2026-10": 2}
+    assert r["missing_in_window_trace"] == {
+        "count": 2,
+        "stored_under_other_thread": 1,
+        "arrived_over_15m_after_received": 1,
+        "lag_unknown": 0,
+        "lag_hours_median": 2.0,
+        "by_folder": {"archive": 1, "inbox": 1},
+    }
+    assert "lost" not in str(r)
