@@ -1,7 +1,7 @@
 ---
 summary: "How Oracle reads the POP Business Logic Library as policy knowledge with provenance and rule status; C1 work item (#768)."
 kind: plan
-status: open
+status: current
 read-when: "Adding business rules or policy knowledge to Oracle answers, or working on C1 'keep policies distinct from transactions'."
 ---
 
@@ -28,6 +28,10 @@ plan-ordered work item. It does not copy any rule.
   (`**Status: Settled. Authority: … Effective: …**`, or `(Settled, <authority>,
   <date>)` in the heading). Many pages are Proposed as a whole with individual
   Settled sections; one section can also be *Retired* (treat as Historical).
+
+## Implementation (2026-12-13)
+
+Built as `apps/brain/brain/intake/business_rules.py` (job `business_rules_sync`, every 6 hours; setting `business_rules_sync_enabled`). Differences from the design below: the repository is public, so no token is used; sources are stored already read, `rag_only`, outside the map (`map_eligible = false`) with role `ideal_policy`, so extraction never sees them; each passage's `cmap.chunk.locator` holds the rule status, authority, effective date, commit and permalink; the answer context replaces the generic source tag with the rule tag, and `answer_local.md` says how to use each status. `README.md`, `application-map.md` and `audit-inventory*` are skipped as navigation pages. Tests: `apps/brain/tests/test_business_rules.py`.
 
 ## Design
 

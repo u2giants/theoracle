@@ -169,6 +169,9 @@ class Settings(BaseSettings):
     # (popcre/shared-db#7422). Uses the same read-only login; on by default,
     # still needs the database URL.
     designflow_journey_sync_enabled: bool = True
+    # #768 C1-BR: POP Business Logic Library (public popcre/shared-db) as
+    # policy knowledge; no token needed.
+    business_rules_sync_enabled: bool = True
     # Google Colab batch offload (plan_colab_gpu_offload.md Step 0.2).
     # Dedicated bearer token for /colab/*; never reuse brain_shared_token.
     brain_colab_worker_token: str | None = None

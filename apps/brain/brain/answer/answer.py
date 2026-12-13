@@ -86,6 +86,7 @@ from brain.function_assign import (
 )
 from brain.graph.communities import EDGE_KIND_WEIGHTS, _tokens, edge_rank
 from brain.graph.project import connect as connect_graph
+from brain.intake.business_rules import rule_tag
 from brain.item_journey import (
     add_designflow_citations,
     is_journey_question,
@@ -2133,8 +2134,13 @@ def _expand_parent_threads(
 
 def _passage_text(chunk: dict[str, Any]) -> str:
     """One passage as shown to the model: chunk_id, source tag, labels, verbatim text."""
-    operational = f"{OPERATIONAL_PREFIX} " if chunk.get("rag_only") else ""
     chunk_tag = f"[chunk_id: {chunk['id']}] " if chunk.get("id") else ""
+    policy = rule_tag(chunk.get("locator"))
+    if policy:
+        # #768 C1-BR: a library rule carries its own status, never the
+        # generic ideal-policy or operational-record tag.
+        return f"{chunk_tag}{policy} {chunk['text']}"
+    operational = f"{OPERATIONAL_PREFIX} " if chunk.get("rag_only") else ""
     return (
         f"{chunk_tag}{operational}"
         f"{format_source_tag(chunk.get('source_role'), chunk.get('authority_tier'), chunk.get('effective_date'))} "
