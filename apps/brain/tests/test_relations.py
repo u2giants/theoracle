@@ -7,6 +7,7 @@ stage replays recorded frontier responses from
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -764,6 +765,9 @@ def test_is_billing_error_markers() -> None:
             "provider openai returned HTTP 429: You have no credits remaining."
         )
     )
+    assert _is_billing_error(
+        RelationsError('flex HTTP 429: {"error": {"code": "credit_balance_exhausted"}}')
+    )
     assert _is_billing_error(RelationsError("403 Key limit exceeded (daily limit)"))
     assert not _is_billing_error(RelationsError("upstream 500"))
     rate = httpx.Response(429, request=request, json={"error": {"code": "rate_limit"}})
@@ -1047,7 +1051,7 @@ def test_message_batch_credit_exhausted_falls_back_to_straitly(
             nonlocal sync_calls
             del messages, settings, max_tokens
             sync_calls += 1
-            return p_ok
+            return {"choices": [{"message": {"content": json.dumps(p_ok)}}]}
 
         monkeypatch.setattr(rel_mod, "run_flex", fake_flex)
         monkeypatch.setattr(rel_mod, "_post_chat", fake_sync)

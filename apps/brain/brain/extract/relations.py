@@ -154,6 +154,7 @@ class FrontierCapReached(RelationsError):
 
 _BILLING_MARKERS = (
     "insufficient_quota",
+    "credit_balance_exhausted",
     "insufficient credits",
     "no credits remaining",
     "requires more credits",
@@ -1571,6 +1572,8 @@ def _run_message_batch(
                 )
                 if p2_out is not None:
                     counters.bump("batch_rounds")
+                else:
+                    counters.bump("frontier_calls", -len(p2_ids))
                 for cid in p2_ids:
                     if p2_out is not None:
                         res = p2_out[cid]
@@ -1677,6 +1680,8 @@ def _run_message_batch(
                 )
                 if p3_out is not None:
                     counters.bump("batch_rounds")
+                else:
+                    counters.bump("frontier_calls", -len(p3_items))
                 for item in p3_items:
                     scid = item.custom_id
                     parent_cid = scid.split("__s", 1)[0]
