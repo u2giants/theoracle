@@ -397,7 +397,11 @@ def seed_roster_if_empty(conn: Any, settings: Settings) -> int:
 def _roster(conn: Any, employee_id: str | None = None) -> list[Person]:
     rows = conn.execute(
         "SELECT employee_id::text, email, display_name, origins, backfill_days, "
-        "backfill_done_at, updated_at FROM cmap.intake_roster WHERE active "
+        "backfill_done_at, updated_at FROM cmap.intake_roster r WHERE active "
+        # A departed employee (directory sync sets disabled_at) is never collected;
+        # their already-collected history stays usable (#768 B1, 2026-12-13).
+        "AND NOT EXISTS (SELECT 1 FROM public.employees e "
+        "  WHERE e.id = r.employee_id AND e.disabled_at IS NOT NULL) "
         + ("AND employee_id = %s " if employee_id else "")
         + "ORDER BY employee_id",
         (employee_id,) if employee_id else (),
