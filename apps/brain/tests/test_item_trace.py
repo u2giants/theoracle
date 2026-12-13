@@ -283,3 +283,57 @@ def test_receipt_record_does_not_prove_full_delivery_or_chain(
     assert "Full delivery quantities are unverified" in trace["delivery_basis"]
     assert trace["lines"][0]["chain_complete"] is False
     assert trace["lines"][0]["delivery_status"] == "receipt_recorded"
+
+
+def _proof_data() -> dict[str, Any]:
+    data = _split_order({"SO1:1": {"allocated_to", "fulfills", "bills"}})
+    data["events"] = [
+        {"event_id": 1, "object": "task:t1", "activity": "Task created", "role": "Design"},
+        {"event_id": 2, "object": "licensor_submission:rec-1",
+         "activity": "Licensing: Concept Approved", "attributes": {}},
+        {"event_id": 3, "object": "licensor_submission:rec-3",
+         "activity": "Licensing: Pre-Pro Submitted", "attributes": {}},
+        {"event_id": 4, "object": "licensor_submission:rec-4",
+         "activity": "Licensing: Pre-pro Approved", "attributes": {}},
+        {"event_id": 5, "object": "order_line:SO1:1", "activity": "Sales order line entered"},
+        {"event_id": 6, "object": "order_line:SO1:1", "activity": "PO sent to factory"},
+    ]
+    return data
+
+
+def test_stage_proof_covers_all_twelve_stages_with_missing_link_controls() -> None:
+    """#768 B4 stage-by-stage proof: evidence per stage, unknown with a reason."""
+    from brain.item_journey import STAGES
+    from brain.item_trace import stage_proof
+
+    rows = {r["stage"]: r for r in stage_proof(_proof_data())}
+    assert list(rows) == [s.key for s in STAGES] and len(rows) == 12
+    for key in ("design", "licensor_concept", "sampling", "licensor_sample",
+                "purchase_order", "production"):
+        assert rows[key]["status"] == "evidenced" and rows[key]["evidence_ids"], key
+    for key in ("idea", "customer_selection", "costing", "packaging", "qc", "handover"):
+        assert rows[key]["status"] == "unknown" and rows[key]["missing"], key
+    # Receipt unknown: pick ticket and invoice never prove handover.
+    assert "never prove handover" in rows["handover"]["missing"]
+    assert rows["purchase_order"]["link_to_next"] == "order_level_unproven_for_line"
+    assert rows["design"]["link_to_next"] == "candidate_by_item_number"
+    assert rows["production"]["link_to_next"] == "missing"
+
+
+def test_stage_proof_removing_evidence_makes_stage_unknown() -> None:
+    """Missing-link control: drop one stage's record and the stage and its links go."""
+    from brain.item_trace import stage_proof
+
+    data = _proof_data()
+    data["events"] = [e for e in data["events"] if e["activity"] != "PO sent to factory"]
+    rows = {r["stage"]: r for r in stage_proof(data)}
+    assert rows["production"]["status"] == "unknown"
+    assert rows["purchase_order"]["link_to_next"] == "missing"
+    # A stage name in free text proves nothing.
+    data["events"].append({"event_id": 9, "object": "other:x", "activity": "mass production"})
+    assert {r["stage"]: r for r in stage_proof(data)}["production"]["status"] == "unknown"
+    # Restoring a matching receipt evidences handover.
+    data["line_links"].append({"from_type": "other", "from_key": "receipt:SO1:1",
+                               "to_type": "order_line", "to_key": "SO1:1",
+                               "qualifier": "received_by"})
+    assert {r["stage"]: r for r in stage_proof(data)}["handover"]["status"] == "evidenced"
