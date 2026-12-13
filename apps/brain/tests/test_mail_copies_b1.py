@@ -348,7 +348,9 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
     )
     db.commit()
 
-    def fake_fetch(conn: Any, person: Any, since: datetime, **_kw: Any) -> Any:
+    def fake_fetch(conn: Any, person: Any, since: datetime, **kw: Any) -> Any:
+        # The provider read ran ahead in a worker thread and is handed over.
+        assert kw["prefetched"][1] == ("threads", "present", "stats")
         mail_copies.record_occurrence(
             conn,
             tenant_id=TENANT,
@@ -366,8 +368,16 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
         )
         return collect.PartitionResult()
 
+    reads: list[str] = []
+
+    def fake_read(mailbox: str, since: datetime, tracked: list) -> Any:
+        reads.append(mailbox)
+        return ("threads", "present", "stats")
+
     monkeypatch.setattr(collect, "_fetch_mail", fake_fetch)
+    monkeypatch.setattr(collect, "_read_mail", fake_read)
     report = collect.run_mail_reread()
+    assert reads == [BOX_A]
     assert report["quarantined"] == 1 and report["failed"] == 0
     scopes = dict(
         db.execute(
