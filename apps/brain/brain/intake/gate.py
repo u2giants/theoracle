@@ -38,7 +38,12 @@ from brain.intake.clean import (
     sender_domain,
 )
 from brain.intake.spend import RunBudget, usd_per_token
-from brain.llm import message_content, post_chat_json_body
+from brain.llm import (
+    has_credit_fallback,
+    is_credit_exhausted,
+    message_content,
+    post_chat_json_body,
+)
 from brain.llm_batch import (
     BatchError,
     BatchItem,
@@ -666,6 +671,7 @@ def gate_pending_threads(
             )
             for cid, _cand, _hdr, _sliced, prompt in prepared
         ]
+        credit_failed_cids: set[str] = set()
         if use_flex:
 
             def keep_and_save(res: Any) -> None:
@@ -675,6 +681,17 @@ def gate_pending_threads(
                     save_parsed()
                 elif res.status == "capped":
                     left_at_cap += 1
+                elif (
+                    res.error
+                    and is_credit_exhausted(res.error)
+                    and has_credit_fallback(effective_model, settings)
+                ):
+                    credit_failed_cids.add(res.custom_id)
+                    logger.warning(
+                        "intake_gate flex item %s hit direct credit limit; falling back via sync provider chain: %s",
+                        res.custom_id,
+                        res.error,
+                    )
                 else:
                     # Left pending: the next hourly run retries it on flex,
                     # never at full price.
@@ -696,7 +713,18 @@ def gate_pending_threads(
                     **flex_options,
                 )
             except BatchError as exc:
-                logger.warning("intake_gate flex failed (%s); left pending", exc)
+                if is_credit_exhausted(str(exc)) and has_credit_fallback(
+                    effective_model, settings
+                ):
+                    for cid, _cand, _hdr, _sliced, _prompt in prepared:
+                        if cid not in parsed_by_cid:
+                            credit_failed_cids.add(cid)
+                    logger.warning(
+                        "intake_gate flex hit direct credit limit (%s); falling back via sync provider chain",
+                        exc,
+                    )
+                else:
+                    logger.warning("intake_gate flex failed (%s); left pending", exc)
         if use_batch and budget is not None:
             batch_items, left_at_cap = _fit_batch_budget(effective_model, batch_items, reserve)
             admitted = {item.custom_id for item in batch_items}
@@ -728,7 +756,11 @@ def gate_pending_threads(
                 )
 
         missing = (
-            []
+            [
+                item
+                for item in prepared
+                if item[0] in credit_failed_cids and item[0] not in parsed_by_cid
+            ]
             if use_flex
             else [item for item in prepared if item[0] not in parsed_by_cid]
         )

@@ -987,6 +987,45 @@ def test_run_flex_reports_each_result_as_it_lands(
         )
 
 
+def test_post_flex_response_stops_retrying_on_credit_exhausted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flex must fail fast on 429 credit_balance_exhausted so callers fall back at once."""
+    from brain import llm_batch as lb
+
+    calls = 0
+    delays: list[float] = []
+
+    def _fake_post(url: str, **kwargs: Any) -> Any:
+        nonlocal calls
+        del url, kwargs
+        calls += 1
+        return lb.httpx.Response(
+            429,
+            json={
+                "error": {
+                    "code": "credit_balance_exhausted",
+                    "message": "You have no credits remaining.",
+                }
+            },
+        )
+
+    monkeypatch.setattr(lb.httpx, "post", _fake_post)
+    monkeypatch.setattr(lb.time, "sleep", delays.append)
+    res = lb._post_flex_response(
+        "openai-direct/gpt-6-luna",
+        lb.BatchItem(custom_id="c1", prompt="Return JSON."),
+        api_key="sk-test",
+        base_url=lb.OPENAI_BASE_URL,
+        parse=lambda s: {},
+        timeout=5.0,
+    )
+    assert res.status == "error"
+    assert "credit_balance_exhausted" in (res.error or "")
+    assert calls == 1
+    assert delays == []
+
+
 def test_resumed_old_batch_keeps_its_deadline_and_salvages_at_once(
     monkeypatch: pytest.MonkeyPatch, db: Any
 ) -> None:

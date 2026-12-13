@@ -449,6 +449,11 @@ def _post_flex_response(
             )
             if resp.status_code not in {429, 500, 502, 503, 504} or attempt == 2:
                 break
+            if resp.status_code == 429:
+                from brain.llm import is_credit_exhausted  # noqa: PLC0415
+
+                if is_credit_exhausted(resp.text):
+                    break
         except httpx.HTTPError as exc:
             last_exc = exc
             if attempt == 2:
