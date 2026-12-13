@@ -18,6 +18,7 @@ import hashlib
 import logging
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -33,6 +34,8 @@ REPO = "popcre/shared-db"
 FOLDER = "docs/business-rules"
 SYNC_INTERVAL_SECONDS = 6 * 3600
 MAX_SECTION_CHARS = 6000
+# Bump when parsing or passage text changes, so every topic is stored again.
+PARSER_VERSION = "2"
 # Library navigation pages, not rules.
 SKIP_FILES = {"README.md", "application-map.md"}
 SKIP_PREFIXES = ("audit-inventory",)
@@ -48,6 +51,9 @@ _STATUS_ALIASES = {
 _WORD = r"(Settled|Proposed|Historical|Retired|Superseded|Unknown)"
 # "**Status:** Settled" or "**Status: Settled. Authority: … Effective: …**"
 _MARKER = re.compile(r"\*\*Status:\*{0,2}\s*" + _WORD, re.IGNORECASE)
+# "**Settled, December 13, 2026 (owner statement, Albert Hazan, chat).**"
+_LEAD = re.compile(r"^\*\*" + _WORD + r"\b[,.:]?\s*([^*]*)\*\*", re.IGNORECASE)
+_LONG_DATE = re.compile(r"([A-Z][a-z]+ \d{1,2}, \d{4})")
 _HEADING_PAREN = re.compile(r"\(\s*" + _WORD + r"\b([^)]*)\)", re.IGNORECASE)
 _AUTHORITY = re.compile(
     r"Authority:\*{0,2}\s*(.+?)(?=\.\s*Effective:|\.?\*\*|\n\n|$)",
@@ -110,7 +116,7 @@ def _marker(block: str) -> Status | None:
     head = "\n".join(block.strip().splitlines()[:6])
     m = _MARKER.search(head)
     if not m:
-        return None
+        return _lead_marker(head)
     para = head[m.start() :].split("\n\n", 1)[0]
     auth = _AUTHORITY.search(para)
     eff = _EFFECTIVE.search(para)
@@ -120,6 +126,49 @@ def _marker(block: str) -> Status | None:
         authority,
         (eff.group(1) if eff else _last_date(authority)),
     )
+
+
+def _lead_marker(head: str) -> Status | None:
+    """A section opening with a bold status sentence, e.g. ``**Settled, <date> (<who>).**``."""
+    m = _LEAD.match(head.strip())
+    if not m:
+        return None
+    rest = m.group(2)
+    paren = re.search(r"\(([^)]*)\)", rest)
+    authority = _clean(paren.group(1)) if paren else (_clean(rest) or None)
+    effective = _last_date(rest)
+    long_date = _LONG_DATE.search(rest)
+    if effective is None and long_date:
+        try:
+            effective = (
+                datetime.strptime(long_date.group(1), "%B %d, %Y").date().isoformat()
+            )
+        except ValueError:
+            effective = None
+    return _norm(m.group(1)), authority, effective
+
+
+def plain(text: str) -> str:
+    """Markdown → plain prose, so answers can quote it verbatim.
+
+    Soft line breaks inside a paragraph become spaces; bold/italic/code marks
+    and link targets are dropped; list items and paragraphs stay on their own
+    lines.
+    """
+    text = re.sub(r"!?\[([^\]]+)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"(\*\*|__|`)", "", text)
+    text = re.sub(r"(?<![\w*])\*(?!\s)([^*\n]+?)\*(?!\w)", r"\1", text)
+    lines: list[str] = []
+    for line in text.splitlines():
+        s = line.strip()
+        starts_block = (
+            not s or re.match(r"^([-*+]|\d+[.)]|>|\|)\s", s) or s.startswith("|")
+        )
+        if lines and lines[-1] and not starts_block and not lines[-1].startswith("|"):
+            lines[-1] = f"{lines[-1]} {s}"
+        else:
+            lines.append(s)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
 def _heading_status(title: str) -> Status | None:
@@ -256,7 +305,7 @@ def passages(topic: Topic, commit: str) -> list[tuple[str, dict[str, Any]]]:
             + (f". Effective: {sec.effective_date}" if sec.effective_date else "")
             + f".\nRule link: {link}\n\n"
         )
-        for part in _split(sec.text):
+        for part in _split(plain(sec.text)):
             out.append(
                 (
                     header + part,
@@ -335,7 +384,7 @@ def store_topic(
 ) -> tuple[str, list[tuple[str, str]]]:
     """Store a topic; returns (outcome, [(chunk_id, text)] needing vectors)."""
     data = md.encode()
-    digest = hashlib.sha256(data).hexdigest()
+    digest = hashlib.sha256(f"parser:{PARSER_VERSION}\n".encode() + data).hexdigest()
     live = conn.execute(
         "SELECT id::text, sha256 FROM cmap.source WHERE origin = %s AND external_ref = %s "
         "AND retracted_at IS NULL",
@@ -428,7 +477,7 @@ def sync(
         "UPDATE cmap.source SET ingest_tier = 'full' WHERE origin = %s AND ingest_tier <> 'full'",
         (ORIGIN,),
     )
-    if not force and library_commit(conn) == commit:
+    if not force and library_commit(conn) == f"{commit}@{PARSER_VERSION}":
         result["skipped"] = True
         return result
     for path, md in sorted(files.items()):
@@ -436,7 +485,7 @@ def sync(
         result[outcome] += 1
         result["todo"].extend(todo)
     result["retracted"] = retract_removed(conn, set(files))
-    mark_commit(conn, commit)
+    mark_commit(conn, f"{commit}@{PARSER_VERSION}")
     return result
 
 
