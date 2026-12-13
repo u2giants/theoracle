@@ -314,8 +314,8 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
         sent = recent if key != "old" else recent - timedelta(days=4000)
         db.execute(
             "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, "
-            "body_text, content_hash) VALUES ('email', %s, %s, %s, 'legacy body', md5(%s))",
-            (ext, key, sent, key),
+            "body_text, content_hash) VALUES ('email', %s, %s, %s, %s, md5(%s))",
+            (ext, key, sent, f"legacy body {key}", key),
         )
         db.execute(
             "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
@@ -347,7 +347,7 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
             sender=None,
             subject=None,
             sent_at=recent,
-            body_text="legacy body",
+            body_text="legacy body held",
             folder_id="inbox",
             allowed_employee_ids=[EMP_A],
             observed_at=recent,
