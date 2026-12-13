@@ -1,0 +1,186 @@
+"""A1 source-side capture (#768): read-only Graph check of the frozen email replay.
+
+Selects the frozen 138-item replay with the same seeded query as the private A1
+manifest, looks each conversation up directly in Microsoft Graph in the
+mailboxes of roster employees who sent or received it, and compares the
+source-side message IDs with Oracle's intake copies. Writes nothing; logs only
+counts and SHA-256 digests (never message IDs, subjects, or addresses).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from collections.abc import Callable, Iterable
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+SEED = "a1-2026-12-13"
+EXPECTED_REPLAY_COUNT = 138
+EXPECTED_REPLAY_MD5 = "9bf6388662dcc32bf96f2600d40d6eb6"
+
+REPLAY_SQL = """
+WITH x AS (
+  SELECT i.id, coalesce(i.drop_reason, 'none') AS dr, t.verdict,
+    row_number() OVER (PARTITION BY coalesce(i.drop_reason, 'none'), t.verdict
+                       ORDER BY md5(i.id::text || %(seed)s)) AS r
+  FROM cmap.intake_item i
+  JOIN cmap.intake_thread t ON t.origin = i.origin AND t.thread_key = i.thread_key
+  WHERE i.origin = 'email' AND coalesce(i.drop_reason, '') <> 'secret'
+    AND i.retracted_at IS NULL)
+SELECT x.id::text, i.raw FROM x JOIN cmap.intake_item i ON i.id = x.id
+WHERE (dr = 'none' AND verdict = 'kept' AND r <= 40)
+   OR (dr = 'none' AND verdict = 'dropped' AND r <= 15)
+   OR (dr = 'none' AND verdict = 'pending' AND r <= 15)
+   OR (dr <> 'none' AND r <= 6)
+"""
+FROZEN_SQL = (
+    "SELECT id::text, raw FROM cmap.intake_item WHERE id = ANY(%(ids)s::uuid[])"
+)
+ORACLE_SQL = (
+    "SELECT raw->>'internetMessageId', retracted_at IS NOT NULL FROM cmap.intake_item "
+    "WHERE origin = 'email' AND raw->>'conversationId' = %s"
+)
+ROSTER_SQL = (
+    "SELECT lower(email) FROM cmap.intake_roster WHERE active AND email IS NOT NULL"
+)
+
+Lookup = Callable[[str, str], list[dict[str, Any]]]
+
+
+def _digest(values: Iterable[str]) -> str:
+    return hashlib.sha256("\n".join(sorted(values)).encode()).hexdigest()
+
+
+def _addresses(raw: dict[str, Any]) -> set[str]:
+    out: set[str] = set()
+    for key in ("from", "sender"):
+        addr = ((raw.get(key) or {}).get("emailAddress") or {}).get("address")
+        if addr:
+            out.add(str(addr).lower())
+    for key in ("toRecipients", "ccRecipients"):
+        for r in raw.get(key) or []:
+            addr = (r.get("emailAddress") or {}).get("address")
+            if addr:
+                out.add(str(addr).lower())
+    return out
+
+
+def capture(
+    conn: Any, lookup: Lookup, frozen_ids: list[str] | None = None
+) -> dict[str, Any]:
+    """Compare Graph source copies with Oracle copies for the frozen replay.
+
+    ``frozen_ids`` (from the job payload) pins the exact replay; otherwise the
+    seeded query is re-run and the digest shows whether it still matches.
+    """
+    if frozen_ids:
+        rows = conn.execute(FROZEN_SQL, {"ids": frozen_ids}).fetchall()
+    else:
+        rows = conn.execute(REPLAY_SQL, {"seed": SEED}).fetchall()
+    ids = sorted(r[0] for r in rows)  # byte order == Postgres COLLATE "C"
+    replay_md5 = hashlib.md5(",".join(ids).encode()).hexdigest()  # noqa: S324 - matches manifest
+    roster = {r[0] for r in conn.execute(ROSTER_SQL).fetchall()}
+
+    pairs: set[tuple[str, str]] = set()
+    conversations: set[str] = set()
+    no_mailbox = 0
+    for _id, raw in rows:
+        raw = raw or {}
+        cid = raw.get("conversationId")
+        if not cid:
+            continue
+        conversations.add(cid)
+        boxes = _addresses(raw) & roster
+        if not boxes:
+            no_mailbox += 1
+        pairs.update((box, cid) for box in boxes)
+
+    failures: dict[str, int] = {}
+    source_copies = 0
+    source_ids: set[str] = set()
+    by_conv: dict[str, set[str]] = {}
+    for box, cid in sorted(pairs):
+        try:
+            msgs = lookup(box, cid)
+        except Exception as exc:  # noqa: BLE001 - counted, never fatal
+            key = type(exc).__name__
+            failures[key] = failures.get(key, 0) + 1
+            continue
+        for m in msgs:
+            if m.get("isDraft"):
+                continue
+            mid = m.get("internetMessageId") or m.get("id")
+            source_copies += 1
+            source_ids.add(mid)
+            by_conv.setdefault(cid, set()).add(mid)
+
+    oracle_active: set[str] = set()
+    oracle_retracted: set[str] = set()
+    for cid in conversations:
+        for mid, retracted in conn.execute(ORACLE_SQL, (cid,)).fetchall():
+            if mid:
+                (oracle_retracted if retracted else oracle_active).add(mid)
+
+    looked_up = set(by_conv)
+    oracle_in_scope = {
+        mid
+        for cid in looked_up
+        for mid, retracted in conn.execute(ORACLE_SQL, (cid,)).fetchall()
+        if mid and not retracted
+    }
+    return {
+        "replay_count": len(ids),
+        "replay_md5": replay_md5,
+        "replay_matches_manifest": (
+            len(ids) == EXPECTED_REPLAY_COUNT and replay_md5 == EXPECTED_REPLAY_MD5
+        ),
+        "conversations": len(conversations),
+        "items_without_roster_mailbox": no_mailbox,
+        "mailbox_lookups": len(pairs),
+        "lookup_failures": failures,
+        "conversations_found_at_source": len(looked_up),
+        "source_copies": source_copies,
+        "source_unique": len(source_ids),
+        "oracle_active_unique": len(oracle_active),
+        "oracle_retracted_unique": len(oracle_retracted - oracle_active),
+        "matched": len(source_ids & oracle_in_scope),
+        "missing_in_oracle": len(source_ids - oracle_active - oracle_retracted),
+        "in_oracle_not_at_source": len(oracle_in_scope - source_ids),
+        "source_sha256": _digest(source_ids),
+        "oracle_active_sha256": _digest(oracle_active),
+    }
+
+
+def _graph_lookup(client: Any) -> Lookup:
+    from brain.graph_ms import GRAPH, graph_pages
+
+    def lookup(mailbox: str, conversation_id: str) -> list[dict[str, Any]]:
+        cid = conversation_id.replace("'", "''")
+        params = {
+            "$filter": f"conversationId eq '{cid}'",
+            "$select": "id,internetMessageId,isDraft",
+            "$top": 50,
+        }
+        return list(graph_pages(client, f"{GRAPH}/users/{mailbox}/messages", params))
+
+    return lookup
+
+
+def handle_a1_graph_capture(job: dict[str, Any]) -> None:
+    import httpx
+
+    from brain.db import get_pool
+    from brain.graph_ms import graph_token
+
+    with (
+        httpx.Client(
+            headers={"Authorization": f"Bearer {graph_token()}"}, timeout=60
+        ) as client,
+        get_pool().connection() as conn,
+    ):
+        ids = (job.get("payload") or {}).get("ids")
+        result = capture(conn, _graph_lookup(client), ids)
+    logger.info("a1_graph_capture %s", json.dumps(result, sort_keys=True))

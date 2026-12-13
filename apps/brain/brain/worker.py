@@ -17,6 +17,7 @@ from brain.contradictions import handle_contradictions
 from brain.correction_triage import handle_triage_correction_note
 from brain.db import INTAKE_LANE, MAIN_LANE, current_lane, get_pool, insert_job
 from brain.directory_sync import handle_directory_sync, maybe_queue_directory_sync
+from brain.eval.a1_graph_capture import handle_a1_graph_capture
 from brain.eval.draft import handle_eval_draft, maybe_queue_eval_draft
 from brain.eval.run import handle_evaluate
 from brain.extract.decisions import handle_decisions
@@ -86,6 +87,7 @@ HANDLERS: dict[str, Handler] = {
     "communities": handle_communities,
     "recommend": handle_recommend,
     "evaluate": handle_evaluate,
+    "a1_graph_capture": handle_a1_graph_capture,
     "interview_tick": handle_interview_tick,
     "reembed": handle_reembed,
     "directory_sync": handle_directory_sync,
