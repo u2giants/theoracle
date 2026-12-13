@@ -36,6 +36,7 @@ from psycopg.types.json import Json
 from brain.config import get_settings
 from brain.graph_ms import GRAPH, GraphPagingError, get_retry, graph_pages, graph_token
 from brain.intake.clean import capture_body
+from brain.intake.reopen import reopen_on_change
 from brain.intake.screen import safe_title, screen
 from brain.intake.sizing import resolve_people
 from brain.read.chunk import count_tokens
@@ -389,6 +390,7 @@ def store(
                     "token_count": th.tokens,
                 },
             )
+            reopen_on_change(cur, "email", th.thread_key)
     if not copies_recorded:
         conn.commit()
 

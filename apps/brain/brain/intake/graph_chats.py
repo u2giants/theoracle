@@ -31,6 +31,7 @@ from psycopg.types.json import Json
 from brain.config import get_settings
 from brain.graph_ms import GRAPH, graph_pages, graph_token
 from brain.intake.clean import html_to_text
+from brain.intake.reopen import reopen_on_change
 from brain.intake.screen import safe_title, screen
 from brain.intake.sizing import THREAD_GAP, resolve_people
 from brain.read.chunk import count_tokens
@@ -280,6 +281,7 @@ def store(conn: psycopg.Connection, threads: list[Thread]) -> None:
                     "token_count": th.tokens,
                 },
             )
+            reopen_on_change(cur, "teams_chat", th.thread_key)
         for chat_id in touched_chats:
             rows = cur.execute(
                 "SELECT t.thread_key, t.source_id, i.id IS NOT NULL, "
