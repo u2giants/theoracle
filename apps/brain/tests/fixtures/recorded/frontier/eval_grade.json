@@ -1,10 +1,10 @@
 {
   "keywords": {
-    "Approval stalls at the licensor sign-off step": [
+    "Approval stalls at the licensor approval step": [
       "stall",
-      "sign-off"
+      "approval"
     ],
-    "The Licensing Manager (Jessica) has to record the sign-off": [
+    "The Licensing Manager (Jessica) has to record the approval": [
       "jessica",
       "record"
     ],
@@ -12,14 +12,14 @@
       "reject",
       "rework"
     ],
-    "Jessica, the Licensing Manager, records the sign-off": [
+    "Jessica, the Licensing Manager, records the approval": [
       "jessica",
       "records"
     ],
-    "The sign-off is recorded in the Artwork Log": [
+    "The approval is recorded in the Artwork Log": [
       "artwork log"
     ],
-    "Recording the sign-off comes before the purchase order is created": [
+    "Recording the approval comes before the purchase order is created": [
       "before",
       "po"
     ],
@@ -30,27 +30,27 @@
     "The resubmitted package goes back into the same approval queue": [
       "same queue"
     ],
-    "Each rejection adds weeks to the sign-off date": [
+    "Each rejection adds weeks to the approval date": [
       "weeks"
     ],
-    "The procedure expects sign-off within five business days": [
+    "The procedure expects approval within five business days": [
       "five business days"
     ],
     "The Meadow Lane set has waited ten business days or more": [
       "meadow lane",
       "ten"
     ],
-    "The procedure calls for escalation when sign-off is late": [
+    "The procedure calls for escalation when approval is late": [
       "escalat"
     ],
-    "A purchase order cannot be cut until the sign-off is recorded": [
+    "A purchase order cannot be cut until the approval is recorded": [
       "cannot cut a po"
     ],
     "Buyers cannot commit a ship date to the vendor without the purchase order": [
       "ship date",
       "vendor"
     ],
-    "Buyers absorb the delay when sign-off is slow": [
+    "Buyers absorb the delay when approval is slow": [
       "delay"
     ],
     "样品要先过内部审批（Samples Internal Approval）": [
