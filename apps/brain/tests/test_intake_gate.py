@@ -814,6 +814,7 @@ def test_reopen_and_reject_stale(db: Any, monkeypatch: pytest.MonkeyPatch) -> No
     """B3: a late reply reopens a dropped thread; a stale verdict never publishes."""
     from brain.config import get_settings
     from brain.intake.reopen import reopen_on_change
+    from brain.intake.retract import retract_intake_item
     from brain.migrate import migrate
 
     migrate()
@@ -834,18 +835,36 @@ def test_reopen_and_reject_stale(db: Any, monkeypatch: pytest.MonkeyPatch) -> No
             (key,),
         )
         add(key, f"{key}-1", "Licensor approved the concept today.")
+    add("busy", "busy-2", "Correction: the factory moved the date.")
     with db.cursor() as cur:
-        # First digest only records it: no mass reopen on rollout.
+        # A real reply can arrive before the dropped thread has a digest.
         db.execute(
             "UPDATE cmap.intake_thread SET verdict = 'dropped' WHERE thread_key = 'late'"
         )
-        assert reopen_on_change(cur, "email", "late") is False
-        assert reopen_on_change(cur, "email", "busy") is False
-        # Unchanged input leaves the decision alone.
-        assert reopen_on_change(cur, "email", "late") is False
-        # Late escalation on the dropped thread reopens it.
+        reopen_on_change(cur, "email", "busy")
+        assert db.execute(
+            "SELECT input_digest IS NOT NULL FROM cmap.intake_thread "
+            "WHERE thread_key = 'busy'"
+        ).fetchone() == (True,)
         add("late", "late-2", "Customer escalated: the shipment is two weeks late.")
+        db.execute(
+            "UPDATE cmap.intake_item SET sent_at = sent_at + interval '1 hour' "
+            "WHERE external_id = 'late-2'"
+        )
         assert reopen_on_change(cur, "email", "late") is True
+        assert reopen_on_change(cur, "email", "late") is False
+        for sql in (
+            "UPDATE cmap.intake_thread SET title = 'New subject' WHERE thread_key = 'late'",
+            "UPDATE cmap.intake_item SET author_ref = 'other@popcre.com' "
+            "WHERE external_id = 'late-1'",
+            "UPDATE cmap.intake_item SET sent_at = sent_at - interval '1 day' "
+            "WHERE external_id = 'late-2'",
+        ):
+            db.execute(
+                "UPDATE cmap.intake_thread SET verdict = 'dropped' WHERE thread_key = 'late'"
+            )
+            db.execute(sql)
+            assert reopen_on_change(cur, "email", "late") is True
     db.commit()
     assert db.execute(
         "SELECT verdict FROM cmap.intake_thread WHERE thread_key = 'late'"
@@ -853,10 +872,8 @@ def test_reopen_and_reject_stale(db: Any, monkeypatch: pytest.MonkeyPatch) -> No
     db.commit()
 
     def _fake_batch(model: str, items: Any, **kwargs: Any) -> dict[str, BatchResult]:
-        # A reply lands on 'busy' while the classifier is still judging it.
-        with db.cursor() as cur:
-            add("busy", "busy-2", "Correction: the factory moved the date.")
-            reopen_on_change(cur, "email", "busy")
+        # A message is withdrawn while the classifier is still judging 'busy'.
+        assert retract_intake_item(db, "email", "busy-2")
         db.commit()
         return {
             it.custom_id: BatchResult(
@@ -876,9 +893,11 @@ def test_reopen_and_reject_stale(db: Any, monkeypatch: pytest.MonkeyPatch) -> No
         }
 
     monkeypatch.setattr(gate, "submit_and_wait_batch", _fake_batch)
-    monkeypatch.setenv("BRAIN_INTAKE_GATE_MODEL", "openai/gpt-5.2")
+    monkeypatch.setattr(gate, "BATCH_MIN_THREADS", 2)
+    monkeypatch.setattr(gate, "stage_model", lambda *_: "openai/gpt-5.2")
+    monkeypatch.setenv("BRAIN_INTAKE_GATE_BATCH_ENABLED", "true")
     monkeypatch.setenv("BRAIN_INTAKE_GATE_FLEX", "false")
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("BRAIN_OPENAI_API_KEY", "sk-test")
     get_settings.cache_clear()
     try:
         stats = gate.gate_pending_threads(db, get_settings())

@@ -12,17 +12,23 @@ from __future__ import annotations
 from typing import Any
 
 DIGEST_SQL = """
-SELECT md5(COALESCE(string_agg(external_id || ':' || COALESCE(content_hash, ''), ','
-                               ORDER BY external_id), ''))
-FROM cmap.intake_item
-WHERE origin = %(origin)s AND thread_key = %(key)s
-  AND drop_reason IS NULL AND retracted_at IS NULL
+SELECT md5(jsonb_build_array(t.title, (
+    SELECT jsonb_agg(jsonb_build_array(
+        i.external_id, i.content_hash, i.author_ref, i.raw #> '{from,emailAddress,address}',
+        i.raw #> '{sender,emailAddress,address}', i.raw->'internetMessageHeaders'
+    ) ORDER BY i.sent_at NULLS LAST, i.id)
+    FROM cmap.intake_item i
+    WHERE i.origin = t.origin AND i.thread_key = t.thread_key
+      AND i.drop_reason IS NULL AND i.body_text <> '' AND i.retracted_at IS NULL
+))::text)
+FROM cmap.intake_thread t
+WHERE t.origin = %(origin)s AND t.thread_key = %(key)s
 """
 
 REOPEN_SQL = (
     "WITH d AS (" + DIGEST_SQL + ") "
     "UPDATE cmap.intake_thread t SET "
-    "verdict = CASE WHEN t.input_digest IS NOT NULL AND t.verdict = 'dropped' "
+    "verdict = CASE WHEN t.verdict = 'dropped' "
     "THEN 'pending' ELSE t.verdict END, "
     "input_digest = d.md5, updated_at = now() "
     "FROM d WHERE t.origin = %(origin)s AND t.thread_key = %(key)s "
@@ -34,7 +40,8 @@ REOPEN_SQL = (
 def reopen_on_change(cur: Any, origin: str, key: str) -> bool:
     """Record the thread's digest; True when a dropped thread was reopened.
 
-    The first digest for a thread only records it (no mass reopen on rollout).
+    An existing dropped thread with no digest is reconsidered when touched,
+    since there is no baseline to prove its input is unchanged.
     """
     row = cur.execute(REOPEN_SQL, {"origin": origin, "key": key}).fetchone()
     return bool(row and row[0] == "pending")

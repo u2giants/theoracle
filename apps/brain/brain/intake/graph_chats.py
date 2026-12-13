@@ -281,7 +281,8 @@ def store(conn: psycopg.Connection, threads: list[Thread]) -> None:
                     "token_count": th.tokens,
                 },
             )
-            reopen_on_change(cur, "teams_chat", th.thread_key)
+            if _chat_id(th) is None:
+                reopen_on_change(cur, "teams_chat", th.thread_key)
         for chat_id in touched_chats:
             rows = cur.execute(
                 "SELECT t.thread_key, t.source_id, i.id IS NOT NULL, "
@@ -308,6 +309,7 @@ def store(conn: psycopg.Connection, threads: list[Thread]) -> None:
                 if has_item:
                     entry[1].append((body_text, sent_at, drop_reason))
             for thread_key, (source_id, items) in by_thread.items():
+                reopen_on_change(cur, "teams_chat", thread_key)
                 if not items:
                     if source_id is None:
                         cur.execute(
