@@ -33,6 +33,7 @@ from zoneinfo import ZoneInfo
 from brain import storage as storage_mod
 from brain.config import Settings, get_settings, intake_spend_cap, openai_api_key
 from brain.db import get_pool, insert_job
+from brain.intake.clean import thread_evidence
 from brain.intake.gate import gate_pending_threads
 from brain.intake.retract import lock_intake_source_changes, thread_source_ids
 from brain.intake.screen import REMOVED_MARKER, contains_secret, safe_title
@@ -110,14 +111,15 @@ def safe_time(
 def render_thread(rows: list[dict[str, Any]], origin: str, now: datetime) -> str:
     """JSON turn list; a secret-dropped message stays as a marker turn."""
     turns = []
-    for r in rows:
+    evidence = thread_evidence(rows) if origin == "email" else [(None, None)] * len(rows)
+    for r, (clean_text, derived) in zip(rows, evidence, strict=True):
         when = safe_time(r["sent_at"], r["collected_at"], now)
         # B2: a row stored before pre-storage screening is re-screened here,
         # so no credential reaches a source, index or model.
         secret = r["drop_reason"] == "secret" or contains_secret(
             r["body_text"], r["raw"]
         )
-        text = REMOVED_MARKER if secret else r["body_text"]
+        text = REMOVED_MARKER if secret else (clean_text or r["body_text"])
         speaker = speaker_of(origin, r["author_ref"], r["raw"] or {})
         if contains_secret(speaker, None):
             speaker = "Unknown"
@@ -126,6 +128,7 @@ def render_thread(rows: list[dict[str, Any]], origin: str, now: datetime) -> str
                 "speaker": speaker,
                 "text": text,
                 "timestamp": when.astimezone(UTC).isoformat(),
+                **({"derived": derived} if derived and not secret else {}),
             }
         )
     return json.dumps(turns, ensure_ascii=False, indent=0)

@@ -4,7 +4,9 @@ Run: ``python -m brain.intake.graph_mail --days 90 --people <first>,<first> [--d
 
 Reads ONLY the mailboxes of the named people (resolved strictly, exactly one
 match each): messages received inside the window, newest first, with the
-plain-text ``uniqueBody`` (Graph already removes quoted history from it).
+plain-text ``uniqueBody`` as the message's own text and the full ``body``
+beside it (B2): the shared cleaner keeps quoted history only where no
+accessible identical original exists.
 Drafts are skipped. A message present in both mailboxes is stored once (keyed
 by its internet message id). One thread per ``conversationId``. Items go to
 ``cmap.intake_item`` / ``cmap.intake_thread`` with origin ``email``; cleaning
@@ -33,6 +35,7 @@ from psycopg.types.json import Json
 
 from brain.config import get_settings
 from brain.graph_ms import GRAPH, GraphPagingError, get_retry, graph_pages, graph_token
+from brain.intake.clean import capture_body
 from brain.intake.screen import safe_title, screen
 from brain.intake.sizing import resolve_people
 from brain.read.chunk import count_tokens
@@ -41,7 +44,7 @@ ORIGIN = "email"
 SELECT = (
     "id,internetMessageId,conversationId,subject,from,sender,toRecipients,"
     "ccRecipients,receivedDateTime,sentDateTime,isDraft,parentFolderId,"
-    "internetMessageHeaders,uniqueBody"
+    "internetMessageHeaders,uniqueBody,body"
 )
 TEXT_BODY = {"Prefer": 'outlook.body-content-type="text", IdType="ImmutableId"'}
 _EXCLUDED_FOLDERS = ("junkemail", "deleteditems")
@@ -97,6 +100,7 @@ def _since_param(since: datetime) -> str:
 
 
 def _item(m: dict[str, Any]) -> Item:
+    capture_body(m)  # B2: bounded full-body capture; idempotent
     body = (
         ((m.get("uniqueBody") or {}).get("content") or "").replace("\r\n", "\n").strip()
     )

@@ -553,8 +553,19 @@ def assemble(
     return out
 
 
-def apply(conn: Any, origin: str, signatures: Iterable[str] = ()) -> dict[str, int]:
-    """Clean every staged item of one origin in place; return counts per drop reason.
+def apply(
+    conn: Any,
+    origin: str,
+    signatures: Iterable[str] = (),
+    thread_keys: Iterable[str] | None = None,
+    page: int = 200,
+) -> dict[str, int]:
+    """Clean staged items of one origin in place; return counts per drop reason.
+
+    B2: ``thread_keys`` limits the work to the changed threads, cleaned in
+    bounded pages of ``page`` threads with a commit after each page (a
+    restart repeats at most one page; every write is idempotent). Without it,
+    every staged item of the origin is cleaned in one pass, as before.
 
     Kept items get their cleaned text in ``body_text``; dropped items get a
     ``drop_reason``. A secret item has ``body_text`` and ``raw`` blanked.
@@ -562,11 +573,29 @@ def apply(conn: Any, origin: str, signatures: Iterable[str] = ()) -> dict[str, i
     ``{"rule": "too_short"}``. Re-running is harmless.
     """
     counts: dict[str, int] = {}
+    sigs = tuple(signatures)
+    if thread_keys is None:
+        _apply_page(conn, origin, sigs, None, counts)
+    else:
+        keys = sorted(set(thread_keys))
+        for i in range(0, len(keys), max(1, page)):
+            _apply_page(conn, origin, sigs, keys[i : i + page], counts)
+    return counts
+
+
+def _apply_page(
+    conn: Any,
+    origin: str,
+    signatures: tuple[str, ...],
+    keys: list[str] | None,
+    counts: dict[str, int],
+) -> None:
     with conn.cursor() as cur:
+        scope = "" if keys is None else " AND thread_key = ANY(%s)"
         cur.execute(
             "SELECT id, thread_key, body_text, raw FROM cmap.intake_item "
-            "WHERE origin = %s AND drop_reason IS NULL ORDER BY sent_at, id",
-            (origin,),
+            "WHERE origin = %s AND drop_reason IS NULL" + scope + " ORDER BY sent_at, id",
+            (origin,) if keys is None else (origin, keys),
         )
         rows = [
             {"id": r[0], "thread_key": r[1], "body_text": r[2], "raw": r[3]}
@@ -616,7 +645,138 @@ def apply(conn: Any, origin: str, signatures: Iterable[str] = ()) -> dict[str, i
                     (th.tokens, origin, th.thread_key),
                 )
     conn.commit()
-    return counts
+
+
+# --- B2: full-body capture and per-change quote cleaning (#768) ---------------
+
+CLEANER_VERSION = "b2-quotes-1"
+MAX_BODY_CHARS = 200_000  # bounded capture; larger bodies keep a visible gap
+
+
+def capture_body(m: dict[str, Any]) -> None:
+    """Bound and normalize a provider message's full ``body`` in place.
+
+    ``uniqueBody`` stays the message's own text (its identity hash never
+    changes). The full body is kept beside it only when it adds something;
+    HTML is converted to text and an oversized body is cut with a visible
+    ``capture_gap`` so the gap is never silent.
+    """
+    body = m.get("body")
+    if not isinstance(body, dict):
+        return
+    full = str(body.get("content") or "")
+    if str(body.get("contentType") or "").lower() == "html":
+        full = html_to_text(full)
+    full = full.replace("\r\n", "\n").strip()
+    unique = (
+        ((m.get("uniqueBody") or {}).get("content") or "").replace("\r\n", "\n").strip()
+    )
+    if not full or full == unique:
+        m.pop("body", None)
+        return
+    if len(full) > MAX_BODY_CHARS:
+        m["capture_gap"] = {"reason": "oversize", "chars": len(full)}
+        full = full[:MAX_BODY_CHARS]
+    m["body"] = {"contentType": "text", "content": full}
+
+
+def _norm(line: str) -> str:
+    return " ".join(line.lstrip("> \t").split()).lower()
+
+
+def _segments(tail: str) -> list[tuple[int, int]]:
+    """Offsets of quoted segments: each starts at a history header line."""
+    starts = [0]
+    pos = 0
+    lines = tail.split("\n")
+    for i, ln in enumerate(lines):
+        if i and not _is_header(lines[i - 1]) and (
+            _ON_WROTE.match(ln)
+            or _ORIGINAL.match(ln)
+            or (
+                _HISTORY_HEADER.match(ln)
+                and i + 1 < len(lines)
+                and _HISTORY_HEADER.match(lines[i + 1])
+            )
+        ):
+            starts.append(pos)
+        pos += len(ln) + 1
+    ends = starts[1:] + [len(tail)]
+    return [(a, b) for a, b in zip(starts, ends, strict=True) if tail[a:b].strip()]
+
+
+def _is_header(line: str) -> bool:
+    return bool(
+        _ON_WROTE.match(line) or _ORIGINAL.match(line) or _HISTORY_HEADER.match(line)
+    )
+
+
+def thread_evidence(rows: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any] | None]]:
+    """Per message: its evidence text and a derived-span record (or None).
+
+    The shared per-change cleaner for email. Quoted history from the full body
+    is removed only where an accessible identical original exists (every
+    substantive line of the quoted segment is in another kept message of the
+    thread). Otherwise the segment is kept, so a forwarded approval missing
+    from ``uniqueBody`` survives; if the original later disappears, the next
+    render restores it. Spans carry offsets into the full body, its hash, the
+    rule version and the reason. Pure and deterministic: replays match.
+    """
+    holders: dict[str, int] = {}  # normalized line -> kept messages holding it
+    for r in rows:
+        if r.get("drop_reason") is None:
+            for n in {n for n in map(_norm, (r.get("body_text") or "").split("\n")) if n}:
+                holders[n] = holders.get(n, 0) + 1
+    out: list[tuple[str, dict[str, Any] | None]] = []
+    for r in rows:
+        base = r.get("body_text") or ""
+        raw = r.get("raw") or {}
+        full = str((raw.get("body") or {}).get("content") or "")
+        if not full or r.get("drop_reason") is not None:
+            out.append((base, None))
+            continue
+        idx = full.find(base) if base else 0
+        if idx >= 0:
+            start = idx + len(base)
+        else:
+            lines = full.split("\n")
+            cut, pos = len(full), 0
+            for i, ln in enumerate(lines):
+                if _is_header(ln) and (
+                    not _HISTORY_HEADER.match(ln)
+                    or (i + 1 < len(lines) and _HISTORY_HEADER.match(lines[i + 1]))
+                ):
+                    cut = pos
+                    break
+                pos += len(ln) + 1
+            start = cut
+        tail = full[start:]
+        own = {n for n in map(_norm, base.split("\n")) if n}
+        spans: list[dict[str, Any]] = []
+        kept: list[str] = []
+        for a, b in _segments(tail):
+            seg = tail[a:b]
+            body_lines = [
+                _norm(ln) for ln in seg.split("\n") if _norm(ln) and not _is_header(ln)
+            ]
+            # Accessible only when another kept message holds every line.
+            accessible = all(holders.get(n, 0) - (n in own) > 0 for n in body_lines)
+            reason = "accessible_original" if accessible else "no_accessible_original"
+            spans.append({"start": start + a, "end": start + b, "reason": reason})
+            if not accessible:
+                kept.append(seg.strip())
+        text = base
+        if kept:
+            text = "\n\n".join([base, *kept]).strip() if base else "\n\n".join(kept)
+        record = {
+            "rule": CLEANER_VERSION,
+            "original_sha256": hashlib.sha256(full.encode("utf-8")).hexdigest(),
+            "spans": spans,
+        }
+        if raw.get("capture_gap"):
+            record["gap"] = raw["capture_gap"]
+        out.append((text, record))
+    return out
 
 
 def load_signatures(path: str | None) -> list[str]:

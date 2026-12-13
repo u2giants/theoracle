@@ -457,3 +457,113 @@ def test_designflow_sender_is_portal_not_internal_human() -> None:
         },
     )
     assert clean_item(dflow_alert, seen).drop_reason is None
+
+
+# --- B2 (#768): full-body capture and per-change quote cleaning ---------------
+
+APPROVAL = "Approved: release PO 4471 for the Spanish packaging run."
+ASK = "Can we release PO 4471 now? The factory is waiting on our answer today."
+
+
+def _msg(unique: str, full: str, **extra: Any) -> dict[str, Any]:
+    return {
+        "id": extra.pop("id", "p1"),
+        "internetMessageId": extra.pop("iid", "<m1@example.test>"),
+        "conversationId": "c1",
+        "receivedDateTime": "2026-12-01T10:00:00Z",
+        "uniqueBody": {"contentType": "text", "content": unique},
+        "body": {"contentType": "text", "content": full},
+        **extra,
+    }
+
+
+def _row(text: str, raw: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {"body_text": text, "raw": raw or {}, "drop_reason": None}
+
+
+def test_safe_spans_and_short_replies() -> None:
+    from brain.intake.graph_mail import _item
+
+    quote = f"From: Buyer\nSent: Monday\nTo: Ops\nSubject: PO\n{ASK}"
+    reply = _msg("No.", "No.\n\n" + quote)
+    it = _item(reply)
+    assert it.body_text == "No."  # identity text is still uniqueBody
+    rows = [_row(ASK), _row(it.body_text, it.raw)]
+    ev = clean.thread_evidence(rows)
+    # The original is in the thread: its quote is removed, the short reply stays.
+    text, rec = ev[1]
+    assert text == "No."
+    assert rec is not None and rec["rule"] == clean.CLEANER_VERSION
+    span = rec["spans"][0]
+    full = it.raw["body"]["content"]
+    assert span["reason"] == "accessible_original"
+    assert full[span["start"] : span["end"]].strip() == quote  # byte-accurate offsets
+    # When the original disappears the quote is restored, in Spanish too.
+    es = "El lun, 1 dic 2026 Comprador escribió:\n> No envíen sin aprobación."
+    it2 = _item(_msg("Sí, de acuerdo.", "Sí, de acuerdo.\n" + es, iid="<m2@x>"))
+    alone = clean.thread_evidence([_row(it.body_text, it.raw), _row(it2.body_text, it2.raw)])
+    assert ASK in alone[0][0] and "No envíen sin aprobación." in alone[1][0]
+    assert alone[1][1]["spans"][0]["reason"] == "no_accessible_original"
+    # Replay is deterministic.
+    assert clean.thread_evidence(rows) == ev
+
+
+def test_full_body_redaction_before_store() -> None:
+    from brain.intake.graph_mail import _item
+    from brain.intake.screen import screen
+
+    cred = "password: " + "hunter" + "22"
+    fwd = f"FYI\n\nFrom: Boss\nSent: Tue\nTo: Me\nSubject: PO 4471\n{APPROVAL}\n{cred}"
+    it = _item(_msg("FYI", fwd))
+    body, raw, _, drop = screen(it.body_text, it.raw, it.content_hash)
+    assert drop == "secret" and body == "" and "hunter22" not in str(raw)
+    # Without the credential the forwarded approval (absent from uniqueBody) survives.
+    it = _item(_msg("FYI", fwd.replace(cred, "")))
+    body, raw, _, drop = screen(it.body_text, it.raw, it.content_hash)
+    assert drop is None
+    text, _ = clean.thread_evidence([_row(body, raw)])[0]
+    assert APPROVAL in text and text.startswith("FYI")
+
+
+def test_full_body_capture_bounded_html_and_dedup() -> None:
+    m = _msg("Hi", "<p>Hi</p><script>x()</script>", id="p2")
+    m["body"]["contentType"] = "html"
+    clean.capture_body(m)
+    assert "body" not in m  # identical to uniqueBody: nothing extra stored
+    big = _msg("Hi", "Hi\n" + "y" * (clean.MAX_BODY_CHARS + 10))
+    clean.capture_body(big)
+    assert len(big["body"]["content"]) == clean.MAX_BODY_CHARS
+    assert big["capture_gap"]["reason"] == "oversize"
+    clean.capture_body(big)  # idempotent on restart
+    assert len(big["body"]["content"]) == clean.MAX_BODY_CHARS
+    assert clean.thread_evidence([_row("Hi", big)])[0][1]["gap"]["reason"] == "oversize"
+
+
+def test_apply_changed_threads_in_bounded_pages(db: Any) -> None:
+    from brain.migrate import migrate
+
+    migrate()
+    long = "The vendor needs the final artwork approved before the order ships. " * 3
+    with db.cursor() as cur:
+        cur.execute("DELETE FROM cmap.intake_item WHERE origin = 'email'")
+        cur.execute("DELETE FROM cmap.intake_thread WHERE origin = 'email'")
+        for key in ("a", "b", "c"):
+            cur.execute(
+                "INSERT INTO cmap.intake_thread (origin, thread_key) VALUES ('email', %s)",
+                (key,),
+            )
+            cur.execute(
+                "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, body_text, raw, content_hash) "
+                "VALUES ('email', %s, %s, now(), %s, '{}'::jsonb, 'h')",
+                ("m" + key, key, long + "\n> quoted"),
+            )
+    db.commit()
+    counts = clean.apply(db, "email", thread_keys=["a", "b"], page=1)
+    again = clean.apply(db, "email", thread_keys=["a", "b"], page=1)  # restart
+    assert counts["kept"] == 2 and again["kept"] == 2
+    bodies = dict(
+        db.execute(
+            "SELECT thread_key, body_text FROM cmap.intake_item WHERE origin = 'email'"
+        ).fetchall()
+    )
+    assert "> quoted" not in bodies["a"] and "> quoted" in bodies["c"]

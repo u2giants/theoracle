@@ -49,12 +49,26 @@ def _has_named_credential(raw: Any) -> bool:
     return False
 
 
+def _strings(raw: Any) -> Any:
+    """Every string leaf, unescaped (JSON escapes hide line-start credentials)."""
+    if isinstance(raw, str):
+        yield raw
+    elif isinstance(raw, dict):
+        for k, v in raw.items():
+            yield str(k)
+            yield from _strings(v)
+    elif isinstance(raw, (list, tuple)):
+        for v in raw:
+            yield from _strings(v)
+
+
 def contains_secret(body_text: str | None, raw: Any) -> bool:
     """True when the body or any raw field holds a credential."""
     return (
         is_secret(body_text or "")
         or _has_named_credential(raw)
         or is_secret(_raw_text(raw or {}))
+        or any(is_secret(t) for t in _strings(raw or {}))
     )
 
 
