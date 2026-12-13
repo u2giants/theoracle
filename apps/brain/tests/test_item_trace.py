@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from psycopg.types.json import Jsonb
 
-from brain import function_assign
+from brain import function_assign, item_trace
 from brain.extract import designflow_licensing as dl
 from brain.extract.events import upsert_event
 from brain.extract.order_history import Order, ingest_order
@@ -226,35 +226,22 @@ def _split_order(lines: dict[str, set[str]]) -> dict[str, Any]:
         "lines": [{"from_key": k} for k in lines],
         "line_links": links,
         "events": [],
+        "productions": [],
+        "factories": [],
     }
 
 
-def test_split_order_is_not_complete_when_only_part_is_through() -> None:
-    """#768 B4: pooled qualifiers across lines must never mark a split order complete."""
-    from brain.item_trace import is_end_to_end
-
-    reached = {"Design", "Production"}
-    # Line A was produced and shipped; line B was only invoiced. No single line
-    # has a full chain, so the order is not complete.
+def test_split_order_is_not_complete_when_only_part_is_through(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     split = _split_order({"SO1:1": {"allocated_to", "fulfills"}, "SO1:2": {"bills"}})
-    assert is_end_to_end(split, reached) is False
-    # A known valid chain on one line still completes to its last evidenced stage.
-    whole = _split_order(
-        {"SO1:1": {"allocated_to", "fulfills", "bills", "received_by"}, "SO1:2": set()}
-    )
-    whole["events"] = [{"object": "order_line:SO1:1", "activity": "PO sent to factory"}]
-    assert is_end_to_end(whole, reached) is True
+    monkeypatch.setattr(item_trace, "collect", lambda *_: split)
 
+    trace = build_item_trace(NUMBER, conn=object())
 
-def test_factory_po_must_belong_to_the_line_with_all_three_records() -> None:
-    from brain.item_trace import is_end_to_end
-
-    data = _split_order({
-        "SO1:1": {"allocated_to", "fulfills", "bills", "received_by"},
-        "SO1:2": {"allocated_to"},
-    })
-    data["events"] = [{"object": "order_line:SO1:2", "activity": "PO sent to factory"}]
-    assert is_end_to_end(data, {"Design", "Production"}) is False
+    assert trace["end_to_end"] is False
+    assert any("split across lines" in gap for gap in trace["missing_evidence"])
+    assert any("No customer-receipt record" in gap for gap in trace["missing_evidence"])
 
 
 def test_per_line_results_keep_delivery_unknown() -> None:
@@ -272,18 +259,27 @@ def test_per_line_results_keep_delivery_unknown() -> None:
     assert {r["delivery_status"] for r in rows.values()} == {"unknown"}
 
 
-def test_no_line_is_complete_without_receipt_evidence() -> None:
-    """#768 B4 auditor finding: completion requires the line's own receipt."""
-    from brain.item_trace import is_end_to_end, line_results
+def test_receipt_record_does_not_prove_full_delivery_or_chain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = _split_order({"SO1:1": {"allocated_to", "fulfills", "bills", "received_by"}})
+    data["events"] = [
+        {
+            "object": object_key, "activity": activity, "at": datetime(2026, 3, 3, tzinfo=UTC),
+            "event_id": object_key, "attributes": {}, "who": None, "role": None,
+            "source_id": "source", "quote": activity, "origin": "test",
+        }
+        for object_key, activity in (
+            ("task:t1", "Task created"),
+            ("order_line:SO1:1", "PO sent to factory"),
+        )
+    ]
+    monkeypatch.setattr(item_trace, "collect", lambda *_: data)
 
-    reached = {"Design", "Production"}
-    without = _split_order({"SO1:1": {"allocated_to", "fulfills", "bills"}})
-    without["events"] = [{"object": "order_line:SO1:1", "activity": "PO sent to factory"}]
-    assert is_end_to_end(without, reached) is False
-    assert line_results(without)[0]["chain_complete"] is False
-    received = _split_order({"SO1:1": {"allocated_to", "fulfills", "bills", "received_by"}})
-    received["events"] = without["events"]
-    assert is_end_to_end(received, reached) is True
-    row = line_results(received)[0]
-    assert row["chain_complete"] is True
-    assert row["delivery_status"] == "received"
+    trace = build_item_trace(NUMBER, conn=object())
+
+    assert trace["end_to_end"] is False
+    assert trace["delivery_status"] == "receipt_recorded"
+    assert "Full delivery quantities are unverified" in trace["delivery_basis"]
+    assert trace["lines"][0]["chain_complete"] is False
+    assert trace["lines"][0]["delivery_status"] == "receipt_recorded"
