@@ -576,10 +576,11 @@ def run_collect(
                         # backfill completes and the origin stays healthy.
                         logger.info("intake_collect %s partition: no account", origin)
                         report["partitions_no_account"] += 1
-                        # B1: a mailbox that WAS collected and now 404s keeps its
-                        # watermark, so mail from the outage is read when it
-                        # returns (#768: advancing here skipped it for good).
-                        if not (origin == "email" and wm_raw is not None):
+                        # B1: a mailbox error never advances its watermark, so
+                        # mail from the outage is read when it returns (#768:
+                        # advancing here skipped it for good). The mailbox shows
+                        # as denied in mailbox_freshness with its last-good time.
+                        if origin != "email":
                             _advance_partition(conn, origin, person.employee_id, now)
                         no_acct += 1
                         continue
