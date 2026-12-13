@@ -298,6 +298,12 @@ def build_item_trace(
     return {
         "item_number": number,
         "end_to_end": is_end_to_end(data, reached),
+        "delivery_status": "unknown",
+        "delivery_basis": (
+            "Oracle holds no customer receipt record; invoices, pick tickets, "
+            "warehouse arrival and port dates never prove delivery."
+        ),
+        "lines": line_results(data),
         "stages_reached": [s for s in STAGES if s in reached],
         "handoffs": handoffs,
         "steps": steps[:MAX_STEPS],
@@ -327,6 +333,30 @@ def is_end_to_end(data: dict[str, Any], reached: set[str]) -> bool:
 
 
 LINE_CHAIN = frozenset({"allocated_to", "fulfills", "bills"})
+
+
+def line_results(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Per order line: its own production orders, pick tickets and invoices."""
+    out: dict[str, dict[str, Any]] = {
+        r["from_key"]: {"order_line": r["from_key"], "production_orders": [],
+                        "pick_tickets": [], "invoices": []}
+        for r in data["lines"]
+    }
+    field = {"allocated_to": "production_orders", "fulfills": "pick_tickets",
+             "bills": "invoices"}
+    for r in data["line_links"]:
+        name = field.get(r["qualifier"])
+        if name is None:
+            continue
+        if r.get("from_type") == "order_line" and r["from_key"] in out:
+            out[r["from_key"]][name].append(r["to_key"])
+        elif r.get("to_type") == "order_line" and r["to_key"] in out:
+            out[r["to_key"]][name].append(r["from_key"])
+    complete = set(complete_lines(data))
+    for key, row in out.items():
+        row["chain_complete"] = key in complete
+        row["delivery_status"] = "unknown"
+    return [out[k] for k in sorted(out)]
 
 
 def complete_lines(data: dict[str, Any]) -> list[str]:

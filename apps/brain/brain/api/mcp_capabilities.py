@@ -639,6 +639,9 @@ def trace_item_journey(args: dict[str, Any]) -> dict[str, Any]:
     return {
         "item_number": trace["item_number"],
         "end_to_end": trace["end_to_end"],
+        "delivery_status": trace["delivery_status"],
+        "delivery_basis": trace["delivery_basis"],
+        "lines": trace["lines"],
         "stages_reached": trace["stages_reached"],
         "handoffs": handoffs,
         "steps_total": trace["steps_total"],

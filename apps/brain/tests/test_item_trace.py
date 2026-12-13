@@ -247,3 +247,14 @@ def test_factory_po_must_belong_to_the_line_with_all_three_records() -> None:
     })
     data["events"] = [{"object": "order_line:SO1:2", "activity": "PO sent to factory"}]
     assert is_end_to_end(data, {"Design", "Production"}) is False
+
+def test_per_line_results_keep_delivery_unknown() -> None:
+    """#768 B4: per-line chains are reported, and delivery is never inferred."""
+    from brain.item_trace import line_results
+
+    data = _split_order({"SO1:1": {"allocated_to", "fulfills", "bills"}, "SO1:2": {"bills"}})
+    rows = {r["order_line"]: r for r in line_results(data)}
+    assert rows["SO1:1"]["chain_complete"] is True
+    assert rows["SO1:2"]["chain_complete"] is False
+    assert rows["SO1:2"]["invoices"] == ["invoice:SO1:2"]
+    assert {r["delivery_status"] for r in rows.values()} == {"unknown"}
