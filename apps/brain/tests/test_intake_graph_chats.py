@@ -231,6 +231,8 @@ def test_collect_filters_splits_and_skips_forbidden_chat():
     # A chat both managers are in is read once.
     shared_reads = [u for u in record if "/chats/synthetic-chat-shared/messages" in u]
     assert len(shared_reads) == 1
+    # #768 B1: messages are read newest-CREATED first, so the window edge is exact.
+    assert "createdDateTime" in shared_reads[0]
     # The stale chat is never opened (its route does not exist; a 404 would raise).
     assert not any("synthetic-chat-stale" in url for url in record)
     # Paging stopped at the window edge: the page after the old message is not fetched.

@@ -101,7 +101,10 @@ def window_messages(
     ends the read; the generator is abandoned and no further page is fetched.
     """
     kept: list[dict[str, Any]] = []
-    for m in graph_pages(client, f"{GRAPH}/chats/{chat_id}/messages", {"$top": 50}):
+    # Graph's default order is lastModifiedDateTime: one reaction on an old
+    # message ended the read early and skipped newer ones for good (#768 B1).
+    params = {"$top": 50, "$orderby": "createdDateTime desc"}
+    for m in graph_pages(client, f"{GRAPH}/chats/{chat_id}/messages", params):
         stats.messages_read += 1
         if _parse(m["createdDateTime"]) < since:
             break
