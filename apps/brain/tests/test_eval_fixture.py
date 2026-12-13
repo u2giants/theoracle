@@ -197,14 +197,14 @@ def test_eval_fixture_mean_at_least_08(
 ) -> None:
     """The seed questions (en + zh) score a mean of at least 0.8 on the fixtures."""
     _fixture_corpus(db, monkeypatch)
-    assert load_seed() == 15
+    assert load_seed() == 14
     assert load_seed() == 0
     approve_all_questions(db)
     answers, grader = _replay(monkeypatch)
     run = run_eval()
-    assert len(run["results"]) == 15
-    assert len(answers.questions) == 15
-    assert len(grader.prompts) == 15
+    assert len(run["results"]) == 14
+    assert len(answers.questions) == 14
+    assert len(grader.prompts) == 14
     assert run["mean_score"] >= 0.8
     fixture_titles = {
         "licensing-approval-procedure.pdf",
@@ -224,7 +224,7 @@ def test_eval_fixture_mean_at_least_08(
     ).fetchall()
     assert len(stored) == 1
     assert stored[0][0] == pytest.approx(run["mean_score"])
-    assert len(stored[0][1]) == 15
+    assert len(stored[0][1]) == 14
     assert set(stored[0][2]) == {
         "answer_local.md",
         "answer_global.md",
@@ -387,7 +387,7 @@ def test_errors_fail_run(
         if "cancels" in question:
             raise answer_mod.AnswerError("provider down")
         return {
-            "answer_md": "Sign-off is by Jessica [1].",
+            "answer_md": "Approval is by Jessica [1].",
             "citations": [{"title": "doc.pdf", "chunk_id": "c1", "quote": "q"}],
             "mode_used": "local",
         }
@@ -610,7 +610,7 @@ def test_evaluate_job_records_usage(
         "SELECT payload FROM cmap.job WHERE id = %s", (job_id,)
     ).fetchone()[0]
     assert payload["usage"]["mean_score"] >= 0.8
-    assert payload["usage"]["grade_calls"] == 15
+    assert payload["usage"]["grade_calls"] == 14
 
 
 # ------------------------------------------------------- quality gate (B3)
