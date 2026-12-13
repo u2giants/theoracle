@@ -172,8 +172,9 @@
     {
       "question": "When the licensing sheet is wrong, what breaks downstream? Trace the impact through the flowchart, the automation workflow document and the transcript.",
       "expected_points": [
-        "A wrong or late licensing sheet delays the licensor submission",
-        "PO creation waits on the licensing record"
+        "A wrong licensing sheet holds up the licensor submission",
+        "PO creation waits on the licensing record",
+        "Correcting the sheet sends the work back to the Licensing Team"
       ],
       "expected_source_titles": [
         "Licensing_Sheet_Automation_Workflow.pdf",

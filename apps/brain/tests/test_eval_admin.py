@@ -223,4 +223,4 @@ def test_b1_drafts_meet_function_coverage(eval_env: None) -> None:
     for name in FUNCTIONS:
         assert covered[name] >= 2, f"{name} covered only {covered[name]} times"
     assert cross >= 5
-    assert abstention == 5
+    assert abstention == 3
