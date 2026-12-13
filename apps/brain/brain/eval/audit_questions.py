@@ -117,7 +117,11 @@ def _sha(value: str) -> str:
 
 
 def group_of(roles: str) -> str:
-    for part in (p.strip().lower() for p in roles.split("|")):
+    parts = [p.strip().lower() for p in roles.split("|")]
+    # QC staff also hold "production coordinator"; the narrower group wins.
+    if any(p == "qc" or p.startswith("quality") for p in parts):
+        return "quality_control"
+    for part in parts:
         if part.startswith(_DESIGN_FIRST) or part.endswith("designer"):
             return "design"
         for needle, group in _ROLE_GROUPS:

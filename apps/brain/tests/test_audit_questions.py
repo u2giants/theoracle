@@ -75,6 +75,7 @@ def test_departments_follow_directory_roles():
     assert aq.group_of("creative designer-Lic") == "design"
     assert aq.group_of("project manager-Lic") == "licensing"
     assert aq.group_of("QC|Employee") == "quality_control"
+    assert aq.group_of("production coordinator|QC") == "quality_control"
     assert aq.group_of("admin") == "other"
 
 
