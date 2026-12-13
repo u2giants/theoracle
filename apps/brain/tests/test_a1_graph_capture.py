@@ -26,6 +26,8 @@ class _Conn:
             return R([(m, a) for m, a in getattr(self, "held", []) if m in params[0]])
         if sql is cap.IDENTITY_SQL:
             return R([(m,) for m in getattr(self, "identity", []) if m in params[0]])
+        if sql.startswith("SET LOCAL"):
+            return R([])
         if sql is cap.WINDOW_SQL:
             return R(getattr(self, "windows", []))
         return R([(c, m, r) for c in params[0] for m, r in self.oracle.get(c, [])])

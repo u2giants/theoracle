@@ -187,6 +187,9 @@ def capture(
         return value.strip().strip("<>").strip().lower()
 
     norms = sorted({_norm(s) for s in source_ids})
+    # Both id lookups scan every email row (no index on the raw id); give this
+    # eval job's transaction room instead of the default timeout.
+    conn.execute("SET LOCAL statement_timeout = '10min'")
     held = {
         r[0]: r[1]
         for r in (conn.execute(GLOBAL_SQL, (norms,)).fetchall() if norms else [])
