@@ -66,6 +66,7 @@ class Stats:
     chats_listed: int = 0
     chats_read: int = 0
     chats_refused: int = 0  # 403 on a chat's messages: skipped, not fatal
+    refused_by: dict[str, int] = field(default_factory=dict)
     messages_read: int = 0
     skipped: dict[str, int] = field(default_factory=dict)
     messages_kept: int = 0
@@ -174,6 +175,13 @@ def collect(
                 if exc.response.status_code != 403:
                     raise
                 stats.chats_refused += 1
+                # #768 B1: why chats are refused, as counts (chat type + Graph code).
+                try:
+                    code = str(exc.response.json()["error"]["code"])
+                except Exception:  # noqa: BLE001 - no JSON error body
+                    code = "none"
+                key = f"{chat.get('chatType') or 'unknown'}:{code if code.isalpha() else 'other'}"
+                stats.refused_by[key] = stats.refused_by.get(key, 0) + 1
                 continue
             stats.chats_read += 1
             chat_threads = split_threads(chat, msgs)

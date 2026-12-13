@@ -225,6 +225,7 @@ def test_collect_filters_splits_and_skips_forbidden_chat():
     }
     assert stats.skipped == {"deleted": 1, "application": 1, "not_message": 1}
     assert stats.chats_refused == 1  # the 403 chat was skipped, not fatal
+    assert sum(stats.refused_by.values()) == 1  # counted by chat type and Graph code
     assert stats.chats_read == 2
     assert stats.people == 2
 
