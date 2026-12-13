@@ -241,3 +241,73 @@ def test_copy_path_screens_credentials_before_write(db: Any) -> None:
         "SELECT body_text, drop_reason FROM cmap.intake_item WHERE id = %s", (item,)
     ).fetchone()
     assert body == "" and drop == "secret"
+
+
+def test_one_time_reread_quarantines_only_unheld_recent_mail(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from brain.intake import collect, ingest
+
+    recent = datetime.now(UTC) - timedelta(days=1)
+    for key, ext in (
+        ("held", "<held@x>"),
+        ("unheld", "<unheld@x>"),
+        ("old", "<old@x>"),
+    ):
+        sent = recent if key != "old" else recent - timedelta(days=4000)
+        db.execute(
+            "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, "
+            "body_text, content_hash) VALUES ('email', %s, %s, %s, 'legacy body', md5(%s))",
+            (ext, key, sent, key),
+        )
+        db.execute(
+            "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+            "VALUES ('email', %s, 'kept', 1)",
+            (key,),
+        )
+        db.commit()
+        ingest.ingest_thread(db, "email", key, "t", recent)
+        db.commit()
+    db.execute("TRUNCATE cmap.intake_roster")
+    db.execute(
+        "INSERT INTO cmap.intake_roster (employee_id, email, display_name, origins) "
+        "VALUES (%s, %s, 'x', '{email}')",
+        (EMP_A, BOX_A),
+    )
+    db.execute(
+        "UPDATE cmap.connector_state SET cursor = '{}'::jsonb WHERE origin = 'email'"
+    )
+    db.commit()
+
+    def fake_fetch(conn: Any, person: Any, since: datetime) -> Any:
+        mail_copies.record_occurrence(
+            conn,
+            tenant_id=TENANT,
+            mailbox=BOX_A,
+            provider_id="p-held",
+            internet_id="<held@x>",
+            thread_key="held",
+            sender=None,
+            subject=None,
+            sent_at=recent,
+            body_text="legacy body",
+            folder_id="inbox",
+            allowed_employee_ids=[EMP_A],
+            observed_at=recent,
+        )
+        return collect.PartitionResult()
+
+    monkeypatch.setattr(collect, "_fetch_mail", fake_fetch)
+    report = collect.run_mail_reread()
+    assert report["quarantined"] == 1 and report["failed"] == 0
+    scopes = dict(
+        db.execute(
+            "SELECT t.thread_key, s.visibility_scope FROM cmap.intake_thread t "
+            "JOIN cmap.source s ON s.id = t.source_id WHERE t.origin = 'email'"
+        ).fetchall()
+    )
+    assert scopes["unheld"] == "quarantined"
+    assert scopes["held"] != "quarantined" and scopes["old"] != "quarantined"
+    # Resumable: a second run skips the finished mailbox and quarantines nothing new.
+    again = collect.run_mail_reread()
+    assert again["skipped_done"] == 1 and again["quarantined"] == 0

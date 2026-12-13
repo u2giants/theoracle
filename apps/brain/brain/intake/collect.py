@@ -37,7 +37,7 @@ from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
 from brain.db import INTAKE_BACKFILL_LANE, INTAKE_LANE, MAIN_LANE, get_pool, insert_job
-from brain.intake.retract import retract_intake_item
+from brain.intake.retract import lock_intake_source_changes, retract_intake_item
 
 logger = logging.getLogger(__name__)
 
@@ -1060,8 +1060,85 @@ def run_clickup_content(
     return report
 
 
+def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
+    """B1 one-time re-read (#768): record which mailboxes hold each message.
+
+    Re-enumerates every roster mailbox over its backfill window under current
+    permissions, recording copies; per-mailbox progress is committed so a
+    restart resumes. Then quarantines (excludes from Brain use) email sources
+    whose messages all fall inside the re-read window yet no mailbox holds.
+    Messages older than the window are left alone. Counts only; no content.
+    """
+    from brain.intake.retract import quarantine_or_revoke_source
+
+    del settings
+    report: dict[str, Any] = {
+        "mailboxes": 0,
+        "failed": 0,
+        "skipped_done": 0,
+        "quarantined": 0,
+    }
+    floor: datetime | None = None
+    with get_pool().connection() as conn:
+        done = set(
+            (
+                conn.execute(
+                    "SELECT cursor->'b1_reread_done' FROM cmap.connector_state "
+                    "WHERE origin = 'email'"
+                ).fetchone()
+                or [None]
+            )[0]
+            or []
+        )
+        for person in _roster(conn):
+            if "email" not in person.origins or not person.email:
+                continue
+            since = datetime.now(UTC) - timedelta(days=person.backfill_days)
+            floor = since if floor is None or since > floor else floor
+            if person.employee_id in done:
+                report["skipped_done"] += 1
+                continue
+            try:
+                _fetch_mail(conn, person, since)
+                conn.execute(
+                    "UPDATE cmap.connector_state SET cursor = jsonb_set(cursor, "
+                    "'{b1_reread_done}', COALESCE(cursor->'b1_reread_done', '[]'::jsonb) "
+                    "|| to_jsonb(%s::text)) WHERE origin = 'email'",
+                    (person.employee_id,),
+                )
+                conn.commit()
+                report["mailboxes"] += 1
+            except Exception as exc:  # noqa: BLE001 - one mailbox never stops the rest
+                conn.rollback()
+                _record_mail_failure(conn, person, exc)
+                report["failed"] += 1
+        if report["failed"] or floor is None:
+            report["quarantine"] = "skipped_until_every_mailbox_reread"
+            return report
+        rows = conn.execute(
+            "SELECT DISTINCT t.source_id::text FROM cmap.intake_thread t "
+            "JOIN cmap.source s ON s.id = t.source_id "
+            "WHERE t.origin = 'email' AND s.retracted_at IS NULL "
+            "AND s.visibility_scope <> 'quarantined' "
+            "AND NOT EXISTS (SELECT 1 FROM cmap.intake_item i "
+            "  WHERE i.origin = 'email' AND i.thread_key = t.thread_key "
+            "  AND (i.sent_at < %s OR EXISTS (SELECT 1 FROM cmap.mail_occurrence o "
+            "  WHERE o.intake_item_id = i.id AND o.removed_at IS NULL)))",
+            (floor,),
+        ).fetchall()
+        for (source_id,) in rows:
+            lock_intake_source_changes(conn)
+            quarantine_or_revoke_source(conn, source_id, "b1_no_mailbox_copy")
+            conn.commit()
+            report["quarantined"] += 1
+    return report
+
+
 def handle_intake_collect(job: dict[str, Any]) -> None:
     payload = job.get("payload") or {}
+    if payload.get("mode") == "mail_reread":
+        logger.info("intake_collect: %s", run_mail_reread(get_settings()))
+        return
     if payload.get("mode") == "clickup_process":
         from brain.intake.clickup_projection import run as project_clickup
 
