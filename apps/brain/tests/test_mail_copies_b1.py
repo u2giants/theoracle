@@ -81,7 +81,7 @@ def test_repeated_or_unrecognized_removal_preserves_other_copy(db: Any, monkeypa
     from brain.intake.graph_mail import Stats
 
     monkeypatch.setenv("AZURE_TENANT_ID", TENANT)
-    person = Person(EMP_A, BOX_A, "Synthetic", ["email"], 90, None)
+    person = Person(EMP_A, BOX_A, "Synthetic", ["email"], 90, None, T0)
     item = _copy(db, BOX_A, "pa", EMP_A)
     _copy(db, BOX_B, "pb", EMP_B)
     stats = Stats(removed=[

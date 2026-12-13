@@ -64,6 +64,7 @@ class Person:
 class PartitionResult:
     threads_written: int = 0
     deleted: list[str] = field(default_factory=list)  # external ids to retract
+    retracted: int = 0  # items the fetcher already retracted itself
     seen: set[str] = field(default_factory=set)  # ClickUp task ids in the pass
 
 
