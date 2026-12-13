@@ -450,6 +450,7 @@ def test_route_functions_tie_breaks_by_key(
         lambda: SimpleNamespace(connection=lambda: nullcontext(conn)),
     )
     monkeypatch.setattr(answer, "load_functions", lambda _c: functions)
+    monkeypatch.setattr(answer, "_route_functions_via_decision", lambda *_a: None)
     monkeypatch.setattr(answer, "build_function_prompt", lambda *_a: "prompt")
     monkeypatch.setattr(
         answer,
