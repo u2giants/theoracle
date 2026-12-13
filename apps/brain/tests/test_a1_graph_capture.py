@@ -22,6 +22,8 @@ class _Conn:
             return R(self.replay)
         if sql is cap.ROSTER_SQL:
             return R([(e,) for e in self.roster])
+        if sql is cap.WINDOW_SQL:
+            return R(getattr(self, "windows", []))
         return R([(c, m, r) for c in params[0] for m, r in self.oracle.get(c, [])])
 
 
@@ -122,3 +124,35 @@ def test_graph_lookup_filters_folders_and_keeps_urls_out_of_logs(caplog):
     assert "a@pop.com" not in caplog.text
     assert "private-conversation" not in caplog.text
     assert "https://example.com/inbox" in caplog.text
+
+
+def test_missing_mail_is_split_by_collection_window():
+    from datetime import UTC, datetime
+
+    replay = [("1", _raw("c1", "a@pop.com", "x@ext.com"))]
+    conn = _Conn(replay, ["a@pop.com"], {"c1": [("<kept>", False)]})
+    conn.windows = [
+        (
+            "a@pop.com",
+            datetime(2026, 9, 1, tzinfo=UTC),
+            datetime(2026, 12, 1, tzinfo=UTC),
+        )
+    ]
+    source = [
+        {"internetMessageId": "<kept>", "receivedDateTime": "2026-10-01T00:00:00Z"},
+        {"internetMessageId": "<old>", "receivedDateTime": "2026-06-01T00:00:00Z"},
+        {"internetMessageId": "<lost>", "receivedDateTime": "2026-10-05T00:00:00Z"},
+        {"internetMessageId": "<new>", "receivedDateTime": "2026-12-05T00:00:00Z"},
+    ]
+    r = cap.capture(conn, lambda box, cid: source)
+    assert r["missing_in_oracle"] == 3
+    assert (
+        r["missing_before_window"],
+        r["missing_in_window"],
+        r["missing_after_last_pass"],
+    ) == (
+        1,
+        1,
+        1,
+    )
+    assert r["missing_in_window_by_month"] == {"2026-10": 1}

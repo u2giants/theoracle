@@ -49,6 +49,14 @@ ROSTER_SQL = (
     " AND 'email' = ANY(origins)"
 )
 
+# Per mailbox: start of its collection window, and its newest collected watermark.
+WINDOW_SQL = (
+    "SELECT lower(r.email), r.backfill_done_at - make_interval(days => r.backfill_days), "
+    "(cs.cursor->>r.employee_id::text)::timestamptz FROM cmap.intake_roster r "
+    "LEFT JOIN cmap.connector_state cs ON cs.origin = 'email' "
+    "WHERE r.active AND r.email IS NOT NULL AND 'email' = ANY(r.origins)"
+)
+
 Lookup = Callable[[str, str], list[dict[str, Any]]]
 
 
@@ -103,6 +111,9 @@ def capture(
     failures: dict[str, int] = {}
     source_copies = 0
     source_ids: set[str] = set()
+    # Per message: (earliest received, earliest window start, newest watermark).
+    received: dict[str, tuple[Any, Any, Any]] = {}
+    windows = {r[0]: (r[1], r[2]) for r in conn.execute(WINDOW_SQL).fetchall()}
     found: set[str] = set()
     incomplete: set[str] = set()
     searched = {cid for _, cid in pairs}
@@ -121,6 +132,17 @@ def capture(
             source_copies += 1
             source_ids.add(mid)
             found.add(cid)
+            when = _parse_ts(m.get("receivedDateTime"))
+            start, mark = windows.get(box, (None, None))
+            prev = received.get(mid)
+            if prev is None:
+                received[mid] = (when, start, mark)
+            else:
+                received[mid] = (
+                    min((t for t in (prev[0], when) if t), default=None),
+                    min((t for t in (prev[1], start) if t), default=None),
+                    max((t for t in (prev[2], mark) if t), default=None),
+                )
 
     oracle_active: set[str] = set()
     oracle_retracted: set[str] = set()
@@ -153,8 +175,44 @@ def capture(
         "matched": len(source_ids & oracle_active),
         "missing_in_oracle": len(source_ids - oracle_active - oracle_retracted),
         "in_oracle_not_at_source": len(oracle_checked - source_ids),
+        **_missing_split(source_ids - oracle_active - oracle_retracted, received),
         "source_sha256": _digest(source_ids),
         "oracle_active_sha256": _digest(oracle_active),
+    }
+
+
+def _parse_ts(value: Any) -> Any:
+    if not value:
+        return None
+    from datetime import datetime
+
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+
+def _missing_split(
+    missing: set[str], received: dict[str, tuple[Any, Any, Any]]
+) -> dict[str, Any]:
+    """Counts only: missing mail before its window, inside it, or after the last pass."""
+    before = inside = after = unknown = 0
+    by_month: dict[str, int] = {}
+    for mid in missing:
+        when, start, mark = received.get(mid, (None, None, None))
+        if when is None or start is None:
+            unknown += 1
+        elif when < start:
+            before += 1
+        elif mark is not None and when > mark:
+            after += 1
+        else:
+            inside += 1
+            key = when.strftime("%Y-%m")
+            by_month[key] = by_month.get(key, 0) + 1
+    return {
+        "missing_before_window": before,
+        "missing_in_window": inside,
+        "missing_after_last_pass": after,
+        "missing_window_unknown": unknown,
+        "missing_in_window_by_month": dict(sorted(by_month.items())),
     }
 
 
@@ -166,7 +224,7 @@ def _graph_lookup(client: Any) -> Lookup:
         cid = conversation_id.replace("'", "''")
         params = {
             "$filter": f"conversationId eq '{cid}'",
-            "$select": "id,internetMessageId,isDraft,parentFolderId",
+            "$select": "id,internetMessageId,isDraft,parentFolderId,receivedDateTime",
             "$top": 50,
         }
         base = f"{GRAPH}/users/{mailbox}"
