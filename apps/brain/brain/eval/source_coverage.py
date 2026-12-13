@@ -2,7 +2,8 @@
 
 Read-only. For every rostered person it counts mail messages, chat messages and
 channel messages created since a given day. Reads no Oracle answers, copies or
-derived tables (only the roster of people) and writes nothing. Logs counts,
+derived tables (only the roster of people). Its only write is its own result,
+counts and digests, to ``audit_private.job_results`` so it outlives the logs. Logs counts,
 status codes and SHA-256 digests; never ids, addresses, names or text.
 
 It also counts activity per New York hour from ``hourly_from`` on (mail received,
@@ -312,6 +313,27 @@ def count_clickup(
     }
 
 
+RESULT_SQL = (
+    "CREATE SCHEMA IF NOT EXISTS audit_private",
+    "REVOKE ALL ON SCHEMA audit_private FROM PUBLIC",
+    """CREATE TABLE IF NOT EXISTS audit_private.job_results (
+         id text PRIMARY KEY, result jsonb NOT NULL,
+         created_at timestamptz NOT NULL DEFAULT now())""",
+    "ALTER TABLE audit_private.job_results ENABLE ROW LEVEL SECURITY",
+    "REVOKE ALL ON audit_private.job_results FROM PUBLIC",
+)
+
+
+def store_result(conn: Any, job_id: str, result: dict[str, Any]) -> None:
+    for statement in RESULT_SQL:
+        conn.execute(statement)
+    conn.execute(
+        "INSERT INTO audit_private.job_results (id, result) VALUES (%s, %s) "
+        "ON CONFLICT (id) DO UPDATE SET result = EXCLUDED.result, created_at = now()",
+        (job_id, json.dumps(result, sort_keys=True)),
+    )
+
+
 def handle_audit_source_coverage(job: dict[str, Any]) -> None:
     from brain.db import get_pool
 
@@ -364,3 +386,6 @@ def handle_audit_source_coverage(job: dict[str, Any]) -> None:
     finally:
         httpx_logger.removeFilter(hide_request)
     logger.info("audit_source_coverage %s", json.dumps(result, sort_keys=True))
+    with get_pool().connection() as conn:
+        store_result(conn, str(job["id"]), result)
+        conn.commit()
