@@ -32,7 +32,7 @@ Processing lag: newest item collected 11:00 PM EST Dec 12 (≈1 h); oldest pendi
 1,979 order lines; 1,763 carry a production reference; 1,587 match a production order; **4** have a ship or warehouse date; 1,302 picked; 879 invoiced with proven dates. No customer-receipt table exists (only sample shipments). Oracle holds 802 order-history sources.
 
 ## Failure inventory
-1. **Mail visibility (B1):** all 26,842 live email sources are workspace-visible by code default; no approved mailbox policy exists. 0 restricted, 0 quarantined.
+1. **Mail visibility (B1) — confirmed failure:** all 26,842 live email sources are workspace-visible as raw mail by code default (0 restricted, 0 quarantined). Owner ruling 2026-12-13: employees never see mailboxes or individual emails, only Brain answers with non-raw evidence references. Recorded in owner-rulings by B1.
 2. **Unrouted extraction (D1):** most extraction runs on models holding no seat; 9,448 rows have no model recorded.
 3. **Backlog (C3):** 9,674 pending email threads up to 11 days old; 18,391 kept threads never reached the library.
 4. **Receipt evidence (B4):** no authoritative customer-receipt feed; shipping dates on 4 of 1,587 linked lines.
