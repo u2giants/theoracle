@@ -40,7 +40,11 @@ from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
 from brain.db import INTAKE_BACKFILL_LANE, INTAKE_LANE, MAIN_LANE, get_pool, insert_job
-from brain.intake.retract import lock_intake_source_changes, retract_intake_item
+from brain.intake.retract import (
+    lock_intake_source_changes,
+    queue_thread_reassembly,
+    retract_intake_item,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1162,6 +1166,36 @@ def run_clickup_content(
     return report
 
 
+def requeue_wrongly_quarantined(conn: Any) -> int:
+    """Rebuild email sources hidden as b1_no_mailbox_copy that still have a live copy.
+
+    The hidden version stays quarantined; its content hash is set aside so
+    re-assembly builds a fresh version from the still-present mail instead of
+    matching the hidden one. Returns the threads queued.
+    """
+    keys = conn.execute(
+        "WITH wrong AS (SELECT DISTINCT s.id FROM cmap.source s "
+        "JOIN cmap.intake_thread t ON t.source_id = s.id AND t.origin = 'email' "
+        "JOIN cmap.intake_item i ON i.origin = 'email' AND i.thread_key = t.thread_key "
+        "WHERE s.quarantine_reason = 'b1_no_mailbox_copy' AND i.retracted_at IS NULL "
+        "AND EXISTS (SELECT 1 FROM cmap.mail_occurrence o "
+        "  WHERE o.intake_item_id = i.id AND o.removed_at IS NULL)) "
+        "UPDATE cmap.source s SET sha256 = s.sha256 || ':b1-set-aside', "
+        "quarantine_reason = 'b1_no_mailbox_copy_superseded' FROM wrong "
+        "WHERE s.id = wrong.id RETURNING s.id"
+    ).fetchall()
+    keys = conn.execute(
+        "SELECT DISTINCT t.thread_key FROM cmap.source s "
+        "JOIN cmap.intake_thread t ON t.source_id = s.id AND t.origin = 'email' "
+        "JOIN cmap.intake_item i ON i.origin = 'email' AND i.thread_key = t.thread_key "
+        "WHERE s.id = ANY(%s::uuid[]) AND i.retracted_at IS NULL",
+        ([r[0] for r in keys],),
+    ).fetchall()
+    for (key,) in keys:
+        queue_thread_reassembly(conn, "email", key)
+    return len(keys)
+
+
 def restore_false_withdrawals(conn: Any) -> int:
     """Clear withdrawals the source disproves (auditor finding, #768 B1).
 
@@ -1287,16 +1321,24 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
         if report["failed"] or floor is None:
             report["quarantine"] = "skipped_until_every_mailbox_reread"
             return report
+        # Judged per source over ALL its thread rows (#768 B1 fix): a source is
+        # quarantined only when it has in-window mail and no row anywhere keeps
+        # a live copy or pre-window history. Per-row judging hid sources whose
+        # other thread rows still had live copies.
+        report["requeued_wrongly_quarantined"] = requeue_wrongly_quarantined(conn)
+        conn.commit()
         rows = conn.execute(
-            "SELECT DISTINCT t.source_id::text FROM cmap.intake_thread t "
-            "JOIN cmap.source s ON s.id = t.source_id "
-            "WHERE t.origin = 'email' AND s.retracted_at IS NULL "
-            "AND s.visibility_scope <> 'quarantined' "
-            "AND NOT EXISTS (SELECT 1 FROM cmap.intake_item i "
-            "  WHERE i.origin = 'email' AND i.thread_key = t.thread_key "
+            "SELECT s.id::text FROM cmap.source s "
+            "WHERE s.retracted_at IS NULL AND s.visibility_scope <> 'quarantined' "
+            "AND EXISTS (SELECT 1 FROM cmap.intake_thread t JOIN cmap.intake_item i "
+            "  ON i.origin = t.origin AND i.thread_key = t.thread_key "
+            "  WHERE t.source_id = s.id AND t.origin = 'email' AND i.sent_at >= %s) "
+            "AND NOT EXISTS (SELECT 1 FROM cmap.intake_thread t JOIN cmap.intake_item i "
+            "  ON i.origin = t.origin AND i.thread_key = t.thread_key "
+            "  WHERE t.source_id = s.id AND t.origin = 'email' "
             "  AND (i.sent_at < %s OR EXISTS (SELECT 1 FROM cmap.mail_occurrence o "
             "  WHERE o.intake_item_id = i.id AND o.removed_at IS NULL)))",
-            (floor,),
+            (floor, floor),
         ).fetchall()
         for (source_id,) in rows:
             lock_intake_source_changes(conn)

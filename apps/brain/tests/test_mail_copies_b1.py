@@ -337,6 +337,13 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
         db.commit()
         ingest.ingest_thread(db, "email", key, "t", recent)
         db.commit()
+    # A source can hold several thread rows; one with no items must not hide
+    # a source whose other row keeps a live copy (#768 B1 fix).
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count, source_id) "
+        "SELECT 'email', 'held-orphan', 'kept', 0, source_id FROM cmap.intake_thread "
+        "WHERE origin = 'email' AND thread_key = 'held'"
+    )
     db.execute("TRUNCATE cmap.intake_roster")
     db.execute(
         "INSERT INTO cmap.intake_roster (employee_id, email, display_name, origins) "
@@ -385,6 +392,7 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
             "JOIN cmap.source s ON s.id = t.source_id WHERE t.origin = 'email'"
         ).fetchall()
     )
+    scopes.pop("held-orphan", None)
     assert scopes["unheld"] == "quarantined"
     assert scopes["held"] != "quarantined" and scopes["old"] != "quarantined"
     # Resumable: a second run skips the finished mailbox and quarantines nothing new.
