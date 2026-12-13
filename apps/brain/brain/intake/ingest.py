@@ -30,6 +30,7 @@ from threading import Lock
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import psycopg.errors
 from psycopg.types.json import Json
 
 from brain import storage as storage_mod
@@ -519,9 +520,18 @@ def run(
         conn.commit()
         if reblanked:
             counts["secret_reblanked"] = reblanked
-        legacy = screen_legacy_rows(conn)
-        if legacy:
-            counts["secret_legacy_blanked"] = legacy
+        # The legacy scan reads every intake row; per-thread jobs skip it and a
+        # timeout never fails the run (#768 B1: it blocked all ingestion).
+        if thread_prefix is None:
+            try:
+                legacy = screen_legacy_rows(conn)
+            except psycopg.errors.QueryCanceled:
+                conn.rollback()
+                logger.warning("intake_ingest: legacy credential scan timed out")
+                counts["secret_legacy_scan"] = "timed_out"
+            else:
+                if legacy:
+                    counts["secret_legacy_blanked"] = legacy
         if run_gate:
             gate_stats = gate_pending_threads(
                 conn,
