@@ -50,6 +50,8 @@ Registered handoff: [HANDOFF.d/2026-12-02T0131Z-edge-dev-antigravity-context-lay
 
 ---
 
+For email integrity, item tracing and independent acceptance, start with the [Oracle evidence refactor STATUS](plan_oracle_evidence_refactor.md).
+
 ## STATUS — read this first
 
 **Phase 5 round-3 live proof FAILED; round-4 fixes merged (`186fd6ad`), release blocked by active jobs (2026-12-10 8:20 PM EST).** Round-3 matched live evaluation on [c2ca7df3](https://github.com/u2giants/theoracle/commit/c2ca7df3f55342c2be1e207e4a3d9cd8c3612de2) (0 fixture citations, 13 level-1 + 1 level-2 reports at graph version 106 with 0 fixture references) passed 28/28 responses with `0.9839` mean API `supported_share` (`[1.0, 1.0]` global, max spread `0.10`), but failed independent grading ([counts](https://github.com/u2giants/theoracle/issues/768#issuecomment-7604817053)): Codex `gpt-6.2-sol` `0/8` (`70.1%` run 1, `72.3%` run 2 verified support), Muse Ember 1.1 `0/8` codex and `0/6` claude per run. Round-4 fixes landed in [PR #1305](https://github.com/u2giants/theoracle/pull/1305) ([186fd6ad](https://github.com/u2giants/theoracle/commit/186fd6ad4b6294c8400654fa0decacd9b99bc616), brain image `48681592052` published; `brain tests` + `company map browser test` + `Build @oracle/web` green). Production release could not run at `running == 0` across three bounded drains because long-running `communities` (`826/4950` level-0), `resolve`, `relations`, and `intake_ingest` jobs stayed active on `57406938`; workers were confirmed `draining: false`. Continue from the [round-4 release-proof handoff](https://github.com/u2giants/theoracle/blob/main/HANDOFF.d/2026-12-11T0125Z-edge-dev-antigravity-768-answer-round4-proof.md) (one more failed round allowed before stopping per the two-round cap).
