@@ -15,7 +15,7 @@ Start A1 and the B4 false-completion regression in parallel. Release each verifi
 
 | Step | Deliverable | State as of 2026-12-12 EST | Evidence required to close |
 |---|---|---|---|
-| A1 | Five-product rehearsal and baseline | ⬜ open | source manifest, failure inventory and auditor assignment |
+| A1 | Five-product rehearsal and baseline | 🟡 partial 2026-12-13 (Brain 79d7f2ea): manifest, failure inventory and five-product set frozen ([baseline](docs/verification/oracle-evidence-baseline.md)); auditor assignment and source-side Graph IDs open | source manifest, failure inventory and auditor assignment |
 | A2 | Independent references for decisions and exceptions | ⬜ open | reproducible draw, sealed priorities, exception counts and live-window feasibility |
 | B1 | Mail copies, privacy and continuity | ⬜ open | revocation, stale-read and recovery proofs before rollout |
 | B2 | Full-message capture and safe cleaning | ⬜ open | leak and restart tests |
