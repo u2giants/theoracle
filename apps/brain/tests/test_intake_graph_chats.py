@@ -185,11 +185,18 @@ def _routes() -> dict[str, list[dict[str, Any]]]:
         f"/v1.0/users/{PERSON_B}/chats": [
             {
                 "value": [
-                    {"id": "synthetic-chat-shared", "topic": None},
+                    # #768 B1: members last changed long ago, but a new message
+                    # arrived; lastUpdatedDateTime alone must not skip it.
+                    {
+                        "id": "synthetic-chat-shared",
+                        "topic": None,
+                        "lastUpdatedDateTime": "2026-10-01T00:00:00Z",
+                        "lastMessagePreview": {"createdDateTime": "2026-11-10T16:05:00Z"},
+                    },
                     {
                         "id": "synthetic-chat-stale",
                         "topic": None,
-                        "lastUpdatedDateTime": "2026-10-01T00:00:00Z",
+                        "lastMessagePreview": {"createdDateTime": "2026-10-01T00:00:00Z"},
                     },
                 ]
             }
