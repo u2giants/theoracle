@@ -2,6 +2,7 @@ import json
 from datetime import UTC, datetime
 
 import httpx
+import pytest
 
 from brain.eval import source_coverage as cov
 
@@ -122,3 +123,41 @@ def test_chats_only_resumes_and_counts_apps_apart():
     first_mark = min(cov._digest(["c1"]), cov._digest(["c2"]))
     rest = run(chat_after=first_mark)
     assert rest["chats_finished"] == 1 and rest["chat_messages"] == 1
+
+
+@pytest.mark.parametrize("failure", ["chat_list", "chat_messages"])
+def test_chat_read_errors_stop_checkpoint_progress(failure):
+    first, second, third = sorted(("c1", "c2", "c3"), key=lambda c: cov._digest([c]))
+    requested_chats = []
+
+    def respond(request):
+        path = request.url.path.removeprefix("/v1.0")
+        if path == "/failed-page":
+            return httpx.Response(403)
+        if path == "/users/a@pop.com/chats":
+            body = {"value": [{"id": c} for c in (first, second, third)]}
+            if failure == "chat_list":
+                body["@odata.nextLink"] = f"{cov.GRAPH}/failed-page"
+        else:
+            chat = path.split("/")[2]
+            requested_chats.append(chat)
+            body = {"value": [_msg("m")]}
+            if chat == second:
+                body["@odata.nextLink"] = f"{cov.GRAPH}/failed-page"
+        return httpx.Response(200, json=body)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        result = cov.count_sources(
+            client, ["a@pop.com"], SINCE, lambda: False, chats_only=True
+        )
+
+    assert result["errors"] == {f"{failure}:http_403": 1}
+    assert not result["complete"]
+    if failure == "chat_list":
+        assert requested_chats == []
+        assert result["chats_finished"] == result["chat_messages"] == 0
+        assert result["chat_resume_after"] is None
+    else:
+        assert requested_chats == [first, second]
+        assert result["chats_finished"] == result["chat_messages"] == 1
+        assert result["chat_resume_after"] == cov._digest([first])

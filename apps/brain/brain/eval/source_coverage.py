@@ -165,6 +165,7 @@ def count_sources(
         except _OutOfTime:
             unfinished["chat_lists"] += 1
         except Exception as exc:  # noqa: BLE001
+            unfinished["chat_lists"] += 1
             fail("chat_list", exc)
         if chats_only:
             continue
@@ -212,6 +213,9 @@ def count_sources(
 
     queue = sorted((_digest([chat]), chat) for chat in chats)
     queue = [pair for pair in queue if not chat_after or pair[0] > chat_after]
+    if unfinished["chat_lists"]:
+        unfinished["chats"] = len(queue)
+        queue.clear()
     finished = 0
     resume_after = chat_after
     for position, (mark, chat) in enumerate(queue):
@@ -230,6 +234,8 @@ def count_sources(
             break
         except Exception as exc:  # noqa: BLE001
             fail("chat_messages", exc)
+            unfinished["chats"] += len(queue) - position
+            break
         else:
             finished += 1
             for part, seen, tally in (
