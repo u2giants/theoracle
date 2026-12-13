@@ -1,0 +1,481 @@
+"""POP Business Logic Library → policy knowledge (#768 C1-BR).
+
+Reads ``popcre/shared-db`` branch ``main`` folder ``docs/business-rules/``
+(public repository, no token) and stores one ``cmap.source`` per topic and one
+passage per section. Every passage carries its rule status (Settled, Proposed,
+Historical or Unknown), authority, effective date, library commit and a
+permalink, in ``cmap.chunk.locator``.
+
+Policy passages are not observed events: sources are stored already read
+(``read_state = 'read'``) and outside the company map (``map_eligible =
+false``), so event, relation, flow and decision extraction never see them.
+See ``docs/business-rules-in-oracle.md``. No LLM calls; embeddings only.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+from psycopg.types.json import Json
+
+from brain.config import Settings, get_settings
+from brain.db import get_pool
+
+logger = logging.getLogger(__name__)
+
+ORIGIN = "business_rules"
+REPO = "popcre/shared-db"
+FOLDER = "docs/business-rules"
+SYNC_INTERVAL_SECONDS = 6 * 3600
+MAX_SECTION_CHARS = 6000
+# Library navigation pages, not rules.
+SKIP_FILES = {"README.md", "application-map.md"}
+SKIP_PREFIXES = ("audit-inventory",)
+
+_STATUS_ALIASES = {
+    "settled": "Settled",
+    "proposed": "Proposed",
+    "historical": "Historical",
+    "retired": "Historical",
+    "superseded": "Historical",
+    "unknown": "Unknown",
+}
+_WORD = r"(Settled|Proposed|Historical|Retired|Superseded|Unknown)"
+# "**Status:** Settled" or "**Status: Settled. Authority: … Effective: …**"
+_MARKER = re.compile(r"\*\*Status:\*{0,2}\s*" + _WORD, re.IGNORECASE)
+_HEADING_PAREN = re.compile(r"\(\s*" + _WORD + r"\b([^)]*)\)", re.IGNORECASE)
+_AUTHORITY = re.compile(
+    r"Authority:\*{0,2}\s*(.+?)(?=\.\s*Effective:|\.?\*\*|\n\n|$)",
+    re.IGNORECASE | re.DOTALL,
+)
+_EFFECTIVE = re.compile(r"Effective:\s*(\d{4}-\d{2}-\d{2})", re.IGNORECASE)
+_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+
+Status = tuple[str, str | None, str | None]  # status, authority, effective date
+
+
+@dataclass
+class Section:
+    heading_path: list[str]
+    anchor: str
+    text: str
+    status: str
+    authority: str | None = None
+    effective_date: str | None = None
+
+
+@dataclass
+class Topic:
+    path: str
+    title: str
+    status: str | None
+    authority: str | None
+    sections: list[Section] = field(default_factory=list)
+
+
+def github_anchor(heading: str, seen: dict[str, int]) -> str:
+    """GitHub's heading anchor (lowercase, punctuation dropped, spaces → '-')."""
+    text = re.sub(r"[*`]", "", heading).strip().lower()
+    slug = re.sub(r"[^\w\- ]", "", text).replace(" ", "-")
+    n = seen.get(slug, 0)
+    seen[slug] = n + 1
+    return slug if n == 0 else f"{slug}-{n}"
+
+
+def _norm(word: str) -> str:
+    return _STATUS_ALIASES[word.strip().lower()]
+
+
+def _clean(value: str) -> str:
+    return re.sub(r"\s+", " ", value.replace("*", "")).strip().rstrip(".")
+
+
+def _first_sentence(text: str) -> str:
+    return re.split(r"\.\s+(?=[A-Z])", text, maxsplit=1)[0].rstrip(".")
+
+
+def _last_date(text: str | None) -> str | None:
+    dates = _DATE.findall(text or "")
+    return dates[-1] if dates else None
+
+
+def _marker(block: str) -> Status | None:
+    """Status, authority and effective date from the first lines of a block."""
+    head = "\n".join(block.strip().splitlines()[:6])
+    m = _MARKER.search(head)
+    if not m:
+        return None
+    para = head[m.start() :].split("\n\n", 1)[0]
+    auth = _AUTHORITY.search(para)
+    eff = _EFFECTIVE.search(para)
+    authority = _clean(auth.group(1)) if auth else None
+    return (
+        _norm(m.group(1)),
+        authority,
+        (eff.group(1) if eff else _last_date(authority)),
+    )
+
+
+def _heading_status(title: str) -> Status | None:
+    m = _HEADING_PAREN.search(title)
+    if m:
+        rest = [p.strip() for p in m.group(2).split(",") if p.strip()]
+        dates = [p for p in rest if _DATE.fullmatch(p)]
+        others = [p for p in rest if not _DATE.fullmatch(p)]
+        return (
+            _norm(m.group(1)),
+            (others[0] if others else None),
+            (dates[0] if dates else None),
+        )
+    low = title.strip().lower()
+    for word in ("unknown", "proposed", "historical"):
+        if low.startswith(word):
+            return _norm(word), None, None
+    return None
+
+
+def _strip_front_matter(md: str) -> str:
+    if md.startswith("---"):
+        end = md.find("\n---", 3)
+        if end != -1:
+            return md[end + 4 :].lstrip("\n")
+    return md
+
+
+def parse_topic(path: str, md: str) -> Topic:
+    """Split one library page into sections with their effective status.
+
+    Precedence: the section's own marker, then its heading, then the nearest
+    ancestor section, then the page. Retired/Superseded → Historical. No
+    status anywhere → Unknown (never Settled).
+    """
+    blocks: list[tuple[int, str, list[str]]] = []
+    cur: tuple[int, str, list[str]] = (0, "", [])
+    in_fence = False
+    for line in _strip_front_matter(md).splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            in_fence = not in_fence
+        m = None if in_fence else _HEADING.match(line)
+        if m:
+            blocks.append(cur)
+            cur = (len(m.group(1)), m.group(2), [])
+        else:
+            cur[2].append(line)
+    blocks.append(cur)
+
+    title = next((h for lvl, h, _ in blocks if lvl == 1), path.rsplit("/", 1)[-1])
+    page_text = "\n".join("\n".join(ls) for lvl, _h, ls in blocks if lvl <= 1)
+    page = _marker(page_text)
+    page_auth = re.search(r"\*\*Authority:\*\*\s*(.+?)(?:\n\n|$)", page_text, re.DOTALL)
+    authority = (page[1] if page and page[1] else None) or (
+        _first_sentence(_clean(page_auth.group(1))) if page_auth else None
+    )
+    effective = (page[2] if page else None) or _last_date(authority)
+    page_status: Status = (page[0] if page else "Unknown", authority, effective)
+    topic = Topic(path, title, page[0] if page else None, authority)
+
+    seen: dict[str, int] = {}
+    stack: list[tuple[int, str, Status]] = []
+    for level, heading, blines in blocks:
+        text = "\n".join(blines).strip()
+        if level <= 1:
+            if level == 1:
+                github_anchor(heading, seen)
+            if text:
+                topic.sections.append(Section([title], "", text, *page_status))
+            continue
+        anchor = github_anchor(heading, seen)
+        while stack and stack[-1][0] >= level:
+            stack.pop()
+        parent = stack[-1][2] if stack else page_status
+        own = _marker(text) or _heading_status(heading)
+        if own is None:
+            own = parent
+        elif own[0] == parent[0] and own[1] is None:
+            own = (own[0], parent[1], own[2] or parent[2])
+        stack.append((level, heading, own))
+        if text:
+            names = [title] + [h for _lvl, h, _s in stack]
+            topic.sections.append(Section(names, anchor, text, *own))
+    return topic
+
+
+def _split(text: str, limit: int = MAX_SECTION_CHARS) -> list[str]:
+    if len(text) <= limit:
+        return [text]
+    parts: list[str] = []
+    cur = ""
+    for para in text.split("\n\n"):
+        if cur and len(cur) + len(para) + 2 > limit:
+            parts.append(cur)
+            cur = ""
+        while len(para) > limit:
+            parts.append(para[:limit])
+            para = para[limit:]
+        cur = f"{cur}\n\n{para}" if cur else para
+    if cur:
+        parts.append(cur)
+    return parts
+
+
+def permalink(commit: str, path: str, anchor: str) -> str:
+    url = f"https://github.com/{REPO}/blob/{commit}/{path}"
+    return f"{url}#{anchor}" if anchor else url
+
+
+def status_label(status: str, authority: str | None, effective: str | None) -> str:
+    """The rule label shown to the answer model and to people."""
+    if status == "Settled":
+        return (
+            "[POP RULE — "
+            + " — ".join(["SETTLED"] + [b for b in (authority, effective) if b])
+            + "]"
+        )
+    if status == "Proposed":
+        return "[PROPOSED POP RULE — NOT APPROVED]"
+    if status == "Historical":
+        return "[HISTORICAL POP RULE — NO LONGER IN FORCE]"
+    return "[UNKNOWN — POP HAS NOT DECIDED THIS]"
+
+
+def passages(topic: Topic, commit: str) -> list[tuple[str, dict[str, Any]]]:
+    """(text, locator) per stored passage of a topic."""
+    out: list[tuple[str, dict[str, Any]]] = []
+    for sec in topic.sections:
+        link = permalink(commit, topic.path, sec.anchor)
+        header = (
+            f"POP Business Logic Library — {' › '.join(sec.heading_path)}\n"
+            f"Rule status: {sec.status}"
+            + (f". Authority: {sec.authority}" if sec.authority else "")
+            + (f". Effective: {sec.effective_date}" if sec.effective_date else "")
+            + f".\nRule link: {link}\n\n"
+        )
+        for part in _split(sec.text):
+            out.append(
+                (
+                    header + part,
+                    {
+                        "origin": ORIGIN,
+                        "kind": "policy",
+                        "rule_status": sec.status,
+                        "authority": sec.authority,
+                        "effective_date": sec.effective_date,
+                        "topic": topic.path,
+                        "heading_path": sec.heading_path,
+                        "commit_sha": commit,
+                        "library_commit": commit,
+                        "permalink": link,
+                    },
+                )
+            )
+    return out
+
+
+def rule_tag(locator: Any) -> str | None:
+    """Answer-context label for a policy passage, else None."""
+    if not isinstance(locator, dict) or locator.get("origin") != ORIGIN:
+        return None
+    return status_label(
+        str(locator.get("rule_status") or "Unknown"),
+        locator.get("authority"),
+        locator.get("effective_date"),
+    )
+
+
+# ---- GitHub (public repository, unauthenticated) --------------------------
+
+
+def fetch_library(client: httpx.Client) -> tuple[str, str | None, dict[str, str]]:
+    """(commit sha, commit date, {path: markdown}) at the current ``main``."""
+    c = client.get(f"https://api.github.com/repos/{REPO}/commits/main")
+    c.raise_for_status()
+    body = c.json()
+    commit = body["sha"]
+    committed = (body.get("commit") or {}).get("committer", {}).get("date")
+    listing = client.get(
+        f"https://api.github.com/repos/{REPO}/contents/{FOLDER}", params={"ref": commit}
+    )
+    listing.raise_for_status()
+    files: dict[str, str] = {}
+    for entry in listing.json():
+        name = str(entry.get("name", ""))
+        if entry.get("type") != "file" or not name.endswith(".md"):
+            continue
+        if name in SKIP_FILES or name.startswith(SKIP_PREFIXES):
+            continue
+        raw = client.get(
+            f"https://raw.githubusercontent.com/{REPO}/{commit}/{FOLDER}/{name}"
+        )
+        raw.raise_for_status()
+        files[f"{FOLDER}/{name}"] = raw.text
+    return commit, committed, files
+
+
+# ---- storage ---------------------------------------------------------------
+
+
+def library_commit(conn: Any) -> str | None:
+    row = conn.execute(
+        "SELECT c.locator->>'library_commit' FROM cmap.chunk c "
+        "JOIN cmap.source s ON s.id = c.source_id "
+        "WHERE s.origin = %s AND s.retracted_at IS NULL LIMIT 1",
+        (ORIGIN,),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def store_topic(
+    conn: Any, topic: Topic, md: str, commit: str, committed: str | None
+) -> tuple[str, list[tuple[str, str]]]:
+    """Store a topic; returns (outcome, [(chunk_id, text)] needing vectors)."""
+    data = md.encode()
+    digest = hashlib.sha256(data).hexdigest()
+    live = conn.execute(
+        "SELECT id::text, sha256 FROM cmap.source WHERE origin = %s AND external_ref = %s "
+        "AND retracted_at IS NULL",
+        (ORIGIN, topic.path),
+    ).fetchall()
+    if any(sha == digest for _sid, sha in live):
+        return "unchanged", []
+    from brain.intake.retract import retract_or_delete_source_data  # noqa: PLC0415
+
+    if live:
+        retract_or_delete_source_data(conn, [sid for sid, _sha in live])
+    # sha256 is unique: a retracted copy of these exact bytes (a topic that
+    # came back) is removed so the new row can be inserted.
+    conn.execute(
+        "DELETE FROM cmap.source WHERE sha256 = %s AND origin = %s AND retracted_at IS NOT NULL",
+        (digest, ORIGIN),
+    )
+    source_id = conn.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, "
+        "external_ref, read_state, ingest_tier, map_eligible, source_role, authority_tier, "
+        "effective_date, date_origin) "
+        "VALUES ('text', %s, %s, %s, %s, %s, %s, 'read', 'rag_only', false, "
+        "'ideal_policy', 'standard', %s, 'file_metadata') RETURNING id::text",
+        (
+            f"POP Business Logic Library — {topic.title}"[:240],
+            f"github/{REPO}/{topic.path}",
+            digest,
+            len(data),
+            ORIGIN,
+            topic.path,
+            str(committed)[:10] if committed else None,
+        ),
+    ).fetchone()[0]
+    todo: list[tuple[str, str]] = []
+    for ordinal, (text, locator) in enumerate(passages(topic, commit)):
+        cid = conn.execute(
+            "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+            "VALUES (%s, %s, %s, %s, %s) RETURNING id::text",
+            (source_id, ordinal, Json(locator), text, max(1, len(text) // 4)),
+        ).fetchone()[0]
+        todo.append((cid, text))
+    return ("versioned" if live else "created"), todo
+
+
+def retract_removed(conn: Any, present: set[str]) -> int:
+    rows = conn.execute(
+        "SELECT id::text, external_ref FROM cmap.source WHERE origin = %s "
+        "AND retracted_at IS NULL",
+        (ORIGIN,),
+    ).fetchall()
+    gone = [sid for sid, ref in rows if ref not in present]
+    if gone:
+        from brain.intake.retract import retract_or_delete_source_data  # noqa: PLC0415
+
+        retract_or_delete_source_data(conn, gone)
+    return len(gone)
+
+
+def mark_commit(conn: Any, commit: str) -> None:
+    conn.execute(
+        "UPDATE cmap.chunk c SET locator = jsonb_set(c.locator, '{library_commit}', "
+        "to_jsonb(%s::text)) FROM cmap.source s WHERE s.id = c.source_id "
+        "AND s.origin = %s AND s.retracted_at IS NULL",
+        (commit, ORIGIN),
+    )
+
+
+def sync(
+    conn: Any,
+    commit: str,
+    committed: str | None,
+    files: dict[str, str],
+    *,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Apply one library snapshot. Caller commits and embeds ``result['todo']``."""
+    result: dict[str, Any] = {
+        "commit": commit,
+        "topics": len(files),
+        "created": 0,
+        "versioned": 0,
+        "unchanged": 0,
+        "retracted": 0,
+        "skipped": False,
+        "todo": [],
+    }
+    if not force and library_commit(conn) == commit:
+        result["skipped"] = True
+        return result
+    for path, md in sorted(files.items()):
+        outcome, todo = store_topic(conn, parse_topic(path, md), md, commit, committed)
+        result[outcome] += 1
+        result["todo"].extend(todo)
+    result["retracted"] = retract_removed(conn, set(files))
+    mark_commit(conn, commit)
+    return result
+
+
+def run_business_rules_sync(
+    settings: Settings | None = None, *, force: bool = False
+) -> dict[str, Any]:
+    cfg = settings if settings is not None else get_settings()
+    if not cfg.business_rules_sync_enabled:
+        return {"enabled": False}
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "oracle-brain"}
+    with httpx.Client(timeout=30, headers=headers) as client:
+        commit, committed, files = fetch_library(client)
+    with get_pool(cfg).connection() as conn:
+        result = sync(conn, commit, committed, files, force=force)
+        conn.commit()
+    todo = result.pop("todo")
+    if todo:
+        from brain.embed import embed_and_store  # noqa: PLC0415
+
+        embed_and_store(todo, cfg)
+    result["embedded"] = len(todo)
+    return result
+
+
+def handle_business_rules_sync(job: dict[str, Any]) -> None:
+    payload = job.get("payload") or {}
+    force = bool(payload.get("force")) if isinstance(payload, dict) else False
+    logger.info(
+        "business_rules_sync %s: %s",
+        job.get("id"),
+        run_business_rules_sync(force=force),
+    )
+
+
+def maybe_queue_business_rules_sync(settings: Settings | None = None) -> bool:
+    cfg = settings if settings is not None else get_settings()
+    if not cfg.business_rules_sync_enabled:
+        return False
+    with get_pool(cfg).connection() as conn:
+        row = conn.execute(
+            "INSERT INTO cmap.job (kind, payload) SELECT 'business_rules_sync', '{}'::jsonb "
+            "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'business_rules_sync' "
+            "AND (state IN ('queued', 'running') "
+            "OR finished_at > now() - make_interval(secs => %s))) RETURNING id",
+            (SYNC_INTERVAL_SECONDS,),
+        ).fetchone()
+        conn.commit()
+    return row is not None

@@ -45,6 +45,10 @@ from brain.function_assign import handle_function_assign
 from brain.glossary import handle_glossary_drift, maybe_queue_glossary_drift
 from brain.graph.communities import handle_communities
 from brain.graph.project import handle_project
+from brain.intake.business_rules import (
+    handle_business_rules_sync,
+    maybe_queue_business_rules_sync,
+)
 from brain.intake.collect import handle_intake_collect, maybe_queue_intake_collect
 from brain.intake.ingest import handle_intake_ingest, maybe_queue_intake
 from brain.interview import conversation as conversation_mod
@@ -97,6 +101,7 @@ HANDLERS: dict[str, Handler] = {
     "directory_sync": handle_directory_sync,
     "order_history_sync": handle_order_history_sync,
     "designflow_journey_sync": handle_designflow_journey_sync,
+    "business_rules_sync": handle_business_rules_sync,
     "designflow_licensing_sync": handle_designflow_licensing_sync,
     "process_mining": handle_process_mining,
     "structured_backfill": handle_structured_backfill,
@@ -225,6 +230,7 @@ def set_draining(
 PRIORITY_KINDS: tuple[str, ...] = (
     "order_history_sync",
     "designflow_journey_sync",
+    "business_rules_sync",
     "designflow_licensing_sync",
     "process_mining",
     # One entity-linking pass must not wait days behind a per-source backlog.
@@ -653,6 +659,7 @@ def _run_main_schedules(stop: threading.Event | None = None) -> None:
         ("directory sync scheduling", maybe_queue_directory_sync),
         ("order history sync scheduling", maybe_queue_order_history_sync),
         ("designflow journey sync scheduling", maybe_queue_designflow_journey_sync),
+        ("business rules sync scheduling", maybe_queue_business_rules_sync),
         ("designflow licensing sync scheduling", maybe_queue_designflow_licensing_sync),
         ("process mining scheduling", maybe_queue_process_mining),
         ("structured backfill scheduling", maybe_queue_structured_backfill),

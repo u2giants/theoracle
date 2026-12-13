@@ -51,7 +51,7 @@ Read the summary; open a document only when it matches your task.
 
 | File | Status | Summary | Read when |
 |---|---|---|---|
-| [docs/business-rules-in-oracle.md](business-rules-in-oracle.md) | open | How Oracle reads the POP Business Logic Library as policy knowledge with provenance and rule status; C1 work item (#768). | Adding business rules or policy knowledge to Oracle answers, or working on C1 'keep policies distinct from transactions'. |
+| [docs/business-rules-in-oracle.md](business-rules-in-oracle.md) | current | How Oracle reads the POP Business Logic Library as policy knowledge with provenance and rule status; C1 work item (#768). | Adding business rules or policy knowledge to Oracle answers, or working on C1 'keep policies distinct from transactions'. |
 | [docs/company-map/teams-interview-buildout-plan.md](company-map/teams-interview-buildout-plan.md) | open | Plan from 2026-11-02 to let every tenant employee feed the Company Map through the Teams bot: inbound capture, follow-ups, weekly tick. | working on Teams interview intake or the outbound question tick |
 | [docs/implementation/falkordb-coolify-deploy-plan.md](implementation/falkordb-coolify-deploy-plan.md) | done | Executable plan and record for deploying FalkorDB on Coolify (both roles deployed 2026-10-15), with checks and reviewer findings. | investigating how the FalkorDB services, networks or backups were set up |
 | [docs/plan_item_journey.md](plan_item_journey.md) | open | Item journey coverage, sources, and gaps from idea to customer handover (#768 Task C). | working on item journey stages, evidence, handoffs, or coverage gaps |
