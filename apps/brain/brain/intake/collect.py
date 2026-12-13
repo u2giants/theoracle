@@ -152,7 +152,9 @@ def _fetch_teams(conn: Any, person: Person, since: datetime) -> PartitionResult:
     return PartitionResult(threads_written=len(threads), deleted=list(stats.deleted))
 
 
-def _fetch_mail(conn: Any, person: Person, since: datetime) -> PartitionResult:
+def _fetch_mail(
+    conn: Any, person: Person, since: datetime, *, commit_every: int | None = None
+) -> PartitionResult:
     from brain.graph_ms import GraphPagingError, graph_token
     from brain.intake import graph_mail
     from brain.intake.retract import lock_intake_source_changes
@@ -175,6 +177,9 @@ def _fetch_mail(conn: Any, person: Person, since: datetime) -> PartitionResult:
         return copies, state
 
     baseline = inventory_baseline()
+    if commit_every:
+        # Long re-reads: never hold a transaction open across provider reads.
+        conn.commit()
     stats = graph_mail.Stats()
     with httpx.Client(
         headers={"Authorization": f"Bearer {graph_token()}", **graph_mail.TEXT_BODY},
@@ -186,7 +191,9 @@ def _fetch_mail(conn: Any, person: Person, since: datetime) -> PartitionResult:
     lock_intake_source_changes(conn)
     if inventory_baseline() != baseline:
         raise GraphPagingError("mail inventory superseded by a concurrent collector")
-    legacy = _record_mail_copies(conn, person, stats, present=present)
+    legacy = _record_mail_copies(
+        conn, person, stats, present=present, commit_every=commit_every
+    )
     graph_mail.store(conn, threads, copies_recorded=True)
     retracted = sum(retract_intake_item(conn, "email", ext) for ext in legacy)
     return PartitionResult(threads_written=len(threads), retracted=retracted)
@@ -241,7 +248,12 @@ def _record_mail_failure(conn: Any, person: Person, exc: BaseException) -> bool:
 
 
 def _record_mail_copies(
-    conn: Any, person: Person, stats: Any, *, present: set[str]
+    conn: Any,
+    person: Person,
+    stats: Any,
+    *,
+    present: set[str],
+    commit_every: int | None = None,
 ) -> list[str]:
     """B1: store each mailbox copy with its owner's rights; remove copies per mailbox.
 
@@ -253,7 +265,11 @@ def _record_mail_copies(
     now = datetime.now(UTC)
     owner = [str(person.employee_id)]
     mail_copies.mark_verified(conn, tenant, str(person.email), now)
-    for mailbox, m in stats.copies:
+    for n, (mailbox, m) in enumerate(stats.copies, 1):
+        if commit_every and n % commit_every == 0:
+            # Each copy is an idempotent upsert; short transactions release the
+            # shared intake lock so retraction and ingest never wait behind us.
+            conn.commit()
         it = graph_mail._item(m)
         mail_copies.record_occurrence(
             conn,
@@ -281,12 +297,15 @@ def _record_mail_copies(
             reason="folder_removal",
             evidence={"folder": "junk_or_deleted"},
         )
-        if out == "unknown" and not conn.execute(
-            "SELECT EXISTS (SELECT 1 FROM cmap.intake_item i "
-            "JOIN cmap.mail_occurrence o ON o.intake_item_id = i.id "
-            "WHERE i.origin = 'email' AND i.external_id = %s)",
-            (internet_id,),
-        ).fetchone()[0]:
+        if (
+            out == "unknown"
+            and not conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM cmap.intake_item i "
+                "JOIN cmap.mail_occurrence o ON o.intake_item_id = i.id "
+                "WHERE i.origin = 'email' AND i.external_id = %s)",
+                (internet_id,),
+            ).fetchone()[0]
+        ):
             legacy.append(internet_id)
     conn.execute(
         "UPDATE cmap.mail_occurrence SET last_verified_at = %s "
@@ -1140,6 +1159,9 @@ def restore_false_withdrawals(conn: Any) -> int:
     return len(rows)
 
 
+REREAD_BATCH = 200
+
+
 def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
     """B1 one-time re-read (#768): record which mailboxes hold each message.
 
@@ -1179,7 +1201,7 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
                 report["skipped_done"] += 1
                 continue
             try:
-                _fetch_mail(conn, person, since)
+                _fetch_mail(conn, person, since, commit_every=REREAD_BATCH)
                 conn.execute(
                     "UPDATE cmap.connector_state SET cursor = jsonb_set(cursor, "
                     "'{b1_reread_done}', COALESCE(cursor->'b1_reread_done', '[]'::jsonb) "

@@ -76,7 +76,9 @@ def test_surviving_copy_keeps_message_and_narrows_rights(db: Any) -> None:
     assert mail_copies.current_rights_version(db) > before
 
 
-def test_repeated_or_unrecognized_removal_preserves_other_copy(db: Any, monkeypatch: Any) -> None:
+def test_repeated_or_unrecognized_removal_preserves_other_copy(
+    db: Any, monkeypatch: Any
+) -> None:
     from brain.intake.collect import Person, _record_mail_copies
     from brain.intake.graph_mail import Stats
 
@@ -84,11 +86,13 @@ def test_repeated_or_unrecognized_removal_preserves_other_copy(db: Any, monkeypa
     person = Person(EMP_A, BOX_A, "Synthetic", ["email"], 90, None, T0)
     item = _copy(db, BOX_A, "pa", EMP_A)
     _copy(db, BOX_B, "pb", EMP_B)
-    stats = Stats(removed=[
-        (BOX_A, "pa", "<m1@example.test>"),
-        (BOX_A, "pa", "<m1@example.test>"),
-        (BOX_A, "changed-id", "<m1@example.test>"),
-    ])
+    stats = Stats(
+        removed=[
+            (BOX_A, "pa", "<m1@example.test>"),
+            (BOX_A, "pa", "<m1@example.test>"),
+            (BOX_A, "changed-id", "<m1@example.test>"),
+        ]
+    )
     assert _record_mail_copies(db, person, stats, present=set()) == []
     assert mail_copies.usable_copies(db, item) == [BOX_B]
 
@@ -97,7 +101,8 @@ def test_conflicting_copy_cannot_overwrite_the_original(db: Any) -> None:
     item = _copy(db, BOX_A, "pa", EMP_A, body="original")
     assert _copy(db, BOX_B, "pb", EMP_B, body="conflicting") == item
     assert db.execute(
-        "SELECT body_text, restricted_review FROM cmap.intake_item WHERE id = %s", (item,)
+        "SELECT body_text, restricted_review FROM cmap.intake_item WHERE id = %s",
+        (item,),
     ).fetchone() == ("original", True)
     assert mail_copies.usable_copies(db, item) == []
 
@@ -174,13 +179,17 @@ def test_incomplete_page_is_not_deletion(db: Any) -> None:
     assert mail_copies.freshness(db, TENANT, BOX_A)["state"] == "incomplete"
 
 
-def test_private_exception_absent_from_shared_results(db: Any, monkeypatch: Any) -> None:
+def test_private_exception_absent_from_shared_results(
+    db: Any, monkeypatch: Any
+) -> None:
     from contextlib import nullcontext
     from types import SimpleNamespace
 
     from brain.api import map as map_api
 
-    monkeypatch.setattr(map_api, "get_pool", lambda: SimpleNamespace(connection=lambda: nullcontext(db)))
+    monkeypatch.setattr(
+        map_api, "get_pool", lambda: SimpleNamespace(connection=lambda: nullcontext(db))
+    )
     _copy(db, BOX_A, "pa", EMP_A, body="private exception")
     _copy(db, BOX_B, "pb", EMP_B, body="private exception")
     db.execute(
@@ -208,7 +217,12 @@ def test_returning_copy_reassembles_a_retracted_thread(db: Any, storage: Any) ->
 
     for _ in range(2):
         mail_copies.remove_occurrence(
-            db, TENANT, BOX_A, "pa", reason="folder_removal", evidence={"verified": True}
+            db,
+            TENANT,
+            BOX_A,
+            "pa",
+            reason="folder_removal",
+            evidence={"verified": True},
         )
         db.commit()
         assert not _active(db, item)
@@ -266,9 +280,7 @@ def test_brain_api_redacts_mail_on_every_json_route(db: Any, client: Any) -> Non
     assert any(m.cls is MailPrivacyMiddleware for m in app.user_middleware)
 
 
-def test_email_thread_with_no_usable_copy_is_withheld(
-    db: Any, storage: Any
-) -> None:
+def test_email_thread_with_no_usable_copy_is_withheld(db: Any, storage: Any) -> None:
     from brain.intake import ingest
 
     _copy(db, BOX_A, "pa", EMP_A)
@@ -336,7 +348,7 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
     )
     db.commit()
 
-    def fake_fetch(conn: Any, person: Any, since: datetime) -> Any:
+    def fake_fetch(conn: Any, person: Any, since: datetime, **_kw: Any) -> Any:
         mail_copies.record_occurrence(
             conn,
             tenant_id=TENANT,
