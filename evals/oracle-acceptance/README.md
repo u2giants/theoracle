@@ -26,6 +26,15 @@ Counts were read from production. "Source checked" says whether the original sys
 
 **Customer receipt.** No structured system read here records that a customer received goods. No collected ClickUp attachment has a proof-of-delivery or bill-of-lading file name. A loose wording search over captured mail matched 71 threads, which is not proof. Invoices and pick tickets do not count. The delivery quotas (8 of 10, 32 of 40, and 40 of 50 live) therefore cannot be shown to be achievable until a receipt source is identified. The quotas are not lowered.
 
+## Source-side count (2026-12-13, since 2026-09-10)
+
+Read in the live brain from Microsoft Graph and ClickUp; counts only, result SHA-256 `b311fab93303a586d9509a54c6909c0767d0c75ea01e8f04b25029210e69abb2`. The run is incomplete.
+
+- Mail: 39 of 47 rostered addresses read in full; 8 have no mailbox found. 48,597 unique messages (126,612 mailbox copies; 23,972 copies carry attachments). No message-by-message comparison with captured copies, so no capture rate.
+- Teams chats: 548 of 1,596 read within the time budget, 4 refused. Those alone hold 31,001 messages, more than the 25,733 captured since 2026-08-25, so capture appears materially short (the source count includes app messages, which the collector skips).
+- Teams channels: all 8 team channel lists refused. Unknown, not zero.
+- Weekend check (EST): mail 1,085 on Friday 12-11 and 59 on Saturday 12-12, against 51 on Saturday 12-05. The quiet of 12-12 is a normal Saturday.
+
 ## Population and families
 
 - History register: every item with an order line created 2025-10-01 to 2026-09-30 and not fully cancelled: 1,489 families, 32 customers, 2,574 lines. Ingestion by Oracle is not a condition.
@@ -92,4 +101,4 @@ Opens 24 hours after the release under test is verified deployed and closes 90 d
 | Delivery cohorts (10 pilot, 40 fresh) | Review order fixed. Selection waits for a source of customer receipt |
 | Question inventory and its seed | Not built: needs a register of real employee questions or documented decisions from original sources |
 | Decision references (sealed priorities) | Wait on the question inventory and case selection |
-| Live-window feasibility | Histories not feasible without receipt; per-department and per-language yield not yet measured |
+| Live-window feasibility | Histories not feasible without receipt; per-department and per-language yield not yet measured; chat and channel source counts incomplete |
