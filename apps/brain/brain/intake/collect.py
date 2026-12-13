@@ -92,8 +92,8 @@ def backoff_seconds(failures: int) -> int:
 def no_account(exc: BaseException) -> bool:
     """The person has no mailbox or Teams user (Graph 404).
 
-    That is a fact about one person, not an outage: it must neither back off
-    the whole origin for everyone else nor keep their backfill re-queuing.
+    This must not back off the whole origin for everyone else. An email
+    partition without a cursor still needs its first successful backfill.
     (A person who left ClickUp is skipped inside ``clickup.collect``, #1009.)
     """
     return isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404
@@ -572,8 +572,7 @@ def run_collect(
                     if origin == "email" and person.email:
                         mail_failure_recorded = _record_mail_failure(conn, person, exc)
                     if no_account(exc) and mail_failure_recorded:
-                        # Nothing to collect for this person; advance so their
-                        # backfill completes and the origin stays healthy.
+                        # A missing account does not degrade the origin.
                         logger.info("intake_collect %s partition: no account", origin)
                         report["partitions_no_account"] += 1
                         # B1: a mailbox error never advances its watermark, so
@@ -582,6 +581,10 @@ def run_collect(
                         # as denied in mailbox_freshness with its last-good time.
                         if origin != "email":
                             _advance_partition(conn, origin, person.employee_id, now)
+                        elif wm_raw is None:
+                            # Delta skips mailboxes without a cursor. Keep
+                            # their first backfill eligible for another try.
+                            backfill_complete = False
                         no_acct += 1
                         continue
                     status, error = classify_error(exc)

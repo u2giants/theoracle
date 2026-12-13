@@ -673,7 +673,7 @@ def test_collected_mailbox_that_404s_keeps_its_watermark(
     assert fresh == ("denied", "grant_lost")
 
 
-def test_person_without_account_neither_degrades_origin_nor_blocks_backfill(
+def test_initial_mailbox_404_keeps_backfill_pending_without_degrading_origin(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _roster(db, EMP_A, ["teams_chat", "email"], backfilled=False)
@@ -698,7 +698,19 @@ def test_person_without_account_neither_degrades_origin_nor_blocks_backfill(
         (EMP_A,),
     ).fetchone()[0]
     db.commit()
-    assert done is not None
+    assert done is None
     # The other person's delta still runs in the same origin.
     report = collect.run_collect(_settings())
     assert report["partitions_ok"] >= 1
+    assert report["awaiting_backfill"] == 1
+
+    # Once the mailbox returns, the next backfill establishes its cursor.
+    _fetchers(monkeypatch, teams_chat=_http_error(404), email=PartitionResult())
+    report = collect.run_collect(_settings(), mode="backfill", employee_id=EMP_A)
+    assert report["partitions_ok"] == 1
+    assert EMP_A in _state(db, "email")["cursor"]
+    assert db.execute(
+        "SELECT backfill_done_at FROM cmap.intake_roster WHERE employee_id = %s",
+        (EMP_A,),
+    ).fetchone()[0] is not None
+    db.commit()

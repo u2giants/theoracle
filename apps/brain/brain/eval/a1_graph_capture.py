@@ -80,6 +80,10 @@ def _digest(values: Iterable[str]) -> str:
     return hashlib.sha256("\n".join(sorted(values)).encode()).hexdigest()
 
 
+def _norm(value: str) -> str:
+    return value.strip("<> ").lower()
+
+
 def _addresses(raw: dict[str, Any]) -> set[str]:
     out: set[str] = set()
     for key in ("from", "sender"):
@@ -147,7 +151,8 @@ def capture(
         for m in msgs:
             if m.get("isDraft"):
                 continue
-            mid = m.get("internetMessageId") or m.get("id")
+            internet_id = m.get("internetMessageId")
+            mid = _norm(internet_id) if internet_id else m.get("id")
             source_copies += 1
             source_ids.add(mid)
             found.add(cid)
@@ -176,6 +181,7 @@ def capture(
     rows = conn.execute(ORACLE_SQL, (sorted(conversations),)).fetchall()
     for cid, mid, retracted in rows:
         if mid:
+            mid = _norm(mid)
             (oracle_retracted if retracted else oracle_active).add(mid)
             if not retracted and cid in complete:
                 oracle_checked.add(mid)
@@ -183,18 +189,18 @@ def capture(
     # #768 B1 correction: a source message counts as held when Oracle stores it
     # under the same normalized internetMessageId in ANY thread (381 of 385
     # "in-window missing" were filed under another conversation).
-    def _norm(value: str) -> str:
-        return value.strip().strip("<>").strip().lower()
-
-    norms = sorted({_norm(s) for s in source_ids})
     held = {
         r[0]: r[1]
-        for r in (conn.execute(GLOBAL_SQL, (norms,)).fetchall() if norms else [])
+        for r in (
+            conn.execute(GLOBAL_SQL, (sorted(source_ids),)).fetchall()
+            if source_ids
+            else []
+        )
     }
     per_conversation_missing = source_ids - oracle_active - oracle_retracted
-    active_any = {s for s in source_ids if s in oracle_active or held.get(_norm(s)) is True}
+    active_any = {s for s in source_ids if s in oracle_active or held.get(s) is True}
     retracted_any = {
-        s for s in source_ids if s in oracle_retracted or held.get(_norm(s)) is False
+        s for s in source_ids if s in oracle_retracted or held.get(s) is False
     }
     missing = source_ids - active_any - retracted_any
 
@@ -274,10 +280,9 @@ def _trace(
         if when is not None and start is not None and when >= start:
             if mark is None or when <= mark:
                 inside.append(mid)
-    norm = {mid: mid.strip().strip("<>").strip().lower() for mid in inside}
     stored = set()
     if inside:
-        rows = conn.execute(IDENTITY_SQL, (sorted(set(norm.values())),)).fetchall()
+        rows = conn.execute(IDENTITY_SQL, (sorted(inside),)).fetchall()
         stored = {r[0] for r in rows}
     by_folder: dict[str, int] = {}
     late = no_lag_data = 0
@@ -294,7 +299,7 @@ def _trace(
     lags.sort()
     return {
         "count": len(inside),
-        "stored_under_other_thread": sum(1 for mid in inside if norm[mid] in stored),
+        "stored_under_other_thread": len(stored),
         "arrived_over_15m_after_received": late,
         "lag_unknown": no_lag_data,
         "lag_hours_median": round(lags[len(lags) // 2] / 3600, 2) if lags else None,

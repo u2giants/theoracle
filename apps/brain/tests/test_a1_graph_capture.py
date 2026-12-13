@@ -47,7 +47,8 @@ def test_capture_counts_without_leaking_ids():
     oracle = {"c1": [("<m1>", False), ("<m9>", False)], "c2": [("<m3>", True)]}
     source = {
         ("a@pop.com", "c1"): [
-            {"internetMessageId": "<m1>"},
+            {"internetMessageId": " M1 "},
+            {"internetMessageId": "<M1>"},
             {"internetMessageId": "<m2>"},
             {"isDraft": True},
         ],
@@ -61,7 +62,7 @@ def test_capture_counts_without_leaking_ids():
     assert r["replay_count"] == 2 and r["replay_matches_manifest"] is False
     assert (
         r["mailbox_lookups"] == 2
-        and r["source_copies"] == 3
+        and r["source_copies"] == 4
         and r["source_unique"] == 3
     )
     assert (
