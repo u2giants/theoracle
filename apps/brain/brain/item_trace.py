@@ -284,6 +284,11 @@ def build_item_trace(
             missing.append("No pick ticket (shipment) for the order line.")
         if "bills" not in quals:
             missing.append("No invoice for the order line.")
+        if LINE_CHAIN <= quals and not complete_lines(data):
+            missing.append(
+                "No single order line has its own production order, pick ticket and "
+                "invoice; the split lines are each only partly through."
+            )
     missing.append(
         "No sample-room or costing record is held in Oracle for any item."
     )
@@ -309,14 +314,34 @@ def build_item_trace(
 
 def is_end_to_end(data: dict[str, Any], reached: set[str]) -> bool:
     """Design task, licensing records and order → factory PO → shipment → invoice."""
-    quals = {r["qualifier"] for r in data["line_links"]}
     return (
         bool(data["tasks"])
         and "Design" in reached
         and bool(data["submissions"])
-        and {"allocated_to", "fulfills", "bills"} <= quals
+        and bool(complete_lines(data))
         and "Production" in reached
     )
+
+
+LINE_CHAIN = frozenset({"allocated_to", "fulfills", "bills"})
+
+
+def complete_lines(data: dict[str, Any]) -> list[str]:
+    """Order lines that carry the whole chain themselves (#768 B4).
+
+    Qualifiers are never pooled across lines: a split order where one line was
+    produced and another only invoiced is not complete.
+    """
+    per_line: dict[str, set[str]] = {}
+    for r in data["line_links"]:
+        if r.get("from_type") == "order_line":
+            key = r["from_key"]
+        elif r.get("to_type") == "order_line":
+            key = r["to_key"]
+        else:
+            continue
+        per_line.setdefault(key, set()).add(r["qualifier"])
+    return sorted(k for k, q in per_line.items() if LINE_CHAIN <= q)
 
 
 def item_numbers(text: str) -> list[str]:

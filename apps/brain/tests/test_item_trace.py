@@ -199,3 +199,38 @@ def test_unknown_item_names_every_gap(db: Any) -> None:
     assert "No ClickUp design task" in gaps
     assert "No DesignFlow licensing records" in gaps
     assert "No customer sales order line" in gaps
+
+
+def _split_order(lines: dict[str, set[str]]) -> dict[str, Any]:
+    """Synthetic trace data: one item ordered on several lines of one order."""
+    links: list[dict[str, Any]] = []
+    for line, quals in lines.items():
+        if "allocated_to" in quals:
+            links.append({"from_type": "order_line", "from_key": line, "to_type": "other",
+                          "to_key": f"production_order:{line}", "qualifier": "allocated_to"})
+        if "fulfills" in quals:
+            links.append({"from_type": "shipment", "from_key": f"pick:{line}",
+                          "to_type": "order_line", "to_key": line, "qualifier": "fulfills"})
+        if "bills" in quals:
+            links.append({"from_type": "other", "from_key": f"invoice:{line}",
+                          "to_type": "order_line", "to_key": line, "qualifier": "bills"})
+    return {
+        "tasks": ["t1"],
+        "submissions": [{"from_key": "rec-1", "quote": ""}],
+        "lines": [{"from_key": k} for k in lines],
+        "line_links": links,
+    }
+
+
+def test_split_order_is_not_complete_when_only_part_is_through() -> None:
+    """#768 B4: pooled qualifiers across lines must never mark a split order complete."""
+    from brain.item_trace import is_end_to_end
+
+    reached = {"Design", "Production"}
+    # Line A was produced and shipped; line B was only invoiced. No single line
+    # has a full chain, so the order is not complete.
+    split = _split_order({"SO1:1": {"allocated_to", "fulfills"}, "SO1:2": {"bills"}})
+    assert is_end_to_end(split, reached) is False
+    # A known valid chain on one line still completes to its last evidenced stage.
+    whole = _split_order({"SO1:1": {"allocated_to", "fulfills", "bills"}, "SO1:2": set()})
+    assert is_end_to_end(whole, reached) is True
