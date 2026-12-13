@@ -40,4 +40,21 @@ Processing lag: newest item collected 11:00 PM EST Dec 12 (≈1 h); oldest pendi
 6. **Benchmark (A2/E1):** December question sets unrecoverable from stored runs.
 
 ## Rehearsal set
-Five products (≥3 orders, ≥2 customers, seeded draw; one with four production orders) and a 138-item stratified email replay are frozen privately. Products are drawn from structured order/production records only; mail is excluded until the visibility policy exists. Independent source-side message IDs from Microsoft Graph are not yet captured.
+Five products (≥3 orders, ≥2 customers, seeded draw; one with four production orders) and a 138-item stratified email replay are frozen privately. Products are drawn from structured order/production records only; mail is excluded until the visibility policy exists. 
+
+## Source-side check (Microsoft Graph, read-only, inside oracle-brain adb6d95e, 2026-12-13 2:30 AM EST)
+The frozen replay was reproduced exactly (138 items, digest matches). Its 131 conversations were looked up directly in 300 roster mailboxes, with 0 lookup failures.
+
+| Count | Value |
+|---|---|
+| Conversations found at source | 102 of 131 |
+| Source copies → unique messages | 2,264 → 1,245 |
+| Oracle active unique messages | 563 (+68 retracted only) |
+| Matched | 505 |
+| At source, missing from Oracle | **673 (54%)** |
+| In Oracle, not at source (fully searched conversations) | 12 |
+
+7. **Message loss (B1/C3):** more than half of the source messages in sampled conversations never reached Oracle. Part may predate the collection window; separating window limits from true loss belongs to C3. 23 sampled items had no roster mailbox.
+
+## Reference trial
+Independent auditor session assigned (recorded privately). The auditor caught both blind canaries, including the planted swapped order link. The coordinator verified the auditor's reference fingerprint against its sealed value.

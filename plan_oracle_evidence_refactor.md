@@ -15,7 +15,7 @@ Start A1 and the B4 false-completion regression in parallel. Release each verifi
 
 | Step | Deliverable | State as of 2026-12-12 EST | Evidence required to close |
 |---|---|---|---|
-| A1 | Five-product rehearsal and baseline | 🟡 partial 2026-12-13 (Brain 79d7f2ea): manifest, failure inventory and five-product set frozen ([baseline](docs/verification/oracle-evidence-baseline.md)); auditor assignment and source-side Graph IDs open | source manifest, failure inventory and auditor assignment |
+| A1 | Five-product rehearsal and baseline | ✅ closed 2026-12-13 (Brain adb6d95e): source manifest, failure inventory, auditor assignment, blind canaries and Graph source check ([baseline](docs/verification/oracle-evidence-baseline.md)) | source manifest, failure inventory and auditor assignment |
 | A2 | Independent references for decisions and exceptions | ⬜ open | reproducible draw, sealed priorities, exception counts and live-window feasibility |
 | B1 | Mail copies, privacy and continuity | ⬜ open | revocation, stale-read and recovery proofs before rollout |
 | B2 | Full-message capture and safe cleaning | ◐ partial 2026-12-13: screening live since 1:08 AM EST (#1394, #1416; production adb6d95e). Live proof at 2:28 AM EST: 0 credential hits in new intake and 0 of 94 secret rows holding content. Tests: apps/brain/tests/test_intake_screen.py. Still open: shared per-change cleaner, full-body capture, version integration after B1 | leak and restart tests |
