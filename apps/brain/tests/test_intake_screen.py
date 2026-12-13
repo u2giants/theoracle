@@ -216,10 +216,14 @@ def test_legacy_unscreened_row_is_masked_before_any_source() -> None:
     assert contains_secret(None, {"x": [FAKE_KEY]})
 
 
-def test_ingest_run_reblanks_refilled_secret_row(db: Any) -> None:
+def test_ingest_run_reblanks_refilled_secret_row(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from brain.config import get_settings
     from brain.intake import ingest
 
+    monkeypatch.setenv("BRAIN_INTAKE_MAX_USD", "5")
+    get_settings.cache_clear()
     migrate()
     _cleanup(db)
     try:
