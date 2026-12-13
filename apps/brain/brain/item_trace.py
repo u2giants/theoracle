@@ -228,6 +228,7 @@ def build_item_trace(
                     "event_id": event["event_id"],
                     "source_id": event["source_id"],
                     "quote": event["quote"],
+                    "system": event["origin"],
                 },
             }
         )
@@ -242,6 +243,7 @@ def build_item_trace(
                     "at": step["at"],
                     "activity": step["activity"],
                     "who": step["who"],
+                    "role": step["role"],
                     "citation": step["citation"],
                 }
             )
@@ -316,6 +318,30 @@ def build_item_trace(
         },
         "missing_evidence": missing,
     }
+
+
+def public_trace(trace: dict[str, Any]) -> dict[str, Any]:
+    """The trace for users: non-raw references only, never source text or links.
+
+    Owner ruling 2026-12-13: users interact with the Brain, never with
+    mailboxes or individual emails.
+    """
+    def ref(row: dict[str, Any]) -> dict[str, Any]:
+        cite = row.get("citation") or {}
+        clean = {k: v for k, v in row.items() if k != "citation"}
+        clean["reference"] = {
+            "event_id": cite.get("event_id"),
+            "date": row.get("at"),
+            "system": cite.get("system"),
+            "party_role": row.get("role"),
+            "established": row.get("activity"),
+        }
+        return clean
+
+    out = dict(trace)
+    out["steps"] = [ref(s) for s in trace["steps"]]
+    out["handoffs"] = [ref(h) for h in trace["handoffs"]]
+    return out
 
 
 def is_end_to_end(data: dict[str, Any], reached: set[str]) -> bool:

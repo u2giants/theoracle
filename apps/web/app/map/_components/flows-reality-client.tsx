@@ -216,13 +216,8 @@ function ItemJourney() {
                   <>
                     {' '}— {s.roles.join(', ') || 'role not named'}. Hands to {s.handoff.to_role}.{' '}
                     <span className="text-muted-foreground">
-                      {s.flow_count} flows, {s.source_count} sources:{' '}
+                      {s.flow_count} flows, {s.source_count} sources.
                     </span>
-                    {s.source_ids.slice(0, 3).map((id, i) => (
-                      <Link key={id} href={`/map/source/${id}`} className="underline">
-                        [{i + 1}]
-                      </Link>
-                    ))}
                   </>
                 )}
               </li>
@@ -246,7 +241,7 @@ type ItemHandoff = {
   at: string | null;
   activity: string;
   who: string | null;
-  citation: { event_id: string; source_id: string; quote: string };
+  reference: { event_id: string; date: string | null; system: string | null; party_role: string | null; established: string };
 };
 type ItemTrace = {
   item_number: string;
@@ -300,15 +295,16 @@ function ItemTraceView() {
           </p>
           <ol className="list-decimal space-y-1 pl-6 text-sm" data-testid="item-trace-handoffs">
             {trace.handoffs.map((h) => (
-              <li key={h.citation.event_id} data-testid="item-trace-handoff">
+              <li key={h.reference.event_id} data-testid="item-trace-handoff">
                 <span className="font-medium">
                   {h.at?.slice(0, 10) ?? '?'} — {h.from_stage ?? 'start'} → {h.to_stage}
                 </span>
                 : {h.activity}
                 {h.who ? ` (${h.who})` : ''}{' '}
-                <Link href={`/map/source/${h.citation.source_id}`} className="underline">
-                  [source]
-                </Link>
+                <span className="text-muted-foreground">
+                  [{h.reference.system ?? 'record'}
+                  {h.reference.party_role ? `, ${h.reference.party_role}` : ''}]
+                </span>
               </li>
             ))}
           </ol>
