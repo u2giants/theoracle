@@ -31,7 +31,7 @@ from psycopg.types.json import Json
 from brain.config import get_settings
 from brain.graph_ms import GRAPH, graph_pages, graph_token
 from brain.intake.clean import html_to_text
-from brain.intake.screen import screen
+from brain.intake.screen import safe_title, screen
 from brain.intake.sizing import THREAD_GAP, resolve_people
 from brain.read.chunk import count_tokens
 
@@ -258,7 +258,7 @@ def store(conn: psycopg.Connection, threads: list[Thread]) -> None:
                 _THREAD_SQL,
                 {
                     "thread_key": th.thread_key,
-                    "title": th.title,
+                    "title": safe_title(th.title),
                     "started_at": th.items[0].sent_at,
                     "ended_at": th.items[-1].sent_at,
                     "item_count": len(th.items),

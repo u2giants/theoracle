@@ -12,11 +12,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any
 
 from brain.intake.clean import is_secret
 
 SECRET = "secret"
+REMOVED_MARKER = "[message removed]"
+_CREDENTIAL_NAME = re.compile(
+    r"(?:x[-_])?(?:authorization|proxy-authorization|password|passwd|pwd|"
+    r"passcode|api[ _-]?key|secret|(?:access[ _-]?)?token)",
+    re.IGNORECASE,
+)
 EMPTY_HASH = hashlib.sha256(b"").hexdigest()
 
 
@@ -27,9 +34,32 @@ def _raw_text(raw: Any) -> str:
         return str(raw)
 
 
+def _has_named_credential(raw: Any) -> bool:
+    if isinstance(raw, dict):
+        name, value = raw.get("name"), raw.get("value")
+        if isinstance(name, str) and _CREDENTIAL_NAME.fullmatch(name.strip()) and value:
+            return True
+        return any(
+            bool(value) and bool(_CREDENTIAL_NAME.fullmatch(str(key).strip()))
+            or _has_named_credential(value)
+            for key, value in raw.items()
+        )
+    if isinstance(raw, (list, tuple)):
+        return any(_has_named_credential(value) for value in raw)
+    return False
+
+
 def contains_secret(body_text: str | None, raw: Any) -> bool:
     """True when the body or any raw field holds a credential."""
-    return is_secret(body_text or "") or is_secret(_raw_text(raw or {}))
+    return (
+        is_secret(body_text or "")
+        or _has_named_credential(raw)
+        or is_secret(_raw_text(raw or {}))
+    )
+
+
+def safe_title(title: str | None) -> str | None:
+    return None if contains_secret(title, None) else title
 
 
 def screen(

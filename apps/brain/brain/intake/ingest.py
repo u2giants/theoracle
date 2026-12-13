@@ -35,7 +35,7 @@ from brain.config import Settings, get_settings, intake_spend_cap, openai_api_ke
 from brain.db import get_pool, insert_job
 from brain.intake.gate import gate_pending_threads
 from brain.intake.retract import lock_intake_source_changes, thread_source_ids
-from brain.intake.screen import contains_secret
+from brain.intake.screen import REMOVED_MARKER, contains_secret, safe_title
 from brain.intake.spend import RunBudget
 from brain.llm_batch import is_openai_batch_model
 from brain.read.chunk import WINDOW_TOKENS, count_tokens
@@ -45,7 +45,6 @@ from brain.visibility import enforce_map_eligibility, normalize_visibility
 logger = logging.getLogger(__name__)
 
 EASTERN = ZoneInfo("America/New_York")
-REMOVED_MARKER = "[message removed]"
 # Upper bound per passage for flat + relations + function_assign (#607). Rounded
 # up so BRAIN_INTAKE_MAX_USD trips early rather than late.
 EST_USD_PER_PASSAGE = 0.001
@@ -307,7 +306,7 @@ def ingest_thread(
         "%s, %s, 'queued', %s, %s, %s, %s::uuid[], %s)",
         (
             source_id,
-            (title or f"{origin} thread")[:300],
+            (safe_title(title) or f"{origin} thread")[:300],
             storage_path,
             sha,
             len(data),
