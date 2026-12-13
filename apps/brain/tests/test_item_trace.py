@@ -236,6 +236,7 @@ def test_split_order_is_not_complete_when_only_part_is_through(
 ) -> None:
     split = _split_order({"SO1:1": {"allocated_to", "fulfills"}, "SO1:2": {"bills"}})
     monkeypatch.setattr(item_trace, "collect", lambda *_: split)
+    monkeypatch.setattr(item_trace, "find_candidates", lambda *_: {})
 
     trace = build_item_trace(NUMBER, conn=object())
 
@@ -275,6 +276,7 @@ def test_receipt_record_does_not_prove_full_delivery_or_chain(
         )
     ]
     monkeypatch.setattr(item_trace, "collect", lambda *_: data)
+    monkeypatch.setattr(item_trace, "find_candidates", lambda *_: {})
 
     trace = build_item_trace(NUMBER, conn=object())
 
