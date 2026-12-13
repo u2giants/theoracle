@@ -531,6 +531,7 @@ def test_gate_pending_threads_sync_fallback_error_counting(
     monkeypatch.setenv("BRAIN_INTAKE_GATE_MODEL", "openai/gpt-5.2")
     monkeypatch.setenv("BRAIN_INTAKE_GATE_FLEX", "false")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     get_settings.cache_clear()
     try:
         stats = gate.gate_pending_threads(db, get_settings())
@@ -854,30 +855,43 @@ def test_reopen_and_reject_stale(
     ).fetchone() == ("pending",)
     db.commit()
 
-    def _fake_batch(model: str, items: Any, **kwargs: Any) -> dict[str, BatchResult]:
-        # A reply lands on 'busy' while the classifier is still judging it.
-        with db.cursor() as cur:
-            add("busy", "busy-2", "Correction: the factory moved the date.")
-            reopen_on_change(cur, "email", "busy")
-        db.commit()
-        return {
-            it.custom_id: BatchResult(
-                custom_id=it.custom_id,
-                status="ok",
-                payload={
-                    "category": "knowledge",
-                    "has_process_rule_or_role": True,
-                    "has_operational_problem_or_decision": True,
-                    "is_automated_or_bulk_template": False,
-                    "employee_substantively_engaged": True,
-                    "confidence": 0.9,
-                    "reason": "knowledge",
-                },
-            )
-            for it in items
-        }
+    import json
+    import threading
 
-    monkeypatch.setattr(gate, "submit_and_wait_batch", _fake_batch)
+    import psycopg
+
+    verdict = json.dumps(
+        {
+            "category": "knowledge",
+            "has_process_rule_or_role": True,
+            "has_operational_problem_or_decision": True,
+            "is_automated_or_bulk_template": False,
+            "employee_substantively_engaged": True,
+            "confidence": 0.9,
+            "reason": "knowledge",
+        }
+    )
+    once = threading.Lock()
+    landed: list[bool] = []
+
+    def _fake_sync(cid: str, prompt: str, *args: Any, **kwargs: Any) -> Any:
+        # A reply lands on 'busy' (from the collector's own connection) while
+        # the classifier is still judging it.
+        with once:
+            if not landed:
+                landed.append(True)
+                with psycopg.connect(get_settings().database_url) as other:
+                    other.execute(
+                        "INSERT INTO cmap.intake_item (origin, external_id, thread_key, "
+                        "author_ref, sent_at, body_text, raw, content_hash) VALUES "
+                        "('email', 'busy-2', 'busy', 'a@popcre.com', now(), "
+                        "'Correction: the factory moved the date.', '{}'::jsonb, 'h2')"
+                    )
+                    with other.cursor() as cur:
+                        reopen_on_change(cur, "email", "busy")
+        return cid, gate.parse_gate_response(verdict)
+
+    monkeypatch.setattr(gate, "_gate_sync_one", _fake_sync)
     monkeypatch.setenv("BRAIN_INTAKE_GATE_MODEL", "openai/gpt-5.2")
     monkeypatch.setenv("BRAIN_INTAKE_GATE_FLEX", "false")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
