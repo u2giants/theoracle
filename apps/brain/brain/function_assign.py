@@ -161,8 +161,8 @@ def message_function_model(settings: Settings) -> str | None:
     Uses ``BRAIN_MESSAGE_FUNCTION_MODEL`` when set, else the qualified step 2.3
     ``relations_messages`` model when configured, else the ``flat`` seat.
     """
-    if settings.brain_message_function_model:
-        return settings.brain_message_function_model
+    if chosen := stage_model(settings, "message_function"):
+        return chosen
     if message_relations_chosen(settings):
         return stage_model(settings, "relations_messages")
     return stage_model(settings, "flat")

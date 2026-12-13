@@ -1,13 +1,15 @@
-"""Per-stage model seats (Albert's direction 2026-11-03).
+"""Per-stage model seats, endpoints and provider keys.
 
-Each of the model-touching stages reads its model from
-``cmap.model_seat`` when the admin model page has set one, else from the env
-seat it always used (plan §11). Model ids still never appear in code: the
-table holds whatever the admin picked, and the env stays the fallback.
+When the shared POP database is configured (``SHARED_AI_DATABASE_URL``), the
+POP Admin AI Settings screen is the only source of models, endpoints and keys
+(Albert 2026-12-11, #1363): ``cmap.model_seat`` and every env model or key are
+ignored, and a stage the screen leaves empty has no model. Without the shared
+database (local dev, tests) the local page seat and env seat still apply.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import threading
@@ -30,6 +32,7 @@ _shared_cache: dict[str, str] = {}
 _shared_provider_rules_cache: list[dict[str, Any]] | None = None
 _shared_model_routes: dict[str, str] = {}
 _shared_model_fallbacks: dict[str, str] = {}
+_shared_provider_keys: dict[str, str] = {}
 _shared_cache_at = 0.0
 _shared_next_attempt_at = 0.0
 _shared_lock = threading.Lock()
@@ -52,7 +55,13 @@ STAGES = (
     "interview_helper",
     "interview_clarify",
     "intake_gate",
+    "decision",
+    "workflow_vision",
+    "message_function",
 )
+
+# Stages that may stay empty: the feature is off (or falls back) without a model.
+OPTIONAL_STAGES = frozenset({"decision", "workflow_vision", "message_function"})
 
 # Seats change rarely; a short cache keeps one lookup per call off the hot path
 # while a page change still lands within seconds.
@@ -75,6 +84,7 @@ def clear_cache() -> None:
         _shared_provider_rules_cache = None
         _shared_model_routes.clear()
         _shared_model_fallbacks.clear()
+        _shared_provider_keys.clear()
         _shared_cache_at = 0.0
         _shared_next_attempt_at = 0.0
 
@@ -108,6 +118,63 @@ def _fetch_shared_ai_payload(supabase_url: str, service_role_key: str) -> dict[s
     except Exception:  # noqa: BLE001 - older shared database: keep prefix routing
         pass
     return payload
+
+
+def screen_only(settings: Settings) -> bool:
+    """True when POP Admin is the only source of models, endpoints and keys (#1363)."""
+    return bool((settings.shared_ai_database_url or "").strip())
+
+
+def _encryption_key(secret: str) -> bytes:
+    """Derive the AES key as central_admin server/src/config.ts parseEncryptionSecret does."""
+    raw = secret.strip()
+    if len(raw) == 64 and all(c in "0123456789abcdefABCDEF" for c in raw):
+        return bytes.fromhex(raw)
+    try:
+        decoded = base64.b64decode(raw, validate=True)
+    except ValueError:
+        decoded = b""
+    if len(decoded) == 32:
+        return decoded
+    from cryptography.hazmat.primitives import hashes  # noqa: PLC0415
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF  # noqa: PLC0415
+
+    return HKDF(
+        algorithm=hashes.SHA256(), length=32,
+        salt=b"pop-central-admin", info=b"ai-provider-keys-v1",
+    ).derive(raw.encode("utf-8"))
+
+
+def _unseal_keys(rows: Any, secret: str | None) -> dict[str, str]:
+    """Unseal POP Admin's AES-256-GCM provider keys; never logs a value."""
+    if not isinstance(rows, list) or not rows:
+        return {}
+    if not secret:
+        logger.error("AI_KEY_ENCRYPTION_SECRET is not set; POP Admin provider keys stay sealed")
+        return {}
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: PLC0415
+
+    aes = AESGCM(_encryption_key(secret))
+    keys: dict[str, str] = {}
+    for row in rows:
+        if not isinstance(row, dict) or not row.get("provider_id"):
+            continue
+        provider = str(row["provider_id"]).strip().lower()
+        try:
+            sealed = base64.b64decode(row["ciphertext_b64"]) + base64.b64decode(row["auth_tag_b64"])
+            keys[provider] = aes.decrypt(
+                base64.b64decode(row["iv_b64"]), sealed, None,
+            ).decode("utf-8").strip()
+        except Exception:  # noqa: BLE001 - name the provider, never the value
+            logger.error("POP Admin key for provider %s could not be unsealed", provider)
+    return keys
+
+
+def screen_provider_key(settings: Settings, provider_id: str) -> str | None:
+    """The POP Admin key for a screen provider id (openai, anthropic, straitly, zai, ...)."""
+    _shared_ai_seats(settings)
+    with _shared_lock:
+        return _shared_provider_keys.get(provider_id) or None
 
 
 def _shared_backend_config(settings: Settings) -> tuple[str | None, str, str] | None:
@@ -169,7 +236,14 @@ def _shared_ai_seats(settings: Settings) -> dict[str, str]:
             for row in (routes_payload if isinstance(routes_payload, list) else [])
             if isinstance(row, dict) and row.get("model_id") and row.get("provider_endpoint")
         }
+        next_keys = (
+            _unseal_keys(payload.get("provider_keys"), settings.ai_key_encryption_secret)
+            if "provider_keys" in payload else None
+        )
         with _shared_lock:
+            if next_keys:
+                _shared_provider_keys.clear()
+                _shared_provider_keys.update(next_keys)
             if isinstance(routes_payload, list):
                 _shared_model_routes.clear()
                 _shared_model_routes.update(next_routes)
@@ -214,7 +288,22 @@ def shared_provider_rules(settings: Settings) -> list[dict[str, Any]] | None:
         return [dict(row) for row in _shared_provider_rules_cache]
 
 
+_MODEL_FIELDS = tuple(
+    name for name in Settings.model_fields
+    if name.startswith("brain_") and name.endswith("_model")
+)
+
+
+def _model_view(settings: Settings) -> Settings:
+    """In screen-only mode every env model reads as unset."""
+    if not screen_only(settings):
+        return settings
+    return settings.model_copy(update=dict.fromkeys(_MODEL_FIELDS))
+
+
 def _effective_seats(settings: Settings) -> dict[str, str]:
+    if screen_only(settings):
+        return _shared_ai_seats(settings)
     seats = _db_seats()
     shared = _shared_ai_seats(settings)
     if not shared:
@@ -250,7 +339,14 @@ def _db_seats() -> dict[str, str]:
 
 
 def env_model(settings: Settings, stage: str) -> str | None:
-    """The env seat a stage used before the admin page could choose."""
+    """The env seat a stage used before the admin page could choose (None when screen-only)."""
+    settings = _model_view(settings)
+    if stage == "decision":
+        return settings.brain_decision_model
+    if stage == "workflow_vision":
+        return settings.brain_workflow_vision_model
+    if stage == "message_function":
+        return settings.brain_message_function_model
     if stage == "vision":
         return settings.brain_vision_model
     if stage == "embed":
@@ -287,6 +383,7 @@ def _resolve_stage(
     """Return ``(model, source)`` for ``stage``, keeping stage_model and seat_report aligned."""
     if stage not in STAGES:
         raise ValueError(f"unknown model stage {stage!r}")
+    settings = _model_view(settings)
     if stage == "relations_messages":
         if seats.get("relations_messages"):
             return seats["relations_messages"], "page"
@@ -325,7 +422,16 @@ def _resolve_stage(
 def stage_model(settings: Settings, stage: str) -> str | None:
     """The model a stage should call: POP Admin shared seat, else local page seat, else env seat."""
     model, _source = _resolve_stage(settings, stage, _effective_seats(settings))
+    if not model and stage not in OPTIONAL_STAGES and screen_only(settings):
+        logger.error("POP Admin AI Settings has no model for stage %s", stage)
     return model
+
+
+def frontier_model(settings: Settings) -> str | None:
+    """The general frontier model: env off the shared DB, else the screen's reports seat."""
+    if screen_only(settings):
+        return stage_model(settings, "reports")
+    return settings.brain_frontier_model
 
 
 CODEX_PREFIX = "codex-cli/"
@@ -342,13 +448,13 @@ def message_relations_chosen(settings: Settings) -> bool:
     """Whether a dedicated message-relations seat or env model is configured (#607)."""
     return (
         "relations_messages" in _effective_seats(settings)
-        or settings.brain_message_relations_model is not None
+        or _model_view(settings).brain_message_relations_model is not None
     )
 
 
 def flat_model_chosen(settings: Settings) -> bool:
     """Whether a POP Admin / page seat or ``BRAIN_FLAT_MODEL`` configures the flat model."""
-    return "flat" in _effective_seats(settings) or settings.brain_flat_model is not None
+    return "flat" in _effective_seats(settings) or _model_view(settings).brain_flat_model is not None
 
 
 def seat_report(settings: Settings) -> dict[str, dict[str, Any]]:

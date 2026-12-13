@@ -22,9 +22,18 @@ from brain.llm_batch import (
     openai_batch_key,
     reconcile_batch_results,
 )
+from brain.seats import stage_model
 
-MODEL = "gpt-6-luna"
 POLL_SECONDS = 90
+
+
+def attachment_model(settings: Settings) -> str:
+    """The bare OpenAI id of the POP Admin vision seat, for the Batch API (#1363)."""
+    model = (stage_model(settings, "vision") or "").strip()
+    if not model:
+        raise AttachmentBatchError("no vision model is set on POP Admin AI Settings")
+    return model.split("/", 1)[-1]
+
 MAX_BATCH_BYTES = 24_000_000
 MAX_SINGLE_REQUEST_BYTES = 68_000_000
 CHECKPOINT = "attachment_vision_batch"
@@ -103,7 +112,7 @@ class AttachmentBatch:
     ) -> dict[str, Any] | None:
         """Return a saved result, or prepare the next bounded batch of page images."""
         key = hashlib.sha256(
-            f"{MODEL}\0{workflow}\0{prompt}\0{image_url}".encode()
+            f"{attachment_model(self.settings)}\0{workflow}\0{prompt}\0{image_url}".encode()
         ).hexdigest()
         results = self.checkpoint.get("results", {})
         if optional and not workflow and key not in results:
@@ -283,7 +292,7 @@ class AttachmentBatch:
     def submit(self) -> None:
         if not self.requests:
             raise AttachmentBatchError("No attachment page fit in the Batch")
-        data = build_responses_batch_jsonl(MODEL, list(self.requests.values()))
+        data = build_responses_batch_jsonl(attachment_model(self.settings), list(self.requests.values()))
         if len(data) > MAX_SINGLE_REQUEST_BYTES:
             raise AttachmentBatchError("Attachment vision Batch exceeded its size limit")
         with self._client() as client:

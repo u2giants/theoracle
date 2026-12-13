@@ -227,18 +227,48 @@ def eval_model(settings: Settings) -> str | None:
     return settings.brain_eval_model or settings.brain_frontier_model
 
 
+def _screen_key(settings: Settings, provider_id: str) -> tuple[bool, str | None]:
+    """``(True, key)`` when POP Admin is the only key source (#1363), else ``(False, None)``."""
+    if not (settings.shared_ai_database_url or "").strip():
+        return False, None
+    from brain.seats import screen_provider_key  # noqa: PLC0415 - seats imports config
+
+    return True, screen_provider_key(settings, provider_id)
+
+
+def openrouter_api_key(settings: Settings) -> str | None:
+    """OpenRouter key: POP Admin when the shared DB is configured, else env."""
+    screen, key = _screen_key(settings, "openrouter")
+    return key if screen else settings.openrouter_api_key
+
+
+def meta_api_key(settings: Settings) -> str | None:
+    """Direct Meta (Muse) key: POP Admin when the shared DB is configured, else env."""
+    screen, key = _screen_key(settings, "meta")
+    return key if screen else settings.brain_meta_api_key
+
+
 def openai_api_key(settings: Settings) -> str | None:
     """Direct OpenAI API key: BRAIN_OPENAI_API_KEY, else OPENAI_API_KEY."""
+    screen, key = _screen_key(settings, "openai")
+    if screen:
+        return key
     return settings.brain_openai_api_key or settings.openai_api_key
 
 
 def straitly_api_key(settings: Settings) -> str | None:
     """Straitly API key: BRAIN_STRAITLY_API_KEY, else STRAITLY_API_KEY."""
+    screen, key = _screen_key(settings, "straitly")
+    if screen:
+        return key
     return settings.brain_straitly_api_key or settings.straitly_api_key
 
 
 def anthropic_api_key(settings: Settings) -> str | None:
     """Direct Anthropic API key: BRAIN_ANTHROPIC_API_KEY, else ANTHROPIC_API_KEY."""
+    screen, key = _screen_key(settings, "anthropic")
+    if screen:
+        return key
     return settings.brain_anthropic_api_key or settings.anthropic_api_key
 
 
@@ -250,9 +280,15 @@ def glm_api_key(settings: Settings) -> str | None:
     """
     if not settings.brain_glm_subscription_enabled:
         return None
+    screen, key = _screen_key(settings, "zai")
+    if screen:
+        return key
     return settings.brain_glm_api_key or settings.glm_api_key
 
 
 def subq_api_key(settings: Settings) -> str | None:
     """SubQ key: BRAIN_SUBQ_API_KEY, else SUBQ_API_KEY."""
+    screen, key = _screen_key(settings, "subq")
+    if screen:
+        return key
     return settings.brain_subq_api_key or settings.subq_api_key

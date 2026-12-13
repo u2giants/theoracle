@@ -26,7 +26,7 @@ from brain.config import Settings, get_settings, intake_spend_cap
 from brain.constitution import sanitize
 from brain.db import get_pool
 from brain.llm import message_content, parse_json_reply, post_chat_json_body
-from brain.seats import stage_model
+from brain.seats import frontier_model, stage_model
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +48,7 @@ class DraftError(RuntimeError):
 def draft_model(settings: Settings) -> str | None:
     """The ``intake_gate`` seat, refused when it falls back to the frontier model."""
     model = (stage_model(settings, "intake_gate") or "").strip()
-    frontier = (settings.brain_frontier_model or "").strip()
+    frontier = (frontier_model(settings) or "").strip()
     if not model or model == frontier:
         return None
     return model
