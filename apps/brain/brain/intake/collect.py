@@ -1100,6 +1100,43 @@ def run_clickup_content(
     return report
 
 
+def restore_false_withdrawals(conn: Any) -> int:
+    """Clear withdrawals the source disproves (auditor finding, #768 B1).
+
+    Restores an email item only with fresh source proof: a copy re-observed
+    present (not junk/deleted, rights not denied) by the re-read. Never
+    restores mandatory erasures, credential drops, or threads whose source an
+    admin hard-deleted (no source left). Re-assembles each thread.
+    """
+    rows = conn.execute(
+        "UPDATE cmap.intake_item i SET retracted_at = NULL, suppress_recollect = false, "
+        "withdrawal_reason = NULL, withdrawal_scope = NULL, withdrawal_origin = NULL, "
+        "withdrawal_evidence = jsonb_build_object('restored_at', now(), "
+        "'proof', 'copy_reobserved_present', 'prior_reason', i.withdrawal_reason) "
+        "FROM cmap.intake_thread t WHERE t.origin = i.origin AND t.thread_key = i.thread_key "
+        "AND t.source_id IS NOT NULL AND i.origin = 'email' AND i.retracted_at IS NOT NULL "
+        "AND i.drop_reason IS NULL "
+        "AND COALESCE(i.withdrawal_reason, 'unknown_legacy') IN "
+        "('unknown_legacy', 'folder_removal', 'last_copy') "
+        "AND EXISTS (SELECT 1 FROM cmap.mail_occurrence o "
+        "  LEFT JOIN cmap.mailbox_freshness f ON f.tenant_id = o.tenant_id "
+        "  AND f.mailbox = o.mailbox WHERE o.intake_item_id = i.id "
+        "  AND o.removed_at IS NULL AND o.folder_state = 'present' "
+        "  AND o.last_verified_at > i.retracted_at "
+        "  AND COALESCE(f.state, 'fresh') <> 'denied') "
+        "RETURNING i.thread_key"
+    ).fetchall()
+    for key in sorted({r[0] for r in rows}):
+        conn.execute(
+            "INSERT INTO cmap.job (kind, payload) SELECT 'intake_ingest', %s "
+            "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'intake_ingest' "
+            "AND state = 'queued' AND payload->>'thread_prefix' = %s "
+            "AND payload->>'origin' = 'email')",
+            (Json({"origin": "email", "thread_prefix": key}), key),
+        )
+    return len(rows)
+
+
 def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
     """B1 one-time re-read (#768): record which mailboxes hold each message.
 
@@ -1152,6 +1189,8 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
                 conn.rollback()
                 _record_mail_failure(conn, person, exc)
                 report["failed"] += 1
+        report["restored"] = restore_false_withdrawals(conn)
+        conn.commit()
         if report["failed"] or floor is None:
             report["quarantine"] = "skipped_until_every_mailbox_reread"
             return report

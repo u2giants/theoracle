@@ -368,3 +368,56 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
     # Resumable: a second run skips the finished mailbox and quarantines nothing new.
     again = collect.run_mail_reread()
     assert again["skipped_done"] == 1 and again["quarantined"] == 0
+
+
+def test_reread_clears_false_withdrawal_but_never_erasure(db: Any) -> None:
+    """Auditor regression: a withdrawn message still present at source is restored."""
+    from brain.intake import collect
+
+    src = db.execute(
+        "INSERT INTO cmap.source (kind, title, original_filename, storage_path, sha256, bytes, "
+        "origin) VALUES ('transcript', 't', 't.json', 'p', md5(random()::text), 1, 'email') "
+        "RETURNING id"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count, source_id) "
+        "VALUES ('email', 'conv-1', 'kept', 1, %s)",
+        (src,),
+    )
+    false_item = _copy(db, BOX_A, "pa", EMP_A)
+    erased = mail_copies.record_occurrence(
+        db,
+        tenant_id=TENANT,
+        mailbox=BOX_A,
+        provider_id="pe",
+        internet_id="<e@x>",
+        thread_key="conv-1",
+        sender=None,
+        subject=None,
+        sent_at=T0,
+        body_text="erased",
+        folder_id="inbox",
+        allowed_employee_ids=[EMP_A],
+        observed_at=T0,
+    )
+    past = T0 - timedelta(days=1)
+    db.execute(
+        "UPDATE cmap.intake_item SET retracted_at = %s, suppress_recollect = true, "
+        "withdrawal_reason = 'unknown_legacy' WHERE id = %s",
+        (past, false_item),
+    )
+    db.execute(
+        "UPDATE cmap.intake_item SET retracted_at = %s, suppress_recollect = true, "
+        "withdrawal_reason = 'mandatory_erasure' WHERE id = %s",
+        (past, erased),
+    )
+    db.commit()
+
+    assert collect.restore_false_withdrawals(db) == 1
+    db.commit()
+    assert _active(db, false_item) and not _active(db, erased)
+    queued = db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'intake_ingest' AND state = 'queued' "
+        "AND payload->>'thread_prefix' = 'conv-1'"
+    ).fetchone()[0]
+    assert queued == 1
