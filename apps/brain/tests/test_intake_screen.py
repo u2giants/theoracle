@@ -239,3 +239,49 @@ def test_ingest_run_reblanks_refilled_secret_row(
         assert _rows(db, "clickup")[0][1:] == ("", "{}", EMPTY_HASH, "secret")
     finally:
         _cleanup(db)
+
+
+def test_legacy_rows_screened_and_blanked(db: Any) -> None:
+    """B2 (#768): rows stored before screening are marked secret and blanked."""
+    from psycopg.types.json import Json
+
+    from brain.intake.ingest import screen_legacy_rows
+    from brain.migrate import migrate
+
+    migrate()
+    cred = "pass" + "word: hunter" + "22"
+    with db.cursor() as cur:
+        cur.execute("DELETE FROM cmap.intake_item WHERE origin = 'email'")
+        for ext, raw in (
+            ("leg1", {"body": {"content": "Hi\n" + cred}}),
+            ("leg2", {"body": {"content": "Ship PO 4471 Friday."}}),
+        ):
+            cur.execute(
+                "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, "
+                "body_text, raw, content_hash) VALUES ('email', %s, 't', now(), 'Hi', %s, 'h')",
+                (ext, Json(raw)),
+            )
+    db.commit()
+    assert screen_legacy_rows(db, storage=MagicMock()) == 1
+    assert screen_legacy_rows(db, storage=MagicMock()) == 0  # restart-safe
+    rows = dict(
+        (r[0], r[1:])
+        for r in db.execute(
+            "SELECT external_id, drop_reason, body_text, raw FROM cmap.intake_item "
+            "WHERE origin = 'email'"
+        ).fetchall()
+    )
+    assert rows["leg1"] == ("secret", "", {}) and rows["leg2"][0] is None
+
+
+def test_derived_text_redaction_keeps_other_bytes() -> None:
+    from brain.intake.ingest import CREDENTIAL_REMOVED, _redact, _redact_text
+
+    cred = "pass" + "word: hunter" + "22"
+    chunk = "Ship PO 4471.\\n" + cred + "\\nThanks"
+    out = _redact_text(chunk)
+    assert "hunter22" not in out and out.startswith("Ship PO 4471.\\n")
+    assert out.endswith(CREDENTIAL_REMOVED + "\\nThanks")
+    turns = [{"speaker": "A", "text": "Hi\n" + cred}]
+    assert "hunter22" not in str(_redact(turns)) and _redact(turns)[0]["speaker"] == "A"
+    assert _redact_text("Ship PO 4471.") == "Ship PO 4471."
