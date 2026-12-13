@@ -1845,8 +1845,8 @@ def _select_chunks(
                 + [vec, SIMILARITY_FLOOR, vec, CHUNKS_RESTRICTED],
             )
         )
-    # #768 C1-BR: the closest POP business rules always get a seat, so
-    # thousands of emails cannot crowd the policy out.
+    # #768 C1-BR: retrieve relevant POP business rules even when the open
+    # corpus is dominated by emails.
     queries.append(
         (
             columns
@@ -1907,7 +1907,7 @@ def _select_chunks(
         full_count = len({
             chunk["id"]
             for chunk in vector_hits + lexical_hits + named_hits
-            if not chunk.get("rag_only")
+            if not chunk.get("rag_only") and chunk.get("origin") != "business_rules"
         })
         is_op_lookup = _is_operational_lookup(question, full_count)
         if retrieval is not None:
@@ -1965,11 +1965,14 @@ def _select_chunks(
                 lexical_hits.extend(operational_lexical)
         # Vector-only callers keep arm order. Hybrid rank uses global distance.
         vector_hits.sort(key=lambda item: (distances[item["id"]], item["id"]))
+        policy_hits = [hit for hit in vector_hits if hit.get("origin") == "business_rules"]
+        policy_ids = {hit["id"] for hit in policy_hits[:POLICY_CHUNKS]}
         fused = _fuse(vector_hits, lexical_hits, matching_rules, named_hits)
         # #768 Step 8.2: bounded usage-learning tie-breaker (no-op while off).
-        return _promote_exact_code_records(
-            question, apply_learning_tiebreaker(question, fused, conn=conn)
-        )
+        ranked = apply_learning_tiebreaker(question, fused, conn=conn)
+        # Give the closest qualifying policies passage priority over emails.
+        ranked.sort(key=lambda item: item["id"] not in policy_ids)
+        return _promote_exact_code_records(question, ranked)
 
 
 def _promote_exact_code_records(
