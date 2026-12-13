@@ -576,7 +576,11 @@ def run_collect(
                         # backfill completes and the origin stays healthy.
                         logger.info("intake_collect %s partition: no account", origin)
                         report["partitions_no_account"] += 1
-                        _advance_partition(conn, origin, person.employee_id, now)
+                        # B1: a mailbox that WAS collected and now 404s keeps its
+                        # watermark, so mail from the outage is read when it
+                        # returns (#768: advancing here skipped it for good).
+                        if not (origin == "email" and wm_raw is not None):
+                            _advance_partition(conn, origin, person.employee_id, now)
                         no_acct += 1
                         continue
                     status, error = classify_error(exc)
