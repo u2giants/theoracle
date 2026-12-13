@@ -1460,6 +1460,8 @@ NEIGHBOR_SHARE_OF_RESERVE = 0.25
 # sources were never retrieved; e.g. a named mockup SOP scored 0.54 cosine
 # against a 0.67 cut-off set by email threads.
 NAMED_DOC_SOURCES = 10
+# #768 C1-BR: business-rule passages always offered to the answer.
+POLICY_CHUNKS = 4
 NAMED_DOC_CHUNKS_PER_SOURCE = 3
 _TITLE_TSV = "to_tsvector('english', regexp_replace(s.title, '[_.-]+', ' ', 'g'))"
 
@@ -1531,10 +1533,12 @@ def _retrieval_filters(
         where += f" AND NOT ({superseded_sql})" + _CURRENT_CHUNK
     params: list[Any] = list(vis_params)
     if function_ids is not None:
+        # #768 C1-BR: POP business rules are company-wide policy, so the
+        # routed-function scope never hides them.
         where += (
-            " AND EXISTS (SELECT 1 FROM cmap.chunk_function cf "
+            " AND (s.origin = 'business_rules' OR EXISTS (SELECT 1 FROM cmap.chunk_function cf "
             "WHERE cf.chunk_id = c.id AND cf.function_id = ANY(%s::uuid[]) "
-            "AND cf.weight >= %s)"
+            "AND cf.weight >= %s))"
         )
         params.extend([function_ids, FUNCTION_WEIGHT_FLOOR])
     return superseded_sql, where, params
@@ -1841,6 +1845,18 @@ def _select_chunks(
                 + [vec, SIMILARITY_FLOOR, vec, CHUNKS_RESTRICTED],
             )
         )
+    # #768 C1-BR: the closest POP business rules always get a seat, so
+    # thousands of emails cannot crowd the policy out.
+    queries.append(
+        (
+            columns
+            + "WHERE c.embedding IS NOT NULL AND s.origin = 'business_rules'"
+            + where
+            + floor_sql
+            + tail,
+            [vec] + function_params + [vec, SIMILARITY_FLOOR, vec, POLICY_CHUNKS],
+        )
+    )
     open_tier = " AND s.ingest_tier != 'rag_only'" if question else ""
     queries.append(
         (

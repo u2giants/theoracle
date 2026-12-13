@@ -129,7 +129,7 @@ def test_sync_stores_skips_versions_and_retracts(db):
         "SELECT read_state, map_eligible, source_role, ingest_tier FROM cmap.source "
         "WHERE origin = 'business_rules' AND retracted_at IS NULL"
     ).fetchall()
-    assert rows and all(r == ("read", False, "ideal_policy", "rag_only") for r in rows)
+    assert rows and all(r == ("read", False, "ideal_policy", "full") for r in rows)
     # Policy passages are not queued for any extraction.
     assert db.execute("SELECT count(*) FROM cmap.job").fetchone()[0] == 0
 
@@ -155,3 +155,10 @@ def test_sync_stores_skips_versions_and_retracts(db):
         ).fetchone()[0]
         == 0
     )
+
+
+def test_function_scope_never_hides_business_rules():
+    from brain.answer.answer import _retrieval_filters
+
+    _sup, where, _params = _retrieval_filters(False, ["00000000-0000-0000-0000-000000000001"], None)
+    assert "s.origin = 'business_rules' OR EXISTS" in where

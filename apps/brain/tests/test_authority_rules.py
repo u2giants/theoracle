@@ -135,6 +135,7 @@ def test_unrouted_chunk_selection_applies_authority_rules(
     conn = Mock()
     conn.execute.side_effect = [
         Mock(**{"fetchall.return_value": []}),
+        Mock(**{"fetchall.return_value": []}),  # #768 C1-BR business-rules arm
         Mock(**{"fetchall.return_value": rows}),
         Mock(**{"fetchone.return_value": ("cmap.authority_rule",)}),
         Mock(**{"fetchall.return_value": [rule]}),
