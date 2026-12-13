@@ -24,7 +24,10 @@ from brain.eval.gate import (
 from brain.eval.run import (
     EvalError,
     acceptance_report,
+    bind_references,
     deterministic_draw,
+    evaluate_question,
+    run_eval,
     seed_commitment,
     select_questions,
 )
@@ -109,12 +112,26 @@ def test_reproduce_stratified_draw() -> None:
 
 
 def test_selected_question_never_replaced() -> None:
-    questions = [{"id": "a"}, {"id": "b"}]
-    manifest = {"selected": ["b", "a"], "tags": {"a": {"exception": True}}}
+    questions = [{"id": "a", "question": "Approved?"}, {"id": "b"}]
+    manifest = {
+        "selected": ["family-b", "family-a"],
+        "tags": {
+            "family-a": {
+                "question_id": "a",
+                "exception": True,
+                "question": "Overwritten?",
+            },
+            "family-b": {"question_id": "b"},
+        },
+    }
     picked = select_questions(questions, manifest)
-    assert [q["id"] for q in picked] == ["b", "a"] and picked[1]["exception"]
+    assert [q["id"] for q in picked] == ["b", "a"]
+    assert picked[1]["exception"] and picked[1]["question"] == "Approved?"
+    assert picked[1]["family_id"] == "family-a"
     with pytest.raises(EvalError):
-        select_questions(questions, {"selected": ["a", "zz"]})
+        select_questions(questions, {**manifest, "selected": ["family-a", "zz"]})
+    with pytest.raises(EvalError):
+        select_questions(questions, {**manifest, "selected": ["family-a", "family-a"]})
 
 
 def _q(n: int, ok: bool, *, groups: list[str], exception: bool = False, **kw: Any):
@@ -181,7 +198,20 @@ def test_priority_and_raw_mail_fail_the_question() -> None:
     assert not metrics.question_correct(wrong_action)
     right = _q(2, True, driver_correct=True, first_action_correct=True, **base)
     assert metrics.question_correct(right)
-    assert metrics.question_correct(_q(3, True, uncertainty_justified=True, **base))
+    assert not metrics.question_correct(_q(3, True, uncertainty_justified=True, **base))
+    assert metrics.question_correct(
+        _q(3, True, uncertainty_justified=True, groups=["Design"], decision=True)
+    )
+    assert metrics.question_correct(
+        _q(4, False, groups=[], abstention=True, declined=True)
+        | {"supported_share": 0.0}
+    )
+    assert not metrics.question_correct(
+        {**wrong_action, "abstention": True, "declined": True}
+    )
+    assert not metrics.question_correct(
+        {**right, "abstention": True, "declined": True, "contradicted": [0]}
+    )
     assert not metrics.question_correct({**right, "raw_mail_cited": True})
     assert metrics.shows_raw_mail([{"origin": "email"}])
     assert not metrics.shows_raw_mail([{"kind": "report"}])
@@ -281,9 +311,199 @@ def test_acceptance_is_a_separate_decision() -> None:
         "models": {"acceptance": report},
     }
     verdict = decide(run, None)
-    # The ordinary regression verdict is unchanged; acceptance stays open.
-    assert verdict.passed and verdict.acceptance["status"] == "incomplete"
+    assert not verdict.passed and verdict.acceptance["status"] == "incomplete"
+    assert decide({"mean_score": 0.3}, run).passed
     failing = acceptance_report(
         results, manifest, {"status": "fail", "reason": "changed"}
     )
     assert failing["status"] == "fail"
+
+
+def test_replay_rejects_unmet_quotas_and_missing_rankable_exception() -> None:
+    rows = [row for row in _inventory() if row["family_id"] != "hard"]
+    manifest, sealed, replay = _sealed(rows)
+    assert check_manifest(manifest, sealed, replay=replay)["status"] == "fail"
+    manifest, _, replay = _sealed(_inventory())
+    manifest["registered_groups"] = ["Logistics"]
+    assert (
+        "rankable exception"
+        in check_manifest(manifest, manifest_digest(manifest), replay=replay)["reason"]
+    )
+
+
+def test_selection_without_replay_never_answers(monkeypatch) -> None:
+    from brain.eval import run as runner
+
+    manifest, sealed, _ = _sealed(_inventory())
+    monkeypatch.setattr(runner, "load_questions", lambda: [{"id": "a"}])
+    monkeypatch.setattr(runner, "load_selection", lambda: (manifest, sealed, None))
+    with pytest.raises(EvalError, match="not yet replayed"):
+        run_eval(object())
+
+
+def test_frozen_references_and_actual_answer_grades(monkeypatch) -> None:
+    from brain.eval import run as runner
+
+    item = {
+        "id": "d1",
+        "decision": True,
+        "partition": "unseen",
+        "question": "What should we fix first?",
+        "expected_points": ["approval late"],
+        "expected_source_titles": [],
+        "abstention": False,
+    }
+    ref = {
+        "question_id": "d1",
+        "decision": True,
+        "leading_driver": "late approval",
+        "first_action": "call approver",
+    }
+    history = {
+        **_history(1, "fresh", True),
+        "question_id": "d1",
+        "expected_reconstruction": "Full receipt of ten units on line 42.",
+    }
+    manifest = {
+        "auditor": "auditor",
+        "implementers": ["builder"],
+        "references": [ref],
+        "histories": [history],
+        "references_sha256": manifest_digest(
+            {"references": [ref], "histories": [history]}
+        ),
+    }
+    with pytest.raises(EvalError, match="independent auditor"):
+        bind_references([item.copy()], [item], {**manifest, "auditor": "builder"})
+    with pytest.raises(EvalError, match="frozen references"):
+        bind_references(
+            [item.copy()],
+            [item],
+            {**manifest, "references": [{**ref, "first_action": "ship"}]},
+        )
+    bind_references([item], [item], manifest)
+
+    response = {
+        "answer_md": "Actual answer [1].",
+        "citations": [],
+        "mode_used": "local",
+    }
+    monkeypatch.setattr(runner, "answer_question", lambda *a, **kw: response)
+    monkeypatch.setattr(runner, "supported_sentence_share", lambda *a: 1.0)
+
+    def post_grade(messages, settings):
+        prompt = messages[0]["content"]
+        assert response["answer_md"] in prompt
+        if "For ranked judgments" in prompt:
+            assert "call approver" in prompt and "ten units" in prompt
+            grade = {"covered": [0, 1], "contradicted": [3], "missing": [2]}
+        else:
+            grade = {"covered": [0], "contradicted": [], "missing": []}
+        return {"choices": [{"message": {"content": json.dumps(grade)}}]}
+
+    monkeypatch.setattr(runner, "_post_chat", post_grade)
+    result = evaluate_question(item, object(), {})
+    assert result["driver_correct"] and result["first_action_correct"]
+    assert not result["delivery_correct"] and result["delivery_false_completion"]
+    report = acceptance_report([result], manifest, {"status": "pass"})
+    assert report["delivery"]["combined"] == 0
+    assert report["delivery"]["false_completion"] is True
+
+
+def test_mail_detected_from_answer_citation_source(monkeypatch) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from brain.eval import run as runner
+
+    class Connection:
+        def execute(self, sql, args):
+            assert "SELECT origin, kind FROM cmap.source" in sql
+            assert str(args[0][0]) == "00000000-0000-4000-8000-00000000abcd"
+            return SimpleNamespace(fetchall=lambda: [("email", "transcript")])
+
+    pool = SimpleNamespace(connection=lambda: nullcontext(Connection()))
+    monkeypatch.setattr(runner, "get_pool", lambda: pool)
+    assert runner.cites_raw_mail(
+        [{"source_id": "00000000-0000-4000-8000-00000000abcd"}]
+    )
+
+
+def test_combined_floor_and_supplements_cannot_rescue_core() -> None:
+    pilot = [_q(n, n < 34, groups=[], partition="pilot") for n in range(40)]
+    unseen = [
+        _q(n, n >= 48, groups=["Design"] if n < 50 else [], partition="unseen")
+        for n in range(40, 200)
+    ]
+    supplements = [
+        _q(n, True, groups=["Design"], partition="supplement") for n in range(200, 270)
+    ]
+    report = acceptance_report(
+        pilot + unseen + supplements,
+        {"registered_groups": ["Design"]},
+        {"status": "pass"},
+    )
+    assert report["pilot_total"]["status"] == report["unseen_total"]["status"] == "pass"
+    assert report["total"]["correct"] == 186 and report["total"]["status"] == "fail"
+    assert report["groups"]["Design"]["status"] == "pass"
+    assert report["core_groups"]["Design"]["status"] == "fail"
+
+
+def test_pilot_passes_with_diagnostic_groups() -> None:
+    case_results = [_q(n, n < 34, groups=[], partition="pilot") for n in range(40)]
+    histories = _cohort("pilot", 10, 8)
+    for row in histories:
+        row["question_id"] = row["product_id"]
+        case_results.append(
+            _q(
+                row["product_id"],
+                True,
+                groups=[],
+                partition="history",
+                delivery_correct=True,
+            )
+        )
+        case_results[-1]["question_id"] = row["question_id"]
+    report = acceptance_report(
+        case_results,
+        {"partition": "pilot", "registered_groups": ["Design"], "histories": histories},
+        {"status": "pass"},
+    )
+    assert report["groups"]["Design"]["status"] == "incomplete"
+    assert report["priority"]["status"] == "incomplete"
+    assert report["status"] == "pass"
+
+
+def test_selection_cannot_be_marked_as_ordinary_baseline(monkeypatch) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from brain.api import eval as eval_api
+    from brain.eval import gate
+
+    run_id = "00000000-0000-4000-8000-00000000abcd"
+
+    class Connection:
+        def execute(self, sql, params=()):
+            if sql.startswith("UPDATE"):
+                assert "NOT COALESCE(models ? 'acceptance', false)" in sql
+                row = None
+            elif "WHERE accepted" in sql:
+                assert "NOT COALESCE(models ? 'acceptance', false)" in sql
+                row = None
+            else:
+                row = (run_id, None, 0.8, [], {"acceptance": {"status": "pass"}})
+            return SimpleNamespace(fetchone=lambda: row)
+
+        def commit(self):
+            pass
+
+    pool = SimpleNamespace(connection=lambda: nullcontext(Connection()))
+    monkeypatch.setattr(gate, "get_pool", lambda: pool)
+    monkeypatch.setattr(eval_api, "get_pool", lambda: pool)
+    assert gate.run_gate().passed
+    with pytest.raises(HTTPException) as exc:
+        eval_api.accept_run(run_id, None)
+    assert exc.value.status_code == 404

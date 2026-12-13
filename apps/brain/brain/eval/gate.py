@@ -93,6 +93,9 @@ def decide(
     stopped at its spend cap, or a run-mean recall (#768 Step 5.5) dropped more
     than 0.10 against the last accepted run. With no recall baseline the recall
     rule passes and this run becomes the baseline once accepted."""
+    acceptance = acceptance_verdict(latest)
+    if acceptance_verdict(last_accepted or {}) is not None or acceptance is not None:
+        last_accepted = None
     mean = float(latest.get("mean_score") or 0.0)
     errors = _question_errors(latest)
     run_id = str(latest.get("id") or "") or None
@@ -109,7 +112,7 @@ def decide(
         "drop": drop,
         "recall": recall,
         "department_scores": dict(departments) if isinstance(departments, Mapping) else None,
-        "acceptance": acceptance_verdict(latest),
+        "acceptance": acceptance,
     }
     stopped = _models(latest).get("stopped_reason")
     if stopped:
@@ -120,6 +123,11 @@ def decide(
             reason=f"{len(errors)} question error(s): {'; '.join(errors)}",
             error_count=len(errors),
             **base,
+        )
+    if acceptance is not None:
+        status = acceptance.get("status")
+        return GateDecision(
+            passed=status == "pass", reason=f"acceptance {status}", **base
         )
     if drop is not None and drop > GATE_DROP:
         return GateDecision(
@@ -169,14 +177,14 @@ def manifest_digest(manifest: Mapping[str, Any]) -> str:
 def check_manifest(
     manifest: Mapping[str, Any] | None,
     sealed_sha256: str | None,
-    question_ids: list[str] | None = None,
+    family_ids: list[str] | None = None,
     replay: Mapping[str, Any] | None = None,
 ) -> dict[str, str]:
     """Reject a missing, changed or irreproducible manifest before scoring.
 
     ``replay`` (``inventory_bytes``, ``seed``) is revealed by the auditor at
     the held-out run; without it the draw is unproven and the result stays
-    incomplete, never a pass. ``question_ids`` are the questions actually
+    incomplete, never a pass. ``family_ids`` are the families actually
     scored, which must be exactly the selected cases in their order."""
     from brain.eval.run import DRAW_VERSION, deterministic_draw, seed_commitment
 
@@ -189,7 +197,7 @@ def check_manifest(
     selected = [str(x) for x in manifest.get("selected") or []]
     if not selected:
         return {"status": "fail", "reason": "selection manifest selects nothing"}
-    if question_ids is not None and [str(x) for x in question_ids] != selected:
+    if family_ids is not None and [str(x) for x in family_ids] != selected:
         return {"status": "fail", "reason": "scored questions differ from the sealed selection"}
     if not replay:
         return {"status": "incomplete", "reason": "draw not yet replayed (seed not revealed)"}
@@ -201,14 +209,43 @@ def check_manifest(
         return {"status": "fail", "reason": "inventory does not match its sealed digest"}
     records = [json.loads(line) for line in raw.decode().splitlines() if line.strip()]
     again = deterministic_draw(records, dict(manifest.get("spec") or {}), seed)
-    for key in ("selected", "reserves", "excluded"):
+    if again["shortfalls"]:
+        return {"status": "fail", "reason": "replay has unmet selection quotas"}
+    for key in ("selected", "reserves", "excluded", "locked_links"):
         if again[key] != manifest.get(key):
             return {"status": "fail", "reason": f"replay does not reproduce {key}"}
+    if manifest.get("partition") != "pilot":
+        tags = manifest.get("tags") or {}
+        rankable = {
+            ref.get("question_id")
+            for ref in manifest.get("references") or []
+            if ref.get("decision") is True
+            and ref.get("leading_driver")
+            and not ref.get("insufficient_evidence")
+        }
+        covered = set()
+        for family in selected:
+            tag = tags.get(family, {})
+            if (
+                tag.get("partition", "unseen") in ("unseen", "supplement")
+                and tag.get("exception")
+                and tag.get("decision")
+                and tag.get("question_id") in rankable
+            ):
+                covered.update(tag.get("groups") or [])
+        if set(manifest.get("registered_groups") or []) - covered:
+            return {
+                "status": "fail",
+                "reason": "replay lacks a rankable exception in a registered group",
+            }
     return {"status": "pass", "reason": "manifest sealed and draw reproduced"}
 
 
 def check_reference_freeze(
-    references: list[Mapping[str, Any]], frozen_sha256: str | None = None
+    references: list[Mapping[str, Any]],
+    frozen_sha256: str | None = None,
+    *,
+    histories: list[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """A2 decision references: every advice case needs a first action (or the
     registered missing evidence and next check), tied ranks need a tie rule,
@@ -230,9 +267,12 @@ def check_reference_freeze(
         ranks = [alt.get("rank") for alt in ref.get("alternatives") or []]
         if len(ranks) != len(set(ranks)) and not ref.get("tie_rule"):
             problems.append(f"{rid}: tied rank without a tie rule")
+    frozen = [dict(ref) for ref in references]
+    payload = (
+        frozen if histories is None else {"references": frozen, "histories": histories}
+    )
     if frozen_sha256 is not None and (
-        hashlib.sha256(_canonical([dict(r) for r in references])).hexdigest()
-        != frozen_sha256
+        hashlib.sha256(_canonical(payload)).hexdigest() != frozen_sha256
     ):
         problems.append("references changed after freezing")
     if problems:
@@ -243,9 +283,11 @@ def check_reference_freeze(
 def check_auditor(auditor: str | None, implementers: list[str]) -> dict[str, str]:
     """A1/A2: no implementation author may certify references; no auditor
     leaves the proof open rather than passing it."""
-    if not auditor:
+    if not isinstance(auditor, str) or not auditor.strip():
         return {"status": "incomplete", "reason": "no independent auditor assigned"}
-    if auditor in implementers:
+    if any(
+        auditor.strip().casefold() == name.strip().casefold() for name in implementers
+    ):
         return {"status": "fail", "reason": "auditor is also an implementation author"}
     return {"status": "pass", "reason": "independent auditor"}
 
@@ -267,7 +309,8 @@ def run_gate() -> GateDecision:
         }
         prior = conn.execute(
             "SELECT id::text, mean_score, results FROM cmap.eval_run "
-            "WHERE accepted AND (created_at, id) < (%s::timestamptz, %s::uuid) "
+            "WHERE accepted AND NOT COALESCE(models ? 'acceptance', false) "
+            "AND (created_at, id) < (%s::timestamptz, %s::uuid) "
             "ORDER BY created_at DESC, id DESC LIMIT 1",
             (row[1], row[0]),
         ).fetchone()
@@ -277,7 +320,7 @@ def run_gate() -> GateDecision:
             else {"id": prior[0], "mean_score": prior[1], "results": prior[2]}
         )
         decision = decide(latest, last_accepted)
-        if decision.passed:
+        if decision.passed and decision.acceptance is None:
             conn.execute(
                 "UPDATE cmap.eval_run SET accepted = true WHERE id = %s",
                 (row[0],),
@@ -343,11 +386,15 @@ def live_gate(
             if str(run.get("id")) in before:
                 continue
             last_accepted = next(
-                (item for item in runs[position + 1 :] if item.get("accepted")),
+                (
+                    item
+                    for item in runs[position + 1 :]
+                    if item.get("accepted") and acceptance_verdict(item) is None
+                ),
                 None,
             )
             decision = decide(run, last_accepted)
-            if decision.passed:
+            if decision.passed and decision.acceptance is None:
                 try:
                     _accept_remote(base, headers, str(run.get("id")))
                 except httpx.HTTPError as exc:
