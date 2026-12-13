@@ -252,6 +252,7 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
     for key, ext in (
         ("held", "<held@x>"),
         ("unheld", "<unheld@x>"),
+        ("held", "<missing-sibling@x>"),
         ("old", "<old@x>"),
     ):
         sent = recent if key != "old" else recent - timedelta(days=4000)
@@ -262,12 +263,29 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
         )
         db.execute(
             "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
-            "VALUES ('email', %s, 'kept', 1)",
+            "VALUES ('email', %s, 'kept', 1) "
+            "ON CONFLICT (origin, thread_key) DO UPDATE "
+            "SET item_count = cmap.intake_thread.item_count + 1",
             (key,),
         )
         db.commit()
         ingest.ingest_thread(db, "email", key, "t", recent)
         db.commit()
+    stale_id = mail_copies.record_occurrence(
+        db,
+        tenant_id=TENANT,
+        mailbox=BOX_A,
+        provider_id="p-stale",
+        internet_id="<unheld@x>",
+        thread_key="unheld",
+        sender=None,
+        subject=None,
+        sent_at=recent,
+        body_text="legacy body",
+        folder_id="inbox",
+        allowed_employee_ids=[EMP_A],
+        observed_at=recent,
+    )
     db.execute("TRUNCATE cmap.intake_roster")
     db.execute(
         "INSERT INTO cmap.intake_roster (employee_id, email, display_name, origins) "
@@ -275,11 +293,13 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
         (EMP_A, BOX_A),
     )
     db.execute(
-        "UPDATE cmap.connector_state SET cursor = '{}'::jsonb WHERE origin = 'email'"
+        "UPDATE cmap.connector_state SET cursor = '{}'::jsonb, status = 'healthy', "
+        "backoff_until = NULL WHERE origin = 'email'"
     )
     db.commit()
 
-    def fake_fetch(conn: Any, person: Any, since: datetime) -> Any:
+    def fake_fetch(conn: Any, person: Any, since: datetime, *, reread: bool) -> Any:
+        assert reread
         mail_copies.record_occurrence(
             conn,
             tenant_id=TENANT,
@@ -293,7 +313,7 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
             body_text="legacy body",
             folder_id="inbox",
             allowed_employee_ids=[EMP_A],
-            observed_at=recent,
+            observed_at=datetime.now(UTC),
         )
         return collect.PartitionResult()
 
@@ -308,6 +328,15 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
     )
     assert scopes["unheld"] == "quarantined"
     assert scopes["held"] != "quarantined" and scopes["old"] != "quarantined"
+    assert not _active(db, stale_id)
+    assert db.execute(
+        "SELECT external_id FROM cmap.intake_item WHERE thread_key = 'held' "
+        "AND retracted_at IS NULL"
+    ).fetchall() == [("<held@x>",)]
+    assert db.execute(
+        "SELECT count(*) FROM cmap.source WHERE origin = 'email' AND external_ref = 'held' "
+        "AND retracted_at IS NULL"
+    ).fetchone()[0] == 0
     # Resumable: a second run skips the finished mailbox and quarantines nothing new.
     again = collect.run_mail_reread()
     assert again["skipped_done"] == 1 and again["quarantined"] == 0

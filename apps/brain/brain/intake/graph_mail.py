@@ -30,7 +30,7 @@ import psycopg
 from psycopg.types.json import Json
 
 from brain.config import get_settings
-from brain.graph_ms import GRAPH, graph_pages, graph_token
+from brain.graph_ms import GRAPH, GraphPagingError, graph_pages, graph_token
 from brain.intake.screen import safe_title, screen
 from brain.intake.sizing import resolve_people
 from brain.read.chunk import count_tokens
@@ -81,6 +81,7 @@ class Stats:
     removed: list[tuple[str, str, str]] = field(default_factory=list)
     # B1: every kept copy as (mailbox, raw message).
     copies: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    require_excluded_folders: bool = False
 
     def skip(self, reason: str) -> None:
         self.skipped[reason] = self.skipped.get(reason, 0) + 1
@@ -110,8 +111,10 @@ def _item(m: dict[str, Any]) -> Item:
     )
 
 
-def _excluded_folder_ids(client: httpx.Client, mailbox: str) -> set[str]:
-    """Return folder ids for Junk Email and Deleted Items (best-effort)."""
+def _excluded_folder_ids(
+    client: httpx.Client, mailbox: str, *, required: bool = False
+) -> set[str]:
+    """Return folder ids for Junk Email and Deleted Items."""
     ids: set[str] = set()
     for well_known in _EXCLUDED_FOLDERS:
         try:
@@ -119,11 +122,17 @@ def _excluded_folder_ids(client: httpx.Client, mailbox: str) -> set[str]:
                 f"{GRAPH}/users/{mailbox}/mailFolders/{well_known}",
                 params={"$select": "id"},
             )
+            if required:
+                resp.raise_for_status()
+                if not resp.json().get("id"):
+                    raise ValueError("Excluded mail folder has no id")
             if resp.status_code == 200:
                 fid = resp.json().get("id")
                 if fid:
                     ids.add(str(fid))
-        except Exception:  # noqa: BLE001 - never block collection on folder lookup
+        except Exception as exc:  # noqa: BLE001 - incremental collection is best-effort
+            if required:
+                raise GraphPagingError("Could not verify excluded mail folders") from exc
             continue
     return ids
 
@@ -148,7 +157,9 @@ def mailbox_messages(
             continue
         kept.append(m)
     if any(m.get("parentFolderId") for m in kept):
-        excluded_folders = _excluded_folder_ids(client, mailbox)
+        excluded_folders = _excluded_folder_ids(
+            client, mailbox, required=stats.require_excluded_folders
+        )
         if excluded_folders:
             filtered: list[dict[str, Any]] = []
             for m in kept:
@@ -232,7 +243,9 @@ ON CONFLICT (origin, thread_key) DO UPDATE SET
 """
 
 
-def store(conn: psycopg.Connection, threads: list[Thread]) -> None:
+def store(
+    conn: psycopg.Connection, threads: list[Thread], *, commit: bool = True
+) -> None:
     """Upsert threads and their items in one transaction; re-running is harmless."""
     with conn.cursor() as cur:
         for th in threads:
@@ -263,7 +276,8 @@ def store(conn: psycopg.Connection, threads: list[Thread]) -> None:
                     "token_count": th.tokens,
                 },
             )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def _report(stats: Stats, dry_run: bool) -> None:

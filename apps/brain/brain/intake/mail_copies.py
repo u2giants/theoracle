@@ -20,7 +20,7 @@ from typing import Any
 
 from psycopg.types.json import Json
 
-from brain.intake.retract import retract_intake_item
+from brain.intake.retract import lock_intake_source_changes, retract_intake_item
 from brain.intake.screen import safe_title, screen
 
 ORIGIN = "email"
@@ -99,6 +99,7 @@ def record_occurrence(
         raw if raw is not None else {"subject": safe_title(subject)},
         hashlib.sha256(body_text.encode("utf-8")).hexdigest(),
     )
+    lock_intake_source_changes(conn)
     row = conn.execute(
         "INSERT INTO cmap.intake_item (origin, external_id, thread_key, author_ref, "
         "sent_at, body_text, raw, content_hash, tenant_id, normalized_internet_id, "
@@ -192,6 +193,7 @@ def remove_occurrence(
     evidence: dict[str, Any],
 ) -> str:
     """Remove one copy at commit. Returns 'unknown', 'copy_removed' or 'last_copy_retracted'."""
+    lock_intake_source_changes(conn)
     row = conn.execute(
         "UPDATE cmap.mail_occurrence SET removed_at = now(), removal_reason = %s, "
         "folder_state = 'removed', allowed_employee_ids = '{}'::uuid[], revision = revision + 1 "
@@ -252,6 +254,7 @@ def record_failure(
     conn: Any, tenant_id: str, mailbox: str, *, kind: str, at: datetime
 ) -> str:
     """Classify a mailbox failure by scope, never by HTTP code alone. Returns the new state."""
+    lock_intake_source_changes(conn)
     if kind in DENIAL:
         state = "denied"
     elif kind in TEMPORARY:

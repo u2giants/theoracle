@@ -151,19 +151,23 @@ def _fetch_teams(conn: Any, person: Person, since: datetime) -> PartitionResult:
     return PartitionResult(threads_written=len(threads), deleted=list(stats.deleted))
 
 
-def _fetch_mail(conn: Any, person: Person, since: datetime) -> PartitionResult:
+def _fetch_mail(
+    conn: Any, person: Person, since: datetime, *, reread: bool = False
+) -> PartitionResult:
     from brain.graph_ms import graph_token
     from brain.intake import graph_mail
 
-    stats = graph_mail.Stats()
+    stats = graph_mail.Stats(require_excluded_folders=reread)
     with httpx.Client(
         headers={"Authorization": f"Bearer {graph_token()}", **graph_mail.TEXT_BODY},
         timeout=60,
     ) as client:
         threads = graph_mail.collect(client, _people(person), since, stats)
-    graph_mail.store(conn, threads)
+    lock_intake_source_changes(conn)
+    graph_mail.store(conn, threads, commit=False)
     return PartitionResult(
-        threads_written=len(threads), deleted=_record_mail_copies(conn, person, stats)
+        threads_written=len(threads),
+        deleted=_record_mail_copies(conn, person, stats, reread=reread),
     )
 
 
@@ -213,7 +217,9 @@ def _record_mail_failure(conn: Any, person: Person, exc: BaseException) -> None:
         logger.warning("intake_collect email freshness not recorded")
 
 
-def _record_mail_copies(conn: Any, person: Person, stats: Any) -> list[str]:
+def _record_mail_copies(
+    conn: Any, person: Person, stats: Any, *, reread: bool = False
+) -> list[str]:
     """B1: store each mailbox copy with its owner's rights; remove copies per mailbox.
 
     Returns the legacy ids (no recorded copy) that still need whole-item retraction.
@@ -242,7 +248,8 @@ def _record_mail_copies(conn: Any, person: Person, stats: Any) -> list[str]:
             raw=m,
         )
     legacy: list[str] = []
-    for mailbox, provider_id, internet_id in stats.removed:
+    # The reread reconciles missing copies only after all mailboxes succeed.
+    for mailbox, provider_id, internet_id in (() if reread else stats.removed):
         out = mail_copies.remove_occurrence(
             conn,
             tenant,
@@ -1065,13 +1072,12 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
 
     Re-enumerates every roster mailbox over its backfill window under current
     permissions, recording copies; per-mailbox progress is committed so a
-    restart resumes. Then quarantines (excludes from Brain use) email sources
-    whose messages all fall inside the re-read window yet no mailbox holds.
+    restart resumes. Then retracts unheld messages and their source versions.
     Messages older than the window are left alone. Counts only; no content.
     """
-    from brain.intake.retract import quarantine_or_revoke_source
+    from brain.intake import mail_copies
+    from brain.intake.retract import quarantine_or_revoke_source, thread_source_ids
 
-    del settings
     report: dict[str, Any] = {
         "mailboxes": 0,
         "failed": 0,
@@ -1079,27 +1085,38 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
         "quarantined": 0,
     }
     floor: datetime | None = None
-    with get_pool().connection() as conn:
-        done = set(
-            (
-                conn.execute(
-                    "SELECT cursor->'b1_reread_done' FROM cmap.connector_state "
-                    "WHERE origin = 'email'"
-                ).fetchone()
-                or [None]
-            )[0]
-            or []
-        )
+    with get_pool(settings).connection() as conn:
+        state = _states(conn).get("email")
+        now = datetime.now(UTC)
+        reason = _collectable(state, now) if state else "unconfigured"
+        if reason:
+            return {**report, "skipped": reason}
+        assert state is not None
+        cursor = state["cursor"]
+        started_at = now
+        done = set()
+        if cursor.get("b1_reread_started_at"):
+            started_at = datetime.fromisoformat(cursor["b1_reread_started_at"])
+            done = set(cursor.get("b1_reread_done") or [])
+        else:
+            # Old checkpoints did not distinguish observations from historical copies.
+            conn.execute(
+                "UPDATE cmap.connector_state SET cursor = cursor || "
+                "jsonb_build_object('b1_reread_started_at', %s::text, "
+                "'b1_reread_done', '[]'::jsonb) WHERE origin = 'email'",
+                (started_at.isoformat(),),
+            )
+            conn.commit()
         for person in _roster(conn):
             if "email" not in person.origins or not person.email:
                 continue
-            since = datetime.now(UTC) - timedelta(days=person.backfill_days)
+            since = started_at - timedelta(days=person.backfill_days)
             floor = since if floor is None or since > floor else floor
             if person.employee_id in done:
                 report["skipped_done"] += 1
                 continue
             try:
-                _fetch_mail(conn, person, since)
+                _fetch_mail(conn, person, since, reread=True)
                 conn.execute(
                     "UPDATE cmap.connector_state SET cursor = jsonb_set(cursor, "
                     "'{b1_reread_done}', COALESCE(cursor->'b1_reread_done', '[]'::jsonb) "
@@ -1112,25 +1129,38 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
                 conn.rollback()
                 _record_mail_failure(conn, person, exc)
                 report["failed"] += 1
-        if report["failed"] or floor is None:
-            report["quarantine"] = "skipped_until_every_mailbox_reread"
+        if report["failed"]:
+            raise RuntimeError(
+                f"Mail reread incomplete: {report['failed']} mailbox failure(s)"
+            )
+        if floor is None:
             return report
+        lock_intake_source_changes(conn)
         rows = conn.execute(
-            "SELECT DISTINCT t.source_id::text FROM cmap.intake_thread t "
-            "JOIN cmap.source s ON s.id = t.source_id "
-            "WHERE t.origin = 'email' AND s.retracted_at IS NULL "
-            "AND s.visibility_scope <> 'quarantined' "
-            "AND NOT EXISTS (SELECT 1 FROM cmap.intake_item i "
-            "  WHERE i.origin = 'email' AND i.thread_key = t.thread_key "
-            "  AND (i.sent_at < %s OR EXISTS (SELECT 1 FROM cmap.mail_occurrence o "
-            "  WHERE o.intake_item_id = i.id AND o.removed_at IS NULL)))",
-            (floor,),
+            "SELECT i.external_id, i.thread_key FROM cmap.intake_item i "
+            "WHERE i.origin = 'email' AND i.retracted_at IS NULL AND i.sent_at >= %s "
+            "AND NOT EXISTS (SELECT 1 FROM cmap.mail_occurrence o "
+            "  LEFT JOIN cmap.mailbox_freshness f ON f.tenant_id = o.tenant_id "
+            "  AND f.mailbox = o.mailbox WHERE o.intake_item_id = i.id "
+            "  AND o.removed_at IS NULL AND o.last_verified_at >= %s "
+            "  AND COALESCE(f.state, 'fresh') <> 'denied')",
+            (floor, started_at),
         ).fetchall()
-        for (source_id,) in rows:
-            lock_intake_source_changes(conn)
-            quarantine_or_revoke_source(conn, source_id, "b1_no_mailbox_copy")
-            conn.commit()
-            report["quarantined"] += 1
+        if rows:
+            mail_copies.advance_rights_version(conn)
+        for external_id, _ in rows:
+            retract_intake_item(conn, "email", external_id)
+        for thread_key in dict.fromkeys(key for _, key in rows):
+            if conn.execute(
+                "SELECT 1 FROM cmap.intake_item WHERE origin = 'email' "
+                "AND thread_key = %s AND retracted_at IS NULL LIMIT 1",
+                (thread_key,),
+            ).fetchone():
+                continue
+            for source_id in thread_source_ids(conn, "email", thread_key):
+                quarantine_or_revoke_source(conn, source_id, "b1_no_mailbox_copy")
+                report["quarantined"] += 1
+        conn.commit()
     return report
 
 

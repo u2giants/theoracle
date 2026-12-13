@@ -200,10 +200,11 @@ def email_visibility(
         return scope, allowed, qreason
     total, usable = conn.execute(
         "SELECT count(*), count(*) FILTER (WHERE o.removed_at IS NULL "
-        "AND COALESCE(f.state, 'fresh') <> 'denied' AND i.retracted_at IS NULL) "
+        "AND COALESCE(f.state, 'fresh') <> 'denied') "
         "FROM cmap.mail_occurrence o JOIN cmap.intake_item i ON i.id = o.intake_item_id "
         "LEFT JOIN cmap.mailbox_freshness f ON f.tenant_id = o.tenant_id "
-        "AND f.mailbox = o.mailbox WHERE i.origin = 'email' AND i.thread_key = %s",
+        "AND f.mailbox = o.mailbox WHERE i.origin = 'email' AND i.thread_key = %s "
+        "AND i.retracted_at IS NULL",
         (key,),
     ).fetchone()
     if total and not usable:
