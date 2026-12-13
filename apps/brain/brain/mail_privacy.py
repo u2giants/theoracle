@@ -17,6 +17,7 @@ import json
 from typing import Any
 from uuid import UUID
 
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
@@ -152,9 +153,22 @@ class MailPrivacyMiddleware(BaseHTTPMiddleware):
                 media_type="application/json",
             )
 
-        try:
+        if request is not None and request.url.path == "/health":
+            # Liveness carries no evidence; it must not wait on the rights check.
+            return await call_next(request)
+
+        def rights_version() -> int:
             with get_pool().connection() as conn:
-                built_at = current_rights_version(conn)
+                return current_rights_version(conn)
+
+        def screen(payload: Any) -> Any:
+            with get_pool().connection() as conn:
+                payload = redact_mail(conn, payload)
+                return payload if result_publishable(conn, built_at) else None
+
+        try:
+            # Blocking database work runs off the event loop.
+            built_at = await run_in_threadpool(rights_version)
         except Exception:  # noqa: BLE001 - never publish evidence with unknown rights
             return unavailable()
         response = await call_next(request)
@@ -165,11 +179,9 @@ class MailPrivacyMiddleware(BaseHTTPMiddleware):
             k: v for k, v in response.headers.items() if k.lower() != "content-length"
         }
         try:
-            payload = json.loads(body)
-            with get_pool().connection() as conn:
-                payload = redact_mail(conn, payload)
-                if not result_publishable(conn, built_at):
-                    return unavailable()
+            payload = await run_in_threadpool(screen, json.loads(body))
+            if payload is None:
+                return unavailable()
             body = json.dumps(payload).encode("utf-8")
         except ValueError:
             pass  # not JSON after all: no source references to redact

@@ -292,3 +292,26 @@ def test_store_upserts_are_idempotent(db: Any) -> None:
         assert n == 1 and rows == [(1, "pending")]
     finally:
         cleanup()
+
+
+def test_health_does_not_wait_on_the_rights_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Liveness carries no evidence: an unreachable rights check never blocks it."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from starlette.applications import Starlette
+    from starlette.responses import JSONResponse
+
+    from brain import db
+    from brain.mail_privacy import MailPrivacyMiddleware
+
+    def broken() -> Any:
+        raise AssertionError("health must not touch the database pool")
+
+    async def health(request: Any) -> JSONResponse:
+        return JSONResponse({"ok": True})
+
+    monkeypatch.setattr(db, "get_pool", lambda: SimpleNamespace(connection=broken))
+    request = SimpleNamespace(url=SimpleNamespace(path="/health"))
+    response = asyncio.run(MailPrivacyMiddleware(Starlette()).dispatch(request, health))
+    assert response.status_code == 200
