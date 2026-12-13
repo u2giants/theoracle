@@ -161,12 +161,16 @@ def collect(
     done: set[str] = set()
     for email, _ in people:
         stats.people += 1
-        for chat in graph_pages(client, f"{GRAPH}/users/{email}/chats", {"$top": 50}):
+        params = {"$top": 50, "$expand": "lastMessagePreview"}
+        for chat in graph_pages(client, f"{GRAPH}/users/{email}/chats", params):
             stats.chats_listed += 1
             if chat["id"] in done:
                 continue
             done.add(chat["id"])
-            last = chat.get("lastUpdatedDateTime")
+            # #768 B1: lastUpdatedDateTime only changes on rename or membership,
+            # so it skipped active chats whole; use the last message's time.
+            preview = chat.get("lastMessagePreview") or {}
+            last = preview.get("createdDateTime")
             if last and _parse(last) < since:
                 continue
             try:
