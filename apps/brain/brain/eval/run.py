@@ -22,6 +22,7 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -41,7 +42,16 @@ from brain.answer.answer import (
 from brain.config import Settings, get_settings
 from brain.db import get_pool
 from brain.eval.gate import run_gate
-from brain.eval.metrics import run_mean
+from brain.eval.metrics import (
+    delivery_quota,
+    exception_results,
+    group_results,
+    overall_status,
+    partition_total,
+    priority_results,
+    run_mean,
+    shows_raw_mail,
+)
 from brain.llm import post_chat_with_rescue
 from brain.relation_quality import relation_mix
 from brain.seats import (
@@ -509,6 +519,191 @@ def load_seed(path: Path = SEED_PATH) -> int:
     return added
 
 
+# ------------------------------------------- A2 deterministic selection (#768)
+#
+# Same algorithm as evals/oracle-acceptance/draw.py (``a2-draw-2``), owned by
+# the independent auditor; tests/test_evidence_eval.py proves the two agree.
+# The auditor seals the manifest (selected ids, reserves, exclusions, seed
+# commitment, inventory digest) and its SHA-256; the brain only replays it.
+
+DRAW_VERSION = "a2-draw-2"
+PARTITION_BARS = {"pilot": (34, 40), "unseen": (152, 160)}
+
+
+def _draw_rank(seed: str, family_id: str) -> str:
+    return hashlib.sha256(seed.encode() + b"\x00" + family_id.encode()).hexdigest()
+
+
+def seed_commitment(seed: str) -> str:
+    return hashlib.sha256(seed.encode()).hexdigest()
+
+
+def deterministic_draw(
+    records: list[dict[str, Any]], spec: dict[str, Any], seed: str
+) -> dict[str, Any]:
+    """Replay of ``a2-draw-2``: quotas most constrained first, ties by
+    registered order then seed rank; reports shortfalls, never shrinks."""
+    ids = [r["family_id"] for r in records]
+    if len(ids) != len(set(ids)):
+        raise ValueError("duplicate family_id in inventory")
+    locked = set(spec.get("locked_links", ()))
+    excluded = [[r["family_id"], r["excluded"]] for r in records if r.get("excluded")]
+    pool = sorted(
+        (r for r in records if not r.get("excluded")),
+        key=lambda r: _draw_rank(seed, r["family_id"]),
+    )
+    caps = dict(spec.get("caps", {}))
+    selected: list[dict[str, Any]] = []
+    taken: set[str] = set()
+
+    def fits(r: dict[str, Any]) -> bool:
+        if r["family_id"] in taken or locked & set(r.get("links", [])):
+            return False
+        category = r.get("category")
+        return category not in caps or sum(
+            s.get("category") == category for s in selected
+        ) < caps[category]
+
+    def take(r: dict[str, Any]) -> None:
+        selected.append(r)
+        taken.add(r["family_id"])
+        locked.update(r.get("links", []))
+
+    quotas = spec.get("quotas", [])
+    counts = dict.fromkeys((group for group, _ in quotas), 0)
+    order = sorted(
+        range(len(quotas)),
+        key=lambda i: (
+            sum(quotas[i][0] in r.get("groups", []) for r in pool) / max(quotas[i][1], 1),
+            i,
+        ),
+    )
+    for i in order:
+        group, minimum = quotas[i]
+        while len(selected) < spec["size"] and counts[group] < minimum:
+            unmet = {tag for tag, target in quotas if counts[tag] < target}
+            candidate = max(
+                (r for r in pool if group in r.get("groups", ()) and fits(r)),
+                key=lambda r: len(unmet.intersection(r.get("groups", ()))),
+                default=None,
+            )
+            if candidate is None:
+                break
+            take(candidate)
+            for tag in counts.keys() & set(candidate.get("groups", ())):
+                counts[tag] += 1
+    for r in pool:
+        if len(selected) >= spec["size"]:
+            break
+        if fits(r):
+            take(r)
+    short = {
+        group: minimum - have
+        for group, minimum in quotas
+        if (have := sum(group in s.get("groups", []) for s in selected)) < minimum
+    }
+    if len(selected) < spec["size"]:
+        short["_size"] = spec["size"] - len(selected)
+    return {
+        "algorithm": DRAW_VERSION,
+        "seed_commitment": seed_commitment(seed),
+        "selected": [r["family_id"] for r in selected],
+        "reserves": [r["family_id"] for r in pool if r["family_id"] not in taken],
+        "excluded": sorted(excluded),
+        "locked_links": sorted(locked),
+        "shortfalls": short,
+    }
+
+
+def load_selection() -> tuple[dict[str, Any] | None, str | None, dict[str, Any] | None]:
+    """Selection mode is on when ``BRAIN_EVAL_MANIFEST`` names a sealed
+    manifest; ``BRAIN_EVAL_MANIFEST_SHA256`` is the auditor's seal. The replay
+    pair (``BRAIN_EVAL_REPLAY_SEED``, ``BRAIN_EVAL_REPLAY_INVENTORY``) is only
+    present once the auditor reveals it for the held-out run."""
+    path = os.environ.get("BRAIN_EVAL_MANIFEST")
+    if not path:
+        return None, None, None
+    manifest_path = Path(path)
+    manifest = (
+        json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest_path.is_file()
+        else {}
+    )
+    replay = None
+    seed = os.environ.get("BRAIN_EVAL_REPLAY_SEED")
+    inventory = os.environ.get("BRAIN_EVAL_REPLAY_INVENTORY")
+    if seed and inventory and Path(inventory).is_file():
+        replay = {"seed": seed, "inventory_bytes": Path(inventory).read_bytes()}
+    return manifest, os.environ.get("BRAIN_EVAL_MANIFEST_SHA256"), replay
+
+
+def select_questions(
+    questions: list[dict[str, Any]], manifest: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """The sealed selection in manifest order, each carrying its sanitized
+    tags (family, groups, exception, decision); a selected id that is not an
+    approved question fails the run instead of being skipped or replaced."""
+    by_id = {item["id"]: item for item in questions}
+    tags = manifest.get("tags") or {}
+    out: list[dict[str, Any]] = []
+    missing: list[str] = []
+    for qid in manifest.get("selected") or []:
+        item = by_id.get(str(qid))
+        if item is None:
+            missing.append(str(qid))
+            continue
+        out.append({**item, **dict(tags.get(str(qid)) or {})})
+    if missing:
+        raise EvalError(
+            f"{len(missing)} selected question(s) are not approved questions; "
+            "no replacement is drawn"
+        )
+    return out
+
+
+def acceptance_report(
+    results: list[dict[str, Any]],
+    manifest: dict[str, Any],
+    manifest_check: dict[str, str],
+) -> dict[str, Any]:
+    """Separate pass, fail or incomplete results for the A2/E1 acceptance."""
+    partition = str(manifest.get("partition") or "unseen")
+    needed, size = PARTITION_BARS.get(partition, PARTITION_BARS["unseen"])
+    registered = [str(g) for g in manifest.get("registered_groups") or []]
+    total = partition_total(results, needed, size)
+    groups = group_results(results, registered)
+    exceptions = exception_results(results, registered)
+    priority = priority_results(results)
+    histories = manifest.get("histories")
+    delivery = delivery_quota(list(histories)) if histories else {"status": "incomplete"}
+    raw_mail = sum(bool(item.get("raw_mail_cited")) for item in results)
+    parts = [
+        manifest_check["status"],
+        total["status"],
+        priority["status"],
+        delivery["status"],
+        *(g["status"] for g in groups.values()),
+        *(e["status"] for e in exceptions.values()),
+    ]
+    if not registered:
+        parts.append("incomplete")
+    if raw_mail:
+        parts.append("fail")
+    return {
+        "status": overall_status(parts),
+        "partition": partition,
+        "manifest": manifest_check,
+        "total": total,
+        "groups": groups,
+        "exceptions": exceptions,
+        "priority": priority,
+        "delivery": delivery,
+        "raw_mail_cited": raw_mail,
+        # Diagnostic only: the pilot cannot certify a department (plan §10).
+        "groups_diagnostic_only": partition == "pilot",
+    }
+
+
 def _graph_version() -> int:
     with get_pool().connection() as conn:
         row = conn.execute("SELECT max(version) FROM cmap.graph_version").fetchone()
@@ -532,6 +727,12 @@ def evaluate_question(
         "expected_sources": list(item["expected_source_titles"]),
         "abstention": bool(item["abstention"]),
         "department": item.get("department"),
+        "family_id": item.get("family_id"),
+        "groups": list(item.get("groups") or []),
+        "exception": bool(item.get("exception")),
+        "decision": bool(item.get("decision")),
+        "known_driver": bool(item.get("known_driver")),
+        "raw_mail_cited": False,
         "score": 0.0,
         "score_legacy": 0.0,
         "covered": [],
@@ -565,6 +766,7 @@ def evaluate_question(
         if item_hops:
             result["hops"] = hop_recall(item_hops, retrieved, kept)
     titles = [str(cite.get("title") or "") for cite in answer["citations"]]
+    result["raw_mail_cited"] = shows_raw_mail(list(answer["citations"]))
     result["answer_md"] = answer["answer_md"]
     result["mode_used"] = answer["mode_used"]
     result["cited_sources"] = [title for title in dict.fromkeys(titles) if title]
@@ -617,6 +819,18 @@ def run_eval(settings: Settings | None = None) -> dict[str, Any]:
         raise EvalError(
             "no eval questions: add some on the eval page (or load the seed)"
         )
+    manifest, sealed, replay = load_selection()
+    manifest_check: dict[str, str] | None = None
+    if manifest is not None:
+        # A2 sampling contract: reject before any question is answered.
+        from brain.eval.gate import check_manifest
+
+        questions = select_questions(questions, manifest) if manifest else []
+        manifest_check = check_manifest(
+            manifest, sealed, [item["id"] for item in questions], replay
+        )
+        if manifest_check["status"] == "fail":
+            raise EvalError(f"selection rejected: {manifest_check['reason']}")
     usage: dict[str, int] = {}
     hops = load_hops()
     cap = cfg.brain_eval_max_usd_per_run
@@ -651,6 +865,8 @@ def run_eval(settings: Settings | None = None) -> dict[str, Any]:
     models["estimated_usd"] = estimated_usd(usage, len(results))
     if stopped_reason is not None:
         models["stopped_reason"] = stopped_reason
+    if manifest is not None and manifest_check is not None:
+        models["acceptance"] = acceptance_report(results, manifest, manifest_check)
     with get_pool().connection() as conn:
         # Step 3.4: keep the relation mix beside the score. Reported only,
         # never a gate failure.

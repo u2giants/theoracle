@@ -21,6 +21,8 @@ every verified deploy and nightly.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import logging
 import os
 import sys
@@ -56,6 +58,7 @@ class GateDecision:
     error_count: int = 0
     recall: dict[str, float | None] | None = None
     department_scores: dict[str, float] | None = None
+    acceptance: dict[str, Any] | None = None
 
 
 def _question_errors(run: Mapping[str, Any]) -> list[str]:
@@ -106,6 +109,7 @@ def decide(
         "drop": drop,
         "recall": recall,
         "department_scores": dict(departments) if isinstance(departments, Mapping) else None,
+        "acceptance": acceptance_verdict(latest),
     }
     stopped = _models(latest).get("stopped_reason")
     if stopped:
@@ -136,6 +140,114 @@ def decide(
                 )
     reason = "first run, no accepted baseline" if drop is None else "mean held"
     return GateDecision(passed=True, reason=reason, **base)
+
+
+def acceptance_verdict(run: Mapping[str, Any]) -> dict[str, Any] | None:
+    """A2/E1: the separate enterprise result stored by a selection-mode run.
+
+    Reported beside the ordinary regression verdict and never folded into it:
+    an ordinary run cannot certify acceptance, and a failed or incomplete
+    manifest, group, exception, priority or delivery result keeps it open."""
+    report = _models(run).get("acceptance")
+    if not isinstance(report, Mapping):
+        return None
+    return dict(report)
+
+
+# ------------------------------------------------ A2 sampling contract (#768)
+
+
+def _canonical(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+
+def manifest_digest(manifest: Mapping[str, Any]) -> str:
+    """SHA-256 of a manifest's canonical JSON, as the auditor seals it."""
+    return hashlib.sha256(_canonical(dict(manifest))).hexdigest()
+
+
+def check_manifest(
+    manifest: Mapping[str, Any] | None,
+    sealed_sha256: str | None,
+    question_ids: list[str] | None = None,
+    replay: Mapping[str, Any] | None = None,
+) -> dict[str, str]:
+    """Reject a missing, changed or irreproducible manifest before scoring.
+
+    ``replay`` (``inventory_bytes``, ``seed``) is revealed by the auditor at
+    the held-out run; without it the draw is unproven and the result stays
+    incomplete, never a pass. ``question_ids`` are the questions actually
+    scored, which must be exactly the selected cases in their order."""
+    from brain.eval.run import DRAW_VERSION, deterministic_draw, seed_commitment
+
+    if not manifest or not sealed_sha256:
+        return {"status": "fail", "reason": "selection manifest or its sealed digest missing"}
+    if manifest_digest(manifest) != sealed_sha256:
+        return {"status": "fail", "reason": "selection manifest changed after sealing"}
+    if manifest.get("algorithm") != DRAW_VERSION:
+        return {"status": "fail", "reason": f"unknown draw algorithm {manifest.get('algorithm')!r}"}
+    selected = [str(x) for x in manifest.get("selected") or []]
+    if not selected:
+        return {"status": "fail", "reason": "selection manifest selects nothing"}
+    if question_ids is not None and [str(x) for x in question_ids] != selected:
+        return {"status": "fail", "reason": "scored questions differ from the sealed selection"}
+    if not replay:
+        return {"status": "incomplete", "reason": "draw not yet replayed (seed not revealed)"}
+    seed = str(replay.get("seed") or "")
+    if seed_commitment(seed) != manifest.get("seed_commitment"):
+        return {"status": "fail", "reason": "seed does not match its commitment"}
+    raw = bytes(replay.get("inventory_bytes") or b"")
+    if hashlib.sha256(raw).hexdigest() != manifest.get("inventory_sha256"):
+        return {"status": "fail", "reason": "inventory does not match its sealed digest"}
+    records = [json.loads(line) for line in raw.decode().splitlines() if line.strip()]
+    again = deterministic_draw(records, dict(manifest.get("spec") or {}), seed)
+    for key in ("selected", "reserves", "excluded"):
+        if again[key] != manifest.get(key):
+            return {"status": "fail", "reason": f"replay does not reproduce {key}"}
+    return {"status": "pass", "reason": "manifest sealed and draw reproduced"}
+
+
+def check_reference_freeze(
+    references: list[Mapping[str, Any]], frozen_sha256: str | None = None
+) -> dict[str, Any]:
+    """A2 decision references: every advice case needs a first action (or the
+    registered missing evidence and next check), tied ranks need a tie rule,
+    and any change after freezing invalidates the assessment."""
+    problems: list[str] = []
+    for ref in references:
+        rid = str(ref.get("question_id") or "?")
+        if not ref.get("decision"):
+            continue
+        uncertain = ref.get("insufficient_evidence")
+        if uncertain:
+            if not (uncertain.get("missing_evidence") and uncertain.get("next_check")):
+                problems.append(f"{rid}: uncertainty without missing evidence and next check")
+            continue
+        if not ref.get("leading_driver"):
+            problems.append(f"{rid}: no leading driver")
+        if not ref.get("first_action"):
+            problems.append(f"{rid}: no first action")
+        ranks = [alt.get("rank") for alt in ref.get("alternatives") or []]
+        if len(ranks) != len(set(ranks)) and not ref.get("tie_rule"):
+            problems.append(f"{rid}: tied rank without a tie rule")
+    if frozen_sha256 is not None and (
+        hashlib.sha256(_canonical([dict(r) for r in references])).hexdigest()
+        != frozen_sha256
+    ):
+        problems.append("references changed after freezing")
+    if problems:
+        return {"status": "fail", "problems": problems}
+    return {"status": "pass", "problems": []}
+
+
+def check_auditor(auditor: str | None, implementers: list[str]) -> dict[str, str]:
+    """A1/A2: no implementation author may certify references; no auditor
+    leaves the proof open rather than passing it."""
+    if not auditor:
+        return {"status": "incomplete", "reason": "no independent auditor assigned"}
+    if auditor in implementers:
+        return {"status": "fail", "reason": "auditor is also an implementation author"}
+    return {"status": "pass", "reason": "independent auditor"}
 
 
 def run_gate() -> GateDecision:
@@ -277,6 +389,8 @@ def _summary(decision: GateDecision) -> str:
         parts.append(
             ", ".join(f"{key} {value}" for key, value in decision.recall.items())
         )
+    if decision.acceptance:
+        parts.append(f"acceptance {decision.acceptance.get('status')} (separate decision)")
     if decision.department_scores:
         parts.append(
             "per department: "
