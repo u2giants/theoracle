@@ -307,8 +307,10 @@ def test_malformed_sql_snapshot_preserves_last_good_routing(monkeypatch):
     conn.execute.return_value.fetchone.side_effect = [
         ({"assignments": [assignment], "provider_rules": [rule]},),
         ([],),  # core.get_ai_model_routes (popcre/shared-db#7623)
-        ({"assignments": [{}], "provider_rules": []},),
+        ([],),  # core.get_oracle_ai_provider_keys (popcre/shared-db#7645)
+        ({"assignments": [{}], "provider_rules": []},),  # malformed: rejected
         ({"assignments": [], "provider_rules": []},),
+        ([],),
         ([],),
     ]
     settings = Settings(shared_ai_database_url="shared-db-test")
