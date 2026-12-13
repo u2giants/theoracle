@@ -86,6 +86,8 @@ HASHED_PROMPTS = (
 SEED_PATH = Path(__file__).resolve().parents[2] / "eval" / "questions.seed.json"
 B1_SEED_PATH = Path(__file__).resolve().parents[2] / "eval" / "questions.b1.json"
 MULTIHOP_PATH = Path(__file__).resolve().parents[2] / "eval" / "questions.multihop.json"
+RETIRED_SEED_PATH = SEED_PATH.with_name("questions.retired.json")
+DRAFT_RETIREMENT_PATHS = (SEED_PATH, B1_SEED_PATH, MULTIHOP_PATH, RETIRED_SEED_PATH)
 SEED_AUTHOR = "seed"
 CONTRADICTION_PENALTY = 0.2
 POINTS_WEIGHT = 0.6
@@ -455,6 +457,10 @@ def load_hops(path: Path = MULTIHOP_PATH) -> dict[str, list[dict[str, Any]]]:
                 if not all(isinstance(title, str) for title in titles):
                     raise ValueError("expected string source titles")
             by_question[_fold(question)] = hops
+            if previous_question := item.get("previous_question"):
+                if not isinstance(previous_question, str):
+                    raise ValueError("expected a string for previous question")
+                by_question[_fold(previous_question)] = hops
         return by_question
     except (OSError, ValueError, KeyError, TypeError) as exc:
         logger.warning("Skipping multi-hop diagnostics from %s: %s", path, exc)
@@ -1146,7 +1152,7 @@ def main(argv: list[str] | None = None) -> int:
         from brain.eval.process_drafts import refresh
 
         with get_pool().connection() as conn:
-            added, retired = refresh(conn, (SEED_PATH, B1_SEED_PATH, MULTIHOP_PATH))
+            added, retired = refresh(conn, DRAFT_RETIREMENT_PATHS)
         print(f"Source-backed drafts added: {added}; superseded stock drafts retired: {retired}")
         if args.refresh_drafts:
             return 0

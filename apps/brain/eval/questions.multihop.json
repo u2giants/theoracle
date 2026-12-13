@@ -3,6 +3,7 @@
   "questions": [
     {
       "question": "Who records the licensor approval, and what can the buyer do only after it is recorded?",
+      "previous_question": "Who records the licensor sign-off, and what can the buyer do only after it is recorded?",
       "expected_points": [
         "Jessica, the Licensing Manager, records the approval in the Artwork Log",
         "The buyer can cut the purchase order only after the approval is in the log"
@@ -15,6 +16,7 @@
     },
     {
       "question": "How many business days does the procedure allow for approval, and how long did the Meadow Lane set actually wait?",
+      "previous_question": "How many business days does the procedure allow for sign-off, and how long did the Meadow Lane set actually wait?",
       "expected_points": [
         "The procedure allows five business days",
         "Meadow Lane had waited ten business days"
@@ -39,6 +41,7 @@
     },
     {
       "question": "On which day should the Licensing Manager escalate a late approval, and had that escalation happened for Meadow Lane?",
+      "previous_question": "On which day should the Licensing Manager escalate a late sign-off, and had that escalation happened for Meadow Lane?",
       "expected_points": [
         "The procedure says to escalate on day six",
         "It was not known whether the escalation happened"

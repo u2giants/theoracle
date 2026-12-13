@@ -7,6 +7,18 @@ import pytest
 from brain.eval import run
 
 
+def test_renamed_questions_keep_their_evidence_requirements():
+    hops = run.load_hops()
+    original_questions = [
+        "Who records the licensor sign-off, and what can the buyer do only after it is recorded?",
+        "How many business days does the procedure allow for sign-off, and how long did the Meadow Lane set actually wait?",
+        "On which day should the Licensing Manager escalate a late sign-off, and had that escalation happened for Meadow Lane?",
+    ]
+    for original in original_questions:
+        assert hops[run._fold(original)] == hops[run._fold(original.replace("sign-off", "approval"))]
+        assert hops[run._fold(original)]
+
+
 @pytest.mark.parametrize("contents", [
     b"{", b"\xff", b'{"questions":{}}', b'{"questions":[{}]}',
     b'{"questions":[{"question":"q","hops":[{"hop":"h","required_source_titles":1}]}]}',

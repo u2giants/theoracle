@@ -1,0 +1,111 @@
+{
+  "_comment": "Original stock question wording and answers kept for exact draft retirement.",
+  "questions": [
+    {
+      "question": "Where does licensing approval stall and why?",
+      "expected_points": [
+        "Approval stalls at the licensor sign-off step",
+        "The Licensing Manager (Jessica) has to record the sign-off",
+        "A licensor rejection sends the package back through a rework loop"
+      ],
+      "expected_source_titles": [
+        "licensing-approval-procedure.pdf",
+        "teams-approval-2026-03-14.txt",
+        "licensing-approval-flowchart.png"
+      ]
+    },
+    {
+      "question": "Who records the licensor sign-off, and where is it recorded?",
+      "expected_points": [
+        "Jessica, the Licensing Manager, records the sign-off",
+        "The sign-off is recorded in the Artwork Log",
+        "Recording the sign-off comes before the purchase order is created"
+      ],
+      "expected_source_titles": [
+        "licensing-approval-procedure.pdf",
+        "teams-approval-2026-03-14.txt",
+        "licensing-approval-flowchart.png"
+      ]
+    },
+    {
+      "question": "What happens when the licensor rejects an artwork package?",
+      "expected_points": [
+        "The package is fixed and resubmitted",
+        "The resubmitted package goes back into the same approval queue",
+        "Each rejection adds weeks to the sign-off date"
+      ],
+      "expected_source_titles": [
+        "teams-approval-2026-03-14.txt",
+        "licensing-approval-flowchart.png"
+      ]
+    },
+    {
+      "question": "How long should licensor sign-off take, and how long does it take in practice?",
+      "expected_points": [
+        "The procedure expects sign-off within five business days",
+        "The Meadow Lane set has waited ten business days or more",
+        "The procedure calls for escalation when sign-off is late"
+      ],
+      "expected_source_titles": [
+        "licensing-approval-procedure.pdf",
+        "teams-approval-2026-03-14.txt"
+      ]
+    },
+    {
+      "question": "Why can't buyers raise a purchase order while licensing approval is pending?",
+      "expected_points": [
+        "A purchase order cannot be cut until the sign-off is recorded",
+        "Buyers cannot commit a ship date to the vendor without the purchase order",
+        "Buyers absorb the delay when sign-off is slow"
+      ],
+      "expected_source_titles": [
+        "teams-approval-2026-03-14.txt",
+        "licensing-approval-flowchart.png"
+      ]
+    },
+    {
+      "question": "Who records the licensor sign-off, and what can the buyer do only after it is recorded?",
+      "expected_points": [
+        "Jessica, the Licensing Manager, records the sign-off in the Artwork Log",
+        "The buyer can cut the purchase order only after the sign-off is in the log"
+      ],
+      "expected_source_titles": [
+        "licensing-approval-procedure.pdf",
+        "teams-approval-2026-03-14.txt"
+      ]
+    },
+    {
+      "question": "How many business days does the procedure allow for sign-off, and how long did the Meadow Lane set actually wait?",
+      "expected_points": [
+        "The procedure allows five business days",
+        "Meadow Lane had waited ten business days"
+      ],
+      "expected_source_titles": [
+        "licensing-approval-procedure.pdf",
+        "teams-approval-2026-03-14.txt"
+      ]
+    },
+    {
+      "question": "On which day should the Licensing Manager escalate a late sign-off, and had that escalation happened for Meadow Lane?",
+      "expected_points": [
+        "The procedure says to escalate on day six",
+        "It was not known whether the escalation happened"
+      ],
+      "expected_source_titles": [
+        "licensing-approval-procedure.pdf",
+        "teams-approval-2026-03-14.txt"
+      ]
+    },
+    {
+      "question": "Which step in the flowchart comes right before the purchase order, and who is waiting on it in the Teams chat?",
+      "expected_points": [
+        "Licensor sign-off comes before the purchase order",
+        "The buyer is waiting on the sign-off to cut the PO"
+      ],
+      "expected_source_titles": [
+        "licensing-approval-flowchart.png",
+        "teams-approval-2026-03-14.txt"
+      ]
+    }
+  ]
+}
