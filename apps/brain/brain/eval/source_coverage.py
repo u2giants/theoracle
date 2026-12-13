@@ -22,6 +22,7 @@ import logging
 import time
 from collections.abc import Callable, Iterable, Iterator
 from datetime import UTC, datetime, timedelta, timezone
+from itertools import chain
 from threading import get_ident
 from typing import Any
 
@@ -106,12 +107,14 @@ def count_sources(
 
     def mailbox(person: str) -> dict[str, int]:
         base = f"{GRAPH}/users/{person}"
-        excluded = {
-            get_retry(
+        excluded = set()
+        for folder in _EXCLUDED_FOLDERS:
+            if out_of_time():
+                raise _OutOfTime
+            response = get_retry(
                 client, f"{base}/mailFolders/{folder}", params={"$select": "id"}
-            ).json()["id"]
-            for folder in _EXCLUDED_FOLDERS
-        }
+            )
+            excluded.add(response.json()["id"])
         count = attached = 0
         params = {
             "$select": "id,internetMessageId,isDraft,parentFolderId,hasAttachments,"
@@ -171,14 +174,21 @@ def count_sources(
         url = f"{GRAPH}/teams/{team}/channels/{channel}/messages"
         try:
             for root in pages(url, {"$top": 50, "$expand": "replies"}):
-                for m in (root, *(root.get("replies") or [])):
+                next_replies = root.get("replies@odata.nextLink")
+                for m in chain(
+                    (root,),
+                    root.get("replies") or (),
+                    pages(next_replies) if next_replies else (),
+                ):
                     if (
                         m.get("messageType") == "message"
                         and not m.get("deletedDateTime")
                         and m["createdDateTime"] >= stamp
                     ):
-                        channel_messages.add(f"{key}/{m['id']}")
-                        _tally(hourly["channel"], _iso(m["createdDateTime"]), first)
+                        message_key = f"{key}/{m['id']}"
+                        if message_key not in channel_messages:
+                            channel_messages.add(message_key)
+                            _tally(hourly["channel"], _iso(m["createdDateTime"]), first)
         except _OutOfTime:
             unfinished["channels"] += 1
         except Exception as exc:  # noqa: BLE001
@@ -188,7 +198,7 @@ def count_sources(
         try:
             for m in pages(f"{GRAPH}/chats/{chat}/messages", {"$top": 50}):
                 if m["createdDateTime"] < stamp:
-                    break
+                    continue
                 if m.get("messageType") == "message" and not m.get("deletedDateTime"):
                     chat_messages.add(f"{chat}/{m['id']}")
                     _tally(hourly["chat"], _iso(m["createdDateTime"]), first)
