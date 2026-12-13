@@ -62,6 +62,12 @@ Histories: 10 pilot and 40 fresh. Positive receipt at least 8 and 32; at least o
 
 Each exception, cross-department or advice question gets the four reference fields of the plan (decision and objective, leading driver with alternatives and arithmetic, first action with accepted equivalents and tie rule, or the missing evidence and next check), written from original records before any candidate answer. Ties are recorded in advance. Affected orders or units rank drivers; where impact cannot be compared, the case is registered as uncertain.
 
+## What an answer may show (owner ruling, 2026-12-13)
+
+"users should not see mailboxes or individual emails. they're supposed to be able to interact with the 'Brain' of the system."
+
+References, delivery evidence and acceptance criteria therefore judge Brain answers that cite non-raw evidence: date, system, party role and the fact established. The auditor keeps original records and exact supporting spans privately and checks each cited reference against them. An answer that shows a mailbox or an individual email fails, even when its facts are right. A correct reference that cannot be traced privately to an original record does not count as proof. Where the plan or an earlier wording expects a reader to open the original record, this ruling governs for email; how it applies to other raw messages is the implementation lead's to settle with the owner record.
+
 ## Draw
 
 [`draw.py`](draw.py), algorithm `a2-draw-1`: rank by SHA-256 of seed, a zero byte and the family id; fill the most constrained quotas first, ties by registered order; keep ordered reserves and exclusions; report shortfalls. Check: `uv run --no-project --with pytest pytest test_draw.py` in this folder. The implementation lead owns the selection mode and manifest gate in the brain's evaluation code.
