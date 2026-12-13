@@ -30,10 +30,12 @@ from threading import Lock
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from psycopg.types.json import Json
+
 from brain import storage as storage_mod
 from brain.config import Settings, get_settings, intake_spend_cap, openai_api_key
 from brain.db import get_pool, insert_job
-from brain.intake.clean import thread_evidence
+from brain.intake.clean import _SECRET, thread_evidence
 from brain.intake.gate import gate_pending_threads
 from brain.intake.retract import lock_intake_source_changes, thread_source_ids
 from brain.intake.screen import REMOVED_MARKER, contains_secret, safe_title
@@ -145,29 +147,107 @@ _LEGACY_SECRET_SQL = (
 )
 
 
-def screen_legacy_rows(conn: Any, page: int = 5000) -> int:
-    """B2 (#768): mark and blank rows stored before pre-storage screening.
+CREDENTIAL_REMOVED = "[credential removed]"
 
-    A row whose body or raw fields hold a credential (confirmed by the same
-    ``contains_secret`` the collectors use) becomes ``drop_reason='secret'``
-    with text and raw blanked. Bounded per run; re-running is harmless.
+
+def _redact(value: Any) -> Any:
+    """Replace credential matches in every string leaf (line breaks unescaped)."""
+    if isinstance(value, str):
+        return _SECRET.sub(CREDENTIAL_REMOVED, value)
+    if isinstance(value, dict):
+        return {k: _redact(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact(v) for v in value]
+    return value
+
+
+def _redact_text(text: str) -> str:
+    """Redact a chunk, also where a JSON-escaped line break hides a credential.
+
+    Pieces between literal backslash-n sequences are redacted separately and
+    rejoined, so no other byte of the chunk changes.
+    """
+    return "\\n".join(_SECRET.sub(CREDENTIAL_REMOVED, p) for p in text.split("\\n"))
+
+
+def screen_legacy_rows(conn: Any, page: int = 5000, storage: Any = None) -> int:
+    """B2 (#768): contain credentials stored before pre-storage screening.
+
+    Order is restart-safe (each step is found again until the last commits):
+    1. stored thread files of every source version built from an affected
+       thread or holding an affected chunk are redacted in place;
+    2. chunk text and extraction payloads have each credential replaced;
+    3. the intake row becomes ``drop_reason='secret'`` with text and raw blanked.
+    Bounded per run; re-running is harmless. Returns blanked intake rows.
     """
     rows = conn.execute(
-        "SELECT id, body_text, raw FROM cmap.intake_item "
+        "SELECT id, origin, thread_key, body_text, raw FROM cmap.intake_item "
         "WHERE drop_reason IS NULL AND (body_text ~* %s "
         "OR replace(raw::text, '\\n', ' ') ~* %s) ORDER BY id LIMIT %s",
         (_LEGACY_SECRET_SQL, _LEGACY_SECRET_SQL, page),
     ).fetchall()
-    hits = [r[0] for r in rows if contains_secret(r[1], r[2])]
-    if hits:
+    hits = [r for r in rows if contains_secret(r[3], r[4])]
+    chunks = [
+        (cid, sid, text)
+        for cid, sid, text in conn.execute(
+            "SELECT id, source_id::text, text FROM cmap.chunk "
+            "WHERE replace(text, '\\n', ' ') ~* %s LIMIT %s",
+            (_LEGACY_SECRET_SQL, page),
+        ).fetchall()
+        if _redact_text(text) != text
+    ]
+    extractions = [
+        (eid, payload)
+        for eid, payload in conn.execute(
+            "SELECT id, payload FROM cmap.extraction "
+            "WHERE replace(payload::text, '\\n', ' ') ~* %s LIMIT %s",
+            (_LEGACY_SECRET_SQL, page),
+        ).fetchall()
+        if _redact(payload) != payload
+    ]
+    if not (hits or chunks or extractions):
+        return 0
+    sources = {sid for _, sid, _ in chunks}
+    for _, origin, key, _, _ in hits:
+        sources.update(thread_source_ids(conn, origin, key))
+    paths = conn.execute(
+        "SELECT storage_path FROM cmap.source WHERE id = ANY(%s::uuid[]) "
+        "AND storage_path LIKE 'cmap/%%/thread.json'",
+        (sorted(sources),),
+    ).fetchall()
+    store = storage or storage_mod.get_storage()
+    for (path,) in paths:
+        try:
+            turns = json.loads(store.download(path))
+        except Exception:  # noqa: BLE001 - a missing file holds nothing to redact
+            continue
+        clean = _redact(turns)
+        if clean != turns:
+            store.upload(
+                path,
+                json.dumps(clean, ensure_ascii=False, indent=0).encode("utf-8"),
+                "application/json",
+            )
+    for cid, _, text in chunks:
+        conn.execute(
+            "UPDATE cmap.chunk SET text = %s WHERE id = %s",
+            (_redact_text(text), cid),
+        )
+    for eid, payload in extractions:
+        conn.execute(
+            "UPDATE cmap.extraction SET payload = %s WHERE id = %s",
+            (Json(_redact(payload)), eid),
+        )
+    ids = [r[0] for r in hits]
+    if ids:
         conn.execute(
             "UPDATE cmap.intake_item SET drop_reason = 'secret', body_text = '', "
             "raw = '{}'::jsonb, content_hash = encode(sha256(''::bytea), 'hex') "
             "WHERE id = ANY(%s) AND drop_reason IS NULL",
-            (hits,),
+            (ids,),
         )
     conn.commit()
-    return len(hits)
+    return len(ids)
 
 
 def estimate_passages(text_tokens: int) -> int:

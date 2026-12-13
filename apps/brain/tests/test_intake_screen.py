@@ -262,8 +262,8 @@ def test_legacy_rows_screened_and_blanked(db: Any) -> None:
                 (ext, Json(raw)),
             )
     db.commit()
-    assert screen_legacy_rows(db) == 1
-    assert screen_legacy_rows(db) == 0  # restart-safe
+    assert screen_legacy_rows(db, storage=MagicMock()) == 1
+    assert screen_legacy_rows(db, storage=MagicMock()) == 0  # restart-safe
     rows = dict(
         (r[0], r[1:])
         for r in db.execute(
@@ -272,3 +272,16 @@ def test_legacy_rows_screened_and_blanked(db: Any) -> None:
         ).fetchall()
     )
     assert rows["leg1"] == ("secret", "", {}) and rows["leg2"][0] is None
+
+
+def test_derived_text_redaction_keeps_other_bytes() -> None:
+    from brain.intake.ingest import CREDENTIAL_REMOVED, _redact, _redact_text
+
+    cred = "pass" + "word: hunter" + "22"
+    chunk = "Ship PO 4471.\\n" + cred + "\\nThanks"
+    out = _redact_text(chunk)
+    assert "hunter22" not in out and out.startswith("Ship PO 4471.\\n")
+    assert out.endswith(CREDENTIAL_REMOVED + "\\nThanks")
+    turns = [{"speaker": "A", "text": "Hi\n" + cred}]
+    assert "hunter22" not in str(_redact(turns)) and _redact(turns)[0]["speaker"] == "A"
+    assert _redact_text("Ship PO 4471.") == "Ship PO 4471."
