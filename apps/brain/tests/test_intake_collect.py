@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -11,7 +12,7 @@ import pytest
 from brain.answer.answer import drop_retracted_refs
 from brain.config import get_settings
 from brain.graph.project import _load_edges, _load_entities
-from brain.intake import collect, graph_chats, ingest
+from brain.intake import collect, graph_chats, ingest, mail_copies
 from brain.intake.collect import PartitionResult
 from brain.intake.retract import retract_intake_item, retract_or_delete_source_data
 from brain.read.transcript import parse_turns
@@ -23,7 +24,10 @@ T0 = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
 
 @pytest.fixture(autouse=True)
 def _reset(db: Any) -> None:
-    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread, cmap.intake_roster")
+    db.execute(
+        "TRUNCATE cmap.intake_item, cmap.intake_thread, cmap.intake_roster, "
+        "cmap.mailbox_freshness"
+    )
     db.execute(
         "UPDATE cmap.connector_state SET status = 'healthy', cursor = '{}'::jsonb, "
         "watermark_at = NULL, last_error = NULL, last_error_at = NULL, "
@@ -655,16 +659,24 @@ def test_delta_and_backfill_run_on_their_own_lanes(db: Any) -> None:
     assert lanes == {"delta": "intake", "backfill": "intake_backfill"}
 
 
-def test_collected_mailbox_that_404s_keeps_its_watermark(
-    db: Any, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("mode", ["delta", "backfill"])
+def test_collected_mailbox_that_404s_keeps_its_watermark_and_defers_backfill(
+    db: Any, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    """#768 B1: mail received during a mailbox outage is read when it returns."""
-    _roster(db, EMP_A, ["email"])
+    _roster(db, EMP_A, ["email"], backfilled=False)
     _cursor(db, "email", **{EMP_A: T0})
+    mail_copies.mark_verified(
+        db, os.environ.get("AZURE_TENANT_ID") or "default", "a1@test.invalid", T0
+    )
+    db.commit()
     _fetchers(monkeypatch, email=_http_error(404))
-    report = collect.run_collect(_settings())
+    report = collect.run_collect(_settings(), mode=mode, employee_id=EMP_A)
     assert report["partitions_no_account"] == 1
     assert _state(db, "email")["cursor"][EMP_A] == T0.isoformat()
+    assert db.execute(
+        "SELECT backfill_done_at FROM cmap.intake_roster WHERE employee_id = %s",
+        (EMP_A,),
+    ).fetchone()[0] is None
 
 
 def test_person_without_account_neither_degrades_origin_nor_blocks_backfill(
@@ -692,6 +704,8 @@ def test_person_without_account_neither_degrades_origin_nor_blocks_backfill(
     ).fetchone()[0]
     db.commit()
     assert done is not None
-    # The other person's delta still runs in the same origin.
+    before_delta = _state(db, "email")["cursor"][EMP_A]
+    # The absent mailbox continues to advance while the other mailbox collects.
     report = collect.run_collect(_settings())
     assert report["partitions_ok"] >= 1
+    assert _state(db, "email")["cursor"][EMP_A] > before_delta

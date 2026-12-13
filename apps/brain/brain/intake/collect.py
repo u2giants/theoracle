@@ -90,10 +90,8 @@ def backoff_seconds(failures: int) -> int:
 
 
 def no_account(exc: BaseException) -> bool:
-    """The person has no mailbox or Teams user (Graph 404).
+    """Graph returned 404 for one mailbox or Teams user.
 
-    That is a fact about one person, not an outage: it must neither back off
-    the whole origin for everyone else nor keep their backfill re-queuing.
     (A person who left ClickUp is skipped inside ``clickup.collect``, #1009.)
     """
     return isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404
@@ -572,16 +570,22 @@ def run_collect(
                     if origin == "email" and person.email:
                         mail_failure_recorded = _record_mail_failure(conn, person, exc)
                     if no_account(exc) and mail_failure_recorded:
-                        # Nothing to collect for this person; advance so their
-                        # backfill completes and the origin stays healthy.
                         logger.info("intake_collect %s partition: no account", origin)
                         report["partitions_no_account"] += 1
-                        # B1: a mailbox that WAS collected and now 404s keeps its
-                        # watermark, so mail from the outage is read when it
-                        # returns (#768: advancing here skipped it for good).
-                        if not (origin == "email" and wm_raw is not None):
-                            _advance_partition(conn, origin, person.employee_id, now)
                         no_acct += 1
+                        if origin == "email" and person.email:
+                            from brain.intake import mail_copies
+
+                            freshness = mail_copies.freshness(
+                                conn,
+                                os.environ.get("AZURE_TENANT_ID") or "default",
+                                str(person.email),
+                            )
+                            # A prior 404 can create a cursor without verifying a mailbox.
+                            if freshness["last_verified_at"] is not None:
+                                backfill_complete = False
+                                continue
+                        _advance_partition(conn, origin, person.employee_id, now)
                         continue
                     status, error = classify_error(exc)
                     logger.warning(
