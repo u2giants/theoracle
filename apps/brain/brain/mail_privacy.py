@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from uuid import UUID
 
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
@@ -72,20 +73,29 @@ def _walk(node: Any, sources: set[str], chunks: set[str]) -> None:
             _walk(v, sources, chunks)
 
 
+def _is_uuid(value: str) -> bool:
+    try:
+        UUID(value)
+    except ValueError:
+        return False
+    return True
+
+
 def email_ids(
     conn: Any, sources: set[str], chunks: set[str]
 ) -> tuple[set[str], set[str]]:
     """(email source ids, email chunk ids) among the given ids; invalid ids ignored."""
-    src = [s for s in sources if len(s) == 36]
-    chk = [c for c in chunks if len(c) == 36]
+    src = [s for s in sources if _is_uuid(s)]
+    chk = [c for c in chunks if _is_uuid(c)]
     if not src and not chk:
         return set(), set()
+    # Typed uuid arrays keep both lookups on their primary-key indexes.
     rows = conn.execute(
-        "SELECT s.id::text, NULL FROM cmap.source s WHERE s.origin = 'email' "
-        "AND s.id::text = ANY(%s) "
+        "SELECT s.id::text, NULL FROM cmap.source s WHERE s.id = ANY(%s::uuid[]) "
+        "AND s.origin = 'email' "
         "UNION ALL SELECT c.source_id::text, c.id::text FROM cmap.chunk c "
-        "JOIN cmap.source s ON s.id = c.source_id WHERE s.origin = 'email' "
-        "AND c.id::text = ANY(%s)",
+        "JOIN cmap.source s ON s.id = c.source_id WHERE c.id = ANY(%s::uuid[]) "
+        "AND s.origin = 'email'",
         (src, chk),
     ).fetchall()
     return {r[0] for r in rows}, {r[1] for r in rows if r[1]}
