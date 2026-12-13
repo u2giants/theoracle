@@ -3,16 +3,13 @@ name: Brain CI
 # Step 0 of plan_oracle_company_map.md: apps/brain tests against real
 # Postgres (pgvector) and the pinned FalkorDB image.
 
+# "brain tests" is a required check on main (ruleset "Require brain tests"),
+# so it must report on every pull request: the path filter lives in the scope
+# job, and a skipped job counts as passed. Required because on 2026-12-13
+# PR #1429 merged while these tests were failing and broke live retraction and
+# email collection (production data damage).
 on:
   pull_request:
-    paths:
-      - 'apps/brain/**'
-      - 'apps/web/app/map/**'
-      - 'apps/web/app/api/brain/**'
-      - 'apps/web/tests/map.spec.ts'
-      - 'apps/web/tests/map/**'
-      - 'apps/web/playwright.map.config.ts'
-      - '.github/workflows/brain-ci.yml'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -22,8 +19,32 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
 
 jobs:
+  scope:
+    name: Brain scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      pull-requests: read
+    outputs:
+      brain: ${{ steps.scope.outputs.brain }}
+    steps:
+      - id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          files=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files" --paginate --jq '.[] | .filename, .previous_filename // empty')
+          brain=false
+          if grep -qE '^(apps/brain/|apps/web/app/map/|apps/web/app/api/brain/|apps/web/tests/map/|apps/web/tests/map\.spec\.ts$|apps/web/playwright\.map\.config\.ts$|\.github/workflows/brain-ci\.yml$)' <<<"$files"; then
+            brain=true
+          fi
+          echo "brain=$brain" | tee -a "$GITHUB_OUTPUT"
+
   test:
     name: brain tests
+    needs: scope
+    # A failed scope job runs the tests rather than passing by being skipped.
+    if: ${{ !cancelled() && needs.scope.outputs.brain != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -75,6 +96,8 @@ jobs:
           FALKORDB_URL: redis://localhost:6379
 
   map-browser:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.brain != 'false' }}
     # Step 10 of plan_oracle_company_map.md: the Company Map pages in a real
     # browser against the brain on the projected fixture map.
     name: company map browser test
