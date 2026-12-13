@@ -20,6 +20,7 @@ from brain.directory_sync import handle_directory_sync, maybe_queue_directory_sy
 from brain.eval.a1_graph_capture import handle_a1_graph_capture
 from brain.eval.draft import handle_eval_draft, maybe_queue_eval_draft
 from brain.eval.run import handle_evaluate
+from brain.eval.source_coverage import handle_audit_source_coverage
 from brain.extract.decisions import handle_decisions
 from brain.extract.designflow_journey import (
     handle_designflow_journey_sync,
@@ -88,6 +89,7 @@ HANDLERS: dict[str, Handler] = {
     "recommend": handle_recommend,
     "evaluate": handle_evaluate,
     "a1_graph_capture": handle_a1_graph_capture,
+    "audit_source_coverage": handle_audit_source_coverage,
     "interview_tick": handle_interview_tick,
     "reembed": handle_reembed,
     "directory_sync": handle_directory_sync,
