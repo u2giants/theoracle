@@ -29,8 +29,8 @@ Counts were read from production. "Source checked" says whether the original sys
 ## Population and families
 
 - History register: every item with an order line created 2025-10-01 to 2026-09-30 and not fully cancelled: 1,489 families, 32 customers, 2,574 lines. Ingestion by Oracle is not a condition.
-- A family is one item. Two selected histories may not share a sales order or factory order (items are otherwise linked into two groups of hundreds, which would make partitioning impossible).
-- Windows: pilot = first order before 2026-04-01 (1,184 families); fresh = on or after (305).
+- A history is one item. Before splitting the inventory or excluding candidates, group items transitively by shared sales orders and factory orders, including through items that will never be selected. Assign each connected group to at most one partition, including across snapshot and live. When a group spans both windows, only eligible items in its assigned window may be drawn. Report any resulting shortage. Two selected histories within a partition may not share an order.
+- Windows: pilot = first order before 2026-04-01 (1,184 items before eligibility checks); fresh = on or after (305 items before eligibility checks). A pilot item must have multiple distinct orders with documented involvement from at least two departments and one external party.
 - The five A1 rehearsal products (frozen in the implementation lead's private manifest) are excluded before the draw. Their independent reference and the planted swapped-link check are not done yet.
 - Median order to first invoice is 56 days, 90th percentile 120.
 
@@ -70,7 +70,7 @@ References, delivery evidence and acceptance criteria therefore judge Brain answ
 
 ## Draw
 
-[`draw.py`](draw.py), algorithm `a2-draw-1`: rank by SHA-256 of seed, a zero byte and the family id; fill the most constrained quotas first, ties by registered order; keep ordered reserves and exclusions; report shortfalls. Check: `uv run --no-project --with pytest pytest test_draw.py` in this folder. The implementation lead owns the selection mode and manifest gate in the brain's evaluation code.
+[`draw.py`](draw.py), algorithm `a2-draw-2`: rank by SHA-256 of seed, a zero byte and the family id. Fill the most constrained quotas first, breaking quota ties by registered order. For each quota pick, prefer candidates that cover the most unmet quotas, breaking candidate ties by seed rank. Keep ordered reserves and exclusions and report shortfalls. Copy the preceding draw's cumulative `locked_links` output into the next partition's spec. Check: `uv run --no-project --with pytest pytest test_draw.py` in this folder. The implementation lead owns the selection mode and manifest gate in the brain's evaluation code.
 
 | Draw | Inventory SHA-256 | Seed SHA-256 commitment |
 |---|---|---|
