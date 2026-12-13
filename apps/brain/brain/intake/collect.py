@@ -26,6 +26,7 @@ Logs and job results carry counts only: no names, addresses or message text.
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -161,7 +162,99 @@ def _fetch_mail(conn: Any, person: Person, since: datetime) -> PartitionResult:
     ) as client:
         threads = graph_mail.collect(client, _people(person), since, stats)
     graph_mail.store(conn, threads)
-    return PartitionResult(threads_written=len(threads), deleted=list(stats.deleted))
+    return PartitionResult(
+        threads_written=len(threads), deleted=_record_mail_copies(conn, person, stats)
+    )
+
+
+def mail_failure_kind(exc: BaseException) -> str:
+    """B1 scope classification for one mailbox partition (never the code alone).
+
+    The reader's rights are employee rights, independent of the collector's
+    credential: throttling, timeouts and an expired collector token keep the
+    last verified snapshot (stale). A 403/404 scoped to this one mailbox is
+    treated as grant loss (fail-closed). Paging gaps are incomplete, never
+    deletion.
+    """
+    from brain.graph_ms import GraphPagingError
+
+    if isinstance(exc, GraphPagingError):
+        return "incomplete_page"
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        if code == 429:
+            return "throttled"
+        if code == 401:
+            return "collector_credential_expired"
+        if code in (403, 404):
+            return "grant_lost"
+        if code >= 500:
+            return "provider_outage"
+        return "ambiguous"
+    if isinstance(exc, httpx.TimeoutException):
+        return "timeout"
+    return "ambiguous"
+
+
+def _record_mail_failure(conn: Any, person: Person, exc: BaseException) -> None:
+    from brain.intake import mail_copies
+
+    try:
+        mail_copies.record_failure(
+            conn,
+            os.environ.get("AZURE_TENANT_ID") or "default",
+            str(person.email),
+            kind=mail_failure_kind(exc),
+            at=datetime.now(UTC),
+        )
+        conn.commit()
+    except Exception:  # noqa: BLE001 - freshness bookkeeping never stops the job
+        conn.rollback()
+        logger.warning("intake_collect email freshness not recorded")
+
+
+def _record_mail_copies(conn: Any, person: Person, stats: Any) -> list[str]:
+    """B1: store each mailbox copy with its owner's rights; remove copies per mailbox.
+
+    Returns the legacy ids (no recorded copy) that still need whole-item retraction.
+    """
+    from brain.intake import graph_mail, mail_copies
+
+    tenant = os.environ.get("AZURE_TENANT_ID") or "default"
+    now = datetime.now(UTC)
+    owner = [str(person.employee_id)]
+    for mailbox, m in stats.copies:
+        it = graph_mail._item(m)
+        mail_copies.record_occurrence(
+            conn,
+            tenant_id=tenant,
+            mailbox=mailbox,
+            provider_id=str(m["id"]),
+            internet_id=m.get("internetMessageId"),
+            thread_key=it.thread_key,
+            sender=it.author_ref,
+            subject=m.get("subject"),
+            sent_at=it.sent_at,
+            body_text=it.body_text,
+            folder_id=m.get("parentFolderId"),
+            allowed_employee_ids=owner,
+            observed_at=now,
+            raw=m,
+        )
+    legacy: list[str] = []
+    for mailbox, provider_id, internet_id in stats.removed:
+        out = mail_copies.remove_occurrence(
+            conn,
+            tenant,
+            mailbox,
+            provider_id,
+            reason="folder_removal",
+            evidence={"folder": "junk_or_deleted"},
+        )
+        if out == "unknown":
+            legacy.append(internet_id)
+    mail_copies.mark_verified(conn, tenant, str(person.email), now)
+    return legacy
 
 
 def _probe_clickup_task(task_id: str) -> bool:
@@ -411,6 +504,8 @@ def run_collect(
                         "intake_collect %s partition failed: %s", origin, error
                     )
                     _record_failure(conn, origin, status, error)
+                    if origin == "email" and person.email:
+                        _record_mail_failure(conn, person, exc)
                     failed += 1
                     full_pass = False
                     if status in ("auth_expired", "rate_limited"):
@@ -648,9 +743,7 @@ def run_clickup_content(
                 if needs_clickup_api:
                     assert cu_cli is not None
                     if not wid:
-                        teams = (
-                            cu_cli.get(f"{CLICKUP}/team").json().get("teams") or []
-                        )
+                        teams = cu_cli.get(f"{CLICKUP}/team").json().get("teams") or []
                         if not teams:
                             return {**report, "error": "no_clickup_workspace"}
                         wid = str(teams[0]["id"])
@@ -675,14 +768,18 @@ def run_clickup_content(
                     conn.commit()
 
                 if include_files:
-                    assert cu_cli is not None and dl_cli is not None and wid is not None and acl is not None
+                    assert (
+                        cu_cli is not None
+                        and dl_cli is not None
+                        and wid is not None
+                        and acl is not None
+                    )
                     if target_task_ids:
                         sql = (
                             "SELECT thread_key, raw FROM cmap.intake_item "
                             "WHERE origin = 'clickup' AND external_id LIKE 'task:%%:header' "
                             "AND retracted_at IS NULL AND thread_key = ANY(%s) "
-                            "ORDER BY thread_key"
-                            + (" LIMIT %s" if max_tasks else "")
+                            "ORDER BY thread_key" + (" LIMIT %s" if max_tasks else "")
                         )
                         params: list[Any] = [target_task_ids]
                     else:
@@ -711,8 +808,13 @@ def run_clickup_content(
 
                     seen_doc_media = False
                     if not target_task_ids and not files_cursor and media_links:
-                        for cand in clickup_files.candidates_from_doc_media(wid, media_links):
-                            if max_attachments is not None and report["files_processed"] >= max_attachments:
+                        for cand in clickup_files.candidates_from_doc_media(
+                            wid, media_links
+                        ):
+                            if (
+                                max_attachments is not None
+                                and report["files_processed"] >= max_attachments
+                            ):
                                 break
                             res = clickup_files.ingest_attachment_candidate(
                                 conn,
@@ -737,7 +839,10 @@ def run_clickup_content(
                         seen_doc_media = True
 
                     for tkey, raw in task_rows:
-                        if max_attachments is not None and report["files_processed"] >= max_attachments:
+                        if (
+                            max_attachments is not None
+                            and report["files_processed"] >= max_attachments
+                        ):
                             break
                         task_obj = dict(raw or {})
                         if "id" not in task_obj:
@@ -755,7 +860,10 @@ def run_clickup_content(
                             ),
                         )
                         for cand in cands:
-                            if max_attachments is not None and report["files_processed"] >= max_attachments:
+                            if (
+                                max_attachments is not None
+                                and report["files_processed"] >= max_attachments
+                            ):
                                 break
                             res = clickup_files.ingest_attachment_candidate(
                                 conn,
@@ -787,7 +895,11 @@ def run_clickup_content(
                             conn.commit()
 
                     # Sweep completed cleanly: clear in-progress file cursor so next run checks new items.
-                    if not target_task_ids and max_tasks is None and max_attachments is None:
+                    if (
+                        not target_task_ids
+                        and max_tasks is None
+                        and max_attachments is None
+                    ):
                         conn.execute(
                             "UPDATE cmap.connector_state SET cursor = cursor - 'clickup_content_files_cursor', "
                             "updated_at = now() WHERE origin = 'clickup'"
@@ -845,7 +957,14 @@ def run_clickup_content(
                             (target_task_ids,),
                         ).fetchall()
                         now_utc = datetime.now(UTC)
-                        for tkey, ttitle, ttier, vis_scope, allowed_ids, q_reason in thread_rows:
+                        for (
+                            tkey,
+                            ttitle,
+                            ttier,
+                            vis_scope,
+                            allowed_ids,
+                            q_reason,
+                        ) in thread_rows:
                             conn.execute(
                                 "UPDATE cmap.intake_thread SET verdict = 'kept', updated_at = now() "
                                 "WHERE origin = 'clickup' AND thread_key = %s AND verdict = 'pending'",

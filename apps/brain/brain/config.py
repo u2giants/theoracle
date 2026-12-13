@@ -140,6 +140,8 @@ class Settings(BaseSettings):
     # refuses to start without a spend cap (step 0.1 gate).
     brain_intake_enabled: bool = False
     brain_intake_max_usd: float | None = None
+    # B1 (#768): mailboxes whose mail is company-visible. Empty = none (fail-closed).
+    brain_mail_company_visible_mailboxes: list[str] = []
     brain_intake_log_reader_sha256: str | None = None
     # Continuous incremental collection (#768 Step 1.2). The interval is a
     # cadence, capped at 1800 s in code so configuration can never create a

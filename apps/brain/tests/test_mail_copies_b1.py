@@ -157,3 +157,46 @@ def test_private_exception_absent_from_shared_results(db: Any) -> None:
     )
     db.commit()
     assert not mail_copies.result_publishable(db, built_at)
+
+
+def test_new_email_thread_is_restricted_to_copy_holders(db: Any, storage: Any) -> None:
+    from brain.intake import ingest
+
+    _copy(db, BOX_A, "pa", EMP_A)
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+        "VALUES ('email', 'conv-1', 'kept', 1)"
+    )
+    db.commit()
+    outcome, _ = ingest.ingest_thread(db, "email", "conv-1", "t", T0)
+    db.commit()
+    assert outcome == "created"
+    scope, allowed = db.execute(
+        "SELECT s.visibility_scope, s.allowed_employee_ids::text[] FROM cmap.intake_thread t "
+        "JOIN cmap.source s ON s.id = t.source_id WHERE t.thread_key = 'conv-1'"
+    ).fetchone()
+    assert scope == "restricted" and allowed == [EMP_A]
+
+
+def test_email_thread_without_authorized_reader_is_quarantined(
+    db: Any, storage: Any
+) -> None:
+    from brain.intake import ingest
+
+    db.execute(
+        "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, body_text, "
+        "content_hash) VALUES ('email', '<legacy@x>', 'conv-2', %s, 'legacy body', 'h')",
+        (T0,),
+    )
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+        "VALUES ('email', 'conv-2', 'kept', 1)"
+    )
+    db.commit()
+    ingest.ingest_thread(db, "email", "conv-2", "t", T0)
+    db.commit()
+    scope = db.execute(
+        "SELECT s.visibility_scope FROM cmap.intake_thread t JOIN cmap.source s "
+        "ON s.id = t.source_id WHERE t.thread_key = 'conv-2'"
+    ).fetchone()[0]
+    assert scope == "quarantined"

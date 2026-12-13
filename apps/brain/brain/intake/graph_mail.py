@@ -77,6 +77,10 @@ class Stats:
     tokens: int = 0
     # #768 1.2: ids moved to Deleted Items / Junk Email; retracted by the caller.
     deleted: list[str] = field(default_factory=list)
+    # B1: per-copy removals as (mailbox, provider id, internet id).
+    removed: list[tuple[str, str, str]] = field(default_factory=list)
+    # B1: every kept copy as (mailbox, raw message).
+    copies: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
 
     def skip(self, reason: str) -> None:
         self.skipped[reason] = self.skipped.get(reason, 0) + 1
@@ -151,6 +155,13 @@ def mailbox_messages(
                 if str(m.get("parentFolderId") or "") in excluded_folders:
                     stats.skip("junk_or_deleted")
                     stats.deleted.append(str(m.get("internetMessageId") or m["id"]))
+                    stats.removed.append(
+                        (
+                            mailbox,
+                            str(m["id"]),
+                            str(m.get("internetMessageId") or m["id"]),
+                        )
+                    )
                     continue
                 filtered.append(m)
             kept = filtered
@@ -166,6 +177,7 @@ def collect(
     for mailbox, _ in people:
         stats.people += 1
         for m in mailbox_messages(client, mailbox, since, stats):
+            stats.copies.append((mailbox, m))
             it = _item(m)
             if it.external_id in seen:
                 stats.skip("in_both_mailboxes")
