@@ -158,6 +158,9 @@ class Settings(BaseSettings):
     # #768: read-only order history from the shared company database
     # (popcre/shared-db#7378). Falls back to the directory URL (same role).
     order_history_sync_enabled: bool = False
+    # #768 B4: customer receipt from Coldlion's customer-receivings endpoint
+    # (expected ~late Dec 2026); mapping only until that endpoint exists.
+    customer_receipt_enabled: bool = False
     # #768 Step 9.1: per-slice process reality; never global, default off.
     brain_process_mining_enabled: bool = False
     order_history_database_url: str | None = None
