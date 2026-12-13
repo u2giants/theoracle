@@ -321,6 +321,7 @@ def build_item_trace(
             "warehouse arrival and port dates never prove delivery."
         ),
         "lines": lines,
+        "stage_proof": stage_proof(data),
         "stages_reached": [s for s in STAGES if s in reached],
         "handoffs": handoffs,
         "steps": steps[:MAX_STEPS],
@@ -408,4 +409,89 @@ def trace_lines(trace: dict[str, Any]) -> list[str]:
             f"{h['to_stage']}: {h['activity']}{who} (source {h['citation']['source_id']})"
         )
     out.append("MISSING EVIDENCE: " + " ".join(trace["missing_evidence"]))
+    return out
+
+
+# #768 B4: the twelve journey stages (brain.item_journey.STAGES keys) proved
+# per item from authoritative records only. Stage names, text matches and
+# template order never prove a stage or a transition.
+CONCEPT_STATUS = re.compile(r"concept (submitted|approved|resubmitted)", re.I)
+PREPRO_APPROVED = re.compile(r"pre-?pro(duction)? approved", re.I)
+NO_SOURCE = {
+    "idea": "No structured idea or concept-brief record is held in Oracle.",
+    "customer_selection": "No customer pitch or line-review record is held in Oracle.",
+    "costing": "No costing or quote record is held in Oracle.",
+    "packaging": "No packaging-artwork record is held in Oracle.",
+    "qc": "No inspection or QC-release record is held in Oracle.",
+}
+
+
+def _stage_events(data: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    found: dict[str, list[dict[str, Any]]] = {}
+
+    def add(key: str, event: dict[str, Any]) -> None:
+        found.setdefault(key, []).append(event)
+
+    for event in data.get("events", []):
+        obj = event.get("object", "")
+        activity = event.get("activity", "")
+        status = (event.get("attributes") or {}).get("status") or activity
+        if obj.startswith("task:") and activity == "Task created":
+            add("design", event)
+        elif obj.startswith("licensor_submission:"):
+            if CONCEPT_STATUS.search(status):
+                add("licensor_concept", event)
+            if SAMPLE_STATUS.search(status):
+                add("sampling", event)
+            if PREPRO_APPROVED.search(status):
+                add("licensor_sample", event)
+        elif obj.startswith("order_line:"):
+            if activity == "Sales order line entered":
+                add("purchase_order", event)
+            elif activity == "PO sent to factory":
+                add("production", event)
+    return found
+
+
+def stage_proof(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Twelve stage results: evidence ids, precision, party and link to the next."""
+    from brain.item_journey import STAGES as JOURNEY  # noqa: PLC0415
+
+    found = _stage_events(data)
+    receipts = [r for r in data.get("line_links", []) if r["qualifier"] == RECEIPT]
+    out: list[dict[str, Any]] = []
+    for stage in JOURNEY:
+        events = found.get(stage.key, [])
+        row: dict[str, Any] = {"stage": stage.key, "name": stage.name}
+        if stage.key == "handover":
+            row["status"] = "evidenced" if receipts else "unknown"
+            row["evidence_ids"] = [f"{r['from_key']}" for r in receipts]
+            row["missing"] = None if receipts else (
+                "No customer-receipt source is connected; pick tickets, invoices and "
+                "warehouse or port dates never prove handover."
+            )
+        elif events:
+            row["status"] = "evidenced"
+            row["evidence_ids"] = sorted({str(e["event_id"]) for e in events})
+            row["time_precision"] = "day"
+            row["party_role"] = next((e.get("role") for e in events if e.get("role")), None)
+            row["missing"] = None
+        else:
+            row["status"] = "unknown"
+            row["evidence_ids"] = []
+            row["missing"] = NO_SOURCE.get(
+                stage.key, f"No authoritative record for '{stage.name}' on this item."
+            )
+        out.append(row)
+    for row, nxt in zip(out, out[1:], strict=False):
+        if row["status"] != "evidenced" or nxt["status"] != "evidenced":
+            row["link_to_next"] = "missing"
+        elif row["stage"] == "purchase_order" and nxt["stage"] == "production":
+            # Same order line, but the ERP allocates whole orders to factory POs.
+            row["link_to_next"] = "order_level_unproven_for_line"
+        else:
+            # Joined only by item number: a candidate, never a verified bridge.
+            row["link_to_next"] = "candidate_by_item_number"
+    if out:
+        out[-1]["link_to_next"] = None
     return out

@@ -651,6 +651,7 @@ def trace_item_journey(args: dict[str, Any]) -> dict[str, Any]:
         "delivery_status": trace["delivery_status"],
         "delivery_basis": trace["delivery_basis"],
         "lines": trace["lines"],
+        "stage_proof": trace["stage_proof"],
         "stages_reached": trace["stages_reached"],
         "handoffs": handoffs,
         "steps_total": trace["steps_total"],
