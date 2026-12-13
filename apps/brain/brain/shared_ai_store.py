@@ -83,6 +83,9 @@ def read_runtime_config(database_url: str) -> dict[str, Any]:
         except psycopg.Error:
             # Older shared database without the function: keep prefix routing.
             conn.rollback()
+        # popcre/shared-db#7645: sealed provider keys from POP Admin.
+        keys = conn.execute("SELECT core.get_oracle_ai_provider_keys()").fetchone()
+        config["provider_keys"] = keys[0] if keys and isinstance(keys[0], list) else []
         return config
 
 

@@ -16,13 +16,14 @@ from typing import Any
 
 import httpx
 
-from brain.config import Settings
+from brain.config import Settings, openrouter_api_key
 from brain.llm import (
     OPENROUTER_BASE_URL,
     classify_call_error,
     log_openrouter_call,
 )
 from brain.provider_registry import ProviderRegistryUnavailable, apply_to_payload
+from brain.seats import stage_model
 
 logger = logging.getLogger(__name__)
 
@@ -33,18 +34,15 @@ _RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 def decision_model(settings: Settings) -> str | None:
     """Return configured decision model ID, or None if unset/blank."""
-    raw = getattr(settings, "brain_decision_model", None)
+    raw = stage_model(settings, "decision")
     cleaned = raw.strip() if isinstance(raw, str) else ""
     return cleaned or None
 
 
 def decisions_available(settings: Settings) -> bool:
     """True when both ``BRAIN_DECISION_MODEL`` and ``OPENROUTER_API_KEY`` are set."""
-    return bool(
-        decision_model(settings)
-        and isinstance(settings.openrouter_api_key, str)
-        and settings.openrouter_api_key.strip()
-    )
+    key = openrouter_api_key(settings)
+    return bool(decision_model(settings) and isinstance(key, str) and key.strip())
 
 
 def is_decision_model(
@@ -77,7 +75,7 @@ def post_decision(
     chosen = (model or decision_model(settings) or "").strip()
     if not chosen:
         raise error_cls(f"{label}: BRAIN_DECISION_MODEL is not configured")
-    api_key = (settings.openrouter_api_key or "").strip()
+    api_key = (openrouter_api_key(settings) or "").strip()
     if not api_key:
         raise error_cls(f"{label}: OPENROUTER_API_KEY is not configured")
 

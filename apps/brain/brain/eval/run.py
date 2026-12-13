@@ -44,7 +44,13 @@ from brain.eval.gate import run_gate
 from brain.eval.metrics import run_mean
 from brain.llm import post_chat_with_rescue
 from brain.relation_quality import relation_mix
-from brain.seats import CODEX_PREFIX, grade_api_model, seat_report, stage_model
+from brain.seats import (
+    CODEX_PREFIX,
+    frontier_model,
+    grade_api_model,
+    seat_report,
+    stage_model,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -169,12 +175,12 @@ def model_manifest(settings: Settings) -> dict[str, Any]:
         "stages": {
             stage: seat["model"] for stage, seat in seat_report(settings).items()
         },
-        "chat": settings.brain_chat_model,
-        "eval": settings.brain_eval_model,
-        "frontier": settings.brain_frontier_model,
-        "vision": settings.brain_vision_model,
-        "embed": settings.brain_embed_model,
-        "decision_model": settings.brain_decision_model,
+        "chat": stage_model(settings, "answer"),
+        "eval": stage_model(settings, "grade"),
+        "frontier": frontier_model(settings),
+        "vision": stage_model(settings, "vision"),
+        "embed": stage_model(settings, "embed"),
+        "decision_model": stage_model(settings, "decision"),
     }
 
 

@@ -61,7 +61,9 @@ from brain.config import (
     Settings,
     anthropic_api_key,
     glm_api_key,
+    meta_api_key,
     openai_api_key,
+    openrouter_api_key,
     straitly_api_key,
     subq_api_key,
 )
@@ -265,7 +267,7 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
     if endpoint and (target := _endpoint_target(endpoint, settings)):
         return target
     if model and model.startswith(_META_PROVIDER_PREFIXES):
-        return META_BASE_URL, settings.brain_meta_api_key
+        return META_BASE_URL, meta_api_key(settings)
     if model and model.startswith(_OPENAI_PROVIDER_PREFIXES):
         return OPENAI_BASE_URL, openai_api_key(settings)
     if model == "gpt-6-luna":
@@ -278,19 +280,19 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
             direct = ANTHROPIC_BASE_URL, anthropic_api_key(settings)
         if direct[1]:
             return direct
-        if not settings.openrouter_api_key and (straitly := straitly_api_key(settings)):
+        if not openrouter_api_key(settings) and (straitly := straitly_api_key(settings)):
             return STRAITLY_BASE_URL, straitly
-        return OPENROUTER_BASE_URL, settings.openrouter_api_key
+        return OPENROUTER_BASE_URL, openrouter_api_key(settings)
     if model and model.startswith(_ANTHROPIC_DIRECT_PREFIX):
         return ANTHROPIC_BASE_URL, anthropic_api_key(settings)
     if model and model.startswith(_GLM_PREFIX):
         if glm_key := glm_api_key(settings):
             return GLM_BASE_URL, glm_key
-        return OPENROUTER_BASE_URL, settings.openrouter_api_key
+        return OPENROUTER_BASE_URL, openrouter_api_key(settings)
     if model and model.startswith(_SUBQ_PREFIX):
         return SUBQ_BASE_URL, subq_api_key(settings)
     if not model or model.startswith("openrouter/"):
-        return OPENROUTER_BASE_URL, settings.openrouter_api_key
+        return OPENROUTER_BASE_URL, openrouter_api_key(settings)
     return STRAITLY_BASE_URL, straitly_api_key(settings)
 
 
@@ -300,10 +302,10 @@ def _endpoint_target(endpoint: str, settings: Settings) -> tuple[str, str | None
         "straitly-direct": (STRAITLY_BASE_URL, straitly_api_key(settings)),
         "openai-direct": (OPENAI_BASE_URL, openai_api_key(settings)),
         "anthropic-direct": (ANTHROPIC_BASE_URL, anthropic_api_key(settings)),
-        "meta-direct": (META_BASE_URL, settings.brain_meta_api_key),
+        "meta-direct": (META_BASE_URL, meta_api_key(settings)),
         "subq-direct": (SUBQ_BASE_URL, subq_api_key(settings)),
         "zai-coding": (GLM_BASE_URL, glm_api_key(settings)),
-        "openrouter": (OPENROUTER_BASE_URL, settings.openrouter_api_key),
+        "openrouter": (OPENROUTER_BASE_URL, openrouter_api_key(settings)),
     }
     return targets.get(endpoint)
 
@@ -341,9 +343,9 @@ def provider_chain(
         model
         and model.startswith(_GLM_PREFIX)
         and first[0] == GLM_BASE_URL
-        and settings.openrouter_api_key
+        and openrouter_api_key(settings)
     ):
-        chain.append((OPENROUTER_BASE_URL, settings.openrouter_api_key))
+        chain.append((OPENROUTER_BASE_URL, openrouter_api_key(settings)))
     return chain
 
 

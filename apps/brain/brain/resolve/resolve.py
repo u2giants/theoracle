@@ -179,7 +179,7 @@ def _post_chat(
 ) -> dict[str, Any]:
     """POST one frontier chat-completions request in JSON mode."""
     if settings.brain_frontier_model is None:
-        raise ResolveError("BRAIN_FRONTIER_MODEL is not set")
+        raise ResolveError("no model is set for this stage on POP Admin AI Settings")
     return post_chat_with_rescue(
         {
             "model": settings.brain_frontier_model,

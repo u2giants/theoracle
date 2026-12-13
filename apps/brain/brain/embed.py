@@ -17,7 +17,7 @@ from typing import Any
 
 import httpx
 
-from brain.config import Settings, get_settings
+from brain.config import Settings, get_settings, openrouter_api_key
 from brain.db import get_pool
 from brain.llm import classify_call_error, log_openrouter_call
 from brain.provider_registry import ProviderRegistryUnavailable, apply_to_payload
@@ -90,7 +90,7 @@ def _post_embeddings_once(
     settings: Settings,
 ) -> tuple[list[list[float]], dict[str, int]]:
     """POST one embeddings batch and return vectors plus token usage."""
-    if settings.openrouter_api_key is None:
+    if openrouter_api_key(settings) is None:
         raise EmbedError("OPENROUTER_API_KEY is not set")
     model = stage_model(settings, "embed")
     if model is None:
@@ -201,7 +201,7 @@ def _embeddings_request(payload: dict[str, Any], settings: Settings) -> httpx.Re
     """POST one embeddings request to OpenRouter."""
     return httpx.post(
         f"{OPENROUTER_BASE_URL}/embeddings",
-        headers={"Authorization": f"Bearer {settings.openrouter_api_key}"},
+        headers={"Authorization": f"Bearer {openrouter_api_key(settings)}"},
         json=payload,
         timeout=120.0,
     )
