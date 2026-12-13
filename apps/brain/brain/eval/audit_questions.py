@@ -5,10 +5,10 @@ or derived tables. Keeps question-like messages written by people in the staff
 directory, drops any that hold a credential, and samples them per department,
 language and exception type in a fixed digest order.
 
-The text is sealed to the auditor's public key (job payload ``public_key``), so
-nothing that can read the database can read it. Rows live in ``audit_private``,
-which no API or screen reads; they are deleted by the auditor after retrieval,
-and by the next run once older than ``RETENTION_HOURS``. Logs counts only.
+Candidate records are sealed to the auditor's public key (job payload
+``public_key``). Rows live in ``audit_private``, which no API or screen reads.
+The auditor deletes them after retrieval, and each run replaces the previous
+draw in one transaction. Logs counts only.
 
 Job payload: ``{"public_key": "<PEM>", "since": "YYYY-MM-DD"}``.
 """
@@ -24,6 +24,7 @@ from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from threading import get_ident
 from typing import Any
+from uuid import uuid4
 
 import httpx
 from cryptography.fernet import Fernet
@@ -39,7 +40,6 @@ logger = logging.getLogger(__name__)
 DEFAULT_SINCE = "2026-09-10"
 BUDGET_SECONDS = 25 * 60
 MAIL_SHARE = 0.65
-RETENTION_HOURS = 72
 PER_BUCKET = 25
 MAX_TEXT = 2000
 # A1 rehearsal products are never scored cases.
@@ -87,8 +87,9 @@ SELECT lower(e.email),
  WHERE e.email IS NOT NULL AND e.disabled_at IS NULL
 """
 ROSTER_SQL = (
-    "SELECT lower(email) FROM cmap.intake_roster WHERE active AND email IS NOT NULL"
-    " ORDER BY 1"
+    "SELECT lower(r.email), r.origins FROM cmap.intake_roster r "
+    "JOIN public.employees e ON e.id = r.employee_id "
+    "WHERE r.active AND r.email IS NOT NULL AND e.disabled_at IS NULL ORDER BY 1"
 )
 SCHEMA_SQL = (
     "CREATE SCHEMA IF NOT EXISTS audit_private",
@@ -100,15 +101,10 @@ SCHEMA_SQL = (
     "ALTER TABLE audit_private.question_candidates ENABLE ROW LEVEL SECURITY",
     "REVOKE ALL ON audit_private.question_candidates FROM PUBLIC",
 )
-PURGE_SQL = (
-    "DELETE FROM audit_private.question_candidates "
-    "WHERE created_at < now() - make_interval(hours => %s) OR id = 'summary'"
-)
+PURGE_SQL = "DELETE FROM audit_private.question_candidates"
 INSERT_SQL = (
     "INSERT INTO audit_private.question_candidates (id, kind, meta, wrapped_key, cipher) "
-    "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (id) DO UPDATE SET "
-    "meta = EXCLUDED.meta, wrapped_key = EXCLUDED.wrapped_key, "
-    "cipher = EXCLUDED.cipher, created_at = now()"
+    "VALUES (%s, %s, %s, %s, %s)"
 )
 
 
@@ -196,7 +192,7 @@ class Sample:
 
 def collect(
     client: httpx.Client,
-    roster: list[str],
+    roster: list[tuple[str, list[str]]],
     departments: dict[str, str],
     since: datetime,
     clock: Callable[[], float] = time.monotonic,
@@ -205,6 +201,7 @@ def collect(
     stamp = since.strftime("%Y-%m-%dT%H:%M:%SZ")
     sample = Sample()
     stats: dict[str, Any] = {
+        "since": stamp,
         "mailboxes_full": 0,
         "mailboxes_partial": 0,
         "chats_read": 0,
@@ -213,6 +210,15 @@ def collect(
     }
     start = clock()
     mail_end, end = start + budget * MAIL_SHARE, start + budget
+
+    def remaining(deadline: float) -> float:
+        left = deadline - clock()
+        if left <= 0:
+            raise TimeoutError("Graph collection deadline reached")
+        return left
+
+    def chat_remaining() -> float:
+        return remaining(end)
 
     def fail(area: str, exc: Exception) -> None:
         code = (
@@ -224,16 +230,22 @@ def collect(
         stats["errors"][key] = stats["errors"].get(key, 0) + 1
 
     # Each mailbox gets an equal share of the time left, newest mail first.
-    order = sorted(roster, key=_sha)
+    order = sorted((email for email, origins in roster if "email" in origins), key=_sha)
     text_body = {"Prefer": 'outlook.body-content-type="text"'}
     client.headers.update(text_body)
     for position, person in enumerate(order):
         base = f"{GRAPH}/users/{person}"
-        limit = clock() + max(mail_end - clock(), 0) / (len(order) - position)
+        now = clock()
+        limit = min(mail_end, now + (mail_end - now) / (len(order) - position))
+
+        def mail_remaining() -> float:
+            return remaining(limit)
+
         try:
             excluded = {
                 get_retry(
-                    client, f"{base}/mailFolders/{f}", params={"$select": "id"}
+                    client, f"{base}/mailFolders/{f}", params={"$select": "id"},
+                    remaining=mail_remaining,
                 ).json()["id"]
                 for f in _EXCLUDED_FOLDERS
             }
@@ -244,11 +256,7 @@ def collect(
                 "$orderby": "receivedDateTime desc",
                 "$top": 100,
             }
-            partial = False
-            for m in graph_pages(client, f"{base}/messages", params):
-                if clock() > limit:
-                    partial = True
-                    break
+            for m in graph_pages(client, f"{base}/messages", params, remaining=mail_remaining):
                 if m.get("isDraft") or m.get("parentFolderId") in excluded:
                     continue
                 sender = (
@@ -264,38 +272,51 @@ def collect(
                         (m.get("uniqueBody") or {}).get("content") or "",
                         m["receivedDateTime"],
                     )
-            stats["mailboxes_partial" if partial else "mailboxes_full"] += 1
+            mail_remaining()
+            stats["mailboxes_full"] += 1
         except Exception as exc:  # noqa: BLE001 - counted, never fatal
+            stats["mailboxes_partial"] += 1
             fail("mail", exc)
+
+    chats: set[str] = set()
+    for person, origins in roster:
+        if clock() >= end:
+            break
+        if "teams_chat" not in origins:
+            continue
+        try:
+            for chat in graph_pages(
+                client, f"{GRAPH}/users/{person}/chats", {"$top": 50},
+                remaining=chat_remaining,
+            ):
+                chats.add(chat["id"])
+        except Exception as exc:  # noqa: BLE001
+            fail("chat_list", exc)
 
     by_user_id: dict[str, str] = {}
     for email in sorted(departments):
+        if not chats or clock() >= end:
+            break
         try:
             found = get_retry(
-                client, f"{GRAPH}/users/{email}", params={"$select": "id"}
+                client, f"{GRAPH}/users/{email}", params={"$select": "id"},
+                remaining=chat_remaining,
             )
             by_user_id[found.json()["id"]] = departments[email]
         except Exception as exc:  # noqa: BLE001
             fail("user", exc)
 
-    chats: set[str] = set()
-    for person in roster:
-        try:
-            for chat in graph_pages(
-                client, f"{GRAPH}/users/{person}/chats", {"$top": 50}
-            ):
-                chats.add(chat["id"])
-        except Exception as exc:  # noqa: BLE001
-            fail("chat_list", exc)
     queue = sorted(chats, key=_sha)
     for position, chat in enumerate(queue):
-        if clock() > end:
-            stats["chats_unread"] = len(queue) - position
+        if clock() >= end:
+            stats["chats_unread"] += len(queue) - position
             break
         try:
             params = {"$top": 50, "$orderby": "createdDateTime desc"}
-            for m in graph_pages(client, f"{GRAPH}/chats/{chat}/messages", params):
-                if m["createdDateTime"] < stamp or clock() > end:
+            for m in graph_pages(
+                client, f"{GRAPH}/chats/{chat}/messages", params, remaining=chat_remaining
+            ):
+                if m["createdDateTime"] < stamp:
                     break
                 user = ((m.get("from") or {}).get("user") or {}).get("id")
                 if (
@@ -311,8 +332,10 @@ def collect(
                         html_to_text((m.get("body") or {}).get("content") or ""),
                         m["createdDateTime"],
                     )
+            chat_remaining()
             stats["chats_read"] += 1
         except Exception as exc:  # noqa: BLE001
+            stats["chats_unread"] += 1
             fail("chat_messages", exc)
     stats["candidates"] = sample.counts
     return sample, stats
@@ -325,14 +348,15 @@ def store(conn: Any, public_pem: str, sample: Sample, stats: dict[str, Any]) -> 
     )
     for statement in SCHEMA_SQL:
         conn.execute(statement)
-    conn.execute(PURGE_SQL, (RETENTION_HOURS,))
+    # The schema's ALTER TABLE locks out other writers through the caller's commit.
+    conn.execute(PURGE_SQL)
     stored = 0
-    for rank, row in sample.rows():
+    for _, row in sample.rows():
         key = Fernet.generate_key()
-        cipher = Fernet(key).encrypt(row.pop("text").encode())
+        cipher = Fernet(key).encrypt(json.dumps(row).encode())
         conn.execute(
             INSERT_SQL,
-            (rank, "candidate", json.dumps(row), public.encrypt(key, oaep), cipher),
+            (uuid4().hex, "candidate", "{}", public.encrypt(key, oaep), cipher),
         )
         stored += 1
     summary = json.dumps({**stats, "stored": stored})
@@ -350,7 +374,7 @@ def handle_audit_question_candidates(job: dict[str, Any]) -> None:
         tzinfo=UTC
     )
     with get_pool().connection() as conn:
-        roster = [r[0] for r in conn.execute(ROSTER_SQL).fetchall()]
+        roster = [(email, origins or []) for email, origins in conn.execute(ROSTER_SQL)]
         departments = {
             email: group_of(roles or "")
             for email, roles in conn.execute(PEOPLE_SQL).fetchall()
@@ -364,10 +388,14 @@ def handle_audit_question_candidates(job: dict[str, Any]) -> None:
 
     httpx_logger.addFilter(hide_request)
     try:
+        start = time.monotonic()
         with httpx.Client(
             headers={"Authorization": f"Bearer {graph_token()}"}, timeout=60
         ) as client:
-            sample, stats = collect(client, roster, departments, since)
+            sample, stats = collect(
+                client, roster, departments, since,
+                budget=BUDGET_SECONDS - (time.monotonic() - start),
+            )
     finally:
         httpx_logger.removeFilter(hide_request)
     with get_pool().connection() as conn:

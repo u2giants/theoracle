@@ -56,7 +56,9 @@ def _respond(request):
 
 def _collect():
     with httpx.Client(transport=httpx.MockTransport(_respond)) as client:
-        return aq.collect(client, ["a@pop.com"], {"a@pop.com": "production"}, SINCE)
+        return aq.collect(
+            client, [("a@pop.com", ["email", "teams_chat"])], {"a@pop.com": "production"}, SINCE
+        )
 
 
 def test_keeps_only_staff_questions():
@@ -78,6 +80,92 @@ def test_departments_follow_directory_roles():
     assert aq.group_of("admin") == "other"
 
 
+@pytest.mark.parametrize(("origin", "source"), [("email", "mail"), ("teams_chat", "teams")])
+def test_reads_only_enabled_sources(origin, source):
+    paths = []
+
+    def respond(request):
+        paths.append(request.url.path)
+        return _respond(request)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        sample, _ = aq.collect(
+            client, [("a@pop.com", [origin])], {"a@pop.com": "production"}, SINCE
+        )
+    assert {row["source"] for _, row in sample.rows()} == {source}
+    if origin == "email":
+        assert not any("/chats" in path for path in paths)
+    else:
+        assert not any("/mailFolders" in path for path in paths)
+        assert "/v1.0/users/a@pop.com/messages" not in paths
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_interrupted_chat_is_unread(monkeypatch, retry):
+    now = 0
+
+    def respond(request):
+        nonlocal now
+        if request.url.path.endswith("/chats/chat/messages"):
+            assert request.extensions["timeout"]["read"] == 5
+            if retry:
+                return httpx.Response(429, headers={"Retry-After": "10"})
+            now = 6
+        return _respond(request)
+
+    def unexpected_sleep(delay):
+        pytest.fail(f"Unexpected retry sleep of {delay}")
+
+    monkeypatch.setattr(aq.time, "sleep", unexpected_sleep)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        sample, stats = aq.collect(
+            client, [("a@pop.com", ["teams_chat"])], {"a@pop.com": "production"},
+            SINCE, clock=lambda: now, budget=5,
+        )
+    assert not list(sample.rows())
+    assert stats["chats_read"] == 0
+    assert stats["chats_unread"] == 1
+    assert stats["errors"] == {"chat_messages:TimeoutError": 1}
+
+
+def test_store_replaces_draw_and_seals_identifiers():
+    class Register:
+        def __init__(self):
+            self.rows = {"old": ("candidate", '{"message_hash":"old"}', None, None)}
+
+        def execute(self, sql, args=None):
+            if sql == "DELETE FROM audit_private.question_candidates":
+                self.rows.clear()
+            elif args is not None:
+                row_id, *content = args
+                self.rows[row_id] = content
+
+    private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = private.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    sample, stats = _collect()
+    register = Register()
+    assert aq.store(register, pem.decode(), sample, stats) == 2
+    first_ids = set(register.rows) - {"summary"}
+    assert "old" not in first_ids
+    assert first_ids.isdisjoint(rank for rank, _ in sample.rows())
+    assert all(json.loads(register.rows[row_id][1]) == {} for row_id in first_ids)
+    oaep = padding.OAEP(
+        mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None
+    )
+    decrypted = []
+    for row_id in first_ids:
+        _, _, wrapped_key, cipher = register.rows[row_id]
+        decrypted.append(json.loads(Fernet(private.decrypt(wrapped_key, oaep)).decrypt(cipher)))
+    assert sorted(row["message_hash"] for row in decrypted) == sorted(
+        row["message_hash"] for _, row in sample.rows()
+    )
+    assert aq.store(register, pem.decode(), sample, stats) == 2
+    assert first_ids.isdisjoint(register.rows)
+    assert json.loads(register.rows["summary"][1])["stored"] == 2
+
+
 @pytest.mark.skipif(not os.environ.get("DATABASE_URL"), reason="needs Postgres")
 def test_stored_text_is_sealed_to_the_auditor():
     private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -96,7 +184,7 @@ def test_stored_text_is_sealed_to_the_auditor():
         mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None
     )
     texts = {
-        Fernet(private.decrypt(bytes(k), oaep)).decrypt(bytes(c)).decode()
+        json.loads(Fernet(private.decrypt(bytes(k), oaep)).decrypt(bytes(c)))["text"]
         for k, c in rows
     }
     assert ASK in texts
