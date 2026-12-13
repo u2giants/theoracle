@@ -236,9 +236,11 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
         if kind == KIND_IMAGE and not get_settings().brain_clickup_image_reading_enabled:
             with pool.connection() as conn:
                 conn.execute(
-                    "UPDATE cmap.source SET read_state = 'skipped', read_error = %s "
-                    "WHERE id = %s AND NOT EXISTS "
-                    "(SELECT 1 FROM cmap.chunk WHERE source_id = %s)",
+                    "UPDATE cmap.source "
+                    "SET read_state = CASE WHEN evidence.has_chunks THEN 'read' ELSE 'skipped' END, "
+                    "read_error = CASE WHEN evidence.has_chunks THEN NULL ELSE %s END "
+                    "FROM (SELECT EXISTS (SELECT 1 FROM cmap.chunk WHERE source_id = %s) "
+                    "AS has_chunks) AS evidence WHERE id = %s",
                     (CLICKUP_IMAGE_DISABLED_REASON, source_id, source_id),
                 )
                 conn.commit()

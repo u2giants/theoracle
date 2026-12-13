@@ -1041,7 +1041,16 @@ def ingest_attachment_candidate(
             (CLICKUP_IMAGE_DISABLED_REASON, source_id, source_id),
         )
     if enqueue_reads and vis != "quarantined" and not clickup_image_disabled:
-        if outcome in ("created", "versioned"):
+        needs_read = outcome in ("created", "versioned")
+        if not needs_read and upload_kind == KIND_IMAGE:
+            reopened = conn.execute(
+                "UPDATE cmap.source SET read_state = 'queued', read_error = NULL "
+                "WHERE id = %s AND read_state = 'skipped' AND read_error = %s "
+                "AND retracted_at IS NULL RETURNING id",
+                (source_id, CLICKUP_IMAGE_DISABLED_REASON),
+            ).fetchone()
+            needs_read = reopened is not None
+        if needs_read:
             insert_job(conn, "read_source", {"source_id": source_id}, lane=MAIN_LANE)
         else:
             reconsider_design_skip(conn, source_id)

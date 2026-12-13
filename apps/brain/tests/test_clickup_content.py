@@ -2063,7 +2063,7 @@ def test_attachment_unicode_filename_sanitized_in_storage_key(
     assert row_sid == res["source_id"]
 
 
-def test_clickup_image_intake_stores_skipped_source_without_read_job(
+def test_clickup_image_intake_reopens_skipped_source_when_enabled(
     db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from conftest import FIXTURES_DIR
@@ -2116,6 +2116,29 @@ def test_clickup_image_intake_stores_skipped_source_without_read_job(
         "AND payload->>'source_id' = %s",
         (result["source_id"],),
     ).fetchone()[0] == 0
+
+    monkeypatch.setattr(
+        clickup_files, "get_settings", lambda: Settings(brain_clickup_image_reading_enabled=True)
+    )
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        for _ in range(2):
+            repeat = clickup_files.ingest_attachment_candidate(
+                db,
+                client,
+                candidate,
+                resolver=lambda _host, _port: ["93.184.216.34"],
+            )
+            assert repeat["status"] == "unchanged"
+            assert repeat["source_id"] == result["source_id"]
+    assert db.execute(
+        "SELECT read_state, read_error FROM cmap.source WHERE id = %s",
+        (result["source_id"],),
+    ).fetchone() == ("queued", None)
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'read_source' "
+        "AND payload->>'source_id' = %s",
+        (result["source_id"],),
+    ).fetchone()[0] == 1
 
 
 def test_targeted_task_ids_fetches_missing_intake_task(

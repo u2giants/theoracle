@@ -1043,7 +1043,7 @@ def test_disabled_clickup_image_with_chunks_returns_without_wiping_them(
     handle_read_source({"payload": {"source_id": source_id}})
     assert db.execute(
         "SELECT read_state, read_error FROM cmap.source WHERE id = %s", (source_id,)
-    ).fetchone() == ("queued", None)
+    ).fetchone() == ("read", None)
     assert db.execute(
         "SELECT text FROM cmap.chunk WHERE source_id = %s", (source_id,)
     ).fetchone()[0] == "Previously read image evidence."
