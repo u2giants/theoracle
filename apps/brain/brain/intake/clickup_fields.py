@@ -139,7 +139,11 @@ def _resolve_dropdown(val: Any, cfg: dict[str, Any]) -> tuple[str, bool]:
             return str(val["name"]), False
         if val.get("label"):
             return str(val["label"]), False
-        raw_lookup = val.get("orderindex") if val.get("orderindex") is not None else val.get("id")
+        raw_lookup = (
+            val.get("orderindex")
+            if val.get("orderindex") is not None
+            else val.get("id")
+        )
     else:
         raw_lookup = val
 
@@ -162,7 +166,9 @@ def _resolve_labels(val: Any, cfg: dict[str, Any]) -> tuple[str, bool]:
         if opt.get("id") is not None
     }
     by_idx = {
-        str(opt["orderindex"]): str(opt.get("label") or opt.get("name") or opt["orderindex"])
+        str(opt["orderindex"]): str(
+            opt.get("label") or opt.get("name") or opt["orderindex"]
+        )
         for opt in options
         if opt.get("orderindex") is not None
     }
@@ -174,7 +180,11 @@ def _resolve_labels(val: Any, cfg: dict[str, Any]) -> tuple[str, bool]:
             if item.get("label") or item.get("name"):
                 parts.append(str(item.get("label") or item.get("name")))
                 continue
-            key = str(item.get("id") if item.get("id") is not None else item.get("orderindex", ""))
+            key = str(
+                item.get("id")
+                if item.get("id") is not None
+                else item.get("orderindex", "")
+            )
         else:
             key = str(item)
         if key in by_id:
@@ -312,7 +322,14 @@ def decode_custom_field(
             display = "true" if bool(val) else "false"
     elif ftype == "date":
         display, date_precision = _decode_date(val, cfg)
-    elif ftype in ("number", "currency", "progress", "manual_progress", "emoji", "rating"):
+    elif ftype in (
+        "number",
+        "currency",
+        "progress",
+        "manual_progress",
+        "emoji",
+        "rating",
+    ):
         if ftype == "emoji" and isinstance(val, dict):
             display = _one_line(val.get("value") or val.get("code_point") or val)
         else:
@@ -325,11 +342,18 @@ def decode_custom_field(
         display = _decode_attachments(val)
     elif ftype == "location" and isinstance(val, dict):
         display = _one_line(
-            val.get("formatted_address") or val.get("address") or val.get("location") or val
+            val.get("formatted_address")
+            or val.get("address")
+            or val.get("location")
+            or val
         )
     elif isinstance(val, dict):
         display = _one_line(
-            val.get("value") or val.get("name") or val.get("label") or val.get("text") or val
+            val.get("value")
+            or val.get("name")
+            or val.get("label")
+            or val.get("text")
+            or val
         )
     elif isinstance(val, list):
         display = ", ".join(_one_line(item) for item in val if not _is_unset(item))
@@ -373,4 +397,7 @@ def format_custom_field_lines(
     list_schema: dict[str, dict[str, Any]] | None = None,
 ) -> list[str]:
     """Return formatted ``Field [<id>] <name>: <value>`` header lines for a task."""
-    return [d.to_header_line() for d in decode_task_custom_fields(task, list_schema=list_schema)]
+    return [
+        d.to_header_line()
+        for d in decode_task_custom_fields(task, list_schema=list_schema)
+    ]

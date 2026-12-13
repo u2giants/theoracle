@@ -55,6 +55,10 @@ EXPECTED_TABLES = {
     "interview_conversation",  # added by #604 (sql/034_interview_conversation.sql)
     "interview_turn",  # added by #604 (sql/034_interview_conversation.sql)
     "intake_item",  # added by #607 (sql/036_message_intake.sql)
+    "mail_occurrence",  # B1 #768 (sql/067)
+    "mail_folder_cursor",  # B1 #768 (sql/067)
+    "mailbox_freshness",  # B1 #768 (sql/067)
+    "rights_version",  # B1 #768 (sql/067)
     "intake_thread",  # added by #607 (sql/036_message_intake.sql)
     "transcript_candidate",  # sql/042_meeting_transcript.sql
     "colab_lease",  # added by #664 (sql/039_colab_leases.sql)

@@ -182,6 +182,35 @@ def _source_routing_for_tier(tier: str | None) -> tuple[str, bool]:
     return "full", True
 
 
+def email_visibility(
+    conn: Any,
+    key: str,
+    scope: str,
+    allowed: list[str] | None,
+    qreason: str | None,
+) -> tuple[str, list[str] | None, str | None]:
+    """B1 Brain-use scope for one email thread (#768, owner ruling 2026-12-13).
+
+    No user reads raw mail on any route (brain.mail_privacy); scope here only
+    decides whether the Brain may use the thread. Recorded copies all lost or
+    denied: quarantine. Legacy threads without copy records keep their scope
+    until the one-time re-read establishes copies.
+    """
+    if scope == "quarantined":
+        return scope, allowed, qreason
+    total, usable = conn.execute(
+        "SELECT count(*), count(*) FILTER (WHERE o.removed_at IS NULL "
+        "AND COALESCE(f.state, 'fresh') <> 'denied' AND i.retracted_at IS NULL) "
+        "FROM cmap.mail_occurrence o JOIN cmap.intake_item i ON i.id = o.intake_item_id "
+        "LEFT JOIN cmap.mailbox_freshness f ON f.tenant_id = o.tenant_id "
+        "AND f.mailbox = o.mailbox WHERE i.origin = 'email' AND i.thread_key = %s",
+        (key,),
+    ).fetchone()
+    if total and not usable:
+        return "quarantined", [], "no_usable_mail_copy"
+    return scope, allowed, qreason
+
+
 def ingest_thread(
     conn: Any,
     origin: str,
@@ -215,6 +244,10 @@ def ingest_thread(
     data = rendered.encode("utf-8")
     sha = hashlib.sha256(data).hexdigest()
     ingest_tier, raw_map_eligible = _source_routing_for_tier(tier)
+    if origin == "email":
+        visibility_scope, allowed_employee_ids, quarantine_reason = email_visibility(
+            conn, key, visibility_scope, allowed_employee_ids, quarantine_reason
+        )
     scope, allowed, qreason = normalize_visibility(
         visibility_scope, allowed_employee_ids, quarantine_reason
     )
@@ -441,13 +474,19 @@ def handle_intake_ingest(job: dict[str, Any]) -> None:
         days=days,
     )
     logger.info("intake_ingest: %s", counts)
-    if payload.get("hourly_sweep") is True and "gate_usd" in counts and "estimated_usd" in counts:
+    if (
+        payload.get("hourly_sweep") is True
+        and "gate_usd" in counts
+        and "estimated_usd" in counts
+    ):
         with _cost_logs_lock:
-            _recent_cost_logs.append({
-                "timestamp": datetime.now(UTC).isoformat(),
-                "gate_usd": counts["gate_usd"],
-                "estimated_usd": counts["estimated_usd"],
-            })
+            _recent_cost_logs.append(
+                {
+                    "timestamp": datetime.now(UTC).isoformat(),
+                    "gate_usd": counts["gate_usd"],
+                    "estimated_usd": counts["estimated_usd"],
+                }
+            )
 
 
 def maybe_queue_intake(settings: Settings | None = None) -> bool:
