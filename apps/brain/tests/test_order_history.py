@@ -158,14 +158,17 @@ def test_retraction_removes_events_and_coverage(db: Any) -> None:
     assert not any(s["cases"] for s in coverage_ledger(db))
 
 
-def test_fetch_groups_rows_and_validates_dates():
+@pytest.mark.parametrize("extra_invoice_date", [False, None, date(2026, 1, 2)])
+def test_fetch_groups_rows_and_validates_dates(extra_invoice_date):
     src = MagicMock()
     rows = [
         ("a", "01", "10", 1, "sku", "A", None, None, 1, "P"),
         ("b", "01", "10", 2, "sku", "B", None, "unknown", 1, "P"),
     ]
-    results = [rows, [("a", "T")], [("a", "bad", date(2150, 1, 1)),
-                                    ("b", "valid", date(2026, 1, 1))],
+    invoices = [("a", "bad", date(2150, 1, 1)), ("b", "valid", date(2026, 1, 1))]
+    if extra_invoice_date is not False:
+        invoices.append(("b", "extra", extra_invoice_date))
+    results = [rows, [("a", "T")], invoices,
                [("b", 1, 2)],
                [("P", None, None, None, None, None, None)]]
     src.execute.side_effect = [MagicMock(fetchall=lambda r=r: r) for r in results]
@@ -174,7 +177,6 @@ def test_fetch_groups_rows_and_validates_dates():
     assert src.execute.call_args_list[-1].args == (oh.PRODUCTION_SQL, {"nums": ["P"]})
     order, = orders
     assert [ln.get("shipped") for ln in order.lines] == [None, 1]
-    order.invoices["a"].append(("invalid", None))
     with (
         patch.object(oh, "_store", return_value=("source", "chunk")) as store,
         patch.object(oh, "upsert_event") as event,
@@ -182,15 +184,23 @@ def test_fetch_groups_rows_and_validates_dates():
         patch.object(oh, "add_object_link", return_value=True) as link,
     ):
         counts = ingest_order(None, order, production)
-    # Line b: its shipped quantity (dated by its aligned invoice) and the invoice.
-    assert counts["events"] == 2
-    shipped, invoiced = (c.kwargs for c in event.call_args_list)
-    assert shipped["activity"] == "Shipped to customer"
-    assert shipped["attributes"]["ship_qty"] == 1.0
-    assert shipped["occurred_at"].date() == date(2026, 1, 1)
-    assert invoiced["activity"] == "Invoiced"
     text = store.call_args.args[2]
-    assert "invalid" not in text and "bad" not in text
+    events = [c.kwargs for c in event.call_args_list]
+    assert all(e["quote"] in text for e in events)
+    if extra_invoice_date is False:
+        assert counts["events"] == 2
+        shipped, invoiced = events
+        assert shipped["activity"] == "Shipped to customer"
+        assert shipped["attributes"]["ship_qty"] == 1.0
+        assert shipped["attributes"]["ordered_qty"] == 2.0
+        assert shipped["occurred_at"].date() == date(2026, 1, 1)
+        assert invoiced["activity"] == "Invoiced"
+    else:
+        assert counts["events"] == (1 if extra_invoice_date is None else 2)
+        assert all(e["activity"] == "Invoiced" for e in events)
+    assert "2150" not in text
+    order.lines[1]["ordered"] = 1
+    assert oh.order_document(order, production) != text
     assert text.count("entered -") == 2
     placed = [c.kwargs for c in link.call_args_list if c.kwargs["qualifier"] == "placed"]
     assert [(c["from_key"], c["quote"] in text) for c in placed] == [("A", True), ("B", True)]

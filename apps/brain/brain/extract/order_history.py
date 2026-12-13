@@ -73,10 +73,11 @@ PICKS_SQL = (
     "SELECT line_id::text, pick_ticket_no FROM coldlion.order_history_pick_ticket_ref "
     "WHERE line_id = ANY(%(ids)s::uuid[]) AND btrim(pick_ticket_no) <> ''"
 )
+# Keep undated references so they still count when checking for split shipments.
 INVOICES_SQL = (
-    "SELECT line_id::text, invoice_no, invoice_date FROM coldlion.order_history_invoice_ref "
-    "WHERE line_id = ANY(%(ids)s::uuid[]) AND btrim(invoice_no) <> '' "
-    "AND invoice_date IS NOT NULL AND date_alignment_proven"
+    "SELECT line_id::text, invoice_no, CASE WHEN date_alignment_proven THEN invoice_date END "
+    "FROM coldlion.order_history_invoice_ref "
+    "WHERE line_id = ANY(%(ids)s::uuid[]) AND btrim(invoice_no) <> ''"
 )
 # Shipped quantity per line (#768 B4 dispatch). The component table carries no
 # ship date; dispatch is dated by the line's date-aligned invoice only.
@@ -161,10 +162,8 @@ def fetch_orders(
         order, line = by_id[rid]
         order.picks[rid].append(str(ticket).strip())
     for rid, inv, when in src.execute(INVOICES_SQL, {"ids": ids}).fetchall():
-        if _at(when) is None:  # implausible ERP date: leave it out, never guess
-            continue
         order, line = by_id[rid]
-        order.invoices[rid].append((str(inv).strip(), when))
+        order.invoices[rid].append((str(inv).strip(), when if _at(when) else None))
     try:
         for rid, shipped, ordered in src.execute(SHIPPED_SQL, {"ids": ids}).fetchall():
             by_id[rid][1]["shipped"] = shipped
@@ -194,6 +193,7 @@ def _line_text(order: Order, line: dict[str, Any]) -> str:
         f"qty {line['qty']}, entered {entered}, "
         f"production order {line['prod_ref'] or '-'}"
         + (f", shipped {line['shipped']}" if line.get("shipped") is not None else "")
+        + (f", component ordered qty {line['ordered']}" if line.get("ordered") is not None else "")
     )
 
 
@@ -208,6 +208,10 @@ def order_document(order: Order, production: dict[str, dict[str, Any]]) -> str:
             )
         for inv, when in sorted(order.invoices.get(line["id"], []), key=str):
             if _at(when) is None:
+                out.append(
+                    f"Invoice {inv} with no verified date for sales order {order.key} "
+                    f"line {line['line_no']}"
+                )
                 continue
             out.append(
                 f"Invoice {inv} dated {when:%Y-%m-%d} for sales order {order.key} "
@@ -420,17 +424,21 @@ def ingest_order(
                 None,
             )
         shipped = line.get("shipped")
-        dated = [d for _, w in order.invoices.get(line["id"], []) if (d := _at(w))]
-        if shipped and dated:
+        ordered = line.get("ordered")
+        if ordered is None:
+            ordered = line["qty"]
+        invoices = order.invoices.get(line["id"], [])
+        # The line-wide quantity cannot be allocated across multiple invoices.
+        dispatch_at = _at(invoices[0][1]) if len(invoices) == 1 else None
+        if shipped and dispatch_at is not None:
             event(
                 f"{line_key}:shipped",
                 "Shipped to customer",
-                max(dated),
-                f"Sales order {order.key} line {ln}: shipped {shipped} of "
-                f"{line.get('ordered') or line['qty']}, dated by its invoice",
+                dispatch_at,
+                quote,
                 [("order", order.key, "subject"), ("order_line", line_key, "subject")],
                 {"ship_qty": float(shipped),
-                 "ordered_qty": float(line.get("ordered") or line["qty"] or 0),
+                 "ordered_qty": float(ordered or 0),
                  "date_basis": "aligned_invoice_date"},
             )
         for inv, when in sorted(order.invoices.get(line["id"], []), key=str):

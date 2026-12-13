@@ -377,10 +377,8 @@ def test_packaging_stage_is_the_licensor_packaging_approval_only() -> None:
     assert rows["licensor_concept"]["status"] == "unknown"
 
 
-def test_dispatch_shows_partial_shipment_per_line() -> None:
+def test_dispatch_shows_partial_shipment_per_line(monkeypatch: pytest.MonkeyPatch) -> None:
     """#768 B4: shipped quantity per line; a partial ship is not a full dispatch."""
-    from brain.item_trace import line_results
-
     data = _split_order({"SO1:1": {"fulfills", "bills"}, "SO1:2": {"fulfills", "bills"}})
     data["events"] = [
         {"event_id": 31, "object": "order_line:SO1:1", "activity": "Shipped to customer",
@@ -389,7 +387,18 @@ def test_dispatch_shows_partial_shipment_per_line() -> None:
         {"event_id": 32, "object": "order_line:SO1:2", "activity": "Shipped to customer",
          "attributes": {"ship_qty": 50.0, "ordered_qty": 50.0}},
     ]
-    rows = {r["order_line"]: r for r in line_results(data)}
+    for event in data["events"]:
+        event.update(at=datetime(2026, 1, 1, tzinfo=UTC), who=None, role=None,
+                     source_id="source", quote="shipped", origin="order_history")
+    monkeypatch.setattr(item_trace, "collect", lambda *_: data)
+    trace = build_item_trace(NUMBER, conn=object())
+    assert [(s["stage"], s["activity"]) for s in trace["steps"]] == [
+        ("Shipping", "Shipped to customer"),
+        ("Shipping", "Shipped to customer"),
+    ]
+    assert "Shipping" in trace["stages_reached"]
+    assert "No ship or port-departure date." not in trace["missing_evidence"]
+    rows = {r["order_line"]: r for r in trace["lines"]}
     assert rows["SO1:1"]["dispatch"]["status"] == "partial"
     assert rows["SO1:2"]["dispatch"]["status"] == "full"
     # Dispatch never makes a line complete or proves delivery.
