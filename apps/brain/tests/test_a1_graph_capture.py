@@ -1,3 +1,8 @@
+import logging
+
+import httpx
+import pytest
+
 from brain.eval import a1_graph_capture as cap
 
 
@@ -70,3 +75,50 @@ def test_lookup_failure_is_counted_not_fatal():
 
     r = cap.capture(_Conn(replay, ["a@pop.com"], {}), lookup)
     assert r["lookup_failures"] == {"TimeoutError": 1} and r["source_unique"] == 0
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_only_complete_searches_can_confirm_source_absence(partial):
+    replay = [("1", _raw("c1", "a@pop.com", "b@pop.com"))]
+    oracle = {"c1": [("unverified", False)]}
+
+    def lookup(box, cid):
+        if not partial:
+            return []
+        if box == "b@pop.com":
+            raise TimeoutError
+        return [{"internetMessageId": "found"}]
+
+    r = cap.capture(_Conn(replay, ["a@pop.com", "b@pop.com"], oracle), lookup)
+    assert r["in_oracle_not_at_source"] == (0 if partial else 1)
+    assert r["conversations_found_at_source"] == (1 if partial else 0)
+    assert r["lookup_failures"] == ({"TimeoutError": 1} if partial else {})
+
+
+def test_graph_lookup_filters_folders_and_keeps_urls_out_of_logs(caplog):
+    def respond(request):
+        endpoint = request.url.path.rsplit("/", 1)[-1]
+        if endpoint == "messages":
+            assert "parentFolderId" in request.url.params["$select"]
+            return httpx.Response(
+                200,
+                json={
+                    "value": [
+                        {"id": folder, "parentFolderId": folder}
+                        for folder in ("inbox", "junkemail", "deleteditems")
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"id": endpoint})
+
+    with (
+        caplog.at_level(logging.INFO, logger="httpx"),
+        httpx.Client(transport=httpx.MockTransport(respond)) as client,
+    ):
+        messages = cap._graph_lookup(client)("a@pop.com", "private-conversation")
+        client.get("https://example.com/inbox")
+
+    assert [message["id"] for message in messages] == ["inbox"]
+    assert "a@pop.com" not in caplog.text
+    assert "private-conversation" not in caplog.text
+    assert "https://example.com/inbox" in caplog.text

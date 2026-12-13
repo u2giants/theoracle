@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Callable, Iterable
+from threading import get_ident
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,7 @@ ORACLE_SQL = (
 )
 ROSTER_SQL = (
     "SELECT lower(email) FROM cmap.intake_roster WHERE active AND email IS NOT NULL"
+    " AND 'email' = ANY(origins)"
 )
 
 Lookup = Callable[[str, str], list[dict[str, Any]]]
@@ -101,11 +103,14 @@ def capture(
     failures: dict[str, int] = {}
     source_copies = 0
     source_ids: set[str] = set()
-    by_conv: dict[str, set[str]] = {}
+    found: set[str] = set()
+    incomplete: set[str] = set()
+    searched = {cid for _, cid in pairs}
     for box, cid in sorted(pairs):
         try:
             msgs = lookup(box, cid)
         except Exception as exc:  # noqa: BLE001 - counted, never fatal
+            incomplete.add(cid)
             key = type(exc).__name__
             failures[key] = failures.get(key, 0) + 1
             continue
@@ -115,22 +120,19 @@ def capture(
             mid = m.get("internetMessageId") or m.get("id")
             source_copies += 1
             source_ids.add(mid)
-            by_conv.setdefault(cid, set()).add(mid)
+            found.add(cid)
 
     oracle_active: set[str] = set()
     oracle_retracted: set[str] = set()
+    oracle_checked: set[str] = set()
+    complete = searched - incomplete
     for cid in conversations:
         for mid, retracted in conn.execute(ORACLE_SQL, (cid,)).fetchall():
             if mid:
                 (oracle_retracted if retracted else oracle_active).add(mid)
+                if not retracted and cid in complete:
+                    oracle_checked.add(mid)
 
-    looked_up = set(by_conv)
-    oracle_in_scope = {
-        mid
-        for cid in looked_up
-        for mid, retracted in conn.execute(ORACLE_SQL, (cid,)).fetchall()
-        if mid and not retracted
-    }
     return {
         "replay_count": len(ids),
         "replay_md5": replay_md5,
@@ -141,30 +143,51 @@ def capture(
         "items_without_roster_mailbox": no_mailbox,
         "mailbox_lookups": len(pairs),
         "lookup_failures": failures,
-        "conversations_found_at_source": len(looked_up),
+        "conversations_found_at_source": len(found),
         "source_copies": source_copies,
         "source_unique": len(source_ids),
         "oracle_active_unique": len(oracle_active),
         "oracle_retracted_unique": len(oracle_retracted - oracle_active),
-        "matched": len(source_ids & oracle_in_scope),
+        "matched": len(source_ids & oracle_active),
         "missing_in_oracle": len(source_ids - oracle_active - oracle_retracted),
-        "in_oracle_not_at_source": len(oracle_in_scope - source_ids),
+        "in_oracle_not_at_source": len(oracle_checked - source_ids),
         "source_sha256": _digest(source_ids),
         "oracle_active_sha256": _digest(oracle_active),
     }
 
 
 def _graph_lookup(client: Any) -> Lookup:
-    from brain.graph_ms import GRAPH, graph_pages
+    from brain.graph_ms import GRAPH, get_retry, graph_pages
+    from brain.intake.graph_mail import _EXCLUDED_FOLDERS
 
     def lookup(mailbox: str, conversation_id: str) -> list[dict[str, Any]]:
         cid = conversation_id.replace("'", "''")
         params = {
             "$filter": f"conversationId eq '{cid}'",
-            "$select": "id,internetMessageId,isDraft",
+            "$select": "id,internetMessageId,isDraft,parentFolderId",
             "$top": 50,
         }
-        return list(graph_pages(client, f"{GRAPH}/users/{mailbox}/messages", params))
+        base = f"{GRAPH}/users/{mailbox}"
+        # HTTPX logs request URLs. Suppress only this lookup's thread.
+        httpx_logger = logging.getLogger("httpx")
+        thread_id = get_ident()
+
+        def hide_request(record: logging.LogRecord) -> bool:
+            return record.thread != thread_id
+
+        httpx_logger.addFilter(hide_request)
+        try:
+            messages = list(graph_pages(client, f"{base}/messages", params))
+            if not any(message.get("parentFolderId") for message in messages):
+                return messages
+            excluded = {
+                get_retry(client, f"{base}/mailFolders/{folder}", params={"$select": "id"})
+                .json()["id"]
+                for folder in _EXCLUDED_FOLDERS
+            }
+            return [m for m in messages if m.get("parentFolderId") not in excluded]
+        finally:
+            httpx_logger.removeFilter(hide_request)
 
     return lookup
 
