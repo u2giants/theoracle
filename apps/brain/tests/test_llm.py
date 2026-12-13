@@ -1443,3 +1443,48 @@ def test_openai_insufficient_quota_fails_fast_without_retry(
             )
     assert len(calls) == 2  # direct once, then Straitly once (credit fallback)
     assert delays == []
+
+
+def test_openai_credit_balance_exhausted_falls_back_to_straitly_without_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    urls: list[str] = []
+    delays: list[float] = []
+
+    def fake_post(url: str, **kwargs: Any) -> llm.httpx.Response:
+        del kwargs
+        urls.append(url)
+        if url.startswith(llm.OPENAI_BASE_URL):
+            return llm.httpx.Response(
+                429,
+                json={
+                    "error": {
+                        "code": "credit_balance_exhausted",
+                        "message": "You have no credits remaining.",
+                    }
+                },
+            )
+        return llm.httpx.Response(200, json=_body("ok"))
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    monkeypatch.setattr(llm.time, "sleep", delays.append)
+    out = llm.post_chat_with_rescue(
+        {"model": "openai/gpt-6-luna", "messages": []},
+        settings=_direct_settings(),
+        timeout=5,
+        error_cls=_Boom,
+        label="t",
+    )
+    assert llm.message_content(out) == "ok"
+    assert urls == [
+        f"{llm.OPENAI_BASE_URL}/chat/completions",
+        f"{llm.STRAITLY_BASE_URL}/chat/completions",
+    ]
+    assert delays == []
+
+
+def test_has_credit_fallback() -> None:
+    assert llm.has_credit_fallback("openai/gpt-6-luna", _direct_settings())
+    assert not llm.has_credit_fallback(
+        "openai/gpt-6-luna", Settings(openai_api_key="ok")
+    )

@@ -952,3 +952,179 @@ def test_flex_relations_bundle_claims_few_siblings(
         assert len(claimed) == expected
     finally:
         get_settings.cache_clear()
+
+
+def test_message_batch_credit_exhausted_falls_back_to_straitly(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When OpenAI flex hits credit_balance_exhausted and Straitly is configured,
+    message relations fall back via post_chat_with_rescue instead of failing (#1365)."""
+    from brain.extract import relations as rel_mod
+    from brain.llm_batch import BatchItem, BatchResult
+
+    fake_embeddings(monkeypatch)
+    monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier")
+    monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai-direct/gpt-6-luna")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-oa")
+    monkeypatch.setenv("STRAITLY_API_KEY", "sk-test-straitly")
+    monkeypatch.setattr(
+        "brain.seats.shared_model_routes", lambda _: {"gpt-6-luna": "openai-direct"}
+    )
+    monkeypatch.setattr(
+        "brain.seats.shared_model_fallbacks", lambda _: {"gpt-6-luna": "straitly-direct"}
+    )
+    monkeypatch.setenv("BRAIN_RELATIONS_FLEX", "true")
+    get_settings.cache_clear()
+
+    try:
+        sid = db.execute(
+            "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, read_state) "
+            "VALUES ('transcript', 'Fallback Msg', 'cmap/fallback/0', 'sha-fallback-0', 30, 'email', 'extracting') "
+            "RETURNING id::text"
+        ).fetchone()[0]
+        db.execute(
+            "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+            "VALUES (%s, 0, %s, %s, 10)",
+            (sid, Json({"turn": 1}), "Alex: Approve spec 0."),
+        )
+        jid = db.execute(
+            "INSERT INTO cmap.job (kind, payload, state) "
+            "VALUES ('relations', %s, 'running') RETURNING id",
+            (Json({"source_id": sid}),),
+        ).fetchone()[0]
+        db.commit()
+
+        flex_calls = 0
+
+        def fake_flex(
+            model: str, items: list[BatchItem], **_kw: Any
+        ) -> dict[str, BatchResult]:
+            nonlocal flex_calls
+            del model
+            flex_calls += 1
+            return {
+                item.custom_id: BatchResult(
+                    custom_id=item.custom_id,
+                    status="error",
+                    payload=None,
+                    error='flex HTTP 429: {"error": {"code": "credit_balance_exhausted", "message": "You have no credits remaining."}}',
+                )
+                for item in items
+            }
+
+        p_ok = {
+            "relations": [
+                {
+                    "from": "x1",
+                    "to": "x2",
+                    "type": "APPLIES_TO",
+                    "description": "Approve spec 0.",
+                    "stance": "report",
+                    "confidence": 0.9,
+                    "quote": "Approve spec 0.",
+                }
+            ],
+            "new_mentions": [
+                {
+                    "key": "x1",
+                    "type": "Decision",
+                    "name": "dec 0",
+                    "quote": "Approve spec 0.",
+                },
+                {
+                    "key": "x2",
+                    "type": "Artifact",
+                    "name": "spec 0",
+                    "quote": "Approve spec 0.",
+                },
+            ],
+        }
+        sync_calls = 0
+
+        def fake_sync(
+            messages: list[dict[str, Any]], settings: Any, max_tokens: int = 8000
+        ) -> dict[str, Any]:
+            nonlocal sync_calls
+            del messages, settings, max_tokens
+            sync_calls += 1
+            return p_ok
+
+        monkeypatch.setattr(rel_mod, "run_flex", fake_flex)
+        monkeypatch.setattr(rel_mod, "_post_chat", fake_sync)
+
+        rel_mod.handle_relations({"id": jid, "payload": {"source_id": sid}})
+
+        assert flex_calls == 1  # Pass 2/3 skip OpenAI flex once direct credit fails
+        assert sync_calls == 3  # Pass 1, Pass 2, Pass 3
+        state = db.execute(
+            "SELECT read_state FROM cmap.source WHERE id = %s", (sid,)
+        ).fetchone()[0]
+        assert state == "read"
+    finally:
+        get_settings.cache_clear()
+
+
+def test_message_batch_credit_exhausted_still_aborts_if_straitly_also_billing_fails(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When both OpenAI flex and Straitly fallback hit billing errors, job retries (#992)."""
+    from brain.extract import relations as rel_mod
+    from brain.llm_batch import BatchResult
+
+    fake_embeddings(monkeypatch)
+    monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier")
+    monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai-direct/gpt-6-luna")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-oa")
+    monkeypatch.setenv("STRAITLY_API_KEY", "sk-test-straitly")
+    monkeypatch.setattr(
+        "brain.seats.shared_model_routes", lambda _: {"gpt-6-luna": "openai-direct"}
+    )
+    monkeypatch.setattr(
+        "brain.seats.shared_model_fallbacks", lambda _: {"gpt-6-luna": "straitly-direct"}
+    )
+    monkeypatch.setenv("BRAIN_RELATIONS_FLEX", "true")
+    get_settings.cache_clear()
+
+    try:
+        sid = db.execute(
+            "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, read_state) "
+            "VALUES ('transcript', 'Both Billing Fail', 'cmap/fallback/1', 'sha-fallback-1', 30, 'email', 'extracting') "
+            "RETURNING id::text"
+        ).fetchone()[0]
+        db.execute(
+            "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+            "VALUES (%s, 0, %s, %s, 10)",
+            (sid, Json({"turn": 1}), "Alex: Approve spec 1."),
+        )
+        jid = db.execute(
+            "INSERT INTO cmap.job (kind, payload, state) "
+            "VALUES ('relations', %s, 'running') RETURNING id",
+            (Json({"source_id": sid}),),
+        ).fetchone()[0]
+        db.commit()
+
+        monkeypatch.setattr(
+            rel_mod,
+            "run_flex",
+            lambda model, items, **_kw: {
+                item.custom_id: BatchResult(
+                    custom_id=item.custom_id,
+                    status="error",
+                    payload=None,
+                    error='flex HTTP 429: {"error": {"code": "credit_balance_exhausted"}}',
+                )
+                for item in items
+            },
+        )
+        monkeypatch.setattr(
+            rel_mod,
+            "_post_chat",
+            lambda *_a, **_k: (_ for _ in ()).throw(
+                RelationsError("provider straitly returned HTTP 402: insufficient credits")
+            ),
+        )
+
+        with pytest.raises(RelationsError, match="credit or key-limit"):
+            rel_mod.handle_relations({"id": jid, "payload": {"source_id": sid}})
+    finally:
+        get_settings.cache_clear()

@@ -48,7 +48,11 @@ from brain.extract.flat import ENTITY_TYPES
 from brain.extract.normalize import normalize_name
 from brain.extract.structured import deterministic_relation_ids_sql
 from brain.interview.conversation import awaits_reply, source_chain_ended
-from brain.llm import post_chat_with_rescue
+from brain.llm import (
+    has_credit_fallback,
+    is_credit_exhausted,
+    post_chat_with_rescue,
+)
 from brain.llm_batch import (
     DEFAULT_POLL_DEADLINE_SECONDS,
     BatchError,
@@ -190,10 +194,23 @@ def _raise_if_billing_error(exc: BaseException) -> None:
         ) from exc
 
 
-def _raise_if_batch_billing_error(res: BatchResult) -> None:
-    """Abort before fallback if a batch/flex item failed for credit/key limits (#992)."""
-    if res.error:
-        _raise_if_billing_error(RelationsError(res.error))
+def _raise_if_batch_billing_error(
+    res: BatchResult,
+    *,
+    model: str | None = None,
+    settings: Settings | None = None,
+) -> None:
+    """Abort before fallback on billing errors unless a credit fallback provider exists (#992, #1365)."""
+    if not res.error:
+        return
+    if (
+        model is not None
+        and settings is not None
+        and is_credit_exhausted(res.error)
+        and has_credit_fallback(model, settings)
+    ):
+        return
+    _raise_if_billing_error(RelationsError(res.error))
 
 
 @dataclass
@@ -1461,6 +1478,7 @@ def _run_message_batch(
     failed = 0
     written = 0
     relation_count = 0
+    direct_credit_exhausted = False
     try:
         p1_items = [
             BatchItem(
@@ -1494,7 +1512,13 @@ def _run_message_batch(
             if res.status == "ok" and res.payload is not None:
                 p1_payloads[cid] = res.payload
                 continue
-            _raise_if_batch_billing_error(res)
+            _raise_if_batch_billing_error(res, model=model, settings=settings)
+            if (
+                res.error
+                and is_credit_exhausted(res.error)
+                and has_credit_fallback(model, settings)
+            ):
+                direct_credit_exhausted = True
             try:
                 p1_payloads[cid] = _call_with_retries(
                     build_message_prompt(
@@ -1536,19 +1560,33 @@ def _run_message_batch(
                 for cid in p2_ids
             ]
             try:
-                p2_out = _message_model_call(
-                    model,
-                    p2_items,
-                    settings=settings,
+                p2_out = (
+                    None
+                    if direct_credit_exhausted
+                    else _message_model_call(
+                        model,
+                        p2_items,
+                        settings=settings,
+                    )
                 )
-                counters.bump("batch_rounds")
+                if p2_out is not None:
+                    counters.bump("batch_rounds")
                 for cid in p2_ids:
-                    res = p2_out[cid]
-                    _bump_batch_usage(res.usage, counters)
-                    if res.status == "ok" and res.payload is not None:
-                        p2_payloads[cid] = res.payload
-                        continue
-                    _raise_if_batch_billing_error(res)
+                    if p2_out is not None:
+                        res = p2_out[cid]
+                        _bump_batch_usage(res.usage, counters)
+                        if res.status == "ok" and res.payload is not None:
+                            p2_payloads[cid] = res.payload
+                            continue
+                        _raise_if_batch_billing_error(
+                            res, model=model, settings=settings
+                        )
+                        if (
+                            res.error
+                            and is_credit_exhausted(res.error)
+                            and has_credit_fallback(model, settings)
+                        ):
+                            direct_credit_exhausted = True
                     try:
                         p2_payloads[cid] = _call_with_retries(
                             build_message_audit_prompt(
@@ -1628,21 +1666,35 @@ def _run_message_batch(
         p3_out_map: dict[str, dict[str, Any]] = {}
         if p3_items:
             try:
-                p3_out = _message_model_call(
-                    model,
-                    p3_items,
-                    settings=settings,
+                p3_out = (
+                    None
+                    if direct_credit_exhausted
+                    else _message_model_call(
+                        model,
+                        p3_items,
+                        settings=settings,
+                    )
                 )
-                counters.bump("batch_rounds")
+                if p3_out is not None:
+                    counters.bump("batch_rounds")
                 for item in p3_items:
                     scid = item.custom_id
                     parent_cid = scid.split("__s", 1)[0]
-                    res = p3_out[scid]
-                    _bump_batch_usage(res.usage, counters)
-                    if res.status == "ok" and res.payload is not None:
-                        p3_out_map[scid] = res.payload
-                        continue
-                    _raise_if_batch_billing_error(res)
+                    if p3_out is not None:
+                        res = p3_out[scid]
+                        _bump_batch_usage(res.usage, counters)
+                        if res.status == "ok" and res.payload is not None:
+                            p3_out_map[scid] = res.payload
+                            continue
+                        _raise_if_batch_billing_error(
+                            res, model=model, settings=settings
+                        )
+                        if (
+                            res.error
+                            and is_credit_exhausted(res.error)
+                            and has_credit_fallback(model, settings)
+                        ):
+                            direct_credit_exhausted = True
                     try:
                         p3_out_map[scid] = _call_with_retries(
                             item.prompt, parent_cid, counters

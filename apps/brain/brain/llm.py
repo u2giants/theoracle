@@ -355,6 +355,12 @@ def has_provider_key(model: str | None, settings: Settings) -> bool:
     return bool(model and resolve_provider(model, settings)[1])
 
 
+def has_credit_fallback(model: str | None, settings: Settings) -> bool:
+    """True when ``model`` has a keyed fallback provider after a direct endpoint."""
+    chain = provider_chain(model, settings)
+    return len(chain) > 1 and bool(chain[1][1])
+
+
 def strip_provider_prefix(model: str, base_url: str | None = None) -> str:
     """Translate a configured model name into the selected provider's model ID."""
     if base_url in (META_BASE_URL, OPENAI_BASE_URL, ANTHROPIC_BASE_URL, GLM_BASE_URL, SUBQ_BASE_URL):
@@ -795,6 +801,7 @@ _CREDIT_EXHAUSTED_MARKERS = (
     "no credits remaining",
     "credit balance is too low",
     "exceeded your current quota",
+    "credit_balance_exhausted",
     "billing_hard_limit_reached",
     "billing hard limit has been reached",
 )
@@ -804,6 +811,11 @@ def _is_credit_exhausted(message: str) -> bool:
     """True when a direct OpenAI/Anthropic error says the account is out of credit."""
     text = message.lower()
     return any(marker in text for marker in _CREDIT_EXHAUSTED_MARKERS)
+
+
+def is_credit_exhausted(message: str) -> bool:
+    """True when a direct OpenAI/Anthropic error says the account is out of credit."""
+    return _is_credit_exhausted(message)
 
 
 def _openai_error_info(response: Any) -> tuple[str, str, str]:
@@ -830,9 +842,15 @@ def _is_insufficient_quota(response: Any) -> bool:
     err_type, err_code, err_msg = _openai_error_info(response)
     return (
         err_type == "insufficient_quota"
-        or err_code == "insufficient_quota"
+        or err_code
+        in (
+            "insufficient_quota",
+            "credit_balance_exhausted",
+            "billing_hard_limit_reached",
+        )
         or "no credits remaining" in err_msg
         or "exceeded your current quota" in err_msg
+        or "billing hard limit" in err_msg
     )
 
 

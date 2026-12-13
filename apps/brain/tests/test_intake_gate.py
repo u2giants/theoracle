@@ -681,3 +681,87 @@ def test_gate_runs_on_flex_and_leaves_failures_pending(
     rows = dict(db.execute("SELECT thread_key, verdict FROM cmap.intake_thread").fetchall())
     db.commit()
     assert sorted(rows.values()) == ["kept", "kept", "pending"]
+
+
+def test_gate_flex_credit_exhausted_falls_back_via_sync_chain(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When flex hits credit_balance_exhausted and Straitly fallback exists, gate
+    retries only those credit-failed items through _gate_sync_one."""
+    from brain.config import get_settings
+    from brain.migrate import migrate
+
+    migrate()
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread")
+    for idx in range(2):
+        key = f"fxc-{idx}"
+        db.execute(
+            "INSERT INTO cmap.intake_thread (origin, thread_key, title) "
+            "VALUES ('email', %s, 'Subject')",
+            (key,),
+        )
+        db.execute(
+            "INSERT INTO cmap.intake_item (origin, external_id, thread_key, author_ref, "
+            "sent_at, body_text, raw, content_hash) VALUES ('email', %s, %s, "
+            "'a@popcre.com', now(), 'Licensor approved the concept today.', '{}'::jsonb, 'h')",
+            (f"mfc-{idx}", key),
+        )
+    db.commit()
+    payload = {
+        "category": "knowledge",
+        "has_process_rule_or_role": True,
+        "has_operational_problem_or_decision": True,
+        "is_automated_or_bulk_template": False,
+        "employee_substantively_engaged": True,
+        "confidence": 0.9,
+        "reason": "knowledge",
+    }
+
+    def _fake_flex(model: str, items: Any, *, on_result: Any, **kwargs: Any) -> dict:
+        del model, kwargs
+        out = {}
+        for pos, it in enumerate(items):
+            res = (
+                BatchResult(
+                    custom_id=it.custom_id,
+                    status="error",
+                    payload=None,
+                    error='flex HTTP 429: {"error": {"code": "credit_balance_exhausted"}}',
+                )
+                if pos == 0
+                else BatchResult(
+                    custom_id=it.custom_id, status="error", payload=None, error="flex 429"
+                )
+            )
+            out[it.custom_id] = res
+            on_result(res)
+        return out
+
+    sync_cids: list[str] = []
+
+    def _fake_sync(
+        cid: str, prompt: str, model: str, settings: Any, **kwargs: Any
+    ) -> tuple[str, dict[str, Any]]:
+        del prompt, model, settings, kwargs
+        sync_cids.append(cid)
+        return cid, payload
+
+    monkeypatch.setattr(gate, "run_flex", _fake_flex)
+    monkeypatch.setattr(gate, "_gate_sync_one", _fake_sync)
+    monkeypatch.setattr(gate, "BATCH_MIN_THREADS", 1)
+    monkeypatch.setenv("BRAIN_INTAKE_GATE_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("STRAITLY_API_KEY", "sk-straitly")
+    monkeypatch.setattr("brain.seats.shared_model_routes", lambda _: {})
+    get_settings.cache_clear()
+    try:
+        stats = gate.gate_pending_threads(db, get_settings())
+    finally:
+        get_settings.cache_clear()
+
+    assert len(sync_cids) == 1
+    assert stats["judged"] == 1
+    assert stats["errors"] == 1
+    rows = dict(db.execute("SELECT thread_key, verdict FROM cmap.intake_thread").fetchall())
+    db.commit()
+    assert sorted(rows.values()) == ["kept", "pending"]
