@@ -214,3 +214,28 @@ def test_legacy_unscreened_row_is_masked_before_any_source() -> None:
     out = render_thread(rows, "email", T0)
     assert FAKE_KEY not in out and "hunter" not in out and "Approved." in out
     assert contains_secret(None, {"x": [FAKE_KEY]})
+
+
+def test_ingest_run_reblanks_refilled_secret_row(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from brain.config import get_settings
+    from brain.intake import ingest
+
+    monkeypatch.setenv("BRAIN_INTAKE_MAX_USD", "5")
+    get_settings.cache_clear()
+    migrate()
+    _cleanup(db)
+    try:
+        db.execute(
+            "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, "
+            "body_text, raw, content_hash, drop_reason) VALUES ('clickup', 'b2r1', %s, "
+            "now(), %s, %s::jsonb, 'h', 'secret')",
+            (KEY, f"key {FAKE_KEY}", '{"k": "' + FAKE_KEY + '"}'),
+        )
+        db.commit()
+        out = ingest.run(get_settings(), run_gate=False)
+        assert out.get("secret_reblanked", 0) >= 1
+        assert _rows(db, "clickup")[0][1:] == ("", "{}", EMPTY_HASH, "secret")
+    finally:
+        _cleanup(db)
