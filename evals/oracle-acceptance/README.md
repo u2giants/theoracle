@@ -1,0 +1,77 @@
+---
+summary: "Independent auditor's A2 registration for #768: measured source coverage, sample design, quotas, draw algorithm, seed commitments and live-window feasibility. Counts only."
+kind: plan
+status: open
+read-when: "Building the Oracle acceptance evaluation, its selection mode or gate, or checking what evidence sources actually cover."
+---
+
+# Oracle acceptance: independent registration
+
+Owned by the independent source auditor under [the evidence refactor plan](../../plan_oracle_evidence_refactor.md) (A1, A2, E1). Private records, seeds, labels and selected cases are not in this repository. Registered 2026-12-13, 12:10 AM EST, before any case was selected. A2 stays open.
+
+## Measured production source coverage (2026-12-12 to 13 EST)
+
+Counts were read from production. "Source checked" says whether the original system was also read.
+
+| Source | Collected | Source checked | Gaps found |
+|---|---|---|---|
+| Exchange mail | 47 rostered mailboxes, one domain, 90-day backfill; 55,719 message rows, 8,718 withdrawn, 1,750 dropped | One mailbox only: 10,151 of 10,153 eligible messages since 2026-09-10 were captured | 2,552 of those 10,151 are marked withdrawn although the mailbox still holds them outside Junk and Deleted; cause not established. Only the new part of each reply is requested; no mail attachments. Other 46 mailboxes unverified |
+| ClickUp | 22,550 task captures; 28,977 message rows; about 16,700 attachments ready | 22,589 tasks in the source (2018-03-23 onward) | 39 fewer captures than source tasks (not reconciled task by task) |
+| Teams chats | 25,733 messages since 2026-08-25, 47 partitions | No | Chats only; channel messages are not collected |
+| Meetings | 26 transcript candidates: 1 ingested, 19 waiting, 6 failed | No | Effectively not covered |
+| ERP orders | 1,481 order documents, 679 withdrawn | 61,332 sales order lines, 2019 to 2026-12-10 | Latest 365 days only is synced (configuration) |
+| Factory orders | used for stage dates | 3,710 orders; 655 with arrival dates | 0 have an actual ship date; 0 of 25,157 lines record a shipped quantity; production tracking table is empty |
+| DesignFlow licensing | 3,035 documents | 16,568 licensing status rows | Sample and sample shipment tables are empty |
+| SharePoint, OneDrive, carrier, warehouse | none | Not applicable | Not collected |
+
+**Customer receipt.** No structured system read here records that a customer received goods. No collected ClickUp attachment has a proof-of-delivery or bill-of-lading file name. A loose wording search over captured mail matched 71 threads, which is not proof. Invoices and pick tickets do not count. The delivery quotas (8 of 10, 32 of 40, and 40 of 50 live) therefore cannot be shown to be achievable until a receipt source is identified. The quotas are not lowered.
+
+## Population and families
+
+- History register: every item with an order line created 2025-10-01 to 2026-09-30 and not fully cancelled: 1,489 families, 32 customers, 2,574 lines. Ingestion by Oracle is not a condition.
+- A family is one item. Two selected histories may not share a sales order or factory order (items are otherwise linked into two groups of hundreds, which would make partitioning impossible).
+- Windows: pilot = first order before 2026-04-01 (1,184 families); fresh = on or after (305).
+- The five A1 rehearsal products (frozen in the implementation lead's private manifest) are excluded before the draw. Their independent reference and the planted swapped-link check are not done yet.
+- Median order to first invoice is 56 days, 90th percentile 120.
+
+## Groups and quotas (fixed before selection)
+
+Departments seen active in the user directory: design and licensing project management, production and quality, sales, sourcing, one licensing manager. No logistics role exists; logistics stays registered and a shortfall is a coverage gap. Chinese text appears in 2,515 captured threads. Spanish appears only in weak markers (161 messages) and stays registered until an inventory shows otherwise.
+
+160-question unseen partition, 32 per category (workflow, exceptions, quantities and dates, cross-department patterns, missing or conflicting evidence):
+
+| Department | Questions | Exception-heavy |
+|---|---|---|
+| Design | 28 | 12 |
+| Licensing | 24 | 10 |
+| Sourcing | 24 | 10 |
+| Production | 28 | 12 |
+| Logistics | 20 | 8 |
+| Quality Control | 18 | 8 |
+| Sales | 18 | 8 |
+
+Languages: English 118, Mandarin 32, Spanish 10. Intersections: Mandarin Sourcing and Mandarin Production at least 10 each. Every registered group needs at least 10 families, at least max(3, 30% rounded up) exception-heavy, and at least one rankable action case among them.
+
+40-question pilot: 8 per category, at least 16 exception-heavy. The live draw repeats both partitions.
+
+Exception types, each at least twice in the 160 and once in the 40: reversed approval, late approval, missed inspection, conflicting ship dates, split order or quantity, partial shipment, return, cancellation, unresolved handoff.
+
+Histories: 10 pilot and 40 fresh. Positive receipt at least 8 and 32; at least one missing-receipt control and one complete journey in each; partial, split and returned shipments across each assessment; one delivered case with a documented evidence gap. Receipt status is unknown at registration, so the auditor adjudicates candidates in ranked order and fills quotas in that order. An unproven status fills no positive quota.
+
+## Reference priorities
+
+Each exception, cross-department or advice question gets the four reference fields of the plan (decision and objective, leading driver with alternatives and arithmetic, first action with accepted equivalents and tie rule, or the missing evidence and next check), written from original records before any candidate answer. Ties are recorded in advance. Affected orders or units rank drivers; where impact cannot be compared, the case is registered as uncertain.
+
+## Draw
+
+[`draw.py`](draw.py), algorithm `a2-draw-1`: rank by SHA-256 of seed, a zero byte and the family id; fill the most constrained quotas first, ties by registered order; keep ordered reserves and exclusions; report shortfalls. Check: `uv run --no-project --with pytest pytest test_draw.py` in this folder. The implementation lead owns the selection mode and manifest gate in the brain's evaluation code.
+
+| Draw | Inventory SHA-256 | Seed SHA-256 commitment |
+|---|---|---|
+| Product histories | `ed23304448cf918f4516662db5e91834c5c915dcb950d68fb9ca0f3e30660241` | `ff5d3cdc63f478bc96a092294548e3e5eec21032d24f79e6f2711ffc27de04fa` |
+| Questions | not sealed: needs the source register of real questions and decisions | not generated |
+| Live (L1) | sealed at window close | not generated |
+
+## Live window
+
+Opens 24 hours after the release under test is verified deployed and closes 90 days later. Eligible records are those created or updated inside it, from families absent from the snapshot sets. Counts are checked at close; a shortfall registers a later disjoint window before any answer is opened. Question volume looks sufficient (over 8,000 mail messages arrived in the first 12 days of December). Delivery histories are not feasible today, for the receipt reason above.
