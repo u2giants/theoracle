@@ -99,6 +99,6 @@ Opens 24 hours after the release under test is verified deployed and closes 90 d
 |---|---|
 | Sample design, group minimums, exception quotas, draw and live algorithms | Registered above |
 | Delivery cohorts (10 pilot, 40 fresh) | Review order fixed. Selection waits for a source of customer receipt |
-| Question inventory and its seed | Not built: needs a register of real employee questions or documented decisions from original sources |
+| Question inventory and its seed | Not built. ClickUp comments since 2026-09-10 (518 tasks, all read) hold only 18 candidate questions from 13 tasks, so ClickUp cannot fill 200; mail and Teams text or owner-documented decisions are needed |
 | Decision references (sealed priorities) | Wait on the question inventory and case selection |
 | Live-window feasibility | Histories not feasible without receipt; per-department and per-language yield not yet measured; chat and channel source counts incomplete |
