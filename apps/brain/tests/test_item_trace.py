@@ -358,3 +358,20 @@ def test_stage_proof_reads_clickup_status_steps_on_the_item_task() -> None:
     assert rows["costing"]["evidence_ids"] == ["13"]
     for key in ("packaging", "qc", "handover"):
         assert rows[key]["status"] == "unknown", key
+
+
+def test_packaging_stage_is_the_licensor_packaging_approval_only() -> None:
+    """#768 B4: packaging = licensor approval of the packaging design (owner ruling)."""
+    from brain.item_trace import stage_proof
+
+    data = _proof_data()
+    data["events"] = [
+        {"event_id": 21, "object": "licensor_submission:p1",
+         "activity": "Licensing: Packaging Concept Submitted", "attributes": {}},
+        {"event_id": 22, "object": "licensor_submission:p1",
+         "activity": "Licensing: Packaging Concept Approved", "attributes": {}},
+    ]
+    rows = {r["stage"]: r for r in stage_proof(data)}
+    assert rows["packaging"]["evidence_ids"] == ["22"]
+    # A packaging submission or approval is not the product concept approval.
+    assert rows["licensor_concept"]["status"] == "unknown"

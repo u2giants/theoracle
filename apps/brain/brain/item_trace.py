@@ -415,7 +415,9 @@ def trace_lines(trace: dict[str, Any]) -> list[str]:
 # #768 B4: the twelve journey stages (brain.item_journey.STAGES keys) proved
 # per item from authoritative records only. Stage names, text matches and
 # template order never prove a stage or a transition.
-CONCEPT_STATUS = re.compile(r"concept (submitted|approved|resubmitted)", re.I)
+CONCEPT_STATUS = re.compile(r"(?<!packaging )concept (submitted|approved|resubmitted)", re.I)
+# Licensor approval of the packaging design (owner, 2026-12-13): DesignFlow licensing.
+PACKAGING_APPROVED = re.compile(r"packaging concept approved", re.I)
 PREPRO_APPROVED = re.compile(r"pre-?pro(duction)? approved", re.I)
 # ClickUp status steps on the item's own task (activity "<group>: <status>").
 CLICKUP_STATUS = [
@@ -435,7 +437,7 @@ NO_SOURCE = {
         "products by description, not item number."
     ),
     "costing": "No ClickUp costing step; DesignFlow RFQ costing is not connected.",
-    "packaging": "No packaging-artwork approval record is connected.",
+    "packaging": "No licensor packaging-design approval in DesignFlow licensing.",
     "qc": "No inspection or QC-release record is held in Oracle.",
 }
 
@@ -463,6 +465,8 @@ def _stage_events(data: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
                 add("sampling", event)
             if PREPRO_APPROVED.search(status):
                 add("licensor_sample", event)
+            if PACKAGING_APPROVED.search(status):
+                add("packaging", event)
         elif obj.startswith("order_line:"):
             if activity == "Sales order line entered":
                 add("purchase_order", event)
