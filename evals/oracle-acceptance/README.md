@@ -31,7 +31,7 @@ Counts were read from production. "Source checked" says whether the original sys
 Read in the live brain from Microsoft Graph and ClickUp; counts only, result SHA-256 `b311fab93303a586d9509a54c6909c0767d0c75ea01e8f04b25029210e69abb2`. The run is incomplete.
 
 - Mail: 39 of 47 rostered addresses read in full; 8 have no mailbox found. 48,597 unique messages (126,612 mailbox copies; 23,972 copies carry attachments). No message-by-message comparison with captured copies, so no capture rate.
-- Teams chats: 548 of 1,596 read within the time budget, 4 refused. Those alone hold 31,001 messages, more than the 25,733 captured since 2026-08-25, so capture appears materially short (the source count includes app messages, which the collector skips).
+- Teams chats (rerun): 1,459 of 1,596 read in full since 2026-09-10, 137 refused. 49,918 messages from people and 9,955 from apps and bots, against 25,733 captured since 2026-08-25: capture holds about half.
 - Teams channels: not applicable (owner ruling below); the refused channel lists are not a gap.
 - Weekend check (EST): mail 1,085 on Friday 12-11 and 59 on Saturday 12-12, against 51 on Saturday 12-05. The quiet of 12-12 is a normal Saturday.
 
@@ -71,7 +71,7 @@ Histories: 10 pilot and 40 fresh. Positive receipt at least 8 and 32; at least o
 
 ## Question register: design and measured feasibility
 
-Source: question-like messages written by staff, read straight from mail and Teams, credential-screened, sampled in a fixed digest order, text encrypted to the auditor. The 2026-12-13 run is preliminary (16 mailboxes full, 23 partial, 8 not found; 1,060 chats read, 439 unread, 97 refused): 715 candidates in 365 conversation families, 81 of them spanning departments. It is not the sealed inventory, because it filed Quality Control staff under Production; the inventory is sealed from the corrected rerun.
+Source: question-like messages written by staff, read straight from mail and Teams, credential-screened, sampled in a fixed digest order, text encrypted to the auditor. Two preliminary runs on 2026-12-13 are combined: 838 messages in 427 conversation families (combined file SHA-256 `920299926a106ade5a2ae402751193528f47dbd321add7dac66621d09b35a695`). Both were partial (about 17 of 39 mailboxes in full; 1,060 chats reached, 439 not). Staff who hold both Quality Control and Production roles count under both; the primary department is assigned at adjudication. The inventory is not sealed until the owner has reviewed the question set.
 
 Rules, fixed before selection:
 
@@ -86,13 +86,13 @@ Families found so far (upper bound, before eligibility checks):
 
 | Department | All | With an exception keyword | Mandarin | Spanish | Unseen + pilot need |
 |---|---|---|---|---|---|
-| Design | 80 | 52 | 5 | 13 | 28 |
-| Licensing | 46 | 36 | 4 | 2 | 24 |
-| Sourcing | 55 | 36 | 9 | 0 | 24 |
-| Production | 109 | 83 | 29 | 12 | 28 |
-| Logistics | 96 | 69 | 38 | 0 | 20 |
-| Sales | 41 | 23 | 2 | 0 | 18 |
-| Quality Control | 0 (misfiled) | 0 | 0 | 0 | 18 |
+| Design | 83 | 55 | 5 | 13 | 28 |
+| Licensing | 47 | 37 | 4 | 2 | 24 |
+| Sourcing | 65 | 46 | 9 | 0 | 24 |
+| Production | 120 | 83 | 29 | 12 | 28 |
+| Quality Control | 90 | 63 | 18 | 12 | 18 |
+| Logistics | 122 | 92 | 47 | 0 | 20 |
+| Sales | 51 | 30 | 2 | 0 | 18 |
 
 The need column is the 160-question share only; the 40-question pilot adds to it under its own category quotas. A family can count under more than one department.
 
@@ -100,8 +100,8 @@ Feasibility, stated plainly:
 
 - Mandarin Sourcing has 9 families against a floor of 10, before any eligibility check: not yet achievable.
 - Mandarin in Sales (2) and Licensing (4) and Spanish in Sourcing, Logistics and Sales (0) are thin or absent. No floor is registered for those intersections; the gap is reported, not filled by translation.
-- Overall Mandarin (65) and Spanish (28) families exceed the floors of 32 and 10 only if most survive checking. Spanish detection is weak and unverified.
-- Reversed approval matched no candidate, and partial shipment and split order matched 5 families each. Keyword screening is imprecise, so these need a targeted search of original records before being called absent.
+- Overall Mandarin (71) and Spanish (28) families exceed the floors of 32 and 10 only if most survive checking. Spanish detection is weak and unverified.
+- Reversed approval matched no candidate, and split order (6), partial shipment (7) and cancellation (8) are rare. Keyword screening is imprecise, so these need a targeted search of original records before being called absent.
 - No floor is lowered.
 
 ## Reference priorities
@@ -155,6 +155,6 @@ Opens 24 hours after the release under test is verified deployed and closes 90 d
 |---|---|
 | Sample design, group minimums, exception quotas, draw and live algorithms | Registered above |
 | Delivery cohorts (10 pilot, 40 fresh) | Review order fixed. Selection waits for a source of customer receipt |
-| Question inventory and its seed | Design registered; preliminary candidates collected; corrected rerun needed before sealing |
+| Question inventory and its seed | Design registered; preliminary candidates collected; sealed only after the owner reviews the question set |
 | Decision references (sealed priorities) | Wait on the question inventory and case selection |
 | Live-window feasibility | Histories not feasible without receipt; question candidates measured above, eligible yield not yet known |
