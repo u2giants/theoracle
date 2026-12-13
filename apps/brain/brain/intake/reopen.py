@@ -27,7 +27,9 @@ REOPEN_SQL = (
     "input_digest = d.md5, updated_at = now() "
     "FROM d WHERE t.origin = %(origin)s AND t.thread_key = %(key)s "
     "AND t.input_digest IS DISTINCT FROM d.md5 "
-    "RETURNING t.verdict"
+    # A RETURNING subquery reads the pre-update snapshot: the old verdict.
+    "RETURNING (SELECT verdict FROM cmap.intake_thread o "
+    "WHERE o.origin = t.origin AND o.thread_key = t.thread_key) AS old, t.verdict"
 )
 
 
@@ -37,4 +39,4 @@ def reopen_on_change(cur: Any, origin: str, key: str) -> bool:
     The first digest for a thread only records it (no mass reopen on rollout).
     """
     row = cur.execute(REOPEN_SQL, {"origin": origin, "key": key}).fetchone()
-    return bool(row and row[0] == "pending")
+    return bool(row and row[0] == "dropped" and row[1] == "pending")

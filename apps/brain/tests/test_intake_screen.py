@@ -97,12 +97,13 @@ def test_collectors_blank_secret_thread_titles() -> None:
     cursor = conn.cursor.return_value.__enter__.return_value
     item = graph_mail._item(mail("title-test"))
     graph_mail.store(conn, [graph_mail.Thread(KEY, FAKE_PW, [item])])
-    assert cursor.execute.call_args.args[1]["title"] is None
+    # The last call records the thread digest; the thread upsert is before it.
+    assert cursor.execute.call_args_list[-2].args[1]["title"] is None
 
     cursor.reset_mock()
     chat_item = graph_chats.Item("title-test", KEY, None, T0, "clean", {}, "h")
     graph_chats.store(conn, [graph_chats.Thread(KEY, FAKE_PW, [chat_item])])
-    assert cursor.execute.call_args.args[1]["title"] is None
+    assert cursor.execute.call_args_list[-2].args[1]["title"] is None
 
     conn.execute.return_value.fetchone.return_value = (None,)
     clickup.store_task(conn, {"id": KEY, "name": FAKE_PW}, [])
@@ -112,7 +113,7 @@ def test_collectors_blank_secret_thread_titles() -> None:
 def test_gate_prompt_masks_legacy_items_and_title() -> None:
     conn = MagicMock()
     conn.execute.return_value.fetchall.side_effect = [
-        [("email", KEY, FAKE_PW)],
+        [("email", KEY, FAKE_PW, None)],
         [
             (None, FAKE_PW, {}),
             (None, "legacy private text", {"headers": [{"name": "X-Api-Key", "value": "opaque"}]}),
