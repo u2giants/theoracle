@@ -22,6 +22,8 @@ class _Conn:
             return R(self.replay)
         if sql is cap.ROSTER_SQL:
             return R([(e,) for e in self.roster])
+        if sql is cap.GLOBAL_SQL:
+            return R([(m, a) for m, a in getattr(self, "held", []) if m in params[0]])
         if sql is cap.IDENTITY_SQL:
             return R([(m,) for m in getattr(self, "identity", []) if m in params[0]])
         if sql is cap.WINDOW_SQL:
@@ -179,3 +181,18 @@ def test_missing_mail_is_split_by_collection_window():
         "by_folder": {"archive": 1, "inbox": 1},
     }
     assert "lost" not in str(r)
+
+
+def test_message_held_under_another_conversation_is_matched():
+    """#768 B1: Oracle filing a message under another thread is not loss."""
+    replay = [("1", _raw("c1", "a@pop.com", "x@ext.com"))]
+    conn = _Conn(replay, ["a@pop.com"], {"c1": []})
+    conn.held = [("elsewhere@x", True), ("gone@x", False)]
+    source = [
+        {"internetMessageId": "<Elsewhere@X>"},
+        {"internetMessageId": "<gone@x>"},
+        {"internetMessageId": "<lost@x>"},
+    ]
+    r = cap.capture(conn, lambda box, cid: source)
+    assert r["matched"] == 1 and r["matched_retracted_only"] == 1
+    assert r["missing_in_oracle"] == 1 and r["missing_per_conversation_match"] == 3

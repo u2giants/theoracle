@@ -63,6 +63,12 @@ IDENTITY_SQL = (
     "FROM cmap.intake_item WHERE origin = 'email' "
     "AND lower(trim(both '<> ' from raw->>'internetMessageId')) = ANY(%s)"
 )
+# Per normalized internetMessageId: true if any active copy, false if only retracted.
+GLOBAL_SQL = (
+    "SELECT lower(trim(both '<> ' from raw->>'internetMessageId')), "
+    "bool_or(retracted_at IS NULL) FROM cmap.intake_item WHERE origin = 'email' "
+    "AND lower(trim(both '<> ' from raw->>'internetMessageId')) = ANY(%s) GROUP BY 1"
+)
 # Delta reads use receivedDateTime >= watermark - 15 min.
 LATE_AFTER_SECONDS = 15 * 60
 TRACE_FOLDERS = ("inbox", "sentitems", "archive")
@@ -174,6 +180,24 @@ def capture(
             if not retracted and cid in complete:
                 oracle_checked.add(mid)
 
+    # #768 B1 correction: a source message counts as held when Oracle stores it
+    # under the same normalized internetMessageId in ANY thread (381 of 385
+    # "in-window missing" were filed under another conversation).
+    def _norm(value: str) -> str:
+        return value.strip().strip("<>").strip().lower()
+
+    norms = sorted({_norm(s) for s in source_ids})
+    held = {
+        r[0]: r[1]
+        for r in (conn.execute(GLOBAL_SQL, (norms,)).fetchall() if norms else [])
+    }
+    per_conversation_missing = source_ids - oracle_active - oracle_retracted
+    active_any = {s for s in source_ids if s in oracle_active or held.get(_norm(s)) is True}
+    retracted_any = {
+        s for s in source_ids if s in oracle_retracted or held.get(_norm(s)) is False
+    }
+    missing = source_ids - active_any - retracted_any
+
     return {
         "replay_count": len(ids),
         "replay_md5": replay_md5,
@@ -189,13 +213,13 @@ def capture(
         "source_unique": len(source_ids),
         "oracle_active_unique": len(oracle_active),
         "oracle_retracted_unique": len(oracle_retracted - oracle_active),
-        "matched": len(source_ids & oracle_active),
-        "missing_in_oracle": len(source_ids - oracle_active - oracle_retracted),
+        "matched": len(active_any),
+        "matched_retracted_only": len(retracted_any - active_any),
+        "missing_in_oracle": len(missing),
+        "missing_per_conversation_match": len(per_conversation_missing),
         "in_oracle_not_at_source": len(oracle_checked - source_ids),
-        **_missing_split(source_ids - oracle_active - oracle_retracted, received),
-        "missing_in_window_trace": _trace(
-            conn, source_ids - oracle_active - oracle_retracted, received, lag, folders
-        ),
+        **_missing_split(missing, received),
+        "missing_in_window_trace": _trace(conn, missing, received, lag, folders),
         "source_sha256": _digest(source_ids),
         "oracle_active_sha256": _digest(oracle_active),
     }

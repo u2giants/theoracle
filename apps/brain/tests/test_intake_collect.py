@@ -665,6 +665,12 @@ def test_collected_mailbox_that_404s_keeps_its_watermark(
     report = collect.run_collect(_settings())
     assert report["partitions_no_account"] == 1
     assert _state(db, "email")["cursor"][EMP_A] == T0.isoformat()
+    fresh = db.execute(
+        "SELECT state, safe_reason FROM cmap.mailbox_freshness WHERE mailbox = %s",
+        (f"{EMP_A[-2:]}@test.invalid",),
+    ).fetchone()
+    db.commit()
+    assert fresh == ("denied", "grant_lost")
 
 
 def test_person_without_account_neither_degrades_origin_nor_blocks_backfill(
@@ -685,7 +691,8 @@ def test_person_without_account_neither_degrades_origin_nor_blocks_backfill(
     for origin in ("teams_chat", "email"):
         st = _state(db, origin)
         assert st["status"] == "healthy" and st["backoff_until"] is None
-        assert EMP_A in st["cursor"]
+        # #768 B1: a mailbox 404 never advances the email watermark.
+        assert (EMP_A in st["cursor"]) == (origin == "teams_chat")
     done = db.execute(
         "SELECT backfill_done_at FROM cmap.intake_roster WHERE employee_id = %s",
         (EMP_A,),
