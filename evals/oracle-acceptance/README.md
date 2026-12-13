@@ -69,6 +69,41 @@ Exception types, each at least twice in the 160 and once in the 40: reversed app
 
 Histories: 10 pilot and 40 fresh. Positive receipt at least 8 and 32; at least one missing-receipt control and one complete journey in each; partial, split and returned shipments across each assessment; one delivered case with a documented evidence gap. Receipt status is unknown at registration, so the auditor adjudicates candidates in ranked order and fills quotas in that order. An unproven status fills no positive quota.
 
+## Question register: design and measured feasibility
+
+Source: question-like messages written by staff, read straight from mail and Teams, credential-screened, sampled in a fixed digest order, text encrypted to the auditor. The 2026-12-13 run is preliminary (16 mailboxes full, 23 partial, 8 not found; 1,060 chats read, 439 unread, 97 refused): 715 candidates in 365 conversation families, 81 of them spanning departments. It is not the sealed inventory, because it filed Quality Control staff under Production; the inventory is sealed from the corrected rerun.
+
+Rules, fixed before selection:
+
+- The unit is the conversation family. One family gives at most one question in the snapshot and none in another partition.
+- A candidate is eligible only if it asks a business question that original records can answer or show to be unanswerable. Greetings, rhetorical and purely social messages are excluded, with the reason kept.
+- The auditor assigns category, exception type and exception-heavy status from the original records. The collector's keyword and language flags only order the search.
+- Messages in the A1 email replay are excluded by message digest once the lead supplies the digests; rehearsal products are already excluded.
+- Seal the inventory digest, then generate the seed, draw with `draw.py`, and adjudicate in ranked order. An ineligible case gives way to the next same-group reserve.
+- Reference priorities are written for each selected exception, cross-department or advice case before any candidate answer is seen.
+
+Families found so far (upper bound, before eligibility checks):
+
+| Department | All | With an exception keyword | Mandarin | Spanish | Unseen + pilot need |
+|---|---|---|---|---|---|
+| Design | 80 | 52 | 5 | 13 | 28 |
+| Licensing | 46 | 36 | 4 | 2 | 24 |
+| Sourcing | 55 | 36 | 9 | 0 | 24 |
+| Production | 109 | 83 | 29 | 12 | 28 |
+| Logistics | 96 | 69 | 38 | 0 | 20 |
+| Sales | 41 | 23 | 2 | 0 | 18 |
+| Quality Control | 0 (misfiled) | 0 | 0 | 0 | 18 |
+
+The need column is the 160-question share only; the 40-question pilot adds to it under its own category quotas. A family can count under more than one department.
+
+Feasibility, stated plainly:
+
+- Mandarin Sourcing has 9 families against a floor of 10, before any eligibility check: not yet achievable.
+- Mandarin in Sales (2) and Licensing (4) and Spanish in Sourcing, Logistics and Sales (0) are thin or absent. No floor is registered for those intersections; the gap is reported, not filled by translation.
+- Overall Mandarin (65) and Spanish (28) families exceed the floors of 32 and 10 only if most survive checking. Spanish detection is weak and unverified.
+- Reversed approval matched no candidate, and partial shipment and split order matched 5 families each. Keyword screening is imprecise, so these need a targeted search of original records before being called absent.
+- No floor is lowered.
+
 ## Reference priorities
 
 Each exception, cross-department or advice question gets the four reference fields of the plan (decision and objective, leading driver with alternatives and arithmetic, first action with accepted equivalents and tie rule, or the missing evidence and next check), written from original records before any candidate answer. Ties are recorded in advance. Affected orders or units rank drivers; where impact cannot be compared, the case is registered as uncertain.
@@ -91,7 +126,7 @@ References, delivery evidence and acceptance criteria therefore judge Brain answ
 
 ## Live window
 
-Opens 24 hours after the release under test is verified deployed and closes 90 days later. Eligible records are those created or updated inside it, from families absent from the snapshot sets. Counts are checked at close; a shortfall registers a later disjoint window before any answer is opened. Question volume looks sufficient (over 8,000 mail messages arrived in the first 12 days of December). Delivery histories are not feasible today, for the receipt reason above.
+Opens 24 hours after the release under test is verified deployed and closes 90 days later. Eligible records are those created or updated inside it, from families absent from the snapshot sets. Counts are checked at close; a shortfall registers a later disjoint window before any answer is opened. Questions for the window are collected by the same job run at window close over the window's dates, keeping only families absent from the snapshot; the weekly yield of eligible questions is unmeasured until adjudication starts, and a group that falls short registers the later window. Delivery histories are not feasible today, for the receipt reason above.
 
 ## What still keeps A2 open (2026-12-13)
 
@@ -99,6 +134,6 @@ Opens 24 hours after the release under test is verified deployed and closes 90 d
 |---|---|
 | Sample design, group minimums, exception quotas, draw and live algorithms | Registered above |
 | Delivery cohorts (10 pilot, 40 fresh) | Review order fixed. Selection waits for a source of customer receipt |
-| Question inventory and its seed | Not built. ClickUp comments since 2026-09-10 (518 tasks, all read) hold only 18 candidate questions from 13 tasks, so ClickUp cannot fill 200; mail and Teams text or owner-documented decisions are needed |
+| Question inventory and its seed | Design registered; preliminary candidates collected; corrected rerun needed before sealing |
 | Decision references (sealed priorities) | Wait on the question inventory and case selection |
-| Live-window feasibility | Histories not feasible without receipt; per-department and per-language yield not yet measured; chat and channel source counts incomplete |
+| Live-window feasibility | Histories not feasible without receipt; question candidates measured above, eligible yield not yet known; channel messages unreadable |
