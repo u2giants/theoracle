@@ -122,3 +122,16 @@ def test_chats_only_resumes_and_counts_apps_apart():
     first_mark = min(cov._digest(["c1"]), cov._digest(["c2"]))
     rest = run(chat_after=first_mark)
     assert rest["chats_finished"] == 1 and rest["chat_messages"] == 1
+
+
+def test_result_is_stored_for_retrieval():
+    calls = []
+
+    class Conn:
+        def execute(self, sql, params=None):
+            calls.append((sql, params))
+
+    cov.store_result(Conn(), "job-1", {"mail_unique": 1})
+    sql, params = calls[-1]
+    assert "audit_private.job_results" in sql and params[0] == "job-1"
+    assert json.loads(params[1]) == {"mail_unique": 1}
