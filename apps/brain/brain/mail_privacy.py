@@ -17,7 +17,8 @@ import json
 from typing import Any
 from uuid import UUID
 
-from starlette.concurrency import run_in_threadpool
+from anyio import CapacityLimiter
+from anyio.to_thread import run_sync
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
@@ -142,6 +143,11 @@ def redact_mail(conn: Any, payload: Any) -> Any:
 class MailPrivacyMiddleware(BaseHTTPMiddleware):
     """Apply ``redact_mail`` to every JSON response. Fail closed on error."""
 
+    def __init__(self, app: Any) -> None:
+        super().__init__(app)
+        # Rights checks must not consume the worker slots used by /health.
+        self._rights_limiter = CapacityLimiter(40)
+
     async def dispatch(self, request: Request, call_next: Any) -> Response:
         from brain.db import get_pool
         from brain.intake.mail_copies import current_rights_version, result_publishable
@@ -168,7 +174,7 @@ class MailPrivacyMiddleware(BaseHTTPMiddleware):
 
         try:
             # Blocking database work runs off the event loop.
-            built_at = await run_in_threadpool(rights_version)
+            built_at = await run_sync(rights_version, limiter=self._rights_limiter)
         except Exception:  # noqa: BLE001 - never publish evidence with unknown rights
             return unavailable()
         response = await call_next(request)
@@ -179,7 +185,7 @@ class MailPrivacyMiddleware(BaseHTTPMiddleware):
             k: v for k, v in response.headers.items() if k.lower() != "content-length"
         }
         try:
-            payload = await run_in_threadpool(screen, json.loads(body))
+            payload = await run_sync(screen, json.loads(body), limiter=self._rights_limiter)
             if payload is None:
                 return unavailable()
             body = json.dumps(payload).encode("utf-8")

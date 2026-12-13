@@ -294,24 +294,54 @@ def test_store_upserts_are_idempotent(db: Any) -> None:
         cleanup()
 
 
-def test_health_does_not_wait_on_the_rights_check(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Liveness carries no evidence: an unreachable rights check never blocks it."""
+@pytest.mark.parametrize("blocked_check", [1, 2], ids=["before-route", "before-publication"])
+def test_health_does_not_wait_on_the_rights_check(
+    monkeypatch: pytest.MonkeyPatch, blocked_check: int
+) -> None:
     import asyncio
+    from contextlib import nullcontext
+    from threading import Event
     from types import SimpleNamespace
 
-    from starlette.applications import Starlette
-    from starlette.responses import JSONResponse
+    from anyio import from_thread
+    from anyio.to_thread import current_default_thread_limiter
 
-    from brain import db
-    from brain.mail_privacy import MailPrivacyMiddleware
+    from brain import db, main
 
-    def broken() -> Any:
-        raise AssertionError("health must not touch the database pool")
+    checks = 0
+    release = Event()
 
-    async def health(request: Any) -> JSONResponse:
-        return JSONResponse({"ok": True})
+    async def exercise() -> None:
+        started = asyncio.Event()
 
-    monkeypatch.setattr(db, "get_pool", lambda: SimpleNamespace(connection=broken))
-    request = SimpleNamespace(url=SimpleNamespace(path="/health"))
-    response = asyncio.run(MailPrivacyMiddleware(Starlette()).dispatch(request, health))
-    assert response.status_code == 200
+        def execute(query: str) -> Any:
+            nonlocal checks
+            assert "cmap.rights_version" in query
+            checks += 1
+            if checks == blocked_check:
+                from_thread.run_sync(started.set)
+                assert release.wait(timeout=10)
+            return SimpleNamespace(fetchone=lambda: (1,))
+
+        conn = SimpleNamespace(execute=execute)
+        monkeypatch.setattr(db, "get_pool", lambda: SimpleNamespace(connection=lambda: nullcontext(conn)))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+        ) as client:
+            current_default_thread_limiter().total_tokens = 1
+            pending = asyncio.create_task(client.get("/openapi.json"))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                response = await asyncio.wait_for(client.get("/health"), timeout=2)
+                assert response.status_code == 200
+                assert response.json() == {"ok": True, "db": True, "graph": False}
+                assert not pending.done()
+            finally:
+                release.set()
+                completed = await pending
+            assert completed.status_code == 200
+            assert checks == 2
+
+    monkeypatch.setattr(main, "check_database", lambda settings: True)
+    monkeypatch.setattr(main, "check_graph", lambda settings: False)
+    asyncio.run(exercise())
