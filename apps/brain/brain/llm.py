@@ -336,7 +336,8 @@ def provider_chain(
         fallback = _endpoint_target(_route_value(shared_model_fallbacks(settings), model) or "", settings)
         if fallback and fallback[1] and fallback[0] != first[0]:
             chain.append(fallback)
-    elif first[0] in (OPENAI_BASE_URL, ANTHROPIC_BASE_URL) and (straitly := straitly_api_key(settings)):
+        return chain
+    if first[0] in (OPENAI_BASE_URL, ANTHROPIC_BASE_URL) and (straitly := straitly_api_key(settings)):
         # Default until POP Admin routes the model: direct first, Straitly after.
         chain.append((STRAITLY_BASE_URL, straitly))
     if (

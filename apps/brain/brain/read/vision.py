@@ -26,7 +26,7 @@ from brain.llm import (
     post_chat_with_rescue,
     resolve_provider,
 )
-from brain.read.attachment_batch import active_batch, attachment_model
+from brain.read.attachment_batch import active_batch
 from brain.seats import stage_model
 
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "read_visual.md"
@@ -199,7 +199,7 @@ def visual_read(
         if result is not None:
             visual = _decode_batch_visual(result, usage)
         elif batch.collect_only:
-            visual = _decode_visual(_post_chat(messages, cfg, model=attachment_model(cfg)), usage)
+            visual = _decode_visual(_post_chat(messages, cfg), usage)
         else:
             return {}
     else:
@@ -219,8 +219,6 @@ def visual_read(
             elif batch is not None and not batch.collect_only:
                 workflow = visual
             else:
-                if batch is not None:
-                    model = attachment_model(cfg)
                 payload: dict[str, Any] = {"model": model, "messages": messages, "max_tokens": 16384}
                 base_url, _ = resolve_provider(model, cfg)
                 if base_url == ANTHROPIC_BASE_URL:
