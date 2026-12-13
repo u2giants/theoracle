@@ -32,7 +32,8 @@ Counts were read from production. "Source checked" says whether the original sys
 - A history is one item. Before splitting the inventory or excluding candidates, group items transitively by shared sales orders and factory orders, including through items that will never be selected. Assign each connected group to at most one partition, including across snapshot and live. When a group spans both windows, only eligible items in its assigned window may be drawn. Report any resulting shortage. Two selected histories within a partition may not share an order.
 - Windows: pilot = first order before 2026-04-01 (1,184 items before eligibility checks); fresh = on or after (305 items before eligibility checks). A pilot item must have multiple distinct orders with documented involvement from at least two departments and one external party.
 - The five A1 rehearsal products (frozen in the implementation lead's private manifest) are excluded before the draw, together with every item in their connected groups. That removes 857 of 1,489 items (one group alone holds 787), leaving 347 in the pilot window and 285 in the fresh window. The draw input with these exclusions has SHA-256 `0a5cd6a3b57006c65d4dd4a755d16a6f52eb5c8dc2eee8fa487805a6b51c0137`; the sealed inventory is unchanged.
-- The auditor's records for the five are sealed (SHA-256 `6447b97ff263955678473359390652f65f589ba35813bfd569222160d609ca67`). The planted swapped-link check is not done: it needs a test copy of the proposed labels with a swap the auditor did not choose.
+- The auditor's records for the five are sealed (SHA-256 `6447b97ff263955678473359390652f65f589ba35813bfd569222160d609ca67`). Both planted-error checks passed on 2026-12-13: the auditor, with its records sealed first and without opening the swap records, found one altered stage label and then one order line filed under the wrong product.
+- Review order is fixed from the committed seed: 159 multi-order candidates in the pilot window and 285 in the fresh window. Ranked list SHA-256 `70aba6977f1a73ad9b7a1f6a474f79a35e21008929165aaf95b9178456632541`. No history is selected until it is adjudicated.
 - Median order to first invoice is 56 days, 90th percentile 120.
 
 ## Groups and quotas (fixed before selection)
@@ -82,3 +83,13 @@ References, delivery evidence and acceptance criteria therefore judge Brain answ
 ## Live window
 
 Opens 24 hours after the release under test is verified deployed and closes 90 days later. Eligible records are those created or updated inside it, from families absent from the snapshot sets. Counts are checked at close; a shortfall registers a later disjoint window before any answer is opened. Question volume looks sufficient (over 8,000 mail messages arrived in the first 12 days of December). Delivery histories are not feasible today, for the receipt reason above.
+
+## What still keeps A2 open (2026-12-13)
+
+| Element | State |
+|---|---|
+| Sample design, group minimums, exception quotas, draw and live algorithms | Registered above |
+| Delivery cohorts (10 pilot, 40 fresh) | Review order fixed. Selection waits for a source of customer receipt |
+| Question inventory and its seed | Not built: needs a register of real employee questions or documented decisions from original sources |
+| Decision references (sealed priorities) | Wait on the question inventory and case selection |
+| Live-window feasibility | Histories not feasible without receipt; per-department and per-language yield not yet measured |
