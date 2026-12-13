@@ -134,6 +134,42 @@ def render_thread(rows: list[dict[str, Any]], origin: str, now: datetime) -> str
     return json.dumps(turns, ensure_ascii=False, indent=0)
 
 
+# SQL prefilter mirroring clean._SECRET; line breaks are unescaped first so a
+# credential at the start of a line inside a raw field is not hidden.
+_LEGACY_SECRET_SQL = (
+    r"(-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}"
+    r"|(sk|rk|pk)[-_](live|test|proj|or)?[-_]?[A-Za-z0-9_-]{20,}"
+    r"|gh[pousr]_[A-Za-z0-9]{30,}|xox[abpr]-[A-Za-z0-9-]{10,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r"|(password|passwd|pwd|passcode|api[ _-]?key|secret|token)\s*[:=]\s*\S{4,})"
+)
+
+
+def screen_legacy_rows(conn: Any, page: int = 5000) -> int:
+    """B2 (#768): mark and blank rows stored before pre-storage screening.
+
+    A row whose body or raw fields hold a credential (confirmed by the same
+    ``contains_secret`` the collectors use) becomes ``drop_reason='secret'``
+    with text and raw blanked. Bounded per run; re-running is harmless.
+    """
+    rows = conn.execute(
+        "SELECT id, body_text, raw FROM cmap.intake_item "
+        "WHERE drop_reason IS NULL AND (body_text ~* %s "
+        "OR replace(raw::text, '\\n', ' ') ~* %s) ORDER BY id LIMIT %s",
+        (_LEGACY_SECRET_SQL, _LEGACY_SECRET_SQL, page),
+    ).fetchall()
+    hits = [r[0] for r in rows if contains_secret(r[1], r[2])]
+    if hits:
+        conn.execute(
+            "UPDATE cmap.intake_item SET drop_reason = 'secret', body_text = '', "
+            "raw = '{}'::jsonb, content_hash = encode(sha256(''::bytea), 'hex') "
+            "WHERE id = ANY(%s) AND drop_reason IS NULL",
+            (hits,),
+        )
+    conn.commit()
+    return len(hits)
+
+
 def estimate_passages(text_tokens: int) -> int:
     return max(1, -(-text_tokens // WINDOW_TOKENS))
 
@@ -403,6 +439,9 @@ def run(
         conn.commit()
         if reblanked:
             counts["secret_reblanked"] = reblanked
+        legacy = screen_legacy_rows(conn)
+        if legacy:
+            counts["secret_legacy_blanked"] = legacy
         if run_gate:
             gate_stats = gate_pending_threads(
                 conn,
