@@ -23,7 +23,7 @@ class _Conn:
         if sql is cap.ROSTER_SQL:
             return R([(e,) for e in self.roster])
         if sql is cap.IDENTITY_SQL:
-            return R([(m,) for m in getattr(self, "identity", []) if m in params[0]])
+            return R([(m, t) for m, t in getattr(self, "identity", []) if m in params[0]])
         if sql is cap.WINDOW_SQL:
             return R(getattr(self, "windows", []))
         return R([(c, m, r) for c in params[0] for m, r in self.oracle.get(c, [])])
@@ -128,7 +128,49 @@ def test_graph_lookup_filters_folders_and_keeps_urls_out_of_logs(caplog):
     assert "https://example.com/inbox" in caplog.text
 
 
-def test_missing_mail_is_split_by_collection_window():
+@pytest.mark.parametrize(
+    ("failed_folder", "failure"),
+    [("junkemail", "ReadTimeout"), ("archive", "HTTPStatusError")],
+)
+def test_folder_lookup_failure_preserves_messages(failed_folder, failure):
+    from datetime import UTC, datetime
+
+    def respond(request):
+        endpoint = request.url.path.rsplit("/", 1)[-1]
+        if endpoint == "messages":
+            return httpx.Response(
+                200,
+                json={
+                    "value": [
+                        {
+                            "id": "found",
+                            "parentFolderId": "unidentified",
+                            "receivedDateTime": "2026-10-01T00:00:00Z",
+                        },
+                        {"id": "deleted", "parentFolderId": "deleteditems"},
+                    ],
+                },
+            )
+        if endpoint == failed_folder:
+            if failure == "ReadTimeout":
+                raise httpx.ReadTimeout("folder request timed out")
+            return httpx.Response(429)
+        return httpx.Response(200, json={"id": endpoint})
+
+    replay = [("1", _raw("c1", "a@pop.com", "x@ext.com"))]
+    conn = _Conn(replay, ["a@pop.com"], {"c1": [("unverified", False)]})
+    conn.windows = [("a@pop.com", datetime(2026, 9, 1, tzinfo=UTC), None)]
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        result = cap.capture(conn, cap._graph_lookup(client))
+
+    assert result["source_unique"] == 1
+    assert result["lookup_failures"] == {failure: 1}
+    assert result["in_oracle_not_at_source"] == 0
+    assert result["missing_in_window_trace"]["by_folder"] == {"unknown": 1}
+
+
+@pytest.mark.parametrize("stored_thread", ["c1", "different-thread"])
+def test_missing_mail_is_split_by_collection_window(stored_thread):
     from datetime import UTC, datetime
 
     replay = [("1", _raw("c1", "a@pop.com", "x@ext.com"))]
@@ -157,7 +199,7 @@ def test_missing_mail_is_split_by_collection_window():
         },
         {"internetMessageId": "<new>", "receivedDateTime": "2026-12-05T00:00:00Z"},
     ]
-    conn.identity = ["moved"]
+    conn.identity = [("moved", stored_thread)]
     r = cap.capture(conn, lambda box, cid: source)
     assert r["missing_in_oracle"] == 4
     assert (
@@ -172,10 +214,10 @@ def test_missing_mail_is_split_by_collection_window():
     assert r["missing_in_window_by_month"] == {"2026-10": 2}
     assert r["missing_in_window_trace"] == {
         "count": 2,
-        "stored_under_other_thread": 1,
+        "stored_under_other_thread": int(stored_thread != "c1"),
         "arrived_over_15m_after_received": 1,
         "lag_unknown": 0,
-        "lag_hours_median": 2.0,
+        "lag_hours_median": 1.01,
         "by_folder": {"archive": 1, "inbox": 1},
     }
     assert "lost" not in str(r)

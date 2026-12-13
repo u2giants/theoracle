@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Callable, Iterable
+from statistics import median
 from threading import get_ident
 from typing import Any
 
@@ -59,7 +60,7 @@ WINDOW_SQL = (
 
 # B1 loss trace: is an in-window missing message stored under another thread?
 IDENTITY_SQL = (
-    "SELECT DISTINCT lower(trim(both '<> ' from raw->>'internetMessageId')) "
+    "SELECT DISTINCT lower(trim(both '<> ' from raw->>'internetMessageId')), thread_key "
     "FROM cmap.intake_item WHERE origin = 'email' "
     "AND lower(trim(both '<> ' from raw->>'internetMessageId')) = ANY(%s)"
 )
@@ -68,6 +69,12 @@ LATE_AFTER_SECONDS = 15 * 60
 TRACE_FOLDERS = ("inbox", "sentitems", "archive")
 
 Lookup = Callable[[str, str], list[dict[str, Any]]]
+
+
+class _FolderLookupResult(list[dict[str, Any]]):
+    def __init__(self, messages: list[dict[str, Any]], failures: list[str]):
+        super().__init__(messages)
+        self.failures = failures
 
 
 def _digest(values: Iterable[str]) -> str:
@@ -126,6 +133,7 @@ def capture(
     # Per message: largest created-minus-received lag and the folders holding it.
     lag: dict[str, float] = {}
     folders: dict[str, set[str]] = {}
+    source_threads: dict[str, set[str]] = {}
     windows = {r[0]: (r[1], r[2]) for r in conn.execute(WINDOW_SQL).fetchall()}
     found: set[str] = set()
     incomplete: set[str] = set()
@@ -138,12 +146,17 @@ def capture(
             key = type(exc).__name__
             failures[key] = failures.get(key, 0) + 1
             continue
+        if isinstance(msgs, _FolderLookupResult):
+            incomplete.add(cid)
+            for key in msgs.failures:
+                failures[key] = failures.get(key, 0) + 1
         for m in msgs:
             if m.get("isDraft"):
                 continue
             mid = m.get("internetMessageId") or m.get("id")
             source_copies += 1
             source_ids.add(mid)
+            source_threads.setdefault(mid, set()).add(cid)
             found.add(cid)
             when = _parse_ts(m.get("receivedDateTime"))
             created = _parse_ts(m.get("createdDateTime"))
@@ -194,7 +207,12 @@ def capture(
         "in_oracle_not_at_source": len(oracle_checked - source_ids),
         **_missing_split(source_ids - oracle_active - oracle_retracted, received),
         "missing_in_window_trace": _trace(
-            conn, source_ids - oracle_active - oracle_retracted, received, lag, folders
+            conn,
+            source_ids - oracle_active - oracle_retracted,
+            received,
+            lag,
+            folders,
+            source_threads,
         ),
         "source_sha256": _digest(source_ids),
         "oracle_active_sha256": _digest(oracle_active),
@@ -242,6 +260,7 @@ def _trace(
     received: dict[str, tuple[Any, Any, Any]],
     lag: dict[str, float],
     folders: dict[str, set[str]],
+    source_threads: dict[str, set[str]],
 ) -> dict[str, Any]:
     """Counts only: why in-window missing mail was not collected."""
     inside = []
@@ -251,10 +270,11 @@ def _trace(
             if mark is None or when <= mark:
                 inside.append(mid)
     norm = {mid: mid.strip().strip("<>").strip().lower() for mid in inside}
-    stored = set()
+    stored: dict[str, set[str]] = {}
     if inside:
         rows = conn.execute(IDENTITY_SQL, (sorted(set(norm.values())),)).fetchall()
-        stored = {r[0] for r in rows}
+        for identity, thread in rows:
+            stored.setdefault(identity, set()).add(thread)
     by_folder: dict[str, int] = {}
     late = no_lag_data = 0
     lags: list[float] = []
@@ -267,18 +287,21 @@ def _trace(
         lags.append(lag[mid])
         if lag[mid] > LATE_AFTER_SECONDS:
             late += 1
-    lags.sort()
     return {
         "count": len(inside),
-        "stored_under_other_thread": sum(1 for mid in inside if norm[mid] in stored),
+        "stored_under_other_thread": sum(
+            bool(stored.get(norm[mid], set()) - source_threads[mid]) for mid in inside
+        ),
         "arrived_over_15m_after_received": late,
         "lag_unknown": no_lag_data,
-        "lag_hours_median": round(lags[len(lags) // 2] / 3600, 2) if lags else None,
+        "lag_hours_median": round(median(lags) / 3600, 2) if lags else None,
         "by_folder": dict(sorted(by_folder.items())),
     }
 
 
 def _graph_lookup(client: Any) -> Lookup:
+    import httpx
+
     from brain.graph_ms import GRAPH, get_retry, graph_pages
     from brain.intake.graph_mail import _EXCLUDED_FOLDERS
 
@@ -304,21 +327,36 @@ def _graph_lookup(client: Any) -> Lookup:
             messages = list(graph_pages(client, f"{base}/messages", params))
             if not any(message.get("parentFolderId") for message in messages):
                 return messages
-            excluded = {
-                get_retry(
-                    client, f"{base}/mailFolders/{folder}", params={"$select": "id"}
-                ).json()["id"]
-                for folder in _EXCLUDED_FOLDERS
-            }
+            excluded: set[str] = set()
             named: dict[str, str] = {}
-            for folder in TRACE_FOLDERS:
-                resp = client.get(f"{base}/mailFolders/{folder}", params={"$select": "id"})
-                if resp.status_code == 200 and resp.json().get("id"):
-                    named[resp.json()["id"]] = folder
+            failures: list[str] = []
+            for folder in (*_EXCLUDED_FOLDERS, *TRACE_FOLDERS):
+                is_excluded = folder in _EXCLUDED_FOLDERS
+                try:
+                    url = f"{base}/mailFolders/{folder}"
+                    params = {"$select": "id"}
+                    if is_excluded:
+                        resp = get_retry(client, url, params=params)
+                    else:
+                        resp = client.get(url, params=params)
+                    if not is_excluded and resp.status_code == 404:
+                        continue
+                    resp.raise_for_status()
+                    folder_id = resp.json()["id"]
+                    if not folder_id:
+                        raise ValueError("Missing folder ID")
+                except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+                    failures.append(type(exc).__name__)
+                    continue
+                if is_excluded:
+                    excluded.add(folder_id)
+                else:
+                    named[folder_id] = folder
             kept = [m for m in messages if m.get("parentFolderId") not in excluded]
             for m in kept:
-                m["_folder"] = named.get(m.get("parentFolderId"), "other")
-            return kept
+                fallback = "unknown" if failures or not m.get("parentFolderId") else "other"
+                m["_folder"] = named.get(m.get("parentFolderId"), fallback)
+            return _FolderLookupResult(kept, failures) if failures else kept
         finally:
             httpx_logger.removeFilter(hide_request)
 
