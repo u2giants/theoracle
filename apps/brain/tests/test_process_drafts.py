@@ -1,7 +1,9 @@
 """Keep demo questions out of the live process benchmark."""
 
+import json
+
 from brain.eval.process_drafts import process_examples, refresh
-from brain.eval.run import SEED_PATH, load_seed
+from brain.eval.run import B1_SEED_PATH, SEED_PATH, load_seed
 from brain.extract.designflow_licensing import Item, ingest_item
 
 
@@ -34,3 +36,31 @@ def test_refresh_uses_actual_chronology_and_preserves_edited_drafts(db):
     assert db.execute(
         "SELECT retired_at FROM cmap.eval_question WHERE expected_points=ARRAY['staff correction']"
     ).fetchone() == (None,)
+
+
+def test_refresh_retires_superseded_drafts_from_previous_release(db, monkeypatch):
+    paths = (SEED_PATH, B1_SEED_PATH)
+    previous = [
+        item
+        for path in paths
+        for item in json.loads(path.read_text(encoding="utf-8"))["superseded_questions"]
+    ]
+    assert len(previous) == 17
+    for item in previous:
+        db.execute(
+            "INSERT INTO cmap.eval_question (question, expected_points, expected_source_titles,"
+            " author, abstention, recommendation) VALUES (%s,%s,%s,'seed',%s,%s)",
+            (
+                item["question"],
+                item["expected_points"],
+                item["expected_source_titles"],
+                item.get("abstention", False),
+                item.get("recommendation"),
+            ),
+        )
+    monkeypatch.setattr(
+        "brain.eval.process_drafts.process_examples",
+        lambda conn: [("What happened next?", ["Approved"], ["Licensing record"], None)],
+    )
+    assert refresh(db, paths) == (1, 17)
+    assert refresh(db, paths) == (0, 0)

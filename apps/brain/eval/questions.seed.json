@@ -167,5 +167,32 @@
         "1781478944645-business-process.md"
       ]
     }
+  ],
+  "superseded_questions": [
+    {
+      "question": "Who records the licensor approval, and where is it recorded?",
+      "expected_points": [
+        "Jessica, the Licensing Manager, records the approval",
+        "The approval is recorded in the Artwork Log",
+        "Recording the approval comes before the purchase order is created"
+      ],
+      "expected_source_titles": [
+        "licensing-approval-procedure.pdf",
+        "teams-approval-2026-03-14.txt",
+        "licensing-approval-flowchart.png"
+      ]
+    },
+    {
+      "question": "Why can't buyers raise a purchase order while licensing approval is pending?",
+      "expected_points": [
+        "A purchase order cannot be cut until the approval is recorded",
+        "Buyers cannot commit a ship date to the vendor without the purchase order",
+        "Buyers absorb the delay when approval is slow"
+      ],
+      "expected_source_titles": [
+        "teams-approval-2026-03-14.txt",
+        "licensing-approval-flowchart.png"
+      ]
+    }
   ]
 }

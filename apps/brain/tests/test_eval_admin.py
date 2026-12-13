@@ -176,16 +176,16 @@ def test_admin_approve_edit_retire_actions(
 
 
 def test_b1_drafts_load_as_unapproved_drafts(eval_env: None, db: Any) -> None:
-    """The B1 batch loads 30 drafts: unapproved, 5 abstention, 3-6 points
+    """The B1 batch loads 29 drafts: unapproved, 5 abstention, 3-6 points
     each, recommendations present, and no duplicate of the seed set."""
     del eval_env
-    assert load_seed(B1_SEED_PATH) == 27
+    assert load_seed(B1_SEED_PATH) == 29
     assert load_seed(B1_SEED_PATH) == 0
     rows = db.execute(
         "SELECT question, expected_points, abstention, recommendation, "
         "approved_at, retired_at FROM cmap.eval_question"
     ).fetchall()
-    assert len(rows) == 27
+    assert len(rows) == 29
     for question, points, abstention, recommendation, approved_at, retired_at in rows:
         assert 3 <= len(points) <= 6, question
         assert abstention is False or abstention is True
@@ -211,6 +211,7 @@ def test_b1_drafts_meet_function_coverage(eval_env: None) -> None:
     cross = 0
     abstention = 0
     for item in items:
+        assert 3 <= len(item["expected_points"]) <= 6, item["question"]
         tags = item["functions"]
         assert tags, item["question"]
         assert set(tags) <= set(FUNCTIONS), item["question"]
