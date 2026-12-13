@@ -187,6 +187,7 @@ def test_fetch_groups_rows_and_validates_dates():
     shipped, invoiced = (c.kwargs for c in event.call_args_list)
     assert shipped["activity"] == "Shipped to customer"
     assert shipped["attributes"]["ship_qty"] == 1.0
+    assert ", shipped 1" in shipped["quote"]
     assert shipped["occurred_at"].date() == date(2026, 1, 1)
     assert invoiced["activity"] == "Invoiced"
     text = store.call_args.args[2]
