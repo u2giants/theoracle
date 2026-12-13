@@ -375,3 +375,23 @@ def test_packaging_stage_is_the_licensor_packaging_approval_only() -> None:
     assert rows["packaging"]["evidence_ids"] == ["22"]
     # A packaging submission or approval is not the product concept approval.
     assert rows["licensor_concept"]["status"] == "unknown"
+
+
+def test_dispatch_shows_partial_shipment_per_line() -> None:
+    """#768 B4: shipped quantity per line; a partial ship is not a full dispatch."""
+    from brain.item_trace import line_results
+
+    data = _split_order({"SO1:1": {"fulfills", "bills"}, "SO1:2": {"fulfills", "bills"}})
+    data["events"] = [
+        {"event_id": 31, "object": "order_line:SO1:1", "activity": "Shipped to customer",
+         "attributes": {"ship_qty": 40.0, "ordered_qty": 100.0,
+                        "date_basis": "aligned_invoice_date"}},
+        {"event_id": 32, "object": "order_line:SO1:2", "activity": "Shipped to customer",
+         "attributes": {"ship_qty": 50.0, "ordered_qty": 50.0}},
+    ]
+    rows = {r["order_line"]: r for r in line_results(data)}
+    assert rows["SO1:1"]["dispatch"]["status"] == "partial"
+    assert rows["SO1:2"]["dispatch"]["status"] == "full"
+    # Dispatch never makes a line complete or proves delivery.
+    assert not any(r["chain_complete"] for r in rows.values())
+    assert {r["delivery_status"] for r in rows.values()} == {"unknown"}

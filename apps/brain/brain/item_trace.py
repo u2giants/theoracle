@@ -380,6 +380,19 @@ def line_results(data: dict[str, Any]) -> list[dict[str, Any]]:
             out[r["from_key"]][name].append(r["to_key"])
         elif r.get("to_type") == "order_line" and r["to_key"] in out:
             out[r["to_key"]][name].append(r["from_key"])
+    # Dispatch: the line's shipped quantity, dated by its aligned invoice.
+    shipped: dict[str, dict[str, Any]] = {}
+    for e in data.get("events", []):
+        attrs = e.get("attributes") or {}
+        if e.get("activity") == "Shipped to customer" and e.get("object", "").startswith(
+            "order_line:"
+        ):
+            got, want = attrs.get("ship_qty") or 0, attrs.get("ordered_qty") or 0
+            shipped[e["object"].split(":", 1)[1]] = {
+                "status": "full" if want and got >= want else "partial",
+                "shipped_qty": got, "ordered_qty": want,
+                "event_id": e.get("event_id"), "date_basis": attrs.get("date_basis"),
+            }
     for row in out.values():
         # The trace has no verified line allocation, dispatch or full receipt quantity.
         row["chain_complete"] = False
@@ -388,7 +401,7 @@ def line_results(data: dict[str, Any]) -> list[dict[str, Any]]:
         row["production_allocation"] = (
             "order_level_unproven_for_line" if row["production_orders"] else "none"
         )
-        row["dispatch"] = "unproven"
+        row["dispatch"] = shipped.get(row["order_line"], "unproven")
         row["delivery_status"] = "receipt_recorded" if row["receipts"] else "unknown"
     return [out[k] for k in sorted(out)]
 

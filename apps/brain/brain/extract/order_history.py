@@ -78,6 +78,13 @@ INVOICES_SQL = (
     "WHERE line_id = ANY(%(ids)s::uuid[]) AND btrim(invoice_no) <> '' "
     "AND invoice_date IS NOT NULL AND date_alignment_proven"
 )
+# Shipped quantity per line (#768 B4 dispatch). The component table carries no
+# ship date; dispatch is dated by the line's date-aligned invoice only.
+SHIPPED_SQL = (
+    "SELECT line_id::text, sum(ship_qty), sum(order_qty) "
+    "FROM coldlion.order_history_component WHERE line_id = ANY(%(ids)s::uuid[]) "
+    "GROUP BY line_id"
+)
 PRODUCTION_SQL = """
 SELECT po.production_order_number, po.factory_id::text, po.sent_po_date, po.etd, po.eta,
   po.warehouse_date, po.actual_ship_date
@@ -158,6 +165,13 @@ def fetch_orders(
             continue
         order, line = by_id[rid]
         order.invoices[rid].append((str(inv).strip(), when))
+    try:
+        for rid, shipped, ordered in src.execute(SHIPPED_SQL, {"ids": ids}).fetchall():
+            by_id[rid][1]["shipped"] = shipped
+            by_id[rid][1]["ordered"] = ordered
+    except psycopg.errors.InsufficientPrivilege:
+        # Grant not yet in place (popcre/shared-db#7661): dispatch stays unproven.
+        src.rollback()
     production: dict[str, dict[str, Any]] = {}
     if nums:
         for row in src.execute(PRODUCTION_SQL, {"nums": sorted(nums)}).fetchall():
@@ -179,6 +193,7 @@ def _line_text(order: Order, line: dict[str, Any]) -> str:
         f"customer {line.get('customer', order.customer) or '-'}, customer PO {line['po'] or '-'}, "
         f"qty {line['qty']}, entered {entered}, "
         f"production order {line['prod_ref'] or '-'}"
+        + (f", shipped {line['shipped']}" if line.get("shipped") is not None else "")
     )
 
 
@@ -278,6 +293,7 @@ def ingest_order(
         when: datetime,
         quote: str,
         objects: list[tuple[str, str, str]],
+        extra: dict[str, Any] | None = None,
     ) -> None:
         upsert_event(
             conn,
@@ -290,7 +306,8 @@ def ingest_order(
             chunk_id=chunk_id,
             quote=quote,
             objects=objects,
-            attributes={"mapping": MAPPING_VERSION, "timestamp_semantics": "date"},
+            attributes={"mapping": MAPPING_VERSION, "timestamp_semantics": "date",
+                        **(extra or {})},
             function_id=function_id,
         )
         counts["events"] += 1
@@ -401,6 +418,20 @@ def ingest_order(
                 f"{line_key}:pick:{ticket}",
                 tq,
                 None,
+            )
+        shipped = line.get("shipped")
+        dated = [d for _, w in order.invoices.get(line["id"], []) if (d := _at(w))]
+        if shipped and dated:
+            event(
+                f"{line_key}:shipped",
+                "Shipped to customer",
+                max(dated),
+                f"Sales order {order.key} line {ln}: shipped {shipped} of "
+                f"{line.get('ordered') or line['qty']}, dated by its invoice",
+                [("order", order.key, "subject"), ("order_line", line_key, "subject")],
+                {"ship_qty": float(shipped),
+                 "ordered_qty": float(line.get("ordered") or line["qty"] or 0),
+                 "date_basis": "aligned_invoice_date"},
             )
         for inv, when in sorted(order.invoices.get(line["id"], []), key=str):
             invoice_at = _at(when)
