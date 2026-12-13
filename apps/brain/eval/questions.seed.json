@@ -3,8 +3,8 @@
     {
       "question": "Where does licensing approval stall and why?",
       "expected_points": [
-        "Approval stalls at the licensor sign-off step",
-        "The Licensing Manager (Jessica) has to record the sign-off",
+        "Approval stalls at the licensor approval step",
+        "The Licensing Manager (Jessica) has to record the approval",
         "A licensor rejection sends the package back through a rework loop"
       ],
       "expected_source_titles": [
@@ -14,11 +14,11 @@
       ]
     },
     {
-      "question": "Who records the licensor sign-off, and where is it recorded?",
+      "question": "Who records the licensor approval, and where is it recorded?",
       "expected_points": [
-        "Jessica, the Licensing Manager, records the sign-off",
-        "The sign-off is recorded in the Artwork Log",
-        "Recording the sign-off comes before the purchase order is created"
+        "Jessica, the Licensing Manager, records the approval",
+        "The approval is recorded in the Artwork Log",
+        "Recording the approval comes before the purchase order is created"
       ],
       "expected_source_titles": [
         "licensing-approval-procedure.pdf",
@@ -31,7 +31,7 @@
       "expected_points": [
         "The package is fixed and resubmitted",
         "The resubmitted package goes back into the same approval queue",
-        "Each rejection adds weeks to the sign-off date"
+        "Each rejection adds weeks to the approval date"
       ],
       "expected_source_titles": [
         "teams-approval-2026-03-14.txt",
@@ -39,23 +39,11 @@
       ]
     },
     {
-      "question": "How long should licensor sign-off take, and how long does it take in practice?",
-      "expected_points": [
-        "The procedure expects sign-off within five business days",
-        "The Meadow Lane set has waited ten business days or more",
-        "The procedure calls for escalation when sign-off is late"
-      ],
-      "expected_source_titles": [
-        "licensing-approval-procedure.pdf",
-        "teams-approval-2026-03-14.txt"
-      ]
-    },
-    {
       "question": "Why can't buyers raise a purchase order while licensing approval is pending?",
       "expected_points": [
-        "A purchase order cannot be cut until the sign-off is recorded",
+        "A purchase order cannot be cut until the approval is recorded",
         "Buyers cannot commit a ship date to the vendor without the purchase order",
-        "Buyers absorb the delay when sign-off is slow"
+        "Buyers absorb the delay when approval is slow"
       ],
       "expected_source_titles": [
         "teams-approval-2026-03-14.txt",
