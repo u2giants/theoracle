@@ -28,6 +28,7 @@ from psycopg.types.json import Jsonb
 
 from brain.config import get_settings
 from brain.graph_ms import get_retry
+from brain.intake.screen import screen
 from brain.intake.sizing import (
     CLICKUP,
     clickup_member,
@@ -196,9 +197,10 @@ def collect(
 
 _UPSERT_ITEM = """
 INSERT INTO cmap.intake_item
-  (origin, external_id, thread_key, author_ref, sent_at, body_text, raw, content_hash, collected_at)
+  (origin, external_id, thread_key, author_ref, sent_at, body_text, raw, content_hash, drop_reason,
+   collected_at)
 VALUES ('clickup', %(external_id)s, %(thread_key)s, %(author_ref)s, %(sent_at)s,
-        %(body_text)s, %(raw)s, %(content_hash)s, now())
+        %(body_text)s, %(raw)s, %(content_hash)s, %(drop_reason)s, now())
 ON CONFLICT (origin, external_id) DO UPDATE SET
   thread_key = EXCLUDED.thread_key,
   author_ref = EXCLUDED.author_ref,
@@ -206,9 +208,12 @@ ON CONFLICT (origin, external_id) DO UPDATE SET
   body_text = EXCLUDED.body_text,
   raw = EXCLUDED.raw,
   content_hash = EXCLUDED.content_hash,
+  drop_reason = COALESCE(EXCLUDED.drop_reason, cmap.intake_item.drop_reason),
   collected_at = now()
+-- A row blanked by the secret rule is never written back.
+WHERE cmap.intake_item.drop_reason IS DISTINCT FROM 'secret'
 -- #768 1.2: a retracted item is never restored by re-collection.
-WHERE NOT cmap.intake_item.suppress_recollect
+  AND NOT cmap.intake_item.suppress_recollect
 """
 
 _UPSERT_THREAD = """
@@ -229,7 +234,18 @@ ON CONFLICT (origin, thread_key) DO UPDATE SET
 def store_task(conn: psycopg.Connection, task: dict, items: list[dict]) -> None:
     """Upsert one task's items and its thread; re-running changes nothing new."""
     for it in items:
-        conn.execute(_UPSERT_ITEM, {**it, "raw": Jsonb(it["raw"])})
+        # B2: screen credentials before anything is written.
+        body, raw, chash, drop = screen(it["body_text"], it["raw"], it["content_hash"])
+        conn.execute(
+            _UPSERT_ITEM,
+            {
+                **it,
+                "body_text": body,
+                "raw": Jsonb(raw),
+                "content_hash": chash,
+                "drop_reason": drop,
+            },
+        )
     times = [it["sent_at"] for it in items if it["sent_at"]]
     task_id = str(task["id"])
     title = task.get("name")

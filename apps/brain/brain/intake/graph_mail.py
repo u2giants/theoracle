@@ -31,6 +31,7 @@ from psycopg.types.json import Json
 
 from brain.config import get_settings
 from brain.graph_ms import GRAPH, graph_pages, graph_token
+from brain.intake.screen import screen
 from brain.intake.sizing import resolve_people
 from brain.read.chunk import count_tokens
 
@@ -185,9 +186,10 @@ def collect(
 
 _ITEM_SQL = """
 INSERT INTO cmap.intake_item
-  (origin, external_id, thread_key, author_ref, sent_at, body_text, raw, content_hash)
+  (origin, external_id, thread_key, author_ref, sent_at, body_text, raw, content_hash,
+   drop_reason)
 VALUES ('email', %(external_id)s, %(thread_key)s, %(author_ref)s,
-        %(sent_at)s, %(body_text)s, %(raw)s, %(content_hash)s)
+        %(sent_at)s, %(body_text)s, %(raw)s, %(content_hash)s, %(drop_reason)s)
 ON CONFLICT (origin, external_id) DO UPDATE SET
   thread_key = EXCLUDED.thread_key,
   author_ref = EXCLUDED.author_ref,
@@ -195,6 +197,7 @@ ON CONFLICT (origin, external_id) DO UPDATE SET
   body_text = EXCLUDED.body_text,
   raw = EXCLUDED.raw,
   content_hash = EXCLUDED.content_hash,
+  drop_reason = COALESCE(EXCLUDED.drop_reason, cmap.intake_item.drop_reason),
   collected_at = now()
 -- A row blanked by the secret rule (step 1.4) is never written back.
 WHERE cmap.intake_item.drop_reason IS DISTINCT FROM 'secret'
@@ -222,6 +225,8 @@ def store(conn: psycopg.Connection, threads: list[Thread]) -> None:
     with conn.cursor() as cur:
         for th in threads:
             for it in th.items:
+                # B2: screen credentials before anything is written.
+                body, raw, chash, drop = screen(it.body_text, it.raw, it.content_hash)
                 cur.execute(
                     _ITEM_SQL,
                     {
@@ -229,9 +234,10 @@ def store(conn: psycopg.Connection, threads: list[Thread]) -> None:
                         "thread_key": it.thread_key,
                         "author_ref": it.author_ref,
                         "sent_at": it.sent_at,
-                        "body_text": it.body_text,
-                        "raw": Json(it.raw),
-                        "content_hash": it.content_hash,
+                        "body_text": body,
+                        "raw": Json(raw),
+                        "content_hash": chash,
+                        "drop_reason": drop,
                     },
                 )
             cur.execute(

@@ -35,6 +35,7 @@ from brain.config import Settings, get_settings, intake_spend_cap, openai_api_ke
 from brain.db import get_pool, insert_job
 from brain.intake.gate import gate_pending_threads
 from brain.intake.retract import lock_intake_source_changes, thread_source_ids
+from brain.intake.screen import contains_secret
 from brain.intake.spend import RunBudget
 from brain.llm_batch import is_openai_batch_model
 from brain.read.chunk import WINDOW_TOKENS, count_tokens
@@ -112,10 +113,18 @@ def render_thread(rows: list[dict[str, Any]], origin: str, now: datetime) -> str
     turns = []
     for r in rows:
         when = safe_time(r["sent_at"], r["collected_at"], now)
-        text = REMOVED_MARKER if r["drop_reason"] == "secret" else r["body_text"]
+        # B2: a row stored before pre-storage screening is re-screened here,
+        # so no credential reaches a source, index or model.
+        secret = r["drop_reason"] == "secret" or contains_secret(
+            r["body_text"], r["raw"]
+        )
+        text = REMOVED_MARKER if secret else r["body_text"]
+        speaker = speaker_of(origin, r["author_ref"], r["raw"] or {})
+        if contains_secret(speaker, None):
+            speaker = "Unknown"
         turns.append(
             {
-                "speaker": speaker_of(origin, r["author_ref"], r["raw"] or {}),
+                "speaker": speaker,
                 "text": text,
                 "timestamp": when.astimezone(UTC).isoformat(),
             }

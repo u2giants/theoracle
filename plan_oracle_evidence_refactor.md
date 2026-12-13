@@ -18,7 +18,7 @@ Start A1 and the B4 false-completion regression in parallel. Release each verifi
 | A1 | Five-product rehearsal and baseline | ⬜ open | source manifest, failure inventory and auditor assignment |
 | A2 | Independent references for decisions and exceptions | ⬜ open | reproducible draw, sealed priorities, exception counts and live-window feasibility |
 | B1 | Mail copies, privacy and continuity | ⬜ open | revocation, stale-read and recovery proofs before rollout |
-| B2 | Full-message capture and safe cleaning | ⬜ open | leak and restart tests |
+| B2 | Full-message capture and safe cleaning | ◐ partial 2026-12-13: pre-storage credential screen for mail, Teams and ClickUp plus ingest re-screen (apps/brain/tests/test_intake_screen.py); shared per-change cleaner, full-body capture and version integration open | leak and restart tests |
 | B3 | Attachments and changing conversations | ⬜ open | attachment and late-reply recovery |
 | B4 | Receipt and full journey verified separately | ⬜ open | pilot receipts, stage-by-stage proof and missing-link controls |
 | C1 | Company-wide answers, calculations and advice | ⬜ open | verified impacts, correct first action, arithmetic and permission tests |
