@@ -356,6 +356,16 @@ def run(
     counts: dict[str, Any] = {"estimated_usd": 0.0}
     pool = get_pool(settings)
     with pool.connection() as conn:
+        # B2 (#768): blank any secret row an older collector re-filled.
+        reblanked = conn.execute(
+            "UPDATE cmap.intake_item SET body_text = '', raw = '{}'::jsonb, "
+            "content_hash = encode(sha256(''::bytea), 'hex') "
+            "WHERE drop_reason = 'secret' "
+            "AND (body_text <> '' OR raw <> '{}'::jsonb)"
+        ).rowcount
+        conn.commit()
+        if reblanked:
+            counts["secret_reblanked"] = reblanked
         if run_gate:
             gate_stats = gate_pending_threads(
                 conn,
