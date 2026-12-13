@@ -677,6 +677,53 @@ def run_collect(
         ):
             _queue_unscoped_ingest(conn)
             conn.commit()
+    if mode == "delta" and settings.brain_intake_enabled:
+        report["files"] = run_message_files(settings)
+    return report
+
+
+FILES_PER_RUN = 300
+
+
+def run_message_files(
+    settings: Settings | None = None, *, recover_days: int | None = None, limit: int = FILES_PER_RUN
+) -> dict[str, Any]:
+    """#768 B3: capture files on collected mail and Teams messages (bounded per run).
+
+    ``recover_days`` first flags messages stored before B3 that Graph says carry
+    files, for every enabled mailbox, so the sweep recovers them.
+    """
+    from brain.graph_ms import graph_token
+    from brain.intake import message_files
+
+    settings = settings or get_settings()
+    report: dict[str, Any] = {}
+    try:
+        with (
+            get_pool(settings).connection() as conn,
+            httpx.Client(
+                headers={"Authorization": f"Bearer {graph_token()}"}, timeout=60
+            ) as client,
+        ):
+            if recover_days:
+                since = _iso(datetime.now(UTC) - timedelta(days=int(recover_days)))
+                flagged = 0
+                for person in _roster(conn):
+                    if not person.email or "email" not in person.origins:
+                        continue
+                    try:
+                        flagged += message_files.mark_mail_with_files(
+                            conn, client, str(person.email), since
+                        )
+                        conn.commit()
+                    except Exception as exc:  # noqa: BLE001 - one mailbox never stops the rest
+                        conn.rollback()
+                        logger.warning("message_files recover: %s", type(exc).__name__)
+                report["flagged"] = flagged
+            report.update(message_files.sweep(conn, client, limit=limit))
+    except Exception as exc:  # noqa: BLE001 - file capture never fails collection
+        logger.warning("message_files: deferred (%s)", type(exc).__name__)
+        report["deferred"] = type(exc).__name__
     return report
 
 
@@ -1362,6 +1409,16 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
         from brain.intake.clickup_projection import run as project_clickup
 
         logger.info("intake_collect: %s", project_clickup(get_settings()))
+        return
+    if payload.get("mode") == "message_files":
+        logger.info(
+            "intake_collect: %s",
+            run_message_files(
+                get_settings(),
+                recover_days=payload.get("recover_days"),
+                limit=int(payload.get("limit") or FILES_PER_RUN),
+            ),
+        )
         return
     if payload.get("mode") == "clickup_paths":
         logger.info("intake_collect: %s", run_clickup_paths(get_settings()))

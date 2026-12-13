@@ -110,6 +110,19 @@ def safe_time(
     return min(t, now)
 
 
+def file_note(files: dict[str, Any] | None) -> str | None:
+    """B3: say which files the message carried, so a gap is never silent."""
+    if not files:
+        return None
+    read, gaps = int(files.get("read") or 0), [g for g in files.get("gaps") or [] if g]
+    if not read and not gaps:
+        return None
+    parts = [f"{read} attached file(s) read separately"] if read else []
+    if gaps:
+        parts.append("some attached files could not be read (" + ", ".join(sorted(gaps)) + ")")
+    return "[" + "; ".join(parts) + "]"
+
+
 def render_thread(rows: list[dict[str, Any]], origin: str, now: datetime) -> str:
     """JSON turn list; a secret-dropped message stays as a marker turn."""
     turns = []
@@ -122,6 +135,9 @@ def render_thread(rows: list[dict[str, Any]], origin: str, now: datetime) -> str
             r["body_text"], r["raw"]
         )
         text = REMOVED_MARKER if secret else (clean_text or r["body_text"])
+        note = None if secret else file_note(r.get("files"))
+        if note:
+            text = f"{text}\n{note}" if text else note
         speaker = speaker_of(origin, r["author_ref"], r["raw"] or {})
         if contains_secret(speaker, None):
             speaker = "Unknown"
@@ -283,7 +299,12 @@ def _threads(
 
 def _items(conn: Any, origin: str, key: str) -> list[dict[str, Any]]:
     rows = conn.execute(
-        "SELECT author_ref, sent_at, body_text, raw, drop_reason, collected_at "
+        "SELECT author_ref, sent_at, body_text, raw, drop_reason, collected_at, "
+        # B3: files on the message: how many are readable, which could not be.
+        "(SELECT jsonb_build_object('read', count(*) FILTER (WHERE f.status = 'ready'), "
+        "'gaps', COALESCE(jsonb_agg(DISTINCT f.gap_reason) FILTER (WHERE f.status = 'gap'), "
+        "'[]'::jsonb)) FROM cmap.message_file f WHERE f.origin = intake_item.origin "
+        "AND f.message_ref = intake_item.external_id AND f.status <> 'withdrawn') "
         "FROM cmap.intake_item WHERE origin = %s AND thread_key = %s "
         "AND (drop_reason IS NULL OR drop_reason = 'secret') "
         # #768 1.2: a retracted message never re-enters a re-assembled thread.
@@ -291,7 +312,7 @@ def _items(conn: Any, origin: str, key: str) -> list[dict[str, Any]]:
         "ORDER BY sent_at NULLS LAST, id",
         (origin, key),
     ).fetchall()
-    cols = ("author_ref", "sent_at", "body_text", "raw", "drop_reason", "collected_at")
+    cols = ("author_ref", "sent_at", "body_text", "raw", "drop_reason", "collected_at", "files")
     return [dict(zip(cols, r, strict=True)) for r in rows]
 
 

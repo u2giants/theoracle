@@ -314,6 +314,11 @@ def retract_intake_item(conn: Any, origin: str, external_id: str) -> bool:
     if row is None:
         return False
     thread_key = row[0]
+    if origin in ("email", "teams_chat"):
+        # B3: the message's files lose this parent; a file with none left goes too.
+        from brain.intake.message_files import withdraw_message_files  # noqa: PLC0415
+
+        withdraw_message_files(conn, origin, external_id)
     source_ids = thread_source_ids(conn, origin, thread_key)
     if (
         origin == "clickup"
