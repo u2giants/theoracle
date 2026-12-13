@@ -22,7 +22,7 @@ class _Conn:
             return R(self.replay)
         if sql is cap.ROSTER_SQL:
             return R([(e,) for e in self.roster])
-        return R(self.oracle.get(params[0], []))
+        return R([(c, m, r) for c in params[0] for m, r in self.oracle.get(c, [])])
 
 
 def _raw(cid, frm, to):

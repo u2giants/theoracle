@@ -41,8 +41,8 @@ FROZEN_SQL = (
     "SELECT id::text, raw FROM cmap.intake_item WHERE id = ANY(%(ids)s::uuid[])"
 )
 ORACLE_SQL = (
-    "SELECT raw->>'internetMessageId', retracted_at IS NOT NULL FROM cmap.intake_item "
-    "WHERE origin = 'email' AND raw->>'conversationId' = %s"
+    "SELECT raw->>'conversationId', raw->>'internetMessageId', retracted_at IS NOT NULL "
+    "FROM cmap.intake_item WHERE origin = 'email' AND raw->>'conversationId' = ANY(%s)"
 )
 ROSTER_SQL = (
     "SELECT lower(email) FROM cmap.intake_roster WHERE active AND email IS NOT NULL"
@@ -126,12 +126,14 @@ def capture(
     oracle_retracted: set[str] = set()
     oracle_checked: set[str] = set()
     complete = searched - incomplete
-    for cid in conversations:
-        for mid, retracted in conn.execute(ORACLE_SQL, (cid,)).fetchall():
-            if mid:
-                (oracle_retracted if retracted else oracle_active).add(mid)
-                if not retracted and cid in complete:
-                    oracle_checked.add(mid)
+    # One scan for all conversations: a query per conversation rescanned the
+    # whole email table each time and took most of an hour in production.
+    rows = conn.execute(ORACLE_SQL, (sorted(conversations),)).fetchall()
+    for cid, mid, retracted in rows:
+        if mid:
+            (oracle_retracted if retracted else oracle_active).add(mid)
+            if not retracted and cid in complete:
+                oracle_checked.add(mid)
 
     return {
         "replay_count": len(ids),
@@ -181,8 +183,9 @@ def _graph_lookup(client: Any) -> Lookup:
             if not any(message.get("parentFolderId") for message in messages):
                 return messages
             excluded = {
-                get_retry(client, f"{base}/mailFolders/{folder}", params={"$select": "id"})
-                .json()["id"]
+                get_retry(
+                    client, f"{base}/mailFolders/{folder}", params={"$select": "id"}
+                ).json()["id"]
                 for folder in _EXCLUDED_FOLDERS
             }
             return [m for m in messages if m.get("parentFolderId") not in excluded]
