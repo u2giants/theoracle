@@ -394,14 +394,18 @@ def seed_roster_if_empty(conn: Any, settings: Settings) -> int:
     return len(rows)
 
 
+# Directory departures stop collection while preserving collected history.
+_DEPARTED = (
+    "EXISTS (SELECT 1 FROM public.employees e "
+    "WHERE e.id = r.employee_id AND e.disabled_at IS NOT NULL)"
+)
+
+
 def _roster(conn: Any, employee_id: str | None = None) -> list[Person]:
     rows = conn.execute(
         "SELECT employee_id::text, email, display_name, origins, backfill_days, "
         "backfill_done_at, updated_at FROM cmap.intake_roster r WHERE active "
-        # A departed employee (directory sync sets disabled_at) is never collected;
-        # their already-collected history stays usable (#768 B1, 2026-12-13).
-        "AND NOT EXISTS (SELECT 1 FROM public.employees e "
-        "  WHERE e.id = r.employee_id AND e.disabled_at IS NOT NULL) "
+        f"AND NOT {_DEPARTED} "
         + ("AND employee_id = %s " if employee_id else "")
         + "ORDER BY employee_id",
         (employee_id,) if employee_id else (),
@@ -491,6 +495,7 @@ def _refresh_watermark(conn: Any, origin: str) -> None:
         "UPDATE cmap.connector_state cs SET watermark_at = ("
         "  SELECT min((cs.cursor->>r.employee_id::text)::timestamptz) "
         "  FROM cmap.intake_roster r WHERE r.active AND cs.origin = ANY(r.origins) "
+        f"  AND NOT {_DEPARTED} "
         "  AND cs.cursor ? r.employee_id::text"
         ") WHERE cs.origin = %s",
         (origin,),
@@ -1213,7 +1218,8 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
     permissions, recording copies; per-mailbox progress is committed so a
     restart resumes. Then quarantines (excludes from Brain use) email sources
     whose messages all fall inside the re-read window yet no mailbox holds.
-    Messages older than the window are left alone. Counts only; no content.
+    Older messages and legacy mail that could be in a skipped departed
+    mailbox are left alone. Counts only; no content.
     """
     from brain.intake.retract import quarantine_or_revoke_source
 
@@ -1295,7 +1301,14 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
             "AND NOT EXISTS (SELECT 1 FROM cmap.intake_item i "
             "  WHERE i.origin = 'email' AND i.thread_key = t.thread_key "
             "  AND (i.sent_at < %s OR EXISTS (SELECT 1 FROM cmap.mail_occurrence o "
-            "  WHERE o.intake_item_id = i.id AND o.removed_at IS NULL)))",
+            "  WHERE o.intake_item_id = i.id AND o.removed_at IS NULL) "
+            # Legacy items have no mailbox provenance. A skipped mailbox may
+            # hold their only copy, so the re-read cannot establish absence.
+            "  OR (EXISTS (SELECT 1 FROM cmap.intake_roster r "
+            "    WHERE 'email' = ANY(r.origins) AND r.email IS NOT NULL "
+            f"    AND {_DEPARTED}) "
+            "    AND NOT EXISTS (SELECT 1 FROM cmap.mail_occurrence o "
+            "      WHERE o.intake_item_id = i.id))))",
             (floor,),
         ).fetchall()
         for (source_id,) in rows:
@@ -1366,6 +1379,7 @@ def maybe_queue_intake_collect(settings: Settings | None = None) -> bool:
             "SELECT EXISTS (SELECT 1 FROM cmap.connector_state cs "
             "JOIN cmap.intake_roster r ON r.active AND cs.origin = ANY(r.origins) "
             "WHERE cs.status NOT IN ('paused', 'auth_expired') "
+            f"AND NOT {_DEPARTED} "
             "AND (cs.backoff_until IS NULL OR cs.backoff_until <= now()))"
         ).fetchone()[0]
         if collectable:
@@ -1382,7 +1396,8 @@ def maybe_queue_intake_collect(settings: Settings | None = None) -> bool:
             queued = queued or row is not None
         for (emp,) in conn.execute(
             "SELECT r.employee_id::text FROM cmap.intake_roster r "
-            "WHERE r.active AND r.backfill_done_at IS NULL AND EXISTS ("
+            "WHERE r.active AND r.backfill_done_at IS NULL "
+            f"AND NOT {_DEPARTED} AND EXISTS ("
             "  SELECT 1 FROM cmap.connector_state cs "
             "  WHERE cs.origin = ANY(r.origins) "
             "  AND cs.status NOT IN ('paused', 'auth_expired') "

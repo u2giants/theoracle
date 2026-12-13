@@ -665,9 +665,22 @@ def test_departed_employee_is_not_collected(db: Any) -> None:
     )
     db.commit()
     try:
-        _roster(db, gone, ["email"])
+        _roster(db, gone, ["email"], backfilled=False)
+        db.commit()
+        assert not collect.maybe_queue_intake_collect(_settings())
+
         _roster(db, EMP_B, ["email"])
         assert [p.employee_id for p in collect._roster(db)] == [EMP_B]
+        collect._advance_partition(db, "email", gone, T0)
+        active_watermark = T0 + timedelta(days=1)
+        collect._advance_partition(db, "email", EMP_B, active_watermark)
+        collect._refresh_watermark(db, "email")
+        assert _state(db, "email")["watermark_at"] == active_watermark
+
+        assert collect.maybe_queue_intake_collect(_settings())
+        assert db.execute(
+            "SELECT payload->>'mode' FROM cmap.job WHERE kind = 'intake_collect'"
+        ).fetchall() == [("delta",)]
     finally:
         db.rollback()
         db.execute("DELETE FROM cmap.intake_roster WHERE employee_id = %s", (gone,))

@@ -312,8 +312,13 @@ def test_copy_path_screens_credentials_before_write(db: Any) -> None:
     assert body == "" and drop == "secret"
 
 
+@pytest.mark.parametrize("departed_mailbox", [False, True])
 def test_one_time_reread_quarantines_only_unheld_recent_mail(
-    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+    db: Any,
+    storage: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    departed_mailbox: bool,
 ) -> None:
     from brain.intake import collect, ingest
 
@@ -343,6 +348,25 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
         "VALUES (%s, %s, 'x', '{email}')",
         (EMP_A, BOX_A),
     )
+    if departed_mailbox:
+        db.execute(
+            "INSERT INTO public.employees (id, email, name, disabled_at) "
+            "VALUES (%s, %s, 'Departed', now())",
+            (EMP_B, BOX_B),
+        )
+        db.execute(
+            "INSERT INTO cmap.intake_roster (employee_id, email, display_name, origins) "
+            "VALUES (%s, %s, 'Departed', '{email}')",
+            (EMP_B, BOX_B),
+        )
+
+        def clean_departure() -> None:
+            db.rollback()
+            db.execute("DELETE FROM cmap.intake_roster WHERE employee_id = %s", (EMP_B,))
+            db.execute("DELETE FROM public.employees WHERE id = %s", (EMP_B,))
+            db.commit()
+
+        request.addfinalizer(clean_departure)
     db.execute(
         "UPDATE cmap.connector_state SET cursor = '{}'::jsonb WHERE origin = 'email'"
     )
@@ -378,14 +402,15 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
     monkeypatch.setattr(collect, "_read_mail", fake_read)
     report = collect.run_mail_reread()
     assert reads == [BOX_A]
-    assert report["quarantined"] == 1 and report["failed"] == 0
+    assert report["quarantined"] == (0 if departed_mailbox else 1)
+    assert report["failed"] == 0
     scopes = dict(
         db.execute(
             "SELECT t.thread_key, s.visibility_scope FROM cmap.intake_thread t "
             "JOIN cmap.source s ON s.id = t.source_id WHERE t.origin = 'email'"
         ).fetchall()
     )
-    assert scopes["unheld"] == "quarantined"
+    assert (scopes["unheld"] == "quarantined") is (not departed_mailbox)
     assert scopes["held"] != "quarantined" and scopes["old"] != "quarantined"
     # Resumable: a second run skips the finished mailbox and quarantines nothing new.
     again = collect.run_mail_reread()
