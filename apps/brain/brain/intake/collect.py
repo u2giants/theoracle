@@ -1111,8 +1111,10 @@ def restore_false_withdrawals(conn: Any) -> int:
     rows = conn.execute(
         "UPDATE cmap.intake_item i SET retracted_at = NULL, suppress_recollect = false, "
         "withdrawal_reason = NULL, withdrawal_scope = NULL, withdrawal_origin = NULL, "
-        "withdrawal_evidence = jsonb_build_object('restored_at', now(), "
-        "'proof', 'copy_reobserved_present', 'prior_reason', i.withdrawal_reason) "
+        "withdrawal_evidence = jsonb_build_object('restored_retractions', "
+        "COALESCE(i.withdrawal_evidence->'restored_retractions', '[]'::jsonb) "
+        "|| jsonb_build_array(i.retracted_at), 'proof', 'copy_reobserved_present', "
+        "'prior_reason', i.withdrawal_reason) "
         "FROM cmap.intake_thread t WHERE t.origin = i.origin AND t.thread_key = i.thread_key "
         "AND t.source_id IS NOT NULL AND i.origin = 'email' AND i.retracted_at IS NOT NULL "
         "AND i.drop_reason IS NULL "

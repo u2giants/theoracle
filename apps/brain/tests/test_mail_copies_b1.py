@@ -421,3 +421,43 @@ def test_reread_clears_false_withdrawal_but_never_erasure(db: Any) -> None:
         "AND payload->>'thread_prefix' = 'conv-1'"
     ).fetchone()[0]
     assert queued == 1
+
+
+def test_evidence_restore_overrides_retracted_hash_for_only_message(
+    db: Any, storage: Any
+) -> None:
+    from brain.intake import collect, ingest
+    from brain.intake.retract import retract_intake_item
+
+    item = _copy(db, BOX_A, "pa", EMP_A, body="only message in thread")
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+        "VALUES ('email', 'conv-1', 'kept', 1)"
+    )
+    db.commit()
+    assert ingest.ingest_thread(db, "email", "conv-1", "t", T0)[0] == "created"
+    db.commit()
+    ext = db.execute(
+        "SELECT external_id FROM cmap.intake_item WHERE id = %s", (item,)
+    ).fetchone()[0]
+    retract_intake_item(db, "email", ext)
+    db.execute(
+        "UPDATE cmap.intake_item SET withdrawal_reason = 'unknown_legacy' WHERE id = %s",
+        (item,),
+    )
+    db.execute(
+        "UPDATE cmap.mail_occurrence SET last_verified_at = now() + interval '1 minute' "
+        "WHERE intake_item_id = %s",
+        (item,),
+    )
+    db.commit()
+    assert collect.restore_false_withdrawals(db) == 1
+    db.commit()
+    outcome, _ = ingest.ingest_thread(db, "email", "conv-1", "t", T0)
+    db.commit()
+    assert outcome == "versioned"
+    live = db.execute(
+        "SELECT s.retracted_at IS NULL FROM cmap.intake_thread t JOIN cmap.source s "
+        "ON s.id = t.source_id WHERE t.thread_key = 'conv-1'"
+    ).fetchone()[0]
+    assert live
