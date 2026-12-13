@@ -94,6 +94,7 @@ def test_ingest_rejects_a_retracted_hash_without_item_retraction(
         ("old-source", "full", True, "read", NOW),
         (False,),
     ]
+    monkeypatch.setattr(ingest, "email_visibility", lambda _c, _k, *v: v)
     monkeypatch.setattr(ingest, "_items", lambda *_: [row("withdrawn source", 0)])
     get_storage = Mock()
     monkeypatch.setattr(ingest.storage_mod, "get_storage", get_storage)
@@ -112,6 +113,7 @@ def test_ingest_reassembles_without_deleting_the_retracted_version(
         (True,),
         None,
     ]
+    monkeypatch.setattr(ingest, "email_visibility", lambda _c, _k, *v: v)
     monkeypatch.setattr(ingest, "_items", lambda *_: [row("surviving note", 0)])
     monkeypatch.setattr(ingest, "thread_source_ids", lambda *_: ["earlier-source"])
     storage = Mock()

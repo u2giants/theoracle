@@ -13,7 +13,8 @@ CREATE TABLE IF NOT EXISTS cmap.mail_occurrence (
   tenant_id text NOT NULL,
   mailbox text NOT NULL,
   provider_id text NOT NULL,
-  intake_item_id uuid NOT NULL REFERENCES cmap.intake_item(id) ON DELETE CASCADE,
+  -- No foreign key: tombstones and copies must outlive staging truncation.
+  intake_item_id uuid NOT NULL,
   folder_id text,
   folder_state text NOT NULL DEFAULT 'present'
     CHECK (folder_state IN ('present', 'moved', 'removed', 'unknown')),
