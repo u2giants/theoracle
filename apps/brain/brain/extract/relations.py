@@ -1862,6 +1862,8 @@ def _claim_sibling_message_jobs(
             "WHERE j.kind = 'relations' AND j.state = 'queued' AND j.run_after <= now() "
             "  AND j.lane = %s "
             "  AND s.origin IS NOT NULL AND NOT COALESCE(s.colab_offload, false) "
+            # A drained worker claims nothing new, siblings included.
+            "  AND NOT COALESCE((SELECT draining FROM cmap.worker_setting WHERE id), false) "
             "  AND (NOT (j.payload ? 'generation') OR j.payload->>'generation' "
             "       IS NOT DISTINCT FROM generation.id) "
             "ORDER BY j.created_at "
