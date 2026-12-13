@@ -18,7 +18,7 @@
       "expected_points": [
         "Jessica, the Licensing Manager, records the approval",
         "The approval is recorded in the Artwork Log",
-        "Recording the approval comes before the purchase order is created"
+        "Recording the approval comes before the PO is created"
       ],
       "expected_source_titles": [
         "licensing-approval-procedure.pdf",
@@ -39,10 +39,10 @@
       ]
     },
     {
-      "question": "Why can't buyers raise a purchase order while licensing approval is pending?",
+      "question": "Why can't buyers raise a PO while licensing approval is pending?",
       "expected_points": [
-        "A purchase order cannot be cut until the approval is recorded",
-        "Buyers cannot commit a ship date to the vendor without the purchase order",
+        "A PO cannot be cut until the approval is recorded",
+        "Buyers cannot commit a ship date to the vendor without the PO",
         "Buyers absorb the delay when approval is slow"
       ],
       "expected_source_titles": [

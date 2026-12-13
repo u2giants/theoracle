@@ -3,7 +3,7 @@
     "Where does licensing approval stall and why?": "Approval stalls at the licensor approval step while the package waits on the licensor [1]. The procedure expects Jessica, the Licensing Manager, to record the approval [2]. The flowchart shows a rework loop when the licensor rejects the package [3].",
     "Who records the licensor approval, and where is it recorded?": "Jessica, the Licensing Manager, records the licensor approval [1]. The approval is filed in the Artwork Log [2]. The flowchart puts recording the approval before Create PO [3].",
     "What happens when the licensor rejects an artwork package?": "When the licensor rejects a package, design fixes it and resubmits it [1]. The corrected package goes back into the same queue [2]. Every bounce adds about three weeks to the approval date [3].",
-    "Why can't buyers raise a purchase order while licensing approval is pending?": "Buyers cannot cut a PO until the approval is recorded in the Artwork Log [1]. Without a PO the buyer cannot commit a ship date to the vendor [2]. The buyers end up absorbing the delay [3].",
+    "Why can't buyers raise a PO while licensing approval is pending?": "Buyers cannot cut a PO until the approval is recorded in the Artwork Log [1]. Without a PO the buyer cannot commit a ship date to the vendor [2]. The buyers end up absorbing the delay [3].",
     "样品从工厂提交到样品间走查的流程是怎样的？": "样品要先过内部审批（Samples Internal Approval） [1]。样品意见记录之后才进样品间排期 [2]。样品间走查由相关同事一起确认 [3]。",
     "销售要求打样是怎么触发的，之后由谁接手？": "销售可以提出打样需求 [1]。打样需求转到技术设计跟进 [2]。打样结果影响销售的排期 [3]。",
     "样品间的日期由什么决定？错过会怎样？": "样品间日期决定整套产品的排期 [1]。一个样品延误会让整套错过样品间日期 [2]。样品间排期由内部确认后定下 [3]。",
