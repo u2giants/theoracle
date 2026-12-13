@@ -219,6 +219,7 @@ def _split_order(lines: dict[str, set[str]]) -> dict[str, Any]:
         "submissions": [{"from_key": "rec-1", "quote": ""}],
         "lines": [{"from_key": k} for k in lines],
         "line_links": links,
+        "events": [],
     }
 
 
@@ -233,4 +234,16 @@ def test_split_order_is_not_complete_when_only_part_is_through() -> None:
     assert is_end_to_end(split, reached) is False
     # A known valid chain on one line still completes to its last evidenced stage.
     whole = _split_order({"SO1:1": {"allocated_to", "fulfills", "bills"}, "SO1:2": set()})
+    whole["events"] = [{"object": "order_line:SO1:1", "activity": "PO sent to factory"}]
     assert is_end_to_end(whole, reached) is True
+
+
+def test_factory_po_must_belong_to_the_line_with_all_three_records() -> None:
+    from brain.item_trace import is_end_to_end
+
+    data = _split_order({
+        "SO1:1": {"allocated_to", "fulfills", "bills"},
+        "SO1:2": {"allocated_to"},
+    })
+    data["events"] = [{"object": "order_line:SO1:2", "activity": "PO sent to factory"}]
+    assert is_end_to_end(data, {"Design", "Production"}) is False
