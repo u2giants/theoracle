@@ -214,6 +214,39 @@ def test_inventory_finds_old_move_and_disappearance() -> None:
     assert seen[0].url.params["$top"] == "1000"
 
 
+def _batch_client(sub: dict[str, Any], seen: list[httpx.Request]) -> httpx.Client:
+    message = mail("immutable", "conv", "2026-10-01T00:00:00Z", parentFolderId="inbox")
+    root = f"/v1.0/users/{BOX_A}"
+    return make_client({
+        f"{root}/messages": [{"value": [message]}],
+        "/v1.0/$batch": [{"responses": [{"id": "0", **sub}]}],
+        f"{root}/mailFolders/junkemail": [{"id": "junk"}],
+        f"{root}/mailFolders/deleteditems": [{"id": "deleted"}],
+    }, seen)
+
+
+def test_tracked_copies_are_read_in_one_batch() -> None:
+    message = mail("immutable", "conv", "2026-10-01T00:00:00Z", parentFolderId="inbox")
+    seen: list[httpx.Request] = []
+    stats = graph_mail.Stats()
+    graph_mail.reconcile_mailbox(
+        _batch_client({"status": 200, "body": message}, seen), BOX_A, SINCE, stats,
+        [("legacy-id", message["internetMessageId"], False, None, 1)],
+    )
+    assert stats.copies == [(BOX_A, message)]
+    assert [r.url.path for r in seen if r.method == "POST"] == ["/v1.0/$batch"]
+    assert not any(r.url.path.endswith("/messages/immutable") for r in seen)
+
+
+def test_batch_404_means_item_changed() -> None:
+    message = mail("immutable", "conv", "2026-10-01T00:00:00Z", parentFolderId="inbox")
+    with pytest.raises(GraphPagingError):
+        graph_mail.reconcile_mailbox(
+            _batch_client({"status": 404, "body": {}}, []), BOX_A, SINCE, graph_mail.Stats(),
+            [("legacy-id", message["internetMessageId"], False, None, 1)],
+        )
+
+
 def test_inventory_rejects_incomplete_page() -> None:
     client = make_client({f"/v1.0/users/{BOX_A}/messages": [{"value": []}, {}]})
     with pytest.raises(GraphPagingError):

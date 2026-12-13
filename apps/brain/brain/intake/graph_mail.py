@@ -214,6 +214,53 @@ def collect(
 INVENTORY_PAGE = 1000
 
 
+# Graph's JSON batch limit: tracked older copies are re-read 20 per call.
+BATCH = 20
+
+
+def _fetch_one(client: httpx.Client, url: str, pid: str) -> dict[str, Any]:
+    try:
+        return get_retry(client, f"{url}/{quote(pid, safe='')}", params={"$select": SELECT}).json()
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 404:
+            raise GraphPagingError("mail item changed during inventory") from exc
+        raise
+
+
+def _fetch_tracked(
+    client: httpx.Client, mailbox: str, url: str, items: list[tuple[str, str, str]]
+) -> list[tuple[str, dict[str, Any]]]:
+    """Read tracked copies in one $batch call; anything unclear is read singly."""
+    bodies: dict[str, dict[str, Any]] = {}
+    try:
+        resp = client.post(f"{GRAPH}/$batch", json={"requests": [
+            {"id": str(n), "method": "GET", "headers": TEXT_BODY,
+             "url": f"/users/{mailbox}/messages/{quote(pid, safe='')}?$select={SELECT}"}
+            for n, (pid, _, _) in enumerate(items)
+        ]})
+        if resp.is_success:
+            for r in resp.json().get("responses") or []:
+                n = int(r["id"])
+                if r.get("status") == 404:
+                    raise GraphPagingError("mail item changed during inventory")
+                if r.get("status") == 200 and isinstance(r.get("body"), dict):
+                    bodies[items[n][0]] = r["body"]
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        bodies = {}
+    out = []
+    for pid, folder, ext in items:
+        message = bodies.get(pid) or _fetch_one(client, url, pid)
+        if (
+            str(message.get("id")) != pid
+            or message.get("parentFolderId") != folder
+            or (message.get("internetMessageId") or pid) != ext
+            or message.get("isDraft")
+        ):
+            raise GraphPagingError("mail item changed during inventory")
+        out.append((mailbox, message))
+    return out
+
+
 def reconcile_mailbox(
     client: httpx.Client,
     mailbox: str,
@@ -239,6 +286,7 @@ def reconcile_mailbox(
     threads = collect(client, [(mailbox, "")], since, stats, excluded_folders=excluded)
     recent = {str(m["id"]) for _, m in stats.copies}
     present: set[str] = set()
+    pending: list[tuple[str, str, str]] = []
     for m in chain(() if first is None else (first,), inventory):
         pid = str(m["id"])
         ext = m.get("internetMessageId") or pid
@@ -250,22 +298,9 @@ def reconcile_mailbox(
         present.add(pid)
         if pid in recent or ext not in tracked_external or tracked_ids.get(pid) is False:
             continue
-        try:
-            message = get_retry(
-                client, f"{url}/{quote(pid, safe='')}", params={"$select": SELECT}
-            ).json()
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 404:
-                raise GraphPagingError("mail item changed during inventory") from exc
-            raise
-        if (
-            str(message.get("id")) != pid
-            or message.get("parentFolderId") != folder
-            or (message.get("internetMessageId") or pid) != ext
-            or message.get("isDraft")
-        ):
-            raise GraphPagingError("mail item changed during inventory")
-        stats.copies.append((mailbox, message))
+        pending.append((pid, folder, ext))
+    for i in range(0, len(pending), BATCH):
+        stats.copies.extend(_fetch_tracked(client, mailbox, url, pending[i : i + BATCH]))
     stats.copies = [(box, m) for box, m in stats.copies if str(m["id"]) in present]
     for thread in threads:
         kept = [item for item in thread.items if str(item.raw["id"]) in present]
