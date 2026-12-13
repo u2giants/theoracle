@@ -85,7 +85,8 @@ Release steps (updated 2026-12-01 with the durable worker drain switch in `cmap.
    `"draining": true` (drain persists across restarts in `cmap.worker_setting`; `404` means old code is
    still serving) alongside any route or behavior added by the release.
 6. **Undrain (`PUT /worker/drain`):** only after Step 5 passes, send `PUT https://oracle-brain.designflow.app/worker/drain`
-   (`x-brain-token`) with `{"draining": false}` and confirm the response shows `"draining": false`.
+   (`x-brain-token`) with `{"draining": false, "owner": "<release id>"}` using the same release ID as Step 1.
+   Confirm the response shows `"draining": false`.
 7. **Confirm resumed:** poll `GET /worker/drain` (or `cmap.job`) to verify queued and scheduled jobs
    resume claiming and running.
 
