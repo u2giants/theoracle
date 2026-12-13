@@ -28,7 +28,7 @@ from psycopg.types.json import Jsonb
 
 from brain.config import get_settings
 from brain.graph_ms import get_retry
-from brain.intake.screen import screen
+from brain.intake.screen import safe_title, screen
 from brain.intake.sizing import (
     CLICKUP,
     clickup_member,
@@ -248,7 +248,7 @@ def store_task(conn: psycopg.Connection, task: dict, items: list[dict]) -> None:
         )
     times = [it["sent_at"] for it in items if it["sent_at"]]
     task_id = str(task["id"])
-    title = task.get("name")
+    title = safe_title(task.get("name"))
     previous = conn.execute(
         "SELECT title FROM cmap.intake_thread WHERE origin = 'clickup' AND thread_key = %s "
         "FOR NO KEY UPDATE",

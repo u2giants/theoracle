@@ -37,6 +37,7 @@ from brain.intake.clean import (
     portal_template_domain,
     sender_domain,
 )
+from brain.intake.screen import REMOVED_MARKER, contains_secret, safe_title
 from brain.intake.spend import RunBudget, usd_per_token
 from brain.llm import (
     has_credit_fallback,
@@ -213,7 +214,7 @@ def thread_metadata_header(
     )
     return {
         "origin": origin,
-        "title": (title or "")[:240],
+        "title": (safe_title(title) or "")[:240],
         "item_count": item_count,
         "sender_mix": sender_mix,
         "employee_replied": employee_replied,
@@ -502,10 +503,12 @@ def _load_gate_candidates(
             "ORDER BY sent_at NULLS LAST, id",
             (th_origin, th_key),
         ).fetchall()
-        items = [
-            {"author_ref": r[0], "body_text": r[1], "raw": r[2] or {}}
-            for r in item_rows
-        ]
+        items = []
+        for author, body, raw in item_rows:
+            if contains_secret(body, raw) or contains_secret(author, None):
+                items.append({"author_ref": None, "body_text": REMOVED_MARKER, "raw": {}})
+            else:
+                items.append({"author_ref": author, "body_text": body, "raw": raw or {}})
         if not items:
             continue
         out.append(

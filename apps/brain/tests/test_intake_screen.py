@@ -10,10 +10,11 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
-from brain.intake import graph_chats, graph_mail
+from brain.intake import clickup, gate, graph_chats, graph_mail
 from brain.intake.ingest import render_thread
 from brain.intake.screen import EMPTY_HASH, contains_secret, screen
 from brain.migrate import migrate
@@ -43,7 +44,7 @@ def mail(mid: str, text: str = "synthetic words", **kw: Any) -> dict[str, Any]:
 
 @pytest.mark.parametrize(
     "where",
-    ["body", "subject", "header", "html", "filename"],
+    ["body", "subject", "header", "named_header", "header_map", "html", "filename"],
 )
 def test_screen_catches_every_field(where: str) -> None:
     raw: dict[str, Any] = {"subject": "ok"}
@@ -54,6 +55,10 @@ def test_screen_catches_every_field(where: str) -> None:
         raw["subject"] = FAKE_PW
     elif where == "header":
         raw["internetMessageHeaders"] = [{"name": "X-Key", "value": FAKE_KEY}]
+    elif where == "named_header":
+        raw["internetMessageHeaders"] = [{"name": "X-Api-Key", "value": "opaque-value"}]
+    elif where == "header_map":
+        raw["headers"] = {"x-api-key": "opaque-value"}
     elif where == "html":
         raw["body"] = {"content": f"<div style='display:none'>{FAKE_KEY}</div>"}
     else:
@@ -85,6 +90,45 @@ def _rows(db: Any, origin: str) -> list[tuple]:
         "FROM cmap.intake_item WHERE origin = %s AND thread_key = %s ORDER BY external_id",
         (origin, KEY),
     ).fetchall()
+
+
+def test_collectors_blank_secret_thread_titles() -> None:
+    conn = MagicMock()
+    cursor = conn.cursor.return_value.__enter__.return_value
+    item = graph_mail._item(mail("title-test"))
+    graph_mail.store(conn, [graph_mail.Thread(KEY, FAKE_PW, [item])])
+    assert cursor.execute.call_args.args[1]["title"] is None
+
+    cursor.reset_mock()
+    chat_item = graph_chats.Item("title-test", KEY, None, T0, "clean", {}, "h")
+    graph_chats.store(conn, [graph_chats.Thread(KEY, FAKE_PW, [chat_item])])
+    assert cursor.execute.call_args.args[1]["title"] is None
+
+    conn.execute.return_value.fetchone.return_value = (None,)
+    clickup.store_task(conn, {"id": KEY, "name": FAKE_PW}, [])
+    assert conn.execute.call_args.args[1]["title"] is None
+
+
+def test_gate_prompt_masks_legacy_items_and_title() -> None:
+    conn = MagicMock()
+    conn.execute.return_value.fetchall.side_effect = [
+        [("email", KEY, FAKE_PW)],
+        [
+            (None, FAKE_PW, {}),
+            (None, "legacy private text", {"headers": [{"name": "X-Api-Key", "value": "opaque"}]}),
+            (None, "Approved, ship Friday.", {}),
+        ],
+    ]
+    (cand,) = gate._load_gate_candidates(conn)
+    items = cand["items"]
+    assert items[:2] == [
+        {"author_ref": None, "body_text": "[message removed]", "raw": {}},
+    ] * 2
+    header = gate.thread_metadata_header(cand["origin"], cand["title"], items)
+    prompt = gate.build_gate_prompt(header, gate.gate_slices([it["body_text"] for it in items]))
+    assert FAKE_PW not in prompt
+    assert "legacy private text" not in prompt
+    assert "Approved, ship Friday." in prompt
 
 
 def _cleanup(db: Any) -> None:
