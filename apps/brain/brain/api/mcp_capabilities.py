@@ -622,7 +622,9 @@ def trace_item_journey(args: dict[str, Any]) -> dict[str, Any]:
         handoffs = []
         for h in trace["handoffs"][:MAX_LIMIT]:
             cite = h["citation"]
-            refs.append((cite["source_id"], cite["quote"], "observed"))
+            # Owner ruling 2026-12-13: users see non-raw references (date,
+            # system, party role, what was established), never source text.
+            refs.append((cite["source_id"], None, "observed"))
             handoffs.append(
                 {
                     "from_stage": h["from_stage"],
@@ -630,15 +632,25 @@ def trace_item_journey(args: dict[str, Any]) -> dict[str, Any]:
                     "at": h["at"],
                     "activity": untrusted(h["activity"]),
                     "who": untrusted(h["who"]) if h["who"] else None,
-                    "source_id": cite["source_id"],
                     "event_id": cite["event_id"],
-                    "quote": untrusted(cite["quote"]),
+                    "reference": {
+                        "date": h["at"],
+                        "system": cite.get("system"),
+                        "party_role": h.get("role"),
+                        "established": untrusted(h["activity"]),
+                    },
                 }
             )
-        prov = provenance(conn, refs, cv, cap=MAX_LIMIT)
+        prov = [
+            {k: v for k, v in row.items() if k not in ("title", "quote")}
+            for row in provenance(conn, refs, cv, cap=MAX_LIMIT)
+        ]
     return {
         "item_number": trace["item_number"],
         "end_to_end": trace["end_to_end"],
+        "delivery_status": trace["delivery_status"],
+        "delivery_basis": trace["delivery_basis"],
+        "lines": trace["lines"],
         "stages_reached": trace["stages_reached"],
         "handoffs": handoffs,
         "steps_total": trace["steps_total"],

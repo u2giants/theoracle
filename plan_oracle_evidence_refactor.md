@@ -20,7 +20,7 @@ Start A1 and the B4 false-completion regression in parallel. Release each verifi
 | B1 | Mail copies, privacy and continuity | ⬜ open | revocation, stale-read and recovery proofs before rollout |
 | B2 | Full-message capture and safe cleaning | ◐ partial 2026-12-13: pre-storage credential screen for mail, Teams and ClickUp plus ingest re-screen (apps/brain/tests/test_intake_screen.py); shared per-change cleaner, full-body capture and version integration open | leak and restart tests |
 | B3 | Attachments and changing conversations | ⬜ open | attachment and late-reply recovery |
-| B4 | Receipt and full journey verified separately | ⬜ open | pilot receipts, stage-by-stage proof and missing-link controls |
+| B4 | Receipt and full journey verified separately | 🟡 partial 2026-12-13: false-completion containment live on Brain 5875dcb0 ([#1392](https://github.com/u2giants/theoracle/pull/1392), test_split_order_is_not_complete_when_only_part_is_through); live valid-chain control passed on 3 items; live split-line negative control open (no matching live case); per-line results, separate delivery status and non-raw references (owner ruling 2026-12-13) in review; 12-stage proof and pilot open | pilot receipts, stage-by-stage proof and missing-link controls |
 | C1 | Company-wide answers, calculations and advice | ⬜ open | verified impacts, correct first action, arithmetic and permission tests |
 | C2 | Operator and employee screens | ⬜ open | role-specific screenshots |
 | C3 | Historical recovery and combined baseline | ⬜ open | live reconciliation including outage recovery |
