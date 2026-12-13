@@ -417,11 +417,25 @@ def trace_lines(trace: dict[str, Any]) -> list[str]:
 # template order never prove a stage or a transition.
 CONCEPT_STATUS = re.compile(r"concept (submitted|approved|resubmitted)", re.I)
 PREPRO_APPROVED = re.compile(r"pre-?pro(duction)? approved", re.I)
+# ClickUp status steps on the item's own task (activity "<group>: <status>").
+CLICKUP_STATUS = [
+    ("idea", re.compile(r"^(design|status): (idea|new prod frmt idea|ideas\b)", re.I)),
+    ("design", re.compile(r"^(design|status): (dsn |design (in prog|complete|done))", re.I)),
+    ("licensor_concept", re.compile(r"^(licensing approval|status): concp (subm|apprv)", re.I)),
+    ("customer_selection", re.compile(
+        r"^customer: (buyer approv|approved for future orders)", re.I)),
+    ("costing", re.compile(r"^sampling: (costing sheet|creating rfq)", re.I)),
+    ("sampling", re.compile(r"^sampling: smpl (req|sent|recvd)", re.I)),
+    ("licensor_sample", re.compile(r"^(licensing approval|status): prepro apprvd", re.I)),
+]
 NO_SOURCE = {
-    "idea": "No structured idea or concept-brief record is held in Oracle.",
-    "customer_selection": "No customer pitch or line-review record is held in Oracle.",
-    "costing": "No costing or quote record is held in Oracle.",
-    "packaging": "No packaging-artwork record is held in Oracle.",
+    "idea": "The item's ClickUp task has no idea step.",
+    "customer_selection": (
+        "The item's ClickUp task has no buyer-approval step; mail and Teams name "
+        "products by description, not item number."
+    ),
+    "costing": "No ClickUp costing step; DesignFlow RFQ costing is not connected.",
+    "packaging": "No packaging-artwork approval record is connected.",
     "qc": "No inspection or QC-release record is held in Oracle.",
 }
 
@@ -436,8 +450,12 @@ def _stage_events(data: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
         obj = event.get("object", "")
         activity = event.get("activity", "")
         status = (event.get("attributes") or {}).get("status") or activity
-        if obj.startswith("task:") and activity == "Task created":
-            add("design", event)
+        if obj.startswith("task:"):
+            if activity == "Task created":
+                add("design", event)
+            for key, pattern in CLICKUP_STATUS:
+                if pattern.search(activity):
+                    add(key, event)
         elif obj.startswith("licensor_submission:"):
             if CONCEPT_STATUS.search(status):
                 add("licensor_concept", event)
