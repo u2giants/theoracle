@@ -655,6 +655,26 @@ def test_delta_and_backfill_run_on_their_own_lanes(db: Any) -> None:
     assert lanes == {"delta": "intake", "backfill": "intake_backfill"}
 
 
+def test_departed_employee_is_not_collected(db: Any) -> None:
+    """#768 B1: a directory departure (disabled_at) drops the person from collection."""
+    gone = "00000000-0000-4000-8000-0000000000c1"
+    db.execute(
+        "INSERT INTO public.employees (id, email, name, role, disabled_at) "
+        "VALUES (%s, 'gone@test.invalid', 'x', '', now())",
+        (gone,),
+    )
+    db.commit()
+    try:
+        _roster(db, gone, ["email"])
+        _roster(db, EMP_B, ["email"])
+        assert [p.employee_id for p in collect._roster(db)] == [EMP_B]
+    finally:
+        db.rollback()
+        db.execute("DELETE FROM cmap.intake_roster WHERE employee_id = %s", (gone,))
+        db.execute("DELETE FROM public.employees WHERE id = %s", (gone,))
+        db.commit()
+
+
 def test_collected_mailbox_that_404s_keeps_its_watermark(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
