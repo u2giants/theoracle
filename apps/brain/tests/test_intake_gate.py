@@ -889,5 +889,5 @@ def test_reopen_and_reject_stale(db: Any, monkeypatch: pytest.MonkeyPatch) -> No
         db.execute("SELECT thread_key, verdict FROM cmap.intake_thread").fetchall()
     )
     db.commit()
-    assert rows == {"late": "kept", "busy": "pending"}
+    assert rows == {"late": "kept", "busy": "pending"}, stats
     assert stats["stale"] == 1 and stats["judged"] == 1
