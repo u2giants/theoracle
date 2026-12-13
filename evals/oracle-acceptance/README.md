@@ -17,7 +17,7 @@ Counts were read from production. "Source checked" says whether the original sys
 |---|---|---|---|
 | Exchange mail | 47 rostered mailboxes, one domain, 90-day backfill; 55,719 message rows, 8,718 withdrawn, 1,750 dropped | One mailbox only: 10,151 of 10,153 eligible messages since 2026-09-10 were captured | 2,552 of those 10,151 are marked withdrawn although the mailbox still holds them outside Junk and Deleted; cause not established. Only the new part of each reply is requested; no mail attachments. Other 46 mailboxes unverified |
 | ClickUp | 22,550 task captures; 28,977 message rows; about 16,700 attachments ready | 22,589 tasks in the source (2018-03-23 onward) | 39 fewer captures than source tasks (not reconciled task by task) |
-| Teams chats | 25,733 messages since 2026-08-25, 47 partitions | No | Chats only; channel messages are not collected |
+| Teams chats | 25,733 messages since 2026-08-25, 47 partitions | No | Chats only. Channels are out of scope (owner ruling below) |
 | Meetings | 26 transcript candidates: 1 ingested, 19 waiting, 6 failed | No | Effectively not covered |
 | ERP orders | 1,481 order documents, 679 withdrawn | 61,332 sales order lines, 2019 to 2026-12-10 | Latest 365 days only is synced (configuration) |
 | Factory orders | used for stage dates | 3,710 orders; 655 with arrival dates | 0 have an actual ship date; 0 of 25,157 lines record a shipped quantity; production tracking table is empty |
@@ -32,7 +32,7 @@ Read in the live brain from Microsoft Graph and ClickUp; counts only, result SHA
 
 - Mail: 39 of 47 rostered addresses read in full; 8 have no mailbox found. 48,597 unique messages (126,612 mailbox copies; 23,972 copies carry attachments). No message-by-message comparison with captured copies, so no capture rate.
 - Teams chats: 548 of 1,596 read within the time budget, 4 refused. Those alone hold 31,001 messages, more than the 25,733 captured since 2026-08-25, so capture appears materially short (the source count includes app messages, which the collector skips).
-- Teams channels: all 8 team channel lists refused. Unknown, not zero.
+- Teams channels: not applicable (owner ruling below); the refused channel lists are not a gap.
 - Weekend check (EST): mail 1,085 on Friday 12-11 and 59 on Saturday 12-12, against 51 on Saturday 12-05. The quiet of 12-12 is a normal Saturday.
 
 ## Population and families
@@ -114,6 +114,11 @@ Each exception, cross-department or advice question gets the four reference fiel
 
 References, delivery evidence and acceptance criteria therefore judge Brain answers that cite non-raw evidence: date, system, party role and the fact established. The auditor keeps original records and exact supporting spans privately and checks each cited reference against them. An answer that shows a mailbox or an individual email fails, even when its facts are right. A correct reference that cannot be traced privately to an original record does not count as proof. Where the plan or an earlier wording expects a reader to open the original record, this ruling governs for email; how it applies to other raw messages is the implementation lead's to settle with the owner record.
 
+## Owner rulings (2026-12-13)
+
+- Teams channels, about 8:14 AM EST: "we don't out anything in Teams Channels" (read: put). Channel coverage is not applicable.
+- Questions, same time: no approver contact "until all the email and clickup data and Teams chats have been ingested, organized, processed, and analyzed and i check it. so far we've never gotten good questions out of this system". The owner reviews the question set himself first. Candidates may be collected and screened privately; the question inventory is not sealed and no seed is generated until that review.
+
 ## Draw
 
 [`draw.py`](draw.py), algorithm `a2-draw-2`: rank by SHA-256 of seed, a zero byte and the family id. Fill the most constrained quotas first, breaking quota ties by registered order. For each quota pick, prefer candidates that cover the most unmet quotas, breaking candidate ties by seed rank. Keep ordered reserves and exclusions and report shortfalls. Copy the preceding draw's cumulative `locked_links` output into the next partition's spec. Check: `uv run --no-project --with pytest pytest test_draw.py` in this folder. The implementation lead owns the selection mode and manifest gate in the brain's evaluation code.
@@ -152,4 +157,4 @@ Opens 24 hours after the release under test is verified deployed and closes 90 d
 | Delivery cohorts (10 pilot, 40 fresh) | Review order fixed. Selection waits for a source of customer receipt |
 | Question inventory and its seed | Design registered; preliminary candidates collected; corrected rerun needed before sealing |
 | Decision references (sealed priorities) | Wait on the question inventory and case selection |
-| Live-window feasibility | Histories not feasible without receipt; question candidates measured above, eligible yield not yet known; channel messages unreadable |
+| Live-window feasibility | Histories not feasible without receipt; question candidates measured above, eligible yield not yet known |
