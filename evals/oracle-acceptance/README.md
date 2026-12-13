@@ -118,6 +118,22 @@ References, delivery evidence and acceptance criteria therefore judge Brain answ
 
 [`draw.py`](draw.py), algorithm `a2-draw-2`: rank by SHA-256 of seed, a zero byte and the family id. Fill the most constrained quotas first, breaking quota ties by registered order. For each quota pick, prefer candidates that cover the most unmet quotas, breaking candidate ties by seed rank. Keep ordered reserves and exclusions and report shortfalls. Copy the preceding draw's cumulative `locked_links` output into the next partition's spec. Check: `uv run --no-project --with pytest pytest test_draw.py` in this folder. The implementation lead owns the selection mode and manifest gate in the brain's evaluation code.
 
+The evaluator needs the sealed draw, its digest, the revealed seed and the exact
+inventory bytes before it answers a selected question. Manifest `tags` are
+keyed by selected family ID. Each tag identifies a distinct approved
+`question_id` and supplies its `groups`, `exception`, `decision` and `partition`.
+Use `pilot` for a 40-question rehearsal. For a final run, mark the 40 pilot and
+160 unseen families individually and mark any additional families `supplement`.
+
+Record the `auditor` and `implementers` in the manifest. Freeze `references` and
+`histories` together under `references_sha256` using the same canonical JSON
+encoding as the manifest digest. Key each decision reference and each history
+by its approved `question_id`. Each history includes the existing product,
+cohort and receipt labels and an `expected_reconstruction` that names the target
+lines, quantities and evidence gaps. The evaluator grades each reconstruction
+from the answer produced during the run. Set the existing evaluation spend cap
+for the whole assessment, including separately answered histories and supplements.
+
 | Draw | Inventory SHA-256 | Seed SHA-256 commitment |
 |---|---|---|
 | Product histories | `ed23304448cf918f4516662db5e91834c5c915dcb950d68fb9ca0f3e30660241` | `ff5d3cdc63f478bc96a092294548e3e5eec21032d24f79e6f2711ffc27de04fa` |

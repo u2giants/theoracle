@@ -36,14 +36,15 @@ def at_least_90(correct: int, total: int) -> bool:
 def shows_raw_mail(citations: list[dict[str, Any]]) -> bool:
     """Owner ruling 2026-12-13: users never see mailboxes or individual emails."""
     return any(
-        str(cite.get("origin") or cite.get("kind") or "").lower() in RAW_MAIL_ORIGINS
+        str(cite.get(key) or "").strip().lower() in RAW_MAIL_ORIGINS
         for cite in citations
+        for key in ("origin", "kind")
     )
 
 
 def priority_correct(item: dict[str, Any]) -> bool:
     """A correct driver with a wrong first action still fails."""
-    if item.get("uncertainty_justified"):
+    if item.get("uncertainty_justified") and not item.get("known_driver"):
         return True
     return bool(item.get("driver_correct")) and bool(item.get("first_action_correct"))
 
@@ -54,17 +55,15 @@ def question_correct(item: dict[str, Any]) -> bool:
     and first action (or the registered justified uncertainty) are right."""
     if item.get("error") is not None or item.get("raw_mail_cited"):
         return False
-    if item.get("abstention"):
-        return bool(item.get("declined"))
-    if item.get("missing") or item.get("contradicted"):
+    if item.get("contradicted") or (item.get("missing") and not item.get("abstention")):
         return False
     if int(item.get("unsupported_claims") or 0) > 0:
         return False
-    if float(item.get("supported_share") or 0.0) < 1.0:
+    if not item.get("abstention") and float(item.get("supported_share") or 0.0) < 1.0:
         return False
-    if item.get("decision"):
-        return priority_correct(item)
-    return True
+    if item.get("decision") and not priority_correct(item):
+        return False
+    return not item.get("abstention") or item.get("declined") is True
 
 
 def _family(item: dict[str, Any]) -> str:
@@ -88,7 +87,7 @@ def partition_total(
     if len(fams) < size:
         status = INCOMPLETE
     else:
-        status = PASS if correct >= needed else FAIL
+        status = PASS if len(fams) == size and correct >= needed else FAIL
     return {"status": status, "correct": correct, "total": len(fams), "needed": needed}
 
 
@@ -153,7 +152,13 @@ def priority_results(results: list[dict[str, Any]]) -> dict[str, Any]:
     known = [item for item in fams if item.get("known_driver")]
 
     def correct(items: list[dict[str, Any]]) -> int:
-        return sum(item.get("error") is None and priority_correct(item) for item in items)
+        return sum(
+            item.get("error") is None
+            and not item.get("raw_mail_cited")
+            and not item.get("contradicted")
+            and priority_correct(item)
+            for item in items
+        )
 
     overall = _bar(correct(fams), len(fams))
     driver = _bar(correct(known), len(known))
@@ -168,7 +173,9 @@ DELIVERY_QUOTAS = {"pilot": (8, 10), "fresh": (32, 40)}
 DELIVERY_COMBINED = 40
 
 
-def delivery_quota(histories: list[dict[str, Any]]) -> dict[str, Any]:
+def delivery_quota(
+    histories: list[dict[str, Any]], *, pilot_only: bool = False
+) -> dict[str, Any]:
     """Receipt coverage per cohort: 8/10 pilot, 32/40 fresh, 40/50 combined,
     each with a correct missing-receipt control. Only an independently proven
     full-quantity receipt that the answer reconstructed counts; unknowns,
@@ -177,6 +184,8 @@ def delivery_quota(histories: list[dict[str, Any]]) -> dict[str, Any]:
     duplicates: set[str] = set()
     cohorts: dict[str, dict[str, Any]] = {}
     for name, (needed, size) in DELIVERY_QUOTAS.items():
+        if pilot_only and name != "pilot":
+            continue
         rows = [h for h in histories if h.get("cohort") == name]
         proven = 0
         control = False
@@ -187,7 +196,10 @@ def delivery_quota(histories: list[dict[str, Any]]) -> dict[str, Any]:
                 continue
             seen.add(product)
             if row.get("missing_receipt_control"):
-                control = control or bool(row.get("reconstructed_correctly"))
+                control = control or (
+                    row.get("reference_receipt") == "unknown"
+                    and bool(row.get("reconstructed_correctly"))
+                )
             elif (
                 row.get("reference_receipt") == "proven"
                 and row.get("full_quantity")
@@ -198,7 +210,9 @@ def delivery_quota(histories: list[dict[str, Any]]) -> dict[str, Any]:
         if len(rows) < size:
             status = INCOMPLETE
         else:
-            status = PASS if proven >= needed and control else FAIL
+            status = (
+                PASS if len(rows) == size and proven >= needed and control else FAIL
+            )
         cohorts[name] = {
             "status": status,
             "proven": proven,
@@ -209,7 +223,11 @@ def delivery_quota(histories: list[dict[str, Any]]) -> dict[str, Any]:
     combined = sum(c["proven"] for c in cohorts.values())
     false_completion = any(h.get("false_completion") for h in histories)
     status = overall_status([c["status"] for c in cohorts.values()])
-    if duplicates or false_completion or (status == PASS and combined < DELIVERY_COMBINED):
+    if (
+        duplicates
+        or false_completion
+        or (not pilot_only and status == PASS and combined < DELIVERY_COMBINED)
+    ):
         status = FAIL
     return {
         "status": status,
