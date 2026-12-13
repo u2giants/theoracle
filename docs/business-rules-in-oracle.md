@@ -1,0 +1,95 @@
+---
+summary: "How Oracle reads the POP Business Logic Library as policy knowledge with provenance and rule status; C1 work item (#768)."
+kind: plan
+status: open
+read-when: "Adding business rules or policy knowledge to Oracle answers, or working on C1 'keep policies distinct from transactions'."
+---
+
+# POP business rules as Oracle policy knowledge
+
+Owner gap raised 2026-12-13: Oracle does not ingest or use the POP Business Logic
+Library. This document fixes the source of truth, the design and the
+plan-ordered work item. It does not copy any rule.
+
+## Source of truth (verified 2026-12-13)
+
+- Canonical library: `popcre/shared-db` branch `main`, folder
+  `docs/business-rules/` (README, `application-map.md` and about 20 topic files,
+  for example `product-development-workflow.md`, `rfq-pricing.md`,
+  `production-milestones-and-dates.md`, `samples-inventory-and-shipping.md`,
+  `shipping-terms-and-delivery-responsibility.md`, `erp-orders-and-source-meaning*.md`,
+  `licensing-master-data.md`). Owner rulings referenced from it live in
+  `popcre/shared-db/docs/owner-rulings*.md`.
+- Consumer-repo `shared-db/` folders are lagging mirrors. Never read those.
+- Status model (library README): **Settled** (confirmed by Albert or a named
+  authority), **Proposed** (awaiting approval), **Historical** (no longer
+  controlling), **Unknown** (evidence does not answer). Status is set per page
+  (`**Status:**` line under the title) and overridden per section
+  (`**Status: Settled. Authority: … Effective: …**`, or `(Settled, <authority>,
+  <date>)` in the heading). Many pages are Proposed as a whole with individual
+  Settled sections; one section can also be *Retired* (treat as Historical).
+
+## Design
+
+Rules are **policy knowledge**, a separate kind from transactions (mail,
+ClickUp, Teams, DesignFlow and ERP records). Oracle must never infer policy
+from repeated transactions (plan C1), and must never present a Proposed rule
+as how POP operates.
+
+1. **Reader** (`apps/brain/brain/intake/business_rules.py`, new). Fetch the
+   folder at the current `main` commit through the GitHub contents API with a
+   read-only token for `popcre/shared-db` (stored in 1Password `vibe_coding`,
+   Coolify env `BUSINESS_RULES_GITHUB_TOKEN`; Brain has no GitHub reader
+   today). Record the commit SHA. Skip the run when the SHA is unchanged.
+2. **Section parser.** Split each topic by Markdown heading. For every section
+   keep: topic file, heading path, text, effective status (nearest section
+   marker, else the page status; *Retired* maps to Historical), authority and
+   effective date when stated, commit SHA and a permalink
+   `https://github.com/popcre/shared-db/blob/<sha>/docs/business-rules/<file>#<anchor>`.
+   A section with no recognizable status is stored as Unknown, never Settled.
+3. **Storage.** One `cmap.source` row per topic (origin `business_rules`,
+   external_ref = file path, sha256 of text, so the existing dedupe and
+   retraction in `intake/retract.py` apply) and its passages per section, each
+   carrying `{kind: "policy", rule_status, authority, effective_date,
+   commit_sha, permalink}` in metadata. No new table is required if passage
+   metadata already holds JSON; otherwise add a nullable `policy` column in an
+   Oracle (not shared-db) migration. A topic removed upstream retracts its
+   source. The library is company-wide and contains no mail, so it is
+   workspace-visible.
+4. **Exclusion from transaction pipelines.** Policy passages bypass event,
+   relation and flow extraction (`extract/decisions.py`, `extract/events.py`,
+   `graph/project.py`): they are not observed events. They may link to journey
+   stages and business objects by the library's own map (`application-map.md`
+   task table) only.
+5. **Answering.** Retrieval may return policy passages beside evidence. The
+   answer labels them: "POP rule (Settled, <authority>, <date>)" or "Proposed
+   rule, not yet approved". Settled rules state the expected process in C1
+   priority reasoning ("expected process vs what deviated"); Proposed and
+   Unknown rules may only be named as open questions. Historical sections are
+   used only to explain old data. Citation opens the permalink, so a rule is
+   checkable like any other source. Where a transaction contradicts a Settled
+   rule, the answer reports the deviation; it never rewrites the rule.
+6. **Freshness.** Show the commit date of the library read, like other
+   sources' last-checked time.
+
+## Plan placement and work item
+
+Placement: plan step **C1** ("Keep policies distinct from transactions"),
+which starts after A2 and B1–B4. Implementing now would get ahead of plan
+order, so this is the ready-to-execute item for the C1 lead. The reader and
+parser (items 1–3) carry no answer-path risk and may be pulled earlier as an
+independent release if the coordinator assigns a slot.
+
+**C1-BR · lead-only.** Implement items 1–6 above. Done when:
+
+- tests in `apps/brain/tests/test_business_rules.py`: page-Proposed page with a
+  Settled section yields Settled for that section only; a Retired section is
+  Historical; an unmarked section is Unknown; unchanged SHA skips; a deleted
+  topic retracts; policy passages never produce events or flows;
+- an answer test where a Proposed rule is asked about returns "Proposed, not
+  approved" and never states it as practice;
+- an answer test where a transaction contradicts a Settled rule reports the
+  deviation and cites both;
+- live proof: production source count for origin `business_rules` equals the
+  topic count at the recorded SHA, and one live answer cites a Settled rule by
+  permalink.

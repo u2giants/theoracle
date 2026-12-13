@@ -29,6 +29,7 @@ Read the summary; open a document only when it matches your task.
 | [docs/architecture.md](architecture.md) | current | Current system design of the Company Map: web app, brain service, database schemas, pipeline stages and data flow after the #398 removal. | changing system design, data flow or how the web app and brain interact |
 | [docs/configuration.md](configuration.md) | current | Every environment variable and runtime setting, where it comes from and what fails when it is missing, including answer budgets and model settings. | adding or changing configuration, env vars, secrets or feature flags |
 | [docs/deployment.md](deployment.md) | current | Deploy and release path as it exists today: runtime targets, release flow, migrations, brain image, verification and rollback. | changing deployment, CI, release steps or rolling back |
+| [docs/designflow-functional-map.md](designflow-functional-map.md) | current | DesignFlow PLM six-service map: roles, lifecycle states, tables, Oracle 12-stage mapping and plan-ordered DesignFlow reads to add (#768). | Adding or changing an Oracle reader of DesignFlow data, or reasoning about which DesignFlow record proves an item-journey stage. |
 | [docs/development.md](development.md) | current | Local setup and routine commands: prerequisites, .env.local, install, typecheck, build, tests and brain service development. | setting up, running or testing the repository locally |
 
 ## ops
@@ -50,6 +51,7 @@ Read the summary; open a document only when it matches your task.
 
 | File | Status | Summary | Read when |
 |---|---|---|---|
+| [docs/business-rules-in-oracle.md](business-rules-in-oracle.md) | open | How Oracle reads the POP Business Logic Library as policy knowledge with provenance and rule status; C1 work item (#768). | Adding business rules or policy knowledge to Oracle answers, or working on C1 'keep policies distinct from transactions'. |
 | [docs/company-map/teams-interview-buildout-plan.md](company-map/teams-interview-buildout-plan.md) | open | Plan from 2026-11-02 to let every tenant employee feed the Company Map through the Teams bot: inbound capture, follow-ups, weekly tick. | working on Teams interview intake or the outbound question tick |
 | [docs/implementation/falkordb-coolify-deploy-plan.md](implementation/falkordb-coolify-deploy-plan.md) | done | Executable plan and record for deploying FalkorDB on Coolify (both roles deployed 2026-10-15), with checks and reviewer findings. | investigating how the FalkorDB services, networks or backups were set up |
 | [docs/plan_item_journey.md](plan_item_journey.md) | open | Item journey coverage, sources, and gaps from idea to customer handover (#768 Task C). | working on item journey stages, evidence, handoffs, or coverage gaps |
