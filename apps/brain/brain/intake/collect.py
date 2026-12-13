@@ -1167,7 +1167,8 @@ def run_clickup_content(
 
 
 def requeue_wrongly_quarantined(conn: Any) -> int:
-    """Rebuild email sources hidden as b1_no_mailbox_copy that still have a live copy.
+    """Rebuild email sources hidden as b1_no_mailbox_copy that still have a live copy
+    or hold imported mail (never read from a mailbox, so absence proves nothing).
 
     The hidden version stays quarantined; its content hash is set aside so
     re-assembly builds a fresh version from the still-present mail instead of
@@ -1178,8 +1179,10 @@ def requeue_wrongly_quarantined(conn: Any) -> int:
         "JOIN cmap.intake_thread t ON t.source_id = s.id AND t.origin = 'email' "
         "JOIN cmap.intake_item i ON i.origin = 'email' AND i.thread_key = t.thread_key "
         "WHERE s.quarantine_reason = 'b1_no_mailbox_copy' AND i.retracted_at IS NULL "
-        "AND EXISTS (SELECT 1 FROM cmap.mail_occurrence o "
-        "  WHERE o.intake_item_id = i.id AND o.removed_at IS NULL)) "
+        "AND (EXISTS (SELECT 1 FROM cmap.mail_occurrence o "
+        "  WHERE o.intake_item_id = i.id AND o.removed_at IS NULL) "
+        # Imported mail (not read from a mailbox) never has a copy to check.
+        "  OR NOT i.raw ? 'internetMessageId')) "
         "UPDATE cmap.source s SET sha256 = s.sha256 || ':b1-set-aside', "
         "quarantine_reason = 'b1_no_mailbox_copy_superseded' FROM wrong "
         "WHERE s.id = wrong.id RETURNING s.id"
@@ -1336,7 +1339,7 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
             "AND NOT EXISTS (SELECT 1 FROM cmap.intake_thread t JOIN cmap.intake_item i "
             "  ON i.origin = t.origin AND i.thread_key = t.thread_key "
             "  WHERE t.source_id = s.id AND t.origin = 'email' "
-            "  AND (i.sent_at < %s OR EXISTS (SELECT 1 FROM cmap.mail_occurrence o "
+            "  AND (i.sent_at < %s OR NOT i.raw ? 'internetMessageId' OR EXISTS (SELECT 1 FROM cmap.mail_occurrence o "
             "  WHERE o.intake_item_id = i.id AND o.removed_at IS NULL)))",
             (floor, floor),
         ).fetchall()

@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from psycopg.types.json import Json
 
 from brain.intake import mail_copies  # fails until B1 lands
 
@@ -322,12 +323,14 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
         ("held", "<held@x>"),
         ("unheld", "<unheld@x>"),
         ("old", "<old@x>"),
+        ("imported", "import-1"),  # imported mail: never read from a mailbox
     ):
         sent = recent if key != "old" else recent - timedelta(days=4000)
+        raw = {} if key == "imported" else {"internetMessageId": ext}
         db.execute(
             "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, "
-            "body_text, content_hash) VALUES ('email', %s, %s, %s, %s, md5(%s))",
-            (ext, key, sent, f"legacy body {key}", key),
+            "body_text, content_hash, raw) VALUES ('email', %s, %s, %s, %s, md5(%s), %s)",
+            (ext, key, sent, f"legacy body {key}", key, Json(raw)),
         )
         db.execute(
             "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
@@ -395,6 +398,7 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
     scopes.pop("held-orphan", None)
     assert scopes["unheld"] == "quarantined"
     assert scopes["held"] != "quarantined" and scopes["old"] != "quarantined"
+    assert scopes["imported"] != "quarantined"
     # Resumable: a second run skips the finished mailbox and quarantines nothing new.
     again = collect.run_mail_reread()
     assert again["skipped_done"] == 1 and again["quarantined"] == 0
