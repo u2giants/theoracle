@@ -246,6 +246,17 @@ def mail_failure_kind(exc: BaseException) -> str:
     return "ambiguous"
 
 
+def graph_error_code(exc: BaseException) -> str | None:
+    """Graph's error code (e.g. MailboxNotEnabledForRESTAPI), letters only; never the message."""
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return None
+    try:
+        code = str(exc.response.json()["error"]["code"])
+    except Exception:  # noqa: BLE001 - no JSON error body
+        return None
+    return code[:64] if code.isalpha() else None
+
+
 def _record_mail_failure(conn: Any, person: Person, exc: BaseException) -> bool:
     from brain.intake import mail_copies
 
@@ -256,6 +267,7 @@ def _record_mail_failure(conn: Any, person: Person, exc: BaseException) -> bool:
             str(person.email),
             kind=mail_failure_kind(exc),
             at=datetime.now(UTC),
+            detail=graph_error_code(exc),
         )
         conn.commit()
         return True

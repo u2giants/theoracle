@@ -316,9 +316,18 @@ def mark_verified(conn: Any, tenant_id: str, mailbox: str, at: datetime) -> None
 
 
 def record_failure(
-    conn: Any, tenant_id: str, mailbox: str, *, kind: str, at: datetime
+    conn: Any,
+    tenant_id: str,
+    mailbox: str,
+    *,
+    kind: str,
+    at: datetime,
+    detail: str | None = None,
 ) -> str:
-    """Classify a mailbox failure by scope, never by HTTP code alone. Returns the new state."""
+    """Classify a mailbox failure by scope, never by HTTP code alone. Returns the new state.
+
+    ``detail`` is the provider's error code (letters only), kept beside the kind.
+    """
     if kind in DENIAL:
         state = "denied"
     elif kind in TEMPORARY:
@@ -337,7 +346,7 @@ def record_failure(
         "INSERT INTO cmap.mailbox_freshness (tenant_id, mailbox, state, safe_reason, updated_at) "
         "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (tenant_id, mailbox) DO UPDATE SET "
         "state = EXCLUDED.state, safe_reason = EXCLUDED.safe_reason, updated_at = EXCLUDED.updated_at",
-        (tenant_id, mailbox, state, kind, at),
+        (tenant_id, mailbox, state, f"{kind}:{detail}" if detail else kind, at),
     )
     if state == "denied" and (current is None or current[0] != "denied"):
         items = conn.execute(

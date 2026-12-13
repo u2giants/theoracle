@@ -349,3 +349,20 @@ def test_health_does_not_wait_on_the_rights_check(monkeypatch: pytest.MonkeyPatc
     request = SimpleNamespace(url=SimpleNamespace(path="/health"))
     response = asyncio.run(MailPrivacyMiddleware(Starlette()).dispatch(request, health))
     assert response.status_code == 200
+
+
+def test_mailbox_failure_keeps_only_graph_error_code() -> None:
+    """#768 B1: an unreachable mailbox shows Graph's code, never its message."""
+    from brain.intake.collect import graph_error_code
+
+    req = httpx.Request("GET", "https://example.invalid/users/x/messages")
+
+    def err(body: Any) -> httpx.HTTPStatusError:
+        resp = httpx.Response(404, request=req, json=body)
+        return httpx.HTTPStatusError("boom", request=req, response=resp)
+
+    body = {"error": {"code": "MailboxNotEnabledForRESTAPI", "message": "secret@x"}}
+    assert graph_error_code(err(body)) == "MailboxNotEnabledForRESTAPI"
+    assert graph_error_code(err({"error": {"code": "a b@x"}})) is None
+    assert graph_error_code(err({})) is None
+    assert graph_error_code(ValueError()) is None
