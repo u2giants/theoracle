@@ -286,10 +286,15 @@ def build_item_trace(
             missing.append("No pick ticket (shipment) for the order line.")
         if "bills" not in quals:
             missing.append("No invoice for the order line.")
+        if RECEIPT not in quals:
+            missing.append(
+                "No customer-receipt record for any order line; delivery and "
+                "completion stay unknown."
+            )
         if LINE_CHAIN <= quals and not complete_lines(data):
             missing.append(
-                "No single order line has its own production order, pick ticket and "
-                "invoice; the split lines are each only partly through."
+                "No single order line has its own production order, pick ticket, "
+                "invoice and receipt; the split lines are each only partly through."
             )
     missing.append(
         "No sample-room or costing record is held in Oracle for any item."
@@ -345,7 +350,7 @@ def public_trace(trace: dict[str, Any]) -> dict[str, Any]:
 
 
 def is_end_to_end(data: dict[str, Any], reached: set[str]) -> bool:
-    """Design task, licensing records and order → factory PO → shipment → invoice."""
+    """Design, licensing and one order line carrying its own PO, pick, invoice and receipt."""
     complete_line_objects = {f"order_line:{key}" for key in complete_lines(data)}
     return (
         bool(data["tasks"])
@@ -358,18 +363,22 @@ def is_end_to_end(data: dict[str, Any], reached: set[str]) -> bool:
     )
 
 
-LINE_CHAIN = frozenset({"allocated_to", "fulfills", "bills"})
+# A line is complete only with its own customer-receipt evidence (#768 B4).
+# A pick ticket is not dispatch and an invoice is not delivery; Oracle holds no
+# receipt feed yet, so no line can be complete until one is connected.
+RECEIPT = "received_by"
+LINE_CHAIN = frozenset({"allocated_to", "fulfills", "bills", RECEIPT})
 
 
 def line_results(data: dict[str, Any]) -> list[dict[str, Any]]:
     """Per order line: its own production orders, pick tickets and invoices."""
     out: dict[str, dict[str, Any]] = {
         r["from_key"]: {"order_line": r["from_key"], "production_orders": [],
-                        "pick_tickets": [], "invoices": []}
+                        "pick_tickets": [], "invoices": [], "receipts": []}
         for r in data["lines"]
     }
     field = {"allocated_to": "production_orders", "fulfills": "pick_tickets",
-             "bills": "invoices"}
+             "bills": "invoices", RECEIPT: "receipts"}
     for r in data["line_links"]:
         name = field.get(r["qualifier"])
         if name is None:
@@ -381,7 +390,13 @@ def line_results(data: dict[str, Any]) -> list[dict[str, Any]]:
     complete = set(complete_lines(data))
     for key, row in out.items():
         row["chain_complete"] = key in complete
-        row["delivery_status"] = "unknown"
+        # The ERP links production orders to whole orders with several factory
+        # lines, so allocation of this line is not proven at line level.
+        row["production_allocation"] = (
+            "order_level_unproven_for_line" if row["production_orders"] else "none"
+        )
+        row["dispatch"] = "unproven"
+        row["delivery_status"] = "received" if row["receipts"] else "unknown"
     return [out[k] for k in sorted(out)]
 
 
