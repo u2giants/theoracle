@@ -9,8 +9,9 @@ from typing import Any
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from brain import seats
+from brain import llm, seats
 from brain.config import Settings, meta_api_key, openai_api_key, openrouter_api_key
+from brain.function_assign import message_function_model
 from brain.read.attachment_batch import attachment_model
 
 SECRET = "ab" * 32  # 64 hex characters -> raw key bytes
@@ -76,6 +77,45 @@ def test_env_still_applies_without_the_shared_database() -> None:
     local = Settings(_env_file=None, openai_api_key="env-openai", brain_meta_api_key="env-meta")
     assert openai_api_key(local) == "env-openai"
     assert meta_api_key(local) == "env-meta"
+
+
+def test_refresh_removes_deleted_keys(
+    screen: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert openai_api_key(screen) == "screen-openai"
+    snapshot = seats.read_runtime_config("postgresql://shared")
+    snapshot["provider_keys"] = []
+    monkeypatch.setattr(seats, "_shared_next_attempt_at", 0)
+    assert openai_api_key(screen) is None
+    assert openrouter_api_key(screen) is None
+
+
+def test_screen_assignments_use_only_their_seat_and_the_flat_fallback(
+    screen: Settings,
+) -> None:
+    snapshot = seats.read_runtime_config("postgresql://shared")
+    snapshot["assignments"] += [
+        {"feature_key": stage, "primary_model": model}
+        for stage, model in (
+            ("answer", "answer-model"),
+            ("relations_messages", "relations-model"),
+            ("flat", "flat-model"),
+        )
+    ]
+    assert seats.stage_model(screen, "answer_global") is None
+    assert message_function_model(screen) == "flat-model"
+
+
+def test_glm_respects_disabled_screen_fallback(screen: Settings) -> None:
+    snapshot = seats.read_runtime_config("postgresql://shared")
+    snapshot["provider_keys"].append({"provider_id": "zai", **_seal("screen-zai")})
+    snapshot["model_routes"].append({
+        "model_id": "glm-5.3-flash", "provider_endpoint": "zai-coding",
+        "fallback_endpoint": None,
+    })
+    assert llm.provider_chain("z-ai/glm-5.3-flash", screen) == [
+        (llm.GLM_BASE_URL, "screen-zai"),
+    ]
 
 
 def test_hkdf_secret_matches_central_admin_derivation() -> None:

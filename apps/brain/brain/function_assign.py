@@ -38,7 +38,7 @@ from brain.decisions import decision_model, decisions_available, post_decision
 from brain.extract.designflow_licensing import LICENSING_FUNCTION_KEY
 from brain.extract.designflow_licensing import ORIGIN as DESIGNFLOW_LICENSING_ORIGIN
 from brain.llm import message_content, post_chat_with_rescue
-from brain.seats import message_relations_chosen, stage_model
+from brain.seats import message_relations_chosen, screen_only, stage_model
 
 logger = logging.getLogger(__name__)
 
@@ -158,12 +158,12 @@ def build_prompt(chunk_text: str, functions: list[dict[str, Any]]) -> str:
 def message_function_model(settings: Settings) -> str | None:
     """Model for message-source function sorting (#607 step 2.5, rule L9).
 
-    Uses ``BRAIN_MESSAGE_FUNCTION_MODEL`` when set, else the qualified step 2.3
-    ``relations_messages`` model when configured, else the ``flat`` seat.
+    POP Admin uses the message-function seat with a flat fallback. Legacy
+    configurations may still use the qualified step 2.3 message-relations model.
     """
     if chosen := stage_model(settings, "message_function"):
         return chosen
-    if message_relations_chosen(settings):
+    if not screen_only(settings) and message_relations_chosen(settings):
         return stage_model(settings, "relations_messages")
     return stage_model(settings, "flat")
 

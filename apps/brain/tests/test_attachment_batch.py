@@ -47,14 +47,15 @@ def test_retracted_attachment_without_checkpoint_stops_before_read(monkeypatch):
 
 
 @pytest.mark.parametrize("checkpointed", [False, True], ids=["fresh", "checkpointed-flowchart"])
-def test_attachment_uses_sync_luna_for_uncached_passes(monkeypatch, tmp_path, checkpointed):
+def test_attachment_uses_configured_models_for_uncached_passes(monkeypatch, tmp_path, checkpointed):
     from brain.read import pipeline
 
     cfg = Settings(
         brain_straitly_api_key="straitly-test",
+        brain_openai_api_key="openai-test",
+        brain_vision_model="openai-direct/gpt-6-vision",
         brain_workflow_vision_model="openai/gpt-5.2",
     )
-    monkeypatch.setattr(vision, "stage_model", lambda *_: "openai/gpt-5.2")
     data = _image(tmp_path)
     job = {"payload": {"source_id": "source"}}
     if checkpointed:
@@ -105,7 +106,8 @@ def test_attachment_uses_sync_luna_for_uncached_passes(monkeypatch, tmp_path, ch
     assert visual["page_text"] == ("cached" if checkpointed else "synchronous")
     if checkpointed:
         assert visual["diagram"]["edges"] == [{"from": "A", "to": "B"}]
-    assert calls == [(f"{llm.STRAITLY_BASE_URL}/chat/completions", "gpt-6-luna")]
+    expected_model = "gpt-5.2" if checkpointed else "gpt-6-vision"
+    assert calls == [(f"{llm.OPENAI_BASE_URL}/chat/completions", expected_model)]
     submit.assert_not_called()
 
 

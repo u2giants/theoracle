@@ -22,16 +22,19 @@ from brain.llm_batch import (
     openai_batch_key,
     reconcile_batch_results,
 )
-from brain.seats import stage_model
+from brain.seats import screen_only, stage_model
 
 POLL_SECONDS = 90
+_LEGACY_BATCH_MODEL = "gpt-6-luna"
 
 
 def attachment_model(settings: Settings) -> str:
     """The bare OpenAI id of the POP Admin vision seat, for the Batch API (#1363)."""
     model = (stage_model(settings, "vision") or "").strip()
     if not model:
-        raise AttachmentBatchError("no vision model is set on POP Admin AI Settings")
+        if screen_only(settings):
+            raise AttachmentBatchError("no vision model is set on POP Admin AI Settings")
+        return _LEGACY_BATCH_MODEL
     return model.split("/", 1)[-1]
 
 MAX_BATCH_BYTES = 24_000_000
@@ -111,10 +114,12 @@ class AttachmentBatch:
         self, prompt: str, image_url: str, *, workflow: bool = False, optional: bool = False
     ) -> dict[str, Any] | None:
         """Return a saved result, or prepare the next bounded batch of page images."""
+        results = self.checkpoint.get("results", {})
+        if self.collect_only and not results:
+            return None
         key = hashlib.sha256(
             f"{attachment_model(self.settings)}\0{workflow}\0{prompt}\0{image_url}".encode()
         ).hexdigest()
-        results = self.checkpoint.get("results", {})
         if optional and not workflow and key not in results:
             # Separate mixed-page failures from required reads of the same image.
             # Reuse successful results saved under the original key.

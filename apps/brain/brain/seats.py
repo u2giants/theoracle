@@ -236,12 +236,13 @@ def _shared_ai_seats(settings: Settings) -> dict[str, str]:
             for row in (routes_payload if isinstance(routes_payload, list) else [])
             if isinstance(row, dict) and row.get("model_id") and row.get("provider_endpoint")
         }
+        keys_payload = payload.get("provider_keys")
         next_keys = (
-            _unseal_keys(payload.get("provider_keys"), settings.ai_key_encryption_secret)
-            if "provider_keys" in payload else None
+            _unseal_keys(keys_payload, settings.ai_key_encryption_secret)
+            if isinstance(keys_payload, list) else None
         )
         with _shared_lock:
-            if next_keys:
+            if next_keys is not None:
                 _shared_provider_keys.clear()
                 _shared_provider_keys.update(next_keys)
             if isinstance(routes_payload, list):
@@ -383,7 +384,9 @@ def _resolve_stage(
     """Return ``(model, source)`` for ``stage``, keeping stage_model and seat_report aligned."""
     if stage not in STAGES:
         raise ValueError(f"unknown model stage {stage!r}")
-    settings = _model_view(settings)
+    if screen_only(settings):
+        model = seats.get(stage)
+        return (model, "page") if model else (None, "env")
     if stage == "relations_messages":
         if seats.get("relations_messages"):
             return seats["relations_messages"], "page"
