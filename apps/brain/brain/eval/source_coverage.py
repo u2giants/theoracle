@@ -5,7 +5,12 @@ channel messages created since a given day. Reads no Oracle answers, copies or
 derived tables (only the roster of people) and writes nothing. Logs counts,
 status codes and SHA-256 digests; never ids, addresses, names or text.
 
-Job payload: ``{"since": "YYYY-MM-DD"}``. The run stops after a fixed time
+It also counts activity per New York hour from ``hourly_from`` on (mail received,
+chat and channel messages, ClickUp tasks created and last updated), to tell a
+quiet day from a source that returns nothing. A ClickUp task carries only its
+latest update time, so earlier updates of the same task are not counted.
+
+Job payload: ``{"since": "YYYY-MM-DD", "hourly_from": "YYYY-MM-DD"}``. The run stops after a fixed time
 budget and reports what it did not finish, so a short count cannot pass as full.
 """
 
@@ -16,23 +21,38 @@ import json
 import logging
 import time
 from collections.abc import Callable, Iterable, Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from threading import get_ident
 from typing import Any
 
 import httpx
 
+from brain.config import get_settings
 from brain.graph_ms import GRAPH, get_retry, graph_pages, graph_token
+from brain.intake.sizing import CLICKUP
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_SINCE = "2026-09-10"
+DEFAULT_HOURLY_FROM = "2026-12-04"  # includes the Friday and Saturday a week before
+# Fixed offset: every day this job reports on by default is in winter time.
+EST = timezone(timedelta(hours=-5))
 BUDGET_SECONDS = 25 * 60
 _EXCLUDED_FOLDERS = ("junkemail", "deleteditems")
 ROSTER_SQL = (
     "SELECT lower(email) FROM cmap.intake_roster WHERE active AND email IS NOT NULL"
     " ORDER BY 1"
 )
+
+
+def _tally(hours: dict[str, int], when: datetime, first: datetime) -> None:
+    if when >= first:
+        key = when.astimezone(EST).strftime("%Y-%m-%d %H")
+        hours[key] = hours.get(key, 0) + 1
+
+
+def _iso(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
 class _OutOfTime(RuntimeError):
@@ -55,7 +75,10 @@ def count_sources(
     people: list[str],
     since: datetime,
     out_of_time: Callable[[], bool],
+    hourly_from: datetime | None = None,
 ) -> dict[str, Any]:
+    first = hourly_from or since
+    hourly: dict[str, dict[str, int]] = {"mail": {}, "chat": {}, "channel": {}}
     stamp = since.strftime("%Y-%m-%dT%H:%M:%SZ")
     errors: dict[str, int] = {}
     mail: set[str] = set()
@@ -91,7 +114,8 @@ def count_sources(
         }
         count = attached = 0
         params = {
-            "$select": "id,internetMessageId,isDraft,parentFolderId,hasAttachments",
+            "$select": "id,internetMessageId,isDraft,parentFolderId,hasAttachments,"
+            "receivedDateTime",
             "$filter": f"receivedDateTime ge {stamp}",
             "$top": 500,
         }
@@ -100,7 +124,10 @@ def count_sources(
                 continue
             count += 1
             attached += bool(m.get("hasAttachments"))
-            mail.add(m.get("internetMessageId") or m["id"])
+            key = m.get("internetMessageId") or m["id"]
+            if key not in mail:
+                mail.add(key)
+                _tally(hourly["mail"], _iso(m["receivedDateTime"]), first)
         return {"messages": count, "with_attachments": attached}
 
     for person in people:
@@ -151,6 +178,7 @@ def count_sources(
                         and m["createdDateTime"] >= stamp
                     ):
                         channel_messages.add(f"{key}/{m['id']}")
+                        _tally(hourly["channel"], _iso(m["createdDateTime"]), first)
         except _OutOfTime:
             unfinished["channels"] += 1
         except Exception as exc:  # noqa: BLE001
@@ -163,6 +191,7 @@ def count_sources(
                     break
                 if m.get("messageType") == "message" and not m.get("deletedDateTime"):
                     chat_messages.add(f"{chat}/{m['id']}")
+                    _tally(hourly["chat"], _iso(m["createdDateTime"]), first)
         except _OutOfTime:
             unfinished["chats"] += 1
         except Exception as exc:  # noqa: BLE001
@@ -181,18 +210,71 @@ def count_sources(
         "channels": len(channels),
         "channel_messages": len(channel_messages),
         "channel_messages_sha256": _digest(channel_messages),
+        "hourly_est": hourly,
         "errors": errors,
         "unfinished": unfinished,
         "complete": not errors and not any(unfinished.values()),
     }
 
 
+def count_clickup(
+    client: httpx.Client, first: datetime, out_of_time: Callable[[], bool]
+) -> dict[str, Any]:
+    """Tasks updated since ``first``, by the hour of creation and of last update."""
+    created: dict[str, int] = {}
+    updated: dict[str, int] = {}
+    seen: set[str] = set()
+
+    def when(ms: str) -> datetime:
+        return datetime.fromtimestamp(int(ms) / 1000, UTC)
+
+    try:
+        for team in get_retry(client, f"{CLICKUP}/team").json()["teams"]:
+            for archived in ("false", "true"):
+                for page in range(500):
+                    if out_of_time():
+                        raise _OutOfTime
+                    params = {
+                        "include_closed": "true",
+                        "subtasks": "true",
+                        "archived": archived,
+                        "date_updated_gt": int(first.timestamp() * 1000),
+                        "page": page,
+                    }
+                    body = get_retry(
+                        client, f"{CLICKUP}/team/{team['id']}/task", params=params
+                    ).json()
+                    tasks = body.get("tasks", [])
+                    for task in tasks:
+                        if task["id"] not in seen:
+                            seen.add(task["id"])
+                            _tally(created, when(task["date_created"]), first)
+                            _tally(updated, when(task["date_updated"]), first)
+                    if not tasks or body.get("last_page") is True:
+                        break
+                else:
+                    raise RuntimeError("page cap reached")
+    except Exception as exc:  # noqa: BLE001 - reported, never fatal
+        return {"complete": False, "error": _error_key(exc), "tasks": len(seen)}
+    return {
+        "complete": True,
+        "tasks": len(seen),
+        "created_hourly_est": created,
+        "last_updated_hourly_est": updated,
+    }
+
+
 def handle_audit_source_coverage(job: dict[str, Any]) -> None:
     from brain.db import get_pool
 
-    since = datetime.fromisoformat(
-        (job.get("payload") or {}).get("since") or DEFAULT_SINCE
-    ).replace(tzinfo=UTC)
+    payload = job.get("payload") or {}
+    since = datetime.fromisoformat(payload.get("since") or DEFAULT_SINCE).replace(
+        tzinfo=UTC
+    )
+    first = datetime.fromisoformat(
+        payload.get("hourly_from") or DEFAULT_HOURLY_FROM
+    ).replace(tzinfo=EST)
+    token = get_settings().clickup_api_token
     with get_pool().connection() as conn:
         people = [r[0] for r in conn.execute(ROSTER_SQL).fetchall()]
     deadline = time.monotonic() + BUDGET_SECONDS
@@ -204,13 +286,22 @@ def handle_audit_source_coverage(job: dict[str, Any]) -> None:
         return record.thread != thread_id
 
     httpx_logger.addFilter(hide_request)
+
+    def out_of_time() -> bool:
+        return time.monotonic() > deadline
+
     try:
+        # ClickUp first: it is short and must not be starved by the mail walk.
+        clickup: dict[str, Any] = {"complete": False, "error": "no_token"}
+        if token:
+            with httpx.Client(headers={"Authorization": token}, timeout=60) as client:
+                clickup = count_clickup(client, first, out_of_time)
         with httpx.Client(
             headers={"Authorization": f"Bearer {graph_token()}"}, timeout=60
         ) as client:
-            result = count_sources(
-                client, people, since, lambda: time.monotonic() > deadline
-            )
+            result = count_sources(client, people, since, out_of_time, first)
+        result["clickup"] = clickup
+        result["complete"] = result["complete"] and clickup["complete"]
     finally:
         httpx_logger.removeFilter(hide_request)
     logger.info("audit_source_coverage %s", json.dumps(result, sort_keys=True))
