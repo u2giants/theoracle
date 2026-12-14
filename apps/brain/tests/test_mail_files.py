@@ -267,3 +267,71 @@ def test_revision_and_copy_access(db: Any, storage: Any) -> None:
     db.commit()
     assert not _source_live(db, s_orig)
     assert _source_live(db, s_rev)
+
+
+def _thread_source(db: Any, thread: str) -> str:
+    sid = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes) "
+        "VALUES ('transcript', 'synthetic thread', %s, %s, 1) RETURNING id::text",
+        (f"test/{thread}.txt", f"sha-{thread}"),
+    ).fetchone()[0]
+    db.execute(
+        "UPDATE cmap.intake_thread SET source_id = %s::uuid "
+        "WHERE origin = 'email' AND thread_key = %s",
+        (sid, thread),
+    )
+    if not db.execute(
+        "SELECT 1 FROM cmap.intake_thread WHERE origin = 'email' AND thread_key = %s",
+        (thread,),
+    ).fetchone():
+        db.execute(
+            "INSERT INTO cmap.intake_thread (origin, thread_key, source_id) "
+            "VALUES ('email', %s, %s::uuid)",
+            (thread, sid),
+        )
+    db.commit()
+    return sid
+
+
+def _quarantined(db: Any, source_id: str) -> bool:
+    return db.execute(
+        "SELECT visibility_scope = 'quarantined' FROM cmap.source WHERE id = %s",
+        (source_id,),
+    ).fetchone()[0]
+
+
+def test_quarantined_thread_takes_its_files_unless_another_copy_is_live(
+    db: Any, storage: Any
+) -> None:
+    from brain.intake.retract import quarantine_or_revoke_source
+
+    graph = FakeGraph()
+    _, a = _message(db, "q-a", "conv-qa", T0)
+    _, b = _message(db, "q-b", "conv-qb", T0 + timedelta(hours=1))
+    _, c = _message(db, "q-c", "conv-qc", T0 + timedelta(hours=2))
+    graph.files["q-a"] = [("y1", "shared.xlsx", _sheet(7))]
+    graph.files["q-b"] = [("y2", "shared.xlsx", _sheet(7))]
+    graph.files["q-c"] = [("y3", "only.xlsx", _sheet(9))]
+    with graph.client() as client:
+        for row in (a, b, c):
+            message_files.capture_message(db, client, row)
+            db.commit()
+    files = dict(
+        db.execute(
+            "SELECT message_ref, source_id::text FROM cmap.message_file"
+        ).fetchall()
+    )
+    ta, tb, tc = (_thread_source(db, t) for t in ("conv-qa", "conv-qb", "conv-qc"))
+
+    # Only copy lives in a quarantined thread: the file is quarantined too.
+    quarantine_or_revoke_source(db, tc, "b1_no_mailbox_copy")
+    db.commit()
+    assert _quarantined(db, files[c[2]])
+    # Same file still carried by a live thread: it stays usable.
+    quarantine_or_revoke_source(db, ta, "b1_no_mailbox_copy")
+    db.commit()
+    assert not _quarantined(db, files[a[2]])
+    # Last live carrier quarantined: the file goes with it.
+    quarantine_or_revoke_source(db, tb, "b1_no_mailbox_copy")
+    db.commit()
+    assert _quarantined(db, files[b[2]])
