@@ -848,14 +848,7 @@ def post_chat_with_rescue(
                             label, getattr(exc, "error_code", None) or "non_retryable",
                             getattr(exc, "provider", None) or provider_name(base_url), model, fb,
                         )
-                        fb_payload = dict(payload)
-                        fb_payload["model"] = fb
-                        return post_chat_with_rescue(
-                            fb_payload, settings=settings, timeout=timeout,
-                            error_cls=error_cls, label=label, task_scopes=task_scopes,
-                            before_send=before_send, stage=stage, fallback_model=None,
-                            _allow_model_fallback=False,
-                        )
+                        break
                 raise
             if is_last:
                 raise
@@ -871,7 +864,22 @@ def post_chat_with_rescue(
                 provider_name(chain[index + 1][0]),
                 str(exc)[:200],
             )
-    raise error_cls(f"{label}: no provider for model {model!r}")
+    else:
+        raise error_cls(f"{label}: no provider for model {model!r}")
+
+    # Dispatch after leaving the handler so the primary refusal cannot become
+    # the context of a transient fallback failure.
+    fb_payload = dict(payload, model=fb)
+    fb_payload.pop("_anthropic_effort", None)
+    if stage == "workflow_vision":
+        fb_payload.pop("reasoning", None)
+        fb_payload.pop("provider", None)
+    body = post_chat_with_rescue(
+        fb_payload, settings=settings, timeout=timeout, error_cls=error_cls,
+        label=label, task_scopes=task_scopes, before_send=before_send,
+        stage=stage, _allow_model_fallback=False,
+    )
+    return dict(body, model=fb)
 
 
 _CREDIT_EXHAUSTED_MARKERS = (
@@ -937,6 +945,8 @@ def is_non_retryable_http_error(response: Any) -> tuple[bool, str | None]:
         return False, None
     if retryable is False:
         return True, err_code or f"http_{status}"
+    if retryable is True:
+        return False, None
     markers = (err_code, err_type, err_msg)
     matched = next(
         (code for code in _NON_RETRYABLE_CODES if any(code in marker for marker in markers)),
@@ -944,7 +954,7 @@ def is_non_retryable_http_error(response: Any) -> tuple[bool, str | None]:
     )
     if matched:
         return True, err_code or matched
-    if status in {400, 401, 403, 404, 413, 422} and retryable is not True:
+    if status in {400, 401, 403, 404, 413, 422}:
         return True, err_code or f"http_{status}"
     return False, None
 
@@ -976,8 +986,9 @@ def is_non_retryable_exception(exc: BaseException) -> bool:
         if id(cur) in seen:
             continue
         seen.add(id(cur))
-        if getattr(cur, "non_retryable", False):
-            return True
+        classification = getattr(cur, "non_retryable", None)
+        if classification is not None:
+            return classification
         message = str(cur)
         if _is_credit_exhausted(message):
             return False
@@ -1322,6 +1333,8 @@ def _post_chat_to(
             if non_retryable:
                 mark_non_retryable(exc, status_code=response.status_code, error_code=reason,
                                    provider=provider, request_id=request_id)
+            else:
+                exc.non_retryable = False
             raise exc
         try:
             data = response.json()

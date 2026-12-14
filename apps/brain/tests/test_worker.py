@@ -29,3 +29,18 @@ def test_retry_backoff_never_exceeds_1800_seconds(
     ).fetchone()[0]
     db.commit()
     assert 0 < wait <= 1800
+
+
+def test_record_result_recovers_a_failed_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+
+    def finish(job_id: str, error: str | None) -> str:
+        calls.append((job_id, error))
+        if len(calls) == 1:
+            raise RuntimeError("connection reset")
+        return "done"
+
+    monkeypatch.setattr(worker, "finish_job", finish)
+    monkeypatch.setattr(worker.time, "sleep", lambda _: None)
+    assert worker.record_result("job", None) == "done"
+    assert calls == [("job", None), ("job", None)]

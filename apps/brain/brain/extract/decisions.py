@@ -144,7 +144,7 @@ def call_model(
     except ValueError as exc:
         raise DecisionsError(f"decisions reply not JSON: {exc}") from exc
     items = parsed.get("decisions") if isinstance(parsed, dict) else None
-    return (items if isinstance(items, list) else []), str(stage_model(settings, stage))
+    return (items if isinstance(items, list) else []), str(body.get("model") or stage_model(settings, stage))
 
 
 # ------------------------------------------------------------------ validation
@@ -496,7 +496,7 @@ def eligible_chunks(conn: Any, source_id: str, p_hash: str) -> list[ChunkRow]:
         "SELECT c.id::text, c.text, c.locator, c.passage_kind FROM cmap.chunk c "
         f"WHERE c.source_id = %s AND {_ELIGIBLE_CHUNK_SQL} "
         "AND NOT EXISTS (SELECT 1 FROM cmap.extraction e "
-        "  WHERE e.chunk_id = c.id AND e.stage = 'decision' AND e.prompt_hash = %s) "
+        "  WHERE e.chunk_id = c.id AND e.stage = 'decision' AND e.prompt_hash = %s AND e.error IS NULL) "
         "ORDER BY c.ordinal",
         (source_id, list(ELIGIBLE_PASSAGE_KINDS), _MENTION_PATTERN, p_hash),
     ).fetchall()
@@ -634,7 +634,7 @@ def write_chunk(
         "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload) "
         "VALUES (%s, 'decision', %s, %s, %s) "
         "ON CONFLICT (chunk_id, stage, prompt_hash) DO UPDATE SET payload = EXCLUDED.payload, "
-        "model = EXCLUDED.model, created_at = now()",
+        "model = EXCLUDED.model, error = NULL, created_at = now()",
         (
             chunk.chunk_id,
             p_hash,
@@ -693,10 +693,11 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
                 non_retryable_failed += 1
                 with pool.connection() as conn:
                     conn.execute(
-                        "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload, error) "
+                        "INSERT INTO cmap.extraction AS existing (chunk_id, stage, prompt_hash, model, payload, error) "
                         "VALUES (%s, 'decision', %s, '-', '{}'::jsonb, %s) "
                         "ON CONFLICT (chunk_id, stage, prompt_hash) DO UPDATE SET "
-                        "model = EXCLUDED.model, payload = EXCLUDED.payload, error = EXCLUDED.error, created_at = now()",
+                        "model = EXCLUDED.model, payload = EXCLUDED.payload, error = EXCLUDED.error, created_at = now() "
+                        "WHERE existing.error IS NOT NULL",
                         (chunk.chunk_id, p_hash, str(exc)[:1000]),
                     )
                     conn.commit()
@@ -818,7 +819,7 @@ def pending_sources(conn: Any, limit: int = 50) -> list[str]:
         "  AND r.finished_at > now() - interval '7 days') "
         f"AND {_FUNCTIONS_READY_SQL} AND {_ELIGIBLE_CHUNK_SQL} "
         "AND NOT EXISTS (SELECT 1 FROM cmap.extraction e WHERE e.chunk_id = c.id "
-        "  AND e.stage = 'decision' AND e.prompt_hash = %s) "
+        "  AND e.stage = 'decision' AND e.prompt_hash = %s AND e.error IS NULL) "
         "AND NOT EXISTS (SELECT 1 FROM cmap.job j WHERE j.kind = 'decisions' "
         "  AND j.payload->>'source_id' = s.id::text AND (j.state IN ('queued','running') "
         "  OR (j.state = 'failed' AND j.finished_at > now() - interval '6 hours'))) "

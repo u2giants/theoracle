@@ -26,7 +26,8 @@ def test_workflow_route_only_reads_detected_flowcharts(monkeypatch, kind):
     calls = []
     monkeypatch.setattr(vision, "_post_chat", lambda *_: reply(base))
 
-    def specialized(payload, settings):
+    def specialized(payload, settings, *, stage):
+        assert stage == "workflow_vision"
         calls.append(payload)
         return reply(enhanced)
 
@@ -50,7 +51,7 @@ def test_workflow_route_only_reads_detected_flowcharts(monkeypatch, kind):
 def test_missing_workflow_arrows_preserves_general_read_with_warning(monkeypatch):
     base = {"kind": "flowchart", "edges": [{"from": "a", "to": "b"}]}
     monkeypatch.setattr(vision, "_post_chat", lambda *_: reply(base))
-    monkeypatch.setattr(vision, "_send_vision", lambda *_: reply({"kind": "flowchart", "edges": []}))
+    monkeypatch.setattr(vision, "_send_vision", lambda *_, **_kwargs: reply({"kind": "flowchart", "edges": []}))
     notes = vision.start_read_notes()
     try:
         visual = vision.visual_read(

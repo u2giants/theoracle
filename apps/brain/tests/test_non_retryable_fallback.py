@@ -59,6 +59,60 @@ def test_one_shot_runner_up_after_permanent_provider_failure(
     assert [c[1]["model"] for c in calls] == ["gpt-6-luna", "muse-ember-1.1"]
 
 
+def test_explicit_retry_permission_survives_http_400(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        llm.httpx, "post",
+        lambda *_a, **_k: httpx.Response(400, json={"error": {"retryable": True}}),
+    )
+    with pytest.raises(RuntimeError, match="HTTP 400") as caught:
+        llm.post_chat_with_rescue(
+            {"model": "gpt-6-luna"}, settings=_settings(), timeout=1,
+            error_cls=RuntimeError, label="test", stage="resolve",
+        )
+    assert not llm.is_non_retryable_exception(caught.value)
+
+
+def test_workflow_fallback_timeout_stays_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
+    from brain import seats
+    from brain.read import vision
+
+    def fallback(_settings: Settings, stage: str, **_kwargs: Any) -> str:
+        assert stage == "workflow_vision"
+        return "meta-model-api/muse-ember-1.1"
+
+    def post(url: str, **kwargs: Any) -> httpx.Response:
+        if "meta.ai" in url:
+            assert kwargs["json"]["model"] == "muse-ember-1.1"
+            raise httpx.ReadTimeout("runner-up timed out")
+        return httpx.Response(403, json={"error": {"code": "model_not_allowed_for_key"}})
+
+    monkeypatch.setattr(seats, "stage_fallback_model", fallback)
+    monkeypatch.setattr(llm.httpx, "post", post)
+    with pytest.raises(httpx.ReadTimeout) as caught:
+        vision._send_vision(
+            {"model": "anthropic-direct/claude-opus-5-5",
+             "messages": [{"role": "user", "content": "Read the diagram"}],
+             "_anthropic_effort": "medium"},
+            Settings(anthropic_api_key="direct", brain_meta_api_key="meta-key"),
+            stage="workflow_vision",
+        )
+    assert not llm.is_non_retryable_exception(caught.value)
+
+
+def test_decisions_credit_the_runner_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(decisions, "stage_model", lambda *_: "gpt-6-luna")
+
+    def post(url: str, **_kwargs: Any) -> httpx.Response:
+        if "meta.ai" in url:
+            return httpx.Response(200, json={"choices": [{"message": {"content": '{"decisions":[]}'}}]})
+        return httpx.Response(403, json={"error": {"code": "model_not_allowed_for_key"}})
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    assert decisions.call_model("A rule passage", _settings(), "relations") == (
+        [], "meta-direct/muse-ember-1.1",
+    )
+
+
 def test_both_models_non_retryable_stops_and_marks_exception(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         llm.httpx, "post",
@@ -151,7 +205,7 @@ def test_embeddings_do_not_retry_non_retryable_http(monkeypatch: pytest.MonkeyPa
     assert calls == 1
 
 
-def test_decisions_non_retryable_error_is_persisted_and_skipped(
+def test_decisions_non_retryable_error_is_persisted_and_can_recover(
     db: Any, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source_id = db.execute(
@@ -178,7 +232,15 @@ def test_decisions_non_retryable_error_is_persisted_and_skipped(
             "SELECT model, payload, error FROM cmap.extraction WHERE stage = 'decision' AND chunk_id IN "
             "(SELECT id FROM cmap.chunk WHERE source_id = %s)", (source_id,),
         ).fetchone() == ("-", {}, "HTTP 400: content_refused")
+        assert len(decisions.eligible_chunks(cur, source_id, decisions.prompt_hash())) == 1
+    monkeypatch.setattr(decisions, "call_model", lambda *_: ([], "repaired"))
+    assert decisions.extract_source(source_id, _settings())["asked"] == 1
+    with db.cursor() as cur:
         assert decisions.eligible_chunks(cur, source_id, decisions.prompt_hash()) == []
+        assert cur.execute(
+            "SELECT model, error FROM cmap.extraction WHERE stage = 'decision' AND chunk_id IN "
+            "(SELECT id FROM cmap.chunk WHERE source_id = %s)", (source_id,),
+        ).fetchone() == ("repaired", None)
     db.commit()
 
 
