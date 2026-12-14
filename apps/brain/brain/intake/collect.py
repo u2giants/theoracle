@@ -291,9 +291,10 @@ def _fetch_mail(
         graph_mail.store(conn, threads[i : i + COPY_BATCH], copies_recorded=True)
     retracted = 0
     for n, ext in enumerate(legacy):
-        if n and n % COPY_BATCH == 0:
+        if n:
+            # One retraction can cascade for seconds (orphaned entities, flows);
+            # commit each so delta collection never waits minutes (#768 C3).
             conn.commit()
-            lock_intake_source_changes(conn)
         retracted += retract_intake_item(conn, "email", ext)
     return PartitionResult(threads_written=len(threads), retracted=retracted)
 
