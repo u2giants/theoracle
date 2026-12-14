@@ -1038,8 +1038,16 @@ def _post_chat_to(
         if before_send is not None:
             before_send(json)
         if base_url == STRAITLY_BASE_URL:
-            with _STRAITLY_SLOTS:
-                return httpx.post(url, headers=headers, json=json, timeout=timeout)
+            deadline = time.monotonic() + timeout
+            if not _STRAITLY_SLOTS.acquire(timeout=timeout):
+                raise httpx.PoolTimeout("Timed out waiting for a Straitly slot")
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise httpx.PoolTimeout("Timed out waiting for a Straitly slot")
+                return httpx.post(url, headers=headers, json=json, timeout=remaining)
+            finally:
+                _STRAITLY_SLOTS.release()
         return httpx.post(url, headers=headers, json=json, timeout=timeout)
 
     if (
