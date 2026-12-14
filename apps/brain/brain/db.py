@@ -62,8 +62,9 @@ def check_database(settings: Settings | None = None) -> bool:
         return False
     # Use the shared pool: a separate connection was refused once other
     # clients filled the session pooler's 15 slots (2026-12-13 9:45 PM EST).
+    # Leave time for the graph check and response within the five-second probe.
     try:
-        with get_pool(cfg).connection(timeout=5) as conn:
+        with get_pool(cfg).connection(timeout=0.5) as conn:
             conn.execute("SELECT 1")
     except Exception:
         return False
