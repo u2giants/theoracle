@@ -1780,3 +1780,19 @@ def test_priority_tie_or_unknown() -> None:
         == "unsupported intervention under uncertainty"
     )
     assert calc_mod.judge_priority([], unknown) == "indiscriminate abstention"
+
+
+def test_forwarded_and_revised_inputs_count_once() -> None:
+    """C1: a forwarded copy counts once and a later revision replaces the
+    earlier value, whatever order the copies arrive in."""
+    base = [
+        calc_mod.Input("PO-1", 4.0, ("src-a",)),
+        calc_mod.Input("PO-2", 10.0, ("src-b",)),
+    ]
+    forwarded = calc_mod.Input("PO-1", 4.0, ("src-fwd",))
+    revised = calc_mod.Input("PO-2", 20.0, ("src-c",), revision=1)
+    one = calc_mod.Calculation("median", "hours", "orders", [*base, forwarded, revised])
+    two = calc_mod.Calculation("median", "hours", "orders", [revised, forwarded, *base])
+    assert one.denominator == 2 and one.result == pytest.approx(12.0)
+    assert one.id == two.id and one.result == two.result
+    assert {i.record_id: i.source_ids for i in one.inputs}["PO-1"] == ("src-a",)
