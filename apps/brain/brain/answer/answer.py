@@ -714,9 +714,8 @@ def _check_calculations(
         ]
         if any(reasons):
             logger.warning(
-                "calculation check failed: %s | sentence shape: %r",
+                "calculation check failed: %s",
                 "; ".join(r for r in reasons if r),
-                calc.CALC_MARKER.sub("[calc]", sentence)[:240],
             )
             failed.add(index)
             rejected += 1
@@ -1056,6 +1055,10 @@ def _finalize_citations(
     the source must be present in the prompt's evidence and its quote is that
     evidence text. Global citations also name the exact finding.
     """
+    answer_md = calc.GROUPED_CITATION.sub(
+        lambda match: " ".join(f"[{value.strip()}]" for value in match[1].split(",")),
+        answer_md,
+    )
     by_id = {chunk["id"]: chunk for chunk in chunks}
     allowed: set[str] = set()
     texts_by_source: dict[str, list[str]] = {}

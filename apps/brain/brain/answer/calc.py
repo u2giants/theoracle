@@ -26,7 +26,12 @@ from typing import Any
 
 KINDS = frozenset({"count", "rate", "median", "p90", "mean"})
 CALC_MARKER = re.compile(r"\[calc:([0-9a-f]{8})\]")
+GROUPED_CITATION = re.compile(r"\[(\d+(?:\s*,\s*\d+)+)\]")
 CALC_TAG = "(calculated)"
+_PAIRED_FORMATTING = re.compile(
+    r"(?<![^\s:])(?P<marker>\*{1,3}|__|`)(?![\s*`_])"
+    r"(?P<content>[^*`_\n]+?)(?<!\s)(?P=marker)(?=$|[\s:]|[.%](?!\w))"
+)
 _INTEGER = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)"
 _NUMBER = rf"{_INTEGER}(?:\.[0-9]+)?"
 _STATISTICS = {
@@ -165,12 +170,13 @@ def check_computed_claim(
     visible: Callable[[set[str]], set[str]],
 ) -> str | None:
     """Check the entire claim, with each number bound to its role."""
-    bare = CALC_MARKER.sub("", sentence).strip().removesuffix(".").strip()
+    bare = CALC_MARKER.sub(" ", sentence).strip().removesuffix(".").strip()
     bare = re.sub(r"^(?:[-*+] |[0-9]+[.)] )", "", bare)
     # #768 C1: markdown emphasis and evidence citations ([1], [2, 3]) do not
     # change the claim; only the words and numbers are checked.
-    bare = re.sub(r"\s*\[\d+(?:\s*,\s*\d+)*\]", "", bare)
-    bare = re.sub(r"(\*\*|__|\*|`)", "", bare).strip().removesuffix(".").strip()
+    bare = GROUPED_CITATION.sub(" ", bare)
+    bare = re.sub(r"\[\d+\]", " ", bare)
+    bare = _PAIRED_FORMATTING.sub(r"\g<content>", bare).strip().removesuffix(".").strip()
     label = re.escape(calc.label or _STATISTICS[calc.kind])
     population = re.escape(calc.population)
     unit = _UNIT_WORDS.get(calc.unit, re.escape(calc.unit))
