@@ -1907,7 +1907,7 @@ def _select_chunks(
         full_count = len({
             chunk["id"]
             for chunk in vector_hits + lexical_hits + named_hits
-            if not chunk.get("rag_only")
+            if not chunk.get("rag_only") and chunk.get("origin") != "business_rules"
         })
         is_op_lookup = _is_operational_lookup(question, full_count)
         if retrieval is not None:
@@ -1967,9 +1967,15 @@ def _select_chunks(
         vector_hits.sort(key=lambda item: (distances[item["id"]], item["id"]))
         fused = _fuse(vector_hits, lexical_hits, matching_rules, named_hits)
         # #768 Step 8.2: bounded usage-learning tie-breaker (no-op while off).
-        return _promote_exact_code_records(
-            question, apply_learning_tiebreaker(question, fused, conn=conn)
-        )
+        ranked = apply_learning_tiebreaker(question, fused, conn=conn)
+        # Give the closest rules that cleared the vector floor first use of
+        # the passage budget, while preserving exact-code record priority.
+        policy_ids = [
+            hit["id"] for hit in vector_hits if hit.get("origin") == "business_rules"
+        ]
+        preferred_ids = set(policy_ids[:POLICY_CHUNKS])
+        ranked.sort(key=lambda item: item["id"] not in preferred_ids)
+        return _promote_exact_code_records(question, ranked)
 
 
 def _promote_exact_code_records(
