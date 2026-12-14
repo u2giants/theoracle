@@ -443,6 +443,7 @@ def _gate_sync_one(
         label="intake gate",
         parse=parse_gate_response,
         before_send=before_send,
+        stage="intake_gate",
     )
     return cid, parse_gate_response(message_content(body))
 

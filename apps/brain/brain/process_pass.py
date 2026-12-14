@@ -126,6 +126,7 @@ def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
         timeout=180.0,
         error_cls=ProcessPassError,
         label="frontier process pass",
+        stage="process",
         parse=parse_process_json,
     )
 

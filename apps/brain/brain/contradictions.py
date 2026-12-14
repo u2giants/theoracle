@@ -144,6 +144,7 @@ def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
         timeout=180.0,
         error_cls=ContradictionError,
         label="contradiction compare",
+        stage="contradictions",
         parse=parse_contradiction_json,
     )
 

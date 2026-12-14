@@ -19,7 +19,14 @@ import httpx
 
 from brain.config import Settings, get_settings, openrouter_api_key
 from brain.db import get_pool
-from brain.llm import classify_call_error, log_openrouter_call
+from brain.llm import (
+    _parse_provider_error,
+    classify_call_error,
+    is_non_retryable_exception,
+    is_non_retryable_http_error,
+    log_openrouter_call,
+    mark_non_retryable,
+)
 from brain.provider_registry import ProviderRegistryUnavailable, apply_to_payload
 from brain.seats import stage_model
 
@@ -86,6 +93,8 @@ def _post_embeddings(
         except ProviderRegistryUnavailable as exc:
             raise EmbedError(str(exc)) from exc
         except (EmbedError, httpx.HTTPError) as exc:
+            if is_non_retryable_exception(exc):
+                raise
             logger.warning("embeddings call failed: %s", exc)
             last_error = exc
     raise EmbedError("embeddings call failed after retries") from last_error
@@ -124,12 +133,15 @@ def _post_embeddings_once(
         )
         raise
     if response.status_code != 200:
+        non_retryable, reason = is_non_retryable_http_error(response)
+        _status, _type, err_code, _message, _retryable, request_id = _parse_provider_error(response)
         log_openrouter_call(
             model=model,
             caller="embed",
             started=started,
             response=response,
             error_class=classify_call_error(None, response.status_code),
+            error_code=err_code or None,
             base_url=OPENROUTER_BASE_URL,
             request_url=request_url,
             task_scopes=EMBED_SCOPES,
@@ -140,10 +152,14 @@ def _post_embeddings_once(
             if response.status_code == 429
             else None
         )
-        raise EmbedError(
+        err = EmbedError(
             f"embeddings call failed: {response.status_code} {response.text[:200]}",
             retry_after=retry_after,
         )
+        if non_retryable:
+            mark_non_retryable(err, status_code=response.status_code, error_code=reason,
+                               provider="openrouter", request_id=request_id)
+        raise err
     try:
         body = response.json()
     except ValueError:

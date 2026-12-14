@@ -32,6 +32,7 @@ _shared_cache: dict[str, str] = {}
 _shared_provider_rules_cache: list[dict[str, Any]] | None = None
 _shared_model_routes: dict[str, str] = {}
 _shared_model_fallbacks: dict[str, str] = {}
+_shared_stage_fallbacks: dict[str, str] = {}
 _shared_provider_keys: dict[str, str] = {}
 _shared_cache_at = 0.0
 _shared_next_attempt_at = 0.0
@@ -84,6 +85,7 @@ def clear_cache() -> None:
         _shared_provider_rules_cache = None
         _shared_model_routes.clear()
         _shared_model_fallbacks.clear()
+        _shared_stage_fallbacks.clear()
         _shared_provider_keys.clear()
         _shared_cache_at = 0.0
         _shared_next_attempt_at = 0.0
@@ -209,14 +211,18 @@ def _shared_ai_seats(settings: Settings) -> dict[str, str]:
         )
         assignments = payload.get("assignments")
         next_seats: dict[str, str] = {}
+        next_stage_fallbacks: dict[str, str] = {}
         if isinstance(assignments, list):
             for row in assignments:
                 if not isinstance(row, dict):
                     continue
                 key = str(row.get("feature_key") or "").strip()
                 model = str(row.get("primary_model") or "").strip()
+                fallback_model = str(row.get("fallback_model") or "").strip()
                 if key in STAGES and model:
                     next_seats[key] = model
+                if key in STAGES and fallback_model:
+                    next_stage_fallbacks[key] = fallback_model
         rules_payload = payload.get("provider_rules")
         provider_rules = (
             [dict(row) for row in rules_payload if isinstance(row, dict)]
@@ -253,6 +259,8 @@ def _shared_ai_seats(settings: Settings) -> dict[str, str]:
             if isinstance(assignments, list):
                 _shared_cache.clear()
                 _shared_cache.update(next_seats)
+                _shared_stage_fallbacks.clear()
+                _shared_stage_fallbacks.update(next_stage_fallbacks)
             if provider_rules is not None:
                 _shared_provider_rules_cache = provider_rules
             _shared_cache_at = time.monotonic()
@@ -428,6 +436,64 @@ def stage_model(settings: Settings, stage: str) -> str | None:
     if not model and stage not in OPTIONAL_STAGES and screen_only(settings):
         logger.error("POP Admin AI Settings has no model for stage %s", stage)
     return model
+
+
+# Runner-ups are drawn from the blind stage and image-reading evaluations in
+# evals/bakeoffs/muse-ember-1.1-2026-12.md,
+# evals/bakeoffs/image-reading-2026-12-10/results.md, and
+# evals/bakeoffs/company-map-model-stage-results.md.
+_STAGE_RUNNER_UPS: dict[str, dict[str, str]] = {
+    "relations_messages": {"gpt-6-luna": "meta-direct/muse-ember-1.1", "muse-ember-1.1": "openai-direct/gpt-6-luna"},
+    "relations": {"muse-spark-1.3-contributor": "z-ai/glm-5.3", "glm-5.3": "meta-direct/muse-spark-1.3-contributor"},
+    "vision": {"gpt-6-luna": "anthropic-direct/claude-haiku-5-5", "claude-haiku-5-5": "meta-direct/muse-ember-1.1"},
+    "flat": {"muse-ember-1.1": "z-ai/glm-5.3-flash", "glm-5.3-flash": "meta-direct/muse-ember-1.1"},
+}
+for _stage in ("resolve", "contradictions", "reports", "process", "recommend", "intake_gate", "grade"):
+    _STAGE_RUNNER_UPS[_stage] = {"gpt-6-luna": "meta-direct/muse-ember-1.1", "muse-ember-1.1": "openai-direct/gpt-6-luna"}
+for _stage in ("answer", "converse", "interview_clarify"):
+    _STAGE_RUNNER_UPS[_stage] = {"claude-haiku-5-5": "meta-direct/muse-ember-1.1"}
+for _stage in ("answer_global", "interview_helper"):
+    _STAGE_RUNNER_UPS[_stage] = {"muse-ember-1.1": "anthropic-direct/claude-haiku-5-5"}
+_GENERIC_RUNNER_UPS = {
+    "gpt-6-luna": "meta-direct/muse-ember-1.1",
+    "muse-ember-1.1": "openai-direct/gpt-6-luna",
+    "claude-haiku-5-5": "meta-direct/muse-ember-1.1",
+    "muse-spark-1.3-contributor": "z-ai/glm-5.3",
+    "glm-5.3-flash": "meta-direct/muse-ember-1.1",
+}
+
+
+def stage_fallback_model(
+    settings: Settings,
+    stage: str | None = None,
+    *,
+    primary_model: str | None = None,
+    task_scopes: tuple[str, ...] = ("text",),
+) -> str | None:
+    """Return the first keyed POP Admin or bake-off runner-up for a stage."""
+    from brain.llm import _CLAUDE_VERSION_DOT, bare_model_id, has_provider_key  # noqa: PLC0415
+
+    def _norm(model_name: str) -> str:
+        return _CLAUDE_VERSION_DOT.sub("-", bare_model_id(model_name))
+
+    _shared_ai_seats(settings)
+    primary = _norm(primary_model or "")
+    candidates: list[str] = []
+    if stage:
+        with _shared_lock:
+            configured = _shared_stage_fallbacks.get(stage)
+        if configured:
+            candidates.append(configured)
+        if (candidate := _STAGE_RUNNER_UPS.get(stage, {}).get(primary)):
+            candidates.append(candidate)
+    if primary == "gpt-6-luna" and any("vision" in scope for scope in task_scopes):
+        candidates.append("anthropic-direct/claude-haiku-5-5")
+    elif primary in _GENERIC_RUNNER_UPS:
+        candidates.append(_GENERIC_RUNNER_UPS[primary])
+    for candidate in candidates:
+        if _norm(candidate) != primary and has_provider_key(candidate, settings):
+            return candidate
+    return None
 
 
 def frontier_model(settings: Settings) -> str | None:

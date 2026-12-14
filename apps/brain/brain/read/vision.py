@@ -115,6 +115,7 @@ def _send_vision(payload: dict[str, Any], settings: Settings) -> dict[str, Any]:
         timeout=120.0,
         error_cls=VisionError,
         label="vision",
+        stage="vision",
         task_scopes=("vision_tagging", "structured_vision_tagging"),
     )
 

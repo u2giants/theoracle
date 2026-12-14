@@ -37,7 +37,13 @@ from brain.db import get_pool
 from brain.embed import EmbedError, embed_texts, vector_literal
 from brain.extract.normalize import normalize_name
 from brain.extract.relations import find_quote
-from brain.llm import message_content, parse_json_reply, post_chat_with_rescue
+from brain.llm import (
+    is_non_retryable_exception,
+    mark_non_retryable,
+    message_content,
+    parse_json_reply,
+    post_chat_with_rescue,
+)
 from brain.seats import stage_model
 
 logger = logging.getLogger(__name__)
@@ -122,6 +128,7 @@ def _post_chat(
         timeout=180.0,
         error_cls=DecisionsError,
         label="decisions",
+        stage=stage,
     )
 
 
@@ -673,6 +680,7 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
     written = 0
     asked = 0
     failed = 0
+    non_retryable_failed = 0
     embed_failed = 0
     for chunk in chunks:
         try:
@@ -681,6 +689,17 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
             # One bad call never stops the source; the chunk stays not-done
             # and the next run (or chain heal) asks again.
             failed += 1
+            if is_non_retryable_exception(exc):
+                non_retryable_failed += 1
+                with pool.connection() as conn:
+                    conn.execute(
+                        "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload, error) "
+                        "VALUES (%s, 'decision', %s, '-', '{}'::jsonb, %s) "
+                        "ON CONFLICT (chunk_id, stage, prompt_hash) DO UPDATE SET "
+                        "model = EXCLUDED.model, payload = EXCLUDED.payload, error = EXCLUDED.error, created_at = now()",
+                        (chunk.chunk_id, p_hash, str(exc)[:1000]),
+                    )
+                    conn.commit()
             logger.warning("decisions chunk %s failed: %s", chunk.chunk_id, exc)
             continue
         asked += 1
@@ -713,6 +732,8 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
         "drops": drops,
         "seat": stage,
     }
+    if failed and not asked and non_retryable_failed == failed:
+        raise mark_non_retryable(DecisionsError(f"every decisions call failed for source {source_id} with non-retryable errors"))
     if failed and not asked:
         raise DecisionsError(f"every decisions call failed for source {source_id}")
     logger.info("decisions source=%s %s", source_id, json.dumps(stats))
