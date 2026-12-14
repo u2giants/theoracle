@@ -457,6 +457,9 @@ def ingest_order(
                     ("order_line", line_key, "subject"),
                     ("other", f"invoice:{inv}", "invoice"),
                 ],
+                # Net quantity the line shipped: zero means the invoice is not
+                # proof of delivery (reversed or nothing billed; #768 B4).
+                {"line_shipped_qty": float(shipped)} if shipped is not None else None,
             )
             link(
                 ("other", f"invoice:{inv}", f"Invoice {inv}"),

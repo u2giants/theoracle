@@ -390,6 +390,9 @@ def _line_delivery(row: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
     if not row["invoices"]:
         return "unknown", None
     dispatch = row["dispatch"] if isinstance(row["dispatch"], dict) else {}
+    # Net of reversals: an invoiced line that shipped nothing is not POD evidence.
+    if row.get("net_shipped_qty") is not None and row["net_shipped_qty"] <= 0:
+        return "unknown", None
     billed = dispatch.get("shipped_qty") if (
         dispatch.get("date_basis") == "aligned_invoice_date"
     ) else None
@@ -432,6 +435,15 @@ def line_results(data: dict[str, Any]) -> list[dict[str, Any]]:
                 "shipped_qty": got, "ordered_qty": want,
                 "event_id": e.get("event_id"), "date_basis": attrs.get("date_basis"),
             }
+    for e in data.get("events", []):
+        attrs = e.get("attributes") or {}
+        key = e.get("object", "")
+        if (
+            e.get("activity") == "Invoiced" and key.startswith("order_line:")
+            and attrs.get("line_shipped_qty") is not None
+            and key.split(":", 1)[1] in out
+        ):
+            out[key.split(":", 1)[1]]["net_shipped_qty"] = attrs["line_shipped_qty"]
     for row in out.values():
         # Dispatch alone cannot establish a complete chain.
         row["chain_complete"] = False
