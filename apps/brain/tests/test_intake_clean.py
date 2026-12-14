@@ -525,6 +525,73 @@ def test_full_body_redaction_before_store() -> None:
     assert APPROVAL in text and text.startswith("FYI")
 
 
+def test_quoted_history_adds_only_new_text() -> None:
+    """Patterns seen in real chains, with invented content."""
+    note = "Please ship the blue sample to the buyer by Friday."
+    sign = "Pat Example | Sourcing Manager, Example Company"
+    junk = "\n".join(
+        [
+            "[cid:image001.png@01AB]",
+            "<https://example.test/track?x=1>",
+            "________________________________",
+            "Mobile: +1 212 555 0100",
+            "pat@example.test",
+            "This email is intended solely for the addressee.",
+            "EXTERNAL: Report suspicious emails to Email Abuse.",
+            "CAUTION: This email originated from outside of the organization.",
+            "[https://example.test/logo.gif]",
+            "Best regards,",
+        ]
+    )
+    head = "From: Pat\nSent: Monday\nTo: Lee <lee@example.test>\nSubject: sample"
+
+    def row(own: str, history: str) -> dict[str, Any]:
+        return _row(own, {"body": {"content": f"{own}\n\n{history}"}})
+
+    rows = [
+        row("Forwarding.", f"{head}\n{note}\nApproved\n{sign}\n{junk}"),
+        row("Any news?", f"{head}\n{note}\n{sign}\n{junk}"),  # same quote again
+        row("See below.", f"{head}\nNot approved, redo the eyes.\n{sign}\nApproved"),
+        row("Thanks.", junk),  # nothing but boilerplate
+    ]
+    ev = clean.thread_evidence(rows)
+    first = ev[0][0]
+    assert note in first and "Approved" in first and "From: Pat" in first
+    for gone in ("cid:", "example.test", "____", "555", "intended", "Report", "Subject"):
+        assert gone not in first
+    assert ev[1][0] == "Any news?"  # repeat of an added quote
+    assert ev[1][1]["spans"][0]["reason"] == "accessible_original"
+    third = ev[2][0]
+    assert "redo the eyes" in third and "Approved" in third and sign not in third
+    assert ev[3][0] == "Thanks."
+    assert ev[3][1]["spans"][0]["reason"] == "boilerplate"
+    twice = f"{head}\n{note}\nApproved\n{note}"
+    assert clean.thread_evidence([row("FYI.", twice)])[0][0].count(note) == 1
+    assert clean.thread_evidence(rows) == ev
+
+
+def test_quoted_history_keeps_who_what_and_which() -> None:
+    def row(history: str) -> dict[str, Any]:
+        return _row("FYI.", {"body": {"content": f"FYI.\n\n{history}"}})
+
+    def block(who: str, line: str) -> str:
+        return f"From: {who}\nSent: Monday\n{line}"
+
+    link = "Use this artwork <https://example.test/final>"
+    rows = [
+        row(block("Ann", "Approved")),
+        row(block("Bob", "Approved")),  # a second buyer's approval
+        row(block("Ann", "Approved")),  # the same one quoted again
+        row(block("Cy", "Hi Pat, cancel the order")),
+        row(block("Dee", link)),
+    ]
+    text = [t for t, _ in clean.thread_evidence(rows)]
+    assert "Approved" in text[0] and "Approved" in text[1]
+    assert text[2] == "FYI."
+    assert "cancel the order" in text[3]
+    assert link in text[4]
+
+
 def test_full_body_capture_bounded_html_and_dedup() -> None:
     m = _msg("Hi", "<p>Hi</p><script>x()</script>", id="p2")
     m["body"]["contentType"] = "html"

@@ -149,7 +149,15 @@ def render_thread(rows: list[dict[str, Any]], origin: str, now: datetime) -> str
                 "speaker": speaker,
                 "text": text,
                 "timestamp": when.astimezone(UTC).isoformat(),
-                **({"derived": derived} if derived and not secret else {}),
+                # Only where the history adds text: otherwise the stored
+                # source would change, and be re-read, for nothing.
+                **(
+                    {"derived": derived}
+                    if derived
+                    and not secret
+                    and (clean_text != (r["body_text"] or "") or "gap" in derived)
+                    else {}
+                ),
             }
         )
     return json.dumps(turns, ensure_ascii=False, indent=0)
