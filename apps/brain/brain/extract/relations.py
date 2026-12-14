@@ -2012,6 +2012,10 @@ def handle_relations(job: dict[str, Any]) -> None:
             window_cap = (
                 FLEX_BUNDLE_MAX_WINDOWS if settings.brain_relations_flex else None
             )
+            frontier_cap = settings.brain_max_frontier_calls_per_job
+            if window_cap is not None and frontier_cap is not None:
+                # Budget one call per window for each of the three passes.
+                window_cap = min(window_cap, max(1, frontier_cap // 3))
             if window_cap is not None and len(pending) > window_cap:
                 # A long thread runs one bundle-sized slice per job and queues
                 # the rest, so its finished windows are saved every few minutes

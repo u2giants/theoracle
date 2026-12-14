@@ -1205,6 +1205,67 @@ def test_flex_bundle_stops_at_window_cap(
     assert states == [("done",), ("queued",)]
 
 
+def test_flex_thread_makes_progress_on_retry_under_call_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        brain_relations_flex=True,
+        brain_relations_batch_enabled=True,
+        brain_max_frontier_calls_per_job=24,
+    )
+    chunks = [(f"chunk-{i}", f"Approve spec {i}.", None) for i in range(24)]
+    saved: set[str] = set()
+    rounds: list[int] = []
+
+    def fake_flex(model: str, items: list[BatchItem], **_kw: Any) -> dict[str, BatchResult]:
+        rounds.append(len(items))
+        # Each audit needs two gate calls, so the first slice reaches the cap.
+        relations = [{}] * 26 if len(rounds) % 3 == 2 else []
+        return {
+            item.custom_id: BatchResult(
+                custom_id=item.custom_id,
+                status="ok",
+                payload={"relations": relations, "new_mentions": []},
+                usage={},
+            )
+            for item in items
+        }
+
+    monkeypatch.setattr(rel_mod, "get_settings", lambda: settings)
+    monkeypatch.setattr(rel_mod, "_load_chunks", lambda _sid: ("transcript", chunks))
+    monkeypatch.setattr(rel_mod, "_source_origin", lambda _sid: "email")
+    monkeypatch.setattr(rel_mod, "message_relations_chosen", lambda _settings: True)
+    monkeypatch.setattr(rel_mod, "stage_model", lambda *_args: "openai/gpt-5.2")
+    monkeypatch.setattr(rel_mod, "openai_batch_key", lambda _settings: "sk-test")
+    monkeypatch.setattr(rel_mod, "_load_mentions", lambda _sid: {})
+    monkeypatch.setattr(rel_mod, "_load_done", lambda *_args: saved.copy())
+    monkeypatch.setattr(rel_mod, "_clear_relations", lambda *_args, **_kw: True)
+    monkeypatch.setattr(
+        rel_mod, "_load_identity_index", lambda _sid: rel_mod._IdentityIndex(set())
+    )
+    monkeypatch.setattr(rel_mod, "_claim_sibling_message_jobs", lambda _limit: [])
+    monkeypatch.setattr(rel_mod, "_record_usage", lambda *_args: None)
+    monkeypatch.setattr(rel_mod, "_record_drop_reasons", lambda *_args, **_kw: None)
+    monkeypatch.setattr(rel_mod, "MESSAGE_INTACT_MAX_CHUNKS", 1)
+    monkeypatch.setattr(rel_mod, "MESSAGE_SPLIT_MAX_CHUNKS", 1)
+    monkeypatch.setattr(rel_mod, "run_flex", fake_flex)
+    monkeypatch.setattr(
+        rel_mod,
+        "_write_result",
+        lambda result, *_args: saved.update(result.covered_chunk_ids),
+    )
+    job = {"id": "job", "payload": {"source_id": "source"}}
+
+    with pytest.raises(rel_mod.FrontierCapReached):
+        rel_mod.handle_relations(job)
+    assert saved == {cid for cid, *_rest in chunks[:4]}
+
+    with pytest.raises(rel_mod.FrontierCapReached):
+        rel_mod.handle_relations(job)
+    assert saved == {cid for cid, *_rest in chunks[:8]}
+    assert rounds == [8, 8, 8, 8, 8, 8]
+
+
 def test_long_flex_thread_runs_one_slice_per_job(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
