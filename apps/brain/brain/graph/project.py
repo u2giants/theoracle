@@ -506,9 +506,9 @@ def _record_version(conn: psycopg.Connection, nodes: int, edges: int) -> int:
 # The whole-table relation status recompute read ~71M blocks at a 48 s mean
 # on every project run and starved answer queries during the backlog (#768).
 # Supersession decisions still recompute at once (versions.decide_supersession);
-# a projection only refreshes the column at most this often. New relations
-# default to 'current', so the only lag is an older row of a fact staying
-# 'superseded' for up to this long after the same fact appears in a live source.
+# projection can skip a recent refresh if replaced sources have no current
+# relations. Re-extraction inserts relations as current, so any such row
+# needs the full fact-level check, including possible support in live sources.
 STATUS_RECOMPUTE_INTERVAL_SECONDS = 3 * 3600
 _last_status_recompute: float | None = None
 
@@ -521,7 +521,16 @@ def _maybe_recompute_relation_status(conn: Any) -> bool:
         _last_status_recompute is not None
         and now - _last_status_recompute < STATUS_RECOMPUTE_INTERVAL_SECONDS
     ):
-        return False
+        (has_current_rows_from_replaced_sources,) = conn.execute(
+            "SELECT EXISTS ("
+            "  SELECT 1 FROM cmap.source_version sv "
+            "  JOIN cmap.chunk ch ON ch.source_id = sv.supersedes_source_id "
+            "  JOIN cmap.relation r ON r.chunk_id = ch.id "
+            "  WHERE sv.decided_at IS NOT NULL AND r.status = 'current'"
+            ")"
+        ).fetchone()
+        if not has_current_rows_from_replaced_sources:
+            return False
     recompute_relation_status(conn)
     _last_status_recompute = now
     return True
