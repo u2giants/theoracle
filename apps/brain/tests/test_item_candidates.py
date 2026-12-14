@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 
-from brain.item_candidates import EMIT, classify_talk, product_key, score, window
+from brain.item_candidates import EMIT, classify_talk, find_candidates, product_key, score, window
 from brain.item_trace import stage_proof
 
 TITLE = 'MTC6XSWMD01 Star Wars die-cut MDF block Grogu cute vector art Precious Cargo 6x5.3"'
@@ -46,13 +46,13 @@ def test_talk_candidates_carry_no_text_and_split_by_wording() -> None:
             "email",
             "Grogu die-cut block",
             date(2024, 1, 5),
-            "buyer selected the 6x5.3 block",
+            ["buyer selected it"],
         ),
         (
             "teams_chat",
             "chat",
             date(2024, 3, 1),
-            "Grogu MDF block failed AQL inspection",
+            ["Grogu MDF block failed AQL inspection"],
         ),
     ]
     out = classify_talk(key, rows)
@@ -96,5 +96,52 @@ def test_candidates_never_evidence_a_stage() -> None:
     assert rows["idea"]["status"] == "unknown"
     assert rows["idea"]["evidence_ids"] == []
     assert rows["idea"]["candidate_links"] == [cand]
-    assert rows["idea"]["link_to_next"] == "candidate_by_description"
+    assert rows["idea"]["link_to_next"] == "missing"
     assert "candidate_links" not in rows["design"]
+
+    with_design = stage_proof({
+        "events": [{"object": "task:1", "activity": "Task created", "event_id": "design"}],
+        "candidates": {"idea": [cand]},
+    })
+    assert next(row for row in with_design if row["stage"] == "idea")[
+        "link_to_next"
+    ] == "candidate_by_description"
+
+
+def test_reply_can_follow_the_matching_passage_without_borrowing_other_qc() -> None:
+    key = product_key(TITLE, "MTC6XSWMD01")
+    rows = [
+        (
+            "email", "Line review", date(2024, 1, 5),
+            ["Seller: Grogu MDF block", "Buyer: We selected it. Spider-Man MDF block failed inspection."],
+        ),
+    ]
+    assert set(classify_talk(key, rows)) == {"customer_selection"}
+
+
+def test_later_inspection_is_in_scope_and_candidate_queries_use_workspace_sources() -> None:
+    ordered = date(2024, 6, 1)
+    inspected = date(2024, 7, 1)
+    data = {
+        "tasks": ["task"],
+        "events": [
+            {"at": datetime.combine(ordered, datetime.min.time()),
+             "activity": "Sales order line entered"},
+        ],
+    }
+
+    class Connection:
+        def execute(self, sql, params):
+            assert "s.visibility_scope = 'workspace'" in sql
+            if "SELECT title FROM" in sql:
+                rows = [(TITLE,)]
+            elif "process_event" in sql:
+                assert "es.visibility_scope = 'workspace'" in sql
+                assert params["hi"] == ordered
+                rows = []
+            else:
+                assert params["hi"] >= inspected
+                rows = [("email", "Line review", inspected, ["Grogu MDF block passed inspection"])]
+            return type("Result", (), {"fetchall": lambda self: rows})()
+
+    assert find_candidates(Connection(), "MTC6XSWMD01", data)["qc"][0]["date"] == str(inspected)

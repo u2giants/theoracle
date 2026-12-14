@@ -531,10 +531,10 @@ def stage_proof(data: dict[str, Any]) -> list[dict[str, Any]]:
                 row["candidate_links"] = candidates
         out.append(row)
     for row, nxt in zip(out, out[1:], strict=False):
-        if row.get("candidate_links") or nxt.get("candidate_links"):
-            row["link_to_next"] = "candidate_by_description"
-        elif row["status"] != "evidenced" or nxt["status"] != "evidenced":
+        if any(r["status"] != "evidenced" and not r.get("candidate_links") for r in (row, nxt)):
             row["link_to_next"] = "missing"
+        elif row.get("candidate_links") or nxt.get("candidate_links"):
+            row["link_to_next"] = "candidate_by_description"
         elif row["stage"] == "purchase_order" and nxt["stage"] == "production":
             # Same order line, but the ERP allocates whole orders to factory POs.
             row["link_to_next"] = "order_level_unproven_for_line"

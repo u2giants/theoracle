@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any
 
+from brain.visibility import source_visible_sql
+
 EMIT = 0.5
 STRONG = 0.75
 WINDOW_BEFORE = timedelta(days=120)
@@ -43,6 +45,11 @@ QC_WORDS = re.compile(r"\b(qc|aql|inspection|final random|quality control)\b", r
 SELECTION_WORDS = re.compile(
     r"\b(buyer|selected|selection|line review|picked|approved for|placement)\b", re.I
 )
+BUYER_REPLY = re.compile(
+    r"^(?:the buyer |buyer |we |i )?selected (?:it|this|that)(?:[.!?]|$)", re.I
+)
+WORKSPACE_SOURCE, _ = source_visible_sql("s")
+WORKSPACE_EVENT_SOURCE, _ = source_visible_sql("es")
 
 
 @dataclass(frozen=True)
@@ -139,28 +146,37 @@ def rank(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return rows[:MAX_PER_STAGE]
 
 
-IDEA_SQL = """
+IDEA_SQL = f"""
 SELECT DISTINCT ON (eo.object_key) s.title, e.occurred_at::date
 FROM cmap.process_event e
 JOIN cmap.process_event_object eo ON eo.event_id = e.id AND eo.object_type = 'task'
   AND eo.qualifier = 'subject'
 JOIN cmap.source s ON s.origin = 'clickup' AND s.external_ref = eo.object_key
-  AND s.retracted_at IS NULL AND s.kind = 'transcript'
+  AND {WORKSPACE_SOURCE} AND s.kind = 'transcript'
 WHERE e.retracted_at IS NULL AND e.activity ~* %(idea)s
+  AND (e.source_id IS NULL OR EXISTS (
+    SELECT 1 FROM cmap.source es WHERE es.id = e.source_id AND {WORKSPACE_EVENT_SOURCE}
+  ))
   AND e.occurred_at::date BETWEEN %(lo)s AND %(hi)s
   AND NOT (eo.object_key = ANY(%(own)s))
   AND s.title ~* %(props)s
 ORDER BY eo.object_key, e.occurred_at
 """
-TALK_SQL = """
-SELECT s.origin, s.title, s.effective_date, string_agg(c.text, ' ')
-FROM cmap.source s
-JOIN cmap.chunk c ON c.source_id = s.id
-WHERE s.origin IN ('email', 'teams_chat') AND s.retracted_at IS NULL
-  AND s.effective_date BETWEEN %(lo)s AND %(hi)s
-  AND c.fts_simple @@ to_tsquery('simple', %(q)s)
+TALK_SQL = f"""
+WITH matched AS (
+  SELECT s.id, s.origin, s.title, s.effective_date
+  FROM cmap.source s
+  WHERE s.origin IN ('email', 'teams_chat') AND {WORKSPACE_SOURCE}
+    AND s.effective_date BETWEEN %(lo)s AND %(hi)s
+    AND (s.title ~* %(props)s OR EXISTS (
+      SELECT 1 FROM cmap.chunk hit WHERE hit.source_id = s.id
+        AND hit.fts_simple @@ to_tsquery('simple', %(q)s)
+    ))
+  LIMIT 300
+)
+SELECT s.origin, s.title, s.effective_date, array_agg(c.text ORDER BY c.ordinal)
+FROM matched s JOIN cmap.chunk c ON c.source_id = s.id
 GROUP BY s.id, s.origin, s.title, s.effective_date
-LIMIT 300
 """
 
 
@@ -180,22 +196,42 @@ def window(data: dict[str, Any]) -> tuple[date, date] | None:
 
 
 def classify_talk(
-    key: ProductKey, rows: list[tuple[Any, ...]]
+    key: ProductKey, rows: list[tuple[Any, ...]], *, selection_through: date | None = None
 ) -> dict[str, list[dict]]:
     """Mail/Teams rows -> selection and QC candidates (no text kept)."""
     out: dict[str, list[dict[str, Any]]] = {"customer_selection": [], "qc": []}
-    for origin, title, on, body in rows:
-        body = body or ""
-        conf, basis = score(key, title or "", body)
-        if conf < EMIT:
-            continue
+    for origin, title, on, passages in rows:
         system = "mail" if origin == "email" else "teams"
-        if QC_WORDS.search(body) or QC_WORDS.search(title or ""):
-            out["qc"].append(_candidate(system, on, conf, basis + ["qc_wording"]))
-        if SELECTION_WORDS.search(body) or SELECTION_WORDS.search(title or ""):
-            out["customer_selection"].append(
-                _candidate(system, on, conf, basis + ["selection_wording"])
-            )
+        title = title or ""
+        title_match = score(key, title)
+        best = {
+            "qc": title_match if QC_WORDS.search(title) else (0.0, []),
+            "customer_selection": title_match if SELECTION_WORDS.search(title) else (0.0, []),
+        }
+        previous = title_match
+        for passage in passages:
+            # A packed passage can contain several messages about different products.
+            for line in passage.splitlines():
+                body = re.sub(r"^[^:\n]{1,80}: ", "", line)
+                for statement in re.split(r"(?<=[.!?])\s+", body):
+                    if not statement.strip():
+                        continue
+                    match = score(key, statement)
+                    if QC_WORDS.search(statement) and match[0] > best["qc"][0]:
+                        best["qc"] = match
+                    if SELECTION_WORDS.search(statement):
+                        selection = match
+                        if BUYER_REPLY.match(statement):
+                            selection = max(match, previous, key=lambda m: m[0])
+                        if selection[0] > best["customer_selection"][0]:
+                            best["customer_selection"] = selection
+                    previous = match
+        for stage, wording in (("qc", "qc_wording"), ("customer_selection", "selection_wording")):
+            if stage == "customer_selection" and selection_through and on and on > selection_through:
+                continue
+            conf, basis = best[stage]
+            if conf >= EMIT:
+                out[stage].append(_candidate(system, on, conf, basis + [wording]))
     return {k: rank(v) for k, v in out.items() if v}
 
 
@@ -203,20 +239,23 @@ def find_candidates(
     conn: Any, number: str, data: dict[str, Any]
 ) -> dict[str, list[dict]]:
     """Per-stage candidates for one item; empty when the item has no usable key."""
+    tasks = data.get("tasks") or []
+    span = window(data)
+    if not tasks or span is None:
+        return {}
     titles = [
         r[0]
         for r in conn.execute(
-            "SELECT title FROM cmap.source WHERE origin = 'clickup' AND retracted_at IS NULL "
+            f"SELECT title FROM cmap.source s WHERE origin = 'clickup' AND {WORKSPACE_SOURCE} "
             "AND external_ref = ANY(%(t)s) AND title IS NOT NULL",
-            {"t": data.get("tasks") or []},
+            {"t": tasks},
         ).fetchall()
     ]
     key = next((k for k in (product_key(t, number) for t in titles) if k), None)
-    span = window(data)
-    if key is None or span is None:
+    if key is None:
         return {}
     lo, hi = span
-    props = "|".join(re.escape(p) for p in sorted(key.properties))
+    props = r"\m(" + "|".join(re.escape(p) for p in sorted(key.properties)) + r")\M"
     found: dict[str, list[dict[str, Any]]] = {}
     ideas = []
     for title, on in conn.execute(
@@ -225,8 +264,8 @@ def find_candidates(
             "idea": IDEA_ACTIVITY,
             "lo": lo,
             "hi": hi,
-            "own": data.get("tasks") or [],
-            "props": rf"\m({props})\M",
+            "own": tasks,
+            "props": props,
         },
     ).fetchall():
         conf, basis = score(key, title or "")
@@ -238,6 +277,9 @@ def find_candidates(
         "&".join(re.findall(r"[a-z0-9]+", p)) for p in sorted(key.properties) if p
     )
     if query:
-        talk = conn.execute(TALK_SQL, {"lo": lo, "hi": hi, "q": query}).fetchall()
-        found.update(classify_talk(key, talk))
+        # An inspection can arrive before the next recorded order milestone.
+        talk = conn.execute(
+            TALK_SQL, {"lo": lo, "hi": date.today(), "q": query, "props": props}
+        ).fetchall()
+        found.update(classify_talk(key, talk, selection_through=hi))
     return found
