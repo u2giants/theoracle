@@ -169,6 +169,7 @@ def _entity_refs(conn: Any, entity_id: str, cap: int) -> list[tuple[str, Any, st
 def ask_company_map(args: dict[str, Any]) -> dict[str, Any]:
     from brain.answer.answer import AnswerError, answer_question  # noqa: PLC0415
     from brain.answer.lenses import lens_keys  # noqa: PLC0415
+    from brain.intake.mail_copies import safe_mail_freshness  # noqa: PLC0415
 
     question = _text(args, "question", limit=MAX_QUESTION)
     mode = str(args.get("mode") or "auto")
@@ -192,14 +193,19 @@ def ask_company_map(args: dict[str, Any]) -> dict[str, Any]:
             cv,
             cap=12,
         )
-    return {
+    freshness = safe_mail_freshness()
+    response = {
         "answer": untrusted(result.get("answer_md"), MAX_ANSWER_TEXT),
         "mode_used": result.get("mode_used"),
         "unknowns": [untrusted(u) for u in (result.get("unknowns") or [])[:10]],
         "trace_id": result.get("trace_id"),
         "provenance": sources,
+        "records_freshness": freshness,
         "_estimated_usd": max(MIN_USD_PER_ANSWER, tokens / 1000 * USD_PER_1K_TOKENS),
     }
+    if freshness["behind"]:
+        response["mail_warning"] = "Some company mail is behind. Current records may be incomplete."
+    return response
 
 
 # ---------------------------------------------------------------- 2 list_business_functions
