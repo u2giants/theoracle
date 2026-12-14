@@ -920,22 +920,30 @@ def map_tabular_source(conn: Any, source_id: str) -> dict[str, Any]:
         m for m in active_mappings(conn) if mapping_matches(m, source["filename"])
     ]
     conn.commit()
-    if not mappings:
-        return totals
-    chunks = conn.execute(
-        "SELECT id::text, text FROM cmap.chunk WHERE source_id = %s ORDER BY ordinal",
-        (source_id,),
-    ).fetchall()
     try:
-        _map_chunks(conn, source, source_id, chunks, mappings, totals)
+        if mappings:
+            chunks = conn.execute(
+                "SELECT id::text, text FROM cmap.chunk WHERE source_id = %s ORDER BY ordinal",
+                (source_id,),
+            ).fetchall()
+            _map_chunks(conn, source, source_id, chunks, mappings, totals)
     finally:
-        needs_prune = totals.pop("_needs_prune", False)
-        if needs_prune:
-            from brain.extract.events import prune_coverage  # noqa: PLC0415
+        from brain.extract.events import prune_coverage  # noqa: PLC0415
 
-            conn.rollback()
-            prune_coverage(conn)
-            conn.commit()
+        conn.rollback()
+        # Clear the persisted requests in the same transaction as the prune.
+        # A failed prune leaves them available even if every chunk is skipped.
+        with conn.transaction():
+            pending = conn.execute(
+                "UPDATE cmap.extraction e "
+                "SET payload = e.payload #- '{counts,needs_prune}' "
+                "FROM cmap.chunk c WHERE e.chunk_id = c.id AND c.source_id = %s "
+                "AND e.stage = 'flat' "
+                "AND e.payload #> '{counts,needs_prune}' = 'true'::jsonb",
+                (source_id,),
+            ).rowcount
+            if pending:
+                prune_coverage(conn)
     return totals
 
 
@@ -979,8 +987,6 @@ def _map_chunks(
                 continue
             if not counts or counts.get("skipped"):
                 continue
-            if counts.pop("needs_prune", False):
-                totals["_needs_prune"] = True
             totals["chunks"] += 1
             totals["errors"] += counts["errors"]
             totals["events"] += counts.get("events", 0)
