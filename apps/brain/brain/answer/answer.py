@@ -47,6 +47,7 @@ import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FuturesTimeout
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -56,7 +57,6 @@ from typing import Any
 import httpx
 from psycopg import Error as PostgresError
 from psycopg.errors import QueryCanceled
-from redis.exceptions import RedisError
 
 from brain.answer import calc, lexical
 from brain.answer.impact import scenario_subject, trace_impact
@@ -150,6 +150,26 @@ NEAREST_ENTITY_TIMEOUT_MS = 20000
 GRAPH_QUERY_TIMEOUT_MS = 15000
 _LENS: ContextVar[str | None] = ContextVar("answer_lens", default=None)
 _ANSWER_STAGE: ContextVar[str] = ContextVar("answer_stage", default="answer")
+# C2/#768: one end-to-end answer budget, well under the web's 300 s cap. Every
+# stage checks the time left, stops adding work and answers from what it has;
+# each stop is recorded in strategies_fired so the screen flags less evidence.
+ANSWER_BUDGET_S = 150.0
+# Time kept back for the final answer call once evidence gathering stops.
+FINAL_CALL_RESERVE_S = 60.0
+_DEADLINE: ContextVar[float | None] = ContextVar("answer_deadline", default=None)
+_BUDGET_STOPS: ContextVar[list[str] | None] = ContextVar("answer_budget_stops", default=None)
+
+
+def _time_left() -> float:
+    """Seconds left in this answer's budget (infinite outside an answer)."""
+    deadline = _DEADLINE.get()
+    return float("inf") if deadline is None else deadline - time.monotonic()
+
+
+def _note_budget_stop(name: str) -> None:
+    stops = _BUDGET_STOPS.get()
+    if stops is not None and name not in stops:
+        stops.append(name)
 # Set while the answer seat's provider is down: an already-seated model on
 # another provider answers instead (2026-12-13 outage: provider 503s).
 _MODEL_OVERRIDE: ContextVar[str | None] = ContextVar("answer_model_override", default=None)
@@ -1360,6 +1380,9 @@ def _apply_fact_corrections(
 # error, or once the arm budget is spent, and the skip is recorded in the trace
 # so the answer is flagged as resting on less evidence.
 OPTIONAL_ARMS_BUDGET_S = 60.0
+# Hard cap per arm; an arm past it is abandoned, not waited for.
+ARM_TIMEOUT_S = 20.0
+_ARM_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="answer-arm")
 
 
 def _optional(
@@ -1369,16 +1392,34 @@ def _optional(
     strategies: list[str],
     started: float,
 ) -> Any:
-    """Run one optional evidence arm; skip it on error or when over budget."""
-    if time.monotonic() - started > OPTIONAL_ARMS_BUDGET_S:
+    """Run one optional evidence arm under a hard time cap; skip it on error or timeout.
+
+    The arm runs on a worker thread and is abandoned (not waited for) when its
+    cap passes, so one slow query can never hold the whole answer. Each arm
+    logs one timing line.
+    """
+    if (
+        time.monotonic() - started > OPTIONAL_ARMS_BUDGET_S
+        or _time_left() < FINAL_CALL_RESERVE_S
+    ):
         strategies.append(f"skipped_{name}_budget")
+        logger.info("answer arm %s skipped: budget", name)
         return default
+    cap = min(ARM_TIMEOUT_S, _time_left() - FINAL_CALL_RESERVE_S)
+    arm_started = time.monotonic()
+    future = _ARM_POOL.submit(contextvars.copy_context().run, fn)
     try:
-        return fn()
+        result = future.result(timeout=max(cap, 1.0))
+    except FuturesTimeout:
+        logger.warning("answer arm %s timed out after %.1fs; answering without it", name, cap)
+        strategies.append(f"skipped_{name}_timeout")
+        return default
     except Exception:  # noqa: BLE001 — optional evidence never fails an answer
-        logger.warning("optional evidence arm %s failed; answering without it", name)
+        logger.warning("answer arm %s failed; answering without it", name)
         strategies.append(f"skipped_{name}")
         return default
+    logger.info("answer arm %s took %.1fs", name, time.monotonic() - arm_started)
+    return result
 
 
 def _graph_context(
@@ -2896,13 +2937,14 @@ def _local_answer(
     entities = _select_entities(
         question, vector, include_history, universe_ids, strategies
     )
-    try:
-        nodes, edges = _graph_context(entities, settings, vector, universe_ids)
-    except RedisError:
-        # C2/#768: a slow graph store degrades the answer instead of failing it.
-        logger.warning("graph context query failed; answering without it")
-        nodes, edges = [], []
-        strategies.append("graph_context_timeout")
+    # C2/#768: a slow or failing graph store degrades the answer instead of failing it.
+    nodes, edges = _optional(
+        "graph_context",
+        lambda: _graph_context(entities, settings, vector, universe_ids),
+        ([], []),
+        strategies,
+        time.monotonic(),
+    )
     edge_sources = sorted(
         {
             ref["source_id"]
@@ -3484,7 +3526,8 @@ def _map_points(
     results: list[tuple[list[dict[str, Any]], dict[str, int]] | None] = [None] * len(
         batches
     )
-    with ThreadPoolExecutor(max_workers=min(MAP_WORKERS, len(batches))) as pool:
+    pool = ThreadPoolExecutor(max_workers=min(MAP_WORKERS, len(batches)))
+    try:
         futures = {
             pool.submit(
                 contextvars.copy_context().run,
@@ -3498,11 +3541,22 @@ def _map_points(
             ): batch_idx
             for batch_idx, batch in enumerate(batches)
         }
-        for future in as_completed(futures):
-            results[futures[future]] = future.result()
+        wait_s = _time_left() - FINAL_CALL_RESERVE_S
+        try:
+            for future in as_completed(
+                futures, timeout=None if wait_s == float("inf") else max(wait_s, 1.0)
+            ):
+                results[futures[future]] = future.result()
+        except FuturesTimeout:
+            logger.warning("answer budget reached in the map step; using finished batches")
+            _note_budget_stop("answer_budget_map")
+    finally:
+        # Never wait for unfinished batches; they finish in the background.
+        pool.shutdown(wait=False, cancel_futures=True)
     points: list[dict[str, Any]] = []
     for result in results:
-        assert result is not None
+        if result is None:
+            continue
         batch_points, batch_usage = result
         _usage_add(usage, batch_usage)
         points.extend(batch_points)
@@ -3942,9 +3996,19 @@ def answer_question(
     ``cmap.answer_trace`` row is written best-effort in the background.
     """
     started = time.monotonic()
-    result = _answer_question_inner(
-        question, mode, history, settings, usage, lens, employee_id=employee_id
-    )
+    deadline_token = _DEADLINE.set(started + ANSWER_BUDGET_S)
+    stops: list[str] = []
+    stops_token = _BUDGET_STOPS.set(stops)
+    try:
+        result = _answer_question_inner(
+            question, mode, history, settings, usage, lens, employee_id=employee_id
+        )
+    finally:
+        _DEADLINE.reset(deadline_token)
+        _BUDGET_STOPS.reset(stops_token)
+    if stops:
+        trace = result.setdefault("_trace", {})
+        trace["strategies_fired"] = list(trace.get("strategies_fired") or []) + stops
     return _record_trace(result, question.strip(), surface, employee_id, started)
 
 
