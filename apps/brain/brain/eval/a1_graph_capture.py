@@ -135,6 +135,7 @@ def capture(
     folders: dict[str, set[str]] = {}
     private_copies: dict[str, list[dict[str, Any]]] = {}
     windows = {r[0]: (r[1], r[2]) for r in conn.execute(WINDOW_SQL).fetchall()}
+    before_need: dict[str, int] = {}
     found: set[str] = set()
     incomplete: set[str] = set()
     searched = {cid for _, cid in pairs}
@@ -157,6 +158,10 @@ def capture(
             start, mark = windows.get(box, (None, None))
             position = _window_position(when, start, mark)
             coverage.setdefault(mid, set()).add(position)
+            if position == "before":
+                # C3: days a window must widen to reach this copy (least needed).
+                need = (start - when).days + 1
+                before_need[mid] = min(before_need.get(mid, need), need)
             if position != "in_window":
                 continue
 
@@ -233,6 +238,7 @@ def capture(
         "missing_per_conversation_match": len(per_conversation_missing),
         "in_oracle_not_at_source": len(oracle_checked - source_ids),
         **_missing_split(missing, received, coverage),
+        "missing_before_window_extra_days": _need_buckets(missing, before_need, coverage),
         "missing_in_window_trace": _trace(conn, missing, received, lag, folders),
         "source_sha256": _digest(source_ids),
         "oracle_active_sha256": _digest(oracle_active),
@@ -257,6 +263,23 @@ def capture(
 
 def _iso(value: Any) -> str | None:
     return value.isoformat() if value is not None else None
+
+
+NEED_BUCKETS = (30, 90, 180, 275)
+
+
+def _need_buckets(
+    missing: set[str], need: dict[str, int], coverage: dict[str, set[str]],
+) -> dict[str, int]:
+    """C3: pre-window missing mail by extra days of window needed to reach it."""
+    out: dict[str, int] = {}
+    for mid in missing:
+        if coverage.get(mid, set()) - {"unknown"} != {"before"} or mid not in need:
+            continue
+        days = need[mid]
+        label = next((f"<={b}" for b in NEED_BUCKETS if days <= b), f">{NEED_BUCKETS[-1]}")
+        out[label] = out.get(label, 0) + 1
+    return dict(sorted(out.items()))
 
 
 def _window_position(when: Any, start: Any, mark: Any) -> str:
