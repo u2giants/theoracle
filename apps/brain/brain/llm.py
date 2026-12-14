@@ -954,7 +954,7 @@ def post_chat_with_rescue(
                 provider_opts.setdefault(key, value)
             attempt_payload["provider"] = provider_opts
         try:
-            return _post_with_rate_limit_backoff(
+            send = (
                 lambda attempt_payload=attempt_payload, base_url=base_url, api_key=api_key: _post_chat_to(
                     attempt_payload,
                     base_url=base_url,
@@ -965,13 +965,18 @@ def post_chat_with_rescue(
                     label=label,
                     task_scopes=task_scopes,
                     before_send=before_send,
-                ),
-                label=label,
-                model=model,
-                base_url=base_url,
+                )
+            )
+            # #768 C1: back off only on the last provider; earlier 429s keep
+            # their existing hand-off down the chain, and OpenAI direct has
+            # its own Retry-After loop.
+            if not is_last or base_url == OPENAI_BASE_URL:
+                return send()
+            return _post_with_rate_limit_backoff(
+                send, label=label, model=model, base_url=base_url
             )
         except (httpx.HTTPError, error_cls) as exc:
-            if is_last and _is_rate_limited_error(exc):
+            if is_last and base_url != OPENAI_BASE_URL and _is_rate_limited_error(exc):
                 # #768 C1: repeated 429s after backoff suspend the route briefly
                 # and move to the stage's 2nd-best seat (#1687 breaker pattern).
                 trip_model_route_breaker(base_url, model, seconds=RATE_LIMIT_BREAKER_SECONDS)
