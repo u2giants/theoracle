@@ -358,20 +358,24 @@ def record_failure(
         state = "stale"
     else:
         state = "incomplete"
-    lock_intake_source_changes(conn)
-    current = conn.execute(
-        "SELECT state FROM cmap.mailbox_freshness WHERE tenant_id = %s AND mailbox = %s",
-        (tenant_id, mailbox),
-    ).fetchone()
-    # Denial dominates until rights are re-verified.
-    if current and current[0] == "denied" and state != "denied":
-        state = "denied"
-    conn.execute(
-        "INSERT INTO cmap.mailbox_freshness (tenant_id, mailbox, state, safe_reason, updated_at) "
+    current = None
+    if state == "denied":
+        lock_intake_source_changes(conn)
+        current = conn.execute(
+            "SELECT state FROM cmap.mailbox_freshness WHERE tenant_id = %s AND mailbox = %s",
+            (tenant_id, mailbox),
+        ).fetchone()
+    # A freshness-only change can proceed while another mailbox holds the
+    # intake lock. Preserve an existing denial atomically with the upsert.
+    written = conn.execute(
+        "INSERT INTO cmap.mailbox_freshness AS f (tenant_id, mailbox, state, safe_reason, updated_at) "
         "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (tenant_id, mailbox) DO UPDATE SET "
-        "state = EXCLUDED.state, safe_reason = EXCLUDED.safe_reason, updated_at = EXCLUDED.updated_at",
+        "state = EXCLUDED.state, safe_reason = EXCLUDED.safe_reason, updated_at = EXCLUDED.updated_at "
+        "WHERE f.state <> 'denied' OR EXCLUDED.state = 'denied' RETURNING state",
         (tenant_id, mailbox, state, f"{kind}:{detail}" if detail else kind, at),
-    )
+    ).fetchone()
+    if written is None:
+        return "denied"
     if state == "denied" and (current is None or current[0] != "denied"):
         items = conn.execute(
             "SELECT DISTINCT intake_item_id::text FROM cmap.mail_occurrence "
