@@ -230,3 +230,96 @@ def test_vision_batch_error_preserves_non_retryable_flag() -> None:
     with pytest.raises(vision.VisionError) as caught:
         vision._decode_batch_visual({"error": 'HTTP 400: {"error":{"code":"content_refused"}}'}, None)
     assert getattr(caught.value, "non_retryable", False)
+
+
+def test_explicit_retry_permission_survives_http_400(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        llm.httpx, "post",
+        lambda *_a, **_k: httpx.Response(400, json={"error": {"retryable": True}}),
+    )
+    with pytest.raises(RuntimeError, match="HTTP 400") as caught:
+        llm.post_chat_with_rescue(
+            {"model": "gpt-6-luna"}, settings=_settings(), timeout=1,
+            error_cls=RuntimeError, label="test", stage="resolve",
+        )
+    assert not llm.is_non_retryable_exception(caught.value)
+
+
+def test_workflow_fallback_strips_anthropic_settings_and_keeps_timeout_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from brain import seats
+    from brain.read import vision
+
+    def fallback(_settings: Settings, stage: str, **_kwargs: Any) -> str:
+        assert stage == "workflow_vision"
+        return "meta-direct/muse-ember-1.1"
+
+    def post(url: str, **kwargs: Any) -> httpx.Response:
+        if "meta.ai" in url:
+            assert kwargs["json"]["model"] == "muse-ember-1.1"
+            assert "_anthropic_effort" not in kwargs["json"]
+            assert "reasoning" not in kwargs["json"]
+            assert "provider" not in kwargs["json"]
+            raise httpx.ReadTimeout("runner-up timed out")
+        return httpx.Response(403, json={"error": {"code": "model_not_allowed_for_key"}})
+
+    monkeypatch.setattr(seats, "stage_fallback_model", fallback)
+    monkeypatch.setattr(llm.httpx, "post", post)
+    with pytest.raises(httpx.ReadTimeout) as caught:
+        vision._send_vision(
+            {"model": "anthropic-direct/claude-opus-5-5",
+             "messages": [{"role": "user", "content": "Read the diagram"}],
+             "_anthropic_effort": "medium",
+             "reasoning": {"effort": "medium"},
+             "provider": {"require_parameters": True}},
+            Settings(anthropic_api_key="direct", brain_meta_api_key="meta-key"),
+            stage="workflow_vision",
+        )
+    assert not llm.is_non_retryable_exception(caught.value)
+
+
+def test_decisions_credit_the_runner_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(decisions, "stage_model", lambda *_: "gpt-6-luna")
+
+    def post(url: str, **_kwargs: Any) -> httpx.Response:
+        if "meta.ai" in url:
+            return httpx.Response(200, json={"choices": [{"message": {"content": '{"decisions":[]}'}}]})
+        return httpx.Response(403, json={"error": {"code": "model_not_allowed_for_key"}})
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    assert decisions.call_model("A rule passage", _settings(), "relations") == (
+        [], "meta-direct/muse-ember-1.1",
+    )
+
+
+def test_decisions_account_error_does_not_permanently_skip_passage(
+    db: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source_id = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, read_state, map_eligible) "
+        "VALUES ('transcript', 'auth-outage', 'cmap/test/auth-outage', 'auth-outage-sha', 10, 'read', true) "
+        "RETURNING id::text"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count, passage_kind) "
+        "VALUES (%s, 0, '{}'::jsonb, 'This is a rule passage with enough content.', 20, 'rule')",
+        (source_id,),
+    )
+    db.commit()
+
+    monkeypatch.setattr(
+        decisions, "call_model",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            llm.mark_non_retryable(
+                decisions.DecisionsError("HTTP 401: invalid_api_key"),
+                status_code=401, error_code="invalid_api_key",
+            )
+        ),
+    )
+    with pytest.raises(decisions.DecisionsError) as caught:
+        decisions.extract_source(source_id, _settings())
+    assert getattr(caught.value, "non_retryable", False)
+    with db.cursor() as cur:
+        assert len(decisions.eligible_chunks(cur, source_id, decisions.prompt_hash())) == 1
+    db.commit()

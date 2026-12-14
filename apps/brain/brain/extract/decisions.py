@@ -38,6 +38,7 @@ from brain.embed import EmbedError, embed_texts, vector_literal
 from brain.extract.normalize import normalize_name
 from brain.extract.relations import find_quote
 from brain.llm import (
+    is_account_or_route_error,
     is_non_retryable_exception,
     mark_non_retryable,
     message_content,
@@ -144,7 +145,7 @@ def call_model(
     except ValueError as exc:
         raise DecisionsError(f"decisions reply not JSON: {exc}") from exc
     items = parsed.get("decisions") if isinstance(parsed, dict) else None
-    return (items if isinstance(items, list) else []), str(stage_model(settings, stage))
+    return (items if isinstance(items, list) else []), str(body.get("model") or stage_model(settings, stage))
 
 
 # ------------------------------------------------------------------ validation
@@ -634,7 +635,7 @@ def write_chunk(
         "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload) "
         "VALUES (%s, 'decision', %s, %s, %s) "
         "ON CONFLICT (chunk_id, stage, prompt_hash) DO UPDATE SET payload = EXCLUDED.payload, "
-        "model = EXCLUDED.model, created_at = now()",
+        "model = EXCLUDED.model, error = NULL, created_at = now()",
         (
             chunk.chunk_id,
             p_hash,
@@ -691,15 +692,17 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
             failed += 1
             if is_non_retryable_exception(exc):
                 non_retryable_failed += 1
-                with pool.connection() as conn:
-                    conn.execute(
-                        "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload, error) "
-                        "VALUES (%s, 'decision', %s, '-', '{}'::jsonb, %s) "
-                        "ON CONFLICT (chunk_id, stage, prompt_hash) DO UPDATE SET "
-                        "model = EXCLUDED.model, payload = EXCLUDED.payload, error = EXCLUDED.error, created_at = now()",
-                        (chunk.chunk_id, p_hash, str(exc)[:1000]),
-                    )
-                    conn.commit()
+                if not is_account_or_route_error(exc):
+                    with pool.connection() as conn:
+                        conn.execute(
+                            "INSERT INTO cmap.extraction AS existing (chunk_id, stage, prompt_hash, model, payload, error) "
+                            "VALUES (%s, 'decision', %s, '-', '{}'::jsonb, %s) "
+                            "ON CONFLICT (chunk_id, stage, prompt_hash) DO UPDATE SET "
+                            "model = EXCLUDED.model, payload = EXCLUDED.payload, error = EXCLUDED.error, created_at = now() "
+                            "WHERE existing.error IS NOT NULL",
+                            (chunk.chunk_id, p_hash, str(exc)[:1000]),
+                        )
+                        conn.commit()
             logger.warning("decisions chunk %s failed: %s", chunk.chunk_id, exc)
             continue
         asked += 1
