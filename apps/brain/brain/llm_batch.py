@@ -61,10 +61,12 @@ DEFAULT_HTTP_TIMEOUT_SECONDS = 60.0
 # 2026-12-14 (#768): 16 drew ~1,800 OpenAI 429s (rate_limit_exceeded) in a
 # few minutes and nothing finished; 8 is the last level that landed work.
 FLEX_CONCURRENCY = 8
-# Every flex call in the process shares these slots, so several relations
-# workers together stay under the OpenAI rate limit, and a 429 pauses them
-# all for its retry-after (capped) instead of each hammering on.
-_FLEX_SLOTS = threading.BoundedSemaphore(FLEX_CONCURRENCY)
+# Every flex call in the process also shares one ceiling. Pre-#1643 the
+# 12 relations workers ran ~96 calls in flight and still finished work, so
+# the ceiling sits at 64 and a 429 pauses every caller for its retry-after
+# (capped) instead of each hammering on.
+FLEX_PROCESS_INFLIGHT = 64
+_FLEX_SLOTS = threading.BoundedSemaphore(FLEX_PROCESS_INFLIGHT)
 _flex_pause_until = 0.0
 _flex_pause_lock = threading.Lock()
 FLEX_MAX_PAUSE_SECONDS = 30.0
