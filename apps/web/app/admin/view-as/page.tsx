@@ -20,7 +20,8 @@ export default async function ViewAsPage({
       name: employees.name,
       role: employees.role,
       isAdmin: employees.isAdmin,
-      hasLogin: sql<boolean>`exists (select 1 from ${employeeIdentities} where ${employeeIdentities.employeeId} = ${employees.id})`,
+      // Drizzle strips column qualifiers in single-table selections.
+      hasLogin: sql<boolean>`exists (select 1 from ${employeeIdentities} where ${employeeIdentities.employeeId} = "employees"."id")`,
     })
     .from(employees)
     .where(isNull(employees.disabledAt))
