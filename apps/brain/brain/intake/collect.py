@@ -900,35 +900,37 @@ def run_clickup_content(
     }
     target_task_ids = [str(t).strip() for t in (task_ids or []) if str(t).strip()]
     resumed_from_cursor = ""
-    with get_pool(settings).connection() as conn:
-        state_row = conn.execute(
-            "SELECT cursor FROM cmap.connector_state WHERE origin = 'clickup'"
-        ).fetchone()
-        cursor = dict(state_row[0] or {}) if state_row else {}
-        files_cursor = str(cursor.get("clickup_content_files_cursor") or "")
-        resumed_from_cursor = files_cursor
+    unassigned_ids: list[str] = []
+    pool = get_pool(settings)
+    try:
+        with pool.connection() as conn:
+            state_row = conn.execute(
+                "SELECT cursor FROM cmap.connector_state WHERE origin = 'clickup'"
+            ).fetchone()
+            cursor = dict(state_row[0] or {}) if state_row else {}
+            files_cursor = str(cursor.get("clickup_content_files_cursor") or "")
+            resumed_from_cursor = files_cursor
 
-        api_cm = (
-            nullcontext(client)
-            if (client is not None or not needs_clickup_api)
-            else httpx.Client(
-                headers={"Authorization": settings.clickup_api_token or ""},
-                timeout=60.0,
+            api_cm = (
+                nullcontext(client)
+                if (client is not None or not needs_clickup_api)
+                else httpx.Client(
+                    headers={"Authorization": settings.clickup_api_token or ""},
+                    timeout=60.0,
+                )
             )
-        )
-        dl_cm = (
-            nullcontext(download_client or client)
-            if (
-                download_client is not None
-                or client is not None
-                or not needs_clickup_api
+            dl_cm = (
+                nullcontext(download_client or client)
+                if (
+                    download_client is not None
+                    or client is not None
+                    or not needs_clickup_api
+                )
+                else httpx.Client(timeout=120.0)
             )
-            else httpx.Client(timeout=120.0)
-        )
 
-        with api_cm as cu_cli, dl_cm as dl_cli:
-            wid = workspace_id
-            try:
+            with api_cm as cu_cli, dl_cm as dl_cli:
+                wid = workspace_id
                 acl = None
                 if needs_clickup_api:
                     assert cu_cli is not None
@@ -1226,25 +1228,23 @@ def run_clickup_content(
                         unassigned_ids = sorted(
                             set(unassigned_ids) | {str(r[0]) for r in thread_rows}
                         )
-                    if unassigned_ids:
-                        report["functions_assigned"] = (
-                            function_assign.assign_sources_functions(
-                                unassigned_ids, settings=settings
-                            )
-                        )
-                    else:
-                        report["functions_assigned"] = {"classified": 0, "sources": 0}
-
-                _record_success(conn, "clickup")
-            except Exception as exc:  # noqa: BLE001 - preserve committed progress and cursor
-                conn.rollback()
-                status, err = classify_error(exc)
-                logger.warning("clickup_content interrupted: %s", err)
-                _record_failure(conn, "clickup", status, err)
-                report["status"] = status
-                report["error"] = err
-                report["resumed_from"] = resumed_from_cursor
-                return report
+        if assign_functions:
+            report["functions_assigned"] = (
+                function_assign.assign_sources_functions(
+                    unassigned_ids, settings=settings
+                )
+                if unassigned_ids
+                else {"classified": 0, "sources": 0}
+            )
+        with pool.connection() as conn:
+            _record_success(conn, "clickup")
+    except Exception as exc:  # noqa: BLE001 - preserve committed progress and cursor
+        status, err = classify_error(exc)
+        logger.warning("clickup_content interrupted: %s", err)
+        with pool.connection() as conn:
+            _record_failure(conn, "clickup", status, err)
+        report["status"] = status
+        report["error"] = err
 
     report["resumed_from"] = resumed_from_cursor
     return report
