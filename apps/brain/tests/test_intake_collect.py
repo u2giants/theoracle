@@ -510,17 +510,24 @@ def test_admin_deleted_intake_source_stays_deleted(
         "SELECT id, storage_path FROM cmap.source WHERE external_ref = %s", (key,)
     ).fetchone()
     db.commit()
-    assert client.delete(f"/sources/{source_id}", headers=admin_headers).status_code == 200
+    assert (
+        client.delete(f"/sources/{source_id}", headers=admin_headers).status_code == 200
+    )
     assert path not in storage.objects
 
     thread = graph_chats.Thread(thread_key=key, title="t")
-    thread.items.append(graph_chats.Item("m1", key, None, T0, "deleted by admin", {}, "h"))
+    thread.items.append(
+        graph_chats.Item("m1", key, None, T0, "deleted by admin", {}, "h")
+    )
     graph_chats.store(db, [thread])
     assert ingest.run(_settings(), run_gate=False)["empty"] == 1
     assert db.execute("SELECT count(*) FROM cmap.source").fetchone()[0] == 0
-    assert db.execute(
-        "SELECT count(*) FROM cmap.job WHERE kind = 'read_source'"
-    ).fetchone()[0] == 0
+    assert (
+        db.execute(
+            "SELECT count(*) FROM cmap.job WHERE kind = 'read_source'"
+        ).fetchone()[0]
+        == 0
+    )
 
 
 def test_resume_collect_keeps_message_retracted(
@@ -531,7 +538,12 @@ def test_resume_collect_keeps_message_retracted(
     _cursor(db, "teams_chat", **{EMP_A: now})
     key = "chat-resume:m1"
     _item(db, "teams_chat", "m1", key, "old message", now)
-    assert client.post("/intake/connectors/teams_chat/pause", headers=admin_headers).status_code == 200
+    assert (
+        client.post(
+            "/intake/connectors/teams_chat/pause", headers=admin_headers
+        ).status_code
+        == 200
+    )
     assert retract_intake_item(db, "teams_chat", "m1")
     db.commit()
 
@@ -543,8 +555,15 @@ def test_resume_collect_keeps_message_retracted(
         return PartitionResult(threads_written=1)
 
     calls = _fetchers(monkeypatch, teams_chat=replay)
-    assert collect.run_collect(_settings())["skipped_origins"] == {"teams_chat": "paused"}
-    assert client.post("/intake/connectors/teams_chat/resume", headers=admin_headers).status_code == 200
+    assert collect.run_collect(_settings())["skipped_origins"] == {
+        "teams_chat": "paused"
+    }
+    assert (
+        client.post(
+            "/intake/connectors/teams_chat/resume", headers=admin_headers
+        ).status_code
+        == 200
+    )
     assert collect.run_collect(_settings())["partitions_ok"] == 1
     assert calls["teams_chat"] == 1
     assert db.execute(
@@ -693,7 +712,9 @@ def test_departed_employee_is_not_collected(db: Any) -> None:
         ).fetchall() == [("delta",)]
     finally:
         db.rollback()
-        db.execute("UPDATE public.employees SET disabled_at = NULL WHERE id = %s", (gone,))
+        db.execute(
+            "UPDATE public.employees SET disabled_at = NULL WHERE id = %s", (gone,)
+        )
         db.commit()
 
 
@@ -763,7 +784,9 @@ def test_history_backfill_reads_older_mail_without_widening_delta(
         return PartitionResult()
 
     _fetchers(monkeypatch, teams_chat=chat, email=mail)
-    collect.run_collect(_settings(), mode="backfill", employee_id=EMP_A, history_days=270)
+    collect.run_collect(
+        _settings(), mode="backfill", employee_id=EMP_A, history_days=270
+    )
     assert [(o, d) for o, d, _ in seen] == [("email", 270)]
     assert seen[0][2] < datetime.now(UTC) - timedelta(days=269)
     seen.clear()
@@ -771,3 +794,50 @@ def test_history_backfill_reads_older_mail_without_widening_delta(
     assert {d for _, d, _ in seen} == {90}
     with pytest.raises(ValueError):
         collect.run_collect(_settings(), history_days=270)
+
+
+def test_reclaimed_delta_resumes_instead_of_rereading_every_mailbox(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A release restart re-claims the delta; finished mailboxes are not read again."""
+    _roster(db, EMP_A, ["teams_chat"])
+    _roster(db, EMP_B, ["teams_chat"])
+    _cursor(db, "teams_chat", **{EMP_A: T0, EMP_B: T0})
+    db.execute("DELETE FROM cmap.job WHERE kind = 'intake_collect'")
+    job_id = db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane) VALUES ('intake_collect', "
+        "'{\"mode\": \"delta\"}'::jsonb, 'intake') RETURNING id::text"
+    ).fetchone()[0]
+    db.commit()
+    job = {"id": job_id, "payload": {"mode": "delta"}}
+    started = collect._pass_started(job)
+    assert started is not None
+    stored = db.execute(
+        "SELECT payload FROM cmap.job WHERE id = %s", (job_id,)
+    ).fetchone()[0]
+    db.commit()
+    assert stored["pass_started"]
+
+    # First attempt: A finishes, B fails (the restart lands mid-pass).
+    def first(conn: Any, person: Any, since: datetime) -> PartitionResult:
+        if person.employee_id == EMP_B:
+            raise _http_error(503)
+        return PartitionResult(threads_written=1)
+
+    _fetchers(monkeypatch, teams_chat=first)
+    collect.run_collect(_settings(), resume_after=started)
+
+    # Re-claim: the stored start is reused; only B is read again.
+    again = collect._pass_started({"id": job_id, "payload": stored})
+    assert again == started
+    read: list[str] = []
+
+    def second(conn: Any, person: Any, since: datetime) -> PartitionResult:
+        read.append(person.employee_id)
+        return PartitionResult(threads_written=1)
+
+    _fetchers(monkeypatch, teams_chat=second)
+    report = collect.run_collect(_settings(), resume_after=again)
+    assert read == [EMP_B]
+    assert report["partitions_resumed"] == 1 and report["partitions_ok"] == 2
+    assert _state(db, "teams_chat")["status"] == "healthy"

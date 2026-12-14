@@ -543,8 +543,11 @@ def _clickup_tombstones(conn: Any, seen: set[str], report: dict[str, Any]) -> No
 
 
 def run_collect(
-    settings: Settings, mode: str = "delta", employee_id: str | None = None,
+    settings: Settings,
+    mode: str = "delta",
+    employee_id: str | None = None,
     history_days: int | None = None,
+    resume_after: datetime | None = None,
 ) -> dict[str, Any]:
     """Collect every collectable partition once; returns a counts-only report.
 
@@ -552,8 +555,14 @@ def run_collect(
     mailbox's email further back than its roster ``backfill_days`` for this
     run alone. Delta passes keep the roster window, so their inventory never
     widens.
+
+    ``resume_after`` (delta only) is when this job's first attempt began: a
+    re-claimed job skips every partition whose watermark already moved past it,
+    so a restart resumes instead of re-reading every mailbox.
     """
-    if history_days is not None and (mode != "backfill" or not 1 <= history_days <= 365):
+    if history_days is not None and (
+        mode != "backfill" or not 1 <= history_days <= 365
+    ):
         raise ValueError("history_days needs mode 'backfill' and 1..365 days")
     if mode not in ("delta", "backfill"):
         raise ValueError("mode must be 'delta' or 'backfill'")
@@ -569,6 +578,7 @@ def run_collect(
         "threads_written": 0,
         "retracted": 0,
         "retractions_deferred": 0,
+        "partitions_resumed": 0,
     }
     with get_pool(settings).connection() as conn:
         seed_roster_if_empty(conn, settings)
@@ -607,6 +617,11 @@ def run_collect(
                     # Never collected: the dedicated backfill job owns this partition.
                     report["awaiting_backfill"] += 1
                     full_pass = False
+                    continue
+                elif resume_after is not None and _parse(wm_raw) >= resume_after:
+                    # Done by an earlier attempt of this same job.
+                    report["partitions_resumed"] += 1
+                    ok += 1
                     continue
                 else:
                     since = max(_parse(wm_raw) - CLOCK_SKEW_OVERLAP, floor)
@@ -745,7 +760,9 @@ def run_message_files(
             ) as client,
         ):
             if recover_days:
-                since = (datetime.now(UTC) - timedelta(days=int(recover_days))).strftime(
+                since = (
+                    datetime.now(UTC) - timedelta(days=int(recover_days))
+                ).strftime(
                     "%Y-%m-%dT%H:%M:%SZ"
                 )  # Graph $filter rejects "+00:00" and microseconds
                 flagged = 0
@@ -1552,6 +1569,24 @@ def run_mail_body_backfill(settings: Settings | None = None) -> dict[str, Any]:
     return report
 
 
+def _pass_started(job: dict[str, Any]) -> datetime | None:
+    """When this delta job's first attempt began, stored once in its payload."""
+    payload = job.get("payload") or {}
+    if payload.get("pass_started"):
+        return _parse(payload["pass_started"])
+    if not job.get("id"):
+        return None
+    started = datetime.now(UTC)
+    with get_pool(get_settings()).connection() as conn:
+        conn.execute(
+            "UPDATE cmap.job SET payload = payload || jsonb_build_object('pass_started', %s::text) "
+            "WHERE id = %s::uuid AND NOT payload ? 'pass_started'",
+            (_iso(started), str(job["id"])),
+        )
+        conn.commit()
+    return started
+
+
 def handle_intake_collect(job: dict[str, Any]) -> None:
     payload = job.get("payload") or {}
     if payload.get("mode") == "mail_body_backfill":
@@ -1597,9 +1632,14 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
         logger.info("intake_collect: %s", run_clickup_content(get_settings(), **kw))
         return
     history = payload.get("history_days")
+    mode = payload.get("mode") or "delta"
+    resume_after = _pass_started(job) if mode == "delta" else None
     report = run_collect(
-        get_settings(), payload.get("mode") or "delta", payload.get("employee_id"),
+        get_settings(),
+        mode,
+        payload.get("employee_id"),
         int(history) if history is not None else None,
+        resume_after=resume_after,
     )
     logger.info("intake_collect: %s", report)
 
