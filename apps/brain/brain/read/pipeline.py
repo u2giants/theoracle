@@ -20,7 +20,11 @@ from brain import versions as versions_mod
 from brain.config import get_settings
 from brain.db import enqueue_job, get_pool, lock_entity_writes
 from brain.embed import embed_and_store
-from brain.intake.message_files import secret_in_chunks, withhold_secret_file
+from brain.intake.message_files import (
+    inspect_untrusted,
+    secret_in_chunks,
+    withhold_secret_file,
+)
 from brain.interview.conversation import source_chain_ended
 from brain.read.archive import (
     read_ai_postscript,
@@ -64,7 +68,7 @@ from brain.read.office import read_delimited, read_docx, read_pptx, read_xlsx
 from brain.read.pdf import read_pdf
 from brain.read.state import NO_CONTENT_ERROR, set_read_state
 from brain.read.transcript import read_message_thread, read_transcript
-from brain.read.vision import parse_visual_json, start_read_notes
+from brain.read.vision import local_image_reading, parse_visual_json, start_read_notes
 
 logger = logging.getLogger(__name__)
 
@@ -215,12 +219,13 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
     # Luna vision runs through Straitly (no batch tier, owner ruling 2026-12-11);
     # a batch already submitted before the switch is still collected.
     is_attachment = provider_item_type == "attachment"
-    if is_attachment and retracted_at is not None:
+    is_message_file = is_attachment and origin in ("email", "teams_chat")
+    if is_attachment and (retracted_at is not None or (is_message_file and payload.get(CHECKPOINT) is not None)):
         if payload.get(CHECKPOINT) is None:
             return None
         batch = AttachmentBatch(job, get_settings())
         return None if batch.abandon() else AttachmentReadDeferred()
-    batch = AttachmentBatch(job, get_settings(), collect_only=True) if is_attachment else None
+    batch = AttachmentBatch(job, get_settings(), collect_only=True) if is_attachment and not is_message_file else None
     # Finish collecting already-authorized work before reevaluating design context.
     if batch is not None and payload.get(CHECKPOINT) is not None:
         try:
@@ -269,11 +274,22 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
         )
         with slot:
             data = storage_mod.get_storage().download(storage_path)
-            if is_message_source and kind == KIND_TRANSCRIPT:
+            if is_message_file:
+                # Legacy sources were persisted before complete screening.
+                inspection = inspect_untrusted(row[2], data)
+                if inspection.gap:
+                    with pool.connection() as conn:
+                        withhold_secret_file(conn, source_id, reason=inspection.gap)
+                        conn.commit()
+                    return
+            if is_message_source and kind == KIND_TRANSCRIPT and not is_message_file:
                 # Message threads are packed into full passages (intake plan 1.6).
                 chunks = read_message_thread(_decode_text(data))
             else:
-                with use_batch(batch) if batch is not None else nullcontext():
+                reading = local_image_reading() if is_message_file else (
+                    use_batch(batch) if batch is not None else nullcontext()
+                )
+                with reading:
                     chunks = read_chunks(
                         read_kind(kind, storage_path), data, usage,
                         page_vision=not (
@@ -282,8 +298,7 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
                         ),
                     )
             if (
-                origin in ("email", "teams_chat")
-                and provider_item_type == "attachment"
+                is_message_file
                 and secret_in_chunks([c.text for c in chunks])
             ):
                 # B2/B3: a credential seen only after reading (e.g. in an
@@ -296,7 +311,8 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
             pairs = _store_chunks(source_id, chunks)
             with pool.connection() as conn:
                 resolve_and_store(
-                    conn, row[:7], data=data, settings=get_settings(), usage=usage
+                    conn, row[:7], data=data, settings=get_settings(), usage=usage,
+                    **({"allow_model": False} if is_message_file else {}),
                 )
                 conn.commit()
             del data

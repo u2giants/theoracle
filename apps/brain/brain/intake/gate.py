@@ -470,7 +470,9 @@ def _load_gate_candidates(
     where.append(
         "EXISTS (SELECT 1 FROM cmap.intake_item i WHERE i.origin = "
         "intake_thread.origin AND i.thread_key = intake_thread.thread_key "
-        "AND i.drop_reason IS NULL AND i.body_text <> '' "
+        "AND i.drop_reason IS NULL AND (i.body_text <> '' OR EXISTS ("
+        "SELECT 1 FROM cmap.message_file f WHERE f.origin = i.origin "
+        "AND f.message_ref = i.external_id AND f.status = 'ready')) "
         "AND i.retracted_at IS NULL)"
     )
     if origin:
@@ -501,14 +503,21 @@ def _load_gate_candidates(
     out: list[dict[str, Any]] = []
     for th_origin, th_key, th_title, th_digest in rows:
         item_rows = conn.execute(
-            "SELECT author_ref, body_text, raw FROM cmap.intake_item "
-            "WHERE origin = %s AND thread_key = %s "
-            "AND drop_reason IS NULL AND body_text <> '' AND retracted_at IS NULL "
-            "ORDER BY sent_at NULLS LAST, id",
+            "SELECT i.author_ref, i.body_text, i.raw, "
+            "ARRAY(SELECT DISTINCT f.name_key FROM cmap.message_file f WHERE f.origin = i.origin "
+            "AND f.message_ref = i.external_id AND f.status = 'ready' AND f.name_key IS NOT NULL "
+            "ORDER BY f.name_key) FROM cmap.intake_item i "
+            "WHERE i.origin = %s AND i.thread_key = %s "
+            "AND i.drop_reason IS NULL AND i.retracted_at IS NULL "
+            "ORDER BY i.sent_at NULLS LAST, i.id",
             (th_origin, th_key),
         ).fetchall()
         items = []
-        for author, body, raw in item_rows:
+        for author, body, raw, filenames in item_rows:
+            if filenames:
+                body = (body + "\n[Attached files: " + ", ".join(filenames) + "]").lstrip()
+            if not body:
+                continue
             if contains_secret(body, raw) or contains_secret(author, None):
                 items.append(
                     {"author_ref": None, "body_text": REMOVED_MARKER, "raw": {}}

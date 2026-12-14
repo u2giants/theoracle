@@ -76,6 +76,8 @@ def graph_pages(
     seen_links: set[str] = set()
     seen_ids: set[str] = set()
     while url:
+        if not isinstance(url, str) or not url.startswith(GRAPH + "/"):
+            raise GraphPagingError("Graph collection returned an invalid page URL")
         if url in seen_links:
             raise GraphPagingError("Graph paging loop: a nextLink repeated")
         seen_links.add(url)

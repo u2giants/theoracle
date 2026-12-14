@@ -756,7 +756,7 @@ def run_message_files(
         with (
             get_pool(settings).connection() as conn,
             httpx.Client(
-                headers={"Authorization": f"Bearer {graph_token()}"}, timeout=60
+                headers={"Authorization": f"Bearer {graph_token()}", "Prefer": 'IdType="ImmutableId"'}, timeout=60
             ) as client,
         ):
             if recover_days:
@@ -779,6 +779,13 @@ def run_message_files(
                         logger.warning("message_files recover: %s", type(exc).__name__)
                 report["flagged"] = flagged
             report.update(message_files.sweep(conn, client, limit=limit))
+            if (
+                (report["ready"] or report["gap"])
+                and settings.brain_intake_enabled
+                and settings.brain_intake_max_usd
+            ):
+                _queue_unscoped_ingest(conn)
+                conn.commit()
     except Exception as exc:  # noqa: BLE001 - file capture never fails collection
         logger.warning("message_files: deferred (%s)", type(exc).__name__)
         report["deferred"] = type(exc).__name__
@@ -1313,7 +1320,7 @@ def restore_false_withdrawals(conn: Any) -> int:
     admin hard-deleted (no source left). Re-assembles each thread.
     """
     rows = conn.execute(
-        "UPDATE cmap.intake_item i SET retracted_at = NULL, suppress_recollect = false, "
+        "UPDATE cmap.intake_item i SET retracted_at = NULL, suppress_recollect = false, files_scanned_at = NULL, "
         "withdrawal_reason = NULL, withdrawal_scope = NULL, withdrawal_origin = NULL, "
         "withdrawal_evidence = jsonb_build_object('restored_retractions', "
         "COALESCE(i.withdrawal_evidence->'restored_retractions', '[]'::jsonb) "

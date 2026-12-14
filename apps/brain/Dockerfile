@@ -12,7 +12,7 @@ RUN pip install --no-cache-dir uv
 
 # Codex CLI: grades evals on the ChatGPT subscription when the grade seat is
 # codex-cli/<model> (sign-in lives in the CODEX_HOME volume).
-RUN apt-get update && apt-get install -y --no-install-recommends nodejs npm \
+RUN apt-get update && apt-get install -y --no-install-recommends nodejs npm tesseract-ocr tesseract-ocr-chi-sim \
     && npm install -g @openai/codex && npm cache clean --force \
     && rm -rf /var/lib/apt/lists/*
 

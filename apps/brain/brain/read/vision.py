@@ -12,6 +12,7 @@ import io
 import json
 import logging
 import re
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,7 @@ from brain.llm import (
     resolve_provider,
 )
 from brain.read.attachment_batch import active_batch
+from brain.read.local_image import local_image_text
 from brain.seats import stage_model
 
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "read_visual.md"
@@ -38,6 +40,18 @@ logger = logging.getLogger(__name__)
 _UNREADABLE: ContextVar[list[dict[str, Any]] | None] = ContextVar(
     "read_unreadable_regions", default=None
 )
+
+
+_LOCAL_ONLY: ContextVar[bool] = ContextVar("local_image_reading", default=False)
+
+
+@contextmanager
+def local_image_reading():
+    token = _LOCAL_ONLY.set(True)
+    try:
+        yield
+    finally:
+        _LOCAL_ONLY.reset(token)
 
 
 class VisionError(RuntimeError):
@@ -175,6 +189,9 @@ def visual_read(
     recorded against ``locator`` for the read job that is collecting notes
     (``start_read_notes``), so missing content is never silently dropped.
     """
+    if _LOCAL_ONLY.get():
+        return {"page_text": local_image_text(image_bytes)}
+
     cfg = settings if settings is not None else get_settings()
     image_bytes, media_type = flatten_alpha(image_bytes, media_type)
     encoded = base64.b64encode(image_bytes).decode("ascii")

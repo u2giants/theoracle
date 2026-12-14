@@ -225,10 +225,10 @@ def test_revision_and_copy_access(db: Any, storage: Any) -> None:
     _, fwd = _message(db, "m-fwd", "conv-b", T0 + timedelta(hours=1))
     _, rev = _message(db, "m-rev", "conv-a", T0 + timedelta(hours=2))
     graph.files["m-orig"] = [("x1", "PO 4471 costing.xlsx", v1)]
-    graph.files["m-fwd"] = [("x2", "PO 4471 costing.xlsx", v1)]
+    graph.files["m-fwd"] = [("x2", "Renamed costing.xlsx", v1)]
     graph.files["m-rev"] = [("x3", "PO 4471 costing.xlsx", v2)]
     with graph.client() as client:
-        for row in (orig, fwd, rev):
+        for row in (rev, fwd, orig):
             message_files.capture_message(db, client, row)
             db.commit()
 
@@ -243,6 +243,7 @@ def test_revision_and_copy_access(db: Any, storage: Any) -> None:
     s_rev, rev_of = files[rev[2]]
     # Forwarded identical bytes: one stored file, one parent link per message.
     assert s_orig == s_fwd and s_rev != s_orig
+    assert len(storage.objects) == 2
     assert (
         db.execute(
             "SELECT count(*) FROM cmap.source_parent_link WHERE source_id = %s::uuid "

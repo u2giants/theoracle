@@ -15,7 +15,14 @@ DIGEST_SQL = """
 SELECT md5(COALESCE(string_agg(external_id || ':' || COALESCE(content_hash, '')
                                || CASE WHEN origin = 'email' AND raw ? 'body'
                                        THEN ':' || md5((raw->'body')::text)
-                                       ELSE '' END, ','
+                                       ELSE '' END
+                               || COALESCE((SELECT ':' || md5(string_agg(
+                                   jsonb_build_array(f.file_ref, f.name_key, f.sha256,
+                                                     f.status, f.gap_reason)::text,
+                                   ',' ORDER BY f.file_ref))
+                                 FROM cmap.message_file f WHERE f.origin = intake_item.origin
+                                   AND f.message_ref = intake_item.external_id
+                                   AND f.status <> 'withdrawn'), ''), ','
                                ORDER BY external_id), ''))
 FROM cmap.intake_item
 WHERE origin = %(origin)s AND thread_key = %(key)s

@@ -30,15 +30,17 @@ import logging
 import posixpath
 import re
 import zipfile
-from dataclasses import dataclass, field
+from collections.abc import Iterator
+from dataclasses import dataclass
+from itertools import chain
 from typing import Any
 from urllib.parse import quote, urlparse
+from xml.etree import ElementTree
 
 import httpx
 
 from brain import storage as storage_mod
-from brain.db import MAIN_LANE, insert_job
-from brain.graph_ms import GRAPH
+from brain.graph_ms import GRAPH, GraphPagingError, graph_pages
 from brain.intake.screen import contains_secret
 from brain.read.detect import (
     KIND_DOCX,
@@ -46,6 +48,7 @@ from brain.read.detect import (
     KIND_PDF,
     KIND_PPTX,
     KIND_TEXT,
+    KIND_TRANSCRIPT,
     KIND_XLSX,
     MAX_ARCHIVE_MEMBERS,
     MAX_ARCHIVE_RATIO,
@@ -55,6 +58,7 @@ from brain.read.detect import (
     check_image_bounds,
     detect_kind,
 )
+from brain.read.local_image import LocalImageReadError, local_image_text
 from brain.visibility import upsert_provider_source
 
 logger = logging.getLogger(__name__)
@@ -63,7 +67,6 @@ ORIGINS = ("email", "teams_chat")
 WORKSPACE = "graph"
 ITEM_TYPE = "attachment"
 MAX_FILE_BYTES = 45 * 1024 * 1024
-MAX_PROBE_CHARS = 4 * 1024 * 1024
 MAX_PDF_PROBE_PAGES = 200
 MAX_ATTEMPTS = 3
 
@@ -100,7 +103,6 @@ _EXECUTABLE_EXT = {
     ".sh",
 }
 _ACTIVE_PART = re.compile(r"(?i)(vbaproject\.bin|vbadata\.xml|/activex/|macrosheets/)")
-_XML_TAG = re.compile(rb"<[^>]+>")
 _HOSTED_SRC = re.compile(
     r'src="(https://graph\.microsoft\.com/v1\.0/[^"]+/hostedContents/[^"]+/\$value)"'
 )
@@ -129,7 +131,6 @@ class Inspection:
     sha256: str
     kind: str | None = None
     gap: str | None = None
-    flags: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -170,7 +171,6 @@ def _zip_gap(data: bytes, *, outer_is_archive: bool) -> tuple[str | None, str]:
     if total > MAX_OFFICE_UNCOMPRESSED_BYTES:
         return GAP_EXPANSION, ""
     parts: list[str] = []
-    size = 0
     for info in infos:
         if info.flag_bits & 0x1:
             return GAP_ENCRYPTED, ""
@@ -187,15 +187,23 @@ def _zip_gap(data: bytes, *, outer_is_archive: bool) -> tuple[str | None, str]:
         if outer_is_archive and (ext in _ARCHIVE_EXT or body[:4] == b"PK\x03\x04"):
             # Office files inside an archive are zips too: one level only.
             return GAP_NESTED, ""
-        if size < MAX_PROBE_CHARS:
-            text = (
-                _XML_TAG.sub(b" ", body)
-                if name.endswith(".xml") or outer_is_archive
-                else b""
-            )
-            chunk = text.decode("utf-8", "ignore")
-            parts.append(chunk)
-            size += len(chunk)
+        if outer_is_archive:
+            member = inspect_untrusted(name, body, max_bytes=MAX_ARCHIVE_UNCOMPRESSED_BYTES)
+            if member.gap and member.gap != GAP_EMPTY:
+                return member.gap, ""
+        elif "/media/" in name.lower():
+            parts.append(local_image_text(body))
+        elif name.lower().endswith((".xml", ".rels")):
+            parts.append(body.decode("utf-8", "strict"))
+            xml = ElementTree.fromstring(body)
+            parts.extend(xml.itertext())
+            parts.append("".join(xml.itertext()))
+            for element in xml.iter():
+                parts.extend(element.attrib.values())
+        elif not name.lower().endswith(".bin"):
+            parts.append(body.decode("utf-8", "strict"))
+        else:
+            return GAP_UNSUPPORTED, ""
         parts.append(name)
     return None, "\n".join(parts)
 
@@ -205,19 +213,30 @@ def _pdf_probe(data: bytes) -> tuple[str | None, str]:
         return GAP_ENCRYPTED, ""
     import pypdfium2 as pdfium  # noqa: PLC0415
 
+    from brain.read.pdf import RENDER_DPI, _render_page_png, graphic_share
     from brain.read.pdfium_lock import pdfium_lock  # noqa: PLC0415
 
     with pdfium_lock:
         doc = None
         try:
             doc = pdfium.PdfDocument(data)
-            out: list[str] = []
-            for idx in range(min(len(doc), MAX_PDF_PROBE_PAGES)):
+            if doc.count_attachments():
+                return GAP_NESTED, ""
+            out = list(doc.get_metadata_dict().values())
+            if len(doc) > MAX_PDF_PROBE_PAGES:
+                return GAP_OVERSIZED, ""
+            for idx in range(len(doc)):
                 page = doc[idx]
                 try:
                     tp = page.get_textpage()
                     try:
-                        out.append(tp.get_text_bounded())
+                        native = tp.get_text_range()
+                        out.append(native)
+                        if not native.strip() or graphic_share(page) > 0:
+                            width, height = page.get_size()
+                            if width * height * (RENDER_DPI / 72) ** 2 > 25_000_000:
+                                return GAP_OVERSIZED_IMAGE, ""
+                            out.append(local_image_text(_render_page_png(page)))
                     finally:
                         tp.close()
                 finally:
@@ -239,7 +258,7 @@ def inspect_untrusted(
 
     Returns the kind the reader will use, or a gap reason. The extracted text
     (and the name) is screened for credentials here, before anything is stored.
-    Images cannot be screened before optical reading; the reader screens them.
+    Optical text is extracted locally, before storage.
     """
     sha = hashlib.sha256(data).hexdigest()
     insp = Inspection(sha256=sha)
@@ -274,27 +293,28 @@ def inspect_untrusted(
         )
         return insp
     probe = ""
-    if kind in (KIND_DOCX, KIND_XLSX, KIND_PPTX) or ext == ".zip":
-        gap, probe = _zip_gap(data, outer_is_archive=ext == ".zip")
-        if gap:
-            insp.gap = gap
-            return insp
-    elif kind == KIND_PDF:
-        gap, probe = _pdf_probe(data)
-        if gap:
-            insp.gap = gap
-            return insp
-        if b"/JavaScript" in data or b"/Launch" in data:
-            insp.flags["active_content_disabled"] = True
-    elif kind == KIND_IMAGE:
-        try:
-            check_image_bounds(data, allow_oversized_edge=True)
-        except DetectError:
-            insp.gap = GAP_OVERSIZED_IMAGE
-            return insp
-        insp.flags["screen_after_read"] = True
-    elif kind == KIND_TEXT:
-        probe = data[:MAX_PROBE_CHARS].decode("utf-8", "ignore")
+    try:
+        if kind in (KIND_DOCX, KIND_XLSX, KIND_PPTX) or ext == ".zip":
+            insp.gap, probe = _zip_gap(data, outer_is_archive=ext == ".zip")
+        elif kind == KIND_PDF:
+            insp.gap, probe = _pdf_probe(data)
+        elif kind == KIND_IMAGE:
+            try:
+                check_image_bounds(data, allow_oversized_edge=True)
+            except DetectError:
+                insp.gap = GAP_OVERSIZED_IMAGE
+                return insp
+            probe = local_image_text(data)
+        elif ext == ".key":
+            insp.gap = GAP_UNSUPPORTED
+        elif kind in (KIND_TEXT, KIND_TRANSCRIPT):
+            from brain.read.pipeline import _decode_text
+
+            probe = _decode_text(data)
+    except (LocalImageReadError, UnicodeError, ElementTree.ParseError):
+        insp.gap = GAP_UNREADABLE
+    if insp.gap:
+        return insp
     if probe and contains_secret(probe, None):
         insp.gap = GAP_SECRET
         return insp
@@ -362,34 +382,39 @@ def _fetch_shared(client: httpx.Client, url: str, cap: int) -> tuple[str, bytes]
 
 def mail_files(client: httpx.Client, mailbox: str, message_id: str) -> list[FileRef]:
     base = f"{GRAPH}/users/{quote(mailbox)}/messages/{quote(message_id, safe='')}/attachments"
-    resp = client.get(base, params={"$select": "id,name,contentType,size,isInline"})
-    if resp.status_code in (401, 403, 404, 410):
-        raise PermissionError(resp.status_code)
-    resp.raise_for_status()
     out: list[FileRef] = []
-    for att in resp.json().get("value") or []:
-        aid = str(att.get("id") or "")
-        otype = str(att.get("@odata.type") or "")
-        name = str(att.get("name") or "attachment")
-        surface = "inline" if att.get("isInline") else "attachment"
-        if otype.endswith("fileAttachment"):
-            out.append(
-                FileRef(aid, surface, name, f"{base}/{quote(aid, safe='')}/$value")
-            )
-        elif otype.endswith("referenceAttachment"):
-            full = client.get(f"{base}/{quote(aid, safe='')}")
-            src = full.json().get("sourceUrl") if full.status_code == 200 else None
-            out.append(
-                FileRef(
-                    aid,
-                    "reference",
-                    name,
-                    src,
-                    None if is_tenant_file_url(src) else GAP_EXTERNAL,
+    try:
+        for att in graph_pages(client, base, {"$select": "id,name,contentType,size,isInline"}, require_value=True):
+            aid = str(att.get("id") or "")
+            otype = str(att.get("@odata.type") or "")
+            name = str(att.get("name") or "attachment")
+            surface = "inline" if att.get("isInline") else "attachment"
+            if otype.endswith("fileAttachment"):
+                out.append(
+                    FileRef(aid, surface, name, f"{base}/{quote(aid, safe='')}/$value")
                 )
-            )
-        else:
-            out.append(FileRef(aid, surface, name, None, GAP_ATTACHED_MESSAGE))
+            elif otype.endswith("referenceAttachment"):
+                full = client.get(f"{base}/{quote(aid, safe='')}")
+                if full.status_code in (401, 403, 404, 410):
+                    out.append(FileRef(aid, "reference", name, gap=GAP_DENIED))
+                    continue
+                full.raise_for_status()
+                src = full.json().get("sourceUrl")
+                out.append(
+                    FileRef(
+                        aid,
+                        "reference",
+                        name,
+                        src,
+                        None if is_tenant_file_url(src) else GAP_EXTERNAL,
+                    )
+                )
+            else:
+                out.append(FileRef(aid, surface, name, None, GAP_ATTACHED_MESSAGE))
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (401, 403, 404, 410):
+            raise PermissionError(exc.response.status_code) from exc
+        raise
     return out
 
 
@@ -466,19 +491,17 @@ def _record(
     gap: str | None = None,
     sha: str | None = None,
     source_id: str | None = None,
-    revision_of: str | None = None,
     name: str | None = None,
 ) -> int:
     row = conn.execute(
         "INSERT INTO cmap.message_file (origin, message_ref, thread_key, file_ref, surface, "
-        "name_key, sha256, status, gap_reason, source_id, revision_of) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::uuid, %s::uuid) "
-        "ON CONFLICT (origin, message_ref, file_ref) DO UPDATE SET "
+        "name_key, sha256, status, gap_reason, source_id) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::uuid) "
+        "ON CONFLICT (origin, message_ref, file_ref) DO UPDATE SET thread_key = EXCLUDED.thread_key, "
         "surface = EXCLUDED.surface, name_key = EXCLUDED.name_key, "
         "sha256 = EXCLUDED.sha256, status = EXCLUDED.status, gap_reason = EXCLUDED.gap_reason, "
-        "source_id = EXCLUDED.source_id, revision_of = COALESCE(EXCLUDED.revision_of, "
-        "cmap.message_file.revision_of), attempts = cmap.message_file.attempts + 1, "
-        "updated_at = now() WHERE cmap.message_file.status <> 'withdrawn' "
+        "source_id = EXCLUDED.source_id, revision_of = NULL, "
+        "attempts = cmap.message_file.attempts + 1, updated_at = now() "
         "RETURNING attempts",
         (
             origin,
@@ -491,7 +514,6 @@ def _record(
             status,
             gap,
             source_id,
-            revision_of,
         ),
     ).fetchone()
     return int(row[0]) if row else MAX_ATTEMPTS
@@ -508,20 +530,22 @@ def _scope(
     return scope, list(allowed or []), reason
 
 
-def _previous_revision(
-    conn: Any, origin: str, thread_key: str, message_ref: str, key: str | None, sha: str
-) -> str | None:
-    if not key:
-        return None
-    row = conn.execute(
-        "SELECT f.source_id::text FROM cmap.message_file f "
-        "JOIN cmap.source s ON s.id = f.source_id AND s.retracted_at IS NULL "
-        "WHERE f.origin = %s AND f.thread_key = %s AND f.name_key = %s "
-        "AND f.status = 'ready' AND f.sha256 <> %s AND f.message_ref <> %s "
-        "ORDER BY f.first_seen_at DESC LIMIT 1",
-        (origin, thread_key, key, sha, message_ref),
-    ).fetchone()
-    return row[0] if row else None
+def _refresh_revisions(conn: Any, origin: str, thread_key: str) -> None:
+    # Recompute both directions so capturing an older message repairs newer links.
+    conn.execute(
+        "UPDATE cmap.message_file f SET revision_of = ("
+        "SELECT p.source_id FROM cmap.message_file p "
+        "JOIN cmap.intake_item prior ON prior.origin = p.origin AND prior.external_id = p.message_ref "
+        "JOIN cmap.source s ON s.id = p.source_id AND s.retracted_at IS NULL "
+        "WHERE p.origin = f.origin AND p.thread_key = f.thread_key "
+        "AND p.name_key = f.name_key AND p.sha256 <> f.sha256 AND p.status = 'ready' "
+        "AND (prior.sent_at, prior.external_id) < (item.sent_at, item.external_id) "
+        "ORDER BY prior.sent_at DESC, prior.external_id DESC, p.file_ref LIMIT 1) "
+        "FROM cmap.intake_item item WHERE item.origin = f.origin "
+        "AND item.external_id = f.message_ref AND f.origin = %s AND f.thread_key = %s "
+        "AND f.status = 'ready'",
+        (origin, thread_key),
+    )
 
 
 def store_file(
@@ -532,8 +556,6 @@ def store_file(
     ref: FileRef,
     name: str,
     data: bytes,
-    *,
-    enqueue_reads: bool = True,
 ) -> dict[str, Any]:
     """Inspect, screen and store one file. The caller commits."""
     insp = inspect_untrusted(name, data)
@@ -552,24 +574,34 @@ def store_file(
             name=withheld_name,
         )
         return {"status": "gap", "reason": insp.gap}
+    from brain.read.detect import read_kind
+    from brain.read.pipeline import read_chunks
+    from brain.read.vision import local_image_reading
+
+    with local_image_reading():
+        try:
+            chunks = read_chunks(read_kind(str(insp.kind), name), data)
+        except (ValueError, RuntimeError):
+            chunks = []
+    if not chunks or secret_in_chunks([chunk.text for chunk in chunks]):
+        reason = GAP_SECRET if chunks else GAP_UNREADABLE
+        _record(conn, origin, message_ref, thread_key, ref, status="gap", gap=reason,
+                name="" if chunks else name)
+        return {"status": "gap", "reason": reason}
     sha = insp.sha256
-    key = name_key(name)
-    revision_of = _previous_revision(conn, origin, thread_key, message_ref, key, sha)
     storage_path = f"{origin}/files/{sha}/{_safe_storage_name(name)}"
     exists = conn.execute(
-        "SELECT 1 FROM cmap.source WHERE sha256 = %s AND storage_path = %s "
-        "AND retracted_at IS NULL LIMIT 1",
-        (sha, storage_path),
+        "SELECT storage_path, retracted_at FROM cmap.source WHERE sha256 = %s FOR UPDATE",
+        (sha,),
     ).fetchone()
-    if exists is None:
-        storage_mod.get_storage().upload(storage_path, data, "application/octet-stream")
+    if exists is not None:
+        storage_path = exists[0]
     scope, allowed, qreason = _scope(conn, origin, thread_key)
     locator = {
         "surface": ref.surface,
         "message": message_ref,
         "thread_key": thread_key,
-        **({"revision_of": revision_of} if revision_of else {}),
-        **insp.flags,
+        "passages": len(chunks),
     }
     label = "Mail" if origin == "email" else "Teams"
     title_name = posixpath.basename(name.replace("\\", "/")) or "file"
@@ -578,7 +610,7 @@ def store_file(
         origin=origin,
         workspace_id=WORKSPACE,
         item_type=ITEM_TYPE,
-        provider_id=f"{message_ref}:{ref.file_ref}",
+        provider_id=f"{message_ref}:{ref.file_ref}:{sha}",
         provider_version=sha[:16],
         kind=str(insp.kind),
         title=f"{label} attachment: {title_name}"[:240],
@@ -604,12 +636,16 @@ def store_file(
         status="ready",
         sha=sha,
         source_id=source_id,
-        revision_of=revision_of,
         name=name,
     )
-    if enqueue_reads and scope != "quarantined" and outcome == "created":
-        insert_job(conn, "read_source", {"source_id": source_id}, lane=MAIN_LANE)
-    return {"status": outcome, "source_id": source_id, "revision_of": revision_of}
+    if exists is None or exists[1] is not None:
+        storage_mod.get_storage().upload(storage_path, data, "application/octet-stream")
+        if exists is not None:
+            conn.execute(
+                "UPDATE cmap.source SET read_state = 'queued', read_error = NULL WHERE id = %s::uuid",
+                (source_id,),
+            )
+    return {"status": outcome, "source_id": source_id}
 
 
 def withdraw_message_files(conn: Any, origin: str, message_ref: str) -> list[str]:
@@ -643,18 +679,32 @@ def withdraw_message_files(conn: Any, origin: str, message_ref: str) -> list[str
     ]
     if orphaned:
         retract_or_delete_source_data(conn, orphaned)
+    for (thread_key,) in conn.execute(
+        "SELECT DISTINCT thread_key FROM cmap.message_file WHERE origin = %s AND message_ref = %s",
+        (origin, message_ref),
+    ).fetchall():
+        _refresh_revisions(conn, origin, thread_key)
     return orphaned
 
 
-def withhold_secret_file(conn: Any, source_id: str) -> None:
+def withhold_secret_file(conn: Any, source_id: str, *, reason: str = GAP_SECRET) -> None:
     """A credential found only when the file was read: remove the file, keep the gap."""
-    from brain.intake.retract import retract_or_delete_source_data  # noqa: PLC0415
-
-    conn.execute(
-        "UPDATE cmap.message_file SET status = 'gap', gap_reason = %s, name_key = NULL, "
-        "sha256 = NULL, source_id = NULL, updated_at = now() WHERE source_id = %s::uuid",
-        (GAP_SECRET, source_id),
+    from brain.intake.reopen import reopen_on_change
+    from brain.intake.retract import (
+        lock_intake_source_changes,
+        retract_or_delete_source_data,
     )
+
+    lock_intake_source_changes(conn)
+    threads = set(conn.execute(
+        "UPDATE cmap.message_file SET status = 'gap', gap_reason = %s, name_key = NULL, "
+        "sha256 = NULL, source_id = NULL, revision_of = NULL, updated_at = now() "
+        "WHERE source_id = %s::uuid AND status <> 'withdrawn' RETURNING origin, thread_key",
+        (reason, source_id),
+    ).fetchall())
+    for origin, thread_key in threads:
+        _refresh_revisions(conn, origin, thread_key)
+        reopen_on_change(conn, origin, thread_key, recovered_body=True)
     for path in retract_or_delete_source_data(conn, [source_id], hard_delete=True):
         try:
             storage_mod.get_storage().delete(path)
@@ -669,44 +719,106 @@ SELECT i.id::text, i.origin, i.external_id, i.thread_key, i.raw
 FROM cmap.intake_item i
 WHERE i.origin IN ('email', 'teams_chat') AND i.retracted_at IS NULL
   AND i.files_scanned_at IS NULL AND i.drop_reason IS DISTINCT FROM 'secret'
-  AND ((i.origin = 'email' AND COALESCE(i.raw->>'hasAttachments', 'false') = 'true')
+  AND NOT i.restricted_review
+  AND ((i.origin = 'email' AND EXISTS (SELECT 1 FROM cmap.mail_occurrence o
+        WHERE o.intake_item_id = i.id AND o.removed_at IS NULL))
     OR (i.origin = 'teams_chat' AND (
           jsonb_array_length(COALESCE(i.raw->'attachments', '[]'::jsonb)) > 0
-          OR COALESCE(i.raw->'body'->>'content', '') LIKE '%%/hostedContents/%%')))
+          OR COALESCE(i.raw->'body'->>'content', '') LIKE '%%/hostedContents/%%'
+          OR EXISTS (SELECT 1 FROM cmap.message_file f
+            WHERE f.origin = i.origin AND f.message_ref = i.external_id))))
 ORDER BY i.sent_at DESC NULLS LAST
 LIMIT %s
 """
 
 
-def _mail_copy(conn: Any, item_id: str) -> tuple[str, str] | None:
+def _mail_copies(conn: Any, item_id: str) -> list[tuple[str, str]]:
     return conn.execute(
-        "SELECT mailbox, provider_id FROM cmap.mail_occurrence "
-        "WHERE intake_item_id = %s::uuid AND removed_at IS NULL "
-        "ORDER BY last_verified_at DESC LIMIT 1",
+        "SELECT o.mailbox, o.provider_id FROM cmap.mail_occurrence o "
+        "LEFT JOIN cmap.mailbox_freshness f USING (tenant_id, mailbox) "
+        "WHERE o.intake_item_id = %s::uuid AND o.removed_at IS NULL "
+        "AND COALESCE(f.state, 'fresh') <> 'denied' ORDER BY o.last_verified_at DESC",
         (item_id,),
-    ).fetchone()
+    ).fetchall()
+
+
+def _mail_file_lists(
+    client: httpx.Client, copies: list[tuple[str, str]]
+) -> Iterator[list[FileRef]]:
+    error = None
+    accessible = False
+    for mailbox, provider_id in copies:
+        try:
+            refs = mail_files(client, mailbox, provider_id)
+        except (PermissionError, httpx.HTTPError, GraphPagingError, ValueError) as exc:
+            if error is None or isinstance(error, PermissionError):
+                error = exc
+            continue
+        accessible = True
+        yield refs
+    if not accessible:
+        raise error or PermissionError(0)
+
+
+def _prune_file_links(conn: Any, origin: str, message_ref: str) -> None:
+    from brain.intake.retract import retract_or_delete_source_data
+
+    links = conn.execute(
+        "UPDATE cmap.source_parent_link l SET retracted_at = now() "
+        "WHERE l.origin = %s AND l.workspace_id = %s AND l.parent_type = 'message' "
+        "AND l.parent_id = %s AND l.retracted_at IS NULL AND NOT EXISTS ("
+        "SELECT 1 FROM cmap.message_file f WHERE f.origin = l.origin "
+        "AND f.message_ref = l.parent_id AND f.surface = l.surface "
+        "AND f.source_id = l.source_id AND f.status = 'ready') RETURNING l.source_id::text",
+        (origin, WORKSPACE, message_ref),
+    ).fetchall()
+    if links:
+        orphaned = conn.execute(
+            "SELECT id::text FROM cmap.source s WHERE s.id = ANY(%s::uuid[]) AND NOT EXISTS ("
+            "SELECT 1 FROM cmap.source_parent_link l WHERE l.source_id = s.id AND l.retracted_at IS NULL)",
+            ([sid for (sid,) in links],),
+        ).fetchall()
+        retract_or_delete_source_data(conn, [sid for (sid,) in orphaned])
 
 
 def capture_message(conn: Any, client: httpx.Client, row: tuple) -> dict[str, int]:
     """Capture every file on one message. The caller commits."""
-    item_id, origin, message_ref, thread_key, raw = row
+    from brain.intake.retract import lock_intake_source_changes
+
+    item_id = row[0]
     counts = {"ready": 0, "gap": 0, "retry": 0}
+    lock_intake_source_changes(conn)
+    current = conn.execute(
+        "SELECT origin, external_id, thread_key, raw FROM cmap.intake_item "
+        "WHERE id = %s::uuid AND retracted_at IS NULL AND files_scanned_at IS NULL "
+        "AND drop_reason IS DISTINCT FROM 'secret' AND NOT restricted_review FOR UPDATE",
+        (item_id,),
+    ).fetchone()
+    if current is None:
+        return counts
+    origin, message_ref, thread_key, raw = current
     whole = FileRef("*", "message", "")
+    alternates = iter(())
+    cached_alternates: list[list[FileRef]] = []
+    listed = False
     try:
         if origin == "email":
-            copy = _mail_copy(conn, item_id)
-            if copy is None:
-                refs = []
-            else:
-                refs = mail_files(client, copy[0], copy[1])
+            alternates = _mail_file_lists(client, _mail_copies(conn, item_id))
+            refs = next(alternates)
+            while not refs:
+                later = next(alternates, None)
+                if later is None:
+                    break
+                refs = later
         else:
             refs = teams_files(raw or {})
+        listed = True
     except PermissionError:
         _record(
             conn, origin, message_ref, thread_key, whole, status="gap", gap=GAP_DENIED
         )
         refs, counts["gap"] = [], 1
-    except (httpx.HTTPError, ValueError):
+    except (GraphPagingError, httpx.HTTPError, ValueError):
         if (
             _record(
                 conn,
@@ -721,16 +833,42 @@ def capture_message(conn: Any, client: httpx.Client, row: tuple) -> dict[str, in
         ):
             counts["retry"] = 1
             return counts
-        refs = []
+        refs, counts["gap"] = [], 1
+
+    def fetch(ref: FileRef) -> tuple[str, bytes]:
+        try:
+            if ref.gap == GAP_DENIED:
+                raise PermissionError(0)
+            return fetch_bytes(client, ref)
+        except PermissionError as denied:
+            if origin != "email":
+                raise
+            key = (ref.name, ref.surface)
+            unique_name = sum((original.name, original.surface) == key for original in refs) == 1
+            for alternatives in chain(cached_alternates[:], alternates):
+                if alternatives not in cached_alternates:
+                    cached_alternates.append(alternatives)
+                matches = [alt for alt in alternatives if (alt.name, alt.surface) == key]
+                match = next((alt for alt in matches if alt.file_ref == ref.file_ref), None)
+                if match is None and unique_name and len(matches) == 1:
+                    match = matches[0]
+                if match is None or match.gap:
+                    continue
+                try:
+                    return fetch_bytes(client, match)
+                except PermissionError:
+                    continue
+            raise denied
+
     for ref in refs:
-        if ref.gap:
+        if ref.gap and ref.gap != GAP_DENIED:
             _record(
                 conn, origin, message_ref, thread_key, ref, status="gap", gap=ref.gap
             )
             counts["gap"] += 1
             continue
         try:
-            name, data = fetch_bytes(client, ref)
+            name, data = fetch(ref)
         except PermissionError:
             _record(
                 conn, origin, message_ref, thread_key, ref, status="gap", gap=GAP_DENIED
@@ -768,16 +906,27 @@ def capture_message(conn: Any, client: httpx.Client, row: tuple) -> dict[str, in
             continue
         out = store_file(conn, origin, message_ref, thread_key, ref, name, data)
         counts["ready" if out["status"] != "gap" else "gap"] += 1
+    removed = 0
+    if listed and not counts["retry"]:
+        removed = conn.execute(
+            "UPDATE cmap.message_file SET status = 'withdrawn', updated_at = now() "
+            "WHERE origin = %s AND message_ref = %s AND status <> 'withdrawn' "
+            "AND NOT (file_ref = ANY(%s))",
+            (origin, message_ref, [ref.file_ref for ref in refs]),
+        ).rowcount
+    _prune_file_links(conn, origin, message_ref)
+    if listed:
+        _refresh_revisions(conn, origin, thread_key)
     if not counts["retry"]:
         conn.execute(
             "UPDATE cmap.intake_item SET files_scanned_at = now() WHERE id = %s::uuid",
             (item_id,),
         )
-    if counts["ready"] or counts["gap"]:
+    if counts["ready"] or counts["gap"] or removed:
         from brain.intake.reopen import reopen_on_change  # noqa: PLC0415
 
         with conn.cursor() as cur:
-            reopen_on_change(cur, origin, thread_key)
+            reopen_on_change(cur, origin, thread_key, recovered_body=True)
     return counts
 
 
@@ -809,8 +958,6 @@ def mark_mail_with_files(
 
     Pages ids only; the sweep then captures them. The caller commits.
     """
-    from brain.graph_ms import graph_pages  # noqa: PLC0415
-
     url = (
         f"{GRAPH}/users/{quote(mailbox)}/messages?$select=id"
         f"&$filter=hasAttachments eq true and receivedDateTime ge {since}&$top=500"

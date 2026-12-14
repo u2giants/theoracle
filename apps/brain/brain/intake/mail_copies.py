@@ -186,6 +186,27 @@ def record_occurrence(
     )
     if prior is not None and not prior[0] and set(prior[1]) - set(allowed_employee_ids):
         _invalidate_item_sources(conn, item_id)
+    if not conflict and isinstance(raw, dict) and raw.get("lastModifiedDateTime"):
+        conn.execute(
+            "UPDATE cmap.intake_item SET files_scanned_at = NULL, raw = raw || %s::jsonb "
+            "WHERE id = %s AND raw->>'id' = %s AND retracted_at IS NULL "
+            "AND drop_reason IS DISTINCT FROM 'secret' AND NOT restricted_review "
+            "AND COALESCE(raw->>'lastModifiedDateTime', '') < %s",
+            (
+                Json({
+                    "lastModifiedDateTime": raw["lastModifiedDateTime"],
+                    "hasAttachments": bool(raw.get("hasAttachments")),
+                }),
+                item_id, provider_id, raw["lastModifiedDateTime"],
+            ),
+        )
+    if not conflict and (prior is None or prior[0]):
+        conn.execute(
+            "UPDATE cmap.intake_item i SET files_scanned_at = NULL WHERE i.id = %s "
+            "AND EXISTS (SELECT 1 FROM cmap.message_file f WHERE f.origin = 'email' "
+            "AND f.message_ref = i.external_id AND f.gap_reason = 'access_denied' AND f.status = 'gap')",
+            (item_id,),
+        )
     restored = None
     if (
         withdrawal in {"last_copy", "permission_loss"}
@@ -193,7 +214,7 @@ def record_occurrence(
         and freshness(conn, tenant_id, mailbox)["state"] != "denied"
     ):
         restored = conn.execute(
-            "UPDATE cmap.intake_item SET suppress_recollect = false, retracted_at = NULL, "
+            "UPDATE cmap.intake_item SET suppress_recollect = false, retracted_at = NULL, files_scanned_at = NULL, "
             "withdrawal_evidence = jsonb_build_object('restored_retractions', "
             "COALESCE(withdrawal_evidence->'restored_retractions', '[]'::jsonb) "
             "|| jsonb_build_array(retracted_at)), "

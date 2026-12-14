@@ -114,10 +114,14 @@ def file_note(files: dict[str, Any] | None) -> str | None:
     """B3: say which files the message carried, so a gap is never silent."""
     if not files:
         return None
-    read, gaps = int(files.get("read") or 0), [g for g in files.get("gaps") or [] if g]
-    if not read and not gaps:
+    read = int(files.get("read") or 0)
+    pending = int(files.get("pending") or 0)
+    gaps = [g for g in files.get("gaps") or [] if g]
+    if not read and not gaps and not pending:
         return None
     parts = [f"{read} attached file(s) read separately"] if read else []
+    if pending:
+        parts.append(f"{pending} attached file(s) awaiting processing")
     if gaps:
         parts.append("some attached files could not be read (" + ", ".join(sorted(gaps)) + ")")
     return "[" + "; ".join(parts) + "]"
@@ -321,9 +325,15 @@ def _items(conn: Any, origin: str, key: str) -> list[dict[str, Any]]:
     rows = conn.execute(
         "SELECT author_ref, sent_at, body_text, raw, drop_reason, collected_at, "
         # B3: files on the message: how many are readable, which could not be.
-        "(SELECT jsonb_build_object('read', count(*) FILTER (WHERE f.status = 'ready'), "
-        "'gaps', COALESCE(jsonb_agg(DISTINCT f.gap_reason) FILTER (WHERE f.status = 'gap'), "
-        "'[]'::jsonb)) FROM cmap.message_file f WHERE f.origin = intake_item.origin "
+        "(SELECT jsonb_build_object('read', count(*) FILTER (WHERE f.status = 'ready' AND s.read_state = 'read'), "
+        "'pending', count(*) FILTER (WHERE f.status = 'ready' "
+        "AND s.read_state IN ('queued', 'reading', 'extracting')), "
+        "'gaps', COALESCE(jsonb_agg(DISTINCT CASE WHEN f.status = 'gap' THEN f.gap_reason "
+        "WHEN s.id IS NULL THEN 'unavailable' ELSE 'unreadable' END) "
+        "FILTER (WHERE f.status = 'gap' OR s.id IS NULL OR s.read_state IN ('failed', 'skipped')), "
+        "'[]'::jsonb)) FROM cmap.message_file f "
+        "LEFT JOIN cmap.source s ON s.id = f.source_id AND s.retracted_at IS NULL "
+        "AND s.visibility_scope <> 'quarantined' WHERE f.origin = intake_item.origin "
         "AND f.message_ref = intake_item.external_id AND f.status <> 'withdrawn') "
         "FROM cmap.intake_item WHERE origin = %s AND thread_key = %s "
         "AND (drop_reason IS NULL OR drop_reason = 'secret') "
@@ -614,6 +624,33 @@ def run(
                 counts["estimated_usd"] += cost
             conn.commit()
             counts[outcome] = counts.get(outcome, 0) + 1
+        if not counts.get("stopped_at_cap"):
+            lock_intake_source_changes(conn)
+            files = conn.execute(
+                "SELECT s.id::text, max((l.locator->>'passages')::int) FROM cmap.source s "
+                "JOIN cmap.source_parent_link l ON l.source_id = s.id AND l.retracted_at IS NULL "
+                "JOIN cmap.intake_item i ON i.origin = l.origin AND i.external_id = l.parent_id "
+                "WHERE s.origin IN ('email', 'teams_chat') AND s.provider_item_type = 'attachment' "
+                "AND s.read_state = 'queued' AND s.retracted_at IS NULL "
+                "AND s.visibility_scope <> 'quarantined' AND l.parent_type = 'message' "
+                "AND l.locator ? 'passages' AND i.retracted_at IS NULL "
+                "AND (%s::text IS NULL OR i.origin = %s) "
+                "AND (%s::text IS NULL OR starts_with(i.thread_key, %s)) "
+                "AND (%s::timestamptz IS NULL OR i.sent_at >= %s) "
+                "AND NOT EXISTS (SELECT 1 FROM cmap.job j WHERE j.kind = 'read_source' "
+                "AND j.payload->>'source_id' = s.id::text AND j.state IN ('queued', 'running')) "
+                "GROUP BY s.id ORDER BY min(i.sent_at), s.id LIMIT %s",
+                (origin, origin, thread_prefix, thread_prefix, since, since, limit),
+            ).fetchall()
+            for sid, passages in files:
+                cost = passages * estimated_usd_per_thread_passage(settings, None)
+                if counts["estimated_usd"] + cost > cap:
+                    counts["stopped_at_cap"] = True
+                    continue
+                insert_job(conn, "read_source", {"source_id": sid})
+                counts["estimated_usd"] += cost
+                counts["files_queued"] = counts.get("files_queued", 0) + 1
+            conn.commit()
     counts["estimated_usd"] = round(counts["estimated_usd"], 4)
     return counts
 

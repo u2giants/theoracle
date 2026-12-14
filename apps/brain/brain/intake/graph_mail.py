@@ -45,7 +45,7 @@ ORIGIN = "email"
 SELECT = (
     "id,internetMessageId,conversationId,subject,from,sender,toRecipients,"
     "ccRecipients,receivedDateTime,sentDateTime,isDraft,parentFolderId,"
-    "internetMessageHeaders,uniqueBody,body,hasAttachments"
+    "internetMessageHeaders,uniqueBody,body,hasAttachments,lastModifiedDateTime"
 )
 TEXT_BODY = {"Prefer": 'outlook.body-content-type="text", IdType="ImmutableId"'}
 _EXCLUDED_FOLDERS = ("junkemail", "deleteditems")
@@ -382,6 +382,8 @@ ON CONFLICT (origin, external_id) DO UPDATE SET
   author_ref = EXCLUDED.author_ref,
   sent_at = EXCLUDED.sent_at,
   body_text = EXCLUDED.body_text,
+  files_scanned_at = CASE WHEN cmap.intake_item.raw IS DISTINCT FROM EXCLUDED.raw
+    THEN NULL ELSE cmap.intake_item.files_scanned_at END,
   raw = EXCLUDED.raw,
   content_hash = EXCLUDED.content_hash,
   drop_reason = COALESCE(EXCLUDED.drop_reason, cmap.intake_item.drop_reason),

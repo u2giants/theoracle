@@ -312,6 +312,7 @@ def resolve_source_date(
     uploaded_at: datetime | None,
     settings: Settings,
     usage: dict[str, int] | None = None,
+    allow_model: bool = True,
 ) -> tuple[date, str]:
     """Return ``(effective_date, date_origin)`` by first-hit precedence."""
     if stored_origin in (ORIGIN_ADMIN, ORIGIN_MESSAGE) and stored_date is not None:
@@ -331,7 +332,7 @@ def resolve_source_date(
     pages = _page_texts(chunks or [])
     if stored_origin == ORIGIN_DOCUMENT and stored_date is not None:
         return stored_date, ORIGIN_DOCUMENT
-    if routed_kind != KIND_TRANSCRIPT:
+    if allow_model and routed_kind != KIND_TRANSCRIPT:
         try:
             printed = document_text_date(pages[0], pages[1], settings, usage=usage)
         except DateError as exc:
@@ -381,6 +382,7 @@ def resolve_and_store(
     data: bytes | None,
     settings: Settings,
     usage: dict[str, int] | None = None,
+    allow_model: bool = True,
 ) -> tuple[date, str]:
     """Resolve one source row and write the winner; return it.
 
@@ -411,6 +413,7 @@ def resolve_and_store(
         uploaded_at=created_at,
         settings=settings,
         usage=usage,
+        allow_model=allow_model,
     )
     set_source_date(conn, source_id, effective, origin)
     return effective, origin
