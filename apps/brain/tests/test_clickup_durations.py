@@ -144,6 +144,13 @@ def test_duration_pairs_keep_the_open_filter_separate_from_visibility(duration_s
     all_findings, _ = clickup_duration_items(QUESTION.replace("open licensing", "licensing"))
 
     assert "2 of 3 had a usable submission-to-approval interval" in open_findings[0]
+    assert "1 of 3 had no usable interval" in open_findings[0]
+    p90_finding = next(
+        finding
+        for finding in open_findings
+        if finding.startswith("VERIFIED CALCULATION") and "90th percentile" in finding
+    )
+    assert "had no usable interval" not in p90_finding
     assert "Median observed elapsed time: 6.0 hours" in open_findings[0]
     assert "3 of 4 had a usable submission-to-approval interval" in all_findings[0]
     assert "Median observed elapsed time: 8.0 hours" in all_findings[0]
@@ -159,8 +166,7 @@ def test_duration_uses_submission_outside_event_cutoff(db, monkeypatch):
 
     assert "2 of 2 had a usable submission-to-approval interval" in findings[0]
     assert "Median observed elapsed time: 15.5 hours" in findings[0]
-    # C1: the delay report also carries a verified 90th percentile and missingness.
-    assert any("90th percentile 27.1 hours across 2 licensing tasks" in f for f in findings)
+    assert any("90th percentile 27.1 hours across 2 open licensing tasks" in f for f in findings)
     assert any("0 of 2 had no usable interval" in f for f in findings)
 
 

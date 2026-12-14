@@ -179,6 +179,7 @@ def clickup_duration_items(
         "have an incomplete or unverified oldest boundary.",
     ]
     timings = f"ClickUp timing: {measured:,} of {total:,} had a usable submission-to-approval interval."
+    timings += f" {total - measured:,} of {total:,} had no usable interval."
     if measured:
         timings += f" {statistic_label} observed elapsed time: {elapsed:,.1f} hours."
         marker = register(calculation)
@@ -214,8 +215,8 @@ def clickup_duration_items(
         )
         lines.append(
             f"VERIFIED CALCULATION {p90_marker}: 90th percentile {p90.result:,.1f} hours "
-            f"across {measured:,} {population}; {total - measured:,} of {total:,} "
-            "had no usable interval (missing). Cite as "
+            f"across {measured:,} {population} with a usable submission-to-approval interval. "
+            "Cite as "
             f"\"... {p90.result:,.1f} hours ... {measured:,} {population} ... {p90_marker}\".",
         )
     return lines, [{"text": text, "source_ids": sources} for text in findings] + [
