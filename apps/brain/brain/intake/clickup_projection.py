@@ -614,73 +614,82 @@ _CATALOG_KEYS = (
 
 
 def _load_catalog(
-    conn: Any, token: str | None, *, create_people: bool = False
+    pool: Any, token: str | None, *, create_people: bool = False
 ) -> Catalog:
     catalog = Catalog()
     observed_stages: dict[tuple[str, str], set[str]] = defaultdict(set)
     source_accounts: dict[str, list[dict]] = defaultdict(list)
     expected_workspaces: set[str] = set()
-    # Only the keys the catalog reads leave the database: whole task headers
-    # (descriptions, custom fields) are ~100 MB and made the reload time out.
-    for (raw,) in conn.execute(
-        f"SELECT {_CATALOG_KEYS.format(col='raw')} FROM cmap.intake_item "
-        "WHERE origin = 'clickup' "
-        "AND external_id = 'task:' || thread_key || ':header' "
-        "AND retracted_at IS NULL UNION ALL "
-        f"SELECT {_CATALOG_KEYS.format(col='context')} "
-        "FROM cmap.clickup_process_capture "
-        "WHERE context IS NOT NULL AND NOT suppressed"
-    ):
-        raw = raw or {}
-        list_info = raw.get("list") or {}
-        list_id, name = _ref(list_info.get("id")), _ref(list_info.get("name"))
-        team = _ref(raw.get("team_id")) or ""
-        if team:
-            expected_workspaces.add(team)
-            # These are provider account records. They establish aliases and email
-            # provenance only; each event must still supply its own actor reference.
-            source_accounts[team].extend(_header_accounts(raw))
-        if not list_id:
-            continue
-        if name:
-            catalog.names[(team, name.casefold())].add(list_id)
-        catalog.boards[list_id] = {
-            "name": name,
-            "folder_id": _name(raw.get("folder"), "id"),
-            "space_id": _name(raw.get("space"), "id"),
-        }
-        status = raw.get("status") or {}
-        label = _ref(status.get("status"))
-        if label and (stage := STAGES.get(status.get("type"))):
-            observed_stages[(list_id, label.casefold())].add(stage)
+    # Database reads and writes each take their own short checkout: the
+    # ClickUp HTTP calls below must not pin a pooled connection (#768).
+    with pool.connection() as conn:
+        # Reading every task header passes the 2-minute limit while the
+        # database is IO-bound (#768, 2026-12-08).
+        conn.execute("SET LOCAL statement_timeout = '10min'")
+        # Only the keys the catalog reads leave the database: whole task headers
+        # (descriptions, custom fields) are ~100 MB and made the reload time out.
+        for (raw,) in conn.execute(
+            f"SELECT {_CATALOG_KEYS.format(col='raw')} FROM cmap.intake_item "
+            "WHERE origin = 'clickup' "
+            "AND external_id = 'task:' || thread_key || ':header' "
+            "AND retracted_at IS NULL UNION ALL "
+            f"SELECT {_CATALOG_KEYS.format(col='context')} "
+            "FROM cmap.clickup_process_capture "
+            "WHERE context IS NOT NULL AND NOT suppressed"
+        ):
+            raw = raw or {}
+            list_info = raw.get("list") or {}
+            list_id, name = _ref(list_info.get("id")), _ref(list_info.get("name"))
+            team = _ref(raw.get("team_id")) or ""
+            if team:
+                expected_workspaces.add(team)
+                # These are provider account records. They establish aliases and email
+                # provenance only; each event must still supply its own actor reference.
+                source_accounts[team].extend(_header_accounts(raw))
+            if not list_id:
+                continue
+            if name:
+                catalog.names[(team, name.casefold())].add(list_id)
+            catalog.boards[list_id] = {
+                "name": name,
+                "folder_id": _name(raw.get("folder"), "id"),
+                "space_id": _name(raw.get("space"), "id"),
+            }
+            status = raw.get("status") or {}
+            label = _ref(status.get("status"))
+            if label and (stage := STAGES.get(status.get("type"))):
+                observed_stages[(list_id, label.casefold())].add(stage)
 
-    for team, user, assignee, resolver in conn.execute(
-        """
-        SELECT coalesce(h.raw->>'team_id', cap.context->>'team_id'),
-               i.raw->'user', i.raw->'assignee', i.raw->'resolved_by'
-        FROM cmap.intake_item i
-        LEFT JOIN cmap.intake_item h ON h.origin = 'clickup'
-          AND h.external_id = 'task:' || i.thread_key || ':header' AND h.retracted_at IS NULL
-        LEFT JOIN cmap.clickup_process_capture cap ON cap.task_id = i.thread_key AND NOT cap.suppressed
-        WHERE i.origin = 'clickup' AND i.retracted_at IS NULL
-          AND i.external_id <> 'task:' || i.thread_key || ':header'
-          AND (i.raw ? 'user' OR i.raw ? 'assignee' OR i.raw ? 'resolved_by')
-        """
-    ):
-        if team:
-            source_accounts[team].extend(
-                user for user in (user, assignee, resolver) if isinstance(user, dict)
-            )
+        for team, user, assignee, resolver in conn.execute(
+            """
+            SELECT coalesce(h.raw->>'team_id', cap.context->>'team_id'),
+                   i.raw->'user', i.raw->'assignee', i.raw->'resolved_by'
+            FROM cmap.intake_item i
+            LEFT JOIN cmap.intake_item h ON h.origin = 'clickup'
+              AND h.external_id = 'task:' || i.thread_key || ':header' AND h.retracted_at IS NULL
+            LEFT JOIN cmap.clickup_process_capture cap ON cap.task_id = i.thread_key AND NOT cap.suppressed
+            WHERE i.origin = 'clickup' AND i.retracted_at IS NULL
+              AND i.external_id <> 'task:' || i.thread_key || ':header'
+              AND (i.raw ? 'user' OR i.raw ? 'assignee' OR i.raw ? 'resolved_by')
+            """
+        ):
+            if team:
+                source_accounts[team].extend(
+                    user
+                    for user in (user, assignee, resolver)
+                    if isinstance(user, dict)
+                )
 
-    catalog.stages.update(
-        (key, next(iter(stages)))
-        for key, stages in observed_stages.items()
-        if len(stages) == 1
-    )
+        catalog.stages.update(
+            (key, next(iter(stages)))
+            for key, stages in observed_stages.items()
+            if len(stages) == 1
+        )
     if not token:
         if create_people:
             raise ActorRosterUnavailable("ClickUp roster verification is unavailable")
-        _load_identities(conn, [], catalog, source_accounts)
+        with pool.connection() as conn:
+            _load_identities(conn, [], catalog, source_accounts)
         return catalog
     with httpx.Client(headers={"Authorization": token}, timeout=5) as client:
         payload = _clickup_get(client, "/team")
@@ -732,7 +741,10 @@ def _load_catalog(
                             catalog.stages[key] = stage
                         else:
                             catalog.stages.pop(key, None)
-    _load_identities(conn, teams, catalog, source_accounts, create_people=create_people)
+    with pool.connection() as conn:
+        _load_identities(
+            conn, teams, catalog, source_accounts, create_people=create_people
+        )
     return catalog
 
 
@@ -1711,17 +1723,15 @@ def load_catalog(settings: Any, *, create_people: bool = False) -> Catalog:
             or monotonic() - _catalog_cache[0] > CATALOG_TTL_SECONDS
             or _catalog_cache[1] != create_people
         ):
-            with get_pool(settings).connection() as conn:
-                # Reading every task header passes the 2-minute limit while
-                # the database is IO-bound (#768, 2026-12-08).
-                conn.execute("SET LOCAL statement_timeout = '10min'")
-                _catalog_cache = (
-                    monotonic(),
-                    create_people,
-                    _load_catalog(
-                        conn, settings.clickup_api_token, create_people=create_people
-                    ),
-                )
+            _catalog_cache = (
+                monotonic(),
+                create_people,
+                _load_catalog(
+                    get_pool(settings),
+                    settings.clickup_api_token,
+                    create_people=create_people,
+                ),
+            )
         return _catalog_cache[2]
 
 
