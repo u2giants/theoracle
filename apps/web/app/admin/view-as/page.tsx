@@ -1,5 +1,5 @@
 import { asc, isNull, sql } from 'drizzle-orm';
-import { getDirectDb } from '@oracle/db/client';
+import { getPooledDb } from '@oracle/db/client';
 import { employees, employeeIdentities } from '@oracle/db/schema';
 import { Button } from '@/components/ui/button';
 import { requireAdmin } from '@/lib/auth-guard';
@@ -13,8 +13,9 @@ export default async function ViewAsPage({
 }) {
   const me = await requireAdmin();
   const { error } = await searchParams;
-  // Same client and shape as the Employees page: one query.
-  const people = await getDirectDb()
+  // One query on the transaction pooler (same pool as the login lookup);
+  // the session pool is often full with brain jobs.
+  const people = await getPooledDb()
     .select({
       id: employees.id,
       name: employees.name,
