@@ -649,7 +649,7 @@ def _apply_page(
 
 # --- B2: full-body capture and per-change quote cleaning (#768) ---------------
 
-CLEANER_VERSION = "b2-quotes-1"
+CLEANER_VERSION = "b2-quotes-2"
 MAX_BODY_CHARS = 200_000  # bounded capture; larger bodies keep a visible gap
 
 
@@ -711,22 +711,51 @@ def _is_header(line: str) -> bool:
     )
 
 
+# Whole lines that never carry a decision: image tags, bare links, banners,
+# separators and lone contact details. Full-line matches only.
+_NOISE_LINE = re.compile(
+    r"(?:\[(?:cid|image)[^\]]*\]|<?(?:https?|mailto):\S+>?|[\w.+-]+@[\w-]+(?:\.[\w-]+)+"
+    r"|[_=*~|-]{3,}|zjqc\w+|.*\bexternal (?:sender|email)\b.*(?:caution|abuse|suspicious).*"
+    r"|external: report suspicious.*"
+    r"|(?:mobile|office|direct|tel|phone|fax|cell|c|m|o)\s*[:.]\s*\+?[\d ()./-]{7,}"
+    r"|(?:收件人|抄送|主题)\s*[:：].*"
+    r"|\[(?:https?|图像)[^\]]*\]"
+    r"|(?:\*\*\s*)?(?:caution\b.{0,3}(?:this )?e-?mail|external e-?mail\b|this e-?mail (?:originated|was sent) from).*"
+    r"|.*\bsent from an external source\b.*|this message may contain confidential.*)",
+    re.IGNORECASE,
+)
+# Greetings and sign-offs stay beside new text but never make a block new.
+_COURTESY = re.compile(
+    r"(?:(?:hi|hello|hey|dear)\b[^.?!:]{0,40}[,:!]?"
+    r"|(?:(?:best|kind|warm)\s+)?(?:regards|wishes)[,.!]?|(?:best|thanks|thank you|sincerely)[,.!]?)",
+    re.IGNORECASE,
+)
+_ANGLE_LINK = re.compile(r"<(?:https?|mailto):[^<>]*(?:<[^<>]*>)?>")
+_RECIPIENT_HEADER = re.compile(r"^\*?(to|cc|subject|para|asunto)\*?\s*:", re.IGNORECASE)
+# Held lines shorter than this stay beside new text: a repeated "Yes" or
+# "Approved" may answer something different each time.
+_SHORT_LINE = 25
+
+
 def thread_evidence(rows: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any] | None]]:
     """Per message: its evidence text and a derived-span record (or None).
 
-    The shared per-change cleaner for email. Quoted history from the full body
-    is removed only where an accessible identical original exists (every
-    substantive line of the quoted segment is in another kept message of the
-    thread). Otherwise the segment is kept, so a forwarded approval missing
-    from ``uniqueBody`` survives; if the original later disappears, the next
-    render restores it. Spans carry offsets into the full body, its hash, the
-    rule version and the reason. Pure and deterministic: replays match.
+    The shared per-change cleaner for email. From the full body's quoted
+    history only new text is added: a quoted segment is kept when it holds a
+    line that no other kept message, and no earlier added segment, already
+    holds, so a forwarded approval missing from ``uniqueBody`` survives; if the
+    original later disappears, the next render restores it. Image tags, bare
+    links, banners, contact lines, recipient headers and legal disclaimers are
+    left out. Rows are read in order (first occurrence wins). Spans carry
+    offsets into the full body, its hash, the rule version and the reason.
+    Pure and deterministic: replays match.
     """
     holders: dict[str, int] = {}  # normalized line -> kept messages holding it
     for r in rows:
         if r.get("drop_reason") is None:
             for n in {n for n in map(_norm, (r.get("body_text") or "").split("\n")) if n}:
                 holders[n] = holders.get(n, 0) + 1
+    added: set[str] = set()  # lines already added by an earlier quoted segment
     out: list[tuple[str, dict[str, Any] | None]] = []
     for r in rows:
         base = r.get("body_text") or ""
@@ -755,16 +784,10 @@ def thread_evidence(rows: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any
         spans: list[dict[str, Any]] = []
         kept: list[str] = []
         for a, b in _segments(tail):
-            seg = tail[a:b]
-            body_lines = [
-                _norm(ln) for ln in seg.split("\n") if _norm(ln) and not _is_header(ln)
-            ]
-            # Accessible only when another kept message holds every line.
-            accessible = all(holders.get(n, 0) - (n in own) > 0 for n in body_lines)
-            reason = "accessible_original" if accessible else "no_accessible_original"
+            text, reason = _new_text(tail[a:b], holders, own, added)
             spans.append({"start": start + a, "end": start + b, "reason": reason})
-            if not accessible:
-                kept.append(seg.strip())
+            if text:
+                kept.append(text)
         text = base
         if kept:
             text = "\n\n".join([base, *kept]).strip() if base else "\n\n".join(kept)
@@ -777,6 +800,41 @@ def thread_evidence(rows: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any
             record["gap"] = raw["capture_gap"]
         out.append((text, record))
     return out
+
+
+def _new_text(
+    segment: str, holders: dict[str, int], own: set[str], added: set[str]
+) -> tuple[str, str]:
+    """The part of one quoted segment to keep, and why."""
+    keep: list[str] = []
+    new: list[str] = []
+    repeated = False
+    for line in segment.split("\n"):
+        n = _norm(line)
+        if not n:
+            continue
+        shown = _ANGLE_LINK.sub("", line).strip()
+        bare = shown.lstrip("> \t")
+        if (
+            not bare
+            or _NOISE_LINE.fullmatch(bare)
+            or _DISCLAIMER.search(bare)
+            or _RECIPIENT_HEADER.match(bare)
+        ):
+            continue
+        if _is_header(line):
+            keep.append(shown)  # who said it, and when
+            continue
+        held = n in added or n in new or holders.get(n, 0) - (n in own) > 0
+        repeated = repeated or held
+        if not held and not _COURTESY.fullmatch(bare):
+            new.append(n)
+        if not held or len(n) < _SHORT_LINE:
+            keep.append(shown)
+    if not new:
+        return "", "accessible_original" if repeated else "boilerplate"
+    added.update(new)
+    return "\n".join(keep), "no_accessible_original"
 
 
 def load_signatures(path: str | None) -> list[str]:
