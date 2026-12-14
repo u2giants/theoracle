@@ -13,6 +13,7 @@ import functools
 import json
 import logging
 import re
+import time
 from typing import Any
 
 import psycopg
@@ -502,6 +503,30 @@ def _record_version(conn: psycopg.Connection, nodes: int, edges: int) -> int:
     return int(row[0])
 
 
+# The whole-table relation status recompute read ~71M blocks at a 48 s mean
+# on every project run and starved answer queries during the backlog (#768).
+# Supersession decisions still recompute at once (versions.decide_supersession);
+# a projection only refreshes the column at most this often. New relations
+# default to 'current', so the only lag is an older row of a fact staying
+# 'superseded' for up to this long after the same fact appears in a live source.
+STATUS_RECOMPUTE_INTERVAL_SECONDS = 3 * 3600
+_last_status_recompute: float | None = None
+
+
+def _maybe_recompute_relation_status(conn: Any) -> bool:
+    """Run :func:`recompute_relation_status` unless it ran recently here."""
+    global _last_status_recompute
+    now = time.monotonic()
+    if (
+        _last_status_recompute is not None
+        and now - _last_status_recompute < STATUS_RECOMPUTE_INTERVAL_SECONDS
+    ):
+        return False
+    recompute_relation_status(conn)
+    _last_status_recompute = now
+    return True
+
+
 def run_project(settings: Settings | None = None) -> dict[str, int]:
     """Rebuild the ``company`` graph from Postgres; return node/edge counts.
 
@@ -513,7 +538,7 @@ def run_project(settings: Settings | None = None) -> dict[str, int]:
     """
     cfg = settings if settings is not None else get_settings()
     with get_pool().connection() as conn:
-        recompute_relation_status(conn)
+        _maybe_recompute_relation_status(conn)
         corrections = load_corrections(conn)
         apply_renames(conn, corrections)
         apply_entity_edits(conn, corrections)
@@ -556,7 +581,9 @@ def handle_project(job: dict[str, Any]) -> None:
 def _enqueue_communities(payload: dict[str, Any] | None = None) -> None:
     """Queue one ``communities`` job (step 8) unless one is waiting."""
     with get_pool().connection() as conn:
-        conn.execute("SELECT pg_advisory_xact_lock(hashtext('cmap.enqueue_communities'))")
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('cmap.enqueue_communities'))"
+        )
         conn.execute(
             "INSERT INTO cmap.job (kind, payload) SELECT 'communities', %s::jsonb "
             "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'communities' "

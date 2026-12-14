@@ -107,8 +107,10 @@ def _brain_env() -> None:
 def _clean_cmap() -> None:
     """Empty the intake tables so every test starts from zero sources."""
     from brain.answer.answer import flush_traces
+    from brain.graph import project as graph_project
 
     flush_traces()
+    graph_project._last_status_recompute = None
     get_settings.cache_clear()
     settings = get_settings()
     with psycopg.connect(settings.database_url, connect_timeout=5) as conn:
