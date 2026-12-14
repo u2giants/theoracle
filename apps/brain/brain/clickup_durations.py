@@ -43,11 +43,23 @@ def _duration_rows(open_only: bool) -> list[tuple[Any, ...]]:
     # Recovery rows describe an earlier incomplete capture, so use the current receipt.
     # Compute the windowed duration pairs once before joining the cohort back.
     # Inlining that CTE can run the pairing plan once for every cohort row.
+    # Limit each activity in index order before taking the newest events overall.
     sql = f"""
         WITH recent_events AS MATERIALIZED (
             SELECT source_id, occurred_at
-            FROM cmap.process_event
-            WHERE retracted_at IS NULL AND origin = 'clickup' AND activity IN (%s, %s)
+            FROM (
+                (SELECT source_id, occurred_at, id
+                 FROM cmap.process_event
+                 WHERE retracted_at IS NULL AND origin = 'clickup' AND activity = %s
+                 ORDER BY occurred_at DESC, id DESC
+                 LIMIT %s)
+                UNION ALL
+                (SELECT source_id, occurred_at, id
+                 FROM cmap.process_event
+                 WHERE retracted_at IS NULL AND origin = 'clickup' AND activity = %s
+                 ORDER BY occurred_at DESC, id DESC
+                 LIMIT %s)
+            ) activity_events
             ORDER BY occurred_at DESC, id DESC
             LIMIT %s
         ), recent_tasks AS MATERIALIZED (
@@ -117,7 +129,9 @@ def _duration_rows(open_only: bool) -> list[tuple[Any, ...]]:
     """
     params = [
         _SUBMITTED,
+        _EVENT_LIMIT,
         _APPROVED,
+        _EVENT_LIMIT,
         _EVENT_LIMIT,
         _TASK_LIMIT,
         open_only,
