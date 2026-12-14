@@ -146,7 +146,7 @@ SIMILARITY_FLOOR = 0.25
 # runs the top function's scope plus the company report in ONE prompt.
 ROUTE_MIN_WEIGHT = 0.5
 # Bound on the nearest-entity query; on timeout the answer degrades.
-NEAREST_ENTITY_TIMEOUT_MS = 20000
+NEAREST_ENTITY_TIMEOUT_MS = 12000
 # Per-query bound on the graph store (ms); on failure the answer degrades.
 GRAPH_QUERY_TIMEOUT_MS = 15000
 _LENS: ContextVar[str | None] = ContextVar("answer_lens", default=None)
@@ -1430,6 +1430,8 @@ def _apply_fact_corrections(
 OPTIONAL_ARMS_BUDGET_S = 60.0
 # Hard cap per arm; an arm past it is abandoned, not waited for.
 ARM_TIMEOUT_S = 20.0
+# Hard cap on the whole entity-selection stage, connection wait included.
+ENTITY_STAGE_TIMEOUT_S = 30.0
 _ARM_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="answer-arm")
 
 
@@ -3015,9 +3017,24 @@ def _local_answer(
         )
     strategies: list[str] = []
     with _timed("entities"):
-        entities = _select_entities(
-            question, vector, include_history, universe_ids, strategies
+        # #768: the whole stage, pool wait included, has a hard cap.
+        entity_strategies: list[str] = []
+        entity_future = _ARM_POOL.submit(
+            contextvars.copy_context().run,
+            lambda: _select_entities(
+                question, vector, include_history, universe_ids, entity_strategies
+            ),
         )
+        try:
+            entities = entity_future.result(timeout=ENTITY_STAGE_TIMEOUT_S)
+            strategies.extend(entity_strategies)
+        except FuturesTimeout:
+            logger.warning(
+                "answer stage entities timed out after %.0fs; answering without them",
+                ENTITY_STAGE_TIMEOUT_S,
+            )
+            strategies.append("skipped_entities_timeout")
+            entities = []
     # #768: arms that need only the question start now and run in parallel
     # with graph, chunks and each other, instead of one after another.
     early = {
