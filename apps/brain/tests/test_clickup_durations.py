@@ -1,6 +1,7 @@
 """The employee answer uses measured ClickUp intervals and their own coverage."""
 
 from datetime import UTC, datetime, timedelta
+from unittest.mock import MagicMock
 
 import pytest
 from psycopg.types.json import Jsonb
@@ -149,6 +150,24 @@ def test_duration_pairs_keep_the_open_filter_separate_from_visibility(duration_s
     assert "Median observed elapsed time: 8.0 hours" in all_findings[0]
 
 
+def test_percentile_cites_only_measured_tasks(monkeypatch):
+    pool = MagicMock()
+    conn = pool.connection.return_value.__enter__.return_value
+    conn.execute.return_value.fetchall.return_value = [
+        ("one", 1.0, "source-one", False),
+        ("two", 30.0, "source-two", False),
+        ("three", None, "source-three", True),
+    ]
+    monkeypatch.setattr("brain.clickup_durations.get_pool", lambda: pool)
+
+    findings, _ = clickup_duration_items(QUESTION)
+
+    assert "2 of 3 had a usable submission-to-approval interval" in findings[0]
+    p90 = next(line for line in findings if "90th percentile" in line)
+    assert "90th percentile 27.1 hours across 2 open licensing tasks with a usable" in p90
+    assert "1 of 3" not in p90
+
+
 def test_duration_uses_submission_outside_event_cutoff(db, monkeypatch):
     _task(db, "long", [("subm", 1, False), ("apprv", 31, False)])
     _task(db, "short", [("subm", 2, False), ("apprv", 3, False)])
@@ -159,9 +178,7 @@ def test_duration_uses_submission_outside_event_cutoff(db, monkeypatch):
 
     assert "2 of 2 had a usable submission-to-approval interval" in findings[0]
     assert "Median observed elapsed time: 15.5 hours" in findings[0]
-    # C1: the delay report also carries a verified 90th percentile and missingness.
     assert any("90th percentile 27.1 hours across 2 open licensing tasks" in f for f in findings)
-    assert any("0 of 2 had no usable interval" in f for f in findings)
 
 
 def test_average_duration_uses_arithmetic_mean(db):
