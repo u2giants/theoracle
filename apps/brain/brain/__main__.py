@@ -18,6 +18,7 @@ from brain.worker import (
     READER_KINDS,
     RELATIONS_KINDS,
     SCHEDULED_KINDS,
+    WHOLE_MAP_KINDS,
     run_worker,
 )
 
@@ -105,6 +106,16 @@ def main() -> None:
             target=run_worker,
             args=(stop, MAIN_LANE, SCHEDULED_KINDS),
             name="brain-scheduled",
+            daemon=True,
+        )
+    )
+    # One rebuild worker for the whole-map jobs, so the main worker
+    # drains decisions (#768, 2026-12-13).
+    workers.append(
+        threading.Thread(
+            target=run_worker,
+            args=(stop, MAIN_LANE, WHOLE_MAP_KINDS),
+            name="brain-rebuild",
             daemon=True,
         )
     )

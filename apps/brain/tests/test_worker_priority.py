@@ -230,3 +230,10 @@ class ScheduledWorkerTest(unittest.TestCase):
         self.assertNotIn("resolve", worker.SCHEDULED_KINDS)
         self.assertNotIn("decisions", worker.SCHEDULED_KINDS)
         self.assertNotIn("communities", worker.SCHEDULED_KINDS)
+
+
+class RebuildWorkerTest(unittest.TestCase):
+    def test_rebuilds_are_not_decisions(self):
+        """#768: whole-map rebuilds must not starve decisions on one worker."""
+        self.assertIn("function_assign", worker.WHOLE_MAP_KINDS)
+        self.assertNotIn("decisions", worker.WHOLE_MAP_KINDS)
