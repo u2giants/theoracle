@@ -120,18 +120,31 @@ _OPENAI_OPENROUTER_PREFIX = "openai/"
 _ANTHROPIC_PREFIXES = ("anthropic/", "claude-")
 # Routing aliases are internal. Aggregators still need the publisher namespace.
 _ENDPOINT_PREFIXES = (
-    *_OPENAI_PROVIDER_PREFIXES, *_META_PROVIDER_PREFIXES, _ANTHROPIC_DIRECT_PREFIX,
-    "google-direct/", "straitly-direct/", "subq-direct/", "zai-coding/", "openrouter/",
+    *_OPENAI_PROVIDER_PREFIXES,
+    *_META_PROVIDER_PREFIXES,
+    _ANTHROPIC_DIRECT_PREFIX,
+    "google-direct/",
+    "straitly-direct/",
+    "subq-direct/",
+    "zai-coding/",
+    "openrouter/",
 )
 _ROUTE_PREFIXES = (
     *_ENDPOINT_PREFIXES,
     "codex-cli/",
-    "openai/", "anthropic/", "google/", "z-ai/", "subq/", "deepseek/", "qwen/", "meta-llama/",
+    "openai/",
+    "anthropic/",
+    "google/",
+    "z-ai/",
+    "subq/",
+    "deepseek/",
+    "qwen/",
+    "meta-llama/",
 )
 
 
 def _strip_model_prefixes(model: str, prefixes: tuple[str, ...]) -> str:
-    while (prefix := next((p for p in prefixes if model.lower().startswith(p)), None)):
+    while prefix := next((p for p in prefixes if model.lower().startswith(p)), None):
         model = model[len(prefix) :]
     return model
 
@@ -156,6 +169,7 @@ def model_endpoint(model: str | None, settings: Settings) -> str | None:
     if endpoint := _route_value(shared_model_routes(settings), model):
         return endpoint
     return None
+
 
 _PROVIDER_NAMES: dict[str, str] = {
     OPENROUTER_BASE_URL: "openrouter",
@@ -270,7 +284,9 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
     """
     endpoint = model_endpoint(model, settings)
     if endpoint == "google-direct":
-        raise ValueError(f"Unsupported POP Admin endpoint {endpoint!r} for model {model!r}")
+        raise ValueError(
+            f"Unsupported POP Admin endpoint {endpoint!r} for model {model!r}"
+        )
     if endpoint and (target := _endpoint_target(endpoint, settings)):
         return target
     if model and model.startswith(_META_PROVIDER_PREFIXES):
@@ -287,7 +303,9 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
             direct = ANTHROPIC_BASE_URL, anthropic_api_key(settings)
         if direct[1]:
             return direct
-        if not openrouter_api_key(settings) and (straitly := straitly_api_key(settings)):
+        if not openrouter_api_key(settings) and (
+            straitly := straitly_api_key(settings)
+        ):
             return STRAITLY_BASE_URL, straitly
         return OPENROUTER_BASE_URL, openrouter_api_key(settings)
     if model and model.startswith(_ANTHROPIC_DIRECT_PREFIX):
@@ -303,7 +321,9 @@ def resolve_provider(model: str | None, settings: Settings) -> tuple[str, str | 
     return STRAITLY_BASE_URL, straitly_api_key(settings)
 
 
-def _endpoint_target(endpoint: str, settings: Settings) -> tuple[str, str | None] | None:
+def _endpoint_target(
+    endpoint: str, settings: Settings
+) -> tuple[str, str | None] | None:
     """``(base_url, api_key)`` for a POP Admin endpoint name, or None if unsupported."""
     targets: dict[str, tuple[str, str | None]] = {
         "straitly-direct": (STRAITLY_BASE_URL, straitly_api_key(settings)),
@@ -340,11 +360,15 @@ def provider_chain(
 
     if model and _route_value(shared_model_routes(settings), model):
         # POP Admin decides the fallback for a model it routes (popcre/shared-db#7649).
-        fallback = _endpoint_target(_route_value(shared_model_fallbacks(settings), model) or "", settings)
+        fallback = _endpoint_target(
+            _route_value(shared_model_fallbacks(settings), model) or "", settings
+        )
         if fallback and fallback[1] and fallback[0] != first[0]:
             chain.append(fallback)
         return chain
-    if first[0] in (OPENAI_BASE_URL, ANTHROPIC_BASE_URL) and (straitly := straitly_api_key(settings)):
+    if first[0] in (OPENAI_BASE_URL, ANTHROPIC_BASE_URL) and (
+        straitly := straitly_api_key(settings)
+    ):
         # Default until POP Admin routes the model: direct first, Straitly after.
         chain.append((STRAITLY_BASE_URL, straitly))
     if (
@@ -370,12 +394,20 @@ def has_credit_fallback(model: str | None, settings: Settings) -> bool:
 
 def strip_provider_prefix(model: str, base_url: str | None = None) -> str:
     """Translate a configured model name into the selected provider's model ID."""
-    if base_url in (META_BASE_URL, OPENAI_BASE_URL, ANTHROPIC_BASE_URL, GLM_BASE_URL, SUBQ_BASE_URL):
+    if base_url in (
+        META_BASE_URL,
+        OPENAI_BASE_URL,
+        ANTHROPIC_BASE_URL,
+        GLM_BASE_URL,
+        SUBQ_BASE_URL,
+    ):
         model = _strip_model_prefixes(model.strip(), _ROUTE_PREFIXES)
         if base_url == ANTHROPIC_BASE_URL:
             return _CLAUDE_VERSION_DOT.sub("-", model)
     elif base_url == STRAITLY_BASE_URL:
-        model = _strip_model_prefixes(model.strip(), (*_ENDPOINT_PREFIXES, _OPENAI_OPENROUTER_PREFIX))
+        model = _strip_model_prefixes(
+            model.strip(), (*_ENDPOINT_PREFIXES, _OPENAI_OPENROUTER_PREFIX)
+        )
         if model.lower().startswith("anthropic/claude-"):
             model = model[len("anthropic/") :]
         if model.lower().startswith("claude-"):
@@ -383,7 +415,9 @@ def strip_provider_prefix(model: str, base_url: str | None = None) -> str:
     elif base_url == OPENROUTER_BASE_URL:
         model = _strip_model_prefixes(model.strip(), _ENDPOINT_PREFIXES)
     else:
-        model = _strip_model_prefixes(model, (*_META_PROVIDER_PREFIXES, *_OPENAI_PROVIDER_PREFIXES))
+        model = _strip_model_prefixes(
+            model, (*_META_PROVIDER_PREFIXES, *_OPENAI_PROVIDER_PREFIXES)
+        )
     return model
 
 
@@ -412,18 +446,23 @@ def gate_payload_for_provider(payload: dict[str, Any], base_url: str) -> dict[st
         model = strip_provider_prefix(str(payload.get("model") or ""), base_url)
         reasoning = normalized.pop("reasoning", None)
         effort = normalized.pop(
-            "reasoning_effort", reasoning.get("effort") if isinstance(reasoning, dict) else None
+            "reasoning_effort",
+            reasoning.get("effort") if isinstance(reasoning, dict) else None,
         )
         if effort is not None:
             if effort in _GLM_EFFORT_BY_MODEL.get(model.lower(), ()):
                 allowed = allowed | {"reasoning_effort"}
                 normalized["reasoning_effort"] = effort
             else:
-                logger.warning("dropping unsupported reasoning_effort for Z.ai model %s", model)
+                logger.warning(
+                    "dropping unsupported reasoning_effort for Z.ai model %s", model
+                )
     elif base_url == SUBQ_BASE_URL:
         # Savant rejects any temperature but 1 (production 2026-12-08:
         # "'temperature' must be 1"), so sampling parameters are not sent.
-        allowed = (_META_ALLOWED_PARAMS - {"temperature", "top_p"}) | {"reasoning_effort"}
+        allowed = (_META_ALLOWED_PARAMS - {"temperature", "top_p"}) | {
+            "reasoning_effort"
+        }
         normalized = dict(payload)
         reasoning = normalized.pop("reasoning", None)
         if isinstance(reasoning, dict) and isinstance(reasoning.get("effort"), str):
@@ -746,7 +785,9 @@ def log_openrouter_call(
                 pass
         provider_slug = "unknown"
         try:
-            provider_slug = provider_tag_for_name(model, provider_name_seen) or "unknown"
+            provider_slug = (
+                provider_tag_for_name(model, provider_name_seen) or "unknown"
+            )
         except Exception:  # noqa: BLE001 - reporting is best effort
             pass
         report_observation(
@@ -794,7 +835,9 @@ def _route_breaker_key(base_url: str, model: str) -> tuple[str, str]:
     return (base_url, _CLAUDE_VERSION_DOT.sub("-", bare_model_id(model)))
 
 
-def trip_model_route_breaker(base_url: str, model: str, seconds: float | None = None) -> None:
+def trip_model_route_breaker(
+    base_url: str, model: str, seconds: float | None = None
+) -> None:
     """Suspend ``(base_url, model)`` after a 403/404 model disable or repeated 429s."""
     seconds = MODEL_ROUTE_BREAKER_SECONDS if seconds is None else seconds
     key = _route_breaker_key(base_url, model)
@@ -840,7 +883,11 @@ def _post_with_rate_limit_backoff(
             delay = RATE_LIMIT_BASE_DELAY * 2**retry * (0.5 + random.random() / 2)
             logger.warning(
                 "%s: provider %s rate-limited model %s; retry %d in %.1f s",
-                label, provider_name(base_url), model, retry + 1, delay,
+                label,
+                provider_name(base_url),
+                model,
+                retry + 1,
+                delay,
             )
             time.sleep(delay)
     raise AssertionError("unreachable")
@@ -849,7 +896,10 @@ def _post_with_rate_limit_backoff(
 def model_route_breaker_open(base_url: str, model: str) -> bool:
     """True while ``(base_url, model)`` is suspended after model unavailability (403/404)."""
     with _route_lock:
-        return _route_disabled_until.get(_route_breaker_key(base_url, model), 0.0) > time.monotonic()
+        return (
+            _route_disabled_until.get(_route_breaker_key(base_url, model), 0.0)
+            > time.monotonic()
+        )
 
 
 def _is_route_disabled_error(exc: BaseException) -> bool:
@@ -859,7 +909,12 @@ def _is_route_disabled_error(exc: BaseException) -> bool:
     if code in ("model_not_allowed_for_key", "model_not_found"):
         return True
     if status in (403, 404) and any(
-        m in text for m in ("model_not_allowed_for_key", "turned off for this api key", "model_not_found")
+        m in text
+        for m in (
+            "model_not_allowed_for_key",
+            "turned off for this api key",
+            "model_not_found",
+        )
     ):
         return True
     return False
@@ -872,13 +927,23 @@ def is_account_or_route_error(exc: BaseException) -> bool:
     text = str(exc).lower()
     if status in (401, 403, 404):
         return True
-    if code in ("invalid_api_key", "key_revoked", "model_not_allowed_for_key", "model_not_found"):
+    if code in (
+        "invalid_api_key",
+        "key_revoked",
+        "model_not_allowed_for_key",
+        "model_not_found",
+    ):
         return True
     return any(
         m in text
         for m in (
-            "invalid_api_key", "key_revoked", "model_not_allowed_for_key", "model_not_found",
-            "http 401:", "http 403:", "http 404:",
+            "invalid_api_key",
+            "key_revoked",
+            "model_not_allowed_for_key",
+            "model_not_found",
+            "http 401:",
+            "http 403:",
+            "http 404:",
         )
     )
 
@@ -926,7 +991,9 @@ def post_chat_with_rescue(
         fb = fallback_model or stage_fallback_model(
             settings, stage, primary_model=model, task_scopes=task_scopes
         )
-        if not fb or _CLAUDE_VERSION_DOT.sub("-", bare_model_id(fb)) == _CLAUDE_VERSION_DOT.sub("-", bare_model_id(model)):
+        if not fb or _CLAUDE_VERSION_DOT.sub(
+            "-", bare_model_id(fb)
+        ) == _CLAUDE_VERSION_DOT.sub("-", bare_model_id(model)):
             return None
         return fb
 
@@ -955,16 +1022,18 @@ def post_chat_with_rescue(
             attempt_payload["provider"] = provider_opts
         try:
             send = (
-                lambda attempt_payload=attempt_payload, base_url=base_url, api_key=api_key: _post_chat_to(
-                    attempt_payload,
-                    base_url=base_url,
-                    api_key=api_key,
-                    settings=settings,
-                    timeout=timeout,
-                    error_cls=error_cls,
-                    label=label,
-                    task_scopes=task_scopes,
-                    before_send=before_send,
+                lambda attempt_payload=attempt_payload, base_url=base_url, api_key=api_key: (
+                    _post_chat_to(
+                        attempt_payload,
+                        base_url=base_url,
+                        api_key=api_key,
+                        settings=settings,
+                        timeout=timeout,
+                        error_cls=error_cls,
+                        label=label,
+                        task_scopes=task_scopes,
+                        before_send=before_send,
+                    )
                 )
             )
             # #768 C1: back off only on the last provider; earlier 429s keep
@@ -979,10 +1048,16 @@ def post_chat_with_rescue(
             if is_last and base_url != OPENAI_BASE_URL and _is_rate_limited_error(exc):
                 # #768 C1: repeated 429s after backoff suspend the route briefly
                 # and move to the stage's 2nd-best seat (#1687 breaker pattern).
-                trip_model_route_breaker(base_url, model, seconds=RATE_LIMIT_BREAKER_SECONDS)
+                trip_model_route_breaker(
+                    base_url, model, seconds=RATE_LIMIT_BREAKER_SECONDS
+                )
                 fb = _resolve_second_best()
                 if fb is not None:
-                    fallback_target = (fb, "repeated rate limits", provider_name(base_url))
+                    fallback_target = (
+                        fb,
+                        "repeated rate limits",
+                        provider_name(base_url),
+                    )
                     break
                 raise
             if is_non_retryable_exception(exc):
@@ -1000,7 +1075,9 @@ def post_chat_with_rescue(
                 raise
             if is_last:
                 raise
-            if chain[index + 1][0] == STRAITLY_BASE_URL and not _is_credit_exhausted(str(exc)):
+            if chain[index + 1][0] == STRAITLY_BASE_URL and not _is_credit_exhausted(
+                str(exc)
+            ):
                 raise  # Straitly backs up direct accounts only when credit runs out
             if _is_credit_exhausted(str(exc)):
                 trip_credit_breaker(base_url)
@@ -1020,7 +1097,11 @@ def post_chat_with_rescue(
     fb, reason, from_provider = fallback_target
     logger.warning(
         "%s: %s from %s on model %s; falling back to 2nd-best model %s",
-        label, reason, from_provider, model, fb,
+        label,
+        reason,
+        from_provider,
+        model,
+        fb,
     )
     fb_payload = dict(payload, model=fb)
     fb_payload.pop("_anthropic_effort", None)
@@ -1028,9 +1109,15 @@ def post_chat_with_rescue(
         fb_payload.pop("reasoning", None)
         fb_payload.pop("provider", None)
     body = post_chat_with_rescue(
-        fb_payload, settings=settings, timeout=timeout,
-        error_cls=error_cls, label=label, task_scopes=task_scopes,
-        before_send=before_send, stage=stage, fallback_model=None,
+        fb_payload,
+        settings=settings,
+        timeout=timeout,
+        error_cls=error_cls,
+        label=label,
+        task_scopes=task_scopes,
+        before_send=before_send,
+        stage=stage,
+        fallback_model=None,
         _allow_model_fallback=False,
     )
     return dict(body, model=fb)
@@ -1054,8 +1141,15 @@ def _is_credit_exhausted(message: str) -> bool:
 
 
 def _extract_request_id(response: Any, data: Any = None) -> str | None:
-    for name in ("x-request-id", "request-id", "openai-request-id", "x-straitly-request-id"):
-        value = _extract_response_header(response, name) if response is not None else None
+    for name in (
+        "x-request-id",
+        "request-id",
+        "openai-request-id",
+        "x-straitly-request-id",
+    ):
+        value = (
+            _extract_response_header(response, name) if response is not None else None
+        )
         if value and value.strip():
             return value.strip()[:128]
     value = data.get("id") if isinstance(data, dict) else None
@@ -1065,7 +1159,9 @@ def _extract_request_id(response: Any, data: Any = None) -> str | None:
     return value.strip()[:128] if isinstance(value, str) and value.strip() else None
 
 
-def _parse_provider_error(response: Any) -> tuple[int | None, str, str, str, bool | None, str | None]:
+def _parse_provider_error(
+    response: Any,
+) -> tuple[int | None, str, str, str, bool | None, str | None]:
     status = _safe_http_status(response)
     try:
         data = response.json()
@@ -1085,14 +1181,23 @@ def _parse_provider_error(response: Any) -> tuple[int | None, str, str, str, boo
 
 
 _NON_RETRYABLE_CODES = {
-    "content_refused", "content_filter", "content_policy_violation", "policy_violation",
-    "model_not_allowed_for_key", "context_length_exceeded", "invalid_api_key", "key_revoked",
-    "model_not_found", "invalid_attachment",
+    "content_refused",
+    "content_filter",
+    "content_policy_violation",
+    "policy_violation",
+    "model_not_allowed_for_key",
+    "context_length_exceeded",
+    "invalid_api_key",
+    "key_revoked",
+    "model_not_found",
+    "invalid_attachment",
 }
 
 
 def is_non_retryable_http_error(response: Any) -> tuple[bool, str | None]:
-    status, err_type, err_code, err_msg, retryable, _request_id = _parse_provider_error(response)
+    status, err_type, err_code, err_msg, retryable, _request_id = _parse_provider_error(
+        response
+    )
     if status in (402, 429):
         return False, None
     if _is_credit_exhausted(err_msg):
@@ -1103,7 +1208,11 @@ def is_non_retryable_http_error(response: Any) -> tuple[bool, str | None]:
         return False, None
     markers = (err_code, err_type, err_msg)
     matched = next(
-        (code for code in _NON_RETRYABLE_CODES if any(code in marker for marker in markers)),
+        (
+            code
+            for code in _NON_RETRYABLE_CODES
+            if any(code in marker for marker in markers)
+        ),
         None,
     )
     if matched:
@@ -1114,8 +1223,12 @@ def is_non_retryable_http_error(response: Any) -> tuple[bool, str | None]:
 
 
 def mark_non_retryable(
-    exc: BaseException, *, status_code: int | None = None, error_code: str | None = None,
-    provider: str | None = None, request_id: str | None = None,
+    exc: BaseException,
+    *,
+    status_code: int | None = None,
+    error_code: str | None = None,
+    provider: str | None = None,
+    request_id: str | None = None,
 ) -> BaseException:
     exc.non_retryable = True
     if status_code is not None:
@@ -1132,9 +1245,19 @@ def mark_non_retryable(
 def is_non_retryable_exception(exc: BaseException) -> bool:
     seen: set[int] = set()
     pending: list[BaseException] = [exc]
-    markers = (*_NON_RETRYABLE_CODES, '"retryable":false', '"retryable": false',
-               "http 400:", "http 401:", "http 403:", "http 404:", "http 413:", "http 422:",
-               "encrypted pdf", "pdf exceeds page limit")
+    markers = (
+        *_NON_RETRYABLE_CODES,
+        '"retryable":false',
+        '"retryable": false',
+        "http 400:",
+        "http 401:",
+        "http 403:",
+        "http 404:",
+        "http 413:",
+        "http 422:",
+        "encrypted pdf",
+        "pdf exceeds page limit",
+    )
     while pending:
         cur = pending.pop()
         if id(cur) in seen:
@@ -1163,7 +1286,11 @@ def _response_refusal_reason(data: Any) -> str | None:
     if str(choice.get("finish_reason") or "").strip().lower() == "content_filter":
         return "content_filter"
     msg = choice.get("message")
-    if isinstance(msg, dict) and isinstance(msg.get("refusal"), str) and msg["refusal"].strip():
+    if (
+        isinstance(msg, dict)
+        and isinstance(msg.get("refusal"), str)
+        and msg["refusal"].strip()
+    ):
         return "content_refused"
     return None
 
@@ -1211,7 +1338,9 @@ def _is_insufficient_quota(response: Any) -> bool:
 
 def _is_openai_rate_limit(response: Any) -> bool:
     """True when an OpenAI 429 is a transient RPM/TPM limit worth backing off on."""
-    if getattr(response, "status_code", None) != 429 or _is_insufficient_quota(response):
+    if getattr(response, "status_code", None) != 429 or _is_insufficient_quota(
+        response
+    ):
         return False
     err_type, err_code, _ = _openai_error_info(response)
     if err_type == "rate_limit_exceeded" or err_code == "rate_limit_exceeded":
@@ -1224,7 +1353,9 @@ def _is_openai_rate_limit(response: Any) -> bool:
     )
 
 
-def _parse_retry_after(response: Any, cap: float = _OPENAI_RATE_LIMIT_MAX_DELAY) -> float | None:
+def _parse_retry_after(
+    response: Any, cap: float = _OPENAI_RATE_LIMIT_MAX_DELAY
+) -> float | None:
     """Parse ``Retry-After`` or ``x-ratelimit-reset-*`` seconds, capped at ``cap``."""
     raw = _extract_response_header(response, "retry-after")
     if raw is not None:
@@ -1334,7 +1465,9 @@ def _post_chat_to(
         body["reasoning"] = {"effort": native_effort, "exclude": True}
         native_effort = None
     if native_effort and base_url != ANTHROPIC_BASE_URL:
-        raise error_cls(f"{label}: native Anthropic reasoning requires an Anthropic route")
+        raise error_cls(
+            f"{label}: native Anthropic reasoning requires an Anthropic route"
+        )
     if base_url == OPENROUTER_BASE_URL:
         try:
             body = apply_to_payload(body, task_scopes)
@@ -1369,7 +1502,11 @@ def _post_chat_to(
             data = anthropic_batch.run_one(
                 body, api_key=api_key, timeout=max(timeout, 60.0), **batch_options
             )
-        except (httpx.HTTPError, anthropic_batch.AnthropicBatchError, ValueError) as exc:
+        except (
+            httpx.HTTPError,
+            anthropic_batch.AnthropicBatchError,
+            ValueError,
+        ) as exc:
             logger.warning(
                 "%s: Anthropic batch failed; falling back to a normal call: %s",
                 label,
@@ -1391,7 +1528,10 @@ def _post_chat_to(
     headers = {"Authorization": f"Bearer {api_key}"}
     if native_effort:
         request_url = anthropic_batch.MESSAGES_URL
-        headers = {"x-api-key": api_key, "anthropic-version": anthropic_batch.ANTHROPIC_VERSION}
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": anthropic_batch.ANTHROPIC_VERSION,
+        }
     for attempt in range(2):
         started = time.monotonic()
         try:
@@ -1415,7 +1555,9 @@ def _post_chat_to(
                     timeout=timeout,
                 )
             else:
-                response = post(request_url, headers=headers, json=body, timeout=timeout)
+                response = post(
+                    request_url, headers=headers, json=body, timeout=timeout
+                )
         except httpx.HTTPError as exc:
             log_openrouter_call(
                 model=model,
@@ -1433,14 +1575,14 @@ def _post_chat_to(
                 # Billing/credit exhaustion will not clear on retry or tier fallback.
                 pass
             else:
-                if (
-                    body.get("service_tier") == _FLEX_TIER
-                    and not (base_url == OPENAI_BASE_URL and _is_openai_rate_limit(response))
+                if body.get("service_tier") == _FLEX_TIER and not (
+                    base_url == OPENAI_BASE_URL and _is_openai_rate_limit(response)
                 ):
                     # Flex capacity is not guaranteed; finish the call at the standard
                     # tier rather than failing the job.
                     logger.warning(
-                        "%s: flex tier unavailable (429); retrying at standard tier", label
+                        "%s: flex tier unavailable (429); retrying at standard tier",
+                        label,
                     )
                     body = {k: v for k, v in body.items() if k != "service_tier"}
                     response = post(
@@ -1453,21 +1595,22 @@ def _post_chat_to(
                     for retry in range(_OPENAI_RATE_LIMIT_RETRIES):
                         delay = _parse_retry_after(response)
                         if delay is None:
-                            delay = min(_OPENAI_RATE_LIMIT_MAX_DELAY, 1.0 * 2**retry) * (
-                                0.5 + random.random() / 2
-                            )
+                            delay = min(
+                                _OPENAI_RATE_LIMIT_MAX_DELAY, 1.0 * 2**retry
+                            ) * (0.5 + random.random() / 2)
                         time.sleep(delay)
                         response = post(
                             request_url, headers=headers, json=body, timeout=timeout
                         )
-                        if (
-                            response.status_code != 429
-                            or not _is_openai_rate_limit(response)
+                        if response.status_code != 429 or not _is_openai_rate_limit(
+                            response
                         ):
                             break
         if response.status_code != 200:
             non_retryable, reason = is_non_retryable_http_error(response)
-            _status, _err_type, err_code, _err_msg, _retryable, request_id = _parse_provider_error(response)
+            _status, _err_type, err_code, _err_msg, _retryable, request_id = (
+                _parse_provider_error(response)
+            )
             log_openrouter_call(
                 model=model,
                 caller=label,
@@ -1485,8 +1628,13 @@ def _post_chat_to(
                 f"HTTP {response.status_code}: {response.text[:200]}"
             )
             if non_retryable:
-                mark_non_retryable(exc, status_code=response.status_code, error_code=reason,
-                                   provider=provider, request_id=request_id)
+                mark_non_retryable(
+                    exc,
+                    status_code=response.status_code,
+                    error_code=reason,
+                    provider=provider,
+                    request_id=request_id,
+                )
             else:
                 exc.non_retryable = False
             raise exc
@@ -1515,9 +1663,16 @@ def _post_chat_to(
         refusal_reason = _response_refusal_reason(data) if not has_content else None
         if refusal_reason:
             log_openrouter_call(
-                model=model, caller=label, started=started, response=response, data=data,
-                error_class="other", error_code=refusal_reason, base_url=base_url,
-                request_url=request_url, task_scopes=task_scopes,
+                model=model,
+                caller=label,
+                started=started,
+                response=response,
+                data=data,
+                error_class="other",
+                error_code=refusal_reason,
+                base_url=base_url,
+                request_url=request_url,
+                task_scopes=task_scopes,
                 provider_options=body.get("provider"),
             )
             exc = error_cls(
@@ -1525,7 +1680,10 @@ def _post_chat_to(
                 f"(provider {provider}, model {model!r})"
             )
             raise mark_non_retryable(
-                exc, status_code=200, error_code=refusal_reason, provider=provider,
+                exc,
+                status_code=200,
+                error_code=refusal_reason,
+                provider=provider,
                 request_id=_extract_request_id(response, data),
             )
         log_openrouter_call(
@@ -1609,7 +1767,8 @@ def post_chat_json_body(
         label=label,
         task_scopes=task_scopes,
         before_send=before_send,
-        stage=stage, fallback_model=fallback_model,
+        stage=stage,
+        fallback_model=fallback_model,
         _allow_model_fallback=_allow_model_fallback,
     )
     content = message_content(body)
@@ -1643,7 +1802,8 @@ def post_chat_json_body(
         label=label,
         task_scopes=task_scopes,
         before_send=before_send,
-        stage=stage, fallback_model=fallback_model,
+        stage=stage,
+        fallback_model=fallback_model,
         _allow_model_fallback=_allow_model_fallback,
     )
     retry_content = message_content(retry_body)
