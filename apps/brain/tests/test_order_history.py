@@ -256,6 +256,63 @@ def test_sync_configuration(enabled, url, directory):
             connect.assert_not_called()
 
 
+@pytest.mark.parametrize(("selection", "expected"), [
+    ({}, ["01-100", "01-200"]),
+    ({"orders": []}, []),
+    ({"orders": ["01-100"]}, ["01-100"]),
+    ({"orders": ["01-999"]}, []),
+])
+def test_force_sync_scope(selection, expected):
+    cfg = MagicMock(order_history_sync_enabled=True, order_history_database_url="orders")
+    orders = [_order("01-100"), _order("01-200")]
+    with (
+        patch.object(oh, "get_settings", return_value=cfg),
+        patch.object(oh, "get_pool") as pool,
+        patch.object(oh.psycopg, "connect") as connect,
+        patch.object(oh, "fetch_orders", return_value=(orders, PRODUCTION)),
+        patch.object(oh, "_function_id"),
+        patch.object(oh, "ingest_order") as ingest,
+    ):
+        ingest.return_value = {"events": 1, "links": 1, "skipped": 0}
+        oh.handle_order_history_sync({"payload": {"force": True, **selection}})
+        assert [call.args[1].key for call in ingest.call_args_list] == expected
+        assert all(call.kwargs["force"] for call in ingest.call_args_list)
+        if expected:
+            conn = pool.return_value.connection.return_value.__enter__.return_value
+            assert conn.execute.called is (not selection)
+        else:
+            pool.assert_not_called()
+        if selection == {"orders": []}:
+            connect.assert_not_called()
+
+
+@pytest.mark.parametrize("selection", [None, "", "01-100", {}, 0, [1], [" "]])
+def test_force_sync_rejects_malformed_selection(selection):
+    with patch.object(oh, "run_order_history_sync") as sync:
+        with pytest.raises(ValueError, match="orders must be a list"):
+            oh.handle_order_history_sync({"payload": {"force": True, "orders": selection}})
+    sync.assert_not_called()
+
+
+def test_targeted_jobs_do_not_delay_full_sync(db):
+    cfg = MagicMock(order_history_sync_enabled=True, order_history_database_url="orders")
+    pool = MagicMock()
+    pool.connection.return_value.__enter__.return_value = db
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, state, finished_at) VALUES "
+        "('order_history_sync', '{\"orders\":[]}', 'done', now()), "
+        "('order_history_sync', '{\"orders\":[\"01-999\"]}', 'queued', NULL)"
+    )
+    with patch.object(oh, "get_pool", return_value=pool):
+        assert oh.maybe_queue_order_history_sync(cfg)
+        assert not oh.maybe_queue_order_history_sync(cfg)
+        db.execute(
+            "UPDATE cmap.job SET state = 'done', finished_at = now() "
+            "WHERE kind = 'order_history_sync' AND payload = '{}'::jsonb"
+        )
+        assert not oh.maybe_queue_order_history_sync(cfg)
+
+
 def test_unrelated_source_with_same_text_does_not_hide_order(db):
     order = _order("01-100")
     text = oh.order_document(order, PRODUCTION)

@@ -525,22 +525,27 @@ def run_order_history_sync(
         logger.info("order_history_sync skipped: not enabled or no database URL")
         return result
     result["enabled"] = True
+    if only is not None and not only:
+        return result
     with psycopg.connect(url, connect_timeout=10) as src:
         src.read_only = True
         orders, production = fetch_orders(src)
+    if only is not None:
+        orders = [order for order in orders if order.key in only]
+        if not orders:
+            return result
     with get_pool(cfg).connection() as conn:
-        # Also correct older coverage for unchanged and aged-out orders.
-        conn.execute(
-            "UPDATE cmap.process_coverage SET completeness_kind = 'partial_snapshot' "
-            "WHERE origin = %s AND scope_key = %s AND activity_family = %s "
-            "AND completeness_kind = 'full_export'",
-            (ORIGIN, SCOPE, FAMILY),
-        )
-        conn.commit()
+        if only is None:
+            # Full syncs also correct older coverage for unchanged and aged-out orders.
+            conn.execute(
+                "UPDATE cmap.process_coverage SET completeness_kind = 'partial_snapshot' "
+                "WHERE origin = %s AND scope_key = %s AND activity_family = %s "
+                "AND completeness_kind = 'full_export'",
+                (ORIGIN, SCOPE, FAMILY),
+            )
+            conn.commit()
         fn = _function_id(conn)
         for order in orders:
-            if only is not None and order.key not in only:
-                continue
             counts = ingest_order(conn, order, production, fn, force=force)
             result["orders"] += 1
             result["events"] += counts["events"]
@@ -556,7 +561,14 @@ def handle_order_history_sync(job: dict[str, Any]) -> None:
     # payload {"orders": [...]} limits the run to those order keys.
     payload = job.get("payload") or {}
     force = bool(payload.get("force"))
-    only = set(payload["orders"]) if payload.get("orders") else None
+    only = None
+    if "orders" in payload:
+        orders = payload["orders"]
+        if not isinstance(orders, list) or any(
+            not isinstance(key, str) or not key.strip() for key in orders
+        ):
+            raise ValueError("order_history_sync orders must be a list of nonblank strings")
+        only = set(orders)
     logger.info(
         "order_history_sync %s: %s",
         job.get("id"),
@@ -565,7 +577,7 @@ def handle_order_history_sync(job: dict[str, Any]) -> None:
 
 
 def maybe_queue_order_history_sync(settings: Settings | None = None) -> bool:
-    """Queue one sync when the last finished over six hours ago."""
+    """Queue a full sync when none is active or finished in the last six hours."""
     cfg = settings if settings is not None else get_settings()
     if not cfg.order_history_sync_enabled or not (
         cfg.order_history_database_url or cfg.dflow_directory_database_url
@@ -575,6 +587,7 @@ def maybe_queue_order_history_sync(settings: Settings | None = None) -> bool:
         row = conn.execute(
             "INSERT INTO cmap.job (kind, payload) SELECT 'order_history_sync', '{}'::jsonb "
             "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'order_history_sync' "
+            "AND NOT (payload ? 'orders') "
             "AND (state IN ('queued', 'running') "
             "OR finished_at > now() - make_interval(secs => %s))) RETURNING id",
             (SYNC_INTERVAL_SECONDS,),
