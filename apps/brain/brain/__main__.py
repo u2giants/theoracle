@@ -17,6 +17,7 @@ from brain.worker import (
     LINKER_KINDS,
     READER_KINDS,
     RELATIONS_KINDS,
+    SCHEDULED_KINDS,
     run_worker,
 )
 
@@ -94,6 +95,16 @@ def main() -> None:
             target=run_worker,
             args=(stop, MAIN_LANE, LINKER_KINDS),
             name="brain-linker",
+            daemon=True,
+        )
+    )
+    # One scheduled-jobs worker, so syncs and housekeeping never wait behind
+    # the decisions backlog on the main worker (#768, 2026-12-13).
+    workers.append(
+        threading.Thread(
+            target=run_worker,
+            args=(stop, MAIN_LANE, SCHEDULED_KINDS),
+            name="brain-scheduled",
             daemon=True,
         )
     )

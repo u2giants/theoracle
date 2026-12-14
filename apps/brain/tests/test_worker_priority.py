@@ -221,3 +221,11 @@ class BusyMainLaneSchedulingTest(unittest.TestCase):
             worker._run_main_schedules(threading.Event())
 
         self.assertFalse(second_called)
+
+
+class ScheduledWorkerTest(unittest.TestCase):
+    def test_scheduled_kinds_have_their_own_worker(self):
+        """#768: the directory sync waited 90 minutes behind a decisions job."""
+        self.assertIn("directory_sync", worker.SCHEDULED_KINDS)
+        self.assertNotIn("resolve", worker.SCHEDULED_KINDS)
+        self.assertNotIn("decisions", worker.SCHEDULED_KINDS)
