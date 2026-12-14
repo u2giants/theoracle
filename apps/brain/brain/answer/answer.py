@@ -1437,6 +1437,54 @@ ENTITY_STAGE_TIMEOUT_S = 30.0
 _ARM_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="answer-arm")
 
 
+_ROLLUP_QUESTION = re.compile(
+    r"\b(exceptions?|overrides?|where should we (start|focus)|what should we fix first|"
+    r"biggest (problem|bottleneck)s?|prioriti[sz]e)\b",
+    re.I,
+)
+
+
+def _exception_rollup_lines(question: str) -> list[str]:
+    """C1: exception counts by function for this reader, with ranked first actions.
+
+    Only for exception or priority questions. Counts show where exceptions
+    concentrate, never why; the answer must still cite a documented cause.
+    """
+    if not _ROLLUP_QUESTION.search(question):
+        return []
+    from brain.api.decisions import exception_rollup
+
+    with get_pool().connection() as conn, conn.transaction():
+        conn.execute("SET LOCAL statement_timeout = '5s'")
+        rollup = exception_rollup(conn, _EMPLOYEE_ID.get())
+    ranked = calc.rollup_actions(rollup)
+    if not ranked:
+        return []
+    totals: dict[str, list[int]] = {}
+    for cell in rollup["cells"]:
+        pair = totals.setdefault(str(cell["function"]), [0, 0])
+        pair[0] += int(cell["exceptions"])
+        pair[1] += int(cell["population"])
+    lines = [
+        f"Exception roll-up, last {rollup['months']} months, records this reader may see "
+        "(counts show concentration, not cause):"
+    ]
+    lines += [
+        f"- {name}: {exc} exceptions or overrides of {pop} recorded decisions"
+        for name, (exc, pop) in sorted(totals.items(), key=lambda kv: -kv[1][0])
+        if exc
+    ]
+    if rollup["undated_exceptions"]:
+        lines.append(
+            f"- {rollup['undated_exceptions']} exceptions have no date (missing)"
+        )
+    lines.append(
+        "Ranked candidate first actions by evidenced count: "
+        + "; ".join(f"{i}. {a.id}" for i, a in enumerate(ranked, 1))
+    )
+    return lines
+
+
 def _prefetch(fn: Any) -> tuple[Any, float]:
     """Start an independent arm now so it runs alongside the others (#768)."""
     return _ARM_POOL.submit(contextvars.copy_context().run, fn), time.monotonic()
@@ -3192,6 +3240,14 @@ def _local_answer(
         arms_started,
         early["decisions"],
     )
+    rollup_lines = _optional(
+        "exception_rollup",
+        lambda: _exception_rollup_lines(question),
+        [],
+        strategies,
+        arms_started,
+    )
+    decision_lines = rollup_lines + decision_lines
     # Priority (plan C4 step 4): function report → company report (hybrid
     # only) → ordered flow → relations → quotes → passages. Reserve 50% of the
     # context budget for direct quotes and passages when evidence exists.
