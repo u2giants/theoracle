@@ -38,6 +38,7 @@ def test_sources_health_reports_zeroes_when_empty(
     assert body["jobs"] == {"failed": [], "retrying": []}
     assert body["failed_extractions"] == []
     assert body["last_build"] is None
+    assert body["backlog"] == []
     assert body["spend_today"]["tokens"] == 0
     assert body["spend_today"]["calls"] == 0
 
@@ -173,3 +174,23 @@ def test_health_lists_every_connector_with_lag(
             "last_error = NULL, consecutive_failures = 0"
         )
         db.commit()
+
+
+def test_health_reports_backlog_by_stage(
+    client: TestClient,
+    admin_headers: dict[str, str],
+    db: Any,
+) -> None:
+    db.execute(
+        "INSERT INTO cmap.job (kind, state, created_at) VALUES "
+        "('read_source', 'queued', now() - interval '90 minutes'), "
+        "('read_source', 'queued', now()), "
+        "('read_source', 'running', now()), "
+        "('embed', 'done', now())"
+    )
+    db.commit()
+    body = client.get("/sources/health", headers=admin_headers).json()
+    assert len(body["backlog"]) == 1
+    row = body["backlog"][0]
+    assert (row["stage"], row["queued"], row["running"]) == ("read_source", 2, 1)
+    assert 89 <= row["oldest_queued_minutes"] <= 91
