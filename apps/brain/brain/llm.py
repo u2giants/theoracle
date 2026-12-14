@@ -828,6 +828,24 @@ def _is_route_disabled_error(exc: BaseException) -> bool:
     return False
 
 
+def is_account_or_route_error(exc: BaseException) -> bool:
+    """True when a non-retryable error is a key/route failure rather than a prompt/content failure."""
+    status = getattr(exc, "http_status", None)
+    code = str(getattr(exc, "error_code", None) or "").lower()
+    text = str(exc).lower()
+    if status in (401, 403, 404):
+        return True
+    if code in ("invalid_api_key", "key_revoked", "model_not_allowed_for_key", "model_not_found"):
+        return True
+    return any(
+        m in text
+        for m in (
+            "invalid_api_key", "key_revoked", "model_not_allowed_for_key", "model_not_found",
+            "http 401:", "http 403:", "http 404:",
+        )
+    )
+
+
 def _is_payload_too_large_error(exc: BaseException) -> bool:
     status = getattr(exc, "http_status", None)
     code = str(getattr(exc, "error_code", None) or "").lower()
@@ -863,7 +881,7 @@ def post_chat_with_rescue(
     model = str(payload.get("model") or "")
     chain = provider_chain(model, settings)
 
-    def _try_second_best(reason: str, from_provider: str) -> dict[str, Any] | None:
+    def _resolve_second_best() -> str | None:
         if not _allow_model_fallback:
             return None
         from brain.seats import stage_fallback_model  # noqa: PLC0415
@@ -873,19 +891,9 @@ def post_chat_with_rescue(
         )
         if not fb or _CLAUDE_VERSION_DOT.sub("-", bare_model_id(fb)) == _CLAUDE_VERSION_DOT.sub("-", bare_model_id(model)):
             return None
-        logger.warning(
-            "%s: %s from %s on model %s; falling back to 2nd-best model %s",
-            label, reason, from_provider, model, fb,
-        )
-        fb_payload = dict(payload)
-        fb_payload["model"] = fb
-        return post_chat_with_rescue(
-            fb_payload, settings=settings, timeout=timeout,
-            error_cls=error_cls, label=label, task_scopes=task_scopes,
-            before_send=before_send, stage=stage, fallback_model=None,
-            _allow_model_fallback=False,
-        )
+        return fb
 
+    fallback_target: tuple[str, str, str] | None = None
     for index, (base_url, api_key) in enumerate(chain):
         is_last = index == len(chain) - 1
         if (
@@ -897,9 +905,10 @@ def post_chat_with_rescue(
         if model_route_breaker_open(base_url, model):
             if not is_last:
                 continue
-            fallback_result = _try_second_best("route suspended", provider_name(base_url))
-            if fallback_result is not None:
-                return fallback_result
+            fb = _resolve_second_best()
+            if fb is not None:
+                fallback_target = (fb, "route suspended", provider_name(base_url))
+                break
         attempt_payload = payload
         if model.startswith(_GLM_PREFIX) and base_url == OPENROUTER_BASE_URL:
             attempt_payload = dict(payload)
@@ -924,12 +933,14 @@ def post_chat_with_rescue(
                 if _is_route_disabled_error(exc):
                     trip_model_route_breaker(base_url, model)
                 if not _is_payload_too_large_error(exc):
-                    fallback_result = _try_second_best(
-                        f"non-retryable error ({getattr(exc, 'error_code', None) or 'non_retryable'})",
-                        getattr(exc, "provider", None) or provider_name(base_url),
-                    )
-                    if fallback_result is not None:
-                        return fallback_result
+                    fb = _resolve_second_best()
+                    if fb is not None:
+                        fallback_target = (
+                            fb,
+                            f"non-retryable error ({getattr(exc, 'error_code', None) or 'non_retryable'})",
+                            getattr(exc, "provider", None) or provider_name(base_url),
+                        )
+                        break
                 raise
             if is_last:
                 raise
@@ -945,7 +956,28 @@ def post_chat_with_rescue(
                 provider_name(chain[index + 1][0]),
                 str(exc)[:200],
             )
-    raise error_cls(f"{label}: no provider for model {model!r}")
+    else:
+        raise error_cls(f"{label}: no provider for model {model!r}")
+
+    # Dispatch outside the except handler so a transient fallback failure
+    # never inherits the primary non-retryable exception via __context__.
+    fb, reason, from_provider = fallback_target
+    logger.warning(
+        "%s: %s from %s on model %s; falling back to 2nd-best model %s",
+        label, reason, from_provider, model, fb,
+    )
+    fb_payload = dict(payload, model=fb)
+    fb_payload.pop("_anthropic_effort", None)
+    if stage == "workflow_vision":
+        fb_payload.pop("reasoning", None)
+        fb_payload.pop("provider", None)
+    body = post_chat_with_rescue(
+        fb_payload, settings=settings, timeout=timeout,
+        error_cls=error_cls, label=label, task_scopes=task_scopes,
+        before_send=before_send, stage=stage, fallback_model=None,
+        _allow_model_fallback=False,
+    )
+    return dict(body, model=fb)
 
 
 _CREDIT_EXHAUSTED_MARKERS = (
@@ -1011,6 +1043,8 @@ def is_non_retryable_http_error(response: Any) -> tuple[bool, str | None]:
         return False, None
     if retryable is False:
         return True, err_code or f"http_{status}"
+    if retryable is True:
+        return False, None
     markers = (err_code, err_type, err_msg)
     matched = next(
         (code for code in _NON_RETRYABLE_CODES if any(code in marker for marker in markers)),
@@ -1018,7 +1052,7 @@ def is_non_retryable_http_error(response: Any) -> tuple[bool, str | None]:
     )
     if matched:
         return True, err_code or matched
-    if status in {400, 401, 403, 404, 413, 422} and retryable is not True:
+    if status in {400, 401, 403, 404, 413, 422}:
         return True, err_code or f"http_{status}"
     return False, None
 
@@ -1050,8 +1084,9 @@ def is_non_retryable_exception(exc: BaseException) -> bool:
         if id(cur) in seen:
             continue
         seen.add(id(cur))
-        if getattr(cur, "non_retryable", False):
-            return True
+        classification = getattr(cur, "non_retryable", None)
+        if classification is not None:
+            return bool(classification)
         message = str(cur)
         if _is_credit_exhausted(message):
             return False
@@ -1396,6 +1431,8 @@ def _post_chat_to(
             if non_retryable:
                 mark_non_retryable(exc, status_code=response.status_code, error_code=reason,
                                    provider=provider, request_id=request_id)
+            else:
+                exc.non_retryable = False
             raise exc
         try:
             data = response.json()

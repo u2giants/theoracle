@@ -110,14 +110,16 @@ def _post_chat(
     return _send_vision({"model": model, "messages": messages, "temperature": 0}, settings)
 
 
-def _send_vision(payload: dict[str, Any], settings: Settings) -> dict[str, Any]:
+def _send_vision(
+    payload: dict[str, Any], settings: Settings, *, stage: str = "vision"
+) -> dict[str, Any]:
     return post_chat_with_rescue(
         payload,
         settings=settings,
         timeout=120.0,
         error_cls=VisionError,
         label="vision",
-        stage="vision",
+        stage=stage,
         task_scopes=("vision_tagging", "structured_vision_tagging"),
     )
 
@@ -229,7 +231,7 @@ def visual_read(
                 elif base_url == OPENROUTER_BASE_URL:
                     payload["reasoning"] = {"effort": "medium", "exclude": True}
                     payload["provider"] = {"require_parameters": True}
-                workflow = _decode_visual(_send_vision(payload, cfg), usage)
+                workflow = _decode_visual(_send_vision(payload, cfg, stage="workflow_vision"), usage)
             updated = workflow.get("diagram")
             if not isinstance(updated, dict) or updated.get("kind") != "flowchart" or not updated.get("edges"):
                 raise VisionError("workflow reader did not return flowchart arrows")
