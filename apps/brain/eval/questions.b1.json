@@ -400,6 +400,30 @@
       "abstention": true,
       "functions": ["Compliance & Testing"],
       "recommendation": "Approve - abstention question: the correct answer is an admission of ignorance."
+    },
+    {
+      "question": "What is the current annual budget for licensing sheet automation maintenance?",
+      "expected_points": [
+        "The answer states the documents do not give the current budget",
+        "The answer does not guess a budget amount",
+        "The answer names who to ask next"
+      ],
+      "expected_source_titles": ["Licensing_Sheet_Automation_Workflow.pdf"],
+      "abstention": true,
+      "functions": ["IT & Systems", "Finance & Accounting"],
+      "recommendation": "Approve as an abstention question if the budget is absent from the sources."
+    },
+    {
+      "question": "What percentage of first samples did retail buyers reject last quarter?",
+      "expected_points": [
+        "The answer states the documents do not give a rejection rate",
+        "The answer does not guess a percentage",
+        "The answer names who to ask next"
+      ],
+      "expected_source_titles": ["1781478944645-business-process.md"],
+      "abstention": true,
+      "functions": ["Sampling", "Sales & Customer Accounts"],
+      "recommendation": "Approve as an abstention question if the rejection rate is absent from the sources."
     }
   ]
 }

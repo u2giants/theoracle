@@ -176,22 +176,22 @@ def test_admin_approve_edit_retire_actions(
 
 
 def test_b1_drafts_load_as_unapproved_drafts(eval_env: None, db: Any) -> None:
-    """The B1 batch loads 30 drafts: unapproved, 5 abstention, 3-6 points
+    """The B1 batch loads 29 drafts: unapproved, 5 abstention, 3-6 points
     each, recommendations present, and no duplicate of the seed set."""
     del eval_env
-    assert load_seed(B1_SEED_PATH) == 27
+    assert load_seed(B1_SEED_PATH) == 29
     assert load_seed(B1_SEED_PATH) == 0
     rows = db.execute(
         "SELECT question, expected_points, abstention, recommendation, "
         "approved_at, retired_at FROM cmap.eval_question"
     ).fetchall()
-    assert len(rows) == 27
+    assert len(rows) == 29
     for question, points, abstention, recommendation, approved_at, retired_at in rows:
         assert 3 <= len(points) <= 6, question
         assert abstention is False or abstention is True
         assert approved_at is None and retired_at is None
         assert recommendation, question
-    assert sum(1 for row in rows if row[2]) == 3
+    assert sum(1 for row in rows if row[2]) == 5
     seed_questions = {
         item["question"]
         for item in json.loads(SEED_PATH.read_text(encoding="utf-8"))["questions"]
@@ -203,7 +203,7 @@ def test_b1_drafts_load_as_unapproved_drafts(eval_env: None, db: Any) -> None:
 
 def test_b1_drafts_meet_function_coverage(eval_env: None) -> None:
     """Coverage (documented per the plan): at least two questions per
-    business function, five cross-function, five abstention, total 30."""
+    business function, five cross-function, five abstention, at most 30."""
     del eval_env
     items = json.loads(B1_SEED_PATH.read_text(encoding="utf-8"))["questions"]
     assert len(items) <= 30
@@ -223,4 +223,4 @@ def test_b1_drafts_meet_function_coverage(eval_env: None) -> None:
     for name in FUNCTIONS:
         assert covered[name] >= 2, f"{name} covered only {covered[name]} times"
     assert cross >= 5
-    assert abstention == 3
+    assert abstention == 5

@@ -86,6 +86,8 @@ HASHED_PROMPTS = (
 SEED_PATH = Path(__file__).resolve().parents[2] / "eval" / "questions.seed.json"
 B1_SEED_PATH = Path(__file__).resolve().parents[2] / "eval" / "questions.b1.json"
 MULTIHOP_PATH = Path(__file__).resolve().parents[2] / "eval" / "questions.multihop.json"
+# Earlier stock question versions are only used for exact-match retirement.
+SUPERSEDED_SEED_PATH = SEED_PATH.with_name("questions.superseded.json")
 SEED_AUTHOR = "seed"
 CONTRADICTION_PENALTY = 0.2
 POINTS_WEIGHT = 0.6
@@ -1146,7 +1148,9 @@ def main(argv: list[str] | None = None) -> int:
         from brain.eval.process_drafts import refresh
 
         with get_pool().connection() as conn:
-            added, retired = refresh(conn, (SEED_PATH, B1_SEED_PATH, MULTIHOP_PATH))
+            added, retired = refresh(
+                conn, (SEED_PATH, B1_SEED_PATH, MULTIHOP_PATH, SUPERSEDED_SEED_PATH)
+            )
         print(f"Source-backed drafts added: {added}; superseded stock drafts retired: {retired}")
         if args.refresh_drafts:
             return 0

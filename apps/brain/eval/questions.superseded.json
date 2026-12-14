@@ -1,0 +1,329 @@
+{
+  "questions": [
+    {
+      "question": "Walk the path of a licensed product from first concept to the purchase order. Which hand-offs between Sales, Creative, Technical Design, Sourcing and the Licensing Team are documented the same way in the flowchart and in the business-process document - and which are not?",
+      "expected_points": [
+        "Concept work starts from buyer interest in a product",
+        "Creative prepares concept art before technical design work begins",
+        "The Licensing Team handles the licensor submission",
+        "The purchase order is cut only after licensor sign-off"
+      ],
+      "expected_source_titles": [
+        "1781478944645-business-process.md",
+        "1779386018838-Pop_Creations_Flow_12112025__1_.png",
+        "Licensed_Team_Responsibilities_2_-_tagged.txt"
+      ],
+      "functions": [
+        "Sales & Customer Accounts",
+        "Licensing",
+        "Product Design & Development",
+        "Sourcing & Vendor Management"
+      ],
+      "recommendation": "Approve - core cross-function journey question."
+    },
+    {
+      "question": "Where does a concept sit while it waits for licensor approval, and who is allowed to move it forward in the meantime? Compare what the flowchart shows with what the responsibilities document and the business-process document say.",
+      "expected_points": [
+        "Concepts wait for licensor sign-off before release",
+        "No purchase order can be raised while approval is pending",
+        "The Licensing Team records the sign-off",
+        "A licensor rejection sends the package back for rework"
+      ],
+      "expected_source_titles": [
+        "1781478944645-business-process.md",
+        "1779386018838-Pop_Creations_Flow_12112025__1_.png",
+        "Licensed_Team_Responsibilities_2_-_tagged.txt"
+      ],
+      "functions": [
+        "Licensing",
+        "Product Design & Development"
+      ],
+      "recommendation": "Approve - check expected point 3 against the responsibilities document."
+    },
+    {
+      "question": "When the licensor comes back with changes, which roles re-do work and in what order? Follow the rework loop across the flowchart, the business-process document and the Licensing Sheet Automation workflow.",
+      "expected_points": [
+        "A licensor rejection sends the package back through a rework loop",
+        "Creative and technical design re-do their steps after changes",
+        "The corrected package is resubmitted into the same approval queue",
+        "Each rejection adds time to the sign-off date"
+      ],
+      "expected_source_titles": [
+        "1781478944645-business-process.md",
+        "1779386018838-Pop_Creations_Flow_12112025__1_.png",
+        "Licensing_Sheet_Automation_Workflow.pdf"
+      ],
+      "functions": [
+        "Licensing",
+        "Product Design & Development"
+      ],
+      "recommendation": "Approve as written."
+    },
+    {
+      "question": "Between the buyer's interest and the first sample, who touches the product and in which system or file does each person record their step? Cite the SOPs where they describe it and the transcript where practice is discussed.",
+      "expected_points": [
+        "Sales raises the sampling request from buyer interest",
+        "Technical design develops the product into a sample",
+        "Sample feedback is recorded before the sample room review",
+        "The sample room walkthrough is a joint confirmation step"
+      ],
+      "expected_source_titles": [
+        "1781478944645-business-process.md",
+        "SOP_Mockup_Creation.pdf",
+        "transcript-Book_report_overview.txt"
+      ],
+      "functions": [
+        "Sales & Customer Accounts",
+        "Product Design & Development",
+        "Sampling"
+      ],
+      "recommendation": "Approve as written."
+    },
+    {
+      "question": "What does 'approved' mean at each of the three approval points (buyer, licensor, internal art/tech approval)? Where do the documents disagree about what approval includes?",
+      "expected_points": [
+        "Buyer approval covers the concept or sample the buyer reviews",
+        "Licensor approval is recorded before the purchase order is created",
+        "Internal art and technical approvals follow the artwork standards",
+        "The documents describe the approval points differently"
+      ],
+      "expected_source_titles": [
+        "1781478944645-business-process.md",
+        "1779386018838-Pop_Creations_Flow_12112025__1_.png",
+        "SOP_Artwork_standards_creation_and_saving.pdf"
+      ],
+      "functions": [
+        "Sales & Customer Accounts",
+        "Licensing",
+        "Product Design & Development"
+      ],
+      "recommendation": "Approve - expected point 4 needs your eye for the real disagreements."
+    },
+    {
+      "question": "When the licensing sheet is wrong or late, what breaks downstream? Trace the impact through the flowchart, the automation workflow document and the transcript.",
+      "expected_points": [
+        "A wrong or late licensing sheet delays the licensor submission",
+        "Purchase order creation waits on the licensing record",
+        "Downstream production and shipping dates move when the sheet is late"
+      ],
+      "expected_source_titles": [
+        "Licensing_Sheet_Automation_Workflow.pdf",
+        "1779386018838-Pop_Creations_Flow_12112025__1_.png",
+        "transcript-Book_report_overview.txt"
+      ],
+      "functions": [
+        "Licensing",
+        "Production & Quality",
+        "Logistics & Shipping"
+      ],
+      "recommendation": "Approve - expected point 3 is inferred from the flow; check it against the transcript."
+    },
+    {
+      "question": "What does a retail buyer need from us at each stage (concept, sample, PO), and where do the internal documents show we prepare it later than the buyer-facing flow implies?",
+      "expected_points": [
+        "Buyers review concepts before samples are made",
+        "Samples go to the buyer before the purchase order stage",
+        "Internal documents show preparation happening later than the buyer-facing flow implies"
+      ],
+      "expected_source_titles": [
+        "1781478944645-business-process.md",
+        "1779386018838-Pop_Creations_Flow_12112025__1_.png",
+        "transcript-Book_report_overview.txt"
+      ],
+      "functions": [
+        "Sales & Customer Accounts",
+        "Sampling"
+      ],
+      "recommendation": "Approve as written."
+    },
+    {
+      "question": "When does a factory first see the product, and what do they receive? Compare the business-process document, the packaging and artwork SOPs and the flowchart's factory lanes.",
+      "expected_points": [
+        "Factories first see the product at the purchase order stage",
+        "Factories receive the tech pack and packaging files",
+        "The flowchart's factory lanes start after the internal approvals"
+      ],
+      "expected_source_titles": [
+        "1781478944645-business-process.md",
+        "SOP_Packaging_creating___saving.pdf",
+        "1779386018838-Pop_Creations_Flow_12112025__1_.png"
+      ],
+      "functions": [
+        "Sourcing & Vendor Management",
+        "Production & Quality",
+        "Logistics & Shipping"
+      ],
+      "recommendation": "Approve - expected point 1 timing needs your check."
+    },
+    {
+      "question": "If licensing approval is late, which later stages (mockup, packaging, artwork standards, PO) show visible effects in the sources? Name the stage, the effect and the evidence for at least three stages.",
+      "expected_points": [
+        "Late licensing approval pushes mockup and sample work",
+        "Packaging work waits on the released artwork",
+        "The purchase order cannot be cut until sign-off is recorded"
+      ],
+      "expected_source_titles": [
+        "1781478944645-business-process.md",
+        "1779386018838-Pop_Creations_Flow_12112025__1_.png",
+        "Licensing_Sheet_Automation_Workflow.pdf"
+      ],
+      "functions": [
+        "Licensing",
+        "Sampling",
+        "Production & Quality"
+      ],
+      "recommendation": "Approve as written."
+    },
+    {
+      "question": "How do product cost, wholesale price and payment terms move through the flow from buyer interest to the purchase order? Which documents define them and which only mention them?",
+      "expected_points": [
+        "Product cost and price are agreed before the purchase order",
+        "Payment terms are part of the purchase-order stage",
+        "The documents define costing steps unevenly"
+      ],
+      "expected_source_titles": [
+        "1781478944645-business-process.md",
+        "1779386018838-Pop_Creations_Flow_12112025__1_.png",
+        "transcript-Book_report_overview.txt"
+      ],
+      "functions": [
+        "Finance & Accounting",
+        "Sourcing & Vendor Management",
+        "Sales & Customer Accounts"
+      ],
+      "recommendation": "Approve after checking the expected points - finance detail may not be in the current sources (that is itself a finding)."
+    },
+    {
+      "question": "Who signs off spend on samples and production runs, and where do the documents define that approval?",
+      "expected_points": [
+        "Sample spend follows the sampling process approvals",
+        "Production-run spend is committed at the purchase-order stage",
+        "Spend approval authority is defined at director level or above"
+      ],
+      "expected_source_titles": [
+        "1781478944645-business-process.md",
+        "SOP_Mockup_Creation.pdf",
+        "1779386018838-Pop_Creations_Flow_12112025__1_.png"
+      ],
+      "functions": [
+        "Finance & Accounting",
+        "Executive/Company-wide",
+        "HR & Administration"
+      ],
+      "recommendation": "Approve after checking expected point 3 against your real approval rules."
+    },
+    {
+      "question": "Who works on the China side of the business day to day, and how does the China office hand work to and from the main office and the factories?",
+      "expected_points": [
+        "The China office works directly with the factories",
+        "Sample and production feedback travels between the factory, the China office and the main office",
+        "The business-process document shows the hand-offs between offices"
+      ],
+      "expected_source_titles": [
+        "1781478944645-business-process.md",
+        "transcript-Book_report_overview.txt",
+        "1779386018838-Pop_Creations_Flow_12112025__1_.png"
+      ],
+      "functions": [
+        "HR & Administration",
+        "China Office Operations",
+        "Sampling"
+      ],
+      "recommendation": "Approve - China-office coverage is thin in the Map; this question probes exactly that."
+    },
+    {
+      "question": "What is the average lead time from purchase order to port for each factory?",
+      "expected_points": [
+        "The answer states the documents do not say",
+        "The answer does not guess lead times",
+        "The answer names who to ask next"
+      ],
+      "expected_source_titles": [
+        "1781478944645-business-process.md"
+      ],
+      "abstention": true,
+      "functions": [
+        "Logistics & Shipping",
+        "Sourcing & Vendor Management"
+      ],
+      "recommendation": "Approve - abstention question: the correct answer is an admission of ignorance."
+    },
+    {
+      "question": "How is the China office's headcount budget set each year?",
+      "expected_points": [
+        "The answer states the documents do not say",
+        "The answer does not guess a budget process",
+        "The answer names who to ask next"
+      ],
+      "expected_source_titles": [
+        "1781478944645-business-process.md"
+      ],
+      "abstention": true,
+      "functions": [
+        "China Office Operations",
+        "HR & Administration"
+      ],
+      "recommendation": "Approve - abstention question: the correct answer is an admission of ignorance."
+    },
+    {
+      "question": "How long does a licensing sheet automation run take end to end?",
+      "expected_points": [
+        "The answer states the documents do not say",
+        "The answer does not guess a duration",
+        "The answer names who to ask next"
+      ],
+      "expected_source_titles": [
+        "Licensing_Sheet_Automation_Workflow.pdf"
+      ],
+      "abstention": true,
+      "functions": [
+        "IT & Systems",
+        "Licensing"
+      ],
+      "recommendation": "Approve - abstention question: the correct answer is an admission of ignorance."
+    },
+    {
+      "question": "When the licensing sheet is wrong, what breaks downstream? Trace the impact through the flowchart, the automation workflow document and the transcript.",
+      "expected_points": [
+        "A wrong or late licensing sheet delays the licensor submission",
+        "PO creation waits on the licensing record"
+      ],
+      "expected_source_titles": [
+        "Licensing_Sheet_Automation_Workflow.pdf",
+        "1779386018838-Pop_Creations_Flow_12112025__1_.png",
+        "transcript-Book_report_overview.txt"
+      ],
+      "functions": [
+        "Licensing",
+        "Production & Quality",
+        "Logistics & Shipping"
+      ],
+      "recommendation": "Approve - expected point 3 is inferred from the flow; check it against the transcript."
+    },
+    {
+      "question": "Who records the licensor approval, and where is it recorded?",
+      "expected_points": [
+        "Jessica, the Licensing Manager, records the approval",
+        "The approval is recorded in the Artwork Log",
+        "Recording the approval comes before the purchase order is created"
+      ],
+      "expected_source_titles": [
+        "licensing-approval-procedure.pdf",
+        "teams-approval-2026-03-14.txt",
+        "licensing-approval-flowchart.png"
+      ]
+    },
+    {
+      "question": "Why can't buyers raise a purchase order while licensing approval is pending?",
+      "expected_points": [
+        "A purchase order cannot be cut until the approval is recorded",
+        "Buyers cannot commit a ship date to the vendor without the purchase order",
+        "Buyers absorb the delay when approval is slow"
+      ],
+      "expected_source_titles": [
+        "teams-approval-2026-03-14.txt",
+        "licensing-approval-flowchart.png"
+      ]
+    }
+  ]
+}
