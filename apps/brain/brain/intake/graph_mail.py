@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import random
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from itertools import chain
@@ -331,8 +332,12 @@ def reconcile_mailbox(
         stats.copies.extend(_fetch_tracked(client, mailbox, url, pending[i : i + BATCH]))
     by_key = {t.thread_key: t for t in threads}
     # Bounded per run so one mailbox's first catch-up cannot stall the cycle;
-    # the rest are found again by the next inventory.
-    for pid, folder, _ext in missed[:CATCH_UP_LIMIT]:
+    # the rest are found again by the next inventory. A fresh sample each run:
+    # copies that can never be tracked (withdrawn for good) took the same first
+    # slots every run, so later misses were never read (#768 B1, 2026-12-14).
+    if len(missed) > CATCH_UP_LIMIT:
+        missed = random.sample(missed, CATCH_UP_LIMIT)
+    for pid, folder, _ext in missed:
         # Best effort: a catch-up read never fails the mailbox (#768 B1, 7
         # mailboxes went incomplete when one strict batch check tripped).
         try:

@@ -393,6 +393,36 @@ def test_inventory_collects_moved_in_window_mail_the_date_read_missed() -> None:
     assert stats.caught_up == 0 and threads == []
 
 
+def test_catch_up_is_not_stuck_behind_the_same_first_copies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#768 B1: past the per-run limit, each run reads a fresh sample, so a
+    late miss behind copies that never become tracked is still read."""
+    monkeypatch.setattr(graph_mail, "CATCH_UP_LIMIT", 2)
+    msgs = [
+        mail(f"m{i}", f"c{i}", f"2026-10-0{i + 1}T00:00:00Z", parentFolderId="inbox")
+        for i in range(5)
+    ]
+    root = f"/v1.0/users/{BOX_A}"
+    routes: dict[str, Any] = {
+        f"{root}/messages": [{"value": msgs}],
+        f"{root}/mailFolders/junkemail": [{"id": "junk"}],
+        f"{root}/mailFolders/deleteditems": [{"id": "deleted"}],
+    }
+    for m in msgs:
+        routes[f"{root}/messages/{m['id']}"] = [m]
+    client = make_client(routes)
+    read: set[str] = set()
+    for _ in range(20):
+        stats = graph_mail.Stats()
+        threads, _ = graph_mail.reconcile_mailbox(
+            client, BOX_A, SINCE, stats, [], datetime(2026, 9, 1, tzinfo=UTC)
+        )
+        assert stats.caught_up == 2
+        read |= {str(i.raw["id"]) for t in threads for i in t.items}
+    assert "m4" in read
+
+
 @pytest.mark.parametrize("paused", [True, False])
 def test_reread_pause_and_retry(monkeypatch: pytest.MonkeyPatch, paused: bool) -> None:
     from contextlib import nullcontext
