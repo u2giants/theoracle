@@ -34,7 +34,19 @@ class FakeShares:
         host = request.url.host
         self.requests.append(f"{host}{unquote(request.url.path)}")
         if host == "graph.microsoft.com":
-            assert "/shares/" in request.url.path
+            path = unquote(request.url.path)
+            if "/shares/" in path:
+                # App-only read access cannot redeem sharing links.
+                return httpx.Response(403, json={"error": {"code": "accessDenied"}})
+            if path.endswith("/drives"):
+                web = "https://contoso.sharepoint.com/sites/Sales/Shared Documents"
+                return httpx.Response(
+                    200, json={"value": [{"id": "d1", "webUrl": web}]}
+                )
+            if "/root:/" not in path:
+                assert path.endswith("/sites/contoso.sharepoint.com:/sites/Sales")
+                return httpx.Response(200, json={"id": "site-1"})
+            assert path.endswith("/drives/d1/root:/PO 4471 costing.pdf")
             body: dict[str, Any] = {"name": self.name, "size": len(PDF_BYTES)}
             if self.folder:
                 body["folder"] = {"childCount": 3}
@@ -144,7 +156,7 @@ def test_relevant_link_is_read_and_retracted_with_its_message(
     row = _chat(
         db,
         "m1",
-        f'<p>here: <a href="{LINK}">link</a></p>',
+        f'<p>here: <a href="{NAMED}">link</a></p>',
         "here: link",
         T0 + timedelta(minutes=1),
     )
@@ -176,7 +188,7 @@ def test_relevant_link_is_read_and_retracted_with_its_message(
 def test_irrelevant_link_is_skipped_with_reason_and_never_downloaded(
     db: Any, storage: Any
 ) -> None:
-    row = _chat(db, "m2", f"<p>lol look {LINK}</p>", "lol look", T0)
+    row = _chat(db, "m2", f"<p>lol look {NAMED}</p>", "lol look", T0)
     shares = FakeShares(name="beach day.jpg")
     with shares.client() as client:
         counts = message_files.capture_message(
@@ -202,7 +214,7 @@ def test_unjudged_link_is_retried_not_read(db: Any, storage: Any) -> None:
 
 
 def test_folder_link_is_a_gap(db: Any, storage: Any) -> None:
-    row = _chat(db, "m4", f"<p>{LINK}</p>", "", T0)
+    row = _chat(db, "m4", f"<p>{NAMED}</p>", "", T0)
     shares = FakeShares(folder=True)
     with shares.client() as client:
         counts = message_files.capture_message(
@@ -221,3 +233,15 @@ def test_recovery_rescans_old_messages_with_links(db: Any) -> None:
     db.commit()
     pending = db.execute(message_files._PENDING_SQL, (10,)).fetchall()
     assert [r[2] for r in pending] == ["m5"]
+
+
+def test_short_link_is_a_known_gap(db: Any, storage: Any) -> None:
+    row = _chat(db, "m7", f"<p>{LINK}</p>", "", T0)
+    shares = FakeShares()
+    with shares.client() as client:
+        counts = message_files.capture_message(
+            db, client, row, judge=lambda c, n: (True, "company_operations")
+        )
+    db.commit()
+    assert counts["gap"] == 1 and shares.downloads == 0
+    assert _files(db) == [("link", "gap", message_files.GAP_SHORT_LINK, None)]
