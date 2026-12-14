@@ -212,6 +212,17 @@ def _withdrawn_ids(conn: Any) -> frozenset[str]:
     return _withdrawn_cache[1]
 
 
+def _catch_up_floor(person: Person) -> datetime:
+    """Oldest receipt the mail catch-up still reads (#768 B1).
+
+    Anchored to the mailbox's first backfill, not a rolling now - backfill_days:
+    a rolling floor let mail the backfill missed age out of every later catch-up
+    (12 Sep 3-8 messages after the floor passed them).
+    """
+    start = person.backfill_done_at or datetime.now(UTC)
+    return min(start, datetime.now(UTC)) - timedelta(days=person.backfill_days)
+
+
 def _read_mail(
     mailbox: str,
     since: datetime,
@@ -253,7 +264,7 @@ def _fetch_mail(
         # Never hold a transaction (or the shared intake lock) open across
         # provider paging; the baseline check below detects concurrent changes.
         conn.commit()
-        floor = datetime.now(UTC) - timedelta(days=person.backfill_days)
+        floor = _catch_up_floor(person)
         threads, present, stats = _read_mail(
             mailbox, since, baseline[0], floor, withdrawn
         )
