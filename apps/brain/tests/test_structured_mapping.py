@@ -435,6 +435,31 @@ def test_csv_mapping_creates_entities_and_rejects_bad_rows(
     assert _add_mapping(client, admin_headers, bad).status_code == 422
 
 
+def test_csv_long_mentions_survive_covering_index_build_and_import(
+    db: Any, client: Any, admin_headers: dict[str, str]
+):
+    from brain.db import run_sql
+    from brain.extract.relations import _load_mentions
+    from brain.extract.structured import map_tabular_source
+    from brain.migrate import SQL_DIR
+
+    assert _add_mapping(client, admin_headers, MAPPING).status_code == 200
+    for batch in ("before", "after"):
+        # Two poorly compressible 1,800-byte copies would exceed a B-tree entry.
+        name = hashlib.shake_256(batch.encode()).hexdigest(900)
+        source_id = _seed_csv(db, f"Item,Type,Vendor,Owner\n{name},Product,Vendor A,\n")
+        assert map_tabular_source(db, source_id)["errors"] == 0
+        db.commit()
+        if batch == "before":
+            run_sql(SQL_DIR / "075_mention_chunk_short_names_index.sql")
+            run_sql(SQL_DIR / "076_mention_chunk_long_names_index.sql")
+        assert {
+            (entity_type, surface, normalized)
+            for mentions in _load_mentions(source_id).values()
+            for _, entity_type, surface, normalized in mentions
+        } == {("Product", name, name), ("Vendor", "Vendor A", "vendor a")}
+
+
 def test_bad_csv_rows_rejected_cleanly(
     db: Any, client: Any, admin_headers: dict[str, str]
 ):

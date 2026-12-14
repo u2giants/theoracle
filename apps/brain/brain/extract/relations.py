@@ -907,12 +907,21 @@ def _load_chunks(source_id: str) -> tuple[str, list[tuple[str, str, str | None]]
 
 def _load_mentions(source_id: str) -> dict[str, list[tuple[str, str, str, str]]]:
     """Each chunk's mentions as ``(mention_id, entity_type, surface, normalized)``."""
+    select = (
+        "SELECT m.chunk_id, m.id, m.entity_type, m.surface_name, m.normalized_name "
+        "FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
+        "WHERE c.source_id = %s"
+    )
+    # Match the partial indexes in migrations 075 and 076.
+    name_bytes = (
+        "octet_length(m.entity_type) + octet_length(m.surface_name) "
+        "+ octet_length(m.normalized_name)"
+    )
     with get_pool().connection() as conn:
         rows = conn.execute(
-            "SELECT m.chunk_id, m.id, m.entity_type, m.surface_name, m.normalized_name "
-            "FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
-            "WHERE c.source_id = %s",
-            (source_id,),
+            f"{select} AND {name_bytes} <= 2000 "
+            f"UNION ALL {select} AND {name_bytes} > 2000",
+            (source_id, source_id),
         ).fetchall()
     by_chunk: dict[str, list[tuple[str, str, str, str]]] = {}
     for chunk_id, mention_id, entity_type, surface, normalized in rows:
