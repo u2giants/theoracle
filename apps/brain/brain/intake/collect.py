@@ -788,7 +788,9 @@ def run_collect(
                 report["threads_written"] += res.threads_written
                 try:
                     retracted = res.retracted
+                    held = time.monotonic()
                     for ext in res.deleted:
+                        held = _release_if_held(conn, held)
                         if retract_intake_item(conn, origin, ext):
                             retracted += 1
                     conn.commit()
