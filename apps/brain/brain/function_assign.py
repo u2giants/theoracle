@@ -33,7 +33,7 @@ from typing import Any
 from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
-from brain.db import get_pool
+from brain.db import get_pool, insert_job
 from brain.decisions import decision_model, decisions_available, post_decision
 from brain.extract.designflow_licensing import LICENSING_FUNCTION_KEY
 from brain.extract.designflow_licensing import ORIGIN as DESIGNFLOW_LICENSING_ORIGIN
@@ -408,15 +408,30 @@ def _hint_prior(conn: Any, department_hint: str | None) -> dict[str, float]:
     return {function["key"]: PRIOR_WEIGHT} if function else {}
 
 
-def _pending_chunks(conn: Any, prompt_hash: str) -> list[dict[str, Any]]:
-    """Chunks with no classifier run for this prompt, with their prior inputs."""
+# One function_assign job classifies at most this many chunks, then queues the
+# next batch. Loading every unclassified chunk (~100k rows of text) in one
+# sorted query held a pooled slot for minutes and saturated disk IO (#768).
+PENDING_BATCH = 500
+PENDING_STATEMENT_TIMEOUT = "60s"
+
+
+def _pending_chunks(
+    conn: Any, prompt_hash: str, limit: int = PENDING_BATCH
+) -> list[dict[str, Any]]:
+    """Up to ``limit`` chunks with no classifier run for this prompt.
+
+    Ordered by chunk id so the anti-join walks ``chunk_pkey`` and stops after
+    ``limit`` rows instead of sorting every pending chunk.
+    """
+    conn.execute(f"SET LOCAL statement_timeout = '{PENDING_STATEMENT_TIMEOUT}'")
     rows = conn.execute(
-        "SELECT c.id::text, c.text, c.locator, s.department_hint, s.origin "
+        "SELECT c.id::text, c.text, c.locator, s.department_hint, s.origin, "
+        "c.source_id::text "
         "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
         "WHERE NOT EXISTS (SELECT 1 FROM cmap.extraction e "
         "  WHERE e.chunk_id = c.id AND e.stage = 'function' AND e.prompt_hash = %s) "
-        "ORDER BY s.created_at, c.ordinal",
-        (prompt_hash,),
+        "ORDER BY c.id LIMIT %s",
+        (prompt_hash, limit),
     ).fetchall()
     return [
         {
@@ -425,6 +440,7 @@ def _pending_chunks(conn: Any, prompt_hash: str) -> list[dict[str, Any]]:
             "speaker": (row[2] or {}).get("speaker"),
             "department_hint": row[3],
             "origin": row[4],
+            "source_id": row[5],
         }
         for row in rows
     ]
@@ -665,16 +681,27 @@ def run_function_assign(settings: Settings | None = None) -> dict[str, int]:
         _classify_and_write(item, functions, known, prompt_hash, cfg)
         classified += 1
 
+    more = len(pending) >= PENDING_BATCH
     with get_pool().connection() as conn:
-        sources = _aggregate_sources(conn, known)
-        entities = _aggregate_entities(conn)
-        eval_filled = backfill_eval_functions(conn)
+        if more:
+            # Mid-backlog: roll up only the touched sources and queue the next
+            # batch; the full roll-up runs once the backlog is empty.
+            touched = sorted({item["source_id"] for item in pending})
+            sources = _aggregate_sources_subset(conn, touched, known)
+            entities = 0
+            eval_filled = 0
+            insert_job(conn, "function_assign", {})
+        else:
+            sources = _aggregate_sources(conn, known)
+            entities = _aggregate_entities(conn)
+            eval_filled = backfill_eval_functions(conn)
         conn.commit()
     stats = {
         "classified": classified,
         "sources": sources,
         "entities": entities,
         "eval_filled": eval_filled,
+        "more": int(more),
     }
     logger.info("function_assign %s", stats)
     return stats
