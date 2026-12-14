@@ -125,6 +125,9 @@ GAP_ATTACHED_MESSAGE = "attached_message"
 GAP_DENIED = "access_denied"
 GAP_FETCH = "fetch_failed"
 GAP_NOT_FILE = "link_not_a_file"
+GAP_SHORT_LINK = (
+    "short_link"  # sharing link with no path; read-only app access cannot open it
+)
 GAP_NOT_RELEVANT = "not_relevant"  # stored as "not_relevant:<reason>"
 GAP_UNJUDGED = "relevance_unchecked"  # retried like fetch_failed
 
@@ -360,16 +363,66 @@ class NotAFileError(Exception):
     """A shared link points at a folder or page, not a file."""
 
 
+class ShortLinkError(PermissionError):
+    """A short sharing link with no path that read-only app access cannot open."""
+
+
+_SITE_ROOT = re.compile(r"^/(sites|teams|personal)/([^/]+)(/.*)?$")
+
+
+def _path_item_url(client: httpx.Client, url: str) -> str | None:
+    """Graph item URL for a path-style SharePoint/OneDrive link, else None."""
+    parsed = urlparse(url)
+    path = unquote(parsed.path)
+    m = _SITE_ROOT.match(path)
+    if not m or not m.group(3) or m.group(3).startswith("/_layouts/"):
+        return None
+    host = parsed.hostname or ""
+    site_path = f"/{m.group(1)}/{m.group(2)}"
+    site = client.get(
+        f"{GRAPH}/sites/{host}:{quote(site_path)}", params={"$select": "id"}
+    )
+    if site.status_code in (401, 403, 404, 410):
+        raise PermissionError(site.status_code)
+    site.raise_for_status()
+    drives = client.get(
+        f"{GRAPH}/sites/{site.json()['id']}/drives", params={"$select": "id,webUrl"}
+    )
+    if drives.status_code in (401, 403, 404, 410):
+        raise PermissionError(drives.status_code)
+    drives.raise_for_status()
+    full = unquote(f"https://{host}{path}").rstrip("/")
+    best: tuple[int, str, str] | None = None
+    for d in drives.json().get("value") or []:
+        web = unquote(str(d.get("webUrl") or "")).rstrip("/")
+        if web and (full == web or full.startswith(web + "/")):
+            if best is None or len(web) > best[0]:
+                best = (len(web), str(d["id"]), full[len(web) + 1 :])
+    if best is None or not best[2]:
+        return None
+    return f"{GRAPH}/drives/{best[1]}/root:/{quote(best[2])}"
+
+
 def shared_meta(
     client: httpx.Client, url: str, cap: int = MAX_FILE_BYTES
 ) -> dict[str, Any]:
-    """Graph metadata for a tenant sharing link (read-only; no bytes)."""
-    meta = client.get(
-        f"{GRAPH}/shares/{_share_id(url)}/driveItem",
-        params={"$select": "name,size,file,@microsoft.graph.downloadUrl"},
-    )
-    if meta.status_code in (401, 403, 404, 410):
-        raise PermissionError(meta.status_code)
+    """Graph metadata for a tenant file link (read-only; no bytes).
+
+    App-only ``Files.Read.All`` cannot redeem ``/shares`` links, so a link that
+    names its site and file path is opened by that path instead. Short sharing
+    links (``/:x:/s/...``, ``Doc.aspx?sourcedoc=``) carry no path: they still
+    try ``/shares`` and, when refused, become a ``short_link`` gap.
+    """
+    select = {"$select": "name,size,file,folder,@microsoft.graph.downloadUrl"}
+    located = _path_item_url(client, url)
+    if located:
+        meta = client.get(located, params=select)
+        if meta.status_code in (401, 403, 404, 410):
+            raise PermissionError(meta.status_code)
+    else:
+        meta = client.get(f"{GRAPH}/shares/{_share_id(url)}/driveItem", params=select)
+        if meta.status_code in (401, 403, 404, 410):
+            raise ShortLinkError(meta.status_code)
     meta.raise_for_status()
     body = meta.json()
     if body.get("folder") is not None:
@@ -816,6 +869,18 @@ def capture_message(
                     counts["skipped"] += 1
                     continue
             name, data = fetch_bytes(client, ref)
+        except ShortLinkError:
+            _record(
+                conn,
+                origin,
+                message_ref,
+                thread_key,
+                ref,
+                status="gap",
+                gap=GAP_SHORT_LINK,
+            )
+            counts["gap"] += 1
+            continue
         except NotAFileError:
             _record(
                 conn,
