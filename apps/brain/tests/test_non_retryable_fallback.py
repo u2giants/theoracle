@@ -323,3 +323,54 @@ def test_decisions_account_error_does_not_permanently_skip_passage(
     with db.cursor() as cur:
         assert len(decisions.eligible_chunks(cur, source_id, decisions.prompt_hash())) == 1
     db.commit()
+
+
+def test_rate_limit_backs_off_then_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#768 C1: a 429 is retried with backoff on the same seat."""
+    calls: list[str] = []
+    replies = iter([429, 429, 200])
+
+    def post(url: str, **kwargs: Any) -> httpx.Response:
+        calls.append(kwargs["json"]["model"])
+        if next(replies) == 429:
+            return httpx.Response(429, json={"error": {"code": "rate_limit_exceeded"}})
+        return httpx.Response(200, json={"id": "x", "choices": [{"message": {"content": "ok"}}]})
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
+    body = llm.post_chat_with_rescue(
+        {"model": "meta-direct/muse-ember-1.1", "messages": []}, settings=_settings(),
+        timeout=1, error_cls=RuntimeError, label="test", stage="resolve",
+    )
+    assert body["choices"][0]["message"]["content"] == "ok"
+    assert len(calls) == 3
+
+
+def test_repeated_rate_limits_fall_back_and_suspend_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#768 C1: 429 after every backoff moves to the 2nd-best seat and trips the breaker."""
+    calls: list[str] = []
+
+    def post(url: str, **kwargs: Any) -> httpx.Response:
+        model = kwargs["json"]["model"]
+        calls.append(model)
+        if "muse-ember" in model:
+            return httpx.Response(429, json={"error": {"code": "rate_limit_exceeded"}})
+        return httpx.Response(200, json={"id": "x", "choices": [{"message": {"content": "ok"}}]})
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
+    settings = _settings().model_copy(update={"openai_api_key": "openai-key"})
+    body = llm.post_chat_with_rescue(
+        {"model": "meta-direct/muse-ember-1.1", "messages": []}, settings=settings,
+        timeout=1, error_cls=RuntimeError, label="test", stage="resolve",
+    )
+    assert body["model"] == "openai-direct/gpt-6-luna"
+    assert sum("muse-ember" in c for c in calls) == llm.RATE_LIMIT_RETRIES + 1
+    assert llm.model_route_breaker_open(llm.META_BASE_URL, "muse-ember-1.1")
+
+
+def test_rate_limit_is_never_non_retryable() -> None:
+    """#1745 must keep 429 retryable."""
+    assert llm.is_non_retryable_http_error(
+        httpx.Response(429, json={"error": {"code": "rate_limit_exceeded"}})
+    ) == (False, None)
