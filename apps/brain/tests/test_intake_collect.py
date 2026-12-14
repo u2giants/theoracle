@@ -923,3 +923,28 @@ def test_long_mail_read_releases_intake_lock_in_batches(
     # One lock up front, then a fresh lock after each commit (2 store + 2 retract).
     assert log.count("commit") == 4
     assert log.count("lock") == 5
+
+
+def test_one_mailbox_500_never_degrades_the_email_connector(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#768 B1 2026-12-14: one mailbox's HTTP 500 backed off every mailbox."""
+    _roster(db, EMP_A, ["email"])
+    _roster(db, EMP_B, ["email"])
+    _cursor(db, "email", **{EMP_A: T0, EMP_B: T0})
+
+    def fetch(conn: Any, person: Any, since: datetime) -> PartitionResult:
+        if person.employee_id == EMP_B:
+            raise _http_error(500)
+        return PartitionResult(threads_written=1)
+
+    _fetchers(monkeypatch, email=fetch)
+    report = collect.run_collect(_settings())
+    st = _state(db, "email")
+    assert report["partitions_ok"] == 1 and report["partitions_failed"] == 1
+    assert datetime.fromisoformat(st["cursor"][EMP_B]) == T0  # retried next delta
+    assert st["status"] == "healthy"
+    # Every mailbox failing is the origin's failure.
+    _fetchers(monkeypatch, email=lambda *_a: (_ for _ in ()).throw(_http_error(500)))
+    collect.run_collect(_settings())
+    assert _state(db, "email")["status"] == "degraded"
