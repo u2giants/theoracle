@@ -719,32 +719,49 @@ def test_body_backfill_is_bounded_screened_and_resumable(db: Any) -> None:
     assert mail_copies.backfill_bodies(db, fetch)["checked"] == 0
 
 
-def test_freshness_summary_names_no_mailbox_and_ignores_denied(db: Any) -> None:
-    """C2: screens get a company-level as-of time; denied boxes don't count."""
+def test_freshness_summary_uses_active_mail_roster(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only active mailboxes in the collector's tenant determine freshness."""
+    monkeypatch.setenv("AZURE_TENANT_ID", "t1")
+    db.execute("TRUNCATE cmap.intake_roster")
+    db.execute(
+        "INSERT INTO public.employees (id, disabled_at) "
+        "VALUES ('00000000-0000-4000-8000-0000000000ff', now())"
+    )
+    db.execute(
+        "INSERT INTO cmap.intake_roster (employee_id, email) VALUES "
+        "(%s, 'a@x'), (%s, 'b@x'), "
+        "('00000000-0000-4000-8000-0000000000ff', 'departed@x')",
+        (EMP_A, EMP_B),
+    )
     now = datetime.now(UTC)
     rows = [
-        ("a@x", "fresh", now - timedelta(minutes=10)),
-        ("b@x", "fresh", now - timedelta(minutes=40)),
-        ("gone@x", "denied", None),
+        ("t1", "a@x", "fresh", now - timedelta(minutes=10)),
+        ("t1", "b@x", "denied", None),
+        ("t1", "departed@x", "stale", now - timedelta(days=1)),
+        ("t1", "unrostered@x", "stale", now - timedelta(days=1)),
+        ("other", "a@x", "stale", now - timedelta(days=1)),
     ]
-    for box, state, at in rows:
+    for tenant, box, state, at in rows:
         db.execute(
             "INSERT INTO cmap.mailbox_freshness (tenant_id, mailbox, state, last_verified_at) "
-            "VALUES ('t1', %s, %s, %s)",
-            (box, state, at),
+            "VALUES (%s, %s, %s, %s)",
+            (tenant, box, state, at),
         )
     summary = mail_copies.mail_freshness_summary(db)
     assert summary["behind"] is False
     assert summary["behind_since"] is None
     assert "@" not in str(summary)
-    db.execute(
-        "INSERT INTO cmap.mailbox_freshness (tenant_id, mailbox, state, last_verified_at) "
-        "VALUES ('t1', 'c@x', 'incomplete', %s)",
-        (now - timedelta(hours=5),),
-    )
+    yesterday = now - timedelta(days=1)
+    mail_copies.mark_verified(db, "t1", "a@x", yesterday)
     summary = mail_copies.mail_freshness_summary(db)
     assert summary["behind"] is True
-    assert summary["behind_since"] is not None
+    assert summary["behind_since"] == yesterday.isoformat()
+
+    db.execute(
+        "INSERT INTO cmap.intake_roster (employee_id, email) "
+        "VALUES ('00000000-0000-4000-8000-0000000000fe', 'new@x')"
+    )
+    assert mail_copies.mail_freshness_summary(db) == mail_copies.UNKNOWN_FRESHNESS
 
 
 def test_freshness_failure_never_breaks_a_response(monkeypatch: pytest.MonkeyPatch) -> None:
