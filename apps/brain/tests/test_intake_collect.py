@@ -950,23 +950,37 @@ def test_one_mailbox_500_never_degrades_the_email_connector(
     assert _state(db, "email")["status"] == "degraded"
 
 
-def test_mailbox_lock_timeout_never_degrades_the_email_connector(
-    db: Any, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("case", ["delta", "backfill", "auth_expired"])
+def test_mailbox_lock_timeout_records_stale_without_overwriting_connector_health(
+    db: Any, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    """#768 B1 3:57 PM EST: a lock-wait timeout degraded every mailbox."""
     import psycopg
+
+    from brain.intake import mail_copies
 
     _roster(db, EMP_A, ["email"])
     _roster(db, EMP_B, ["email"])
     _cursor(db, "email", **{EMP_A: T0, EMP_B: T0})
+    monkeypatch.setenv("AZURE_TENANT_ID", "timeout-test")
+    mail_copies.mark_verified(db, "timeout-test", "a1@test.invalid", datetime.now(UTC))
+    db.commit()
+
+    def blocked_lock(_conn: Any) -> None:
+        raise psycopg.errors.QueryCanceled("canceling statement due to statement timeout")
 
     def fetch(conn: Any, person: Any, since: datetime) -> PartitionResult:
-        if person.employee_id == EMP_B:
-            raise psycopg.errors.QueryCanceled("canceling statement due to statement timeout")
+        if person.employee_id == EMP_A:
+            blocked_lock(conn)
+        if case == "auth_expired":
+            raise _http_error(401)
         return PartitionResult(threads_written=1)
 
+    monkeypatch.setattr(mail_copies, "lock_intake_source_changes", blocked_lock)
     _fetchers(monkeypatch, email=fetch)
-    monkeypatch.setattr(collect, "_record_mail_failure", lambda *_a: False)
-    report = collect.run_collect(_settings())
-    assert report["partitions_failed"] == 1
-    assert _state(db, "email")["status"] == "healthy"
+    options = {"mode": "backfill", "employee_id": EMP_A} if case == "backfill" else {}
+    report = collect.run_collect(_settings(), **options)
+    assert report["partitions_failed"] == (2 if case == "auth_expired" else 1)
+    assert mail_copies.freshness(db, "timeout-test", "a1@test.invalid")["state"] == "stale"
+    state = _state(db, "email")
+    assert state["status"] == ("auth_expired" if case == "auth_expired" else "healthy")
+    assert state["backoff_until"] is None

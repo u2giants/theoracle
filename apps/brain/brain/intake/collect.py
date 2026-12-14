@@ -323,7 +323,7 @@ def mail_failure_kind(exc: BaseException) -> str:
         if code >= 500:
             return "provider_outage"
         return "ambiguous"
-    if isinstance(exc, httpx.TimeoutException):
+    if isinstance(exc, (httpx.TimeoutException, psycopg.errors.QueryCanceled)):
         return "timeout"
     return "ambiguous"
 
@@ -751,9 +751,7 @@ def run_collect(
                     full_pass = False
                     if (
                         origin == "email"
-                        # A lock wait that timed out also blocks the freshness
-                        # write (it takes the same lock): still this mailbox's
-                        # failure, never the connector's (#768 B1, 3:57 PM EST).
+                        # A query timeout only affects this mailbox.
                         and (mail_failure_recorded or isinstance(exc, psycopg.errors.QueryCanceled))
                         and status not in ("auth_expired", "rate_limited")
                     ):
@@ -798,8 +796,13 @@ def run_collect(
             report["partitions_failed"] += failed
             if failed:
                 backfill_complete = False
-                if mailbox_failure is not None and not (ok or no_acct):
-                    # Every mailbox failed: that is the origin, not one mailbox.
+                if (
+                    mailbox_failure is not None
+                    and mode == "delta"
+                    and failed == len(people)
+                    and not origin_failed
+                ):
+                    # Only a delta pass can establish that every mailbox failed.
                     _record_failure(conn, origin, *mailbox_failure)
             if (ok or no_acct) and not origin_failed:
                 _record_success(conn, origin)
