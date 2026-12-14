@@ -121,6 +121,9 @@ class Settings(BaseSettings):
     # Database pool size (#604 plan Step 4): two worker lanes each fan out to
     # several threads, and the API shares the pool. The session pooler allows
     # 15 clients in all; 16 starved health checks (2026-12-08), so 13.
+    # 2026-12-14: Supavisor default_pool_size raised to 40 (Medium tier,
+    # max_connections 120) so jobs' direct connections and the web
+    # Employees page no longer hit EMAXCONNSESSION beside this pool.
     brain_db_pool_size: int = 13
     # Extra main-lane workers that read sources in parallel (#768). 0 = off.
     brain_main_readers: int = Field(default=3, ge=0, le=16)
