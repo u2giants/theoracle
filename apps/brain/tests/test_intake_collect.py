@@ -818,14 +818,29 @@ def test_reclaimed_delta_resumes_instead_of_rereading_every_mailbox(
     db.commit()
     assert stored["pass_started"]
 
-    # First attempt: A finishes, B fails (the restart lands mid-pass).
+    # Interrupt after A's watermark commits, before the pass queues ingest.
     def first(conn: Any, person: Any, since: datetime) -> PartitionResult:
-        if person.employee_id == EMP_B:
-            raise _http_error(503)
+        assert person.employee_id == EMP_A
         return PartitionResult(threads_written=1)
 
+    advance = collect._advance_partition
+
+    def interrupt_after_commit(
+        conn: Any, origin: str, employee_id: str, ts: datetime
+    ) -> None:
+        advance(conn, origin, employee_id, ts)
+        raise KeyboardInterrupt
+
+    settings = _settings(brain_intake_enabled=True)
     _fetchers(monkeypatch, teams_chat=first)
-    collect.run_collect(_settings(), resume_after=started)
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(collect, "_advance_partition", interrupt_after_commit)
+        with pytest.raises(KeyboardInterrupt):
+            collect.run_collect(settings, resume_after=started)
+    assert not db.execute(
+        "SELECT 1 FROM cmap.job WHERE kind = 'intake_ingest'"
+    ).fetchone()
+    db.commit()
 
     # Re-claim: the stored start is reused; only B is read again.
     again = collect._pass_started({"id": job_id, "payload": stored})
@@ -834,15 +849,15 @@ def test_reclaimed_delta_resumes_instead_of_rereading_every_mailbox(
 
     def second(conn: Any, person: Any, since: datetime) -> PartitionResult:
         read.append(person.employee_id)
-        return PartitionResult(threads_written=1)
+        return PartitionResult()
 
     _fetchers(monkeypatch, teams_chat=second)
-    # The 503 backed the origin off; the restart comes after that clears.
-    db.execute(
-        "UPDATE cmap.connector_state SET backoff_until = NULL WHERE origin = 'teams_chat'"
-    )
-    db.commit()
-    report = collect.run_collect(_settings(), resume_after=again)
+    report = collect.run_collect(settings, resume_after=again)
     assert read == [EMP_B]
     assert report["partitions_resumed"] == 1 and report["partitions_ok"] == 2
+    assert report["threads_written"] == 0
     assert _state(db, "teams_chat")["status"] == "healthy"
+    assert db.execute(
+        "SELECT payload FROM cmap.job WHERE kind = 'intake_ingest' AND state = 'queued'"
+    ).fetchall() == [({},)]
+    db.commit()
