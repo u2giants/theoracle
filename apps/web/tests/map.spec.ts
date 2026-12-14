@@ -1053,6 +1053,39 @@ async function seedAnswerTrace(present: boolean): Promise<void> {
   });
 }
 
+const uncertainMailCases = [
+  ['the mail check fails', null],
+  ['an incomplete mailbox has never been verified', '2026-12-14T12:00:00Z'],
+] as const;
+
+for (const [scenario, checkedThrough] of uncertainMailCases) {
+  test(`Ask shows uncertain mail coverage when ${scenario}`, async ({ page, context }) => {
+    await signIn(context);
+    await page.route('**/api/brain/answer', (route) =>
+      route.fulfill({
+        json: {
+          answer_md: 'Licensing signs off after the label proof.',
+          citations: [],
+          mode_used: 'local',
+          entities: [],
+          communities: [],
+          records_freshness: {
+            checked_through: checkedThrough,
+            behind: true,
+            behind_since: null,
+          },
+        },
+      }),
+    );
+    await page.goto('/map/ask');
+    await page.getByLabel('Question').fill('Who signs off PO-4471?');
+    await page.getByRole('button', { name: 'Ask' }).click();
+    await expect(page.getByTestId('records-freshness')).toHaveText(
+      'Company mail coverage is uncertain. Recent events may not be reflected in this answer.',
+    );
+  });
+}
+
 test('admin sees the collapsed retrieval trace drawer under an answer', async ({
   page,
   context,
