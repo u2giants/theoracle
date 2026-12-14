@@ -390,13 +390,10 @@ def _line_delivery(row: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
     if not row["invoices"]:
         return "unknown", None
     dispatch = row["dispatch"] if isinstance(row["dispatch"], dict) else {}
-    billed = dispatch.get("shipped_qty") if (
-        dispatch.get("date_basis") == "aligned_invoice_date"
-    ) else None
     return POD_BY_BILLING, {
         "basis": "coldlion_bills_only_after_proof_of_delivery",
         "invoice_ids": sorted(row["invoices"]),
-        "billed_qty": billed,
+        "billed_qty": None,
         "ordered_qty": dispatch.get("ordered_qty"),
         "received_qty_verified": False,
     }

@@ -365,6 +365,7 @@ def test_stage_proof_reads_clickup_status_steps_on_the_item_task() -> None:
     from brain.item_trace import stage_proof
 
     data = _proof_data()
+    data["line_links"] = [r for r in data["line_links"] if r["qualifier"] != "bills"]
     data["events"] += [
         {"event_id": 11, "object": "task:t1", "activity": "Design: idea adopted"},
         {"event_id": 12, "object": "task:t1", "activity": "Customer: buyer approv"},
@@ -448,10 +449,10 @@ def test_dispatch_shows_partial_shipment_per_line(monkeypatch: pytest.MonkeyPatc
     rows = {r["order_line"]: r for r in trace["lines"]}
     assert rows["SO1:1"]["dispatch"]["status"] == "partial"
     assert rows["SO1:2"]["dispatch"]["status"] == "full"
-    # Dispatch never makes a line complete; the invoice shows POD, billed qty only.
+    # Dispatch never makes a line complete or establishes billed quantity.
     assert not any(r["chain_complete"] for r in rows.values())
     assert {r["delivery_status"] for r in rows.values()} == {"pod_received"}
-    assert rows["SO1:1"]["delivery"]["billed_qty"] == 40.0
+    assert rows["SO1:1"]["delivery"]["billed_qty"] is None
     assert rows["SO1:1"]["delivery"]["ordered_qty"] == 100.0
     assert [step["stage"] for step in trace["steps"]] == ["Shipping", "Shipping"]
     assert "No ship or port-departure date." not in trace["missing_evidence"]

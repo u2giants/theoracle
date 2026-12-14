@@ -88,6 +88,28 @@ def test_journey_items_preserve_source_order_and_citation_alignment(monkeypatch)
     assert "NO EVIDENCE" in lines[1]
 
 
+def test_item_trace_answer_includes_delivery_basis(monkeypatch):
+    from brain import item_trace
+
+    trace = {
+        "steps_total": 0,
+        "records": {"order_lines": ["01-10#1"]},
+        "handoffs": [],
+        "delivery_status": "pod_received",
+        "delivery_basis": "Coldlion bills only after proof of delivery arrives.",
+        "missing_evidence": [],
+    }
+    monkeypatch.setattr(
+        item_journey, "get_pool", lambda: SimpleNamespace(connection=lambda: nullcontext(None))
+    )
+    monkeypatch.setattr(item_trace, "build_item_trace", lambda number, conn: trace)
+
+    lines, evidence = item_journey.item_trace_items("What happened to item SKU12345?")
+
+    assert lines[1] == f"Delivery status: pod_received. {trace['delivery_basis']}"
+    assert len(lines) == len(evidence)
+
+
 @pytest.fixture
 def journey_source(db):
     source_id = db.execute(

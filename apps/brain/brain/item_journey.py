@@ -315,6 +315,8 @@ def _item_trace_items(
                 source = h["citation"]["source_id"]
                 lines.append(f"- {text} (sources: {source})")
                 evidence.append({"text": text, "source_ids": [source]})
+            lines.append(f"Delivery status: {trace['delivery_status']}. {trace['delivery_basis']}")
+            evidence.append(None)
             lines.append("MISSING EVIDENCE: " + " ".join(trace["missing_evidence"]))
             evidence.append(None)
     return lines, evidence

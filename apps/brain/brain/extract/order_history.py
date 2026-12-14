@@ -200,6 +200,11 @@ def _line_text(order: Order, line: dict[str, Any]) -> str:
     return text
 
 
+def _invoice_quote(inv: str, when: Any, order_key: str, line_no: int) -> str:
+    dated = f" dated {when:%Y-%m-%d}" if _at(when) is not None else ""
+    return f"Invoice {inv}{dated} for sales order {order_key} line {line_no}"
+
+
 def order_document(order: Order, production: dict[str, dict[str, Any]]) -> str:
     """The exact text Oracle stores for one sales order (one row per line)."""
     out: list[str] = []
@@ -210,12 +215,7 @@ def order_document(order: Order, production: dict[str, dict[str, Any]]) -> str:
                 f"Pick ticket {ticket} for sales order {order.key} line {line['line_no']}"
             )
         for inv, when in sorted(order.invoices.get(line["id"], []), key=str):
-            if _at(when) is None:
-                continue
-            out.append(
-                f"Invoice {inv} dated {when:%Y-%m-%d} for sales order {order.key} "
-                f"line {line['line_no']}"
-            )
+            out.append(_invoice_quote(inv, when, order.key, line["line_no"]))
     for num in sorted(
         {ln["prod_ref"] for ln in order.lines if ln["prod_ref"] in production}
     ):
@@ -439,25 +439,21 @@ def ingest_order(
                  "ordered_qty": float((line["qty"] if ordered is None else ordered) or 0),
                  "date_basis": "aligned_invoice_date"},
             )
-        for inv, when in sorted(order.invoices.get(line["id"], []), key=str):
+        for inv, when in sorted(invoices, key=str):
             invoice_at = _at(when)
-            if invoice_at is None:
-                continue
-            iq = (
-                f"Invoice {inv} dated {when:%Y-%m-%d} for sales order {order.key} "
-                f"line {ln}"
-            )
-            event(
-                f"{line_key}:invoice:{inv}",
-                "Invoiced",
-                invoice_at,
-                iq,
-                [
-                    ("order", order.key, "subject"),
-                    ("order_line", line_key, "subject"),
-                    ("other", f"invoice:{inv}", "invoice"),
-                ],
-            )
+            iq = _invoice_quote(inv, when, order.key, ln)
+            if invoice_at is not None:
+                event(
+                    f"{line_key}:invoice:{inv}",
+                    "Invoiced",
+                    invoice_at,
+                    iq,
+                    [
+                        ("order", order.key, "subject"),
+                        ("order_line", line_key, "subject"),
+                        ("other", f"invoice:{inv}", "invoice"),
+                    ],
+                )
             link(
                 ("other", f"invoice:{inv}", f"Invoice {inv}"),
                 line_obj,
