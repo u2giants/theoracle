@@ -6,7 +6,9 @@ import hashlib
 import json
 import re
 from collections import Counter, defaultdict
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from threading import Lock
@@ -1495,6 +1497,22 @@ def _projection_header(header: dict | None, context: dict | None) -> dict:
     return merged
 
 
+@contextmanager
+def _without_prepared(conn: Any) -> Iterator[None]:
+    """No server-side prepared statements for this block (#768 C3).
+
+    Evicting a prepared statement sends a Close ("C") inside the write
+    pipeline; the pooler rejected it ("message contents do not agree with
+    length in message type C", then lost synchronization) on every full run.
+    """
+    threshold = conn.prepare_threshold
+    conn.prepare_threshold = None
+    try:
+        yield
+    finally:
+        conn.prepare_threshold = threshold
+
+
 def project_batch(
     settings: Any,
     after: str | None,
@@ -1581,7 +1599,7 @@ def project_batch(
                 raw_by_task[row["task_id"]].append(row)
 
         pending_actor_updates = []
-        with conn.pipeline():
+        with _without_prepared(conn), conn.pipeline():
             for task in tasks:
                 task_id = task["task_id"]
                 counts["tasks"] += 1
