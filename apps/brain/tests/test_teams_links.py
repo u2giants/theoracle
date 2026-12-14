@@ -250,6 +250,40 @@ def test_recovery_rescans_old_messages_with_links(db: Any) -> None:
     assert [r[2] for r in pending] == ["m5"]
 
 
+@pytest.mark.parametrize("still_denied", [False, True])
+def test_sweep_requeues_denied_links_once(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch, still_denied: bool
+) -> None:
+    db.execute(
+        "UPDATE cmap.connector_state SET cursor = cursor - 'teams_link_content_recovery' "
+        "WHERE origin = 'teams_chat'"
+    )
+    row = _chat(db, "m9", f"<p>{NAMED}</p>", "", T0)
+    ref = message_files.teams_files(row[4])[0]
+    db.execute(
+        "INSERT INTO cmap.message_file "
+        "(origin, message_ref, thread_key, file_ref, surface, status, gap_reason) "
+        "VALUES ('teams_chat', 'm9', 'chat-1', %s, 'link', 'gap', %s)",
+        (ref.file_ref, message_files.GAP_DENIED),
+    )
+    db.execute("UPDATE cmap.intake_item SET files_scanned_at = now()")
+    db.commit()
+    monkeypatch.setattr(teams_links, "judge_relevance", lambda c, n: (True, "business"))
+    shares = FakeShares()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if still_denied and request.url.host == "contoso.sharepoint.com":
+            return httpx.Response(403)
+        return shares.handler(request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        report = message_files.sweep(db, client)
+        assert report["gap" if still_denied else "ready"] == 1
+        assert message_files.sweep(db, client)["messages"] == 0
+    expected = ("gap", message_files.GAP_DENIED) if still_denied else ("ready", None)
+    assert _files(db)[0][1:3] == expected
+
+
 def test_short_link_is_a_known_gap(db: Any, storage: Any) -> None:
     row = _chat(db, "m7", f"<p>{LINK}</p>", "", T0)
     shares = FakeShares()
