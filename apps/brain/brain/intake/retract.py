@@ -18,8 +18,10 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+import psycopg
 from psycopg.types.json import Json
 
+from brain.db import insert_job
 from brain.extract.events import PRUNE_COVERAGE_SQL
 
 logger = logging.getLogger(__name__)
@@ -219,28 +221,21 @@ def retract_or_delete_source_data(
         "UPDATE cmap.chunk SET embedding = NULL WHERE source_id = ANY(%(ids)s::uuid[])",
         p,
     )
-    # Entities left with no live mention lose their generated text and translations.
-    orphan_rows = conn.execute(
-        "SELECT DISTINCT m.entity_id::text FROM cmap.mention m "
-        "JOIN cmap.chunk c ON c.id = m.chunk_id "
-        "WHERE c.source_id = ANY(%(ids)s::uuid[]) AND m.entity_id IS NOT NULL "
-        "AND NOT EXISTS (SELECT 1 FROM cmap.mention m2 "
-        "  JOIN cmap.chunk c2 ON c2.id = m2.chunk_id "
-        "  JOIN cmap.source s2 ON s2.id = c2.source_id "
-        "  WHERE m2.entity_id = m.entity_id AND s2.retracted_at IS NULL)",
-        p,
-    ).fetchall()
-    orphans = [r[0] for r in orphan_rows]
-    if orphans:
-        conn.execute(
-            "UPDATE cmap.entity SET description = NULL WHERE id = ANY(%s::uuid[])",
-            (orphans,),
-        )
-        conn.execute(
-            "DELETE FROM cmap.translation WHERE kind = 'entity' "
-            "AND ref_id = ANY(%s::uuid[])",
-            (orphans,),
-        )
+    # Entities left with no live mention lose their generated text and
+    # translations. A large source can make this scan minutes while the
+    # caller holds the intake lock (#768 B1, 2026-12-14 3:48 PM EST stopped
+    # all mail), so past 20 s it moves to its own job outside the lock.
+    prior = conn.execute("SELECT current_setting('statement_timeout')").fetchone()[0]
+    conn.execute("SAVEPOINT retract_orphans")
+    try:
+        conn.execute("SELECT set_config('statement_timeout', '20s', true)")
+        _clear_orphan_entities(conn, ids)
+        conn.execute("RELEASE SAVEPOINT retract_orphans")
+        conn.execute("SELECT set_config('statement_timeout', %s, true)", (prior,))
+    except psycopg.errors.QueryCanceled:
+        conn.execute("ROLLBACK TO SAVEPOINT retract_orphans")
+        conn.execute("RELEASE SAVEPOINT retract_orphans")
+        insert_job(conn, "entity_orphans", {"source_ids": ids})
     conn.execute(
         "DELETE FROM cmap.contradiction c WHERE EXISTS ("
         "SELECT 1 FROM cmap.relation r JOIN cmap.chunk ch ON ch.id = r.chunk_id "
@@ -401,3 +396,40 @@ def quarantine_or_revoke_source(conn: Any, source_id: str, reason: str) -> list[
     for (file_id,) in files:
         paths += quarantine_or_revoke_source(conn, file_id, reason)
     return paths
+
+def _clear_orphan_entities(conn: Any, ids: list[str]) -> None:
+    """Entities named only by retracted sources lose generated text and translations."""
+    p = {"ids": ids}
+    orphan_rows = conn.execute(
+        "SELECT DISTINCT m.entity_id::text FROM cmap.mention m "
+        "JOIN cmap.chunk c ON c.id = m.chunk_id "
+        "WHERE c.source_id = ANY(%(ids)s::uuid[]) AND m.entity_id IS NOT NULL "
+        "AND NOT EXISTS (SELECT 1 FROM cmap.mention m2 "
+        "  JOIN cmap.chunk c2 ON c2.id = m2.chunk_id "
+        "  JOIN cmap.source s2 ON s2.id = c2.source_id "
+        "  WHERE m2.entity_id = m.entity_id AND s2.retracted_at IS NULL)",
+        p,
+    ).fetchall()
+    orphans = [r[0] for r in orphan_rows]
+    if orphans:
+        conn.execute(
+            "UPDATE cmap.entity SET description = NULL WHERE id = ANY(%s::uuid[])",
+            (orphans,),
+        )
+        conn.execute(
+            "DELETE FROM cmap.translation WHERE kind = 'entity' "
+            "AND ref_id = ANY(%s::uuid[])",
+            (orphans,),
+        )
+
+
+def handle_entity_orphans(job: dict[str, Any]) -> None:
+    """Job ``entity_orphans``: the deferred orphan cleanup, outside the intake lock."""
+    from brain.db import get_pool
+
+    ids = [str(s) for s in (job.get("payload") or {}).get("source_ids") or []]
+    if not ids:
+        return
+    with get_pool().connection() as conn:
+        _clear_orphan_entities(conn, ids)
+        conn.commit()
