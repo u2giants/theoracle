@@ -655,6 +655,19 @@ def test_delta_and_backfill_run_on_their_own_lanes(db: Any) -> None:
     assert lanes == {"delta": "intake", "backfill": "intake_backfill"}
 
 
+def test_body_backfill_requeues_on_the_backfill_lane(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("brain.graph_ms.graph_token", lambda: "t")
+    monkeypatch.setattr(
+        "brain.intake.mail_copies.backfill_bodies", lambda conn, fetch: {"done": 0}
+    )
+    db.execute("TRUNCATE cmap.job")
+    db.commit()
+    collect.run_mail_body_backfill(_settings())
+    assert db.execute("SELECT lane FROM cmap.job").fetchall() == [("intake_backfill",)]
+
+
 def test_departed_employee_is_not_collected(db: Any) -> None:
     """#768 B1: a directory departure (disabled_at) drops the person from collection."""
     gone = "00000000-0000-4000-8000-0000000000c1"

@@ -1514,11 +1514,11 @@ def run_mail_body_backfill(settings: Settings | None = None) -> dict[str, Any]:
         report = mail_copies.backfill_bodies(conn, fetch)
     if not report["done"]:
         with get_pool(settings).connection() as conn:
-            insert_job(
-                conn,
-                "intake_collect",
-                {"mode": "mail_body_backfill"},
-                lane=INTAKE_BACKFILL_LANE,
+            # insert_job sends non-LANE_KINDS to main, behind map rebuilds.
+            conn.execute(
+                "INSERT INTO cmap.job (kind, payload, lane) "
+                "VALUES ('intake_collect', %s, %s)",
+                (Json({"mode": "mail_body_backfill"}), INTAKE_BACKFILL_LANE),
             )
             conn.commit()
     return report
