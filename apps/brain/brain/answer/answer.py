@@ -3870,6 +3870,10 @@ def _global_answer(
     duration_lines, duration_evidence = clickup_duration_items(question)
     company_lines = duration_lines + company_lines
     company_evidence = duration_evidence + company_evidence
+    try:
+        company_lines = _exception_rollup_lines(question) + company_lines
+    except Exception:  # noqa: BLE001 — optional evidence never fails an answer
+        logger.warning("answer arm exception_rollup failed; answering without it")
     point_items = [
         f"- [{point.get('relevance', '')}] {point.get('text', '')} "
         f"(sources: {', '.join(point['source_ids'])})"
