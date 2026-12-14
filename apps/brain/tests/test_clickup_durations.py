@@ -160,7 +160,7 @@ def test_duration_uses_submission_outside_event_cutoff(db, monkeypatch):
     assert "2 of 2 had a usable submission-to-approval interval" in findings[0]
     assert "Median observed elapsed time: 15.5 hours" in findings[0]
     # C1: the delay report also carries a verified 90th percentile and missingness.
-    assert any("90th percentile 27.1 hours across 2 licensing tasks" in f for f in findings)
+    assert any("90th percentile 27.1 hours across 2 open licensing tasks" in f for f in findings)
     assert any("0 of 2 had no usable interval" in f for f in findings)
 
 
