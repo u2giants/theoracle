@@ -282,7 +282,11 @@ def _fetch_mail(
     legacy = _record_mail_copies(
         conn, person, stats, present=present, defer_removals=prefetched is not None
     )
-    graph_mail.store(conn, threads, copies_recorded=True)
+    for i in range(0, len(threads), COPY_BATCH):
+        if i:
+            conn.commit()
+            lock_intake_source_changes(conn)
+        graph_mail.store(conn, threads[i : i + COPY_BATCH], copies_recorded=True)
     retracted = sum(retract_intake_item(conn, "email", ext) for ext in legacy)
     return PartitionResult(threads_written=len(threads), retracted=retracted)
 
@@ -347,6 +351,10 @@ def _record_mail_failure(conn: Any, person: Person, exc: BaseException) -> bool:
         return False
 
 
+# Copies (and threads) written per transaction before the intake lock is released.
+COPY_BATCH = 200
+
+
 def _record_mail_copies(
     conn: Any,
     person: Person,
@@ -364,8 +372,12 @@ def _record_mail_copies(
     tenant = os.environ.get("AZURE_TENANT_ID") or "default"
     now = datetime.now(UTC)
     owner = [str(person.employee_id)]
-    mail_copies.mark_verified(conn, tenant, str(person.email), now)
-    for mailbox, m in stats.copies:
+    for n, (mailbox, m) in enumerate(stats.copies):
+        if n and n % COPY_BATCH == 0:
+            # A long history read must not hold the shared intake lock for
+            # the whole mailbox (#768 C3: 40 min stalled delta collection).
+            conn.commit()
+            lock_intake_source_changes(conn)
         it = graph_mail._item(m)
         mail_copies.record_occurrence(
             conn,
@@ -383,6 +395,7 @@ def _record_mail_copies(
             observed_at=now,
             raw=m,
         )
+    mail_copies.mark_verified(conn, tenant, str(person.email), now)
     legacy: list[str] = []
     for mailbox, provider_id, internet_id in () if defer_removals else stats.removed:
         out = mail_copies.remove_occurrence(
