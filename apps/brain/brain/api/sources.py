@@ -1092,6 +1092,8 @@ def sources_health(user: Annotated[User, Depends(require_admin)]) -> dict[str, A
     - ``last_build`` is the newest ``cmap.graph_version`` row, which is written
       only after a successful projection, plus ``map_version`` — the version
       the map pages read (``brain.graph.version.current_graph_version``).
+    - ``backlog`` is queued and running ``cmap.job`` counts per stage (job
+      kind) with the oldest queued job's age in minutes (evidence plan C3).
     - ``spend_today`` sums the model usage counters each job records in
       ``payload.usage`` for jobs created in the New York day. There is no
       dollar-cost store in the system; ``usage`` is kept per counter so
@@ -1174,6 +1176,23 @@ def sources_health(user: Annotated[User, Depends(require_admin)]) -> dict[str, A
                 ),
             }
 
+        backlog = [
+            {
+                "stage": r[0],
+                "queued": int(r[1]),
+                "running": int(r[2]),
+                "oldest_queued_minutes": r[3],
+            }
+            for r in conn.execute(
+                "SELECT kind, count(*) FILTER (WHERE state = 'queued'), "
+                "count(*) FILTER (WHERE state = 'running'), "
+                "floor(extract(epoch FROM now() - min(created_at) "
+                "FILTER (WHERE state = 'queued')) / 60)::int "
+                "FROM cmap.job WHERE state IN ('queued', 'running') "
+                "GROUP BY kind ORDER BY kind"
+            ).fetchall()
+        ]
+
         connector_rows = conn.execute(
             "SELECT origin, status, watermark_at, last_success_at, last_error, "
             "consecutive_failures, backoff_until, "
@@ -1223,6 +1242,7 @@ def sources_health(user: Annotated[User, Depends(require_admin)]) -> dict[str, A
         "failed_extractions": failed_extractions,
         "last_build": last_build,
         "connectors": connectors,
+        "backlog": backlog,
         "spend_today": {
             "day": str(day_row[0]),
             "timezone": "America/New_York",

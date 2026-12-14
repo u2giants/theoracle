@@ -45,6 +45,7 @@ type Health = {
     map_version: number | null;
   } | null;
   connectors?: Connector[];
+  backlog?: { stage: string; queued: number; running: number; oldest_queued_minutes: number | null }[];
   spend_today: {
     day: string;
     timezone: string;
@@ -415,6 +416,24 @@ export function HealthPanel() {
               <ConnectorStrip connectors={health.connectors} onChanged={() => void refresh()} />
             )}
             <RosterList />
+
+            {health.backlog && (
+              <div data-testid="health-backlog">
+                <h4 className="text-sm font-medium">Backlog by stage</h4>
+                {health.backlog.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">Nothing queued or running.</p>
+                ) : (
+                  <ul className="text-sm">
+                    {health.backlog.map((b) => (
+                      <li key={b.stage}>
+                        {b.stage}: {b.queued.toLocaleString()} queued · {b.running} running
+                        {b.oldest_queued_minutes != null && ` · oldest ${b.oldest_queued_minutes} min`}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
 
             <div data-testid="health-last-build">
               <h4 className="text-sm font-medium">Last successful build</h4>
