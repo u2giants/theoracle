@@ -83,6 +83,11 @@ OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 META_BASE_URL = "https://api.meta.ai/v1"
 OPENAI_BASE_URL = "https://api.openai.com/v1"
 STRAITLY_BASE_URL = "https://api.straitly.ai/v1"
+# Straitly's plan allows 64 requests in flight across all keys
+# (straitly.ai/docs/errors). Relations alone ran up to 96 and drew 429s, so
+# every Straitly call in the process shares this many slots (#768).
+STRAITLY_MAX_IN_FLIGHT = 64
+_STRAITLY_SLOTS = threading.BoundedSemaphore(STRAITLY_MAX_IN_FLIGHT)
 ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 GLM_BASE_URL = "https://api.z.ai/api/coding/paas/v4"
 _GLM_PREFIX = "z-ai/"
@@ -1032,6 +1037,9 @@ def _post_chat_to(
     ) -> httpx.Response:
         if before_send is not None:
             before_send(json)
+        if base_url == STRAITLY_BASE_URL:
+            with _STRAITLY_SLOTS:
+                return httpx.post(url, headers=headers, json=json, timeout=timeout)
         return httpx.post(url, headers=headers, json=json, timeout=timeout)
 
     if (
