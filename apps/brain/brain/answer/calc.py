@@ -49,21 +49,28 @@ class Input:
     revision: int = 0
 
 
-def dedupe_inputs(inputs: Iterable[Input]) -> list[Input]:
-    """One input per business identifier: the latest revision wins.
-
-    Forwarded and mirrored copies of the same record (same identifier and
-    revision) count once; the copy whose smallest source id sorts first is
-    kept, so the result does not depend on arrival order.
-    """
+def dedupe_inputs(inputs: Iterable[Input]) -> list[Input] | None:
+    """Keep one sourced input per latest revision, or reject the calculation."""
     best: dict[str, Input] = {}
+    conflicts: set[str] = set()
     for item in inputs:
-        current = best.get(item.record_id)
-        if current is None or (item.revision, sorted(current.source_ids)) > (
-            current.revision,
-            sorted(item.source_ids),
-        ):
-            best[item.record_id] = item
+        key = item.record_id
+        current = best.get(key)
+        if current is None:
+            best[key] = item
+            continue
+        rank = (item.revision, bool(item.source_ids))
+        current_rank = (current.revision, bool(current.source_ids))
+        if rank > current_rank:
+            best[key] = item
+            conflicts.discard(key)
+        elif rank == current_rank:
+            if item.value != current.value:
+                conflicts.add(key)
+            if sorted(item.source_ids) < sorted(current.source_ids):
+                best[key] = item
+    if conflicts or any(not item.source_ids for item in best.values()):
+        return None
     return [best[key] for key in sorted(best)]
 
 
@@ -83,10 +90,14 @@ class Calculation:
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
             raise ValueError(f"unknown calculation kind {self.kind}")
-        self.inputs = dedupe_inputs(self.inputs)
-        self.result, self.denominator = _compute(
-            self.kind, self.inputs, set(self.numerator_ids)
-        )
+        inputs = dedupe_inputs(self.inputs)
+        self.inputs = inputs if inputs is not None else []
+        if inputs is None:
+            self.result, self.denominator = None, 0
+        else:
+            self.result, self.denominator = _compute(
+                self.kind, inputs, set(self.numerator_ids)
+            )
         if not self.id:
             self.id = _calc_id(self)
 
