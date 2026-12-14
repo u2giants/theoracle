@@ -95,7 +95,7 @@ def test_attachment_uses_configured_models_for_uncached_passes(monkeypatch, tmp_
     monkeypatch.setattr(pipeline, "_store_chunks", store)
     monkeypatch.setattr(pipeline, "resolve_and_store", MagicMock())
     monkeypatch.setattr(pipeline, "source_chain_ended", MagicMock())
-    monkeypatch.setattr(pipeline, "read_chunks", lambda _, raw, usage: [
+    monkeypatch.setattr(pipeline, "read_chunks", lambda _, raw, usage, **_kw: [
         vision.visual_read(raw, settings=cfg, usage=usage)
     ])
     submit = MagicMock(side_effect=AssertionError("must not submit a new batch"))

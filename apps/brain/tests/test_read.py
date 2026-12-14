@@ -195,6 +195,19 @@ def test_blank_pdf_page_uses_vision(monkeypatch) -> None:
     assert "Approved by J. Smith 2026-03-14" in chunks[1].text
 
 
+def test_pdf_page_vision_off_keeps_native_text_only(monkeypatch) -> None:
+    """C3: ClickUp image reading off means scanned pages are never vision-read."""
+    calls = fake_vision(monkeypatch, "vision_blank_page.json")
+    data = build_blank_page_pdf(
+        "Native page text that is long enough to stand on its own as a chunk and "
+        "never needs the vision reader, repeated so it clears the page minimum of "
+        "two hundred readable characters easily in this test fixture page here."
+    )
+    chunks = read_pdf(data, page_vision=False)
+    assert calls == []
+    assert chunks and all("visual" not in c.locator for c in chunks)
+
+
 @pytest.mark.parametrize(
     "scrambled_text",
     ["\x05\x94\x08 " * 80 + "˜·", "1" + "\x05\x94\x08 " * 200 + "˜·"],
