@@ -351,7 +351,9 @@ def _classify_chunk_with_model(
     if not known:
         raise FunctionAssignError("no active functions to classify against")
     if origin == DESIGNFLOW_LICENSING_ORIGIN:
-        weights = {LICENSING_FUNCTION_KEY: 1.0} if LICENSING_FUNCTION_KEY in known else {}
+        weights = (
+            {LICENSING_FUNCTION_KEY: 1.0} if LICENSING_FUNCTION_KEY in known else {}
+        )
         return weights, "deterministic"
     decision_res = _call_decision_classify(chunk_text, functions, settings)
     if decision_res is not None:
@@ -601,6 +603,44 @@ def backfill_eval_functions(conn: Any) -> int:
     return filled
 
 
+def _classify_and_write(
+    item: dict[str, Any],
+    functions: list[dict[str, Any]],
+    known: dict[str, str],
+    prompt_hash: str,
+    cfg: Settings,
+) -> None:
+    """Classify one chunk without holding a database connection over the model call.
+
+    Holding a pooled connection (idle in transaction) while waiting on the
+    model starved the shared pool and stalled relations workers (#768).
+    """
+    pool = get_pool()
+    with pool.connection() as conn:
+        priors = _hint_prior(conn, item["department_hint"])
+        priors.update(_speaker_priors(conn, item["speaker"]))
+        conn.commit()
+    weights, used_model = _classify_chunk_with_model(
+        item["text"],
+        functions,
+        priors,
+        cfg,
+        origin=item.get("origin"),
+    )
+    payload = {"functions": [{"key": key, "weight": w} for key, w in weights.items()]}
+    with pool.connection() as conn:
+        _write_chunk_functions(
+            conn,
+            item["chunk_id"],
+            weights,
+            known,
+            prompt_hash,
+            used_model,
+            payload,
+        )
+        conn.commit()
+
+
 def run_function_assign(settings: Settings | None = None) -> dict[str, int]:
     """Classify pending chunks, roll up source/entity rows, backfill eval."""
     cfg = settings if settings is not None else get_settings()
@@ -621,31 +661,9 @@ def run_function_assign(settings: Settings | None = None) -> dict[str, int]:
             "no model on the flat seat or decision model (BRAIN_DECISION_MODEL / BRAIN_FLAT_MODEL / BRAIN_FRONTIER_MODEL)"
         )
     classified = 0
-    with get_pool().connection() as conn:
-        for item in pending:
-            priors = _hint_prior(conn, item["department_hint"])
-            priors.update(_speaker_priors(conn, item["speaker"]))
-            weights, used_model = _classify_chunk_with_model(
-                item["text"],
-                functions,
-                priors,
-                cfg,
-                origin=item.get("origin"),
-            )
-            payload = {
-                "functions": [{"key": key, "weight": w} for key, w in weights.items()]
-            }
-            _write_chunk_functions(
-                conn,
-                item["chunk_id"],
-                weights,
-                known,
-                prompt_hash,
-                used_model,
-                payload,
-            )
-            conn.commit()
-            classified += 1
+    for item in pending:
+        _classify_and_write(item, functions, known, prompt_hash, cfg)
+        classified += 1
 
     with get_pool().connection() as conn:
         sources = _aggregate_sources(conn, known)
@@ -744,31 +762,10 @@ def assign_sources_functions(
         conn.commit()
 
     classified = 0
+    for item in pending:
+        _classify_and_write(item, functions, known, prompt_hash, cfg)
+        classified += 1
     with pool.connection() as conn:
-        for item in pending:
-            priors = _hint_prior(conn, item["department_hint"])
-            priors.update(_speaker_priors(conn, item["speaker"]))
-            weights, used_model = _classify_chunk_with_model(
-                item["text"],
-                functions,
-                priors,
-                cfg,
-                origin=item.get("origin"),
-            )
-            payload = {
-                "functions": [{"key": key, "weight": w} for key, w in weights.items()]
-            }
-            _write_chunk_functions(
-                conn,
-                item["chunk_id"],
-                weights,
-                known,
-                prompt_hash,
-                used_model,
-                payload,
-            )
-            conn.commit()
-            classified += 1
         sources = _aggregate_sources_subset(conn, cleaned_ids, known)
         conn.commit()
     stats = {"classified": classified, "sources": sources}
