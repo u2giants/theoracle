@@ -60,8 +60,10 @@ def check_database(settings: Settings | None = None) -> bool:
     cfg = settings if settings is not None else get_settings()
     if cfg.database_url is None:
         return False
+    # Use the shared pool: a separate connection was refused once other
+    # clients filled the session pooler's 15 slots (2026-12-13 9:45 PM EST).
     try:
-        with psycopg.connect(cfg.database_url, connect_timeout=3) as conn:
+        with get_pool(cfg).connection(timeout=5) as conn:
             conn.execute("SELECT 1")
     except Exception:
         return False
