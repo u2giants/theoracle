@@ -79,8 +79,15 @@ export function resolveEffective<T extends Person>(real: T, target: T | null): {
   return { effective: target, impersonating: true };
 }
 
-/** While viewing as someone, only reads reach the brain. */
-export function brainCallAllowedWhileImpersonating(method: string, _path: string[]): boolean {
+// Asking a question is allowed while viewing as someone (owner decision
+// 2026-12-14): POST /answer changes no business data; it only records the
+// answer trace under the viewed employee, and the start/stop audit shows who
+// was really asking.
+const READ_ONLY_POSTS = new Set(['answer']);
+
+/** While viewing as someone, only reads and questions reach the brain. */
+export function brainCallAllowedWhileImpersonating(method: string, path: string[]): boolean {
   const verb = method.toUpperCase();
-  return verb === 'GET' || verb === 'HEAD';
+  if (verb === 'GET' || verb === 'HEAD') return true;
+  return verb === 'POST' && READ_ONLY_POSTS.has(path.join('/'));
 }

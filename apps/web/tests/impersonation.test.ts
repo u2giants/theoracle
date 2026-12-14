@@ -55,8 +55,10 @@ test('cookie claim verifies only for the same admin, unexpired, untampered', () 
 test('only reads reach the brain while viewing as someone', () => {
   assert.equal(brainCallAllowedWhileImpersonating('GET', ['sources']), true);
   assert.equal(brainCallAllowedWhileImpersonating('HEAD', ['sources']), true);
+  // Asking Brain is allowed (owner decision 2026-12-14).
+  assert.equal(brainCallAllowedWhileImpersonating('POST', ['answer']), true);
   for (const [m, p] of [
-    ['POST', ['answer']],
+    ['POST', ['answer', 'traces']],
     ['POST', ['sources']],
     ['POST', ['map', 'rebuild']],
     ['POST', ['corrections', 'notes']],
