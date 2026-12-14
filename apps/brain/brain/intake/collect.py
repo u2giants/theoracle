@@ -599,6 +599,10 @@ def run_collect(
             if state is None or not people:
                 continue
             reason = _collectable(state, now)
+            if reason == "backoff" and history_days is not None:
+                # Backoff follows other mailboxes' failures; a one-mailbox
+                # history re-read still runs (#768 C3). Pause/auth still stop it.
+                reason = None
             if reason is not None:
                 report["skipped_origins"][origin] = reason
                 backfill_complete = False

@@ -784,10 +784,18 @@ def test_history_backfill_reads_older_mail_without_widening_delta(
         return PartitionResult()
 
     _fetchers(monkeypatch, teams_chat=chat, email=mail)
+    # Another mailbox's failure put email in backoff; the history read still runs.
+    db.execute(
+        "UPDATE cmap.connector_state SET backoff_until = now() + interval '10 minutes' "
+        "WHERE origin = 'email'"
+    )
+    db.commit()
     collect.run_collect(
         _settings(), mode="backfill", employee_id=EMP_A, history_days=270
     )
     assert [(o, d) for o, d, _ in seen] == [("email", 270)]
+    db.execute("UPDATE cmap.connector_state SET backoff_until = NULL WHERE origin = 'email'")
+    db.commit()
     assert seen[0][2] < datetime.now(UTC) - timedelta(days=269)
     seen.clear()
     collect.run_collect(_settings())
