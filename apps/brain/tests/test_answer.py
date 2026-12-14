@@ -686,7 +686,9 @@ def test_answer_endpoint_round_trip(
         "context_tokens",
         "trace_id",
         "strategies_fired",
+        "records_freshness",
     }
+    assert set(body["records_freshness"]) == {"checked_through", "behind", "behind_since"}
     assert body["mode_used"] == "local"
     assert body["citations"][0]["source_id"] == source_id
     assert (

@@ -26,7 +26,38 @@ type Answer = {
   context_tokens?: number;
   trace_id?: string;
   strategies_fired?: string[];
+  records_freshness?: {
+    checked_through: string | null;
+    behind: boolean;
+    behind_since: string | null;
+  };
 };
+
+const EST_TIME = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  month: 'short',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+  timeZoneName: 'short',
+});
+
+function RecordsFreshness({ freshness }: { freshness: NonNullable<Answer['records_freshness']> }) {
+  const at = (value: string | null) => (value ? EST_TIME.format(new Date(value)) : 'unknown');
+  if (freshness.behind) {
+    return (
+      <p className="rounded border border-amber-300 bg-amber-50 px-2 py-1 text-xs text-amber-900" data-testid="records-freshness" role="status">
+        Some company mail is behind: records may be missing after {at(freshness.behind_since)}. Recent
+        events may not be reflected in this answer.
+      </p>
+    );
+  }
+  return (
+    <p className="text-xs text-muted-foreground" data-testid="records-freshness">
+      Company mail checked through {at(freshness.checked_through)}.
+    </p>
+  );
+}
 
 type TraceItem = {
   id: string;
@@ -212,6 +243,7 @@ function AnswerView({ answer, isAdmin }: { answer: Answer; isAdmin: boolean }) {
           ))}
         </ol>
       )}
+      {answer.records_freshness && <RecordsFreshness freshness={answer.records_freshness} />}
       <div className="text-xs text-muted-foreground" data-testid="answer-meta">
         <p>Mode used: {answer.mode_used}</p>
         {answer.entities.length > 0 && (
