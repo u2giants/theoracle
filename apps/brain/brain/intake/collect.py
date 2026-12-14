@@ -200,7 +200,6 @@ def _fetch_mail(
     person: Person,
     since: datetime,
     *,
-    commit_every: int | None = None,
     prefetched: tuple[Any, Any] | None = None,
 ) -> PartitionResult:
     """``prefetched`` is (baseline, _read_mail result) read ahead by the re-read."""
@@ -218,12 +217,12 @@ def _fetch_mail(
         threads, present, stats = _read_mail(mailbox, since, baseline[0], floor)
     else:
         baseline, (threads, present, stats) = prefetched
+    # Keep the inventory check, copy changes, and freshness in the same
+    # transaction through the caller's mailbox checkpoint.
     lock_intake_source_changes(conn)
     if _mail_baseline(conn, mailbox) != baseline:
         raise GraphPagingError("mail inventory superseded by a concurrent collector")
-    legacy = _record_mail_copies(
-        conn, person, stats, present=present, commit_every=commit_every
-    )
+    legacy = _record_mail_copies(conn, person, stats, present=present)
     graph_mail.store(conn, threads, copies_recorded=True)
     retracted = sum(retract_intake_item(conn, "email", ext) for ext in legacy)
     return PartitionResult(threads_written=len(threads), retracted=retracted)
@@ -295,7 +294,6 @@ def _record_mail_copies(
     stats: Any,
     *,
     present: set[str],
-    commit_every: int | None = None,
 ) -> list[str]:
     """B1: store each mailbox copy with its owner's rights; remove copies per mailbox.
 
@@ -307,11 +305,7 @@ def _record_mail_copies(
     now = datetime.now(UTC)
     owner = [str(person.employee_id)]
     mail_copies.mark_verified(conn, tenant, str(person.email), now)
-    for n, (mailbox, m) in enumerate(stats.copies, 1):
-        if commit_every and n % commit_every == 0:
-            # Each copy is an idempotent upsert; short transactions release the
-            # shared intake lock so retraction and ingest never wait behind us.
-            conn.commit()
+    for mailbox, m in stats.copies:
         it = graph_mail._item(m)
         mail_copies.record_occurrence(
             conn,
@@ -1243,7 +1237,6 @@ def restore_false_withdrawals(conn: Any) -> int:
     return len(rows)
 
 
-REREAD_BATCH = 200
 # Mailboxes whose provider paging runs ahead in parallel during the re-read.
 REREAD_WORKERS = 4
 
@@ -1309,7 +1302,6 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
                         conn,
                         person,
                         since,
-                        commit_every=REREAD_BATCH,
                         prefetched=future.result(),
                     )
                     conn.execute(
