@@ -391,3 +391,70 @@ def test_inventory_collects_moved_in_window_mail_the_date_read_missed() -> None:
     stats = graph_mail.Stats()
     threads, _ = graph_mail.reconcile_mailbox(client, BOX_A, SINCE, stats, [])
     assert stats.caught_up == 0 and threads == []
+
+
+@pytest.mark.parametrize("paused", [True, False])
+def test_reread_pause_and_retry(monkeypatch: pytest.MonkeyPatch, paused: bool) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from brain.intake import collect
+
+    conn = Mock()
+    monkeypatch.setattr(
+        collect, "get_pool", lambda _: SimpleNamespace(connection=lambda: nullcontext(conn))
+    )
+    monkeypatch.setattr(
+        collect,
+        "_states",
+        lambda _: {
+            "email": {
+                "status": "paused" if paused else "healthy",
+                "backoff_until": None,
+                "cursor": {"b1_reread_started_at": datetime.now(UTC).isoformat()},
+            }
+        },
+    )
+    roster = Mock(return_value=[
+        SimpleNamespace(origins=["email"], email="a@test.invalid", employee_id="a", backfill_days=30)
+    ])
+    read = Mock(side_effect=GraphPagingError("incomplete inventory"))
+    failure = Mock()
+    monkeypatch.setattr(collect, "_roster", roster)
+    monkeypatch.setattr(collect, "_mail_baseline", lambda *_: ([], None))
+    monkeypatch.setattr(collect, "_read_mail", read)
+    monkeypatch.setattr(collect, "_record_mail_failure", failure)
+
+    if paused:
+        assert collect.run_mail_reread()["skipped"] == "paused"
+        roster.assert_not_called()
+        read.assert_not_called()
+        failure.assert_not_called()
+    else:
+        with pytest.raises(RuntimeError, match="Mail reread incomplete"):
+            collect.run_mail_reread()
+        read.assert_called_once()
+        failure.assert_called_once()
+        conn.rollback.assert_called_once()
+    conn.execute.assert_not_called()
+
+
+def test_reread_records_inventory_before_removing_copies(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from brain.intake import collect, mail_copies
+
+    conn = Mock()
+    person = SimpleNamespace(email="a@test.invalid", employee_id="a")
+    stats = graph_mail.Stats()
+    stats.removed.append((person.email, "deleted", "<message@test.invalid>"))
+    remove = Mock(return_value="copy_removed")
+    monkeypatch.setattr(mail_copies, "mark_verified", Mock())
+    monkeypatch.setattr(mail_copies, "remove_occurrence", remove)
+
+    collect._record_mail_copies(conn, person, stats, present=set(), defer_removals=True)
+    remove.assert_not_called()
+    collect._record_mail_copies(conn, person, stats, present=set())
+    remove.assert_called_once()

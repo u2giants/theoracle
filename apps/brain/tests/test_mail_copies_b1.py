@@ -355,6 +355,12 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
         db.commit()
         ingest.ingest_thread(db, "email", key, "t", recent)
         db.commit()
+    db.execute(
+        "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, "
+        "body_text, content_hash, raw) VALUES ('email', '<missing-sibling@x>', "
+        "'held', %s, 'missing sibling', md5('missing sibling'), %s)",
+        (recent, Json({"internetMessageId": "<missing-sibling@x>"})),
+    )
     # A source can hold several thread rows; one with no items must not hide
     # a source whose other row keeps a live copy (#768 B1 fix).
     db.execute(
@@ -375,7 +381,8 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
             (EMP_B, BOX_B),
         )
     db.execute(
-        "UPDATE cmap.connector_state SET cursor = '{}'::jsonb WHERE origin = 'email'"
+        "UPDATE cmap.connector_state SET status = 'healthy', backoff_until = NULL, "
+        "cursor = '{}'::jsonb WHERE origin = 'email'"
     )
     db.commit()
 
@@ -425,6 +432,10 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
         assert scopes["unheld"] == "quarantined"
     assert scopes["held"] != "quarantined" and scopes["old"] != "quarantined"
     assert scopes["imported"] != "quarantined"
+    assert db.execute(
+        "SELECT retracted_at IS NOT NULL FROM cmap.intake_item "
+        "WHERE origin = 'email' AND external_id = '<missing-sibling@x>'"
+    ).fetchone()[0] is (not departed_mailbox)
     # Resumable: a second run skips the finished mailbox and quarantines nothing new.
     again = collect.run_mail_reread()
     assert again["skipped_done"] == 1 and again["quarantined"] == 0
