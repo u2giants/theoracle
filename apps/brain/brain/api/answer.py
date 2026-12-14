@@ -7,6 +7,7 @@ server-side session store — conversation history rides on the request.
 
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import Annotated, Any
 
@@ -19,6 +20,7 @@ from brain.api.deps import User, current_user, require_admin
 from brain.db import get_pool
 from brain.intake.mail_copies import safe_mail_freshness
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -69,6 +71,12 @@ def post_answer(
         )
     except AnswerError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 — never a bare 500 to the user
+        logger.exception("answer failed with an unexpected error")
+        raise HTTPException(
+            status_code=502,
+            detail="The answer could not be completed right now; please try again.",
+        ) from exc
     # C2/B1: every answer states how current the mail is (#768).
     result["records_freshness"] = safe_mail_freshness()
     return result
