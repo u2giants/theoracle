@@ -717,3 +717,31 @@ def test_body_backfill_is_bounded_screened_and_resumable(db: Any) -> None:
     assert {r[0]: r[1] for r in rows} == hashes
     assert not any("Hunter2" in r[2] for r in rows)
     assert mail_copies.backfill_bodies(db, fetch)["checked"] == 0
+
+
+def test_freshness_summary_names_no_mailbox_and_ignores_denied(db: Any) -> None:
+    """C2: screens get a company-level as-of time; denied boxes don't count."""
+    now = datetime.now(UTC)
+    rows = [
+        ("a@x", "fresh", now - timedelta(minutes=10)),
+        ("b@x", "fresh", now - timedelta(minutes=40)),
+        ("gone@x", "denied", None),
+    ]
+    for box, state, at in rows:
+        db.execute(
+            "INSERT INTO cmap.mailbox_freshness (tenant_id, mailbox, state, last_verified_at) "
+            "VALUES ('t1', %s, %s, %s)",
+            (box, state, at),
+        )
+    summary = mail_copies.mail_freshness_summary(db)
+    assert summary["behind"] is False
+    assert summary["behind_since"] is None
+    assert "@" not in str(summary)
+    db.execute(
+        "INSERT INTO cmap.mailbox_freshness (tenant_id, mailbox, state, last_verified_at) "
+        "VALUES ('t1', 'c@x', 'incomplete', %s)",
+        (now - timedelta(hours=5),),
+    )
+    summary = mail_copies.mail_freshness_summary(db)
+    assert summary["behind"] is True
+    assert summary["behind_since"] is not None

@@ -403,6 +403,42 @@ def freshness(conn: Any, tenant_id: str, mailbox: str) -> dict[str, Any]:
     return {"state": row[0], "last_verified_at": row[1], "safe_reason": row[2]}
 
 
+STALE_AFTER_HOURS = 2
+
+
+def mail_freshness_summary(conn: Any, tenant_id: str | None = None) -> dict[str, Any]:
+    """C2: company-level mail freshness for answer screens (#768).
+
+    Never names a mailbox or counts mailboxes: users see the Brain only.
+    Denied mailboxes (unlicensed or departed) are excluded from coverage
+    already, so they do not make mail look behind. ``checked_through`` is
+    the oldest last-verified time among mailboxes Oracle reads; ``behind``
+    is true when any read mailbox is incomplete or older than
+    STALE_AFTER_HOURS, with ``behind_since`` its oldest verified time.
+    """
+    where = "WHERE state <> 'denied'"
+    params: tuple[Any, ...] = ()
+    if tenant_id is not None:
+        where += " AND tenant_id = %s"
+        params = (tenant_id,)
+    row = conn.execute(
+        "SELECT min(last_verified_at), "
+        "  bool_or(state <> 'fresh' OR last_verified_at IS NULL "
+        f"    OR last_verified_at < now() - interval '{STALE_AFTER_HOURS} hours'), "
+        "  min(last_verified_at) FILTER (WHERE state <> 'fresh' "
+        f"    OR last_verified_at < now() - interval '{STALE_AFTER_HOURS} hours') "
+        f"FROM cmap.mailbox_freshness {where}",
+        params,
+    ).fetchone()
+    if row is None or (row[0] is None and row[1] is None):
+        return {"checked_through": None, "behind": True, "behind_since": None}
+    return {
+        "checked_through": row[0].isoformat() if row[0] else None,
+        "behind": bool(row[1]),
+        "behind_since": row[2].isoformat() if row[2] else None,
+    }
+
+
 BODY_BACKFILL_KEY = "b2_body_backfill_after"
 
 

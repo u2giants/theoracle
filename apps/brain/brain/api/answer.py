@@ -17,6 +17,7 @@ from brain.answer.answer import HISTORY_TURNS, AnswerError, answer_question
 from brain.answer.lenses import lens_keys
 from brain.api.deps import User, current_user, require_admin
 from brain.db import get_pool
+from brain.intake.mail_copies import mail_freshness_summary
 
 router = APIRouter()
 
@@ -58,7 +59,7 @@ def post_answer(
         -HISTORY_TURNS:
     ]
     try:
-        return answer_question(
+        result = answer_question(
             question,
             body.mode,
             history,
@@ -68,6 +69,10 @@ def post_answer(
         )
     except AnswerError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    # C2/B1: every answer states how current the mail is (#768).
+    with get_pool().connection() as conn:
+        result["records_freshness"] = mail_freshness_summary(conn)
+    return result
 
 
 _TRACE_COLUMNS = (
