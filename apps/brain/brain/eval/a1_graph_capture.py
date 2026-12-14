@@ -49,9 +49,9 @@ ROSTER_SQL = (
     " AND 'email' = ANY(origins)"
 )
 
-# Per mailbox: start of its collection window, and its newest collected watermark.
+# Legacy mailboxes without a recorded backfill start have an unknown start.
 WINDOW_SQL = (
-    "SELECT lower(r.email), r.backfill_done_at - make_interval(days => r.backfill_days), "
+    "SELECT lower(r.email), (cs.cursor->>('backfill_since:' || r.employee_id::text))::timestamptz, "
     "(cs.cursor->>r.employee_id::text)::timestamptz FROM cmap.intake_roster r "
     "LEFT JOIN cmap.connector_state cs ON cs.origin = 'email' "
     "WHERE r.active AND r.email IS NOT NULL AND 'email' = ANY(r.origins)"
@@ -128,8 +128,8 @@ def capture(
     failures: dict[str, int] = {}
     source_copies = 0
     source_ids: set[str] = set()
-    # Per message: (earliest received, earliest window start, newest watermark).
-    received: dict[str, tuple[Any, Any, Any]] = {}
+    # Keep each copy's timestamp and mailbox bounds together.
+    copies: dict[str, list[tuple[Any, Any, Any]]] = {}
     # Per message: largest created-minus-received lag and the folders holding it.
     lag: dict[str, float] = {}
     folders: dict[str, set[str]] = {}
@@ -163,15 +163,9 @@ def capture(
             if m.get("id"):
                 graph_ids.setdefault(mid, set()).add(str(m["id"]))
             start, mark = windows.get(box, (None, None))
-            prev = received.get(mid)
-            if prev is None:
-                received[mid] = (when, start, mark)
-            else:
-                received[mid] = (
-                    min((t for t in (prev[0], when) if t), default=None),
-                    min((t for t in (prev[1], start) if t), default=None),
-                    max((t for t in (prev[2], mark) if t), default=None),
-                )
+            copies.setdefault(mid, []).append((when, start, mark))
+
+    received = {mid: _representative_window(windows) for mid, windows in copies.items()}
 
     oracle_active: set[str] = set()
     oracle_retracted: set[str] = set()
@@ -256,13 +250,32 @@ def _iso(value: Any) -> str | None:
 def _in_window(
     missing: set[str], received: dict[str, tuple[Any, Any, Any]]
 ) -> list[str]:
-    out = []
-    for mid in missing:
-        when, start, mark = received.get(mid, (None, None, None))
-        if when is not None and start is not None and when >= start:
-            if mark is None or when <= mark:
-                out.append(mid)
-    return out
+    return [mid for mid in missing if _window_bucket(*received[mid]) == "in_window"]
+
+
+def _window_bucket(when: Any, start: Any, mark: Any) -> str:
+    if when is None or start is None:
+        return "window_unknown"
+    if when < start:
+        return "before_window"
+    if mark is not None and when > mark:
+        return "after_last_pass"
+    return "in_window"
+
+
+def _representative_window(copies: list[tuple[Any, Any, Any]]) -> tuple[Any, Any, Any]:
+    by_bucket: dict[str, tuple[Any, Any, Any]] = {}
+    for copy in copies:
+        bucket = _window_bucket(*copy)
+        previous = by_bucket.get(bucket)
+        if previous is None or (bucket == "in_window" and copy[0] < previous[0]):
+            by_bucket[bucket] = copy
+    if "in_window" in by_bucket:
+        return by_bucket["in_window"]
+    if len(by_bucket) == 1:
+        return copies[0]
+    # A gap between mailboxes has neither a single before nor after label.
+    return None, None, None
 
 
 def _parse_ts(value: Any) -> Any:
@@ -277,25 +290,19 @@ def _missing_split(
     missing: set[str], received: dict[str, tuple[Any, Any, Any]]
 ) -> dict[str, Any]:
     """Counts only: missing mail before its window, inside it, or after the last pass."""
-    before = inside = after = unknown = 0
+    counts = dict.fromkeys(
+        ("before_window", "in_window", "after_last_pass", "window_unknown"), 0
+    )
     by_month: dict[str, int] = {}
     for mid in missing:
-        when, start, mark = received.get(mid, (None, None, None))
-        if when is None or start is None:
-            unknown += 1
-        elif when < start:
-            before += 1
-        elif mark is not None and when > mark:
-            after += 1
-        else:
-            inside += 1
+        when, start, mark = received[mid]
+        bucket = _window_bucket(when, start, mark)
+        counts[bucket] += 1
+        if bucket == "in_window":
             key = when.strftime("%Y-%m")
             by_month[key] = by_month.get(key, 0) + 1
     return {
-        "missing_before_window": before,
-        "missing_in_window": inside,
-        "missing_after_last_pass": after,
-        "missing_window_unknown": unknown,
+        **{f"missing_{bucket}": count for bucket, count in counts.items()},
         "missing_in_window_by_month": dict(sorted(by_month.items())),
     }
 

@@ -451,15 +451,26 @@ def _parse(ts: str) -> datetime:
     return datetime.fromisoformat(ts)
 
 
-def _advance_partition(conn: Any, origin: str, employee_id: str, ts: datetime) -> None:
+def _advance_partition(
+    conn: Any, origin: str, employee_id: str, ts: datetime,
+    *, backfill_since: datetime | None = None,
+) -> None:
     """Move one partition's watermark forward (never backward), then commit."""
     conn.execute(
         "UPDATE cmap.connector_state SET cursor = cursor || jsonb_build_object("
         "  %(k)s::text, CASE WHEN cursor->>%(k)s IS NULL "
         "    OR (cursor->>%(k)s)::timestamptz < %(ts)s::timestamptz "
-        "  THEN %(ts)s::text ELSE cursor->>%(k)s END), updated_at = now() "
+        "  THEN %(ts)s::text ELSE cursor->>%(k)s END) "
+        "|| CASE WHEN %(since)s::timestamptz IS NULL THEN '{}'::jsonb "
+        "   ELSE jsonb_build_object(%(start_key)s::text, LEAST("
+        "     (cursor->>%(start_key)s)::timestamptz, %(since)s::timestamptz)) END, "
+        "updated_at = now() "
         "WHERE origin = %(o)s",
-        {"k": employee_id, "ts": _iso(ts), "o": origin},
+        {
+            "k": employee_id, "ts": _iso(ts), "o": origin,
+            "start_key": f"backfill_since:{employee_id}",
+            "since": _iso(backfill_since) if backfill_since is not None else None,
+        },
     )
     conn.commit()
 
@@ -648,7 +659,10 @@ def run_collect(
                     continue
                 report["retracted"] += retracted
                 seen |= res.seen
-                _advance_partition(conn, origin, person.employee_id, now)
+                _advance_partition(
+                    conn, origin, person.employee_id, now,
+                    backfill_since=since if origin == "email" and mode == "backfill" else None,
+                )
                 ok += 1
             report["partitions_ok"] += ok
             report["partitions_failed"] += failed

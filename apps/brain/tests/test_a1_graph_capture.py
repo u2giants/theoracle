@@ -1,4 +1,5 @@
 import logging
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -188,6 +189,49 @@ def test_missing_mail_is_split_by_collection_window():
     assert [x["internet_message_id"] for x in rows] == ["<Moved>", "<lost>"]
     assert rows[1]["mailboxes"] == ["a@pop.com"] and rows[1]["folders"] == ["archive"]
     assert "lost" not in str(p)
+
+
+def test_missing_mail_uses_the_window_of_each_copy():
+    replay = [("1", _raw("c1", "a@pop.com", "b@pop.com"))]
+    conn = _Conn(replay, ["a@pop.com", "b@pop.com"], {})
+    conn.windows = [
+        (
+            "a@pop.com",
+            cap._parse_ts("2026-08-01T00:00:00Z"),
+            cap._parse_ts("2026-09-30T00:00:00Z"),
+        ),
+        (
+            "b@pop.com",
+            cap._parse_ts("2026-11-01T00:00:00Z"),
+            cap._parse_ts("2026-12-01T00:00:00Z"),
+        ),
+    ]
+    source = [
+        {"internetMessageId": "gap", "receivedDateTime": "2026-10-15T00:00:00Z"},
+        {"internetMessageId": "covered", "receivedDateTime": "2026-11-15T00:00:00Z"},
+    ]
+    result = cap.capture(conn, lambda box, cid: source, private=True)
+
+    assert result["missing_window_unknown"] == 1
+    assert result["missing_in_window"] == result["missing_in_window_trace"]["count"] == 1
+    [covered] = result["_private_in_window_missing"]
+    assert covered["internet_message_id"] == "covered"
+    assert covered["window_start"] == "2026-11-01T00:00:00+00:00"
+
+
+def test_backfill_checkpoint_uses_the_requested_start():
+    from brain.intake import collect
+
+    conn = Mock()
+    requested = cap._parse_ts("2026-08-01T00:00:00Z")
+    watermark = cap._parse_ts("2026-10-30T00:00:00Z")
+    collect._advance_partition(conn, "email", "employee", watermark, backfill_since=requested)
+
+    _, params = conn.execute.call_args.args
+    assert params["start_key"] == "backfill_since:employee"
+    assert params["since"] == requested.isoformat()
+    assert params["ts"] == watermark.isoformat()
+    conn.commit.assert_called_once()
 
 
 def test_message_held_under_another_conversation_is_matched():
