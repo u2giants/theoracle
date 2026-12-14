@@ -543,6 +543,9 @@ def handle_a1_graph_capture(job: dict[str, Any]) -> None:
         result = capture(
             conn, _graph_lookup(client), payload.get("ids"), private=private
         )
+        # End the read transaction before slow Graph probes: an open snapshot
+        # held for the whole probe blocked vacuum and index builds (2026-12-14).
+        conn.commit()
         if private:
             from brain.eval.source_coverage import store_result
 
@@ -550,6 +553,7 @@ def handle_a1_graph_capture(job: dict[str, Any]) -> None:
                 for row in result.get("_private_in_window_missing", []):
                     row["collector_probe"] = _collector_probe(row)
             store_result(conn, f"a1_graph_capture:{job.get('id')}", result)
+            conn.commit()
             result.pop("_private_in_window_missing", None)
             result["private_result_stored"] = True
     logger.info("a1_graph_capture %s", json.dumps(result, sort_keys=True))
