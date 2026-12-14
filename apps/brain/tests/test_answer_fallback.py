@@ -195,3 +195,16 @@ def test_map_step_stops_at_answer_budget(monkeypatch: pytest.MonkeyPatch) -> Non
     assert [p["text"] for p in points] == ["b0"]
     assert stops == ["answer_budget_map"]
     assert took < 2.5
+
+
+def test_slow_arm_is_abandoned_at_its_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A hung arm is cut off at its cap instead of holding the answer."""
+    import time as _time
+
+    monkeypatch.setattr(answer_mod, "ARM_TIMEOUT_S", 1.0)
+    strategies: list[str] = []
+    t0 = _time.monotonic()
+    out = answer_mod._optional("chunks", lambda: _time.sleep(4) or ["late"], [], strategies, t0)
+    assert out == []
+    assert strategies == ["skipped_chunks_timeout"]
+    assert _time.monotonic() - t0 < 2.5

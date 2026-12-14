@@ -670,7 +670,7 @@ def test_graph_timeout_degrades_local_answer(
     monkeypatch.setattr(answer_mod, "_graph_context", slow)
     result = answer_question(STALL_QUESTION, "local", [])
     assert result["mode_used"] == "local"
-    assert "graph_context_timeout" in result["strategies_fired"]
+    assert "skipped_graph_context" in result["strategies_fired"]
 
 
 def test_answer_endpoint_round_trip(

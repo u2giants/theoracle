@@ -57,7 +57,6 @@ from typing import Any
 import httpx
 from psycopg import Error as PostgresError
 from psycopg.errors import QueryCanceled
-from redis.exceptions import RedisError
 
 from brain.answer import calc, lexical
 from brain.answer.impact import scenario_subject, trace_impact
@@ -1381,6 +1380,9 @@ def _apply_fact_corrections(
 # error, or once the arm budget is spent, and the skip is recorded in the trace
 # so the answer is flagged as resting on less evidence.
 OPTIONAL_ARMS_BUDGET_S = 60.0
+# Hard cap per arm; an arm past it is abandoned, not waited for.
+ARM_TIMEOUT_S = 20.0
+_ARM_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="answer-arm")
 
 
 def _optional(
@@ -1390,19 +1392,34 @@ def _optional(
     strategies: list[str],
     started: float,
 ) -> Any:
-    """Run one optional evidence arm; skip it on error or when over budget."""
+    """Run one optional evidence arm under a hard time cap; skip it on error or timeout.
+
+    The arm runs on a worker thread and is abandoned (not waited for) when its
+    cap passes, so one slow query can never hold the whole answer. Each arm
+    logs one timing line.
+    """
     if (
         time.monotonic() - started > OPTIONAL_ARMS_BUDGET_S
         or _time_left() < FINAL_CALL_RESERVE_S
     ):
         strategies.append(f"skipped_{name}_budget")
+        logger.info("answer arm %s skipped: budget", name)
         return default
+    cap = min(ARM_TIMEOUT_S, _time_left() - FINAL_CALL_RESERVE_S)
+    arm_started = time.monotonic()
+    future = _ARM_POOL.submit(contextvars.copy_context().run, fn)
     try:
-        return fn()
+        result = future.result(timeout=max(cap, 1.0))
+    except FuturesTimeout:
+        logger.warning("answer arm %s timed out after %.1fs; answering without it", name, cap)
+        strategies.append(f"skipped_{name}_timeout")
+        return default
     except Exception:  # noqa: BLE001 — optional evidence never fails an answer
-        logger.warning("optional evidence arm %s failed; answering without it", name)
+        logger.warning("answer arm %s failed; answering without it", name)
         strategies.append(f"skipped_{name}")
         return default
+    logger.info("answer arm %s took %.1fs", name, time.monotonic() - arm_started)
+    return result
 
 
 def _graph_context(
@@ -2920,13 +2937,14 @@ def _local_answer(
     entities = _select_entities(
         question, vector, include_history, universe_ids, strategies
     )
-    try:
-        nodes, edges = _graph_context(entities, settings, vector, universe_ids)
-    except RedisError:
-        # C2/#768: a slow graph store degrades the answer instead of failing it.
-        logger.warning("graph context query failed; answering without it")
-        nodes, edges = [], []
-        strategies.append("graph_context_timeout")
+    # C2/#768: a slow or failing graph store degrades the answer instead of failing it.
+    nodes, edges = _optional(
+        "graph_context",
+        lambda: _graph_context(entities, settings, vector, universe_ids),
+        ([], []),
+        strategies,
+        time.monotonic(),
+    )
     edge_sources = sorted(
         {
             ref["source_id"]
