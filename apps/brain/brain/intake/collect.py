@@ -683,6 +683,8 @@ def run_collect(
             no_acct = 0
             full_pass = True
             seen: set[str] = set()
+            mailbox_failure: tuple[str, str] | None = None
+            origin_failed = False
             for person in people:
                 floor = now - timedelta(days=person.backfill_days)
                 wm_raw = state["cursor"].get(person.employee_id)
@@ -744,9 +746,20 @@ def run_collect(
                     logger.warning(
                         "intake_collect %s partition failed: %s", origin, error
                     )
-                    _record_failure(conn, origin, status, error)
                     failed += 1
                     full_pass = False
+                    if (
+                        origin == "email"
+                        and mail_failure_recorded
+                        and status not in ("auth_expired", "rate_limited")
+                    ):
+                        # One mailbox's provider error is that mailbox's (stale in
+                        # mailbox_freshness); it never backs off every mailbox
+                        # (#768 B1, 2026-12-14: one mailbox's HTTP 500 stopped all).
+                        mailbox_failure = (status, error)
+                        continue
+                    _record_failure(conn, origin, status, error)
+                    origin_failed = True
                     if status in ("auth_expired", "rate_limited"):
                         break  # the whole origin is unavailable; others still run
                     continue
@@ -781,7 +794,10 @@ def run_collect(
             report["partitions_failed"] += failed
             if failed:
                 backfill_complete = False
-            elif ok or no_acct:
+                if mailbox_failure is not None and not (ok or no_acct):
+                    # Every mailbox failed: that is the origin, not one mailbox.
+                    _record_failure(conn, origin, *mailbox_failure)
+            if (ok or no_acct) and not origin_failed:
                 _record_success(conn, origin)
                 if origin == "clickup" and mode == "delta" and full_pass:
                     try:
