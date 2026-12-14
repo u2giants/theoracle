@@ -536,7 +536,10 @@ def test_clean_message_quote_preserves_in_body_labels_and_strips_speaker() -> No
     )
 
     win_clickup = [("c1", "Task name: Fall Launch\nStatus: In Progress")]
-    assert _clean_message_quote(win_clickup, "Status: In Progress") == "Status: In Progress"
+    assert (
+        _clean_message_quote(win_clickup, "Status: In Progress")
+        == "Status: In Progress"
+    )
     assert (
         _clean_message_quote(win_clickup, "Task name: Fall Launch")
         == "Task name: Fall Launch"
@@ -548,8 +551,7 @@ def test_clean_message_quote_preserves_in_body_labels_and_strips_speaker() -> No
         == "We ship Tuesday"
     )
     assert (
-        _clean_message_quote(win_turn, "Jessica: We ship Tuesday")
-        == "We ship Tuesday"
+        _clean_message_quote(win_turn, "Jessica: We ship Tuesday") == "We ship Tuesday"
     )
 
 
@@ -660,11 +662,25 @@ def test_handle_relations_sibling_failure_propagates_to_source_chain_ended(
                             }
                         ],
                         "new_mentions": [
-                            {"key": "x1", "type": "Decision", "name": f"dec {idx}", "quote": quote},
-                            {"key": "x2", "type": "Artifact", "name": f"spec {idx}", "quote": quote},
+                            {
+                                "key": "x1",
+                                "type": "Decision",
+                                "name": f"dec {idx}",
+                                "quote": quote,
+                            },
+                            {
+                                "key": "x2",
+                                "type": "Artifact",
+                                "name": f"spec {idx}",
+                                "quote": quote,
+                            },
                         ],
                     },
-                    usage={"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+                    usage={
+                        "prompt_tokens": 10,
+                        "completion_tokens": 10,
+                        "total_tokens": 20,
+                    },
                 )
             return out
 
@@ -678,8 +694,9 @@ def test_handle_relations_sibling_failure_propagates_to_source_chain_ended(
         monkeypatch.setattr(
             rel_mod,
             "source_chain_ended",
-            lambda sid, *, failed, **_kwargs: chain_calls.append((sid, failed))
-            or False,
+            lambda sid, *, failed, **_kwargs: (
+                chain_calls.append((sid, failed)) or False
+            ),
         )
         after_calls: list[str] = []
         monkeypatch.setattr(
@@ -975,7 +992,8 @@ def test_message_batch_credit_exhausted_falls_back_to_straitly(
         "brain.seats.shared_model_routes", lambda _: {"gpt-6-luna": "openai-direct"}
     )
     monkeypatch.setattr(
-        "brain.seats.shared_model_fallbacks", lambda _: {"gpt-6-luna": "straitly-direct"}
+        "brain.seats.shared_model_fallbacks",
+        lambda _: {"gpt-6-luna": "straitly-direct"},
     )
     monkeypatch.setenv("BRAIN_RELATIONS_FLEX", "true")
     get_settings.cache_clear()
@@ -1084,7 +1102,8 @@ def test_message_batch_credit_exhausted_still_aborts_if_straitly_also_billing_fa
         "brain.seats.shared_model_routes", lambda _: {"gpt-6-luna": "openai-direct"}
     )
     monkeypatch.setattr(
-        "brain.seats.shared_model_fallbacks", lambda _: {"gpt-6-luna": "straitly-direct"}
+        "brain.seats.shared_model_fallbacks",
+        lambda _: {"gpt-6-luna": "straitly-direct"},
     )
     monkeypatch.setenv("BRAIN_RELATIONS_FLEX", "true")
     get_settings.cache_clear()
@@ -1124,7 +1143,9 @@ def test_message_batch_credit_exhausted_still_aborts_if_straitly_also_billing_fa
             rel_mod,
             "_post_chat",
             lambda *_a, **_k: (_ for _ in ()).throw(
-                RelationsError("provider straitly returned HTTP 402: insufficient credits")
+                RelationsError(
+                    "provider straitly returned HTTP 402: insufficient credits"
+                )
             ),
         )
 
@@ -1132,3 +1153,22 @@ def test_message_batch_credit_exhausted_still_aborts_if_straitly_also_billing_fa
             rel_mod.handle_relations({"id": jid, "payload": {"source_id": sid}})
     finally:
         get_settings.cache_clear()
+
+
+def test_slow_window_is_skipped_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#768: a window past its flex deadline is recorded failed, not retried inline."""
+    from brain.extract import relations as rel
+    from brain.llm_batch import FLEX_DEADLINE_ERROR, BatchResult
+
+    noted: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        rel, "record_chunk_failure", lambda cid, stage, err: noted.append((cid, err))
+    )
+    failed: set[str] = set()
+    slow = BatchResult(
+        custom_id="c1", status="error", payload=None, error=FLEX_DEADLINE_ERROR
+    )
+    other = BatchResult(custom_id="c2", status="error", payload=None, error="boom")
+    assert rel._skip_slow_window(slow, "c1", failed, 2) is True
+    assert rel._skip_slow_window(other, "c2", failed, 2) is False
+    assert failed == {"c1"} and noted[0][0] == "c1" and "Pass 2" in noted[0][1]

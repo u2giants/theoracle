@@ -1337,3 +1337,83 @@ def test_flex_cache_expires_within_hours(
     )
     db.commit()
     assert lb._load_flex_cache(["old"]) == {}
+
+
+def test_run_flex_gives_up_a_call_past_its_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#768: one slow flex call no longer holds the whole round."""
+    import threading
+
+    from brain import llm_batch as lb
+
+    release = threading.Event()
+
+    def _fake_post(model: str, item: Any, **kwargs: Any) -> Any:
+        kwargs["on_start"]()
+        if item.custom_id == "slow":
+            release.wait(5)
+        return lb.BatchResult(custom_id=item.custom_id, status="ok", payload={"n": 1})
+
+    monkeypatch.setattr(lb, "_post_flex_response", _fake_post)
+    monkeypatch.setattr(lb, "FLEX_CALL_DEADLINE_SECONDS", 0.2)
+    items = [lb.BatchItem(custom_id=c, prompt="p json") for c in ("fast", "slow")]
+    settings = lb.Settings(brain_openai_api_key="sk-test")
+    try:
+        out = lb.run_flex(
+            "openai/gpt-5.2", items, settings=settings, parse=lambda s: {}
+        )
+    finally:
+        release.set()
+    assert out["fast"].status == "ok"
+    assert out["slow"].status == "error"
+    assert out["slow"].error == lb.FLEX_DEADLINE_ERROR
+
+
+def test_flex_429_pauses_with_retry_after_then_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#768: a rate-limit 429 honours retry-after once, for every caller."""
+    import httpx
+
+    from brain import llm_batch as lb
+
+    calls: list[int] = []
+
+    def _fake_post(url: str, **kwargs: Any) -> httpx.Response:
+        calls.append(1)
+        if len(calls) == 1:
+            return httpx.Response(
+                429,
+                headers={"retry-after": "0.5"},
+                json={"error": {"code": "rate_limit_exceeded"}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": "{}"}],
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(lb.httpx, "post", _fake_post)
+    monkeypatch.setattr(lb, "_flex_pause_until", 0.0)
+    assert (
+        lb._flex_retry_after(httpx.Response(429, headers={"retry-after": "3"}), 0) == 3
+    )
+    res = lb._post_flex_response(
+        "openai/gpt-5.2",
+        lb.BatchItem(custom_id="r", prompt="p json"),
+        api_key="sk-test",
+        base_url="https://example.invalid",
+        parse=lambda s: {},
+        timeout=1.0,
+    )
+    assert len(calls) == 2
+    assert res.custom_id == "r"
+    assert lb._flex_pause_until > 0
