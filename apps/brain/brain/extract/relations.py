@@ -1431,18 +1431,18 @@ def _skip_slow_window(
 ) -> bool:
     """Give up a window whose flex call ran past its deadline (#768).
 
+    A call still rate limited after its shared backoff is skipped the same
+    way: the inline fallback took 90-180 s per call and stalled bundles.
     Retrying it inline would hold the whole bundle again, so it is recorded
     as a failed passage for the retry sweep and the rest of the bundle lands.
     """
-    if res.error != FLEX_DEADLINE_ERROR:
+    err = res.error or ""
+    rate_limited = err.startswith("flex HTTP 429") and not is_credit_exhausted(err)
+    if err != FLEX_DEADLINE_ERROR and not rate_limited:
         return False
     failed_ids.add(cid)
-    logger.warning(
-        "relations chunk %s skipped in Pass %d: flex deadline", cid, round_no
-    )
-    record_chunk_failure(
-        cid, "relations", f"skipped: {FLEX_DEADLINE_ERROR} in Pass {round_no}"
-    )
+    logger.warning("relations chunk %s skipped in Pass %d: %s", cid, round_no, err[:60])
+    record_chunk_failure(cid, "relations", f"skipped: {err[:60]} in Pass {round_no}")
     return True
 
 
@@ -1726,10 +1726,10 @@ def _run_message_batch(
                             and has_credit_fallback(model, settings)
                         ):
                             direct_credit_exhausted = True
-                        if res.error == FLEX_DEADLINE_ERROR:
-                            if parent_cid not in failed_ids:
-                                failed += 1
-                                _skip_slow_window(res, parent_cid, failed_ids, 3)
+                        if parent_cid in failed_ids:
+                            continue
+                        if _skip_slow_window(res, parent_cid, failed_ids, 3):
+                            failed += 1
                             continue
                     try:
                         p3_out_map[scid] = _call_with_retries(

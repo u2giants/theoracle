@@ -22,6 +22,7 @@ import hashlib
 import json
 import logging
 import re
+import threading
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -57,13 +58,54 @@ DEFAULT_HTTP_TIMEOUT_SECONDS = 60.0
 # relations ran ~16 sources per 28 minutes with 12 workers (2026-12-14, #768).
 # At 24 no bundle finished within 30 minutes of a clean start (2:25 AM EST,
 # 2026-12-14), so it is held at 16.
-FLEX_CONCURRENCY = 16
+# 2026-12-14 (#768): 16 drew ~1,800 OpenAI 429s (rate_limit_exceeded) in a
+# few minutes and nothing finished; 8 is the last level that landed work.
+FLEX_CONCURRENCY = 8
+# Every flex call in the process shares these slots, so several relations
+# workers together stay under the OpenAI rate limit, and a 429 pauses them
+# all for its retry-after (capped) instead of each hammering on.
+_FLEX_SLOTS = threading.BoundedSemaphore(FLEX_CONCURRENCY)
+_flex_pause_until = 0.0
+_flex_pause_lock = threading.Lock()
+FLEX_MAX_PAUSE_SECONDS = 30.0
 # One flex call gets this long in all, from the moment it starts, before its
 # window is given up for this run (#768). Without it one slow call (240 s
 # reads x 3 tries x 3 call retries) held a whole bundle for over an hour and
 # nothing was marked read. A late answer still lands in the result cache.
 FLEX_CALL_DEADLINE_SECONDS = 120.0
 FLEX_DEADLINE_ERROR = "flex deadline"
+
+
+def _flex_retry_after(resp: httpx.Response, attempt: int) -> float:
+    """Seconds to pause after a 429: the server's hint, else a growing backoff."""
+    raw_ms = resp.headers.get("retry-after-ms")
+    raw = resp.headers.get("retry-after")
+    try:
+        if raw_ms:
+            wait_s = float(raw_ms) / 1000.0
+        elif raw:
+            wait_s = float(raw)
+        else:
+            wait_s = 2.0 * (2**attempt)
+    except ValueError:
+        wait_s = 2.0 * (2**attempt)
+    return max(0.5, min(wait_s, FLEX_MAX_PAUSE_SECONDS))
+
+
+def _pause_all_flex(seconds: float) -> None:
+    global _flex_pause_until
+    with _flex_pause_lock:
+        _flex_pause_until = max(_flex_pause_until, time.monotonic() + seconds)
+
+
+def _wait_flex_pause() -> None:
+    while True:
+        with _flex_pause_lock:
+            left = _flex_pause_until - time.monotonic()
+        if left <= 0:
+            return
+        time.sleep(min(left, FLEX_MAX_PAUSE_SECONDS))
+
 
 _OPENAI_PREFIXES: tuple[str, ...] = ("openai-api/", "openai-direct/", "openai/")
 _VALID_REMOTE_ID = re.compile(r"^[A-Za-z0-9_-]{3,200}$")
@@ -430,6 +472,7 @@ def _post_flex_response(
     parse: Callable[[str], dict[str, Any]],
     timeout: float,
     reserve_flex: Callable[[dict[str, Any]], bool] | None = None,
+    on_start: Callable[[], None] | None = None,
 ) -> BatchResult:
     """Complete one stalled batch tail item via ``/v1/responses`` ``service_tier='flex'``."""
     bare_model = openai_model_name(model)
@@ -452,19 +495,28 @@ def _post_flex_response(
         if reserve_flex is not None and not reserve_flex(body):
             return BatchResult(custom_id=item.custom_id, status="capped", payload=None)
         try:
-            resp = httpx.post(
-                f"{base_url}/responses",
-                headers={"Authorization": f"Bearer {api_key}"},
-                json=body,
-                timeout=max(timeout, 240.0),
-            )
-            if resp.status_code not in {429, 500, 502, 503, 504} or attempt == 2:
-                break
+            _wait_flex_pause()
+            with _FLEX_SLOTS:
+                if on_start is not None:
+                    on_start()
+                    on_start = None
+                resp = httpx.post(
+                    f"{base_url}/responses",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json=body,
+                    timeout=max(timeout, 240.0),
+                )
             if resp.status_code == 429:
                 from brain.llm import is_credit_exhausted  # noqa: PLC0415
 
                 if is_credit_exhausted(resp.text):
                     break
+                _pause_all_flex(_flex_retry_after(resp, attempt))
+                if attempt == 2:
+                    break
+                continue
+            if resp.status_code not in {500, 502, 503, 504} or attempt == 2:
+                break
         except httpx.HTTPError as exc:
             last_exc = exc
             if attempt == 2:
@@ -711,7 +763,9 @@ def run_flex(
     started: dict[str, float] = {}
 
     def _one(item: BatchItem) -> BatchResult:
-        started[item.custom_id] = time.monotonic()
+        def _mark() -> None:
+            started[item.custom_id] = time.monotonic()
+
         res = _post_flex_response(
             model,
             item,
@@ -720,6 +774,7 @@ def run_flex(
             parse=parse,
             timeout=timeout,
             reserve_flex=reserve_flex,
+            on_start=_mark,
         )
         if cache and res.status == "ok" and res.payload is not None:
             _store_flex_cache(hashes[res.custom_id], res.payload)
