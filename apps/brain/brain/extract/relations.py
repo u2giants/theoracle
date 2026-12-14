@@ -55,6 +55,7 @@ from brain.llm import (
 )
 from brain.llm_batch import (
     DEFAULT_POLL_DEADLINE_SECONDS,
+    FLEX_CONCURRENCY,
     BatchError,
     BatchItem,
     BatchResult,
@@ -1397,9 +1398,7 @@ def _process_window(
     else:
         anchor_text = window[-1][1]
         previous_context = "\n\n".join(text for _cid, text, _mentions in window[:-1])
-        prompt = build_prompt(
-            anchor_text, known, previous_context, prior_context
-        )
+        prompt = build_prompt(anchor_text, known, previous_context, prior_context)
         payload = _call_with_retries(prompt, chunk_id, counters)
         covered = (chunk_id,)
     relations, new_mentions, drops = validate_response(window_pairs, by_key, payload)
@@ -1808,7 +1807,9 @@ FLEX_COALESCED_MESSAGE_JOBS = 15
 # at 48 windows (six waves x three rounds of multi-minute flex calls) bundles
 # ran 28-39 minutes with eight relations workers and wrote nothing until the
 # end, so every crash lost them (2026-12-09 9:30 PM EST, #768).
-FLEX_BUNDLE_MAX_WINDOWS = 8
+# 2026-12-14 (#768): the cap tracks FLEX_CONCURRENCY so a bundle is still one
+# wave per round (~25 minutes), now carrying three times the windows.
+FLEX_BUNDLE_MAX_WINDOWS = FLEX_CONCURRENCY
 # Owner ruling 2026-12-03 7:20 PM EST (#768): email/Teams relations keep the
 # batch discount. OpenAI flex is billed at the batch rate (owner ruling
 # 2026-12-08, #768), so after 30 minutes the batch is cancelled and its
@@ -2115,7 +2116,10 @@ def handle_relations(job: dict[str, Any]) -> None:
                         unsettled_siblings.pop(str(sib_jid), None)
                         continue
                     _record_drop_reasons(
-                        sib_sid, sib_drops, resuming=sib_resuming, generation=sib_generation
+                        sib_sid,
+                        sib_drops,
+                        resuming=sib_resuming,
+                        generation=sib_generation,
                     )
                     sib_state = finish_source(sib_sid, generation=sib_generation)
                     if sib_state is None:
