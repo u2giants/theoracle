@@ -778,6 +778,8 @@ def run_message_files(
                         conn.rollback()
                         logger.warning("message_files recover: %s", type(exc).__name__)
                 report["flagged"] = flagged
+                report["teams_links_rescan"] = message_files.mark_teams_links(conn)
+                conn.commit()
             report.update(message_files.sweep(conn, client, limit=limit))
     except Exception as exc:  # noqa: BLE001 - file capture never fails collection
         logger.warning("message_files: deferred (%s)", type(exc).__name__)
