@@ -85,3 +85,14 @@ def test_rejected_calculation_logs_only_reason(
     assert [record.getMessage() for record in caplog.records] == [
         "calculation check failed: unknown calculation"
     ]
+
+
+def test_calc_sentence_with_dropped_citation_is_not_tagged_uncited() -> None:
+    """Live 2026-12-14: the model wrote '...[calc:id]. [1]' and [1] was dropped."""
+    from brain.answer import answer as A
+
+    c = _calc()
+    sentence = f"Median: 20.0 hours across 3 licensing tasks with a usable interval [calc:{c.id}]. [1]"
+    out = A._renumber(sentence, {})
+    assert A.UNCITED_TAG not in out
+    assert calc.check_computed_claim(out, c, lambda ids: ids) is None

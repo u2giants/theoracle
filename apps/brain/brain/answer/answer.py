@@ -1013,6 +1013,11 @@ def _renumber(
                 pieces.append(stripped[:-1] + markers + stripped[-1] + separator)
             else:
                 pieces.append(stripped + markers + separator)
+        elif calc.CALC_MARKER.search(stripped):
+            # #768 C1: a verified calculation carries its own [calc:id] proof;
+            # a dropped citation beside it must not tag it "(uncited)", which
+            # the calculation check then rejects as reworded.
+            pieces.append(stripped + separator)
         else:
             if numeric_stop:
                 stripped = stripped[:-1]
