@@ -450,6 +450,13 @@ _STAGE_RUNNER_UPS: dict[str, dict[str, str]] = {
 }
 for _stage in ("resolve", "contradictions", "reports", "process", "recommend", "intake_gate", "grade"):
     _STAGE_RUNNER_UPS[_stage] = {"gpt-6-luna": "meta-direct/muse-ember-1.1", "muse-ember-1.1": "openai-direct/gpt-6-luna"}
+# #768 C1 (coordinator, 2026-12-14): OpenAI direct is out of credit and Meta
+# rate-limits resolve, so resolve falls back to gpt-5-nano on Straitly
+# ($0.05/$0.40 per 1M, cheaper than both muse-ember and Luna).
+_STAGE_RUNNER_UPS["resolve"] = {
+    "gpt-6-luna": "meta-direct/muse-ember-1.1",
+    "muse-ember-1.1": "straitly-direct/openai/gpt-5-nano",
+}
 for _stage in ("answer", "converse", "interview_clarify"):
     _STAGE_RUNNER_UPS[_stage] = {"claude-haiku-5-5": "meta-direct/muse-ember-1.1"}
 for _stage in ("answer_global", "interview_helper"):
@@ -484,12 +491,16 @@ def stage_fallback_model(
             configured = _shared_stage_fallbacks.get(stage)
         if configured:
             candidates.append(configured)
-        if (candidate := _STAGE_RUNNER_UPS.get(stage, {}).get(primary)):
+        # Keys are matched normalized: "muse-ember-1.1" normalizes to
+        # "muse-ember-1-1", so a raw lookup never found its runner-up.
+        stage_table = {_norm(k): v for k, v in _STAGE_RUNNER_UPS.get(stage, {}).items()}
+        if (candidate := stage_table.get(primary)):
             candidates.append(candidate)
+    generic = {_norm(k): v for k, v in _GENERIC_RUNNER_UPS.items()}
     if primary == "gpt-6-luna" and any("vision" in scope for scope in task_scopes):
         candidates.append("anthropic-direct/claude-haiku-5-5")
-    elif primary in _GENERIC_RUNNER_UPS:
-        candidates.append(_GENERIC_RUNNER_UPS[primary])
+    elif primary in generic:
+        candidates.append(generic[primary])
     for candidate in candidates:
         if _norm(candidate) != primary and has_provider_key(candidate, settings):
             return candidate

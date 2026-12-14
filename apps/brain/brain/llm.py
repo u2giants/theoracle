@@ -794,19 +794,56 @@ def _route_breaker_key(base_url: str, model: str) -> tuple[str, str]:
     return (base_url, _CLAUDE_VERSION_DOT.sub("-", bare_model_id(model)))
 
 
-def trip_model_route_breaker(base_url: str, model: str) -> None:
-    """Suspend ``(base_url, model)`` for ``MODEL_ROUTE_BREAKER_SECONDS`` after a 403/404 model disable."""
+def trip_model_route_breaker(base_url: str, model: str, seconds: float | None = None) -> None:
+    """Suspend ``(base_url, model)`` after a 403/404 model disable or repeated 429s."""
+    seconds = MODEL_ROUTE_BREAKER_SECONDS if seconds is None else seconds
     key = _route_breaker_key(base_url, model)
     with _route_lock:
         first = _route_disabled_until.get(key, 0.0) <= time.monotonic()
-        _route_disabled_until[key] = time.monotonic() + MODEL_ROUTE_BREAKER_SECONDS
+        _route_disabled_until[key] = max(
+            _route_disabled_until.get(key, 0.0), time.monotonic() + seconds
+        )
     if first:
         logger.warning(
-            "model %s disabled on %s; suspending that route for %.0f s",
+            "model %s unavailable on %s; suspending that route for %.0f s",
             key[1],
             provider_name(base_url),
-            MODEL_ROUTE_BREAKER_SECONDS,
+            seconds,
         )
+
+
+RATE_LIMIT_RETRIES = 3
+RATE_LIMIT_BASE_DELAY = 2.0
+RATE_LIMIT_BREAKER_SECONDS = 120.0
+
+
+def _is_rate_limited_error(exc: BaseException) -> bool:
+    """A retryable provider 429 (not an out-of-credit 429)."""
+    text = str(exc)
+    return (
+        "HTTP 429" in text
+        and not is_non_retryable_exception(exc)
+        and not _is_credit_exhausted(text)
+    )
+
+
+def _post_with_rate_limit_backoff(
+    send: Callable[[], dict[str, Any]], *, label: str, model: str, base_url: str
+) -> dict[str, Any]:
+    """Retry a provider 429 with jittered exponential backoff, then re-raise."""
+    for retry in range(RATE_LIMIT_RETRIES + 1):
+        try:
+            return send()
+        except Exception as exc:  # noqa: BLE001
+            if retry == RATE_LIMIT_RETRIES or not _is_rate_limited_error(exc):
+                raise
+            delay = RATE_LIMIT_BASE_DELAY * 2**retry * (0.5 + random.random() / 2)
+            logger.warning(
+                "%s: provider %s rate-limited model %s; retry %d in %.1f s",
+                label, provider_name(base_url), model, retry + 1, delay,
+            )
+            time.sleep(delay)
+    raise AssertionError("unreachable")
 
 
 def model_route_breaker_open(base_url: str, model: str) -> bool:
@@ -917,18 +954,41 @@ def post_chat_with_rescue(
                 provider_opts.setdefault(key, value)
             attempt_payload["provider"] = provider_opts
         try:
-            return _post_chat_to(
-                attempt_payload,
-                base_url=base_url,
-                api_key=api_key,
-                settings=settings,
-                timeout=timeout,
-                error_cls=error_cls,
-                label=label,
-                task_scopes=task_scopes,
-                before_send=before_send,
+            def send(
+                attempt_payload: dict[str, Any] = attempt_payload,
+                base_url: str = base_url,
+                api_key: str | None = api_key,
+            ) -> dict[str, Any]:
+                return _post_chat_to(
+                    attempt_payload,
+                    base_url=base_url,
+                    api_key=api_key,
+                    settings=settings,
+                    timeout=timeout,
+                    error_cls=error_cls,
+                    label=label,
+                    task_scopes=task_scopes,
+                    before_send=before_send,
+                )
+
+            # #768 C1: back off only on the last provider; earlier 429s keep
+            # their existing hand-off down the chain, and OpenAI direct has
+            # its own Retry-After loop.
+            if not is_last or base_url == OPENAI_BASE_URL:
+                return send()
+            return _post_with_rate_limit_backoff(
+                send, label=label, model=model, base_url=base_url
             )
         except (httpx.HTTPError, error_cls) as exc:
+            if is_last and base_url != OPENAI_BASE_URL and _is_rate_limited_error(exc):
+                # #768 C1: repeated 429s after backoff suspend the route briefly
+                # and move to the stage's 2nd-best seat (#1687 breaker pattern).
+                trip_model_route_breaker(base_url, model, seconds=RATE_LIMIT_BREAKER_SECONDS)
+                fb = _resolve_second_best()
+                if fb is not None:
+                    fallback_target = (fb, "repeated rate limits", provider_name(base_url))
+                    break
+                raise
             if is_non_retryable_exception(exc):
                 if _is_route_disabled_error(exc):
                     trip_model_route_breaker(base_url, model)
