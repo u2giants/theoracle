@@ -243,6 +243,12 @@ function AnswerView({ answer, isAdmin }: { answer: Answer; isAdmin: boolean }) {
           ))}
         </ol>
       )}
+      {answer.strategies_fired?.some((s) => s.startsWith('skipped_') || s.endsWith('_timeout')) && (
+        <p className="text-xs text-amber-900" data-testid="evidence-limited" role="status">
+          Some evidence could not be checked in time, so this answer rests on less evidence than
+          usual. Ask again later for a fuller answer.
+        </p>
+      )}
       {answer.records_freshness && <RecordsFreshness freshness={answer.records_freshness} />}
       <div className="text-xs text-muted-foreground" data-testid="answer-meta">
         <p>Mode used: {answer.mode_used}</p>

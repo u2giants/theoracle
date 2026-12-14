@@ -151,3 +151,20 @@ def test_nearest_entity_timeout_degrades_instead_of_failing(
     )
     assert rows == []
     assert "entity_nearest_timeout" in strategies
+
+
+def test_optional_arm_skips_on_error_and_over_budget() -> None:
+    """An optional evidence arm never fails an answer; the skip is recorded."""
+    import time as _time
+
+    strategies: list[str] = []
+
+    def broken() -> list[str]:
+        raise RuntimeError("slow store")
+
+    now = _time.monotonic()
+    assert answer_mod._optional("flow", broken, [], strategies, now) == []
+    assert answer_mod._optional("decisions", lambda: ["x"], [], strategies, now) == ["x"]
+    late = now - answer_mod.OPTIONAL_ARMS_BUDGET_S - 1
+    assert answer_mod._optional("journey", lambda: ["y"], [], strategies, late) == []
+    assert strategies == ["skipped_flow", "skipped_journey_budget"]

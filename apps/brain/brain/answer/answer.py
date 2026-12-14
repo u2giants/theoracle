@@ -56,6 +56,7 @@ from typing import Any
 import httpx
 from psycopg import Error as PostgresError
 from psycopg.errors import QueryCanceled
+from redis.exceptions import RedisError
 
 from brain.answer import calc, lexical
 from brain.answer.impact import scenario_subject, trace_impact
@@ -145,6 +146,8 @@ SIMILARITY_FLOOR = 0.25
 ROUTE_MIN_WEIGHT = 0.5
 # Bound on the nearest-entity query; on timeout the answer degrades.
 NEAREST_ENTITY_TIMEOUT_MS = 20000
+# Per-query bound on the graph store (ms); on failure the answer degrades.
+GRAPH_QUERY_TIMEOUT_MS = 15000
 _LENS: ContextVar[str | None] = ContextVar("answer_lens", default=None)
 _ANSWER_STAGE: ContextVar[str] = ContextVar("answer_stage", default="answer")
 # Set while the answer seat's provider is down: an already-seated model on
@@ -1352,6 +1355,32 @@ def _apply_fact_corrections(
     return confirmed_nodes + kept_nodes, confirmed_edges + kept_edges
 
 
+
+# C2/#768: optional evidence arms never fail an answer. Each is skipped on any
+# error, or once the arm budget is spent, and the skip is recorded in the trace
+# so the answer is flagged as resting on less evidence.
+OPTIONAL_ARMS_BUDGET_S = 60.0
+
+
+def _optional(
+    name: str,
+    fn: Any,
+    default: Any,
+    strategies: list[str],
+    started: float,
+) -> Any:
+    """Run one optional evidence arm; skip it on error or when over budget."""
+    if time.monotonic() - started > OPTIONAL_ARMS_BUDGET_S:
+        strategies.append(f"skipped_{name}_budget")
+        return default
+    try:
+        return fn()
+    except Exception:  # noqa: BLE001 — optional evidence never fails an answer
+        logger.warning("optional evidence arm %s failed; answering without it", name)
+        strategies.append(f"skipped_{name}")
+        return default
+
+
 def _graph_context(
     entities: list[dict[str, Any]],
     settings: Settings,
@@ -1377,6 +1406,7 @@ def _graph_context(
             "MATCH (a:Entity)-[r]-(x:Entity) WHERE a.id IN $ids "
             "AND type(r) IN ['HANDS_OFF_TO', 'PRECEDES'] RETURN DISTINCT x.id",
             {"ids": universe_ids},
+            timeout=GRAPH_QUERY_TIMEOUT_MS,
         ).result_set
         allowed |= {str(row[0]) for row in rows}
         allowed |= set(ids)
@@ -1390,6 +1420,7 @@ def _graph_context(
             "MATCH (a:Entity)-[r]-(x:Entity) WHERE a.id IN $ids "
             "RETURN a.id, x.id, type(r)",
             {"ids": frontier},
+            timeout=GRAPH_QUERY_TIMEOUT_MS,
         ).result_set
         next_frontier: list[str] = []
         for _from_id, to_id, rel_type in rows:
@@ -1442,6 +1473,7 @@ def _graph_context(
         rows = graph.query(
             "MATCH (x:Entity {id: $id}) RETURN x.type, x.name, x.description",
             {"id": entity_id},
+            timeout=GRAPH_QUERY_TIMEOUT_MS,
         ).result_set
         if not rows:
             continue
@@ -1461,6 +1493,7 @@ def _graph_context(
         "RETURN a.id, b.id, type(r), r.weight, r.score, "
         "r.authority_sources, r.source_roles, r.descriptions, r.stances, r.source_refs",
         {"ids": node_ids},
+        timeout=GRAPH_QUERY_TIMEOUT_MS,
     ).result_set
     edges: list[dict[str, Any]] = []
     for (
@@ -2863,7 +2896,13 @@ def _local_answer(
     entities = _select_entities(
         question, vector, include_history, universe_ids, strategies
     )
-    nodes, edges = _graph_context(entities, settings, vector, universe_ids)
+    try:
+        nodes, edges = _graph_context(entities, settings, vector, universe_ids)
+    except RedisError:
+        # C2/#768: a slow graph store degrades the answer instead of failing it.
+        logger.warning("graph context query failed; answering without it")
+        nodes, edges = [], []
+        strategies.append("graph_context_timeout")
     edge_sources = sorted(
         {
             ref["source_id"]
@@ -2873,59 +2912,99 @@ def _local_answer(
         }
     )
     retrieval = _ChunkRetrieval()
-    chunks = _select_chunks(
-        vector,
-        edge_sources,
-        include_history,
-        function_ids,
-        question,
+    arms_started = time.monotonic()
+    chunks = _optional(
+        "chunks",
+        lambda: _select_chunks(
+            vector,
+            edge_sources,
+            include_history,
+            function_ids,
+            question,
+            strategies,
+            nodes=nodes,
+            retrieval=retrieval,
+        ),
+        [],
         strategies,
-        nodes=nodes,
-        retrieval=retrieval,
+        arms_started,
     )
     ceiling = settings.brain_answer_context_tokens
-    with get_pool().connection() as conn:
-        neighbours = _expand_parent_threads(
-            chunks, conn, int(ceiling * EVIDENCE_RESERVE_SHARE), include_history
-        )
+
+    def _threads() -> list[Any]:
+        with get_pool().connection() as conn:
+            return _expand_parent_threads(
+                chunks, conn, int(ceiling * EVIDENCE_RESERVE_SHARE), include_history
+            )
+
+    neighbours = _optional("parent_threads", _threads, [], strategies, arms_started)
     if neighbours:
         strategies.append("parent_thread_expansion")
         chunks = chunks + neighbours
     quotes = _quotes_for(chunks, include_history)
     texts = [_passage_text(chunk) for chunk in chunks]
     graph_block = _render_graph(nodes, edges)
-    with get_pool().connection() as conn:
-        disagreements = disagreement_lines(conn, [node["id"] for node in nodes])
+    def _disagree() -> list[str]:
+        with get_pool().connection() as conn:
+            return disagreement_lines(conn, [node["id"] for node in nodes])
+
+    disagreements = _optional("disagreements", _disagree, [], strategies, arms_started)
     if disagreements:
         graph_block += "\n\nSOURCES DISAGREE:\n" + "\n".join(
             f"- {line}" for line in disagreements
         )
-    report_lines, report_rows, report_evidence = _function_report_items(
-        prioritized_report_ids or function_ids,
-        include_history,
-        level=1,
-        prioritize=prioritized_report_ids is not None,
+    report_lines, report_rows, report_evidence = _optional(
+        "function_reports",
+        lambda: _function_report_items(
+            prioritized_report_ids or function_ids,
+            include_history,
+            level=1,
+            prioritize=prioritized_report_ids is not None,
+        ),
+        ([], [], []),
+        strategies,
+        arms_started,
     )
     company_lines: list[str] = []
     company_evidence: list[Any] = []
     if with_company_report:
-        company_lines, company_rows, company_evidence = _function_report_items(
-            None, include_history, level=2
+        company_lines, company_rows, company_evidence = _optional(
+            "company_report",
+            lambda: _function_report_items(None, include_history, level=2),
+            ([], [], []),
+            strategies,
+            arms_started,
         )
         report_rows = report_rows + company_rows
     if is_journey_question(question):
         # #768 Task C: the end-to-end item journey leads the company tier.
-        journey_lines, journey_evidence = journey_items()
+        journey_lines, journey_evidence = _optional(
+            "journey", journey_items, ([], []), strategies, arms_started
+        )
         company_lines = journey_lines + company_lines
         company_evidence = journey_evidence + company_evidence
     # #768: a question naming an item number gets that item's cited journey.
-    item_lines, item_evidence = item_trace_items(question)
+    item_lines, item_evidence = _optional(
+        "item_trace", lambda: item_trace_items(question), ([], []), strategies, arms_started
+    )
     company_lines = item_lines + company_lines
     company_evidence = item_evidence + company_evidence
-    duration_lines, duration_evidence = clickup_duration_items(question)
-    flow_lines = _flow_items(function_ids, include_history)
-    decision_lines, decision_rows = _select_decisions(
-        vector, function_ids, include_history, settings
+    duration_lines, duration_evidence = _optional(
+        "clickup_duration",
+        lambda: clickup_duration_items(question),
+        ([], []),
+        strategies,
+        arms_started,
+    )
+    flow_lines = _optional(
+        "flow", lambda: _flow_items(function_ids, include_history), [], strategies, arms_started
+    )
+    decision_lines, decision_rows = _optional(
+        "decisions",
+        lambda: _select_decisions(vector, function_ids, include_history, settings),
+        ([], []),
+        strategies,
+        arms_started,
     )
     # Priority (plan C4 step 4): function report → company report (hybrid
     # only) → ordered flow → relations → quotes → passages. Reserve 50% of the
