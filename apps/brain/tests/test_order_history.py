@@ -198,7 +198,14 @@ def test_fetch_groups_rows_and_validates_dates():
     assert "component ordered qty 2" in text
     order.lines[1]["ordered"] = 1
     assert oh.order_document(order, production) != text
-    assert "invalid" not in text and "bad" not in text
+    bills = [c.kwargs for c in link.call_args_list if c.kwargs["qualifier"] == "bills"]
+    assert {c["from_key"]: c["valid_from"] for c in bills} == {
+        "invoice:bad": None,
+        "invoice:invalid": None,
+        "invoice:valid": invoiced["occurred_at"],
+    }
+    assert all(c["quote"] in text for c in bills)
+    assert "2150" not in text
     assert text.count("entered -") == 2
     placed = [c.kwargs for c in link.call_args_list if c.kwargs["qualifier"] == "placed"]
     assert [(c["from_key"], c["quote"] in text) for c in placed] == [("A", True), ("B", True)]

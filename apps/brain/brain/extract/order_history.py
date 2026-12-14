@@ -200,6 +200,11 @@ def _line_text(order: Order, line: dict[str, Any]) -> str:
     return text
 
 
+def _invoice_text(inv: str, at: datetime | None, order_key: str, line_no: int) -> str:
+    dated = f" dated {at:%Y-%m-%d}" if at is not None else ""
+    return f"Invoice {inv}{dated} for sales order {order_key} line {line_no}"
+
+
 def order_document(order: Order, production: dict[str, dict[str, Any]]) -> str:
     """The exact text Oracle stores for one sales order (one row per line)."""
     out: list[str] = []
@@ -210,12 +215,7 @@ def order_document(order: Order, production: dict[str, dict[str, Any]]) -> str:
                 f"Pick ticket {ticket} for sales order {order.key} line {line['line_no']}"
             )
         for inv, when in sorted(order.invoices.get(line["id"], []), key=str):
-            if _at(when) is None:
-                continue
-            out.append(
-                f"Invoice {inv} dated {when:%Y-%m-%d} for sales order {order.key} "
-                f"line {line['line_no']}"
-            )
+            out.append(_invoice_text(inv, _at(when), order.key, line["line_no"]))
     for num in sorted(
         {ln["prod_ref"] for ln in order.lines if ln["prod_ref"] in production}
     ):
@@ -353,8 +353,12 @@ def ingest_order(
         objs = [("order", order.key, "subject"), ("order_line", line_key, "subject")]
         if line["sku"]:
             objs.append(("sku", line["sku"], "requested"))
+        shipped = line.get("shipped")
         if created is not None:
-            event(f"{line_key}:entered", "Sales order line entered", created, quote, objs)
+            event(
+                f"{line_key}:entered", "Sales order line entered", created, quote, objs,
+                {"line_shipped_qty": float(shipped)} if shipped is not None else None,
+            )
         link(line_obj, order_obj, "part_of", f"{line_key}:order", quote, created)
         if line["sku"]:
             link(
@@ -422,7 +426,6 @@ def ingest_order(
                 tq,
                 None,
             )
-        shipped = line.get("shipped")
         invoices = order.invoices.get(line["id"], [])
         dated = {d for _, w in invoices if (d := _at(w))}
         if shipped and len(dated) == 1 and len({inv for inv, _ in invoices}) == 1:
@@ -441,26 +444,22 @@ def ingest_order(
             )
         for inv, when in sorted(order.invoices.get(line["id"], []), key=str):
             invoice_at = _at(when)
-            if invoice_at is None:
-                continue
-            iq = (
-                f"Invoice {inv} dated {when:%Y-%m-%d} for sales order {order.key} "
-                f"line {ln}"
-            )
-            event(
-                f"{line_key}:invoice:{inv}",
-                "Invoiced",
-                invoice_at,
-                iq,
-                [
-                    ("order", order.key, "subject"),
-                    ("order_line", line_key, "subject"),
-                    ("other", f"invoice:{inv}", "invoice"),
-                ],
-                # Net quantity the line shipped: zero means the invoice is not
-                # proof of delivery (reversed or nothing billed; #768 B4).
-                {"line_shipped_qty": float(shipped)} if shipped is not None else None,
-            )
+            iq = _invoice_text(inv, invoice_at, order.key, ln)
+            if invoice_at is not None:
+                event(
+                    f"{line_key}:invoice:{inv}",
+                    "Invoiced",
+                    invoice_at,
+                    iq,
+                    [
+                        ("order", order.key, "subject"),
+                        ("order_line", line_key, "subject"),
+                        ("other", f"invoice:{inv}", "invoice"),
+                    ],
+                    # Net quantity the line shipped: zero means the invoice is not
+                    # proof of delivery (reversed or nothing billed; #768 B4).
+                    {"line_shipped_qty": float(shipped)} if shipped is not None else None,
+                )
             link(
                 ("other", f"invoice:{inv}", f"Invoice {inv}"),
                 line_obj,
