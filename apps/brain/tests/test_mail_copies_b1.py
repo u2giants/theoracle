@@ -313,8 +313,23 @@ def test_copy_path_screens_credentials_before_write(db: Any) -> None:
     assert body == "" and drop == "secret"
 
 
+@pytest.fixture
+def departed_mailbox(db: Any, request: pytest.FixtureRequest) -> Any:
+    if request.param:
+        db.execute("UPDATE public.employees SET disabled_at = now() WHERE id = %s", (EMP_B,))
+        db.commit()
+    try:
+        yield request.param
+    finally:
+        if request.param:
+            db.rollback()
+            db.execute("UPDATE public.employees SET disabled_at = NULL WHERE id = %s", (EMP_B,))
+            db.commit()
+
+
+@pytest.mark.parametrize("departed_mailbox", [False, True], indirect=True)
 def test_one_time_reread_quarantines_only_unheld_recent_mail(
-    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch, departed_mailbox: bool
 ) -> None:
     from brain.intake import collect, ingest
 
@@ -353,6 +368,12 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
         "VALUES (%s, %s, 'x', '{email}')",
         (EMP_A, BOX_A),
     )
+    if departed_mailbox:
+        db.execute(
+            "INSERT INTO cmap.intake_roster (employee_id, email, display_name, origins) "
+            "VALUES (%s, %s, 'x', '{email}')",
+            (EMP_B, BOX_B),
+        )
     db.execute(
         "UPDATE cmap.connector_state SET cursor = '{}'::jsonb WHERE origin = 'email'"
     )
@@ -388,7 +409,8 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
     monkeypatch.setattr(collect, "_read_mail", fake_read)
     report = collect.run_mail_reread()
     assert reads == [BOX_A]
-    assert report["quarantined"] == 1 and report["failed"] == 0
+    assert report["quarantined"] == (0 if departed_mailbox else 1)
+    assert report["failed"] == 0
     scopes = dict(
         db.execute(
             "SELECT t.thread_key, s.visibility_scope FROM cmap.intake_thread t "
@@ -396,7 +418,11 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
         ).fetchall()
     )
     scopes.pop("held-orphan", None)
-    assert scopes["unheld"] == "quarantined"
+    if departed_mailbox:
+        assert report["quarantine"] == "skipped_unread_departed_mailbox"
+        assert scopes["unheld"] != "quarantined"
+    else:
+        assert scopes["unheld"] == "quarantined"
     assert scopes["held"] != "quarantined" and scopes["old"] != "quarantined"
     assert scopes["imported"] != "quarantined"
     # Resumable: a second run skips the finished mailbox and quarantines nothing new.
