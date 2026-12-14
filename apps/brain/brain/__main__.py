@@ -43,7 +43,7 @@ def main() -> None:
     container keeps serving.
     """
     logging.basicConfig(level=logging.INFO)
-    migrate()
+    migrate(defer_concurrent_indexes=True)
     logging.getLogger(__name__).info("cmap schema applied")
     # Optional CONCURRENTLY index builds run beside the API, never before it.
     threading.Thread(
