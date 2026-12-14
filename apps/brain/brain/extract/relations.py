@@ -1830,7 +1830,9 @@ def _message_model_call(
     inside the job and a brain restart no longer strands three batch rounds.
     """
     if settings.brain_relations_flex:
-        return run_flex(model, items, settings=settings, parse=parse_relations_json)
+        return run_flex(
+            model, items, settings=settings, parse=parse_relations_json, cache=True
+        )
     return submit_and_wait_batch(
         model,
         items,
