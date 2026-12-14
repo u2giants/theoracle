@@ -1,5 +1,5 @@
-import { asc, isNull } from 'drizzle-orm';
-import { getPooledDb } from '@oracle/db/client';
+import { asc, isNull, sql } from 'drizzle-orm';
+import { getDirectDb } from '@oracle/db/client';
 import { employees, employeeIdentities } from '@oracle/db/schema';
 import { Button } from '@/components/ui/button';
 import { requireAdmin } from '@/lib/auth-guard';
@@ -13,16 +13,18 @@ export default async function ViewAsPage({
 }) {
   const me = await requireAdmin();
   const { error } = await searchParams;
-  const db = getPooledDb();
-  const [people, identities] = await Promise.all([
-    db
-      .select({ id: employees.id, name: employees.name, role: employees.role, isAdmin: employees.isAdmin })
-      .from(employees)
-      .where(isNull(employees.disabledAt))
-      .orderBy(asc(employees.name)),
-    db.select({ employeeId: employeeIdentities.employeeId }).from(employeeIdentities),
-  ]);
-  const signedIn = new Set(identities.map((i) => i.employeeId));
+  // Same client and shape as the Employees page: one query.
+  const people = await getDirectDb()
+    .select({
+      id: employees.id,
+      name: employees.name,
+      role: employees.role,
+      isAdmin: employees.isAdmin,
+      hasLogin: sql<boolean>`exists (select 1 from ${employeeIdentities} where ${employeeIdentities.employeeId} = ${employees.id})`,
+    })
+    .from(employees)
+    .where(isNull(employees.disabledAt))
+    .orderBy(asc(employees.name));
 
   return (
     <div className="space-y-4">
@@ -52,7 +54,7 @@ export default async function ViewAsPage({
                 <td>{p.role}</td>
                 <td>{p.isAdmin ? 'Admin' : 'Employee'}</td>
                 <td className="text-right">
-                  {signedIn.has(p.id) ? (
+                  {p.hasLogin ? (
                     <form action="/impersonate/start" method="post">
                       <input type="hidden" name="employeeId" value={p.id} />
                       <Button type="submit" size="sm" variant="outline">
