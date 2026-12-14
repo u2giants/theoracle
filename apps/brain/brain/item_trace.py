@@ -257,6 +257,18 @@ def build_item_trace(
     lines = line_results(data)
     has_receipt = any(line["receipts"] for line in lines)
     has_pod = any(line["delivery_status"] == POD_BY_BILLING for line in lines)
+    delivery_status = "receipt_recorded" if has_receipt else POD_BY_BILLING if has_pod else "unknown"
+    delivery_lines = {
+        line["order_line"] for line in lines if line["delivery_status"] == delivery_status
+    }
+    delivery_qualifier = RECEIPT if has_receipt else "bills" if has_pod else None
+    delivery_sources = sorted({
+        link["source_id"]
+        for link in data["line_links"]
+        if link["qualifier"] == delivery_qualifier and link.get("source_id")
+        and (link["to_key"] if link["to_type"] == "order_line" else link["from_key"])
+        in delivery_lines
+    })
     missing: list[str] = []
     if not data["tasks"]:
         missing.append("No ClickUp design task names this item number in its title.")
@@ -314,11 +326,8 @@ def build_item_trace(
     return {
         "item_number": number,
         "end_to_end": False,
-        "delivery_status": (
-            "receipt_recorded" if has_receipt
-            else POD_BY_BILLING if has_pod
-            else "unknown"
-        ),
+        "delivery_status": delivery_status,
+        "delivery_source_ids": delivery_sources,
         "delivery_basis": (
             (
                 "Oracle holds a customer receipt record for at least one order line. "
@@ -331,12 +340,12 @@ def build_item_trace(
                 "the billed quantity. Full received quantities are unverified."
             )
             if has_pod
-            else "Oracle holds no customer receipt record and no order line has an "
-            "aligned Coldlion invoice; pick tickets, warehouse arrival and port dates "
+            else "Oracle holds no customer receipt record and no order line has a "
+            "qualifying Coldlion invoice; pick tickets, warehouse arrival and port dates "
             "never prove delivery."
         ),
         "lines": lines,
-        "stage_proof": stage_proof(data),
+        "stage_proof": stage_proof(data, lines=lines),
         "stages_reached": [s for s in STAGES if s in reached],
         "handoffs": handoffs,
         "steps": steps[:MAX_STEPS],
@@ -370,6 +379,7 @@ def public_trace(trace: dict[str, Any]) -> dict[str, Any]:
         return clean
 
     out = dict(trace)
+    out.pop("delivery_source_ids", None)
     out["steps"] = [ref(s) for s in trace["steps"]]
     out["handoffs"] = [ref(h) for h in trace["handoffs"]]
     return out
@@ -393,13 +403,10 @@ def _line_delivery(row: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
     # Net of reversals: an invoiced line that shipped nothing is not POD evidence.
     if row.get("net_shipped_qty") is not None and row["net_shipped_qty"] <= 0:
         return "unknown", None
-    billed = dispatch.get("shipped_qty") if (
-        dispatch.get("date_basis") == "aligned_invoice_date"
-    ) else None
     return POD_BY_BILLING, {
         "basis": "coldlion_bills_only_after_proof_of_delivery",
         "invoice_ids": sorted(row["invoices"]),
-        "billed_qty": billed,
+        "billed_qty": None,
         "ordered_qty": dispatch.get("ordered_qty"),
         "received_qty_verified": False,
     }
@@ -410,11 +417,11 @@ def line_results(data: dict[str, Any]) -> list[dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {
         r["from_key"]: {"order_line": r["from_key"], "production_orders": [],
                         "pick_tickets": [], "invoices": [], "receipts": []}
-        for r in data["lines"]
+        for r in data.get("lines", [])
     }
     field = {"allocated_to": "production_orders", "fulfills": "pick_tickets",
              "bills": "invoices", RECEIPT: "receipts"}
-    for r in data["line_links"]:
+    for r in data.get("line_links", []):
         name = field.get(r["qualifier"])
         if name is None:
             continue
@@ -439,7 +446,8 @@ def line_results(data: dict[str, Any]) -> list[dict[str, Any]]:
         attrs = e.get("attributes") or {}
         key = e.get("object", "")
         if (
-            e.get("activity") == "Invoiced" and key.startswith("order_line:")
+            e.get("activity") in {"Invoiced", "Sales order line entered"}
+            and key.startswith("order_line:")
             and attrs.get("line_shipped_qty") is not None
             and key.split(":", 1)[1] in out
         ):
@@ -539,29 +547,33 @@ def _stage_events(data: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
     return found
 
 
-def stage_proof(data: dict[str, Any]) -> list[dict[str, Any]]:
+def stage_proof(
+    data: dict[str, Any], *, lines: list[dict[str, Any]] | None = None
+) -> list[dict[str, Any]]:
     """Twelve stage results: evidence ids, precision, party and link to the next."""
     from brain.item_journey import STAGES as JOURNEY  # noqa: PLC0415
 
     found = _stage_events(data)
     receipts = [r for r in data.get("line_links", []) if r["qualifier"] == RECEIPT]
+    invoices = {
+        invoice
+        for line in (line_results(data) if lines is None else lines)
+        if line["delivery_status"] == POD_BY_BILLING
+        for invoice in line["invoices"]
+    }
     out: list[dict[str, Any]] = []
     for stage in JOURNEY:
         events = found.get(stage.key, [])
         row: dict[str, Any] = {"stage": stage.key, "name": stage.name}
         if stage.key == "handover":
-            bills = [r for r in data.get("line_links", []) if r["qualifier"] == "bills"]
             if receipts:
                 row["status"] = "evidenced"
                 row["evidence_ids"] = [f"{r['from_key']}" for r in receipts]
                 row["missing"] = None
-            elif bills:
+            elif invoices:
                 # OPS-3: Coldlion bills only after proof of delivery arrives.
                 row["status"] = POD_BY_BILLING
-                row["evidence_ids"] = sorted({
-                    str(r["from_key"] if r.get("to_type") == "order_line" else r["to_key"])
-                    for r in bills
-                })
+                row["evidence_ids"] = sorted(invoices)
                 row["missing"] = (
                     "Proof of delivery arrived (Coldlion billed the line); the "
                     "received quantity is not verified by a receipt record."
@@ -570,7 +582,7 @@ def stage_proof(data: dict[str, Any]) -> list[dict[str, Any]]:
                 row["status"] = "unknown"
                 row["evidence_ids"] = []
                 row["missing"] = (
-                    "No customer-receipt record and no aligned Coldlion invoice; "
+                    "No customer-receipt record and no qualifying Coldlion invoice; "
                     "pick tickets and warehouse or port dates never prove handover."
                 )
         elif events:

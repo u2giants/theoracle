@@ -217,7 +217,8 @@ def _split_order(lines: dict[str, set[str]]) -> dict[str, Any]:
                           "to_type": "order_line", "to_key": line, "qualifier": "fulfills"})
         if "bills" in quals:
             links.append({"from_type": "other", "from_key": f"invoice:{line}",
-                          "to_type": "order_line", "to_key": line, "qualifier": "bills"})
+                          "to_type": "order_line", "to_key": line, "qualifier": "bills",
+                          "source_id": f"billing-source:{line}"})
         if "received_by" in quals:
             links.append({"from_type": "other", "from_key": f"receipt:{line}",
                           "to_type": "order_line", "to_key": line, "qualifier": "received_by"})
@@ -446,26 +447,30 @@ def test_dispatch_shows_partial_shipment_per_line(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(item_trace, "collect", lambda *_: data)
     monkeypatch.setattr(item_trace, "find_candidates", lambda *_: {})
     trace = build_item_trace(NUMBER, conn=object())
+    assert trace["delivery_source_ids"] == ["billing-source:SO1:1", "billing-source:SO1:2"]
+    assert "delivery_source_ids" not in item_trace.public_trace(trace)
     rows = {r["order_line"]: r for r in trace["lines"]}
     assert rows["SO1:1"]["dispatch"]["status"] == "partial"
     assert rows["SO1:2"]["dispatch"]["status"] == "full"
-    # Dispatch never makes a line complete; the invoice shows POD, billed qty only.
+    # Dispatch never makes a line complete; the invoice shows POD with unknown billed quantity.
     assert not any(r["chain_complete"] for r in rows.values())
     assert {r["delivery_status"] for r in rows.values()} == {"pod_received"}
-    assert rows["SO1:1"]["delivery"]["billed_qty"] == 40.0
+    assert rows["SO1:1"]["delivery"]["billed_qty"] is None
     assert rows["SO1:1"]["delivery"]["ordered_qty"] == 100.0
     assert [step["stage"] for step in trace["steps"]] == ["Shipping", "Shipping"]
     assert "No ship or port-departure date." not in trace["missing_evidence"]
 
 
-def test_invoiced_line_with_nothing_shipped_stays_unknown() -> None:
+@pytest.mark.parametrize("activity", ["Invoiced", "Sales order line entered"])
+def test_invoiced_line_with_nothing_shipped_stays_unknown(activity: str) -> None:
     """Auditor: a fully reversed or zero-quantity invoice is not POD evidence."""
-    from brain.item_trace import line_results
+    from brain.item_trace import line_results, stage_proof
 
     data = _split_order({"SO1:1": {"bills"}})
     data["events"] = [
-        {"event_id": 41, "object": "order_line:SO1:1", "activity": "Invoiced",
+        {"event_id": 41, "object": "order_line:SO1:1", "activity": activity,
          "attributes": {"line_shipped_qty": 0.0}},
     ]
     row = line_results(data)[0]
     assert row["delivery_status"] == "unknown" and row["delivery"] is None
+    assert stage_proof(data)[-1]["status"] == "unknown"
