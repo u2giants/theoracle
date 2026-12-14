@@ -11,7 +11,7 @@ import {
   SUPPORTED_LOCALES,
   type SupportedLocale,
 } from '@oracle/shared';
-import { requireAdmin } from '@/lib/auth-guard';
+import { requireAdminForWrite } from '@/lib/auth-guard';
 import { getServiceRoleSupabase } from '@/lib/supabase/server';
 
 const departmentIdEnum = z.enum(
@@ -36,7 +36,7 @@ export async function addEmployee(
   _prev: AddEmployeeState,
   formData: FormData,
 ): Promise<AddEmployeeState> {
-  await requireAdmin();
+  await requireAdminForWrite();
   const db = getDirectDb();
 
   const parsed = AddEmployeeSchema.safeParse({
@@ -115,7 +115,7 @@ export async function updateEmployeeDepartments(
   _prev: UpdateEmployeeDepartmentsState,
   formData: FormData,
 ): Promise<UpdateEmployeeDepartmentsState> {
-  await requireAdmin();
+  await requireAdminForWrite();
   const db = getDirectDb();
 
   const parsed = UpdateEmployeeDepartmentsSchema.safeParse({
@@ -185,7 +185,7 @@ export async function updateEmployeeAccess(
   _prev: UpdateEmployeeAccessState,
   formData: FormData,
 ): Promise<UpdateEmployeeAccessState> {
-  const me = await requireAdmin();
+  const me = await requireAdminForWrite();
   const db = getDirectDb();
 
   const parsed = UpdateEmployeeAccessSchema.safeParse({
@@ -271,7 +271,7 @@ export async function updateEmployeeLocale(
   _prev: UpdateEmployeeLocaleState,
   formData: FormData,
 ): Promise<UpdateEmployeeLocaleState> {
-  await requireAdmin();
+  await requireAdminForWrite();
   const db = getDirectDb();
 
   const parsed = UpdateEmployeeLocaleSchema.safeParse({
@@ -323,7 +323,7 @@ export async function inviteFromM365(
   _prev: InviteFromM365State,
   formData: FormData,
 ): Promise<InviteFromM365State> {
-  await requireAdmin();
+  await requireAdminForWrite();
   const db = getDirectDb();
 
   const parsed = InviteFromM365Schema.safeParse({

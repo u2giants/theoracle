@@ -3,10 +3,16 @@
 // the current employee row or redirect.
 
 import { redirect } from 'next/navigation';
-import { eq } from 'drizzle-orm';
+import { cookies } from 'next/headers';
+import { eq, sql } from 'drizzle-orm';
 import { getServerSupabase } from '@/lib/supabase/server';
 import { getPooledDb } from '@oracle/db/client';
 import { employees, employeeIdentities, type Employee } from '@oracle/db/schema';
+import {
+  IMPERSONATION_COOKIE,
+  resolveEffective,
+  verifyClaim,
+} from '@/lib/impersonation-core';
 
 const AUTH_LOOKUP_ATTEMPTS = 3;
 const AUTH_LOOKUP_RETRY_MS = 150;
@@ -44,7 +50,37 @@ export async function getEmployeeForAuthUser(userId: string): Promise<Employee |
     : new Error('Employee identity lookup failed.');
 }
 
-export async function getCurrentEmployee(): Promise<Employee | null> {
+/** Secret for the "View as" cookie. Server-only. */
+export function impersonationSecret(): string {
+  return process.env.SUPABASE_SERVICE_ROLE_KEY ?? '';
+}
+
+export type ViewContext = {
+  /** The admin actually logged in. */
+  real: Employee;
+  /** Who the app acts as: the target while viewing as someone, else real. */
+  effective: Employee;
+  impersonating: boolean;
+  realAuthUserId: string;
+  /** Auth user id the brain sees (the target's own login while viewing as). */
+  effectiveAuthUserId: string | null;
+};
+
+async function employeeById(id: string): Promise<Employee | null> {
+  const rows = await getPooledDb().select().from(employees).where(eq(employees.id, id)).limit(1);
+  return rows[0] ?? null;
+}
+
+export async function authUserIdForEmployee(employeeId: string): Promise<string | null> {
+  const rows = await getPooledDb()
+    .select({ authUserId: employeeIdentities.authUserId })
+    .from(employeeIdentities)
+    .where(eq(employeeIdentities.employeeId, employeeId))
+    .limit(1);
+  return rows[0]?.authUserId ?? null;
+}
+
+export async function getViewContext(): Promise<ViewContext | null> {
   let userId: string | null = null;
   try {
     const supabase = await getServerSupabase();
@@ -55,9 +91,58 @@ export async function getCurrentEmployee(): Promise<Employee | null> {
   }
   if (!userId) return null;
 
-  const me = await getEmployeeForAuthUser(userId);
-  if (!me || me.disabledAt) return null;
-  return me;
+  const real = await getEmployeeForAuthUser(userId);
+  if (!real || real.disabledAt) return null;
+  const base: ViewContext = {
+    real,
+    effective: real,
+    impersonating: false,
+    realAuthUserId: userId,
+    effectiveAuthUserId: userId,
+  };
+  if (!real.isAdmin) return base;
+
+  let token: string | undefined;
+  try {
+    token = (await cookies()).get(IMPERSONATION_COOKIE)?.value;
+  } catch {
+    return base;
+  }
+  const claim = verifyClaim(token, impersonationSecret(), userId);
+  if (!claim) return base;
+  const target = await employeeById(claim.targetEmployeeId);
+  const { effective, impersonating } = resolveEffective(real, target);
+  if (!impersonating) return base;
+  return {
+    real,
+    effective,
+    impersonating: true,
+    realAuthUserId: userId,
+    effectiveAuthUserId: await authUserIdForEmployee(effective.id),
+  };
+}
+
+/** The employee the app acts as (the target while an admin views as them). */
+export async function getCurrentEmployee(): Promise<Employee | null> {
+  return (await getViewContext())?.effective ?? null;
+}
+
+/** Record one impersonation event. Never throws into the caller's flow. */
+export async function auditImpersonation(
+  adminEmployeeId: string,
+  targetEmployeeId: string,
+  action: 'start' | 'stop' | 'blocked_write',
+  path: string | null = null,
+): Promise<boolean> {
+  try {
+    await getPooledDb().execute(sql`
+      INSERT INTO public.impersonation_audit (admin_employee_id, target_employee_id, action, path)
+      VALUES (${adminEmployeeId}, ${targetEmployeeId}, ${action}, ${path})`);
+    return true;
+  } catch (err) {
+    console.error('[impersonation] audit insert failed:', err);
+    return false;
+  }
 }
 
 export async function requireEmployee(): Promise<Employee> {
@@ -70,6 +155,21 @@ export async function requireAdmin(): Promise<Employee> {
   const me = await requireEmployee();
   if (!me.isAdmin) redirect('/map');
   return me;
+}
+
+/**
+ * Gate for anything that changes data. Refuses while viewing as someone, so
+ * no write can ever happen under another employee's identity.
+ */
+export async function requireAdminForWrite(): Promise<Employee> {
+  const ctx = await getViewContext();
+  if (!ctx) redirect('/');
+  if (ctx.impersonating) {
+    await auditImpersonation(ctx.real.id, ctx.effective.id, 'blocked_write', 'admin action');
+    throw new Error('Read-only while viewing as another employee. Exit "View as" first.');
+  }
+  if (!ctx.real.isAdmin) redirect('/map');
+  return ctx.real;
 }
 
 

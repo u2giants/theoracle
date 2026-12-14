@@ -1,5 +1,6 @@
 import type { Metadata } from 'next';
 import './globals.css';
+import { ViewAsBanner } from './_components/view-as-banner';
 
 export const metadata: Metadata = {
   title: 'The Oracle',
@@ -11,7 +12,10 @@ export default function RootLayout({
 }: Readonly<{ children: React.ReactNode }>) {
   return (
     <html lang="en">
-      <body className="min-h-screen bg-background font-sans antialiased">{children}</body>
+      <body className="min-h-screen bg-background font-sans antialiased">
+        <ViewAsBanner />
+        {children}
+      </body>
     </html>
   );
 }
