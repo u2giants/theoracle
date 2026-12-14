@@ -54,6 +54,10 @@ MAX_BACKOFF_SECONDS = 1800  # the 30-minute rule: no hold may exceed this
 BASE_BACKOFF_SECONDS = 300
 MAX_INTERVAL_SECONDS = 1800
 CLICKUP_PROBE_LIMIT = 25
+_NOT_DEPARTED = (
+    "AND NOT EXISTS (SELECT 1 FROM public.employees e "
+    "WHERE e.id = r.employee_id AND e.disabled_at IS NOT NULL) "
+)
 
 
 @dataclass
@@ -403,8 +407,7 @@ def _roster(conn: Any, employee_id: str | None = None) -> list[Person]:
         "backfill_done_at, updated_at FROM cmap.intake_roster r WHERE active "
         # A departed employee (directory sync sets disabled_at) is never collected;
         # their already-collected history stays usable (#768 B1, 2026-12-13).
-        "AND NOT EXISTS (SELECT 1 FROM public.employees e "
-        "  WHERE e.id = r.employee_id AND e.disabled_at IS NOT NULL) "
+        + _NOT_DEPARTED
         + ("AND employee_id = %s " if employee_id else "")
         + "ORDER BY employee_id",
         (employee_id,) if employee_id else (),
@@ -494,7 +497,8 @@ def _refresh_watermark(conn: Any, origin: str) -> None:
         "UPDATE cmap.connector_state cs SET watermark_at = ("
         "  SELECT min((cs.cursor->>r.employee_id::text)::timestamptz) "
         "  FROM cmap.intake_roster r WHERE r.active AND cs.origin = ANY(r.origins) "
-        "  AND cs.cursor ? r.employee_id::text"
+        + _NOT_DEPARTED
+        + "AND cs.cursor ? r.employee_id::text"
         ") WHERE cs.origin = %s",
         (origin,),
     )
@@ -1327,6 +1331,18 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
         # other thread rows still had live copies.
         report["requeued_wrongly_quarantined"] = requeue_wrongly_quarantined(conn)
         conn.commit()
+        # Legacy mail has no mailbox attribution. An unread departed mailbox
+        # could have held the only copy, so absence cannot justify quarantine.
+        if conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM cmap.intake_roster r "
+            "JOIN public.employees e ON e.id = r.employee_id "
+            "JOIN cmap.connector_state cs ON cs.origin = 'email' "
+            "WHERE r.active AND 'email' = ANY(r.origins) AND r.email <> '' "
+            "AND e.disabled_at IS NOT NULL "
+            "AND NOT COALESCE(cs.cursor->'b1_reread_done', '[]'::jsonb) ? r.employee_id::text)"
+        ).fetchone()[0]:
+            report["quarantine"] = "skipped_unread_departed_mailbox"
+            return report
         # One-time job: the per-source judgment reads every email thread.
         conn.execute("SET LOCAL statement_timeout = '10min'")
         rows = conn.execute(
@@ -1410,7 +1426,8 @@ def maybe_queue_intake_collect(settings: Settings | None = None) -> bool:
             "SELECT EXISTS (SELECT 1 FROM cmap.connector_state cs "
             "JOIN cmap.intake_roster r ON r.active AND cs.origin = ANY(r.origins) "
             "WHERE cs.status NOT IN ('paused', 'auth_expired') "
-            "AND (cs.backoff_until IS NULL OR cs.backoff_until <= now()))"
+            + _NOT_DEPARTED
+            + "AND (cs.backoff_until IS NULL OR cs.backoff_until <= now()))"
         ).fetchone()[0]
         if collectable:
             row = conn.execute(
@@ -1426,7 +1443,9 @@ def maybe_queue_intake_collect(settings: Settings | None = None) -> bool:
             queued = queued or row is not None
         for (emp,) in conn.execute(
             "SELECT r.employee_id::text FROM cmap.intake_roster r "
-            "WHERE r.active AND r.backfill_done_at IS NULL AND EXISTS ("
+            "WHERE r.active AND r.backfill_done_at IS NULL "
+            + _NOT_DEPARTED
+            + "AND EXISTS ("
             "  SELECT 1 FROM cmap.connector_state cs "
             "  WHERE cs.origin = ANY(r.origins) "
             "  AND cs.status NOT IN ('paused', 'auth_expired') "
