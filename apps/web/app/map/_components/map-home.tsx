@@ -76,7 +76,7 @@ export function MapHome({ isAdmin }: { isAdmin: boolean }) {
     <main className="mx-auto max-w-7xl space-y-4 p-6">
       <header className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="text-2xl font-semibold">Company Map</h1>
-        <nav className="flex gap-4 text-sm">
+        <nav className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
           <Link className="underline" href="/map/ask">
             Ask the map
           </Link>
