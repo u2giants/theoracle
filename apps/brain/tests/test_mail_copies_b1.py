@@ -629,3 +629,34 @@ def test_reread_adds_full_body_without_changing_identity(db: Any) -> None:
         ).fetchone()[0]
         == {}
     )
+
+
+def test_reread_full_body_with_credential_is_never_stored(db: Any) -> None:
+    """B2: the added full body passes the same credential screen as new mail."""
+    item = _copy(db, BOX_A, "pa", EMP_A)
+    db.commit()
+    leak = {
+        "contentType": "text",
+        "content": "plan\n\npassword: Hunter2-Synthetic-Only",
+    }
+    mail_copies.record_occurrence(
+        db,
+        tenant_id=TENANT,
+        mailbox=BOX_A,
+        provider_id="pa",
+        internet_id="<m1@example.test>",
+        thread_key="conv-1",
+        sender="s@example.test",
+        subject="synthetic",
+        sent_at=T0,
+        body_text="plan",
+        folder_id="inbox",
+        allowed_employee_ids=[EMP_A],
+        observed_at=T0,
+        raw={"subject": "synthetic", "body": leak},
+    )
+    db.commit()
+    raw = db.execute(
+        "SELECT raw FROM cmap.intake_item WHERE id = %s", (item,)
+    ).fetchone()[0]
+    assert "Hunter2" not in str(raw)
