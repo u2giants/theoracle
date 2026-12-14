@@ -56,6 +56,7 @@ from typing import Any
 import httpx
 from psycopg import Error as PostgresError
 from psycopg.errors import QueryCanceled
+from redis.exceptions import RedisError
 
 from brain.answer import calc, lexical
 from brain.answer.impact import scenario_subject, trace_impact
@@ -145,6 +146,8 @@ SIMILARITY_FLOOR = 0.25
 ROUTE_MIN_WEIGHT = 0.5
 # Bound on the nearest-entity query; on timeout the answer degrades.
 NEAREST_ENTITY_TIMEOUT_MS = 20000
+# Per-query bound on the graph store (ms); on failure the answer degrades.
+GRAPH_QUERY_TIMEOUT_MS = 15000
 _LENS: ContextVar[str | None] = ContextVar("answer_lens", default=None)
 _ANSWER_STAGE: ContextVar[str] = ContextVar("answer_stage", default="answer")
 # Set while the answer seat's provider is down: an already-seated model on
@@ -1377,6 +1380,7 @@ def _graph_context(
             "MATCH (a:Entity)-[r]-(x:Entity) WHERE a.id IN $ids "
             "AND type(r) IN ['HANDS_OFF_TO', 'PRECEDES'] RETURN DISTINCT x.id",
             {"ids": universe_ids},
+            timeout=GRAPH_QUERY_TIMEOUT_MS,
         ).result_set
         allowed |= {str(row[0]) for row in rows}
         allowed |= set(ids)
@@ -1390,6 +1394,7 @@ def _graph_context(
             "MATCH (a:Entity)-[r]-(x:Entity) WHERE a.id IN $ids "
             "RETURN a.id, x.id, type(r)",
             {"ids": frontier},
+            timeout=GRAPH_QUERY_TIMEOUT_MS,
         ).result_set
         next_frontier: list[str] = []
         for _from_id, to_id, rel_type in rows:
@@ -1442,6 +1447,7 @@ def _graph_context(
         rows = graph.query(
             "MATCH (x:Entity {id: $id}) RETURN x.type, x.name, x.description",
             {"id": entity_id},
+            timeout=GRAPH_QUERY_TIMEOUT_MS,
         ).result_set
         if not rows:
             continue
@@ -1461,6 +1467,7 @@ def _graph_context(
         "RETURN a.id, b.id, type(r), r.weight, r.score, "
         "r.authority_sources, r.source_roles, r.descriptions, r.stances, r.source_refs",
         {"ids": node_ids},
+        timeout=GRAPH_QUERY_TIMEOUT_MS,
     ).result_set
     edges: list[dict[str, Any]] = []
     for (
@@ -2863,7 +2870,13 @@ def _local_answer(
     entities = _select_entities(
         question, vector, include_history, universe_ids, strategies
     )
-    nodes, edges = _graph_context(entities, settings, vector, universe_ids)
+    try:
+        nodes, edges = _graph_context(entities, settings, vector, universe_ids)
+    except RedisError:
+        # C2/#768: a slow graph store degrades the answer instead of failing it.
+        logger.warning("graph context query failed; answering without it")
+        nodes, edges = [], []
+        strategies.append("graph_context_timeout")
     edge_sources = sorted(
         {
             ref["source_id"]

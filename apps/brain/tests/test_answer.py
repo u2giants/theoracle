@@ -650,6 +650,29 @@ def test_global_map_reduce_over_many_reports(
     ).fetchone() is None
 
 
+def test_graph_timeout_degrades_local_answer(
+    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """Live 2026-12-14: a graph-store timeout must not fail the answer (#768 C2)."""
+    from redis.exceptions import ResponseError
+
+    from brain.answer import answer as answer_mod
+
+    fake_embeds(monkeypatch, {})
+    _seed_minimal(db)
+    run_project()
+    fake_answer(monkeypatch)
+    fake_compress(monkeypatch)
+
+    def slow(*_a: Any, **_k: Any) -> Any:
+        raise ResponseError("Query timed out")
+
+    monkeypatch.setattr(answer_mod, "_graph_context", slow)
+    result = answer_question(STALL_QUESTION, "local", [])
+    assert result["mode_used"] == "local"
+    assert "graph_context_timeout" in result["strategies_fired"]
+
+
 def test_answer_endpoint_round_trip(
     answer_env: None,
     monkeypatch: pytest.MonkeyPatch,
