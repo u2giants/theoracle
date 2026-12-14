@@ -24,6 +24,9 @@ class _Conn:
             return R([(e,) for e in self.roster])
         if sql is cap.GLOBAL_SQL:
             return R([(m, a) for m, a in getattr(self, "held", []) if m in params[0]])
+        if sql is cap.CONV_SQL:
+            convs = getattr(self, "convs", {})
+            return R([(m, convs[m]) for m in params[0] if m in convs])
         if sql is cap.IDENTITY_SQL:
             return R([(m,) for m in getattr(self, "identity", []) if m in params[0]])
         if sql.startswith("SET LOCAL"):
@@ -196,6 +199,7 @@ def test_message_held_under_another_conversation_is_matched():
     replay = [("1", _raw("c1", "a@pop.com", "x@ext.com"))]
     conn = _Conn(replay, ["a@pop.com"], {"c1": []})
     conn.held = [("elsewhere@x", True), ("gone@x", False)]
+    conn.convs = {"elsewhere@x": ["c1"], "gone@x": ["c9"]}
     source = [
         {"internetMessageId": "<Elsewhere@X>"},
         {"internetMessageId": "<gone@x>"},
@@ -204,6 +208,10 @@ def test_message_held_under_another_conversation_is_matched():
     r = cap.capture(conn, lambda box, cid: source)
     assert r["matched"] == 1 and r["matched_retracted_only"] == 1
     assert r["missing_in_oracle"] == 1 and r["missing_per_conversation_match"] == 3
+    assert r["held_under_other_key"] == {
+        "same_conversation_id_format_differs": 1,
+        "conversation_changed_at_source": 1,
+    }
 
 
 def test_missing_mail_uses_each_copys_mailbox_window():
@@ -221,14 +229,16 @@ def test_missing_mail_uses_each_copys_mailbox_window():
             {"internetMessageId": "<gap>", "receivedDateTime": "2026-10-15T00:00:00Z"},
             {
                 "internetMessageId": "<covered>",
-                "receivedDateTime": "2026-09-15T00:00:00Z" if box == early
+                "receivedDateTime": "2026-09-15T00:00:00Z"
+                if box == early
                 else "2026-11-15T00:00:00Z",
                 "id": "early-id" if box == early else "late-id",
                 "_folder": "archive" if box == early else "inbox",
             },
             {
                 "internetMessageId": "<one-copy>",
-                "receivedDateTime": "2026-10-15T00:00:00Z" if box == early
+                "receivedDateTime": "2026-10-15T00:00:00Z"
+                if box == early
                 else "2026-11-15T00:00:00Z",
                 "id": "outside-id" if box == early else "inside-id",
                 "_folder": "archive" if box == early else "inbox",
@@ -239,7 +249,10 @@ def test_missing_mail_uses_each_copys_mailbox_window():
     assert result["missing_in_window"] == 2
     assert result["missing_window_unknown"] == 1
     assert result["missing_in_window_by_month"] == {"2026-09": 1, "2026-11": 1}
-    assert result["missing_in_window_trace"]["by_folder"] == {"archive+inbox": 1, "inbox": 1}
+    assert result["missing_in_window_trace"]["by_folder"] == {
+        "archive+inbox": 1,
+        "inbox": 1,
+    }
     covered, one_copy = result["_private_in_window_missing"]
     assert covered["internet_message_id"] == "<covered>"
     assert [(c["mailbox"], c["graph_id"], c["folder"]) for c in covered["copies"]] == [
