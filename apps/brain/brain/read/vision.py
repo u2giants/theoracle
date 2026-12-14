@@ -23,6 +23,8 @@ from brain.config import Settings, get_settings
 from brain.llm import (
     ANTHROPIC_BASE_URL,
     OPENROUTER_BASE_URL,
+    is_non_retryable_exception,
+    mark_non_retryable,
     post_chat_with_rescue,
     resolve_provider,
 )
@@ -246,7 +248,10 @@ def visual_read(
 
 def _decode_batch_visual(result: dict[str, Any], usage: dict[str, int] | None) -> dict[str, Any]:
     if result.get("error"):
-        raise VisionError(result["error"])
+        err = VisionError(result["error"])
+        if is_non_retryable_exception(err):
+            mark_non_retryable(err)
+        raise err
     if usage is not None:
         usage["vision_calls"] = usage.get("vision_calls", 0) + 1
         usage["vision_tokens"] = usage.get("vision_tokens", 0) + result["usage"].get("total_tokens", 0)

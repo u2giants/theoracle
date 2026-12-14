@@ -21,6 +21,7 @@ from brain.resolve import resolve
 def _quiet_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _s: [])
     monkeypatch.setattr(llm, "report_observation", lambda **_kw: None)
+    llm._route_disabled_until.clear()
 
 
 def _settings() -> Settings:
@@ -190,3 +191,42 @@ def test_non_retryable_job_fails_on_first_attempt(db: Any) -> None:
     db.commit()
     assert worker.finish_job(job_id, "permanent", non_retryable=True) == "failed"
     assert db.execute("SELECT state FROM cmap.job WHERE id = %s", (job_id,)).fetchone()[0] == "failed"
+
+
+def test_403_model_disabled_suspends_route_for_subsequent_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    urls: list[str] = []
+
+    def post(url: str, **kwargs: Any) -> httpx.Response:
+        urls.append(url)
+        if "meta.ai" in url:
+            return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+        return httpx.Response(403, json={"error": {"code": "model_not_allowed_for_key", "message": "This model is turned off for this API key."}})
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    llm.post_chat_with_rescue({"model": "gpt-6-luna"}, settings=_settings(), timeout=1, error_cls=RuntimeError, label="test", stage="resolve")
+    llm.post_chat_with_rescue({"model": "gpt-6-luna"}, settings=_settings(), timeout=1, error_cls=RuntimeError, label="test", stage="resolve")
+    assert sum("straitly" in u for u in urls) == 1
+    assert sum("meta.ai" in u for u in urls) == 2
+
+
+def test_oversized_attachment_does_not_fallback_to_second_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+
+    def post(url: str, **kwargs: Any) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(400, json={"error": {"code": "invalid_attachment", "message": "Inline attachment is larger than the 10 MB limit."}})
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    with pytest.raises(RuntimeError) as caught:
+        llm.post_chat_with_rescue({"model": "gpt-6-luna"}, settings=_settings(), timeout=1, error_cls=RuntimeError, label="vision", stage="vision")
+    assert getattr(caught.value, "non_retryable", False)
+    assert calls == 1
+
+
+def test_vision_batch_error_preserves_non_retryable_flag() -> None:
+    from brain.read import vision
+
+    with pytest.raises(vision.VisionError) as caught:
+        vision._decode_batch_visual({"error": 'HTTP 400: {"error":{"code":"content_refused"}}'}, None)
+    assert getattr(caught.value, "non_retryable", False)

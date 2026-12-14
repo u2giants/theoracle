@@ -785,6 +785,61 @@ def credit_breaker_open(base_url: str) -> bool:
         return _credit_out_until.get(base_url, 0.0) > time.monotonic()
 
 
+MODEL_ROUTE_BREAKER_SECONDS = 600.0
+_route_disabled_until: dict[tuple[str, str], float] = {}
+_route_lock = threading.Lock()
+
+
+def _route_breaker_key(base_url: str, model: str) -> tuple[str, str]:
+    return (base_url, _CLAUDE_VERSION_DOT.sub("-", bare_model_id(model)))
+
+
+def trip_model_route_breaker(base_url: str, model: str) -> None:
+    """Suspend ``(base_url, model)`` for ``MODEL_ROUTE_BREAKER_SECONDS`` after a 403/404 model disable."""
+    key = _route_breaker_key(base_url, model)
+    with _route_lock:
+        first = _route_disabled_until.get(key, 0.0) <= time.monotonic()
+        _route_disabled_until[key] = time.monotonic() + MODEL_ROUTE_BREAKER_SECONDS
+    if first:
+        logger.warning(
+            "model %s disabled on %s; suspending that route for %.0f s",
+            key[1],
+            provider_name(base_url),
+            MODEL_ROUTE_BREAKER_SECONDS,
+        )
+
+
+def model_route_breaker_open(base_url: str, model: str) -> bool:
+    """True while ``(base_url, model)`` is suspended after model unavailability (403/404)."""
+    with _route_lock:
+        return _route_disabled_until.get(_route_breaker_key(base_url, model), 0.0) > time.monotonic()
+
+
+def _is_route_disabled_error(exc: BaseException) -> bool:
+    status = getattr(exc, "http_status", None)
+    code = str(getattr(exc, "error_code", None) or "").lower()
+    text = str(exc).lower()
+    if code in ("model_not_allowed_for_key", "model_not_found"):
+        return True
+    if status in (403, 404) and any(
+        m in text for m in ("model_not_allowed_for_key", "turned off for this api key", "model_not_found")
+    ):
+        return True
+    return False
+
+
+def _is_payload_too_large_error(exc: BaseException) -> bool:
+    status = getattr(exc, "http_status", None)
+    code = str(getattr(exc, "error_code", None) or "").lower()
+    text = str(exc).lower()
+    return (
+        status == 413
+        or code in ("invalid_attachment", "http_413")
+        or "invalid_attachment" in text
+        or "larger than the 10 mb" in text
+    )
+
+
 def post_chat_with_rescue(
     payload: dict[str, Any],
     *,
@@ -807,6 +862,30 @@ def post_chat_with_rescue(
     """
     model = str(payload.get("model") or "")
     chain = provider_chain(model, settings)
+
+    def _try_second_best(reason: str, from_provider: str) -> dict[str, Any] | None:
+        if not _allow_model_fallback:
+            return None
+        from brain.seats import stage_fallback_model  # noqa: PLC0415
+
+        fb = fallback_model or stage_fallback_model(
+            settings, stage, primary_model=model, task_scopes=task_scopes
+        )
+        if not fb or _CLAUDE_VERSION_DOT.sub("-", bare_model_id(fb)) == _CLAUDE_VERSION_DOT.sub("-", bare_model_id(model)):
+            return None
+        logger.warning(
+            "%s: %s from %s on model %s; falling back to 2nd-best model %s",
+            label, reason, from_provider, model, fb,
+        )
+        fb_payload = dict(payload)
+        fb_payload["model"] = fb
+        return post_chat_with_rescue(
+            fb_payload, settings=settings, timeout=timeout,
+            error_cls=error_cls, label=label, task_scopes=task_scopes,
+            before_send=before_send, stage=stage, fallback_model=None,
+            _allow_model_fallback=False,
+        )
+
     for index, (base_url, api_key) in enumerate(chain):
         is_last = index == len(chain) - 1
         if (
@@ -815,6 +894,12 @@ def post_chat_with_rescue(
             and credit_breaker_open(base_url)
         ):
             continue
+        if model_route_breaker_open(base_url, model):
+            if not is_last:
+                continue
+            fallback_result = _try_second_best("route suspended", provider_name(base_url))
+            if fallback_result is not None:
+                return fallback_result
         attempt_payload = payload
         if model.startswith(_GLM_PREFIX) and base_url == OPENROUTER_BASE_URL:
             attempt_payload = dict(payload)
@@ -836,26 +921,15 @@ def post_chat_with_rescue(
             )
         except (httpx.HTTPError, error_cls) as exc:
             if is_non_retryable_exception(exc):
-                if _allow_model_fallback:
-                    from brain.seats import stage_fallback_model  # noqa: PLC0415
-
-                    fb = fallback_model or stage_fallback_model(
-                        settings, stage, primary_model=model, task_scopes=task_scopes
+                if _is_route_disabled_error(exc):
+                    trip_model_route_breaker(base_url, model)
+                if not _is_payload_too_large_error(exc):
+                    fallback_result = _try_second_best(
+                        f"non-retryable error ({getattr(exc, 'error_code', None) or 'non_retryable'})",
+                        getattr(exc, "provider", None) or provider_name(base_url),
                     )
-                    if fb and _CLAUDE_VERSION_DOT.sub("-", bare_model_id(fb)) != _CLAUDE_VERSION_DOT.sub("-", bare_model_id(model)):
-                        logger.warning(
-                            "%s: non-retryable error (%s) from %s on model %s; falling back to 2nd-best model %s",
-                            label, getattr(exc, "error_code", None) or "non_retryable",
-                            getattr(exc, "provider", None) or provider_name(base_url), model, fb,
-                        )
-                        fb_payload = dict(payload)
-                        fb_payload["model"] = fb
-                        return post_chat_with_rescue(
-                            fb_payload, settings=settings, timeout=timeout,
-                            error_cls=error_cls, label=label, task_scopes=task_scopes,
-                            before_send=before_send, stage=stage, fallback_model=None,
-                            _allow_model_fallback=False,
-                        )
+                    if fallback_result is not None:
+                        return fallback_result
                 raise
             if is_last:
                 raise

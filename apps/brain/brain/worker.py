@@ -530,7 +530,9 @@ def record_result(
                 return "queued"
             if progress is not None:
                 return _finish_flat_claim(job_id, progress)
-            return finish_job(job_id, error, non_retryable=non_retryable)
+            if non_retryable:
+                return finish_job(job_id, error, non_retryable=True)
+            return finish_job(job_id, error)
         except Exception as exc:
             logger.warning(
                 "could not record job %s result (try %d): %s", job_id, attempt, exc
