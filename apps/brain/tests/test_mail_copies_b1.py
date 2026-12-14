@@ -441,6 +441,61 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
     assert again["skipped_done"] == 1 and again["quarantined"] == 0
 
 
+@pytest.mark.parametrize("recorded_copy", [True, False])
+def test_reread_rebuilds_wrongly_quarantined_mail(
+    db: Any, storage: Any, recorded_copy: bool
+) -> None:
+    from brain.intake import collect, ingest
+    from brain.intake.retract import quarantine_or_revoke_source
+
+    if recorded_copy:
+        _copy(db, BOX_A, "pa", EMP_A)
+    else:
+        db.execute(
+            "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, "
+            "body_text, content_hash, raw) VALUES ('email', '<old@x>', 'conv-1', "
+            "%s, 'older mail', md5('older mail'), %s)",
+            (T0, Json({"internetMessageId": "<old@x>"})),
+        )
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+        "VALUES ('email', 'conv-1', 'kept', 1)"
+    )
+    assert ingest.ingest_thread(db, "email", "conv-1", "t", T0)[0] == "created"
+    old_source = db.execute(
+        "SELECT source_id FROM cmap.intake_thread WHERE thread_key = 'conv-1'"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count, source_id) "
+        "VALUES ('email', 'conv-1-empty', 'kept', 0, %s)",
+        (old_source,),
+    )
+    quarantine_or_revoke_source(db, old_source, "b1_no_mailbox_copy")
+
+    floor = T0 - timedelta(days=1)
+    if not recorded_copy:
+        assert collect.requeue_wrongly_quarantined(db, floor) == 0
+        floor = T0 + timedelta(days=1)
+    assert collect.requeue_wrongly_quarantined(db, floor) == 1
+    assert collect.requeue_wrongly_quarantined(db, floor) == 0
+    payload = db.execute(
+        "SELECT payload FROM cmap.job WHERE kind = 'intake_ingest'"
+    ).fetchone()[0]
+    db.commit()
+    ingest.handle_intake_ingest({"payload": payload})
+
+    new_source, scope, retracted_at = db.execute(
+        "SELECT s.id, s.visibility_scope, s.retracted_at FROM cmap.intake_thread t "
+        "JOIN cmap.source s ON s.id = t.source_id WHERE t.thread_key = 'conv-1'"
+    ).fetchone()
+    assert new_source != old_source
+    assert scope == "workspace" and retracted_at is None
+    assert db.execute(
+        "SELECT retracted_at IS NOT NULL FROM cmap.source WHERE id = %s",
+        (old_source,),
+    ).fetchone()[0]
+
+
 def test_reread_clears_false_withdrawal_but_never_erasure(db: Any) -> None:
     """Auditor regression: a withdrawn message still present at source is restored."""
     from brain.intake import collect

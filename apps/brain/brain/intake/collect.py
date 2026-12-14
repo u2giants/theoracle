@@ -1219,33 +1219,38 @@ def run_clickup_content(
     return report
 
 
-def requeue_wrongly_quarantined(conn: Any) -> int:
-    """Rebuild email sources hidden as b1_no_mailbox_copy that still have a live copy
-    or hold imported mail (never read from a mailbox, so absence proves nothing).
+def requeue_wrongly_quarantined(conn: Any, floor: datetime) -> int:
+    """Rebuild email sources with a usable copy, imported mail, or untracked
+    mail older than the common reread window.
 
     The hidden version stays quarantined; its content hash is set aside so
     re-assembly builds a fresh version from the still-present mail instead of
     matching the hidden one. Returns the threads queued.
     """
-    keys = conn.execute(
+    sources = conn.execute(
         "WITH wrong AS (SELECT DISTINCT s.id FROM cmap.source s "
         "JOIN cmap.intake_thread t ON t.source_id = s.id AND t.origin = 'email' "
         "JOIN cmap.intake_item i ON i.origin = 'email' AND i.thread_key = t.thread_key "
         "WHERE s.quarantine_reason = 'b1_no_mailbox_copy' AND i.retracted_at IS NULL "
         "AND (EXISTS (SELECT 1 FROM cmap.mail_occurrence o "
-        "  WHERE o.intake_item_id = i.id AND o.removed_at IS NULL) "
+        "  LEFT JOIN cmap.mailbox_freshness f USING (tenant_id, mailbox) "
+        "  WHERE o.intake_item_id = i.id AND o.removed_at IS NULL "
+        "  AND COALESCE(f.state, 'fresh') <> 'denied') "
         # Imported mail (not read from a mailbox) never has a copy to check.
-        "  OR NOT i.raw ? 'internetMessageId')) "
+        "  OR NOT i.raw ? 'internetMessageId' "
+        "  OR (i.sent_at < %s AND NOT EXISTS (SELECT 1 FROM cmap.mail_occurrence o "
+        "    WHERE o.intake_item_id = i.id)))) "
         "UPDATE cmap.source s SET sha256 = s.sha256 || ':b1-set-aside', "
         "quarantine_reason = 'b1_no_mailbox_copy_superseded' FROM wrong "
-        "WHERE s.id = wrong.id RETURNING s.id"
+        "WHERE s.id = wrong.id RETURNING s.id",
+        (floor,),
     ).fetchall()
     keys = conn.execute(
         "SELECT DISTINCT t.thread_key FROM cmap.source s "
         "JOIN cmap.intake_thread t ON t.source_id = s.id AND t.origin = 'email' "
         "JOIN cmap.intake_item i ON i.origin = 'email' AND i.thread_key = t.thread_key "
         "WHERE s.id = ANY(%s::uuid[]) AND i.retracted_at IS NULL",
-        ([r[0] for r in keys],),
+        ([r[0] for r in sources],),
     ).fetchall()
     for (key,) in keys:
         queue_thread_reassembly(conn, "email", key)
@@ -1407,7 +1412,7 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
         # quarantined only when it has in-window mail and no row anywhere keeps
         # a live copy or pre-window history. Per-row judging hid sources whose
         # other thread rows still had live copies.
-        report["requeued_wrongly_quarantined"] = requeue_wrongly_quarantined(conn)
+        report["requeued_wrongly_quarantined"] = requeue_wrongly_quarantined(conn, floor)
         # Legacy mail has no mailbox attribution. An unread departed mailbox
         # could have held the only copy, so absence cannot justify quarantine.
         if conn.execute(
