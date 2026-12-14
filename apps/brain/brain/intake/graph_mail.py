@@ -276,6 +276,19 @@ def _fetch_tracked(
     return out
 
 
+def _catch_up_singly(
+    client: httpx.Client, mailbox: str, items: list[tuple[str, str, str]], stats: Stats
+) -> Iterator[tuple[str, str, dict[str, Any]]]:
+    url = f"{GRAPH}/users/{mailbox}/messages"
+    for pid, folder, _ in items:
+        try:
+            message = _fetch_one(client, url, pid)
+        except GraphPagingError:
+            stats.skip("catch_up_unreadable")
+            continue
+        yield pid, folder, message
+
+
 def _catch_up_messages(
     client: httpx.Client, mailbox: str, missed: list[tuple[str, str, str]], stats: Stats
 ) -> Iterator[tuple[str, str, dict[str, Any]]]:
@@ -286,7 +299,13 @@ def _catch_up_messages(
         if response.status_code in (403, 404):
             raise GraphPagingError("mail catch-up batch unavailable")
         response.raise_for_status()
-        subresponses = response.json()["responses"]
+        try:
+            subresponses = response.json()["responses"]
+        except (ValueError, KeyError, TypeError):
+            # An unreadable batch reply stopped every mailbox (#768 B1,
+            # 2026-12-14 11:44 AM EST); read this batch one message at a time.
+            yield from _catch_up_singly(client, mailbox, items, stats)
+            continue
         by_id = {r["id"]: r for r in subresponses}
         if len(subresponses) != len(items) or by_id.keys() != {
             str(n) for n in range(len(items))

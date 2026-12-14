@@ -440,6 +440,34 @@ def test_catch_up_drains_all_batches_or_stops_on_provider_failure(
         assert batch_sizes == [20] * 10 + [1]
 
 
+def test_unreadable_catch_up_batch_falls_back_to_single_reads() -> None:
+    """#768 B1: a non-JSON $batch reply no longer fails the mailbox."""
+    moved = mail("moved", "conv", "2026-10-01T00:00:00Z", parentFolderId="inbox")
+    root = f"/v1.0/users/{BOX_A}"
+    routes = {
+        f"{root}/messages": [{"value": [moved]}],
+        f"{root}/messages/moved": [moved],
+        f"{root}/mailFolders/junkemail": [{"id": "junk"}],
+        f"{root}/mailFolders/deleteditems": [{"id": "deleted"}],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("$batch"):
+            return httpx.Response(200, content=b"not json")
+        pages = routes.get(request.url.path)
+        if pages is None:
+            return httpx.Response(404, json={})
+        return httpx.Response(200, json=pages[0])
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    stats = graph_mail.Stats()
+    threads, _ = graph_mail.reconcile_mailbox(
+        client, BOX_A, SINCE, stats, [], datetime(2026, 9, 1, tzinfo=UTC)
+    )
+    assert stats.caught_up == 1
+    assert [i.external_id for t in threads for i in t.items] == [moved["internetMessageId"]]
+
+
 def test_catch_up_skips_withdrawn_and_reads_newest_first() -> None:
     """#768 B1: copies withdrawn for good are not read again; misses are read
     newest first."""
