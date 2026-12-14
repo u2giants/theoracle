@@ -1,0 +1,90 @@
+"""The answer seat falls back to an already-seated model when its provider is down."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import httpx
+import pytest
+
+from brain.answer import answer as answer_mod
+from brain.config import Settings
+
+SEATS = {"answer": "meta/primary", "reports": "openai/reports-model", "recommend": None}
+BASES = {"meta/primary": "https://meta", "openai/reports-model": "https://openai"}
+GOOD = {
+    "choices": [
+        {"message": {"content": json.dumps({"answer_md": "ok", "citations": []})}}
+    ]
+}
+
+
+@pytest.fixture
+def seated(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    calls: list[str] = []
+    monkeypatch.setattr(
+        answer_mod, "stage_model", lambda _s, stage: SEATS.get(stage, None)
+    )
+    monkeypatch.setattr(
+        answer_mod,
+        "resolve_provider",
+        lambda model, _s: (BASES.get(model, "https://other"), "key"),
+    )
+    return calls
+
+
+def _post(calls: list[str], failure: Exception):
+    def post(payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        calls.append(payload["model"])
+        if payload["model"] == "meta/primary":
+            raise failure
+        return GOOD
+
+    return post
+
+
+def _settings() -> Settings:
+    return Settings.model_construct(brain_max_frontier_calls_per_job=10)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        answer_mod.AnswerError(
+            "frontier answer call failed: provider meta returned HTTP 503: down"
+        ),
+        httpx.ReadTimeout("timed out"),
+    ],
+)
+def test_outage_falls_back_to_seated_model(
+    seated: list[str], monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    monkeypatch.setattr(answer_mod, "post_chat_with_rescue", _post(seated, failure))
+    usage: dict[str, int] = {}
+    result = answer_mod._ask("q", _settings(), usage)
+    assert result["answer_md"] == "ok"
+    assert seated == ["meta/primary", "openai/reports-model"]
+    assert usage["answer_fallback"] == 1
+    assert answer_mod._MODEL_OVERRIDE.get() is None
+
+
+def test_client_error_does_not_switch_model(
+    seated: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    failure = answer_mod.AnswerError("provider meta returned HTTP 400: bad request")
+    monkeypatch.setattr(answer_mod, "post_chat_with_rescue", _post(seated, failure))
+    with pytest.raises(answer_mod.AnswerError):
+        answer_mod._ask("q", _settings(), {})
+    assert set(seated) == {"meta/primary"}
+
+
+def test_no_fallback_on_same_provider(
+    seated: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(BASES, "openai/reports-model", "https://meta")
+    failure = answer_mod.AnswerError("provider meta returned HTTP 503: down")
+    monkeypatch.setattr(answer_mod, "post_chat_with_rescue", _post(seated, failure))
+    with pytest.raises(answer_mod.AnswerError):
+        answer_mod._ask("q", _settings(), {})
+    assert set(seated) == {"meta/primary"}
