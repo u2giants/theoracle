@@ -5,6 +5,15 @@ import { IMPERSONATION_COOKIE } from '@/lib/impersonation-core';
 
 export const dynamic = 'force-dynamic';
 
+// The preview document checks whether its own session is still current.
+export async function HEAD(): Promise<NextResponse> {
+  const ctx = await getViewContext();
+  return new NextResponse(null, {
+    status: ctx?.impersonating ? 204 : 409,
+    headers: { 'Cache-Control': 'no-store' },
+  });
+}
+
 export async function POST(req: NextRequest): Promise<NextResponse> {
   const ctx = await getViewContext().catch(() => null);
   if (ctx?.impersonating) await auditImpersonation(ctx.real.id, ctx.effective.id, 'stop');

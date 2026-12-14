@@ -7,6 +7,7 @@ import {
   signClaim,
   verifyClaim,
 } from '../lib/impersonation-core.ts';
+import { bindViewAsRequest, VIEW_AS_HEADER, viewAsMarker } from '../lib/view-as-session.ts';
 
 const SECRET = 'test-secret';
 const ADMIN_AUTH = '11111111-1111-1111-1111-111111111111';
@@ -53,8 +54,9 @@ test('cookie claim verifies only for the same admin, unexpired, untampered', () 
 
 test('only reads reach the brain while viewing as someone', () => {
   assert.equal(brainCallAllowedWhileImpersonating('GET', ['sources']), true);
-  assert.equal(brainCallAllowedWhileImpersonating('POST', ['answer']), true);
+  assert.equal(brainCallAllowedWhileImpersonating('HEAD', ['sources']), true);
   for (const [m, p] of [
+    ['POST', ['answer']],
     ['POST', ['sources']],
     ['POST', ['map', 'rebuild']],
     ['POST', ['corrections', 'notes']],
@@ -65,4 +67,20 @@ test('only reads reach the brain while viewing as someone', () => {
   ] as const) {
     assert.equal(brainCallAllowedWhileImpersonating(m, [...p]), false, `${m} ${p.join('/')}`);
   }
+});
+
+test('preview requests carry the rendered identity only to Oracle', () => {
+  const page = 'https://oracle.example/map';
+  const marker = viewAsMarker(staff.id, now + 60);
+  const init = { method: 'POST', headers: { 'content-type': 'application/json' } };
+  const bound = bindViewAsRequest(page, marker, '/api/brain/answer', init);
+  assert.equal(new Headers(bound?.headers).get(VIEW_AS_HEADER), marker);
+  assert.equal(new Headers(bound?.headers).get('content-type'), 'application/json');
+  assert.equal(bound?.method, 'POST');
+
+  const request = new Request(page, { headers: { 'next-action': 'save' } });
+  const action = bindViewAsRequest(page, marker, request);
+  assert.equal(new Headers(action?.headers).get(VIEW_AS_HEADER), marker);
+  assert.equal(new Headers(action?.headers).get('next-action'), 'save');
+  assert.equal(bindViewAsRequest(page, marker, 'https://other.example/map', init), init);
 });
