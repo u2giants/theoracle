@@ -135,6 +135,62 @@ def test_graph_lookup_filters_folders_and_keeps_urls_out_of_logs(caplog):
     assert "https://example.com/inbox" in caplog.text
 
 
+@pytest.mark.parametrize("status, expected", [(200, True), (429, None)])
+def test_collector_probe_keeps_requests_private_and_replays_mailbox_state(
+    monkeypatch, caplog, status, expected
+):
+    from datetime import UTC, datetime
+    from unittest.mock import Mock
+
+    from brain import graph_ms
+    from brain.intake import collect, graph_mail
+
+    box = "private@example.com"
+    mid = "<private-message@example.com>"
+    tracked = [("prior-copy", "<prior@example.com>", False, None, 1)]
+    conn = Mock()
+    baseline = Mock(return_value=(tracked, None))
+    monkeypatch.setattr(collect, "_mail_baseline", baseline)
+    monkeypatch.setattr(graph_ms, "graph_token", lambda: "fake-token")
+
+    def respond(request):
+        if "$filter" in request.url.params:
+            return httpx.Response(status, json={"value": [{"id": "private-copy"}]})
+        return httpx.Response(200, json={"id": "private-copy"})
+
+    client = httpx.Client(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client)
+
+    def reconcile(client, mailbox, since, stats, copies, floor):
+        conn.commit.assert_called_once()
+        assert mailbox == box and copies == tracked
+        assert since == datetime(2026, 12, 2, 11, 45, tzinfo=UTC)
+        assert floor == datetime(2026, 12, 1, tzinfo=UTC)
+        client.get(f"{graph_ms.GRAPH}/users/{box}/messages")
+        return [], {"private-copy"}
+
+    monkeypatch.setattr(graph_mail, "reconcile_mailbox", reconcile)
+    row = {
+        "internet_message_id": mid,
+        "copies": [
+            {
+                "mailbox": box,
+                "window_start": "2026-12-01T00:00:00+00:00",
+                "watermark": "2026-12-02T12:00:00+00:00",
+            }
+        ],
+    }
+    with caplog.at_level(logging.INFO, logger="httpx"):
+        (probe,) = cap._collector_probe(conn, row)
+
+    baseline.assert_called_once_with(conn, box)
+    assert probe["list_status"] == status
+    assert probe["list_hits"] == (1 if expected else None)
+    assert probe["inventory_has_it"] is expected
+    assert "error" not in probe
+    assert not caplog.records
+
+
 def test_missing_mail_is_split_by_collection_window():
     from datetime import UTC, datetime
 
