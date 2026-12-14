@@ -37,6 +37,7 @@ ERP_STAGES = {
     "Arrived port (ETA)": "Shipping",
     "Arrived warehouse": "Shipping",
     "Shipped": "Shipping",
+    "Shipped to customer": "Shipping",
     "Invoiced": "Customer",
 }
 SAMPLE_STATUS = re.compile(r"pre-?pro (submitted|resubmitted|photos)|request pre-?pro", re.I)
@@ -282,7 +283,7 @@ def build_item_trace(
             missing.append("The production order does not name the factory.")
         if "PO sent to factory" not in activities and data["productions"]:
             missing.append("No date the PO was sent to the factory.")
-        if not {"Left factory port (ETD)", "Shipped"} & activities:
+        if not {"Left factory port (ETD)", "Shipped", "Shipped to customer"} & activities:
             missing.append("No ship or port-departure date.")
         if not {"Arrived port (ETA)", "Arrived warehouse"} & activities:
             missing.append("No port-arrival, warehouse-arrival or delivery date.")
@@ -396,7 +397,7 @@ def line_results(data: dict[str, Any]) -> list[dict[str, Any]]:
                 "event_id": e.get("event_id"), "date_basis": attrs.get("date_basis"),
             }
     for row in out.values():
-        # The trace has no verified line allocation, dispatch or full receipt quantity.
+        # Dispatch alone cannot establish a complete chain.
         row["chain_complete"] = False
         # The ERP links production orders to whole orders with several factory
         # lines, so allocation of this line is not proven at line level.
