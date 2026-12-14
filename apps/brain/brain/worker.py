@@ -51,6 +51,7 @@ from brain.intake.business_rules import (
 )
 from brain.intake.collect import handle_intake_collect, maybe_queue_intake_collect
 from brain.intake.ingest import handle_intake_ingest, maybe_queue_intake
+from brain.intake.retract import handle_entity_orphans
 from brain.interview import conversation as conversation_mod
 from brain.interview.converse import handle_interview_reply
 from brain.interview.intake import close_stale_threads
@@ -109,6 +110,7 @@ HANDLERS: dict[str, Handler] = {
     "interview_reply": handle_interview_reply,
     "intake_ingest": handle_intake_ingest,
     "intake_collect": handle_intake_collect,
+    "entity_orphans": handle_entity_orphans,
     "meeting_sweep": handle_meeting_sweep,
     "triage_correction_note": handle_triage_correction_note,
     "glossary_drift": handle_glossary_drift,
