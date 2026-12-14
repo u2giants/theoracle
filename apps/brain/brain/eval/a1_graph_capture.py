@@ -128,13 +128,12 @@ def capture(
     failures: dict[str, int] = {}
     source_copies = 0
     source_ids: set[str] = set()
-    # Per message: (earliest received, earliest window start, newest watermark).
+    coverage: dict[str, set[str]] = {}
+    # Earliest in-window receipt, with the bounds of that same copy.
     received: dict[str, tuple[Any, Any, Any]] = {}
-    # Per message: largest created-minus-received lag and the folders holding it.
     lag: dict[str, float] = {}
     folders: dict[str, set[str]] = {}
-    boxes_of: dict[str, set[str]] = {}
-    graph_ids: dict[str, set[str]] = {}
+    private_copies: dict[str, list[dict[str, Any]]] = {}
     windows = {r[0]: (r[1], r[2]) for r in conn.execute(WINDOW_SQL).fetchall()}
     found: set[str] = set()
     incomplete: set[str] = set()
@@ -155,23 +154,29 @@ def capture(
             source_ids.add(mid)
             found.add(cid)
             when = _parse_ts(m.get("receivedDateTime"))
-            created = _parse_ts(m.get("createdDateTime"))
-            if when and created:
-                lag[mid] = max(lag.get(mid, 0.0), (created - when).total_seconds())
-            folders.setdefault(mid, set()).add(m.get("_folder") or "unknown")
-            boxes_of.setdefault(mid, set()).add(box)
-            if m.get("id"):
-                graph_ids.setdefault(mid, set()).add(str(m["id"]))
             start, mark = windows.get(box, (None, None))
+            position = _window_position(when, start, mark)
+            coverage.setdefault(mid, set()).add(position)
+            if position != "in_window":
+                continue
+
             prev = received.get(mid)
-            if prev is None:
+            if prev is None or when < prev[0]:
                 received[mid] = (when, start, mark)
-            else:
-                received[mid] = (
-                    min((t for t in (prev[0], when) if t), default=None),
-                    min((t for t in (prev[1], start) if t), default=None),
-                    max((t for t in (prev[2], mark) if t), default=None),
-                )
+            created = _parse_ts(m.get("createdDateTime"))
+            if created:
+                lag[mid] = max(lag.get(mid, 0.0), (created - when).total_seconds())
+            folder = m.get("_folder") or "unknown"
+            folders.setdefault(mid, set()).add(folder)
+            if private:
+                private_copies.setdefault(mid, []).append({
+                    "mailbox": box,
+                    "graph_id": str(m["id"]) if m.get("id") else None,
+                    "folder": folder,
+                    "received": _iso(when),
+                    "window_start": _iso(start),
+                    "watermark": _iso(mark),
+                })
 
     oracle_active: set[str] = set()
     oracle_retracted: set[str] = set()
@@ -227,7 +232,7 @@ def capture(
         "missing_in_oracle": len(missing),
         "missing_per_conversation_match": len(per_conversation_missing),
         "in_oracle_not_at_source": len(oracle_checked - source_ids),
-        **_missing_split(missing, received),
+        **_missing_split(missing, received, coverage),
         "missing_in_window_trace": _trace(conn, missing, received, lag, folders),
         "source_sha256": _digest(source_ids),
         "oracle_active_sha256": _digest(oracle_active),
@@ -237,14 +242,15 @@ def capture(
         result["_private_in_window_missing"] = [
             {
                 "internet_message_id": mid,
-                "graph_ids": sorted(graph_ids.get(mid, ())),
-                "mailboxes": sorted(boxes_of.get(mid, ())),
+                "graph_ids": sorted({c["graph_id"] for c in private_copies[mid] if c["graph_id"]}),
+                "mailboxes": sorted({c["mailbox"] for c in private_copies[mid]}),
                 "folders": sorted(folders.get(mid, ())),
+                "copies": private_copies[mid],
                 "received": _iso(received[mid][0]),
                 "window_start": _iso(received[mid][1]),
                 "watermark": _iso(received[mid][2]),
             }
-            for mid in sorted(_in_window(missing, received))
+            for mid in sorted(missing & received.keys())
         ]
     return result
 
@@ -253,16 +259,14 @@ def _iso(value: Any) -> str | None:
     return value.isoformat() if value is not None else None
 
 
-def _in_window(
-    missing: set[str], received: dict[str, tuple[Any, Any, Any]]
-) -> list[str]:
-    out = []
-    for mid in missing:
-        when, start, mark = received.get(mid, (None, None, None))
-        if when is not None and start is not None and when >= start:
-            if mark is None or when <= mark:
-                out.append(mid)
-    return out
+def _window_position(when: Any, start: Any, mark: Any) -> str:
+    if when is None or start is None:
+        return "unknown"
+    if when < start:
+        return "before"
+    if mark is not None and when > mark:
+        return "after"
+    return "in_window"
 
 
 def _parse_ts(value: Any) -> Any:
@@ -274,23 +278,25 @@ def _parse_ts(value: Any) -> Any:
 
 
 def _missing_split(
-    missing: set[str], received: dict[str, tuple[Any, Any, Any]]
+    missing: set[str],
+    received: dict[str, tuple[Any, Any, Any]],
+    coverage: dict[str, set[str]],
 ) -> dict[str, Any]:
-    """Counts only: missing mail before its window, inside it, or after the last pass."""
+    """Count each missing message once using its mailbox copies' coverage."""
     before = inside = after = unknown = 0
     by_month: dict[str, int] = {}
     for mid in missing:
-        when, start, mark = received.get(mid, (None, None, None))
-        if when is None or start is None:
-            unknown += 1
-        elif when < start:
+        if mid in received:
+            inside += 1
+            key = received[mid][0].strftime("%Y-%m")
+            by_month[key] = by_month.get(key, 0) + 1
+        elif coverage[mid] - {"unknown"} == {"before"}:
             before += 1
-        elif mark is not None and when > mark:
+        elif coverage[mid] - {"unknown"} == {"after"}:
             after += 1
         else:
-            inside += 1
-            key = when.strftime("%Y-%m")
-            by_month[key] = by_month.get(key, 0) + 1
+            # A gap between mailbox windows has no single before/after label.
+            unknown += 1
     return {
         "missing_before_window": before,
         "missing_in_window": inside,
@@ -308,7 +314,7 @@ def _trace(
     folders: dict[str, set[str]],
 ) -> dict[str, Any]:
     """Counts only: why in-window missing mail was not collected."""
-    inside = _in_window(missing, received)
+    inside = missing & received.keys()
     norm = {mid: mid.strip().strip("<>").strip().lower() for mid in inside}
     stored = set()
     if inside:
