@@ -989,6 +989,25 @@ def _judge_link(
     return None if relevant else f"{GAP_NOT_RELEVANT}:{reason}"[:80]
 
 
+def _requeue_denied_teams_links(conn: Any) -> None:
+    """Queue the old Graph download failures once, without clearing their gaps."""
+    conn.execute(
+        "WITH recovery AS ("
+        "  UPDATE cmap.connector_state "
+        "  SET cursor = cursor || '{\"teams_link_content_recovery\": true}'::jsonb "
+        "  WHERE origin = 'teams_chat' AND NOT (cursor ? 'teams_link_content_recovery') "
+        "  RETURNING origin"
+        ") "
+        "UPDATE cmap.intake_item i SET files_scanned_at = NULL FROM recovery "
+        "WHERE i.origin = recovery.origin AND i.retracted_at IS NULL "
+        "AND i.files_scanned_at IS NOT NULL AND i.drop_reason IS DISTINCT FROM 'secret' "
+        "AND EXISTS (SELECT 1 FROM cmap.message_file f WHERE f.origin = i.origin "
+        "AND f.message_ref = i.external_id AND f.surface = 'link' "
+        "AND f.status = 'gap' AND f.gap_reason = %s)",
+        (GAP_DENIED,),
+    )
+
+
 def sweep(conn: Any, client: httpx.Client, *, limit: int = 200) -> dict[str, int]:
     """Capture files on up to ``limit`` collected messages; one commit per message."""
     report = {
@@ -1000,6 +1019,7 @@ def sweep(conn: Any, client: httpx.Client, *, limit: int = 200) -> dict[str, int
         "failed": 0,
     }
     conn.execute("SET LOCAL statement_timeout = '5min'")  # ends at the commit below
+    _requeue_denied_teams_links(conn)
     rows = conn.execute(_PENDING_SQL, (limit,)).fetchall()
     conn.commit()
     for row in rows:
