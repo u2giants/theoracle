@@ -1483,6 +1483,19 @@ def test_openai_credit_balance_exhausted_falls_back_to_straitly_without_retry(
     assert delays == []
 
 
+def test_403_content_policy_type_takes_precedence_over_account_status() -> None:
+    response = _Resp(
+        {"error": {"message": "x" * 250, "type": "content_policy_violation", "retryable": False}},
+        status_code=403,
+    )
+    non_retryable, code = llm.is_non_retryable_http_error(response)
+    assert non_retryable
+    error = llm.mark_non_retryable(
+        _Boom("HTTP 403: forbidden"), status_code=403, error_code=code
+    )
+    assert not llm.is_account_or_route_error(error)
+
+
 def test_has_credit_fallback() -> None:
     assert llm.has_credit_fallback("openai/gpt-6-luna", _direct_settings())
     assert not llm.has_credit_fallback(

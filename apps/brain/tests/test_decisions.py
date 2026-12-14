@@ -20,6 +20,7 @@ from conftest import fake_embeddings
 from brain.config import get_settings
 from brain.extract import decisions as dec
 from brain.intake.retract import retract_or_delete_source_data
+from brain.llm import is_non_retryable_exception, mark_non_retryable
 from brain.read.chunk import Chunk
 from brain.read.transcript import read_message_thread
 
@@ -236,6 +237,18 @@ def test_heal_waits_for_function_rollup_and_uses_extractor_filter(db) -> None:
     )
     eligible = dec.eligible_chunks(db, sid, dec.prompt_hash())
     assert [chunk.chunk_id for chunk in eligible] == mentions[:3]
+    errors = [
+        "decisions call failed: provider openrouter returned HTTP 403: key revoked",
+        "decisions call failed: provider openrouter returned HTTP 403: content_policy_violation",
+        "permanent: decisions call failed: provider openrouter returned HTTP 403: truncated body",
+    ]
+    for cid, error in zip(mentions[:3], errors, strict=True):
+        db.execute(
+            "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload, error) "
+            "VALUES (%s, 'decision', %s, '-', '{}', %s)",
+            (cid, dec.prompt_hash(), error),
+        )
+    assert [chunk.chunk_id for chunk in dec.eligible_chunks(db, sid, dec.prompt_hash())] == mentions[:1]
     assert dec.pending_sources(db) == [sid]
     dec.queue_for_source(db, sid)
     assert not dec.pending_sources(db)
@@ -298,6 +311,32 @@ def test_offline_provider_failures_do_not_stop_source(monkeypatch) -> None:
     assert write.call_args.args[2] == chunks[1]
     assert write.call_args.args[4] == [[]]
     record_drops.assert_called_once_with(conn, "source", stats["drops"], 1)
+
+
+@pytest.mark.parametrize(
+    ("error_code", "permanent"),
+    [("model_not_allowed_for_key", False), ("content_policy_violation", True)],
+)
+def test_offline_decision_403_records_only_permanent_failures(monkeypatch, error_code, permanent) -> None:
+    conn = Mock()
+    monkeypatch.setattr(dec, "get_pool", lambda: Mock(connection=lambda: nullcontext(conn)))
+    monkeypatch.setattr(
+        dec, "_load_source", lambda *_: dec.SourceInfo("source", None, None, None, "standard", False)
+    )
+    monkeypatch.setattr(
+        dec, "eligible_chunks", lambda *_: [dec.ChunkRow("chunk", EXCEPTION_TEXT, {}, "rule")]
+    )
+    monkeypatch.setattr(dec, "_record_drops", Mock())
+    error = mark_non_retryable(dec.DecisionsError("HTTP 403: forbidden"), status_code=403, error_code=error_code)
+    monkeypatch.setattr(dec, "call_model", Mock(side_effect=error))
+
+    with pytest.raises(dec.DecisionsError) as caught:
+        dec.extract_source("source")
+
+    assert is_non_retryable_exception(caught.value) is permanent
+    assert conn.execute.call_count == int(permanent)
+    if permanent:
+        assert conn.execute.call_args.args[1][-1].startswith("permanent: ")
 
 
 def test_unquoted_decision_dropped(models, db, monkeypatch) -> None:

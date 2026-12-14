@@ -38,6 +38,8 @@ from brain.embed import EmbedError, embed_texts, vector_literal
 from brain.extract.normalize import normalize_name
 from brain.extract.relations import find_quote
 from brain.llm import (
+    ACCOUNT_OR_ROUTE_MARKERS,
+    CONTENT_POLICY_MARKERS,
     is_account_or_route_error,
     is_non_retryable_exception,
     mark_non_retryable,
@@ -59,6 +61,15 @@ _MENTION_PATTERN = (
     r"\m(decid\w*|decisions?|approv\w*|exceptions?|overrid\w*|waiv(e\w*|ing)|"
     r"sign(ed)?[- ]?off)\M"
 )
+# Legacy rows stored only the exception text. Reopen account failures for
+# both extraction and chain healing while keeping permanent results terminal.
+_PENDING_CHUNK_SQL = (
+    "NOT EXISTS (SELECT 1 FROM cmap.extraction e "
+    "WHERE e.chunk_id = c.id AND e.stage = 'decision' AND e.prompt_hash = %s "
+    "AND (e.error IS NULL OR e.error LIKE 'permanent: %%' "
+    "OR e.error !~* %s OR e.error ~* %s))"
+)
+_LEGACY_ERROR_PATTERNS = ("|".join(ACCOUNT_OR_ROUTE_MARKERS), "|".join(CONTENT_POLICY_MARKERS))
 # The source rollup must have committed after the per-chunk classifier writes.
 # A classifier marker also covers chunks that received zero direct labels.
 _FUNCTIONS_READY_SQL = (
@@ -496,10 +507,9 @@ def eligible_chunks(conn: Any, source_id: str, p_hash: str) -> list[ChunkRow]:
     rows = conn.execute(
         "SELECT c.id::text, c.text, c.locator, c.passage_kind FROM cmap.chunk c "
         f"WHERE c.source_id = %s AND {_ELIGIBLE_CHUNK_SQL} "
-        "AND NOT EXISTS (SELECT 1 FROM cmap.extraction e "
-        "  WHERE e.chunk_id = c.id AND e.stage = 'decision' AND e.prompt_hash = %s) "
+        f"AND {_PENDING_CHUNK_SQL} "
         "ORDER BY c.ordinal",
-        (source_id, list(ELIGIBLE_PASSAGE_KINDS), _MENTION_PATTERN, p_hash),
+        (source_id, list(ELIGIBLE_PASSAGE_KINDS), _MENTION_PATTERN, p_hash, *_LEGACY_ERROR_PATTERNS),
     ).fetchall()
     return [
         ChunkRow(chunk_id, text, dict(locator or {}), passage_kind)
@@ -682,27 +692,27 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
     asked = 0
     failed = 0
     non_retryable_failed = 0
+    account_failed = False
     embed_failed = 0
     for chunk in chunks:
         try:
             items, model = call_model(chunk.text, cfg, stage)
         except (DecisionsError, httpx.HTTPError) as exc:
-            # One bad call never stops the source; the chunk stays not-done
-            # and the next run (or chain heal) asks again.
             failed += 1
-            if is_non_retryable_exception(exc):
+            if is_account_or_route_error(exc):
+                account_failed = True
+            elif is_non_retryable_exception(exc):
                 non_retryable_failed += 1
-                if not is_account_or_route_error(exc):
-                    with pool.connection() as conn:
-                        conn.execute(
-                            "INSERT INTO cmap.extraction AS existing (chunk_id, stage, prompt_hash, model, payload, error) "
-                            "VALUES (%s, 'decision', %s, '-', '{}'::jsonb, %s) "
-                            "ON CONFLICT (chunk_id, stage, prompt_hash) DO UPDATE SET "
-                            "model = EXCLUDED.model, payload = EXCLUDED.payload, error = EXCLUDED.error, created_at = now() "
-                            "WHERE existing.error IS NOT NULL",
-                            (chunk.chunk_id, p_hash, str(exc)[:1000]),
-                        )
-                        conn.commit()
+                with pool.connection() as conn:
+                    conn.execute(
+                        "INSERT INTO cmap.extraction AS existing (chunk_id, stage, prompt_hash, model, payload, error) "
+                        "VALUES (%s, 'decision', %s, '-', '{}'::jsonb, %s) "
+                        "ON CONFLICT (chunk_id, stage, prompt_hash) DO UPDATE SET "
+                        "model = EXCLUDED.model, payload = EXCLUDED.payload, error = EXCLUDED.error, created_at = now() "
+                        "WHERE existing.error IS NOT NULL",
+                        (chunk.chunk_id, p_hash, f"permanent: {exc}"[:1000]),
+                    )
+                    conn.commit()
             logger.warning("decisions chunk %s failed: %s", chunk.chunk_id, exc)
             continue
         asked += 1
@@ -735,6 +745,8 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
         "drops": drops,
         "seat": stage,
     }
+    if account_failed:
+        raise DecisionsError(f"decisions provider access failed for source {source_id}")
     if failed and not asked and non_retryable_failed == failed:
         raise mark_non_retryable(DecisionsError(f"every decisions call failed for source {source_id} with non-retryable errors"))
     if failed and not asked:
@@ -820,8 +832,7 @@ def pending_sources(conn: Any, limit: int = 50) -> list[str]:
         "  AND r.payload->>'source_id' = s.id::text "
         "  AND r.finished_at > now() - interval '7 days') "
         f"AND {_FUNCTIONS_READY_SQL} AND {_ELIGIBLE_CHUNK_SQL} "
-        "AND NOT EXISTS (SELECT 1 FROM cmap.extraction e WHERE e.chunk_id = c.id "
-        "  AND e.stage = 'decision' AND e.prompt_hash = %s) "
+        f"AND {_PENDING_CHUNK_SQL} "
         "AND NOT EXISTS (SELECT 1 FROM cmap.job j WHERE j.kind = 'decisions' "
         "  AND j.payload->>'source_id' = s.id::text AND (j.state IN ('queued','running') "
         "  OR (j.state = 'failed' AND j.finished_at > now() - interval '6 hours'))) "
@@ -830,6 +841,7 @@ def pending_sources(conn: Any, limit: int = 50) -> list[str]:
             list(ELIGIBLE_PASSAGE_KINDS),
             _MENTION_PATTERN,
             prompt_hash(),
+            *_LEGACY_ERROR_PATTERNS,
             limit,
         ),
     ).fetchall()

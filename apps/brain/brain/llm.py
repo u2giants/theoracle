@@ -828,22 +828,28 @@ def _is_route_disabled_error(exc: BaseException) -> bool:
     return False
 
 
+CONTENT_POLICY_MARKERS = (
+    "content_refused", "content_filter", "content_policy_violation", "policy_violation",
+    "content filter", "content policy",
+)
+ACCOUNT_OR_ROUTE_MARKERS = (
+    "invalid_api_key", "key_revoked", "model_not_allowed_for_key", "model_not_found",
+    "http 401:", "http 403:", "http 404:",
+)
+
+
 def is_account_or_route_error(exc: BaseException) -> bool:
     """True when a non-retryable error is a key/route failure rather than a prompt/content failure."""
     status = getattr(exc, "http_status", None)
     code = str(getattr(exc, "error_code", None) or "").lower()
     text = str(exc).lower()
+    if any(marker in code or marker in text for marker in CONTENT_POLICY_MARKERS):
+        return False
     if status in (401, 403, 404):
         return True
     if code in ("invalid_api_key", "key_revoked", "model_not_allowed_for_key", "model_not_found"):
         return True
-    return any(
-        m in text
-        for m in (
-            "invalid_api_key", "key_revoked", "model_not_allowed_for_key", "model_not_found",
-            "http 401:", "http 403:", "http 404:",
-        )
-    )
+    return any(marker in text for marker in ACCOUNT_OR_ROUTE_MARKERS)
 
 
 def _is_payload_too_large_error(exc: BaseException) -> bool:
@@ -1041,6 +1047,10 @@ def is_non_retryable_http_error(response: Any) -> tuple[bool, str | None]:
         return False, None
     if _is_credit_exhausted(err_msg):
         return False, None
+    if status == 403:
+        for marker in CONTENT_POLICY_MARKERS:
+            if any(marker in value for value in (err_code, err_type, err_msg)):
+                return True, marker
     if retryable is False:
         return True, err_code or f"http_{status}"
     if retryable is True:
