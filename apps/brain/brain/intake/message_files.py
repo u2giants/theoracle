@@ -367,7 +367,7 @@ class ShortLinkError(PermissionError):
     """A short sharing link with no path that read-only app access cannot open."""
 
 
-_SITE_ROOT = re.compile(r"^/(sites|teams|personal)/([^/]+)(/.*)?$")
+_SITE_ROOT = re.compile(r"^/(?::[a-z]:/r/)?(sites|teams|personal)/([^/]+)(/.*)?$")
 
 
 def _path_item_url(client: httpx.Client, url: str) -> str | None:
@@ -391,11 +391,12 @@ def _path_item_url(client: httpx.Client, url: str) -> str | None:
     if drives.status_code in (401, 403, 404, 410):
         raise PermissionError(drives.status_code)
     drives.raise_for_status()
-    full = unquote(f"https://{host}{path}").rstrip("/")
+    full = f"https://{host}{site_path}{m.group(3)}".rstrip("/")
     best: tuple[int, str, str] | None = None
     for d in drives.json().get("value") or []:
         web = unquote(str(d.get("webUrl") or "")).rstrip("/")
-        if web and (full == web or full.startswith(web + "/")):
+        prefix = web + "/"
+        if web and full[: len(prefix)].lower() == prefix.lower():
             if best is None or len(web) > best[0]:
                 best = (len(web), str(d["id"]), full[len(web) + 1 :])
     if best is None or not best[2]:
@@ -1037,16 +1038,19 @@ def mark_teams_links(conn: Any) -> int:
     """Recovery: rescan Teams messages scanned before pasted links were read.
 
     Only messages whose body names a SharePoint/OneDrive address and that have
-    no link record yet. The caller commits.
+    no link record yet or have an access-denied link. The caller commits.
     """
     return conn.execute(
-        "UPDATE cmap.intake_item i SET files_scanned_at = NULL "
+        "UPDATE cmap.intake_item AS i SET files_scanned_at = NULL "
         "WHERE i.origin = 'teams_chat' AND i.retracted_at IS NULL "
         "AND i.files_scanned_at IS NOT NULL "
         "AND i.drop_reason IS DISTINCT FROM 'secret' "
         "AND COALESCE(i.raw->'body'->>'content', '') LIKE '%.sharepoint.com/%' "
-        "AND NOT EXISTS (SELECT 1 FROM cmap.message_file f WHERE f.origin = 'teams_chat' "
-        "AND f.message_ref = i.external_id AND f.surface = 'link')"
+        "AND (NOT EXISTS (SELECT 1 FROM cmap.message_file f WHERE f.origin = 'teams_chat' "
+        "AND f.message_ref = i.external_id AND f.surface = 'link') "
+        "OR EXISTS (SELECT 1 FROM cmap.message_file f WHERE f.origin = 'teams_chat' "
+        "AND f.message_ref = i.external_id AND f.surface = 'link' "
+        "AND f.status = 'gap' AND f.gap_reason = 'access_denied'))"
     ).rowcount
 
 
