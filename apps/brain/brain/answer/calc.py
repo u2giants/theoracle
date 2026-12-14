@@ -22,6 +22,7 @@ import math
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from typing import Any
 
 KINDS = frozenset({"count", "rate", "median", "p90", "mean"})
 CALC_MARKER = re.compile(r"\[calc:([0-9a-f]{8})\]")
@@ -291,3 +292,32 @@ def visible_source_ids(
         return {row[0] for row in rows}
 
     return check
+
+
+def rollup_actions(rollup: dict[str, Any]) -> list[Action]:
+    """Ranked candidate actions from an exception roll-up (C1 live producer).
+
+    Impact is the evidenced exception count per function over the window, the
+    roll-up having already applied the reader's rights. Undated exceptions
+    become a next check, never a lead action. Counts show where exceptions
+    concentrate, not why: the answer still needs a documented cause.
+    """
+    totals: dict[str, int] = {}
+    for cell in rollup.get("cells", []):
+        name = str(cell.get("function") or "unassigned")
+        totals[name] = totals.get(name, 0) + int(cell.get("exceptions") or 0)
+    actions = [
+        Action(id=f"review exceptions in {name}", impact=float(count))
+        for name, count in totals.items()
+        if count > 0
+    ]
+    if int(rollup.get("undated_exceptions") or 0) > 0:
+        actions.append(
+            Action(
+                id="date the undated exceptions",
+                impact=None,
+                evidenced=False,
+                next_check=True,
+            )
+        )
+    return rank_actions(actions)
