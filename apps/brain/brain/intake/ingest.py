@@ -197,15 +197,24 @@ def screen_legacy_rows(conn: Any, page: int = 5000, storage: Any = None) -> int:
        thread or holding an affected chunk are redacted in place;
     2. chunk text and extraction payloads have each credential replaced;
     3. the intake row becomes ``drop_reason='secret'`` with text and raw blanked.
-    Bounded per run; re-running is harmless. Returns blanked intake rows.
+    Reads in pages and blanks at most one page of intake rows per run.
+    Returns blanked intake rows.
     """
-    rows = conn.execute(
-        "SELECT id, origin, thread_key, body_text, raw FROM cmap.intake_item "
-        "WHERE drop_reason IS NULL AND (body_text ~* %s "
-        "OR replace(raw::text, '\\n', ' ') ~* %s) ORDER BY id LIMIT %s",
-        (_LEGACY_SECRET_SQL, _LEGACY_SECRET_SQL, page),
-    ).fetchall()
-    hits = [r for r in rows if contains_secret(r[3], r[4])]
+    hits = []
+    after_id = None
+    while len(hits) < page:
+        # Use the collector's full screen, including structured credentials.
+        # Advance past clean rows so they cannot consume the erasure limit.
+        rows = conn.execute(
+            "SELECT id, origin, thread_key, body_text, raw FROM cmap.intake_item "
+            + ("WHERE id > %s " if after_id is not None else "")
+            + "ORDER BY id LIMIT %s",
+            (after_id, page) if after_id is not None else (page,),
+        ).fetchall()
+        hits.extend([r for r in rows if contains_secret(r[3], r[4])][: page - len(hits)])
+        if len(rows) < page:
+            break
+        after_id = rows[-1][0]
     chunks = [
         (cid, sid, text)
         for cid, sid, text in conn.execute(
@@ -262,7 +271,7 @@ def screen_legacy_rows(conn: Any, page: int = 5000, storage: Any = None) -> int:
         conn.execute(
             "UPDATE cmap.intake_item SET drop_reason = 'secret', body_text = '', "
             "raw = '{}'::jsonb, content_hash = encode(sha256(''::bytea), 'hex') "
-            "WHERE id = ANY(%s) AND drop_reason IS NULL",
+            "WHERE id = ANY(%s)",
             (ids,),
         )
     conn.commit()
