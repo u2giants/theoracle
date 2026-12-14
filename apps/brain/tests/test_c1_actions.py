@@ -58,9 +58,10 @@ def test_rollup_lines_only_for_exception_questions(monkeypatch) -> None:
     from brain.answer import calc
 
     rows = [
-        ("d1", "s1", "Licensing"),
-        ("d2", "s2", "Licensing"),
-        ("d3", "s3", "Sampling"),
+        ("d1", "s1", "Licensing", True, False),
+        ("d2", "s2", "Licensing", True, False),
+        ("d3", "s3", "Sampling", True, False),
+        ("d4", "s4", "Licensing", False, False),
     ]
     conn = MagicMock()
     conn.transaction.return_value = nullcontext()
@@ -80,3 +81,16 @@ def test_rollup_lines_only_for_exception_questions(monkeypatch) -> None:
     assert lines[-1].endswith(
         "1. review exceptions in Licensing; 2. review exceptions in Sampling"
     )
+    assert "Total decisions: 3 recorded in Licensing" in lines[2]
+    total = calc.registered()[calc.CALC_MARKER.findall(lines[2])[0]]
+    assert calc.check_computed_claim(
+        lines[2].split(": ", 1)[1], total, lambda ids: ids - {"s4"}
+    ) is not None
+
+    conn.execute.return_value.fetchall.return_value = [
+        ("d5", "s5", "Licensing", True, True)
+    ]
+    calc.reset()
+    lines = ans._exception_rollup_lines("Where do most exceptions happen?")
+    assert "Undated exceptions or overrides: 1 with no decision date" in lines[1]
+    assert lines[-1].endswith("1. date the undated exceptions")

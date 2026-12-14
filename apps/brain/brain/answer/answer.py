@@ -1465,43 +1465,65 @@ def _exception_rollup_lines(question: str) -> list[str]:
     with get_pool().connection() as conn, conn.transaction():
         conn.execute("SET LOCAL statement_timeout = '5s'")
         rows = conn.execute(
-            "SELECT d.id::text, d.source_id::text, coalesce(f.name, 'unassigned') "
+            "SELECT d.id::text, d.source_id::text, coalesce(f.name, 'unassigned'), "
+            "d.kind = ANY(%s), d.decided_at IS NULL "
             "FROM cmap.decision_record d JOIN cmap.source s ON s.id = d.source_id "
             "LEFT JOIN cmap.function f ON f.id = d.function_id "
             f"WHERE d.retracted_at IS NULL AND s.retracted_at IS NULL AND {vis_sql} "
-            "AND d.lifecycle_state <> 'reverted' AND d.kind = ANY(%s) "
-            "AND d.decided_at >= now() - make_interval(months => %s)",
-            (*vis_params, list(ROLLUP_KINDS), months),
+            "AND d.lifecycle_state <> 'reverted' "
+            "AND (d.decided_at >= now() - make_interval(months => %s) "
+            "OR (d.decided_at IS NULL AND d.kind = ANY(%s)))",
+            (list(ROLLUP_KINDS), *vis_params, months, list(ROLLUP_KINDS)),
         ).fetchall()
-    by_function: dict[str, list[calc.Input]] = {}
-    for record_id, source_id, name in rows:
-        by_function.setdefault(str(name), []).append(
-            calc.Input(record_id, 1.0, (source_id,))
-        )
-    if not by_function:
+    decisions: dict[str, list[calc.Input]] = {}
+    exceptions: dict[str, list[calc.Input]] = {}
+    undated: list[calc.Input] = []
+    for record_id, source_id, name, is_exception, is_undated in rows:
+        item = calc.Input(record_id, 1.0, (source_id,))
+        if is_undated:
+            undated.append(item)
+            continue
+        decisions.setdefault(name, []).append(item)
+        if is_exception:
+            exceptions.setdefault(name, []).append(item)
+    if not exceptions and not undated:
         return []
     lines = [
-        f"Exception roll-up, last {months} months, records this reader may see "
+        f"Exception roll-up, last {months} months for dated records, "
+        "records this reader may see "
         "(counts show concentration, not cause):"
     ]
     actions = []
-    for name, inputs in sorted(
-        by_function.items(), key=lambda kv: (-len(kv[1]), kv[0])
-    ):
-        count = calc.Calculation(
-            "count",
-            "records",
-            f"recorded in {name} in the last {months} months",
-            inputs,
-            label="Exceptions or overrides",
-        )
+
+    def add_count(
+        label: str, population: str, inputs: list[calc.Input]
+    ) -> calc.Calculation:
+        count = calc.Calculation("count", "records", population, inputs, label=label)
         marker = calc.register(count)
         lines.append(
-            f"VERIFIED CALCULATION {marker}: Exceptions or overrides: "
-            f"{int(count.result or 0):,} {count.population} {marker}."
+            f"VERIFIED CALCULATION {marker}: {label}: "
+            f"{int(count.result or 0):,} {population} {marker}."
         )
+        return count
+
+    for name, inputs in sorted(
+        exceptions.items(), key=lambda kv: (-len(kv[1]), kv[0])
+    ):
+        population = f"recorded in {name} in the last {months} months"
+        count = add_count("Exceptions or overrides", population, inputs)
+        add_count("Total decisions", population, decisions[name])
         actions.append(
             calc.Action(id=f"review exceptions in {name}", impact=count.result)
+        )
+    if undated:
+        add_count("Undated exceptions or overrides", "with no decision date", undated)
+        actions.append(
+            calc.Action(
+                id="date the undated exceptions",
+                impact=None,
+                evidenced=False,
+                next_check=True,
+            )
         )
     lines.append(
         "Ranked candidate first actions by evidenced count: "
