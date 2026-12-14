@@ -94,7 +94,7 @@ from brain.item_journey import (
     journey_items,
 )
 from brain.learnings import apply_learning_tiebreaker
-from brain.llm import post_chat_with_rescue
+from brain.llm import post_chat_with_rescue, resolve_provider
 from brain.scoring import (
     effective_authority_multiplier,
     format_source_tag,
@@ -144,6 +144,13 @@ SIMILARITY_FLOOR = 0.25
 ROUTE_MIN_WEIGHT = 0.5
 _LENS: ContextVar[str | None] = ContextVar("answer_lens", default=None)
 _ANSWER_STAGE: ContextVar[str] = ContextVar("answer_stage", default="answer")
+# Set while the answer seat's provider is down: an already-seated model on
+# another provider answers instead (2026-12-13 outage: provider 503s).
+_MODEL_OVERRIDE: ContextVar[str | None] = ContextVar("answer_model_override", default=None)
+# Seats tried, in order, when the answer seat's provider fails. Only models
+# POP Admin already seats are used; this never seats a new model.
+FALLBACK_STAGES = ("reports", "recommend", "converse")
+_OUTAGE = re.compile(r"returned HTTP 5\d\d\b")
 # Relations that carry work across a function boundary (one hop only).
 HANDOFF_REL_TYPES = frozenset({"HANDS_OFF_TO", "PRECEDES"})
 # Alias seeding: word-boundary matches only, and never for short aliases.
@@ -238,7 +245,7 @@ class AnswerCapReached(AnswerError):
 
 def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, Any]:
     """POST one frontier chat-completions request in JSON mode."""
-    model = stage_model(settings, _ANSWER_STAGE.get())
+    model = _MODEL_OVERRIDE.get() or stage_model(settings, _ANSWER_STAGE.get())
     if model is None:
         raise AnswerError("BRAIN_CHAT_MODEL or BRAIN_FRONTIER_MODEL is not set")
     return post_chat_with_rescue(
@@ -298,35 +305,77 @@ _RESERVE_MAP_RETRY: ContextVar[Callable[[], None] | None] = ContextVar(
 )
 
 
+def _is_provider_outage(exc: BaseException) -> bool:
+    """A 5xx or a timeout from the provider: worth another provider, not a retry."""
+    if isinstance(exc, httpx.TimeoutException | httpx.TransportError):
+        return True
+    cause = exc.__cause__
+    if isinstance(cause, httpx.TimeoutException | httpx.TransportError):
+        return True
+    return bool(_OUTAGE.search(str(exc)))
+
+
+def _fallback_answer_model(settings: Settings) -> str | None:
+    """The first already-seated model on another, keyed provider; None if none."""
+    primary = stage_model(settings, _ANSWER_STAGE.get())
+    if not primary:
+        return None
+    primary_base = resolve_provider(primary, settings)[0]
+    for stage in FALLBACK_STAGES:
+        candidate = stage_model(settings, stage)
+        if not candidate or candidate == primary:
+            continue
+        base, key = resolve_provider(candidate, settings)
+        if key and base != primary_base:
+            return candidate
+    return None
+
+
 def _ask(prompt: str, settings: Settings, usage: dict[str, int]) -> dict[str, Any]:
     """One JSON answer from the frontier model, retrying transient failures.
 
     Retry an answer cut off at the output cap while attempts and budget remain.
     Return the best salvaged answer when no complete response is available.
+    When the answer seat's provider is down (5xx or timeout), the remaining
+    attempts go to an already-seated model on another provider.
     """
     last_error: Exception | None = None
     salvaged: dict[str, Any] | None = None
     reserve_retry = _RESERVE_MAP_RETRY.get()
-    for attempt in range(ASK_ATTEMPTS):
-        try:
-            if attempt and reserve_retry is not None:
-                reserve_retry()
-            result = _ask_once(prompt, settings, usage)
-        except AnswerCapReached:
-            if salvaged is not None:
-                return salvaged
-            raise
-        except (AnswerError, httpx.HTTPError) as exc:
-            logger.warning("answer call failed: %s", exc)
-            last_error = exc
-            continue
-        if not result.get("truncated"):
-            return result
-        logger.warning("answer cut off at the output cap; asking again")
-        if salvaged is None or len(result.get("citations") or []) > len(
-            salvaged.get("citations") or []
-        ):
-            salvaged = result
+    override_token = None
+    try:
+        for attempt in range(ASK_ATTEMPTS):
+            try:
+                if attempt and reserve_retry is not None:
+                    reserve_retry()
+                result = _ask_once(prompt, settings, usage)
+            except AnswerCapReached:
+                if salvaged is not None:
+                    return salvaged
+                raise
+            except (AnswerError, httpx.HTTPError) as exc:
+                logger.warning("answer call failed: %s", exc)
+                last_error = exc
+                if override_token is None and _is_provider_outage(exc):
+                    fallback = _fallback_answer_model(settings)
+                    if fallback:
+                        logger.warning(
+                            "answer seat provider unavailable; answering with seated model %s",
+                            fallback,
+                        )
+                        override_token = _MODEL_OVERRIDE.set(fallback)
+                        usage["answer_fallback"] = usage.get("answer_fallback", 0) + 1
+                continue
+            if not result.get("truncated"):
+                return result
+            logger.warning("answer cut off at the output cap; asking again")
+            if salvaged is None or len(result.get("citations") or []) > len(
+                salvaged.get("citations") or []
+            ):
+                salvaged = result
+    finally:
+        if override_token is not None:
+            _MODEL_OVERRIDE.reset(override_token)
     if salvaged is not None:
         return salvaged
     raise AnswerError("frontier answer failed after retries") from last_error
