@@ -191,6 +191,10 @@ def test_fetch_groups_rows_and_validates_dates():
     assert shipped["occurred_at"].date() == date(2026, 1, 1)
     assert invoiced["activity"] == "Invoiced"
     text = store.call_args.args[2]
+    assert shipped["quote"] in text
+    assert "component ordered qty 2" in text
+    order.lines[1]["ordered"] = 1
+    assert oh.order_document(order, production) != text
     assert "invalid" not in text and "bad" not in text
     assert text.count("entered -") == 2
     placed = [c.kwargs for c in link.call_args_list if c.kwargs["qualifier"] == "placed"]
@@ -198,6 +202,26 @@ def test_fetch_groups_rows_and_validates_dates():
     assert all(f"customer {c['from_key']}," in c["quote"] for c in placed)
     assert coverage.called
     assert all(c.kwargs["completeness_kind"] == "partial_snapshot" for c in coverage.call_args_list)
+
+
+@pytest.mark.parametrize("second_date", [date(2026, 1, 2), None])
+def test_split_invoices_do_not_date_total_shipped_quantity(second_date):
+    order = _order("01-100")
+    line = order.lines[0]
+    line.update(shipped=3, ordered=5)
+    with_one_invoice = oh.order_document(order, {})
+    order.invoices[line["id"]].append(("second", second_date))
+    assert oh.order_document(order, {}) != with_one_invoice
+    with (
+        patch.object(oh, "_store", return_value=("source", "chunk")),
+        patch.object(oh, "upsert_event") as event,
+        patch.object(oh, "refresh_coverage"),
+        patch.object(oh, "add_object_link"),
+    ):
+        ingest_order(None, order, {})
+    activities = [call.kwargs["activity"] for call in event.call_args_list]
+    assert "Shipped to customer" not in activities
+    assert activities.count("Invoiced") == (2 if second_date else 1)
 
 
 def test_fetch_empty():
