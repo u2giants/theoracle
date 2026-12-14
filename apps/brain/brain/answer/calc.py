@@ -46,6 +46,25 @@ class Input:
     record_id: str
     value: float | None
     source_ids: tuple[str, ...]
+    revision: int = 0
+
+
+def dedupe_inputs(inputs: Iterable[Input]) -> list[Input]:
+    """One input per business identifier: the latest revision wins.
+
+    Forwarded and mirrored copies of the same record (same identifier and
+    revision) count once; the copy whose smallest source id sorts first is
+    kept, so the result does not depend on arrival order.
+    """
+    best: dict[str, Input] = {}
+    for item in inputs:
+        current = best.get(item.record_id)
+        if current is None or (item.revision, sorted(current.source_ids)) > (
+            current.revision,
+            sorted(item.source_ids),
+        ):
+            best[item.record_id] = item
+    return [best[key] for key in sorted(best)]
 
 
 @dataclass
@@ -64,6 +83,7 @@ class Calculation:
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
             raise ValueError(f"unknown calculation kind {self.kind}")
+        self.inputs = dedupe_inputs(self.inputs)
         self.result, self.denominator = _compute(
             self.kind, self.inputs, set(self.numerator_ids)
         )
@@ -80,7 +100,10 @@ def _calc_id(calc: Calculation) -> str:
             calc.kind,
             calc.unit,
             calc.population,
-            sorted((i.record_id, i.value, sorted(i.source_ids)) for i in calc.inputs),
+            sorted(
+                (i.record_id, i.value, sorted(i.source_ids), i.revision)
+                for i in calc.inputs
+            ),
             sorted(calc.numerator_ids),
         ],
         sort_keys=True,
