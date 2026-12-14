@@ -744,3 +744,30 @@ def test_person_without_account_neither_degrades_origin_nor_blocks_backfill(
     # The other person's delta still runs in the same origin.
     report = collect.run_collect(_settings())
     assert report["partitions_ok"] >= 1
+
+
+def test_history_backfill_reads_older_mail_without_widening_delta(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#768 C3: a history backfill reaches further back for email only, once."""
+    _roster(db, EMP_A, ["teams_chat", "email"])
+    _cursor(db, "email", **{EMP_A: T0})
+    seen: list[tuple[str, int, datetime]] = []
+
+    def mail(conn: Any, person: Any, since: datetime) -> PartitionResult:
+        seen.append(("email", person.backfill_days, since))
+        return PartitionResult()
+
+    def chat(conn: Any, person: Any, since: datetime) -> PartitionResult:
+        seen.append(("teams_chat", person.backfill_days, since))
+        return PartitionResult()
+
+    _fetchers(monkeypatch, teams_chat=chat, email=mail)
+    collect.run_collect(_settings(), mode="backfill", employee_id=EMP_A, history_days=270)
+    assert [(o, d) for o, d, _ in seen] == [("email", 270)]
+    assert seen[0][2] < datetime.now(UTC) - timedelta(days=269)
+    seen.clear()
+    collect.run_collect(_settings())
+    assert {d for _, d, _ in seen} == {90}
+    with pytest.raises(ValueError):
+        collect.run_collect(_settings(), history_days=270)
