@@ -1163,10 +1163,12 @@ def _post_chat_to(
                 task_scopes=task_scopes,
                 provider_options=body.get("provider"),
             )
-            raise error_cls(
+            error = error_cls(
                 f"{label} call failed: provider {provider} returned "
                 f"HTTP {response.status_code}: {response.text[:200]}"
             )
+            error.status_code = response.status_code  # type: ignore[attr-defined]
+            raise error
         try:
             data = response.json()
         except ValueError as exc:

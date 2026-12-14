@@ -366,14 +366,16 @@ def _is_provider_outage(exc: BaseException) -> bool:
 
 def _failure_class(exc: Exception) -> str:
     """A text-free label for one failed answer attempt: type and HTTP status."""
-    status = getattr(getattr(exc, "response", None), "status_code", None)
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
     cause = exc.__cause__
     if status is None and cause is not None:
         status = getattr(getattr(cause, "response", None), "status_code", None)
     kind = type(cause or exc).__name__
     return (
         f"answer_attempt_failed:{kind}:{status}"
-        if status
+        if isinstance(status, int)
         else f"answer_attempt_failed:{kind}"
     )
 
@@ -4263,8 +4265,10 @@ def answer_question(
         result = _answer_question_inner(
             question, mode, history, settings, usage, lens, employee_id=employee_id
         )
-    except AnswerError:
+    except AnswerError as exc:
         # A failed answer leaves a queryable trace: failure classes only, no text.
+        if isinstance(exc, AnswerCapReached):
+            failures.append(_failure_class(exc))
         if failures:
             _record_trace(
                 {"mode_used": "failed", "_trace": {"strategies_fired": failures}},
