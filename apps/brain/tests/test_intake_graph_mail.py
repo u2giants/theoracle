@@ -581,3 +581,39 @@ def test_missing_catch_up_copy_does_not_fail_the_mailbox() -> None:
     )
     assert present == {"moved"} and threads == []
     assert stats.caught_up == 0 and stats.skipped["catch_up_unreadable"] == 1
+
+
+def test_catch_up_item_500_is_read_singly_then_skipped(monkeypatch) -> None:
+    """#768 B1: one message Graph cannot serve no longer fails the mailbox."""
+    monkeypatch.setattr("brain.graph_ms.time.sleep", lambda _s: None)
+    good = mail("good", "c1", "2026-10-01T00:00:00Z", parentFolderId="inbox")
+    bad = mail("bad", "c2", "2026-10-02T00:00:00Z", parentFolderId="inbox")
+    root = f"/v1.0/users/{BOX_A}"
+    routes = {
+        f"{root}/messages": [{"value": [good, bad]}],
+        f"{root}/mailFolders/junkemail": [{"id": "junk"}],
+        f"{root}/mailFolders/deleteditems": [{"id": "deleted"}],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("$batch"):
+            reads = json.loads(request.content)["requests"]
+            return httpx.Response(200, json={"responses": [
+                {"id": r["id"], "status": 500 if "/bad" in r["url"] else 200,
+                 "body": {} if "/bad" in r["url"] else good}
+                for r in reads
+            ]})
+        if request.url.path == f"{root}/messages/bad":
+            return httpx.Response(500, json={})
+        pages = routes.get(request.url.path)
+        if pages is None:
+            return httpx.Response(404, json={})
+        return httpx.Response(200, json=pages[0])
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    stats = graph_mail.Stats()
+    threads, _ = graph_mail.reconcile_mailbox(
+        client, BOX_A, SINCE, stats, [], datetime(2026, 9, 1, tzinfo=UTC)
+    )
+    assert [i.raw["id"] for t in threads for i in t.items] == ["good"]
+    assert stats.skipped.get("catch_up_unreadable") == 1
