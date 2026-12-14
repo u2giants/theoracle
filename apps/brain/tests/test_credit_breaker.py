@@ -54,3 +54,10 @@ def test_out_of_credit_account_is_skipped_then_reprobed(
     calls.clear()
     _call()
     assert calls[0] == llm.OPENAI_BASE_URL, "after the window it re-probes"
+
+
+def test_relations_sync_concurrency_is_sixteen() -> None:
+    """#768: Straitly-only relations run 16 windows per job at once."""
+    from brain.extract import relations
+
+    assert relations.CONCURRENCY == 16

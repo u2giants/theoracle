@@ -95,7 +95,10 @@ _ACTIVE_RELATIONS_STAGE: ContextVar[str] = ContextVar(
     "relations_stage", default="relations"
 )
 
-CONCURRENCY = 8
+# 2026-12-14 (#768): with OpenAI out of credit every relations call runs on
+# Straitly at ~90 s, so 8 windows per job cleared ~60 jobs an hour. 16 doubles
+# that; drop back to 8 if Straitly fails over ~10% or returns 429s.
+CONCURRENCY = 16
 MAX_TOKENS = 8000
 # One retry with this budget when a reply stops at MAX_TOKENS (issue #365).
 TRUNCATION_RETRY_MAX_TOKENS = 16000
