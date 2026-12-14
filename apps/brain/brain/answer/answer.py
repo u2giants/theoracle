@@ -1452,6 +1452,16 @@ def _optional(
     cap passes, so one slow query can never hold the whole answer. Each arm
     logs one timing line.
     """
+    if prefetched is not None and prefetched[0].done():
+        # #768: an arm that already finished in parallel is always used.
+        try:
+            result = prefetched[0].result()
+        except Exception:  # noqa: BLE001 — optional evidence never fails an answer
+            logger.warning("answer arm %s failed; answering without it", name)
+            strategies.append(f"skipped_{name}")
+            return default
+        logger.info("answer arm %s finished in parallel", name)
+        return result
     if (
         time.monotonic() - started > OPTIONAL_ARMS_BUDGET_S
         or _time_left() < FINAL_CALL_RESERVE_S
