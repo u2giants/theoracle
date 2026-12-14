@@ -14,7 +14,7 @@ EXPECTED_TABLES = {
     "source_parent_link",  # added by #768 (sql/064_clickup_content_recovery.sql)
     "clickup_content_item",  # added by #768 (sql/064_clickup_content_recovery.sql)
     "openai_batch_item",  # added by #993 (sql/063_openai_batch_item.sql)
-    "flex_result_cache",  # added by #768 (sql/075_flex_result_cache.sql)
+    "flex_result_cache",  # added by #768 (sql/077_flex_result_cache.sql)
     "clickup_process_capture",
     "clickup_task_event",  # added by #768 (sql/055_clickup_task_path.sql)
     "clickup_webhook",
