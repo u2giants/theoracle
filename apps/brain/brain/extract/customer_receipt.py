@@ -17,6 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
+from urllib.parse import quote
 
 # Assumed field names on the future endpoint (confirm against its spec).
 ORDER_FIELDS = ("salesOrderNo", "orderNo")
@@ -35,7 +36,7 @@ class OrderLine:
 
 @dataclass(frozen=True)
 class ReceiptLink:
-    receipt_key: str  # "receipt:<transactionNo>:<detail index>"
+    receipt_key: str  # "receipt:<transactionNo>:<order line key>", escaped components
     order_line: str
     quantity: float | None
     received_on: date
@@ -75,7 +76,7 @@ def map_receipts(
     receipts: list[dict[str, Any]], lines: list[OrderLine]
 ) -> tuple[list[ReceiptLink], list[str]]:
     """Links for unambiguous receipt details; problems listed by reference."""
-    links: list[ReceiptLink] = []
+    links: dict[str, ReceiptLink | None] = {}
     problems: list[str] = []
     for rec in receipts:
         ref = _first(rec, ("transactionNo",))
@@ -88,26 +89,33 @@ def map_receipts(
         po = _first(rec, CUSTOMER_PO_FIELDS)
         for i, det in enumerate(rec.get("details") or []):
             sku = _first(det, ("itemNo",))
-            pool = [ln for ln in lines if ln.customer == customer and ln.sku == sku]
-            if order:
-                match = [ln for ln in pool if ln.sales_order == order]
-            elif po:
-                # Settled rule: link by customer PO + same customer, never guess.
-                match = [ln for ln in pool if ln.customer_po == po]
-            else:
-                match = []
+            if not customer or not sku:
+                problems.append(f"receipt {ref} detail {i}: missing customer or item code")
+                continue
+            match = [
+                ln for ln in lines
+                if ln.customer == customer and ln.sku == sku
+                and (order or po)
+                and (not order or ln.sales_order == order)
+                and (not po or ln.customer_po == po)
+            ]
             if len(match) != 1:
                 problems.append(
                     f"receipt {ref} detail {i}: {len(match)} matching order lines"
                 )
                 continue
-            links.append(
-                ReceiptLink(
-                    receipt_key=f"receipt:{ref}:{i}",
-                    order_line=match[0].key,
-                    quantity=_qty(det),
-                    received_on=when,
-                    source_ref=ref,
-                )
+            line_key = match[0].key
+            receipt_key = f"receipt:{quote(ref, safe='')}:{quote(line_key, safe='')}"
+            link = ReceiptLink(
+                receipt_key=receipt_key,
+                order_line=line_key,
+                quantity=_qty(det),
+                received_on=when,
+                source_ref=ref,
             )
-    return links, problems
+            # The source shape has no detail ID. Conflicting copies cannot prove a quantity.
+            previous = links.setdefault(receipt_key, link)
+            if previous is not None and previous != link:
+                problems.append(f"receipt {ref}: conflicting details for order line {line_key}")
+                links[receipt_key] = None
+    return [link for link in links.values() if link is not None], problems
