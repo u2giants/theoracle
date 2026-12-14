@@ -710,7 +710,8 @@ def run_collect(
             conn.commit()
         if (
             mode == "delta"
-            and report["threads_written"] >= 1
+            # Resumed partitions may have committed threads before queuing ingest.
+            and (report["threads_written"] or report["partitions_resumed"])
             and settings.brain_intake_enabled
             and settings.brain_intake_max_usd
         ):
