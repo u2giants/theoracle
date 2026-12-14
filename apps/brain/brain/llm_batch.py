@@ -52,7 +52,10 @@ DEFAULT_CANCEL_GRACE_SECONDS = 300.0
 DEFAULT_INITIAL_BACKOFF_SECONDS = 2.0
 DEFAULT_MAX_BACKOFF_SECONDS = 30.0
 DEFAULT_HTTP_TIMEOUT_SECONDS = 60.0
-FLEX_CONCURRENCY = 8
+# One flex call takes ~4-5 minutes, so a job's throughput is set by how many
+# windows run in one wave, not by price (flex bills at the batch rate). At 8,
+# relations ran ~16 sources per 28 minutes with 12 workers (2026-12-14, #768).
+FLEX_CONCURRENCY = 24
 
 _OPENAI_PREFIXES: tuple[str, ...] = ("openai-api/", "openai-direct/", "openai/")
 _VALID_REMOTE_ID = re.compile(r"^[A-Za-z0-9_-]{3,200}$")
