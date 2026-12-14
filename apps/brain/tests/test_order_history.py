@@ -136,6 +136,24 @@ def test_rerun_is_noop_and_change_retracts_old_version(db: Any) -> None:
     assert _links(db, "fulfills") == [("pick:T1", "01-100#1")]
 
 
+def test_unchanged_order_refreshes_legacy_invoice_evidence(db: Any) -> None:
+    order = _order("01-100")
+    order.lines[0]["shipped"] = 0
+    ingest_order(db, order, PRODUCTION)
+    db.execute("UPDATE cmap.chunk SET locator = locator - 'invoice_evidence_version'")
+    db.execute(
+        "UPDATE cmap.process_event SET attributes = attributes - 'line_shipped_qty' "
+        "WHERE activity = 'Invoiced'"
+    )
+
+    assert ingest_order(db, order, PRODUCTION)["skipped"] == 0
+    assert db.execute(
+        "SELECT attributes->>'line_shipped_qty' FROM cmap.process_event "
+        "WHERE activity = 'Invoiced' AND retracted_at IS NULL"
+    ).fetchone() == ("0.0",)
+    assert ingest_order(db, order, PRODUCTION)["skipped"] == 1
+
+
 def test_retraction_removes_events_and_coverage(db: Any) -> None:
     ingest_order(db, _order("01-100"), PRODUCTION)
     db.commit()

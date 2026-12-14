@@ -331,12 +331,16 @@ def build_item_trace(
                 "the billed quantity. Full received quantities are unverified."
             )
             if has_pod
+            else "Oracle holds no customer receipt record. The aligned Coldlion "
+            "invoice evidence cannot prove delivery because the net shipped "
+            "quantity is zero or negative."
+            if any(line["invoices"] for line in lines)
             else "Oracle holds no customer receipt record and no order line has an "
             "aligned Coldlion invoice; pick tickets, warehouse arrival and port dates "
             "never prove delivery."
         ),
         "lines": lines,
-        "stage_proof": stage_proof(data),
+        "stage_proof": stage_proof(data, lines),
         "stages_reached": [s for s in STAGES if s in reached],
         "handoffs": handoffs,
         "steps": steps[:MAX_STEPS],
@@ -539,29 +543,34 @@ def _stage_events(data: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
     return found
 
 
-def stage_proof(data: dict[str, Any]) -> list[dict[str, Any]]:
+def stage_proof(
+    data: dict[str, Any], lines: list[dict[str, Any]] | None = None
+) -> list[dict[str, Any]]:
     """Twelve stage results: evidence ids, precision, party and link to the next."""
     from brain.item_journey import STAGES as JOURNEY  # noqa: PLC0415
 
     found = _stage_events(data)
     receipts = [r for r in data.get("line_links", []) if r["qualifier"] == RECEIPT]
+    if lines is None:
+        lines = line_results(data)
+    invoice_ids = sorted({
+        invoice_id
+        for line in lines if line["delivery_status"] == POD_BY_BILLING
+        for invoice_id in line["delivery"]["invoice_ids"]
+    })
     out: list[dict[str, Any]] = []
     for stage in JOURNEY:
         events = found.get(stage.key, [])
         row: dict[str, Any] = {"stage": stage.key, "name": stage.name}
         if stage.key == "handover":
-            bills = [r for r in data.get("line_links", []) if r["qualifier"] == "bills"]
             if receipts:
                 row["status"] = "evidenced"
                 row["evidence_ids"] = [f"{r['from_key']}" for r in receipts]
                 row["missing"] = None
-            elif bills:
+            elif invoice_ids:
                 # OPS-3: Coldlion bills only after proof of delivery arrives.
                 row["status"] = POD_BY_BILLING
-                row["evidence_ids"] = sorted({
-                    str(r["from_key"] if r.get("to_type") == "order_line" else r["to_key"])
-                    for r in bills
-                })
+                row["evidence_ids"] = invoice_ids
                 row["missing"] = (
                     "Proof of delivery arrived (Coldlion billed the line); the "
                     "received quantity is not verified by a receipt record."
@@ -570,7 +579,10 @@ def stage_proof(data: dict[str, Any]) -> list[dict[str, Any]]:
                 row["status"] = "unknown"
                 row["evidence_ids"] = []
                 row["missing"] = (
-                    "No customer-receipt record and no aligned Coldlion invoice; "
+                    "Aligned Coldlion invoices cannot prove handover because the "
+                    "net shipped quantity is zero or negative."
+                    if any(line["invoices"] for line in lines)
+                    else "No customer-receipt record and no aligned Coldlion invoice; "
                     "pick tickets and warehouse or port dates never prove handover."
                 )
         elif events:

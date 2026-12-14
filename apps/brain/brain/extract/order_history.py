@@ -56,6 +56,7 @@ ORIGIN = "order_history"
 SCOPE = "pop-erp"
 FAMILY = "order_fulfillment"
 MAPPING_VERSION = "order_history:v1"
+INVOICE_EVIDENCE_VERSION = "1"
 WINDOW_DAYS = 365
 SYNC_INTERVAL_SECONDS = 6 * 3600
 
@@ -231,11 +232,13 @@ def order_document(order: Order, production: dict[str, dict[str, Any]]) -> str:
 def _store(conn: Any, order: Order, text: str) -> tuple[str, str] | None:
     """Store (or reuse) the order's source and single chunk; None if unchanged."""
     data = text.encode()
+    # Older snapshots need one refresh even when the order text is unchanged.
     existing = conn.execute(
         "SELECT s.id::text, c.id::text FROM cmap.source s JOIN cmap.chunk c "
         "ON c.source_id = s.id WHERE s.origin = %s AND s.external_ref = %s "
-        "AND s.retracted_at IS NULL AND c.ordinal = 0 AND c.text = %s",
-        (ORIGIN, order.key, text),
+        "AND s.retracted_at IS NULL AND c.ordinal = 0 AND c.text = %s "
+        "AND c.locator->>'invoice_evidence_version' = %s",
+        (ORIGIN, order.key, text, INVOICE_EVIDENCE_VERSION),
     ).fetchone()
     if existing:
         return None
@@ -269,7 +272,9 @@ def _store(conn: Any, order: Order, text: str) -> tuple[str, str] | None:
     chunk_id = conn.execute(
         "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
         "VALUES (%s, 0, %s, %s, %s) RETURNING id::text",
-        (source_id, Json({"origin": ORIGIN, "order": order.key}), text, len(text) // 4),
+        (source_id, Json({"origin": ORIGIN, "order": order.key,
+                          "invoice_evidence_version": INVOICE_EVIDENCE_VERSION}),
+         text, len(text) // 4),
     ).fetchone()[0]
     return source_id, chunk_id
 

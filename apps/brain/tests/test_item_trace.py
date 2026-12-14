@@ -458,14 +458,23 @@ def test_dispatch_shows_partial_shipment_per_line(monkeypatch: pytest.MonkeyPatc
     assert "No ship or port-departure date." not in trace["missing_evidence"]
 
 
-def test_invoiced_line_with_nothing_shipped_stays_unknown() -> None:
+@pytest.mark.parametrize("net_qty", [0.0, -1.0])
+def test_invoiced_line_with_nothing_shipped_stays_unknown(monkeypatch, net_qty) -> None:
     """Auditor: a fully reversed or zero-quantity invoice is not POD evidence."""
-    from brain.item_trace import line_results
-
     data = _split_order({"SO1:1": {"bills"}})
     data["events"] = [
         {"event_id": 41, "object": "order_line:SO1:1", "activity": "Invoiced",
-         "attributes": {"line_shipped_qty": 0.0}},
+         "attributes": {"line_shipped_qty": net_qty}, "at": datetime(2026, 5, 2, tzinfo=UTC),
+         "who": "Coldlion", "role": None, "source_id": "source", "quote": "invoice",
+         "origin": "order_history"},
     ]
-    row = line_results(data)[0]
+    monkeypatch.setattr(item_trace, "collect", lambda *_: data)
+    monkeypatch.setattr(item_trace, "find_candidates", lambda *_: {})
+    trace = build_item_trace(NUMBER, conn=object())
+    row = trace["lines"][0]
     assert row["delivery_status"] == "unknown" and row["delivery"] is None
+    assert trace["delivery_status"] == "unknown"
+    assert "net shipped quantity is zero or negative" in trace["delivery_basis"]
+    handover = next(row for row in trace["stage_proof"] if row["stage"] == "handover")
+    assert handover["status"] == "unknown" and handover["evidence_ids"] == []
+    assert "net shipped quantity is zero or negative" in handover["missing"]
