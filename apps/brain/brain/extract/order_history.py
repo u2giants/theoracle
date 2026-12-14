@@ -229,7 +229,7 @@ def order_document(order: Order, production: dict[str, dict[str, Any]]) -> str:
 
 
 def _store(conn: Any, order: Order, text: str) -> tuple[str, str] | None:
-    """Store (or reuse) the order's source and single chunk; None if unchanged."""
+    """Store (or reuse) the order's source and chunk; third item False if unchanged."""
     data = text.encode()
     existing = conn.execute(
         "SELECT s.id::text, c.id::text FROM cmap.source s JOIN cmap.chunk c "
@@ -238,7 +238,7 @@ def _store(conn: Any, order: Order, text: str) -> tuple[str, str] | None:
         (ORIGIN, order.key, text),
     ).fetchone()
     if existing:
-        return None
+        return (existing[0], existing[1], False)
     old = conn.execute(
         "SELECT id::text FROM cmap.source WHERE origin = %s AND external_ref = %s "
         "AND retracted_at IS NULL",
@@ -279,15 +279,15 @@ def ingest_order(
     order: Order,
     production: dict[str, dict[str, Any]],
     function_id: str | None = None,
+    force: bool = False,
 ) -> dict[str, int]:
     """Write one order's events, links and coverage. Does not commit."""
     counts = {"events": 0, "links": 0, "skipped": 0}
     text = order_document(order, production)
-    stored = _store(conn, order, text)
-    if stored is None:
+    source_id, chunk_id, *changed = _store(conn, order, text)
+    if changed == [False] and not force:
         counts["skipped"] = 1
         return counts
-    source_id, chunk_id = stored
     touched: set[tuple[str, str]] = set()
 
     def event(
@@ -506,7 +506,9 @@ def _function_id(conn: Any, name: str = "Sales & Customer Accounts") -> str | No
     return row[0] if row else None
 
 
-def run_order_history_sync(settings: Settings | None = None) -> dict[str, Any]:
+def run_order_history_sync(
+    settings: Settings | None = None, force: bool = False
+) -> dict[str, Any]:
     """Read the granted tables and write the order process log; return counts."""
     cfg = settings if settings is not None else get_settings()
     result: dict[str, Any] = {
@@ -535,7 +537,7 @@ def run_order_history_sync(settings: Settings | None = None) -> dict[str, Any]:
         conn.commit()
         fn = _function_id(conn)
         for order in orders:
-            counts = ingest_order(conn, order, production, fn)
+            counts = ingest_order(conn, order, production, fn, force=force)
             result["orders"] += 1
             result["events"] += counts["events"]
             result["links"] += counts["links"]
@@ -546,7 +548,11 @@ def run_order_history_sync(settings: Settings | None = None) -> dict[str, Any]:
 
 def handle_order_history_sync(job: dict[str, Any]) -> None:
     """Worker handler for ``order_history_sync`` jobs (counts only in logs)."""
-    logger.info("order_history_sync %s: %s", job.get("id"), run_order_history_sync())
+    # payload {"force": true} re-writes events of unchanged orders (new attributes).
+    force = bool((job.get("payload") or {}).get("force"))
+    logger.info(
+        "order_history_sync %s: %s", job.get("id"), run_order_history_sync(force=force)
+    )
 
 
 def maybe_queue_order_history_sync(settings: Settings | None = None) -> bool:

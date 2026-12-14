@@ -129,6 +129,9 @@ def test_rerun_is_noop_and_change_retracts_old_version(db: Any) -> None:
     db.commit()
     again = ingest_order(db, _order("01-100"), PRODUCTION)
     assert again["skipped"] == 1
+    # force re-writes events of an unchanged order (new attributes), same source.
+    forced = ingest_order(db, _order("01-100"), PRODUCTION, force=True)
+    assert forced["skipped"] == 0 and forced["events"] > 0
     changed = _order("01-100")
     changed.picks["01-100-l1"] = ["T1"]
     ingest_order(db, changed, PRODUCTION)
