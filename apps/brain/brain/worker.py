@@ -56,7 +56,7 @@ from brain.interview.converse import handle_interview_reply
 from brain.interview.intake import close_stale_threads
 from brain.interview.tick import handle_interview_tick, maybe_queue_interview_tick
 from brain.learnings import handle_curate_learnings, maybe_queue_curate_learnings
-from brain.llm import background_pricing
+from brain.llm import background_pricing, is_non_retryable_exception
 from brain.meetings.sweep import handle_meeting_sweep, maybe_queue_meeting_sweep
 from brain.proactive import handle_proactive_tick, maybe_queue_proactive_tick
 from brain.process_mining import handle_process_mining, maybe_queue_process_mining
@@ -390,7 +390,7 @@ def retry_delay_seconds(attempts: int) -> float:
     return min(RETRY_BASE_SECONDS * 4 ** (max(attempts, 1) - 1), RETRY_MAX_SECONDS)
 
 
-def finish_job(job_id: Any, error: str | None) -> str:
+def finish_job(job_id: Any, error: str | None, *, non_retryable: bool = False) -> str:
     """Mark a job done; on error retry it with backoff, then mark it failed.
 
     A failed job goes back to the queue until it has been tried
@@ -408,6 +408,13 @@ def finish_job(job_id: Any, error: str | None) -> str:
             )
             conn.commit()
             return "done"
+        if non_retryable:
+            conn.execute(
+                "UPDATE cmap.job SET state = 'failed', finished_at = now(), error = %s WHERE id = %s",
+                (error, job_id),
+            )
+            conn.commit()
+            return "failed"
         row = conn.execute(
             "UPDATE cmap.job SET "
             "state = CASE WHEN attempts < %s THEN 'queued' ELSE 'failed' END, "
@@ -500,7 +507,8 @@ def _finish_flat_claim(job_id: Any, progress: FlatProgress) -> str | None:
 
 
 def record_result(
-    job_id: Any, error: str | None, progress: FlatProgress | AttachmentReadDeferred | None = None
+    job_id: Any, error: str | None, progress: FlatProgress | AttachmentReadDeferred | None = None,
+    *, non_retryable: bool = False,
 ) -> str | None:
     """Write the job's result, retrying a failed write (repair plan A7).
 
@@ -522,6 +530,8 @@ def record_result(
                 return "queued"
             if progress is not None:
                 return _finish_flat_claim(job_id, progress)
+            if non_retryable:
+                return finish_job(job_id, error, non_retryable=True)
             return finish_job(job_id, error)
         except Exception as exc:
             logger.warning(
@@ -809,6 +819,7 @@ def run_worker(
             # After a scheduled job, give the oldest eligible job the next turn.
             prefer_priority = job["kind"] not in PRIORITY_KINDS
             error: str | None = None
+            non_retryable = False
             progress = None
             token = current_lane.set(lane)
             try:
@@ -816,9 +827,10 @@ def run_worker(
             except Exception as exc:
                 logger.exception("job %s failed", job["id"])
                 error = str(exc)
+                non_retryable = is_non_retryable_exception(exc)
             finally:
                 current_lane.reset(token)
-            state = record_result(job["id"], error, progress)
+            state = record_result(job["id"], error, progress, non_retryable=non_retryable)
             if error is not None:
                 after_job_failed(job, state)
     finally:

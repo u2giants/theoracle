@@ -74,7 +74,7 @@ from brain.db import (
 from brain.embed import embed_texts, vector_literal
 from brain.extract.relations import DEFAULT_MAX_FRONTIER_CALLS, _complete_items
 from brain.lang import detect_language
-from brain.llm import post_chat_with_rescue
+from brain.llm import is_non_retryable_exception, post_chat_with_rescue
 from brain.resolve.index import (
     EntityVectorCache,
     ResolveIndex,
@@ -192,6 +192,7 @@ def _post_chat(
         timeout=120.0,
         error_cls=ResolveError,
         label="frontier resolve",
+        stage="resolve",
     )
 
 
@@ -296,6 +297,8 @@ class _Frontier:
             except FrontierCapReached:
                 raise
             except (ResolveError, httpx.HTTPError) as exc:
+                if is_non_retryable_exception(exc):
+                    raise
                 msg = str(exc)
                 if "insufficient_quota" in msg.lower():
                     raise

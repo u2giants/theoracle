@@ -53,6 +53,8 @@ from brain.llm import (
     credit_breaker_open,
     has_credit_fallback,
     is_credit_exhausted,
+    is_non_retryable_exception,
+    mark_non_retryable,
     post_chat_with_rescue,
 )
 from brain.llm_batch import (
@@ -561,6 +563,7 @@ def _post_chat(
         timeout=180.0,
         error_cls=RelationsError,
         label="frontier relations",
+        stage=stage,
     )
 
 
@@ -1338,6 +1341,8 @@ def _call_with_retries(
         except FrontierCapReached:
             raise
         except (RelationsError, httpx.HTTPError) as exc:
+            if is_non_retryable_exception(exc) or _is_billing_error(exc):
+                raise
             if attempt == CALL_ATTEMPTS:
                 raise
             logger.warning(
@@ -2040,6 +2045,7 @@ def handle_relations(job: dict[str, Any]) -> None:
     relation_count = 0
     any_sibling_succeeded = False
     billing_error: Exception | None = None
+    non_retryable_failed = 0
 
     sync_pending = pending
     more_left = False
@@ -2242,6 +2248,8 @@ def handle_relations(job: dict[str, Any]) -> None:
                     # Keep every finished chunk; note this one and carry on, so a
                     # single bad call never stops the chain (repair plan A2).
                     failed += 1
+                    if is_non_retryable_exception(exc):
+                        non_retryable_failed += 1
                     logger.warning(
                         "relations chunk %s failed for good: %s", futures[future], exc
                     )
@@ -2269,6 +2277,10 @@ def handle_relations(job: dict[str, Any]) -> None:
         raise RelationsError(
             f"provider credit or key-limit error; job will retry: {billing_error}"
         ) from billing_error
+    if failed and not written and non_retryable_failed == failed:
+        raise mark_non_retryable(
+            RelationsError(f"all {failed} relations chunks failed with non-retryable errors")
+        )
     if failed and not written:
         # Every chunk failed: never finish done with nothing written (#992).
         raise RelationsError(f"all {failed} relations chunks failed; job will retry")

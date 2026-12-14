@@ -264,6 +264,7 @@ def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
         timeout=120.0,
         error_cls=FlatError,
         label="frontier flat",
+        stage="flat",
     )
 
 

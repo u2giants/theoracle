@@ -1,0 +1,232 @@
+"""Permanent provider failures stop retries and try one qualified runner-up."""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from typing import Any
+
+import httpx
+import pytest
+
+from brain import embed as embed_mod
+from brain import llm, provider_registry, worker
+from brain.config import Settings
+from brain.extract import decisions, relations
+from brain.resolve import resolve
+
+
+@pytest.fixture(autouse=True)
+def _quiet_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _s: [])
+    monkeypatch.setattr(llm, "report_observation", lambda **_kw: None)
+    llm._route_disabled_until.clear()
+
+
+def _settings() -> Settings:
+    return Settings(openrouter_api_key="router-key", straitly_api_key="straitly-key", brain_meta_api_key="meta-key")
+
+
+@pytest.mark.parametrize(
+    ("status", "error", "primary_response"),
+    [
+        (400, {"code": "content_refused", "retryable": False}, None),
+        (403, {"code": "model_not_allowed_for_key"}, None),
+        (200, None, {"choices": [{"finish_reason": "content_filter", "message": {"content": None}}]}),
+        (200, None, {"choices": [{"finish_reason": "stop", "message": {"content": None, "refusal": "no"}}]}),
+    ],
+)
+def test_one_shot_runner_up_after_permanent_provider_failure(
+    monkeypatch: pytest.MonkeyPatch, status: int, error: dict[str, Any] | None,
+    primary_response: dict[str, Any] | None,
+) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def post(url: str, **kwargs: Any) -> httpx.Response:
+        calls.append((url, kwargs["json"]))
+        if "meta.ai" in url:
+            return httpx.Response(200, json={"id": "fb-id", "choices": [{"message": {"content": "ok"}}]})
+        if status != 200:
+            return httpx.Response(status, json={"error": error})
+        return httpx.Response(200, json=primary_response)
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    body = llm.post_chat_with_rescue(
+        {"model": "gpt-6-luna", "messages": []}, settings=_settings(), timeout=1,
+        error_cls=RuntimeError, label="test", stage="resolve",
+    )
+    assert body["choices"][0]["message"]["content"] == "ok"
+    assert [c[1]["model"] for c in calls] == ["gpt-6-luna", "muse-ember-1.1"]
+
+
+def test_both_models_non_retryable_stops_and_marks_exception(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        llm.httpx, "post",
+        lambda *_a, **_k: httpx.Response(400, json={"error": {"code": "content_refused"}}),
+    )
+    with pytest.raises(RuntimeError) as caught:
+        llm.post_chat_with_rescue(
+            {"model": "gpt-6-luna"}, settings=_settings(), timeout=1,
+            error_cls=RuntimeError, label="test", stage="resolve",
+        )
+    assert getattr(caught.value, "non_retryable", False)
+
+
+def test_refusal_does_not_run_empty_rescue(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[str] = []
+
+    def post(url: str, **kwargs: Any) -> httpx.Response:
+        sent.append(kwargs["json"]["model"])
+        if "meta.ai" in url:
+            return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+        return httpx.Response(200, json={"choices": [{"finish_reason": "content_filter", "message": {"content": None}}]})
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    llm.post_chat_with_rescue(
+        {"model": "gpt-6-luna"}, settings=_settings(), timeout=1,
+        error_cls=RuntimeError, label="test", stage="resolve",
+    )
+    assert sent == ["gpt-6-luna", "muse-ember-1.1"]
+
+
+def test_http_error_log_includes_request_id_and_error_code(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, logger="brain.llm")
+    response = httpx.Response(400, headers={"X-Request-Id": " req-1 "}, json={"error": {"code": "content_refused"}})
+    llm.log_openrouter_call(
+        model="m", caller="test", started=time.monotonic(), response=response,
+        data=response.json(), error_class="other", error_code="content_refused",
+    )
+    record = next(r for r in caplog.records if r.getMessage().startswith("openrouter-call "))
+    line = json.loads(record.getMessage().split(" ", 1)[1])
+    assert line["request_id"] == "req-1" and line["error_code"] == "content_refused"
+
+
+def test_non_retryable_relations_and_resolve_do_not_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+
+    def fail(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        raise llm.mark_non_retryable(RuntimeError("HTTP 400: refused"))
+
+    monkeypatch.setattr(relations, "_call_model", fail)
+    with pytest.raises(RuntimeError):
+        relations._call_with_retries("p", "c", relations._Counters(_settings()))
+    assert calls == 1
+
+    frontier = resolve._Frontier(_settings())
+    calls = 0
+    monkeypatch.setattr(frontier, "_ask_once", fail)
+    with pytest.raises(RuntimeError):
+        frontier.ask("p")
+    assert calls == 1
+
+
+def test_pop_admin_fallback_precedes_builtin(monkeypatch: pytest.MonkeyPatch) -> None:
+    from brain import seats
+
+    monkeypatch.setattr(seats, "_shared_ai_seats", lambda _s: {})
+    monkeypatch.setattr(seats, "_shared_stage_fallbacks", {"resolve": "z-ai/glm-5.3"})
+    monkeypatch.setattr(llm, "has_provider_key", lambda model, _s: True)
+    assert seats.stage_fallback_model(_settings(), "resolve", primary_model="gpt-6-luna") == "z-ai/glm-5.3"
+    assert (
+        seats.stage_fallback_model(_settings(), "answer", primary_model="anthropic/claude-haiku-5.5")
+        == "meta-direct/muse-ember-1.1"
+    )
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404])
+def test_embeddings_do_not_retry_non_retryable_http(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    calls = 0
+
+    def post(*_args: Any, **_kwargs: Any) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(status, json={"error": {"code": f"http_{status}"}})
+
+    monkeypatch.setattr(embed_mod, "stage_model", lambda _s, _stage: "m/embed")
+    monkeypatch.setattr(embed_mod.httpx, "post", post)
+    with pytest.raises(embed_mod.EmbedError):
+        embed_mod._post_embeddings(["x"], _settings())
+    assert calls == 1
+
+
+def test_decisions_non_retryable_error_is_persisted_and_skipped(
+    db: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source_id = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, read_state, map_eligible) "
+        "VALUES ('transcript', 'retry-stop', 'cmap/test/retry-stop', 'retry-stop-sha', 10, 'read', true) "
+        "RETURNING id::text"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count, passage_kind) "
+        "VALUES (%s, 0, '{}'::jsonb, 'This is a rule passage with enough content.', 20, 'rule')",
+        (source_id,),
+    )
+    db.commit()
+
+    monkeypatch.setattr(
+        decisions, "call_model",
+        lambda *_a, **_k: (_ for _ in ()).throw(llm.mark_non_retryable(decisions.DecisionsError("HTTP 400: content_refused"))),
+    )
+    with pytest.raises(decisions.DecisionsError) as caught:
+        decisions.extract_source(source_id, _settings())
+    assert getattr(caught.value, "non_retryable", False)
+    with db.cursor() as cur:
+        assert cur.execute(
+            "SELECT model, payload, error FROM cmap.extraction WHERE stage = 'decision' AND chunk_id IN "
+            "(SELECT id FROM cmap.chunk WHERE source_id = %s)", (source_id,),
+        ).fetchone() == ("-", {}, "HTTP 400: content_refused")
+        assert decisions.eligible_chunks(cur, source_id, decisions.prompt_hash()) == []
+    db.commit()
+
+
+def test_non_retryable_job_fails_on_first_attempt(db: Any) -> None:
+    job_id = db.execute(
+        "INSERT INTO cmap.job (kind, payload, state, attempts, started_at) "
+        "VALUES ('evaluate', '{}'::jsonb, 'running', 1, now()) RETURNING id"
+    ).fetchone()[0]
+    db.commit()
+    assert worker.finish_job(job_id, "permanent", non_retryable=True) == "failed"
+    assert db.execute("SELECT state FROM cmap.job WHERE id = %s", (job_id,)).fetchone()[0] == "failed"
+
+
+def test_403_model_disabled_suspends_route_for_subsequent_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    urls: list[str] = []
+
+    def post(url: str, **kwargs: Any) -> httpx.Response:
+        urls.append(url)
+        if "meta.ai" in url:
+            return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+        return httpx.Response(403, json={"error": {"code": "model_not_allowed_for_key", "message": "This model is turned off for this API key."}})
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    llm.post_chat_with_rescue({"model": "gpt-6-luna"}, settings=_settings(), timeout=1, error_cls=RuntimeError, label="test", stage="resolve")
+    llm.post_chat_with_rescue({"model": "gpt-6-luna"}, settings=_settings(), timeout=1, error_cls=RuntimeError, label="test", stage="resolve")
+    assert sum("straitly" in u for u in urls) == 1
+    assert sum("meta.ai" in u for u in urls) == 2
+
+
+def test_oversized_attachment_does_not_fallback_to_second_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+
+    def post(url: str, **kwargs: Any) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(400, json={"error": {"code": "invalid_attachment", "message": "Inline attachment is larger than the 10 MB limit."}})
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    with pytest.raises(RuntimeError) as caught:
+        llm.post_chat_with_rescue({"model": "gpt-6-luna"}, settings=_settings(), timeout=1, error_cls=RuntimeError, label="vision", stage="vision")
+    assert getattr(caught.value, "non_retryable", False)
+    assert calls == 1
+
+
+def test_vision_batch_error_preserves_non_retryable_flag() -> None:
+    from brain.read import vision
+
+    with pytest.raises(vision.VisionError) as caught:
+        vision._decode_batch_visual({"error": 'HTTP 400: {"error":{"code":"content_refused"}}'}, None)
+    assert getattr(caught.value, "non_retryable", False)
