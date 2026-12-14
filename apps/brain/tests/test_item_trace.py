@@ -176,9 +176,10 @@ def test_item_trace_end_to_end_with_citations_and_named_gaps(db: Any) -> None:
     ingest_order(db, _order(), PRODUCTION)
     db.commit()
     trace = build_item_trace(NUMBER.lower(), conn=db)
-    # No customer-receipt record: a pick ticket and invoice never complete it.
+    # An aligned invoice shows proof of delivery arrived (OPS-3); never completion.
     assert trace["end_to_end"] is False
-    assert trace["delivery_status"] == "unknown"
+    assert trace["delivery_status"] == "pod_received"
+    assert "Full received quantities are unverified" in trace["delivery_basis"]
     assert [h["to_stage"] for h in trace["handoffs"]] == [
         "Design", "Licensing approval", "Sampling", "Customer", "Production",
         "Shipping", "Customer",
@@ -257,7 +258,19 @@ def test_per_line_results_keep_delivery_unknown() -> None:
     assert rows["SO1:1"]["dispatch"] == "unproven"
     assert rows["SO1:2"]["chain_complete"] is False
     assert rows["SO1:2"]["invoices"] == ["invoice:SO1:2"]
-    assert {r["delivery_status"] for r in rows.values()} == {"unknown"}
+    # OPS-3: Coldlion bills only after proof of delivery arrives.
+    assert {r["delivery_status"] for r in rows.values()} == {"pod_received"}
+    assert rows["SO1:2"]["delivery"]["received_qty_verified"] is False
+    assert rows["SO1:2"]["delivery"]["billed_qty"] is None
+
+
+def test_line_without_invoice_or_receipt_stays_unknown() -> None:
+    """Pick ticket alone never proves delivery."""
+    from brain.item_trace import line_results
+
+    rows = {r["order_line"]: r for r in line_results(_split_order({"SO1:1": {"fulfills"}}))}
+    assert rows["SO1:1"]["delivery_status"] == "unknown"
+    assert rows["SO1:1"]["delivery"] is None
 
 
 def test_receipt_record_does_not_prove_full_delivery_or_chain(
@@ -313,10 +326,16 @@ def test_stage_proof_covers_all_twelve_stages_with_missing_link_controls() -> No
     for key in ("design", "licensor_concept", "sampling", "licensor_sample",
                 "purchase_order", "production"):
         assert rows[key]["status"] == "evidenced" and rows[key]["evidence_ids"], key
-    for key in ("idea", "customer_selection", "costing", "packaging", "qc", "handover"):
+    for key in ("idea", "customer_selection", "costing", "packaging", "qc"):
         assert rows[key]["status"] == "unknown" and rows[key]["missing"], key
-    # Receipt unknown: pick ticket and invoice never prove handover.
-    assert "never prove handover" in rows["handover"]["missing"]
+    # Invoice aligned to the line: proof of delivery arrived, quantity unverified.
+    assert rows["handover"]["status"] == "pod_received"
+    assert rows["handover"]["evidence_ids"] == ["invoice:SO1:1"]
+    assert "not verified" in rows["handover"]["missing"]
+    data = _proof_data()
+    data["line_links"] = [r for r in data["line_links"] if r["qualifier"] != "bills"]
+    handover = {r["stage"]: r for r in stage_proof(data)}["handover"]
+    assert handover["status"] == "unknown" and "never prove handover" in handover["missing"]
     assert rows["purchase_order"]["link_to_next"] == "order_level_unproven_for_line"
     assert rows["design"]["link_to_next"] == "candidate_by_item_number"
     assert rows["production"]["link_to_next"] == "missing"
@@ -429,8 +448,10 @@ def test_dispatch_shows_partial_shipment_per_line(monkeypatch: pytest.MonkeyPatc
     rows = {r["order_line"]: r for r in trace["lines"]}
     assert rows["SO1:1"]["dispatch"]["status"] == "partial"
     assert rows["SO1:2"]["dispatch"]["status"] == "full"
-    # Dispatch never makes a line complete or proves delivery.
+    # Dispatch never makes a line complete; the invoice shows POD, billed qty only.
     assert not any(r["chain_complete"] for r in rows.values())
-    assert {r["delivery_status"] for r in rows.values()} == {"unknown"}
+    assert {r["delivery_status"] for r in rows.values()} == {"pod_received"}
+    assert rows["SO1:1"]["delivery"]["billed_qty"] == 40.0
+    assert rows["SO1:1"]["delivery"]["ordered_qty"] == 100.0
     assert [step["stage"] for step in trace["steps"]] == ["Shipping", "Shipping"]
     assert "No ship or port-departure date." not in trace["missing_evidence"]
