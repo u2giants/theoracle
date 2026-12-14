@@ -37,16 +37,18 @@ def build_concurrent_indexes() -> None:
             logger.exception("concurrent index build failed: %s", path.name)
 
 
-def migrate() -> None:
+def migrate(*, defer_concurrent_indexes: bool = False) -> None:
     """Apply every SQL file in ``brain/sql`` in filename order, then data steps.
 
     Each file is idempotent, so running this repeatedly is safe. The
     review-flag backfill (G1) and the relation-status recompute (D2) run after
     the SQL so their values come from the one shared Python code; both are
     idempotent and log counts.
+
+    API start-up opts into deferral and builds concurrent indexes separately.
     """
     for path in sorted(SQL_DIR.glob("*.sql")):
-        if is_concurrent_index(path):
+        if defer_concurrent_indexes and is_concurrent_index(path):
             continue  # built after start-up by build_concurrent_indexes
         run_sql(path)
     with get_pool().connection() as conn:
