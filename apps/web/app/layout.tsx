@@ -13,8 +13,7 @@ export default function RootLayout({
   return (
     <html lang="en">
       <body className="min-h-screen bg-background font-sans antialiased">
-        <ViewAsBanner />
-        {children}
+        <ViewAsBanner>{children}</ViewAsBanner>
       </body>
     </html>
   );

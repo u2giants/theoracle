@@ -79,14 +79,8 @@ export function resolveEffective<T extends Person>(real: T, target: T | null): {
   return { effective: target, impersonating: true };
 }
 
-// Brain calls that only read. POST /answer asks a question; it records the
-// answer trace under the target but changes no business data.
-const READ_ONLY_POSTS = new Set(['answer']);
-
 /** While viewing as someone, only reads reach the brain. */
-export function brainCallAllowedWhileImpersonating(method: string, path: string[]): boolean {
-  const m = method.toUpperCase();
-  if (m === 'GET' || m === 'HEAD') return true;
-  if (m === 'POST') return READ_ONLY_POSTS.has(path.join('/'));
-  return false;
+export function brainCallAllowedWhileImpersonating(method: string, _path: string[]): boolean {
+  const verb = method.toUpperCase();
+  return verb === 'GET' || verb === 'HEAD';
 }

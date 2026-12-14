@@ -3,7 +3,7 @@
 // the current employee row or redirect.
 
 import { redirect } from 'next/navigation';
-import { cookies } from 'next/headers';
+import { cookies, headers } from 'next/headers';
 import { eq, sql } from 'drizzle-orm';
 import { getServerSupabase } from '@/lib/supabase/server';
 import { getPooledDb } from '@oracle/db/client';
@@ -13,6 +13,8 @@ import {
   resolveEffective,
   verifyClaim,
 } from '@/lib/impersonation-core';
+
+import { VIEW_AS_HEADER, viewAsMarker } from '@/lib/view-as-session';
 
 const AUTH_LOOKUP_ATTEMPTS = 3;
 const AUTH_LOOKUP_RETRY_MS = 150;
@@ -62,6 +64,7 @@ export type ViewContext = {
   effective: Employee;
   impersonating: boolean;
   realAuthUserId: string;
+  previewMarker?: string;
   /** Auth user id the brain sees (the target's own login while viewing as). */
   effectiveAuthUserId: string | null;
 };
@@ -100,23 +103,28 @@ export async function getViewContext(): Promise<ViewContext | null> {
     realAuthUserId: userId,
     effectiveAuthUserId: userId,
   };
-  if (!real.isAdmin) return base;
+  const expectedPreview = (await headers()).get(VIEW_AS_HEADER);
+  const fallback = expectedPreview === null ? base : null;
+  if (!real.isAdmin) return fallback;
 
   let token: string | undefined;
   try {
     token = (await cookies()).get(IMPERSONATION_COOKIE)?.value;
   } catch {
-    return base;
+    return fallback;
   }
   const claim = verifyClaim(token, impersonationSecret(), userId);
-  if (!claim) return base;
+  if (!claim) return fallback;
+  const previewMarker = viewAsMarker(claim.targetEmployeeId, claim.exp);
+  if (expectedPreview !== null && expectedPreview !== previewMarker) return null;
   const target = await employeeById(claim.targetEmployeeId);
   const { effective, impersonating } = resolveEffective(real, target);
-  if (!impersonating) return base;
+  if (!impersonating) return fallback;
   return {
     real,
     effective,
     impersonating: true,
+    previewMarker,
     realAuthUserId: userId,
     effectiveAuthUserId: await authUserIdForEmployee(effective.id),
   };
@@ -151,10 +159,11 @@ export async function requireEmployee(): Promise<Employee> {
   return me;
 }
 
-export async function requireAdmin(): Promise<Employee> {
-  const me = await requireEmployee();
-  if (!me.isAdmin) redirect('/map');
-  return me;
+export async function requireAdmin({ allowPreview = true } = {}): Promise<Employee> {
+  const ctx = await getViewContext();
+  if (!ctx) redirect('/');
+  if (!ctx.effective.isAdmin || (!allowPreview && ctx.impersonating)) redirect('/map');
+  return ctx.effective;
 }
 
 /**
