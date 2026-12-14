@@ -274,6 +274,8 @@ def _fetch_mail(
         )
     else:
         baseline, (threads, present, stats) = prefetched
+    # Backstop (#768 C3): a stuck writer never holds the intake lock forever.
+    conn.execute("SET idle_in_transaction_session_timeout = '5min'")
     # Keep the inventory check, copy changes, and freshness in the same
     # transaction through the caller's mailbox checkpoint.
     lock_intake_source_changes(conn)
@@ -287,7 +289,12 @@ def _fetch_mail(
             conn.commit()
             lock_intake_source_changes(conn)
         graph_mail.store(conn, threads[i : i + COPY_BATCH], copies_recorded=True)
-    retracted = sum(retract_intake_item(conn, "email", ext) for ext in legacy)
+    retracted = 0
+    for n, ext in enumerate(legacy):
+        if n and n % COPY_BATCH == 0:
+            conn.commit()
+            lock_intake_source_changes(conn)
+        retracted += retract_intake_item(conn, "email", ext)
     return PartitionResult(threads_written=len(threads), retracted=retracted)
 
 

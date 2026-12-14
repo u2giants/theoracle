@@ -887,3 +887,39 @@ def test_history_job_fails_when_mail_is_in_backoff(
         collect, "run_collect", lambda *a, **k: {"skipped_origins": {}, "partitions_failed": 0}
     )
     collect.handle_intake_collect(job)
+
+
+def test_long_mail_read_releases_intake_lock_in_batches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#768 C3: a history read never holds the intake lock across all its writes."""
+    from types import SimpleNamespace
+
+    from brain.intake import graph_mail, retract
+
+    log: list[str] = []
+
+    class Conn:
+        def execute(self, sql: str, *_a: Any) -> None:
+            log.append("timeout" if "idle_in_transaction" in sql else "sql")
+
+        def commit(self) -> None:
+            log.append("commit")
+
+    monkeypatch.setattr(retract, "lock_intake_source_changes", lambda c: log.append("lock"))
+    monkeypatch.setattr(collect, "_mail_baseline", lambda c, m: ("b",))
+    monkeypatch.setattr(collect, "_record_mail_copies", lambda *a, **k: ["x"] * 450)
+    monkeypatch.setattr(graph_mail, "store", lambda *a, **k: None)
+    monkeypatch.setattr(collect, "retract_intake_item", lambda *a: 1)
+    threads = [object()] * 450
+    out = collect._fetch_mail(
+        Conn(),
+        SimpleNamespace(email="a@x"),
+        datetime.now(UTC),
+        prefetched=(("b",), (threads, set(), None)),
+    )
+    assert out.retracted == 450
+    assert log[0] == "timeout"
+    # One lock up front, then a fresh lock after each commit (2 store + 2 retract).
+    assert log.count("commit") == 4
+    assert log.count("lock") == 5
