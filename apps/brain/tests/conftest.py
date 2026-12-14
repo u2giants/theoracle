@@ -123,7 +123,7 @@ def _clean_cmap() -> None:
             "cmap.authority_rule, cmap.company_constitution, cmap.business_term, "
             "cmap.clickup_task_event, cmap.clickup_webhook, cmap.clickup_process_capture, "
             "cmap.clickup_content_item, cmap.source_parent_link, "
-            "cmap.openai_batch_item CASCADE"
+            "cmap.openai_batch_item, cmap.flex_result_cache CASCADE"
         )
         conn.execute(
             "INSERT INTO cmap.worker_setting (id, draining, reason, updated_by) "
@@ -280,7 +280,9 @@ def fake_scaledown(monkeypatch: pytest.MonkeyPatch, *names: str) -> FakeScaleDow
     monkeypatch.setenv("BRAIN_DECISION_MODEL", "liquid/d1.3-ultra")
     if not os.environ.get("OPENROUTER_API_KEY"):
         monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
-    if not os.environ.get("BRAIN_FLAT_MODEL") and not os.environ.get("BRAIN_FRONTIER_MODEL"):
+    if not os.environ.get("BRAIN_FLAT_MODEL") and not os.environ.get(
+        "BRAIN_FRONTIER_MODEL"
+    ):
         monkeypatch.setenv("BRAIN_FLAT_MODEL", "test/flat")
     get_settings.cache_clear()
 

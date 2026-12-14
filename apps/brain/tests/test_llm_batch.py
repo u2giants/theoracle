@@ -982,9 +982,7 @@ def test_run_flex_reports_each_result_as_it_lands(
     for name in ("OPENAI_API_KEY", "BRAIN_OPENAI_API_KEY"):
         monkeypatch.delenv(name, raising=False)
     with pytest.raises(lb.BatchError):
-        lb.run_flex(
-            "openai/gpt-5.2", items, settings=lb.Settings(), parse=lambda s: {}
-        )
+        lb.run_flex("openai/gpt-5.2", items, settings=lb.Settings(), parse=lambda s: {})
 
 
 def test_post_flex_response_stops_retrying_on_credit_exhausted(
@@ -1181,7 +1179,9 @@ def test_flex_bundle_stops_at_window_cap(
 
     rounds: list[int] = []
 
-    def fake_flex(model: str, items: list[BatchItem], **_kw: Any) -> dict[str, BatchResult]:
+    def fake_flex(
+        model: str, items: list[BatchItem], **_kw: Any
+    ) -> dict[str, BatchResult]:
         rounds.append(len(items))
         return {
             item.custom_id: BatchResult(
@@ -1234,7 +1234,12 @@ def test_long_flex_thread_runs_one_slice_per_job(
         db.execute(
             "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
             "VALUES (%s, %s, %s, %s, 10)",
-            (sid, ordinal, Json({"turn": ordinal + 1}), f"Alex: Approve spec {ordinal}."),
+            (
+                sid,
+                ordinal,
+                Json({"turn": ordinal + 1}),
+                f"Alex: Approve spec {ordinal}.",
+            ),
         )
     jid = db.execute(
         "INSERT INTO cmap.job (kind, payload, state) "
@@ -1245,7 +1250,9 @@ def test_long_flex_thread_runs_one_slice_per_job(
 
     rounds: list[int] = []
 
-    def fake_flex(model: str, items: list[BatchItem], **_kw: Any) -> dict[str, BatchResult]:
+    def fake_flex(
+        model: str, items: list[BatchItem], **_kw: Any
+    ) -> dict[str, BatchResult]:
         rounds.append(len(items))
         return {
             item.custom_id: BatchResult(
@@ -1268,12 +1275,41 @@ def test_long_flex_thread_runs_one_slice_per_job(
         (jid, sid),
     ).fetchall()
     assert len(nxt) == 1, "the rest is queued in the job's place"
-    assert db.execute(
-        "SELECT read_state FROM cmap.source WHERE id = %s", (sid,)
-    ).fetchone()[0] == "extracting", "source not finished after the first slice"
+    assert (
+        db.execute(
+            "SELECT read_state FROM cmap.source WHERE id = %s", (sid,)
+        ).fetchone()[0]
+        == "extracting"
+    ), "source not finished after the first slice"
 
     rel_mod.handle_relations({"id": nxt[0][0], "payload": {"source_id": sid}})
     get_settings.cache_clear()
-    assert db.execute(
-        "SELECT read_state FROM cmap.source WHERE id = %s", (sid,)
-    ).fetchone()[0] != "extracting", "last slice finishes the source"
+    assert (
+        db.execute(
+            "SELECT read_state FROM cmap.source WHERE id = %s", (sid,)
+        ).fetchone()[0]
+        != "extracting"
+    ), "last slice finishes the source"
+
+
+def test_run_flex_replays_finished_answers_after_restart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#768: a restarted bundle reuses finished flex answers, not new calls."""
+    from brain import llm_batch as lb
+
+    posts: list[str] = []
+
+    def _fake_post(model: str, item: Any, **kwargs: Any) -> Any:
+        posts.append(item.custom_id)
+        return lb.BatchResult(custom_id=item.custom_id, status="ok", payload={"n": 1})
+
+    monkeypatch.setattr(lb, "_post_flex_response", _fake_post)
+    items = [lb.BatchItem(custom_id=f"r{i}", prompt="p json") for i in range(2)]
+    settings = lb.Settings(brain_openai_api_key="sk-test")
+    first = lb.run_flex("openai/gpt-5.2", items, settings=settings, parse=lambda s: {})
+    second = lb.run_flex("openai/gpt-5.2", items, settings=settings, parse=lambda s: {})
+    assert sorted(posts) == ["r0", "r1"]
+    assert {k: v.payload for k, v in second.items()} == {
+        k: v.payload for k, v in first.items()
+    }

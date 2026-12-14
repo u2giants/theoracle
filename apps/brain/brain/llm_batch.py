@@ -684,7 +684,21 @@ def run_flex(
     results: dict[str, BatchResult] = {}
     if not items:
         return results
-    with ThreadPoolExecutor(max_workers=min(FLEX_CONCURRENCY, len(items))) as pool:
+    hashes = {item.custom_id: _request_hash(model, item) for item in items}
+    cached = _load_flex_cache(list(hashes.values()))
+    todo: list[BatchItem] = []
+    for item in items:
+        payload = cached.get(hashes[item.custom_id])
+        if payload is None:
+            todo.append(item)
+            continue
+        res = BatchResult(custom_id=item.custom_id, status="ok", payload=payload)
+        results[res.custom_id] = res
+        if on_result is not None:
+            on_result(res)
+    if not todo:
+        return results
+    with ThreadPoolExecutor(max_workers=min(FLEX_CONCURRENCY, len(todo))) as pool:
         futs = [
             pool.submit(
                 _post_flex_response,
@@ -696,14 +710,68 @@ def run_flex(
                 timeout=timeout,
                 reserve_flex=reserve_flex,
             )
-            for item in items
+            for item in todo
         ]
         for fut in as_completed(futs):
             res = fut.result()
             results[res.custom_id] = res
+            if res.status == "ok" and res.payload is not None:
+                _store_flex_cache(hashes[res.custom_id], res.payload)
             if on_result is not None:
                 on_result(res)
     return results
+
+
+# Finished flex answers survive a brain restart (#768): a bundle restarted
+# mid-round replays its finished requests from here instead of re-asking.
+FLEX_CACHE_DAYS = 3
+
+
+def _load_flex_cache(request_hashes: list[str]) -> dict[str, dict[str, Any]]:
+    """Cached payloads for ``request_hashes``; empty on any database error."""
+    if not request_hashes:
+        return {}
+    try:
+        from brain.db import get_pool  # noqa: PLC0415
+
+        with get_pool().connection() as conn:
+            rows = conn.execute(
+                "SELECT request_hash, payload FROM cmap.flex_result_cache "
+                "WHERE request_hash = ANY(%s) "
+                "AND created_at > now() - make_interval(days => %s)",
+                (request_hashes, FLEX_CACHE_DAYS),
+            ).fetchall()
+            conn.commit()
+    except Exception:  # noqa: BLE001 - the cache is an optimisation only
+        logger.warning("flex result cache read failed", exc_info=True)
+        return {}
+    return {str(h): p for h, p in rows if isinstance(p, dict)}
+
+
+def _store_flex_cache(request_hash: str, payload: dict[str, Any]) -> None:
+    """Remember one finished flex answer; best effort."""
+    try:
+        from psycopg.types.json import Json  # noqa: PLC0415
+
+        from brain.db import get_pool  # noqa: PLC0415
+
+        with get_pool().connection() as conn:
+            conn.execute(
+                "INSERT INTO cmap.flex_result_cache (request_hash, payload) "
+                "VALUES (%s, %s) ON CONFLICT (request_hash) DO UPDATE "
+                "SET payload = EXCLUDED.payload, created_at = now()",
+                (request_hash, Json(payload)),
+            )
+            conn.execute(
+                "DELETE FROM cmap.flex_result_cache WHERE created_at < "
+                "now() - make_interval(days => %s) AND request_hash IN ("
+                "SELECT request_hash FROM cmap.flex_result_cache WHERE created_at < "
+                "now() - make_interval(days => %s) LIMIT 50)",
+                (FLEX_CACHE_DAYS, FLEX_CACHE_DAYS),
+            )
+            conn.commit()
+    except Exception:  # noqa: BLE001 - the cache is an optimisation only
+        logger.warning("flex result cache write failed", exc_info=True)
 
 
 def submit_and_wait_batch(
