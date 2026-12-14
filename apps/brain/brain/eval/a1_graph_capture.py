@@ -413,6 +413,64 @@ def _graph_lookup(client: Any) -> Lookup:
     return lookup
 
 
+def _collector_probe(row: dict[str, Any]) -> list[dict[str, Any]]:
+    """B1 diagnosis (private only): replay the collector's catch-up for one message.
+
+    Uses the collector's own headers (immutable ids, text body) and records only
+    statuses and field agreement, never content.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    import httpx
+
+    from brain.graph_ms import GRAPH, graph_token
+    from brain.intake import graph_mail
+
+    out: list[dict[str, Any]] = []
+    mid = str(row["internet_message_id"]).replace("'", "''")
+    with httpx.Client(
+        headers={"Authorization": f"Bearer {graph_token()}", **graph_mail.TEXT_BODY},
+        timeout=60,
+    ) as client:
+        for box in row.get("mailboxes", []):
+            probe: dict[str, Any] = {"mailbox": box}
+            try:
+                found = client.get(
+                    f"{GRAPH}/users/{box}/messages",
+                    params={"$filter": f"internetMessageId eq '{mid}'",
+                            "$select": "id,parentFolderId,isDraft,receivedDateTime"},
+                )
+                probe["list_status"] = found.status_code
+                hits = found.json().get("value") or [] if found.is_success else []
+                probe["list_hits"] = len(hits)
+                for hit in hits[:1]:
+                    got = client.get(
+                        f"{GRAPH}/users/{box}/messages/{hit['id']}",
+                        params={"$select": graph_mail.SELECT},
+                    )
+                    probe["get_status"] = got.status_code
+                    if got.is_success:
+                        body = got.json()
+                        probe["same_id"] = str(body.get("id")) == str(hit["id"])
+                        probe["same_folder"] = body.get("parentFolderId") == hit.get("parentFolderId")
+                        probe["is_draft"] = body.get("isDraft")
+                stats = graph_mail.Stats()
+                floor = datetime.now(UTC) - timedelta(days=90)
+                threads, present = graph_mail.reconcile_mailbox(
+                    client, box, datetime.now(UTC), stats, [], floor
+                )
+                probe["inventory_has_it"] = any(h["id"] in present for h in hits)
+                probe["caught_up_total"] = stats.caught_up
+                probe["skipped"] = dict(stats.skipped)
+                probe["caught_it"] = any(
+                    i.external_id == row["internet_message_id"] for t in threads for i in t.items
+                )
+            except Exception as exc:  # noqa: BLE001 - diagnosis only
+                probe["error"] = type(exc).__name__
+            out.append(probe)
+    return out
+
+
 def handle_a1_graph_capture(job: dict[str, Any]) -> None:
     import httpx
 
@@ -431,6 +489,9 @@ def handle_a1_graph_capture(job: dict[str, Any]) -> None:
         if private:
             from brain.eval.source_coverage import store_result
 
+            if payload.get("diagnose"):
+                for row in result.get("_private_in_window_missing", []):
+                    row["collector_probe"] = _collector_probe(row)
             store_result(conn, f"a1_graph_capture:{job.get('id')}", result)
             result.pop("_private_in_window_missing", None)
             result["private_result_stored"] = True
