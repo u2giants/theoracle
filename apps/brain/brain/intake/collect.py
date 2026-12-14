@@ -730,8 +730,8 @@ def run_collect(
                     if origin == "email" and person.email:
                         mail_failure_recorded = _record_mail_failure(conn, person, exc)
                     if no_account(exc) and mail_failure_recorded:
-                        # Nothing to collect for this person; advance so their
-                        # backfill completes and the origin stays healthy.
+                        # Nothing to collect for this person; their backfill
+                        # can complete without this partition.
                         logger.info("intake_collect %s partition: no account", origin)
                         report["partitions_no_account"] += 1
                         # B1: a mailbox error never advances its watermark, so
@@ -750,7 +750,6 @@ def run_collect(
                     full_pass = False
                     if (
                         origin == "email"
-                        and mail_failure_recorded
                         and status not in ("auth_expired", "rate_limited")
                     ):
                         # One mailbox's provider error is that mailbox's (stale in
@@ -794,10 +793,14 @@ def run_collect(
             report["partitions_failed"] += failed
             if failed:
                 backfill_complete = False
-                if mailbox_failure is not None and not (ok or no_acct):
-                    # Every mailbox failed: that is the origin, not one mailbox.
+                if (
+                    mode == "delta"
+                    and mailbox_failure is not None
+                    and not (ok or origin_failed)
+                ):
+                    # A connector-wide pass found failures and no successful mailbox.
                     _record_failure(conn, origin, *mailbox_failure)
-            if (ok or no_acct) and not origin_failed:
+            if (ok or (no_acct and origin != "email")) and not origin_failed:
                 _record_success(conn, origin)
                 if origin == "clickup" and mode == "delta" and full_pass:
                     try:
