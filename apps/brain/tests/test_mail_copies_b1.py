@@ -745,3 +745,18 @@ def test_freshness_summary_names_no_mailbox_and_ignores_denied(db: Any) -> None:
     summary = mail_copies.mail_freshness_summary(db)
     assert summary["behind"] is True
     assert summary["behind_since"] is not None
+
+
+def test_freshness_failure_never_breaks_a_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    """C2: a failed freshness lookup shows mail as behind instead of erroring."""
+    import brain.db
+
+    def broken(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("pool exhausted")
+
+    monkeypatch.setattr(brain.db, "get_pool", broken)
+    assert mail_copies.safe_mail_freshness() == {
+        "checked_through": None,
+        "behind": True,
+        "behind_since": None,
+    }
