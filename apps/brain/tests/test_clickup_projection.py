@@ -1106,3 +1106,22 @@ def test_shared_projection_header_carries_only_verified_actor_context():
     contradictory = _projection_header(raw, {**portal, "creator": {"id": "1002"}})
     assert contradictory["creator"] is None
     assert "viewer_event_keys" not in contradictory
+
+
+def test_without_prepared_restores_threshold_even_on_error() -> None:
+    """#768 C3: the projection pipeline never uses server-side prepares."""
+    from brain.intake.clickup_projection import _without_prepared
+
+    class Conn:
+        prepare_threshold = 5
+
+    conn = Conn()
+    with _without_prepared(conn):
+        assert conn.prepare_threshold is None
+    assert conn.prepare_threshold == 5
+    try:
+        with _without_prepared(conn):
+            raise RuntimeError("boom")
+    except RuntimeError:
+        pass
+    assert conn.prepare_threshold == 5
