@@ -717,7 +717,9 @@ def run_message_files(
             ) as client,
         ):
             if recover_days:
-                since = _iso(datetime.now(UTC) - timedelta(days=int(recover_days)))
+                since = (datetime.now(UTC) - timedelta(days=int(recover_days))).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                )  # Graph $filter rejects "+00:00" and microseconds
                 flagged = 0
                 for person in _roster(conn):
                     if not person.email or "email" not in person.origins:
