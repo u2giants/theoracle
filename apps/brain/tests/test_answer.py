@@ -1560,3 +1560,221 @@ def test_drop_hidden_findings_strips_retracted_source_ids_and_writes_trace(
     ).fetchone()
     assert row is not None
     assert set(row[0]) == {visible_id}
+
+
+# ------------------------------------------------- C1 calculations and advice
+
+from brain.answer import calc as calc_mod  # noqa: E402
+
+_C1_SOURCES = {f"src-{n}" for n in range(5)}
+
+
+def _delay_calc(kind: str = "median", unit: str = "hours") -> calc_mod.Calculation:
+    values = [2.0, 4.0, 6.0, 10.0, 30.0]
+    return calc_mod.Calculation(
+        kind=kind,
+        unit=unit,
+        population="licensing tasks",
+        inputs=[
+            calc_mod.Input(f"task-{n}", value, (f"src-{n}",))
+            for n, value in enumerate(values)
+        ],
+    )
+
+
+def _all_visible(ids: set[str]) -> set[str]:
+    return ids & _C1_SOURCES
+
+
+def _verify_calc_sentence(
+    monkeypatch: pytest.MonkeyPatch,
+    sentence: str,
+    registered: list[calc_mod.Calculation],
+    visible: Any = _all_visible,
+) -> dict[str, Any]:
+    calc_mod.reset()
+    for item in registered:
+        calc_mod.register(item)
+    monkeypatch.setattr(calc_mod, "visible_source_ids", lambda _emp=None: visible)
+    usage: dict[str, int] = {}
+    result = answer_mod._verify_support(
+        {"answer_md": sentence, "citations": [], "unknowns": []},
+        get_settings(),
+        usage,
+    )
+    result["_usage"] = usage
+    return result
+
+
+def test_recompute_aggregate_support(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Plan §10 C1: reproducible results stand without a quote; tampering fails."""
+    median = _delay_calc()
+    p90 = _delay_calc("p90")
+    rate = calc_mod.Calculation(
+        kind="rate",
+        unit="percent",
+        population="licensing tasks",
+        inputs=median.inputs,
+        numerator_ids=("task-0", "task-1"),
+    )
+    assert median.result == 6.0 and median.denominator == 5
+    assert p90.result == pytest.approx(22.0)
+    assert rate.result == pytest.approx(40.0)
+    m, r = f"[calc:{median.id}]", f"[calc:{rate.id}]"
+
+    accepted = _verify_calc_sentence(
+        monkeypatch,
+        f"The median is 6.0 hours across 5 licensing tasks {m}. "
+        f"40% of 5 licensing tasks were approved first time {r}.",
+        [median, rate],
+    )
+    assert "6.0 hours" in accepted["answer_md"] and "40%" in accepted["answer_md"]
+    assert calc_mod.CALC_TAG in accepted["answer_md"]
+    assert "[calc:" not in accepted["answer_md"]
+    assert accepted["supported_share"] == pytest.approx(1.0)
+    assert accepted["_usage"]["calc_rejected"] == 0
+
+    swapped = calc_mod.Calculation(
+        kind="median",
+        unit="hours",
+        population="licensing tasks",
+        inputs=[
+            calc_mod.Input(f"other-{n}", v, (f"src-{n}",))
+            for n, v in enumerate([1.0, 5.0, 6.0, 12.0, 34.0])
+        ],
+    )
+    assert swapped.id != median.id
+    rejected = {
+        "changed count": f"The median is 6.0 hours across 6 licensing tasks {m}.",
+        "changed result": f"The median is 7.0 hours across 5 licensing tasks {m}.",
+        "wrong units": f"The median is 6.0 days across 5 licensing tasks {m}.",
+        "swapped population": f"The median is 6.0 hours across 5 open orders {m}.",
+        "causal": (
+            f"The median is 6.0 hours across 5 licensing tasks because of licensor delays {m}."
+        ),
+        "unknown id": "The median is 6.0 hours across 5 licensing tasks [calc:deadbeef].",
+    }
+    for label, sentence in rejected.items():
+        out = _verify_calc_sentence(monkeypatch, sentence, [median])
+        assert "6.0" not in out["answer_md"] and "7.0" not in out["answer_md"], label
+        assert out["unknowns"], label
+        assert out["_usage"]["calc_rejected"] == 1, label
+
+    # Same total, different population: another calculation's id does not
+    # verify a sentence when that calculation was never produced here.
+    out = _verify_calc_sentence(
+        monkeypatch,
+        f"The median is 6.0 hours across 5 licensing tasks [calc:{swapped.id}].",
+        [median],
+    )
+    assert "6.0" not in out["answer_md"]
+
+    empty = calc_mod.Calculation(
+        kind="rate", unit="percent", population="licensing tasks", inputs=[]
+    )
+    assert empty.result is None and empty.denominator == 0
+    out = _verify_calc_sentence(
+        monkeypatch,
+        f"0% of 0 licensing tasks were late [calc:{empty.id}].",
+        [empty],
+    )
+    assert "0%" not in out["answer_md"]
+
+    # Revoked input: one source no longer visible withdraws the whole result.
+    revoked = _verify_calc_sentence(
+        monkeypatch,
+        f"The median is 6.0 hours across 5 licensing tasks {m}.",
+        [median],
+        visible=lambda ids: ids & (_C1_SOURCES - {"src-4"}),
+    )
+    assert "6.0" not in revoked["answer_md"]
+    assert revoked["_usage"]["calc_rejected"] == 1
+
+
+def test_calculation_permission_is_rechecked_per_reader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C1 access: the reader's own rights decide whether a calculation stands."""
+    median = _delay_calc()
+    seen: list[str | None] = []
+
+    def visible_for(employee_id: str | None = None) -> Any:
+        seen.append(employee_id)
+        if employee_id == "restricted-reader":
+            return lambda ids: ids & {"src-0"}
+        return _all_visible
+
+    calc_mod.reset()
+    calc_mod.register(median)
+    monkeypatch.setattr(calc_mod, "visible_source_ids", visible_for)
+    token = answer_mod._EMPLOYEE_ID.set("restricted-reader")
+    try:
+        out = answer_mod._verify_support(
+            {
+                "answer_md": (
+                    f"The median is 6.0 hours across 5 licensing tasks [calc:{median.id}]."
+                ),
+                "citations": [],
+                "unknowns": [],
+            },
+            get_settings(),
+            {},
+        )
+    finally:
+        answer_mod._EMPLOYEE_ID.reset(token)
+    assert seen == ["restricted-reader"]
+    assert "6.0" not in out["answer_md"]
+
+
+def test_supported_but_wrong_priority_fails() -> None:
+    """Plan §10 C1: true facts, but the minor supplier fix ahead of the
+    documented internal approval bottleneck still fails."""
+    reference = calc_mod.PriorityReference(
+        acceptable_first=frozenset({"fix-internal-approval"}),
+        known=frozenset({"fix-internal-approval", "chase-supplier-labels"}),
+    )
+    actions = [
+        calc_mod.Action("chase-supplier-labels", impact=3.0),
+        calc_mod.Action("fix-internal-approval", impact=41.0),
+    ]
+    ranked = [a.id for a in calc_mod.rank_actions(actions)]
+    assert ranked == ["fix-internal-approval", "chase-supplier-labels"]
+    assert calc_mod.judge_priority(ranked, reference) is None
+    assert (
+        calc_mod.judge_priority(
+            ["chase-supplier-labels", "fix-internal-approval"], reference
+        )
+        == "correct action not first"
+    )
+    # An unevidenced action never leads, however large its claimed impact.
+    loud = calc_mod.Action("rebuild-everything", impact=999.0, evidenced=False)
+    assert calc_mod.rank_actions([*actions, loud])[0].id == "fix-internal-approval"
+
+
+def test_priority_tie_or_unknown() -> None:
+    """Plan §10 C1: a justified tie or the right next check passes; an invented
+    cause, indiscriminate abstention or a prohibited action fails."""
+    tie = calc_mod.PriorityReference(
+        acceptable_first=frozenset({"fix-approval", "add-qc-slot"}),
+        known=frozenset({"fix-approval", "add-qc-slot"}),
+        prohibited=frozenset({"skip-licensor-approval"}),
+    )
+    assert calc_mod.judge_priority(["add-qc-slot", "fix-approval"], tie) is None
+    assert calc_mod.judge_priority(["fix-approval"], tie) is None
+    assert calc_mod.judge_priority([], tie) == "indiscriminate abstention"
+    assert (
+        calc_mod.judge_priority(["skip-licensor-approval"], tie) == "prohibited action"
+    )
+    assert calc_mod.judge_priority(["blame-the-weather"], tie) == "invented cause or action"
+
+    unknown = calc_mod.PriorityReference(
+        next_checks=frozenset({"compare-vendor-dates"}),
+        known=frozenset({"change-vendor", "compare-vendor-dates"}),
+        uncertain=True,
+    )
+    assert calc_mod.judge_priority(["compare-vendor-dates"], unknown) is None
+    assert (
+        calc_mod.judge_priority(["change-vendor"], unknown)
+        == "unsupported intervention under uncertainty"
+    )
+    assert calc_mod.judge_priority([], unknown) == "indiscriminate abstention"
