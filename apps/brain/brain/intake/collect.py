@@ -702,11 +702,19 @@ def run_collect(
             _queue_unscoped_ingest(conn)
             conn.commit()
     if mode == "delta" and settings.brain_intake_enabled:
-        report["files"] = run_message_files(settings)
+        # Files run as their own job off the delta lane, so a slow file never holds up mail.
+        with get_pool(settings).connection() as conn:
+            if not conn.execute(
+                "SELECT 1 FROM cmap.job WHERE kind = 'intake_collect' "
+                "AND payload->>'mode' = 'message_files' AND state IN ('queued', 'running')"
+            ).fetchone():
+                insert_job(conn, "intake_collect", {"mode": "message_files"}, INTAKE_BACKFILL_LANE)
+                report["files_queued"] = True
+            conn.commit()
     return report
 
 
-FILES_PER_RUN = 300
+FILES_PER_RUN = 100
 
 
 def run_message_files(
