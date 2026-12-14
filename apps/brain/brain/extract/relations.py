@@ -1988,15 +1988,6 @@ def handle_relations(job: dict[str, Any]) -> None:
     message_mode = bool(origin) and message_relations_chosen(settings)
     active_stage = "relations_messages" if message_mode else "relations"
     model = stage_model(settings, active_stage)
-    if model is None and not defer_to_colab:
-        # #768: retrying forever never helps. Finish the job as skipped and
-        # mark the source partial so the retry sweep picks it up once a seat
-        # resolves again.
-        reason = f"skipped: no model seat for stage {active_stage}"
-        logger.warning("relations source=%s %s", source_id, reason)
-        if chunks:
-            record_chunk_failure(chunks[0][0], "relations", reason)
-        return
     prompt_hash = (
         message_relations_prompt_hash() if message_mode else relations_prompt_hash()
     )
@@ -2020,6 +2011,15 @@ def handle_relations(job: dict[str, Any]) -> None:
                 other_id, other_text, _kind = chunks[at]
                 window.append((other_id, other_text, mentions.get(other_id, [])))
             pending.append((chunk_id, window))
+    if model is None and not defer_to_colab and pending:
+        # The retry sweep needs both a partial source and a failed passage
+        # whose marker the next successful extraction will clear.
+        reason = f"skipped: no model seat for stage {active_stage}"
+        logger.warning("relations source=%s %s", source_id, reason)
+        record_chunk_failure(pending[0][0], "relations", reason)
+        if finish_source(source_id, generation=generation) is not None:
+            source_chain_ended(source_id, failed=True, generation=generation)
+        return
     if not done:
         # A fresh extraction (first run, or a new prompt hash): replace the
         # source's old relations rather than adding to them (repair plan A8).
