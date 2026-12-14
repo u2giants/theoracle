@@ -147,7 +147,7 @@ def test_sync_stores_skips_versions_and_retracts(db):
         "AND retracted_at IS NULL"
     ).fetchall()
     assert live == [("docs/business-rules/p.md",)]
-    assert br.library_commit(db) == "sha2"
+    assert br.library_commit(db) == f"sha2@{br.PARSER_VERSION}"
     assert (
         db.execute(
             "SELECT count(*) FROM cmap.process_event WHERE source_id IN "
@@ -160,5 +160,33 @@ def test_sync_stores_skips_versions_and_retracts(db):
 def test_function_scope_never_hides_business_rules():
     from brain.answer.answer import _retrieval_filters
 
-    _sup, where, _params = _retrieval_filters(False, ["00000000-0000-0000-0000-000000000001"], None)
+    _sup, where, _params = _retrieval_filters(
+        False, ["00000000-0000-0000-0000-000000000001"], None
+    )
     assert "s.origin = 'business_rules' OR EXISTS" in where
+
+
+def test_lead_status_sentence_is_recognized():
+    md = (
+        "# T\n\n**Status:** Proposed\n\n## Who owns duty\n\n"
+        "**Settled, December 13, 2026 (owner statement, Albert Hazan, chat).** "
+        "Sourcing personnel own costs.\n"
+    )
+    sec = _by_heading(br.parse_topic("docs/business-rules/t.md", md))["Who owns duty"]
+    assert (sec.status, sec.authority, sec.effective_date) == (
+        "Settled",
+        "owner statement, Albert Hazan, chat",
+        "2026-12-13",
+    )
+
+
+def test_passage_text_is_plain_and_quotable():
+    md = (
+        "# T\n\n**Status:** Settled\n\n## Costing\n\nCosting lives in RFQ, part of\n"
+        "DesignFlow. **Sourcing personnel** own it; see [`rfq.md`](rfq.md).\n"
+    )
+    text = br.passages(br.parse_topic("docs/business-rules/t.md", md), "c")[-1][0]
+    assert (
+        "Costing lives in RFQ, part of DesignFlow. Sourcing personnel own it; see rfq.md."
+        in text
+    )
