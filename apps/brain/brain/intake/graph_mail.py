@@ -222,6 +222,10 @@ def collect(
 INVENTORY_PAGE = 1000
 
 
+# Most in-window catch-up reads per mailbox per run (#768 B1).
+CATCH_UP_LIMIT = 200
+
+
 # Graph's JSON batch limit: tracked older copies are re-read 20 per call.
 BATCH = 20
 
@@ -326,17 +330,33 @@ def reconcile_mailbox(
     for i in range(0, len(pending), BATCH):
         stats.copies.extend(_fetch_tracked(client, mailbox, url, pending[i : i + BATCH]))
     by_key = {t.thread_key: t for t in threads}
-    for i in range(0, len(missed), BATCH):
-        for box, message in _fetch_tracked(client, mailbox, url, missed[i : i + BATCH]):
-            stats.copies.append((box, message))
-            item = _item(message)
-            thread = by_key.get(item.thread_key)
-            if thread is None:
-                thread = by_key[item.thread_key] = Thread(item.thread_key, message.get("subject"))
-                threads.append(thread)
-            thread.items.append(item)
-            thread.items.sort(key=lambda i: i.sent_at)
-            stats.caught_up += 1
+    # Bounded per run so one mailbox's first catch-up cannot stall the cycle;
+    # the rest are found again by the next inventory.
+    for pid, folder, _ext in missed[:CATCH_UP_LIMIT]:
+        # Best effort: a catch-up read never fails the mailbox (#768 B1, 7
+        # mailboxes went incomplete when one strict batch check tripped).
+        try:
+            message = _fetch_one(client, url, pid)
+        except (httpx.HTTPError, GraphPagingError, ValueError):
+            stats.skip("catch_up_unreadable")
+            continue
+        if (
+            str(message.get("id")) != pid
+            or message.get("parentFolderId") != folder
+            or message.get("isDraft")
+            or not message.get("receivedDateTime")
+        ):
+            stats.skip("catch_up_changed")
+            continue
+        stats.copies.append((mailbox, message))
+        item = _item(message)
+        thread = by_key.get(item.thread_key)
+        if thread is None:
+            thread = by_key[item.thread_key] = Thread(item.thread_key, message.get("subject"))
+            threads.append(thread)
+        thread.items.append(item)
+        thread.items.sort(key=lambda i: i.sent_at)
+        stats.caught_up += 1
     stats.copies = [(box, m) for box, m in stats.copies if str(m["id"]) in present]
     for thread in threads:
         kept = [item for item in thread.items if str(item.raw["id"]) in present]

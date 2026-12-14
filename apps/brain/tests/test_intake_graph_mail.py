@@ -458,3 +458,19 @@ def test_reread_records_inventory_before_removing_copies(monkeypatch: pytest.Mon
     remove.assert_not_called()
     collect._record_mail_copies(conn, person, stats, present=set())
     remove.assert_called_once()
+
+
+def test_unreadable_catch_up_copy_never_fails_the_mailbox() -> None:
+    moved = mail("moved", "conv", "2026-10-01T00:00:00Z", parentFolderId="inbox")
+    root = f"/v1.0/users/{BOX_A}"
+    client = make_client({
+        f"{root}/messages": [{"value": [moved]}],
+        f"{root}/mailFolders/junkemail": [{"id": "junk"}],
+        f"{root}/mailFolders/deleteditems": [{"id": "deleted"}],
+    })
+    stats = graph_mail.Stats()
+    threads, present = graph_mail.reconcile_mailbox(
+        client, BOX_A, SINCE, stats, [], datetime(2026, 9, 1, tzinfo=UTC)
+    )
+    assert present == {"moved"} and threads == []
+    assert stats.caught_up == 0 and stats.skipped["catch_up_unreadable"] == 1
