@@ -20,6 +20,7 @@ from typing import Any
 
 from psycopg.types.json import Json
 
+from brain.intake.reopen import reopen_on_change
 from brain.intake.retract import (
     _queue_project,
     lock_intake_source_changes,
@@ -205,6 +206,7 @@ def record_occurrence(
             (item_id,),
         ).fetchone()
         if restored:
+            reopen_on_change(conn, ORIGIN, restored[0])
             queue_thread_reassembly(conn, ORIGIN, restored[0])
     return item_id
 

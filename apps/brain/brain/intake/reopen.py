@@ -12,17 +12,23 @@ from __future__ import annotations
 from typing import Any
 
 DIGEST_SQL = """
-SELECT md5(COALESCE(string_agg(external_id || ':' || COALESCE(content_hash, ''), ','
-                               ORDER BY external_id), ''))
+SELECT md5(jsonb_build_array(
+  (SELECT title FROM cmap.intake_thread WHERE origin = %(origin)s AND thread_key = %(key)s),
+  COALESCE(jsonb_agg(
+    jsonb_build_array(external_id, content_hash, author_ref,
+                      raw->'from', raw->'sender', raw->'internetMessageHeaders')
+    ORDER BY sent_at NULLS LAST, id
+  ), '[]'::jsonb)
+)::text)
 FROM cmap.intake_item
 WHERE origin = %(origin)s AND thread_key = %(key)s
-  AND drop_reason IS NULL AND retracted_at IS NULL
+  AND drop_reason IS NULL AND body_text <> '' AND retracted_at IS NULL
 """
 
 REOPEN_SQL = (
     "WITH d AS (" + DIGEST_SQL + ") "
     "UPDATE cmap.intake_thread t SET "
-    "verdict = CASE WHEN t.input_digest IS NOT NULL AND t.verdict = 'dropped' "
+    "verdict = CASE WHEN t.verdict = 'dropped' "
     "THEN 'pending' ELSE t.verdict END, "
     "input_digest = d.md5, updated_at = now() "
     "FROM d WHERE t.origin = %(origin)s AND t.thread_key = %(key)s "
@@ -36,7 +42,8 @@ REOPEN_SQL = (
 def reopen_on_change(cur: Any, origin: str, key: str) -> bool:
     """Record the thread's digest; True when a dropped thread was reopened.
 
-    The first digest for a thread only records it (no mass reopen on rollout).
+    A dropped thread without a digest is rechecked on its next refresh because
+    there is no record of which inputs supported its decision.
     """
     row = cur.execute(REOPEN_SQL, {"origin": origin, "key": key}).fetchone()
     return bool(row and row[0] == "dropped" and row[1] == "pending")

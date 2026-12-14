@@ -281,7 +281,6 @@ def store(conn: psycopg.Connection, threads: list[Thread]) -> None:
                     "token_count": th.tokens,
                 },
             )
-            reopen_on_change(cur, "teams_chat", th.thread_key)
         for chat_id in touched_chats:
             rows = cur.execute(
                 "SELECT t.thread_key, t.source_id, i.id IS NOT NULL, "
@@ -316,6 +315,8 @@ def store(conn: psycopg.Connection, threads: list[Thread]) -> None:
                             "AND source_id IS NULL",
                             (thread_key,),
                         )
+                    else:
+                        reopen_on_change(cur, "teams_chat", thread_key)
                     continue
                 times = [sent_at for _, sent_at, _ in items if sent_at is not None]
                 tokens = sum(
@@ -337,6 +338,7 @@ def store(conn: psycopg.Connection, threads: list[Thread]) -> None:
                         thread_key,
                     ),
                 )
+                reopen_on_change(cur, "teams_chat", thread_key)
     conn.commit()
 
 

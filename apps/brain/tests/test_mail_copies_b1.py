@@ -109,7 +109,17 @@ def test_conflicting_copy_cannot_overwrite_the_original(db: Any) -> None:
 
 
 def test_last_copy_loss_retracts_with_reason(db: Any) -> None:
+    from brain.intake.reopen import reopen_on_change
+
     item = _copy(db, BOX_A, "pa", EMP_A)
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key) VALUES ('email', 'conv-1')"
+    )
+    reopen_on_change(db, "email", "conv-1")
+    before = db.execute(
+        "SELECT input_digest FROM cmap.intake_thread WHERE thread_key = 'conv-1'"
+    ).fetchone()[0]
+    assert before is not None
     outcome = mail_copies.remove_occurrence(
         db, TENANT, BOX_A, "pa", reason="folder_removal", evidence={"verified": True}
     )
@@ -120,6 +130,10 @@ def test_last_copy_loss_retracts_with_reason(db: Any) -> None:
         "SELECT withdrawal_reason FROM cmap.intake_item WHERE id = %s", (item,)
     ).fetchone()[0]
     assert reason == "last_copy"
+    after = db.execute(
+        "SELECT input_digest FROM cmap.intake_thread WHERE thread_key = 'conv-1'"
+    ).fetchone()[0]
+    assert after != before
 
 
 def test_mandatory_erasure_beats_later_copy(db: Any) -> None:

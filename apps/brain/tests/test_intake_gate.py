@@ -838,17 +838,37 @@ def test_reopen_and_reject_stale(
         )
         add(key, f"{key}-1", "Licensor approved the concept today.")
     with db.cursor() as cur:
-        # First digest only records it: no mass reopen on rollout.
         db.execute(
             "UPDATE cmap.intake_thread SET verdict = 'dropped' WHERE thread_key = 'late'"
         )
-        assert reopen_on_change(cur, "email", "late") is False
+        # A reply can arrive before a pre-existing drop has its first digest.
+        add("late", "late-2", "Customer escalated: the shipment is two weeks late.")
+        db.execute(
+            "UPDATE cmap.intake_item SET sent_at = sent_at + interval '1 day' "
+            "WHERE external_id = 'late-2'"
+        )
+        assert reopen_on_change(cur, "email", "late") is True
         assert reopen_on_change(cur, "email", "busy") is False
+        db.execute(
+            "UPDATE cmap.intake_thread SET verdict = 'dropped' WHERE thread_key = 'late'"
+        )
         # Unchanged input leaves the decision alone.
         assert reopen_on_change(cur, "email", "late") is False
-        # Late escalation on the dropped thread reopens it.
-        add("late", "late-2", "Customer escalated: the shipment is two weeks late.")
+        db.execute(
+            "UPDATE cmap.intake_item SET sent_at = sent_at - interval '2 days' "
+            "WHERE external_id = 'late-2'"
+        )
         assert reopen_on_change(cur, "email", "late") is True
+        for change in (
+            "UPDATE cmap.intake_thread SET title = 'Shipment' WHERE thread_key = 'late'",
+            "UPDATE cmap.intake_item SET author_ref = 'customer@example.com' "
+            "WHERE external_id = 'late-2'",
+        ):
+            db.execute(
+                "UPDATE cmap.intake_thread SET verdict = 'dropped' WHERE thread_key = 'late'"
+            )
+            db.execute(change)
+            assert reopen_on_change(cur, "email", "late") is True
     db.commit()
     assert db.execute(
         "SELECT verdict FROM cmap.intake_thread WHERE thread_key = 'late'"
@@ -892,9 +912,9 @@ def test_reopen_and_reject_stale(
         return cid, gate.parse_gate_response(verdict)
 
     monkeypatch.setattr(gate, "_gate_sync_one", _fake_sync)
-    monkeypatch.setenv("BRAIN_INTAKE_GATE_MODEL", "openai/gpt-5.2")
+    monkeypatch.setattr(gate, "stage_model", lambda *_: "openai/gpt-5.2")
     monkeypatch.setenv("BRAIN_INTAKE_GATE_FLEX", "false")
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("BRAIN_INTAKE_GATE_BATCH_ENABLED", "false")
     get_settings.cache_clear()
     try:
         stats = gate.gate_pending_threads(db, get_settings())

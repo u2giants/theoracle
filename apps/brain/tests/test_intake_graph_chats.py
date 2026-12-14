@@ -340,6 +340,11 @@ def test_store_recomputes_and_prunes_threads_on_shorter_window(db):
         # Initial longer-window collection puts all 3 items under :rk-1.
         threads_long = graph_chats.split_threads(chat, msgs_long)
         graph_chats.store(db, threads_long)
+        db.execute(
+            "UPDATE cmap.intake_thread SET verdict = 'dropped' "
+            "WHERE origin = 'teams_chat' AND thread_key = %s",
+            (f"{chat_id}:rk-1",),
+        )
 
         # Add an orphan thread (0 items, source_id IS NULL) and an ingested thread (source_id IS NOT NULL).
         db.execute(
@@ -371,6 +376,11 @@ def test_store_recomputes_and_prunes_threads_on_shorter_window(db):
                 (f"{chat_id}:%",),
             ).fetchall()
         )
+        assert db.execute(
+            "SELECT verdict FROM cmap.intake_thread "
+            "WHERE origin = 'teams_chat' AND thread_key = %s",
+            (f"{chat_id}:rk-1",),
+        ).fetchone() == ("pending",)
         assert f"{chat_id}:rk-0" not in rows  # orphan with source_id IS NULL pruned
         assert f"{chat_id}:rk-ingested" in rows  # ingested thread preserved
         assert rows[f"{chat_id}:rk-1"] == (

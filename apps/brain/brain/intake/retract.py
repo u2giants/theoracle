@@ -21,6 +21,7 @@ from typing import Any
 from psycopg.types.json import Json
 
 from brain.extract.events import PRUNE_COVERAGE_SQL
+from brain.intake.reopen import reopen_on_change
 
 logger = logging.getLogger(__name__)
 
@@ -345,6 +346,8 @@ def retract_intake_item(conn: Any, origin: str, external_id: str) -> bool:
         "WHERE origin = %s AND thread_key = %s",
         (live, origin, thread_key),
     )
+    if origin in ("email", "teams_chat"):
+        reopen_on_change(conn, origin, thread_key)
     if live:
         queue_thread_reassembly(conn, origin, thread_key)
     return True
