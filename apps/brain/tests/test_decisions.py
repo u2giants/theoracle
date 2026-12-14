@@ -274,14 +274,18 @@ def test_offline_provider_failures_do_not_stop_source(monkeypatch) -> None:
         "_load_source",
         lambda *_: dec.SourceInfo("source", None, None, None, "standard", False),
     )
-    chunks = [dec.ChunkRow(str(index), EXCEPTION_TEXT, {}, "rule") for index in range(2)]
+    chunks = [
+        dec.ChunkRow(str(index), EXCEPTION_TEXT, {}, "rule") for index in range(2)
+    ]
     monkeypatch.setattr(dec, "eligible_chunks", lambda *_: chunks)
     monkeypatch.setattr(
         dec,
         "call_model",
         Mock(side_effect=[httpx.ReadTimeout("timeout"), ([_item()], "mock")]),
     )
-    monkeypatch.setattr(dec, "embed_texts", Mock(side_effect=ValueError("invalid JSON")))
+    monkeypatch.setattr(
+        dec, "embed_texts", Mock(side_effect=ValueError("invalid JSON"))
+    )
     write = Mock(return_value=1)
     record_drops = Mock()
     monkeypatch.setattr(dec, "write_chunk", write)
@@ -747,3 +751,34 @@ def test_decision_lifecycle_patch_supersedes(models, db, client, admin_headers) 
         json={"lifecycle_state": "reverted", "superseded_by": new},
     )
     assert bad.status_code == 400
+
+
+def test_exception_rollup_filters_before_counting(db) -> None:
+    """C1: hidden records never enter a roll-up; undated ones are counted apart."""
+    from datetime import UTC, timedelta
+
+    from brain.api.decisions import exception_rollup
+
+    recent = (datetime.now(UTC) - timedelta(days=3)).isoformat()
+    open_src = _source(db, "doc-rollup-open")
+    hidden = _source(db, "doc-rollup-hidden")
+    reader = str(uuid.uuid4())
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', "
+        "allowed_employee_ids = ARRAY[%s::uuid] WHERE id = %s",
+        (reader, hidden),
+    )
+    db.commit()
+    _record(db, open_src, _chunk(db, open_src, EXCEPTION_TEXT), decided_at=recent)
+    _record(db, hidden, _chunk(db, hidden, EXCEPTION_TEXT), decided_at=recent)
+    undated_src = _source(db, "doc-rollup-undated")
+    _record(db, undated_src, _chunk(db, undated_src, EXCEPTION_TEXT), decided_at=None)
+
+    def total(result: dict[str, Any]) -> int:
+        return sum(c["exceptions"] for c in result["cells"])
+
+    outsider = exception_rollup(db, str(uuid.uuid4()))
+    allowed = exception_rollup(db, reader)
+    assert total(allowed) - total(outsider) == 1 and total(outsider) >= 1
+    assert all(c["population"] >= c["exceptions"] for c in allowed["cells"])
+    assert outsider["undated_exceptions"] >= 1
