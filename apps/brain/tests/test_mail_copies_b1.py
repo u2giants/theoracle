@@ -316,14 +316,18 @@ def test_copy_path_screens_credentials_before_write(db: Any) -> None:
 @pytest.fixture
 def departed_mailbox(db: Any, request: pytest.FixtureRequest) -> Any:
     if request.param:
-        db.execute("UPDATE public.employees SET disabled_at = now() WHERE id = %s", (EMP_B,))
+        db.execute(
+            "UPDATE public.employees SET disabled_at = now() WHERE id = %s", (EMP_B,)
+        )
         db.commit()
     try:
         yield request.param
     finally:
         if request.param:
             db.rollback()
-            db.execute("UPDATE public.employees SET disabled_at = NULL WHERE id = %s", (EMP_B,))
+            db.execute(
+                "UPDATE public.employees SET disabled_at = NULL WHERE id = %s", (EMP_B,)
+            )
             db.commit()
 
 
@@ -408,7 +412,9 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
 
     reads: list[str] = []
 
-    def fake_read(mailbox: str, since: datetime, tracked: list, floor: Any = None) -> Any:
+    def fake_read(
+        mailbox: str, since: datetime, tracked: list, floor: Any = None
+    ) -> Any:
         reads.append(mailbox)
         return ("threads", "present", "stats")
 
@@ -545,7 +551,12 @@ def test_mail_fetch_pages_graph_outside_any_transaction(
     seen: list[Any] = []
 
     def fake_reconcile(
-        client: Any, mailbox: str, since: Any, stats: Any, baseline: Any, floor: Any = None
+        client: Any,
+        mailbox: str,
+        since: Any,
+        stats: Any,
+        baseline: Any,
+        floor: Any = None,
     ):
         seen.append(db.info.transaction_status)
         return [], set()
@@ -556,3 +567,153 @@ def test_mail_fetch_pages_graph_outside_any_transaction(
     collect._fetch_mail(db, person, T0)
     db.commit()
     assert seen == [TransactionStatus.IDLE]
+
+
+def test_reread_adds_full_body_without_changing_identity(db: Any) -> None:
+    """B2: a message stored before full-body capture gains it on re-read."""
+    item = _copy(db, BOX_A, "pa", EMP_A)
+    db.commit()
+    before = db.execute(
+        "SELECT content_hash, body_text FROM cmap.intake_item WHERE id = %s", (item,)
+    ).fetchone()
+    full = {"contentType": "text", "content": "plan\n\nFrom: x\nolder text"}
+    mail_copies.record_occurrence(
+        db,
+        tenant_id=TENANT,
+        mailbox=BOX_A,
+        provider_id="pa",
+        internet_id="<m1@example.test>",
+        thread_key="conv-1",
+        sender="s@example.test",
+        subject="synthetic",
+        sent_at=T0,
+        body_text="plan",
+        folder_id="inbox",
+        allowed_employee_ids=[EMP_A],
+        observed_at=T0,
+        raw={"subject": "synthetic", "body": full},
+    )
+    db.commit()
+    row = db.execute(
+        "SELECT content_hash, body_text, raw->'body' FROM cmap.intake_item WHERE id = %s",
+        (item,),
+    ).fetchone()
+    assert row[:2] == before
+    assert row[2] == full
+    # A blanked row never takes content back.
+    db.execute(
+        "UPDATE cmap.intake_item SET drop_reason = 'secret', raw = '{}' WHERE id = %s",
+        (item,),
+    )
+    db.commit()
+    mail_copies.record_occurrence(
+        db,
+        tenant_id=TENANT,
+        mailbox=BOX_A,
+        provider_id="pa",
+        internet_id="<m1@example.test>",
+        thread_key="conv-1",
+        sender="s@example.test",
+        subject="synthetic",
+        sent_at=T0,
+        body_text="plan",
+        folder_id="inbox",
+        allowed_employee_ids=[EMP_A],
+        observed_at=T0,
+        raw={"subject": "synthetic", "body": full},
+    )
+    db.commit()
+    assert (
+        db.execute(
+            "SELECT raw FROM cmap.intake_item WHERE id = %s", (item,)
+        ).fetchone()[0]
+        == {}
+    )
+
+
+def test_reread_full_body_with_credential_is_never_stored(db: Any) -> None:
+    """B2: the added full body passes the same credential screen as new mail."""
+    item = _copy(db, BOX_A, "pa", EMP_A)
+    db.commit()
+    leak = {
+        "contentType": "text",
+        "content": "plan\n\npassword: Hunter2-Synthetic-Only",
+    }
+    mail_copies.record_occurrence(
+        db,
+        tenant_id=TENANT,
+        mailbox=BOX_A,
+        provider_id="pa",
+        internet_id="<m1@example.test>",
+        thread_key="conv-1",
+        sender="s@example.test",
+        subject="synthetic",
+        sent_at=T0,
+        body_text="plan",
+        folder_id="inbox",
+        allowed_employee_ids=[EMP_A],
+        observed_at=T0,
+        raw={"subject": "synthetic", "body": leak},
+    )
+    db.commit()
+    raw = db.execute(
+        "SELECT raw FROM cmap.intake_item WHERE id = %s", (item,)
+    ).fetchone()[0]
+    assert "Hunter2" not in str(raw)
+
+
+def test_body_backfill_is_bounded_screened_and_resumable(db: Any) -> None:
+    """B2: old mail gains its full body in checkpointed pages; hashes never move."""
+    db.execute(
+        "INSERT INTO cmap.connector_state (origin, cursor) VALUES ('email', '{}') "
+        "ON CONFLICT (origin) DO UPDATE SET cursor = '{}'"
+    )
+    ids = []
+    for n in range(3):
+        ids.append(
+            mail_copies.record_occurrence(
+                db,
+                tenant_id=TENANT,
+                mailbox=BOX_A,
+                provider_id=f"p{n}",
+                internet_id=f"<m{n}@example.test>",
+                thread_key="conv-1",
+                sender="s@example.test",
+                subject="synthetic",
+                sent_at=T0,
+                body_text=f"reply {n}",
+                folder_id="inbox",
+                allowed_employee_ids=[EMP_A],
+                observed_at=T0,
+            )
+        )
+    db.commit()
+    hashes = dict(
+        db.execute(
+            "SELECT id::text, content_hash FROM cmap.intake_item WHERE id = ANY(%s::uuid[])",
+            (ids,),
+        ).fetchall()
+    )
+
+    def fetch(mailbox: str, pid: str) -> dict[str, Any]:
+        n = pid[1:]
+        tail = "password: Hunter2-Synthetic-Only" if n == "1" else "older text"
+        return {
+            "uniqueBody": {"content": f"reply {n}"},
+            "body": {"contentType": "text", "content": f"reply {n}\n\nFrom: x\n{tail}"},
+        }
+
+    first = mail_copies.backfill_bodies(db, fetch, limit=1, page=1)
+    assert first["checked"] == 1 and not first["done"]
+    rest = mail_copies.backfill_bodies(db, fetch, limit=10, page=2)
+    assert rest["checked"] == 2 and rest["done"]
+    assert first["added"] + rest["added"] == 2
+    assert first["screened"] + rest["screened"] == 1
+    rows = db.execute(
+        "SELECT id::text, content_hash, raw::text FROM cmap.intake_item "
+        "WHERE id = ANY(%s::uuid[])",
+        (ids,),
+    ).fetchall()
+    assert {r[0]: r[1] for r in rows} == hashes
+    assert not any("Hunter2" in r[2] for r in rows)
+    assert mail_copies.backfill_bodies(db, fetch)["checked"] == 0

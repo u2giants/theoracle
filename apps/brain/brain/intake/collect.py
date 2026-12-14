@@ -160,7 +160,9 @@ def _fetch_teams(conn: Any, person: Person, since: datetime) -> PartitionResult:
     ) as client:
         threads = graph_chats.collect(client, _people(person), since, stats)
     if stats.refused_by:
-        logger.info("intake_collect teams_chat refused %s", json.dumps(stats.refused_by))
+        logger.info(
+            "intake_collect teams_chat refused %s", json.dumps(stats.refused_by)
+        )
     graph_chats.store(conn, threads)
     return PartitionResult(threads_written=len(threads), deleted=list(stats.deleted))
 
@@ -331,7 +333,7 @@ def _record_mail_copies(
             raw=m,
         )
     legacy: list[str] = []
-    for mailbox, provider_id, internet_id in (() if defer_removals else stats.removed):
+    for mailbox, provider_id, internet_id in () if defer_removals else stats.removed:
         out = mail_copies.remove_occurrence(
             conn,
             tenant,
@@ -692,7 +694,10 @@ FILES_PER_RUN = 300
 
 
 def run_message_files(
-    settings: Settings | None = None, *, recover_days: int | None = None, limit: int = FILES_PER_RUN
+    settings: Settings | None = None,
+    *,
+    recover_days: int | None = None,
+    limit: int = FILES_PER_RUN,
 ) -> dict[str, Any]:
     """#768 B3: capture files on collected mail and Teams messages (bounded per run).
 
@@ -1351,11 +1356,15 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
         # Graph paging dominates and is throttled per mailbox, so several
         # mailboxes are read ahead in threads; every database read and write
         # stays on this one connection, one mailbox at a time.
-        def read_ahead(pool: ThreadPoolExecutor, person: Person, since: datetime) -> Future:
+        def read_ahead(
+            pool: ThreadPoolExecutor, person: Person, since: datetime
+        ) -> Future:
             mailbox = str(person.email)
             baseline = _mail_baseline(conn, mailbox)
             conn.commit()
-            return pool.submit(lambda: (baseline, _read_mail(mailbox, since, baseline[0], since)))
+            return pool.submit(
+                lambda: (baseline, _read_mail(mailbox, since, baseline[0], since))
+            )
 
         with ThreadPoolExecutor(max_workers=REREAD_WORKERS) as pool:
             ahead = deque(read_ahead(pool, *t) for t in todo[:REREAD_WORKERS])
@@ -1383,7 +1392,9 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
                     _record_mail_failure(conn, person, exc)
                     report["failed"] += 1
         if report["failed"]:
-            raise RuntimeError(f"Mail reread incomplete: {report['failed']} mailbox failure(s)")
+            raise RuntimeError(
+                f"Mail reread incomplete: {report['failed']} mailbox failure(s)"
+            )
         if floor is None:
             return report
         lock_intake_source_changes(conn)
@@ -1399,7 +1410,11 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
         ).fetchall()
         for mailbox, provider_id in missing:
             mail_copies.remove_occurrence(
-                conn, tenant, mailbox, provider_id, reason="folder_removal",
+                conn,
+                tenant,
+                mailbox,
+                provider_id,
+                reason="folder_removal",
                 evidence={"proof": "absent_from_mailbox_inventory"},
             )
         report["restored"] = restore_false_withdrawals(conn)
@@ -1439,7 +1454,8 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
             (floor, floor),
         ).fetchall()
         source_ids = {
-            source_id for (thread_key,) in rows
+            source_id
+            for (thread_key,) in rows
             for source_id in thread_source_ids(conn, "email", thread_key)
         }
         unheld = conn.execute(
@@ -1456,7 +1472,10 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
             mail_copies.invalidate_reports(conn)
         for (item_id,) in unheld:
             mail_copies._withdraw(
-                conn, item_id, "last_copy", "mail_reread",
+                conn,
+                item_id,
+                "last_copy",
+                "mail_reread",
                 {"proof": "absent_from_mailbox_inventory"},
             )
         for source_id in sorted(source_ids):
@@ -1466,8 +1485,48 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
     return report
 
 
+def run_mail_body_backfill(settings: Settings | None = None) -> dict[str, Any]:
+    """B2 (#768): one bounded, checkpointed pass adding full bodies to old mail."""
+    from brain.graph_ms import GRAPH, graph_token
+    from brain.intake import graph_mail, mail_copies
+
+    with (
+        get_pool(settings).connection() as conn,
+        httpx.Client(
+            headers={
+                "Authorization": f"Bearer {graph_token()}",
+                **graph_mail.TEXT_BODY,
+            },
+            timeout=60,
+        ) as client,
+    ):
+
+        def fetch(mailbox: str, provider_id: str) -> dict[str, Any] | None:
+            try:
+                return graph_mail._fetch_one(
+                    client, f"{GRAPH}/users/{mailbox}/messages", provider_id
+                )
+            except Exception:  # noqa: BLE001 - an unreadable copy is counted, never fatal
+                return None
+
+        report = mail_copies.backfill_bodies(conn, fetch)
+    if not report["done"]:
+        with get_pool(settings).connection() as conn:
+            insert_job(
+                conn,
+                "intake_collect",
+                {"mode": "mail_body_backfill"},
+                lane=INTAKE_BACKFILL_LANE,
+            )
+            conn.commit()
+    return report
+
+
 def handle_intake_collect(job: dict[str, Any]) -> None:
     payload = job.get("payload") or {}
+    if payload.get("mode") == "mail_body_backfill":
+        logger.info("intake_collect: %s", run_mail_body_backfill(get_settings()))
+        return
     if payload.get("mode") == "mail_reread":
         logger.info("intake_collect: %s", run_mail_reread(get_settings()))
         return

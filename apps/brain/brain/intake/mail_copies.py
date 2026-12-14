@@ -26,7 +26,7 @@ from brain.intake.retract import (
     queue_thread_reassembly,
     retract_intake_item,
 )
-from brain.intake.screen import safe_title, screen
+from brain.intake.screen import contains_secret, safe_title, screen
 
 ORIGIN = "email"
 TEMPORARY = {"throttled", "timeout", "provider_outage", "collector_credential_expired"}
@@ -119,6 +119,14 @@ def record_occurrence(
         "sent_at, body_text, raw, content_hash, tenant_id, normalized_internet_id, "
         "identity_basis, drop_reason) VALUES ('email', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
         "ON CONFLICT (origin, external_id) DO UPDATE SET collected_at = now(), "
+        # B2: a re-read adds the full body the first read lacked; never to a
+        # blanked or withdrawn row, and never touching the identity text.
+        "raw = CASE WHEN EXCLUDED.raw ? 'body' "
+        "AND cmap.intake_item.drop_reason IS DISTINCT FROM 'secret' "
+        "AND cmap.intake_item.retracted_at IS NULL "
+        "THEN (cmap.intake_item.raw - 'capture_gap') || jsonb_strip_nulls(jsonb_build_object("
+        "'body', EXCLUDED.raw->'body', 'capture_gap', EXCLUDED.raw->'capture_gap')) "
+        "ELSE cmap.intake_item.raw END, "
         "tenant_id = COALESCE(cmap.intake_item.tenant_id, EXCLUDED.tenant_id), "
         "identity_basis = COALESCE(cmap.intake_item.identity_basis, EXCLUDED.identity_basis), "
         "normalized_internet_id = COALESCE(cmap.intake_item.normalized_internet_id, EXCLUDED.normalized_internet_id) "
@@ -254,7 +262,9 @@ def remove_occurrence(
     return "last_copy_retracted"
 
 
-def _withdraw(conn: Any, item_id: str, reason: str, origin: str, evidence: dict[str, Any]) -> None:
+def _withdraw(
+    conn: Any, item_id: str, reason: str, origin: str, evidence: dict[str, Any]
+) -> None:
     row = conn.execute(
         "UPDATE cmap.intake_item SET withdrawal_reason = %s, withdrawal_scope = 'message', "
         "withdrawal_origin = %s, withdrawal_evidence = "
@@ -359,7 +369,13 @@ def record_failure(
         for (item_id,) in items:
             _stamp_item_sources(conn, item_id)
             if not usable_copies(conn, item_id):
-                _withdraw(conn, item_id, "permission_loss", f"{tenant_id}:{mailbox}", {"kind": kind})
+                _withdraw(
+                    conn,
+                    item_id,
+                    "permission_loss",
+                    f"{tenant_id}:{mailbox}",
+                    {"kind": kind},
+                )
     return state
 
 
@@ -376,3 +392,72 @@ def freshness(conn: Any, tenant_id: str, mailbox: str) -> dict[str, Any]:
             "safe_reason": "never_verified",
         }
     return {"state": row[0], "last_verified_at": row[1], "safe_reason": row[2]}
+
+
+BODY_BACKFILL_KEY = "b2_body_backfill_after"
+
+
+def backfill_bodies(
+    conn: Any,
+    fetch: Any,
+    *,
+    limit: int = 2000,
+    page: int = 100,
+) -> dict[str, int]:
+    """B2: add the full body to mail stored before capture (#768).
+
+    Walks email rows in id order from a checkpoint kept in the email
+    connector cursor; each page commits, so a restart resumes. ``fetch``
+    returns the provider message for (mailbox, provider id) or ``None``.
+    The full body passes the same credential screen as new mail; identity
+    text and hash never change, and blanked or retracted rows are skipped.
+    """
+    from brain.intake.clean import capture_body
+
+    report = {"checked": 0, "added": 0, "unreadable": 0, "screened": 0, "done": 0}
+    row = conn.execute(
+        "SELECT cursor->>%s FROM cmap.connector_state WHERE origin = 'email'",
+        (BODY_BACKFILL_KEY,),
+    ).fetchone()
+    after = (row and row[0]) or "00000000-0000-0000-0000-000000000000"
+    while report["checked"] < limit:
+        rows = conn.execute(
+            "SELECT i.id::text, o.mailbox, o.provider_id, i.body_text FROM cmap.intake_item i "
+            "JOIN LATERAL (SELECT mailbox, provider_id FROM cmap.mail_occurrence "
+            "WHERE intake_item_id = i.id AND removed_at IS NULL ORDER BY mailbox LIMIT 1) o "
+            "ON true WHERE i.origin = 'email' AND i.id > %s::uuid "
+            "AND i.drop_reason IS DISTINCT FROM 'secret' AND i.retracted_at IS NULL "
+            "AND NOT i.raw ? 'body' ORDER BY i.id LIMIT %s",
+            (after, min(page, limit - report["checked"])),
+        ).fetchall()
+        if not rows:
+            report["done"] = 1
+            break
+        for item_id, mailbox, provider_id, body_text in rows:
+            report["checked"] += 1
+            after = item_id
+            m = fetch(mailbox, provider_id)
+            if not isinstance(m, dict):
+                report["unreadable"] += 1
+                continue
+            capture_body(m)
+            if "body" not in m:
+                continue
+            extra = {k: m[k] for k in ("body", "capture_gap") if k in m}
+            if contains_secret(body_text, extra):
+                report["screened"] += 1
+                continue
+            conn.execute(
+                "UPDATE cmap.intake_item SET raw = (raw - 'capture_gap') || %s::jsonb "
+                "WHERE id = %s AND drop_reason IS DISTINCT FROM 'secret' "
+                "AND retracted_at IS NULL",
+                (Json(extra), item_id),
+            )
+            report["added"] += 1
+        conn.execute(
+            "UPDATE cmap.connector_state SET cursor = cursor || jsonb_build_object(%s::text, %s::text) "
+            "WHERE origin = 'email'",
+            (BODY_BACKFILL_KEY, after),
+        )
+        conn.commit()
+    return report
