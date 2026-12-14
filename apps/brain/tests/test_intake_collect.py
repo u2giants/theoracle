@@ -837,6 +837,11 @@ def test_reclaimed_delta_resumes_instead_of_rereading_every_mailbox(
         return PartitionResult(threads_written=1)
 
     _fetchers(monkeypatch, teams_chat=second)
+    # The 503 backed the origin off; the restart comes after that clears.
+    db.execute(
+        "UPDATE cmap.connector_state SET backoff_until = NULL WHERE origin = 'teams_chat'"
+    )
+    db.commit()
     report = collect.run_collect(_settings(), resume_after=again)
     assert read == [EMP_B]
     assert report["partitions_resumed"] == 1 and report["partitions_ok"] == 2
