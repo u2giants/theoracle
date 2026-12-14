@@ -450,6 +450,13 @@ _STAGE_RUNNER_UPS: dict[str, dict[str, str]] = {
 }
 for _stage in ("resolve", "contradictions", "reports", "process", "recommend", "intake_gate", "grade"):
     _STAGE_RUNNER_UPS[_stage] = {"gpt-6-luna": "meta-direct/muse-ember-1.1", "muse-ember-1.1": "openai-direct/gpt-6-luna"}
+# #768 C1 (coordinator, 2026-12-14): OpenAI direct is out of credit and Meta
+# rate-limits resolve, so resolve falls back to gpt-5-nano on Straitly
+# ($0.05/$0.40 per 1M, cheaper than both muse-ember and Luna).
+_STAGE_RUNNER_UPS["resolve"] = {
+    "gpt-6-luna": "meta-direct/muse-ember-1.1",
+    "muse-ember-1.1": "straitly-direct/openai/gpt-5-nano",
+}
 for _stage in ("answer", "converse", "interview_clarify"):
     _STAGE_RUNNER_UPS[_stage] = {"claude-haiku-5-5": "meta-direct/muse-ember-1.1"}
 for _stage in ("answer_global", "interview_helper"):

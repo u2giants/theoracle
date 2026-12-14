@@ -359,12 +359,13 @@ def test_repeated_rate_limits_fall_back_and_suspend_route(monkeypatch: pytest.Mo
 
     monkeypatch.setattr(llm.httpx, "post", post)
     monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
-    settings = _settings().model_copy(update={"openai_api_key": "openai-key"})
+    settings = _settings()
     body = llm.post_chat_with_rescue(
         {"model": "meta-direct/muse-ember-1.1", "messages": []}, settings=settings,
         timeout=1, error_cls=RuntimeError, label="test", stage="resolve",
     )
-    assert body["model"] == "openai-direct/gpt-6-luna"
+    assert body["model"] == "straitly-direct/openai/gpt-5-nano"
+    assert calls[-1] == "gpt-5-nano"
     assert sum("muse-ember" in c for c in calls) == llm.RATE_LIMIT_RETRIES + 1
     assert llm.model_route_breaker_open(llm.META_BASE_URL, "muse-ember-1.1")
 
