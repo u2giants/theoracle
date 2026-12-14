@@ -362,6 +362,37 @@ def test_stage_proof_reads_clickup_status_steps_on_the_item_task() -> None:
         assert rows[key]["status"] == "unknown", key
 
 
+@pytest.mark.parametrize(
+    ("activity", "stage", "precision"),
+    [
+        ("Status: buyer approv", "customer_selection", "unknown"),
+        ("Status: costing sheet approval", "costing", "unknown"),
+        ("Status: smpl recvd", "sampling", "unknown"),
+        ("Design: design - done", "design", "day"),
+        ("Sampling: smpl recv", "sampling", "day"),
+    ],
+)
+def test_clickup_stage_evidence_and_date_precision(
+    monkeypatch: pytest.MonkeyPatch, activity: str, stage: str, precision: str,
+) -> None:
+    data = _split_order({})
+    data["events"] = [{
+        "event_id": 1, "object": "task:t1", "activity": activity,
+        "at": datetime(2026, 3, 3, tzinfo=UTC), "who": None, "role": None,
+        "source_id": "source", "quote": activity, "origin": "clickup", "attributes": {},
+    }]
+    monkeypatch.setattr(item_trace, "collect", lambda *_: data)
+    monkeypatch.setattr(item_trace, "find_candidates", lambda *_: {})
+
+    trace = build_item_trace(NUMBER, conn=object())
+
+    row = next(r for r in trace["stage_proof"] if r["stage"] == stage)
+    assert row["status"] == "evidenced"
+    assert row["evidence_ids"] == ["1"]
+    assert row["time_precision"] == precision
+    assert all("or costing record" not in gap for gap in trace["missing_evidence"])
+
+
 def test_packaging_stage_is_the_licensor_packaging_approval_only() -> None:
     """#768 B4: packaging = licensor approval of the packaging design (owner ruling)."""
     from brain.item_trace import stage_proof

@@ -305,7 +305,7 @@ def build_item_trace(
                 "and invoice; those records are split across lines."
             )
     missing.append(
-        "No sample-room or costing record is held in Oracle for any item."
+        "No sample-room records or DesignFlow RFQ costing records are connected."
     )
     for stage in STAGES:
         if stage not in reached:
@@ -438,12 +438,12 @@ PREPRO_APPROVED = re.compile(r"pre-?pro(duction)? approved", re.I)
 # ClickUp status steps on the item's own task (activity "<group>: <status>").
 CLICKUP_STATUS = [
     ("idea", re.compile(r"^(design|status): (idea|new prod frmt idea|ideas\b)", re.I)),
-    ("design", re.compile(r"^(design|status): (dsn |design (in prog|complete|done))", re.I)),
+    ("design", re.compile(r"^(design|status): (dsn |design (in prog|complete|(?:- ?)?done))", re.I)),
     ("licensor_concept", re.compile(r"^(licensing approval|status): concp (subm|apprv)", re.I)),
     ("customer_selection", re.compile(
-        r"^customer: (buyer approv|approved for future orders)", re.I)),
-    ("costing", re.compile(r"^sampling: (costing sheet|creating rfq)", re.I)),
-    ("sampling", re.compile(r"^sampling: smpl (req|sent|recvd)", re.I)),
+        r"^(customer|status): (buyer approv|approved for future orders)", re.I)),
+    ("costing", re.compile(r"^(sampling|status): (costing sheet|creating rfq)", re.I)),
+    ("sampling", re.compile(r"^(sampling|status): smpl (req|sent|recvd?\b)", re.I)),
     ("licensor_sample", re.compile(r"^(licensing approval|status): prepro apprvd", re.I)),
 ]
 NO_SOURCE = {
@@ -511,7 +511,12 @@ def stage_proof(data: dict[str, Any]) -> list[dict[str, Any]]:
         elif events:
             row["status"] = "evidenced"
             row["evidence_ids"] = sorted({str(e["event_id"]) for e in events})
-            row["time_precision"] = "day"
+            # ClickUp snapshots and receipt times date the observation only.
+            row["time_precision"] = "unknown" if any(
+                e["activity"].lower().startswith("status: ")
+                or (e.get("attributes") or {}).get("timestamp_semantics") == "receipt_time"
+                for e in events
+            ) else "day"
             row["party_role"] = next((e.get("role") for e in events if e.get("role")), None)
             row["missing"] = None
         else:
