@@ -714,7 +714,9 @@ def _check_calculations(
         ]
         if any(reasons):
             logger.warning(
-                "calculation check failed: %s", "; ".join(r for r in reasons if r)
+                "calculation check failed: %s | sentence shape: %r",
+                "; ".join(r for r in reasons if r),
+                calc.CALC_MARKER.sub("[calc]", sentence)[:240],
             )
             failed.add(index)
             rejected += 1
