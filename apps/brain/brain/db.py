@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -75,6 +76,18 @@ def run_sql(path: str | Path, settings: Settings | None = None) -> None:
     cfg = settings if settings is not None else get_settings()
     sql = Path(path).read_text(encoding="utf-8")
     pool = get_pool(cfg)
+    if re.search(r"^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY", sql, re.I | re.M):
+        # A concurrent index build cannot run in a transaction, and must be
+        # the file's only statement. It takes no write lock while workers run.
+        with pool.connection() as conn:
+            conn.autocommit = True
+            try:
+                conn.execute("SET statement_timeout = '15min'")
+                conn.execute(sql)
+            finally:
+                conn.execute("RESET statement_timeout")
+                conn.autocommit = False
+        return
     with pool.connection() as conn:
         with conn.cursor() as cur:
             # Re-validating a constraint on a large table can pass the role's
