@@ -183,6 +183,13 @@ def read_pdf(
                 finally:
                     page.close()
             locator: dict[str, object] = {"page": page_number + 1}
+            if not page_vision and (needs_vision or has_diagram):
+                # C3: a visible capture gap, never a silent drop.
+                note_unreadable(
+                    locator,
+                    "page image not read: ClickUp image reading is off"
+                    + (" (scanned or low-text page)" if needs_vision else " (diagram)"),
+                )
             if png is None:
                 text = native
             elif needs_vision:

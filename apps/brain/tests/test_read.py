@@ -203,8 +203,13 @@ def test_pdf_page_vision_off_keeps_native_text_only(monkeypatch) -> None:
         "never needs the vision reader, repeated so it clears the page minimum of "
         "two hundred readable characters easily in this test fixture page here."
     )
+    from brain.read.vision import start_read_notes
+
+    notes = start_read_notes()
     chunks = read_pdf(data, page_vision=False)
     assert calls == []
+    assert [n["locator"] for n in notes] == [{"page": 2}]
+    assert "ClickUp image reading is off" in notes[0]["note"]
     assert chunks and all("visual" not in c.locator for c in chunks)
 
 
