@@ -708,7 +708,11 @@ def run_collect(
                 "SELECT 1 FROM cmap.job WHERE kind = 'intake_collect' "
                 "AND payload->>'mode' = 'message_files' AND state IN ('queued', 'running')"
             ).fetchone():
-                insert_job(conn, "intake_collect", {"mode": "message_files"}, INTAKE_BACKFILL_LANE)
+                # insert_job sends non-LANE_KINDS to main, behind map rebuilds.
+                conn.execute(
+                    "INSERT INTO cmap.job (kind, payload, lane) VALUES ('intake_collect', %s, %s)",
+                    (Json({"mode": "message_files"}), INTAKE_BACKFILL_LANE),
+                )
                 report["files_queued"] = True
             conn.commit()
     return report
