@@ -570,6 +570,28 @@ def test_quoted_history_adds_only_new_text() -> None:
     assert clean.thread_evidence(rows) == ev
 
 
+def test_quoted_history_keeps_who_what_and_which() -> None:
+    def row(history: str) -> dict[str, Any]:
+        return _row("FYI.", {"body": {"content": f"FYI.\n\n{history}"}})
+
+    def block(who: str, line: str) -> str:
+        return f"From: {who}\nSent: Monday\n{line}"
+
+    link = "Use this artwork <https://example.test/final>"
+    rows = [
+        row(block("Ann", "Approved")),
+        row(block("Bob", "Approved")),  # a second buyer's approval
+        row(block("Ann", "Approved")),  # the same one quoted again
+        row(block("Cy", "Hi Pat, cancel the order")),
+        row(block("Dee", link)),
+    ]
+    text = [t for t, _ in clean.thread_evidence(rows)]
+    assert "Approved" in text[0] and "Approved" in text[1]
+    assert text[2] == "FYI."
+    assert "cancel the order" in text[3]
+    assert link in text[4]
+
+
 def test_full_body_capture_bounded_html_and_dedup() -> None:
     m = _msg("Hi", "<p>Hi</p><script>x()</script>", id="p2")
     m["body"]["contentType"] = "html"
