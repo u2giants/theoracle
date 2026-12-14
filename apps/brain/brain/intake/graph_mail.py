@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import random
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from itertools import chain
@@ -223,11 +223,7 @@ def collect(
 INVENTORY_PAGE = 1000
 
 
-# Most in-window catch-up reads per mailbox per run (#768 B1).
-CATCH_UP_LIMIT = 200
-
-
-# Graph's JSON batch limit: tracked older copies are re-read 20 per call.
+# Graph's JSON batch limit for rereading message bodies.
 BATCH = 20
 
 
@@ -240,17 +236,23 @@ def _fetch_one(client: httpx.Client, url: str, pid: str) -> dict[str, Any]:
         raise
 
 
+def _message_batch(
+    client: httpx.Client, mailbox: str, items: list[tuple[str, str, str]]
+) -> httpx.Response:
+    return client.post(f"{GRAPH}/$batch", json={"requests": [
+        {"id": str(n), "method": "GET", "headers": TEXT_BODY,
+         "url": f"/users/{mailbox}/messages/{quote(pid, safe='')}?$select={SELECT}"}
+        for n, (pid, _, _) in enumerate(items)
+    ]})
+
+
 def _fetch_tracked(
     client: httpx.Client, mailbox: str, url: str, items: list[tuple[str, str, str]]
 ) -> list[tuple[str, dict[str, Any]]]:
     """Read tracked copies in one $batch call; anything unclear is read singly."""
     bodies: dict[str, dict[str, Any]] = {}
     try:
-        resp = client.post(f"{GRAPH}/$batch", json={"requests": [
-            {"id": str(n), "method": "GET", "headers": TEXT_BODY,
-             "url": f"/users/{mailbox}/messages/{quote(pid, safe='')}?$select={SELECT}"}
-            for n, (pid, _, _) in enumerate(items)
-        ]})
+        resp = _message_batch(client, mailbox, items)
         if resp.is_success:
             for r in resp.json().get("responses") or []:
                 n = int(r["id"])
@@ -272,6 +274,36 @@ def _fetch_tracked(
             raise GraphPagingError("mail item changed during inventory")
         out.append((mailbox, message))
     return out
+
+
+def _catch_up_messages(
+    client: httpx.Client, mailbox: str, missed: list[tuple[str, str, str]], stats: Stats
+) -> Iterator[tuple[str, str, dict[str, Any]]]:
+    """Read all missed copies in batches, stopping at the first provider failure."""
+    for i in range(0, len(missed), BATCH):
+        items = missed[i : i + BATCH]
+        response = _message_batch(client, mailbox, items)
+        if response.status_code in (403, 404):
+            raise GraphPagingError("mail catch-up batch unavailable")
+        response.raise_for_status()
+        subresponses = response.json()["responses"]
+        by_id = {r["id"]: r for r in subresponses}
+        if len(subresponses) != len(items) or by_id.keys() != {
+            str(n) for n in range(len(items))
+        }:
+            raise GraphPagingError("incomplete mail catch-up batch")
+        for n, (pid, folder, _) in enumerate(items):
+            result = by_id[str(n)]
+            status = result["status"]
+            if status == 404:
+                stats.skip("catch_up_unreadable")
+                continue
+            if status == 403:
+                raise GraphPagingError("mail catch-up item unavailable")
+            if status != 200:
+                httpx.Response(status, request=response.request).raise_for_status()
+                raise GraphPagingError("unexpected mail catch-up item status")
+            yield pid, folder, result["body"]
 
 
 def reconcile_mailbox(
@@ -331,20 +363,7 @@ def reconcile_mailbox(
     for i in range(0, len(pending), BATCH):
         stats.copies.extend(_fetch_tracked(client, mailbox, url, pending[i : i + BATCH]))
     by_key = {t.thread_key: t for t in threads}
-    # Bounded per run so one mailbox's first catch-up cannot stall the cycle;
-    # the rest are found again by the next inventory. A fresh sample each run:
-    # copies that can never be tracked (withdrawn for good) took the same first
-    # slots every run, so later misses were never read (#768 B1, 2026-12-14).
-    if len(missed) > CATCH_UP_LIMIT:
-        missed = random.sample(missed, CATCH_UP_LIMIT)
-    for pid, folder, _ext in missed:
-        # Best effort: a catch-up read never fails the mailbox (#768 B1, 7
-        # mailboxes went incomplete when one strict batch check tripped).
-        try:
-            message = _fetch_one(client, url, pid)
-        except (httpx.HTTPError, GraphPagingError, ValueError):
-            stats.skip("catch_up_unreadable")
-            continue
+    for pid, folder, message in _catch_up_messages(client, mailbox, missed, stats):
         if (
             str(message.get("id")) != pid
             or message.get("parentFolderId") != folder
