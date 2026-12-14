@@ -314,12 +314,25 @@ def inspect_untrusted(
 
 
 def _stream(
-    client: httpx.Client, url: str, *, auth: bool = True, cap: int = MAX_FILE_BYTES
+    client: httpx.Client,
+    url: str,
+    *,
+    auth: bool = True,
+    cap: int = MAX_FILE_BYTES,
+    follow: bool = False,
 ) -> bytes:
     req = client.build_request("GET", url)
     if not auth:
         req.headers.pop("Authorization", None)
     resp = client.send(req, stream=True)
+    if follow and resp.status_code in (301, 302, 303, 307, 308):
+        # Graph /content redirects to a pre-signed tenant URL: follow it once,
+        # without the Graph token, and only to the tenant's own hosts.
+        target = resp.headers.get("location") or ""
+        resp.close()
+        if not is_tenant_file_url(target):
+            raise PermissionError(0)
+        return _stream(client, target, auth=False, cap=cap)
     try:
         if resp.status_code in (401, 403, 404, 410):
             raise PermissionError(resp.status_code)
@@ -353,10 +366,20 @@ def is_tenant_file_url(url: str | None) -> bool:
 def _fetch_shared(client: httpx.Client, url: str, cap: int) -> tuple[str, bytes]:
     """Read a tenant SharePoint/OneDrive file through Graph; never the web URL itself."""
     body = shared_meta(client, url, cap)
+    name = str(body.get("name") or "")
     dl = body.get("@microsoft.graph.downloadUrl")
-    if not dl or not is_tenant_file_url(dl):
+    if dl and is_tenant_file_url(dl):
+        return name, _stream(client, dl, auth=False, cap=cap)
+    # Graph often omits the pre-signed download URL (e.g. under $select or for
+    # sharing links); read the bytes through the item's Graph content endpoint.
+    drive = str((body.get("parentReference") or {}).get("driveId") or "")
+    item = str(body.get("id") or "")
+    if not drive or not item:
         raise PermissionError(0)
-    return str(body.get("name") or ""), _stream(client, dl, auth=False, cap=cap)
+    content = (
+        f"{GRAPH}/drives/{quote(drive, safe='')}/items/{quote(item, safe='')}/content"
+    )
+    return name, _stream(client, content, cap=cap, follow=True)
 
 
 class NotAFileError(Exception):
@@ -413,7 +436,7 @@ def shared_meta(
     links (``/:x:/s/...``, ``Doc.aspx?sourcedoc=``) carry no path: they still
     try ``/shares`` and, when refused, become a ``short_link`` gap.
     """
-    select = {"$select": "name,size,file,folder,@microsoft.graph.downloadUrl"}
+    select = {"$select": "id,name,size,file,folder,parentReference"}
     located = _path_item_url(client, url)
     if located:
         meta = client.get(located, params=select)

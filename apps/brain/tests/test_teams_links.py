@@ -26,8 +26,13 @@ NAMED = "https://contoso.sharepoint.com/sites/Sales/Shared%20Documents/PO%204471
 class FakeShares:
     """Graph /shares metadata and the tenant download URL; records every request."""
 
-    def __init__(self, name: str = "PO 4471 costing.pdf", folder: bool = False) -> None:
-        self.name, self.folder = name, folder
+    def __init__(
+        self,
+        name: str = "PO 4471 costing.pdf",
+        folder: bool = False,
+        shares_ok: bool = False,
+    ) -> None:
+        self.name, self.folder, self.shares_ok = name, folder, shares_ok
         self.requests: list[str] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -35,26 +40,36 @@ class FakeShares:
         self.requests.append(f"{host}{unquote(request.url.path)}")
         if host == "graph.microsoft.com":
             path = unquote(request.url.path)
-            if "/shares/" in path:
-                # App-only read access cannot redeem sharing links.
+            if path.endswith("/drives/d1/items/i1/content"):
+                return httpx.Response(
+                    302,
+                    headers={
+                        "location": "https://contoso.sharepoint.com/_layouts/download?x=1"
+                    },
+                )
+            if "/shares/" in path and not self.shares_ok:
                 return httpx.Response(403, json={"error": {"code": "accessDenied"}})
             if path.endswith("/drives"):
                 web = "https://contoso.sharepoint.com/sites/Sales/Shared Documents"
                 return httpx.Response(
                     200, json={"value": [{"id": "d1", "webUrl": web}]}
                 )
-            if "/root:/" not in path:
+            if "/root:/" not in path and "/shares/" not in path:
                 assert path.endswith("/sites/contoso.sharepoint.com:/sites/Sales")
                 return httpx.Response(200, json={"id": "site-1"})
-            assert path.endswith("/drives/d1/root:/PO 4471 costing.pdf")
-            body: dict[str, Any] = {"name": self.name, "size": len(PDF_BYTES)}
+            assert "/shares/" in path or path.endswith(
+                "/drives/d1/root:/PO 4471 costing.pdf"
+            )
+            body: dict[str, Any] = {
+                "id": "i1",
+                "name": self.name,
+                "size": len(PDF_BYTES),
+                "parentReference": {"driveId": "d1"},
+            }
             if self.folder:
                 body["folder"] = {"childCount": 3}
             else:
-                body["file"] = {}
-                body["@microsoft.graph.downloadUrl"] = (
-                    "https://contoso.sharepoint.com/_layouts/download?x=1"
-                )
+                body["file"] = {}  # no downloadUrl: Graph omits it for app reads
             return httpx.Response(200, json=body)
         assert host == "contoso.sharepoint.com", "no arbitrary external fetch"
         return httpx.Response(200, content=PDF_BYTES)
@@ -245,3 +260,15 @@ def test_short_link_is_a_known_gap(db: Any, storage: Any) -> None:
     db.commit()
     assert counts["gap"] == 1 and shares.downloads == 0
     assert _files(db) == [("link", "gap", message_files.GAP_SHORT_LINK, None)]
+
+
+def test_short_link_read_when_graph_resolves_it(db: Any, storage: Any) -> None:
+    row = _chat(db, "m8", f"<p>{LINK}</p>", "", T0)
+    shares = FakeShares(shares_ok=True)
+    with shares.client() as client:
+        counts = message_files.capture_message(
+            db, client, row, judge=lambda c, n: (True, "company_operations")
+        )
+    db.commit()
+    assert counts["ready"] == 1 and shares.downloads == 1
+    assert _files(db)[0][:3] == ("link", "ready", None)
