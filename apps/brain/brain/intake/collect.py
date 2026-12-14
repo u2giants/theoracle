@@ -28,11 +28,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import traceback
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -119,7 +121,11 @@ def classify_error(exc: BaseException) -> tuple[str, str]:
         return "degraded", f"HTTP {code}"
     if isinstance(exc, httpx.TimeoutException):
         return "degraded", "timeout"
-    return "degraded", type(exc).__name__
+    # Where it failed (file:line of the innermost frame), never the message,
+    # so an unexplained error such as JSONDecodeError can be traced (#768 C3).
+    tb = traceback.extract_tb(exc.__traceback__)[-1:] if exc.__traceback__ else []
+    where = f" at {Path(tb[0].filename).name}:{tb[0].lineno}" if tb else ""
+    return "degraded", f"{type(exc).__name__}{where}"
 
 
 # --- real fetchers (tests replace FETCHERS / PROBES) -------------------------
