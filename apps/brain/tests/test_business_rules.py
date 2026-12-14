@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from brain.answer.answer import _passage_text
 from brain.intake import business_rules as br
 
 PAGE = """---
@@ -92,6 +91,8 @@ def test_passages_carry_policy_metadata_and_permalink():
 
 
 def test_answer_context_labels_each_status():
+    from brain.answer.answer import _passage_text
+
     def tag(status: str) -> str:
         loc = {
             "origin": "business_rules",
@@ -190,3 +191,35 @@ def test_passage_text_is_plain_and_quotable():
         "Costing lives in RFQ, part of DesignFlow. Sourcing personnel own it; see rfq.md."
         in text
     )
+
+
+def test_bold_prose_does_not_approve_a_proposed_section():
+    md = (
+        "# T\n\n**Status:** Proposed\n\n## Invoices\n\n"
+        "**Settled invoices** are archived.\n\n### Retention\n\nKeep them.\n"
+    )
+    sections = _by_heading(br.parse_topic("t.md", md))
+    assert sections["Invoices"].status == sections["Retention"].status == "Proposed"
+
+
+def test_lead_status_keeps_effective_date_separate_from_authority():
+    md = (
+        "# T\n\n**Status:** Proposed\n\n## Date only\n\n"
+        "**Settled, December 13, 2026.**\n\n## With attribution\n\n"
+        "**Settled, December 13, 2026 (Albert Hazan, chat 2026-12-14).**\n"
+    )
+    sections = _by_heading(br.parse_topic("t.md", md))
+    assert sections["Date only"].authority is None
+    assert sections["Date only"].effective_date == "2026-12-13"
+    assert sections["With attribution"].authority == "Albert Hazan, chat 2026-12-14"
+    assert sections["With attribution"].effective_date == "2026-12-13"
+
+
+def test_passage_preserves_code_identifiers_and_lines():
+    md = (
+        "# T\n\n## Costing\n\nRead `cost__usd`.\n\n"
+        "```python\nif ready:\n    cost__usd = 1\n```\n"
+    )
+    text, _ = br.passages(br.parse_topic("t.md", md), "c")[0]
+    assert "Read cost__usd." in text
+    assert "if ready:\n    cost__usd = 1" in text

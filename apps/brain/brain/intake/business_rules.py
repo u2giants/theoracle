@@ -35,7 +35,7 @@ FOLDER = "docs/business-rules"
 SYNC_INTERVAL_SECONDS = 6 * 3600
 MAX_SECTION_CHARS = 6000
 # Bump when parsing or passage text changes, so every topic is stored again.
-PARSER_VERSION = "2"
+PARSER_VERSION = "3"
 # Library navigation pages, not rules.
 SKIP_FILES = {"README.md", "application-map.md"}
 SKIP_PREFIXES = ("audit-inventory",)
@@ -52,7 +52,10 @@ _WORD = r"(Settled|Proposed|Historical|Retired|Superseded|Unknown)"
 # "**Status:** Settled" or "**Status: Settled. Authority: … Effective: …**"
 _MARKER = re.compile(r"\*\*Status:\*{0,2}\s*" + _WORD, re.IGNORECASE)
 # "**Settled, December 13, 2026 (owner statement, Albert Hazan, chat).**"
-_LEAD = re.compile(r"^\*\*" + _WORD + r"\b[,.:]?\s*([^*]*)\*\*", re.IGNORECASE)
+_LEAD = re.compile(
+    r"^\*\*" + _WORD + r"(?:(?:[,.:]\s*|\s+(?=\())([^*]*))?\*\*",
+    re.IGNORECASE,
+)
 _LONG_DATE = re.compile(r"([A-Z][a-z]+ \d{1,2}, \d{4})")
 _HEADING_PAREN = re.compile(r"\(\s*" + _WORD + r"\b([^)]*)\)", re.IGNORECASE)
 _AUTHORITY = re.compile(
@@ -133,11 +136,13 @@ def _lead_marker(head: str) -> Status | None:
     m = _LEAD.match(head.strip())
     if not m:
         return None
-    rest = m.group(2)
+    rest = m.group(2) or ""
     paren = re.search(r"\(([^)]*)\)", rest)
-    authority = _clean(paren.group(1)) if paren else (_clean(rest) or None)
-    effective = _last_date(rest)
-    long_date = _LONG_DATE.search(rest)
+    stated = _clean(rest[: paren.start()] if paren else rest)
+    date = _DATE.fullmatch(stated) or _LONG_DATE.fullmatch(stated)
+    authority = (_clean(paren.group(1)) if paren else (None if date else stated)) or None
+    effective = _last_date(stated)
+    long_date = _LONG_DATE.search(stated)
     if effective is None and long_date:
         try:
             effective = (
@@ -155,20 +160,41 @@ def plain(text: str) -> str:
     and link targets are dropped; list items and paragraphs stay on their own
     lines.
     """
-    text = re.sub(r"!?\[([^\]]+)\]\([^)]*\)", r"\1", text)
-    text = re.sub(r"(\*\*|__|`)", "", text)
-    text = re.sub(r"(?<![\w*])\*(?!\s)([^*\n]+?)\*(?!\w)", r"\1", text)
     lines: list[str] = []
+    fence: str | None = None
     for line in text.splitlines():
+        marker = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if fence:
+            if (
+                marker
+                and marker.group(1).startswith(fence)
+                and not line[marker.end() :].strip()
+            ):
+                fence = None
+                lines.append("")
+            else:
+                lines.append(line)
+            continue
+        if marker:
+            fence = marker.group(1)
+            lines.append("")
+            continue
         s = line.strip()
+        s = re.sub(r"!?\[([^\]]+)\]\([^)]*\)", r"\1", s)
+        s = re.sub(
+            r"(`+)(.+?)\1|\*\*(.+?)\*\*|(?<!\w)__(.+?)__(?!\w)"
+            r"|(?<![\w*])\*(?!\s)([^*]+?)\*(?!\w)",
+            lambda m: next(group for group in m.groups()[1:] if group is not None),
+            s,
+        )
         starts_block = (
             not s or re.match(r"^([-*+]|\d+[.)]|>|\|)\s", s) or s.startswith("|")
         )
         if lines and lines[-1] and not starts_block and not lines[-1].startswith("|"):
             lines[-1] = f"{lines[-1]} {s}"
-        else:
+        elif s or (lines and lines[-1]):
             lines.append(s)
-    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    return "\n".join(lines).strip("\n")
 
 
 def _heading_status(title: str) -> Status | None:
