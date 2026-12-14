@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -276,21 +277,41 @@ def _fetch_tracked(
     return out
 
 
+CATCH_UP_BUDGET_SECONDS = 120.0
+
+
 def _catch_up_singly(
     client: httpx.Client, mailbox: str, items: list[tuple[str, str, str]], stats: Stats
 ) -> Iterator[tuple[str, str, dict[str, Any]]]:
+    """Read catch-up copies one at a time: two tries each, within a time budget.
+
+    A mailbox full of messages Graph cannot serve once retried each one eight
+    times with waits up to a minute, holding the whole pass on one mailbox for
+    15+ minutes (#768 B1, 2026-12-14 3:22 PM EST). What is left over is skipped
+    and read again next run.
+    """
     url = f"{GRAPH}/users/{mailbox}/messages"
+    deadline = time.monotonic() + CATCH_UP_BUDGET_SECONDS
     for pid, folder, _ in items:
-        try:
-            message = _fetch_one(client, url, pid)
-        except GraphPagingError:
-            stats.skip("catch_up_unreadable")
+        if time.monotonic() > deadline:
+            stats.skip("catch_up_deferred")
             continue
-        except httpx.HTTPStatusError as exc:
-            # One message Graph cannot serve (HTTP 500 after retries) no longer
-            # fails the whole mailbox every run (#768 B1, 2026-12-14 2:40 PM EST).
-            if exc.response.status_code != 500:
-                raise
+        message = None
+        for attempt in range(2):
+            r = client.get(f"{url}/{quote(pid, safe='')}", params={"$select": SELECT})
+            if r.status_code == 404:
+                break
+            if r.status_code == 429 or r.status_code >= 500:
+                if attempt == 0:
+                    time.sleep(1)
+                    continue
+                if r.status_code == 429:
+                    r.raise_for_status()  # throttling still stops the mailbox
+                break
+            r.raise_for_status()
+            message = r.json()
+            break
+        if message is None:
             stats.skip("catch_up_unreadable")
             continue
         yield pid, folder, message
