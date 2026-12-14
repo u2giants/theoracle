@@ -71,6 +71,7 @@ class Person:
     backfill_days: int
     backfill_done_at: datetime | None
     updated_at: datetime
+    mail_floor: datetime | None = None
 
 
 @dataclass
@@ -219,8 +220,11 @@ def _catch_up_floor(person: Person) -> datetime:
     a rolling floor let mail the backfill missed age out of every later catch-up
     (12 Sep 3-8 messages after the floor passed them).
     """
-    start = person.backfill_done_at or datetime.now(UTC)
-    return min(start, datetime.now(UTC)) - timedelta(days=person.backfill_days)
+    if person.mail_floor is not None:
+        return person.mail_floor
+    # Older backfills did not record their actual cutoff.
+    now = datetime.now(UTC)
+    return min(person.backfill_done_at or now, now) - timedelta(days=person.backfill_days)
 
 
 def _read_mail(
@@ -640,7 +644,7 @@ def run_collect(
                 if origin != "email":
                     continue
                 people = [
-                    replace(p, backfill_days=max(p.backfill_days, history_days))
+                    replace(p, backfill_days=history_days)
                     for p in people
                 ]
             if state is None or not people:
@@ -676,8 +680,27 @@ def run_collect(
                     continue
                 else:
                     since = max(_parse(wm_raw) - CLOCK_SKEW_OVERLAP, floor)
+                first_mail_floor_key = None
+                if origin == "email":
+                    floor_key = f"mail_floor:{person.employee_id}:{person.backfill_days}"
+                    saved_floor = state["cursor"].get(floor_key)
+                    if history_days is not None:
+                        person = replace(person, mail_floor=since)
+                    elif saved_floor is not None:
+                        person = replace(person, mail_floor=_parse(saved_floor))
+                    elif mode == "backfill" and person.backfill_done_at is None:
+                        person = replace(person, mail_floor=since)
+                        first_mail_floor_key = floor_key
                 try:
                     res = FETCHERS[origin](conn, person, since)
+                    if first_mail_floor_key is not None:
+                        # Save with the email results, even if another origin fails.
+                        conn.execute(
+                            "UPDATE cmap.connector_state SET cursor = cursor || "
+                            "jsonb_build_object(%(key)s::text, %(floor)s::text) "
+                            "WHERE origin = 'email' AND NOT (cursor ? %(key)s::text)",
+                            {"key": first_mail_floor_key, "floor": _iso(since)},
+                        )
                     conn.commit()
                 except Exception as exc:  # noqa: BLE001 - one partition never stops others
                     conn.rollback()
@@ -751,7 +774,7 @@ def run_collect(
                         )
                         report["retractions_deferred"] += 1
             _refresh_watermark(conn, origin)
-        if mode == "backfill" and backfill_complete:
+        if mode == "backfill" and history_days is None and backfill_complete:
             # A roster edit during collection may require a different backfill.
             conn.execute(
                 "UPDATE cmap.intake_roster SET backfill_done_at = now(), updated_at = now() "
