@@ -223,6 +223,58 @@ function ItemJourney() {
               </li>
             ))}
           </ol>
+          <p className="text-sm" data-testid="item-trace-delivery">
+            Delivery: {trace.delivery_status === 'receipt_recorded' ? 'customer receipt recorded' : 'not confirmed'}
+            {' · '}Full journey: {trace.end_to_end ? 'complete' : 'incomplete'}
+            {trace.delivery_basis ? <span className="block text-muted-foreground">{trace.delivery_basis}</span> : null}
+          </p>
+          {trace.lines && trace.lines.length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-sm" data-testid="item-trace-lines">
+                <caption className="sr-only">Order lines for this item</caption>
+                <thead>
+                  <tr>
+                    <th scope="col" className="pr-3">Order line</th>
+                    <th scope="col" className="pr-3">Shipment (dispatch)</th>
+                    <th scope="col" className="pr-3">Customer receipt</th>
+                    <th scope="col" className="pr-3">Production order</th>
+                    <th scope="col">Records</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {trace.lines.map((line) => (
+                    <tr key={line.order_line} className="border-t align-top" data-testid="item-trace-line">
+                      <td className="pr-3">{line.order_line}</td>
+                      <td className="pr-3">
+                        {line.dispatch === 'unproven'
+                          ? 'No shipment record'
+                          : `${line.dispatch.status === 'full' ? 'Complete' : 'Partial'}: ${line.dispatch.shipped_qty} of ${line.dispatch.ordered_qty} shipped`}
+                      </td>
+                      <td className="pr-3">
+                        {line.delivery_status === 'receipt_recorded' ? 'Received (recorded)' : 'Not confirmed'}
+                      </td>
+                      <td className="pr-3">
+                        {line.production_allocation === 'none'
+                          ? 'None linked'
+                          : `${line.production_orders.join(', ')} (order-level; not proven for this line)`}
+                      </td>
+                      <td>
+                        {line.pick_tickets.length} pick ticket(s), {line.invoices.length} invoice(s)
+                        {line.chain_complete ? '' : '; chain incomplete'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {trace.records_freshness && (
+            <p className="text-xs text-muted-foreground" data-testid="records-freshness" role="status">
+              {trace.records_freshness.behind
+                ? `Some company mail is behind since ${fmtEst(trace.records_freshness.behind_since)}; recent events may be missing.`
+                : `Company mail checked through ${fmtEst(trace.records_freshness.checked_through)}.`}
+            </p>
+          )}
           <h3 className="text-sm font-semibold">Missing evidence</h3>
           <ul className="list-disc pl-6 text-sm" data-testid="journey-gaps">
             {journey.gaps.map((g) => (
@@ -243,13 +295,39 @@ type ItemHandoff = {
   who: string | null;
   reference: { event_id: string; date: string | null; system: string | null; party_role: string | null; established: string };
 };
+type Dispatch = { status: 'full' | 'partial'; shipped_qty: number; ordered_qty: number; date_basis?: string | null };
+type TraceLine = {
+  order_line: string;
+  production_orders: string[];
+  pick_tickets: string[];
+  invoices: string[];
+  receipts: string[];
+  chain_complete: boolean;
+  production_allocation: string;
+  dispatch: Dispatch | 'unproven';
+  delivery_status: string;
+};
 type ItemTrace = {
   item_number: string;
   end_to_end: boolean;
+  delivery_status?: string;
+  delivery_basis?: string;
+  lines?: TraceLine[];
+  records_freshness?: { checked_through: string | null; behind: boolean; behind_since: string | null };
   stages_reached: string[];
   handoffs: ItemHandoff[];
   missing_evidence: string[];
 };
+
+const EST_TIME = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  month: 'short',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+  timeZoneName: 'short',
+});
+const fmtEst = (v: string | null) => (v ? EST_TIME.format(new Date(v)) : 'unknown');
 
 // #768: one item's journey, idea to shipment, by item number.
 function ItemTraceView() {
