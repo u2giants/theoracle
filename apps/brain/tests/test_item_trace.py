@@ -456,3 +456,16 @@ def test_dispatch_shows_partial_shipment_per_line(monkeypatch: pytest.MonkeyPatc
     assert rows["SO1:1"]["delivery"]["ordered_qty"] == 100.0
     assert [step["stage"] for step in trace["steps"]] == ["Shipping", "Shipping"]
     assert "No ship or port-departure date." not in trace["missing_evidence"]
+
+
+def test_invoiced_line_with_nothing_shipped_stays_unknown() -> None:
+    """Auditor: a fully reversed or zero-quantity invoice is not POD evidence."""
+    from brain.item_trace import line_results
+
+    data = _split_order({"SO1:1": {"bills"}})
+    data["events"] = [
+        {"event_id": 41, "object": "order_line:SO1:1", "activity": "Invoiced",
+         "attributes": {"line_shipped_qty": 0.0}},
+    ]
+    row = line_results(data)[0]
+    assert row["delivery_status"] == "unknown" and row["delivery"] is None
