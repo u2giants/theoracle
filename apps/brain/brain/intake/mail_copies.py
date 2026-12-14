@@ -15,8 +15,8 @@ The caller commits.
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime
 import logging
+from datetime import datetime
 from typing import Any
 
 from psycopg.types.json import Json
