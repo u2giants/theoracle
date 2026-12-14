@@ -695,6 +695,9 @@ def _check_calculations(
             for cid in ids
         ]
         if any(reasons):
+            logger.warning(
+                "calculation check failed: %s", "; ".join(r for r in reasons if r)
+            )
             failed.add(index)
             rejected += 1
         else:
