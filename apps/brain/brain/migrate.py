@@ -8,12 +8,33 @@ from pathlib import Path
 import psycopg
 
 from brain.corrections import migrate_review_flags
-from brain.db import get_pool, run_sql
+from brain.db import _CONCURRENT_INDEX, get_pool, run_sql
 from brain.versions import recompute_relation_status
 
 logger = logging.getLogger(__name__)
 
 SQL_DIR = Path(__file__).resolve().parent / "sql"
+
+
+def is_concurrent_index(path: Path) -> bool:
+    """A CREATE INDEX CONCURRENTLY file: an optional speed-up, built in the background."""
+    return bool(_CONCURRENT_INDEX.search(path.read_text(encoding="utf-8")))
+
+
+def build_concurrent_indexes() -> None:
+    """Build CONCURRENTLY index files without holding up start-up.
+
+    A long build on a large table must not keep the API (and its health
+    check) down; an interrupted build is dropped and rebuilt next time.
+    """
+    for path in sorted(SQL_DIR.glob("*.sql")):
+        if not is_concurrent_index(path):
+            continue
+        try:
+            run_sql(path)
+            logger.info("concurrent index built: %s", path.name)
+        except Exception:  # noqa: BLE001 — a missing speed-up never stops the brain
+            logger.exception("concurrent index build failed: %s", path.name)
 
 
 def migrate() -> None:
@@ -25,6 +46,8 @@ def migrate() -> None:
     idempotent and log counts.
     """
     for path in sorted(SQL_DIR.glob("*.sql")):
+        if is_concurrent_index(path):
+            continue  # built after start-up by build_concurrent_indexes
         run_sql(path)
     with get_pool().connection() as conn:
         counts = migrate_review_flags(conn)

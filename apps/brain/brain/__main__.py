@@ -10,7 +10,7 @@ import uvicorn
 from brain.config import get_settings
 from brain.db import INTAKE_BACKFILL_LANE, INTAKE_LANE, INTERVIEW_LANE, MAIN_LANE
 from brain.main import app
-from brain.migrate import migrate
+from brain.migrate import build_concurrent_indexes, migrate
 from brain.worker import (
     CLASSIFY_READER_KINDS,
     FRESH_READER_KINDS,
@@ -45,6 +45,10 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO)
     migrate()
     logging.getLogger(__name__).info("cmap schema applied")
+    # Optional CONCURRENTLY index builds run beside the API, never before it.
+    threading.Thread(
+        target=build_concurrent_indexes, name="concurrent-indexes", daemon=True
+    ).start()
     stop = threading.Event()
     # Two workers: the main lane, and the interview fast lane that processes
     # one employee answer at a time without waiting behind rebuilds (#604).

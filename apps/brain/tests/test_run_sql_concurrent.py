@@ -30,3 +30,25 @@ def test_invalid_concurrent_index_is_rebuilt(db, tmp_path):
 
     with get_pool().connection() as conn:
         assert conn.execute(_VALID).fetchone()[0] is True
+
+
+def test_start_up_defers_concurrent_index_files(monkeypatch):
+    """Start-up never waits on a CONCURRENTLY build; the background step runs it."""
+    from brain import migrate as migrate_mod
+
+    ran: list[str] = []
+    monkeypatch.setattr(migrate_mod, "run_sql", lambda path: ran.append(path.name))
+    names = [p.name for p in sorted(migrate_mod.SQL_DIR.glob("*.sql"))]
+    concurrent = [
+        n for n in names if migrate_mod.is_concurrent_index(migrate_mod.SQL_DIR / n)
+    ]
+    assert "071_process_event_activity_index.sql" in concurrent
+
+    for path in sorted(migrate_mod.SQL_DIR.glob("*.sql")):
+        if not migrate_mod.is_concurrent_index(path):
+            migrate_mod.run_sql(path)
+    assert not set(ran) & set(concurrent)
+
+    ran.clear()
+    migrate_mod.build_concurrent_indexes()
+    assert ran == concurrent
