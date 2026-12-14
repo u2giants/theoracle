@@ -168,3 +168,30 @@ def test_optional_arm_skips_on_error_and_over_budget() -> None:
     late = now - answer_mod.OPTIONAL_ARMS_BUDGET_S - 1
     assert answer_mod._optional("journey", lambda: ["y"], [], strategies, late) == []
     assert strategies == ["skipped_flow", "skipped_journey_budget"]
+
+
+def test_map_step_stops_at_answer_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A slow map batch is dropped at the budget; finished batches are kept."""
+    import time as _time
+
+    def fake_batch(_t: str, _q: str, batch: list[Any], idx: int, *_a: Any) -> Any:
+        if idx == 1:
+            _time.sleep(3)
+        return ([{"relevance": 1, "_order": (idx, 0), "text": f"b{idx}"}], {})
+
+    monkeypatch.setattr(answer_mod, "_map_batch", fake_batch)
+    monkeypatch.setattr(answer_mod, "FINAL_CALL_RESERVE_S", 0.0)
+    reports = [{"title": str(i)} for i in range(answer_mod.MAP_BATCH * 2)]
+    stops: list[str] = []
+    d = answer_mod._DEADLINE.set(_time.monotonic() + 1.0)
+    s = answer_mod._BUDGET_STOPS.set(stops)
+    try:
+        started = _time.monotonic()
+        points = answer_mod._map_points("q", reports, _settings(), {})
+        took = _time.monotonic() - started
+    finally:
+        answer_mod._DEADLINE.reset(d)
+        answer_mod._BUDGET_STOPS.reset(s)
+    assert [p["text"] for p in points] == ["b0"]
+    assert stops == ["answer_budget_map"]
+    assert took < 2.5

@@ -243,7 +243,7 @@ function AnswerView({ answer, isAdmin }: { answer: Answer; isAdmin: boolean }) {
           ))}
         </ol>
       )}
-      {answer.strategies_fired?.some((s) => s.startsWith('skipped_') || s.endsWith('_timeout')) && (
+      {answer.strategies_fired?.some((s) => s.startsWith('skipped_') || s.startsWith('answer_budget') || s.endsWith('_timeout')) && (
         <p className="text-xs text-amber-900" data-testid="evidence-limited" role="status">
           Some evidence could not be checked in time, so this answer rests on less evidence than
           usual. Ask again later for a fuller answer.

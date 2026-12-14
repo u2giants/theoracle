@@ -47,6 +47,7 @@ import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FuturesTimeout
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -150,6 +151,26 @@ NEAREST_ENTITY_TIMEOUT_MS = 20000
 GRAPH_QUERY_TIMEOUT_MS = 15000
 _LENS: ContextVar[str | None] = ContextVar("answer_lens", default=None)
 _ANSWER_STAGE: ContextVar[str] = ContextVar("answer_stage", default="answer")
+# C2/#768: one end-to-end answer budget, well under the web's 300 s cap. Every
+# stage checks the time left, stops adding work and answers from what it has;
+# each stop is recorded in strategies_fired so the screen flags less evidence.
+ANSWER_BUDGET_S = 150.0
+# Time kept back for the final answer call once evidence gathering stops.
+FINAL_CALL_RESERVE_S = 60.0
+_DEADLINE: ContextVar[float | None] = ContextVar("answer_deadline", default=None)
+_BUDGET_STOPS: ContextVar[list[str] | None] = ContextVar("answer_budget_stops", default=None)
+
+
+def _time_left() -> float:
+    """Seconds left in this answer's budget (infinite outside an answer)."""
+    deadline = _DEADLINE.get()
+    return float("inf") if deadline is None else deadline - time.monotonic()
+
+
+def _note_budget_stop(name: str) -> None:
+    stops = _BUDGET_STOPS.get()
+    if stops is not None and name not in stops:
+        stops.append(name)
 # Set while the answer seat's provider is down: an already-seated model on
 # another provider answers instead (2026-12-13 outage: provider 503s).
 _MODEL_OVERRIDE: ContextVar[str | None] = ContextVar("answer_model_override", default=None)
@@ -1370,7 +1391,10 @@ def _optional(
     started: float,
 ) -> Any:
     """Run one optional evidence arm; skip it on error or when over budget."""
-    if time.monotonic() - started > OPTIONAL_ARMS_BUDGET_S:
+    if (
+        time.monotonic() - started > OPTIONAL_ARMS_BUDGET_S
+        or _time_left() < FINAL_CALL_RESERVE_S
+    ):
         strategies.append(f"skipped_{name}_budget")
         return default
     try:
@@ -3484,7 +3508,8 @@ def _map_points(
     results: list[tuple[list[dict[str, Any]], dict[str, int]] | None] = [None] * len(
         batches
     )
-    with ThreadPoolExecutor(max_workers=min(MAP_WORKERS, len(batches))) as pool:
+    pool = ThreadPoolExecutor(max_workers=min(MAP_WORKERS, len(batches)))
+    try:
         futures = {
             pool.submit(
                 contextvars.copy_context().run,
@@ -3498,11 +3523,22 @@ def _map_points(
             ): batch_idx
             for batch_idx, batch in enumerate(batches)
         }
-        for future in as_completed(futures):
-            results[futures[future]] = future.result()
+        wait_s = _time_left() - FINAL_CALL_RESERVE_S
+        try:
+            for future in as_completed(
+                futures, timeout=None if wait_s == float("inf") else max(wait_s, 1.0)
+            ):
+                results[futures[future]] = future.result()
+        except FuturesTimeout:
+            logger.warning("answer budget reached in the map step; using finished batches")
+            _note_budget_stop("answer_budget_map")
+    finally:
+        # Never wait for unfinished batches; they finish in the background.
+        pool.shutdown(wait=False, cancel_futures=True)
     points: list[dict[str, Any]] = []
     for result in results:
-        assert result is not None
+        if result is None:
+            continue
         batch_points, batch_usage = result
         _usage_add(usage, batch_usage)
         points.extend(batch_points)
@@ -3942,9 +3978,19 @@ def answer_question(
     ``cmap.answer_trace`` row is written best-effort in the background.
     """
     started = time.monotonic()
-    result = _answer_question_inner(
-        question, mode, history, settings, usage, lens, employee_id=employee_id
-    )
+    deadline_token = _DEADLINE.set(started + ANSWER_BUDGET_S)
+    stops: list[str] = []
+    stops_token = _BUDGET_STOPS.set(stops)
+    try:
+        result = _answer_question_inner(
+            question, mode, history, settings, usage, lens, employee_id=employee_id
+        )
+    finally:
+        _DEADLINE.reset(deadline_token)
+        _BUDGET_STOPS.reset(stops_token)
+    if stops:
+        trace = result.setdefault("_trace", {})
+        trace["strategies_fired"] = list(trace.get("strategies_fired") or []) + stops
     return _record_trace(result, question.strip(), surface, employee_id, started)
 
 
