@@ -299,6 +299,16 @@ def _ensure_employee(
     address = email.strip()
     if address.casefold().split("@")[-1:] != [TENANT_EMAIL_DOMAIN]:
         return None
+    # A disabled (departed) person keeps their row: never register a second,
+    # active one for them (#768, 2026-12-13).
+    existing = conn.execute(
+        "SELECT 1 FROM public.employees e "
+        "LEFT JOIN public.employee_identities ei ON ei.employee_id = e.id "
+        "WHERE lower(e.email) = lower(%s) OR lower(ei.email) = lower(%s) LIMIT 1",
+        (address, address),
+    ).fetchone()
+    if existing is not None:
+        return None
     display = (name or "").strip() or address.split("@")[0]
     row = conn.execute(
         "INSERT INTO public.employees (id, email, name) VALUES (%s, %s, %s) "
