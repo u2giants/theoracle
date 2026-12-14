@@ -182,6 +182,13 @@ def clickup_duration_items(
     if measured:
         timings += f" {statistic_label} observed elapsed time: {elapsed:,.1f} hours."
         marker = register(calculation)
+        p90 = Calculation(
+            kind="p90",
+            unit="hours",
+            population=population,
+            inputs=calculation.inputs,
+        )
+        p90_marker = register(p90)
         findings.append(
             f"ClickUp measured intervals: {measured_incomplete:,} of {measured:,} measured tasks "
             f"({measured_incomplete / measured:.1%}) have an incomplete or unverified oldest boundary."
@@ -204,6 +211,12 @@ def clickup_duration_items(
             f"{elapsed:,.1f} hours across {measured:,} {population} with a usable "
             "submission-to-approval interval. Cite as "
             f"\"... {elapsed:,.1f} hours ... {measured:,} {population} ... {marker}\".",
+        )
+        lines.append(
+            f"VERIFIED CALCULATION {p90_marker}: 90th percentile {p90.result:,.1f} hours "
+            f"across {measured:,} {population}; {total - measured:,} of {total:,} "
+            "had no usable interval (missing). Cite as "
+            f"\"... {p90.result:,.1f} hours ... {measured:,} {population} ... {p90_marker}\".",
         )
     return lines, [{"text": text, "source_ids": sources} for text in findings] + [
         None
