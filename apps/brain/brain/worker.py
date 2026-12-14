@@ -650,7 +650,12 @@ LINKER_KINDS: tuple[str, ...] = ("resolve",)
 # Scheduled housekeeping and syncs get one worker of their own: on the single
 # main worker they ran only between jobs, so the directory sync waited about
 # 90 minutes behind a long decisions job on 2026-12-13 (#768).
-SCHEDULED_KINDS: tuple[str, ...] = tuple(k for k in PRIORITY_KINDS if k not in LINKER_KINDS)
+# Whole-map rebuilds (minutes to an hour each) stay on the main worker as
+# priority work, so a short sync never waits behind them either.
+WHOLE_MAP_KINDS: tuple[str, ...] = ("communities", "function_assign", "project", "recommend")
+SCHEDULED_KINDS: tuple[str, ...] = tuple(
+    k for k in PRIORITY_KINDS if k not in LINKER_KINDS + WHOLE_MAP_KINDS
+)
 # The first reader also turns collected mail and chats into sources, so new
 # messages never wait behind an hours-long whole-map job (#768, 2026-12-03).
 FRESH_READER_KINDS: tuple[str, ...] = ("read_source", "intake_ingest")

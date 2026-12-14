@@ -229,3 +229,4 @@ class ScheduledWorkerTest(unittest.TestCase):
         self.assertIn("directory_sync", worker.SCHEDULED_KINDS)
         self.assertNotIn("resolve", worker.SCHEDULED_KINDS)
         self.assertNotIn("decisions", worker.SCHEDULED_KINDS)
+        self.assertNotIn("communities", worker.SCHEDULED_KINDS)
