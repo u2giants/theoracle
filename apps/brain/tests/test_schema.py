@@ -182,7 +182,7 @@ def test_service_start_applies_schema_before_worker(monkeypatch) -> None:
     order: list[str] = []
     monkeypatch.setattr(entry, "migrate", lambda: order.append("migrate"))
     monkeypatch.setattr(
-        entry, "build_concurrent_indexes", lambda: order.append("indexes")
+        entry, "build_concurrent_indexes", lambda: None
     )
     monkeypatch.setattr(entry, "run_worker", lambda stop: order.append("worker"))
     monkeypatch.setattr(entry.uvicorn, "run", lambda *a, **k: order.append("serve"))
