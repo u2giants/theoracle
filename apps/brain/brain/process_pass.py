@@ -573,9 +573,7 @@ class MergeConflict:
     summary: str
 
 
-def _first_evidence(
-    step: Any, valid_relations: set[str] | None = None
-) -> str | None:
+def _first_evidence(step: Any, valid_relations: set[str] | None = None) -> str | None:
     """First relation id (skipping mention-only ids when ``valid_relations`` is known)."""
     ids = getattr(step, "evidence_ids", None)
     if ids is None:
@@ -1132,15 +1130,18 @@ def run_process_pass(
         targets = _pending_source_ids(conn, prompt_hash, source_id)
         conn.commit()
     for target in targets:
+        # Load, then release the connection before the model call: holding it
+        # idle in transaction across the call starved the shared pool (#768).
         with get_pool().connection() as conn:
             context = _load_context(conn, target)
-            if not context.flow_bearing:
-                conn.commit()
-                continue
-            payload = _call_model(context, cfg)
-            steps, drops = validate_steps(
-                payload, context.entity_by_key, context.evidence_by_key
-            )
+            conn.commit()
+        if not context.flow_bearing:
+            continue
+        payload = _call_model(context, cfg)
+        steps, drops = validate_steps(
+            payload, context.entity_by_key, context.evidence_by_key
+        )
+        with get_pool().connection() as conn:
             process_entity_id = _attribute_process(payload, context, conn)
             if process_entity_id is None:
                 _record_process_notes(
