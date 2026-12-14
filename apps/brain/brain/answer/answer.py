@@ -110,6 +110,7 @@ from brain.versions import superseded_source_ids
 from brain.visibility import source_visible_sql
 
 _EMPLOYEE_ID: ContextVar[str | None] = ContextVar("_EMPLOYEE_ID", default=None)
+_ASK_FAILURES: ContextVar[list[str] | None] = ContextVar("_ASK_FAILURES", default=None)
 
 logger = logging.getLogger(__name__)
 
@@ -363,6 +364,20 @@ def _is_provider_outage(exc: BaseException) -> bool:
     return bool(_OUTAGE.search(str(exc)))
 
 
+def _failure_class(exc: Exception) -> str:
+    """A text-free label for one failed answer attempt: type and HTTP status."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    cause = exc.__cause__
+    if status is None and cause is not None:
+        status = getattr(getattr(cause, "response", None), "status_code", None)
+    kind = type(cause or exc).__name__
+    return (
+        f"answer_attempt_failed:{kind}:{status}"
+        if status
+        else f"answer_attempt_failed:{kind}"
+    )
+
+
 def _fallback_answer_model(settings: Settings) -> str | None:
     """The first already-seated model on another, keyed provider; None if none."""
     primary = stage_model(settings, _ANSWER_STAGE.get())
@@ -412,6 +427,9 @@ def _ask_inner(
             except (AnswerError, httpx.HTTPError) as exc:
                 logger.warning("answer call failed: %s", exc)
                 last_error = exc
+                failures = _ASK_FAILURES.get()
+                if failures is not None:
+                    failures.append(_failure_class(exc))
                 if override_token is None and _is_provider_outage(exc):
                     fallback = _fallback_answer_model(settings)
                     if fallback:
@@ -4239,13 +4257,27 @@ def answer_question(
     deadline_token = _DEADLINE.set(started + ANSWER_BUDGET_S)
     stops: list[str] = []
     stops_token = _BUDGET_STOPS.set(stops)
+    failures: list[str] = []
+    failures_token = _ASK_FAILURES.set(failures)
     try:
         result = _answer_question_inner(
             question, mode, history, settings, usage, lens, employee_id=employee_id
         )
+    except AnswerError:
+        # A failed answer leaves a queryable trace: failure classes only, no text.
+        if failures:
+            _record_trace(
+                {"mode_used": "failed", "_trace": {"strategies_fired": failures}},
+                question.strip(),
+                surface,
+                employee_id,
+                started,
+            )
+        raise
     finally:
         _DEADLINE.reset(deadline_token)
         _BUDGET_STOPS.reset(stops_token)
+        _ASK_FAILURES.reset(failures_token)
     if stops:
         trace = result.setdefault("_trace", {})
         trace["strategies_fired"] = list(trace.get("strategies_fired") or []) + stops

@@ -80,3 +80,17 @@ def test_rollup_lines_only_for_exception_questions(monkeypatch) -> None:
     assert lines[-1].endswith(
         "1. review exceptions in Licensing; 2. review exceptions in Sampling"
     )
+
+
+def test_failure_class_names_type_and_status_without_text() -> None:
+    import httpx
+
+    from brain.answer import answer as ans
+
+    request = httpx.Request("POST", "https://example.invalid/v1")
+    response = httpx.Response(429, request=request)
+    err = httpx.HTTPStatusError("secret body text", request=request, response=response)
+    assert ans._failure_class(err) == "answer_attempt_failed:HTTPStatusError:429"
+    wrapped = ans.AnswerError("model said something")
+    wrapped.__cause__ = httpx.ReadTimeout("slow")
+    assert ans._failure_class(wrapped) == "answer_attempt_failed:ReadTimeout"
