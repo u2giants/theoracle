@@ -617,3 +617,20 @@ def test_catch_up_item_500_is_read_singly_then_skipped(monkeypatch) -> None:
     )
     assert [i.raw["id"] for t in threads for i in t.items] == ["good"]
     assert stats.skipped.get("catch_up_unreadable") == 1
+
+
+def test_catch_up_singles_stop_at_the_time_budget(monkeypatch) -> None:
+    """#768 B1: unreadable catch-up mail never holds a pass on one mailbox."""
+    monkeypatch.setattr(graph_mail.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(graph_mail, "CATCH_UP_BUDGET_SECONDS", -1.0)
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(500, json={})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    stats = graph_mail.Stats()
+    items = [(f"m{i}", "inbox", f"<m{i}>") for i in range(5)]
+    assert list(graph_mail._catch_up_singly(client, BOX_A, items, stats)) == []
+    assert calls == [] and stats.skipped == {"catch_up_deferred": 5}
