@@ -20,6 +20,7 @@ from typing import Any
 
 from psycopg.types.json import Json
 
+from brain.intake.reopen import reopen_on_change
 from brain.intake.retract import (
     _queue_project,
     lock_intake_source_changes,
@@ -119,14 +120,6 @@ def record_occurrence(
         "sent_at, body_text, raw, content_hash, tenant_id, normalized_internet_id, "
         "identity_basis, drop_reason) VALUES ('email', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
         "ON CONFLICT (origin, external_id) DO UPDATE SET collected_at = now(), "
-        # B2: a re-read adds the full body the first read lacked; never to a
-        # blanked or withdrawn row, and never touching the identity text.
-        "raw = CASE WHEN EXCLUDED.raw ? 'body' "
-        "AND cmap.intake_item.drop_reason IS DISTINCT FROM 'secret' "
-        "AND cmap.intake_item.retracted_at IS NULL "
-        "THEN (cmap.intake_item.raw - 'capture_gap') || jsonb_strip_nulls(jsonb_build_object("
-        "'body', EXCLUDED.raw->'body', 'capture_gap', EXCLUDED.raw->'capture_gap')) "
-        "ELSE cmap.intake_item.raw END, "
         "tenant_id = COALESCE(cmap.intake_item.tenant_id, EXCLUDED.tenant_id), "
         "identity_basis = COALESCE(cmap.intake_item.identity_basis, EXCLUDED.identity_basis), "
         "normalized_internet_id = COALESCE(cmap.intake_item.normalized_internet_id, EXCLUDED.normalized_internet_id) "
@@ -189,6 +182,7 @@ def record_occurrence(
     )
     if prior is not None and not prior[0] and set(prior[1]) - set(allowed_employee_ids):
         _invalidate_item_sources(conn, item_id)
+    restored = None
     if (
         withdrawal in {"last_copy", "permission_loss"}
         and not conflict
@@ -204,8 +198,23 @@ def record_occurrence(
             "AND NOT restricted_review RETURNING thread_key",
             (item_id,),
         ).fetchone()
-        if restored:
-            queue_thread_reassembly(conn, ORIGIN, restored[0])
+    # Add missing history after restoration, keeping the first captured body
+    # and the reply text used to compare mailbox copies.
+    if not conflict and isinstance(raw, dict) and raw.get("body") is not None:
+        extra = {"body": raw["body"]}
+        if raw.get("capture_gap") is not None:
+            extra["capture_gap"] = raw["capture_gap"]
+        captured = conn.execute(
+            "UPDATE cmap.intake_item SET raw = (raw - 'capture_gap') || %s::jsonb "
+            "WHERE id = %s AND NOT raw ? 'body' AND NOT restricted_review "
+            "AND drop_reason IS DISTINCT FROM 'secret' AND retracted_at IS NULL "
+            "RETURNING thread_key",
+            (Json(extra), item_id),
+        ).fetchone()
+        if captured:
+            reopen_on_change(conn, ORIGIN, captured[0], recovered_body=True)
+    if restored:
+        queue_thread_reassembly(conn, ORIGIN, restored[0])
     return item_id
 
 

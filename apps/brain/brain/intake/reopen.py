@@ -12,7 +12,10 @@ from __future__ import annotations
 from typing import Any
 
 DIGEST_SQL = """
-SELECT md5(COALESCE(string_agg(external_id || ':' || COALESCE(content_hash, ''), ','
+SELECT md5(COALESCE(string_agg(external_id || ':' || COALESCE(content_hash, '')
+                               || CASE WHEN origin = 'email' AND raw ? 'body'
+                                       THEN ':' || md5((raw->'body')::text)
+                                       ELSE '' END, ','
                                ORDER BY external_id), ''))
 FROM cmap.intake_item
 WHERE origin = %(origin)s AND thread_key = %(key)s
@@ -22,7 +25,8 @@ WHERE origin = %(origin)s AND thread_key = %(key)s
 REOPEN_SQL = (
     "WITH d AS (" + DIGEST_SQL + ") "
     "UPDATE cmap.intake_thread t SET "
-    "verdict = CASE WHEN t.input_digest IS NOT NULL AND t.verdict = 'dropped' "
+    "verdict = CASE WHEN (t.input_digest IS NOT NULL OR %(recovered_body)s) "
+    "AND t.verdict = 'dropped' "
     "THEN 'pending' ELSE t.verdict END, "
     "input_digest = d.md5, updated_at = now() "
     "FROM d WHERE t.origin = %(origin)s AND t.thread_key = %(key)s "
@@ -33,10 +37,14 @@ REOPEN_SQL = (
 )
 
 
-def reopen_on_change(cur: Any, origin: str, key: str) -> bool:
+def reopen_on_change(
+    cur: Any, origin: str, key: str, *, recovered_body: bool = False
+) -> bool:
     """Record the thread's digest; True when a dropped thread was reopened.
 
-    The first digest for a thread only records it (no mass reopen on rollout).
+    The first digest only records it unless this write recovered missing history.
     """
-    row = cur.execute(REOPEN_SQL, {"origin": origin, "key": key}).fetchone()
+    row = cur.execute(
+        REOPEN_SQL, {"origin": origin, "key": key, "recovered_body": recovered_body}
+    ).fetchone()
     return bool(row and row[0] == "dropped" and row[1] == "pending")
