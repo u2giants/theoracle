@@ -920,9 +920,10 @@ def test_long_mail_read_releases_intake_lock_in_batches(
     )
     assert out.retracted == 450
     assert log[0] == "timeout"
-    # One lock up front, then a fresh lock after each commit (2 store + 2 retract).
-    assert log.count("commit") == 4
-    assert log.count("lock") == 5
+    # Store: one lock up front, then a fresh lock after each of 2 commits.
+    # Retract: commit between every item (retract_intake_item takes its own lock).
+    assert log.count("commit") == 2 + 449
+    assert log.count("lock") == 3
 
 
 def test_one_mailbox_500_never_degrades_the_email_connector(
