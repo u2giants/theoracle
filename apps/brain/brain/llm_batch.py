@@ -24,7 +24,7 @@ import logging
 import re
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -58,6 +58,12 @@ DEFAULT_HTTP_TIMEOUT_SECONDS = 60.0
 # At 24 no bundle finished within 30 minutes of a clean start (2:25 AM EST,
 # 2026-12-14), so it is held at 16.
 FLEX_CONCURRENCY = 16
+# One flex call gets this long in all, from the moment it starts, before its
+# window is given up for this run (#768). Without it one slow call (240 s
+# reads x 3 tries x 3 call retries) held a whole bundle for over an hour and
+# nothing was marked read. A late answer still lands in the result cache.
+FLEX_CALL_DEADLINE_SECONDS = 120.0
+FLEX_DEADLINE_ERROR = "flex deadline"
 
 _OPENAI_PREFIXES: tuple[str, ...] = ("openai-api/", "openai-direct/", "openai/")
 _VALID_REMOTE_ID = re.compile(r"^[A-Za-z0-9_-]{3,200}$")
@@ -702,27 +708,51 @@ def run_flex(
             on_result(res)
     if not todo:
         return results
-    with ThreadPoolExecutor(max_workers=min(FLEX_CONCURRENCY, len(todo))) as pool:
-        futs = [
-            pool.submit(
-                _post_flex_response,
-                model,
-                item,
-                api_key=api_key,
-                base_url=OPENAI_BASE_URL,
-                parse=parse,
-                timeout=timeout,
-                reserve_flex=reserve_flex,
-            )
-            for item in todo
-        ]
-        for fut in as_completed(futs):
-            res = fut.result()
-            results[res.custom_id] = res
-            if cache and res.status == "ok" and res.payload is not None:
-                _store_flex_cache(hashes[res.custom_id], res.payload)
-            if on_result is not None:
-                on_result(res)
+    started: dict[str, float] = {}
+
+    def _one(item: BatchItem) -> BatchResult:
+        started[item.custom_id] = time.monotonic()
+        res = _post_flex_response(
+            model,
+            item,
+            api_key=api_key,
+            base_url=OPENAI_BASE_URL,
+            parse=parse,
+            timeout=timeout,
+            reserve_flex=reserve_flex,
+        )
+        if cache and res.status == "ok" and res.payload is not None:
+            _store_flex_cache(hashes[res.custom_id], res.payload)
+        return res
+
+    def _finish(res: BatchResult) -> None:
+        results[res.custom_id] = res
+        if on_result is not None:
+            on_result(res)
+
+    pool = ThreadPoolExecutor(max_workers=min(FLEX_CONCURRENCY, len(todo)))
+    try:
+        pending = {pool.submit(_one, item): item for item in todo}
+        while pending:
+            done, _ = wait(pending, timeout=1.0, return_when=FIRST_COMPLETED)
+            for fut in done:
+                pending.pop(fut)
+                _finish(fut.result())
+            now = time.monotonic()
+            for fut, item in list(pending.items()):
+                begun = started.get(item.custom_id)
+                if begun is not None and now - begun > FLEX_CALL_DEADLINE_SECONDS:
+                    pending.pop(fut)
+                    _finish(
+                        BatchResult(
+                            custom_id=item.custom_id,
+                            status="error",
+                            payload=None,
+                            error=FLEX_DEADLINE_ERROR,
+                        )
+                    )
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     return results
 
 

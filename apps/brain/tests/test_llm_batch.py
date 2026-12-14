@@ -1337,3 +1337,33 @@ def test_flex_cache_expires_within_hours(
     )
     db.commit()
     assert lb._load_flex_cache(["old"]) == {}
+
+
+def test_run_flex_gives_up_a_call_past_its_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#768: one slow flex call no longer holds the whole round."""
+    import threading
+
+    from brain import llm_batch as lb
+
+    release = threading.Event()
+
+    def _fake_post(model: str, item: Any, **kwargs: Any) -> Any:
+        if item.custom_id == "slow":
+            release.wait(5)
+        return lb.BatchResult(custom_id=item.custom_id, status="ok", payload={"n": 1})
+
+    monkeypatch.setattr(lb, "_post_flex_response", _fake_post)
+    monkeypatch.setattr(lb, "FLEX_CALL_DEADLINE_SECONDS", 0.2)
+    items = [lb.BatchItem(custom_id=c, prompt="p json") for c in ("fast", "slow")]
+    settings = lb.Settings(brain_openai_api_key="sk-test")
+    try:
+        out = lb.run_flex(
+            "openai/gpt-5.2", items, settings=settings, parse=lambda s: {}
+        )
+    finally:
+        release.set()
+    assert out["fast"].status == "ok"
+    assert out["slow"].status == "error"
+    assert out["slow"].error == lb.FLEX_DEADLINE_ERROR

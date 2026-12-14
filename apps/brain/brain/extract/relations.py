@@ -56,6 +56,7 @@ from brain.llm import (
 from brain.llm_batch import (
     DEFAULT_POLL_DEADLINE_SECONDS,
     FLEX_CONCURRENCY,
+    FLEX_DEADLINE_ERROR,
     BatchError,
     BatchItem,
     BatchResult,
@@ -1425,6 +1426,26 @@ def _bump_batch_usage(usage: dict[str, int], counters: _Counters) -> None:
         counters.bump("frontier_tokens", int(usage["total_tokens"]))
 
 
+def _skip_slow_window(
+    res: BatchResult, cid: str, failed_ids: set[str], round_no: int
+) -> bool:
+    """Give up a window whose flex call ran past its deadline (#768).
+
+    Retrying it inline would hold the whole bundle again, so it is recorded
+    as a failed passage for the retry sweep and the rest of the bundle lands.
+    """
+    if res.error != FLEX_DEADLINE_ERROR:
+        return False
+    failed_ids.add(cid)
+    logger.warning(
+        "relations chunk %s skipped in Pass %d: flex deadline", cid, round_no
+    )
+    record_chunk_failure(
+        cid, "relations", f"skipped: {FLEX_DEADLINE_ERROR} in Pass {round_no}"
+    )
+    return True
+
+
 def _run_message_batch(
     pending: list[tuple[str, list[WindowEntry]]],
     model: str,
@@ -1519,6 +1540,9 @@ def _run_message_batch(
                 and has_credit_fallback(model, settings)
             ):
                 direct_credit_exhausted = True
+            if _skip_slow_window(res, cid, failed_ids, 1):
+                failed += 1
+                continue
             try:
                 p1_payloads[cid] = _call_with_retries(
                     build_message_prompt(
@@ -1589,6 +1613,9 @@ def _run_message_batch(
                             and has_credit_fallback(model, settings)
                         ):
                             direct_credit_exhausted = True
+                        if _skip_slow_window(res, cid, failed_ids, 2):
+                            failed += 1
+                            continue
                     try:
                         p2_payloads[cid] = _call_with_retries(
                             build_message_audit_prompt(
@@ -1699,6 +1726,11 @@ def _run_message_batch(
                             and has_credit_fallback(model, settings)
                         ):
                             direct_credit_exhausted = True
+                        if res.error == FLEX_DEADLINE_ERROR:
+                            if parent_cid not in failed_ids:
+                                failed += 1
+                                _skip_slow_window(res, parent_cid, failed_ids, 3)
+                            continue
                     try:
                         p3_out_map[scid] = _call_with_retries(
                             item.prompt, parent_cid, counters
@@ -1949,7 +1981,14 @@ def handle_relations(job: dict[str, Any]) -> None:
     active_stage = "relations_messages" if message_mode else "relations"
     model = stage_model(settings, active_stage)
     if model is None and not defer_to_colab:
-        raise RelationsError("BRAIN_FRONTIER_MODEL is not set")
+        # #768: retrying forever never helps. Finish the job as skipped and
+        # mark the source partial so the retry sweep picks it up once a seat
+        # resolves again.
+        reason = f"skipped: no model seat for stage {active_stage}"
+        logger.warning("relations source=%s %s", source_id, reason)
+        if chunks:
+            record_chunk_failure(chunks[0][0], "relations", reason)
+        return
     prompt_hash = (
         message_relations_prompt_hash() if message_mode else relations_prompt_hash()
     )
