@@ -119,6 +119,14 @@ def record_occurrence(
         "sent_at, body_text, raw, content_hash, tenant_id, normalized_internet_id, "
         "identity_basis, drop_reason) VALUES ('email', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
         "ON CONFLICT (origin, external_id) DO UPDATE SET collected_at = now(), "
+        # B2: a re-read adds the full body the first read lacked; never to a
+        # blanked or withdrawn row, and never touching the identity text.
+        "raw = CASE WHEN EXCLUDED.raw ? 'body' "
+        "AND cmap.intake_item.drop_reason IS DISTINCT FROM 'secret' "
+        "AND cmap.intake_item.retracted_at IS NULL "
+        "THEN (cmap.intake_item.raw - 'capture_gap') || jsonb_strip_nulls(jsonb_build_object("
+        "'body', EXCLUDED.raw->'body', 'capture_gap', EXCLUDED.raw->'capture_gap')) "
+        "ELSE cmap.intake_item.raw END, "
         "tenant_id = COALESCE(cmap.intake_item.tenant_id, EXCLUDED.tenant_id), "
         "identity_basis = COALESCE(cmap.intake_item.identity_basis, EXCLUDED.identity_basis), "
         "normalized_internet_id = COALESCE(cmap.intake_item.normalized_internet_id, EXCLUDED.normalized_internet_id) "
@@ -254,7 +262,9 @@ def remove_occurrence(
     return "last_copy_retracted"
 
 
-def _withdraw(conn: Any, item_id: str, reason: str, origin: str, evidence: dict[str, Any]) -> None:
+def _withdraw(
+    conn: Any, item_id: str, reason: str, origin: str, evidence: dict[str, Any]
+) -> None:
     row = conn.execute(
         "UPDATE cmap.intake_item SET withdrawal_reason = %s, withdrawal_scope = 'message', "
         "withdrawal_origin = %s, withdrawal_evidence = "
@@ -359,7 +369,13 @@ def record_failure(
         for (item_id,) in items:
             _stamp_item_sources(conn, item_id)
             if not usable_copies(conn, item_id):
-                _withdraw(conn, item_id, "permission_loss", f"{tenant_id}:{mailbox}", {"kind": kind})
+                _withdraw(
+                    conn,
+                    item_id,
+                    "permission_loss",
+                    f"{tenant_id}:{mailbox}",
+                    {"kind": kind},
+                )
     return state
 
 

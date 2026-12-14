@@ -316,14 +316,18 @@ def test_copy_path_screens_credentials_before_write(db: Any) -> None:
 @pytest.fixture
 def departed_mailbox(db: Any, request: pytest.FixtureRequest) -> Any:
     if request.param:
-        db.execute("UPDATE public.employees SET disabled_at = now() WHERE id = %s", (EMP_B,))
+        db.execute(
+            "UPDATE public.employees SET disabled_at = now() WHERE id = %s", (EMP_B,)
+        )
         db.commit()
     try:
         yield request.param
     finally:
         if request.param:
             db.rollback()
-            db.execute("UPDATE public.employees SET disabled_at = NULL WHERE id = %s", (EMP_B,))
+            db.execute(
+                "UPDATE public.employees SET disabled_at = NULL WHERE id = %s", (EMP_B,)
+            )
             db.commit()
 
 
@@ -408,7 +412,9 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
 
     reads: list[str] = []
 
-    def fake_read(mailbox: str, since: datetime, tracked: list, floor: Any = None) -> Any:
+    def fake_read(
+        mailbox: str, since: datetime, tracked: list, floor: Any = None
+    ) -> Any:
         reads.append(mailbox)
         return ("threads", "present", "stats")
 
@@ -545,7 +551,12 @@ def test_mail_fetch_pages_graph_outside_any_transaction(
     seen: list[Any] = []
 
     def fake_reconcile(
-        client: Any, mailbox: str, since: Any, stats: Any, baseline: Any, floor: Any = None
+        client: Any,
+        mailbox: str,
+        since: Any,
+        stats: Any,
+        baseline: Any,
+        floor: Any = None,
     ):
         seen.append(db.info.transaction_status)
         return [], set()
@@ -556,3 +567,65 @@ def test_mail_fetch_pages_graph_outside_any_transaction(
     collect._fetch_mail(db, person, T0)
     db.commit()
     assert seen == [TransactionStatus.IDLE]
+
+
+def test_reread_adds_full_body_without_changing_identity(db: Any) -> None:
+    """B2: a message stored before full-body capture gains it on re-read."""
+    item = _copy(db, BOX_A, "pa", EMP_A)
+    db.commit()
+    before = db.execute(
+        "SELECT content_hash, body_text FROM cmap.intake_item WHERE id = %s", (item,)
+    ).fetchone()
+    full = {"contentType": "text", "content": "plan\n\nFrom: x\nolder text"}
+    mail_copies.record_occurrence(
+        db,
+        tenant_id=TENANT,
+        mailbox=BOX_A,
+        provider_id="pa",
+        internet_id="<m1@example.test>",
+        thread_key="conv-1",
+        sender="s@example.test",
+        subject="synthetic",
+        sent_at=T0,
+        body_text="plan",
+        folder_id="inbox",
+        allowed_employee_ids=[EMP_A],
+        observed_at=T0,
+        raw={"subject": "synthetic", "body": full},
+    )
+    db.commit()
+    row = db.execute(
+        "SELECT content_hash, body_text, raw->'body' FROM cmap.intake_item WHERE id = %s",
+        (item,),
+    ).fetchone()
+    assert row[:2] == before
+    assert row[2] == full
+    # A blanked row never takes content back.
+    db.execute(
+        "UPDATE cmap.intake_item SET drop_reason = 'secret', raw = '{}' WHERE id = %s",
+        (item,),
+    )
+    db.commit()
+    mail_copies.record_occurrence(
+        db,
+        tenant_id=TENANT,
+        mailbox=BOX_A,
+        provider_id="pa",
+        internet_id="<m1@example.test>",
+        thread_key="conv-1",
+        sender="s@example.test",
+        subject="synthetic",
+        sent_at=T0,
+        body_text="plan",
+        folder_id="inbox",
+        allowed_employee_ids=[EMP_A],
+        observed_at=T0,
+        raw={"subject": "synthetic", "body": full},
+    )
+    db.commit()
+    assert (
+        db.execute(
+            "SELECT raw FROM cmap.intake_item WHERE id = %s", (item,)
+        ).fetchone()[0]
+        == {}
+    )
