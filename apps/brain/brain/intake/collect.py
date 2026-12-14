@@ -539,6 +539,18 @@ def _advance_partition(conn: Any, origin: str, employee_id: str, ts: datetime) -
     conn.commit()
 
 
+def _try_advance_partition(conn: Any, origin: str, employee_id: str, ts: datetime) -> bool:
+    try:
+        _advance_partition(conn, origin, employee_id, ts)
+    except Exception as exc:  # noqa: BLE001 - retry this partition on the next pass
+        conn.rollback()
+        logger.warning(
+            "intake_collect %s watermark deferred: %s", origin, type(exc).__name__
+        )
+        return False
+    return True
+
+
 def _record_failure(conn: Any, origin: str, status: str, error: str) -> None:
     conn.execute(
         "UPDATE cmap.connector_state SET status = %(s)s, "
@@ -740,8 +752,13 @@ def run_collect(
                         # mail from the outage is read when it returns (#768:
                         # advancing here skipped it for good). The mailbox shows
                         # as denied in mailbox_freshness with its last-good time.
-                        if origin != "email":
-                            _advance_partition(conn, origin, person.employee_id, now)
+                        if origin != "email" and not _try_advance_partition(
+                            conn, origin, person.employee_id, now
+                        ):
+                            report["partitions_failed"] += 1
+                            full_pass = False
+                            backfill_complete = False
+                            continue
                         no_acct += 1
                         continue
                     status, error = classify_error(exc)
@@ -791,15 +808,8 @@ def run_collect(
                     continue
                 report["retracted"] += retracted
                 seen |= res.seen
-                try:
-                    _advance_partition(conn, origin, person.employee_id, now)
-                except Exception as exc:  # noqa: BLE001 - one partition never stops others
-                    # The items are committed; this partition is read again from
-                    # its old watermark next pass (#768 B1: no whole-pass aborts).
-                    conn.rollback()
-                    logger.warning(
-                        "intake_collect %s watermark deferred: %s", origin, type(exc).__name__
-                    )
+                if not _try_advance_partition(conn, origin, person.employee_id, now):
+                    report["partitions_failed"] += 1
                     full_pass = False
                     backfill_complete = False
                     continue
@@ -816,19 +826,27 @@ def run_collect(
                 ):
                     # Only a delta pass can establish that every mailbox failed.
                     _record_failure(conn, origin, *mailbox_failure)
-            if (ok or no_acct) and not origin_failed:
-                _record_success(conn, origin)
-                if origin == "clickup" and mode == "delta" and full_pass:
-                    try:
-                        _clickup_tombstones(conn, seen, report)
-                    except Exception as exc:  # noqa: BLE001 - next full pass retries
-                        conn.rollback()
-                        logger.warning(
-                            "intake_collect clickup tombstones deferred: %s",
-                            type(exc).__name__,
-                        )
-                        report["retractions_deferred"] += 1
-            _refresh_watermark(conn, origin)
+            try:
+                if (ok or no_acct) and not origin_failed:
+                    _record_success(conn, origin)
+                    if origin == "clickup" and mode == "delta" and full_pass:
+                        try:
+                            _clickup_tombstones(conn, seen, report)
+                        except Exception as exc:  # noqa: BLE001 - next full pass retries
+                            conn.rollback()
+                            logger.warning(
+                                "intake_collect clickup tombstones deferred: %s",
+                                type(exc).__name__,
+                            )
+                            report["retractions_deferred"] += 1
+                _refresh_watermark(conn, origin)
+            except (psycopg.errors.QueryCanceled, psycopg.errors.LockNotAvailable) as exc:
+                conn.rollback()
+                logger.warning(
+                    "intake_collect %s connector state update deferred: %s",
+                    origin,
+                    type(exc).__name__,
+                )
         if mode == "backfill" and history_days is None and backfill_complete:
             # A roster edit during collection may require a different backfill.
             conn.execute(
