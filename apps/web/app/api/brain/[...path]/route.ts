@@ -3,8 +3,8 @@
 // forwarded with x-brain-token and the logged-in Supabase user id.
 
 import { NextResponse, type NextRequest } from 'next/server';
-import { getCurrentEmployee } from '@/lib/auth-guard';
-import { getServerSupabase } from '@/lib/supabase/server';
+import { auditImpersonation, getViewContext } from '@/lib/auth-guard';
+import { brainCallAllowedWhileImpersonating } from '@/lib/impersonation-core';
 
 export const dynamic = 'force-dynamic';
 // Allow time for large uploads to forward through.
@@ -22,19 +22,34 @@ function brainConfig(): { base: string; token: string } {
 }
 
 async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
-  let me = null;
+  let ctx = null;
   try {
-    me = await getCurrentEmployee();
+    ctx = await getViewContext();
   } catch {
-    me = null;
+    ctx = null;
   }
-  if (!me) {
+  if (!ctx) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
-  const supabase = await getServerSupabase();
-  const { data } = await supabase.auth.getUser();
-  const authUserId = data.user?.id;
+  // "View as": the brain sees the target's own login, so it applies exactly
+  // the target's permissions; only reads are forwarded.
+  if (ctx.impersonating) {
+    if (!brainCallAllowedWhileImpersonating(req.method, path)) {
+      await auditImpersonation(ctx.real.id, ctx.effective.id, 'blocked_write', `${req.method} /${path.join('/')}`);
+      return NextResponse.json(
+        { error: 'Read-only while viewing as another employee.' },
+        { status: 403 },
+      );
+    }
+    if (!ctx.effectiveAuthUserId) {
+      return NextResponse.json(
+        { error: 'This employee has never signed in, so Oracle cannot be viewed as them.' },
+        { status: 409 },
+      );
+    }
+  }
+  const authUserId = ctx.effectiveAuthUserId;
   if (!authUserId) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }

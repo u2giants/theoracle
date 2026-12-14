@@ -29,6 +29,7 @@ const GROUPS: NavGroup[] = [
     items: [
       { href: '/admin/employees', label: 'Employees' },
       { href: '/admin/users-roles', label: 'Users & Roles' },
+      { href: '/admin/view-as', label: 'View as' },
     ],
   },
   {
