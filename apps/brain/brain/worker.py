@@ -647,6 +647,15 @@ RELATIONS_KINDS: tuple[str, ...] = ("relations",)
 # Linking has its own worker: on the main worker it waited behind a 45-minute
 # intake run after the 2026-12-08 release (#768).
 LINKER_KINDS: tuple[str, ...] = ("resolve",)
+# Scheduled housekeeping and syncs get one worker of their own: on the single
+# main worker they ran only between jobs, so the directory sync waited about
+# 90 minutes behind a long decisions job on 2026-12-13 (#768).
+# Whole-map rebuilds (minutes to an hour each) stay on the main worker as
+# priority work, so a short sync never waits behind them either.
+WHOLE_MAP_KINDS: tuple[str, ...] = ("communities", "function_assign", "project", "recommend")
+SCHEDULED_KINDS: tuple[str, ...] = tuple(
+    k for k in PRIORITY_KINDS if k not in LINKER_KINDS + WHOLE_MAP_KINDS
+)
 # The first reader also turns collected mail and chats into sources, so new
 # messages never wait behind an hours-long whole-map job (#768, 2026-12-03).
 FRESH_READER_KINDS: tuple[str, ...] = ("read_source", "intake_ingest")
@@ -732,7 +741,7 @@ def run_worker(
     # The linker owns resolve. On the main worker a second resolve only waited
     # on the linker's entity-write lock, and whole-map jobs such as the
     # directory sync waited behind it (#768, 2026-12-08).
-    exclude = LINKER_KINDS if main else ()
+    exclude = LINKER_KINDS + SCHEDULED_KINDS if main else ()
     scheduler_thread: threading.Thread | None = None
     if main:
         threading.Thread(
