@@ -45,7 +45,7 @@ ORIGIN = "email"
 SELECT = (
     "id,internetMessageId,conversationId,subject,from,sender,toRecipients,"
     "ccRecipients,receivedDateTime,sentDateTime,isDraft,parentFolderId,"
-    "internetMessageHeaders,uniqueBody,body"
+    "internetMessageHeaders,uniqueBody,body,hasAttachments"
 )
 TEXT_BODY = {"Prefer": 'outlook.body-content-type="text", IdType="ImmutableId"'}
 _EXCLUDED_FOLDERS = ("junkemail", "deleteditems")
