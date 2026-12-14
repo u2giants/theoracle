@@ -142,7 +142,7 @@ def _duration_rows(open_only: bool) -> list[tuple[Any, ...]]:
     ]
     try:
         with get_pool().connection() as conn, conn.transaction():
-            conn.execute("SET LOCAL statement_timeout = '5s'")
+            conn.execute("SET LOCAL statement_timeout = '20s'")
             return conn.execute(sql, params).fetchall()
     except psycopg.Error as exc:
         _LOG.warning("ClickUp duration evidence unavailable (%s)", exc.sqlstate)
