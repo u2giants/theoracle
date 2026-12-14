@@ -88,3 +88,20 @@ def test_no_fallback_on_same_provider(
     with pytest.raises(answer_mod.AnswerError):
         answer_mod._ask("q", _settings(), {})
     assert set(seated) == {"meta/primary"}
+
+
+def test_unexpected_answer_error_is_502_json(
+    monkeypatch: pytest.MonkeyPatch, client: Any, user_headers: dict[str, str]
+) -> None:
+    """An unexpected failure becomes a 502 JSON message, never a bare 500."""
+    from brain.api import answer as api_answer
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("provider exploded")
+
+    monkeypatch.setattr(api_answer, "answer_question", boom)
+    response = client.post(
+        "/answer", json={"question": "who approves art?"}, headers=user_headers
+    )
+    assert response.status_code == 502
+    assert "try again" in response.json()["detail"]
