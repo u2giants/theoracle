@@ -512,6 +512,9 @@ def _post_flex_response(
                 from brain.llm import is_credit_exhausted  # noqa: PLC0415
 
                 if is_credit_exhausted(resp.text):
+                    from brain.llm import trip_credit_breaker  # noqa: PLC0415
+
+                    trip_credit_breaker(base_url)
                     break
                 _pause_all_flex(_flex_retry_after(resp, attempt))
                 if attempt == 2:

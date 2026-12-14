@@ -46,6 +46,7 @@ import json
 import logging
 import random
 import re
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -740,6 +741,33 @@ def log_openrouter_call(
         )
 
 
+# #768: a direct account out of credit fails every call until someone tops it
+# up. Once one call says so, every caller skips that account for this long and
+# goes straight to its fallback; the first call after it re-probes.
+CREDIT_BREAKER_SECONDS = 600.0
+_credit_out_until: dict[str, float] = {}
+_credit_lock = threading.Lock()
+
+
+def trip_credit_breaker(base_url: str) -> None:
+    """Mark ``base_url`` out of credit for ``CREDIT_BREAKER_SECONDS``."""
+    with _credit_lock:
+        first = _credit_out_until.get(base_url, 0.0) <= time.monotonic()
+        _credit_out_until[base_url] = time.monotonic() + CREDIT_BREAKER_SECONDS
+    if first:
+        logger.warning(
+            "%s is out of credit; using fallbacks for %.0f s",
+            provider_name(base_url),
+            CREDIT_BREAKER_SECONDS,
+        )
+
+
+def credit_breaker_open(base_url: str) -> bool:
+    """True while ``base_url`` is known to be out of credit."""
+    with _credit_lock:
+        return _credit_out_until.get(base_url, 0.0) > time.monotonic()
+
+
 def post_chat_with_rescue(
     payload: dict[str, Any],
     *,
@@ -761,6 +789,12 @@ def post_chat_with_rescue(
     chain = provider_chain(model, settings)
     for index, (base_url, api_key) in enumerate(chain):
         is_last = index == len(chain) - 1
+        if (
+            not is_last
+            and chain[index + 1][0] == STRAITLY_BASE_URL
+            and credit_breaker_open(base_url)
+        ):
+            continue
         attempt_payload = payload
         if model.startswith(_GLM_PREFIX) and base_url == OPENROUTER_BASE_URL:
             attempt_payload = dict(payload)
@@ -785,6 +819,8 @@ def post_chat_with_rescue(
                 raise
             if chain[index + 1][0] == STRAITLY_BASE_URL and not _is_credit_exhausted(str(exc)):
                 raise  # Straitly backs up direct accounts only when credit runs out
+            if _is_credit_exhausted(str(exc)):
+                trip_credit_breaker(base_url)
             logger.warning(
                 "%s: provider %s failed for model %s; falling back to %s: %s",
                 label,
