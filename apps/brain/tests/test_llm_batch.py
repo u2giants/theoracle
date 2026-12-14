@@ -1350,6 +1350,7 @@ def test_run_flex_gives_up_a_call_past_its_deadline(
     release = threading.Event()
 
     def _fake_post(model: str, item: Any, **kwargs: Any) -> Any:
+        kwargs["on_start"]()
         if item.custom_id == "slow":
             release.wait(5)
         return lb.BatchResult(custom_id=item.custom_id, status="ok", payload={"n": 1})
