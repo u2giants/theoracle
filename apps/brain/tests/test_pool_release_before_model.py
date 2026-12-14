@@ -80,3 +80,18 @@ def test_process_pass_releases_connection_before_model(monkeypatch):
     assert seen == [0]
     assert stats["skipped"] == 1
     assert pool.open == 0
+
+
+def test_pending_chunks_is_bounded_with_timeout():
+    calls: list[tuple[str, Any]] = []
+
+    class _C:
+        def execute(self, sql: str, params: Any = None) -> Any:
+            calls.append((sql, params))
+            return SimpleNamespace(fetchall=lambda: [])
+
+    assert function_assign._pending_chunks(_C(), "h", limit=7) == []
+    assert "statement_timeout" in calls[0][0]
+    sql, params = calls[1]
+    assert "ORDER BY c.id LIMIT %s" in sql
+    assert params == ("h", 7)
