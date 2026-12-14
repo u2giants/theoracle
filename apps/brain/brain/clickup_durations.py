@@ -33,22 +33,7 @@ _UNSUPPORTED_COHORT = re.compile(r"\b(?:closed|not\s+open|inactive)\b", re.I)
 _MEAN = re.compile(r"\b(?:average|arithmetic mean)\b", re.I)
 
 
-def clickup_duration_items(
-    question: str,
-) -> tuple[list[str], list[dict[str, Any]]]:
-    if not (
-        _AGGREGATE.search(question)
-        and _SUBMISSION.search(question)
-        and _APPROVAL.search(question)
-    ):
-        return [], []
-
-    if _UNSUPPORTED_COHORT.search(_NOT_CLOSED.sub("", question)):
-        return [], []
-
-    open_only = bool(_OPEN.search(question) or _NOT_CLOSED.search(question))
-    mean_requested = bool(_MEAN.search(question))
-    statistic_label = "Arithmetic mean" if mean_requested else "Median"
+def _duration_rows(open_only: bool) -> list[tuple[Any, ...]]:
     # Shared workspace evidence gives every employee the same eligible cohort
     # and keeps restricted material out of aggregate counts as well as citations.
     event_visibility, _ = source_visible_sql("s")
@@ -105,6 +90,7 @@ def clickup_duration_items(
             WHERE e.retracted_at IS NULL AND e.origin = 'clickup' AND e.activity IN (%s, %s)
         ), steps AS (
             SELECT e.*,
+                   lag(id) OVER timeline AS previous_id,
                    lag(activity) OVER timeline AS previous_activity,
                    lag(occurred_at) OVER timeline AS previous_at,
                    lag(usable) OVER timeline AS previous_usable
@@ -112,19 +98,22 @@ def clickup_duration_items(
             WINDOW timeline AS (PARTITION BY task_id, scope_key ORDER BY occurred_at, id)
         ), durations AS MATERIALIZED (
             SELECT DISTINCT ON (task_id) task_id,
-                   extract(epoch FROM (occurred_at - previous_at)) / 3600 AS hours
+                   extract(epoch FROM (occurred_at - previous_at)) / 3600 AS hours,
+                   id, previous_id, occurred_at, previous_at
             FROM steps
             WHERE activity = %s AND previous_activity = %s AND usable AND previous_usable
               AND occurred_at > previous_at
             ORDER BY task_id, occurred_at DESC, id DESC
         ), samples AS MATERIALIZED (
-            SELECT c.task_id, d.hours, c.source_id, c.last_seen,
-                   (c.complete IS NOT TRUE) AS incomplete
+            SELECT c.task_id, d.hours, c.source_id,
+                   (c.complete IS NOT TRUE) AS incomplete,
+                   d.id, d.previous_id, d.occurred_at, d.previous_at
             FROM cohort c LEFT JOIN durations d USING (task_id)
         )
-        SELECT task_id, hours::float8, source_id::text, incomplete
+        SELECT task_id, hours::float8, source_id::text, incomplete,
+               id, previous_id, occurred_at, previous_at
         FROM samples
-        ORDER BY (hours IS NULL), last_seen DESC, source_id
+        ORDER BY task_id, source_id
     """
     params = [
         _SUBMITTED,
@@ -140,84 +129,81 @@ def clickup_duration_items(
     try:
         with get_pool().connection() as conn, conn.transaction():
             conn.execute("SET LOCAL statement_timeout = '5s'")
-            rows = conn.execute(sql, params).fetchall()
+            return conn.execute(sql, params).fetchall()
     except psycopg.Error as exc:
         _LOG.warning("ClickUp duration evidence unavailable (%s)", exc.sqlstate)
+        return []
+
+
+def clickup_duration_items(
+    question: str,
+) -> tuple[list[str], list[None]]:
+    if not (
+        _AGGREGATE.search(question)
+        and _SUBMISSION.search(question)
+        and _APPROVAL.search(question)
+    ):
         return [], []
 
+    if _UNSUPPORTED_COHORT.search(_NOT_CLOSED.sub("", question)):
+        return [], []
+
+    open_only = bool(_OPEN.search(question) or _NOT_CLOSED.search(question))
+    mean_requested = bool(_MEAN.search(question))
+    rows = _duration_rows(open_only)
     if not rows:
         return [], []
-    total = len(rows)
-    measured = sum(1 for _task, hours, _src, _inc in rows if hours is not None)
-    incomplete = sum(1 for *_rest, inc in rows if inc)
-    measured_incomplete = sum(
-        1 for _task, hours, _src, inc in rows if inc and hours is not None
-    )
-    sources = [src for _task, _hours, src, _inc in rows[:3]]
+
+    def inputs_current() -> bool:
+        # A visible source can still contain a corrected or withdrawn event.
+        # Re-run the same cohort and pairing query and compare the actual pairs.
+        return _duration_rows(open_only) == rows
+
     population = "open licensing tasks" if open_only else "licensing tasks"
-    calculation = (
-        Calculation(
-            kind="mean" if mean_requested else "median",
-            unit="hours",
-            population=population,
-            inputs=[
-                Input(str(task), float(hours), (src,))
-                for task, hours, src, _inc in rows
-                if hours is not None
-            ],
-        )
-        if measured
-        else None
+    inputs = [Input(str(task), hours, (src,)) for task, hours, src, *_ in rows]
+    measured = [item for item in inputs if item.value is not None]
+    measured_population = f"{population} with a usable interval"
+    lines: list[str] = []
+
+    for kind, label in (
+        ("mean", "Arithmetic mean") if mean_requested else ("median", "Median"),
+        ("p90", "90th percentile"),
+    ):
+        if measured:
+            label = f"{label} concept submission-to-approval time"
+            calculation = Calculation(
+                kind, "hours", measured_population, measured,
+                label=label, inputs_current=inputs_current,
+            )
+            marker = register(calculation)
+            lines.append(
+                f"VERIFIED CALCULATION {marker}: {label}: "
+                f"{calculation.result:,.1f} hours across {calculation.denominator:,} "
+                f"{calculation.population} {marker}."
+            )
+
+    incomplete_ids = {str(task) for task, _hours, _src, incomplete, *_ in rows if incomplete}
+    missing_ids = {item.record_id for item in inputs if item.value is None}
+    for label, cohort, matches, scope in (
+        ("Missing interval rate", inputs, missing_ids, population),
+        ("Incomplete history rate", inputs, incomplete_ids, population),
+        ("Incomplete history rate", measured, incomplete_ids, measured_population),
+    ):
+        if cohort:
+            calculation = Calculation(
+                "rate", "percent", scope, cohort,
+                numerator_ids=tuple(sorted(matches)), label=label, inputs_current=inputs_current,
+            )
+            marker = register(calculation)
+            lines.append(
+                f"VERIFIED CALCULATION {marker}: {label}: "
+                f"{calculation.result:.1f}% of {calculation.denominator:,} "
+                f"{calculation.population} {marker}."
+            )
+
+    lines.append(
+        "ClickUp timing uses the latest measurable concept approval and its preceding "
+        "submission per task, within a bounded recent cohort. Elapsed time can include "
+        "intermediate statuses or revisions. The timestamps establish no task creation boundary."
     )
-    elapsed = calculation.result if calculation else None
-    scope = "recorded as open " if open_only else ""
-    findings = [
-        f"ClickUp concept submission to approval cohort: {total:,} licensing tasks {scope}"
-        f"from the {_TASK_LIMIT:,} most recent candidates in Oracle's latest "
-        f"{_EVENT_LIMIT:,} matching status events.",
-        f"ClickUp coverage: {incomplete:,} of {total:,} histories ({incomplete / total:.1%}) "
-        "have an incomplete or unverified oldest boundary.",
-    ]
-    timings = f"ClickUp timing: {measured:,} of {total:,} had a usable submission-to-approval interval."
-    if measured:
-        timings += f" {statistic_label} observed elapsed time: {elapsed:,.1f} hours."
-        marker = register(calculation)
-        p90 = Calculation(
-            kind="p90",
-            unit="hours",
-            population=population,
-            inputs=calculation.inputs,
-        )
-        p90_marker = register(p90)
-        findings.append(
-            f"ClickUp measured intervals: {measured_incomplete:,} of {measured:,} measured tasks "
-            f"({measured_incomplete / measured:.1%}) have an incomplete or unverified oldest boundary."
-        )
-    findings.insert(0, timings)
-    findings.extend(
-        [
-            "ClickUp timing uses one observed pair per task, the latest measurable approval and its "
-            "preceding submission. Elapsed time can include intermediate statuses or revisions.",
-            "ClickUp timing excludes tasks without usable pairs. The timestamps establish no task "
-            "creation boundary. The cited activity records are examples from the cohort.",
-        ]
-    )
-    lines = [f"{text} (sources: {', '.join(sources)})" for text in findings]
-    if measured:
-        # C1: the verified calculation; cite its marker to state the result
-        # without a quote. Name the population and denominator with the units.
-        lines.append(
-            f"VERIFIED CALCULATION {marker}: {statistic_label.lower()} "
-            f"{elapsed:,.1f} hours across {measured:,} {population} with a usable "
-            "submission-to-approval interval. Cite as "
-            f"\"... {elapsed:,.1f} hours ... {measured:,} {population} ... {marker}\".",
-        )
-        lines.append(
-            f"VERIFIED CALCULATION {p90_marker}: 90th percentile {p90.result:,.1f} hours "
-            f"across {measured:,} {population}; {total - measured:,} of {total:,} "
-            "had no usable interval (missing). Cite as "
-            f"\"... {p90.result:,.1f} hours ... {measured:,} {population} ... {p90_marker}\".",
-        )
-    return lines, [{"text": text, "source_ids": sources} for text in findings] + [
-        None
-    ] * (len(lines) - len(findings))
+    return lines, [None] * len(lines)

@@ -1650,7 +1650,7 @@ def test_recompute_aggregate_support(monkeypatch: pytest.MonkeyPatch) -> None:
     accepted = _verify_calc_sentence(
         monkeypatch,
         f"The median is 6.0 hours across 5 licensing tasks {m}. "
-        f"40% of 5 licensing tasks were approved first time {r}.",
+        f"Rate: 40% of 5 licensing tasks {r}.",
         [median, rate],
     )
     assert "6.0 hours" in accepted["answer_md"] and "40%" in accepted["answer_md"]
@@ -1672,6 +1672,10 @@ def test_recompute_aggregate_support(monkeypatch: pytest.MonkeyPatch) -> None:
     rejected = {
         "changed count": f"The median is 6.0 hours across 6 licensing tasks {m}.",
         "changed result": f"The median is 7.0 hours across 5 licensing tasks {m}.",
+        "swapped numbers": f"The median is 5 hours across 6 licensing tasks {m}.",
+        "narrowed cohort": f"The median is 6.0 hours across 5 open licensing tasks {m}.",
+        "changed statistic": f"The arithmetic mean is 6.0 hours across 5 licensing tasks {m}.",
+        "appended clause": f"The median is 6.0 hours across 5 licensing tasks, all overdue {m}.",
         "wrong units": f"The median is 6.0 days across 5 licensing tasks {m}.",
         "swapped population": f"The median is 6.0 hours across 5 open orders {m}.",
         "causal": (
@@ -1713,6 +1717,7 @@ def test_recompute_aggregate_support(monkeypatch: pytest.MonkeyPatch) -> None:
         visible=lambda ids: ids & (_C1_SOURCES - {"src-4"}),
     )
     assert "6.0" not in revoked["answer_md"]
+    assert revoked["unknowns"] == ["Could not verify a calculation."]
     assert revoked["_usage"]["calc_rejected"] == 1
 
 
