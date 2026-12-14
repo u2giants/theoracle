@@ -1008,3 +1008,24 @@ def test_watermark_write_failure_defers_one_partition_not_the_pass(
     assert report["partitions_ok"] == 1
     assert datetime.fromisoformat(st["cursor"][EMP_A]) == T0
     assert datetime.fromisoformat(st["cursor"][EMP_B]) > T0
+
+
+def test_mail_writes_release_intake_lock_after_hold_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#768 C3: copy/removal loops commit once the lock was held past the limit."""
+    from brain.intake import retract
+
+    log: list[str] = []
+
+    class Conn:
+        def commit(self) -> None:
+            log.append("commit")
+
+    monkeypatch.setattr(retract, "lock_intake_source_changes", lambda c: log.append("lock"))
+    monkeypatch.setattr(collect, "lock_intake_source_changes", lambda c: log.append("lock"))
+    clock = iter([1.0, 100.0, 101.0])
+    monkeypatch.setattr(collect.time, "monotonic", lambda: next(clock))
+    assert collect._release_if_held(Conn(), 0.0) == 0.0  # held 1 s: keep going
+    assert collect._release_if_held(Conn(), 0.0) == 101.0  # held 100 s: release
+    assert log == ["commit", "lock"]

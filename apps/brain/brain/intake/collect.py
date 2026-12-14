@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 import traceback
 from collections import deque
 from collections.abc import Callable
@@ -362,6 +363,17 @@ def _record_mail_failure(conn: Any, person: Person, exc: BaseException) -> bool:
 
 # Copies (and threads) written per transaction before the intake lock is released.
 COPY_BATCH = 200
+# Longest a mail write holds the shared intake lock before committing (#768 C3).
+LOCK_HOLD_SECONDS = 5.0
+
+
+def _release_if_held(conn: Any, since: float) -> float:
+    """Commit and re-lock once the lock was held past LOCK_HOLD_SECONDS."""
+    if time.monotonic() - since < LOCK_HOLD_SECONDS:
+        return since
+    conn.commit()
+    lock_intake_source_changes(conn)
+    return time.monotonic()
 
 
 def _record_mail_copies(
@@ -381,12 +393,17 @@ def _record_mail_copies(
     tenant = os.environ.get("AZURE_TENANT_ID") or "default"
     now = datetime.now(UTC)
     owner = [str(person.employee_id)]
+    held = time.monotonic()
     for n, (mailbox, m) in enumerate(stats.copies):
         if n and n % COPY_BATCH == 0:
             # A long history read must not hold the shared intake lock for
             # the whole mailbox (#768 C3: 40 min stalled delta collection).
             conn.commit()
             lock_intake_source_changes(conn)
+            held = time.monotonic()
+        else:
+            # A copy can retract (flagged credential); retractions run seconds.
+            held = _release_if_held(conn, held)
         it = graph_mail._item(m)
         mail_copies.record_occurrence(
             conn,
@@ -407,6 +424,8 @@ def _record_mail_copies(
     mail_copies.mark_verified(conn, tenant, str(person.email), now)
     legacy: list[str] = []
     for mailbox, provider_id, internet_id in () if defer_removals else stats.removed:
+        # Each removal may retract a last copy; never hold the lock for minutes.
+        held = _release_if_held(conn, held)
         out = mail_copies.remove_occurrence(
             conn,
             tenant,
