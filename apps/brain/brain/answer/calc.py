@@ -26,17 +26,16 @@ from dataclasses import dataclass, field
 KINDS = frozenset({"count", "rate", "median", "p90", "mean"})
 CALC_MARKER = re.compile(r"\[calc:([0-9a-f]{8})\]")
 CALC_TAG = "(calculated)"
-_NUMBER = re.compile(r"(?<![\w.])(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?\s*(%)?")
-_CAUSAL = re.compile(
-    r"\b(?:because|caused|causes|cause of|due to|driven by|drives|leads? to|"
-    r"results? in|as a result|owing to|attributable)\b",
-    re.I,
-)
-_UNIT_WORDS = {
-    "hours": re.compile(r"\bhours?\b|\bhrs?\b", re.I),
-    "days": re.compile(r"\bdays?\b", re.I),
-    "percent": re.compile(r"%|\bpercent\b", re.I),
+_INTEGER = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)"
+_NUMBER = rf"{_INTEGER}(?:\.[0-9]+)?"
+_STATISTICS = {
+    "median": "median",
+    "mean": "arithmetic mean",
+    "p90": "90th percentile",
+    "count": "count",
+    "rate": "rate",
 }
+_UNIT_WORDS = {"hours": r"(?:hours?|hrs?)", "days": r"days?", "percent": r"(?:%|percent)"}
 
 
 @dataclass(frozen=True)
@@ -79,6 +78,8 @@ class Calculation:
     result: float | None = None
     denominator: int = 0
     id: str = field(default="")
+    label: str = ""
+    inputs_current: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
@@ -100,6 +101,7 @@ def _calc_id(calc: Calculation) -> str:
             calc.kind,
             calc.unit,
             calc.population,
+            calc.label,
             sorted(
                 (i.record_id, i.value, sorted(i.source_ids), i.revision)
                 for i in calc.inputs
@@ -148,22 +150,12 @@ def recompute(
     needed = calc.source_ids()
     if needed and visible(needed) != needed:
         return None
+    if calc.inputs_current is not None and not calc.inputs_current():
+        return None
     result, denominator = _compute(calc.kind, calc.inputs, set(calc.numerator_ids))
     if result is None or denominator == 0:
         return None
     return result
-
-
-def _numbers(text: str) -> list[tuple[float, int, bool]]:
-    found = []
-    for whole, frac, pct in _NUMBER.findall(text):
-        value = float(whole.replace(",", "") + ("." + frac if frac else ""))
-        found.append((value, len(frac), bool(pct)))
-    return found
-
-
-def _matches(value: float, decimals: int, target: float) -> bool:
-    return abs(round(target, decimals) - value) < 10 ** (-decimals) / 2 + 1e-9
 
 
 def check_computed_claim(
@@ -171,27 +163,34 @@ def check_computed_claim(
     calc: Calculation,
     visible: Callable[[set[str]], set[str]],
 ) -> str | None:
-    """None when ``sentence`` states ``calc`` faithfully; otherwise the reason."""
-    bare = CALC_MARKER.sub("", sentence)
-    if _CAUSAL.search(bare):
-        return "causal claim from a calculation"
+    """Check the entire claim, with each number bound to its role."""
+    bare = CALC_MARKER.sub("", sentence).strip().removesuffix(".").strip()
+    bare = re.sub(r"^(?:[-*+] |[0-9]+[.)] )", "", bare)
+    label = re.escape(calc.label or _STATISTICS[calc.kind])
+    population = re.escape(calc.population)
+    unit = _UNIT_WORDS.get(calc.unit, re.escape(calc.unit))
+    prefix = rf"(?:the )?{label}(?: is |: ?| )"
+    if calc.kind == "count":
+        pattern = rf"{prefix}(?P<value>{_INTEGER}) {population}"
+    else:
+        connector = "of" if calc.kind == "rate" else "across"
+        unit_space = r"\s*" if calc.unit == "percent" else " "
+        pattern = (
+            rf"{prefix}(?P<value>{_NUMBER}){unit_space}{unit} "
+            rf"{connector} (?P<count>{_INTEGER}) {population}"
+        )
+    match = re.fullmatch(pattern, " ".join(bare.split()), re.I)
+    if match is None:
+        return "calculation wording does not match"
+    if calc.kind != "count" and int(match["count"].replace(",", "")) != calc.denominator:
+        return "denominator missing or changed"
     result = recompute(calc, visible)
     if result is None:
         return "inputs not reproducible for this reader"
-    unit_rx = _UNIT_WORDS.get(calc.unit)
-    if unit_rx is not None:
-        stated = {u for u, rx in _UNIT_WORDS.items() if rx.search(bare)}
-        if calc.unit not in stated or stated - {calc.unit, "percent"}:
-            return "wrong units"
-    if calc.population.casefold() not in bare.casefold():
-        return "population not named"
-    numbers = _numbers(bare)
-    if not any(_matches(v, d, result) for v, d, _pct in numbers):
+    stated = match["value"].replace(",", "")
+    decimals = len(stated.partition(".")[2])
+    if float(stated) != round(result, decimals):
         return "stated result does not reproduce"
-    if calc.kind != "count" and not any(
-        int(v) == calc.denominator and d == 0 for v, d, _pct in numbers
-    ):
-        return "denominator missing or changed"
     return None
 
 
@@ -217,7 +216,9 @@ def registered() -> dict[str, Calculation]:
 
 
 def reset() -> None:
-    _REGISTRY.set(None)
+    # The local evidence arm runs in a copied context. Share the request's
+    # dictionary with that worker so its returned markers can be verified.
+    _REGISTRY.set({})
 
 
 # ------------------------------------------------------------ priority judge

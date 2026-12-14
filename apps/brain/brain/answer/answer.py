@@ -784,6 +784,8 @@ def _verify_support_inner(
                     adopted[index] = rewritten
     pieces: list[str] = []
     unknowns = list(result.get("unknowns") or [])
+    if calc_failed:
+        unknowns = ["Could not verify a calculation."]
     abstained = bool(result.pop("_abstained", False))
     result.pop("_abstention", None)
     for index, (sentence, separator) in enumerate(slices):
@@ -797,10 +799,10 @@ def _verify_support_inner(
                 or _MARKER.search(sentence)
             )
         ):
-            topic = calc.CALC_MARKER.sub(
-                "", _MARKER.sub("", sentence.removesuffix(UNCITED_TAG))
-            ).strip()
-            if _has_factual_content(sentence.removesuffix(UNCITED_TAG)):
+            if not calc_failed and _has_factual_content(
+                sentence.removesuffix(UNCITED_TAG)
+            ):
+                topic = _MARKER.sub("", sentence.removesuffix(UNCITED_TAG)).strip()
                 unknowns.append(f"Could not verify: {topic}")
             if pieces and "\n" in separator:
                 pieces[-1] = pieces[-1].rstrip() + separator
