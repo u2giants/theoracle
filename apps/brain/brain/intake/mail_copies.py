@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 from datetime import datetime
 from typing import Any
 
@@ -437,23 +438,26 @@ def mail_freshness_summary(conn: Any, tenant_id: str | None = None) -> dict[str,
     the oldest last-verified time among mailboxes Oracle reads; ``behind``
     is true when any read mailbox is incomplete or older than
     STALE_AFTER_HOURS, with ``behind_since`` its oldest verified time.
+    Both cutoffs are unknown when any covered mailbox has never been verified.
     """
-    where = "WHERE state <> 'denied'"
-    params: tuple[Any, ...] = ()
-    if tenant_id is not None:
-        where += " AND tenant_id = %s"
-        params = (tenant_id,)
+    from brain.intake.collect import _roster  # noqa: PLC0415
+
+    tenant = tenant_id if tenant_id is not None else os.environ.get("AZURE_TENANT_ID") or "default"
+    mailboxes = [p.email for p in _roster(conn) if p.email and ORIGIN in p.origins]
     row = conn.execute(
         "SELECT min(last_verified_at), "
-        "  bool_or(state <> 'fresh' OR last_verified_at IS NULL "
+        "  bool_or(last_verified_at IS NULL OR state <> 'fresh' "
         f"    OR last_verified_at < now() - interval '{STALE_AFTER_HOURS} hours'), "
         "  min(last_verified_at) FILTER (WHERE state <> 'fresh' "
-        f"    OR last_verified_at < now() - interval '{STALE_AFTER_HOURS} hours') "
-        f"FROM cmap.mailbox_freshness {where}",
-        params,
+        f"    OR last_verified_at < now() - interval '{STALE_AFTER_HOURS} hours'), "
+        "  bool_or(last_verified_at IS NULL) "
+        "FROM unnest(%s::text[]) AS roster(mailbox) "
+        "LEFT JOIN cmap.mailbox_freshness f ON f.tenant_id = %s AND f.mailbox = roster.mailbox "
+        "WHERE f.state IS DISTINCT FROM 'denied'",
+        (mailboxes, tenant),
     ).fetchone()
-    if row is None or (row[0] is None and row[1] is None):
-        return {"checked_through": None, "behind": True, "behind_since": None}
+    if row is None or row[1] is None or row[3]:
+        return dict(UNKNOWN_FRESHNESS)
     return {
         "checked_through": row[0].isoformat() if row[0] else None,
         "behind": bool(row[1]),

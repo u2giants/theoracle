@@ -479,8 +479,11 @@ def test_get_capability_details_for_every_capability(
 
 
 def test_invoke_tool_every_capability_returns_provenance(
-    client: Any, synthetic: dict[str, Any], db: Any
+    client: Any, synthetic: dict[str, Any], db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from brain.intake import mail_copies
+
+    monkeypatch.setattr(mail_copies, "safe_mail_freshness", lambda: mail_copies.UNKNOWN_FRESHNESS)
     ids, headers = synthetic["ids"], synthetic["headers"]
     before = db.execute("SELECT count(*) FROM cmap.source").fetchone()[0]
     for name, args in _cases(ids).items():
@@ -488,6 +491,9 @@ def test_invoke_tool_every_capability_returns_provenance(
         assert "result" in reply, (name, reply)
         payload = reply["result"]["structuredContent"]
         assert payload["capability"] == name
+        if name == "ask_company_map":
+            assert payload["records_freshness"] == mail_copies.UNKNOWN_FRESHNESS
+            assert "behind" in payload["mail_warning"]
         assert "untrusted_source_text" in payload["notice"]
         for prov in payload["provenance"]:
             assert set(prov) == PROVENANCE_KEYS, name
