@@ -43,9 +43,29 @@ def test_question_diagnostics(tmp_path, monkeypatch, candidates, kept, question,
         "id": "1", "question": question, "expected_source_titles": ["A", "B"],
         "expected_points": [], "abstention": False,
     }
-    result = run.evaluate_question(item, None, {}, hops=run.load_hops(path))
+    result = run.evaluate_question(
+        item, None, {"answer_fallback": 1}, hops=run.load_hops(path)
+    )
     assert result["error"] is None
     assert (
         result["retrieval_recall"], result["budget_survival_recall"],
         [hop["budget_survival_recall"] for hop in result["hops"]],
     ) == expected
+
+
+def test_question_with_model_fallback_is_not_graded(monkeypatch):
+    def answer_with_fallback(_question, _mode, _history, _settings, usage, **_kwargs):
+        usage["answer_fallback"] += 1
+        return {"answer_md": "Backup answer", "mode_used": "local", "citations": []}
+
+    def unexpected_grade(*args):
+        pytest.fail("An answer with model fallback must not be graded")
+
+    monkeypatch.setattr(run, "answer_question", answer_with_fallback)
+    monkeypatch.setattr(run, "grade_answer", unexpected_grade)
+    item = {
+        "id": "1", "question": "Who knows?", "expected_source_titles": [],
+        "expected_points": [], "abstention": False,
+    }
+    result = run.evaluate_question(item, None, {"answer_fallback": 1})
+    assert result["error"] == "answer provider failed and model fallback was selected"

@@ -937,12 +937,16 @@ def evaluate_question(
     }
     if item.get("partition"):
         result["partition"] = item["partition"]
+    fallback_count = usage.get("answer_fallback", 0)
     try:
         answer = answer_question(
             item["question"], "auto", [], settings, usage, surface="eval"
         )
     except AnswerError as exc:
         result["error"] = f"answer failed: {exc}"
+        return result
+    if usage.get("answer_fallback", 0) > fallback_count:
+        result["error"] = "answer provider failed and model fallback was selected"
         return result
     trace = answer.get("retrieval_trace") or {}
     retrieved = _titles(trace.get("candidates_retrieved"))
