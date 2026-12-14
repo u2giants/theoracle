@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
 import io
 import logging
 import posixpath
@@ -32,7 +33,7 @@ import re
 import zipfile
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 import httpx
 
@@ -105,6 +106,7 @@ _HOSTED_SRC = re.compile(
     r'src="(https://graph\.microsoft\.com/v1\.0/[^"]+/hostedContents/[^"]+/\$value)"'
 )
 _SHAREPOINT_HOST = re.compile(r"(?i)^[a-z0-9-]+(?:-my)?\.sharepoint\.com$")
+_BODY_URL = re.compile(r"""https://[A-Za-z0-9-]+\.sharepoint\.com/[^\s"'<>]+""")
 
 # Gap reasons. ``fetch_failed`` is the only one retried.
 GAP_SECRET = "secret"
@@ -122,6 +124,9 @@ GAP_EXTERNAL = "external_link_not_fetched"
 GAP_ATTACHED_MESSAGE = "attached_message"
 GAP_DENIED = "access_denied"
 GAP_FETCH = "fetch_failed"
+GAP_NOT_FILE = "link_not_a_file"
+GAP_NOT_RELEVANT = "not_relevant"  # stored as "not_relevant:<reason>"
+GAP_UNJUDGED = "relevance_unchecked"  # retried like fetch_failed
 
 
 @dataclass
@@ -137,7 +142,7 @@ class FileRef:
     """One file named on a message; ``url`` is always a Graph URL or a SharePoint web URL."""
 
     file_ref: str
-    surface: str  # attachment | inline | reference | hosted
+    surface: str  # attachment | inline | reference | hosted | link
     name: str
     url: str | None = None
     gap: str | None = None
@@ -344,6 +349,21 @@ def is_tenant_file_url(url: str | None) -> bool:
 
 def _fetch_shared(client: httpx.Client, url: str, cap: int) -> tuple[str, bytes]:
     """Read a tenant SharePoint/OneDrive file through Graph; never the web URL itself."""
+    body = shared_meta(client, url, cap)
+    dl = body.get("@microsoft.graph.downloadUrl")
+    if not dl or not is_tenant_file_url(dl):
+        raise PermissionError(0)
+    return str(body.get("name") or ""), _stream(client, dl, auth=False, cap=cap)
+
+
+class NotAFileError(Exception):
+    """A shared link points at a folder or page, not a file."""
+
+
+def shared_meta(
+    client: httpx.Client, url: str, cap: int = MAX_FILE_BYTES
+) -> dict[str, Any]:
+    """Graph metadata for a tenant sharing link (read-only; no bytes)."""
     meta = client.get(
         f"{GRAPH}/shares/{_share_id(url)}/driveItem",
         params={"$select": "name,size,file,@microsoft.graph.downloadUrl"},
@@ -352,12 +372,11 @@ def _fetch_shared(client: httpx.Client, url: str, cap: int) -> tuple[str, bytes]
         raise PermissionError(meta.status_code)
     meta.raise_for_status()
     body = meta.json()
+    if body.get("folder") is not None:
+        raise NotAFileError
     if int(body.get("size") or 0) > cap:
         raise OverflowError
-    dl = body.get("@microsoft.graph.downloadUrl")
-    if not dl or not is_tenant_file_url(dl):
-        raise PermissionError(0)
-    return str(body.get("name") or ""), _stream(client, dl, auth=False, cap=cap)
+    return body
 
 
 def mail_files(client: httpx.Client, mailbox: str, message_id: str) -> list[FileRef]:
@@ -410,10 +429,42 @@ def teams_files(raw: dict[str, Any]) -> list[FileRef]:
                 None if is_tenant_file_url(url) else GAP_EXTERNAL,
             )
         )
+    seen = {r.url for r in out}
+    for url in body_links(raw):
+        if url in seen:
+            continue  # the same file is already a reference attachment
+        seen.add(url)
+        out.append(
+            FileRef(
+                "link:" + hashlib.sha256(url.encode()).hexdigest()[:32],
+                "link",
+                link_name(url),
+                url,
+            )
+        )
     for src in _HOSTED_SRC.findall(((raw.get("body") or {}).get("content")) or ""):
         hid = src.rsplit("/hostedContents/", 1)[1].split("/", 1)[0]
         out.append(FileRef(f"hosted:{hid}", "hosted", "", src))
     return out
+
+
+def body_links(raw: dict[str, Any]) -> list[str]:
+    """Tenant SharePoint/OneDrive URLs pasted into a Teams message body (#768, Dec 14)."""
+    content = html.unescape(((raw.get("body") or {}).get("content")) or "")
+    out: list[str] = []
+    for url in _BODY_URL.findall(content):
+        url = url.rstrip(".,;:)]}")
+        if "/hostedContents/" in url:
+            continue
+        if is_tenant_file_url(url) and url not in out:
+            out.append(url)
+    return out[:10]
+
+
+def link_name(url: str) -> str:
+    """Best-effort file name from a link; sharing links are often opaque."""
+    base = posixpath.basename(unquote(urlparse(url).path).rstrip("/"))
+    return base if _ext(base) else ""
 
 
 def _sniff_image_name(data: bytes, file_ref: str) -> str:
@@ -431,7 +482,7 @@ def fetch_bytes(
     client: httpx.Client, ref: FileRef, cap: int = MAX_FILE_BYTES
 ) -> tuple[str, bytes]:
     """Return ``(name, bytes)``; raises PermissionError / OverflowError / httpx errors."""
-    if ref.surface == "reference":
+    if ref.surface in ("reference", "link"):
         name, data = _fetch_shared(client, str(ref.url), cap)
         return ref.name or name, data
     url = str(ref.url or "")
@@ -672,7 +723,8 @@ WHERE i.origin IN ('email', 'teams_chat') AND i.retracted_at IS NULL
   AND ((i.origin = 'email' AND COALESCE(i.raw->>'hasAttachments', 'false') = 'true')
     OR (i.origin = 'teams_chat' AND (
           jsonb_array_length(COALESCE(i.raw->'attachments', '[]'::jsonb)) > 0
-          OR COALESCE(i.raw->'body'->>'content', '') LIKE '%%/hostedContents/%%')))
+          OR COALESCE(i.raw->'body'->>'content', '') LIKE '%%/hostedContents/%%'
+          OR COALESCE(i.raw->'body'->>'content', '') LIKE '%%.sharepoint.com/%%')))
 ORDER BY i.sent_at DESC NULLS LAST
 LIMIT %s
 """
@@ -687,10 +739,17 @@ def _mail_copy(conn: Any, item_id: str) -> tuple[str, str] | None:
     ).fetchone()
 
 
-def capture_message(conn: Any, client: httpx.Client, row: tuple) -> dict[str, int]:
-    """Capture every file on one message. The caller commits."""
+def capture_message(
+    conn: Any, client: httpx.Client, row: tuple, *, judge: Any = None
+) -> dict[str, int]:
+    """Capture every file on one message. The caller commits.
+
+    Links pasted into a Teams message are read only when ``judge`` (default:
+    the cheap relevance gate in ``teams_links``) says the chat makes the file
+    look like company business; otherwise the skip and its reason are recorded.
+    """
     item_id, origin, message_ref, thread_key, raw = row
-    counts = {"ready": 0, "gap": 0, "retry": 0}
+    counts = {"ready": 0, "gap": 0, "retry": 0, "skipped": 0}
     whole = FileRef("*", "message", "")
     try:
         if origin == "email":
@@ -730,7 +789,45 @@ def capture_message(conn: Any, client: httpx.Client, row: tuple) -> dict[str, in
             counts["gap"] += 1
             continue
         try:
+            if ref.surface == "link":
+                skip = _judge_link(conn, client, ref, raw, item_id, thread_key, judge)
+                if skip == GAP_UNJUDGED:
+                    attempts = _record(
+                        conn,
+                        origin,
+                        message_ref,
+                        thread_key,
+                        ref,
+                        status="gap",
+                        gap=GAP_UNJUDGED,
+                    )
+                    counts["retry" if attempts < MAX_ATTEMPTS else "gap"] += 1
+                    continue
+                if skip:
+                    _record(
+                        conn,
+                        origin,
+                        message_ref,
+                        thread_key,
+                        ref,
+                        status="gap",
+                        gap=skip,
+                    )
+                    counts["skipped"] += 1
+                    continue
             name, data = fetch_bytes(client, ref)
+        except NotAFileError:
+            _record(
+                conn,
+                origin,
+                message_ref,
+                thread_key,
+                ref,
+                status="gap",
+                gap=GAP_NOT_FILE,
+            )
+            counts["gap"] += 1
+            continue
         except PermissionError:
             _record(
                 conn, origin, message_ref, thread_key, ref, status="gap", gap=GAP_DENIED
@@ -773,7 +870,7 @@ def capture_message(conn: Any, client: httpx.Client, row: tuple) -> dict[str, in
             "UPDATE cmap.intake_item SET files_scanned_at = now() WHERE id = %s::uuid",
             (item_id,),
         )
-    if counts["ready"] or counts["gap"]:
+    if counts["ready"] or counts["gap"] or counts["skipped"]:
         from brain.intake.reopen import reopen_on_change  # noqa: PLC0415
 
         with conn.cursor() as cur:
@@ -781,9 +878,39 @@ def capture_message(conn: Any, client: httpx.Client, row: tuple) -> dict[str, in
     return counts
 
 
+def _judge_link(
+    conn: Any,
+    client: httpx.Client,
+    ref: FileRef,
+    raw: dict[str, Any],
+    item_id: str,
+    thread_key: str,
+    judge: Any,
+) -> str | None:
+    """Return ``None`` to read the link, a ``not_relevant:<reason>`` gap, or GAP_UNJUDGED."""
+    from brain.intake import teams_links  # noqa: PLC0415
+
+    if not ref.name:
+        # Opaque sharing link: Graph metadata gives the name (no bytes read).
+        ref.name = str(shared_meta(client, str(ref.url)).get("name") or "")
+    context = teams_links.chat_context(conn, item_id, thread_key, raw)
+    verdict = (judge or teams_links.judge_relevance)(context, ref.name)
+    if verdict is None:
+        return GAP_UNJUDGED
+    relevant, reason = verdict
+    return None if relevant else f"{GAP_NOT_RELEVANT}:{reason}"[:80]
+
+
 def sweep(conn: Any, client: httpx.Client, *, limit: int = 200) -> dict[str, int]:
     """Capture files on up to ``limit`` collected messages; one commit per message."""
-    report = {"messages": 0, "ready": 0, "gap": 0, "retry": 0, "failed": 0}
+    report = {
+        "messages": 0,
+        "ready": 0,
+        "gap": 0,
+        "retry": 0,
+        "skipped": 0,
+        "failed": 0,
+    }
     conn.execute("SET LOCAL statement_timeout = '5min'")  # ends at the commit below
     rows = conn.execute(_PENDING_SQL, (limit,)).fetchall()
     conn.commit()
@@ -841,6 +968,23 @@ def mark_mail_with_files(
     return flagged
 
 
+def mark_teams_links(conn: Any) -> int:
+    """Recovery: rescan Teams messages scanned before pasted links were read.
+
+    Only messages whose body names a SharePoint/OneDrive address and that have
+    no link record yet. The caller commits.
+    """
+    return conn.execute(
+        "UPDATE cmap.intake_item i SET files_scanned_at = NULL "
+        "WHERE i.origin = 'teams_chat' AND i.retracted_at IS NULL "
+        "AND i.files_scanned_at IS NOT NULL "
+        "AND i.drop_reason IS DISTINCT FROM 'secret' "
+        "AND COALESCE(i.raw->'body'->>'content', '') LIKE '%.sharepoint.com/%' "
+        "AND NOT EXISTS (SELECT 1 FROM cmap.message_file f WHERE f.origin = 'teams_chat' "
+        "AND f.message_ref = i.external_id AND f.surface = 'link')"
+    ).rowcount
+
+
 def secret_in_chunks(texts: list[str]) -> bool:
     return any(contains_secret(t, None) for t in texts)
 
@@ -851,6 +995,7 @@ __all__ = [
     "capture_message",
     "inspect_untrusted",
     "mark_mail_with_files",
+    "mark_teams_links",
     "store_file",
     "sweep",
     "withdraw_message_files",

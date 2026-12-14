@@ -177,7 +177,7 @@ def test_isolate_untrusted_content(db: Any, storage: Any) -> None:
         counts = message_files.capture_message(db, client, row)
     db.commit()
 
-    assert counts == {"ready": 1, "gap": len(HOSTILE) + 1, "retry": 0}
+    assert counts == {"ready": 1, "gap": len(HOSTILE) + 1, "retry": 0, "skipped": 0}
     # Only the safe file was stored; hostile bytes never reached storage.
     assert len(storage.objects) == 1 and next(iter(storage.objects.values())) == PDF
     gaps = dict(
