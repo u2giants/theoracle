@@ -196,21 +196,25 @@ def test_missing_mail_is_split_by_collection_window():
 
 def test_message_held_under_another_conversation_is_matched():
     """#768 B1: Oracle filing a message under another thread is not loss."""
-    replay = [("1", _raw("c1", "a@pop.com", "x@ext.com"))]
-    conn = _Conn(replay, ["a@pop.com"], {"c1": []})
-    conn.held = [("elsewhere@x", True), ("gone@x", False)]
-    conn.convs = {"elsewhere@x": ["c1"], "gone@x": ["c9"]}
+    replay = [
+        ("1", _raw("c1", "a@pop.com", "x@ext.com")),
+        ("2", _raw("c2", "b@pop.com", "x@ext.com")),
+    ]
+    conn = _Conn(replay, ["a@pop.com", "b@pop.com"], {"c2": [("<gone@x>", True)]})
+    conn.held = [("elsewhere@x", True)]
+    conn.convs = {"elsewhere@x": ["c1"], "gone@x": ["c2"]}
     source = [
         {"internetMessageId": "<Elsewhere@X>"},
         {"internetMessageId": "<gone@x>"},
         {"internetMessageId": "<lost@x>"},
     ]
-    r = cap.capture(conn, lambda box, cid: source)
+    source_by_conversation = {"c1": source, "c2": [source[0]]}
+    r = cap.capture(conn, lambda box, cid: source_by_conversation[cid])
     assert r["matched"] == 1 and r["matched_retracted_only"] == 1
     assert r["missing_in_oracle"] == 1 and r["missing_per_conversation_match"] == 3
     assert r["held_under_other_key"] == {
         "same_conversation_id_format_differs": 1,
-        "conversation_changed_at_source": 1,
+        "stored_under_different_conversation": 1,
     }
 
 
