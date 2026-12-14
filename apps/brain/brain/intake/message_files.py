@@ -784,6 +784,7 @@ def capture_message(conn: Any, client: httpx.Client, row: tuple) -> dict[str, in
 def sweep(conn: Any, client: httpx.Client, *, limit: int = 200) -> dict[str, int]:
     """Capture files on up to ``limit`` collected messages; one commit per message."""
     report = {"messages": 0, "ready": 0, "gap": 0, "retry": 0, "failed": 0}
+    conn.execute("SET LOCAL statement_timeout = '5min'")  # ends at the commit below
     rows = conn.execute(_PENDING_SQL, (limit,)).fetchall()
     conn.commit()
     for row in rows:
