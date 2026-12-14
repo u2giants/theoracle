@@ -38,6 +38,7 @@ lists unverified topics as unknowns. History is supplied by the caller.
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import hashlib
 import json
@@ -158,6 +159,21 @@ ANSWER_BUDGET_S = 150.0
 FINAL_CALL_RESERVE_S = 60.0
 _DEADLINE: ContextVar[float | None] = ContextVar("answer_deadline", default=None)
 _BUDGET_STOPS: ContextVar[list[str] | None] = ContextVar("answer_budget_stops", default=None)
+
+
+@contextlib.contextmanager
+def _timed(stage: str) -> Any:
+    """Log one timing line per answer stage (C2/#768: find where the budget goes)."""
+    t0 = time.monotonic()
+    try:
+        yield
+    finally:
+        logger.info(
+            "answer stage %s took %.1fs (%.0fs left)",
+            stage,
+            time.monotonic() - t0,
+            _time_left(),
+        )
 
 
 def _time_left() -> float:
@@ -358,6 +374,12 @@ def _fallback_answer_model(settings: Settings) -> str | None:
 
 
 def _ask(prompt: str, settings: Settings, usage: dict[str, int]) -> dict[str, Any]:
+    """One frontier JSON answer, with a timing line (see ``_ask_inner``)."""
+    with _timed("model_call"):
+        return _ask_inner(prompt, settings, usage)
+
+
+def _ask_inner(prompt: str, settings: Settings, usage: dict[str, int]) -> dict[str, Any]:
     """One JSON answer from the frontier model, retrying transient failures.
 
     Retry an answer cut off at the output cap while attempts and budget remain.
@@ -678,6 +700,14 @@ def _verify_support(
     result: dict[str, Any], settings: Settings, usage: dict[str, int]
 ) -> dict[str, Any]:
     """Keep verified sentences and move unresolved topics to unknowns."""
+    with _timed("verify_support"):
+        return _verify_support_inner(result, settings, usage)
+
+
+def _verify_support_inner(
+    result: dict[str, Any], settings: Settings, usage: dict[str, int]
+) -> dict[str, Any]:
+    """The support check behind ``_verify_support``."""
     answer_md = str(result.get("answer_md") or "")
     citations = [
         item for item in (result.get("citations") or []) if isinstance(item, dict)
@@ -2928,15 +2958,17 @@ def _local_answer(
     until ``BRAIN_ANSWER_CONTEXT_TOKENS`` is spent, and never past it.
     """
     include_history = is_history_question(question)
-    vector = embed_texts([question], settings, usage)[0]
-    with get_pool().connection() as conn:
+    with _timed("embed"):
+        vector = embed_texts([question], settings, usage)[0]
+    with _timed("universe"), get_pool().connection() as conn:
         universe_ids = (
             None if function_ids is None else _function_entity_ids(conn, function_ids)
         )
     strategies: list[str] = []
-    entities = _select_entities(
-        question, vector, include_history, universe_ids, strategies
-    )
+    with _timed("entities"):
+        entities = _select_entities(
+            question, vector, include_history, universe_ids, strategies
+        )
     # C2/#768: a slow or failing graph store degrades the answer instead of failing it.
     nodes, edges = _optional(
         "graph_context",
@@ -4076,7 +4108,8 @@ def _answer_core(
         return _verify_support(
             _global_answer(text, turns, cfg, counters), cfg, counters
         )
-    subject = scenario_subject(text)
+    with _timed("scenario"):
+        subject = scenario_subject(text)
     if subject is not None:
         # The impact traversal is deterministic and does not use an advisor prompt.
         answer_md, citations, unknown = trace_impact(
@@ -4089,7 +4122,8 @@ def _answer_core(
             unknowns=[unknown] if unknown else [],
         )
         return _verify_support(result, cfg, counters)
-    routed = _route_functions(text, turns, cfg, counters)
+    with _timed("route"):
+        routed = _route_functions(text, turns, cfg, counters)
     if routed is None:
         if mode == "auto":
             return _verify_support(
