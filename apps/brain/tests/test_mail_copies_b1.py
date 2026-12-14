@@ -660,3 +660,60 @@ def test_reread_full_body_with_credential_is_never_stored(db: Any) -> None:
         "SELECT raw FROM cmap.intake_item WHERE id = %s", (item,)
     ).fetchone()[0]
     assert "Hunter2" not in str(raw)
+
+
+def test_body_backfill_is_bounded_screened_and_resumable(db: Any) -> None:
+    """B2: old mail gains its full body in checkpointed pages; hashes never move."""
+    db.execute(
+        "INSERT INTO cmap.connector_state (origin, cursor) VALUES ('email', '{}') "
+        "ON CONFLICT (origin) DO UPDATE SET cursor = '{}'"
+    )
+    ids = []
+    for n in range(3):
+        ids.append(
+            mail_copies.record_occurrence(
+                db,
+                tenant_id=TENANT,
+                mailbox=BOX_A,
+                provider_id=f"p{n}",
+                internet_id=f"<m{n}@example.test>",
+                thread_key="conv-1",
+                sender="s@example.test",
+                subject="synthetic",
+                sent_at=T0,
+                body_text=f"reply {n}",
+                folder_id="inbox",
+                allowed_employee_ids=[EMP_A],
+                observed_at=T0,
+            )
+        )
+    db.commit()
+    hashes = dict(
+        db.execute(
+            "SELECT id::text, content_hash FROM cmap.intake_item WHERE id = ANY(%s::uuid[])",
+            (ids,),
+        ).fetchall()
+    )
+
+    def fetch(mailbox: str, pid: str) -> dict[str, Any]:
+        n = pid[1:]
+        tail = "password: Hunter2-Synthetic-Only" if n == "1" else "older text"
+        return {
+            "uniqueBody": {"content": f"reply {n}"},
+            "body": {"contentType": "text", "content": f"reply {n}\n\nFrom: x\n{tail}"},
+        }
+
+    first = mail_copies.backfill_bodies(db, fetch, limit=1, page=1)
+    assert first["checked"] == 1 and not first["done"]
+    rest = mail_copies.backfill_bodies(db, fetch, limit=10, page=2)
+    assert rest["checked"] == 2 and rest["done"]
+    assert first["added"] + rest["added"] == 2
+    assert first["screened"] + rest["screened"] == 1
+    rows = db.execute(
+        "SELECT id::text, content_hash, raw::text FROM cmap.intake_item "
+        "WHERE id = ANY(%s::uuid[])",
+        (ids,),
+    ).fetchall()
+    assert {r[0]: r[1] for r in rows} == hashes
+    assert not any("Hunter2" in r[2] for r in rows)
+    assert mail_copies.backfill_bodies(db, fetch)["checked"] == 0
