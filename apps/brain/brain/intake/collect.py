@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import psycopg
 from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
@@ -750,7 +751,10 @@ def run_collect(
                     full_pass = False
                     if (
                         origin == "email"
-                        and mail_failure_recorded
+                        # A lock wait that timed out also blocks the freshness
+                        # write (it takes the same lock): still this mailbox's
+                        # failure, never the connector's (#768 B1, 3:57 PM EST).
+                        and (mail_failure_recorded or isinstance(exc, psycopg.errors.QueryCanceled))
                         and status not in ("auth_expired", "rate_limited")
                     ):
                         # One mailbox's provider error is that mailbox's (stale in

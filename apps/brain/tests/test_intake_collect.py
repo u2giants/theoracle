@@ -948,3 +948,25 @@ def test_one_mailbox_500_never_degrades_the_email_connector(
     _fetchers(monkeypatch, email=lambda *_a: (_ for _ in ()).throw(_http_error(500)))
     collect.run_collect(_settings())
     assert _state(db, "email")["status"] == "degraded"
+
+
+def test_mailbox_lock_timeout_never_degrades_the_email_connector(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#768 B1 3:57 PM EST: a lock-wait timeout degraded every mailbox."""
+    import psycopg
+
+    _roster(db, EMP_A, ["email"])
+    _roster(db, EMP_B, ["email"])
+    _cursor(db, "email", **{EMP_A: T0, EMP_B: T0})
+
+    def fetch(conn: Any, person: Any, since: datetime) -> PartitionResult:
+        if person.employee_id == EMP_B:
+            raise psycopg.errors.QueryCanceled("canceling statement due to statement timeout")
+        return PartitionResult(threads_written=1)
+
+    _fetchers(monkeypatch, email=fetch)
+    monkeypatch.setattr(collect, "_record_mail_failure", lambda *_a: False)
+    report = collect.run_collect(_settings())
+    assert report["partitions_failed"] == 1
+    assert _state(db, "email")["status"] == "healthy"
