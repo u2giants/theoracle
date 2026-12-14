@@ -223,58 +223,6 @@ function ItemJourney() {
               </li>
             ))}
           </ol>
-          <p className="text-sm" data-testid="item-trace-delivery">
-            Delivery: {trace.delivery_status === 'receipt_recorded' ? 'customer receipt recorded' : 'not confirmed'}
-            {' · '}Full journey: {trace.end_to_end ? 'complete' : 'incomplete'}
-            {trace.delivery_basis ? <span className="block text-muted-foreground">{trace.delivery_basis}</span> : null}
-          </p>
-          {trace.lines && trace.lines.length > 0 && (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-sm" data-testid="item-trace-lines">
-                <caption className="sr-only">Order lines for this item</caption>
-                <thead>
-                  <tr>
-                    <th scope="col" className="pr-3">Order line</th>
-                    <th scope="col" className="pr-3">Shipment (dispatch)</th>
-                    <th scope="col" className="pr-3">Customer receipt</th>
-                    <th scope="col" className="pr-3">Production order</th>
-                    <th scope="col">Records</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {trace.lines.map((line) => (
-                    <tr key={line.order_line} className="border-t align-top" data-testid="item-trace-line">
-                      <td className="pr-3">{line.order_line}</td>
-                      <td className="pr-3">
-                        {line.dispatch === 'unproven'
-                          ? 'No shipment record'
-                          : `${line.dispatch.status === 'full' ? 'Complete' : 'Partial'}: ${line.dispatch.shipped_qty} of ${line.dispatch.ordered_qty} shipped`}
-                      </td>
-                      <td className="pr-3">
-                        {line.delivery_status === 'receipt_recorded' ? 'Received (recorded)' : 'Not confirmed'}
-                      </td>
-                      <td className="pr-3">
-                        {line.production_allocation === 'none'
-                          ? 'None linked'
-                          : `${line.production_orders.join(', ')} (order-level; not proven for this line)`}
-                      </td>
-                      <td>
-                        {line.pick_tickets.length} pick ticket(s), {line.invoices.length} invoice(s)
-                        {line.chain_complete ? '' : '; chain incomplete'}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-          {trace.records_freshness && (
-            <p className="text-xs text-muted-foreground" data-testid="records-freshness" role="status">
-              {trace.records_freshness.behind
-                ? `Some company mail is behind since ${fmtEst(trace.records_freshness.behind_since)}; recent events may be missing.`
-                : `Company mail checked through ${fmtEst(trace.records_freshness.checked_through)}.`}
-            </p>
-          )}
           <h3 className="text-sm font-semibold">Missing evidence</h3>
           <ul className="list-disc pl-6 text-sm" data-testid="journey-gaps">
             {journey.gaps.map((g) => (
@@ -386,6 +334,58 @@ function ItemTraceView() {
               </li>
             ))}
           </ol>
+          <p className="text-sm" data-testid="item-trace-delivery">
+            Delivery: {trace.delivery_status === 'receipt_recorded' ? 'customer receipt recorded' : 'not confirmed'}
+            {' · '}Full journey: {trace.end_to_end ? 'complete' : 'incomplete'}
+            {trace.delivery_basis ? <span className="block text-muted-foreground">{trace.delivery_basis}</span> : null}
+          </p>
+          {trace.lines && trace.lines.length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-sm" data-testid="item-trace-lines">
+                <caption className="sr-only">Order lines for this item</caption>
+                <thead>
+                  <tr>
+                    <th scope="col" className="pr-3">Order line</th>
+                    <th scope="col" className="pr-3">Shipment (dispatch)</th>
+                    <th scope="col" className="pr-3">Customer receipt</th>
+                    <th scope="col" className="pr-3">Production order</th>
+                    <th scope="col">Records</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {trace.lines.map((line) => (
+                    <tr key={line.order_line} className="border-t align-top" data-testid="item-trace-line">
+                      <td className="pr-3">{line.order_line}</td>
+                      <td className="pr-3">
+                        {line.dispatch === 'unproven'
+                          ? 'No shipment record'
+                          : `${line.dispatch.status === 'full' ? 'Complete' : 'Partial'}: ${line.dispatch.shipped_qty} of ${line.dispatch.ordered_qty} shipped`}
+                      </td>
+                      <td className="pr-3">
+                        {line.delivery_status === 'receipt_recorded' ? 'Received (recorded)' : 'Not confirmed'}
+                      </td>
+                      <td className="pr-3">
+                        {line.production_allocation === 'none'
+                          ? 'None linked'
+                          : `${line.production_orders.join(', ')} (order-level; not proven for this line)`}
+                      </td>
+                      <td>
+                        {line.pick_tickets.length} pick ticket(s), {line.invoices.length} invoice(s)
+                        {line.chain_complete ? '' : '; chain incomplete'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {trace.records_freshness && (
+            <p className="text-xs text-muted-foreground" data-testid="records-freshness" role="status">
+              {trace.records_freshness.behind
+                ? `Some company mail is behind since ${fmtEst(trace.records_freshness.behind_since)}; recent events may be missing.`
+                : `Company mail checked through ${fmtEst(trace.records_freshness.checked_through)}.`}
+            </p>
+          )}
           <h3 className="text-sm font-semibold">Missing evidence</h3>
           <ul className="list-disc pl-6 text-sm" data-testid="item-trace-gaps">
             {trace.missing_evidence.map((g) => (

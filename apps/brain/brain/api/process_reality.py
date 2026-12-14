@@ -266,9 +266,8 @@ def get_item_trace(
     item_number: str, user: Annotated[User, Depends(current_user)]
 ) -> dict[str, Any]:
     """#768: one item's idea-to-shipment journey with a citation per handoff."""
-    from brain.item_trace import build_item_trace, public_trace  # noqa: PLC0415
-
     from brain.intake.mail_copies import mail_freshness_summary  # noqa: PLC0415
+    from brain.item_trace import build_item_trace, public_trace  # noqa: PLC0415
 
     try:
         trace = public_trace(build_item_trace(item_number))
