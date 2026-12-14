@@ -174,6 +174,7 @@ def test_missing_mail_is_split_by_collection_window():
         1,
     )
     assert r["missing_in_window_by_month"] == {"2026-10": 2}
+    assert r["missing_before_window_extra_days"] == {"<=180": 1}
     assert r["missing_in_window_trace"] == {
         "count": 2,
         "stored_under_other_thread": 1,
