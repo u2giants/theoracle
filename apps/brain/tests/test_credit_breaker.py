@@ -54,3 +54,9 @@ def test_out_of_credit_account_is_skipped_then_reprobed(
     calls.clear()
     _call()
     assert calls[0] == llm.OPENAI_BASE_URL, "after the window it re-probes"
+
+
+def test_straitly_calls_share_a_process_wide_cap() -> None:
+    """#768: Straitly's plan allows 64 in flight; the brain never sends more."""
+    assert llm.STRAITLY_MAX_IN_FLIGHT == 64
+    assert llm._STRAITLY_SLOTS._value == 64  # type: ignore[attr-defined]
