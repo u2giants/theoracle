@@ -126,14 +126,17 @@ def file_note(files: dict[str, Any] | None) -> str | None:
 def render_thread(rows: list[dict[str, Any]], origin: str, now: datetime) -> str:
     """JSON turn list; a secret-dropped message stays as a marker turn."""
     turns = []
+    # A legacy message hidden from the source cannot stand in for a quote.
+    rows = [
+        {**r, "drop_reason": "secret"}
+        if r["drop_reason"] != "secret" and contains_secret(r["body_text"], r["raw"])
+        else r
+        for r in rows
+    ]
     evidence = thread_evidence(rows) if origin == "email" else [(None, None)] * len(rows)
     for r, (clean_text, derived) in zip(rows, evidence, strict=True):
         when = safe_time(r["sent_at"], r["collected_at"], now)
-        # B2: a row stored before pre-storage screening is re-screened here,
-        # so no credential reaches a source, index or model.
-        secret = r["drop_reason"] == "secret" or contains_secret(
-            r["body_text"], r["raw"]
-        )
+        secret = r["drop_reason"] == "secret"
         text = REMOVED_MARKER if secret else (clean_text or r["body_text"])
         note = None if secret else file_note(r.get("files"))
         if note:
