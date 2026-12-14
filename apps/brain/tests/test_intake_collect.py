@@ -861,3 +861,21 @@ def test_reclaimed_delta_resumes_instead_of_rereading_every_mailbox(
         "SELECT payload FROM cmap.job WHERE kind = 'intake_ingest' AND state = 'queued'"
     ).fetchall() == [({},)]
     db.commit()
+
+
+def test_history_job_fails_when_mail_is_in_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#768 C3: a history re-read that skipped mail must retry, not finish done."""
+    monkeypatch.setattr(
+        collect,
+        "run_collect",
+        lambda *a, **k: {"skipped_origins": {"email": "backoff"}, "partitions_failed": 0},
+    )
+    job = {"id": "x", "payload": {"mode": "backfill", "employee_id": EMP_A, "history_days": 270}}
+    with pytest.raises(RuntimeError, match="history re-read incomplete"):
+        collect.handle_intake_collect(job)
+    monkeypatch.setattr(
+        collect, "run_collect", lambda *a, **k: {"skipped_origins": {}, "partitions_failed": 0}
+    )
+    collect.handle_intake_collect(job)

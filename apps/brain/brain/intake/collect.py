@@ -1645,6 +1645,16 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
         resume_after=resume_after,
     )
     logger.info("intake_collect: %s", report)
+    if history is not None and (
+        report["skipped_origins"] or report["partitions_failed"]
+    ):
+        # A history re-read that skipped mail (connector backoff) or failed a
+        # mailbox read nothing: fail so the worker retries it later instead of
+        # marking it done (#768 C3: 35 of 37 history jobs ended this way).
+        raise RuntimeError(
+            f"history re-read incomplete: skipped={report['skipped_origins']} "
+            f"failed={report['partitions_failed']}"
+        )
 
 
 def maybe_queue_intake_collect(settings: Settings | None = None) -> bool:
