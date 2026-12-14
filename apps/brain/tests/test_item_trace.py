@@ -377,8 +377,9 @@ def test_stage_proof_reads_clickup_status_steps_on_the_item_task() -> None:
     assert rows["idea"]["evidence_ids"] == ["11"]
     assert rows["customer_selection"]["evidence_ids"] == ["12"]
     assert rows["costing"]["evidence_ids"] == ["13"]
-    for key in ("packaging", "qc", "handover"):
+    for key in ("packaging", "qc"):
         assert rows[key]["status"] == "unknown", key
+    assert rows["handover"]["status"] == "pod_received"
 
 
 @pytest.mark.parametrize(
