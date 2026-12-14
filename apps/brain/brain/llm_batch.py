@@ -55,7 +55,9 @@ DEFAULT_HTTP_TIMEOUT_SECONDS = 60.0
 # One flex call takes ~4-5 minutes, so a job's throughput is set by how many
 # windows run in one wave, not by price (flex bills at the batch rate). At 8,
 # relations ran ~16 sources per 28 minutes with 12 workers (2026-12-14, #768).
-FLEX_CONCURRENCY = 24
+# At 24 no bundle finished within 30 minutes of a clean start (2:25 AM EST,
+# 2026-12-14), so it is held at 16.
+FLEX_CONCURRENCY = 16
 
 _OPENAI_PREFIXES: tuple[str, ...] = ("openai-api/", "openai-direct/", "openai/")
 _VALID_REMOTE_ID = re.compile(r"^[A-Za-z0-9_-]{3,200}$")
