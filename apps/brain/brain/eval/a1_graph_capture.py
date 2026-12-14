@@ -146,6 +146,8 @@ def capture(
     folders: dict[str, set[str]] = {}
     private_copies: dict[str, list[dict[str, Any]]] = {}
     windows = {r[0]: (r[1], r[2]) for r in conn.execute(WINDOW_SQL).fetchall()}
+    # Release the read snapshot before waiting on Graph.
+    conn.commit()
     before_need: dict[str, int] = {}
     found: set[str] = set()
     incomplete: set[str] = set()

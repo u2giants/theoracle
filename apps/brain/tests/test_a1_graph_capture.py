@@ -10,6 +10,9 @@ class _Conn:
     def __init__(self, replay, roster, oracle):
         self.replay, self.roster, self.oracle = replay, roster, oracle
 
+    def commit(self):
+        pass
+
     def execute(self, sql, params=None):
         class R:
             def __init__(self, rows):
