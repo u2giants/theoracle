@@ -192,8 +192,32 @@ def _mail_baseline(conn: Any, mailbox: str) -> tuple[list[tuple], Any]:
     return copies, state
 
 
+_WITHDRAWN_TTL = timedelta(minutes=10)
+_withdrawn_cache: tuple[datetime, frozenset[str]] | None = None
+
+
+def _withdrawn_ids(conn: Any) -> frozenset[str]:
+    """Email ids withdrawn for good (no copy is ever stored); cached briefly."""
+    global _withdrawn_cache
+    from brain.intake.mail_copies import STICKY
+
+    now = datetime.now(UTC)
+    if _withdrawn_cache is None or now - _withdrawn_cache[0] > _WITHDRAWN_TTL:
+        rows = conn.execute(
+            "SELECT external_id FROM cmap.intake_item "
+            "WHERE origin = 'email' AND withdrawal_reason = ANY(%s)",
+            (sorted(STICKY),),
+        ).fetchall()
+        _withdrawn_cache = (now, frozenset(r[0] for r in rows))
+    return _withdrawn_cache[1]
+
+
 def _read_mail(
-    mailbox: str, since: datetime, tracked: list[tuple], floor: datetime | None = None
+    mailbox: str,
+    since: datetime,
+    tracked: list[tuple],
+    floor: datetime | None = None,
+    withdrawn: frozenset[str] = frozenset(),
 ) -> tuple[Any, Any, Any]:
     """Provider paging only; touches no database connection (safe in a thread)."""
     from brain.graph_ms import graph_token
@@ -205,7 +229,7 @@ def _read_mail(
         timeout=60,
     ) as client:
         threads, present = graph_mail.reconcile_mailbox(
-            client, mailbox, since, stats, tracked, floor
+            client, mailbox, since, stats, tracked, floor, withdrawn
         )
     return threads, present, stats
 
@@ -225,11 +249,14 @@ def _fetch_mail(
     mailbox = str(person.email)
     if prefetched is None:
         baseline = _mail_baseline(conn, mailbox)
+        withdrawn = _withdrawn_ids(conn)
         # Never hold a transaction (or the shared intake lock) open across
         # provider paging; the baseline check below detects concurrent changes.
         conn.commit()
         floor = datetime.now(UTC) - timedelta(days=person.backfill_days)
-        threads, present, stats = _read_mail(mailbox, since, baseline[0], floor)
+        threads, present, stats = _read_mail(
+            mailbox, since, baseline[0], floor, withdrawn
+        )
     else:
         baseline, (threads, present, stats) = prefetched
     # Keep the inventory check, copy changes, and freshness in the same

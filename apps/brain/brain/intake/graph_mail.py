@@ -276,6 +276,19 @@ def _fetch_tracked(
     return out
 
 
+def _catch_up_singly(
+    client: httpx.Client, mailbox: str, items: list[tuple[str, str, str]], stats: Stats
+) -> Iterator[tuple[str, str, dict[str, Any]]]:
+    url = f"{GRAPH}/users/{mailbox}/messages"
+    for pid, folder, _ in items:
+        try:
+            message = _fetch_one(client, url, pid)
+        except GraphPagingError:
+            stats.skip("catch_up_unreadable")
+            continue
+        yield pid, folder, message
+
+
 def _catch_up_messages(
     client: httpx.Client, mailbox: str, missed: list[tuple[str, str, str]], stats: Stats
 ) -> Iterator[tuple[str, str, dict[str, Any]]]:
@@ -286,7 +299,13 @@ def _catch_up_messages(
         if response.status_code in (403, 404):
             raise GraphPagingError("mail catch-up batch unavailable")
         response.raise_for_status()
-        subresponses = response.json()["responses"]
+        try:
+            subresponses = response.json()["responses"]
+        except (ValueError, KeyError, TypeError):
+            # An unreadable batch reply stopped every mailbox (#768 B1,
+            # 2026-12-14 11:44 AM EST); read this batch one message at a time.
+            yield from _catch_up_singly(client, mailbox, items, stats)
+            continue
         by_id = {r["id"]: r for r in subresponses}
         if len(subresponses) != len(items) or by_id.keys() != {
             str(n) for n in range(len(items))
@@ -313,13 +332,15 @@ def reconcile_mailbox(
     stats: Stats,
     tracked: list[tuple],
     floor: datetime | None = None,
+    withdrawn: frozenset[str] | set[str] = frozenset(),
 ) -> tuple[list[Thread], set[str]]:
     """Read recent bodies and reconcile tracked copies against all current IDs.
 
     With ``floor``, every folder's current inventory is also the change check:
     an untracked copy received on or after ``floor`` that the received-date
     read missed (moved in from Junk or Deleted Items, or delivered late) is
-    read and collected (#768 B1).
+    read and collected (#768 B1), newest first. ``withdrawn`` external ids are
+    withdrawn for good and never stored, so they are not read again each run.
     """
     tracked_ids = {
         pid: removed or reason == "permission_loss"
@@ -340,7 +361,7 @@ def reconcile_mailbox(
     recent = {str(m["id"]) for _, m in stats.copies}
     present: set[str] = set()
     pending: list[tuple[str, str, str]] = []
-    missed: list[tuple[str, str, str]] = []
+    missed: list[tuple[str, str, str, datetime]] = []
     for m in chain(() if first is None else (first,), inventory):
         pid = str(m["id"])
         ext = m.get("internetMessageId") or pid
@@ -354,16 +375,18 @@ def reconcile_mailbox(
             continue
         if ext not in tracked_external:
             when = m.get("receivedDateTime")
-            if floor is not None and when and _parse(when) >= floor:
-                missed.append((pid, folder, ext))
+            if floor is not None and when and ext not in withdrawn and _parse(when) >= floor:
+                missed.append((pid, folder, ext, _parse(when)))
             continue
         if tracked_ids.get(pid) is False:
             continue
         pending.append((pid, folder, ext))
     for i in range(0, len(pending), BATCH):
         stats.copies.extend(_fetch_tracked(client, mailbox, url, pending[i : i + BATCH]))
+    missed.sort(key=lambda m: m[3], reverse=True)
     by_key = {t.thread_key: t for t in threads}
-    for pid, folder, message in _catch_up_messages(client, mailbox, missed, stats):
+    catch_up = [m[:3] for m in missed]
+    for pid, folder, message in _catch_up_messages(client, mailbox, catch_up, stats):
         if (
             str(message.get("id")) != pid
             or message.get("parentFolderId") != folder
