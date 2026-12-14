@@ -24,6 +24,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+import psycopg
+
 from brain.config import get_settings
 from brain.db import get_pool
 from brain.function_assign import function_assign_prompt_hash
@@ -57,6 +59,25 @@ def _queue(conn: Any, kind: str, payload: str = "{}") -> None:
     conn.execute(
         "INSERT INTO cmap.job (kind, payload) VALUES (%s, %s::jsonb)", (kind, payload)
     )
+
+
+RAG_FA_PROBE_TIMEOUT = "15s"
+
+
+def _rag_fa_probe(conn: Any, prompt_hash: str) -> Any:
+    """One read rag_only chunk still lacking a function run, or ``None``."""
+    return conn.execute(
+        "SELECT 1 FROM cmap.chunk c "
+        "JOIN cmap.source s ON s.id = c.source_id "
+        "WHERE s.ingest_tier = 'rag_only' AND s.read_state = 'read' "
+        "AND c.embedding IS NOT NULL "
+        "AND NOT EXISTS ("
+        "  SELECT 1 FROM cmap.extraction e "
+        "  WHERE e.chunk_id = c.id AND e.stage = 'function' AND e.prompt_hash = %s"
+        ") "
+        "LIMIT 1",
+        (prompt_hash,),
+    ).fetchone()
 
 
 def _recently_failed(conn: Any, kind: str) -> bool:
@@ -221,18 +242,18 @@ def _heal_graph(conn: Any, stats: dict[str, int]) -> None:
         conn.commit()
         return
     prompt_hash = function_assign_prompt_hash()
-    needs_rag_fa = conn.execute(
-        "SELECT 1 FROM cmap.chunk c "
-        "JOIN cmap.source s ON s.id = c.source_id "
-        "WHERE s.ingest_tier = 'rag_only' AND s.read_state = 'read' "
-        "AND c.embedding IS NOT NULL "
-        "AND NOT EXISTS ("
-        "  SELECT 1 FROM cmap.extraction e "
-        "  WHERE e.chunk_id = c.id AND e.stage = 'function' AND e.prompt_hash = %s"
-        ") "
-        "LIMIT 1",
-        (prompt_hash,),
-    ).fetchone()
+    # Bounded: on a saturated database this probe ran for minutes and held a
+    # pooled slot (#768). A timed-out probe just waits for the next tick.
+    conn.execute("SAVEPOINT rag_fa_probe")
+    conn.execute(f"SET LOCAL statement_timeout = '{RAG_FA_PROBE_TIMEOUT}'")
+    try:
+        needs_rag_fa = _rag_fa_probe(conn, prompt_hash)
+    except psycopg.errors.QueryCanceled:
+        conn.execute("ROLLBACK TO SAVEPOINT rag_fa_probe")
+        logger.warning("rag_only function_assign probe timed out; retrying next tick")
+        needs_rag_fa = None
+    conn.execute("SET LOCAL statement_timeout = DEFAULT")
+    conn.execute("RELEASE SAVEPOINT rag_fa_probe")
     if (
         needs_rag_fa
         and not _active(conn, "function_assign")
