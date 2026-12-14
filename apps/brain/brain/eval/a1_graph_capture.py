@@ -12,7 +12,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from threading import get_ident
 from typing import Any
 
@@ -413,6 +414,22 @@ def _trace(
     }
 
 
+@contextmanager
+def _hide_http_requests() -> Iterator[None]:
+    # HTTPX logs request URLs. Suppress only requests on this thread.
+    httpx_logger = logging.getLogger("httpx")
+    thread_id = get_ident()
+
+    def hide_request(record: logging.LogRecord) -> bool:
+        return record.thread != thread_id
+
+    httpx_logger.addFilter(hide_request)
+    try:
+        yield
+    finally:
+        httpx_logger.removeFilter(hide_request)
+
+
 def _graph_lookup(client: Any) -> Lookup:
     from brain.graph_ms import GRAPH, get_retry, graph_pages
     from brain.intake.graph_mail import _EXCLUDED_FOLDERS
@@ -427,15 +444,7 @@ def _graph_lookup(client: Any) -> Lookup:
             "$top": 50,
         }
         base = f"{GRAPH}/users/{mailbox}"
-        # HTTPX logs request URLs. Suppress only this lookup's thread.
-        httpx_logger = logging.getLogger("httpx")
-        thread_id = get_ident()
-
-        def hide_request(record: logging.LogRecord) -> bool:
-            return record.thread != thread_id
-
-        httpx_logger.addFilter(hide_request)
-        try:
+        with _hide_http_requests():
             messages = list(graph_pages(client, f"{base}/messages", params))
             if not any(message.get("parentFolderId") for message in messages):
                 return messages
@@ -456,33 +465,40 @@ def _graph_lookup(client: Any) -> Lookup:
             for m in kept:
                 m["_folder"] = named.get(m.get("parentFolderId"), "other")
             return kept
-        finally:
-            httpx_logger.removeFilter(hide_request)
 
     return lookup
 
 
-def _collector_probe(row: dict[str, Any]) -> list[dict[str, Any]]:
+def _collector_probe(conn: Any, row: dict[str, Any]) -> list[dict[str, Any]]:
     """B1 diagnosis (private only): replay the collector's catch-up for one message.
 
     Uses the collector's own headers (immutable ids, text body) and records only
     statuses and field agreement, never content.
     """
-    from datetime import UTC, datetime, timedelta
-
     import httpx
 
-    from brain.graph_ms import GRAPH, graph_token
+    from brain.graph_ms import GRAPH, graph_pages, graph_token
     from brain.intake import graph_mail
+    from brain.intake.collect import CLOCK_SKEW_OVERLAP, _mail_baseline
 
     out: list[dict[str, Any]] = []
     mid = str(row["internet_message_id"]).replace("'", "''")
-    with httpx.Client(
-        headers={"Authorization": f"Bearer {graph_token()}", **graph_mail.TEXT_BODY},
-        timeout=60,
-    ) as client:
-        for box in row.get("mailboxes", []):
-            probe: dict[str, Any] = {"mailbox": box}
+    copies = {copy["mailbox"]: copy for copy in row["copies"]}
+    tracked = {box: _mail_baseline(conn, box)[0] for box in copies}
+    conn.commit()
+    with (
+        _hide_http_requests(),
+        httpx.Client(
+            headers={"Authorization": f"Bearer {graph_token()}", **graph_mail.TEXT_BODY},
+            timeout=60,
+        ) as client,
+    ):
+        for box, copy in sorted(copies.items()):
+            probe: dict[str, Any] = {
+                "mailbox": box,
+                "list_hits": None,
+                "inventory_has_it": None,
+            }
             try:
                 found = client.get(
                     f"{GRAPH}/users/{box}/messages",
@@ -492,9 +508,15 @@ def _collector_probe(row: dict[str, Any]) -> list[dict[str, Any]]:
                     },
                 )
                 probe["list_status"] = found.status_code
-                hits = found.json().get("value") or [] if found.is_success else []
-                probe["list_hits"] = len(hits)
-                for hit in hits[:1]:
+                hits = None
+                if found.is_success:
+                    page = found.json()
+                    if isinstance(page.get("value"), list):
+                        hits = page["value"]
+                        if next_link := page.get("@odata.nextLink"):
+                            hits.extend(graph_pages(client, next_link, require_value=True))
+                        probe["list_hits"] = len(hits)
+                for hit in (hits or [])[:1]:
                     got = client.get(
                         f"{GRAPH}/users/{box}/messages/{hit['id']}",
                         params={"$select": graph_mail.SELECT},
@@ -508,11 +530,17 @@ def _collector_probe(row: dict[str, Any]) -> list[dict[str, Any]]:
                         )
                         probe["is_draft"] = body.get("isDraft")
                 stats = graph_mail.Stats()
-                floor = datetime.now(UTC) - timedelta(days=90)
-                threads, present = graph_mail.reconcile_mailbox(
-                    client, box, datetime.now(UTC), stats, [], floor
+                # Replay this copy's recorded window with the collector's overlap.
+                floor = _parse_ts(copy["window_start"])
+                watermark = _parse_ts(copy["watermark"])
+                since = (
+                    max(floor, watermark - CLOCK_SKEW_OVERLAP) if watermark else floor
                 )
-                probe["inventory_has_it"] = any(h["id"] in present for h in hits)
+                threads, present = graph_mail.reconcile_mailbox(
+                    client, box, since, stats, tracked[box], floor
+                )
+                if hits is not None:
+                    probe["inventory_has_it"] = any(h["id"] in present for h in hits)
                 probe["caught_up_total"] = stats.caught_up
                 probe["skipped"] = dict(stats.skipped)
                 probe["caught_it"] = any(
@@ -551,7 +579,7 @@ def handle_a1_graph_capture(job: dict[str, Any]) -> None:
 
             if payload.get("diagnose"):
                 for row in result.get("_private_in_window_missing", []):
-                    row["collector_probe"] = _collector_probe(row)
+                    row["collector_probe"] = _collector_probe(conn, row)
             store_result(conn, f"a1_graph_capture:{job.get('id')}", result)
             conn.commit()
             result.pop("_private_in_window_missing", None)
