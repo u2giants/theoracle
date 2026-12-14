@@ -158,7 +158,9 @@ ANSWER_BUDGET_S = 150.0
 # Time kept back for the final answer call once evidence gathering stops.
 FINAL_CALL_RESERVE_S = 60.0
 _DEADLINE: ContextVar[float | None] = ContextVar("answer_deadline", default=None)
-_BUDGET_STOPS: ContextVar[list[str] | None] = ContextVar("answer_budget_stops", default=None)
+_BUDGET_STOPS: ContextVar[list[str] | None] = ContextVar(
+    "answer_budget_stops", default=None
+)
 
 
 @contextlib.contextmanager
@@ -186,9 +188,13 @@ def _note_budget_stop(name: str) -> None:
     stops = _BUDGET_STOPS.get()
     if stops is not None and name not in stops:
         stops.append(name)
+
+
 # Set while the answer seat's provider is down: an already-seated model on
 # another provider answers instead (2026-12-13 outage: provider 503s).
-_MODEL_OVERRIDE: ContextVar[str | None] = ContextVar("answer_model_override", default=None)
+_MODEL_OVERRIDE: ContextVar[str | None] = ContextVar(
+    "answer_model_override", default=None
+)
 # Seats tried, in order, when the answer seat's provider fails. Only models
 # POP Admin already seats are used; this never seats a new model.
 FALLBACK_STAGES = ("reports", "recommend", "converse")
@@ -379,7 +385,9 @@ def _ask(prompt: str, settings: Settings, usage: dict[str, int]) -> dict[str, An
         return _ask_inner(prompt, settings, usage)
 
 
-def _ask_inner(prompt: str, settings: Settings, usage: dict[str, int]) -> dict[str, Any]:
+def _ask_inner(
+    prompt: str, settings: Settings, usage: dict[str, int]
+) -> dict[str, Any]:
     """One JSON answer from the frontier model, retrying transient failures.
 
     Retry an answer cut off at the output cap while attempts and budget remain.
@@ -578,7 +586,7 @@ def _has_factual_content(text: str) -> bool:
     text = text.strip()
     marker = _LIST_PREFIX.match(text)
     if marker:
-        text = text[marker.end():]
+        text = text[marker.end() :]
     return any(ch.isalnum() for ch in _MARKER.sub("", text))
 
 
@@ -782,9 +790,13 @@ def _verify_support_inner(
         if index in adopted:
             pieces.append(adopted[index] + separator)
         elif index in calc_failed or (
-            verdicts.get(index) != "supported" and (
-            index in sentence_by_index or UNCITED_TAG in sentence or _MARKER.search(sentence)
-        )):
+            verdicts.get(index) != "supported"
+            and (
+                index in sentence_by_index
+                or UNCITED_TAG in sentence
+                or _MARKER.search(sentence)
+            )
+        ):
             topic = calc.CALC_MARKER.sub(
                 "", _MARKER.sub("", sentence.removesuffix(UNCITED_TAG))
             ).strip()
@@ -801,7 +813,9 @@ def _verify_support_inner(
         verified_md, citations
     )
     if not _has_factual_content(verified_md):
-        verified_md = "I couldn't verify an answer. Ask your manager who can confirm it."
+        verified_md = (
+            "I couldn't verify an answer. Ask your manager who can confirm it."
+        )
     elif abstained:
         verified_md = (
             "I couldn't verify a complete answer. Ask your manager who can confirm "
@@ -907,7 +921,7 @@ def _sentence_slices(text: str) -> list[tuple[str, str]]:
         boundary = blocks[index + 1] if index + 1 < len(blocks) else ""
         marker = _LIST_PREFIX.match(body)
         prefix = marker[0] if marker else body[: len(body) - len(body.lstrip())]
-        sentences = sentence_slices(body[len(prefix):]) or [("", "")]
+        sentences = sentence_slices(body[len(prefix) :]) or [("", "")]
         first, first_separator = sentences[0]
         sentences[0] = prefix + first, first_separator
         last, last_separator = sentences[-1]
@@ -961,7 +975,9 @@ def _renumber(
             else:
                 pieces.append(sentence + separator)
             continue
-        kept = list(dict.fromkeys(old_to_new[value] for value in found if value in old_to_new))
+        kept = list(
+            dict.fromkeys(old_to_new[value] for value in found if value in old_to_new)
+        )
         kept = kept[:marker_limit]
         stripped = re.sub(r"\s*\[\d+\]", "", sentence)
         stripped = re.sub(r"\s{2,}", " ", stripped).strip()
@@ -1036,7 +1052,8 @@ def _finalize_citations(
                 chunk = by_id.get(chunk_id)
                 if (
                     chunk is None
-                    or count_units(" ".join(re.findall(r"[^\W_]+", quote))) < MIN_CITATION_UNITS
+                    or count_units(" ".join(re.findall(r"[^\W_]+", quote)))
+                    < MIN_CITATION_UNITS
                     or quote not in chunk["text"]
                 ):
                     continue
@@ -1089,9 +1106,9 @@ def _finalize_citations(
                     "source_id": source_id,
                     "title": str(row[0]),
                     "chunk_id": None,
-                    "quote": finding if bind_findings else _supporting_text(
-                        paragraph, texts_by_source[source_id]
-                    ),
+                    "quote": finding
+                    if bind_findings
+                    else _supporting_text(paragraph, texts_by_source[source_id]),
                     "locator": None,
                 }
             )
@@ -1245,7 +1262,9 @@ def _select_entities(
     near_params: list[Any] = [vector_literal(vector)]
     if universe_ids is not None:
         near_params.append(universe_ids)
-    near_params.extend([NEAREST_ENTITY_POOL, SIMILARITY_FLOOR, *vis_params, TOP_ENTITIES])
+    near_params.extend(
+        [NEAREST_ENTITY_POOL, SIMILARITY_FLOOR, *vis_params, TOP_ENTITIES]
+    )
     with get_pool().connection() as conn:
         # #768: ranking with the live check inline made the planner join every
         # mention first and hit the 2-minute timeout (scoped and unscoped); the
@@ -1405,14 +1424,18 @@ def _apply_fact_corrections(
     return confirmed_nodes + kept_nodes, confirmed_edges + kept_edges
 
 
-
 # C2/#768: optional evidence arms never fail an answer. Each is skipped on any
 # error, or once the arm budget is spent, and the skip is recorded in the trace
 # so the answer is flagged as resting on less evidence.
 OPTIONAL_ARMS_BUDGET_S = 60.0
 # Hard cap per arm; an arm past it is abandoned, not waited for.
 ARM_TIMEOUT_S = 20.0
-_ARM_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="answer-arm")
+_ARM_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="answer-arm")
+
+
+def _prefetch(fn: Any) -> tuple[Any, float]:
+    """Start an independent arm now so it runs alongside the others (#768)."""
+    return _ARM_POOL.submit(contextvars.copy_context().run, fn), time.monotonic()
 
 
 def _optional(
@@ -1421,6 +1444,7 @@ def _optional(
     default: Any,
     strategies: list[str],
     started: float,
+    prefetched: tuple[Any, float] | None = None,
 ) -> Any:
     """Run one optional evidence arm under a hard time cap; skip it on error or timeout.
 
@@ -1434,14 +1458,24 @@ def _optional(
     ):
         strategies.append(f"skipped_{name}_budget")
         logger.info("answer arm %s skipped: budget", name)
+        if prefetched is not None:
+            prefetched[0].cancel()
         return default
-    cap = min(ARM_TIMEOUT_S, _time_left() - FINAL_CALL_RESERVE_S)
-    arm_started = time.monotonic()
-    future = _ARM_POOL.submit(contextvars.copy_context().run, fn)
+    if prefetched is None:
+        future, arm_started = (
+            _ARM_POOL.submit(contextvars.copy_context().run, fn),
+            time.monotonic(),
+        )
+    else:
+        future, arm_started = prefetched
+    already = time.monotonic() - arm_started
+    cap = min(ARM_TIMEOUT_S - already, _time_left() - FINAL_CALL_RESERVE_S)
     try:
         result = future.result(timeout=max(cap, 1.0))
     except FuturesTimeout:
-        logger.warning("answer arm %s timed out after %.1fs; answering without it", name, cap)
+        logger.warning(
+            "answer arm %s timed out after %.1fs; answering without it", name, cap
+        )
         strategies.append(f"skipped_{name}_timeout")
         return default
     except Exception:  # noqa: BLE001 — optional evidence never fails an answer
@@ -1683,6 +1717,7 @@ def _configure_hnsw_scan(conn: Any) -> None:
         conn.execute("SET LOCAL hnsw.ef_search = 100")
     except PostgresError:
         conn.rollback()
+
 
 _CHUNK_COLUMNS = (
     "SELECT c.id::text, c.source_id::text, s.title, c.locator, c.text, "
@@ -2114,11 +2149,13 @@ def _select_chunks(
         )
         if strategies is not None and named_hits:
             strategies.append("named_document")
-        full_count = len({
-            chunk["id"]
-            for chunk in vector_hits + lexical_hits + named_hits
-            if not chunk.get("rag_only") and chunk.get("origin") != "business_rules"
-        })
+        full_count = len(
+            {
+                chunk["id"]
+                for chunk in vector_hits + lexical_hits + named_hits
+                if not chunk.get("rag_only") and chunk.get("origin") != "business_rules"
+            }
+        )
         is_op_lookup = _is_operational_lookup(question, full_count)
         if retrieval is not None:
             retrieval.is_operational_lookup = is_op_lookup
@@ -2149,7 +2186,9 @@ def _select_chunks(
             }
             - {"", "document", "transcript"}
         )
-        operational_origins = all_rule_origins if is_op_lookup else targeted_rule_origins
+        operational_origins = (
+            all_rule_origins if is_op_lookup else targeted_rule_origins
+        )
         if is_op_lookup or operational_origins:
             operational_vectors, operational_lexical = _select_operational(
                 question,
@@ -2969,6 +3008,30 @@ def _local_answer(
         entities = _select_entities(
             question, vector, include_history, universe_ids, strategies
         )
+    # #768: arms that need only the question start now and run in parallel
+    # with graph, chunks and each other, instead of one after another.
+    early = {
+        "item_trace": _prefetch(lambda: item_trace_items(question)),
+        "clickup_duration": _prefetch(lambda: clickup_duration_items(question)),
+        "flow": _prefetch(lambda: _flow_items(function_ids, include_history)),
+        "decisions": _prefetch(
+            lambda: _select_decisions(vector, function_ids, include_history, settings)
+        ),
+        "function_reports": _prefetch(
+            lambda: _function_report_items(
+                prioritized_report_ids or function_ids,
+                include_history,
+                level=1,
+                prioritize=prioritized_report_ids is not None,
+            )
+        ),
+    }
+    if with_company_report:
+        early["company_report"] = _prefetch(
+            lambda: _function_report_items(None, include_history, level=2)
+        )
+    if is_journey_question(question):
+        early["journey"] = _prefetch(journey_items)
     # C2/#768: a slow or failing graph store degrades the answer instead of failing it.
     nodes, edges = _optional(
         "graph_context",
@@ -3018,6 +3081,7 @@ def _local_answer(
     quotes = _quotes_for(chunks, include_history)
     texts = [_passage_text(chunk) for chunk in chunks]
     graph_block = _render_graph(nodes, edges)
+
     def _disagree() -> list[str]:
         with get_pool().connection() as conn:
             return disagreement_lines(conn, [node["id"] for node in nodes])
@@ -3038,6 +3102,7 @@ def _local_answer(
         ([], [], []),
         strategies,
         arms_started,
+        early["function_reports"],
     )
     company_lines: list[str] = []
     company_evidence: list[Any] = []
@@ -3048,18 +3113,29 @@ def _local_answer(
             ([], [], []),
             strategies,
             arms_started,
+            early["company_report"],
         )
         report_rows = report_rows + company_rows
     if is_journey_question(question):
         # #768 Task C: the end-to-end item journey leads the company tier.
         journey_lines, journey_evidence = _optional(
-            "journey", journey_items, ([], []), strategies, arms_started
+            "journey",
+            journey_items,
+            ([], []),
+            strategies,
+            arms_started,
+            early["journey"],
         )
         company_lines = journey_lines + company_lines
         company_evidence = journey_evidence + company_evidence
     # #768: a question naming an item number gets that item's cited journey.
     item_lines, item_evidence = _optional(
-        "item_trace", lambda: item_trace_items(question), ([], []), strategies, arms_started
+        "item_trace",
+        lambda: item_trace_items(question),
+        ([], []),
+        strategies,
+        arms_started,
+        early["item_trace"],
     )
     company_lines = item_lines + company_lines
     company_evidence = item_evidence + company_evidence
@@ -3069,9 +3145,15 @@ def _local_answer(
         ([], []),
         strategies,
         arms_started,
+        early["clickup_duration"],
     )
     flow_lines = _optional(
-        "flow", lambda: _flow_items(function_ids, include_history), [], strategies, arms_started
+        "flow",
+        lambda: _flow_items(function_ids, include_history),
+        [],
+        strategies,
+        arms_started,
+        early["flow"],
     )
     decision_lines, decision_rows = _optional(
         "decisions",
@@ -3079,20 +3161,26 @@ def _local_answer(
         ([], []),
         strategies,
         arms_started,
+        early["decisions"],
     )
     # Priority (plan C4 step 4): function report → company report (hybrid
     # only) → ordered flow → relations → quotes → passages. Reserve 50% of the
     # context budget for direct quotes and passages when evidence exists.
     quote_items = [_serialize_quote(quote) for quote in quotes]
-    passage_reserve = int(
-        ceiling * EVIDENCE_RESERVE_SHARE * (1 - QUOTE_RESERVE_SHARE)
-    )
+    passage_reserve = int(ceiling * EVIDENCE_RESERVE_SHARE * (1 - QUOTE_RESERVE_SHARE))
     passage_cap, rag_token_cap = _operational_passage_caps(
         chunks, passage_reserve, retrieval.is_operational_lookup
     )
     evidence_reserve_cap = (
         (
-            {"clickup_duration", "function_reports", "company", "flow", "decisions", "graph"},
+            {
+                "clickup_duration",
+                "function_reports",
+                "company",
+                "flow",
+                "decisions",
+                "graph",
+            },
             int(ceiling * (1 - EVIDENCE_RESERVE_SHARE)),
         )
         if (quote_items or texts)
@@ -3120,7 +3208,9 @@ def _local_answer(
         ),
     )
     duration_kept, *kept = kept
-    company_text = "\n".join(filter(None, (rendered["clickup_duration"], rendered["company"])))
+    company_text = "\n".join(
+        filter(None, (rendered["clickup_duration"], rendered["company"]))
+    )
     passages_text = rendered["passages"]
     if passages_text and _tokens(passages_text) > COMPRESS_MIN_TOKENS:
         passages_text = _compress_passages(
@@ -3160,19 +3250,23 @@ def _local_answer(
     unknowns = [str(item) for item in (raw.get("unknowns") or []) if str(item).strip()]
     report_kept = set(kept[0])
     company_kept = set(kept[1])
-    evidence = [
-        duration_evidence[index]
-        for index in duration_kept
-        if duration_evidence[index] is not None
-    ] + [
-        item
-        for index, item in enumerate(report_evidence)
-        if index in report_kept and item is not None
-    ] + [
-        item
-        for index, item in enumerate(company_evidence)
-        if index in company_kept and item is not None
-    ]
+    evidence = (
+        [
+            duration_evidence[index]
+            for index in duration_kept
+            if duration_evidence[index] is not None
+        ]
+        + [
+            item
+            for index, item in enumerate(report_evidence)
+            if index in report_kept and item is not None
+        ]
+        + [
+            item
+            for index, item in enumerate(company_evidence)
+            if index in company_kept and item is not None
+        ]
+    )
     decisions_kept = set(kept[3])
     decision_chunks = _decision_chunks(
         [row for i, row in enumerate(decision_rows) if i in decisions_kept]
@@ -3580,7 +3674,9 @@ def _map_points(
             ):
                 results[futures[future]] = future.result()
         except FuturesTimeout:
-            logger.warning("answer budget reached in the map step; using finished batches")
+            logger.warning(
+                "answer budget reached in the map step; using finished batches"
+            )
             _note_budget_stop("answer_budget_map")
     finally:
         # Never wait for unfinished batches; they finish in the background.
@@ -3742,9 +3838,7 @@ def _global_answer(
         ],
         ceiling,
         group_cap=(
-            ({"company", "points", "disagreements"}, report_cap)
-            if has_chunks
-            else None
+            ({"company", "points", "disagreements"}, report_cap) if has_chunks else None
         ),
         item_cap=passage_cap,
         item_token_cap=rag_token_cap,
