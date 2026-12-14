@@ -286,6 +286,13 @@ def _catch_up_singly(
         except GraphPagingError:
             stats.skip("catch_up_unreadable")
             continue
+        except httpx.HTTPStatusError as exc:
+            # One message Graph cannot serve (HTTP 500 after retries) no longer
+            # fails the whole mailbox every run (#768 B1, 2026-12-14 2:40 PM EST).
+            if exc.response.status_code != 500:
+                raise
+            stats.skip("catch_up_unreadable")
+            continue
         yield pid, folder, message
 
 
@@ -298,6 +305,9 @@ def _catch_up_messages(
         response = _message_batch(client, mailbox, items)
         if response.status_code in (403, 404):
             raise GraphPagingError("mail catch-up batch unavailable")
+        if response.status_code == 500:
+            yield from _catch_up_singly(client, mailbox, items, stats)
+            continue
         response.raise_for_status()
         try:
             subresponses = response.json()["responses"]
@@ -311,11 +321,15 @@ def _catch_up_messages(
             str(n) for n in range(len(items))
         }:
             raise GraphPagingError("incomplete mail catch-up batch")
+        retry: list[tuple[str, str, str]] = []
         for n, (pid, folder, _) in enumerate(items):
             result = by_id[str(n)]
             status = result["status"]
             if status == 404:
                 stats.skip("catch_up_unreadable")
+                continue
+            if status == 500:
+                retry.append(items[n])
                 continue
             if status == 403:
                 raise GraphPagingError("mail catch-up item unavailable")
@@ -323,6 +337,7 @@ def _catch_up_messages(
                 httpx.Response(status, request=response.request).raise_for_status()
                 raise GraphPagingError("unexpected mail catch-up item status")
             yield pid, folder, result["body"]
+        yield from _catch_up_singly(client, mailbox, retry, stats)
 
 
 def reconcile_mailbox(
