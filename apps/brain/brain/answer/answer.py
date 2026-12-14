@@ -56,7 +56,7 @@ from typing import Any
 import httpx
 from psycopg import Error as PostgresError
 
-from brain.answer import lexical
+from brain.answer import calc, lexical
 from brain.answer.impact import scenario_subject, trace_impact
 from brain.answer.lenses import apply_prior, default_lens_trace, lens_block, lens_keys
 from brain.authority import load_active_rules, rules_for
@@ -513,7 +513,9 @@ def supported_share_of(answer_md: str, citations: list[dict[str, Any]]) -> float
     for sentence in sentences:
         if any(tag in sentence for tag in SUPPORT_TAGS):
             continue
-        if any(1 <= int(value) <= kept for value in _MARKER.findall(sentence)):
+        if calc.CALC_TAG in sentence or any(
+            1 <= int(value) <= kept for value in _MARKER.findall(sentence)
+        ):
             supported += 1
     return round(supported / len(sentences), 4)
 
@@ -563,6 +565,40 @@ def _run_checks(
     return verdicts, tokens
 
 
+def _check_calculations(
+    slices: list[tuple[str, str]], usage: dict[str, int]
+) -> tuple[set[int], set[int]]:
+    """C1 computed claims: recompute each ``[calc:id]`` under current rights.
+
+    A sentence passes only when every calculation it names reproduces the
+    stated result, population, denominator and units from inputs the reader
+    can still see; a quoted part of the same sentence is checked separately.
+    """
+    ok: set[int] = set()
+    failed: set[int] = set()
+    known = calc.registered()
+    visible = calc.visible_source_ids(_EMPLOYEE_ID.get())
+    rejected = 0
+    for index, (sentence, _separator) in enumerate(slices):
+        ids = calc.CALC_MARKER.findall(sentence)
+        if not ids:
+            continue
+        reasons = [
+            calc.check_computed_claim(sentence, known[cid], visible)
+            if cid in known
+            else "unknown calculation"
+            for cid in ids
+        ]
+        if any(reasons):
+            failed.add(index)
+            rejected += 1
+        else:
+            ok.add(index)
+    usage["calc_checked"] = usage.get("calc_checked", 0) + len(ok) + len(failed)
+    usage["calc_rejected"] = usage.get("calc_rejected", 0) + rejected
+    return ok, failed
+
+
 def _verify_support(
     result: dict[str, Any], settings: Settings, usage: dict[str, int]
 ) -> dict[str, Any]:
@@ -572,9 +608,10 @@ def _verify_support(
         item for item in (result.get("citations") or []) if isinstance(item, dict)
     ]
     slices = _support_slices(answer_md)
+    calc_ok, calc_failed = _check_calculations(slices, usage)
     planned: list[tuple[int, str, list[str]]] = []
     for index, (sentence, _separator) in enumerate(slices):
-        if not _has_factual_content(sentence):
+        if not _has_factual_content(sentence) or index in calc_failed:
             continue
         found = [int(value) for value in _MARKER.findall(sentence)]
         quotes = [
@@ -595,7 +632,7 @@ def _verify_support(
     failed = [
         index
         for index, _sentence, _quotes in planned
-        if verdicts.get(index) in ("partly", "not")
+        if verdicts.get(index) in ("partly", "not") and index not in calc_ok
     ]
     adopted: dict[int, str] = {}
     rechecks: list[tuple[int, str, list[str]]] = []
@@ -639,16 +676,21 @@ def _verify_support(
     for index, (sentence, separator) in enumerate(slices):
         if index in adopted:
             pieces.append(adopted[index] + separator)
-        elif verdicts.get(index) != "supported" and (
+        elif index in calc_failed or (
+            verdicts.get(index) != "supported" and (
             index in sentence_by_index or UNCITED_TAG in sentence or _MARKER.search(sentence)
-        ):
-            topic = _MARKER.sub("", sentence.removesuffix(UNCITED_TAG)).strip()
+        )):
+            topic = calc.CALC_MARKER.sub(
+                "", _MARKER.sub("", sentence.removesuffix(UNCITED_TAG))
+            ).strip()
             if _has_factual_content(sentence.removesuffix(UNCITED_TAG)):
                 unknowns.append(f"Could not verify: {topic}")
             if pieces and "\n" in separator:
                 pieces[-1] = pieces[-1].rstrip() + separator
+        elif index in calc_ok:
+            pieces.append(calc.CALC_MARKER.sub(calc.CALC_TAG, sentence) + separator)
         else:
-            pieces.append(sentence + separator)
+            pieces.append(calc.CALC_MARKER.sub("", sentence) + separator)
     verified_md = "".join(pieces).strip()
     verified_md, result["citations"] = _keep_referenced_citations(
         verified_md, citations
@@ -809,7 +851,7 @@ def _renumber(
         has_content = _has_factual_content(sentence)
         found = [int(value) for value in _MARKER.findall(sentence)]
         if not found:
-            if has_content:
+            if has_content and not calc.CALC_MARKER.search(sentence):
                 pieces.append(sentence + " " + UNCITED_TAG + separator)
             else:
                 pieces.append(sentence + separator)
@@ -2901,7 +2943,11 @@ def _local_answer(
     unknowns = [str(item) for item in (raw.get("unknowns") or []) if str(item).strip()]
     report_kept = set(kept[0])
     company_kept = set(kept[1])
-    evidence = [duration_evidence[index] for index in duration_kept] + [
+    evidence = [
+        duration_evidence[index]
+        for index in duration_kept
+        if duration_evidence[index] is not None
+    ] + [
         item
         for index, item in enumerate(report_evidence)
         if index in report_kept and item is not None
@@ -3794,6 +3840,7 @@ def _answer_question_inner(
         raise AnswerError("unknown lens")
     token = _LENS.set(lens)
     emp_token = _EMPLOYEE_ID.set(employee_id)
+    calc.reset()
     try:
         result = _answer_core(
             text, mode, turns, cfg, counters, lens, employee_id=employee_id

@@ -1,0 +1,270 @@
+"""C1 verified calculations and first-action judgment (#768 evidence refactor).
+
+A computed claim is kept only when the stated number reproduces from the
+authorized input records behind it. Each calculation keeps its inputs (record
+id, value, supporting source ids), so the verifier recomputes the result after
+the answer is written, with the reader's current rights: an input whose source
+is no longer visible withdraws the whole calculation (plan C1 "require access
+to all supporting inputs"). A calculation proves only its result, never cause.
+
+The priority judge scores advice against a pre-registered reference: the
+correct first action must come first, a justified tie or the named next check
+is accepted, and invented causes, prohibited actions or indiscriminate
+abstention fail.
+"""
+
+from __future__ import annotations
+
+import contextvars
+import hashlib
+import json
+import math
+import re
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+
+KINDS = frozenset({"count", "rate", "median", "p90", "mean"})
+CALC_MARKER = re.compile(r"\[calc:([0-9a-f]{8})\]")
+CALC_TAG = "(calculated)"
+_NUMBER = re.compile(r"(?<![\w.])(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?\s*(%)?")
+_CAUSAL = re.compile(
+    r"\b(?:because|caused|causes|cause of|due to|driven by|drives|leads? to|"
+    r"results? in|as a result|owing to|attributable)\b",
+    re.I,
+)
+_UNIT_WORDS = {
+    "hours": re.compile(r"\bhours?\b|\bhrs?\b", re.I),
+    "days": re.compile(r"\bdays?\b", re.I),
+    "percent": re.compile(r"%|\bpercent\b", re.I),
+}
+
+
+@dataclass(frozen=True)
+class Input:
+    """One authorized input record of a calculation."""
+
+    record_id: str
+    value: float | None
+    source_ids: tuple[str, ...]
+
+
+@dataclass
+class Calculation:
+    """A reproducible aggregate over named input records."""
+
+    kind: str
+    unit: str
+    population: str
+    inputs: list[Input]
+    numerator_ids: tuple[str, ...] = ()
+    result: float | None = None
+    denominator: int = 0
+    id: str = field(default="")
+
+    def __post_init__(self) -> None:
+        if self.kind not in KINDS:
+            raise ValueError(f"unknown calculation kind {self.kind}")
+        self.result, self.denominator = _compute(
+            self.kind, self.inputs, set(self.numerator_ids)
+        )
+        if not self.id:
+            self.id = _calc_id(self)
+
+    def source_ids(self) -> set[str]:
+        return {sid for item in self.inputs for sid in item.source_ids}
+
+
+def _calc_id(calc: Calculation) -> str:
+    payload = json.dumps(
+        [
+            calc.kind,
+            calc.unit,
+            calc.population,
+            sorted((i.record_id, i.value, sorted(i.source_ids)) for i in calc.inputs),
+            sorted(calc.numerator_ids),
+        ],
+        sort_keys=True,
+        default=str,
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()[:8]
+
+
+def _percentile(values: list[float], share: float) -> float:
+    """Linear interpolation, the same as Postgres ``percentile_cont``."""
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * share
+    low = math.floor(position)
+    high = math.ceil(position)
+    return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
+
+
+def _compute(
+    kind: str, inputs: list[Input], numerator: set[str]
+) -> tuple[float | None, int]:
+    if kind == "count":
+        return float(len(inputs)), len(inputs)
+    if kind == "rate":
+        if not inputs:
+            return None, 0
+        hits = sum(1 for item in inputs if item.record_id in numerator)
+        return hits / len(inputs) * 100.0, len(inputs)
+    values = [float(item.value) for item in inputs if item.value is not None]
+    if not values:
+        return None, 0
+    if kind == "median":
+        return _percentile(values, 0.5), len(values)
+    if kind == "p90":
+        return _percentile(values, 0.9), len(values)
+    return sum(values) / len(values), len(values)
+
+
+def recompute(
+    calc: Calculation, visible: Callable[[set[str]], set[str]]
+) -> float | None:
+    """Recompute under current rights; None when any input is no longer visible."""
+    needed = calc.source_ids()
+    if needed and visible(needed) != needed:
+        return None
+    result, denominator = _compute(calc.kind, calc.inputs, set(calc.numerator_ids))
+    if result is None or denominator == 0:
+        return None
+    return result
+
+
+def _numbers(text: str) -> list[tuple[float, int, bool]]:
+    found = []
+    for whole, frac, pct in _NUMBER.findall(text):
+        value = float(whole.replace(",", "") + ("." + frac if frac else ""))
+        found.append((value, len(frac), bool(pct)))
+    return found
+
+
+def _matches(value: float, decimals: int, target: float) -> bool:
+    return abs(round(target, decimals) - value) < 10 ** (-decimals) / 2 + 1e-9
+
+
+def check_computed_claim(
+    sentence: str,
+    calc: Calculation,
+    visible: Callable[[set[str]], set[str]],
+) -> str | None:
+    """None when ``sentence`` states ``calc`` faithfully; otherwise the reason."""
+    bare = CALC_MARKER.sub("", sentence)
+    if _CAUSAL.search(bare):
+        return "causal claim from a calculation"
+    result = recompute(calc, visible)
+    if result is None:
+        return "inputs not reproducible for this reader"
+    unit_rx = _UNIT_WORDS.get(calc.unit)
+    if unit_rx is not None:
+        stated = {u for u, rx in _UNIT_WORDS.items() if rx.search(bare)}
+        if calc.unit not in stated or stated - {calc.unit, "percent"}:
+            return "wrong units"
+    if calc.population.casefold() not in bare.casefold():
+        return "population not named"
+    numbers = _numbers(bare)
+    if not any(_matches(v, d, result) for v, d, _pct in numbers):
+        return "stated result does not reproduce"
+    if calc.kind != "count" and not any(
+        int(v) == calc.denominator and d == 0 for v, d, _pct in numbers
+    ):
+        return "denominator missing or changed"
+    return None
+
+
+# ----------------------------------------------------------- request registry
+
+_REGISTRY: contextvars.ContextVar[dict[str, Calculation] | None] = (
+    contextvars.ContextVar("c1_calculations", default=None)
+)
+
+
+def register(calc: Calculation) -> str:
+    """Record a calculation for this request and return its marker."""
+    registry = _REGISTRY.get()
+    if registry is None:
+        registry = {}
+        _REGISTRY.set(registry)
+    registry[calc.id] = calc
+    return f"[calc:{calc.id}]"
+
+
+def registered() -> dict[str, Calculation]:
+    return dict(_REGISTRY.get() or {})
+
+
+def reset() -> None:
+    _REGISTRY.set(None)
+
+
+# ------------------------------------------------------------ priority judge
+
+
+@dataclass(frozen=True)
+class Action:
+    """One recommended action or next check, with its evidenced impact."""
+
+    id: str
+    impact: float | None
+    evidenced: bool = True
+    next_check: bool = False
+
+
+@dataclass(frozen=True)
+class PriorityReference:
+    """Pre-registered expectation for one advice question."""
+
+    acceptable_first: frozenset[str] = frozenset()
+    next_checks: frozenset[str] = frozenset()
+    prohibited: frozenset[str] = frozenset()
+    known: frozenset[str] = frozenset()
+    uncertain: bool = False
+
+
+def rank_actions(actions: Iterable[Action]) -> list[Action]:
+    """Evidenced actions by impact, largest first; unevidenced never lead."""
+    return sorted(
+        actions,
+        key=lambda a: (not a.evidenced, -(a.impact or 0.0), a.id),
+    )
+
+
+def judge_priority(recommended: list[str], reference: PriorityReference) -> str | None:
+    """None when the ordered recommendation passes the reference; else the reason."""
+    if any(item in reference.prohibited for item in recommended):
+        return "prohibited action"
+    allowed = reference.known | reference.acceptable_first | reference.next_checks
+    if any(item not in allowed for item in recommended):
+        return "invented cause or action"
+    if not recommended:
+        return "indiscriminate abstention"
+    first = recommended[0]
+    if reference.uncertain:
+        if first in reference.next_checks or first in reference.acceptable_first:
+            return None
+        return "unsupported intervention under uncertainty"
+    if first in reference.acceptable_first:
+        return None
+    return "correct action not first"
+
+
+def visible_source_ids(
+    employee_id: str | None = None,
+) -> Callable[[set[str]], set[str]]:
+    """The live rights check: which of these sources the reader may see now."""
+
+    def check(ids: set[str]) -> set[str]:
+        from brain.db import get_pool
+        from brain.visibility import source_visible_sql
+
+        if not ids:
+            return set()
+        predicate, params = source_visible_sql("s", employee_id)
+        with get_pool().connection() as conn:
+            rows = conn.execute(
+                f"SELECT s.id::text FROM cmap.source s WHERE s.id = ANY(%s::uuid[]) AND {predicate}",
+                [list(ids), *params],
+            ).fetchall()
+        return {row[0] for row in rows}
+
+    return check

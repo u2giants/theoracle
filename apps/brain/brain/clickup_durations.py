@@ -8,6 +8,7 @@ from typing import Any
 
 import psycopg
 
+from brain.answer.calc import Calculation, Input, register
 from brain.db import get_pool
 from brain.visibility import source_visible_sql
 
@@ -47,9 +48,6 @@ def clickup_duration_items(
 
     open_only = bool(_OPEN.search(question) or _NOT_CLOSED.search(question))
     mean_requested = bool(_MEAN.search(question))
-    statistic = (
-        "avg(hours)" if mean_requested else "percentile_cont(0.5) WITHIN GROUP (ORDER BY hours)"
-    )
     statistic_label = "Arithmetic mean" if mean_requested else "Median"
     # Shared workspace evidence gives every employee the same eligible cohort
     # and keeps restricted material out of aggregate counts as well as citations.
@@ -120,15 +118,13 @@ def clickup_duration_items(
               AND occurred_at > previous_at
             ORDER BY task_id, occurred_at DESC, id DESC
         ), samples AS MATERIALIZED (
-            SELECT d.hours, c.source_id, c.last_seen,
+            SELECT c.task_id, d.hours, c.source_id, c.last_seen,
                    (c.complete IS NOT TRUE) AS incomplete
             FROM cohort c LEFT JOIN durations d USING (task_id)
         )
-        SELECT count(*), count(hours), {statistic},
-               count(*) FILTER (WHERE incomplete),
-               count(hours) FILTER (WHERE incomplete),
-               (array_agg(source_id::text ORDER BY (hours IS NULL), last_seen DESC, source_id))[1:3]
+        SELECT task_id, hours::float8, source_id::text, incomplete
         FROM samples
+        ORDER BY (hours IS NULL), last_seen DESC, source_id
     """
     params = [
         _SUBMITTED,
@@ -144,15 +140,36 @@ def clickup_duration_items(
     try:
         with get_pool().connection() as conn, conn.transaction():
             conn.execute("SET LOCAL statement_timeout = '5s'")
-            total, measured, elapsed, incomplete, measured_incomplete, sources = (
-                conn.execute(sql, params).fetchone()
-            )
+            rows = conn.execute(sql, params).fetchall()
     except psycopg.Error as exc:
         _LOG.warning("ClickUp duration evidence unavailable (%s)", exc.sqlstate)
         return [], []
 
-    if not total:
+    if not rows:
         return [], []
+    total = len(rows)
+    measured = sum(1 for _task, hours, _src, _inc in rows if hours is not None)
+    incomplete = sum(1 for *_rest, inc in rows if inc)
+    measured_incomplete = sum(
+        1 for _task, hours, _src, inc in rows if inc and hours is not None
+    )
+    sources = [src for _task, _hours, src, _inc in rows[:3]]
+    population = "open licensing tasks" if open_only else "licensing tasks"
+    calculation = (
+        Calculation(
+            kind="mean" if mean_requested else "median",
+            unit="hours",
+            population=population,
+            inputs=[
+                Input(str(task), float(hours), (src,))
+                for task, hours, src, _inc in rows
+                if hours is not None
+            ],
+        )
+        if measured
+        else None
+    )
+    elapsed = calculation.result if calculation else None
     scope = "recorded as open " if open_only else ""
     findings = [
         f"ClickUp concept submission to approval cohort: {total:,} licensing tasks {scope}"
@@ -164,6 +181,7 @@ def clickup_duration_items(
     timings = f"ClickUp timing: {measured:,} of {total:,} had a usable submission-to-approval interval."
     if measured:
         timings += f" {statistic_label} observed elapsed time: {elapsed:,.1f} hours."
+        marker = register(calculation)
         findings.append(
             f"ClickUp measured intervals: {measured_incomplete:,} of {measured:,} measured tasks "
             f"({measured_incomplete / measured:.1%}) have an incomplete or unverified oldest boundary."
@@ -177,6 +195,16 @@ def clickup_duration_items(
             "creation boundary. The cited activity records are examples from the cohort.",
         ]
     )
-    return [f"{text} (sources: {', '.join(sources)})" for text in findings], [
-        {"text": text, "source_ids": sources} for text in findings
-    ]
+    lines = [f"{text} (sources: {', '.join(sources)})" for text in findings]
+    if measured:
+        # C1: the verified calculation; cite its marker to state the result
+        # without a quote. Name the population and denominator with the units.
+        lines.append(
+            f"VERIFIED CALCULATION {marker}: {statistic_label.lower()} "
+            f"{elapsed:,.1f} hours across {measured:,} {population} with a usable "
+            "submission-to-approval interval. Cite as "
+            f"\"... {elapsed:,.1f} hours ... {measured:,} {population} ... {marker}\".",
+        )
+    return lines, [{"text": text, "source_ids": sources} for text in findings] + [
+        None
+    ] * (len(lines) - len(findings))
