@@ -70,10 +70,8 @@ _FLEX_SLOTS = threading.BoundedSemaphore(FLEX_PROCESS_INFLIGHT)
 _flex_pause_until = 0.0
 _flex_pause_lock = threading.Lock()
 FLEX_MAX_PAUSE_SECONDS = 30.0
-# One flex call gets this long in all, from the moment it starts, before its
-# window is given up for this run (#768). Without it one slow call (240 s
-# reads x 3 tries x 3 call retries) held a whole bundle for over an hour and
-# nothing was marked read. A late answer still lands in the result cache.
+# After this budget, flex calls stop starting new attempts. Relations can
+# return early because an in-flight answer can still land in the result cache.
 FLEX_CALL_DEADLINE_SECONDS = 120.0
 FLEX_DEADLINE_ERROR = "flex deadline"
 
@@ -100,10 +98,12 @@ def _pause_all_flex(seconds: float) -> None:
         _flex_pause_until = max(_flex_pause_until, time.monotonic() + seconds)
 
 
-def _wait_flex_pause() -> None:
+def _wait_flex_pause(deadline: float | None) -> None:
     while True:
         with _flex_pause_lock:
             left = _flex_pause_until - time.monotonic()
+        if deadline is not None:
+            left = min(left, deadline - time.monotonic())
         if left <= 0:
             return
         time.sleep(min(left, FLEX_MAX_PAUSE_SECONDS))
@@ -465,6 +465,12 @@ def _cancel_remote_batch(
         logger.warning("failed to cancel timed-out batch %s: %s", batch_id, exc)
 
 
+def _flex_deadline_result(item: BatchItem) -> BatchResult:
+    return BatchResult(
+        custom_id=item.custom_id, status="error", payload=None, error=FLEX_DEADLINE_ERROR
+    )
+
+
 def _post_flex_response(
     model: str,
     item: BatchItem,
@@ -474,7 +480,7 @@ def _post_flex_response(
     parse: Callable[[str], dict[str, Any]],
     timeout: float,
     reserve_flex: Callable[[dict[str, Any]], bool] | None = None,
-    on_start: Callable[[], None] | None = None,
+    deadline: float | None = None,
 ) -> BatchResult:
     """Complete one stalled batch tail item via ``/v1/responses`` ``service_tier='flex'``."""
     bare_model = openai_model_name(model)
@@ -494,20 +500,28 @@ def _post_flex_response(
     resp: httpx.Response | None = None
     last_exc: Exception | None = None
     for attempt in range(3):
-        if reserve_flex is not None and not reserve_flex(body):
-            return BatchResult(custom_id=item.custom_id, status="capped", payload=None)
+        _wait_flex_pause(deadline)
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if (remaining is not None and remaining <= 0) or not _FLEX_SLOTS.acquire(
+            timeout=remaining
+        ):
+            return _flex_deadline_result(item)
         try:
-            _wait_flex_pause()
-            with _FLEX_SLOTS:
-                if on_start is not None:
-                    on_start()
-                    on_start = None
+            try:
+                if reserve_flex is not None and not reserve_flex(body):
+                    return BatchResult(
+                        custom_id=item.custom_id, status="capped", payload=None
+                    )
+                if deadline is not None and time.monotonic() >= deadline:
+                    return _flex_deadline_result(item)
                 resp = httpx.post(
                     f"{base_url}/responses",
                     headers={"Authorization": f"Bearer {api_key}"},
                     json=body,
                     timeout=max(timeout, 240.0),
                 )
+            finally:
+                _FLEX_SLOTS.release()
             if resp.status_code == 429:
                 from brain.llm import is_credit_exhausted  # noqa: PLC0415
 
@@ -765,12 +779,11 @@ def run_flex(
             on_result(res)
     if not todo:
         return results
-    started: dict[str, float] = {}
+    deadlines: dict[str, float] = {}
 
     def _one(item: BatchItem) -> BatchResult:
-        def _mark() -> None:
-            started[item.custom_id] = time.monotonic()
-
+        deadline = time.monotonic() + FLEX_CALL_DEADLINE_SECONDS
+        deadlines[item.custom_id] = deadline
         res = _post_flex_response(
             model,
             item,
@@ -779,7 +792,7 @@ def run_flex(
             parse=parse,
             timeout=timeout,
             reserve_flex=reserve_flex,
-            on_start=_mark,
+            deadline=deadline,
         )
         if cache and res.status == "ok" and res.payload is not None:
             _store_flex_cache(hashes[res.custom_id], res.payload)
@@ -793,24 +806,29 @@ def run_flex(
     pool = ThreadPoolExecutor(max_workers=min(FLEX_CONCURRENCY, len(todo)))
     try:
         pending = {pool.submit(_one, item): item for item in todo}
+        # Queued work gets another wave while workers are making progress.
+        # Uncached intake waits for in-flight HTTP responses so it can save
+        # paid decisions, including responses received after the retry budget.
+        queue_budget = FLEX_CALL_DEADLINE_SECONDS
+        if not cache:
+            queue_budget += max(timeout, 240.0)
+        queue_deadline = time.monotonic() + queue_budget
         while pending:
             done, _ = wait(pending, timeout=1.0, return_when=FIRST_COMPLETED)
+            if done:
+                queue_deadline = time.monotonic() + queue_budget
             for fut in done:
                 pending.pop(fut)
                 _finish(fut.result())
             now = time.monotonic()
             for fut, item in list(pending.items()):
-                begun = started.get(item.custom_id)
-                if begun is not None and now - begun > FLEX_CALL_DEADLINE_SECONDS:
+                deadline = deadlines.get(item.custom_id)
+                if now >= queue_deadline and fut.cancel():
                     pending.pop(fut)
-                    _finish(
-                        BatchResult(
-                            custom_id=item.custom_id,
-                            status="error",
-                            payload=None,
-                            error=FLEX_DEADLINE_ERROR,
-                        )
-                    )
+                    _finish(_flex_deadline_result(item))
+                elif cache and deadline is not None and now >= deadline:
+                    pending.pop(fut)
+                    _finish(fut.result() if fut.done() else _flex_deadline_result(item))
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
     return results

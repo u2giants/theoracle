@@ -764,6 +764,47 @@ def test_billing_error_retries_job_without_failing_chunks(
     assert failed_rows == 0
 
 
+def test_missing_relations_model_finishes_source_with_retryable_passage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from brain.extract import relations
+
+    events: list[tuple[Any, ...]] = []
+    settings = relations.Settings(brain_colab_lease_enabled=False)
+    monkeypatch.setattr(relations, "get_settings", lambda: settings)
+    monkeypatch.setattr(relations, "_source_origin", lambda _: None)
+    monkeypatch.setattr(relations, "stage_model", lambda *_: None)
+    chunks = [
+        ("chatter", "Hi", "chatter"),
+        ("done", "Already extracted", None),
+        ("pending", "Still needs extraction", None),
+    ]
+    monkeypatch.setattr(relations, "_load_chunks", lambda _: ("pdf", chunks))
+    monkeypatch.setattr(relations, "_load_mentions", lambda _: {})
+    monkeypatch.setattr(relations, "_load_done", lambda *_: {"done"})
+    monkeypatch.setattr(
+        relations,
+        "record_chunk_failure",
+        lambda cid, stage, _: events.append((cid, stage)),
+    )
+
+    def finish(source_id: str, *, generation: tuple[str | None]) -> str:
+        events.append((source_id, generation))
+        return "partial"
+
+    monkeypatch.setattr(relations, "finish_source", finish)
+    monkeypatch.setattr(
+        relations, "source_chain_ended",
+        lambda sid, *, failed, generation: events.append((sid, failed, generation)),
+    )
+    relations.handle_relations({"payload": {"source_id": "source"}})
+    assert events == [
+        ("pending", "relations"),
+        ("source", ("chatter",)),
+        ("source", True, ("chatter",)),
+    ]
+
+
 def test_is_billing_error_markers() -> None:
     """402, OpenAI insufficient_quota and OpenRouter key limits count as billing."""
     import httpx

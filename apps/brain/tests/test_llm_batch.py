@@ -1348,26 +1348,87 @@ def test_run_flex_gives_up_a_call_past_its_deadline(
     from brain import llm_batch as lb
 
     release = threading.Event()
+    finished = threading.Event()
 
     def _fake_post(model: str, item: Any, **kwargs: Any) -> Any:
-        kwargs["on_start"]()
         if item.custom_id == "slow":
             release.wait(5)
         return lb.BatchResult(custom_id=item.custom_id, status="ok", payload={"n": 1})
 
     monkeypatch.setattr(lb, "_post_flex_response", _fake_post)
+    monkeypatch.setattr(lb, "_load_flex_cache", lambda _: {})
+    monkeypatch.setattr(lb, "_store_flex_cache", lambda *_: finished.set())
     monkeypatch.setattr(lb, "FLEX_CALL_DEADLINE_SECONDS", 0.2)
-    items = [lb.BatchItem(custom_id=c, prompt="p json") for c in ("fast", "slow")]
+    monkeypatch.setattr(lb, "FLEX_CONCURRENCY", 1)
+    items = [lb.BatchItem(custom_id=c, prompt="p json") for c in ("slow", "queued")]
     settings = lb.Settings(brain_openai_api_key="sk-test")
     try:
         out = lb.run_flex(
-            "openai/gpt-5.2", items, settings=settings, parse=lambda s: {}
+            "openai/gpt-5.2", items, settings=settings, parse=lambda s: {}, cache=True
         )
     finally:
         release.set()
-    assert out["fast"].status == "ok"
-    assert out["slow"].status == "error"
+        assert finished.wait(2)
     assert out["slow"].error == lb.FLEX_DEADLINE_ERROR
+    assert out["queued"].error == lb.FLEX_DEADLINE_ERROR
+
+
+def test_run_flex_delivers_late_uncached_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    from brain import llm_batch as lb
+
+    wait = lb.wait
+
+    def post(_model: str, item: Any, *, deadline: float, **_kwargs: Any) -> Any:
+        lb.time.sleep(max(0, deadline - lb.time.monotonic()) + 0.1)
+        return lb.BatchResult(custom_id=item.custom_id, status="ok", payload={"n": 1})
+
+    monkeypatch.setattr(lb, "_post_flex_response", post)
+    monkeypatch.setattr(
+        lb,
+        "wait",
+        lambda futures, *, timeout, return_when: wait(
+            futures, timeout=min(timeout, 0.01), return_when=return_when
+        ),
+    )
+    monkeypatch.setattr(lb, "FLEX_CALL_DEADLINE_SECONDS", 0.01)
+    seen: list[Any] = []
+    out = lb.run_flex(
+        "openai/gpt-5.2",
+        [lb.BatchItem(custom_id="late", prompt="p json")],
+        settings=lb.Settings(brain_openai_api_key="sk-test"),
+        parse=lambda _: {},
+        on_result=seen.append,
+    )
+    assert out["late"].status == "ok"
+    assert seen == [out["late"]]
+
+
+def test_flex_does_not_retry_after_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    from brain import llm_batch as lb
+
+    clock = [0.0]
+    calls: list[bool] = []
+
+    def post(*_args: Any, **_kwargs: Any) -> Any:
+        calls.append(True)
+        clock[0] = 2.0
+        return lb.httpx.Response(503)
+
+    monkeypatch.setattr(lb, "_flex_pause_until", 0.0)
+    monkeypatch.setattr(lb.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(lb.time, "sleep", lambda _: None)
+    monkeypatch.setattr(lb.httpx, "post", post)
+    result = lb._post_flex_response(
+        "openai/gpt-5.2",
+        lb.BatchItem(custom_id="expired", prompt="p json"),
+        api_key="sk-test",
+        base_url="https://example.invalid",
+        parse=lambda _: {},
+        timeout=1.0,
+        deadline=1.0,
+    )
+    assert result.error == lb.FLEX_DEADLINE_ERROR
+    assert calls == [True]
 
 
 def test_flex_429_pauses_with_retry_after_then_succeeds(
