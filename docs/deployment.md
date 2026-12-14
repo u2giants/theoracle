@@ -145,7 +145,10 @@ None of these deploys:
 - `pr-check.yml` — Vercel contract guard, production `@oracle/web` build, DB guards, fresh-database
   migration gate, and the advisory Drizzle journal drift check (`PROD_DIRECT_URL`; skips if absent).
 - `task-gates.yml` — task-classification policy gate.
-- `brain-ci.yml` — brain service tests.
+- `brain-ci.yml` — brain service tests. **"brain tests" is a required check on `main`** (ruleset
+  "Require brain tests", no bypass, since 2026-12-13; auto-merge enabled). The review fixer had merged
+  [#1429](https://github.com/u2giants/theoracle/pull/1429) before its tests finished, breaking live retraction and
+  email collection. Keep the check reporting on every PR: filter paths in its scope job, never in `on:`.
 - `brain-image.yml` — builds the brain image on PRs; publishes to GHCR on `main`.
 - `ai-review.yml`, `review-fixer.yml` — advisory AI review and its fixer.
 
