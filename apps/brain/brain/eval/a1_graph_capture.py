@@ -138,7 +138,7 @@ def capture(
     failures: dict[str, int] = {}
     source_copies = 0
     source_ids: set[str] = set()
-    source_conv: dict[str, str] = {}
+    source_conv: dict[str, set[str]] = {}
     coverage: dict[str, set[str]] = {}
     # Earliest in-window receipt, with the bounds of that same copy.
     received: dict[str, tuple[Any, Any, Any]] = {}
@@ -164,7 +164,7 @@ def capture(
             mid = m.get("internetMessageId") or m.get("id")
             source_copies += 1
             source_ids.add(mid)
-            source_conv[mid] = str(m.get("conversationId") or cid)
+            source_conv.setdefault(mid, set()).add(str(m.get("conversationId") or cid))
             found.add(cid)
             when = _parse_ts(m.get("receivedDateTime"))
             start, mark = windows.get(box, (None, None))
@@ -200,6 +200,7 @@ def capture(
     oracle_active: set[str] = set()
     oracle_retracted: set[str] = set()
     oracle_checked: set[str] = set()
+    oracle_same_conversation: set[str] = set()
     complete = searched - incomplete
     # One scan for all conversations: a query per conversation rescanned the
     # whole email table each time and took most of an hour in production.
@@ -210,6 +211,8 @@ def capture(
     for cid, mid, retracted in rows:
         if mid:
             (oracle_retracted if retracted else oracle_active).add(mid)
+            if cid in source_conv.get(mid, ()):
+                oracle_same_conversation.add(mid)
             if not retracted and cid in complete:
                 oracle_checked.add(mid)
 
@@ -224,7 +227,7 @@ def capture(
         r[0]: r[1]
         for r in (conn.execute(GLOBAL_SQL, (norms,)).fetchall() if norms else [])
     }
-    per_conversation_missing = source_ids - oracle_active - oracle_retracted
+    per_conversation_missing = source_ids - oracle_same_conversation
     active_any = {
         s for s in source_ids if s in oracle_active or held.get(_norm(s)) is True
     }
@@ -242,14 +245,14 @@ def capture(
     continuity: dict[str, int] = {}
     for s in other:
         convs = set(stored.get(_norm(s)) or [])
-        if source_conv.get(s) in convs:
+        if source_conv[s] & convs:
             kind = "same_conversation_id_format_differs"
         elif convs == {""}:
             kind = "stored_without_conversation_id"
         elif len(convs) > 1:
             kind = "stored_under_several_conversations"
         else:
-            kind = "conversation_changed_at_source"
+            kind = "stored_under_different_conversation"
         continuity[kind] = continuity.get(kind, 0) + 1
 
     result: dict[str, Any] = {
