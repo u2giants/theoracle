@@ -985,3 +985,26 @@ def test_mailbox_lock_timeout_records_stale_without_overwriting_connector_health
     state = _state(db, "email")
     assert state["status"] == ("auth_expired" if case == "auth_expired" else "healthy")
     assert state["backoff_until"] is None
+
+
+def test_watermark_write_failure_defers_one_partition_not_the_pass(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#768 B1: no single partition's bookkeeping can abort a whole pass."""
+    _roster(db, EMP_A, ["email"])
+    _roster(db, EMP_B, ["email"])
+    _cursor(db, "email", **{EMP_A: T0, EMP_B: T0})
+    _fetchers(monkeypatch, email=lambda *_a: PartitionResult(threads_written=1))
+    real = collect._advance_partition
+
+    def advance(conn: Any, origin: str, emp: str, at: Any) -> None:
+        if emp == EMP_A:
+            raise RuntimeError("canceling statement due to statement timeout")
+        real(conn, origin, emp, at)
+
+    monkeypatch.setattr(collect, "_advance_partition", advance)
+    report = collect.run_collect(_settings())
+    st = _state(db, "email")
+    assert report["partitions_ok"] == 1
+    assert datetime.fromisoformat(st["cursor"][EMP_A]) == T0
+    assert datetime.fromisoformat(st["cursor"][EMP_B]) > T0

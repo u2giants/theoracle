@@ -791,7 +791,18 @@ def run_collect(
                     continue
                 report["retracted"] += retracted
                 seen |= res.seen
-                _advance_partition(conn, origin, person.employee_id, now)
+                try:
+                    _advance_partition(conn, origin, person.employee_id, now)
+                except Exception as exc:  # noqa: BLE001 - one partition never stops others
+                    # The items are committed; this partition is read again from
+                    # its old watermark next pass (#768 B1: no whole-pass aborts).
+                    conn.rollback()
+                    logger.warning(
+                        "intake_collect %s watermark deferred: %s", origin, type(exc).__name__
+                    )
+                    full_pass = False
+                    backfill_complete = False
+                    continue
                 ok += 1
             report["partitions_ok"] += ok
             report["partitions_failed"] += failed
