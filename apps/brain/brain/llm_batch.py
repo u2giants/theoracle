@@ -672,8 +672,12 @@ def run_flex(
     on_result: Callable[[BatchResult], None] | None = None,
     timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
     reserve_flex: Callable[[dict[str, Any]], bool] | None = None,
+    cache: bool = False,
 ) -> dict[str, BatchResult]:
     """Run each item on ``service_tier='flex'``: batch price, no batch queue (#768).
+
+    ``cache=True`` (relations only) replays answers finished within
+    ``FLEX_CACHE_HOURS`` so a restarted bundle does not ask again.
 
     ``on_result`` runs in the caller's thread as each item finishes, so a
     caller can save every result at once.
@@ -685,7 +689,7 @@ def run_flex(
     if not items:
         return results
     hashes = {item.custom_id: _request_hash(model, item) for item in items}
-    cached = _load_flex_cache(list(hashes.values()))
+    cached = _load_flex_cache(list(hashes.values())) if cache else {}
     todo: list[BatchItem] = []
     for item in items:
         payload = cached.get(hashes[item.custom_id])
@@ -715,7 +719,7 @@ def run_flex(
         for fut in as_completed(futs):
             res = fut.result()
             results[res.custom_id] = res
-            if res.status == "ok" and res.payload is not None:
+            if cache and res.status == "ok" and res.payload is not None:
                 _store_flex_cache(hashes[res.custom_id], res.payload)
             if on_result is not None:
                 on_result(res)
@@ -724,7 +728,11 @@ def run_flex(
 
 # Finished flex answers survive a brain restart (#768): a bundle restarted
 # mid-round replays its finished requests from here instead of re-asking.
-FLEX_CACHE_DAYS = 3
+# Rows are model output derived from already-screened chunk text and are not
+# tied to a source, so they live only a few hours: a retraction or quarantine
+# is never shadowed for longer than that, and nothing outlives a bundle's
+# restart window.
+FLEX_CACHE_HOURS = 6
 
 
 def _load_flex_cache(request_hashes: list[str]) -> dict[str, dict[str, Any]]:
@@ -738,8 +746,8 @@ def _load_flex_cache(request_hashes: list[str]) -> dict[str, dict[str, Any]]:
             rows = conn.execute(
                 "SELECT request_hash, payload FROM cmap.flex_result_cache "
                 "WHERE request_hash = ANY(%s) "
-                "AND created_at > now() - make_interval(days => %s)",
-                (request_hashes, FLEX_CACHE_DAYS),
+                "AND created_at > now() - make_interval(hours => %s)",
+                (request_hashes, FLEX_CACHE_HOURS),
             ).fetchall()
             conn.commit()
     except Exception:  # noqa: BLE001 - the cache is an optimisation only
@@ -764,10 +772,10 @@ def _store_flex_cache(request_hash: str, payload: dict[str, Any]) -> None:
             )
             conn.execute(
                 "DELETE FROM cmap.flex_result_cache WHERE created_at < "
-                "now() - make_interval(days => %s) AND request_hash IN ("
+                "now() - make_interval(hours => %s) AND request_hash IN ("
                 "SELECT request_hash FROM cmap.flex_result_cache WHERE created_at < "
-                "now() - make_interval(days => %s) LIMIT 50)",
-                (FLEX_CACHE_DAYS, FLEX_CACHE_DAYS),
+                "now() - make_interval(hours => %s) LIMIT 50)",
+                (FLEX_CACHE_HOURS, FLEX_CACHE_HOURS),
             )
             conn.commit()
     except Exception:  # noqa: BLE001 - the cache is an optimisation only

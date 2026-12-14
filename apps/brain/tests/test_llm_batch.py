@@ -1307,9 +1307,33 @@ def test_run_flex_replays_finished_answers_after_restart(
     monkeypatch.setattr(lb, "_post_flex_response", _fake_post)
     items = [lb.BatchItem(custom_id=f"r{i}", prompt="p json") for i in range(2)]
     settings = lb.Settings(brain_openai_api_key="sk-test")
-    first = lb.run_flex("openai/gpt-5.2", items, settings=settings, parse=lambda s: {})
-    second = lb.run_flex("openai/gpt-5.2", items, settings=settings, parse=lambda s: {})
+    first = lb.run_flex(
+        "openai/gpt-5.2", items, settings=settings, parse=lambda s: {}, cache=True
+    )
+    second = lb.run_flex(
+        "openai/gpt-5.2", items, settings=settings, parse=lambda s: {}, cache=True
+    )
     assert sorted(posts) == ["r0", "r1"]
+    # Callers that do not opt in (e.g. the intake gate) never use the cache.
+    lb.run_flex("openai/gpt-5.2", items, settings=settings, parse=lambda s: {})
+    assert sorted(posts) == ["r0", "r0", "r1", "r1"]
     assert {k: v.payload for k, v in second.items()} == {
         k: v.payload for k, v in first.items()
     }
+
+
+def test_flex_cache_expires_within_hours(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#768 privacy: cached model output older than FLEX_CACHE_HOURS is never replayed."""
+    from psycopg.types.json import Json
+
+    from brain import llm_batch as lb
+
+    db.execute(
+        "INSERT INTO cmap.flex_result_cache (request_hash, payload, created_at) "
+        "VALUES ('old', %s, now() - make_interval(hours => %s))",
+        (Json({"n": 1}), lb.FLEX_CACHE_HOURS + 1),
+    )
+    db.commit()
+    assert lb._load_flex_cache(["old"]) == {}
