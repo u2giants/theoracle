@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from contextvars import ContextVar
 from pathlib import Path
@@ -71,18 +72,40 @@ def check_database(settings: Settings | None = None) -> bool:
     return True
 
 
+_CONCURRENT_INDEX = re.compile(
+    r"^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)",
+    re.I | re.M,
+)
+
+
 def run_sql(path: str | Path, settings: Settings | None = None) -> None:
     """Execute one SQL file against the database (used by migrations)."""
     cfg = settings if settings is not None else get_settings()
     sql = Path(path).read_text(encoding="utf-8")
     pool = get_pool(cfg)
-    if re.search(r"^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY", sql, re.I | re.M):
+    concurrent = _CONCURRENT_INDEX.search(sql)
+    if concurrent:
         # A concurrent index build cannot run in a transaction, and must be
         # the file's only statement. It takes no write lock while workers run.
+        # An interrupted build leaves an INVALID index that IF NOT EXISTS would
+        # skip forever, so drop it (concurrently) and build again.
+        name = concurrent.group(1)
         with pool.connection() as conn:
             conn.autocommit = True
             try:
                 conn.execute("SET statement_timeout = '15min'")
+                invalid = conn.execute(
+                    "SELECT format('%%I.%%I', n.nspname, c.relname) FROM pg_index i "
+                    "JOIN pg_class c ON c.oid = i.indexrelid "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE c.relname = %s AND NOT i.indisvalid",
+                    (name,),
+                ).fetchall()
+                for (qualified,) in invalid:
+                    logging.getLogger(__name__).warning(
+                        "dropping invalid index %s before rebuilding it", qualified
+                    )
+                    conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {qualified}")
                 conn.execute(sql)
             finally:
                 conn.execute("RESET statement_timeout")
