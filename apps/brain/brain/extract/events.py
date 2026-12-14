@@ -35,6 +35,8 @@ from typing import Any
 
 from psycopg.types.json import Json
 
+from brain.extract.event_kinds import event_kind
+
 logger = logging.getLogger(__name__)
 
 OBJECT_TYPES = (
@@ -849,7 +851,10 @@ def export_ocel(conn: Any, scope: str | None = None) -> dict[str, Any]:
 
     ocel_events = []
     for eid, activity, at, lo, hi, attrs, origin, s, rels in events:
-        attributes = [{"name": "origin", "value": origin}]
+        attributes = [
+            {"name": "origin", "value": origin},
+            {"name": "kind", "value": event_kind(activity)},
+        ]
         if lo is not None:
             attributes.append({"name": "occurred_at_lower", "value": lo.isoformat()})
         if hi is not None:
@@ -885,6 +890,7 @@ def export_ocel(conn: Any, scope: str | None = None) -> dict[str, Any]:
                 "name": a,
                 "attributes": [
                     {"name": "origin", "type": "string"},
+                    {"name": "kind", "type": "string"},
                     {"name": "occurred_at_lower", "type": "time"},
                     {"name": "occurred_at_upper", "type": "time"},
                     {"name": "timestamp_semantics", "type": "string"},
