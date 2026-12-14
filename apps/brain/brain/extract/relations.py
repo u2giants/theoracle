@@ -1471,12 +1471,6 @@ def _run_message_batch(
     active_ids: list[str] = []
     cap_error: FrontierCapReached | None = None
 
-    if credit_breaker_open(OPENAI_BASE_URL) and has_credit_fallback(model, settings):
-        # #768: the OpenAI account is out of credit, so every flex call would
-        # fail and then retry one window at a time. Hand the whole bundle to
-        # the parallel sync path, which goes straight to the fallback.
-        return pending, 0, 0, 0, None
-
     for chunk_id, _win in pending:
         try:
             counters.take_frontier_call()
@@ -2048,6 +2042,10 @@ def handle_relations(job: dict[str, Any]) -> None:
         and pending
         and settings.brain_relations_batch_enabled
         and is_openai_batch_model(model)
+        # Check before claiming siblings or clearing their existing relations.
+        and not (
+            credit_breaker_open(OPENAI_BASE_URL) and has_credit_fallback(model, settings)
+        )
     ):
         if openai_batch_key(settings) is None:
             logger.warning(

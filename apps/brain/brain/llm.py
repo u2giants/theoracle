@@ -789,11 +789,7 @@ def post_chat_with_rescue(
     chain = provider_chain(model, settings)
     for index, (base_url, api_key) in enumerate(chain):
         is_last = index == len(chain) - 1
-        if (
-            not is_last
-            and chain[index + 1][0] == STRAITLY_BASE_URL
-            and credit_breaker_open(base_url)
-        ):
+        if not is_last and credit_breaker_open(base_url):
             continue
         attempt_payload = payload
         if model.startswith(_GLM_PREFIX) and base_url == OPENROUTER_BASE_URL:
