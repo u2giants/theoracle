@@ -31,7 +31,7 @@ import os
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -543,9 +543,18 @@ def _clickup_tombstones(conn: Any, seen: set[str], report: dict[str, Any]) -> No
 
 
 def run_collect(
-    settings: Settings, mode: str = "delta", employee_id: str | None = None
+    settings: Settings, mode: str = "delta", employee_id: str | None = None,
+    history_days: int | None = None,
 ) -> dict[str, Any]:
-    """Collect every collectable partition once; returns a counts-only report."""
+    """Collect every collectable partition once; returns a counts-only report.
+
+    ``history_days`` (backfill only, C3 historical recovery) reads one
+    mailbox's email further back than its roster ``backfill_days`` for this
+    run alone. Delta passes keep the roster window, so their inventory never
+    widens.
+    """
+    if history_days is not None and (mode != "backfill" or not 1 <= history_days <= 365):
+        raise ValueError("history_days needs mode 'backfill' and 1..365 days")
     if mode not in ("delta", "backfill"):
         raise ValueError("mode must be 'delta' or 'backfill'")
     if mode == "backfill" and not employee_id:
@@ -570,6 +579,13 @@ def run_collect(
         for origin in ORIGINS:
             state = states.get(origin)
             people = [p for p in roster if origin in (p.origins or [])]
+            if history_days is not None:
+                if origin != "email":
+                    continue
+                people = [
+                    replace(p, backfill_days=max(p.backfill_days, history_days))
+                    for p in people
+                ]
             if state is None or not people:
                 continue
             reason = _collectable(state, now)
@@ -1568,8 +1584,10 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
                 kw[k] = payload[k]
         logger.info("intake_collect: %s", run_clickup_content(get_settings(), **kw))
         return
+    history = payload.get("history_days")
     report = run_collect(
-        get_settings(), payload.get("mode") or "delta", payload.get("employee_id")
+        get_settings(), payload.get("mode") or "delta", payload.get("employee_id"),
+        int(history) if history is not None else None,
     )
     logger.info("intake_collect: %s", report)
 
