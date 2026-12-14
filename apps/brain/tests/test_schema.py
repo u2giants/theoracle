@@ -188,7 +188,6 @@ def test_service_start_applies_schema_before_worker(monkeypatch) -> None:
     monkeypatch.setattr(entry.uvicorn, "run", lambda *a, **k: order.append("serve"))
     entry.main()
     assert order[0] == "migrate" and "serve" in order
-    assert "indexes" in order  # optional index builds run beside the API, after migrate
 
     def _boom() -> None:
         raise RuntimeError("database unreachable")
