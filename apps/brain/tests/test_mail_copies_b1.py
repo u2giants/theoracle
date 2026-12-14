@@ -778,3 +778,17 @@ def test_freshness_failure_never_breaks_a_response(monkeypatch: pytest.MonkeyPat
         "behind": True,
         "behind_since": None,
     }
+
+
+def test_catch_up_floor_is_anchored_to_first_backfill() -> None:
+    """#768 B1: mail the first backfill missed never ages out of the catch-up."""
+    from datetime import UTC, datetime, timedelta
+
+    from brain.intake import collect
+
+    done = datetime(2026, 12, 2, 5, 18, tzinfo=UTC)
+    person = collect.Person(EMP_A, BOX_A, "Synthetic", ["email"], 90, done, done)
+    assert collect._catch_up_floor(person) == done - timedelta(days=90)
+    fresh = collect.Person(EMP_A, BOX_A, "Synthetic", ["email"], 90, None, done)
+    floor = collect._catch_up_floor(fresh)
+    assert abs(floor - (datetime.now(UTC) - timedelta(days=90))) < timedelta(minutes=1)
