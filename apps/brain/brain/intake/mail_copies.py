@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime
+import logging
 from typing import Any
 
 from psycopg.types.json import Json
@@ -41,6 +42,9 @@ DENIAL = {
 AMBIGUOUS = {"incomplete_page", "ambiguous"}
 # Tombstones that never auto-restore from a later copy.
 STICKY = {"mandatory_erasure", "unknown_legacy"}
+
+
+log = logging.getLogger(__name__)
 
 
 def normalized_internet_id(value: str | None) -> str | None:
@@ -404,6 +408,24 @@ def freshness(conn: Any, tenant_id: str, mailbox: str) -> dict[str, Any]:
 
 
 STALE_AFTER_HOURS = 2
+
+
+UNKNOWN_FRESHNESS = {"checked_through": None, "behind": True, "behind_since": None}
+
+
+def safe_mail_freshness() -> dict[str, Any]:
+    """Freshness for a response; a lookup failure shows mail as behind.
+
+    Never lets the freshness lookup fail an answer or a trace (#768 C2).
+    """
+    from brain.db import get_pool  # noqa: PLC0415
+
+    try:
+        with get_pool().connection(timeout=5) as conn:
+            return mail_freshness_summary(conn)
+    except Exception:  # noqa: BLE001
+        log.warning("mail freshness lookup failed; showing mail as behind")
+        return dict(UNKNOWN_FRESHNESS)
 
 
 def mail_freshness_summary(conn: Any, tenant_id: str | None = None) -> dict[str, Any]:
