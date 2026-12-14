@@ -85,6 +85,22 @@ def test_secret_message_is_a_marker_turn() -> None:
     )
 
 
+def test_email_quote_survives_when_legacy_original_is_hidden() -> None:
+    approval = "Approved to ship on Friday."
+    reply = f"Thanks.\n\nFrom: Buyer\nSent: Monday\nTo: Ops\nSubject: PO\n{approval}"
+    rows = [
+        row(approval, 0, raw={"headers": {"authorization": "synthetic"}}),
+        row("Thanks.", 1, raw={"body": {"content": reply}}),
+    ]
+
+    turns = json.loads(ingest.render_thread(rows, "email", NOW))
+
+    assert turns[0]["text"] == ingest.REMOVED_MARKER
+    assert approval in turns[1]["text"]
+    assert turns[1]["derived"]["spans"][0]["reason"] == "no_accessible_original"
+    assert rows[0]["drop_reason"] is None
+
+
 def test_ingest_rejects_a_retracted_hash_without_item_retraction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
