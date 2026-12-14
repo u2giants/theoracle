@@ -111,6 +111,9 @@ def _clean_cmap() -> None:
 
     flush_traces()
     graph_project._last_status_recompute = None
+    from brain import llm as _llm
+
+    _llm._credit_out_until.clear()
     get_settings.cache_clear()
     settings = get_settings()
     with psycopg.connect(settings.database_url, connect_timeout=5) as conn:

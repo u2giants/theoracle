@@ -49,6 +49,8 @@ from brain.extract.normalize import normalize_name
 from brain.extract.structured import deterministic_relation_ids_sql
 from brain.interview.conversation import awaits_reply, source_chain_ended
 from brain.llm import (
+    OPENAI_BASE_URL,
+    credit_breaker_open,
     has_credit_fallback,
     is_credit_exhausted,
     post_chat_with_rescue,
@@ -1468,6 +1470,12 @@ def _run_message_batch(
     window_map = dict(pending)
     active_ids: list[str] = []
     cap_error: FrontierCapReached | None = None
+
+    if credit_breaker_open(OPENAI_BASE_URL) and has_credit_fallback(model, settings):
+        # #768: the OpenAI account is out of credit, so every flex call would
+        # fail and then retry one window at a time. Hand the whole bundle to
+        # the parallel sync path, which goes straight to the fallback.
+        return pending, 0, 0, 0, None
 
     for chunk_id, _win in pending:
         try:
