@@ -105,3 +105,49 @@ def test_unexpected_answer_error_is_502_json(
     )
     assert response.status_code == 502
     assert "try again" in response.json()["detail"]
+
+
+class _Rows:
+    def fetchall(self) -> list[Any]:
+        return []
+
+    def fetchone(self) -> None:
+        return None
+
+
+class _SlowNearConn:
+    def execute(self, sql: str, *_a: Any, **_k: Any) -> _Rows:
+        if "WITH near" in sql:
+            from psycopg.errors import QueryCanceled
+
+            raise QueryCanceled("canceling statement due to statement timeout")
+        return _Rows()
+
+    def transaction(self) -> Any:
+        import contextlib
+
+        return contextlib.nullcontext()
+
+    def __enter__(self) -> _SlowNearConn:
+        return self
+
+    def __exit__(self, *_a: Any) -> None:
+        return None
+
+
+def test_nearest_entity_timeout_degrades_instead_of_failing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The live 2026-12-14 500: a timed-out nearest-entity query must not fail the answer."""
+
+    class _Pool:
+        def connection(self, *_a: Any, **_k: Any) -> _SlowNearConn:
+            return _SlowNearConn()
+
+    monkeypatch.setattr(answer_mod, "get_pool", lambda *_a, **_k: _Pool())
+    strategies: list[str] = []
+    rows = answer_mod._select_entities(
+        "who approves packaging artwork?", [0.0] * 4, strategies=strategies, employee_id=None
+    )
+    assert rows == []
+    assert "entity_nearest_timeout" in strategies

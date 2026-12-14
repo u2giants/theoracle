@@ -55,6 +55,7 @@ from typing import Any
 
 import httpx
 from psycopg import Error as PostgresError
+from psycopg.errors import QueryCanceled
 
 from brain.answer import calc, lexical
 from brain.answer.impact import scenario_subject, trace_impact
@@ -142,6 +143,8 @@ SIMILARITY_FLOOR = 0.25
 # Below this top function weight, routing confidence is low and the answer
 # runs the top function's scope plus the company report in ONE prompt.
 ROUTE_MIN_WEIGHT = 0.5
+# Bound on the nearest-entity query; on timeout the answer degrades.
+NEAREST_ENTITY_TIMEOUT_MS = 20000
 _LENS: ContextVar[str | None] = ContextVar("answer_lens", default=None)
 _ANSWER_STAGE: ContextVar[str] = ContextVar("answer_stage", default="answer")
 # Set while the answer seat's provider is down: an already-seated model on
@@ -1195,18 +1198,30 @@ def _select_entities(
         # mention first and hit the 2-minute timeout (scoped and unscoped); the
         # nearest entities are taken first (off the vector index when
         # unscoped), then the floor and live checks apply.
-        rows = conn.execute(
-            "WITH near AS MATERIALIZED ("
-            "SELECT e.id, e.embedding <=> %s::vector AS distance "
-            "FROM cmap.entity e WHERE e.embedding IS NOT NULL" + scope + " "
-            "ORDER BY distance LIMIT %s"
-            ") SELECT e.id::text, e.entity_type, e.canonical_name, e.description, "
-            "e.mention_count, e.source_count "
-            "FROM near JOIN cmap.entity e ON e.id = near.id "
-            "WHERE 1 - near.distance >= %s" + live + " "
-            "ORDER BY near.distance, e.id LIMIT %s",
-            near_params,
-        ).fetchall()
+        # C2/#768: a slow nearest-entity query degrades the answer (no entity
+        # narrowing, marked in the trace) instead of failing it.
+        try:
+            with conn.transaction():
+                conn.execute(
+                    f"SET LOCAL statement_timeout = '{NEAREST_ENTITY_TIMEOUT_MS}ms'"
+                )
+                rows = conn.execute(
+                    "WITH near AS MATERIALIZED ("
+                    "SELECT e.id, e.embedding <=> %s::vector AS distance "
+                    "FROM cmap.entity e WHERE e.embedding IS NOT NULL" + scope + " "
+                    "ORDER BY distance LIMIT %s"
+                    ") SELECT e.id::text, e.entity_type, e.canonical_name, e.description, "
+                    "e.mention_count, e.source_count "
+                    "FROM near JOIN cmap.entity e ON e.id = near.id "
+                    "WHERE 1 - near.distance >= %s" + live + " "
+                    "ORDER BY near.distance, e.id LIMIT %s",
+                    near_params,
+                ).fetchall()
+        except QueryCanceled:
+            logger.warning("nearest-entity query timed out; answering without it")
+            rows = []
+            if strategies is not None:
+                strategies.append("entity_nearest_timeout")
         # #768 5.1: lexical arm on entity names/descriptions ('simple' config,
         # so codes and CJK names match exactly); no cosine floor.
         lexical_rows: list[Any] = []
