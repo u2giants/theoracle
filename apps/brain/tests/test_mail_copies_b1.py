@@ -557,6 +557,7 @@ def test_mail_fetch_pages_graph_outside_any_transaction(
         stats: Any,
         baseline: Any,
         floor: Any = None,
+        withdrawn: Any = frozenset(),
     ):
         seen.append(db.info.transaction_status)
         return [], set()
