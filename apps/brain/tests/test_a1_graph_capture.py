@@ -203,3 +203,47 @@ def test_message_held_under_another_conversation_is_matched():
     r = cap.capture(conn, lambda box, cid: source)
     assert r["matched"] == 1 and r["matched_retracted_only"] == 1
     assert r["missing_in_oracle"] == 1 and r["missing_per_conversation_match"] == 3
+
+
+def test_missing_mail_uses_each_copys_mailbox_window():
+    from datetime import UTC, datetime
+
+    early, late = "a@pop.com", "b@pop.com"
+    conn = _Conn([("1", _raw("c1", early, late))], [early, late], {})
+    conn.windows = [
+        (early, datetime(2026, 9, 1, tzinfo=UTC), datetime(2026, 10, 1, tzinfo=UTC)),
+        (late, datetime(2026, 11, 1, tzinfo=UTC), datetime(2026, 12, 1, tzinfo=UTC)),
+    ]
+
+    def lookup(box, _cid):
+        return [
+            {"internetMessageId": "<gap>", "receivedDateTime": "2026-10-15T00:00:00Z"},
+            {
+                "internetMessageId": "<covered>",
+                "receivedDateTime": "2026-09-15T00:00:00Z" if box == early
+                else "2026-11-15T00:00:00Z",
+                "id": "early-id" if box == early else "late-id",
+                "_folder": "archive" if box == early else "inbox",
+            },
+            {
+                "internetMessageId": "<one-copy>",
+                "receivedDateTime": "2026-10-15T00:00:00Z" if box == early
+                else "2026-11-15T00:00:00Z",
+                "id": "outside-id" if box == early else "inside-id",
+                "_folder": "archive" if box == early else "inbox",
+            },
+        ]
+
+    result = cap.capture(conn, lookup, private=True)
+    assert result["missing_in_window"] == 2
+    assert result["missing_window_unknown"] == 1
+    assert result["missing_in_window_by_month"] == {"2026-09": 1, "2026-11": 1}
+    assert result["missing_in_window_trace"]["by_folder"] == {"archive+inbox": 1, "inbox": 1}
+    covered, one_copy = result["_private_in_window_missing"]
+    assert covered["internet_message_id"] == "<covered>"
+    assert [(c["mailbox"], c["graph_id"], c["folder"]) for c in covered["copies"]] == [
+        (early, "early-id", "archive"),
+        (late, "late-id", "inbox"),
+    ]
+    assert one_copy["internet_message_id"] == "<one-copy>"
+    assert one_copy["graph_ids"] == ["inside-id"]
