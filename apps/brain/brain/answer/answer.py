@@ -1433,8 +1433,10 @@ ARM_TIMEOUT_S = 20.0
 _ARM_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="answer-arm")
 
 
-def _prefetch(fn: Any) -> tuple[Any, float]:
+def _prefetch(fn: Any) -> tuple[Any, float] | None:
     """Start an independent arm now so it runs alongside the others (#768)."""
+    if _time_left() <= FINAL_CALL_RESERVE_S:
+        return None
     return _ARM_POOL.submit(contextvars.copy_context().run, fn), time.monotonic()
 
 
@@ -1454,8 +1456,8 @@ def _optional(
     """
     if (
         time.monotonic() - started > OPTIONAL_ARMS_BUDGET_S
-        or _time_left() < FINAL_CALL_RESERVE_S
-    ):
+        or _time_left() <= FINAL_CALL_RESERVE_S
+    ) and (prefetched is None or not prefetched[0].done()):
         strategies.append(f"skipped_{name}_budget")
         logger.info("answer arm %s skipped: budget", name)
         if prefetched is not None:
