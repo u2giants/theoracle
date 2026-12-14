@@ -507,7 +507,9 @@ def _function_id(conn: Any, name: str = "Sales & Customer Accounts") -> str | No
 
 
 def run_order_history_sync(
-    settings: Settings | None = None, force: bool = False
+    settings: Settings | None = None,
+    force: bool = False,
+    only: set[str] | None = None,
 ) -> dict[str, Any]:
     """Read the granted tables and write the order process log; return counts."""
     cfg = settings if settings is not None else get_settings()
@@ -537,6 +539,8 @@ def run_order_history_sync(
         conn.commit()
         fn = _function_id(conn)
         for order in orders:
+            if only is not None and order.key not in only:
+                continue
             counts = ingest_order(conn, order, production, fn, force=force)
             result["orders"] += 1
             result["events"] += counts["events"]
@@ -549,9 +553,14 @@ def run_order_history_sync(
 def handle_order_history_sync(job: dict[str, Any]) -> None:
     """Worker handler for ``order_history_sync`` jobs (counts only in logs)."""
     # payload {"force": true} re-writes events of unchanged orders (new attributes).
-    force = bool((job.get("payload") or {}).get("force"))
+    # payload {"orders": [...]} limits the run to those order keys.
+    payload = job.get("payload") or {}
+    force = bool(payload.get("force"))
+    only = set(payload["orders"]) if payload.get("orders") else None
     logger.info(
-        "order_history_sync %s: %s", job.get("id"), run_order_history_sync(force=force)
+        "order_history_sync %s: %s",
+        job.get("id"),
+        run_order_history_sync(force=force, only=only),
     )
 
 
