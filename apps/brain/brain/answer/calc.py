@@ -167,6 +167,10 @@ def check_computed_claim(
     """Check the entire claim, with each number bound to its role."""
     bare = CALC_MARKER.sub("", sentence).strip().removesuffix(".").strip()
     bare = re.sub(r"^(?:[-*+] |[0-9]+[.)] )", "", bare)
+    # #768 C1: markdown emphasis and evidence citations ([1], [2, 3]) do not
+    # change the claim; only the words and numbers are checked.
+    bare = re.sub(r"\s*\[\d+(?:\s*,\s*\d+)*\]", "", bare)
+    bare = re.sub(r"(\*\*|__|\*|`)", "", bare).strip().removesuffix(".").strip()
     label = re.escape(calc.label or _STATISTICS[calc.kind])
     population = re.escape(calc.population)
     unit = _UNIT_WORDS.get(calc.unit, re.escape(calc.unit))
