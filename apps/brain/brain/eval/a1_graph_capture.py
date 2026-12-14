@@ -69,6 +69,13 @@ GLOBAL_SQL = (
     "bool_or(retracted_at IS NULL) FROM cmap.intake_item WHERE origin = 'email' "
     "AND COALESCE(normalized_internet_id, lower(trim(both '<> ' from raw->>'internetMessageId'))) = ANY(%s) GROUP BY 1"
 )
+# B1 continuity: the conversation ids Oracle stored for each normalized message id.
+CONV_SQL = (
+    "SELECT COALESCE(normalized_internet_id, lower(trim(both '<> ' from raw->>'internetMessageId'))), "
+    "array_agg(DISTINCT COALESCE(raw->>'conversationId', '')) FROM cmap.intake_item "
+    "WHERE origin = 'email' "
+    "AND COALESCE(normalized_internet_id, lower(trim(both '<> ' from raw->>'internetMessageId'))) = ANY(%s) GROUP BY 1"
+)
 # Delta reads use receivedDateTime >= watermark - 15 min.
 LATE_AFTER_SECONDS = 15 * 60
 TRACE_FOLDERS = ("inbox", "sentitems", "archive")
@@ -95,8 +102,11 @@ def _addresses(raw: dict[str, Any]) -> set[str]:
 
 
 def capture(
-    conn: Any, lookup: Lookup, frozen_ids: list[str] | None = None,
-    *, private: bool = False,
+    conn: Any,
+    lookup: Lookup,
+    frozen_ids: list[str] | None = None,
+    *,
+    private: bool = False,
 ) -> dict[str, Any]:
     """Compare Graph source copies with Oracle copies for the frozen replay.
 
@@ -128,6 +138,7 @@ def capture(
     failures: dict[str, int] = {}
     source_copies = 0
     source_ids: set[str] = set()
+    source_conv: dict[str, str] = {}
     coverage: dict[str, set[str]] = {}
     # Earliest in-window receipt, with the bounds of that same copy.
     received: dict[str, tuple[Any, Any, Any]] = {}
@@ -153,6 +164,7 @@ def capture(
             mid = m.get("internetMessageId") or m.get("id")
             source_copies += 1
             source_ids.add(mid)
+            source_conv[mid] = str(m.get("conversationId") or cid)
             found.add(cid)
             when = _parse_ts(m.get("receivedDateTime"))
             start, mark = windows.get(box, (None, None))
@@ -174,14 +186,16 @@ def capture(
             folder = m.get("_folder") or "unknown"
             folders.setdefault(mid, set()).add(folder)
             if private:
-                private_copies.setdefault(mid, []).append({
-                    "mailbox": box,
-                    "graph_id": str(m["id"]) if m.get("id") else None,
-                    "folder": folder,
-                    "received": _iso(when),
-                    "window_start": _iso(start),
-                    "watermark": _iso(mark),
-                })
+                private_copies.setdefault(mid, []).append(
+                    {
+                        "mailbox": box,
+                        "graph_id": str(m["id"]) if m.get("id") else None,
+                        "folder": folder,
+                        "received": _iso(when),
+                        "window_start": _iso(start),
+                        "watermark": _iso(mark),
+                    }
+                )
 
     oracle_active: set[str] = set()
     oracle_retracted: set[str] = set()
@@ -211,11 +225,32 @@ def capture(
         for r in (conn.execute(GLOBAL_SQL, (norms,)).fetchall() if norms else [])
     }
     per_conversation_missing = source_ids - oracle_active - oracle_retracted
-    active_any = {s for s in source_ids if s in oracle_active or held.get(_norm(s)) is True}
+    active_any = {
+        s for s in source_ids if s in oracle_active or held.get(_norm(s)) is True
+    }
     retracted_any = {
         s for s in source_ids if s in oracle_retracted or held.get(_norm(s)) is False
     }
     missing = source_ids - active_any - retracted_any
+    # Classify messages held only under another key: counts, no content.
+    other = sorted(per_conversation_missing - missing)
+    stored = (
+        dict(conn.execute(CONV_SQL, (sorted({_norm(s) for s in other}),)).fetchall())
+        if other
+        else {}
+    )
+    continuity: dict[str, int] = {}
+    for s in other:
+        convs = set(stored.get(_norm(s)) or [])
+        if source_conv.get(s) in convs:
+            kind = "same_conversation_id_format_differs"
+        elif convs == {""}:
+            kind = "stored_without_conversation_id"
+        elif len(convs) > 1:
+            kind = "stored_under_several_conversations"
+        else:
+            kind = "conversation_changed_at_source"
+        continuity[kind] = continuity.get(kind, 0) + 1
 
     result: dict[str, Any] = {
         "replay_count": len(ids),
@@ -236,9 +271,12 @@ def capture(
         "matched_retracted_only": len(retracted_any - active_any),
         "missing_in_oracle": len(missing),
         "missing_per_conversation_match": len(per_conversation_missing),
+        "held_under_other_key": continuity,
         "in_oracle_not_at_source": len(oracle_checked - source_ids),
         **_missing_split(missing, received, coverage),
-        "missing_before_window_extra_days": _need_buckets(missing, before_need, coverage),
+        "missing_before_window_extra_days": _need_buckets(
+            missing, before_need, coverage
+        ),
         "missing_in_window_trace": _trace(conn, missing, received, lag, folders),
         "source_sha256": _digest(source_ids),
         "oracle_active_sha256": _digest(oracle_active),
@@ -248,7 +286,9 @@ def capture(
         result["_private_in_window_missing"] = [
             {
                 "internet_message_id": mid,
-                "graph_ids": sorted({c["graph_id"] for c in private_copies[mid] if c["graph_id"]}),
+                "graph_ids": sorted(
+                    {c["graph_id"] for c in private_copies[mid] if c["graph_id"]}
+                ),
                 "mailboxes": sorted({c["mailbox"] for c in private_copies[mid]}),
                 "folders": sorted(folders.get(mid, ())),
                 "copies": private_copies[mid],
@@ -269,7 +309,9 @@ NEED_BUCKETS = (30, 90, 180, 275)
 
 
 def _need_buckets(
-    missing: set[str], need: dict[str, int], coverage: dict[str, set[str]],
+    missing: set[str],
+    need: dict[str, int],
+    coverage: dict[str, set[str]],
 ) -> dict[str, int]:
     """C3: pre-window missing mail by extra days of window needed to reach it."""
     out: dict[str, int] = {}
@@ -277,7 +319,9 @@ def _need_buckets(
         if coverage.get(mid, set()) - {"unknown"} != {"before"} or mid not in need:
             continue
         days = need[mid]
-        label = next((f"<={b}" for b in NEED_BUCKETS if days <= b), f">{NEED_BUCKETS[-1]}")
+        label = next(
+            (f"<={b}" for b in NEED_BUCKETS if days <= b), f">{NEED_BUCKETS[-1]}"
+        )
         out[label] = out.get(label, 0) + 1
     return dict(sorted(out.items()))
 
@@ -400,7 +444,9 @@ def _graph_lookup(client: Any) -> Lookup:
             }
             named: dict[str, str] = {}
             for folder in TRACE_FOLDERS:
-                resp = client.get(f"{base}/mailFolders/{folder}", params={"$select": "id"})
+                resp = client.get(
+                    f"{base}/mailFolders/{folder}", params={"$select": "id"}
+                )
                 if resp.status_code == 200 and resp.json().get("id"):
                     named[resp.json()["id"]] = folder
             kept = [m for m in messages if m.get("parentFolderId") not in excluded]
@@ -437,8 +483,10 @@ def _collector_probe(row: dict[str, Any]) -> list[dict[str, Any]]:
             try:
                 found = client.get(
                     f"{GRAPH}/users/{box}/messages",
-                    params={"$filter": f"internetMessageId eq '{mid}'",
-                            "$select": "id,parentFolderId,isDraft,receivedDateTime"},
+                    params={
+                        "$filter": f"internetMessageId eq '{mid}'",
+                        "$select": "id,parentFolderId,isDraft,receivedDateTime",
+                    },
                 )
                 probe["list_status"] = found.status_code
                 hits = found.json().get("value") or [] if found.is_success else []
@@ -452,7 +500,9 @@ def _collector_probe(row: dict[str, Any]) -> list[dict[str, Any]]:
                     if got.is_success:
                         body = got.json()
                         probe["same_id"] = str(body.get("id")) == str(hit["id"])
-                        probe["same_folder"] = body.get("parentFolderId") == hit.get("parentFolderId")
+                        probe["same_folder"] = body.get("parentFolderId") == hit.get(
+                            "parentFolderId"
+                        )
                         probe["is_draft"] = body.get("isDraft")
                 stats = graph_mail.Stats()
                 floor = datetime.now(UTC) - timedelta(days=90)
@@ -463,7 +513,9 @@ def _collector_probe(row: dict[str, Any]) -> list[dict[str, Any]]:
                 probe["caught_up_total"] = stats.caught_up
                 probe["skipped"] = dict(stats.skipped)
                 probe["caught_it"] = any(
-                    i.external_id == row["internet_message_id"] for t in threads for i in t.items
+                    i.external_id == row["internet_message_id"]
+                    for t in threads
+                    for i in t.items
                 )
             except Exception as exc:  # noqa: BLE001 - diagnosis only
                 probe["error"] = type(exc).__name__
@@ -485,7 +537,9 @@ def handle_a1_graph_capture(job: dict[str, Any]) -> None:
     ):
         payload = job.get("payload") or {}
         private = bool(payload.get("private"))
-        result = capture(conn, _graph_lookup(client), payload.get("ids"), private=private)
+        result = capture(
+            conn, _graph_lookup(client), payload.get("ids"), private=private
+        )
         if private:
             from brain.eval.source_coverage import store_result
 
