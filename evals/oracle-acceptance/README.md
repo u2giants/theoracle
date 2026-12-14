@@ -26,6 +26,8 @@ Counts were read from production. "Source checked" says whether the original sys
 
 **Customer receipt.** No structured system read here records that a customer received goods. No collected ClickUp attachment has a proof-of-delivery or bill-of-lading file name. A loose wording search over captured mail matched 71 threads, which is not proof. Invoices and pick tickets do not count. The delivery quotas (8 of 10, 32 of 40, and 40 of 50 live) therefore cannot be shown to be achievable until a receipt source is identified. The quotas are not lowered.
 
+**Amendment, 2026-12-14 EST (owner).** ColdLion, the ERP, bills each order line only after that line's proof of delivery arrives. An invoice line, net of reversals, is therefore receipt evidence, superseding "invoices do not count" above (pick tickets still do not). The invoice date is not the delivery date, and a missing invoice does not show non-delivery. The auditor has not yet matched invoices to the ranked histories.
+
 ## Source-side count (2026-12-13, since 2026-09-10)
 
 Read in the live brain from Microsoft Graph and ClickUp; counts only, result SHA-256 `b311fab93303a586d9509a54c6909c0767d0c75ea01e8f04b25029210e69abb2`. The run is incomplete.
@@ -154,7 +156,7 @@ Opens 24 hours after the release under test is verified deployed and closes 90 d
 | Element | State |
 |---|---|
 | Sample design, group minimums, exception quotas, draw and live algorithms | Registered above |
-| Delivery cohorts (10 pilot, 40 fresh) | Review order fixed. Selection waits for a source of customer receipt |
+| Delivery cohorts (10 pilot, 40 fresh) | Review order fixed. Receipt source settled 2026-12-14 (invoice lines, above); adjudication not started |
 | Question inventory and its seed | Design registered; preliminary candidates collected; sealed only after the owner reviews the question set |
 | Decision references (sealed priorities) | Wait on the question inventory and case selection |
 | Live-window feasibility | Histories not feasible without receipt; question candidates measured above, eligible yield not yet known |
