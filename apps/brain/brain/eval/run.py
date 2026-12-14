@@ -441,7 +441,7 @@ def load_hops(path: Path = MULTIHOP_PATH) -> dict[str, list[dict[str, Any]]]:
         if not isinstance(questions, list):
             raise ValueError("questions must be a list")
         by_question = {}
-        for item in questions:
+        for item in data.get("superseded_questions", []) + questions:
             question = item["question"]
             hops = item["hops"]
             if not isinstance(question, str) or not question.strip():

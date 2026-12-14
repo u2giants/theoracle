@@ -100,7 +100,8 @@ def refresh(conn: Any, legacy_paths: tuple[Path, ...]) -> tuple[int, int]:
         ).rowcount
     retired = 0
     for path in legacy_paths:
-        for item in json.loads(path.read_text(encoding="utf-8"))["questions"]:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        for item in data["questions"] + data.get("superseded_questions", []):
             retired += conn.execute(
                 "UPDATE cmap.eval_question SET retired_at=now() WHERE author='seed' "
                 "AND approved_at IS NULL AND approved_by IS NULL AND retired_at IS NULL "
