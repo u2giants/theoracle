@@ -123,8 +123,11 @@ def classify_error(exc: BaseException) -> tuple[str, str]:
         return "degraded", "timeout"
     # Where it failed (file:line of the innermost frame), never the message,
     # so an unexplained error such as JSONDecodeError can be traced (#768 C3).
-    tb = traceback.extract_tb(exc.__traceback__)[-1:] if exc.__traceback__ else []
-    where = f" at {Path(tb[0].filename).name}:{tb[0].lineno}" if tb else ""
+    ours = [
+        f for f in traceback.extract_tb(exc.__traceback__)
+        if f"{os.sep}brain{os.sep}" in f.filename or "/brain/" in f.filename
+    ]
+    where = f" at {Path(ours[-1].filename).name}:{ours[-1].lineno}" if ours else ""
     return "degraded", f"{type(exc).__name__}{where}"
 
 
