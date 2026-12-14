@@ -42,6 +42,14 @@ read-when: adding, renaming or debugging an environment variable or credential
 | `GLM_API_KEY` / `BRAIN_GLM_API_KEY` | GLM subscription (`api.z.ai` coding endpoint) for `z-ai/*` models; on failure the brain falls back to the cheapest OpenRouter provider (#801) | 1Password `vibe_coding` item `vvfofkw3vh3sc2of32yjfta2hm` (`credential`); Coolify (`oracle-brain`) | optional (falls back to OpenRouter) | yes when GLM models are seated |
 | `SUBQ_API_KEY` / `BRAIN_SUBQ_API_KEY` | SubQ direct API (`https://api.subq.ai/v1`) for `subq/*` models (flat stage seat `subq/subq-savant-1.4`, owner choice 2026-12-07); calls share an 8-slot gate (SubQ allows 10 per org; 2 kept for AI sessions), back off on 429, and get at least a 600 s timeout; no fallback | 1Password `vibe_coding` item `subq api key for subq.ai SubQ Snap and SubQ Savant` (`credential`); Coolify (`oracle-brain`) | optional | yes when a SubQ model is seated |
 
+### Production database: one route for scripts
+
+The brain owns the Supabase **session pooler** (port 5432): it allows 15 clients, and the brain pool takes 13. A session script or poller on it can lock the brain out (2026-12-13 ~9:45 PM EST: `/health` reported `db:false`).
+
+- Reads: use the Supabase MCP.
+- Writes and long scans from a session: use **transaction mode** (port 6543). Take the 1Password field `oracle_session_pooler` (item `qcuyabwseaptvuzvtjejffi2ou`, vault `vibe_coding`), replace `:5432/` with `:6543/`, and connect with `psycopg.connect(url, prepare_threshold=None)`. Do not use session-level state (`SET` without `LOCAL`, advisory session locks, cursors across commits).
+- Never hold a connection while you wait; reconnect per check.
+
 | `ORACLE_MCP_TOKEN` | Static bearer token for the remote MCP knowledge endpoint (`/api/mcp/mcp`). External AI agents present it to query approved business knowledge. If unset, the endpoint rejects all requests. | `.env.local`, Vercel | optional | yes for MCP access |
 | `ORACLE_MCP_ENABLED_TOOLS` | Optional CSV allowlist for remote MCP capabilities | Vercel/local env if used | optional | optional |
 | `ORACLE_MCP_DISABLED_TOOLS` | Optional CSV denylist for remote MCP capabilities; overrides enabled list | Vercel/local env if used | optional | optional |
