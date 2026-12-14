@@ -1448,42 +1448,64 @@ _ROLLUP_QUESTION = re.compile(
 
 
 def _exception_rollup_lines(question: str) -> list[str]:
-    """C1: exception counts by function for this reader, with ranked first actions.
+    """C1: exception counts by function for this reader, as verified calculations.
 
-    Only for exception or priority questions. Counts show where exceptions
-    concentrate, never why; the answer must still cite a documented cause.
+    Only for exception or priority questions. Each count is registered with its
+    decision records as inputs, so the answer can state it and the recheck
+    recomputes it under the reader's current rights. Counts show where
+    exceptions concentrate, never why.
     """
     if not _ROLLUP_QUESTION.search(question):
         return []
-    from brain.api.decisions import exception_rollup
+    from brain.api.decisions import ROLLUP_KINDS
+    from brain.visibility import source_visible_sql
 
+    months = 12
+    vis_sql, vis_params = source_visible_sql("s", _EMPLOYEE_ID.get())
     with get_pool().connection() as conn, conn.transaction():
         conn.execute("SET LOCAL statement_timeout = '5s'")
-        rollup = exception_rollup(conn, _EMPLOYEE_ID.get())
-    ranked = calc.rollup_actions(rollup)
-    if not ranked:
+        rows = conn.execute(
+            "SELECT d.id::text, d.source_id::text, coalesce(f.name, 'unassigned') "
+            "FROM cmap.decision_record d JOIN cmap.source s ON s.id = d.source_id "
+            "LEFT JOIN cmap.function f ON f.id = d.function_id "
+            f"WHERE d.retracted_at IS NULL AND s.retracted_at IS NULL AND {vis_sql} "
+            "AND d.lifecycle_state <> 'reverted' AND d.kind = ANY(%s) "
+            "AND d.decided_at >= now() - make_interval(months => %s)",
+            (*vis_params, list(ROLLUP_KINDS), months),
+        ).fetchall()
+    by_function: dict[str, list[calc.Input]] = {}
+    for record_id, source_id, name in rows:
+        by_function.setdefault(str(name), []).append(
+            calc.Input(record_id, 1.0, (source_id,))
+        )
+    if not by_function:
         return []
-    totals: dict[str, list[int]] = {}
-    for cell in rollup["cells"]:
-        pair = totals.setdefault(str(cell["function"]), [0, 0])
-        pair[0] += int(cell["exceptions"])
-        pair[1] += int(cell["population"])
     lines = [
-        f"Exception roll-up, last {rollup['months']} months, records this reader may see "
+        f"Exception roll-up, last {months} months, records this reader may see "
         "(counts show concentration, not cause):"
     ]
-    lines += [
-        f"- {name}: {exc} exceptions or overrides of {pop} recorded decisions"
-        for name, (exc, pop) in sorted(totals.items(), key=lambda kv: -kv[1][0])
-        if exc
-    ]
-    if rollup["undated_exceptions"]:
+    actions = []
+    for name, inputs in sorted(
+        by_function.items(), key=lambda kv: (-len(kv[1]), kv[0])
+    ):
+        count = calc.Calculation(
+            "count",
+            "records",
+            f"recorded in {name} in the last {months} months",
+            inputs,
+            label="Exceptions or overrides",
+        )
+        marker = calc.register(count)
         lines.append(
-            f"- {rollup['undated_exceptions']} exceptions have no date (missing)"
+            f"VERIFIED CALCULATION {marker}: Exceptions or overrides: "
+            f"{int(count.result or 0):,} {count.population} {marker}."
+        )
+        actions.append(
+            calc.Action(id=f"review exceptions in {name}", impact=count.result)
         )
     lines.append(
         "Ranked candidate first actions by evidenced count: "
-        + "; ".join(f"{i}. {a.id}" for i, a in enumerate(ranked, 1))
+        + "; ".join(f"{i}. {a.id}" for i, a in enumerate(calc.rank_actions(actions), 1))
     )
     return lines
 
