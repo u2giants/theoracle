@@ -440,6 +440,37 @@ def test_catch_up_drains_all_batches_or_stops_on_provider_failure(
         assert batch_sizes == [20] * 10 + [1]
 
 
+def test_catch_up_skips_withdrawn_and_reads_newest_first() -> None:
+    """#768 B1: copies withdrawn for good are not read again; misses are read
+    newest first."""
+    msgs = [
+        mail(f"m{i}", f"c{i}", f"2026-10-0{i + 1}T00:00:00Z", parentFolderId="inbox")
+        for i in range(3)
+    ]
+    root = f"/v1.0/users/{BOX_A}"
+    seen: list[httpx.Request] = []
+    client = make_client(
+        {
+            f"{root}/messages": [{"value": msgs}],
+            f"{root}/mailFolders/junkemail": [{"id": "junk"}],
+            f"{root}/mailFolders/deleteditems": [{"id": "deleted"}],
+        },
+        seen,
+    )
+    withdrawn = {msgs[2]["internetMessageId"]}
+    try:
+        graph_mail.reconcile_mailbox(
+            client, BOX_A, SINCE, graph_mail.Stats(), [], datetime(2026, 9, 1, tzinfo=UTC),
+            withdrawn,
+        )
+    except Exception:  # noqa: BLE001 - the mock has no $batch route
+        pass
+    batch = [r for r in seen if r.url.path.endswith("$batch")]
+    assert batch
+    body = batch[0].content.decode()
+    assert "m2" not in body and body.index("m1") < body.index("m0")
+
+
 @pytest.mark.parametrize("paused", [True, False])
 def test_reread_pause_and_retry(monkeypatch: pytest.MonkeyPatch, paused: bool) -> None:
     from contextlib import nullcontext

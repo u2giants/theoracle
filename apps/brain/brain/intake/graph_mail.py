@@ -313,13 +313,15 @@ def reconcile_mailbox(
     stats: Stats,
     tracked: list[tuple],
     floor: datetime | None = None,
+    withdrawn: frozenset[str] | set[str] = frozenset(),
 ) -> tuple[list[Thread], set[str]]:
     """Read recent bodies and reconcile tracked copies against all current IDs.
 
     With ``floor``, every folder's current inventory is also the change check:
     an untracked copy received on or after ``floor`` that the received-date
     read missed (moved in from Junk or Deleted Items, or delivered late) is
-    read and collected (#768 B1).
+    read and collected (#768 B1), newest first. ``withdrawn`` external ids are
+    withdrawn for good and never stored, so they are not read again each run.
     """
     tracked_ids = {
         pid: removed or reason == "permission_loss"
@@ -340,7 +342,7 @@ def reconcile_mailbox(
     recent = {str(m["id"]) for _, m in stats.copies}
     present: set[str] = set()
     pending: list[tuple[str, str, str]] = []
-    missed: list[tuple[str, str, str]] = []
+    missed: list[tuple[str, str, str, datetime]] = []
     for m in chain(() if first is None else (first,), inventory):
         pid = str(m["id"])
         ext = m.get("internetMessageId") or pid
@@ -354,16 +356,18 @@ def reconcile_mailbox(
             continue
         if ext not in tracked_external:
             when = m.get("receivedDateTime")
-            if floor is not None and when and _parse(when) >= floor:
-                missed.append((pid, folder, ext))
+            if floor is not None and when and ext not in withdrawn and _parse(when) >= floor:
+                missed.append((pid, folder, ext, _parse(when)))
             continue
         if tracked_ids.get(pid) is False:
             continue
         pending.append((pid, folder, ext))
     for i in range(0, len(pending), BATCH):
         stats.copies.extend(_fetch_tracked(client, mailbox, url, pending[i : i + BATCH]))
+    missed.sort(key=lambda m: m[3], reverse=True)
     by_key = {t.thread_key: t for t in threads}
-    for pid, folder, message in _catch_up_messages(client, mailbox, missed, stats):
+    catch_up = [m[:3] for m in missed]
+    for pid, folder, message in _catch_up_messages(client, mailbox, catch_up, stats):
         if (
             str(message.get("id")) != pid
             or message.get("parentFolderId") != folder
