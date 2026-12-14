@@ -6,9 +6,10 @@ session-pooler pool and stalled the relations workers.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock, call
 
 from brain import function_assign, process_pass
 
@@ -95,3 +96,30 @@ def test_pending_chunks_is_bounded_with_timeout():
     sql, params = calls[1]
     assert "ORDER BY c.id LIMIT %s" in sql
     assert params == ("h", 7)
+
+
+def test_final_function_batch_queues_report_refresh_in_rollup_transaction(monkeypatch):
+    conn = _Conn()
+    steps = Mock()
+    steps.aggregate_entities.return_value = 1
+    monkeypatch.setattr(conn, "commit", steps.commit)
+    pool = SimpleNamespace(connection=lambda: nullcontext(conn))
+    monkeypatch.setattr(function_assign, "get_pool", lambda: pool)
+    monkeypatch.setattr(
+        function_assign, "load_functions", lambda conn: [{"key": "ops", "id": "f1"}]
+    )
+    monkeypatch.setattr(function_assign, "_pending_chunks", lambda *args: [])
+    monkeypatch.setattr(function_assign, "stage_model", lambda *args: "m")
+    monkeypatch.setattr(function_assign, "_aggregate_sources", lambda *args: 1)
+    monkeypatch.setattr(function_assign, "_aggregate_entities", steps.aggregate_entities)
+    monkeypatch.setattr(function_assign, "backfill_eval_functions", lambda conn: 0)
+    monkeypatch.setattr(function_assign, "insert_job", steps.insert_job)
+
+    function_assign.run_function_assign(settings=SimpleNamespace())
+
+    assert steps.mock_calls == [
+        call.commit(),
+        call.aggregate_entities(conn),
+        call.insert_job(conn, "communities", {}),
+        call.commit(),
+    ]

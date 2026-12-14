@@ -695,6 +695,8 @@ def run_function_assign(settings: Settings | None = None) -> dict[str, int]:
             sources = _aggregate_sources(conn, known)
             entities = _aggregate_entities(conn)
             eval_filled = backfill_eval_functions(conn)
+            # Reports built between batches may still use the old entity assignments.
+            insert_job(conn, "communities", {})
         conn.commit()
     stats = {
         "classified": classified,
