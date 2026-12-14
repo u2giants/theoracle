@@ -136,8 +136,14 @@ def _read_mixed_page(
     return build_visual_text(described, native)
 
 
-def read_pdf(data: bytes, usage: dict[str, int] | None = None) -> list[Chunk]:
-    """Read every page of ``data`` into chunks with page locators."""
+def read_pdf(
+    data: bytes, usage: dict[str, int] | None = None, *, page_vision: bool = True
+) -> list[Chunk]:
+    """Read every page of ``data`` into chunks with page locators.
+
+    ``page_vision=False`` keeps native page text only (C3: ClickUp image
+    reading is off by owner ruling, so scanned pages are not vision-read).
+    """
     try:
         with pdfium_lock:
             document = pdfium.PdfDocument(data)
@@ -169,10 +175,21 @@ def read_pdf(data: bytes, usage: dict[str, int] | None = None) -> list[Chunk]:
                     has_diagram = not needs_vision and (
                         graphic_share(page) > PAGE_VISION_MIN_GRAPHIC_SHARE
                     )
-                    png = _render_page_png(page) if needs_vision or has_diagram else None
+                    png = (
+                        _render_page_png(page)
+                        if page_vision and (needs_vision or has_diagram)
+                        else None
+                    )
                 finally:
                     page.close()
             locator: dict[str, object] = {"page": page_number + 1}
+            if not page_vision and (needs_vision or has_diagram):
+                # C3: a visible capture gap, never a silent drop.
+                note_unreadable(
+                    locator,
+                    "page image not read: ClickUp image reading is off"
+                    + (" (scanned or low-text page)" if needs_vision else " (diagram)"),
+                )
             if png is None:
                 text = native
             elif needs_vision:

@@ -87,11 +87,11 @@ def _decode_text(data: bytes) -> str:
 
 
 def read_chunks(
-    kind: str, data: bytes, usage: dict[str, int] | None = None
+    kind: str, data: bytes, usage: dict[str, int] | None = None, *, page_vision: bool = True
 ) -> list[Chunk]:
     """Read one stored source into its chunks, whatever the kind."""
     if kind == KIND_PDF:
-        return read_pdf(data, usage)
+        return read_pdf(data, usage, page_vision=page_vision)
     if kind == KIND_IMAGE:
         return read_image(data, usage)
     if kind == KIND_DOCX:
@@ -274,7 +274,13 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
                 chunks = read_message_thread(_decode_text(data))
             else:
                 with use_batch(batch) if batch is not None else nullcontext():
-                    chunks = read_chunks(read_kind(kind, storage_path), data, usage)
+                    chunks = read_chunks(
+                        read_kind(kind, storage_path), data, usage,
+                        page_vision=not (
+                            origin == "clickup"
+                            and not get_settings().brain_clickup_image_reading_enabled
+                        ),
+                    )
             if (
                 origin in ("email", "teams_chat")
                 and provider_item_type == "attachment"
