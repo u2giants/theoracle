@@ -208,3 +208,23 @@ def test_slow_arm_is_abandoned_at_its_cap(monkeypatch: pytest.MonkeyPatch) -> No
     assert out == []
     assert strategies == ["skipped_chunks_timeout"]
     assert _time.monotonic() - t0 < 2.5
+
+
+def test_finished_parallel_arm_is_used_even_over_budget() -> None:
+    import time
+
+    from brain.answer import answer as answer_mod
+
+    prefetched = answer_mod._prefetch(lambda: ["item line"])
+    prefetched[0].result(timeout=5)
+    strategies: list[str] = []
+    result = answer_mod._optional(
+        "item_trace",
+        lambda: ["unused"],
+        [],
+        strategies,
+        time.monotonic() - 10_000,
+        prefetched,
+    )
+    assert result == ["item line"]
+    assert strategies == []
