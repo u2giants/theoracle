@@ -892,6 +892,17 @@ def test_history_job_fails_when_mail_is_in_backoff(
     with pytest.raises(RuntimeError, match="history re-read incomplete"):
         collect.handle_intake_collect(job)
     monkeypatch.setattr(
+        collect,
+        "run_collect",
+        lambda *a, **k: {
+            "skipped_origins": {},
+            "partitions_failed": 1,
+            "failure_reasons": ["email degraded GraphPagingError at graph_ms.py:80"],
+        },
+    )
+    with pytest.raises(RuntimeError, match="GraphPagingError at graph_ms.py:80"):
+        collect.handle_intake_collect(job)
+    monkeypatch.setattr(
         collect, "run_collect", lambda *a, **k: {"skipped_origins": {}, "partitions_failed": 0}
     )
     collect.handle_intake_collect(job)

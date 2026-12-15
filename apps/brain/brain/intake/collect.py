@@ -673,6 +673,9 @@ def run_collect(
         "retracted": 0,
         "retractions_deferred": 0,
         "partitions_resumed": 0,
+        # Why each failed partition failed (origin, status, safe error; no
+        # addresses), so a failed history job says why (#768 C3).
+        "failure_reasons": [],
     }
     with get_pool(settings).connection() as conn:
         seed_roster_if_empty(conn, settings)
@@ -771,6 +774,7 @@ def run_collect(
                     )
                     failed += 1
                     full_pass = False
+                    report["failure_reasons"].append(f"{origin} {status} {error}")
                     if (
                         origin == "email"
                         # A query timeout only affects this mailbox.
@@ -1805,7 +1809,8 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
         # marking it done (#768 C3: 35 of 37 history jobs ended this way).
         raise RuntimeError(
             f"history re-read incomplete: skipped={report['skipped_origins']} "
-            f"failed={report['partitions_failed']}"
+            f"failed={report['partitions_failed']} "
+            f"reasons={report.get('failure_reasons', [])[:5]}"
         )
 
 
