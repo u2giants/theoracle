@@ -992,7 +992,7 @@ def test_mailbox_lock_timeout_records_stale_without_overwriting_connector_health
     assert mail_copies.freshness(db, "timeout-test", "a1@test.invalid")["state"] == "stale"
     state = _state(db, "email")
     assert state["status"] == ("auth_expired" if case == "auth_expired" else "healthy")
-    assert state["backoff_until"] is None
+    assert (state["backoff_until"] is None) == (case != "auth_expired")
 
 
 def test_watermark_write_failure_defers_one_partition_not_the_pass(
