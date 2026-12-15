@@ -8,9 +8,10 @@ time, with its own watermark in ``cmap.connector_state.cursor``:
   partition's watermark advances only when that partition succeeded
   completely, and ``watermark_at`` is the oldest partition watermark, so a
   failed partition never lets the shared origin watermark move past it.
-* Per-origin error state: 401/403 -> ``auth_expired`` (no retry until Resume),
-  429 -> ``rate_limited`` and other failures -> ``degraded``, each with a
-  backoff of ``min(30 min, 5 min x 2^failures)``. A paused, expired or
+* Per-origin error state: 401/403 -> ``auth_expired`` (re-probed every
+  30 min, so one stray 401 never stops an origin for good; #768 C3,
+  2026-12-15), 429 -> ``rate_limited`` and other failures -> ``degraded``,
+  each with a backoff of ``min(30 min, 5 min x 2^failures)``. A paused, expired or
   backing-off origin is skipped and reported; every healthy origin still
   collects in the same job.
 * ``mode="backfill"`` jobs (one employee, ``backfill_days``) are queued and
@@ -514,10 +515,10 @@ def _roster(conn: Any, employee_id: str | None = None) -> list[Person]:
 
 def _collectable(state: dict[str, Any], now: datetime) -> str | None:
     """None when the origin may collect now, else the reason it is skipped."""
-    if state["status"] in ("paused", "auth_expired"):
-        return state["status"]
+    if state["status"] == "paused":
+        return "paused"
     if state["backoff_until"] is not None and state["backoff_until"] > now:
-        return "backoff"
+        return "auth_expired" if state["status"] == "auth_expired" else "backoff"
     return None
 
 
@@ -562,7 +563,8 @@ def _record_failure(conn: Any, origin: str, status: str, error: str) -> None:
     conn.execute(
         "UPDATE cmap.connector_state SET status = %(s)s, "
         "last_error = %(e)s, last_error_at = now(), "
-        "backoff_until = CASE WHEN %(s)s = 'auth_expired' THEN NULL "
+        "backoff_until = CASE WHEN %(s)s = 'auth_expired' "
+        "  THEN now() + make_interval(secs => %(max)s) "
         "  ELSE now() + make_interval(secs => LEAST(%(max)s, "
         "    %(base)s * power(2, LEAST(consecutive_failures, 20)))) END, "
         "consecutive_failures = consecutive_failures + 1, updated_at = now() "
@@ -1829,7 +1831,7 @@ def maybe_queue_intake_collect(settings: Settings | None = None) -> bool:
         collectable = conn.execute(
             "SELECT EXISTS (SELECT 1 FROM cmap.connector_state cs "
             "JOIN cmap.intake_roster r ON r.active AND cs.origin = ANY(r.origins) "
-            "WHERE cs.status NOT IN ('paused', 'auth_expired') "
+            "WHERE cs.status <> 'paused' "
             + _NOT_DEPARTED
             + "AND (cs.backoff_until IS NULL OR cs.backoff_until <= now()))"
         ).fetchone()[0]
@@ -1852,7 +1854,7 @@ def maybe_queue_intake_collect(settings: Settings | None = None) -> bool:
             + "AND EXISTS ("
             "  SELECT 1 FROM cmap.connector_state cs "
             "  WHERE cs.origin = ANY(r.origins) "
-            "  AND cs.status NOT IN ('paused', 'auth_expired') "
+            "  AND cs.status <> 'paused' "
             "  AND (cs.backoff_until IS NULL OR cs.backoff_until <= now())) "
             "ORDER BY r.employee_id"
         ).fetchall():
