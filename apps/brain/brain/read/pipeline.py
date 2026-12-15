@@ -103,7 +103,7 @@ def read_chunks(
     if kind == KIND_TRANSCRIPT:
         return read_transcript(_decode_text(data))
     if kind == KIND_ZIP:
-        return read_zip_archive(data, usage)
+        return read_zip_archive(data, usage, page_vision=page_vision)
     if kind == KIND_PSD:
         return read_psd(data, usage)
     if kind == KIND_AI:
@@ -273,14 +273,18 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
                 # Message threads are packed into full passages (intake plan 1.6).
                 chunks = read_message_thread(_decode_text(data))
             else:
+                reader = read_kind(kind, storage_path)
+                page_vision = (
+                    origin != "clickup" or get_settings().brain_clickup_image_reading_enabled
+                )
                 with use_batch(batch) if batch is not None else nullcontext():
                     chunks = read_chunks(
-                        read_kind(kind, storage_path), data, usage,
-                        page_vision=not (
-                            origin == "clickup"
-                            and not get_settings().brain_clickup_image_reading_enabled
-                        ),
+                        reader, data, usage, page_vision=page_vision
                     )
+                if not chunks and not page_vision and reader in (KIND_PDF, KIND_ZIP):
+                    _record_read_notes(source_id, notes)
+                    set_read_state(source_id, "skipped", CLICKUP_IMAGE_DISABLED_REASON)
+                    return
             if (
                 origin in ("email", "teams_chat")
                 and provider_item_type == "attachment"
