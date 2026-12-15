@@ -407,11 +407,11 @@ def reconcile_mailbox(
         if folder in excluded or m.get("isDraft"):
             continue
         present.add(pid)
-        if pid in recent:
+        if pid in recent or ext in withdrawn:
             continue
         if ext not in tracked_external:
             when = m.get("receivedDateTime")
-            if floor is not None and when and ext not in withdrawn and _parse(when) >= floor:
+            if floor is not None and when and _parse(when) >= floor:
                 missed.append((pid, folder, ext, _parse(when)))
             continue
         if tracked_ids.get(pid) is False:
