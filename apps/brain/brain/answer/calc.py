@@ -80,7 +80,7 @@ class Calculation:
     unit: str
     population: str
     inputs: list[Input]
-    numerator_ids: tuple[str, ...] = ()
+    numerator_ids: tuple[str, ...] | None = None
     result: float | None = None
     denominator: int = 0
     id: str = field(default="")
@@ -92,7 +92,7 @@ class Calculation:
             raise ValueError(f"unknown calculation kind {self.kind}")
         self.inputs = dedupe_inputs(self.inputs)
         self.result, self.denominator = _compute(
-            self.kind, self.inputs, set(self.numerator_ids)
+            self.kind, self.inputs, self.numerator_ids
         )
         if not self.id:
             self.id = _calc_id(self)
@@ -112,7 +112,9 @@ def _calc_id(calc: Calculation) -> str:
                 (i.record_id, i.value, sorted(i.source_ids), i.revision)
                 for i in calc.inputs
             ),
-            sorted(calc.numerator_ids),
+            None
+            if calc.kind == "count" and calc.numerator_ids == ()
+            else sorted(calc.numerator_ids or ()),
         ],
         sort_keys=True,
         default=str,
@@ -130,14 +132,18 @@ def _percentile(values: list[float], share: float) -> float:
 
 
 def _compute(
-    kind: str, inputs: list[Input], numerator: set[str]
+    kind: str, inputs: list[Input], numerator: tuple[str, ...] | None
 ) -> tuple[float | None, int]:
-    if kind == "count":
+    # An explicit empty subset proves zero only with a visible population.
+    if kind == "count" and numerator is None:
         return float(len(inputs)), len(inputs)
+    matches = set(numerator or ())
+    if kind == "count":
+        return float(sum(item.record_id in matches for item in inputs)), len(inputs)
     if kind == "rate":
         if not inputs:
             return None, 0
-        hits = sum(1 for item in inputs if item.record_id in numerator)
+        hits = sum(1 for item in inputs if item.record_id in matches)
         return hits / len(inputs) * 100.0, len(inputs)
     values = [float(item.value) for item in inputs if item.value is not None]
     if not values:
@@ -158,7 +164,7 @@ def recompute(
         return None
     if calc.inputs_current is not None and not calc.inputs_current():
         return None
-    result, denominator = _compute(calc.kind, calc.inputs, set(calc.numerator_ids))
+    result, denominator = _compute(calc.kind, calc.inputs, calc.numerator_ids)
     if result is None or denominator == 0:
         return None
     return result

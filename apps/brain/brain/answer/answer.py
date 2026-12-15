@@ -1475,7 +1475,9 @@ _ROLLUP_QUESTION = re.compile(
 )
 
 
-def _exception_rollup_lines(question: str) -> list[str]:
+def _exception_rollup_lines(
+    question: str, function_ids: list[str] | None = None
+) -> list[str]:
     """C1: exception counts by function for this reader, as verified calculations.
 
     Only for exception or priority questions. Each count is registered with its
@@ -1488,53 +1490,100 @@ def _exception_rollup_lines(question: str) -> list[str]:
     from brain.api.decisions import ROLLUP_KINDS
     from brain.visibility import source_visible_sql
 
-    months = 12
+    period = "in the last 12 months"
+    start, end = "now() - interval '12 months'", "now()"
+    calendar = re.search(
+        r"\b(last|previous|this) (week|month|quarter|year)\b", question, re.I
+    )
+    rolling = re.search(
+        r"\b(last|past) (\d+) (days|weeks|months|years)\b", question, re.I
+    )
+    if calendar:
+        when, unit = calendar[1].lower(), calendar[2].lower()
+        boundary = f"date_trunc('{unit}', now())"
+        period = calendar[0].lower()
+        if when == "this":
+            start = boundary
+        else:
+            start, end = f"{boundary} - interval '1 {unit}'", boundary
+    elif rolling:
+        period = f"in the {rolling[0].lower()}"
+        start = f"now() - interval '{int(rolling[2])} {rolling[3].lower()}'"
+    elif re.search(
+        r"\b(?:today|yesterday|since|before|after|all time|20\d\d|q[1-4]|"
+        r"days?|weeks?|months?|quarters?|years?|january|february|march|april|may|june|"
+        r"july|august|september|october|november|december)\b",
+        question,
+        re.I,
+    ):
+        return []  # Never substitute a default window for an unsupported period.
     vis_sql, vis_params = source_visible_sql("s", _EMPLOYEE_ID.get())
     with get_pool().connection() as conn, conn.transaction():
         conn.execute("SET LOCAL statement_timeout = '5s'")
+        conn.execute("SET LOCAL TIME ZONE 'America/New_York'")
+        named = [
+            f["id"]
+            for f in load_functions(conn)
+            if f["key"] != "executive-company-wide"
+            and any(
+                re.search(rf"(?<!\w){re.escape(label)}(?!\w)", question, re.I)
+                for label in (f["name"], f["key"], *f["aliases"])
+                if label
+            )
+        ]
+        scope = named or function_ids
+        function_sql = " AND d.function_id = ANY(%s::uuid[])" if scope else ""
         rows = conn.execute(
-            "SELECT d.id::text, d.source_id::text, coalesce(f.name, 'unassigned') "
+            "SELECT d.id::text, d.source_id::text, coalesce(f.name, 'unassigned'), d.kind "
             "FROM cmap.decision_record d JOIN cmap.source s ON s.id = d.source_id "
             "LEFT JOIN cmap.function f ON f.id = d.function_id "
             f"WHERE d.retracted_at IS NULL AND s.retracted_at IS NULL AND {vis_sql} "
-            "AND d.lifecycle_state <> 'reverted' AND d.kind = ANY(%s) "
-            "AND d.decided_at >= now() - make_interval(months => %s)",
-            (*vis_params, list(ROLLUP_KINDS), months),
+            "AND d.lifecycle_state <> 'reverted' "
+            f"AND d.decided_at >= {start} AND d.decided_at < {end}{function_sql}",
+            (*vis_params, scope) if scope else tuple(vis_params),
         ).fetchall()
     by_function: dict[str, list[calc.Input]] = {}
-    for record_id, source_id, name in rows:
+    for record_id, source_id, name, kind in rows:
         by_function.setdefault(str(name), []).append(
-            calc.Input(record_id, 1.0, (source_id,))
+            calc.Input(record_id, float(kind in ROLLUP_KINDS), (source_id,))
         )
     if not by_function:
         return []
     lines = [
-        f"Exception roll-up, last {months} months, records this reader may see "
+        f"Exception roll-up, {period}, records this reader may see "
         "(counts show concentration, not cause):"
     ]
     actions = []
-    for name, inputs in sorted(
-        by_function.items(), key=lambda kv: (-len(kv[1]), kv[0])
-    ):
-        count = calc.Calculation(
+    counts = {
+        name: calc.Calculation(
             "count",
             "records",
-            f"recorded in {name} in the last {months} months",
+            f"recorded in {name} {period}",
             inputs,
+            numerator_ids=tuple(item.record_id for item in inputs if item.value),
             label="Exceptions or overrides",
         )
+        for name, inputs in by_function.items()
+    }
+    for name, count in sorted(
+        counts.items(), key=lambda pair: (-(pair[1].result or 0), pair[0])
+    ):
         marker = calc.register(count)
         lines.append(
             f"VERIFIED CALCULATION {marker}: Exceptions or overrides: "
             f"{int(count.result or 0):,} {count.population} {marker}."
         )
-        actions.append(
-            calc.Action(id=f"review exceptions in {name}", impact=count.result)
+        if count.result:
+            actions.append(
+                calc.Action(id=f"review exceptions in {name}", impact=count.result)
+            )
+    if actions:
+        lines.append(
+            "Ranked candidate first actions by evidenced count: "
+            + "; ".join(
+                f"{i}. {a.id}" for i, a in enumerate(calc.rank_actions(actions), 1)
+            )
         )
-    lines.append(
-        "Ranked candidate first actions by evidenced count: "
-        + "; ".join(f"{i}. {a.id}" for i, a in enumerate(calc.rank_actions(actions), 1))
-    )
     return lines
 
 
@@ -3295,7 +3344,7 @@ def _local_answer(
     )
     rollup_lines = _optional(
         "exception_rollup",
-        lambda: _exception_rollup_lines(question),
+        lambda: _exception_rollup_lines(question, function_ids),
         [],
         strategies,
         arms_started,
@@ -3405,7 +3454,7 @@ def _local_answer(
             if index in company_kept and item is not None
         ]
     )
-    decisions_kept = set(kept[3])
+    decisions_kept = {index - len(rollup_lines) for index in kept[3]}
     decision_chunks = _decision_chunks(
         [row for i, row in enumerate(decision_rows) if i in decisions_kept]
     )
@@ -3924,7 +3973,9 @@ def _global_answer(
     company_lines = duration_lines + company_lines
     company_evidence = duration_evidence + company_evidence
     try:
-        company_lines = _exception_rollup_lines(question) + company_lines
+        rollup_lines = _exception_rollup_lines(question)
+        company_lines = rollup_lines + company_lines
+        company_evidence = [None] * len(rollup_lines) + company_evidence
     except Exception:  # noqa: BLE001 — optional evidence never fails an answer
         logger.warning("answer arm exception_rollup failed; answering without it")
     point_items = [
