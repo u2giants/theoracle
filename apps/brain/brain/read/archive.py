@@ -21,6 +21,7 @@ from PIL import Image
 
 from brain.read.chunk import Chunk, window_chunks
 from brain.read.detect import (
+    KIND_PDF,
     MAX_ARCHIVE_MEMBERS,
     MAX_ARCHIVE_RATIO,
     MAX_ARCHIVE_UNCOMPRESSED_BYTES,
@@ -98,7 +99,7 @@ def _validate_zip_container(
 
 
 def read_zip_archive(
-    data: bytes, usage: dict[str, int] | None = None
+    data: bytes, usage: dict[str, int] | None = None, *, page_vision: bool = True
 ) -> list[Chunk]:
     """Safely extract and read supported documents inside a ZIP archive."""
     from brain.read.pipeline import read_chunks  # noqa: PLC0415
@@ -106,6 +107,7 @@ def read_zip_archive(
     infos = _validate_zip_container(data, allow_nested_extensions=False)
     chunks: list[Chunk] = []
     actual_total = 0
+    skipped_pdf = False
 
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         for info in infos:
@@ -140,7 +142,9 @@ def read_zip_archive(
             effective_kind = read_kind(base_kind, basename)
             if effective_kind == "zip":
                 raise ArchiveReadError(f"nested zip member rejected: {member_name!r}")
-            inner = read_chunks(effective_kind, member_bytes, usage=usage)
+            inner = read_chunks(effective_kind, member_bytes, usage=usage, page_vision=page_vision)
+            if effective_kind == KIND_PDF and not page_vision and not inner:
+                skipped_pdf = True
             for chunk in inner:
                 loc = ensure_visual_anchor({"archive_member": member_name, **chunk.locator})
                 chunks.append(
@@ -151,7 +155,7 @@ def read_zip_archive(
                     )
                 )
 
-    if not chunks:
+    if not chunks and not skipped_pdf:
         note_unreadable(
             {"archive": True},
             "ZIP archive contained no supported readable documents.",
