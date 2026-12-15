@@ -6,6 +6,7 @@ fixtures (CI has Postgres).
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import deque
 from datetime import UTC, datetime, timedelta
@@ -99,6 +100,18 @@ def test_email_quote_survives_when_legacy_original_is_hidden() -> None:
     assert approval in turns[1]["text"]
     assert turns[1]["derived"]["spans"][0]["reason"] == "no_accessible_original"
     assert rows[0]["drop_reason"] is None
+
+
+def test_suppressed_quote_keeps_audit_record() -> None:
+    approval = "Approved to ship on Friday."
+    full = f"Thanks.\nFrom: Buyer\nSent: Monday\n{approval}"
+    rows = [row(approval, 0), row("Thanks.", 1, raw={"body": {"content": full}})]
+    turn = json.loads(ingest.render_thread(rows, "email", NOW))[1]
+    assert turn["text"] == "Thanks."
+    assert turn["derived"]["original_sha256"] == hashlib.sha256(full.encode()).hexdigest()
+    span, = turn["derived"]["spans"]
+    assert span["reason"] == "accessible_original"
+    assert full[span["start"] : span["end"]].strip() == full.split("\n", 1)[1]
 
 
 def test_ingest_rejects_a_retracted_hash_without_item_retraction(

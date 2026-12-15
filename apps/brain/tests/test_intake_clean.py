@@ -584,12 +584,30 @@ def test_quoted_history_keeps_who_what_and_which() -> None:
         row(block("Ann", "Approved")),  # the same one quoted again
         row(block("Cy", "Hi Pat, cancel the order")),
         row(block("Dee", link)),
+        row(block("Anna", "Approved")),  # distinct even when names overlap
     ]
     text = [t for t, _ in clean.thread_evidence(rows)]
     assert "Approved" in text[0] and "Approved" in text[1]
     assert text[2] == "FYI."
     assert "cancel the order" in text[3]
     assert link in text[4]
+    assert "Approved" in text[5]
+
+
+def test_partial_quote_spans_exclude_removed_lines_and_markup() -> None:
+    full = f"FYI.\nFrom: Pat\nSent: Monday\nTo: Lee\n{ASK}\n  Sí <mailto:pat@x.test>now  "
+    rows = [_row(ASK), _row("FYI.", {"body": {"content": full}})]
+    text, record = clean.thread_evidence(rows)[1]
+    assert text == "FYI.\n\nFrom: Pat\nSent: Monday\nSí now"
+    assert record is not None
+    assert [(full[s["start"] : s["end"]], s["reason"]) for s in record["spans"]] == [
+        ("From: Pat", "no_accessible_original"),
+        ("Sent: Monday", "no_accessible_original"),
+        ("To: Lee", "boilerplate"),
+        (ASK, "accessible_original"),
+        ("Sí ", "no_accessible_original"),
+        ("now", "no_accessible_original"),
+    ]
 
 
 def test_full_body_capture_bounded_html_and_dedup() -> None:
