@@ -1213,3 +1213,38 @@ def test_slow_window_is_skipped_not_retried(monkeypatch: pytest.MonkeyPatch) -> 
     assert rel._skip_slow_window(slow, "c1", failed, 2) is True
     assert rel._skip_slow_window(other, "c2", failed, 2) is False
     assert failed == {"c1"} and noted[0][0] == "c1" and "Pass 2" in noted[0][1]
+
+
+def test_long_mentions_before_and_after_index_build(db: Any) -> None:
+    import random
+    import string
+
+    from brain.db import run_sql
+    from brain.extract.relations import _load_mentions
+    from brain.migrate import SQL_DIR
+
+    # Low repetition so PostgreSQL compression cannot hide an oversized entry.
+    rng = random.Random(1673)
+    names = ["".join(rng.choices(string.ascii_letters, k=1800)) for _ in range(2)]
+    source_id = _seed_text(db, " ".join(names), "long-mentions")
+    db.execute("DROP INDEX IF EXISTS cmap.mention_chunk_short_covering_idx")
+    db.execute("DROP INDEX IF EXISTS cmap.mention_chunk_overflow_idx")
+
+    def insert(name: str) -> None:
+        db.execute(
+            "INSERT INTO cmap.mention "
+            "(chunk_id, entity_type, surface_name, normalized_name, quote) "
+            "SELECT id, 'Person', %s, %s, %s FROM cmap.chunk WHERE source_id = %s",
+            (name, name.lower(), name, source_id),
+        )
+        db.commit()
+
+    insert(names[0])
+    run_sql(SQL_DIR / "074_mention_chunk_covering_index.sql")
+    run_sql(SQL_DIR / "082_mention_chunk_overflow_index.sql")
+    insert(names[1])
+    insert("Jessica")
+    rows = [row for chunk in _load_mentions(source_id).values() for row in chunk]
+    assert sorted(row[2:] for row in rows) == sorted(
+        (name, name.lower()) for name in [*names, "Jessica"]
+    )
