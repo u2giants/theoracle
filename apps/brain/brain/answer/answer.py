@@ -1476,6 +1476,10 @@ _ROLLUP_QUESTION = re.compile(
 
 
 def _exception_rollup_lines(question: str) -> list[str]:
+    return _exception_rollup_items(question)[0]
+
+
+def _exception_rollup_items(question: str) -> tuple[list[str], list[Any]]:
     """C1: exception counts by function for this reader, as verified calculations.
 
     Only for exception or priority questions. Each count is registered with its
@@ -1484,7 +1488,7 @@ def _exception_rollup_lines(question: str) -> list[str]:
     exceptions concentrate, never why.
     """
     if not _ROLLUP_QUESTION.search(question):
-        return []
+        return [], []
     from brain.api.decisions import ROLLUP_KINDS
     from brain.visibility import source_visible_sql
 
@@ -1507,11 +1511,13 @@ def _exception_rollup_lines(question: str) -> list[str]:
             calc.Input(record_id, 1.0, (source_id,))
         )
     if not by_function:
-        return []
+        return [], []
     lines = [
         f"Exception roll-up, last {months} months, records this reader may see "
         "(counts show concentration, not cause):"
     ]
+    evidence: list[Any] = [None]  # Heading
+    ranking_sources: set[str] = set()
     actions = []
     for name, inputs in sorted(
         by_function.items(), key=lambda kv: (-len(kv[1]), kv[0])
@@ -1524,10 +1530,14 @@ def _exception_rollup_lines(question: str) -> list[str]:
             label="Exceptions or overrides",
         )
         marker = calc.register(count)
-        lines.append(
-            f"VERIFIED CALCULATION {marker}: Exceptions or overrides: "
-            f"{int(count.result or 0):,} {count.population} {marker}."
+        claim = (
+            f"Exceptions or overrides: {int(count.result or 0):,} "
+            f"{count.population} {marker}."
         )
+        sources = count.source_ids()
+        ranking_sources.update(sources)
+        lines.append(f"VERIFIED CALCULATION {marker}: {claim}")
+        evidence.append({"text": claim, "source_ids": sorted(sources)})
         actions.append(
             calc.Action(id=f"review exceptions in {name}", impact=count.result)
         )
@@ -1535,7 +1545,8 @@ def _exception_rollup_lines(question: str) -> list[str]:
         "Ranked candidate first actions by evidenced count: "
         + "; ".join(f"{i}. {a.id}" for i, a in enumerate(calc.rank_actions(actions), 1))
     )
-    return lines
+    evidence.append({"text": lines[-1], "source_ids": sorted(ranking_sources)})
+    return lines, evidence
 
 
 def _prefetch(fn: Any) -> tuple[Any, float]:
@@ -3924,7 +3935,12 @@ def _global_answer(
     company_lines = duration_lines + company_lines
     company_evidence = duration_evidence + company_evidence
     try:
-        company_lines = _exception_rollup_lines(question) + company_lines
+        rollup_lines, rollup_evidence = _exception_rollup_items(question)
+        company_lines = [
+            f"{line} (sources: {', '.join(item['source_ids'])})" if item else line
+            for line, item in zip(rollup_lines, rollup_evidence, strict=True)
+        ] + company_lines
+        company_evidence = rollup_evidence + company_evidence
     except Exception:  # noqa: BLE001 — optional evidence never fails an answer
         logger.warning("answer arm exception_rollup failed; answering without it")
     point_items = [
