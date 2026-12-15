@@ -1488,3 +1488,43 @@ def test_has_credit_fallback() -> None:
     assert not llm.has_credit_fallback(
         "openai/gpt-6-luna", Settings(openai_api_key="ok")
     )
+
+
+@pytest.mark.parametrize(
+    ("model", "direct", "attempts"),
+    [
+        ("openai/gpt-5.2", llm.OPENAI_BASE_URL, 5),
+        ("anthropic/claude-opus-5.5", llm.ANTHROPIC_BASE_URL, 4),
+        ("subq/subq-savant-1.4", llm.SUBQ_BASE_URL, 5),
+        ("z-ai/glm-5.3-flash", llm.GLM_BASE_URL, 1),
+    ],
+)
+def test_rate_limit_uses_one_retry_budget_then_runner_up(
+    monkeypatch: pytest.MonkeyPatch, model: str, direct: str, attempts: int,
+) -> None:
+    settings = Settings(
+        openai_api_key="ok", anthropic_api_key="ak", straitly_api_key="sk",
+        glm_api_key="gk", subq_api_key="sq", brain_meta_api_key="mk",
+    )
+    calls: list[str] = []
+
+    def post(url: str, **kwargs: Any) -> llm.httpx.Response:
+        calls.append(url)
+        if url.startswith(llm.META_BASE_URL):
+            return llm.httpx.Response(200, json=_body("ok"))
+        code = "1302" if direct == llm.GLM_BASE_URL else "rate_limit_exceeded"
+        return llm.httpx.Response(429, json={"error": {"code": code}}, headers={"Retry-After": "60"})
+
+    monkeypatch.setattr(llm, "_route_disabled_until", {})
+    monkeypatch.setattr(llm, "_credit_out_until", {})
+    monkeypatch.setattr(llm.httpx, "post", post)
+    monkeypatch.setattr(llm.time, "sleep", lambda _: None)
+    for _ in range(2):
+        result = llm.post_chat_with_rescue(
+            {"model": model, "messages": []}, settings=settings, timeout=5,
+            error_cls=_Boom, label="t", fallback_model="meta-direct/muse-ember-1.1",
+        )
+        assert llm.message_content(result) == "ok"
+    assert calls == [f"{direct}/chat/completions"] * attempts + [
+        f"{llm.META_BASE_URL}/chat/completions"
+    ] * 2

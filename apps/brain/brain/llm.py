@@ -933,14 +933,13 @@ def post_chat_with_rescue(
     fallback_target: tuple[str, str, str] | None = None
     for index, (base_url, api_key) in enumerate(chain):
         is_last = index == len(chain) - 1
-        if (
-            not is_last
-            and chain[index + 1][0] == STRAITLY_BASE_URL
-            and credit_breaker_open(base_url)
-        ):
+        credit_only_backup = not is_last and chain[index + 1][0] == STRAITLY_BASE_URL
+        # A credit-only backup cannot take over for a rate-limited route.
+        last_for_rate_limits = is_last or credit_only_backup
+        if credit_only_backup and credit_breaker_open(base_url):
             continue
         if model_route_breaker_open(base_url, model):
-            if not is_last:
+            if not last_for_rate_limits:
                 continue
             fb = _resolve_second_best()
             if fb is not None:
@@ -971,16 +970,14 @@ def post_chat_with_rescue(
                     before_send=before_send,
                 )
 
-            # #768 C1: back off only on the last provider; earlier 429s keep
-            # their existing hand-off down the chain, and OpenAI direct has
-            # its own Retry-After loop.
-            if not is_last or base_url == OPENAI_BASE_URL:
+            # These providers already handle retries and Retry-After in _post_chat_to.
+            if not last_for_rate_limits or base_url in (OPENAI_BASE_URL, SUBQ_BASE_URL, GLM_BASE_URL):
                 return send()
             return _post_with_rate_limit_backoff(
                 send, label=label, model=model, base_url=base_url
             )
         except (httpx.HTTPError, error_cls) as exc:
-            if is_last and base_url != OPENAI_BASE_URL and _is_rate_limited_error(exc):
+            if last_for_rate_limits and _is_rate_limited_error(exc):
                 # #768 C1: repeated 429s after backoff suspend the route briefly
                 # and move to the stage's 2nd-best seat (#1687 breaker pattern).
                 trip_model_route_breaker(base_url, model, seconds=RATE_LIMIT_BREAKER_SECONDS)
@@ -1004,7 +1001,7 @@ def post_chat_with_rescue(
                 raise
             if is_last:
                 raise
-            if chain[index + 1][0] == STRAITLY_BASE_URL and not _is_credit_exhausted(str(exc)):
+            if credit_only_backup and not _is_credit_exhausted(str(exc)):
                 raise  # Straitly backs up direct accounts only when credit runs out
             if _is_credit_exhausted(str(exc)):
                 trip_credit_breaker(base_url)
