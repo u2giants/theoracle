@@ -165,14 +165,14 @@ def test_relevant_link_is_read_and_retracted_with_its_message(
         db,
         "m0",
         "<p>Factory needs the PO 4471 costing today</p>",
-        "Factory needs the PO 4471 costing today",
+        f"Factory needs the PO 4471 costing today {LINK}",
         T0,
     )
     row = _chat(
         db,
         "m1",
         f'<p>here: <a href="{NAMED}">link</a></p>',
-        "here: link",
+        f"here: {NAMED}",
         T0 + timedelta(minutes=1),
     )
     seen: dict[str, str] = {}
@@ -188,6 +188,7 @@ def test_relevant_link_is_read_and_retracted_with_its_message(
     assert counts["ready"] == 1 and counts["skipped"] == 0
     # The gate saw the earlier chat line and the real name from Graph metadata.
     assert "PO 4471 costing today" in seen["context"]
+    assert "sharepoint.com" not in seen["context"]
     assert seen["name"] == "PO 4471 costing.pdf"
     ((surface, status, gap, source_id),) = _files(db)
     assert (surface, status, gap) == ("link", "ready", None)
@@ -306,3 +307,39 @@ def test_short_link_read_when_graph_resolves_it(db: Any, storage: Any) -> None:
     db.commit()
     assert counts["ready"] == 1 and shares.downloads == 1
     assert _files(db)[0][:3] == ("link", "ready", None)
+
+
+def test_business_event_names_reach_chat_judgment() -> None:
+    assert teams_links.name_screen("Wedding collection pricing.xlsx") is None
+
+
+def test_link_screens_graph_name_before_download(db: Any) -> None:
+    url = "https://contoso.sharepoint.com/sites/Sales/_layouts/15/Doc.aspx?id=1"
+    row = _chat(db, "renamed", url, "see attached", T0)
+    shares = FakeShares(name="Jane resume.pdf", shares_ok=True)
+    with shares.client() as client:
+        counts = message_files.capture_message(db, client, row)
+    assert counts["skipped"] == 1 and shares.downloads == 0
+    assert _files(db)[0][2] == "not_relevant:personal_name"
+
+
+def test_recovery_compares_current_links_and_ignores_attachments(db: Any) -> None:
+    row = _chat(db, "edited", LINK, "see attached", T0)
+    old = message_files.teams_files(row[4])[0]
+    db.execute(
+        "INSERT INTO cmap.message_file "
+        "(origin, message_ref, thread_key, file_ref, surface, status, gap_reason) "
+        "VALUES ('teams_chat', 'edited', 'chat-1', %s, 'link', 'gap', 'short_link')",
+        (old.file_ref,),
+    )
+    db.execute("UPDATE cmap.intake_item SET files_scanned_at = now()")
+    assert message_files.mark_teams_links(db) == 0
+    raw = row[4]
+    raw["body"]["content"] = NAMED
+    db.execute("UPDATE cmap.intake_item SET raw = %s", (Json(raw),))
+    assert message_files.mark_teams_links(db) == 1
+    raw["attachments"] = [{"contentType": "reference", "contentUrl": NAMED}]
+    db.execute(
+        "UPDATE cmap.intake_item SET raw = %s, files_scanned_at = now()", (Json(raw),)
+    )
+    assert message_files.mark_teams_links(db) == 0

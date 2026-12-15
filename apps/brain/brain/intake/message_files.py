@@ -149,6 +149,7 @@ class FileRef:
     name: str
     url: str | None = None
     gap: str | None = None
+    metadata: dict[str, Any] | None = field(default=None, repr=False)
 
 
 # ---------------------------------------------------------------- inspection
@@ -363,9 +364,9 @@ def is_tenant_file_url(url: str | None) -> bool:
     )
 
 
-def _fetch_shared(client: httpx.Client, url: str, cap: int) -> tuple[str, bytes]:
+def _fetch_shared(client: httpx.Client, ref: FileRef, cap: int) -> tuple[str, bytes]:
     """Read a tenant SharePoint/OneDrive file through Graph; never the web URL itself."""
-    body = shared_meta(client, url, cap)
+    body = ref.metadata or shared_meta(client, str(ref.url), cap)
     name = str(body.get("name") or "")
     dl = body.get("@microsoft.graph.downloadUrl")
     if dl and is_tenant_file_url(dl):
@@ -559,7 +560,7 @@ def fetch_bytes(
 ) -> tuple[str, bytes]:
     """Return ``(name, bytes)``; raises PermissionError / OverflowError / httpx errors."""
     if ref.surface in ("reference", "link"):
-        name, data = _fetch_shared(client, str(ref.url), cap)
+        name, data = _fetch_shared(client, ref, cap)
         return ref.name or name, data
     url = str(ref.url or "")
     if not url.startswith(GRAPH + "/"):
@@ -978,9 +979,11 @@ def _judge_link(
     """Return ``None`` to read the link, a ``not_relevant:<reason>`` gap, or GAP_UNJUDGED."""
     from brain.intake import teams_links  # noqa: PLC0415
 
+    # Screen the actual item and download that same item, even for named URLs.
+    ref.metadata = shared_meta(client, str(ref.url))
+    ref.name = str(ref.metadata.get("name") or "")
     if not ref.name:
-        # Opaque sharing link: Graph metadata gives the name (no bytes read).
-        ref.name = str(shared_meta(client, str(ref.url)).get("name") or "")
+        return GAP_UNJUDGED
     context = teams_links.chat_context(conn, item_id, thread_key, raw)
     verdict = (judge or teams_links.judge_relevance)(context, ref.name)
     if verdict is None:
@@ -1077,19 +1080,32 @@ def mark_mail_with_files(
 
 
 def mark_teams_links(conn: Any) -> int:
-    """Recovery: rescan Teams messages scanned before pasted links were read.
-
-    Only messages whose body names a SharePoint/OneDrive address and that have
-    no link record yet. The caller commits.
-    """
-    return conn.execute(
-        "UPDATE cmap.intake_item i SET files_scanned_at = NULL "
+    """Requeue scanned messages with an unrecorded, non-attachment link."""
+    rows = conn.execute(
+        "SELECT i.id, i.raw, ARRAY(SELECT f.file_ref FROM cmap.message_file f "
+        "WHERE f.origin = i.origin AND f.message_ref = i.external_id "
+        "AND f.surface = 'link' AND f.status <> 'withdrawn') "
+        "FROM cmap.intake_item i "
         "WHERE i.origin = 'teams_chat' AND i.retracted_at IS NULL "
         "AND i.files_scanned_at IS NOT NULL "
         "AND i.drop_reason IS DISTINCT FROM 'secret' "
-        "AND COALESCE(i.raw->'body'->>'content', '') LIKE '%.sharepoint.com/%' "
-        "AND NOT EXISTS (SELECT 1 FROM cmap.message_file f WHERE f.origin = 'teams_chat' "
-        "AND f.message_ref = i.external_id AND f.surface = 'link')"
+        "AND COALESCE(i.raw->'body'->>'content', '') LIKE '%.sharepoint.com/%'"
+    )
+    missing = [
+        item_id
+        for item_id, raw, recorded in rows
+        if any(
+            ref.surface == "link" and ref.file_ref not in recorded
+            for ref in teams_files(raw)
+        )
+    ]
+    if not missing:
+        return 0
+    return conn.execute(
+        "UPDATE cmap.intake_item SET files_scanned_at = NULL "
+        "WHERE id = ANY(%s) AND files_scanned_at IS NOT NULL AND retracted_at IS NULL "
+        "AND drop_reason IS DISTINCT FROM 'secret'",
+        (missing,),
     ).rowcount
 
 
