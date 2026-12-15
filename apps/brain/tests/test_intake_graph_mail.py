@@ -239,6 +239,17 @@ def test_tracked_copies_are_read_in_one_batch() -> None:
     assert not any(r.url.path.endswith("/messages/immutable") for r in seen)
 
 
+def test_withdrawn_removed_copy_is_not_fetched_again() -> None:
+    seen: list[httpx.Request] = []
+    ext = "<immutable@example.test>"
+    _, present = graph_mail.reconcile_mailbox(
+        _batch_client({"status": 404}, seen), BOX_A, SINCE, graph_mail.Stats(),
+        [("immutable", ext, True, "mandatory_erasure", 1)], withdrawn={ext},
+    )
+    assert present == {"immutable"}
+    assert not any(r.method == "POST" or r.url.path.endswith("/messages/immutable") for r in seen)
+
+
 def test_batch_404_means_item_changed() -> None:
     message = mail("immutable", "conv", "2026-10-01T00:00:00Z", parentFolderId="inbox")
     with pytest.raises(GraphPagingError):
