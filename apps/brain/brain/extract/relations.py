@@ -913,12 +913,18 @@ def _load_chunks(source_id: str) -> tuple[str, list[tuple[str, str, str | None]]
 
 def _load_mentions(source_id: str) -> dict[str, list[tuple[str, str, str, str]]]:
     """Each chunk's mentions as ``(mention_id, entity_type, surface, normalized)``."""
+    # Match the complementary partial indexes in 074 and 082. Only long
+    # names need a heap read. All three text columns are NOT NULL.
+    select = (
+        "SELECT m.chunk_id, m.id, m.entity_type, m.surface_name, m.normalized_name "
+        "FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
+        "WHERE c.source_id = %s AND octet_length(m.entity_type) + "
+        "octet_length(m.surface_name) + octet_length(m.normalized_name) "
+    )
     with get_pool().connection() as conn:
         rows = conn.execute(
-            "SELECT m.chunk_id, m.id, m.entity_type, m.surface_name, m.normalized_name "
-            "FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
-            "WHERE c.source_id = %s",
-            (source_id,),
+            select + "<= 2400 UNION ALL " + select + "> 2400",
+            (source_id, source_id),
         ).fetchall()
     by_chunk: dict[str, list[tuple[str, str, str, str]]] = {}
     for chunk_id, mention_id, entity_type, surface, normalized in rows:
