@@ -149,13 +149,10 @@ def render_thread(rows: list[dict[str, Any]], origin: str, now: datetime) -> str
                 "speaker": speaker,
                 "text": text,
                 "timestamp": when.astimezone(UTC).isoformat(),
-                # Only where the history adds text: otherwise the stored
-                # source would change, and be re-read, for nothing.
+                # Suppressed quotes also need their source hash and removal reason.
                 **(
                     {"derived": derived}
-                    if derived
-                    and not secret
-                    and (clean_text != (r["body_text"] or "") or "gap" in derived)
+                    if derived and not secret and (derived["spans"] or "gap" in derived)
                     else {}
                 ),
             }

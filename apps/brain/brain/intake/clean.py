@@ -649,7 +649,7 @@ def _apply_page(
 
 # --- B2: full-body capture and per-change quote cleaning (#768) ---------------
 
-CLEANER_VERSION = "b2-quotes-2"
+CLEANER_VERSION = "b2-quotes-3"
 MAX_BODY_CHARS = 200_000  # bounded capture; larger bodies keep a visible gap
 
 
@@ -730,20 +730,36 @@ _COURTESY = re.compile(
     r"|(?:(?:best|kind|warm)\s+)?(?:regards|wishes)[,.!]?|(?:best|thanks|thank you|sincerely)[,.!]?)",
     re.IGNORECASE,
 )
-_MAIL_LINK = re.compile(r"<mailto:[^<>]*(?:<[^<>]*>)?>")
-_WEB_LINK = re.compile(r"<(https?://[^<>\s]+)>")
+_LINK = re.compile(r"<mailto:[^<>]*(?:<[^<>]*>)?>|<(https?://[^<>\s]+)>")
 _RECIPIENT_HEADER = re.compile(r"^\*?(to|cc|subject|para|asunto)\*?\s*:", re.IGNORECASE)
 # Held lines shorter than this stay beside new text: a repeated "Yes" or
 # "Approved" may answer something different each time.
 _SHORT_LINE = 25
 
 
-def _visible(line: str) -> str:
-    """The line without link markup that only repeats its own visible text."""
-    line = _MAIL_LINK.sub("", line)
-    return _WEB_LINK.sub(
-        lambda m: "" if m.group(1) in line[: m.start()] else m.group(0), line
-    ).strip()
+def _visible(line: str, offset: int) -> tuple[str, list[tuple[int, int]]]:
+    """Return visible text and its exact source slices around omitted markup."""
+    pieces: list[tuple[int, int]] = []
+    pos = 0
+    for match in _LINK.finditer(line):
+        if match[1] and match[1] not in line[: match.start()]:
+            continue
+        pieces.append((pos, match.start()))
+        pos = match.end()
+    pieces.append((pos, len(line)))
+    # Trim only the outer whitespace of the assembled line.
+    first = next(
+        (b - len(line[a:b].lstrip()) for a, b in pieces if line[a:b].strip()),
+        len(line),
+    )
+    last = next(
+        (a + len(line[a:b].rstrip()) for a, b in reversed(pieces) if line[a:b].strip()),
+        0,
+    )
+    pieces = [(max(a, first), min(b, last)) for a, b in pieces if a < last and b > first]
+    return "".join(line[a:b] for a, b in pieces), [
+        (offset + a, offset + b) for a, b in pieces if a < b
+    ]
 
 
 def thread_evidence(rows: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any] | None]]:
@@ -800,9 +816,8 @@ def thread_evidence(rows: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any
         spans: list[dict[str, Any]] = []
         kept: list[str] = []
         for a, b in _segments(tail):
-            text, reason, trimmed = _new_text(tail[a:b], holders, own, added, said)
-            span = {"start": start + a, "end": start + b, "reason": reason}
-            spans.append({**span, "trimmed": True} if text and trimmed else span)
+            text, parts = _new_text(tail[a:b], start + a, holders, own, added, said)
+            spans.extend(parts)
             if text:
                 kept.append(text)
         text = base
@@ -821,23 +836,27 @@ def thread_evidence(rows: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any
 
 def _new_text(
     segment: str,
+    offset: int,
     holders: dict[str, int],
     own: set[str],
     added: set[str],
     said: set[tuple[str, str]],
-) -> tuple[str, str, bool]:
-    """The part of one quoted segment to keep, why, and whether lines were cut."""
+) -> tuple[str, list[dict[str, Any]]]:
+    """Return kept lines and their source ranges, or one suppression record."""
+    spans: list[dict[str, Any]] = []
+    pos = offset
     keep: list[str] = []
     new: list[str] = []
     repeated = False
     sender = ""  # the quoted block's From: line
     short: list[tuple[str, str]] = []
-    trimmed = False
     for line in segment.split("\n"):
+        start = pos
+        pos += len(line) + 1
         n = _norm(line)
         if not n:
             continue
-        shown = _visible(line)
+        shown, ranges = _visible(line, start)
         bare = shown.lstrip("> \t")
         if (
             not bare
@@ -845,35 +864,42 @@ def _new_text(
             or _DISCLAIMER.search(bare)
             or _RECIPIENT_HEADER.match(bare)
         ):
-            trimmed = True
+            spans.append({"start": start, "end": pos - 1, "reason": "boilerplate"})
             continue
         if _is_header(line):
-            keep.append(shown)  # who said it, and when
             head = bare.lower().lstrip("*")
-            if head.startswith(("from", "de:", "de*")):
-                sender = head.split(":", 1)[-1].strip(" *")
-            continue
-        held = n in added or n in new or holders.get(n, 0) - (n in own) > 0
-        if sender and len(n) < _SHORT_LINE and not _COURTESY.fullmatch(bare):
-            known = any(k == n and w in sender for w, k in said)
-            held = known or n in new
-            if not held:
-                short.append((sender, n))
-        repeated = repeated or held
-        if not held and not _COURTESY.fullmatch(bare):
-            new.append(n)
-        if not held or len(n) < _SHORT_LINE:
-            keep.append(shown)
+            from_header = head.startswith(("from", "de:", "de*"))
+            if from_header or _ON_WROTE.match(line):
+                sender = head.split(":", 1)[-1].strip(" *") if from_header else head
+                address = re.search(r"<(?:mailto:)?([^<>\s]+@[^<>\s]+)>", line, re.I)
+                if address:
+                    sender = address[1].lower()
         else:
-            trimmed = True
+            held = n in added or n in new or holders.get(n, 0) - (n in own) > 0
+            if sender and len(n) < _SHORT_LINE and not _COURTESY.fullmatch(bare):
+                held = (sender, n) in said or n in new
+                if not held:
+                    short.append((sender, n))
+            repeated = repeated or held
+            if not held and not _COURTESY.fullmatch(bare):
+                new.append(n)
+            if held and len(n) >= _SHORT_LINE:
+                spans.append({"start": start, "end": pos - 1, "reason": "accessible_original"})
+                continue
+        keep.append(shown)
+        spans.extend(
+            {"start": a, "end": b, "reason": "no_accessible_original"}
+            for a, b in ranges
+        )
     if not new:
-        return "", "accessible_original" if repeated else "boilerplate", trimmed
+        reason = "accessible_original" if repeated else "boilerplate"
+        return "", [{"start": offset, "end": offset + len(segment), "reason": reason}]
     added.update(k for k in new if len(k) >= _SHORT_LINE)
     said.update(short)
     said.update((sender, k) for k in new if sender and len(k) < _SHORT_LINE)
     if not sender:
         added.update(new)
-    return "\n".join(keep), "no_accessible_original", trimmed
+    return "\n".join(keep), spans
 
 
 def load_signatures(path: str | None) -> list[str]:
