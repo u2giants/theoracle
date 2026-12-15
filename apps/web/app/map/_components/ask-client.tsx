@@ -49,7 +49,7 @@ function RecordsFreshness({ freshness }: { freshness: NonNullable<Answer['record
       <p className="rounded border border-amber-300 bg-amber-50 px-2 py-1 text-xs text-amber-900" data-testid="records-freshness" role="status">
         {freshness.behind_since
           ? `Some company mail is behind: records may be missing after ${at(freshness.behind_since)}.`
-          : 'Company mail freshness could not be checked right now.'}{' '}Recent
+          : 'Mail coverage is uncertain.'}{' '}Recent
         events may not be reflected in this answer.
       </p>
     );
