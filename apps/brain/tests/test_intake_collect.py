@@ -219,14 +219,22 @@ def test_auth_expired_pauses_without_advancing_watermark(
     calls = _fetchers(monkeypatch, clickup=_http_error(401))
     collect.run_collect(_settings())
     st = _state(db, "clickup")
-    assert st["status"] == "auth_expired" and st["backoff_until"] is None
+    assert st["status"] == "auth_expired" and st["backoff_until"] is not None
     assert datetime.fromisoformat(st["cursor"][EMP_A]) == T0
     assert "@" not in (st["error"] or "")
-    # No retry until Resume: the next run skips the origin and nothing is queued.
+    # Skipped and not queued for 30 min, then re-probed (#768 C3, 2026-12-15).
     report = collect.run_collect(_settings())
     assert calls["clickup"] == 1
     assert report["skipped_origins"] == {"clickup": "auth_expired"}
     assert not collect.maybe_queue_intake_collect(_settings())
+    db.execute(
+        "UPDATE cmap.connector_state SET backoff_until = now() - interval '1 second' "
+        "WHERE origin = 'clickup'"
+    )
+    db.commit()
+    assert collect.maybe_queue_intake_collect(_settings())
+    collect.run_collect(_settings())
+    assert calls["clickup"] == 2
 
 
 def test_one_auth_expired_origin_does_not_block_healthy_origins(
@@ -984,7 +992,7 @@ def test_mailbox_lock_timeout_records_stale_without_overwriting_connector_health
     assert mail_copies.freshness(db, "timeout-test", "a1@test.invalid")["state"] == "stale"
     state = _state(db, "email")
     assert state["status"] == ("auth_expired" if case == "auth_expired" else "healthy")
-    assert state["backoff_until"] is None
+    assert (state["backoff_until"] is None) == (case != "auth_expired")
 
 
 def test_watermark_write_failure_defers_one_partition_not_the_pass(
