@@ -17,6 +17,7 @@ unjudged.
 
 from __future__ import annotations
 
+import html
 import logging
 import re
 from typing import Any
@@ -29,8 +30,9 @@ MAX_CONTEXT_CHARS = 3000
 CONTEXT_MESSAGES = 4
 
 _PERSONAL_NAME = re.compile(
-    r"(?i)\b(resume|r[ée]sum[ée]|curriculum[ _-]?vitae|\bcv\b|wedding|honeymoon|"
-    r"vacation[ _-]?photos?|birthday|baby[ _-]?shower|bar[ _-]?mitzvah|bat[ _-]?mitzvah|"
+    r"(?i)\b(resume|r[ée]sum[ée]|curriculum[ _-]?vitae|\bcv\b|"
+    r"(?:wedding|honeymoon|vacation|birthday|baby[ _-]?shower|"
+    r"(?:bar|bat)[ _-]?mitzvah)[ _-]?photos?|"
     r"tax[ _-]?return|1040|w-?2|paystub|pay[ _-]?slip|medical|doctor|prescription|"
     r"lab[ _-]?results|insurance[ _-]?card|passport|driver'?s?[ _-]?licen[cs]e|"
     r"bank[ _-]?statement|mortgage|lease[ _-]?agreement|recipe|family[ _-]?photos?)"
@@ -48,6 +50,10 @@ RELEVANCE_CRITERIA: dict[str, str] = {
     ),
     "unclear": "The chat and name give no sign either way.",
 }
+
+
+def _redact_urls(text: str) -> str:
+    return re.sub(r"https?://\S+", "[link]", text, flags=re.IGNORECASE)
 
 
 def _clean(text: str) -> str:
@@ -71,7 +77,7 @@ def chat_context(conn: Any, item_id: str, thread_key: str, raw: dict[str, Any]) 
     )
     earlier = [_clean(r[0]) for r in reversed(rows) if r[0]]
     text = "\n".join([*earlier, f"[message with the link] {_clean(own_text)}"])
-    return text[-MAX_CONTEXT_CHARS:]
+    return _redact_urls(html.unescape(text))[-MAX_CONTEXT_CHARS:]
 
 
 def name_screen(name: str) -> str | None:
@@ -94,6 +100,7 @@ def judge_relevance(context: str, name: str) -> tuple[bool, str] | None:
     settings = get_settings()
     if not decisions_available(settings):
         return None
+    context = _redact_urls(context)
     state = f"FILE NAME: {name or '(not shown)'}\n\nTEAMS CHAT:\n{context}"
     questions = {
         "purpose": {
