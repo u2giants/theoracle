@@ -1021,6 +1021,32 @@ test('ask page shows the onboarding starting point with three starter prompts', 
   await expect(card).toBeHidden();
 });
 
+test('Ask warns about uncertain mail coverage for a failed check or an unverified mailbox', async ({
+  page,
+  context,
+}) => {
+  await signIn(context);
+  // Both cases return the same UNKNOWN_FRESHNESS response.
+  await page.route('**/api/brain/answer', (route) =>
+    route.fulfill({
+      json: {
+        answer_md: 'Licensing signs off.',
+        citations: [],
+        mode_used: 'local',
+        entities: [],
+        communities: [],
+        records_freshness: { behind: true, checked_through: null, behind_since: null },
+      },
+    }),
+  );
+  await page.goto('/map/ask');
+  await page.getByLabel('Question').fill('Who signs off PO-4471?');
+  await page.getByRole('button', { name: 'Ask' }).click();
+  await expect(page.getByTestId('records-freshness')).toHaveText(
+    'Mail coverage is uncertain. Recent events may not be reflected in this answer.',
+  );
+});
+
 // #768 Step 5.2: the admin-only "Retrieval trace" drawer under an answer.
 // The answer call is stubbed (no model call); the trace row is a real
 // cmap.answer_trace row read back through the admin trace API.
