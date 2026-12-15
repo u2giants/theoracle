@@ -58,9 +58,9 @@ def test_rollup_lines_only_for_exception_questions(monkeypatch) -> None:
     from brain.answer import calc
 
     rows = [
-        ("d1", "s1", "Licensing"),
-        ("d2", "s2", "Licensing"),
-        ("d3", "s3", "Sampling"),
+        ("d1", "s1", "Licensing", "exception"),
+        ("d2", "s2", "Licensing", "override"),
+        ("d3", "s3", "Sampling", "exception"),
     ]
     conn = MagicMock()
     conn.transaction.return_value = nullcontext()
@@ -68,6 +68,13 @@ def test_rollup_lines_only_for_exception_questions(monkeypatch) -> None:
     pool = MagicMock()
     pool.connection.return_value = nullcontext(conn)
     monkeypatch.setattr(ans, "get_pool", lambda: pool)
+    monkeypatch.setattr(
+        ans,
+        "load_functions",
+        lambda _: [
+            {"id": "lic", "name": "Licensing", "key": "licensing", "aliases": []}
+        ],
+    )
     calc.reset()
     assert ans._exception_rollup_lines("Who approves samples?") == []
     lines = ans._exception_rollup_lines("Where do most exceptions happen?")
@@ -80,6 +87,25 @@ def test_rollup_lines_only_for_exception_questions(monkeypatch) -> None:
     assert lines[-1].endswith(
         "1. review exceptions in Licensing; 2. review exceptions in Sampling"
     )
+
+    rows[:] = [("d4", "s4", "Licensing", "approval")]
+    lines = ans._exception_rollup_lines(
+        "Licensing exceptions last month?", ["lic", "other"]
+    )
+    sql, params = conn.execute.call_args.args
+    assert "d.function_id = ANY" in sql and params[-1] == ["lic"]
+    assert ">= date_trunc('month', now()) - interval '1 month'" in sql
+    assert "< date_trunc('month', now())" in sql
+    assert len(lines) == 2  # No first action for zero exceptions.
+    claim = lines[1].split(": ", 1)[1]
+    assert "0 recorded in Licensing last month" in claim
+    known = calc.registered()[calc.CALC_MARKER.findall(claim)[0]]
+    assert calc.check_computed_claim(claim, known, lambda ids: ids) is None
+    assert calc.check_computed_claim(claim, known, lambda ids: set()) is not None
+    assert ans._exception_rollup_lines("Exceptions in 2024?") == []
+    rows.clear()
+    assert ans._exception_rollup_lines("Exceptions?", ["lic"]) == []
+    assert conn.execute.call_args.args[1][-1] == ["lic"]
 
 
 def test_failure_class_names_type_and_status_without_text() -> None:
@@ -94,3 +120,30 @@ def test_failure_class_names_type_and_status_without_text() -> None:
     wrapped = ans.AnswerError("model said something")
     wrapped.__cause__ = httpx.ReadTimeout("slow")
     assert ans._failure_class(wrapped) == "answer_attempt_failed:ReadTimeout"
+
+
+def test_trimmed_rollup_keeps_only_displayed_decision_citable(monkeypatch) -> None:
+    from unittest.mock import MagicMock
+
+    from brain.answer import answer as ans
+
+    rows = [{"chunk_id": "hidden"}, {"chunk_id": "shown"}]
+    arms = {
+        "exception_rollup": ["roll-up", "x" * 200],
+        "decisions": (["y" * 200, "visible decision"], rows),
+    }
+    monkeypatch.setattr(ans, "get_pool", MagicMock())
+    monkeypatch.setattr(ans, "embed_texts", lambda *_: [[]])
+    monkeypatch.setattr(ans, "_select_entities", lambda *_: [])
+    monkeypatch.setattr(ans, "_prefetch", lambda _: None)
+    monkeypatch.setattr(
+        ans, "_optional", lambda name, fn, default, *_: arms.get(name, default)
+    )
+    monkeypatch.setattr(ans, "_tokens", len)
+    monkeypatch.setattr(ans, "_ask", lambda *_: {})
+    chunks = MagicMock(return_value=[])
+    monkeypatch.setattr(ans, "_decision_chunks", chunks)
+    ans._local_answer(
+        "Where are exceptions?", [], MagicMock(brain_answer_context_tokens=100), {}
+    )
+    chunks.assert_called_once_with([rows[1]])
