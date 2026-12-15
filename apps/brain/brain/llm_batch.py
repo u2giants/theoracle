@@ -769,11 +769,14 @@ def run_flex(
     cached = _load_flex_cache(list(hashes.values())) if cache else {}
     todo: list[BatchItem] = []
     for item in items:
-        payload = cached.get(hashes[item.custom_id])
-        if payload is None:
+        hit = cached.get(hashes[item.custom_id])
+        if hit is None:
             todo.append(item)
             continue
-        res = BatchResult(custom_id=item.custom_id, status="ok", payload=payload)
+        payload, usage = hit
+        res = BatchResult(
+            custom_id=item.custom_id, status="ok", payload=payload, usage=usage
+        )
         results[res.custom_id] = res
         if on_result is not None:
             on_result(res)
@@ -795,7 +798,7 @@ def run_flex(
             deadline=deadline,
         )
         if cache and res.status == "ok" and res.payload is not None:
-            _store_flex_cache(hashes[res.custom_id], res.payload)
+            _store_flex_cache(hashes[res.custom_id], res.payload, res.usage)
         return res
 
     def _finish(res: BatchResult) -> None:
@@ -843,7 +846,9 @@ def run_flex(
 FLEX_CACHE_HOURS = 6
 
 
-def _load_flex_cache(request_hashes: list[str]) -> dict[str, dict[str, Any]]:
+def _load_flex_cache(
+    request_hashes: list[str],
+) -> dict[str, tuple[dict[str, Any], dict[str, int]]]:
     """Cached payloads for ``request_hashes``; empty on any database error."""
     if not request_hashes:
         return {}
@@ -861,10 +866,28 @@ def _load_flex_cache(request_hashes: list[str]) -> dict[str, dict[str, Any]]:
     except Exception:  # noqa: BLE001 - the cache is an optimisation only
         logger.warning("flex result cache read failed", exc_info=True)
         return {}
-    return {str(h): p for h, p in rows if isinstance(p, dict)}
+    hits = {}
+    for key, value in rows:
+        if isinstance(value, dict):  # Legacy rows have no usage.
+            hits[str(key)] = (value, {})
+        elif isinstance(value, str):
+            try:
+                result = json.loads(value)
+            except ValueError:
+                continue
+            if not (
+                isinstance(result, dict)
+                and isinstance(result.get("payload"), dict)
+                and isinstance(result.get("usage"), dict)
+            ):
+                continue
+            hits[str(key)] = (result["payload"], result["usage"])
+    return hits
 
 
-def _store_flex_cache(request_hash: str, payload: dict[str, Any]) -> None:
+def _store_flex_cache(
+    request_hash: str, payload: dict[str, Any], usage: dict[str, int]
+) -> None:
     """Remember one finished flex answer; best effort."""
     try:
         from psycopg.types.json import Json  # noqa: PLC0415
@@ -876,7 +899,9 @@ def _store_flex_cache(request_hash: str, payload: dict[str, Any]) -> None:
                 "INSERT INTO cmap.flex_result_cache (request_hash, payload) "
                 "VALUES (%s, %s) ON CONFLICT (request_hash) DO UPDATE "
                 "SET payload = EXCLUDED.payload, created_at = now()",
-                (request_hash, Json(payload)),
+                # Store a JSON string so jsonb cannot reorder nested fields
+                # embedded in later prompts and change their request hashes.
+                (request_hash, Json(json.dumps({"payload": payload, "usage": usage}))),
             )
             conn.execute(
                 "DELETE FROM cmap.flex_result_cache WHERE created_at < "
