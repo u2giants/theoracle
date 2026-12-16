@@ -11,7 +11,7 @@ import httpx
 import pytest
 
 from brain import embed as embed_mod
-from brain import llm, provider_registry, worker
+from brain import llm, provider_registry, route_guard, worker
 from brain.config import Settings
 from brain.extract import decisions, relations
 from brain.resolve import resolve
@@ -21,6 +21,8 @@ from brain.resolve import resolve
 def _quiet_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _s: [])
     monkeypatch.setattr(llm, "report_observation", lambda **_kw: None)
+    monkeypatch.setattr(route_guard, "notify_owner_of_guard", lambda *_a, **_kw: False)
+    route_guard.clear_cache()
     llm._route_disabled_until.clear()
 
 

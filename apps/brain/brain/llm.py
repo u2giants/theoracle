@@ -938,6 +938,21 @@ def post_chat_with_rescue(
         last_for_rate_limits = is_last or credit_only_backup
         if credit_only_backup and credit_breaker_open(base_url):
             continue
+        from brain import route_guard  # noqa: PLC0415
+
+        guard = route_guard.active_guard(stage or label, provider_name(base_url), model)
+        if guard is not None:
+            if not last_for_rate_limits:
+                continue
+            fb = (_resolve_second_best() or guard["fallback_model"]) if guard["stage"] == "*" else guard["fallback_model"]
+            if (
+                _allow_model_fallback
+                and fb
+                and _CLAUDE_VERSION_DOT.sub("-", bare_model_id(fb))
+                != _CLAUDE_VERSION_DOT.sub("-", bare_model_id(model))
+            ):
+                fallback_target = (fb, f"rejection guard active ({guard['reason']})", provider_name(base_url))
+                break
         if model_route_breaker_open(base_url, model):
             if not last_for_rate_limits:
                 continue
@@ -991,6 +1006,14 @@ def post_chat_with_rescue(
                     trip_model_route_breaker(base_url, model)
                 if not _is_payload_too_large_error(exc):
                     fb = _resolve_second_best()
+                    should_guard, guard_reason = route_guard.is_guardable_rejection(exc)
+                    if should_guard and fb is not None:
+                        route_guard.trip_rejection_guard(
+                            stage=stage, label=label,
+                            provider=getattr(exc, "provider", None) or provider_name(base_url),
+                            primary_model=model, fallback_model=fb, reason=guard_reason,
+                            exc=exc, settings=settings,
+                        )
                     if fb is not None:
                         fallback_target = (
                             fb,

@@ -37,9 +37,11 @@ CREATE TABLE IF NOT EXISTS public.employees (
   role text,
   is_admin boolean NOT NULL DEFAULT false,
   disabled_at timestamp,
-  locale text
+  locale text,
+  created_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE public.employees ADD COLUMN IF NOT EXISTS locale text;
+ALTER TABLE public.employees ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
 ALTER TABLE public.employees ADD COLUMN IF NOT EXISTS department text;
 ALTER TABLE public.employees ADD COLUMN IF NOT EXISTS departments text[] DEFAULT '{}';
 CREATE TABLE IF NOT EXISTS public.employee_identities (
@@ -126,7 +128,7 @@ def _clean_cmap() -> None:
             "cmap.authority_rule, cmap.company_constitution, cmap.business_term, "
             "cmap.clickup_task_event, cmap.clickup_webhook, cmap.clickup_process_capture, "
             "cmap.clickup_content_item, cmap.source_parent_link, "
-            "cmap.openai_batch_item, cmap.flex_result_cache CASCADE"
+            "cmap.openai_batch_item, cmap.flex_result_cache, cmap.model_route_guard CASCADE"
         )
         conn.execute(
             "INSERT INTO cmap.worker_setting (id, draining, reason, updated_by) "
@@ -136,6 +138,9 @@ def _clean_cmap() -> None:
         )
         conn.commit()
     clear_seat_cache()
+    from brain.route_guard import clear_cache as clear_route_guard_cache
+
+    clear_route_guard_cache()
     from brain.constitution import clear_cache as _clear_constitution_cache
 
     _clear_constitution_cache()

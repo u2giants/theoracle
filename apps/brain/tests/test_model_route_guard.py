@@ -1,0 +1,233 @@
+"""Provider refusals latch qualified stage fallbacks until an admin clears them."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import httpx
+import pytest
+
+from brain import llm, route_guard
+from brain.config import Settings
+
+_real_notify_owner = route_guard.notify_owner_of_guard
+EMBER = "meta-direct/muse-ember-1.1"
+LUNA = "gpt-6-luna"
+
+
+@pytest.fixture(autouse=True)
+def _quiet_guard_notify() -> None:
+    route_guard.clear_cache()
+    llm._route_disabled_until.clear()
+
+
+def _settings(**kwargs: Any) -> Settings:
+    return Settings(
+        straitly_api_key="straitly-key", brain_meta_api_key="meta-key",
+        brain_anthropic_api_key="anthropic-key", brain_openai_api_key=None, **kwargs,
+    )
+
+
+def _success() -> httpx.Response:
+    return httpx.Response(200, json={"id": "fallback", "choices": [{"message": {"content": "ok"}}]})
+
+
+def test_content_refusal_is_persisted_latched_and_notifies_once(
+    db: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admin_auth_user_id = "00000000-0000-4000-8000-0000000000c2"
+
+    db.execute(
+        "INSERT INTO public.employees (id,email,name,role,is_admin) VALUES "
+        "('00000000-0000-4000-8000-0000000000c1','albert@popcre.com','Albert Hazan','Owner',true) "
+        "ON CONFLICT (id) DO UPDATE SET email=excluded.email, is_admin=true, disabled_at=NULL"
+    )
+    db.execute(
+        "INSERT INTO public.employee_identities (id,employee_id,auth_user_id) VALUES "
+        "('00000000-0000-4000-8000-0000000000c3','00000000-0000-4000-8000-0000000000c1',%s) "
+        "ON CONFLICT (id) DO UPDATE SET employee_id=excluded.employee_id, auth_user_id=excluded.auth_user_id",
+        (admin_auth_user_id,),
+    )
+    db.commit()
+    settings = _settings(brain_web_base_url="https://web.invalid", brain_shared_token="test-token")
+    requests: list[dict[str, Any]] = []
+    calls: list[str] = []
+
+    class ImmediateThread:
+        def __init__(self, *, target: Any, **_kwargs: Any) -> None:
+            self.target = target
+
+        def start(self) -> None:
+            self.target()
+
+    def post(url: str, **kwargs: Any) -> httpx.Response:
+        if "teams/bot/proactive" in url:
+            requests.append({"headers": kwargs["headers"], "json": kwargs["json"]})
+            return httpx.Response(200)
+        calls.append(url)
+        if "straitly.ai" in url:
+            return httpx.Response(400, json={"error": {"code": "content_refused", "message": "declined to respond", "request_id": "req-123"}})
+        return _success()
+
+    monkeypatch.setattr(route_guard.threading, "Thread", ImmediateThread)
+    monkeypatch.setattr(route_guard, "notify_owner_of_guard", _real_notify_owner)
+    monkeypatch.setattr(llm.httpx, "post", post)
+    monkeypatch.setattr(route_guard.httpx, "post", post)
+    for _ in range(2):
+        result = llm.post_chat_with_rescue(
+            {"model": LUNA, "messages": []}, settings=settings, timeout=1,
+            error_cls=RuntimeError, label="relations messages", stage="relations_messages",
+            fallback_model=EMBER,
+        )
+        assert result["model"] == EMBER
+    assert len([url for url in calls if "straitly.ai" in url]) == 1
+    db.commit()
+    rows = db.execute("SELECT stage, reason, request_id, hit_count, notified_at FROM cmap.model_route_guard").fetchall()
+    assert rows[0][:4] == ("relations_messages", "content_refusal", "req-123", 1)
+    assert rows[0][4] is not None
+    assert len(requests) == 1
+    assert requests[0]["headers"]["x-user-id"] == admin_auth_user_id
+    assert requests[0]["json"]["employee_id"] == "00000000-0000-4000-8000-0000000000c1"
+    assert "req-123" in requests[0]["json"]["text"]
+    assert "content_refused" in requests[0]["json"]["text"]
+    assert "declined to respond" in requests[0]["json"]["text"]
+    assert "HTTP status: 400" in requests[0]["json"]["text"]
+
+
+@pytest.mark.parametrize("refusal", [
+    {"finish_reason": "content_filter", "message": {"content": None}},
+    {"finish_reason": "stop", "message": {"content": None, "refusal": "I cannot help"}},
+])
+def test_http_200_refusals_trip_guard(
+    db: Any, monkeypatch: pytest.MonkeyPatch, refusal: dict[str, Any],
+) -> None:
+    def post(url: str, **_kwargs: Any) -> httpx.Response:
+        if "straitly.ai" in url:
+            return httpx.Response(200, json={"id": "refusal-id", "choices": [refusal]})
+        return _success()
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    result = llm.post_chat_with_rescue(
+        {"model": LUNA, "messages": []}, settings=_settings(), timeout=1,
+        error_cls=RuntimeError, label="relations", stage="relations_messages", fallback_model=EMBER,
+    )
+    assert result["model"] == EMBER
+    assert db.execute("SELECT reason, http_status FROM cmap.model_route_guard").fetchone() == ("content_refusal", 200)
+
+
+def test_route_disabled_is_provider_wide_and_only_notifies_once(
+    db: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    notifications: list[dict[str, Any]] = []
+
+    class ImmediateThread:
+        def __init__(self, *, target: Any, **_kwargs: Any) -> None:
+            self.target = target
+
+        def start(self) -> None:
+            self.target()
+
+    def post(url: str, **kwargs: Any) -> httpx.Response:
+        if "teams/bot/proactive" in url:
+            notifications.append(kwargs["json"])
+            return httpx.Response(200)
+        calls.append(url)
+        if "straitly.ai" in url:
+            return httpx.Response(403, json={"error": {"code": "model_not_allowed_for_key"}})
+        return _success()
+
+    monkeypatch.setattr(route_guard.threading, "Thread", ImmediateThread)
+    monkeypatch.setattr(route_guard, "notify_owner_of_guard", _real_notify_owner)
+    monkeypatch.setattr(llm.httpx, "post", post)
+    settings = _settings(brain_web_base_url="https://web.invalid", brain_shared_token="test-token")
+    first = llm.post_chat_with_rescue(
+        {"model": LUNA, "messages": []}, settings=settings, timeout=1,
+        error_cls=RuntimeError, label="relations", stage="resolve", fallback_model=EMBER,
+    )
+    second = llm.post_chat_with_rescue(
+        {"model": LUNA, "messages": []}, settings=settings, timeout=1,
+        error_cls=RuntimeError, label="vision", stage="vision", fallback_model="anthropic-direct/claude-haiku-5-5",
+    )
+    assert first["model"] == EMBER
+    assert second["model"] == "anthropic-direct/claude-haiku-5-5"
+    assert len([url for url in calls if "straitly.ai" in url]) == 1
+    assert len(notifications) == 1
+    row = db.execute("SELECT stage, hit_count FROM cmap.model_route_guard").fetchone()
+    assert row == ("*", 1)
+
+
+@pytest.mark.parametrize(("status", "code"), [(429, "rate_limit_exceeded"), (413, "invalid_attachment")])
+def test_rate_limit_and_oversized_attachment_do_not_guard(
+    db: Any, monkeypatch: pytest.MonkeyPatch, status: int, code: str,
+) -> None:
+    monkeypatch.setattr(llm, "RATE_LIMIT_RETRIES", 0)
+    monkeypatch.setattr(llm, "_post_with_rate_limit_backoff", lambda send, **_kw: send())
+
+    def post(url: str, **_kwargs: Any) -> httpx.Response:
+        if "straitly.ai" in url:
+            return httpx.Response(status, json={"error": {"code": code}})
+        return _success()
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    call = lambda: llm.post_chat_with_rescue(  # noqa: E731
+        {"model": LUNA, "messages": []}, settings=_settings(), timeout=1,
+        error_cls=RuntimeError, label="relations", stage="resolve", fallback_model=EMBER,
+    )
+    if status == 413:
+        with pytest.raises(RuntimeError):
+            call()
+    else:
+        call()
+    assert db.execute("SELECT count(*) FROM cmap.model_route_guard").fetchone()[0] == 0
+
+
+def test_guard_reloads_from_database_and_admin_can_clear(
+    client: Any, db: Any, admin_headers: dict[str, str], user_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exc = llm.mark_non_retryable(RuntimeError("content_refused"), error_code="content_refused", status_code=400)
+    guard = route_guard.trip_rejection_guard(
+        stage="resolve", label="resolve", provider="straitly", primary_model=LUNA,
+        fallback_model=EMBER, reason="content_refusal", exc=exc, settings=_settings(), notify_async=False,
+    )
+    route_guard.clear_cache()
+    assert route_guard.active_fallback("resolve", "STRAITLY", LUNA) == EMBER
+    assert client.get("/models/route-guards", headers=admin_headers).json()["guards"]
+    response = client.post(f"/models/route-guards/{guard['id']}/clear", headers=user_headers)
+    assert response.status_code == 403
+    response = client.post(f"/models/route-guards/{guard['id']}/clear", headers=admin_headers)
+    assert response.status_code == 200
+    assert route_guard.active_fallback("resolve", "straitly", LUNA) is None
+    assert client.post(f"/models/route-guards/{guard['id']}/clear", headers=admin_headers).status_code == 404
+
+
+def test_teams_failure_does_not_block_failover_and_is_recorded(
+    db: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admin_auth_user_id = "00000000-0000-4000-8000-0000000000a5"
+    db.execute(
+        "INSERT INTO public.employee_identities (id,employee_id,auth_user_id) VALUES "
+        "('00000000-0000-4000-8000-0000000000a4','00000000-0000-4000-8000-0000000000a1',%s) "
+        "ON CONFLICT (id) DO UPDATE SET employee_id=excluded.employee_id, auth_user_id=excluded.auth_user_id",
+        (admin_auth_user_id,),
+    )
+    db.commit()
+    settings = _settings(brain_web_base_url="https://web.invalid", brain_shared_token="test-token")
+    monkeypatch.setattr(route_guard.threading, "Thread", lambda *, target, **_kw: type("T", (), {"start": lambda self: target()})())
+
+    def provider_post(url: str, **_kwargs: Any) -> httpx.Response:
+        if "teams/bot/proactive" in url:
+            return httpx.Response(500)
+        if "straitly.ai" in url:
+            return httpx.Response(400, json={"error": {"code": "content_refused"}})
+        return _success()
+
+    monkeypatch.setattr(llm.httpx, "post", provider_post)
+    result = llm.post_chat_with_rescue(
+        {"model": LUNA, "messages": []}, settings=settings, timeout=1,
+        error_cls=RuntimeError, label="resolve", stage="resolve", fallback_model=EMBER,
+    )
+    assert result["model"] == EMBER
+    db.commit()
+    assert "HTTP 500" in db.execute("SELECT notify_error FROM cmap.model_route_guard").fetchone()[0]

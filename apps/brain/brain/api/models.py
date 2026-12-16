@@ -8,6 +8,7 @@ No model id is hard-coded here.
 from __future__ import annotations
 
 from typing import Annotated, Any
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
 from psycopg.types.json import Json
@@ -16,6 +17,7 @@ from pydantic import BaseModel
 from brain.api.deps import User, require_admin, require_service
 from brain.config import get_settings
 from brain.db import get_pool
+from brain.route_guard import clear_guard, list_guards
 from brain.seats import STAGES, clear_cache, seat_report, set_seat, stage_model
 
 router = APIRouter()
@@ -26,6 +28,8 @@ def get_models() -> dict[str, Any]:
     """Report the live model for each pipeline stage."""
     settings = get_settings()
     seats = seat_report(settings)
+    with get_pool().connection() as conn:
+        active_guards = list_guards(conn)
     return {
         "models": {
             "vision": seats["vision"]["model"],
@@ -43,7 +47,30 @@ def get_models() -> dict[str, Any]:
             "decision_model": seats["decision"]["model"],
         },
         "seats": seats,
+        "active_route_guards": active_guards,
     }
+
+
+@router.get("/models/route-guards", dependencies=[Depends(require_service)])
+def get_route_guards(include_cleared: bool = False) -> dict[str, Any]:
+    with get_pool().connection() as conn:
+        return {"guards": list_guards(conn, include_cleared=include_cleared)}
+
+
+@router.post("/models/route-guards/{guard_id}/clear")
+def post_clear_route_guard(
+    guard_id: str,
+    user: Annotated[User, Depends(require_admin)],
+) -> dict[str, Any]:
+    try:
+        normalized_id = str(UUID(guard_id))
+    except (ValueError, AttributeError) as exc:
+        raise HTTPException(status_code=404, detail="active route guard not found") from exc
+    with get_pool().connection() as conn:
+        guard = clear_guard(conn, normalized_id, user.auth_user_id)
+    if guard is None:
+        raise HTTPException(status_code=404, detail="active route guard not found")
+    return {"cleared": guard}
 
 
 class SeatBody(BaseModel):
