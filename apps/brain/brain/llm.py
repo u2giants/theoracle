@@ -942,17 +942,29 @@ def post_chat_with_rescue(
 
         guard = route_guard.active_guard(stage or label, provider_name(base_url), model)
         if guard is not None:
-            if not last_for_rate_limits:
-                continue
-            fb = (_resolve_second_best() or guard["fallback_model"]) if guard["stage"] == "*" else guard["fallback_model"]
+            if not _allow_model_fallback:
+                if not is_last:
+                    continue
+                raise mark_non_retryable(
+                    error_cls(f"{label}: route guard active for {provider_name(base_url)}/{model}"),
+                    error_code=guard["reason"],
+                    provider=provider_name(base_url),
+                )
+            fb = _resolve_second_best() if guard["stage"] == "*" else guard["fallback_model"]
             if (
-                _allow_model_fallback
-                and fb
+                fb
                 and _CLAUDE_VERSION_DOT.sub("-", bare_model_id(fb))
                 != _CLAUDE_VERSION_DOT.sub("-", bare_model_id(model))
             ):
                 fallback_target = (fb, f"rejection guard active ({guard['reason']})", provider_name(base_url))
                 break
+            if not last_for_rate_limits:
+                continue
+            raise mark_non_retryable(
+                error_cls(f"{label}: route guard active for {provider_name(base_url)}/{model} with no qualified fallback"),
+                error_code=guard["reason"],
+                provider=provider_name(base_url),
+            )
         if model_route_breaker_open(base_url, model):
             if not last_for_rate_limits:
                 continue

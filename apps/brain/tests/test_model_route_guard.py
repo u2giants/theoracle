@@ -231,3 +231,35 @@ def test_teams_failure_does_not_block_failover_and_is_recorded(
     assert result["model"] == EMBER
     db.commit()
     assert "HTTP 500" in db.execute("SELECT notify_error FROM cmap.model_route_guard").fetchone()[0]
+
+
+def test_sanitize_redacts_quoted_json_credentials() -> None:
+    raw = '{"error":{"api_key":"secret123","token": "tok_abc","message":"Bearer supersecret"}}'
+    cleaned = route_guard._sanitize(raw)
+    assert "secret123" not in cleaned
+    assert "tok_abc" not in cleaned
+    assert "supersecret" not in cleaned
+
+
+def test_guarded_fallback_does_not_call_guarded_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    called: list[str] = []
+    monkeypatch.setattr(route_guard, "notify_owner_of_guard", lambda *_a, **_kw: False)
+    settings = Settings(straitly_api_key="straitly-key", brain_meta_api_key="meta-key")
+    route_guard.trip_rejection_guard(
+        stage="resolve", label="resolve", provider="meta",
+        primary_model=EMBER, fallback_model=LUNA, reason="content_refusal",
+        exc=RuntimeError("content_refused"), settings=settings, notify_async=False,
+    )
+    route_guard.trip_rejection_guard(
+        stage="resolve", label="resolve", provider="straitly",
+        primary_model=LUNA, fallback_model=EMBER, reason="content_refusal",
+        exc=RuntimeError("content_refused"), settings=settings, notify_async=False,
+    )
+    monkeypatch.setattr(llm.httpx, "post", lambda url, **_k: called.append(url) or _success())
+    with pytest.raises(RuntimeError, match="route guard active") as caught:
+        llm.post_chat_with_rescue(
+            {"model": LUNA, "messages": []}, settings=settings, timeout=1,
+            error_cls=RuntimeError, label="resolve", stage="resolve", fallback_model=EMBER,
+        )
+    assert llm.is_non_retryable_exception(caught.value)
+    assert called == []

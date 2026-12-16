@@ -125,8 +125,12 @@ def active_fallback(stage: str | None, provider: str, primary_model: str) -> str
 
 
 def _sanitize(message: str) -> str:
-    text = re.sub(r"(?i)(bearer\s+)[^\s,;]+", r"\1[redacted]", message)
-    text = re.sub(r"(?i)(api[_ -]?key|token|secret)(\s*[=:]\s*)[^\s,;\"']+", r"\1\2[redacted]", text)
+    text = re.sub(r"(?i)(bearer\s+)[^\s,;\"']+", r"\1[redacted]", message)
+    text = re.sub(
+        r'(?i)(["\']?(?:api[_ -]?key|token|secret)["\']?\s*[=:]\s*["\']?)[^"\'\s,;}\]]+',
+        r"\1[redacted]",
+        text,
+    )
     text = re.sub(r"\bsk-(?:ant-)?[A-Za-z0-9_-]{8,}\b", "[redacted key]", text)
     return text[:400]
 
@@ -263,6 +267,17 @@ def clear_guard(conn: Any, guard_id: str, cleared_by: str | None = None) -> dict
     if row:
         conn.commit()
         clear_cache()
+        try:
+            from brain import llm  # noqa: PLC0415
+
+            prov = str(row[2]).strip().lower()
+            model_norm = _norm_model(str(row[3]))
+            with llm._route_lock:
+                for k in list(llm._route_disabled_until):
+                    if llm.provider_name(k[0]).lower() == prov and _norm_model(k[1]) == model_norm:
+                        del llm._route_disabled_until[k]
+        except Exception:  # noqa: BLE001
+            pass
     if not row:
         return None
     names = ("id", "stage", "provider", "primary_model", "fallback_model", "reason", "error_code",
