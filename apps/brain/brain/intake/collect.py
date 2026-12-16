@@ -190,11 +190,14 @@ def _mail_baseline(conn: Any, mailbox: str) -> tuple[list[tuple], Any]:
         "WHERE o.tenant_id = %s AND o.mailbox = %s ORDER BY o.provider_id",
         (tenant, mailbox),
     ).fetchall()
-    state = conn.execute(
+    return copies, _mail_version(conn, tenant, mailbox)
+
+
+def _mail_version(conn: Any, tenant: str, mailbox: str) -> Any:
+    return conn.execute(
         "SELECT updated_at FROM cmap.mailbox_freshness WHERE tenant_id = %s AND mailbox = %s",
         (tenant, mailbox),
     ).fetchone()
-    return copies, state
 
 
 _WITHDRAWN_TTL = timedelta(minutes=10)
@@ -280,19 +283,24 @@ def _fetch_mail(
         baseline, (threads, present, stats) = prefetched
     # Backstop (#768 C3): a stuck writer never holds the intake lock forever.
     conn.execute("SET idle_in_transaction_session_timeout = '5min'")
-    # Keep the inventory check, copy changes, and freshness in the same
-    # transaction through the caller's mailbox checkpoint.
+    # Check the provider snapshot before the first write.
     lock_intake_source_changes(conn)
     if _mail_baseline(conn, mailbox) != baseline:
         raise GraphPagingError("mail inventory superseded by a concurrent collector")
+    pending = list(threads)
     legacy = _record_mail_copies(
-        conn, person, stats, present=present, defer_removals=prefetched is not None
+        conn,
+        person,
+        stats,
+        present=present,
+        defer_removals=prefetched is not None,
+        pending_threads=pending,
     )
-    for i in range(0, len(threads), COPY_BATCH):
+    for i in range(0, len(pending), COPY_BATCH):
         if i:
             conn.commit()
             lock_intake_source_changes(conn)
-        graph_mail.store(conn, threads[i : i + COPY_BATCH], copies_recorded=True)
+        graph_mail.store(conn, pending[i : i + COPY_BATCH], copies_recorded=True)
     retracted = 0
     for n, ext in enumerate(legacy):
         if n:
@@ -385,27 +393,49 @@ def _record_mail_copies(
     *,
     present: set[str],
     defer_removals: bool = False,
+    pending_threads: list[Any] | None = None,
 ) -> list[str]:
     """B1: store each mailbox copy with its owner's rights; remove copies per mailbox.
 
+    Leave only the uncommitted batch in pending_threads for the caller to store.
     Returns the legacy ids (no recorded copy) that still need whole-item retraction.
     """
+    from brain.graph_ms import GraphPagingError
     from brain.intake import graph_mail, mail_copies
 
     tenant = os.environ.get("AZURE_TENANT_ID") or "default"
     now = datetime.now(UTC)
     owner = [str(person.employee_id)]
+    # Restoration checks freshness inside record_occurrence. Every successful
+    # collector claims a new version under the intake lock, as does a denial.
+    box = str(person.email)
+    mail_copies.mark_verified(conn, tenant, box, now)
+    version = _mail_version(conn, tenant, box)
+    # A re-read compares these timestamps with the mailbox verification time.
+    conn.execute(
+        "UPDATE cmap.mail_occurrence SET last_verified_at = %s "
+        "WHERE tenant_id = %s AND mailbox = %s AND removed_at IS NULL "
+        "AND provider_id = ANY(%s)",
+        (now, tenant, box, list(present)),
+    )
+    by_key = {th.thread_key: th for th in pending_threads or ()}
+    dirty: dict[str, Any] = {}
+
+    def checkpoint() -> float:
+        # Once a copy is tracked, catch-up may never return it again.
+        if dirty:
+            graph_mail.store(conn, list(dirty.values()), copies_recorded=True)
+            dirty.clear()
+        conn.commit()
+        lock_intake_source_changes(conn)
+        if _mail_version(conn, tenant, box) != version:
+            raise GraphPagingError("mail inventory superseded by a concurrent collector")
+        return time.monotonic()
+
     held = time.monotonic()
     for n, (mailbox, m) in enumerate(stats.copies):
-        if n and n % COPY_BATCH == 0:
-            # A long history read must not hold the shared intake lock for
-            # the whole mailbox (#768 C3: 40 min stalled delta collection).
-            conn.commit()
-            lock_intake_source_changes(conn)
-            held = time.monotonic()
-        else:
-            # A copy can retract (flagged credential); retractions run seconds.
-            held = _release_if_held(conn, held)
+        if n and (n % COPY_BATCH == 0 or time.monotonic() - held >= LOCK_HOLD_SECONDS):
+            held = checkpoint()
         it = graph_mail._item(m)
         mail_copies.record_occurrence(
             conn,
@@ -423,11 +453,13 @@ def _record_mail_copies(
             observed_at=now,
             raw=m,
         )
-    mail_copies.mark_verified(conn, tenant, str(person.email), now)
+        if it.thread_key in by_key:
+            dirty[it.thread_key] = by_key[it.thread_key]
     legacy: list[str] = []
     for mailbox, provider_id, internet_id in () if defer_removals else stats.removed:
         # Each removal may retract a last copy; never hold the lock for minutes.
-        held = _release_if_held(conn, held)
+        if time.monotonic() - held >= LOCK_HOLD_SECONDS:
+            held = checkpoint()
         out = mail_copies.remove_occurrence(
             conn,
             tenant,
@@ -438,12 +470,8 @@ def _record_mail_copies(
         )
         if out == "unknown" and not has_mail_occurrence(conn, internet_id):
             legacy.append(internet_id)
-    conn.execute(
-        "UPDATE cmap.mail_occurrence SET last_verified_at = %s "
-        "WHERE tenant_id = %s AND mailbox = %s AND removed_at IS NULL "
-        "AND provider_id = ANY(%s)",
-        (now, tenant, str(person.email), list(present)),
-    )
+    if pending_threads is not None:
+        pending_threads[:] = dirty.values()
     return legacy
 
 
