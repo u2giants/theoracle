@@ -39,6 +39,28 @@ def graph_token() -> str:
     return r.json()["access_token"]
 
 
+class GraphAuth(httpx.Auth):
+    """Bearer auth that re-mints the token and retries once on HTTP 401.
+
+    Graph intermittently rejects a freshly minted app-only token (seen three
+    times on #768, Dec 15-16, 4-16 min into ordinary delta passes); one fresh
+    token clears it instead of marking the whole email origin auth_expired.
+    """
+
+    def __init__(self) -> None:
+        self._token: str | None = None
+
+    def auth_flow(self, request: httpx.Request):  # type: ignore[override]
+        if self._token is None:
+            self._token = graph_token()
+        request.headers["Authorization"] = f"Bearer {self._token}"
+        response = yield request
+        if response.status_code == 401:
+            self._token = graph_token()
+            request.headers["Authorization"] = f"Bearer {self._token}"
+            yield request
+
+
 def get_retry(client: httpx.Client, url: str, **kw: Any) -> httpx.Response:
     """GET with up to eight tries on 429 and 5xx; other errors raise at once."""
     for attempt in range(8):

@@ -120,7 +120,8 @@ def classify_error(exc: BaseException) -> tuple[str, str]:
     if isinstance(exc, httpx.HTTPStatusError):
         code = exc.response.status_code
         if code in (401, 403):
-            return "auth_expired", f"HTTP {code}"
+            detail = graph_error_code(exc)
+            return "auth_expired", f"HTTP {code}" + (f" {detail}" if detail else "")
         if code == 429:
             return "rate_limited", "HTTP 429"
         return "degraded", f"HTTP {code}"
@@ -165,12 +166,12 @@ def _fetch_clickup(conn: Any, person: Person, since: datetime) -> PartitionResul
 
 
 def _fetch_teams(conn: Any, person: Person, since: datetime) -> PartitionResult:
-    from brain.graph_ms import graph_token
+    from brain.graph_ms import GraphAuth
     from brain.intake import graph_chats
 
     stats = graph_chats.Stats()
     with httpx.Client(
-        headers={"Authorization": f"Bearer {graph_token()}"}, timeout=60
+        auth=GraphAuth(), timeout=60
     ) as client:
         threads = graph_chats.collect(client, _people(person), since, stats)
     if stats.refused_by:
@@ -242,12 +243,13 @@ def _read_mail(
     withdrawn: frozenset[str] = frozenset(),
 ) -> tuple[Any, Any, Any]:
     """Provider paging only; touches no database connection (safe in a thread)."""
-    from brain.graph_ms import graph_token
+    from brain.graph_ms import GraphAuth
     from brain.intake import graph_mail
 
     stats = graph_mail.Stats()
     with httpx.Client(
-        headers={"Authorization": f"Bearer {graph_token()}", **graph_mail.TEXT_BODY},
+        auth=GraphAuth(),
+        headers=graph_mail.TEXT_BODY,
         timeout=60,
     ) as client:
         threads, present = graph_mail.reconcile_mailbox(
@@ -986,7 +988,7 @@ def run_message_files(
     ``recover_days`` first flags messages stored before B3 that Graph says carry
     files, for every enabled mailbox, so the sweep recovers them.
     """
-    from brain.graph_ms import graph_token
+    from brain.graph_ms import GraphAuth
     from brain.intake import message_files
 
     settings = settings or get_settings()
@@ -995,7 +997,7 @@ def run_message_files(
         with (
             get_pool(settings).connection() as conn,
             httpx.Client(
-                headers={"Authorization": f"Bearer {graph_token()}"}, timeout=60
+                auth=GraphAuth(), timeout=60
             ) as client,
         ):
             if recover_days:
@@ -1775,16 +1777,14 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
 
 def run_mail_body_backfill(settings: Settings | None = None) -> dict[str, Any]:
     """B2 (#768): one bounded, checkpointed pass adding full bodies to old mail."""
-    from brain.graph_ms import GRAPH, graph_token
+    from brain.graph_ms import GRAPH, GraphAuth
     from brain.intake import graph_mail, mail_copies
 
     with (
         get_pool(settings).connection() as conn,
         httpx.Client(
-            headers={
-                "Authorization": f"Bearer {graph_token()}",
-                **graph_mail.TEXT_BODY,
-            },
+            auth=GraphAuth(),
+            headers=graph_mail.TEXT_BODY,
             timeout=60,
         ) as client,
     ):
