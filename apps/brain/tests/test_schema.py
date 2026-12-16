@@ -35,6 +35,7 @@ EXPECTED_TABLES = {
     "eval_run",
     "recommendation",
     "model_seat",
+    "model_route_guard",  # added by #1751 (sql/081_model_route_guard.sql)
     "employee_flags",
     "resolve_decision",  # added by step 6 (sql/002_resolve.sql)
     "teams_conversation",  # added by step 12 (sql/003_interviews.sql)
