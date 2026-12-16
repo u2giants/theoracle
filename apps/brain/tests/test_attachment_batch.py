@@ -453,8 +453,9 @@ def test_optional_batch_errors_reach_reader_fallback(monkeypatch, tmp_path, work
     assert calls.count("POST") == 2
 
 
-def test_slow_orphan_cleanup_moves_out_of_the_intake_lock(db, monkeypatch):
-    """#768 B1: a slow orphan scan never holds the intake lock for minutes."""
+@pytest.mark.parametrize("hard_delete", [False, True])
+def test_slow_orphan_cleanup_aborts_withdrawal(db, monkeypatch, hard_delete):
+    """#768 B1: a timed-out cleanup must leave the source available for retry."""
     import psycopg
 
     from brain.intake import retract
@@ -470,12 +471,8 @@ def test_slow_orphan_cleanup_moves_out_of_the_intake_lock(db, monkeypatch):
         raise psycopg.errors.QueryCanceled("canceling statement due to statement timeout")
 
     monkeypatch.setattr(retract, "_clear_orphan_entities", slow)
-    retract.retract_or_delete_source_data(db, [str(source_id)])
-    db.commit()
+    with pytest.raises(psycopg.errors.QueryCanceled), db.transaction():
+        retract.retract_or_delete_source_data(db, [str(source_id)], hard_delete=hard_delete)
     assert db.execute(
-        "SELECT retracted_at IS NOT NULL FROM cmap.source WHERE id = %s", (source_id,)
-    ).fetchone()[0]
-    queued = db.execute(
-        "SELECT payload->'source_ids' FROM cmap.job WHERE kind = 'entity_orphans'"
-    ).fetchall()
-    assert queued == [([str(source_id)],)]
+        "SELECT retracted_at IS NULL FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone() == (True,)
