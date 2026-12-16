@@ -370,6 +370,11 @@ def _failure_class(exc: Exception) -> str:
     cause = exc.__cause__
     if status is None and cause is not None:
         status = getattr(getattr(cause, "response", None), "status_code", None)
+    if status is None and isinstance(exc, AnswerError):
+        # The provider embeds the status and private response body in the message.
+        match = re.search(r"returned HTTP ([1-5][0-9]{2})\b", str(exc))
+        if match:
+            status = int(match.group(1))
     kind = type(cause or exc).__name__
     return (
         f"answer_attempt_failed:{kind}:{status}"
@@ -4324,8 +4329,10 @@ def answer_question(
         result = _answer_question_inner(
             question, mode, history, settings, usage, lens, employee_id=employee_id
         )
-    except AnswerError:
+    except AnswerError as exc:
         # A failed answer leaves a queryable trace: failure classes only, no text.
+        if isinstance(exc, AnswerCapReached):
+            failures.append(_failure_class(exc))
         if failures:
             _record_trace(
                 {"mode_used": "failed", "_trace": {"strategies_fired": failures}},
