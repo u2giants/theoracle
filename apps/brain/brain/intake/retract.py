@@ -15,16 +15,14 @@ the thread's source and queues a clean re-assembly of the surviving siblings.
 
 from __future__ import annotations
 
-import logging
+import math
+import time
 from typing import Any
 
 import psycopg
 from psycopg.types.json import Json
 
-from brain.db import insert_job
 from brain.extract.events import PRUNE_COVERAGE_SQL
-
-logger = logging.getLogger(__name__)
 
 # Later-phase tables (047-053, #520 J1). Guarded with to_regclass so this
 # helper works before those migrations exist; each is invalidated when present.
@@ -153,6 +151,15 @@ def retract_or_delete_source_data(
     ids = [str(s) for s in dict.fromkeys(source_ids) if s]
     if not ids:
         return []
+    # Share one scan budget across all sources and nested file quarantines
+    # in this transaction. A timeout must abort the withdrawal too: after a
+    # hard delete the mentions needed to retry cleanup no longer exist.
+    prior, budget = conn.execute(
+        "SELECT current_setting('statement_timeout'), "
+        "COALESCE(NULLIF(current_setting('cmap.orphan_ms', true), '')::int, 20000)"
+    ).fetchone()
+    if budget <= 0:
+        raise psycopg.errors.QueryCanceled("orphan cleanup budget exhausted")
     have_projection = _exists(conn, "cmap.clickup_process_capture")
     if hard_delete or have_projection:
         lock_intake_source_changes(conn)
@@ -221,21 +228,15 @@ def retract_or_delete_source_data(
         "UPDATE cmap.chunk SET embedding = NULL WHERE source_id = ANY(%(ids)s::uuid[])",
         p,
     )
-    # Entities left with no live mention lose their generated text and
-    # translations. A large source can make this scan minutes while the
-    # caller holds the intake lock (#768 B1, 2026-12-14 3:48 PM EST stopped
-    # all mail), so past 20 s it moves to its own job outside the lock.
-    prior = conn.execute("SELECT current_setting('statement_timeout')").fetchone()[0]
-    conn.execute("SAVEPOINT retract_orphans")
-    try:
-        conn.execute("SELECT set_config('statement_timeout', '20s', true)")
-        _clear_orphan_entities(conn, ids)
-        conn.execute("RELEASE SAVEPOINT retract_orphans")
-        conn.execute("SELECT set_config('statement_timeout', %s, true)", (prior,))
-    except psycopg.errors.QueryCanceled:
-        conn.execute("ROLLBACK TO SAVEPOINT retract_orphans")
-        conn.execute("RELEASE SAVEPOINT retract_orphans")
-        insert_job(conn, "entity_orphans", {"source_ids": ids})
+    conn.execute("SELECT set_config('statement_timeout', %s, true)", (f"{budget}ms",))
+    started = time.monotonic()
+    _clear_orphan_entities(conn, ids)
+    remaining = budget - math.ceil((time.monotonic() - started) * 1000)
+    conn.execute(
+        "SELECT set_config('statement_timeout', %s, true), "
+        "set_config('cmap.orphan_ms', %s, true)",
+        (prior, str(remaining)),
+    )
     conn.execute(
         "DELETE FROM cmap.contradiction c WHERE EXISTS ("
         "SELECT 1 FROM cmap.relation r JOIN cmap.chunk ch ON ch.id = r.chunk_id "
@@ -411,30 +412,36 @@ def quarantine_or_revoke_source(conn: Any, source_id: str, reason: str) -> list[
         paths += quarantine_or_revoke_source(conn, file_id, reason)
     return paths
 
+
 def _clear_orphan_entities(conn: Any, ids: list[str]) -> None:
     """Entities named only by retracted sources lose generated text and translations."""
-    p = {"ids": ids}
-    orphan_rows = conn.execute(
-        "SELECT DISTINCT m.entity_id::text FROM cmap.mention m "
-        "JOIN cmap.chunk c ON c.id = m.chunk_id "
-        "WHERE c.source_id = ANY(%(ids)s::uuid[]) AND m.entity_id IS NOT NULL "
-        "AND NOT EXISTS (SELECT 1 FROM cmap.mention m2 "
-        "  JOIN cmap.chunk c2 ON c2.id = m2.chunk_id "
-        "  JOIN cmap.source s2 ON s2.id = c2.source_id "
-        "  WHERE m2.entity_id = m.entity_id AND s2.retracted_at IS NULL)",
-        p,
-    ).fetchall()
-    orphans = [r[0] for r in orphan_rows]
-    if orphans:
-        conn.execute(
-            "UPDATE cmap.entity SET description = NULL WHERE id = ANY(%s::uuid[])",
-            (orphans,),
+    # One timed statement. Probe for a live mention once per affected entity,
+    # stopping at the first match instead of scanning all live mentions.
+    conn.execute(
+        """
+        WITH affected AS MATERIALIZED (
+            SELECT DISTINCT m.entity_id
+            FROM cmap.chunk c JOIN cmap.mention m ON m.chunk_id = c.id
+            WHERE c.source_id = ANY(%(ids)s::uuid[]) AND m.entity_id IS NOT NULL
+        ), orphans AS MATERIALIZED (
+            SELECT a.entity_id FROM affected a
+            LEFT JOIN LATERAL (
+                SELECT true AS found FROM cmap.mention m
+                JOIN cmap.chunk c ON c.id = m.chunk_id
+                JOIN cmap.source s ON s.id = c.source_id
+                WHERE m.entity_id = a.entity_id AND s.retracted_at IS NULL
+                LIMIT 1
+            ) live ON true
+            WHERE live.found IS NULL
+        ), cleared AS (
+            UPDATE cmap.entity SET description = NULL
+            WHERE id IN (SELECT entity_id FROM orphans)
         )
-        conn.execute(
-            "DELETE FROM cmap.translation WHERE kind = 'entity' "
-            "AND ref_id = ANY(%s::uuid[])",
-            (orphans,),
-        )
+        DELETE FROM cmap.translation WHERE kind = 'entity'
+        AND ref_id IN (SELECT entity_id FROM orphans)
+        """,
+        {"ids": ids},
+    )
 
 
 def handle_entity_orphans(job: dict[str, Any]) -> None:
