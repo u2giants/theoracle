@@ -1571,54 +1571,76 @@ def _exception_rollup_lines(
         scope = named or function_ids
         function_sql = " AND d.function_id = ANY(%s::uuid[])" if scope else ""
         rows = conn.execute(
-            "SELECT d.id::text, d.source_id::text, coalesce(f.name, 'unassigned'), d.kind "
+            "SELECT d.id::text, d.source_id::text, coalesce(f.name, 'unassigned'), d.kind, "
+            "d.decided_at IS NULL "
             "FROM cmap.decision_record d JOIN cmap.source s ON s.id = d.source_id "
             "LEFT JOIN cmap.function f ON f.id = d.function_id "
             f"WHERE d.retracted_at IS NULL AND s.retracted_at IS NULL AND {vis_sql} "
             "AND d.lifecycle_state <> 'reverted' "
-            f"AND d.decided_at >= {start} AND d.decided_at < {end}{function_sql}",
-            (*vis_params, scope) if scope else tuple(vis_params),
+            f"AND ((d.decided_at >= {start} AND d.decided_at < {end}) "
+            f"OR (d.decided_at IS NULL AND d.kind = ANY(%s))){function_sql}",
+            (*vis_params, list(ROLLUP_KINDS), *([scope] if scope else [])),
         ).fetchall()
     by_function: dict[str, list[calc.Input]] = {}
-    for record_id, source_id, name, kind in rows:
+    undated: list[calc.Input] = []
+    for record_id, source_id, name, kind, missing_date in rows:
+        if missing_date:
+            undated.append(calc.Input(record_id, 1.0, (source_id,)))
+            continue
         by_function.setdefault(str(name), []).append(
             calc.Input(record_id, float(kind in ROLLUP_KINDS), (source_id,))
         )
-    if not by_function:
+    if not by_function and not undated:
         return []
     lines = [
         f"Exception roll-up, {period}, records this reader may see "
         "(counts show concentration, not cause):"
     ]
-    actions = []
     counts = {
         name: calc.Calculation(
             "count",
             "records",
-            f"recorded in {name} {period}",
+            f"recorded in {name} {period} among {len(inputs):,} decisions",
             inputs,
             numerator_ids=tuple(item.record_id for item in inputs if item.value),
             label="Exceptions or overrides",
         )
         for name, inputs in by_function.items()
     }
-    for name, count in sorted(
-        counts.items(), key=lambda pair: (-(pair[1].result or 0), pair[0])
-    ):
+    ordered = [
+        counts[name]
+        for name in sorted(counts, key=lambda name: (-(counts[name].result or 0), name))
+    ]
+    if undated:
+        ordered.append(
+            calc.Calculation(
+                "count",
+                "records",
+                "with no decision date",
+                undated,
+                label="Exceptions or overrides",
+            )
+        )
+    for count in ordered:
         marker = calc.register(count)
         lines.append(
             f"VERIFIED CALCULATION {marker}: Exceptions or overrides: "
             f"{int(count.result or 0):,} {count.population} {marker}."
         )
-        if count.result:
-            actions.append(
-                calc.Action(id=f"review exceptions in {name}", impact=count.result)
-            )
+    actions = calc.rollup_actions(
+        {
+            "cells": [
+                {"function": name, "exceptions": count.result}
+                for name, count in counts.items()
+            ],
+            "undated_exceptions": len(undated),
+        }
+    )
     if actions:
         lines.append(
             "Ranked candidate first actions by evidenced count: "
             + "; ".join(
-                f"{i}. {a.id}" for i, a in enumerate(calc.rank_actions(actions), 1)
+                f"{i}. {a.id}" for i, a in enumerate(actions, 1)
             )
         )
     return lines
