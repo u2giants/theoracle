@@ -28,6 +28,10 @@ Counts were read from production. "Source checked" says whether the original sys
 
 **Amendment, 2026-12-14 EST (owner).** ColdLion, the ERP, bills each order line only after that line's proof of delivery arrives. An invoice line, net of reversals, is therefore receipt evidence, superseding "invoices do not count" above (pick tickets still do not). The invoice date is not the delivery date, and a missing invoice does not show non-delivery. The auditor has not yet matched invoices to the ranked histories.
 
+**Amendment, 2026-12-16 4:48 PM EST (auditor).** The receipt source is now in the shared POP database: ColdLion's inventory transaction ledger (`dflow_prod.coldlion_inventory_transaction`, loaded 2026-12-16 2:16 AM EST, transactions through 2026-12-15). It holds 67,511 invoice rows (66,993 tied to a sales order and customer, with quantities) and 2,239 invoice reversals; its 17,733 "Receive" rows are inbound warehouse receipts with no customer and earn no credit. Under the 2026-12-14 amendment, invoiced quantity net of reversals per sales order and item is the receipt quantity. The ColdLion customer-receivings API is no longer a prerequisite for the delivery quotas. The Oracle database itself has no receivings tables.
+
+**Pilot histories, 2026-12-16 (rule `a2-hist-pilot-1`, sealed privately).** The auditor walked the committed pilot review order, skipping histories that share an order with an earlier pick or have no factory order (no documented external party), and classified each by invoiced quantity net of reversals against due quantity (ordered less cancelled) on every order. Fill order: one missing-receipt control, one partial, then delivered until 8, stopping at 10. Result: 9 histories, 8 delivered in full (every order exactly matched) and 1 partial (two orders delivered, two not invoiced), 150 later candidates skipped with reasons recorded. Shortfall: no pilot-window candidate lacks all invoices, so the missing-receipt control is unfilled; it is not replaced by a weaker case. A complete 12-stage journey is not independently established because sampling and stage records are absent. Sealed record SHA-256 `01bac61625e5826822ba0df10dc1a8837a48ee6fb3368441d31d9857ac9cc000`.
+
 ## Source-side count (2026-12-13, since 2026-09-10)
 
 Read in the live brain from Microsoft Graph and ClickUp; counts only, result SHA-256 `b311fab93303a586d9509a54c6909c0767d0c75ea01e8f04b25029210e69abb2`. The run is incomplete.
@@ -149,14 +153,14 @@ for the whole assessment, including separately answered histories and supplement
 
 ## Live window
 
-Opens 24 hours after the release under test is verified deployed and closes 90 days later. Eligible records are those created or updated inside it, from families absent from the snapshot sets. Counts are checked at close; a shortfall registers a later disjoint window before any answer is opened. Questions for the window are collected by the same job run at window close over the window's dates, keeping only families absent from the snapshot; the weekly yield of eligible questions is unmeasured until adjudication starts, and a group that falls short registers the later window. Delivery histories are not feasible today, for the receipt reason above.
+Opens 24 hours after the release under test is verified deployed and closes 90 days later. Eligible records are those created or updated inside it, from families absent from the snapshot sets. Counts are checked at close; a shortfall registers a later disjoint window before any answer is opened. Questions for the window are collected by the same job run at window close over the window's dates, keeping only families absent from the snapshot; the weekly yield of eligible questions is unmeasured until adjudication starts, and a group that falls short registers the later window. Delivery histories use the ColdLion invoice ledger (amendment 2026-12-16).
 
 ## What still keeps A2 open (2026-12-13)
 
 | Element | State |
 |---|---|
 | Sample design, group minimums, exception quotas, draw and live algorithms | Registered above |
-| Delivery cohorts (10 pilot, 40 fresh) | Review order fixed. Receipt source settled 2026-12-14 (invoice lines, above); adjudication not started |
-| Question inventory and its seed | Design registered; preliminary candidates collected; sealed only after the owner reviews the question set |
+| Delivery cohorts (10 pilot, 40 fresh) | Pilot adjudicated 2026-12-16: 8 delivered + 1 partial; missing-receipt control and complete-journey proof short. Fresh 40 not adjudicated |
+| Question inventory and its seed | 2026-12-16: 306 eligible of 427 screened families with the owner for review (draft SHA-256 `c39c1c0a9d4e6f1ae0aa7996ca80252a4370009e0df7f3edf7c05020abd88ae5`); sealed only after that review |
 | Decision references (sealed priorities) | Wait on the question inventory and case selection |
-| Live-window feasibility | Histories not feasible without receipt; question candidates measured above, eligible yield not yet known |
+| Live-window feasibility | Histories feasible from the ColdLion ledger (2026-12-16); question candidates measured above, eligible yield not yet known |
