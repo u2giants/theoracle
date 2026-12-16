@@ -46,6 +46,7 @@ from psycopg.types.json import Json
 from brain.config import Settings, get_settings
 from brain.db import INTAKE_BACKFILL_LANE, INTAKE_LANE, MAIN_LANE, get_pool, insert_job
 from brain.intake.retract import (
+    has_mail_occurrence,
     lock_intake_source_changes,
     queue_thread_reassembly,
     retract_intake_item,
@@ -298,7 +299,7 @@ def _fetch_mail(
             # One retraction can cascade for seconds (orphaned entities, flows);
             # commit each so delta collection never waits minutes (#768 C3).
             conn.commit()
-        retracted += retract_intake_item(conn, "email", ext)
+        retracted += retract_intake_item(conn, "email", ext, True)
     return PartitionResult(threads_written=len(threads), retracted=retracted)
 
 
@@ -435,15 +436,7 @@ def _record_mail_copies(
             reason="folder_removal",
             evidence={"folder": "junk_or_deleted"},
         )
-        if (
-            out == "unknown"
-            and not conn.execute(
-                "SELECT EXISTS (SELECT 1 FROM cmap.intake_item i "
-                "JOIN cmap.mail_occurrence o ON o.intake_item_id = i.id "
-                "WHERE i.origin = 'email' AND i.external_id = %s)",
-                (internet_id,),
-            ).fetchone()[0]
-        ):
+        if out == "unknown" and not has_mail_occurrence(conn, internet_id):
             legacy.append(internet_id)
     conn.execute(
         "UPDATE cmap.mail_occurrence SET last_verified_at = %s "
