@@ -538,6 +538,15 @@ def _states(conn: Any) -> dict[str, dict[str, Any]]:
     }
 
 
+def _history_reads_running(conn: Any) -> set[str]:
+    """Employees whose mail history re-read job is running now."""
+    rows = conn.execute(
+        "SELECT payload->>'employee_id' FROM cmap.job WHERE kind = 'intake_collect' "
+        "AND state = 'running' AND payload ? 'history_days'"
+    ).fetchall()
+    return {r[0] for r in rows if r[0]}
+
+
 def _iso(ts: datetime) -> str:
     return ts.astimezone(UTC).isoformat()
 
@@ -711,7 +720,18 @@ def run_collect(
             seen: set[str] = set()
             mailbox_failure: tuple[str, str] | None = None
             origin_failed = False
+            # A long history re-read compares the mailbox's inventory before and
+            # after paging; a delta pass on the same mailbox meanwhile superseded
+            # it every time (#768 C3, 2026-12-15). The delta waits for it instead.
+            history_running = (
+                _history_reads_running(conn)
+                if origin == "email" and history_days is None
+                else set()
+            )
             for person in people:
+                if person.employee_id in history_running:
+                    full_pass = False
+                    continue
                 floor = now - timedelta(days=person.backfill_days)
                 wm_raw = state["cursor"].get(person.employee_id)
                 if mode == "backfill":
