@@ -52,7 +52,7 @@ from concurrent.futures import TimeoutError as FuturesTimeout
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Semaphore
+from threading import Lock
 from typing import Any
 
 import httpx
@@ -159,6 +159,9 @@ ANSWER_BUDGET_S = 150.0
 # Time kept back for the final answer call once evidence gathering stops.
 FINAL_CALL_RESERVE_S = 60.0
 _DEADLINE: ContextVar[float | None] = ContextVar("answer_deadline", default=None)
+_RESERVE_MAP_CALL: ContextVar[Callable[[bool], None] | None] = ContextVar(
+    "reserve_map_call", default=None
+)
 _BUDGET_STOPS: ContextVar[list[str] | None] = ContextVar(
     "answer_budget_stops", default=None
 )
@@ -182,7 +185,11 @@ def _timed(stage: str) -> Any:
 def _time_left() -> float:
     """Seconds left in this answer's budget (infinite outside an answer)."""
     deadline = _DEADLINE.get()
-    return float("inf") if deadline is None else deadline - time.monotonic()
+    if deadline is None:
+        return float("inf")
+    if _RESERVE_MAP_CALL.get() is not None:
+        deadline -= FINAL_CALL_RESERVE_S
+    return deadline - time.monotonic()
 
 
 def _note_budget_stop(name: str) -> None:
@@ -292,11 +299,21 @@ class AnswerCapReached(AnswerError):
 # ------------------------------------------------------------------ model IO
 
 
+class _DeadlineReached(AnswerError):
+    """No time remains for another provider request."""
+
+
+def _check_deadline(_payload: dict[str, Any] | None = None) -> None:
+    if _time_left() <= 0:
+        raise _DeadlineReached("answer deadline reached")
+
+
 def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, Any]:
     """POST one frontier chat-completions request in JSON mode."""
     model = _MODEL_OVERRIDE.get() or stage_model(settings, _ANSWER_STAGE.get())
     if model is None:
         raise AnswerError("BRAIN_CHAT_MODEL or BRAIN_FRONTIER_MODEL is not set")
+    _check_deadline()
     return post_chat_with_rescue(
         {
             "model": model,
@@ -306,7 +323,8 @@ def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
             "response_format": {"type": "json_object"},
         },
         settings=settings,
-        timeout=120.0,
+        timeout=min(120.0, _time_left()),
+        before_send=_check_deadline,
         error_cls=AnswerError,
         label="frontier answer",
     )
@@ -347,11 +365,6 @@ def parse_model_json(content: str, list_fields: tuple[str, ...]) -> dict[str, An
         salvaged["truncated"] = True
         return salvaged
     raise AnswerError(f"answer response is not JSON: {content[:300]!r}")
-
-
-_RESERVE_MAP_RETRY: ContextVar[Callable[[], None] | None] = ContextVar(
-    "reserve_map_retry", default=None
-)
 
 
 def _is_provider_outage(exc: BaseException) -> bool:
@@ -412,15 +425,16 @@ def _ask_inner(
     """
     last_error: Exception | None = None
     salvaged: dict[str, Any] | None = None
-    reserve_retry = _RESERVE_MAP_RETRY.get()
+    reserve_call = _RESERVE_MAP_CALL.get()
     override_token = None
     try:
         for attempt in range(ASK_ATTEMPTS):
             try:
-                if attempt and reserve_retry is not None:
-                    reserve_retry()
+                _check_deadline()
+                if reserve_call is not None:
+                    reserve_call(attempt > 0)
                 result = _ask_once(prompt, settings, usage)
-            except AnswerCapReached:
+            except (AnswerCapReached, _DeadlineReached):
                 if salvaged is not None:
                     return salvaged
                 raise
@@ -465,7 +479,21 @@ def _ask_once(prompt: str, settings: Settings, usage: dict[str, int]) -> dict[st
             f"BRAIN_MAX_FRONTIER_CALLS_PER_JOB cap of {cap} reached while answering"
         )
     usage["frontier_calls"] = used + 1
-    body = _post_chat([{"role": "user", "content": prompt}], settings)
+    messages = [{"role": "user", "content": prompt}]
+    if _DEADLINE.get() is None or _RESERVE_MAP_CALL.get() is not None:
+        body = _post_chat(messages, settings)
+    else:
+        # Transport timeouts do not bound provider backoff or internal retries.
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            future = pool.submit(
+                contextvars.copy_context().run, _post_chat, messages, settings
+            )
+            body = future.result(timeout=max(0.0, _time_left()))
+        except FuturesTimeout as exc:
+            raise _DeadlineReached("answer deadline reached") from exc
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
     tokens = (body.get("usage") or {}).get("total_tokens")
     if isinstance(tokens, int):
         usage["frontier_tokens"] = usage.get("frontier_tokens", 0) + tokens
@@ -496,6 +524,7 @@ def _post_flat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
     model = stage_model(settings, "flat")
     if model is None:
         raise AnswerError("BRAIN_FLAT_MODEL or BRAIN_FRONTIER_MODEL is not set")
+    _check_deadline()
     return post_chat_with_rescue(
         {
             "model": model,
@@ -505,7 +534,8 @@ def _post_flat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
             "response_format": {"type": "json_object"},
         },
         settings=settings,
-        timeout=60.0,
+        timeout=min(60.0, _time_left()),
+        before_send=_check_deadline,
         error_cls=AnswerError,
         label="flat support",
     )
@@ -536,6 +566,8 @@ def _flat_ask(prompt: str, settings: Settings, field: str) -> tuple[str | None, 
     """One flat-seat JSON reply after retries; ``(value, tokens)``, value None on failure."""
     total = 0
     for _attempt in range(SUPPORT_ATTEMPTS):
+        if _time_left() <= 0:
+            break
         try:
             body = _post_flat([{"role": "user", "content": prompt}], settings)
         except (AnswerError, httpx.HTTPError) as exc:
@@ -644,23 +676,34 @@ def supported_share_of(answer_md: str, citations: list[dict[str, Any]]) -> float
 
 
 def _check_wave(
-    items: list[tuple[int, str, list[str]]], settings: Settings
+    items: list[tuple[int, str, list[str]]], settings: Settings, *, rewrite: bool = False
 ) -> tuple[dict[int, str | None], int]:
-    """Run the support checks of one wave in parallel on the flat seat."""
+    """Run one wave of checks or rewrites within the answer deadline."""
     verdicts: dict[int, str | None] = {}
     tokens = 0
     if not items:
         return verdicts, tokens
-    workers = min(SUPPORT_PARALLEL, len(items))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    if _time_left() <= 0:
+        _note_budget_stop("answer_budget_verify")
+        return verdicts, tokens
+    check = _rewrite_sentence if rewrite else _support_verdict
+    pool = ThreadPoolExecutor(max_workers=min(SUPPORT_PARALLEL, len(items)))
+    try:
         futures = {
-            pool.submit(_support_verdict, sentence, quotes, settings): index
+            pool.submit(
+                contextvars.copy_context().run, check, sentence, quotes, settings
+            ): index
             for index, sentence, quotes in items
         }
-        for future in as_completed(futures):
+        timeout = None if _DEADLINE.get() is None else max(0.0, _time_left())
+        for future in as_completed(futures, timeout=timeout):
             verdict, used = future.result()
             verdicts[futures[future]] = verdict
             tokens += used
+    except FuturesTimeout:
+        _note_budget_stop("answer_budget_verify")
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     return verdicts, tokens
 
 
@@ -772,22 +815,11 @@ def _verify_support_inner(
     adopted: dict[int, str] = {}
     rechecks: list[tuple[int, str, list[str]]] = []
     if failed:
-        rewrites: dict[int, str | None] = {}
-        rewrite_tokens = 0
-        with ThreadPoolExecutor(max_workers=min(SUPPORT_PARALLEL, len(failed))) as pool:
-            futures = {
-                pool.submit(
-                    _rewrite_sentence,
-                    sentence_by_index[index],
-                    quotes_by_index[index],
-                    settings,
-                ): index
-                for index in failed
-            }
-            for future in as_completed(futures):
-                value, used = future.result()
-                rewrites[futures[future]] = value
-                rewrite_tokens += used
+        rewrites, rewrite_tokens = _check_wave(
+            [(i, sentence_by_index[i], quotes_by_index[i]) for i in failed],
+            settings,
+            rewrite=True,
+        )
         tokens += rewrite_tokens
         rewrite_calls = len(failed)
         for index in failed:
@@ -3748,18 +3780,18 @@ def _map_batch(
     batch: list[dict[str, Any]],
     batch_idx: int,
     settings: Settings,
-    reserve_retry: Callable[[], None],
+    reserve_call: Callable[[bool], None],
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """One map call for one batch, with its own private usage counter."""
     usage: dict[str, int] = {}
     prompt = template.replace("{{question}}", question).replace(
         "{{reports}}", _reports_context(batch)
     )
-    token = _RESERVE_MAP_RETRY.set(reserve_retry)
+    token = _RESERVE_MAP_CALL.set(reserve_call)
     try:
         raw = _ask(prompt, settings, usage)
     finally:
-        _RESERVE_MAP_RETRY.reset(token)
+        _RESERVE_MAP_CALL.reset(token)
     sources_by_finding: dict[str, set[str]] = {}
     for report in batch:
         for finding in report.get("findings") or []:
@@ -3807,6 +3839,7 @@ def _map_points(
     reports: list[dict[str, Any]],
     settings: Settings,
     usage: dict[str, int],
+    consulted: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Map step: batches of 10 reports, up to 4 batches at once.
 
@@ -3814,6 +3847,9 @@ def _map_points(
     job budget. Private usage counters are merged after the workers finish.
     Ties keep a fixed order (relevance desc, batch asc, point asc).
     """
+    if _time_left() <= FINAL_CALL_RESERVE_S:
+        _note_budget_stop("answer_budget_map")
+        return []
     template = MAP_PROMPT_PATH.read_text(encoding="utf-8")
     batches = [
         reports[start : start + MAP_BATCH]
@@ -3830,11 +3866,20 @@ def _map_points(
     )
     if remaining < 0:
         raise AnswerCapReached(cap_message)
-    retry_slots = Semaphore(remaining)
+    lock = Lock()
+    closed = False
 
-    def reserve_retry() -> None:
-        if not retry_slots.acquire(blocking=False):
-            raise AnswerCapReached(cap_message)
+    def reserve_call(retry: bool) -> None:
+        # Charge before dispatch, even if this batch never returns a result.
+        nonlocal remaining
+        with lock:
+            if closed or _time_left() <= 0:
+                raise _DeadlineReached("map deadline reached")
+            if retry:
+                if remaining <= 0:
+                    raise AnswerCapReached(cap_message)
+                remaining -= 1
+            usage["frontier_calls"] = usage.get("frontier_calls", 0) + 1
 
     results: list[tuple[list[dict[str, Any]], dict[str, int]] | None] = [None] * len(
         batches
@@ -3850,29 +3895,36 @@ def _map_points(
                 batch,
                 batch_idx,
                 settings,
-                reserve_retry,
+                reserve_call,
             ): batch_idx
             for batch_idx, batch in enumerate(batches)
         }
         wait_s = _time_left() - FINAL_CALL_RESERVE_S
         try:
             for future in as_completed(
-                futures, timeout=None if wait_s == float("inf") else max(wait_s, 1.0)
+                futures, timeout=None if wait_s == float("inf") else max(wait_s, 0.0)
             ):
-                results[futures[future]] = future.result()
+                try:
+                    results[futures[future]] = future.result()
+                except _DeadlineReached:
+                    _note_budget_stop("answer_budget_map")
         except FuturesTimeout:
             logger.warning(
                 "answer budget reached in the map step; using finished batches"
             )
             _note_budget_stop("answer_budget_map")
     finally:
-        # Never wait for unfinished batches; they finish in the background.
+        with lock:
+            closed = True
         pool.shutdown(wait=False, cancel_futures=True)
     points: list[dict[str, Any]] = []
-    for result in results:
+    for batch, result in zip(batches, results, strict=True):
         if result is None:
             continue
+        if consulted is not None:
+            consulted.extend(batch)
         batch_points, batch_usage = result
+        batch_usage.pop("frontier_calls", None)  # already charged at dispatch
         _usage_add(usage, batch_usage)
         points.extend(batch_points)
     points.sort(key=lambda point: (-point["relevance"], point["_order"]))
@@ -3954,8 +4006,9 @@ def _global_answer(
     reports = _load_reports(include_history)
     company_reports = [report for report in reports if report["level"] == 2]
     function_reports = [report for report in reports if report["level"] == 1]
+    consulted: list[dict[str, Any]] = []
     points = (
-        _map_points(question, function_reports, settings, usage)
+        _map_points(question, function_reports, settings, usage, consulted)
         if function_reports
         else []
     )
@@ -4156,7 +4209,7 @@ def _global_answer(
             for report in reports
         ],
         "unknowns": unknowns,
-        "functions_consulted": _consulted_functions(function_reports),
+        "functions_consulted": _consulted_functions(consulted),
         "context_tokens": context_tokens,
     }
 

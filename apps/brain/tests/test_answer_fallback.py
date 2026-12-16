@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from typing import Any
 
 import httpx
@@ -187,12 +189,14 @@ def test_map_step_stops_at_answer_budget(monkeypatch: pytest.MonkeyPatch) -> Non
     s = answer_mod._BUDGET_STOPS.set(stops)
     try:
         started = _time.monotonic()
-        points = answer_mod._map_points("q", reports, _settings(), {})
+        consulted: list[dict[str, Any]] = []
+        points = answer_mod._map_points("q", reports, _settings(), {}, consulted)
         took = _time.monotonic() - started
     finally:
         answer_mod._DEADLINE.reset(d)
         answer_mod._BUDGET_STOPS.reset(s)
     assert [p["text"] for p in points] == ["b0"]
+    assert consulted == reports[: answer_mod.MAP_BATCH]
     assert stops == ["answer_budget_map"]
     assert took < 2.5
 
@@ -228,3 +232,84 @@ def test_finished_parallel_arm_is_used_even_over_budget() -> None:
     )
     assert result == ["item line"]
     assert strategies == []
+
+
+def test_expired_map_never_submits(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(answer_mod, "_time_left", lambda: answer_mod.FINAL_CALL_RESERVE_S)
+    monkeypatch.setattr(answer_mod, "ThreadPoolExecutor", lambda **kw: pytest.fail("submitted"))
+    assert answer_mod._map_points("q", [{}], _settings(), {}) == []
+
+
+def test_unfinished_map_call_spends_its_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    release = threading.Event()
+    finished = threading.Event()
+    calls = []
+
+    def slow(*args: Any) -> dict[str, Any]:
+        calls.append(1)
+        release.wait(3)
+        raise answer_mod.AnswerError("late response")
+
+    original = answer_mod._map_batch
+
+    def batch(*args: Any) -> Any:
+        try:
+            return original(*args)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(answer_mod, "_post_chat", slow)
+    monkeypatch.setattr(answer_mod, "_map_batch", batch)
+    settings = _settings()
+    usage = {"frontier_calls": 8}
+    reports = [{"title": "Sales", "summary": "", "findings": []}]
+    token = answer_mod._DEADLINE.set(time.monotonic() + answer_mod.FINAL_CALL_RESERVE_S + 0.3)
+    try:
+        assert answer_mod._map_points("q", reports, settings, usage) == []
+        assert usage["frontier_calls"] == 9
+        monkeypatch.setattr(answer_mod, "_post_chat", lambda *_: GOOD)
+        answer_mod._ask("final", settings, usage)
+        with pytest.raises(answer_mod.AnswerCapReached):
+            answer_mod._ask("extra", settings, usage)
+    finally:
+        release.set()
+        answer_mod._DEADLINE.reset(token)
+    assert finished.wait(2)
+    assert calls == [1]
+    assert usage["frontier_calls"] == 10
+
+
+@pytest.mark.parametrize("stage", ["answer", "check", "rewrite"])
+def test_deadline_bounds_provider_and_retries(monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
+    timeouts = []
+    release = threading.Event()
+    blocked = threading.Event()
+
+    def post(payload: Any, **kwargs: Any) -> dict[str, Any]:
+        timeouts.append(kwargs["timeout"])
+        release.wait(3)
+        try:
+            kwargs["before_send"](payload)
+        except answer_mod.AnswerError:
+            blocked.set()
+            raise
+        return GOOD
+
+    monkeypatch.setattr(answer_mod, "stage_model", lambda *_: "test")
+    monkeypatch.setattr(answer_mod, "post_chat_with_rescue", post)
+    started = time.monotonic()
+    token = answer_mod._DEADLINE.set(started + 0.3)
+    try:
+        if stage == "answer":
+            with pytest.raises(answer_mod.AnswerError):
+                answer_mod._ask("q", _settings(), {})
+        else:
+            assert answer_mod._check_wave(
+                [(0, "claim", ["quote"])], _settings(), rewrite=stage == "rewrite"
+            ) == ({}, 0)
+        assert time.monotonic() - started < 2
+        assert len(timeouts) == 1 and 0 < timeouts[0] <= 0.3
+    finally:
+        release.set()
+        answer_mod._DEADLINE.reset(token)
+    assert blocked.wait(2)
