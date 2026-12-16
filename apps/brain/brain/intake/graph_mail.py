@@ -92,6 +92,12 @@ class Stats:
     # B1: in-window copies the received-date read missed (moved or late), read
     # from the all-folder inventory.
     caught_up: int = 0
+    catch_up_resume: str | None = None
+
+    def defer(self, pid: str, count: int) -> None:
+        if self.catch_up_resume is None:
+            self.catch_up_resume = pid
+        self.skipped["catch_up_deferred"] = self.skipped.get("catch_up_deferred", 0) + count
 
     def skip(self, reason: str) -> None:
         self.skipped[reason] = self.skipped.get(reason, 0) + 1
@@ -238,9 +244,10 @@ def _fetch_one(client: httpx.Client, url: str, pid: str) -> dict[str, Any]:
 
 
 def _message_batch(
-    client: httpx.Client, mailbox: str, items: list[tuple[str, str, str]]
+    client: httpx.Client, mailbox: str, items: list[tuple[str, str, str]],
+    *, timeout: float = 60.0,
 ) -> httpx.Response:
-    return client.post(f"{GRAPH}/$batch", json={"requests": [
+    return client.post(f"{GRAPH}/$batch", timeout=timeout, json={"requests": [
         {"id": str(n), "method": "GET", "headers": TEXT_BODY,
          "url": f"/users/{mailbox}/messages/{quote(pid, safe='')}?$select={SELECT}"}
         for n, (pid, _, _) in enumerate(items)
@@ -281,25 +288,23 @@ CATCH_UP_BUDGET_SECONDS = 120.0
 
 
 def _catch_up_singly(
-    client: httpx.Client, mailbox: str, items: list[tuple[str, str, str]], stats: Stats
+    client: httpx.Client, mailbox: str, items: list[tuple[str, str, str]], stats: Stats,
+    deadline: float,
 ) -> Iterator[tuple[str, str, dict[str, Any]]]:
-    """Read catch-up copies one at a time: two tries each, within a time budget.
-
-    A mailbox full of messages Graph cannot serve once retried each one eight
-    times with waits up to a minute, holding the whole pass on one mailbox for
-    15+ minutes (#768 B1, 2026-12-14 3:22 PM EST). What is left over is skipped
-    and read again next run.
-    """
+    """Try each copy twice within the mailbox's shared catch-up deadline."""
     url = f"{GRAPH}/users/{mailbox}/messages"
-    deadline = time.monotonic() + CATCH_UP_BUDGET_SECONDS
     consecutive_failures = 0
-    for pid, folder, _ in items:
-        if time.monotonic() > deadline:
-            stats.skip("catch_up_deferred")
-            continue
+    for index, (pid, folder, _) in enumerate(items):
         message = None
         for attempt in range(2):
-            r = client.get(f"{url}/{quote(pid, safe='')}", params={"$select": SELECT})
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                stats.defer(pid, len(items) - index)
+                return
+            r = client.get(
+                f"{url}/{quote(pid, safe='')}", params={"$select": SELECT},
+                timeout=min(60.0, remaining),
+            )
             if r.status_code == 403:
                 raise GraphPagingError("mail catch-up item unavailable")
             if r.status_code == 404:
@@ -307,10 +312,16 @@ def _catch_up_singly(
                 break
             if r.status_code == 429 or r.status_code >= 500:
                 if attempt == 0:
-                    time.sleep(1)
+                    delay = max(1.0, float(r.headers.get("Retry-After", "1")))
+                    if time.monotonic() + delay >= deadline:
+                        if r.status_code != 500:
+                            r.raise_for_status()
+                        stats.defer(pid, len(items) - index)
+                        return
+                    time.sleep(delay)
                     continue
-                if r.status_code == 429:
-                    r.raise_for_status()  # throttling still stops the mailbox
+                if r.status_code != 500:
+                    r.raise_for_status()
                 # Surface a sustained outage instead of marking the mailbox current.
                 consecutive_failures += 1
                 if consecutive_failures >= 3 or time.monotonic() >= deadline:
@@ -330,13 +341,24 @@ def _catch_up_messages(
     client: httpx.Client, mailbox: str, missed: list[tuple[str, str, str]], stats: Stats
 ) -> Iterator[tuple[str, str, dict[str, Any]]]:
     """Read all missed copies in batches, stopping at the first provider failure."""
+    deadline = time.monotonic() + CATCH_UP_BUDGET_SECONDS
+    resume = stats.catch_up_resume
+    stats.catch_up_resume = None
+    if resume:
+        # Start with deferred work, then wrap to newer arrivals and prior failures.
+        start = next((i for i, item in enumerate(missed) if item[0] == resume), 0)
+        missed = missed[start:] + missed[:start]
     for i in range(0, len(missed), BATCH):
+        remaining = deadline - time.monotonic()
+        if stats.catch_up_resume or remaining <= 0:
+            stats.defer(missed[i][0], len(missed) - i)
+            return
         items = missed[i : i + BATCH]
-        response = _message_batch(client, mailbox, items)
+        response = _message_batch(client, mailbox, items, timeout=min(60.0, remaining))
         if response.status_code in (403, 404):
             raise GraphPagingError("mail catch-up batch unavailable")
         if response.status_code == 500:
-            yield from _catch_up_singly(client, mailbox, items, stats)
+            yield from _catch_up_singly(client, mailbox, items, stats, deadline)
             continue
         response.raise_for_status()
         try:
@@ -344,7 +366,7 @@ def _catch_up_messages(
         except (ValueError, KeyError, TypeError):
             # An unreadable batch reply stopped every mailbox (#768 B1,
             # 2026-12-14 11:44 AM EST); read this batch one message at a time.
-            yield from _catch_up_singly(client, mailbox, items, stats)
+            yield from _catch_up_singly(client, mailbox, items, stats, deadline)
             continue
         by_id = {r["id"]: r for r in subresponses}
         if len(subresponses) != len(items) or by_id.keys() != {
@@ -367,7 +389,7 @@ def _catch_up_messages(
                 httpx.Response(status, request=response.request).raise_for_status()
                 raise GraphPagingError("unexpected mail catch-up item status")
             yield pid, folder, result["body"]
-        yield from _catch_up_singly(client, mailbox, retry, stats)
+        yield from _catch_up_singly(client, mailbox, retry, stats, deadline)
 
 
 def reconcile_mailbox(

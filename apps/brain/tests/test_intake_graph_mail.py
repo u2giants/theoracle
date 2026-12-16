@@ -630,18 +630,89 @@ def test_catch_up_item_500_is_read_singly_then_skipped(monkeypatch) -> None:
     assert stats.skipped.get("catch_up_unreadable") == 1
 
 
-def test_catch_up_singles_stop_at_the_time_budget(monkeypatch) -> None:
-    """#768 B1: unreadable catch-up mail never holds a pass on one mailbox."""
-    monkeypatch.setattr(graph_mail.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(graph_mail, "CATCH_UP_BUDGET_SECONDS", -1.0)
-    calls: list[str] = []
+def test_catch_up_budget_and_resume_across_batches(monkeypatch) -> None:
+    now = 0.0
+    monkeypatch.setattr(graph_mail.time, "monotonic", lambda: now)
+    items = [(f"m{i}", "inbox", f"<m{i}>") for i in range(45)]
+    calls = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        calls.append(request.url.path)
-        return httpx.Response(500, json={})
+        nonlocal now
+        if request.method == "POST":
+            return httpx.Response(500)
+        now += 5
+        calls.append(request.url.path.split("/")[-1])
+        return httpx.Response(404 if now <= 120 else 200, json={"id": calls[-1]})
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
     stats = graph_mail.Stats()
-    items = [(f"m{i}", "inbox", f"<m{i}>") for i in range(5)]
-    assert list(graph_mail._catch_up_singly(client, BOX_A, items, stats)) == []
-    assert calls == [] and stats.skipped == {"catch_up_deferred": 5}
+    assert list(graph_mail._catch_up_messages(client, BOX_A, items, stats)) == []
+    assert calls == [f"m{i}" for i in range(24)]
+    assert stats.skipped == {"catch_up_unreadable": 24, "catch_up_deferred": 21}
+    assert stats.catch_up_resume == "m24"
+    resumed = graph_mail.Stats(catch_up_resume=stats.catch_up_resume)
+    result = list(graph_mail._catch_up_messages(client, BOX_A, items, resumed))
+    assert [pid for pid, _, _ in result] == [f"m{i}" for i in range(24, 45)] + [
+        "m0", "m1", "m2"
+    ]
+
+
+@pytest.mark.parametrize("status", [502, 503, 504])
+def test_catch_up_repeated_outage_fails_mailbox(monkeypatch, status) -> None:
+    waits = []
+    monkeypatch.setattr(graph_mail.time, "sleep", waits.append)
+    client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(status)))
+    stats = graph_mail.Stats()
+    with pytest.raises(httpx.HTTPStatusError) as failure:
+        list(graph_mail._catch_up_singly(client, BOX_A, [("id", "inbox", "ext")],
+                                         stats, graph_mail.time.monotonic() + 120))
+    assert failure.value.response.status_code == status
+    assert waits == [1] and not stats.skipped
+
+
+@pytest.mark.parametrize("delay", [12, 180])
+def test_catch_up_respects_retry_after(monkeypatch, delay) -> None:
+    waits = []
+    monkeypatch.setattr(graph_mail.time, "sleep", waits.append)
+    replies = iter([httpx.Response(429, headers={"Retry-After": str(delay)}),
+                    httpx.Response(200, json={"id": "id"})])
+    client = httpx.Client(transport=httpx.MockTransport(lambda r: next(replies)))
+    reads = graph_mail._catch_up_singly(
+        client, BOX_A, [("id", "inbox", "ext")], graph_mail.Stats(),
+        graph_mail.time.monotonic() + 120,
+    )
+    if delay > 120:
+        with pytest.raises(httpx.HTTPStatusError) as failure:
+            list(reads)
+        assert failure.value.response.status_code == 429
+        assert not waits
+    else:
+        assert list(reads) == [("id", "inbox", {"id": "id"})]
+        assert waits == [delay]
+
+
+def test_catch_up_saves_and_clears_mailbox_restart(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from brain.intake import collect, retract
+
+    conn = Mock()
+    person = SimpleNamespace(employee_id="a", email=BOX_A, mail_floor=SINCE, mail_resume=None)
+    monkeypatch.setattr(collect, "_mail_baseline", lambda *_: ([], None))
+    monkeypatch.setattr(collect, "_withdrawn_ids", lambda _: frozenset())
+    monkeypatch.setattr(collect, "_record_mail_copies", lambda *a, **kw: [])
+    monkeypatch.setattr(retract, "lock_intake_source_changes", lambda _: None)
+    read = Mock(side_effect=[
+        ([], set(), graph_mail.Stats(catch_up_resume="m24")),
+        ([], set(), graph_mail.Stats()),
+    ])
+    monkeypatch.setattr(collect, "_read_mail", read)
+    collect._fetch_mail(conn, person, SINCE)
+    saved = conn.execute.call_args.args[1]
+    assert saved["resume"].obj == {"mail_resume:a": "m24"}
+    person.mail_resume = saved["resume"].obj["mail_resume:a"]
+    collect._fetch_mail(conn, person, SINCE)
+    assert read.call_args.args[-1] == "m24"
+    cleared = conn.execute.call_args.args[1]
+    assert cleared["key"] == "mail_resume:a" and cleared["resume"].obj == {}

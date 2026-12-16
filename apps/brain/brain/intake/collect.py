@@ -76,6 +76,7 @@ class Person:
     backfill_done_at: datetime | None
     updated_at: datetime
     mail_floor: datetime | None = None
+    mail_resume: str | None = None
 
 
 @dataclass
@@ -240,12 +241,13 @@ def _read_mail(
     tracked: list[tuple],
     floor: datetime | None = None,
     withdrawn: frozenset[str] = frozenset(),
+    resume: str | None = None,
 ) -> tuple[Any, Any, Any]:
     """Provider paging only; touches no database connection (safe in a thread)."""
     from brain.graph_ms import graph_token
     from brain.intake import graph_mail
 
-    stats = graph_mail.Stats()
+    stats = graph_mail.Stats(catch_up_resume=resume)
     with httpx.Client(
         headers={"Authorization": f"Bearer {graph_token()}", **graph_mail.TEXT_BODY},
         timeout=60,
@@ -277,7 +279,7 @@ def _fetch_mail(
         conn.commit()
         floor = _catch_up_floor(person)
         threads, present, stats = _read_mail(
-            mailbox, since, baseline[0], floor, withdrawn
+            mailbox, since, baseline[0], floor, withdrawn, person.mail_resume
         )
     else:
         baseline, (threads, present, stats) = prefetched
@@ -308,6 +310,15 @@ def _fetch_mail(
             # commit each so delta collection never waits minutes (#768 C3).
             conn.commit()
         retracted += retract_intake_item(conn, "email", ext, True)
+    if stats and (stats.catch_up_resume or person.mail_resume):
+        key = f"mail_resume:{person.employee_id}"
+        conn.execute(
+            "UPDATE cmap.connector_state SET cursor = (cursor - %(key)s::text) || "
+            "%(resume)s::jsonb WHERE origin = 'email'",
+            {"key": key, "resume": Json(
+                {key: stats.catch_up_resume} if stats.catch_up_resume else {}
+            )},
+        )
     return PartitionResult(threads_written=len(threads), retracted=retracted)
 
 
@@ -771,6 +782,9 @@ def run_collect(
                     since = max(_parse(wm_raw) - CLOCK_SKEW_OVERLAP, floor)
                 first_mail_floor_key = None
                 if origin == "email":
+                    person = replace(
+                        person, mail_resume=state["cursor"].get(f"mail_resume:{person.employee_id}")
+                    )
                     floor_key = f"mail_floor:{person.employee_id}:{person.backfill_days}"
                     saved_floor = state["cursor"].get(floor_key)
                     if history_days is not None:
@@ -1598,6 +1612,8 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
             if person.employee_id in done:
                 report["skipped_done"] += 1
                 continue
+            if resume := cursor.get(f"mail_resume:{person.employee_id}"):
+                person = replace(person, mail_resume=resume)
             todo.append((person, since))
 
         # Graph paging dominates and is throttled per mailbox, so several
@@ -1610,7 +1626,10 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
             baseline = _mail_baseline(conn, mailbox)
             conn.commit()
             return pool.submit(
-                lambda: (baseline, _read_mail(mailbox, since, baseline[0], since))
+                lambda: (baseline, _read_mail(
+                    mailbox, since, baseline[0], since,
+                    resume=getattr(person, "mail_resume", None),
+                ))
             )
 
         with ThreadPoolExecutor(max_workers=REREAD_WORKERS) as pool:
