@@ -293,13 +293,27 @@ def thread_source_ids(conn: Any, origin: str, thread_key: str) -> list[str]:
     return [r[0] for r in rows]
 
 
-def retract_intake_item(conn: Any, origin: str, external_id: str) -> bool:
+def has_mail_occurrence(conn: Any, external_id: str) -> bool:
+    return conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM cmap.intake_item i "
+        "JOIN cmap.mail_occurrence o ON o.intake_item_id = i.id "
+        "WHERE i.origin = 'email' AND i.external_id = %s)",
+        (external_id,),
+    ).fetchone()[0]
+
+
+def retract_intake_item(
+    conn: Any, origin: str, external_id: str, legacy_mail_only: bool = False
+) -> bool:
     """Retract one collected message/task; siblings survive and are re-assembled.
 
     Returns False when the item is unknown or was already retracted. The
     caller commits.
     """
     lock_intake_source_changes(conn)
+    # Another collector may have recorded a copy between batch commits.
+    if legacy_mail_only and has_mail_occurrence(conn, external_id):
+        return False
     row = conn.execute(
         "UPDATE cmap.intake_item SET retracted_at = now(), suppress_recollect = true "
         "WHERE origin = %s AND external_id = %s AND retracted_at IS NULL "
