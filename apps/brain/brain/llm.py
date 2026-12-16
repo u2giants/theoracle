@@ -846,6 +846,13 @@ def _post_with_rate_limit_backoff(
     raise AssertionError("unreachable")
 
 
+def clear_model_route_breaker(provider: str, model: str) -> None:
+    with _route_lock:
+        for url, model_id in list(_route_disabled_until):
+            if provider_name(url).lower() == provider and model_id == model:
+                del _route_disabled_until[url, model_id]
+
+
 def model_route_breaker_open(base_url: str, model: str) -> bool:
     """True while ``(base_url, model)`` is suspended after model unavailability (403/404)."""
     with _route_lock:
@@ -942,9 +949,7 @@ def post_chat_with_rescue(
 
         guard = route_guard.active_guard(stage or label, provider_name(base_url), model)
         if guard is not None:
-            if not last_for_rate_limits:
-                continue
-            fb = (_resolve_second_best() or guard["fallback_model"]) if guard["stage"] == "*" else guard["fallback_model"]
+            fb = _resolve_second_best() if guard["stage"] == "*" else guard["fallback_model"]
             if (
                 _allow_model_fallback
                 and fb
@@ -953,6 +958,9 @@ def post_chat_with_rescue(
             ):
                 fallback_target = (fb, f"rejection guard active ({guard['reason']})", provider_name(base_url))
                 break
+            if not last_for_rate_limits:
+                continue
+            raise error_cls(f"{label}: no eligible route for guarded model {model!r}")
         if model_route_breaker_open(base_url, model):
             if not last_for_rate_limits:
                 continue

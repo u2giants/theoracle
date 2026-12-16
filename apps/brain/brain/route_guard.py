@@ -125,8 +125,12 @@ def active_fallback(stage: str | None, provider: str, primary_model: str) -> str
 
 
 def _sanitize(message: str) -> str:
-    text = re.sub(r"(?i)(bearer\s+)[^\s,;]+", r"\1[redacted]", message)
-    text = re.sub(r"(?i)(api[_ -]?key|token|secret)(\s*[=:]\s*)[^\s,;\"']+", r"\1\2[redacted]", text)
+    text = re.sub(
+        r"""(?i)((?:api[_ -]?key|token|secret)["']?\s*[=:]\s*)"""
+        r"""(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|(?:bearer\s+)?[^\s,;"']+)""",
+        r"\1[redacted]", message,
+    )
+    text = re.sub(r"(?i)(bearer\s+)[^\s,;]+", r"\1[redacted]", text)
     text = re.sub(r"\bsk-(?:ant-)?[A-Za-z0-9_-]{8,}\b", "[redacted key]", text)
     return text[:400]
 
@@ -262,6 +266,10 @@ def clear_guard(conn: Any, guard_id: str, cleared_by: str | None = None) -> dict
     ).fetchone()
     if row:
         conn.commit()
+        if row[5] == "route_disabled":
+            from brain.llm import clear_model_route_breaker  # noqa: PLC0415
+
+            clear_model_route_breaker(row[2], row[3])
         clear_cache()
     if not row:
         return None
