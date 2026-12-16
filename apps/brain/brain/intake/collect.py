@@ -538,13 +538,25 @@ def _states(conn: Any) -> dict[str, dict[str, Any]]:
     }
 
 
-def _history_reads_running(conn: Any) -> set[str]:
-    """Employees whose mail history re-read job is running now."""
-    rows = conn.execute(
-        "SELECT payload->>'employee_id' FROM cmap.job WHERE kind = 'intake_collect' "
-        "AND state = 'running' AND payload ? 'history_days'"
-    ).fetchall()
-    return {r[0] for r in rows if r[0]}
+def _lock_mailbox(conn: Any, employee_id: str, history: bool) -> bool:
+    """Session locks span paging and batch commits. Only history waits (#768 C3)."""
+    if history:
+        conn.execute(
+            "SELECT pg_advisory_lock(hashtext('cmap.mail'), hashtext(%s))",
+            (employee_id,),
+        )
+        return True
+    # Give a running history job priority even before it reaches its lock.
+    if conn.execute(
+        "SELECT 1 FROM cmap.job WHERE kind = 'intake_collect' AND state = 'running' "
+        "AND payload ? 'history_days' AND payload->>'employee_id' = %s LIMIT 1",
+        (employee_id,),
+    ).fetchall():
+        return False
+    return conn.execute(
+        "SELECT pg_try_advisory_lock(hashtext('cmap.mail'), hashtext(%s))",
+        (employee_id,),
+    ).fetchone()[0]
 
 
 def _iso(ts: datetime) -> str:
@@ -720,18 +732,7 @@ def run_collect(
             seen: set[str] = set()
             mailbox_failure: tuple[str, str] | None = None
             origin_failed = False
-            # A long history re-read compares the mailbox's inventory before and
-            # after paging; a delta pass on the same mailbox meanwhile superseded
-            # it every time (#768 C3, 2026-12-15). The delta waits for it instead.
-            history_running = (
-                _history_reads_running(conn)
-                if origin == "email" and history_days is None
-                else set()
-            )
             for person in people:
-                if person.employee_id in history_running:
-                    full_pass = False
-                    continue
                 floor = now - timedelta(days=person.backfill_days)
                 wm_raw = state["cursor"].get(person.employee_id)
                 if mode == "backfill":
@@ -759,6 +760,10 @@ def run_collect(
                     elif mode == "backfill" and person.backfill_done_at is None:
                         person = replace(person, mail_floor=since)
                         first_mail_floor_key = floor_key
+                    if not _lock_mailbox(conn, person.employee_id, history_days is not None):
+                        full_pass = False
+                        backfill_complete = False
+                        continue
                 try:
                     res = FETCHERS[origin](conn, person, since)
                     if first_mail_floor_key is not None:
@@ -811,6 +816,14 @@ def run_collect(
                     if status in ("auth_expired", "rate_limited"):
                         break  # the whole origin is unavailable; others still run
                     continue
+                finally:
+                    if origin == "email":
+                        conn.rollback()
+                        conn.execute(
+                            "SELECT pg_advisory_unlock(hashtext('cmap.mail'), hashtext(%s))",
+                            (person.employee_id,),
+                        )
+                        conn.commit()
                 report["threads_written"] += res.threads_written
                 try:
                     retracted = res.retracted
