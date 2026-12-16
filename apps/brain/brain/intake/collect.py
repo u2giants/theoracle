@@ -288,6 +288,7 @@ def _fetch_mail(
     if _mail_baseline(conn, mailbox) != baseline:
         raise GraphPagingError("mail inventory superseded by a concurrent collector")
     pending = list(threads)
+    observed = datetime.now(UTC)
     legacy = _record_mail_copies(
         conn,
         person,
@@ -295,7 +296,12 @@ def _fetch_mail(
         present=present,
         defer_removals=prefetched is not None,
         pending_threads=pending,
+        observed=observed,
     )
+    finishing = prefetched is None and stats.removed
+    tenant = os.environ.get("AZURE_TENANT_ID") or "default"
+    if finishing:
+        version = _mail_version(conn, tenant, mailbox)
     for i in range(0, len(pending), COPY_BATCH):
         if i:
             conn.commit()
@@ -308,6 +314,13 @@ def _fetch_mail(
             # commit each so delta collection never waits minutes (#768 C3).
             conn.commit()
         retracted += retract_intake_item(conn, "email", ext, True)
+    if finishing:
+        from brain.intake import mail_copies
+
+        # Thread writes and legacy retractions can also release the lock.
+        if _mail_version(conn, tenant, mailbox) != version:
+            raise GraphPagingError("mail inventory superseded by a concurrent collector")
+        mail_copies.mark_verified(conn, tenant, mailbox, observed)
     return PartitionResult(threads_written=len(threads), retracted=retracted)
 
 
@@ -394,6 +407,7 @@ def _record_mail_copies(
     present: set[str],
     defer_removals: bool = False,
     pending_threads: list[Any] | None = None,
+    observed: datetime | None = None,
 ) -> list[str]:
     """B1: store each mailbox copy with its owner's rights; remove copies per mailbox.
 
@@ -404,12 +418,25 @@ def _record_mail_copies(
     from brain.intake import graph_mail, mail_copies
 
     tenant = os.environ.get("AZURE_TENANT_ID") or "default"
-    now = datetime.now(UTC)
+    now = observed or datetime.now(UTC)
     owner = [str(person.employee_id)]
-    # Restoration checks freshness inside record_occurrence. Every successful
-    # collector claims a new version under the intake lock, as does a denial.
     box = str(person.email)
-    mail_copies.mark_verified(conn, tenant, box, now)
+    removals = () if defer_removals else stats.removed
+    denied = False
+    if removals:
+        # Claim a version without publishing a new verification time. A denied
+        # mailbox must stay closed until its missing copies have been removed.
+        denied = conn.execute(
+            "INSERT INTO cmap.mailbox_freshness AS f (tenant_id, mailbox, state, safe_reason, updated_at) "
+            "VALUES (%s, %s, 'incomplete', 'removals_pending', %s) "
+            "ON CONFLICT (tenant_id, mailbox) DO UPDATE SET updated_at = EXCLUDED.updated_at, "
+            "state = CASE WHEN f.state = 'denied' THEN f.state ELSE EXCLUDED.state END, "
+            "safe_reason = CASE WHEN f.state = 'denied' THEN f.safe_reason ELSE EXCLUDED.safe_reason END "
+            "RETURNING state",
+            (tenant, box, now),
+        ).fetchone() == ("denied",)
+    else:
+        mail_copies.mark_verified(conn, tenant, box, now)
     version = _mail_version(conn, tenant, box)
     # A re-read compares these timestamps with the mailbox verification time.
     conn.execute(
@@ -433,6 +460,33 @@ def _record_mail_copies(
         return time.monotonic()
 
     held = time.monotonic()
+    legacy: list[str] = []
+
+    def remove_missing() -> None:
+        nonlocal held
+        for mailbox, provider_id, internet_id in removals:
+            # Each removal may retract a last copy; never hold the lock for minutes.
+            if time.monotonic() - held >= LOCK_HOLD_SECONDS:
+                held = checkpoint()
+            out = mail_copies.remove_occurrence(
+                conn,
+                tenant,
+                mailbox,
+                provider_id,
+                reason="folder_removal",
+                evidence={"folder": "junk_or_deleted"},
+            )
+            if out == "unknown" and not has_mail_occurrence(conn, internet_id):
+                legacy.append(internet_id)
+
+    if denied:
+        remove_missing()
+        # record_occurrence can now restore verified copies on renewed access.
+        conn.execute(
+            "UPDATE cmap.mailbox_freshness SET state = 'incomplete', safe_reason = 'removals_pending' "
+            "WHERE tenant_id = %s AND mailbox = %s",
+            (tenant, box),
+        )
     for n, (mailbox, m) in enumerate(stats.copies):
         if n and (n % COPY_BATCH == 0 or time.monotonic() - held >= LOCK_HOLD_SECONDS):
             held = checkpoint()
@@ -455,21 +509,8 @@ def _record_mail_copies(
         )
         if it.thread_key in by_key:
             dirty[it.thread_key] = by_key[it.thread_key]
-    legacy: list[str] = []
-    for mailbox, provider_id, internet_id in () if defer_removals else stats.removed:
-        # Each removal may retract a last copy; never hold the lock for minutes.
-        if time.monotonic() - held >= LOCK_HOLD_SECONDS:
-            held = checkpoint()
-        out = mail_copies.remove_occurrence(
-            conn,
-            tenant,
-            mailbox,
-            provider_id,
-            reason="folder_removal",
-            evidence={"folder": "junk_or_deleted"},
-        )
-        if out == "unknown" and not has_mail_occurrence(conn, internet_id):
-            legacy.append(internet_id)
+    if not denied:
+        remove_missing()
     if pending_threads is not None:
         pending_threads[:] = dirty.values()
     return legacy
