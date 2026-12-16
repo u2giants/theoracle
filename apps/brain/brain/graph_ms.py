@@ -50,15 +50,32 @@ class GraphAuth(httpx.Auth):
     def __init__(self) -> None:
         self._token: str | None = None
 
+    def _mint(self) -> str:
+        return graph_token()
+
     def auth_flow(self, request: httpx.Request):  # type: ignore[override]
         if self._token is None:
-            self._token = graph_token()
+            self._token = self._mint()
         request.headers["Authorization"] = f"Bearer {self._token}"
         response = yield request
         if response.status_code == 401:
-            self._token = graph_token()
+            self._token = self._mint()
             request.headers["Authorization"] = f"Bearer {self._token}"
             yield request
+
+
+class GraphTokenError(RuntimeError):
+    """Sign-in failed for the whole batch, not an individual message."""
+
+
+class GraphBatchAuth(GraphAuth):
+    """Keep sign-in failures out of per-message HTTP error handling."""
+
+    def _mint(self) -> str:
+        try:
+            return graph_token()
+        except Exception as exc:
+            raise GraphTokenError("Graph token acquisition failed") from exc
 
 
 def get_retry(client: httpx.Client, url: str, **kw: Any) -> httpx.Response:

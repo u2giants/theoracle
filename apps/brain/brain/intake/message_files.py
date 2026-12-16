@@ -39,7 +39,7 @@ import httpx
 
 from brain import storage as storage_mod
 from brain.db import MAIN_LANE, insert_job
-from brain.graph_ms import GRAPH
+from brain.graph_ms import GRAPH, GraphTokenError
 from brain.intake.screen import contains_secret
 from brain.read.detect import (
     KIND_DOCX,
@@ -323,9 +323,11 @@ def _stream(
     follow: bool = False,
 ) -> bytes:
     req = client.build_request("GET", url)
-    if not auth:
+    if auth:
+        resp = client.send(req, stream=True)
+    else:
         req.headers.pop("Authorization", None)
-    resp = client.send(req, stream=True)
+        resp = client.send(req, stream=True, auth=None)
     if follow and resp.status_code in (301, 302, 303, 307, 308):
         # Graph /content redirects to a pre-signed tenant URL: follow it once,
         # without the Graph token, and only to the tenant's own hosts.
@@ -1029,6 +1031,8 @@ def sweep(conn: Any, client: httpx.Client, *, limit: int = 200) -> dict[str, int
         try:
             counts = capture_message(conn, client, row)
             conn.commit()
+        except GraphTokenError:
+            raise
         except Exception as exc:  # noqa: BLE001 - one message never stops the rest
             conn.rollback()
             logger.warning("message_files: capture failed (%s)", type(exc).__name__)
