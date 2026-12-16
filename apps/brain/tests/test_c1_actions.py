@@ -58,9 +58,10 @@ def test_rollup_lines_only_for_exception_questions(monkeypatch) -> None:
     from brain.answer import calc
 
     rows = [
-        ("d1", "s1", "Licensing", "exception"),
-        ("d2", "s2", "Licensing", "override"),
-        ("d3", "s3", "Sampling", "exception"),
+        ("d1", "s1", "Licensing", "exception", False),
+        ("d2", "s2", "Licensing", "override", False),
+        ("d5", "s5", "Licensing", "approval", False),
+        ("d3", "s3", "Sampling", "exception", False),
     ]
     conn = MagicMock()
     conn.transaction.return_value = nullcontext()
@@ -80,6 +81,7 @@ def test_rollup_lines_only_for_exception_questions(monkeypatch) -> None:
     lines = ans._exception_rollup_lines("Where do most exceptions happen?")
     claim = re.match(r"VERIFIED CALCULATION (\[calc:\w+\]): (.*)", lines[1])
     assert claim and "Exceptions or overrides: 2 recorded in Licensing" in claim[2]
+    assert "among 3 decisions" in claim[2]
     cid = calc.CALC_MARKER.findall(claim[2])[0]
     known = calc.registered()[cid]
     assert calc.check_computed_claim(claim[2], known, lambda ids: set(ids)) is None
@@ -88,7 +90,7 @@ def test_rollup_lines_only_for_exception_questions(monkeypatch) -> None:
         "1. review exceptions in Licensing; 2. review exceptions in Sampling"
     )
 
-    rows[:] = [("d4", "s4", "Licensing", "approval")]
+    rows[:] = [("d4", "s4", "Licensing", "approval", False)]
     lines = ans._exception_rollup_lines(
         "Licensing exceptions last month?", ["lic", "other"]
     )
@@ -103,6 +105,13 @@ def test_rollup_lines_only_for_exception_questions(monkeypatch) -> None:
     assert calc.check_computed_claim(claim, known, lambda ids: ids) is None
     assert calc.check_computed_claim(claim, known, lambda ids: set()) is not None
     assert ans._exception_rollup_lines("Exceptions in 2024?") == []
+    rows[:] = [("d6", "s6", "Licensing", "exception", True)]
+    lines = ans._exception_rollup_lines("Licensing exceptions last month?")
+    claim = lines[1].split(": ", 1)[1]
+    assert "1 with no decision date" in claim and "last month" not in claim
+    known = calc.registered()[calc.CALC_MARKER.findall(claim)[0]]
+    assert calc.check_computed_claim(claim, known, lambda ids: ids) is None
+    assert lines[-1].endswith("1. date the undated exceptions")
     rows.clear()
     assert ans._exception_rollup_lines("Exceptions?", ["lic"]) == []
     assert conn.execute.call_args.args[1][-1] == ["lic"]
