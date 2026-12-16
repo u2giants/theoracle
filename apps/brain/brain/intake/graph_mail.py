@@ -292,6 +292,7 @@ def _catch_up_singly(
     """
     url = f"{GRAPH}/users/{mailbox}/messages"
     deadline = time.monotonic() + CATCH_UP_BUDGET_SECONDS
+    consecutive_failures = 0
     for pid, folder, _ in items:
         if time.monotonic() > deadline:
             stats.skip("catch_up_deferred")
@@ -299,7 +300,10 @@ def _catch_up_singly(
         message = None
         for attempt in range(2):
             r = client.get(f"{url}/{quote(pid, safe='')}", params={"$select": SELECT})
+            if r.status_code == 403:
+                raise GraphPagingError("mail catch-up item unavailable")
             if r.status_code == 404:
+                consecutive_failures = 0
                 break
             if r.status_code == 429 or r.status_code >= 500:
                 if attempt == 0:
@@ -307,8 +311,13 @@ def _catch_up_singly(
                     continue
                 if r.status_code == 429:
                     r.raise_for_status()  # throttling still stops the mailbox
+                # Surface a sustained outage instead of marking the mailbox current.
+                consecutive_failures += 1
+                if consecutive_failures >= 3 or time.monotonic() >= deadline:
+                    r.raise_for_status()
                 break
             r.raise_for_status()
+            consecutive_failures = 0
             message = r.json()
             break
         if message is None:
