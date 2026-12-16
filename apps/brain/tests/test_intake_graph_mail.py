@@ -645,3 +645,37 @@ def test_catch_up_singles_stop_at_the_time_budget(monkeypatch) -> None:
     items = [(f"m{i}", "inbox", f"<m{i}>") for i in range(5)]
     assert list(graph_mail._catch_up_singly(client, BOX_A, items, stats)) == []
     assert calls == [] and stats.skipped == {"catch_up_deferred": 5}
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_mail_freshness_waits_for_last_removal(monkeypatch: pytest.MonkeyPatch, fail: bool) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from brain.intake import collect, mail_copies
+
+    conn = Mock()
+    person = SimpleNamespace(email=BOX_A, employee_id="a", mail_floor=SINCE)
+    stats = graph_mail.Stats(removed=[(BOX_A, "a", "<a>"), (BOX_A, "b", "<b>")])
+    monkeypatch.setattr(collect, "_mail_baseline", lambda *_: ([], None))
+    monkeypatch.setattr(collect, "_withdrawn_ids", lambda *_: frozenset())
+    monkeypatch.setattr(collect, "_read_mail", lambda *_: ([], set(), stats))
+    monkeypatch.setattr(collect, "has_mail_occurrence", lambda *_: False)
+    monkeypatch.setattr(mail_copies, "remove_occurrence", lambda *a, **kw: "unknown")
+    verified = Mock()
+    monkeypatch.setattr(mail_copies, "mark_verified", verified)
+
+    def retract(_conn: Any, origin: str, ext: str, legacy_only: bool) -> bool:
+        verified.assert_not_called()
+        if ext == "<b>" and fail:
+            raise RuntimeError("removal failed")
+        return True
+
+    monkeypatch.setattr(collect, "retract_intake_item", retract)
+    if fail:
+        with pytest.raises(RuntimeError, match="removal failed"):
+            collect._fetch_mail(conn, person, SINCE)
+        verified.assert_not_called()
+    else:
+        assert collect._fetch_mail(conn, person, SINCE).retracted == 2
+        verified.assert_called_once()
