@@ -237,6 +237,28 @@ def test_auth_expired_pauses_without_advancing_watermark(
     assert calls["clickup"] == 2
 
 
+def test_delta_skips_a_mailbox_under_history_reread(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#768 C3: a delta pass superseded every long history re-read's inventory."""
+    _roster(db, EMP_A, ["email"])
+    _cursor(db, "email", **{EMP_A: T0})
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane, state) VALUES ('intake_collect', "
+        "%s::jsonb, 'intake_backfill', 'running')",
+        (f'{{"mode": "backfill", "employee_id": "{EMP_A}", "history_days": 270}}',),
+    )
+    db.commit()
+    calls = _fetchers(monkeypatch)
+    collect.run_collect(_settings())
+    assert calls["email"] == 0
+    assert datetime.fromisoformat(_state(db, "email")["cursor"][EMP_A]) == T0
+    db.execute("UPDATE cmap.job SET state = 'done' WHERE kind = 'intake_collect'")
+    db.commit()
+    collect.run_collect(_settings())
+    assert calls["email"] == 1
+
+
 def test_one_auth_expired_origin_does_not_block_healthy_origins(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
