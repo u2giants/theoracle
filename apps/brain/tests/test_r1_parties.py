@@ -22,3 +22,11 @@ def test_teams_mentions_and_clickup_assignees():
            "assignees": [{"id": 2, "username": "B"}]}
     (s, _), r = item_parties("clickup", raw)
     assert s == "email:a@popcre.com" and r == [("clickup:2", "B")]
+
+
+def test_one_ask_item_has_one_asker_unless_forwarded():
+    from brain.resolve.exchanges import asker_for
+
+    ids = [("i1", "email:sender@ningbo.cn", False), ("i2", "email:fwd@popcre.com", True)]
+    assert asker_for(ids, 1, "email:licensing@popcre.com") == "email:sender@ningbo.cn"
+    assert asker_for(ids, 2, "email:orig@factory.cn") == "email:orig@factory.cn"

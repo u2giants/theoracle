@@ -53,6 +53,31 @@ QUOTED_HISTORY = re.compile(
 )
 
 
+FORWARDED = re.compile(r"(-{2,}\s*(Forwarded message|转发邮件)|^\s*(Fw|Fwd|转发)\s*:)", re.I | re.M)
+
+
+def locate(ids: list[tuple], quote: str, claimed: Any) -> Any:
+    """The message number whose own text holds the quote; else the claimed one."""
+    q = _clean(quote).lower()[:80]
+    if not q:
+        return claimed
+    hits = [n for n, entry in enumerate(ids, 1) if len(entry) > 3 and q in entry[3].lower()]
+    return hits[0] if hits else claimed
+
+
+def asker_for(ids: list[tuple], ask_msg: Any, model_asker: str) -> str:
+    """The asker is the ask message's sender: a fact, not the model's guess.
+
+    Only forwarded content may name its original writer (auditor check,
+    2026-12-17: one ask item must never carry two askers).
+    """
+    try:
+        _item, sender, forwarded, *_ = ids[int(ask_msg) - 1]
+    except (TypeError, ValueError, IndexError):
+        return model_asker
+    return model_asker if forwarded and model_asker else (sender or model_asker)
+
+
 def own_text(origin: str, raw: dict[str, Any], body: str) -> str:
     """Only what this message itself says: never the quoted history below it.
 
@@ -89,7 +114,7 @@ def thread_input(conn: Any, origin: str, thread_key: str) -> tuple[str, list[tup
         text = own_text(origin, raw if isinstance(raw, dict) else {}, body)[: max(400, budget // max(1, len(rows) - n + 1))]
         budget -= len(text)
         msgs.append(f"[msg {n}] {sent_at:%Y-%m-%d %H:%M} from {s} to {', '.join(rk) or '(thread)'}\n{text}")
-        ids.append((item_id, s))
+        ids.append((item_id, s, bool(FORWARDED.search(body or "")), text))
     desc = describe(conn, keys)
     people = "\n".join(f"- {k}: {desc.get(k, 'not profiled')}" for k in dict.fromkeys(keys))
     return PROMPT + "\nPEOPLE:\n" + people + "\n\nTHREAD:\n" + "\n\n".join(msgs), ids
@@ -106,6 +131,7 @@ def read_thread(conn: Any, origin: str, thread_key: str) -> int:
         if not found and reply:
             logger.warning("exchange reply for %s had keys %s", thread_key, sorted(reply))
     for x in found:
+        x["ask_msg"] = locate(ids, str(x.get("ask_quote") or ""), x.get("ask_msg"))
         def item(i: Any) -> str | None:
             try:
                 return ids[int(i) - 1][0]
@@ -117,7 +143,7 @@ def read_thread(conn: Any, origin: str, thread_key: str) -> int:
             "INSERT INTO cmap.exchange_reading (origin, thread_key, ask_item_id, answer_item_id, asker_key, asked_keys, "
             "responder_key, ask_quote, answer_quote, asker_goal, why_job_needs_it, why_this_person, outcome, waiting_on, "
             "fit, fit_reason, confidence, model, sub_asks) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-            (origin, thread_key, item(x.get("ask_msg")), item(x.get("answer_msg")), str(x.get("asker_key") or ""),
+            (origin, thread_key, item(x.get("ask_msg")), item(x.get("answer_msg")), asker_for(ids, x.get("ask_msg"), str(x.get("asker_key") or "")),
              [str(k) for k in x.get("asked_keys") or []], x.get("responder_key"), str(x.get("ask_quote") or ""),
              str(x.get("answer_quote") or ""), str(x.get("asker_goal") or ""), str(x.get("why_job_needs_it") or ""),
              str(x.get("why_this_person") or ""), outcome, str(x.get("waiting_on") or ""), fit,
