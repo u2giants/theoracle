@@ -95,6 +95,8 @@ boundary at the end.
 
 ## Five-minute orientation
 
+Open the [knowledge map](docs/knowledge-map.md) for evidence and policy decisions used in Oracle engineering.
+
 If you are new to this repo, read only this path first:
 
 1. `README.md` for the repo shape.

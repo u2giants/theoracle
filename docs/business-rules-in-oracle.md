@@ -33,6 +33,17 @@ plan-ordered work item. It does not copy any rule.
 
 Built as `apps/brain/brain/intake/business_rules.py` (job `business_rules_sync`, every 6 hours; setting `business_rules_sync_enabled`). Differences from the design below: the repository is public, so no token is used; sources are stored already read, tier `full` (not the operational `rag_only` tier), outside the map (`map_eligible = false`) with role `ideal_policy`, so extraction never sees them; each passage's `cmap.chunk.locator` holds the rule status, authority, effective date, commit and permalink; the answer context replaces the generic source tag with the rule tag, and `answer_local.md` says how to use each status. Retrieval never applies the routed-function scope to rules and always offers the closest four rule passages (`POLICY_CHUNKS`). `README.md`, `application-map.md` and `audit-inventory*` are skipped as navigation pages. Tests: `apps/brain/tests/test_business_rules.py`.
 
+### Policy and transaction evidence in answers
+<!-- kb-decision {"id":"oracle.policy-and-transaction-evidence","kind":"contract","scope":"answer-source-evidence","authority":"application","date":"2026-12-13","status":"settled","source":"docs/business-rules-in-oracle.md#policy-and-transaction-evidence-in-answers","terms":["Delivery evidence and invoice limits","delivery","invoice","proof of delivery","receipt","partial shipment","citation","uncertainty"],"bindings":["apps/brain/brain/intake/business_rules.py","apps/brain/brain/item_trace.py","apps/brain/tests/test_item_trace.py"],"includes":["Oracle evaluates invoice, receipt and complete order-chain evidence separately","Policy passages state the expected process","An aligned invoice can support proof-of-delivery arrival on the billed order line"],"excludes":["A policy passage as proof of a transaction","An invoice alone as evidence of complete delivery or verified received quantity","A reversed or zero net shipment as proof of delivery"],"exception_to":[],"supersedes":[]} -->
+
+Oracle presents the expected process from settled policy passages and
+observed events from transaction evidence. Start a delivery question with
+the company rule [OPS-3](https://github.com/popcre/shared-db/blob/main/docs/business-rules/company-operations-and-systems-of-record.md#ops-3-how-pop-learns-a-customer-received-goods).
+The [item-trace tests](../apps/brain/tests/test_item_trace.py) exercise aligned
+invoice evidence, separate order lines, receipt proof and unknown status.
+The invoice-based fallback leaves billed quantity unset when the trace has
+no verified billed quantity and keeps received quantity unverified.
+
 ## Design
 
 Rules are **policy knowledge**, a separate kind from transactions (mail,

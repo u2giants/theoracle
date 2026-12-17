@@ -31,6 +31,7 @@ Read the summary; open a document only when it matches your task.
 | [docs/deployment.md](deployment.md) | current | Deploy and release path as it exists today: runtime targets, release flow, migrations, brain image, verification and rollback. | changing deployment, CI, release steps or rolling back |
 | [docs/designflow-functional-map.md](designflow-functional-map.md) | current | DesignFlow PLM six-service map: roles, lifecycle states, tables, Oracle 12-stage mapping and plan-ordered DesignFlow reads to add (#768). | Adding or changing an Oracle reader of DesignFlow data, or reasoning about which DesignFlow record proves an item-journey stage. |
 | [docs/development.md](development.md) | current | Local setup and routine commands: prerequisites, .env.local, install, typecheck, build, tests and brain service development. | setting up, running or testing the repository locally |
+| [docs/knowledge-map.md](knowledge-map.md) | current | Decision sources and workflow boundaries for this project. | Starting work or recovering a decision |
 
 ## ops
 
