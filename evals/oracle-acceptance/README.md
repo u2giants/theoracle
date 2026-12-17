@@ -161,6 +161,6 @@ Opens 24 hours after the release under test is verified deployed and closes 90 d
 |---|---|
 | Sample design, group minimums, exception quotas, draw and live algorithms | Registered above |
 | Delivery cohorts (10 pilot, 40 fresh) | Pilot adjudicated 2026-12-16: 8 delivered + 1 partial; missing-receipt control and complete-journey proof short. Fresh 40 not adjudicated |
-| Question inventory and its seed | The 306-question draft was rejected by the owner 2026-12-17 and withdrawn: a department taken from the asker's record is not understanding. New candidates wait for plan step R1. Not sealed, no seed |
-| Decision references (sealed priorities) | Wait on the question inventory and case selection |
+| Question inventory and its seed | The 306-question draft was rejected by the owner 2026-12-17 and withdrawn. Rebuilt the same day by the auditor from each original conversation (who asked whom, why, what came back, which function owns the answer): 434 families, 247 eligible (a real business question that was answered or decided in the records). Sealed 2026-12-17 11:29 AM EST (inventory sha256 b09564b1…e029c6, seed commitment dc728ea4…f196d); pilot draw replays identically; 5 items replaced before exposure for missing answers (logged). Pilot 40: 8 per category, 20 exception-heavy; missed-inspection and split-order quotas short. Owner review of the 40 in progress |
+| Decision references (sealed priorities) | Pilot answer key sealed 2026-12-17 (sha256 76fd1bf4…f09f1b8); every quoted span verified against its source; 11 items below 0.6 confidence with gaps listed |
 | Live-window feasibility | Histories feasible from the ColdLion ledger (2026-12-16); question candidates measured above, eligible yield not yet known |
