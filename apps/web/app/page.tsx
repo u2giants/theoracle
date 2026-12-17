@@ -6,12 +6,13 @@
 import { redirect } from 'next/navigation';
 import { getServerSupabase } from '@/lib/supabase/server';
 import { getEmployeeForAuthUser } from '@/lib/auth-guard';
+import { signInReturnPath } from '@/lib/sign-in-return';
 import { LoginForm } from './_components/login-form';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 
 export const dynamic = 'force-dynamic';
 
-export default async function HomePage() {
+export default async function HomePage({ searchParams }: PageProps<'/'>) {
   let userId: string | null = null;
   try {
     const supabase = await getServerSupabase();
@@ -38,7 +39,7 @@ export default async function HomePage() {
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <LoginForm />
+          <LoginForm returnPath={signInReturnPath((await searchParams).next)} />
         </CardContent>
       </Card>
     </main>

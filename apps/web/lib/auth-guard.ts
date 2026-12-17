@@ -15,6 +15,7 @@ import {
 } from '@/lib/impersonation-core';
 
 import { VIEW_AS_HEADER, viewAsMarker } from '@/lib/view-as-session';
+import { SIGN_IN_RETURN_HEADER, signInReturnPath } from '@/lib/sign-in-return';
 
 const AUTH_LOOKUP_ATTEMPTS = 3;
 const AUTH_LOOKUP_RETRY_MS = 150;
@@ -153,15 +154,20 @@ export async function auditImpersonation(
   }
 }
 
+async function redirectToSignIn(): Promise<never> {
+  const destination = signInReturnPath((await headers()).get(SIGN_IN_RETURN_HEADER));
+  redirect(destination ? `/?${new URLSearchParams({ next: destination })}` : '/');
+}
+
 export async function requireEmployee(): Promise<Employee> {
   const me = await getCurrentEmployee();
-  if (!me) redirect('/');
+  if (!me) return redirectToSignIn();
   return me;
 }
 
 export async function requireAdmin({ allowPreview = true } = {}): Promise<Employee> {
   const ctx = await getViewContext();
-  if (!ctx) redirect('/');
+  if (!ctx) return redirectToSignIn();
   if (!ctx.effective.isAdmin || (!allowPreview && ctx.impersonating)) redirect('/map');
   return ctx.effective;
 }

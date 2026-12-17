@@ -432,7 +432,7 @@ test('saving a default approver updates question routing without reloading the p
   const employees = [
     { id: 'first', name: 'First approver' },
     { id: 'second', name: 'Second approver' },
-  ];
+  ] as const;
   let employeeId = employees[0].id;
   await page.route('**/api/brain/eval/approvers', async (route) => {
     if (route.request().method() === 'PUT') {

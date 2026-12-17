@@ -7,7 +7,13 @@ import { Input } from '@/components/ui/input';
 
 type Status = 'idle' | 'sending' | 'sent' | 'error';
 
-export function LoginForm() {
+function callbackUrl(returnPath: string | null) {
+  const url = new URL('/auth/callback', window.location.origin);
+  if (returnPath) url.searchParams.set('next', returnPath);
+  return url.href;
+}
+
+export function LoginForm({ returnPath }: { returnPath: string | null }) {
   const [email, setEmail] = useState('');
   const [status, setStatus] = useState<Status>('idle');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -25,7 +31,7 @@ export function LoginForm() {
       const { error } = await supabase.auth.signInWithOAuth({
         provider,
         options: {
-          redirectTo: `${window.location.origin}/auth/callback`,
+          redirectTo: callbackUrl(returnPath),
           scopes,
         },
       });
@@ -46,7 +52,7 @@ export function LoginForm() {
       const { error } = await supabase.auth.signInWithOtp({
         email,
         options: {
-          emailRedirectTo: `${window.location.origin}/auth/callback`,
+          emailRedirectTo: callbackUrl(returnPath),
         },
       });
       if (error) throw error;
