@@ -59,6 +59,22 @@ def main(argv: list[str]) -> None:
             ).rowcount
             conn.commit()
             print({"reset": n})
+        elif cmd == "reread":
+            # Re-read every thread already read, in parallel, after a reader fix.
+            from concurrent.futures import ThreadPoolExecutor
+
+            threads = conn.execute("SELECT DISTINCT origin, thread_key FROM cmap.exchange_reading").fetchall()
+
+            def one(pair: tuple[str, str]) -> dict[str, int]:
+                with connect() as c:
+                    return exchanges.read_threads(c, [pair])
+
+            totals: dict[str, int] = {}
+            with ThreadPoolExecutor(max_workers=int(argv[1]) if len(argv) > 1 else 10) as pool:
+                for result in pool.map(one, threads):
+                    for k, v in result.items():
+                        totals[k] = totals.get(k, 0) + v
+            print(totals)
         elif cmd == "coverage":
             for row in conn.execute(COVERAGE).fetchall():
                 print(row)

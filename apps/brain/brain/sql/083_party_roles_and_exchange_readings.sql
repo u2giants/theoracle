@@ -73,3 +73,6 @@ CREATE TABLE IF NOT EXISTS cmap.exchange_reading (
 );
 CREATE INDEX IF NOT EXISTS exchange_reading_thread_idx ON cmap.exchange_reading (origin, thread_key);
 CREATE INDEX IF NOT EXISTS exchange_reading_asker_idx ON cmap.exchange_reading (asker_key);
+
+-- One reading per need; the other asks serving it (auditor finding 2026-12-17).
+ALTER TABLE cmap.exchange_reading ADD COLUMN IF NOT EXISTS sub_asks text[] NOT NULL DEFAULT '{}';
