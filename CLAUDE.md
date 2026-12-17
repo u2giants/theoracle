@@ -3,6 +3,8 @@
 
 Read `AGENTS.md` first. It is the canonical operating guide for this repo.
 
+**Core intent (`AGENTS.md` §0) outranks every plan step:** understand who is asking whom and why, fix causes rather than instances, learn the reason behind every correction, and leave people as little work as possible. Do not get lost in small details.
+
 This file contains Claude Code-specific notes only. If guidance applies to all developers or all AI agents, put it in `AGENTS.md` instead.
 
 ## Claude Code context

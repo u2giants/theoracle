@@ -6,6 +6,20 @@ Read this first. It is the canonical operating guide for developers and AI codin
 
 Every new Markdown file opens with the four-key header (`summary`, `kind`, `status`, `read-when`); then regenerate the index with `ai-doc-health --repo . --fix-index` (never hand-edit `docs/INDEX.md`). Rules: `.doc-health.json`, and `docs/doc-health.md` in `popcre/ai-devops`.
 
+## 0. Core intent — read before anything else (owner, 2026-12-17)
+
+Albert has had to repeat this too often. It outranks any plan step or metric below it.
+
+**What the system must do:** understand the company the way a sharp long-time colleague would, and leave people as little work as possible. **We build it the same way.** Albert's words: "I want to give as little work to humans as possible"; "to minimize work for humans you need to *understand* what's going on in the email, not just rigidly try to make rules to process the emails."
+
+Test every piece of work against these, and say in the plan or PR how it passes:
+
+1. **Understand before processing.** For any message: who is asking, and why does their job need this? Whom are they asking, and why would that person know or decide? What is waiting on the answer? A label (department, category, tier) without that reasoning is not understanding.
+2. **Fix the root, not the instance.** A wrong answer is a symptom. Find what the system failed to understand and correct it there, so every similar case comes out right.
+3. **Learn from every human touch.** When a person corrects the system, learn *why*: infer it from evidence first and let them confirm in a word; ask only if it cannot be inferred. The reason must change the system's understanding, not sit in a log.
+4. **Spend human time last.** Use the mail, chats, tasks and records already here before asking anyone. Never hand people a list to sort. Ask only what settles many future cases, and bring your best guess.
+5. **Step back.** Name the larger purpose a small task serves. If it serves none, stop and say so. If the purpose is unclear, ask Albert: he invites big-picture questions, not detail questions.
+
 ## 1. Project summary
 
 The Oracle is the Company Map for POP Creations / Spruce Line. It reads company source documents and meeting transcripts into a map of how the business works, answers employee questions from that map, and interviews employees over Teams to fill gaps. Moving parts: the Next.js web app on Vercel (`apps/web`), the Python brain service on Coolify (`apps/brain`), and Supabase for database, auth and storage. The outcome that matters is explainable business knowledge: every fact keeps a verbatim quote and its source. The older claims system, Trigger.dev workers and Oracle 2 were removed in #398 (2026-11-04).
@@ -67,7 +81,7 @@ to "AGENTS.md §N" means the file below. Read only the file(s) your task needs.
 | §14 Critical incidents | [`docs/agents/14-critical-incidents.md`](docs/agents/14-critical-incidents.md) | Investigating a bug/incident; touching providers, migrations, Drizzle journal, batch, webhooks, Trigger.dev environments, or Entra secrets |
 | §15 Pending work | [`docs/agents/15-pending-work.md`](docs/agents/15-pending-work.md) | Continuing unfinished work, choosing what to do next, or updating status |
 
-Always-read rules that stay in this file: §1, §2, the five-minute orientation, task
+Always-read rules that stay in this file: §0, §1, §2, the five-minute orientation, task
 declaration, §3a handoffs, §5 Prime Directive, §6, §10 ignore rules, and the host/server
 boundary at the end.
 

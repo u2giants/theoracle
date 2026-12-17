@@ -2,6 +2,16 @@
 
 Dated decisions by Albert (owner). Newest first. Quote his exact words.
 
+## 2026-12-17 ~10:36 AM EST — core intent: understand, learn, least human work (#768)
+
+Trigger: the A2 question list asked staff to sort 306 questions, with a menu to fix a wrong department. Albert rejected the list.
+
+Albert's exact words: "just telling you what department it goes into treats the symptoms, not the root cause. you need to look at the bigger picture the grand intent. I want to give as little work to humans as possible. you're not looking to learn from your mistakes to apply the fix at the root, otherwise you would have added a 'why?' text box. this needs to be ingrained into the root of the system. you and every future ai session need to understand this as the core intent of everything we're doing."
+
+"to minimize work for humans you need to *understand* what's going on in the email, not just rigidly try to make rules to process the emails. in this case, who is asking the question and for their job why do they need this information. who are they asking it to and why does that person have the needed information."
+
+Applied: `AGENTS.md` §0; step R1 in `plan_oracle_evidence_refactor.md`; the 306-question list is withdrawn.
+
 ## 2026-12-13 ~12:00 AM EST — users never see mailboxes or individual emails (#768 B1)
 
 Albert's exact words: "users should not see mailboxes or individual emails. they're supposed to be able to interact with the 'Brain' of the system."
