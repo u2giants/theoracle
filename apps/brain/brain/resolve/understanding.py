@@ -303,14 +303,14 @@ def _p90(xs: list[float]) -> float:
 def stage_timing(conn: Any, plan_rows: list[tuple] | None = None) -> dict[str, int]:
     """Compute planned-vs-actual groups, ask for a change per late group, store for C1.
 
-    DesignFlow's stage plan is the source of planned time; ClickUp due dates are used only
-    when the plan cannot be read or yields no group.
+    DesignFlow's stage plan is the source of planned time for order stages it has recorded
+    actuals for; ClickUp due dates keep covering every team list the plan does not.
     """
     import datetime as _dt
 
     groups: list[dict[str, Any]] = plan_groups(plan_rows or [], _dt.date.today())
     tasks: dict[tuple[str, str], list[tuple]] = {}
-    for folder, lst, created, start, due, done, name in ([] if groups else conn.execute(TASK_SQL).fetchall()):
+    for folder, lst, created, start, due, done, name in conn.execute(TASK_SQL).fetchall():
         tasks.setdefault((folder, lst), []).append((start or created, due, done, name))
     for (folder, lst), rows in tasks.items():
         if len(rows) < MIN_GROUP:
@@ -355,11 +355,6 @@ def stage_timing(conn: Any, plan_rows: list[tuple] | None = None) -> dict[str, i
             logger.warning("stage timing advice failed: %s", exc)
     for i, g in enumerate(late_groups):
         g["advice"] = advice.get(i, {})
-    used = "designflow_plan" if any(g["basis"] == "designflow_plan" for g in groups) else "task_due_dates"
-    conn.execute(  # rows from the plan source not used this run no longer apply
-        "DELETE FROM cmap.stage_timing_finding WHERE basis IN ('designflow_plan', 'task_due_dates') AND basis <> %s",
-        (used,),
-    )
     for g in groups:
         a = g.get("advice") or {}
         conn.execute(
