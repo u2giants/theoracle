@@ -8,9 +8,15 @@
 // Reference: https://supabase.com/docs/guides/auth/server-side/nextjs
 import { createServerClient, type CookieOptions } from '@supabase/ssr';
 import { NextResponse, type NextRequest } from 'next/server';
+import { SIGN_IN_RETURN_HEADER } from './lib/sign-in-return';
 
 export async function proxy(request: NextRequest): Promise<Response> {
-  let supabaseResponse = NextResponse.next({ request });
+  const requestHeaders = new Headers(request.headers);
+  const pageUrl = request.nextUrl.clone();
+  if (pageUrl.searchParams.has('_rsc')) pageUrl.searchParams.delete('_rsc');
+  requestHeaders.set(SIGN_IN_RETURN_HEADER, pageUrl.pathname + pageUrl.search);
+  const continueRequest = () => NextResponse.next({ request: { headers: requestHeaders } });
+  let supabaseResponse = continueRequest();
 
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
@@ -26,7 +32,8 @@ export async function proxy(request: NextRequest): Promise<Response> {
       },
       setAll(cookiesToSet: { name: string; value: string; options: CookieOptions }[]) {
         cookiesToSet.forEach(({ name, value }) => request.cookies.set(name, value));
-        supabaseResponse = NextResponse.next({ request });
+        requestHeaders.set('cookie', request.cookies.toString());
+        supabaseResponse = continueRequest();
         cookiesToSet.forEach(({ name, value, options }) =>
           supabaseResponse.cookies.set(name, value, options),
         );
