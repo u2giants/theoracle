@@ -77,7 +77,7 @@ def main(argv: list[str]) -> None:
                         totals[k] = totals.get(k, 0) + v
             print(totals)
         elif cmd == "timing":
-            print(understanding.stage_timing(conn))
+            print(understanding.stage_timing(conn, understanding.designflow_plan_rows()))
         elif cmd == "correct":
             # correct <party|exchange> <key> <field> <new value> [reason]
             print(understanding.record_correction(

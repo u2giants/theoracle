@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS cmap.stage_timing_finding (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   product_type text NOT NULL,               -- ClickUp folder (team / product line)
   stage text NOT NULL,                      -- ClickUp list or the role asked
-  basis text NOT NULL CHECK (basis IN ('task_due_dates', 'exchange_waits')),
+  basis text NOT NULL CHECK (basis IN ('designflow_plan', 'task_due_dates', 'exchange_waits')),
   n integer NOT NULL,
   planned_days_median real,
   actual_days_median real,
@@ -50,3 +50,7 @@ CREATE TABLE IF NOT EXISTS cmap.stage_timing_finding (
   computed_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE (product_type, stage, basis)
 );
+-- Re-runnable: widen the basis check on a table created before designflow_plan existed.
+ALTER TABLE cmap.stage_timing_finding DROP CONSTRAINT IF EXISTS stage_timing_finding_basis_check;
+ALTER TABLE cmap.stage_timing_finding ADD CONSTRAINT stage_timing_finding_basis_check
+  CHECK (basis IN ('designflow_plan', 'task_due_dates', 'exchange_waits'));

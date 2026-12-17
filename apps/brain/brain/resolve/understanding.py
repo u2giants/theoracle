@@ -221,8 +221,72 @@ GROUPS:
 """
 
 
+# DesignFlow's own stage plan: planned (needed) vs actual date per order stage.
+# plm is the long-term home; until the #4251 move is promoted the live rows are in dflow_prod.
+PLAN_SQL = """
+SELECT coalesce(template_source, ''), stage_name, anchor_date, needed_date, actual_date, sku
+FROM {schema}.prod_order_milestone_schedule
+WHERE needed_date IS NOT NULL AND stage_name IS NOT NULL
+"""
+
+
+def designflow_plan_rows(settings: Any = None) -> list[tuple] | None:
+    """Read the DesignFlow stage plan; None when it cannot be read (ClickUp is then the fallback)."""
+    import psycopg
+
+    from brain.config import get_settings
+
+    cfg = settings if settings is not None else get_settings()
+    url = cfg.order_history_database_url or cfg.dflow_directory_database_url
+    if not url:
+        return None
+    try:
+        with psycopg.connect(url, connect_timeout=10, prepare_threshold=None) as src:
+            src.read_only = True
+            for schema in ("plm", "dflow_prod"):
+                try:
+                    rows = src.execute(PLAN_SQL.format(schema=schema)).fetchall()
+                except psycopg.Error as exc:
+                    src.rollback()
+                    logger.info("stage plan not readable in %s: %s", schema, type(exc).__name__)
+                    continue
+                if rows:
+                    return rows
+    except Exception as exc:  # noqa: BLE001 - fall back to ClickUp
+        logger.warning("stage plan read failed: %s", type(exc).__name__)
+    return None
+
+
+def plan_groups(rows: list[tuple], today: Any) -> list[dict[str, Any]]:
+    """Group DesignFlow plan rows by template and stage; overdue open stages count as late so far."""
+    by: dict[tuple[str, str], list[tuple]] = {}
+    for template, stage, anchor, needed, actual, sku in rows:
+        by.setdefault((template, stage), []).append((anchor, needed, actual, sku))
+    groups = []
+    for (template, stage), rs in by.items():
+        planned = [d for a, n, _x, _s in rs if (d := _days(a, n)) is not None and d >= 0]
+        actual = [d for a, _n, x, _s in rs if (d := _days(a, x)) is not None and d >= 0]
+        late = [d for _a, n, x, _s in rs if x is not None and (d := _days(n, x)) is not None]
+        overdue = [_days(n, today) for _a, n, x, _s in rs if x is None and n < today]
+        settled = late + overdue
+        if len(settled) < MIN_GROUP:
+            continue
+        groups.append({
+            "product_type": f"DesignFlow {template or 'plan'}", "stage": stage, "basis": "designflow_plan",
+            "n": len(rs), "planned_days_median": statistics.median(planned) if planned else None,
+            "actual_days_median": statistics.median(actual) if actual else None,
+            "late_days_median": statistics.median(settled), "late_days_p90": _p90(settled),
+            "late_share": sum(1 for d in settled if d > 1) / len(settled), "pending": len(overdue),
+            "examples": sorted({r[3] for r in rs if r[3]})[:5],
+        })
+    return groups
+
+
 def _days(a: Any, b: Any) -> float | None:
-    return None if a is None or b is None else (b - a).total_seconds() / 86400.0
+    if a is None or b is None:
+        return None
+    d = b - a
+    return d.total_seconds() / 86400.0 if hasattr(d, "total_seconds") else float(d)
 
 
 def _p90(xs: list[float]) -> float:
@@ -230,11 +294,17 @@ def _p90(xs: list[float]) -> float:
     return s[min(len(s) - 1, int(round(0.9 * (len(s) - 1))))]
 
 
-def stage_timing(conn: Any) -> dict[str, int]:
-    """Compute planned-vs-actual groups, ask for a change per late group, store for C1."""
-    groups: list[dict[str, Any]] = []
+def stage_timing(conn: Any, plan_rows: list[tuple] | None = None) -> dict[str, int]:
+    """Compute planned-vs-actual groups, ask for a change per late group, store for C1.
+
+    DesignFlow's stage plan is the source of planned time; ClickUp due dates are used only
+    when the plan cannot be read or yields no group.
+    """
+    import datetime as _dt
+
+    groups: list[dict[str, Any]] = plan_groups(plan_rows or [], _dt.date.today())
     tasks: dict[tuple[str, str], list[tuple]] = {}
-    for folder, lst, created, start, due, done, name in conn.execute(TASK_SQL).fetchall():
+    for folder, lst, created, start, due, done, name in ([] if groups else conn.execute(TASK_SQL).fetchall()):
         tasks.setdefault((folder, lst), []).append((start or created, due, done, name))
     for (folder, lst), rows in tasks.items():
         if len(rows) < MIN_GROUP:
@@ -300,4 +370,5 @@ def stage_timing(conn: Any) -> dict[str, int]:
              json.dumps({"examples": g["examples"]}, ensure_ascii=False)),
         )
     conn.commit()
-    return {"groups": len(groups), "late_groups": len(late_groups), "advised": len(advice)}
+    return {"groups": len(groups), "late_groups": len(late_groups), "advised": len(advice),
+            "designflow_plan": sum(1 for g in groups if g["basis"] == "designflow_plan")}

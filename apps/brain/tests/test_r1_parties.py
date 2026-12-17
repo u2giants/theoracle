@@ -50,3 +50,19 @@ def test_correction_rejects_unknown_field():
 
     with pytest.raises(ValueError):
         record_correction(object(), kind="party", key="email:x@y.com", field="email", new_value="z")
+
+
+def test_plan_groups_count_overdue_open_stages_as_late():
+    import datetime as dt
+
+    from brain.resolve.understanding import MIN_GROUP, plan_groups
+
+    a, today = dt.date(2026, 11, 1), dt.date(2026, 12, 17)
+    done = [("T", "PPS Approval", a, a + dt.timedelta(days=10), a + dt.timedelta(days=20), f"S{i}") for i in range(MIN_GROUP - 2)]
+    open_ = [("T", "PPS Approval", a, a + dt.timedelta(days=10), None, f"O{i}") for i in range(2)]
+    thin = [("T", "Shipping", a, a + dt.timedelta(days=30), None, "X")]
+    groups = plan_groups(done + open_ + thin, today)
+    assert [g["stage"] for g in groups] == ["PPS Approval"]
+    g = groups[0]
+    assert g["basis"] == "designflow_plan" and g["pending"] == 2
+    assert g["planned_days_median"] == 10 and g["actual_days_median"] == 20 and g["late_share"] == 1.0
