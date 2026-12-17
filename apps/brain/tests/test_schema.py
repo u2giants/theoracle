@@ -11,6 +11,8 @@ import psycopg
 from brain.config import get_settings
 
 EXPECTED_TABLES = {
+    "party",  # added by #768 R1 (sql/083_party_roles_and_exchange_readings.sql)
+    "exchange_reading",  # added by #768 R1 (sql/083_party_roles_and_exchange_readings.sql)
     "source_parent_link",  # added by #768 (sql/064_clickup_content_recovery.sql)
     "clickup_content_item",  # added by #768 (sql/064_clickup_content_recovery.sql)
     "openai_batch_item",  # added by #993 (sql/063_openai_batch_item.sql)
