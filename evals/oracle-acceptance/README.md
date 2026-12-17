@@ -161,6 +161,6 @@ Opens 24 hours after the release under test is verified deployed and closes 90 d
 |---|---|
 | Sample design, group minimums, exception quotas, draw and live algorithms | Registered above |
 | Delivery cohorts (10 pilot, 40 fresh) | Pilot adjudicated 2026-12-16: 8 delivered + 1 partial; missing-receipt control and complete-journey proof short. Fresh 40 not adjudicated |
-| Question inventory and its seed | 2026-12-16: 306 eligible of 427 screened families with the owner for review (draft SHA-256 `c39c1c0a9d4e6f1ae0aa7996ca80252a4370009e0df7f3edf7c05020abd88ae5`); sealed only after that review |
+| Question inventory and its seed | The 306-question draft was rejected by the owner 2026-12-17 and withdrawn: a department taken from the asker's record is not understanding. New candidates wait for plan step R1. Not sealed, no seed |
 | Decision references (sealed priorities) | Wait on the question inventory and case selection |
 | Live-window feasibility | Histories feasible from the ColdLion ledger (2026-12-16); question candidates measured above, eligible yield not yet known |
