@@ -12,7 +12,11 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 
 export const dynamic = 'force-dynamic';
 
-export default async function HomePage({ searchParams }: PageProps<'/'>) {
+export default async function HomePage({
+  searchParams,
+}: {
+  searchParams: Promise<{ next?: string | string[] }>;
+}) {
   let userId: string | null = null;
   try {
     const supabase = await getServerSupabase();
