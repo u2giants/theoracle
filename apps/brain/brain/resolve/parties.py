@@ -317,7 +317,9 @@ def _profile_input(conn: Any, rows: list[tuple]) -> str:
             "hears_from": [f"{known.get(k, k)} x{c}" for k, c in prof.get("hears_from", [])],
             "sent_samples": prof.get("sent_samples"), "received_samples": prof.get("received_samples"),
         }, ensure_ascii=False, default=str))
-    return PROFILE_PROMPT + "\n".join(blocks)
+    from brain.resolve.understanding import learned_rules
+
+    return PROFILE_PROMPT.replace("PEOPLE:\n", learned_rules(conn, "party") + "PEOPLE:\n") + "\n".join(blocks)
 
 
 def call_json(prompt: str, *, stage: str = "process", max_tokens: int = 4000) -> tuple[Any, str]:
@@ -337,13 +339,18 @@ def call_json(prompt: str, *, stage: str = "process", max_tokens: int = 4000) ->
     return parse_json_reply(message_content(body)), str(model)
 
 
-def profile_parties(conn: Any, *, limit: int | None = None, only_unprofiled: bool = True, workers: int = 4) -> dict[str, int]:
+def profile_parties(conn: Any, *, limit: int | None = None, only_unprofiled: bool = True, workers: int = 4,
+    keys: list[str] | None = None) -> dict[str, int]:
     """Read behavior and write role, organization and job context for every non-automated party."""
-    where = "side <> 'automated'" + (" AND profiled_at IS NULL" if only_unprofiled else "")
+    # A person's correction is never overwritten by a machine reading (R1.4).
+    where = "side <> 'automated' AND role_basis <> 'corrected'" + (" AND profiled_at IS NULL" if only_unprofiled else "")
+    if keys is not None:
+        where += " AND identity_key = ANY(%(keys)s)"
     rows = conn.execute(
         f"SELECT identity_key, display_name, profile, messages_sent, messages_received, side, employee_id FROM cmap.party "
         f"WHERE {where} ORDER BY (side='internal') DESC, messages_sent + messages_received DESC"
-        + (f" LIMIT {int(limit)}" if limit else "")
+        + (f" LIMIT {int(limit)}" if limit else ""),
+        {"keys": keys} if keys is not None else None,
     ).fetchall()
     stats = Counter()
     batches = [rows[i : i + PROFILE_BATCH] for i in range(0, len(rows), PROFILE_BATCH)]

@@ -16,7 +16,7 @@ import psycopg
 # Never the session pooler (AGENTS.md): brain's own pool reads this too.
 os.environ["DATABASE_URL"] = os.environ["DATABASE_URL"].replace(":5432/", ":6543/")
 
-from brain.resolve import exchanges, parties
+from brain.resolve import exchanges, parties, understanding
 
 
 def connect() -> psycopg.Connection:
@@ -39,7 +39,8 @@ def main(argv: list[str]) -> None:
     cmd = argv[0]
     with connect() as conn:
         if cmd == "schema":
-            conn.execute((Path(__file__).parents[1] / "brain/sql/083_party_roles_and_exchange_readings.sql").read_text())
+            for name in ("083_party_roles_and_exchange_readings.sql", "084_r1_corrections_and_stage_timing.sql"):
+                conn.execute((Path(__file__).parents[1] / "brain/sql" / name).read_text())
             conn.commit()
         elif cmd == "collect":
             print(parties.collect_parties(conn))
@@ -75,6 +76,13 @@ def main(argv: list[str]) -> None:
                     for k, v in result.items():
                         totals[k] = totals.get(k, 0) + v
             print(totals)
+        elif cmd == "timing":
+            print(understanding.stage_timing(conn, understanding.designflow_plan_rows()))
+        elif cmd == "correct":
+            # correct <party|exchange> <key> <field> <new value> [reason]
+            print(understanding.record_correction(
+                conn, kind=argv[1], key=argv[2], field=argv[3], new_value=argv[4],
+                reason=argv[5] if len(argv) > 5 else "", corrected_by="operator"))
         elif cmd == "coverage":
             for row in conn.execute(COVERAGE).fetchall():
                 print(row)
