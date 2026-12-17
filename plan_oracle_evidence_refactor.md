@@ -154,6 +154,8 @@ Use five real products outside all scored sets, including a fully delivered orde
 3. *Interpret each exchange:* what the asker is trying to get done, why their job needs it, why this person was asked, whether they answered, decided or redirected, and what is now waiting. Mark it as inference with evidence and confidence, separate from quoted facts.
 4. *Learn from corrections.* A correction carries a reason, inferred first and confirmed by the person. It updates the profile or the interpretation; similar past cases are then re-read and the number changed is reported.
 5. *Ask rarely.* Rank uncertainties by how many cases one answer settles. Ask only the top ones, in conversation, with a best guess.
+6. *Judge whose job a question is by what it needs.* Compare the knowledge or authority a question needs with the responsibility profile of the person asked. Repeated mismatches are a finding: what is hard to find, how often it is asked, and what to fix.
+7. *Turn repetition into advice.* Feed recurring waits, remakes and early production starts to C1 as planned against actual time by product type and stage, with a proposed change and its reason.
 
 Build on `resolve/roles.py`, `directory_sync.py` and `prompts/relations_messages.md`; do not start a parallel pipeline. Names stay out of this repository. Gate: the proof column in STATUS, on threads not used for development, judged against originals by someone who did not build it.
 

@@ -2,6 +2,20 @@
 
 Dated decisions by Albert (owner). Newest first. Quote his exact words.
 
+## 2026-12-17 ~11:00 AM EST — what the finished system is for (#768)
+
+Albert's answers to big-picture questions. Quotation marks show his exact words; the rest are options he picked.
+
+- **Main job:** answer like a veteran, spot trouble early, advise the owner on the company. He did not pick "do the routine work itself".
+- **Real practice or the wanted way:** "you've gotten to a central reason for this system: after seeing the WHOLE BIG picture of the company (which no human can keep in their brain), what does Oracle think is the best way for the company to work in each particular business function?"
+- **What "best" means most:** faster to the customer, and fewer costly mistakes.
+- **Whose job a question is:** "depends on the content of those 'many questions'. If they have to do with licensing ("would the licensor approve this?", "is this in our contract?", "what are the specific reasons the licensor called out for rejecting this?") then that's her job." For questions that are not licensing judgment (finding a file, checking a status), Oracle answers them and also shows what to fix.
+- **Starting production before licensor approval:** "me or sales decides, but licensing has to know to bring it to our attention. it should be rare if we're doing our job right. designflow PLM tracking functions are supposed to alert us in advance when it looks like there will be trouble. If we keep running into a problem, the system should automatically find a pattern, for example: every time we do a 3D product we budget (in the stages lists) 15 days for sampling and it takes on average 21 days. suggest us to change the stage, and why."
+- **Who hears about trouble first** (the person who can fix it, their manager, or the owner): "all 3 at the same time".
+- **When unsure:** ask the people involved.
+
+These describe the finished system. They do not lift the 2026-12-13 ruling against contacting approvers before Albert has checked the work.
+
 ## 2026-12-17 ~10:36 AM EST — core intent: understand, learn, least human work (#768)
 
 Trigger: the A2 question list asked staff to sort 306 questions, with a menu to fix a wrong department. Albert rejected the list.

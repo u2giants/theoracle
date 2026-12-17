@@ -12,6 +12,14 @@ Albert has had to repeat this too often. It outranks any plan step or metric bel
 
 **What the system must do:** understand the company the way a sharp long-time colleague would, and leave people as little work as possible. **We build it the same way.** Albert's words: "I want to give as little work to humans as possible"; "to minimize work for humans you need to *understand* what's going on in the email, not just rigidly try to make rules to process the emails."
 
+**The finished system** (owner answers, 2026-12-17; exact words in [`docs/owner-rulings.md`](docs/owner-rulings.md)):
+
+- Sees the whole company, which no person can hold in their head, and forms its own view of the best way to run each business function. "Best" means faster to the customer and fewer costly mistakes.
+- Answers like a veteran, spots trouble early, and advises the owner.
+- Finds patterns by itself and proposes the change with the reason. His example: 3D sampling is budgeted 15 days but averages 21, so suggest changing the stage, and why.
+- Judges whose job a question is by what the question needs, not by who sent or received it. When people keep asking the wrong person, it answers them and also shows what to fix so they stop needing to ask.
+- Tells the person who can fix a problem, their manager and the owner at the same time. When unsure, it asks the people involved.
+
 Test every piece of work against these, and say in the plan or PR how it passes:
 
 1. **Understand before processing.** For any message: who is asking, and why does their job need this? Whom are they asking, and why would that person know or decide? What is waiting on the answer? A label (department, category, tier) without that reasoning is not understanding.
