@@ -258,25 +258,31 @@ def designflow_plan_rows(settings: Any = None) -> list[tuple] | None:
 
 
 def plan_groups(rows: list[tuple], today: Any) -> list[dict[str, Any]]:
-    """Group DesignFlow plan rows by template and stage; overdue open stages count as late so far."""
+    """Group DesignFlow plan rows by template and stage.
+
+    Only stages with a recorded actual date measure lateness; open overdue stages are counted
+    as ``pending`` (DesignFlow often leaves actual dates unrecorded, which is not lateness).
+    Anchors more than a year before the planned date are placeholders and are ignored.
+    """
     by: dict[tuple[str, str], list[tuple]] = {}
     for template, stage, anchor, needed, actual, sku in rows:
+        if anchor is not None and not (0 <= (_days(anchor, needed) or 0) <= 365):
+            anchor = None
         by.setdefault((template, stage), []).append((anchor, needed, actual, sku))
     groups = []
     for (template, stage), rs in by.items():
-        planned = [d for a, n, _x, _s in rs if (d := _days(a, n)) is not None and d >= 0]
-        actual = [d for a, _n, x, _s in rs if (d := _days(a, x)) is not None and d >= 0]
         late = [d for _a, n, x, _s in rs if x is not None and (d := _days(n, x)) is not None]
-        overdue = [_days(n, today) for _a, n, x, _s in rs if x is None and n < today]
-        settled = late + overdue
-        if len(settled) < MIN_GROUP:
+        if len(late) < MIN_GROUP:
             continue
+        planned = [d for a, n, _x, _s in rs if (d := _days(a, n)) is not None]
+        actual = [d for a, _n, x, _s in rs if (d := _days(a, x)) is not None and d >= 0]
         groups.append({
             "product_type": f"DesignFlow {template or 'plan'}", "stage": stage, "basis": "designflow_plan",
             "n": len(rs), "planned_days_median": statistics.median(planned) if planned else None,
             "actual_days_median": statistics.median(actual) if actual else None,
-            "late_days_median": statistics.median(settled), "late_days_p90": _p90(settled),
-            "late_share": sum(1 for d in settled if d > 1) / len(settled), "pending": len(overdue),
+            "late_days_median": statistics.median(late), "late_days_p90": _p90(late),
+            "late_share": sum(1 for d in late if d > 1) / len(late),
+            "pending": sum(1 for _a, n, x, _s in rs if x is None and n < today),
             "examples": sorted({r[3] for r in rs if r[3]})[:5],
         })
     return groups
@@ -349,8 +355,11 @@ def stage_timing(conn: Any, plan_rows: list[tuple] | None = None) -> dict[str, i
             logger.warning("stage timing advice failed: %s", exc)
     for i, g in enumerate(late_groups):
         g["advice"] = advice.get(i, {})
-    if any(g["basis"] == "designflow_plan" for g in groups):  # the fallback's old rows no longer apply
-        conn.execute("DELETE FROM cmap.stage_timing_finding WHERE basis = 'task_due_dates'")
+    used = "designflow_plan" if any(g["basis"] == "designflow_plan" for g in groups) else "task_due_dates"
+    conn.execute(  # rows from the plan source not used this run no longer apply
+        "DELETE FROM cmap.stage_timing_finding WHERE basis IN ('designflow_plan', 'task_due_dates') AND basis <> %s",
+        (used,),
+    )
     for g in groups:
         a = g.get("advice") or {}
         conn.execute(

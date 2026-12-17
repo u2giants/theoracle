@@ -52,13 +52,13 @@ def test_correction_rejects_unknown_field():
         record_correction(object(), kind="party", key="email:x@y.com", field="email", new_value="z")
 
 
-def test_plan_groups_count_overdue_open_stages_as_late():
+def test_plan_groups_measure_lateness_only_from_recorded_actuals():
     import datetime as dt
 
     from brain.resolve.understanding import MIN_GROUP, plan_groups
 
     a, today = dt.date(2026, 11, 1), dt.date(2026, 12, 17)
-    done = [("T", "PPS Approval", a, a + dt.timedelta(days=10), a + dt.timedelta(days=20), f"S{i}") for i in range(MIN_GROUP - 2)]
+    done = [("T", "PPS Approval", a, a + dt.timedelta(days=10), a + dt.timedelta(days=20), f"S{i}") for i in range(MIN_GROUP)]
     open_ = [("T", "PPS Approval", a, a + dt.timedelta(days=10), None, f"O{i}") for i in range(2)]
     thin = [("T", "Shipping", a, a + dt.timedelta(days=30), None, "X")]
     groups = plan_groups(done + open_ + thin, today)
