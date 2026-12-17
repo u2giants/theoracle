@@ -349,6 +349,8 @@ def stage_timing(conn: Any, plan_rows: list[tuple] | None = None) -> dict[str, i
             logger.warning("stage timing advice failed: %s", exc)
     for i, g in enumerate(late_groups):
         g["advice"] = advice.get(i, {})
+    if any(g["basis"] == "designflow_plan" for g in groups):  # the fallback's old rows no longer apply
+        conn.execute("DELETE FROM cmap.stage_timing_finding WHERE basis = 'task_due_dates'")
     for g in groups:
         a = g.get("advice") or {}
         conn.execute(
