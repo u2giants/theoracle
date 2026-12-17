@@ -117,7 +117,9 @@ def thread_input(conn: Any, origin: str, thread_key: str) -> tuple[str, list[tup
         ids.append((item_id, s, bool(FORWARDED.search(body or "")), text))
     desc = describe(conn, keys)
     people = "\n".join(f"- {k}: {desc.get(k, 'not profiled')}" for k in dict.fromkeys(keys))
-    return PROMPT + "\nPEOPLE:\n" + people + "\n\nTHREAD:\n" + "\n\n".join(msgs), ids
+    from brain.resolve.understanding import learned_rules
+
+    return PROMPT + "\n" + learned_rules(conn, "exchange") + "PEOPLE:\n" + people + "\n\nTHREAD:\n" + "\n\n".join(msgs), ids
 
 
 def read_thread(conn: Any, origin: str, thread_key: str) -> int:

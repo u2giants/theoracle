@@ -30,3 +30,23 @@ def test_one_ask_item_has_one_asker_unless_forwarded():
     ids = [("i1", "email:sender@ningbo.cn", False), ("i2", "email:fwd@popcre.com", True)]
     assert asker_for(ids, 1, "email:licensing@popcre.com") == "email:sender@ningbo.cn"
     assert asker_for(ids, 2, "email:orig@factory.cn") == "email:orig@factory.cn"
+
+
+def test_stage_timing_p90_and_days():
+    from datetime import datetime, timedelta
+
+    from brain.resolve.understanding import _days, _p90
+
+    t = datetime(2026, 12, 1)
+    assert _days(t, t + timedelta(days=3)) == 3.0
+    assert _days(None, t) is None
+    assert _p90([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) == 9
+
+
+def test_correction_rejects_unknown_field():
+    import pytest
+
+    from brain.resolve.understanding import record_correction
+
+    with pytest.raises(ValueError):
+        record_correction(object(), kind="party", key="email:x@y.com", field="email", new_value="z")
