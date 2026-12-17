@@ -9,6 +9,8 @@ read-when: looking for any model or tool comparison result
 
 All model and tool bake-off results live here. Other docs link here instead of holding results.
 
+- 2026-12-17 Engineering evidence limits blind baseline. Codex Sol medium and Antigravity Gemini 3.1 Pro on Linux. Correct outputs 2/3 and 0/3. Primary section reads 1/3 and 2/3. Retain existing checks. [Independent pilot evidence and repeat trials](https://github.com/popcre/ai-devops/blob/main/evals/bakeoffs/repo-knowledge/README.md).
+
 - [MODEL_BAKEOFF_SPEC.md](MODEL_BAKEOFF_SPEC.md) — July 2026 protocol for empirically choosing a model for each pass of the retired macro-first pipeline; superseded by the Company Map job brief.
 - [company-map-2026-11/2026-11-01-fixture-micro-evals.md](company-map-2026-11/2026-11-01-fixture-micro-evals.md) — Fixture micro-evaluation outputs of 2026-11-01 that feed the model bake-off results table.
 - [company-map-2026-11/2026-11-03-stage-1-vision-lessons.md](company-map-2026-11/2026-11-03-stage-1-vision-lessons.md) — Lessons from the stage 1 vision bake-off of 2026-11-03: method, traps and what to change on a re-run.
