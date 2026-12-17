@@ -500,6 +500,7 @@ def build_message_prompt(
         load_message_relations_prompt()
         .replace("{{mentions_json}}", mentions_json)
         .replace("{{previous_context}}", previous_context)
+        .replace("{{people_context}}", _PEOPLE_CONTEXT.get() or "(not known)")
         .replace("{{chunk_text}}", chunk_text)
     ) + _prior_block(prior_context)
 
@@ -1168,6 +1169,23 @@ def _record_drop_reasons(
             (Json(notes), source_id),
         )
         conn.commit()
+
+
+_PEOPLE_CONTEXT: ContextVar[str] = ContextVar(
+    "relations_people_context", default=""
+)
+
+
+def _people_context(source_id: str) -> str:
+    """R1.1: sender, recipients, their jobs and side for a message source."""
+    try:
+        from brain.resolve.parties import people_context_for_source
+
+        with get_pool().connection() as conn:
+            return people_context_for_source(conn, source_id)
+    except Exception as exc:  # noqa: BLE001 - context is help, never a blocker
+        logger.warning("people context unavailable for %s: %s", source_id, exc)
+        return ""
 
 
 def _source_origin(source_id: str) -> str | None:
@@ -1997,6 +2015,8 @@ def handle_relations(job: dict[str, Any]) -> None:
     )
     origin = _source_origin(source_id)
     message_mode = bool(origin) and message_relations_chosen(settings)
+    if message_mode:
+        _PEOPLE_CONTEXT.set(_people_context(source_id))
     active_stage = "relations_messages" if message_mode else "relations"
     model = stage_model(settings, active_stage)
     prompt_hash = (
