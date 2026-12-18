@@ -279,14 +279,18 @@ def test_directory_uses_verified_addresses_and_keeps_namesakes_separate():
     second = ("2", "other@popcre.com", "Alex Lee", "", "", False)
     conn = Mock()
     conn.execute.return_value.fetchall.side_effect = [
-        [first, second], [("1", "Alex@Gmail.com"), ("2", "other@edgeho.me")],
+        [first, second], [("1", "Alex@Gmail.com"), ("2", "other@edgeho.me"), ("1", "teams:aad-alex-1")],
     ]
     addresses = [first[1], second[1], "alex@gmail.com", "other@edgeho.me", "guest@gmail.com"]
     facts = {"email:" + a: _facts("email:" + a, "Alex Lee", a) for a in addresses}
+    facts["teams:aad-alex-1"] = _facts("teams:aad-alex-1", "Alex Lee")
+    facts["teams:unverified-alex"] = _facts("teams:unverified-alex", "Alex Lee")
     facts["clickup:guest"] = _facts("clickup:guest", "Alex")
     merged, aliases, employees = parties.merge_identities(facts, *parties._directory(conn))
     assert employees == {"email:alex@popcre.com": first, "email:other@popcre.com": second}
     assert aliases["email:alex@gmail.com"][0] == "email:alex@popcre.com"
+    assert aliases["teams:aad-alex-1"] == ("email:alex@popcre.com", "same_employee")
+    assert aliases["teams:unverified-alex"] == ("email:guest@gmail.com", "teams_external_name")
     assert aliases["email:other@edgeho.me"][0] == "email:other@popcre.com"
     assert {"email:guest@gmail.com", "clickup:guest"} <= merged.keys()
 

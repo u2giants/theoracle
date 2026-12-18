@@ -251,7 +251,7 @@ def gather(conn: Any) -> dict[str, PartyFacts]:
     return facts
 
 
-def _directory(conn: Any) -> tuple[dict[str, tuple], dict[str, tuple], set[str]]:
+def _directory(conn: Any) -> tuple[dict[str, tuple], dict[str, tuple], set[str], dict[str, tuple]]:
     rows = conn.execute(
         "SELECT e.id::text, lower(btrim(coalesce(e.email,''))), coalesce(e.name,''), "
         "coalesce(nullif(btrim(e.role),''), nullif(btrim(f.job_title),''), ''), "
@@ -265,7 +265,10 @@ def _directory(conn: Any) -> tuple[dict[str, tuple], dict[str, tuple], set[str]]
     addresses = [(row[0], row[1]) for row in rows]
     addresses.extend(conn.execute(
         "SELECT employee_id::text, email FROM public.employee_identities WHERE email IS NOT NULL "
-        "UNION ALL SELECT employee_id::text, email FROM cmap.intake_roster WHERE email IS NOT NULL"
+        "UNION ALL SELECT employee_id::text, email FROM cmap.intake_roster WHERE email IS NOT NULL "
+        "UNION ALL SELECT employee_id::text, 'teams:' || btrim(conversation_ref->'user'->>'aadObjectId') "
+        "FROM cmap.teams_conversation "
+        "WHERE nullif(btrim(conversation_ref->'user'->>'aadObjectId'), '') IS NOT NULL"
     ).fetchall())
     for row in rows:
         local, _, domain = row[1].partition("@")
@@ -273,28 +276,35 @@ def _directory(conn: Any) -> tuple[dict[str, tuple], dict[str, tuple], set[str]]
             active[local.split("+", 1)[0]].append(row)
     by_local = {local: group[0] for local, group in active.items() if len(group) == 1}
     owners: dict[str, set[str]] = defaultdict(set)
+    teams_owners: dict[str, set[str]] = defaultdict(set)
     for employee_id, address in addresses:
         row = employees.get(employee_id)
+        if not row or not address:
+            continue
+        local, _, domain = row[1].partition("@")
+        if row[5] and domain in POP_DOMAINS:
+            current = by_local.get(local.split("+", 1)[0])
+            if current and row[2] and _norm_person_name(row[2]) == _norm_person_name(current[2]):
+                row = current
+        if str(address).lower().startswith("teams:"):
+            teams_owners[str(address).strip().lower()].add(row[0])
+            continue
         key = email_key(address)
-        if row and key:
-            local, _, domain = row[1].partition("@")
-            if row[5] and domain in POP_DOMAINS:
-                current = by_local.get(local.split("+", 1)[0])
-                if current and row[2] and _norm_person_name(row[2]) == _norm_person_name(current[2]):
-                    row = current
+        if key:
             owners[key[6:]].add(row[0])
     by_email = {addr: employees[next(iter(ids))] for addr, ids in owners.items() if len(ids) == 1}
+    by_teams = {tk: employees[next(iter(ids))] for tk, ids in teams_owners.items() if len(ids) == 1}
     for addr, ids in owners.items():
         local, _, domain = addr.partition("@")
         base = local.split("+", 1)[0]
         if domain in POP_DOMAINS and base in by_local and ids != {by_local[base][0]}:
             del by_local[base]
-    return by_email, by_local, set(POP_DOMAINS)
+    return by_email, by_local, set(POP_DOMAINS), by_teams
 
 
 def merge_identities(
     facts: dict[str, PartyFacts], by_email: dict[str, tuple], by_pop_local: dict[str, tuple],
-    internal_domains: set[str],
+    internal_domains: set[str], by_teams: dict[str, tuple] | None = None,
 ) -> tuple[dict[str, PartyFacts], dict[str, tuple[str, str]], dict[str, tuple]]:
     """Deterministically group email, Teams, ClickUp and directory identities."""
     keys = sorted(facts)
@@ -329,7 +339,7 @@ def merge_identities(
         local = email.split("@", 1)[0] if "@" in email else ""
         is_auto = bool(key.startswith("email:") and (AUTOMATED_LOCAL.search(local + "@") or _is_auto_domain(domain)))
         is_auto = is_auto or bool(key.startswith("teams:") and AUTOMATED_TEAMS_NAME.search(name))
-        emp = None if is_auto else by_email.get(email)
+        emp = None if is_auto else ((by_teams or {}).get(key.lower()) if key.startswith("teams:") else by_email.get(email))
         if emp is None and not is_auto and domain in internal_domains:
             emp = by_pop_local.get(local.split("+", 1)[0])
         resolved[key] = (emp, is_auto, norm, domain, local)
@@ -480,9 +490,9 @@ def _person_entity(conn: Any, employee_id: str | None) -> tuple[str | None, str]
 def collect_parties(conn: Any) -> dict[str, Any]:
     """Write every identity with counts, side and directory link; no model calls."""
     facts = gather(conn)
-    by_email, by_pop_local, internal_domains = _directory(conn)
+    by_email, by_pop_local, internal_domains, by_teams = _directory(conn)
     merged, aliases, emp_by_canonical = merge_identities(
-        facts, by_email, by_pop_local, internal_domains,
+        facts, by_email, by_pop_local, internal_domains, by_teams,
     )
     # Serialize alias replacement with correction writes, after the long scan.
     conn.execute("SELECT pg_advisory_xact_lock(hashtext('cmap.party_alias'))")
