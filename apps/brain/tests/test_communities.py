@@ -268,6 +268,12 @@ def test_leiden_groups_fixture_approval_nodes_together(
     run_project()
     _fake(monkeypatch)
     run_communities()
+    lineage = db.execute(
+        "SELECT level, count(*), bool_and(source_ids IS NOT NULL) "
+        "FROM cmap.community GROUP BY level"
+    ).fetchall()
+    assert {level for level, _count, _lineage in lineage} >= {0, 1, 2}
+    assert all(lineage_ok for _level, _count, lineage_ok in lineage)
     jessica = _community_of(db, "Jessica Smith (Licensing Manager)")
     assert jessica == _community_of(db, "approval step")
     assert jessica == _community_of(db, "the approval step is the bottleneck")

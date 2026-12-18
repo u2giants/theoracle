@@ -55,6 +55,56 @@ def _active(db: Any, item_id: str) -> bool:
     ).fetchone()[0]
 
 
+def _source(db: Any, title: str, *, map_eligible: bool = True) -> str:
+    return str(
+        db.execute(
+            "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, map_eligible) "
+            "VALUES ('text', %s, %s, md5(random()::text), 1, %s) RETURNING id::text",
+            (title, f"test/{title}", map_eligible),
+        ).fetchone()[0]
+    )
+
+
+def _mail_item(
+    db: Any, *, provider_id: str, thread_key: str, body: str = "plan"
+) -> str:
+    return mail_copies.record_occurrence(
+        db,
+        tenant_id=TENANT,
+        mailbox=BOX_A,
+        provider_id=provider_id,
+        internet_id=f"<{provider_id}@example.test>",
+        thread_key=thread_key,
+        sender="s@example.test",
+        subject="synthetic",
+        sent_at=T0,
+        body_text=body,
+        folder_id="inbox",
+        allowed_employee_ids=[EMP_A],
+        observed_at=T0,
+    )
+
+
+def _link_thread_source(db: Any, thread_key: str, source_id: str) -> None:
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count, source_id) "
+        "VALUES ('email', %s, 'kept', 1, %s)",
+        (thread_key, source_id),
+    )
+
+
+def _community(db: Any, title: str, source_ids: list[str] | None) -> str:
+    return str(
+        db.execute(
+            "INSERT INTO cmap.community (level, title, report_md, findings, entity_ids, "
+            "graph_version, content_hash, source_ids) "
+            "VALUES (2, %s, %s, '[]'::jsonb, '{}', 1, %s, %s::uuid[]) "
+            "RETURNING id::text",
+            (title, f"# {title} report", title, source_ids),
+        ).fetchone()[0]
+    )
+
+
 def test_two_copies_are_one_logical_message(db: Any) -> None:
     a = _copy(db, BOX_A, "pa", EMP_A)
     b = _copy(db, BOX_B, "pb", EMP_B)
@@ -792,3 +842,202 @@ def test_catch_up_floor_is_anchored_to_first_backfill() -> None:
     fresh = collect.Person(EMP_A, BOX_A, "Synthetic", ["email"], 90, None, done)
     floor = collect._catch_up_floor(fresh)
     assert abs(floor - (datetime.now(UTC) - timedelta(days=90))) < timedelta(minutes=1)
+
+
+def test_unreferenced_conflict_and_folder_removal_preserve_communities_and_rights_version(
+    db: Any,
+) -> None:
+    source_a = _source(db, "unrelated A")
+    source_b = _source(db, "unrelated B")
+    community_a = _community(db, "A", [source_a])
+    community_b = _community(db, "B", [source_b])
+
+    before_conflict = mail_copies.current_map_rights_versions(db)
+    item = _mail_item(db, provider_id="conflict-a", thread_key="conflict")
+    mail_copies.record_occurrence(
+        db,
+        tenant_id=TENANT,
+        mailbox=BOX_B,
+        provider_id="conflict-b",
+        internet_id="<conflict-a@example.test>",
+        thread_key="conflict",
+        sender="s@example.test",
+        subject="synthetic",
+        sent_at=T0,
+        body_text="different body",
+        folder_id="inbox",
+        allowed_employee_ids=[EMP_B],
+        observed_at=T0,
+    )
+    assert db.execute(
+        "SELECT restricted_review FROM cmap.intake_item WHERE id = %s", (item,)
+    ).fetchone()[0]
+    after_conflict = mail_copies.current_map_rights_versions(db)
+    assert after_conflict == before_conflict
+    assert db.execute(
+        "SELECT report_md, content_hash FROM cmap.community WHERE id = ANY(%s::uuid[]) "
+        "ORDER BY title",
+        ([community_a, community_b],),
+    ).fetchall() == [("# A report", "A"), ("# B report", "B")]
+
+    surviving = _mail_item(db, provider_id="survive-a", thread_key="survive")
+    mail_copies.record_occurrence(
+        db,
+        tenant_id=TENANT,
+        mailbox=BOX_B,
+        provider_id="survive-b",
+        internet_id="<survive-a@example.test>",
+        thread_key="survive",
+        sender="s@example.test",
+        subject="synthetic",
+        sent_at=T0,
+        body_text="plan",
+        folder_id="inbox",
+        allowed_employee_ids=[EMP_B],
+        observed_at=T0,
+    )
+    before_surviving_removal = mail_copies.current_map_rights_versions(db)
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "survive-a", reason="folder_removal", evidence={}
+    )
+    assert mail_copies.usable_copies(db, surviving) == [BOX_B]
+    assert mail_copies.current_map_rights_versions(db) == before_surviving_removal
+
+    non_map_source = _source(db, "non-map mail linked", map_eligible=False)
+    non_map_item = _mail_item(db, provider_id="non-map-a", thread_key="non-map")
+    _link_thread_source(db, "non-map", non_map_source)
+    mail_copies.record_occurrence(
+        db,
+        tenant_id=TENANT,
+        mailbox=BOX_B,
+        provider_id="non-map-b",
+        internet_id="<non-map-a@example.test>",
+        thread_key="non-map",
+        sender="s@example.test",
+        subject="synthetic",
+        sent_at=T0,
+        body_text="plan",
+        folder_id="inbox",
+        allowed_employee_ids=[EMP_B],
+        observed_at=T0,
+    )
+    before_non_map = mail_copies.current_map_rights_versions(db)
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "non-map-a", reason="folder_removal", evidence={}
+    )
+    assert mail_copies.usable_copies(db, non_map_item) == [BOX_B]
+    assert mail_copies.current_map_rights_versions(db) == before_non_map
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_B, "non-map-b", reason="folder_removal", evidence={}
+    )
+    after_non_map = mail_copies.current_map_rights_versions(db)
+    assert after_non_map == (before_non_map[0] + 1, before_non_map[1], before_non_map[2])
+    assert db.execute(
+        "SELECT report_md, content_hash FROM cmap.community WHERE id = ANY(%s::uuid[]) "
+        "ORDER BY title",
+        ([community_a, community_b],),
+    ).fetchall() == [("# A report", "A"), ("# B report", "B")]
+
+
+def test_last_copy_map_eligible_removal_invalidates_only_affected_and_legacy_communities(
+    db: Any,
+) -> None:
+    source_a = _source(db, "mail A")
+    source_b = _source(db, "mail B")
+    community_a = _community(db, "A", [source_a])
+    community_b = _community(db, "B", [source_b])
+    legacy = _community(db, "legacy", None)
+    _mail_item(db, provider_id="map-a", thread_key="map-a")
+    _link_thread_source(db, "map-a", source_a)
+    before = mail_copies.current_map_rights_versions(db)
+
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "map-a", reason="folder_removal", evidence={}
+    )
+    after = mail_copies.current_map_rights_versions(db)
+    assert after == (before[0] + 1, before[1] + 1, before[2])
+    rows = {
+        str(row[0]): row[1:]
+        for row in db.execute(
+            "SELECT id, report_md, content_hash, incomplete FROM cmap.community "
+            "WHERE id = ANY(%s::uuid[])",
+            ([community_a, community_b, legacy],),
+        ).fetchall()
+    }
+    assert rows[community_a] == (None, None, True)
+    assert rows[legacy] == (None, None, True)
+    assert rows[community_b] == ("# B report", "B", False)
+
+
+def test_require_current_map_report_inputs_allows_unrelated_but_rejects_affected_or_global(
+    db: Any,
+) -> None:
+    source_a = _source(db, "mail A")
+    source_b = _source(db, "mail B")
+    _mail_item(db, provider_id="map-a", thread_key="map-a")
+    _link_thread_source(db, "map-a", source_a)
+    start = mail_copies.current_map_rights_versions(db)
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "map-a", reason="folder_removal", evidence={}
+    )
+
+    mail_copies.require_current_map_report_inputs(db, start, source_ids=[source_b])
+    with pytest.raises(
+        RuntimeError, match="mail permissions changed during report generation"
+    ):
+        mail_copies.require_current_map_report_inputs(db, start, source_ids=[source_a])
+    with pytest.raises(
+        RuntimeError, match="mail permissions changed during report generation"
+    ):
+        mail_copies.require_current_map_report_inputs(db, start, source_ids=None)
+
+    mail_copies.invalidate_reports(db)
+    with pytest.raises(
+        RuntimeError, match="mail permissions changed during report generation"
+    ):
+        mail_copies.require_current_map_report_inputs(db, start, source_ids=[source_b])
+
+
+def test_reread_unheld_without_sources_does_not_wipe_communities(db: Any) -> None:
+    source = _source(db, "unrelated")
+    community = _community(db, "Company", [source])
+    item = _mail_item(db, provider_id="pending", thread_key="pending")
+    before = mail_copies.current_map_rights_versions(db)
+
+    assert mail_copies.invalidate_items_sources(db, [item], explicit_revocation=False) is False
+    assert mail_copies.current_map_rights_versions(db) == before
+    assert db.execute(
+        "SELECT report_md, content_hash, incomplete FROM cmap.community WHERE id = %s",
+        (community,),
+    ).fetchone() == ("# Company report", "Company", False)
+
+
+def test_superseded_source_version_community_is_invalidated_on_last_copy_loss(
+    db: Any,
+) -> None:
+    source_v1 = _source(db, "mail v1")
+    source_v2 = _source(db, "mail v2")
+    unrelated = _source(db, "unrelated")
+    db.execute(
+        "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, decided_at) "
+        "VALUES (%s::uuid, %s::uuid, 'intake_update', now())",
+        (source_v2, source_v1),
+    )
+    comm_v1 = _community(db, "V1", [source_v1])
+    comm_other = _community(db, "Other", [unrelated])
+    _mail_item(db, provider_id="ver-a", thread_key="ver-thread")
+    _link_thread_source(db, "ver-thread", source_v2)
+
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "ver-a", reason="folder_removal", evidence={}
+    )
+    rows = {
+        str(row[0]): row[1:]
+        for row in db.execute(
+            "SELECT id, report_md, content_hash, incomplete FROM cmap.community "
+            "WHERE id = ANY(%s::uuid[])",
+            ([comm_v1, comm_other],),
+        ).fetchall()
+    }
+    assert rows[comm_v1] == (None, None, True)
+    assert rows[comm_other] == ("# Other report", "Other", False)

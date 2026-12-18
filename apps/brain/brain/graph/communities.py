@@ -1118,7 +1118,8 @@ def _entity_sources(conn: psycopg.Connection) -> dict[str, set[str]]:
             "WITH eligible_chunks AS MATERIALIZED ("
             "SELECT ch.id, ch.source_id FROM cmap.chunk ch "
             "JOIN cmap.source s ON s.id = ch.source_id "
-            "WHERE ch.id >= %s::uuid AND ch.id <= %s::uuid AND s.map_eligible = true) "
+            "WHERE ch.id >= %s::uuid AND ch.id <= %s::uuid AND s.map_eligible = true "
+            "AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace') "
             "SELECT DISTINCT m.entity_id::text, ec.source_id::text "
             "FROM eligible_chunks ec JOIN cmap.mention m ON m.chunk_id = ec.id "
             "WHERE m.entity_id IS NOT NULL AND m.chunk_id >= %s::uuid AND m.chunk_id <= %s::uuid",
@@ -1256,6 +1257,7 @@ def _quote_rows_bulk(
         "JOIN cmap.chunk ch ON ch.id = m.chunk_id "
         "JOIN cmap.source s ON s.id = ch.source_id "
         "WHERE m.entity_id = ANY(%s::uuid[]) AND s.map_eligible = true "
+        "AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace' "
         "ORDER BY m.entity_id, m.quote, "
         "(s.authority_tier = 'authoritative') DESC, s.effective_date DESC NULLS LAST, s.title",
         (entity_ids,),
@@ -1278,6 +1280,7 @@ def _quote_rows(
         "JOIN cmap.chunk ch ON ch.id = m.chunk_id "
         "JOIN cmap.source s ON s.id = ch.source_id "
         "WHERE m.entity_id = ANY(%s::uuid[]) AND s.map_eligible = true "
+        "AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace' "
         "ORDER BY m.quote, "
         "(s.authority_tier = 'authoritative') DESC, s.effective_date DESC NULLS LAST, s.title",
         (entity_ids,),
@@ -1304,6 +1307,8 @@ def _load_disagreements_by_entity(conn: psycopg.Connection) -> dict[str, list[st
         "JOIN cmap.relation r ON r.id IN (ct.relation_a, ct.relation_b) "
         "JOIN cmap.mention m ON m.id IN (r.from_mention_id, r.to_mention_id) "
         "WHERE ct.status = 'open' AND ct.kind = ANY(%s) AND m.entity_id IS NOT NULL "
+        "AND sa.retracted_at IS NULL AND sa.visibility_scope = 'workspace' "
+        "AND sb.retracted_at IS NULL AND sb.visibility_scope = 'workspace' "
         "ORDER BY ct.kind, sa.title, ct.id::text",
         (list(CONFLICT_KINDS),),
     ).fetchall()
@@ -1316,6 +1321,37 @@ def _load_disagreements_by_entity(conn: psycopg.Connection) -> dict[str, list[st
         if line not in seen:
             seen.add(line)
             out.setdefault(key, []).append(line)
+    return out
+
+
+def _load_disagreement_sources_by_entity(
+    conn: psycopg.Connection,
+) -> dict[str, set[str]]:
+    """Map entities to both live workspace sources grounding open disagreements."""
+    rows = conn.execute(
+        "SELECT DISTINCT m.entity_id::text, src.source_id::text "
+        "FROM cmap.contradiction ct "
+        "JOIN cmap.relation ra ON ra.id = ct.relation_a "
+        "JOIN cmap.relation rb ON rb.id = ct.relation_b "
+        "JOIN cmap.chunk ca ON ca.id = ra.chunk_id "
+        "JOIN cmap.chunk cb ON cb.id = rb.chunk_id "
+        "JOIN cmap.source sa ON sa.id = ca.source_id "
+        "JOIN cmap.source sb ON sb.id = cb.source_id "
+        "JOIN cmap.relation r ON r.id IN (ct.relation_a, ct.relation_b) "
+        "JOIN cmap.mention m ON m.id IN (r.from_mention_id, r.to_mention_id) "
+        "CROSS JOIN LATERAL ("
+        "  VALUES (sa.id, sa.map_eligible), (sb.id, sb.map_eligible)"
+        ") AS src(source_id, map_eligible) "
+        "WHERE ct.status = 'open' AND ct.kind = ANY(%s) "
+        "AND m.entity_id IS NOT NULL "
+        "AND sa.retracted_at IS NULL AND sa.visibility_scope = 'workspace' "
+        "AND sb.retracted_at IS NULL AND sb.visibility_scope = 'workspace' "
+        "AND src.map_eligible = true",
+        (list(CONFLICT_KINDS),),
+    ).fetchall()
+    out: dict[str, set[str]] = {}
+    for entity_id, source_id in rows:
+        out.setdefault(str(entity_id), set()).add(str(source_id))
     return out
 
 
@@ -1738,6 +1774,7 @@ def _store(
     content_hash: str = "",
     incomplete: bool = False,
     title_override: str | None = None,
+    source_ids: Sequence[str] | None = None,
 ) -> tuple[str, int]:
     """Write one report, updating its stable row in place when there is one.
 
@@ -1749,6 +1786,15 @@ def _store(
     """
     findings, dropped = _filter_findings(report, valid_sources)
     report["findings"] = findings
+    stored_sources = sorted(
+        {str(source) for source in (source_ids or ()) if source}
+        | {
+            str(source_id)
+            for finding in findings
+            for source_id in finding.get("source_ids") or []
+            if source_id
+        }
+    )
     if title_override is not None:
         report["title"] = title_override
         report["title_en"] = ""
@@ -1764,14 +1810,14 @@ def _store(
     community_id = row_id or str(uuid.uuid4())
     row = conn.execute(
         "INSERT INTO cmap.community (id, level, parent_id, title, report_md, "
-        "findings, entity_ids, graph_version, content_hash, incomplete, function_id) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+        "findings, entity_ids, graph_version, content_hash, incomplete, function_id, source_ids) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::uuid[]) "
         "ON CONFLICT (id) DO UPDATE SET parent_id = EXCLUDED.parent_id, "
         "title = EXCLUDED.title, report_md = EXCLUDED.report_md, "
         "findings = EXCLUDED.findings, entity_ids = EXCLUDED.entity_ids, "
         "graph_version = EXCLUDED.graph_version, "
         "content_hash = EXCLUDED.content_hash, incomplete = EXCLUDED.incomplete, "
-        "function_id = EXCLUDED.function_id "
+        "function_id = EXCLUDED.function_id, source_ids = EXCLUDED.source_ids "
         "RETURNING id",
         (
             community_id,
@@ -1785,6 +1831,7 @@ def _store(
             content_hash,
             incomplete,
             function_id,
+            stored_sources,
         ),
     ).fetchone()
     community_id = str(row[0])
@@ -2531,8 +2578,8 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
     present; otherwise it is regenerated in place under its stable id.
     """
     from brain.intake.mail_copies import (
-        current_rights_version,
-        require_current_report_inputs,
+        current_map_rights_versions,
+        require_current_map_report_inputs,
     )
 
     cfg = settings if settings is not None else get_settings()
@@ -2552,10 +2599,12 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
     seen_questions: set[str] = set()
     kept_sets: set[frozenset[str]] = set()
     with get_pool().connection() as conn:
-        rights_version = current_rights_version(conn)
+        rights_versions = current_map_rights_versions(conn)
 
-        def commit_report() -> None:
-            require_current_report_inputs(conn, rights_version)
+        def commit_report(report_source_ids: Sequence[str] | None = None) -> None:
+            require_current_map_report_inputs(
+                conn, rights_versions, source_ids=report_source_ids
+            )
             conn.commit()
 
         run_started = conn.execute("SELECT now()").fetchone()[0]
@@ -2565,7 +2614,11 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             return stats
         edges = _load_edges(conn)
         valid_sources = {
-            str(row[0]) for row in conn.execute("SELECT id FROM cmap.source").fetchall()
+            str(row[0])
+            for row in conn.execute(
+                "SELECT id FROM cmap.source WHERE retracted_at IS NULL "
+                "AND visibility_scope = 'workspace' AND map_eligible = true"
+            ).fetchall()
         }
         graph_version = int(
             conn.execute(
@@ -2642,6 +2695,20 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             )
         )
         stats["communities_l0"] = len(clusters)
+        disagreement_sources_by_entity = _load_disagreement_sources_by_entity(conn)
+        for cluster in clusters:
+            cluster["source_ids"] = sorted(
+                {
+                    source_id
+                    for entity_id in cluster["member_ids"]
+                    for source_id in entity_sources.get(entity_id, ())
+                }
+                | {
+                    source_id
+                    for entity_id in cluster["member_ids"]
+                    for source_id in disagreement_sources_by_entity.get(entity_id, ())
+                }
+            )
         vector_cache.clear()
         del entity_sources, cluster_edges, buckets
 
@@ -2695,15 +2762,36 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 continue
             cluster["summary"] = _summary_of(cluster["previous"])
             cluster["kept"] = True
+            cluster["source_ids"] = sorted(
+                set(cluster["source_ids"])
+                | {
+                    str(source_id)
+                    for finding in cluster["previous"].get("findings") or []
+                    for source_id in finding.get("source_ids") or []
+                    if str(source_id) in valid_sources
+                }
+            )
             conn.execute(
-                "UPDATE cmap.community SET graph_version = %s, "
-                "function_id = %s WHERE id = %s",
-                (graph_version, cluster["function_id"], cluster["row_id"]),
+                "UPDATE cmap.community SET graph_version = %s, function_id = %s, "
+                "source_ids = %s::uuid[] WHERE id = %s",
+                (
+                    graph_version,
+                    cluster["function_id"],
+                    cluster["source_ids"],
+                    cluster["row_id"],
+                ),
             )
             kept_sets.add(frozenset(cluster["member_ids"]))
             stats["reports_reused"] += 1
             stats["reports"] += 1
-        commit_report()
+        commit_report(
+            [
+                source_id
+                for cluster in clusters
+                if cluster["reuse"]
+                for source_id in cluster["source_ids"]
+            ]
+        )
 
         ask_items = [cluster for cluster in clusters if not cluster["reuse"]]
         total_ask = len(ask_items)
@@ -2760,6 +2848,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 [(SCOPE_L0, "", context) for context in chunk_contexts],
             )
             question_entries: list[tuple[dict[str, Any], list[str]]] = []
+            committed_chunk_sources: set[str] = set()
             for cluster, report in zip(chunk, asked, strict=True):
                 if report is None:
                     # A failed child leaves no row; its parents are regenerated
@@ -2780,7 +2869,18 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     content_hash=cluster["content_hash"],
                     incomplete=cluster["context_incomplete"],
                     title_override=cluster["title_override"],
+                    source_ids=cluster["source_ids"],
                 )
+                cluster["source_ids"] = sorted(
+                    set(cluster["source_ids"])
+                    | {
+                        str(source_id)
+                        for finding in report.get("findings") or []
+                        for source_id in finding.get("source_ids") or []
+                        if str(source_id) in valid_sources
+                    }
+                )
+                committed_chunk_sources.update(cluster["source_ids"])
                 stats["findings_dropped"] += dropped
                 if not cluster["context_incomplete"]:
                     stats["l0_completed"] += 1
@@ -2797,7 +2897,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 seen_questions,
                 departments=departments,
             )
-            commit_report()
+            commit_report(sorted(committed_chunk_sources))
             start += len(chunk)
             logger.info(
                 "communities l0 progress: %d/%d",
@@ -2825,6 +2925,9 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             member_ids = sorted(
                 {member for cluster in group for member in cluster["member_ids"]}
             )
+            l1_source_ids = sorted(
+                {sid for cluster in group for sid in cluster["source_ids"]}
+            )
             content_hash = _content_hash(conn, member_ids, index=hash_index)
             function_handoffs = _handoff_lines(
                 edges,
@@ -2847,12 +2950,22 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 and existing["content_hash"] == content_hash
                 and complete
             ):
+                l1_source_ids = sorted(
+                    set(l1_source_ids)
+                    | {
+                        str(source_id)
+                        for finding in existing.get("findings") or []
+                        for source_id in finding.get("source_ids") or []
+                        if str(source_id) in valid_sources
+                    }
+                )
                 kept_sets.add(frozenset(member_ids))
                 conn.execute(
-                    "UPDATE cmap.community SET graph_version = %s WHERE id = %s",
-                    (graph_version, function_id),
+                    "UPDATE cmap.community SET graph_version = %s, source_ids = %s::uuid[] "
+                    "WHERE id = %s",
+                    (graph_version, l1_source_ids, function_id),
                 )
-                commit_report()
+                commit_report(l1_source_ids)
                 level1_rows[function_id] = function_id
                 reused_summary = _summary_of(existing)
                 reused_summary["title"] = function_name
@@ -2868,7 +2981,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                         "UPDATE cmap.community SET incomplete = true WHERE id = %s",
                         (function_id,),
                     )
-                    commit_report()
+                    commit_report([])
                 continue
             l1_aliases: dict[str, str] = {}
             context, context_incomplete = _context_reports(
@@ -2886,7 +2999,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                         "UPDATE cmap.community SET incomplete = true WHERE id = %s",
                         (function_id,),
                     )
-                    commit_report()
+                    commit_report([])
                 continue
             partial_function |= not complete or context_incomplete
             _resolve_source_aliases(report, l1_aliases)
@@ -2904,6 +3017,16 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 content_hash=content_hash,
                 incomplete=not complete or context_incomplete,
                 title_override=function_name,
+                source_ids=l1_source_ids,
+            )
+            l1_source_ids = sorted(
+                set(l1_source_ids)
+                | {
+                    str(source_id)
+                    for finding in report.get("findings") or []
+                    for source_id in finding.get("source_ids") or []
+                    if str(source_id) in valid_sources
+                }
             )
             stats["findings_dropped"] += dropped
             stats["open_questions"] += _store_open_questions(
@@ -2915,7 +3038,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 seen_questions,
                 departments=departments,
             )
-            commit_report()
+            commit_report(l1_source_ids)
             level1_rows[function_id] = row_id
             l1_summary = _summary_of(report)
             l1_summary["title"] = function_name
@@ -2949,6 +3072,20 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
         matrix_lines = _handoff_matrix_lines(
             edges, function_names, _flow_performer_pairs(conn)
         )
+        flow_source_ids = sorted(
+            str(row[0])
+            for row in conn.execute(
+                "SELECT DISTINCT s.id::text FROM cmap.process_flow pf "
+                "CROSS JOIN LATERAL unnest(pf.sources) AS src(source_id) "
+                "JOIN cmap.source s ON s.id = src.source_id "
+                "WHERE s.map_eligible = true AND s.retracted_at IS NULL "
+                "AND s.visibility_scope = 'workspace'"
+            ).fetchall()
+        )
+        company_source_ids = sorted(
+            {sid for cluster in clusters for sid in cluster["source_ids"]}
+            | set(flow_source_ids)
+        )
         # The matrix is computed from relations and flows (E4): the hash covers
         # the flow-step hand-offs too, so a flow change regenerates it.
         company_hash = _content_hash(conn, entity_ids, flows=True, index=hash_index)
@@ -2959,13 +3096,23 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             and existing_company["content_hash"] == company_hash
             and not incomplete_children
         ):
+            company_source_ids = sorted(
+                set(company_source_ids)
+                | {
+                    str(source_id)
+                    for finding in existing_company.get("findings") or []
+                    for source_id in finding.get("source_ids") or []
+                    if str(source_id) in valid_sources
+                }
+            )
             company_row = existing_company["row_id"]
             kept_sets.add(frozenset(entity_ids))
             conn.execute(
-                "UPDATE cmap.community SET graph_version = %s WHERE id = %s",
-                (graph_version, company_row),
+                "UPDATE cmap.community SET graph_version = %s, source_ids = %s::uuid[] "
+                "WHERE id = %s",
+                (graph_version, company_source_ids, company_row),
             )
-            commit_report()
+            commit_report(company_source_ids)
             stats["reports_reused"] += 1
         else:
             l2_aliases: dict[str, str] = {}
@@ -2994,6 +3141,16 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 row_id=existing_company["row_id"] if existing_company else None,
                 content_hash=company_hash,
                 incomplete=incomplete_children or context_incomplete,
+                source_ids=company_source_ids,
+            )
+            company_source_ids = sorted(
+                set(company_source_ids)
+                | {
+                    str(source_id)
+                    for finding in company.get("findings") or []
+                    for source_id in finding.get("source_ids") or []
+                    if str(source_id) in valid_sources
+                }
             )
             stats["findings_dropped"] += dropped
             stats["open_questions"] += _store_open_questions(
@@ -3005,7 +3162,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 seen_questions,
                 departments=departments,
             )
-            commit_report()
+            commit_report(company_source_ids)
         stats["reports"] += 1
 
         # Wire the tree: level 0 under its function report (unassigned
@@ -3036,7 +3193,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 "UPDATE cmap.community SET parent_id = %s WHERE id = ANY(%s::uuid[])",
                 (company_row, list(level1_rows.values())),
             )
-        commit_report()
+        commit_report([])
         try:
             stats["open_questions_retired"] = _refresh_open_questions(
                 conn, run_started, kept_sets, frontier, cfg, departments=departments
@@ -3054,7 +3211,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             stats["communities_pruned"] = prune_old_versions(
                 conn, graph_version, selected
             )
-            commit_report()
+            commit_report([])
     single_source = sum(1 for n in nodes if int(n.get("source_count") or 0) <= 1)
     stats["source_count_1_entities"] = single_source
     stats["source_count_1_share"] = round(single_source / len(nodes), 4)
