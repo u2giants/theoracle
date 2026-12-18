@@ -266,9 +266,11 @@ def _directory(conn: Any) -> tuple[dict[str, tuple], dict[str, tuple], set[str],
     addresses.extend(conn.execute(
         "SELECT employee_id::text, email FROM public.employee_identities WHERE email IS NOT NULL "
         "UNION ALL SELECT employee_id::text, email FROM cmap.intake_roster WHERE email IS NOT NULL "
-        "UNION ALL SELECT employee_id::text, 'teams:' || btrim(conversation_ref->'user'->>'aadObjectId') "
+        # Bot-initiated chats store the directory ID in user.id.
+        "UNION ALL SELECT employee_id::text, 'teams:' || coalesce("
+        "nullif(btrim(conversation_ref->'user'->>'aadObjectId'), ''), "
+        "nullif(btrim(conversation_ref->'user'->>'id'), '')) "
         "FROM cmap.teams_conversation "
-        "WHERE nullif(btrim(conversation_ref->'user'->>'aadObjectId'), '') IS NOT NULL"
     ).fetchall())
     for row in rows:
         local, _, domain = row[1].partition("@")
@@ -591,7 +593,7 @@ def collect_parties(conn: Any) -> dict[str, Any]:
                     old_resp = json.loads(old_resp)
                 except ValueError:
                     old_resp = {}
-            if old_side == "internal" and old_basis != "corrected" and side != "internal":
+            if old_basis != "corrected" and old_side != side and (old_side == "internal" or emp is not None):
                 old_profiled_at = None
             elif old_profiled_at is not None or old_basis == "corrected":
                 side = old_side
