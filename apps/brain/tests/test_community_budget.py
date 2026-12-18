@@ -35,3 +35,34 @@ def test_continuation_requires_progress(monkeypatch, completed, remaining, prior
     else:
         queue.assert_not_called()
     recommend.assert_called_once_with()
+
+
+def test_thousand_call_job_makes_progress_and_keeps_reserve():
+    left = 1000
+    completed = 0
+    while size := communities._l0_chunk_size(left, 1000):
+        completed += size
+        left -= size * communities.L0_CALLS_PER_REPORT
+    assert completed > 0
+    assert 500 <= left < 500 + communities.L0_CALLS_PER_REPORT
+
+
+def test_bucket_vectors_reuse_overlap_and_bound_disjoint_buckets():
+    from unittest.mock import patch
+
+    cache = {}
+    rows = {key: [float(i)] for i, key in enumerate("abcdefg")}
+    with (
+        patch.object(communities, "ENTITY_VECTOR_BATCH_SIZE", 3),
+        patch.object(communities, "_entity_vectors", side_effect=lambda _, ids: {
+            key: rows[key] for key in ids if key in rows
+        }) as fetch,
+    ):
+        load = communities._load_bucket_vectors
+        assert load(None, cache, ["a", "b", "absent"]) == {k: rows[k] for k in "ab"}
+        assert load(None, cache, ["b", "absent", "c"]) == {k: rows[k] for k in "bc"}
+        fetch.assert_called_with(None, ["c"])
+        assert len(cache) <= 3
+        assert load(None, cache, list("defg")) == {k: rows[k] for k in "defg"}
+        assert len(cache) <= 3
+        assert cache.keys() <= set("defg")

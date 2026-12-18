@@ -101,16 +101,16 @@ REPORT_WORKERS = 32
 L0_ASK_CHUNK = 64
 # Per-job frontier budget planning. Production showed about six calls per
 # level-0 report (context summaries, the report, retries, question rewrite and
-# vetting); eight leaves headroom. The reserve covers every function report,
-# the company report and the open-question refresh, so the cap can never
-# stop the job before the company-wide (level 2) report is written.
+# vetting); eight leaves headroom. Reserve up to half the job cap for
+# function reports, the company report and the open-question refresh.
 L0_CALLS_PER_REPORT = 8
 TOP_LEVEL_RESERVE = 1000
 
 
-def _l0_chunk_size(calls_left: int) -> int:
+def _l0_chunk_size(calls_left: int, job_cap: int | None = None) -> int:
     """Number of reports affordable after reserving the upper-level budget."""
-    return min(L0_ASK_CHUNK, max(0, calls_left - TOP_LEVEL_RESERVE) // L0_CALLS_PER_REPORT)
+    reserve = TOP_LEVEL_RESERVE if job_cap is None else min(TOP_LEVEL_RESERVE, job_cap // 2)
+    return min(L0_ASK_CHUNK, max(0, calls_left - reserve) // L0_CALLS_PER_REPORT)
 
 
 # Repair C3: a level-0 cluster continues the previous build's cluster with the
@@ -1127,6 +1127,24 @@ def _entity_sources(conn: psycopg.Connection) -> dict[str, set[str]]:
         ).fetchall():
             out.setdefault(str(entity_id), set()).add(str(source_id))
     return out
+
+
+def _load_bucket_vectors(
+    conn: psycopg.Connection, cache: dict[str, list[float] | None], ids: list[str]
+) -> dict[str, list[float]]:
+    missing = [eid for eid in ids if eid not in cache]
+    vectors = {eid: vec for eid in ids if (vec := cache.get(eid)) is not None}
+    if missing:
+        vectors.update(_entity_vectors(conn, missing))
+    # Evict only after assembling the full bucket, including any cache hits.
+    if len(cache) + len(missing) > ENTITY_VECTOR_BATCH_SIZE:
+        cache.clear()
+        to_cache = ids[-ENTITY_VECTOR_BATCH_SIZE:]
+    else:
+        to_cache = missing
+    for eid in to_cache:
+        cache[eid] = vectors.get(eid)
+    return vectors
 
 
 def _entity_vectors(
@@ -2649,22 +2667,10 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             )
 
         # Level 0: one Leiden pass per function bucket — an entity assigned to
-        # several functions appears in one cluster per function. Cache fetched
-        # embeddings across buckets so multi-function entities are loaded once.
+        # several functions appears in one cluster per function. Keep at most
+        # one batch of embeddings for reuse across function buckets.
         clusters: list[dict[str, Any]] = []
         vector_cache: dict[str, list[float] | None] = {}
-
-        def _load_bucket_vectors(ids: list[str]) -> dict[str, list[float]]:
-            missing = [eid for eid in ids if eid not in vector_cache]
-            if missing:
-                loaded = _entity_vectors(conn, missing)
-                for eid in missing:
-                    vector_cache[eid] = loaded.get(eid)
-            return {
-                eid: vec
-                for eid in ids
-                if (vec := vector_cache.get(eid)) is not None
-            }
 
         for bucket in buckets:
             bucket_ids = [member["id"] for member in bucket["nodes"]]
@@ -2672,7 +2678,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 cluster_edges,
                 bucket_ids,
                 entity_sources,
-                vector_loader=_load_bucket_vectors,
+                vector_loader=functools.partial(_load_bucket_vectors, conn, vector_cache),
             )
             grouped: dict[int, list[str]] = {}
             for entity_id, community in membership.items():
@@ -2799,7 +2805,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
         stats["l0_completed"] = 0
         start = 0
         while start < total_ask:
-            size = _l0_chunk_size(frontier.calls_left())
+            size = _l0_chunk_size(frontier.calls_left(), cfg.brain_max_frontier_calls_per_job)
             if not size:
                 stats["l0_deferred"] = total_ask - start
                 logger.warning(
