@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -354,6 +355,25 @@ def test_resolve_claimed_before_older_backlog(db: Any) -> None:
 
     first = worker.claim_next_job(MAIN_LANE)
     assert first is not None and str(first["id"]) == resolve_id
+
+
+@pytest.mark.parametrize("workers", [0, 4])
+def test_main_leaves_relations_to_dedicated_workers(workers: int) -> None:
+    stop = threading.Event()
+
+    with (
+        patch.object(worker, "get_settings") as settings,
+        patch.object(worker, "is_draining", return_value=False),
+        patch.object(worker.threading, "Thread"),
+        patch.object(worker, "claim_next_job", return_value=None) as claims,
+        patch.object(stop, "wait", side_effect=lambda _: stop.set()),
+    ):
+        settings.return_value.brain_relations_workers = workers
+        worker.run_worker(stop, MAIN_LANE)
+
+    assert claims.call_count == 2
+    for call in claims.call_args_list:
+        assert ("relations" in call.kwargs["exclude_kinds"]) == (workers > 0)
 
 
 def test_claim_next_job_kinds_filter(db: Any) -> None:
