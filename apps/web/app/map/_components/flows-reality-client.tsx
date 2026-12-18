@@ -241,7 +241,8 @@ type ItemHandoff = {
   at: string | null;
   activity: string;
   who: string | null;
-  reference: { event_id: string; date: string | null; system: string | null; party_role: string | null; established: string };
+  citation?: { event_id: string };
+  reference?: { event_id: string; date: string | null; system: string | null; party_role: string | null; established: string };
 };
 type Dispatch = { status: 'full' | 'partial'; shipped_qty: number; ordered_qty: number; date_basis?: string | null };
 type TraceLine = {
@@ -252,7 +253,7 @@ type TraceLine = {
   receipts: string[];
   chain_complete: boolean;
   production_allocation: string;
-  dispatch: Dispatch | 'unproven';
+  dispatch?: Dispatch | 'unproven';
   delivery_status: string;
 };
 type ItemTrace = {
@@ -285,6 +286,10 @@ function ItemTraceView() {
   const [trace, setTrace] = useState<ItemTrace | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const complete = trace?.end_to_end &&
+    trace.delivery_status === 'receipt_recorded' &&
+    trace.lines?.length &&
+    trace.lines.every((line) => line.chain_complete && line.delivery_status === 'receipt_recorded');
   function look(e: FormEvent) {
     e.preventDefault();
     const n = number.trim();
@@ -316,29 +321,29 @@ function ItemTraceView() {
       {trace && (
         <>
           <p className="text-sm" data-testid="item-trace-summary">
-            {trace.end_to_end
+            {complete
               ? 'Traced end to end from Oracle records.'
               : 'Not traceable end to end yet; see what is missing below.'}{' '}
             Stages seen: {trace.stages_reached.join(', ') || 'none'}.
           </p>
           <ol className="list-decimal space-y-1 pl-6 text-sm" data-testid="item-trace-handoffs">
-            {trace.handoffs.map((h) => (
-              <li key={h.reference.event_id} data-testid="item-trace-handoff">
+            {trace.handoffs.map((h, index) => (
+              <li key={h.reference?.event_id ?? h.citation?.event_id ?? index} data-testid="item-trace-handoff">
                 <span className="font-medium">
                   {h.at?.slice(0, 10) ?? '?'} — {h.from_stage ?? 'start'} → {h.to_stage}
                 </span>
                 : {h.activity}
                 {h.who ? ` (${h.who})` : ''}{' '}
                 <span className="text-muted-foreground">
-                  [{h.reference.system ?? 'record'}
-                  {h.reference.party_role ? `, ${h.reference.party_role}` : ''}]
+                  [{h.reference?.system ?? 'record'}
+                  {h.reference?.party_role ? `, ${h.reference.party_role}` : ''}]
                 </span>
               </li>
             ))}
           </ol>
           <p className="text-sm" data-testid="item-trace-delivery">
             Delivery: {trace.delivery_status === 'receipt_recorded' ? 'customer receipt recorded' : trace.delivery_status === 'pod_received' ? 'proof of delivery received (billed; received qty unverified)' : 'not confirmed'}
-            {' · '}Full journey: {trace.end_to_end ? 'complete' : 'incomplete'}
+            {' · '}Full journey: {complete ? 'complete' : 'incomplete'}
             {trace.delivery_basis ? <span className="block text-muted-foreground">{trace.delivery_basis}</span> : null}
           </p>
           {trace.lines && trace.lines.length > 0 && (
@@ -359,7 +364,7 @@ function ItemTraceView() {
                     <tr key={line.order_line} className="border-t align-top" data-testid="item-trace-line">
                       <td className="pr-3">{line.order_line}</td>
                       <td className="pr-3">
-                        {line.dispatch === 'unproven'
+                        {!line.dispatch ? 'Shipment unknown' : line.dispatch === 'unproven'
                           ? 'No shipment record'
                           : `${line.dispatch.status === 'full' ? 'Complete' : 'Partial'}: ${line.dispatch.shipped_qty} of ${line.dispatch.ordered_qty} shipped`}
                       </td>
@@ -367,7 +372,7 @@ function ItemTraceView() {
                         {line.delivery_status === 'receipt_recorded' ? 'Received (recorded)' : line.delivery_status === 'pod_received' ? 'POD received (billed; qty unverified)' : 'Not confirmed'}
                       </td>
                       <td className="pr-3">
-                        {line.production_allocation === 'none'
+                        {!line.production_orders.length || line.production_allocation === 'none'
                           ? 'None linked'
                           : `${line.production_orders.join(', ')} (order-level; not proven for this line)`}
                       </td>
