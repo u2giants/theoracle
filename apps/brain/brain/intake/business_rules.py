@@ -35,7 +35,7 @@ FOLDER = "docs/business-rules"
 SYNC_INTERVAL_SECONDS = 6 * 3600
 MAX_SECTION_CHARS = 6000
 # Bump when parsing or passage text changes, so every topic is stored again.
-PARSER_VERSION = "3"
+PARSER_VERSION = "4"
 # Library navigation pages, not rules.
 SKIP_FILES = {"README.md", "application-map.md"}
 SKIP_PREFIXES = ("audit-inventory",)
@@ -109,11 +109,6 @@ def _first_sentence(text: str) -> str:
     return re.split(r"\.\s+(?=[A-Z])", text, maxsplit=1)[0].rstrip(".")
 
 
-def _last_date(text: str | None) -> str | None:
-    dates = _DATE.findall(text or "")
-    return dates[-1] if dates else None
-
-
 def _marker(block: str) -> Status | None:
     """Status, authority and effective date from the first lines of a block."""
     head = "\n".join(block.strip().splitlines()[:6])
@@ -127,7 +122,7 @@ def _marker(block: str) -> Status | None:
     return (
         _norm(m.group(1)),
         authority,
-        (eff.group(1) if eff else _last_date(authority)),
+        eff.group(1) if eff else None,
     )
 
 
@@ -141,8 +136,8 @@ def _lead_marker(head: str) -> Status | None:
     stated = _clean(rest[: paren.start()] if paren else rest)
     date = _DATE.fullmatch(stated) or _LONG_DATE.fullmatch(stated)
     authority = (_clean(paren.group(1)) if paren else (None if date else stated)) or None
-    effective = _last_date(stated)
-    long_date = _LONG_DATE.search(stated)
+    effective = stated if _DATE.fullmatch(stated) else None
+    long_date = _LONG_DATE.fullmatch(stated)
     if effective is None and long_date:
         try:
             effective = (
@@ -251,7 +246,7 @@ def parse_topic(path: str, md: str) -> Topic:
     authority = (page[1] if page and page[1] else None) or (
         _first_sentence(_clean(page_auth.group(1))) if page_auth else None
     )
-    effective = (page[2] if page else None) or _last_date(authority)
+    effective = page[2] if page else None
     page_status: Status = (page[0] if page else "Unknown", authority, effective)
     topic = Topic(path, title, page[0] if page else None, authority)
 
@@ -407,17 +402,20 @@ def library_commit(conn: Any) -> str | None:
 
 def store_topic(
     conn: Any, topic: Topic, md: str, commit: str, committed: str | None
-) -> tuple[str, list[tuple[str, str]]]:
-    """Store a topic; returns (outcome, [(chunk_id, text)] needing vectors)."""
+) -> str:
+    """Store a topic and return the sync outcome."""
     data = md.encode()
-    digest = hashlib.sha256(f"parser:{PARSER_VERSION}\n".encode() + data).hexdigest()
+    # Identical files at different paths have different rule permalinks.
+    digest = hashlib.sha256(
+        f"parser:{PARSER_VERSION}\n{topic.path}\0".encode() + data
+    ).hexdigest()
     live = conn.execute(
         "SELECT id::text, sha256 FROM cmap.source WHERE origin = %s AND external_ref = %s "
         "AND retracted_at IS NULL",
         (ORIGIN, topic.path),
     ).fetchall()
     if any(sha == digest for _sid, sha in live):
-        return "unchanged", []
+        return "unchanged"
     from brain.intake.retract import retract_or_delete_source_data  # noqa: PLC0415
 
     if live:
@@ -444,15 +442,13 @@ def store_topic(
             str(committed)[:10] if committed else None,
         ),
     ).fetchone()[0]
-    todo: list[tuple[str, str]] = []
     for ordinal, (text, locator) in enumerate(passages(topic, commit)):
-        cid = conn.execute(
+        conn.execute(
             "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
-            "VALUES (%s, %s, %s, %s, %s) RETURNING id::text",
+            "VALUES (%s, %s, %s, %s, %s)",
             (source_id, ordinal, Json(locator), text, max(1, len(text) // 4)),
-        ).fetchone()[0]
-        todo.append((cid, text))
-    return ("versioned" if live else "created"), todo
+        )
+    return "versioned" if live else "created"
 
 
 def retract_removed(conn: Any, present: set[str]) -> int:
@@ -505,13 +501,18 @@ def sync(
     )
     if not force and library_commit(conn) == f"{commit}@{PARSER_VERSION}":
         result["skipped"] = True
-        return result
-    for path, md in sorted(files.items()):
-        outcome, todo = store_topic(conn, parse_topic(path, md), md, commit, committed)
-        result[outcome] += 1
-        result["todo"].extend(todo)
-    result["retracted"] = retract_removed(conn, set(files))
-    mark_commit(conn, f"{commit}@{PARSER_VERSION}")
+    else:
+        for path, md in sorted(files.items()):
+            outcome = store_topic(conn, parse_topic(path, md), md, commit, committed)
+            result[outcome] += 1
+        result["retracted"] = retract_removed(conn, set(files))
+        mark_commit(conn, f"{commit}@{PARSER_VERSION}")
+    # Embedding runs after commit. Recover unfinished batches even on a skipped snapshot.
+    result["todo"] = conn.execute(
+        "SELECT c.id::text, c.text FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
+        "WHERE s.origin = %s AND s.retracted_at IS NULL AND c.embedding IS NULL",
+        (ORIGIN,),
+    ).fetchall()
     return result
 
 

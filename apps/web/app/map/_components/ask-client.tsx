@@ -114,6 +114,18 @@ const LENS_OPTIONS = [
 
 type Turn = { question: string; answer: Answer | null; error: string | null };
 
+function citationHref(cite: Citation): string {
+  const link = cite.locator?.permalink;
+  if (
+    cite.locator?.origin === 'business_rules' &&
+    typeof link === 'string' &&
+    link.startsWith('https://github.com/popcre/shared-db/blob/')
+  ) {
+    return link;
+  }
+  return sourceHref(cite.source_id, cite.chunk_id);
+}
+
 // Turn every [n] marker in rendered text into a link to the cited passage.
 function withCitationLinks(children: ReactNode, citations: Citation[]): ReactNode {
   if (typeof children === 'string') {
@@ -125,7 +137,7 @@ function withCitationLinks(children: ReactNode, citations: Citation[]): ReactNod
       return (
         <Link
           key={index}
-          href={sourceHref(cite.source_id, cite.chunk_id)}
+          href={citationHref(cite)}
           data-testid="citation-marker"
           title={`${cite.title}: “${cite.quote}”`}
           className="text-blue-700 underline"
@@ -257,7 +269,7 @@ function AnswerView({ answer, isAdmin }: { answer: Answer; isAdmin: boolean }) {
         <ol className="list-decimal space-y-1 pl-5 text-xs">
           {answer.citations.map((cite, index) => (
             <li key={`${cite.source_id}-${index}`}>
-              <Link href={sourceHref(cite.source_id, cite.chunk_id)} className="underline">
+              <Link href={citationHref(cite)} className="underline">
                 {cite.title}
               </Link>
               : “{cite.quote}”
