@@ -961,12 +961,12 @@ def run_collect(
                 if (
                     mailbox_failure is not None
                     and mode == "delta"
-                    and failed == len(people)
+                    and failed + no_acct == len(people)
                     and not origin_failed
                 ):
-                    # Only a delta pass can establish that every mailbox failed.
+                    # Only a delta pass can establish that every existing mailbox failed.
                     _record_failure(conn, origin, *mailbox_failure)
-            if (ok or no_acct) and not origin_failed:
+            if (ok or (no_acct and origin != "email")) and not origin_failed:
                 _record_success(conn, origin)
                 if origin == "clickup" and mode == "delta" and full_pass:
                     try:

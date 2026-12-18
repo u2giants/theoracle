@@ -1008,6 +1008,25 @@ def test_one_mailbox_500_never_degrades_the_email_connector(
     assert _state(db, "email")["status"] == "degraded"
 
 
+@pytest.mark.parametrize("codes", [(404, 500), (500, 404)])
+def test_missing_mailbox_cannot_clear_email_failure(
+    db: Any, monkeypatch: pytest.MonkeyPatch, codes: tuple[int, int]
+) -> None:
+    _roster(db, EMP_A, ["email"])
+    _roster(db, EMP_B, ["email"])
+    _cursor(db, "email", **{EMP_A: T0, EMP_B: T0})
+    responses = iter(codes)
+
+    def fetch(*_args: Any) -> PartitionResult:
+        raise _http_error(next(responses))
+
+    _fetchers(monkeypatch, email=fetch)
+    report = collect.run_collect(_settings())
+    assert report["partitions_no_account"] == report["partitions_failed"] == 1
+    state = _state(db, "email")
+    assert state["status"] == "degraded" and state["backoff_until"] is not None
+
+
 @pytest.mark.parametrize("case", ["delta", "backfill", "auth_expired"])
 def test_mailbox_lock_timeout_records_stale_without_overwriting_connector_health(
     db: Any, monkeypatch: pytest.MonkeyPatch, case: str
