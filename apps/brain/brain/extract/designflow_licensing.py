@@ -282,7 +282,8 @@ def tag_licensing_function(conn: Any, function_id: str | None) -> int:
     Function-routed answers filter on ``chunk_function``; untagged records
     never reach a licensing question. Idempotent, and it also backfills
     records stored before tagging existed. Existing rows (admin or auto) are
-    left as they are. Returns the number of chunk rows added. Does not commit.
+    preserved except for unsupported automatic company-wide fallbacks.
+    Returns the number of chunk rows added. Does not commit.
     """
     if function_id is None:
         return 0
@@ -300,6 +301,18 @@ def tag_licensing_function(conn: Any, function_id: str | None) -> int:
         "WHERE s.origin = %s AND s.retracted_at IS NULL "
         "ON CONFLICT (source_id, function_id) DO NOTHING",
         (function_id, ORIGIN),
+    )
+    # The rollup may have committed a fallback while these tags were pending.
+    # Keep admin assignments and genuine company-wide chunk evidence.
+    conn.execute(
+        "DELETE FROM cmap.source_function sf USING cmap.source s, cmap.function f "
+        "WHERE s.id = sf.source_id AND s.origin = %s AND s.retracted_at IS NULL "
+        "AND sf.origin = 'auto' AND f.id = sf.function_id AND f.key = 'executive-company-wide' "
+        "AND EXISTS (SELECT 1 FROM cmap.source_function tag "
+        "  WHERE tag.source_id = s.id AND tag.function_id = %s) "
+        "AND NOT EXISTS (SELECT 1 FROM cmap.chunk c JOIN cmap.chunk_function cf "
+        "  ON cf.chunk_id = c.id WHERE c.source_id = s.id AND cf.function_id = sf.function_id)",
+        (ORIGIN, function_id),
     )
     return added
 
