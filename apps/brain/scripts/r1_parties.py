@@ -28,7 +28,7 @@ def connect() -> psycopg.Connection:
 
 COVERAGE = """
 SELECT side, count(*) AS people,
-       count(*) FILTER (WHERE role <> '' AND role_basis IN ('directory','evidence','directory+evidence')) AS with_role,
+       count(*) FILTER (WHERE role <> '' AND role_basis IN ('directory','evidence','directory+evidence','corrected')) AS with_role,
        count(*) FILTER (WHERE job_context <> '') AS with_job_context,
        count(*) FILTER (WHERE role_basis = 'unknown') AS open_for_owner
 FROM cmap.party GROUP BY side ORDER BY side
@@ -39,7 +39,7 @@ def main(argv: list[str]) -> None:
     cmd = argv[0]
     with connect() as conn:
         if cmd == "schema":
-            for name in ("083_party_roles_and_exchange_readings.sql", "084_r1_corrections_and_stage_timing.sql"):
+            for name in ("083_party_roles_and_exchange_readings.sql", "084_r1_corrections_and_stage_timing.sql", "085_party_aliases.sql"):
                 conn.execute((Path(__file__).parents[1] / "brain/sql" / name).read_text())
             conn.commit()
         elif cmd == "collect":
@@ -47,6 +47,21 @@ def main(argv: list[str]) -> None:
             conn.commit()
         elif cmd == "profile":
             print(parties.profile_parties(conn, limit=int(argv[1]) if len(argv) > 1 else None, workers=int(argv[2]) if len(argv) > 2 else 4))
+        elif cmd == "reprofile-open":
+            limit = int(argv[1]) if len(argv) > 1 else None
+            workers = int(argv[2]) if len(argv) > 2 else 4
+            conn.execute(
+                "UPDATE cmap.party SET profiled_at = NULL WHERE side IN ('internal','external','unknown') "
+                "AND (role_basis = 'unknown' OR confidence < 0.5) AND role_basis <> 'corrected'"
+            )
+            conn.commit()
+            print(parties.profile_parties(conn, limit=limit, workers=workers))
+        elif cmd == "sync":
+            limit = int(argv[1]) if len(argv) > 1 else None
+            workers = int(argv[2]) if len(argv) > 2 else 4
+            print(parties.collect_parties(conn))
+            conn.commit()
+            print(parties.profile_parties(conn, limit=limit, workers=workers))
         elif cmd == "read":
             pairs = list(zip(argv[1::2], argv[2::2], strict=True))
             print(exchanges.read_threads(conn, pairs))

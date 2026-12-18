@@ -115,6 +115,9 @@ class Settings(BaseSettings):
     brain_community_prune_enabled: bool = True
     brain_interview_enabled: bool = False
     brain_interview_weekly_cap: int = 2
+    brain_party_sync_enabled: bool = True
+    brain_party_sync_interval_seconds: int = 900
+    brain_party_profile_batch_limit: int = 120
     # Rollback switch for the interview fast lane (#604 plan Step 4). Off sends
     # every job to the main lane and starts only the main worker.
     brain_interview_lane_enabled: bool = True
@@ -203,6 +206,20 @@ class Settings(BaseSettings):
     def _validate_colab_max_batch_size(cls, v: int) -> int:
         if not 1 <= v <= 256:
             raise ValueError("brain_colab_max_batch_size must be between 1 and 256")
+        return v
+
+    @field_validator("brain_party_sync_interval_seconds")
+    @classmethod
+    def _validate_party_sync_interval_seconds(cls, v: int) -> int:
+        if not 60 <= v <= 1800:
+            raise ValueError("brain_party_sync_interval_seconds must be between 60 and 1800")
+        return v
+
+    @field_validator("brain_party_profile_batch_limit")
+    @classmethod
+    def _validate_party_profile_batch_limit(cls, v: int) -> int:
+        if not 1 <= v <= 500:
+            raise ValueError("brain_party_profile_batch_limit must be between 1 and 500")
         return v
 
 

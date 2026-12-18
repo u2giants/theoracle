@@ -69,6 +69,7 @@ from brain.read.pipeline import handle_read_source
 from brain.read.state import lock_source_generation
 from brain.recommend.recommend import handle_recommend
 from brain.reembed import handle_reembed
+from brain.resolve.parties import handle_party_sync, maybe_queue_party_sync
 from brain.resolve.resolve import handle_resolve
 
 logger = logging.getLogger(__name__)
@@ -100,6 +101,7 @@ HANDLERS: dict[str, Handler] = {
     "interview_tick": handle_interview_tick,
     "reembed": handle_reembed,
     "directory_sync": handle_directory_sync,
+    "party_sync": handle_party_sync,
     "order_history_sync": handle_order_history_sync,
     "designflow_journey_sync": handle_designflow_journey_sync,
     "business_rules_sync": handle_business_rules_sync,
@@ -249,6 +251,7 @@ PRIORITY_KINDS: tuple[str, ...] = (
     # The staff directory sync (about 7 s) lifts people onto roles; it waited
     # over 24 hours behind the read backlog (#768, 2026-12-08).
     "directory_sync",
+    "party_sync",
     # The hourly healer queues reads for stranded sources; behind the
     # decisions backlog it last ran 12-07 and 3,457 email/Teams sources sat
     # unread with no job (#768, 2026-12-09).
@@ -679,6 +682,7 @@ def _run_main_schedules(stop: threading.Event | None = None) -> None:
     steps = (
         ("interview tick scheduling", maybe_queue_interview_tick),
         ("directory sync scheduling", maybe_queue_directory_sync),
+        ("party sync scheduling", maybe_queue_party_sync),
         ("order history sync scheduling", maybe_queue_order_history_sync),
         ("designflow journey sync scheduling", maybe_queue_designflow_journey_sync),
         ("business rules sync scheduling", maybe_queue_business_rules_sync),

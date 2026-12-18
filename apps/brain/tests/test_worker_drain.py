@@ -108,6 +108,7 @@ def test_drain_stops_scheduler_lets_running_job_finish_and_resumes(
     for attr in (
         "maybe_queue_interview_tick",
         "maybe_queue_directory_sync",
+        "maybe_queue_party_sync",
         "maybe_queue_structured_backfill",
         "maybe_queue_intake",
         "maybe_queue_meeting_sweep",

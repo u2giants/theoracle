@@ -1,4 +1,7 @@
-from brain.resolve.parties import item_parties
+import json
+
+from brain.resolve import parties
+from brain.resolve.parties import PartyFacts, item_parties
 
 
 def _addr(a: str, n: str = "") -> dict:
@@ -66,3 +69,203 @@ def test_plan_groups_measure_lateness_only_from_recorded_actuals():
     g = groups[0]
     assert g["basis"] == "designflow_plan" and g["pending"] == 2
     assert g["planned_days_median"] == 10 and g["actual_days_median"] == 20 and g["late_share"] == 1.0
+
+
+def _facts(key: str, name: str, email: str | None = None) -> PartyFacts:
+    fact = PartyFacts(key, email=email)
+    fact.names[name] = 1
+    fact.sent = 1
+    return fact
+
+
+def test_email_key_strips_trailing_dots_and_rejects_empty_domain() -> None:
+    assert parties.email_key(" Buyer@Retail.Example... ") == "email:buyer@retail.example"
+    assert parties.email_key("name@") is None
+
+
+def test_name_normalization_handles_diacritics_last_first_and_suffix() -> None:
+    assert parties._norm_person_name("Buyer, Érica (POP) - nd") == "erica buyer"
+    assert parties._norm_person_name("Érica Núñez") == parties._norm_person_name("Erica Nunez")
+
+
+def test_merge_identities_links_staff_aliases_external_guests_and_automation() -> None:
+    emp = ("emp-1", "erica@popcre.com", "Erica Nunez", "Designer", "Design", False)
+    facts = {
+        "email:erica@popcre.com": _facts("email:erica@popcre.com", "Érica Núñez", "erica@popcre.com"),
+        "email:erica@edgeho.me": _facts("email:erica@edgeho.me", "Erica Nunez", "erica@edgeho.me"),
+        "teams:erica": _facts("teams:erica", "Erica Nunez"),
+        "email:erica.nunez@gmail.com": _facts("email:erica.nunez@gmail.com", "Erica Nunez", "erica.nunez@gmail.com"),
+        "email:licensing@popcre.com": _facts("email:licensing@popcre.com", "Licensing", "licensing@popcre.com"),
+        "email:licensing@edgeho.me": _facts("email:licensing@edgeho.me", "Licensing", "licensing@edgeho.me"),
+        "email:licensing@pop-creations.com": _facts("email:licensing@pop-creations.com", "Licensing", "licensing@pop-creations.com"),
+        "teams:carol": _facts("teams:carol", "Buyer, Carol"),
+        "email:carol.buyer@retail.example": _facts("email:carol.buyer@retail.example", "Carol Buyer", "carol.buyer@retail.example"),
+        "email:carol.buyer.-nd@retail.example": _facts("email:carol.buyer.-nd@retail.example", "Carol Buyer", "carol.buyer.-nd@retail.example"),
+        "email:bob+popdamqa1@popcre.com": _facts("email:bob+popdamqa1@popcre.com", "QA", "bob+popdamqa1@popcre.com"),
+        "teams:bot": _facts("teams:bot", "Fireflies.ai Notetaker"),
+    }
+    by_email = {"erica@popcre.com": emp, "erica@edgeho.me": emp}
+    by_local = {"erica": emp}
+    by_name = {"erica nunez": [emp]}
+    merged, aliases, emp_by_canonical = parties.merge_identities(
+        facts, by_email, by_local, by_name, {"erica": [emp]}, set(parties.POP_DOMAINS),
+    )
+    assert len({"email:erica@popcre.com", "email:erica@edgeho.me", "teams:erica", "email:erica.nunez@gmail.com"} & set(merged)) == 1
+    assert emp_by_canonical["email:erica@popcre.com"] == emp
+    assert aliases["email:erica@edgeho.me"][1] == "same_employee"
+    assert len({"email:licensing@popcre.com", "email:licensing@edgeho.me", "email:licensing@pop-creations.com"} & set(merged)) == 1
+    assert aliases["teams:carol"][0] == "email:carol.buyer@retail.example"
+    assert aliases["email:carol.buyer.-nd@retail.example"][0] == "email:carol.buyer@retail.example"
+    assert "email:bob+popdamqa1@popcre.com" in merged
+    assert "teams:bot" in merged
+
+
+def test_merge_identities_does_not_link_first_name_or_generic_company_name() -> None:
+    emp = ("emp-2", "emma@popcre.com", "Emma Employee", "", "", False)
+    facts = {
+        "email:emma@retail.example": _facts("email:emma@retail.example", "emma", "emma@retail.example"),
+        "email:one@acme.example": _facts("email:one@acme.example", "ACME Solutions", "one@acme.example"),
+        "email:two@acme.example": _facts("email:two@acme.example", "ACME Solutions", "two@acme.example"),
+    }
+    merged, aliases, _ = parties.merge_identities(
+        facts, {}, {}, {"emma employee": [emp]}, {"emma": [emp]}, set(parties.POP_DOMAINS),
+    )
+    assert len(merged) == 3
+    assert aliases == {}
+
+
+def test_keep_sample_prefers_mentions_and_substantive_text() -> None:
+    samples = [{"subject": "Brief", "text": "short", "from": ""}]
+    assert parties._keep_sample(
+        samples,
+        {"subject": "Thread", "text": "Hi Carol, the shipment arrived at the warehouse today.", "from": ""},
+        1,
+        {"carol"},
+    )
+    assert samples[0]["subject"] == "Thread"
+    assert not parties._keep_sample(
+        samples,
+        {"subject": "Thread", "text": "Hi Carol, the shipment arrived at the warehouse today.", "from": ""},
+        1,
+        {"carol"},
+    )
+
+
+def test_profile_input_includes_domain_colleagues_and_party_context(db) -> None:
+    db.execute("DELETE FROM cmap.party WHERE identity_key LIKE 'email:%@retail.example'")
+    db.execute(
+        "INSERT INTO cmap.party (identity_key, email, display_name, side, role, role_basis, confidence, organization, org_kind, messages_sent, messages_received) "
+        "VALUES ('email:peer@retail.example','peer@retail.example','Retail Peer','external','Retail buyer','evidence',0.8,'Retail Co','customer',12,9)"
+    )
+    db.commit()
+    profile = {
+        "aliases": ["teams:carol"], "directory_disabled": True, "shared_mailbox_hint": True,
+        "sends_to": [], "hears_from": [], "sent_samples": [], "received_samples": [],
+    }
+    prompt = parties._profile_input(db, [("email:carol@retail.example", "Carol", profile, 0, 3, "external", None)])
+    assert '"same_domain_known"' in prompt and "Retail buyer" in prompt
+    assert '"aliases": ["teams:carol"]' in prompt
+    assert '"directory_disabled": true' in prompt
+    assert '"shared_mailbox_hint": true' in prompt
+
+
+def test_party_sync_disabled_and_interval_gating(db, monkeypatch) -> None:
+    from brain.config import Settings
+
+    db.execute("DELETE FROM cmap.job WHERE kind = 'party_sync'")
+    db.commit()
+    disabled = Settings(brain_party_sync_enabled=False)
+    assert parties.run_party_sync(disabled) == {"enabled": False}
+    assert not parties.maybe_queue_party_sync(disabled)
+    enabled = Settings(brain_party_sync_enabled=True, brain_party_sync_interval_seconds=900)
+    assert parties.maybe_queue_party_sync(enabled)
+    assert not parties.maybe_queue_party_sync(enabled)
+    db.execute("UPDATE cmap.job SET state='done', finished_at=now()-interval '901 seconds' WHERE kind='party_sync'")
+    db.commit()
+    assert parties.maybe_queue_party_sync(enabled)
+    db.execute("DELETE FROM cmap.job WHERE kind = 'party_sync'")
+    db.commit()
+
+
+def test_party_sync_runs_collect_then_bounded_profile(db, monkeypatch) -> None:
+    from brain.config import Settings
+
+    calls = []
+    monkeypatch.setattr(parties, "collect_parties", lambda conn: calls.append("collect") or {"total": 0})
+    monkeypatch.setattr(parties, "profile_parties", lambda conn, **kwargs: calls.append(("profile", kwargs)) or {"profiled": 0})
+
+    class _Pool:
+        def connection(self):
+            from contextlib import nullcontext
+            return nullcontext(db)
+
+    monkeypatch.setattr("brain.db.get_pool", lambda cfg: _Pool())
+    out = parties.run_party_sync(Settings(brain_party_sync_enabled=True, brain_party_profile_batch_limit=17))
+    assert out == {"enabled": True, "collected": {"total": 0}, "profiled": {"profiled": 0}}
+    assert calls == ["collect", ("profile", {"limit": 17, "only_unprofiled": True, "workers": 4})]
+
+
+def test_collect_parties_merges_aliases_and_preserves_corrected_state(db, monkeypatch) -> None:
+    from brain.resolve.understanding import record_correction
+
+    ids = ["r1fu-staff", "r1fu-guest", "r1fu-mail", "r1fu-teams", "r1fu-generic", "r1fu-emma"]
+    db.execute("DELETE FROM cmap.intake_item WHERE external_id = ANY(%s)", (ids,))
+    db.execute("DELETE FROM cmap.party_alias WHERE identity_key LIKE 'email:%@r1followup.example' OR identity_key LIKE 'teams:r1fu%%' OR identity_key IN ('email:carol.alias@retail.example')")
+    db.execute("DELETE FROM cmap.party WHERE identity_key LIKE 'email:%@r1followup.example' OR identity_key LIKE 'teams:r1fu%%' OR identity_key IN ('email:carol@retail.example')")
+    db.execute("DELETE FROM public.employees WHERE email LIKE '%@r1followup.example' OR email IN ('erica@popcre.com','erica@edgeho.me','emma@popcre.com')")
+    active_id = db.execute(
+        "INSERT INTO public.employees (id,email,name,role,department,disabled_at) VALUES (gen_random_uuid(),'erica@popcre.com','Erica Nunez','Designer','Design',NULL) RETURNING id"
+    ).fetchone()[0]
+    disabled_id = db.execute(
+        "INSERT INTO public.employees (id,email,name,role,department,disabled_at) VALUES (gen_random_uuid(),'erica@edgeho.me','Erica Nunez','','',now()) RETURNING id"
+    ).fetchone()[0]
+    assert active_id != disabled_id
+    db.execute("INSERT INTO public.employees (id,email,name,role) VALUES (gen_random_uuid(),'emma@popcre.com','Emma Employee','Designer')")
+
+    def insert(external_id, sender, name, origin="email", recipients=None):
+        raw = {"from": _addr(sender, name), "toRecipients": [_addr(*r) for r in recipients or []], "ccRecipients": [], "subject": "Sample"}
+        db.execute(
+            "INSERT INTO cmap.intake_item (origin,external_id,thread_key,sent_at,body_text,raw) VALUES (%s,%s,'r1-followup-thread',now(),%s,%s::jsonb)",
+            (origin, external_id, "Evidence about " + name + " and the delivery." * 30, json.dumps(raw)),
+        )
+
+    insert(ids[0], "erica@popcre.com", "Érica Núñez", recipients=[("erica@edgeho.me", "Erica Nunez")])
+    insert(ids[1], "carol@retail.example", "Carol Buyer")
+    raw = {"from": {"user": {"id": "r1fu-carol", "displayName": "Buyer, Carol"}}, "mentions": []}
+    db.execute("INSERT INTO cmap.intake_item (origin,external_id,thread_key,sent_at,body_text,raw) VALUES ('teams_chat',%s,'r1-followup-thread',now(),'Carol buyer evidence',%s::jsonb)", (ids[3], json.dumps(raw)))
+    insert(ids[2], "one@r1followup.example", "ACME Solutions")
+    insert(ids[4], "two@r1followup.example", "ACME Solutions")
+    insert(ids[5], "emma@retail.example", "Emma")
+    db.execute("INSERT INTO cmap.party (identity_key,display_name,email,side,role,role_basis,confidence,organization,profiled_at) VALUES ('email:one@r1followup.example','ACME Solutions','one@r1followup.example','internal','POP employee','evidence',0.8,'POP Creations',now())")
+    db.execute("INSERT INTO cmap.party (identity_key,display_name,email,side,role,role_basis,confidence,organization,profiled_at) VALUES ('email:carol@retail.example','Carol Buyer','carol@retail.example','external','Buyer','corrected',1,'Retail Co',now()) ON CONFLICT (identity_key) DO UPDATE SET role='Buyer',role_basis='corrected',confidence=1,organization='Retail Co',profiled_at=now()")
+    db.commit()
+
+    stats = parties.collect_parties(db)
+    db.commit()
+    staff = db.execute("SELECT identity_key,employee_id FROM cmap.party WHERE identity_key LIKE 'email:erica%@%'").fetchall()
+    assert len(staff) == 1 and str(staff[0][1]) == str(active_id)
+    assert db.execute("SELECT canonical_key FROM cmap.party_alias WHERE identity_key='email:erica@edgeho.me'").fetchone()[0] == staff[0][0]
+    assert db.execute("SELECT side FROM cmap.party WHERE identity_key='email:carol@retail.example'").fetchone()[0] == "external"
+    assert db.execute("SELECT role_basis FROM cmap.party WHERE identity_key='email:carol@retail.example'").fetchone()[0] == "corrected"
+    assert db.execute("SELECT side,profiled_at FROM cmap.party WHERE identity_key='email:one@r1followup.example'").fetchone() == ("external", None)
+    assert db.execute("SELECT count(*) FROM cmap.party WHERE identity_key IN ('email:one@r1followup.example','email:two@r1followup.example')").fetchone()[0] == 2
+    assert db.execute("SELECT side,person_entity_id FROM cmap.party WHERE identity_key='email:emma@retail.example'").fetchone() == ("external", None)
+    assert stats["merged_aliases"] >= 2
+    assert db.execute("SELECT count(*) FROM cmap.party WHERE identity_key IN ('teams:r1fu-carol','email:erica@edgeho.me')").fetchone()[0] == 0
+
+    rendered = parties.describe(db, ["teams:r1fu-carol", "email:carol@retail.example"])
+    assert rendered["teams:r1fu-carol"] == rendered["email:carol@retail.example"]
+    db.execute(
+        "INSERT INTO cmap.party_alias (identity_key,canonical_key,match_reason) VALUES ('email:carol.alias@retail.example','email:carol@retail.example','test')"
+    )
+    raw = {"from": _addr("carol@retail.example", "Carol Buyer"), "toRecipients": [_addr("carol.alias@retail.example", "Carol Buyer")], "ccRecipients": []}
+    db.execute("INSERT INTO cmap.intake_item (origin,external_id,thread_key,sent_at,body_text,raw) VALUES ('email','r1fu-context','r1-followup-thread',now(),'Duplicate identity context',%s::jsonb)", (json.dumps(raw),))
+    db.commit()
+    assert parties.people_context(db, "email", "r1-followup-thread").count("Carol Buyer") == 1
+
+    from brain.resolve import understanding
+
+    monkeypatch.setattr(understanding, "call_json", lambda *args, **kwargs: ({"reason": "External retailer evidence", "rule": "", "similar": {}}, "test"))
+    result = record_correction(db, kind="party", key="teams:r1fu-carol", field="role", new_value="Retail buyer", reason="confirmed")
+    assert result["reason"] == "confirmed"
+    assert db.execute("SELECT role,role_basis FROM cmap.party WHERE identity_key='email:carol@retail.example'").fetchone() == ("Retail buyer", "corrected")

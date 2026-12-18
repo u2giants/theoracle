@@ -89,6 +89,7 @@ class DirectorySyncPriorityTest(unittest.TestCase):
     def test_directory_sync_is_a_priority_kind(self):
         """#768: role lifting must not wait a day behind the read backlog."""
         self.assertIn("directory_sync", worker.PRIORITY_KINDS)
+        self.assertIn("party_sync", worker.PRIORITY_KINDS)
 
 
 class CommunitiesPriorityTest(unittest.TestCase):
@@ -227,6 +228,7 @@ class ScheduledWorkerTest(unittest.TestCase):
     def test_scheduled_kinds_have_their_own_worker(self):
         """#768: the directory sync waited 90 minutes behind a decisions job."""
         self.assertIn("directory_sync", worker.SCHEDULED_KINDS)
+        self.assertIn("party_sync", worker.SCHEDULED_KINDS)
         self.assertNotIn("resolve", worker.SCHEDULED_KINDS)
         self.assertNotIn("decisions", worker.SCHEDULED_KINDS)
         self.assertNotIn("communities", worker.SCHEDULED_KINDS)
