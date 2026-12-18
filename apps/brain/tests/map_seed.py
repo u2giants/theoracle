@@ -15,6 +15,7 @@ leaves the machine.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -288,6 +289,14 @@ ON CONFLICT (id) DO NOTHING;
 INSERT INTO public.employee_identities (id, employee_id, auth_user_id, email) VALUES
   ('00000000-0000-4000-8000-0000000000e3', '00000000-0000-4000-8000-0000000000e1',
    '00000000-0000-4000-8000-0000000000e2', 'map-e2e@test.invalid')
+ON CONFLICT (id) DO NOTHING;
+INSERT INTO public.employees (id, email, name, role, department, is_admin) VALUES
+  ('00000000-0000-4000-8000-0000000000e4', 'map-e2e-restricted@test.invalid',
+   'Map Test Restricted Employee', 'Design', 'Design', false)
+ON CONFLICT (id) DO NOTHING;
+INSERT INTO public.employee_identities (id, employee_id, auth_user_id, email) VALUES
+  ('00000000-0000-4000-8000-0000000000e6', '00000000-0000-4000-8000-0000000000e4',
+   '00000000-0000-4000-8000-0000000000e5', 'map-e2e-restricted@test.invalid')
 ON CONFLICT (id) DO NOTHING;
 CREATE TABLE IF NOT EXISTS public.departments (
   id text PRIMARY KEY,
@@ -767,6 +776,26 @@ def seed_process_reality(db: Any) -> dict[str, Any]:
     return {"reality_quote": REALITY_QUOTE}
 
 
+def seed_restricted_source(db: Any) -> dict[str, Any]:
+    """Add one synthetic source visible to the admin employee only."""
+    text = "Restricted executive memo — admin only."
+    sid = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, read_state, "
+        "map_eligible, visibility_scope, allowed_employee_ids) VALUES "
+        "('text', 'Executive restricted memo', 'synthetic/restricted-memo', %s, 40, "
+        "'read', false, 'restricted', ARRAY['00000000-0000-4000-8000-0000000000e1']::uuid[]) "
+        "RETURNING id::text",
+        (hashlib.sha256(b"restricted-memo").hexdigest(),),
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 0, '{}'::jsonb, %s, %s)",
+        (sid, text, len(text) // 4),
+    )
+    db.commit()
+    return {"restricted_source_id": sid}
+
+
 def main() -> None:
     """Seed the database in ``DATABASE_URL`` (never the shared test DB)."""
     import psycopg
@@ -794,6 +823,7 @@ def main() -> None:
         ids.update(seed_contradictions(db))
         ids.update(seed_decisions(db))
         ids.update(seed_process_reality(db))
+        ids.update(seed_restricted_source(db))
         ids.update(seed_translations(db, ids))
     print(json.dumps(ids))
 

@@ -35,6 +35,7 @@ MAX_EXAMPLES = 25
 # Stage key → (title, licensing-status pattern or None for the design stage).
 STAGE_SOURCES: dict[str, tuple[str, str | None]] = {
     "design": ("DesignFlow PLM design records", None),
+    "costing": ("DesignFlow PLM RFQ costing records", None),
     "licensor_concept": (
         "DesignFlow PLM licensor concept approval records",
         r"concept|ready to submit|linesheet",
@@ -82,6 +83,28 @@ FROM plm.licensing_status
 WHERE nullif(btrim(milestone), '') IS NOT NULL
 GROUP BY 1 ORDER BY 2 DESC, 1
 """
+COSTING_COUNTS_SQL = '''
+SELECT count(*),
+       count(*) FILTER (WHERE "rfqItem_fob_cost" IS NOT NULL),
+       count(*) FILTER (WHERE "rfqItem_choosen_vendor" IS NOT NULL)
+FROM plm."RFQItem"
+'''
+COSTING_QUOTES_SQL = """
+SELECT count(*), count(*) FILTER (WHERE req_status = 2)
+FROM plm."RFQVendor"
+"""
+COSTING_EXAMPLES_SQL = '''
+SELECT nullif(btrim(r."rfqItem_style_number"), ''),
+       r."rfqItem_fob_cost",
+       r."rfqItem_choosen_vendor",
+       max(v.quote_date)::date AS latest_quote
+FROM plm."RFQItem" r
+LEFT JOIN plm."RFQVendor" v ON v."RFQitem_id_fk" = r."rfqItem_id"
+GROUP BY r."rfqItem_id", r."rfqItem_style_number", r."rfqItem_fob_cost",
+         r."rfqItem_choosen_vendor", r."rfqItem_date_modified"
+ORDER BY max(v.quote_date) DESC NULLS LAST, r."rfqItem_date_modified" DESC NULLS LAST, r."rfqItem_id" DESC
+LIMIT %(n)s
+'''
 
 
 def stage_documents(src: Any, days: int = WINDOW_DAYS) -> dict[str, str]:
@@ -123,6 +146,29 @@ def stage_documents(src: Any, days: int = WINDOW_DAYS) -> dict[str, str]:
         ).fetchall():
             lines.append(f"- Item {item}: {status}" + (f" on {when}" if when else ""))
         docs[key] = "\n".join(lines)
+    try:
+        rfq_total, with_fob, with_vendor = src.execute(COSTING_COUNTS_SQL).fetchone()
+        quote_total, quoted = src.execute(COSTING_QUOTES_SQL).fetchone()
+        if rfq_total:
+            lines = [
+                f"DesignFlow PLM RFQ costing records: {rfq_total} RFQ items ({with_fob} with FOB cost, {with_vendor} with a chosen vendor); {quote_total} vendor quote rows ({quoted} quoted).",
+                "RFQ style numbers are not DesignFlow item numbers; no key links RFQ records to item numbers before the Item Details quoting stage.",
+                "Recent RFQ costing records:",
+            ]
+            for style, fob, vendor, latest_quote in src.execute(
+                COSTING_EXAMPLES_SQL, {"n": MAX_EXAMPLES}
+            ).fetchall():
+                line = f"- RFQ {style or 'unknown'}"
+                if fob is not None:
+                    line += f", FOB {fob}"
+                if vendor is not None:
+                    line += f", vendor {vendor}"
+                if latest_quote is not None:
+                    line += f", quoted {latest_quote}"
+                lines.append(line)
+            docs["costing"] = "\n".join(lines)
+    except psycopg.errors.InsufficientPrivilege:
+        src.rollback()
     return docs
 
 

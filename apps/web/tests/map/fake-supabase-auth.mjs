@@ -8,6 +8,8 @@ import { createServer } from 'node:http';
 const port = Number(process.env.MAP_E2E_AUTH_PORT ?? 54399);
 const token = process.env.MAP_E2E_ACCESS_TOKEN ?? 'map-e2e-access-token';
 const userId = process.env.MAP_E2E_AUTH_USER_ID ?? '00000000-0000-4000-8000-0000000000e2';
+const restrictedToken = process.env.MAP_E2E_RESTRICTED_ACCESS_TOKEN ?? 'map-e2e-restricted-token';
+const restrictedUserId = process.env.MAP_E2E_RESTRICTED_AUTH_USER_ID ?? '00000000-0000-4000-8000-0000000000e5';
 
 const user = {
   id: userId,
@@ -30,6 +32,11 @@ createServer((req, res) => {
   }
   if (url.pathname === '/auth/v1/user' && req.method === 'GET') {
     const auth = req.headers.authorization ?? '';
+    if (auth === `Bearer ${restrictedToken}`) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ...user, id: restrictedUserId, email: 'map-e2e-restricted@test.invalid' }));
+      return;
+    }
     if (auth === `Bearer ${token}`) {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify(user));

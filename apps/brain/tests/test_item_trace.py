@@ -203,6 +203,7 @@ def test_unknown_item_names_every_gap(db: Any) -> None:
     assert "No ClickUp design task" in gaps
     assert "No DesignFlow licensing records" in gaps
     assert "No customer sales order line" in gaps
+    assert "no key linking RFQ style numbers to item numbers before the Item Details quoting stage" in gaps
 
 
 def _split_order(lines: dict[str, set[str]]) -> dict[str, Any]:

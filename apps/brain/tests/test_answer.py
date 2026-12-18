@@ -1658,6 +1658,13 @@ def test_recompute_aggregate_support(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "[calc:" not in accepted["answer_md"]
     assert accepted["supported_share"] == pytest.approx(1.0)
     assert accepted["_usage"]["calc_rejected"] == 0
+    assert {item["kind"] for item in accepted["calculations"]} == {"median", "rate"}
+    assert all(
+        {"id", "kind", "method", "label", "scope", "display_value", "denominator",
+         "verified_at", "input_record_count", "input_source_count", "input_sources"}
+        <= item.keys()
+        for item in accepted["calculations"]
+    )
 
     swapped = calc_mod.Calculation(
         kind="median",
@@ -1687,6 +1694,7 @@ def test_recompute_aggregate_support(monkeypatch: pytest.MonkeyPatch) -> None:
         out = _verify_calc_sentence(monkeypatch, sentence, [median])
         assert "6.0" not in out["answer_md"] and "7.0" not in out["answer_md"], label
         assert out["unknowns"], label
+        assert out["calculations"] == []
         assert out["_usage"]["calc_rejected"] == 1, label
 
     # Same total, different population: another calculation's id does not
@@ -1718,6 +1726,7 @@ def test_recompute_aggregate_support(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert "6.0" not in revoked["answer_md"]
     assert revoked["unknowns"] == ["Could not verify a calculation."]
+    assert revoked["calculations"] == []
     assert revoked["_usage"]["calc_rejected"] == 1
 
 
@@ -1754,6 +1763,67 @@ def test_calculation_permission_is_rechecked_per_reader(
         answer_mod._EMPLOYEE_ID.reset(token)
     assert seen == ["restricted-reader"]
     assert "6.0" not in out["answer_md"]
+    assert out["calculations"] == []
+
+
+def test_ranked_first_action_is_verified_and_references_revoke_with_any_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inputs = [
+        calc_mod.Input("a1", 1.0, ("src-0",)),
+        calc_mod.Input("a2", 1.0, ("src-1",)),
+        calc_mod.Input("b1", 1.0, ("src-2",)),
+    ]
+    action = calc_mod.Calculation(
+        "first_action", "actions", "synthetic exception roll-up", inputs,
+        label="Recommended first action by evidenced count",
+        action_groups=(("Licensing", ("a1", "a2")), ("Sampling", ("b1",))),
+    )
+    marker = f"[calc:{action.id}]"
+    sentence = f"Recommended first action by evidenced count: {action.expected_action} {marker}."
+    accepted = _verify_calc_sentence(monkeypatch, sentence, [action])
+    assert "(calculated)" in accepted["answer_md"]
+    assert "(uncited)" not in accepted["answer_md"]
+    assert accepted["unknowns"] == []
+    assert accepted["supported_share"] == pytest.approx(1.0)
+    assert [item["kind"] for item in accepted["calculations"]] == ["first_action"]
+
+    for tampered in (
+        f"Recommended first action by evidenced count: review exceptions in Sampling {marker}.",
+        f"Recommended first action by evidenced count: reorganize everything {marker}.",
+        f"Recommended first action by evidenced count: {action.expected_action} because of factory delays {marker}.",
+    ):
+        rejected = _verify_calc_sentence(monkeypatch, tampered, [action])
+        assert marker not in rejected["answer_md"]
+        assert rejected["unknowns"]
+        assert rejected["calculations"] == []
+
+    revoked = _verify_calc_sentence(
+        monkeypatch, sentence, [action], visible=lambda ids: ids - {"src-2"}
+    )
+    assert marker not in revoked["answer_md"]
+    assert revoked["calculations"] == []
+
+
+def test_ranked_first_action_tie_and_undated_next_check() -> None:
+    tied = calc_mod.Calculation(
+        "first_action", "actions", "synthetic roll-up",
+        [calc_mod.Input("a", 1.0, ("src-0",)), calc_mod.Input("b", 1.0, ("src-1",))],
+        label="Recommended first action by evidenced count",
+        action_groups=(("B", ("b",)), ("A", ("a",))),
+    )
+    assert tied.expected_action == "review exceptions in A and B (tied)"
+    assert calc_mod.check_computed_claim(
+        f"Recommended first action by evidenced count: {tied.expected_action} [calc:{tied.id}].",
+        tied,
+        lambda ids: ids,
+    ) is None
+    next_check = calc_mod.Calculation(
+        "first_action", "actions", "synthetic roll-up",
+        [calc_mod.Input("u", 1.0, ("src-3",))],
+        label="Recommended first next check", undated_ids=("u",),
+    )
+    assert next_check.expected_action == "date the undated exceptions"
 
 
 def test_supported_but_wrong_priority_fails() -> None:

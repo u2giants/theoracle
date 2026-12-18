@@ -15,9 +15,29 @@ type Citation = {
   locator: Record<string, unknown> | null;
 };
 
+type CalculationSource = { source_id: string; title: string };
+
+type CalculationRef = {
+  id: string;
+  kind: string;
+  method: string;
+  label: string;
+  scope: string;
+  unit: string;
+  result: number | null;
+  display_value: string;
+  denominator: number;
+  verified_at: string;
+  input_record_count: number;
+  input_source_count: number;
+  input_sources: CalculationSource[];
+  input_sources_truncated?: boolean;
+};
+
 type Answer = {
   answer_md: string;
   citations: Citation[];
+  calculations?: CalculationRef[];
   mode_used: string;
   entities: { id: string; name?: string; canonical_name?: string; type?: string }[];
   communities: { id: string; level: number; title: string }[];
@@ -244,6 +264,28 @@ function AnswerView({ answer, isAdmin }: { answer: Answer; isAdmin: boolean }) {
             </li>
           ))}
         </ol>
+      )}
+      {answer.calculations && answer.calculations.length > 0 && (
+        <section className="min-w-0 space-y-2 rounded border p-3 text-xs" aria-label="Calculation references" data-testid="calculation-references">
+          <h3 className="font-medium">Calculation references</h3>
+          {answer.calculations.map((calc) => (
+            <div key={calc.id} id={`calc-${calc.id}`} className="min-w-0 space-y-1 break-words border-t pt-2 first:border-t-0 first:pt-0" data-testid="calculation-reference">
+              <p className="break-words font-medium">{calc.label}: {calc.display_value} <span className="font-normal text-muted-foreground">(calc:{calc.id})</span></p>
+              <p className="break-words text-muted-foreground">Method: {calc.method}{calc.denominator > 0 ? ` · n=${calc.denominator.toLocaleString()}` : ''}</p>
+              <p className="break-words text-muted-foreground">Scope: {calc.scope}</p>
+              <p className="text-muted-foreground" data-testid="calculation-verified-at">Last verified: {EST_TIME.format(new Date(calc.verified_at))}</p>
+              <details data-testid="calculation-inputs">
+                <summary className="cursor-pointer underline">Permitted input records ({calc.input_record_count.toLocaleString()} across {calc.input_source_count.toLocaleString()} source{calc.input_source_count === 1 ? '' : 's'})</summary>
+                <ul className="mt-1 list-disc space-y-0.5 pl-5">
+                  {calc.input_sources.map((source) => (
+                    <li key={source.source_id} className="break-words"><Link href={sourceHref(source.source_id, null)} className="break-words underline">{source.title}</Link></li>
+                  ))}
+                </ul>
+                {calc.input_sources_truncated && <p className="mt-1 text-muted-foreground">Showing {calc.input_sources.length} of {calc.input_source_count.toLocaleString()} permitted sources.</p>}
+              </details>
+            </div>
+          ))}
+        </section>
       )}
       {answer.strategies_fired?.some((s) => s.startsWith('skipped_') || s.startsWith('answer_budget') || s.endsWith('_timeout')) && (
         <p className="text-xs text-amber-900" data-testid="evidence-limited" role="status">

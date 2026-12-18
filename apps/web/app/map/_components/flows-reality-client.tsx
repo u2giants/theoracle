@@ -186,7 +186,7 @@ type JourneyStage = {
   roles: string[];
   source_ids: string[];
   source_count: number;
-  handoff: { to_stage: string; to_role: string };
+  handoff: { to_stage: string; to_role: string; basis?: string };
   evidence: 'found' | 'missing';
 };
 type Journey = { title: string; stages: JourneyStage[]; gaps: string[] };
@@ -214,7 +214,7 @@ function ItemJourney() {
                   <span className="text-red-600"> — no evidence yet</span>
                 ) : (
                   <>
-                    {' '}— {s.roles.join(', ') || 'role not named'}. Hands to {s.handoff.to_role}.{' '}
+                    {' '}— {s.roles.join(', ') || 'role not named'}. Hands to {s.handoff.to_role}{s.handoff.basis === 'usual order' ? ' (usual order)' : ''}.{' '}
                     <span className="text-muted-foreground">
                       {s.flow_count} flows, {s.source_count} sources.
                     </span>
@@ -265,7 +265,9 @@ type ItemTrace = {
   stages_reached: string[];
   handoffs: ItemHandoff[];
   missing_evidence: string[];
+  stage_proof?: StageProofItem[];
 };
+type StageProofItem = { stage: string; name: string; status: string; evidence_ids: string[]; missing: string | null };
 
 const EST_TIME = new Intl.DateTimeFormat('en-US', {
   timeZone: 'America/New_York',
@@ -335,7 +337,7 @@ function ItemTraceView() {
             ))}
           </ol>
           <p className="text-sm" data-testid="item-trace-delivery">
-            Delivery: {trace.delivery_status === 'receipt_recorded' ? 'customer receipt recorded' : 'not confirmed'}
+            Delivery: {trace.delivery_status === 'receipt_recorded' ? 'customer receipt recorded' : trace.delivery_status === 'pod_received' ? 'proof of delivery received (billed; received qty unverified)' : 'not confirmed'}
             {' · '}Full journey: {trace.end_to_end ? 'complete' : 'incomplete'}
             {trace.delivery_basis ? <span className="block text-muted-foreground">{trace.delivery_basis}</span> : null}
           </p>
@@ -362,7 +364,7 @@ function ItemTraceView() {
                           : `${line.dispatch.status === 'full' ? 'Complete' : 'Partial'}: ${line.dispatch.shipped_qty} of ${line.dispatch.ordered_qty} shipped`}
                       </td>
                       <td className="pr-3">
-                        {line.delivery_status === 'receipt_recorded' ? 'Received (recorded)' : 'Not confirmed'}
+                        {line.delivery_status === 'receipt_recorded' ? 'Received (recorded)' : line.delivery_status === 'pod_received' ? 'POD received (billed; qty unverified)' : 'Not confirmed'}
                       </td>
                       <td className="pr-3">
                         {line.production_allocation === 'none'
@@ -385,6 +387,19 @@ function ItemTraceView() {
                 ? `Some company mail is behind since ${fmtEst(trace.records_freshness.behind_since)}; recent events may be missing.`
                 : `Company mail checked through ${fmtEst(trace.records_freshness.checked_through)}.`}
             </p>
+          )}
+          {trace.stage_proof && trace.stage_proof.length > 0 && (
+            <details className="text-sm" data-testid="item-trace-stages">
+              <summary className="cursor-pointer underline">Stage proof ({trace.stage_proof.length})</summary>
+              <ol className="mt-2 list-decimal space-y-1 pl-6">
+                {trace.stage_proof.map((stage) => (
+                  <li key={stage.stage} className="break-words">
+                    <span className="font-medium">{stage.name}</span>: {stage.status}
+                    {stage.missing && <span className="text-muted-foreground"> — {stage.missing}</span>}
+                  </li>
+                ))}
+              </ol>
+            </details>
           )}
           <h3 className="text-sm font-semibold">Missing evidence</h3>
           <ul className="list-disc pl-6 text-sm" data-testid="item-trace-gaps">
