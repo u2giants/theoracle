@@ -105,7 +105,7 @@ L0_ASK_CHUNK = 64
 # the company report and the open-question refresh, so the cap can never
 # stop the job before the company-wide (level 2) report is written.
 L0_CALLS_PER_REPORT = 8
-TOP_LEVEL_RESERVE = 400
+TOP_LEVEL_RESERVE = 1000
 
 
 def _l0_chunk_size(calls_left: int) -> int:
@@ -2596,15 +2596,30 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             )
 
         # Level 0: one Leiden pass per function bucket — an entity assigned to
-        # several functions appears in one cluster per function.
+        # several functions appears in one cluster per function. Cache fetched
+        # embeddings across buckets so multi-function entities are loaded once.
         clusters: list[dict[str, Any]] = []
+        vector_cache: dict[str, list[float] | None] = {}
+
+        def _load_bucket_vectors(ids: list[str]) -> dict[str, list[float]]:
+            missing = [eid for eid in ids if eid not in vector_cache]
+            if missing:
+                loaded = _entity_vectors(conn, missing)
+                for eid in missing:
+                    vector_cache[eid] = loaded.get(eid)
+            return {
+                eid: vec
+                for eid in ids
+                if (vec := vector_cache.get(eid)) is not None
+            }
+
         for bucket in buckets:
             bucket_ids = [member["id"] for member in bucket["nodes"]]
             membership = _level0_membership(
                 cluster_edges,
                 bucket_ids,
                 entity_sources,
-                vector_loader=lambda ids: _entity_vectors(conn, ids),
+                vector_loader=_load_bucket_vectors,
             )
             grouped: dict[int, list[str]] = {}
             for entity_id, community in membership.items():
@@ -2627,6 +2642,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             )
         )
         stats["communities_l0"] = len(clusters)
+        vector_cache.clear()
         del entity_sources, cluster_edges, buckets
 
         # Stable identities: each cluster continues the previous build's
