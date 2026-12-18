@@ -340,6 +340,11 @@ def build_item_trace(
                 "the billed quantity. Full received quantities are unverified."
             )
             if has_pod
+            else (
+                "Oracle holds no customer receipt record. The linked invoices cannot "
+                "prove delivery because the net shipped quantity is zero or negative."
+            )
+            if any(line["invoices"] for line in lines)
             else "Oracle holds no customer receipt record and no order line has a "
             "qualifying Coldlion invoice; pick tickets, warehouse arrival and port dates "
             "never prove delivery."

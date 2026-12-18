@@ -124,6 +124,26 @@ def test_shared_po_and_sku_never_cross_orders(db: Any) -> None:
     )
 
 
+def test_unchanged_zero_shipment_refreshes_missing_quantity_once() -> None:
+    order = _order("01-100")
+    order.lines[0]["shipped"] = 0
+    conn = MagicMock()
+    conn.execute.return_value.fetchone.side_effect = [(1,), None]
+    with (
+        patch.object(oh, "_store", return_value=("source", "chunk", False)),
+        patch.object(oh, "upsert_event") as event,
+        patch.object(oh, "refresh_coverage"),
+        patch.object(oh, "add_object_link", return_value=True),
+    ):
+        assert ingest_order(conn, order, PRODUCTION)["skipped"] == 0
+        assert conn.execute.call_args.args[1] == (
+            "source", ["01-100#1:entered", "01-100#1:invoice:INV1"]
+        )
+        invoice = next(c.kwargs for c in event.call_args_list if c.kwargs["activity"] == "Invoiced")
+        assert invoice["attributes"]["line_shipped_qty"] == 0
+        assert ingest_order(conn, order, PRODUCTION)["skipped"] == 1
+
+
 def test_rerun_is_noop_and_change_retracts_old_version(db: Any) -> None:
     ingest_order(db, _order("01-100"), PRODUCTION)
     db.commit()
