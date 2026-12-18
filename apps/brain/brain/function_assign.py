@@ -565,24 +565,28 @@ def _aggregate_sources(conn: Any, known: dict[str, str]) -> int:
     all_sources = {str(row[0]) for row in conn.execute("SELECT id::text FROM cmap.source").fetchall()}
     empty = sorted(all_sources - {sid for sid, _ in desired} - admin_sources)
     fallback_id = known.get(FALLBACK_FUNCTION_KEY)
-    for source_id in empty:
-        if fallback_id is None:
+    keep_fallback_keys: set[tuple[str, str]] = set()
+    if fallback_id is None:
+        for source_id in empty:
             logger.warning(
                 "source %s carried no function and %s is not in the vocabulary",
                 source_id,
                 FALLBACK_FUNCTION_KEY,
             )
-            continue
-        desired[(source_id, fallback_id)] = FALLBACK_WEIGHT
-        if (source_id, fallback_id) not in existing_auto:
-            logger.warning(
-                "source %s carried no function; assigned %s at weight %.2f",
-                source_id,
-                FALLBACK_FUNCTION_KEY,
-                FALLBACK_WEIGHT,
-            )
+    else:
+        for source_id in empty:
+            key = (source_id, fallback_id)
+            if (
+                key in existing_auto
+                and abs(existing_auto[key] - FALLBACK_WEIGHT) <= 1e-6
+            ):
+                keep_fallback_keys.add(key)
     desired_auto = {key: weight for key, weight in desired.items() if key not in admin_keys}
-    to_delete = [key for key in existing_auto if key not in desired_auto]
+    to_delete = [
+        key
+        for key in existing_auto
+        if key not in desired_auto and key not in keep_fallback_keys
+    ]
     to_upsert = [
         (sid, fid, weight)
         for (sid, fid), weight in desired_auto.items()
@@ -595,7 +599,12 @@ def _aggregate_sources(conn: Any, known: dict[str, str]) -> int:
             "DELETE FROM cmap.source_function sf USING "
             "unnest(%s::uuid[], %s::uuid[]) AS v(source_id, function_id) "
             "WHERE sf.source_id = v.source_id AND sf.function_id = v.function_id "
-            "AND sf.origin = 'auto'",
+            "AND sf.origin = 'auto' "
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM cmap.chunk ch "
+            "  JOIN cmap.chunk_function cf ON cf.chunk_id = ch.id "
+            "  WHERE ch.source_id = sf.source_id AND cf.function_id = sf.function_id"
+            ")",
             (list(source_ids), list(function_ids)),
         )
     for offset in range(0, len(to_upsert), ENTITY_FUNCTION_BATCH_SIZE):
@@ -610,6 +619,33 @@ def _aggregate_sources(conn: Any, known: dict[str, str]) -> int:
             "SET weight = EXCLUDED.weight WHERE cmap.source_function.origin = 'auto'",
             (list(source_ids), list(function_ids), list(weights)),
         )
+    if fallback_id is not None and empty:
+        for offset in range(0, len(empty), ENTITY_FUNCTION_BATCH_SIZE):
+            batch = empty[offset : offset + ENTITY_FUNCTION_BATCH_SIZE]
+            inserted = conn.execute(
+                "INSERT INTO cmap.source_function (source_id, function_id, weight, origin) "
+                "SELECT s.id, %s::uuid, %s::real, 'auto' "
+                "FROM cmap.source s "
+                "WHERE s.id = ANY(%s::uuid[]) "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM cmap.source_function sf WHERE sf.source_id = s.id"
+                ") "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM cmap.chunk ch "
+                "  JOIN cmap.chunk_function cf ON cf.chunk_id = ch.id "
+                "  WHERE ch.source_id = s.id"
+                ") "
+                "ON CONFLICT (source_id, function_id) DO NOTHING "
+                "RETURNING source_id::text",
+                (fallback_id, FALLBACK_WEIGHT, batch),
+            ).fetchall()
+            for (source_id,) in inserted:
+                logger.warning(
+                    "source %s carried no function; assigned %s at weight %.2f",
+                    source_id,
+                    FALLBACK_FUNCTION_KEY,
+                    FALLBACK_WEIGHT,
+                )
     covered = conn.execute(
         "SELECT count(DISTINCT source_id) FROM cmap.source_function"
     ).fetchone()[0]

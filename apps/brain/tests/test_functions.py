@@ -365,6 +365,62 @@ def test_rollups_apply_auto_diffs_without_touching_admin_rows(
     assert entity_rows == expected
 
 
+def test_aggregate_sources_preserves_concurrent_intake_assignment(
+    db: Any, seeded: list[dict[str, Any]]
+) -> None:
+    """Overlapping intake classification after a chunk range was scanned must
+    survive diff cleanup and never be replaced with the company-wide fallback (#1862)."""
+    from brain.db import get_pool
+    from brain.function_assign import _aggregate_sources
+
+    del seeded
+    known = {row[0]: row[1] for row in db.execute("SELECT key, id::text FROM cmap.function")}
+    source = _seed_source(db, "Concurrent intake source")
+    chunk_id = "01000000-0000-0000-0000-000000000099"
+    db.execute(
+        "INSERT INTO cmap.chunk (id, source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, %s, 0, %s, 'licensing approval', 2)",
+        (chunk_id, source, Json({})),
+    )
+    db.commit()
+
+    class _OverlappingConn:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self._injected = False
+
+        def execute(self, sql: str, params: Any = None) -> Any:
+            result = self._inner.execute(sql, params)
+            # After slice 00..07 scanned chunk_id (empty), simulate concurrent intake
+            # committing chunk_function + source_function on another connection.
+            if (
+                not self._injected
+                and "FROM cmap.chunk ch JOIN cmap.chunk_function cf" in sql
+                and params
+                and str(params[0]).startswith("00")
+            ):
+                self._injected = True
+                with get_pool().connection() as intake_conn:
+                    intake_conn.execute(
+                        "INSERT INTO cmap.chunk_function (chunk_id, function_id, weight, origin) "
+                        "VALUES (%s, %s, 0.9, 'auto')",
+                        (chunk_id, known["licensing"]),
+                    )
+                    intake_conn.execute(
+                        "INSERT INTO cmap.source_function (source_id, function_id, weight, origin) "
+                        "VALUES (%s, %s, 0.9, 'auto')",
+                        (source, known["licensing"]),
+                    )
+                    intake_conn.commit()
+            return result
+
+    _aggregate_sources(_OverlappingConn(db), known)
+    db.commit()
+    assert _function_rows(db, "source_function", "source_id", source) == {
+        "licensing": (pytest.approx(0.9), "auto"),
+    }
+
+
 def test_pending_chunks_skips_classified_ids_and_honors_limit(db: Any) -> None:
     from brain.function_assign import _pending_chunks
 
