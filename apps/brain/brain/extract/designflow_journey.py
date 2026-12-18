@@ -1,9 +1,10 @@
 """DesignFlow PLM design and licensing records → item-journey sources (#768).
 
 Reads, read-only, the shared company database tables Oracle was granted on
-2026-12-02 (popcre/shared-db#7422, plus licensing status from #7378):
-DesignFlow items, licensing status, licensor feedback and licensing
-milestones. Writes nothing there.
+2026-12-02 (popcre/shared-db#7422, plus licensing status from #7378; the stale
+``plm."licensingMilestone"`` snapshot grant was revoked in #7517 in favor of
+``plm.licensing_status``): DesignFlow items, licensing status (including
+licensing milestones), and licensor feedback. Writes nothing there.
 
 For each journey stage DesignFlow covers (design, licensor concept approval,
 licensor sample approval) it stores one ``cmap.source`` whose text is built
@@ -75,9 +76,12 @@ ORDER BY l.updated_at DESC
 LIMIT %(n)s
 """
 FEEDBACK_SQL = "SELECT count(*), count(DISTINCT licensing_status_id) FROM plm.licensing_feedback"
-MILESTONE_SQL = (
-    'SELECT stage, count(*) FROM plm."licensingMilestone" GROUP BY stage ORDER BY 2 DESC'
-)
+MILESTONE_SQL = """
+SELECT btrim(milestone), count(*)
+FROM plm.licensing_status
+WHERE nullif(btrim(milestone), '') IS NOT NULL
+GROUP BY 1 ORDER BY 2 DESC, 1
+"""
 
 
 def stage_documents(src: Any, days: int = WINDOW_DAYS) -> dict[str, str]:
