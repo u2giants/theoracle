@@ -148,7 +148,7 @@ for the whole assessment, including separately answered histories and supplement
 | Draw | Inventory SHA-256 | Seed SHA-256 commitment |
 |---|---|---|
 | Product histories | `ed23304448cf918f4516662db5e91834c5c915dcb950d68fb9ca0f3e30660241` | `ff5d3cdc63f478bc96a092294548e3e5eec21032d24f79e6f2711ffc27de04fa` |
-| Questions | not sealed: needs the source register of real questions and decisions | not generated |
+| Questions | `b09564b1278a50026d2d01ad9391528faffda8b724729a1cfd118791d4e029c6` | `dc728ea488a794426fd15b08f4a8f83749e949f3c04e8fae9705a1cb010f196d` |
 | Live (L1) | sealed at window close | not generated |
 
 ## Live window
