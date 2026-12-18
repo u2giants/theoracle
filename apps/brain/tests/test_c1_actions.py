@@ -95,6 +95,11 @@ def test_rollup_lines_only_for_exception_questions(monkeypatch) -> None:
         f"VERIFIED CALCULATION [calc:{first.id}]: Recommended first action by evidenced count: "
         f"review exceptions in Licensing [calc:{first.id}]."
     )
+    first_claim = first_line.split(": ", 1)[1]
+    assert calc.check_computed_claim(first_claim, first, lambda ids: set(ids)) is None
+    # A newly added exception that flips the leader invalidates the first action.
+    rows.extend([("d8", "s8", "Sampling", "exception", False), ("d9", "s9", "Sampling", "exception", False)])
+    assert calc.check_computed_claim(first_claim, first, lambda ids: set(ids)) is not None
 
     rows[:] = [("d4", "s4", "Licensing", "approval", False)]
     lines = ans._exception_rollup_lines(

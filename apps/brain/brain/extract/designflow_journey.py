@@ -99,7 +99,9 @@ SELECT nullif(btrim(r."rfqItem_style_number"), ''),
        r."rfqItem_choosen_vendor",
        max(v.quote_date)::date AS latest_quote
 FROM plm."RFQItem" r
-LEFT JOIN plm."RFQVendor" v ON v."RFQitem_id_fk" = r."rfqItem_id"
+LEFT JOIN plm."RFQVendor" v
+  ON v."RFQitem_id_fk" = r."rfqItem_id"
+ AND v.vendor_id_fk = r."rfqItem_choosen_vendor"
 GROUP BY r."rfqItem_id", r."rfqItem_style_number", r."rfqItem_fob_cost",
          r."rfqItem_choosen_vendor", r."rfqItem_date_modified"
 ORDER BY max(v.quote_date) DESC NULLS LAST, r."rfqItem_date_modified" DESC NULLS LAST, r."rfqItem_id" DESC

@@ -700,6 +700,7 @@ def test_answer_endpoint_round_trip(
     assert set(body) == {
         "answer_md",
         "citations",
+        "calculations",
         "mode_used",
         "entities",
         "communities",
@@ -1803,6 +1804,19 @@ def test_ranked_first_action_is_verified_and_references_revoke_with_any_input(
     )
     assert marker not in revoked["answer_md"]
     assert revoked["calculations"] == []
+
+    # Revoking access between check and title lookup drops the whole reference.
+    calc_mod.reset()
+    calc_mod.register(action)
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+
+    conn = MagicMock()
+    conn.execute.return_value.fetchall.return_value = [("src-0", "Title 0"), ("src-1", "Title 1")]
+    pool = MagicMock()
+    pool.connection.return_value = nullcontext(conn)
+    monkeypatch.setattr(answer_mod, "get_pool", lambda: pool)
+    assert answer_mod._build_calculation_references([action.id], "2026-12-17T00:00:00Z", lambda ids: set(ids)) == []
 
 
 def test_ranked_first_action_tie_and_undated_next_check() -> None:

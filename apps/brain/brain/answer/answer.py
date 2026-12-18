@@ -936,11 +936,13 @@ def _build_calculation_references(
             titles = {sid: sid for sid in visible_ids}
     output: list[dict[str, Any]] = []
     for item in calculations:
+        item_sources = item.source_ids()
+        if item_sources and not (item_sources <= visible_ids and item_sources <= titles.keys()):
+            continue
         permitted = sorted(
             (
                 {"source_id": sid, "title": titles[sid]}
-                for sid in item.source_ids() & visible_ids
-                if sid in titles
+                for sid in item_sources
             ),
             key=lambda source: (source["title"].casefold(), source["source_id"]),
         )
@@ -1632,7 +1634,7 @@ def _exception_rollup_lines(
         ]
         scope = named or function_ids
         function_sql = " AND d.function_id = ANY(%s::uuid[])" if scope else ""
-        rows = conn.execute(
+        rollup_sql = (
             "SELECT d.id::text, d.source_id::text, coalesce(f.name, 'unassigned'), d.kind, "
             "d.decided_at IS NULL "
             "FROM cmap.decision_record d JOIN cmap.source s ON s.id = d.source_id "
@@ -1640,9 +1642,38 @@ def _exception_rollup_lines(
             f"WHERE d.retracted_at IS NULL AND s.retracted_at IS NULL AND {vis_sql} "
             "AND d.lifecycle_state <> 'reverted' "
             f"AND ((d.decided_at >= {start} AND d.decided_at < {end}) "
-            f"OR (d.decided_at IS NULL AND d.kind = ANY(%s))){function_sql}",
-            (*vis_params, list(ROLLUP_KINDS), *([scope] if scope else [])),
-        ).fetchall()
+            f"OR (d.decided_at IS NULL AND d.kind = ANY(%s))){function_sql}"
+        )
+        rollup_params = (*vis_params, list(ROLLUP_KINDS), *([scope] if scope else []))
+        rows = conn.execute(rollup_sql, rollup_params).fetchall()
+
+    def _current_first_action() -> str | None:
+        with get_pool().connection() as check_conn, check_conn.transaction():
+            check_conn.execute("SET LOCAL statement_timeout = '5s'")
+            check_conn.execute("SET LOCAL TIME ZONE 'America/New_York'")
+            latest = check_conn.execute(rollup_sql, rollup_params).fetchall()
+        cur_by_fn: dict[str, list[calc.Input]] = {}
+        cur_undated: list[calc.Input] = []
+        for record_id, source_id, name, kind, missing_date in latest:
+            if missing_date:
+                cur_undated.append(calc.Input(record_id, 1.0, (source_id,)))
+                continue
+            cur_by_fn.setdefault(str(name), []).append(
+                calc.Input(record_id, float(kind in ROLLUP_KINDS), (source_id,))
+            )
+        cur_inputs = calc.dedupe_inputs(
+            [item for group in cur_by_fn.values() for item in group] + cur_undated
+        )
+        cur_groups = tuple(
+            (name, tuple(item.record_id for item in group if item.value))
+            for name, group in sorted(cur_by_fn.items())
+        )
+        cur_action, _cur_impact, _cur_denom = calc._compute_first_action(
+            cur_inputs,
+            cur_groups,
+            tuple(item.record_id for item in cur_undated),
+        )
+        return cur_action
     by_function: dict[str, list[calc.Input]] = {}
     undated: list[calc.Input] = []
     for record_id, source_id, name, kind, missing_date in rows:
@@ -1719,6 +1750,8 @@ def _exception_rollup_lines(
             action_groups=action_groups,
             undated_ids=undated_ids,
         )
+        expected = first_calc.expected_action
+        first_calc.inputs_current = lambda: _current_first_action() == expected
         if first_calc.expected_action:
             first_marker = calc.register(first_calc)
             lines.append(
