@@ -343,3 +343,48 @@ def test_recovery_compares_current_links_and_ignores_attachments(db: Any) -> Non
         "UPDATE cmap.intake_item SET raw = %s, files_scanned_at = now()", (Json(raw),)
     )
     assert message_files.mark_teams_links(db) == 0
+
+
+@pytest.mark.parametrize("still_denied", [False, True])
+def test_sweep_requeues_denied_references_once(
+    db: Any, storage: Any, still_denied: bool
+) -> None:
+    db.execute(
+        "UPDATE cmap.connector_state SET cursor = cursor - 'teams_reference_access_recovery' "
+        "WHERE origin = 'teams_chat'"
+    )
+    row = _chat(db, "m10", "<p>attached file</p>", "attached file", T0)
+    raw = row[4]
+    raw["attachments"] = [
+        {
+            "id": "att-ref-1",
+            "contentType": "reference",
+            "name": "PO 4471 costing.pdf",
+            "contentUrl": NAMED,
+        }
+    ]
+    db.execute(
+        "UPDATE cmap.intake_item SET raw = %s, files_scanned_at = now() "
+        "WHERE external_id = 'm10'",
+        (Json(raw),),
+    )
+    db.execute(
+        "INSERT INTO cmap.message_file "
+        "(origin, message_ref, thread_key, file_ref, surface, status, gap_reason) "
+        "VALUES ('teams_chat', 'm10', 'chat-1', 'att-ref-1', 'reference', 'gap', %s)",
+        (message_files.GAP_DENIED,),
+    )
+    db.commit()
+    shares = FakeShares()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if still_denied and request.url.host == "contoso.sharepoint.com":
+            return httpx.Response(403)
+        return shares.handler(request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        report = message_files.sweep(db, client)
+        assert report["gap" if still_denied else "ready"] == 1
+        assert message_files.sweep(db, client)["messages"] == 0
+    expected = ("gap", message_files.GAP_DENIED) if still_denied else ("ready", None)
+    assert _files(db)[0][1:3] == expected

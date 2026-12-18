@@ -321,3 +321,24 @@ def test_missing_mail_uses_each_copys_mailbox_window():
     ]
     assert one_copy["internet_message_id"] == "<one-copy>"
     assert one_copy["graph_ids"] == ["inside-id"]
+
+
+def test_a1_classifies_same_exchange_conversation_other_mailbox():
+    import base64
+
+    def _ex_cid(mailbox_guid: str, suffix_byte: int) -> str:
+        raw = b"\x00\x04\x24\x00" + mailbox_guid.encode("ascii") + b"\x00\x10\x00" + bytes([suffix_byte]) * 16
+        return base64.urlsafe_b64encode(raw).decode("ascii")
+
+    cid_a = _ex_cid("11111111-2222-3333-4444-555555555555", 0xAB)
+    cid_b = _ex_cid("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", 0xAB)
+    replay = [("1", _raw(cid_a, "a@pop.com", "b@pop.com"))]
+    conn = _Conn(replay, ["a@pop.com", "b@pop.com"], {})
+    conn.held = [("shared@x", True)]
+    conn.convs = {"shared@x": [cid_b]}
+    source = [{"internetMessageId": "<shared@x>", "conversationId": cid_a}]
+    r = cap.capture(conn, lambda box, cid: source)
+    assert r["matched"] == 1
+    assert r["held_under_other_key"] == {
+        "same_exchange_conversation_other_mailbox": 1
+    }
