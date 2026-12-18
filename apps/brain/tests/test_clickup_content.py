@@ -1828,6 +1828,22 @@ def test_content_recovery_admin_endpoints(
     assert d_lane == "intake_backfill"
 
 
+def test_legacy_targeted_job_blocks_only_targeted_recovery(
+    client: Any, admin_headers: dict[str, str], db: Any
+) -> None:
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane, state) "
+        "VALUES ('intake_collect', %s::jsonb, 'intake', 'queued')",
+        (json.dumps({"mode": "clickup_content", "task_ids": ["T1"]}),),
+    )
+    db.commit()
+    url = "/intake/clickup/content-recovery"
+    targeted = client.post(url, headers=admin_headers, json={"task_ids": ["T1"]})
+    assert targeted.json()["queued"] is False
+    full = client.post(url, headers=admin_headers, json={})
+    assert full.json()["queued"] is True
+
+
 def test_storage_upload_sends_upsert_header() -> None:
     """SupabaseStorage.upload sends x-upsert=true so content-addressed re-uploads stay idempotent."""
     from brain.storage import SupabaseStorage
