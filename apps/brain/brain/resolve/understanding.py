@@ -21,7 +21,7 @@ import logging
 import statistics
 from typing import Any
 
-from brain.resolve.parties import call_json
+from brain.resolve.parties import call_json, resolve_keys
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +59,7 @@ def learned_rules(conn: Any, kind: str) -> str:
 
 def _evidence(conn: Any, kind: str, key: str) -> dict[str, Any]:
     if kind == "party":
+        key = resolve_keys(conn, [key]).get(key, key)
         row = conn.execute(
             "SELECT display_name, organization, side, role, job_context, profile FROM cmap.party WHERE identity_key = %s",
             (key,),
@@ -89,6 +90,8 @@ def record_correction(
     allowed = PARTY_FIELDS if kind == "party" else EXCHANGE_FIELDS
     if field not in allowed:
         raise ValueError(f"field {field!r} cannot be corrected on {kind}")
+    if kind == "party":
+        key = resolve_keys(conn, [key]).get(key, key)
     evidence = _evidence(conn, kind, key)
     old = str(evidence.get(field) or "")
     reply, _model = call_json(REASON_PROMPT.format(
@@ -208,7 +211,8 @@ SELECT coalesce(p.role, 'role unknown'), coalesce(p.side, 'unknown'), x.outcome,
 FROM cmap.exchange_reading x
 JOIN cmap.intake_item a ON a.id = x.ask_item_id
 LEFT JOIN cmap.intake_item b ON b.id = x.answer_item_id
-LEFT JOIN cmap.party p ON p.identity_key = x.asked_keys[1]
+LEFT JOIN cmap.party_alias pa ON pa.identity_key = x.asked_keys[1]
+LEFT JOIN cmap.party p ON p.identity_key = COALESCE(pa.canonical_key, x.asked_keys[1])
 """
 
 ADVICE_PROMPT = """You advise the owner of POP Creations (licensed consumer products) on how to run each business function faster to the customer with fewer costly mistakes.

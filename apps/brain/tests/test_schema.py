@@ -14,6 +14,7 @@ EXPECTED_TABLES = {
     "understanding_correction",  # added by #768 R1.4 (sql/084_r1_corrections_and_stage_timing.sql)
     "stage_timing_finding",  # added by #768 R1.7 (sql/084_r1_corrections_and_stage_timing.sql)
     "party",  # added by #768 R1 (sql/083_party_roles_and_exchange_readings.sql)
+    "party_alias",  # added by #768 R1 follow-up (sql/085_party_aliases.sql)
     "exchange_reading",  # added by #768 R1 (sql/083_party_roles_and_exchange_readings.sql)
     "source_parent_link",  # added by #768 (sql/064_clickup_content_recovery.sql)
     "clickup_content_item",  # added by #768 (sql/064_clickup_content_recovery.sql)
