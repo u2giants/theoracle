@@ -33,7 +33,7 @@ import time
 import traceback
 from collections import deque
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1700,7 +1700,7 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
                 (started_at.isoformat(),),
             )
             conn.commit()
-        todo: list[tuple[Person, datetime]] = []
+        todo: deque[tuple[Person, datetime]] = deque()
         mailboxes: list[str] = []
         for person in _roster(conn):
             if "email" not in person.origins or not person.email:
@@ -1727,12 +1727,16 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
             )
 
         with ThreadPoolExecutor(max_workers=REREAD_WORKERS) as pool:
-            ahead = deque(read_ahead(pool, *t) for t in todo[:REREAD_WORKERS])
-            for i, (person, since) in enumerate(todo):
-                future = ahead.popleft()
-                if i + REREAD_WORKERS < len(todo):
-                    ahead.append(read_ahead(pool, *todo[i + REREAD_WORKERS]))
+            ahead: dict[Future, tuple[Person, datetime]] = {}
+            while todo or ahead:
                 try:
+                    if todo and len(ahead) < REREAD_WORKERS:
+                        person, since = todo.popleft()
+                        ahead[read_ahead(pool, person, since)] = (person, since)
+                        continue
+                    # A slow mailbox must not hold up another's access denial.
+                    future = next(as_completed(ahead))
+                    person, since = ahead.pop(future)
                     _fetch_mail(
                         conn,
                         person,
