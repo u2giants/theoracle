@@ -341,26 +341,44 @@ def test_store_upserts_are_idempotent(db: Any) -> None:
 
 
 def test_health_does_not_wait_on_the_rights_check(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Liveness carries no evidence: an unreachable rights check never blocks it."""
+    """A stalled rights lookup must leave the real sync health route runnable."""
     import asyncio
-    from types import SimpleNamespace
+    import threading
 
-    from starlette.applications import Starlette
-    from starlette.responses import JSONResponse
+    from anyio.to_thread import current_default_thread_limiter
 
-    from brain import db
-    from brain.mail_privacy import MailPrivacyMiddleware
+    from brain import db, main
 
-    def broken() -> Any:
-        raise AssertionError("health must not touch the database pool")
+    monkeypatch.setattr(main, "get_settings", lambda: None)
+    monkeypatch.setattr(main, "check_database", lambda settings: True)
+    monkeypatch.setattr(main, "check_graph", lambda settings: True)
 
-    async def health(request: Any) -> JSONResponse:
-        return JSONResponse({"ok": True})
+    async def probe() -> None:
+        current_default_thread_limiter().total_tokens = 1
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
 
-    monkeypatch.setattr(db, "get_pool", lambda: SimpleNamespace(connection=broken))
-    request = SimpleNamespace(url=SimpleNamespace(path="/health"))
-    response = asyncio.run(MailPrivacyMiddleware(Starlette()).dispatch(request, health))
-    assert response.status_code == 200
+        def stalled_pool() -> Any:
+            loop.call_soon_threadsafe(started.set)
+            release.wait(timeout=5)
+            raise RuntimeError("rights unavailable")
+
+        monkeypatch.setattr(db, "get_pool", stalled_pool)
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            pending = asyncio.create_task(client.get("/report"))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                response = await asyncio.wait_for(client.get("/health"), timeout=2)
+                assert response.status_code == 200
+                assert response.json() == {"ok": True, "db": True, "graph": True}
+            finally:
+                release.set()
+                withheld = await pending
+            assert withheld.status_code == 503
+
+    asyncio.run(probe())
 
 
 def test_mailbox_failure_keeps_only_graph_error_code() -> None:
