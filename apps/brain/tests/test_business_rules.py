@@ -63,6 +63,7 @@ def test_section_status_precedence():
     )
     assert s["What this changes"].status == "Settled"
     assert s["Backwards moves"].status == "Historical"
+    assert s["Backwards moves"].effective_date is None
     assert s["Pricing (Settled, Albert Hazan, 2026-11-01)"].status == "Settled"
     assert (
         s["Pricing (Settled, Albert Hazan, 2026-11-01)"].effective_date == "2026-11-01"
@@ -136,6 +137,7 @@ def test_sync_stores_skips_versions_and_retracts(db):
 
     again = br.sync(db, "sha1", None, files)
     assert again["skipped"] is True
+    assert sorted(again["todo"]) == sorted(first["todo"])
 
     changed = dict(files)
     changed["docs/business-rules/p.md"] = PAGE + "\n## New rule\n\nMore.\n"
@@ -156,6 +158,14 @@ def test_sync_stores_skips_versions_and_retracts(db):
         ).fetchone()[0]
         == 0
     )
+
+
+def test_renamed_topic_keeps_only_new_passages_pending(db):
+    br.sync(db, "sha1", None, {"old.md": UNMARKED})
+    renamed = br.sync(db, "sha2", None, {"new.md": UNMARKED})
+    assert (renamed["created"], renamed["retracted"]) == (1, 1)
+    assert len(renamed["todo"]) == 1
+    assert "/sha2/new.md" in renamed["todo"][0][1]
 
 
 def test_function_scope_never_hides_business_rules():
