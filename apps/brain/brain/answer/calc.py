@@ -66,18 +66,25 @@ class Input:
 def dedupe_inputs(inputs: Iterable[Input]) -> list[Input]:
     """One input per business identifier: the latest revision wins.
 
-    Forwarded and mirrored copies of the same record (same identifier and
-    revision) count once; the copy whose smallest source id sorts first is
-    kept, so the result does not depend on arrival order.
+    Latest copies must agree and at least one must have evidence. Otherwise
+    withhold the entire population to avoid a misleading partial result.
     """
     best: dict[str, Input] = {}
+    conflicts: set[str] = set()
     for item in inputs:
         current = best.get(item.record_id)
-        if current is None or (item.revision, sorted(current.source_ids)) > (
-            current.revision,
-            sorted(item.source_ids),
-        ):
+        if current is None or item.revision > current.revision:
+            conflicts.discard(item.record_id)
             best[item.record_id] = item
+        elif item.revision == current.revision:
+            if item.value != current.value:
+                conflicts.add(item.record_id)
+            elif item.source_ids and (
+                not current.source_ids or sorted(item.source_ids) < sorted(current.source_ids)
+            ):
+                best[item.record_id] = item
+    if conflicts or any(not item.source_ids for item in best.values()):
+        return []
     return [best[key] for key in sorted(best)]
 
 
@@ -102,8 +109,11 @@ class Calculation:
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
             raise ValueError(f"unknown calculation kind {self.kind}")
+        had_inputs = bool(self.inputs)
         self.inputs = dedupe_inputs(self.inputs)
-        if self.kind == "first_action":
+        if had_inputs and not self.inputs:
+            self.result, self.denominator = None, 0
+        elif self.kind == "first_action":
             self.expected_action, self.result, self.denominator = _compute_first_action(
                 self.inputs, self.action_groups, self.undated_ids
             )
