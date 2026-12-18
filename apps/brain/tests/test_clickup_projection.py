@@ -110,6 +110,24 @@ def test_forgetting_before_projection_suppresses_capture(db):
     ).fetchall() == [("header-only",), ("whole-thread",)]
 
 
+def test_unverified_workspace_does_not_assign_or_count_header_accounts():
+    catalog = Catalog(verified_workspaces={"another-workspace"})
+    catalog.people["demo-workspace", "1001"] = ("actor", "role", None)
+    raw = {**context(), "creator": {"id": 1001}}
+    rows = list(
+        activity_events(
+            TASK,
+            [item("created", 0), item("status", 1, "open", "done", actor_ref="1001")],
+        )
+    )
+    records, _, counts = make_projection(rows, raw, catalog, True)
+    assert len(records) == 2
+    assert all(row["actor_person_entity_id"] is None for row in records)
+    assert all(row["actor_role_entity_id"] is None for row in records)
+    assert counts["mapped_actors"] == counts["mapped_creator_actors"] == 0
+    assert counts["unmapped_actors"] == 1
+
+
 def test_explicit_identity_and_time_uncertainty():
     observed = list(
         activity_events(
@@ -154,7 +172,10 @@ def test_explicit_identity_and_time_uncertainty():
     assert not any(
         row["external_event_key"] == "clickup:source:different" for row in selected
     )
-    catalog = Catalog(stages={("demo-list", "working"): "Active"})
+    catalog = Catalog(
+        stages={("demo-list", "working"): "Active"},
+        verified_workspaces={"demo-workspace"},
+    )
     catalog.people["demo-workspace", "1001"] = (
         "actor",
         "role",
@@ -185,7 +206,7 @@ def test_known_role_applies_to_earlier_steps_until_it_changes():
         (None, ["role", "role"]),
         (BASE + timedelta(minutes=2), [None, "role"]),
     ):
-        catalog = Catalog()
+        catalog = Catalog(verified_workspaces={"demo-workspace"})
         catalog.people["demo-workspace", "1001"] = ("actor", "role", changed_at)
         events, _, _ = make_projection(rows, context(), catalog, True)
         activity = [e for e in events if e["attributes"]["source_kind"] == "activity"]
@@ -323,7 +344,7 @@ def test_rendered_actor_labels_require_unique_verified_workspace_accounts(db):
         "VALUES (%s, 'Person', 'test admin', 'directory')",
         (person_id,),
     )
-    catalog = Catalog()
+    catalog = Catalog(verified_workspaces={"demo-workspace"})
     _load_identities(
         db,
         [
@@ -685,7 +706,7 @@ def test_verified_actor_aliases_allow_historical_accounts_without_guessing(db):
         "'00000000-0000-4000-8000-000000000815', 'login@example.invalid') "
         "ON CONFLICT (id) DO NOTHING"
     )
-    catalog = Catalog()
+    catalog = Catalog(verified_workspaces={"demo-workspace"})
     _load_identities(
         db,
         [],
@@ -956,7 +977,7 @@ def test_actor_refresh_creates_only_new_unambiguous_historical_directory_people(
 
 
 def test_creation_never_overrides_a_contradictory_explicit_actor():
-    catalog = Catalog()
+    catalog = Catalog(verified_workspaces={"demo-workspace"})
     catalog.people["demo-workspace", "1001"] = ("verified-creator", None, None)
     catalog.people["demo-workspace", "1002"] = ("different-person", None, None)
     raw = {**context(), "creator": {"id": 1001}}
@@ -977,7 +998,7 @@ def test_creation_never_overrides_a_contradictory_explicit_actor():
 
 
 def test_only_exact_attested_viewer_events_use_same_task_creation():
-    catalog = Catalog()
+    catalog = Catalog(verified_workspaces={"demo-workspace"})
     catalog.people["demo-workspace", "1001"] = ("verified-creator", None, None)
     rows = list(
         activity_events(
@@ -1051,7 +1072,7 @@ def test_direct_email_fallback_loses_actor_after_last_verbatim_quote_is_withdraw
             (chunk, address, normalize_name(address, "Person"), evidence, person),
         )
         sources.append(source)
-    catalog = Catalog()
+    catalog = Catalog(verified_workspaces={"demo-workspace"})
     _load_identities(
         db,
         [],
