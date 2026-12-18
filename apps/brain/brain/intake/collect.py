@@ -876,9 +876,10 @@ def run_collect(
                     mail_failure_recorded = True
                     if origin == "email" and person.email:
                         mail_failure_recorded = _record_mail_failure(conn, person, exc)
-                    if no_account(exc) and mail_failure_recorded:
-                        # Nothing to collect for this person; advance so their
-                        # backfill completes and the origin stays healthy.
+                    # A known mailbox's 404 must leave requested history pending
+                    # for retry, even when its delta checkpoint is unchanged.
+                    retry_mail = origin == "email" and mode == "backfill" and wm_raw is not None
+                    if no_account(exc) and mail_failure_recorded and not retry_mail:
                         logger.info("intake_collect %s partition: no account", origin)
                         report["partitions_no_account"] += 1
                         # B1: a mailbox error never advances its watermark, so
