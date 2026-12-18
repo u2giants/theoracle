@@ -263,7 +263,10 @@ def test_leiden_groups_fixture_approval_nodes_together(
     monkeypatch: pytest.MonkeyPatch, db: Any
 ) -> None:
     """The approval entities land in one level-0 community, apart from the rest."""
-    _seed_approval_map(db)
+    entities = _seed_approval_map(db)
+    function_id = _seed_function(db, "licensing", "Licensing")
+    for entity_id in entities.values():
+        _assign_function(db, entity_id, function_id)
     _seed_second_cluster(db)
     run_project()
     _fake(monkeypatch)
