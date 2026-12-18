@@ -782,7 +782,7 @@ def test_known_mailbox_404_leaves_backfill_pending(
     ).fetchone() == (None,)
 
 
-def test_person_without_account_neither_degrades_origin_nor_blocks_backfill(
+def test_first_mailbox_404_keeps_backfill_pending_without_degrading_origin(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _roster(db, EMP_A, ["teams_chat", "email"], backfilled=False)
@@ -807,7 +807,7 @@ def test_person_without_account_neither_degrades_origin_nor_blocks_backfill(
         (EMP_A,),
     ).fetchone()[0]
     db.commit()
-    assert done is not None
+    assert done is None
     # The other person's delta still runs in the same origin.
     report = collect.run_collect(_settings())
     assert report["partitions_ok"] >= 1
