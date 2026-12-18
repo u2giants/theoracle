@@ -648,7 +648,7 @@ def trace_item_journey(args: dict[str, Any]) -> dict[str, Any]:
                 }
             )
         prov = [
-            {k: v for k, v in row.items() if k not in ("title", "quote")}
+            {**row, "title": ""}
             for row in provenance(conn, refs, cv, cap=MAX_LIMIT)
         ]
     return {

@@ -382,6 +382,9 @@ def public_trace(trace: dict[str, Any]) -> dict[str, Any]:
     out.pop("delivery_source_ids", None)
     out["steps"] = [ref(s) for s in trace["steps"]]
     out["handoffs"] = [ref(h) for h in trace["handoffs"]]
+    # Older screens read citation.event_id. Keep only that non-raw identifier.
+    for handoff in out["handoffs"]:
+        handoff["citation"] = {"event_id": handoff["reference"]["event_id"]}
     return out
 
 
