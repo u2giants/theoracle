@@ -818,7 +818,7 @@ def run_function_assign(settings: Settings | None = None) -> dict[str, int]:
             sources = _aggregate_sources_subset(conn, touched, known)
             entities = 0
             eval_filled = 0
-            insert_job(conn, "function_assign", {})
+            insert_job(conn, "function_assign", {"refresh_communities": True})
         else:
             sources = _aggregate_sources(conn, known)
             conn.commit()
@@ -934,6 +934,11 @@ def assign_sources_functions(
 def handle_function_assign(job: dict[str, Any]) -> None:
     """Job ``function_assign``: classify chunks and roll up the assignments."""
     stats = run_function_assign()
+    if not stats["more"] and (job.get("payload") or {}).get("refresh_communities"):
+        # Reports may have run between batches, before the entity roll-up committed.
+        from brain.graph.project import _enqueue_communities  # noqa: PLC0415
+
+        _enqueue_communities()
     job_id = job.get("id")
     if job_id is not None:
         with get_pool().connection() as conn:
