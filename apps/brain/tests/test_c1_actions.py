@@ -89,6 +89,17 @@ def test_rollup_lines_only_for_exception_questions(monkeypatch) -> None:
     assert lines[-1].endswith(
         "1. review exceptions in Licensing; 2. review exceptions in Sampling"
     )
+    first = next(c for c in calc.registered().values() if c.kind == "first_action")
+    first_line = next(line for line in lines if "Recommended first action" in line)
+    assert first_line == (
+        f"VERIFIED CALCULATION [calc:{first.id}]: Recommended first action by evidenced count: "
+        f"review exceptions in Licensing [calc:{first.id}]."
+    )
+    first_claim = first_line.split(": ", 1)[1]
+    assert calc.check_computed_claim(first_claim, first, lambda ids: set(ids)) is None
+    # A newly added exception that flips the leader invalidates the first action.
+    rows.extend([("d8", "s8", "Sampling", "exception", False), ("d9", "s9", "Sampling", "exception", False)])
+    assert calc.check_computed_claim(first_claim, first, lambda ids: set(ids)) is not None
 
     rows[:] = [("d4", "s4", "Licensing", "approval", False)]
     lines = ans._exception_rollup_lines(
@@ -112,6 +123,10 @@ def test_rollup_lines_only_for_exception_questions(monkeypatch) -> None:
     known = calc.registered()[calc.CALC_MARKER.findall(claim)[0]]
     assert calc.check_computed_claim(claim, known, lambda ids: ids) is None
     assert lines[-1].endswith("1. date the undated exceptions")
+    assert any(
+        "Recommended first next check: date the undated exceptions" in line
+        for line in lines
+    )
     rows.clear()
     assert ans._exception_rollup_lines("Exceptions?", ["lic"]) == []
     assert conn.execute.call_args.args[1][-1] == ["lic"]

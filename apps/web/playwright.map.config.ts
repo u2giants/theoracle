@@ -29,6 +29,8 @@ export default defineConfig({
         MAP_E2E_AUTH_PORT: String(e2eEnv.authPort),
         MAP_E2E_ACCESS_TOKEN: e2eEnv.accessToken,
         MAP_E2E_AUTH_USER_ID: e2eEnv.authUserId,
+        MAP_E2E_RESTRICTED_ACCESS_TOKEN: e2eEnv.restrictedAccessToken,
+        MAP_E2E_RESTRICTED_AUTH_USER_ID: e2eEnv.restrictedAuthUserId,
       },
     },
     {

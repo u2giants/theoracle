@@ -51,6 +51,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeout
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -792,6 +793,7 @@ def _verify_support_inner(
     ]
     slices = _support_slices(answer_md)
     calc_ok, calc_failed = _check_calculations(slices, usage)
+    verified_at = datetime.now(UTC).isoformat()
     planned: list[tuple[int, str, list[str]]] = []
     for index, (sentence, _separator) in enumerate(slices):
         if not _has_factual_content(sentence) or index in calc_failed:
@@ -842,6 +844,7 @@ def _verify_support_inner(
                 if recheck_verdicts.get(index) == "supported":
                     adopted[index] = rewritten
     pieces: list[str] = []
+    kept_calc_ids: list[str] = []
     unknowns = list(result.get("unknowns") or [])
     if calc_failed:
         unknowns = ["Could not verify a calculation."]
@@ -866,6 +869,7 @@ def _verify_support_inner(
             if pieces and "\n" in separator:
                 pieces[-1] = pieces[-1].rstrip() + separator
         elif index in calc_ok:
+            kept_calc_ids.extend(calc.CALC_MARKER.findall(sentence))
             pieces.append(calc.CALC_MARKER.sub(calc.CALC_TAG, sentence) + separator)
         else:
             pieces.append(calc.CALC_MARKER.sub("", sentence) + separator)
@@ -883,6 +887,13 @@ def _verify_support_inner(
             f"the remaining details.\n\n{verified_md}"
         )
     result["answer_md"] = verified_md
+    result["calculations"] = (
+        _build_calculation_references(
+            kept_calc_ids, verified_at, calc.visible_source_ids(_EMPLOYEE_ID.get())
+        )
+        if kept_calc_ids
+        else []
+    )
     result["supported_share"] = supported_share_of(verified_md, result["citations"])
     result["unknowns"] = list(dict.fromkeys(unknowns))
     usage["support_calls"] = (
@@ -891,6 +902,59 @@ def _verify_support_inner(
     usage["rewrite_calls"] = usage.get("rewrite_calls", 0) + rewrite_calls
     usage["support_tokens"] = usage.get("support_tokens", 0) + tokens
     return result
+
+
+MAX_CALC_INPUT_SOURCES = 20
+
+
+def _build_calculation_references(
+    calc_ids: list[str],
+    verified_at: str,
+    visible: Callable[[set[str]], set[str]],
+) -> list[dict[str, Any]]:
+    known = calc.registered()
+    unique = list(dict.fromkeys(cid for cid in calc_ids if cid in known))
+    calculations = [known[cid] for cid in unique]
+    needed = set().union(*(item.source_ids() for item in calculations)) if calculations else set()
+    if not needed:
+        return [calc.reference_dict(item, verified_at, [], 0) for item in calculations]
+    visible_ids = visible(needed)
+    titles: dict[str, str] = {}
+    if visible_ids:
+        try:
+            predicate, params = source_visible_sql("s", _EMPLOYEE_ID.get())
+            with get_pool().connection() as conn:
+                rows = conn.execute(
+                    "SELECT s.id::text, s.title FROM cmap.source s "
+                    f"WHERE s.id = ANY(%s::uuid[]) AND {predicate} ORDER BY s.title, s.id",
+                    [sorted(visible_ids), *params],
+                ).fetchall()
+            titles = {str(sid): str(title) for sid, title in rows}
+        except Exception:
+            # Offline unit tests may provide only the visibility callback. Live
+            # requests use the source policy query above to resolve permitted titles.
+            titles = {sid: sid for sid in visible_ids}
+    output: list[dict[str, Any]] = []
+    for item in calculations:
+        item_sources = item.source_ids()
+        if item_sources and not (item_sources <= visible_ids and item_sources <= titles.keys()):
+            continue
+        permitted = sorted(
+            (
+                {"source_id": sid, "title": titles[sid]}
+                for sid in item_sources
+            ),
+            key=lambda source: (source["title"].casefold(), source["source_id"]),
+        )
+        output.append(
+            calc.reference_dict(
+                item,
+                verified_at,
+                permitted[:MAX_CALC_INPUT_SOURCES],
+                len(permitted),
+            )
+        )
+    return output
 
 
 # ------------------------------------------------------------------- routing
@@ -1570,7 +1634,7 @@ def _exception_rollup_lines(
         ]
         scope = named or function_ids
         function_sql = " AND d.function_id = ANY(%s::uuid[])" if scope else ""
-        rows = conn.execute(
+        rollup_sql = (
             "SELECT d.id::text, d.source_id::text, coalesce(f.name, 'unassigned'), d.kind, "
             "d.decided_at IS NULL "
             "FROM cmap.decision_record d JOIN cmap.source s ON s.id = d.source_id "
@@ -1578,9 +1642,38 @@ def _exception_rollup_lines(
             f"WHERE d.retracted_at IS NULL AND s.retracted_at IS NULL AND {vis_sql} "
             "AND d.lifecycle_state <> 'reverted' "
             f"AND ((d.decided_at >= {start} AND d.decided_at < {end}) "
-            f"OR (d.decided_at IS NULL AND d.kind = ANY(%s))){function_sql}",
-            (*vis_params, list(ROLLUP_KINDS), *([scope] if scope else [])),
-        ).fetchall()
+            f"OR (d.decided_at IS NULL AND d.kind = ANY(%s))){function_sql}"
+        )
+        rollup_params = (*vis_params, list(ROLLUP_KINDS), *([scope] if scope else []))
+        rows = conn.execute(rollup_sql, rollup_params).fetchall()
+
+    def _current_first_action() -> str | None:
+        with get_pool().connection() as check_conn, check_conn.transaction():
+            check_conn.execute("SET LOCAL statement_timeout = '5s'")
+            check_conn.execute("SET LOCAL TIME ZONE 'America/New_York'")
+            latest = check_conn.execute(rollup_sql, rollup_params).fetchall()
+        cur_by_fn: dict[str, list[calc.Input]] = {}
+        cur_undated: list[calc.Input] = []
+        for record_id, source_id, name, kind, missing_date in latest:
+            if missing_date:
+                cur_undated.append(calc.Input(record_id, 1.0, (source_id,)))
+                continue
+            cur_by_fn.setdefault(str(name), []).append(
+                calc.Input(record_id, float(kind in ROLLUP_KINDS), (source_id,))
+            )
+        cur_inputs = calc.dedupe_inputs(
+            [item for group in cur_by_fn.values() for item in group] + cur_undated
+        )
+        cur_groups = tuple(
+            (name, tuple(item.record_id for item in group if item.value))
+            for name, group in sorted(cur_by_fn.items())
+        )
+        cur_action, _cur_impact, _cur_denom = calc._compute_first_action(
+            cur_inputs,
+            cur_groups,
+            tuple(item.record_id for item in cur_undated),
+        )
+        return cur_action
     by_function: dict[str, list[calc.Input]] = {}
     undated: list[calc.Input] = []
     for record_id, source_id, name, kind, missing_date in rows:
@@ -1637,6 +1730,34 @@ def _exception_rollup_lines(
         }
     )
     if actions:
+        all_inputs = [item for c in counts.values() for item in c.inputs] + list(undated)
+        action_groups = tuple(
+            (name, tuple(item.record_id for item in c.inputs if item.value))
+            for name, c in sorted(counts.items())
+        )
+        undated_ids = tuple(item.record_id for item in undated)
+        first_label = (
+            "Recommended first next check"
+            if actions[0].next_check
+            else "Recommended first action by evidenced count"
+        )
+        first_calc = calc.Calculation(
+            "first_action",
+            "actions",
+            f"exception roll-up {period}",
+            all_inputs,
+            label=first_label,
+            action_groups=action_groups,
+            undated_ids=undated_ids,
+        )
+        expected = first_calc.expected_action
+        first_calc.inputs_current = lambda: _current_first_action() == expected
+        if first_calc.expected_action:
+            first_marker = calc.register(first_calc)
+            lines.append(
+                f"VERIFIED CALCULATION {first_marker}: {first_label}: "
+                f"{first_calc.expected_action} {first_marker}."
+            )
         lines.append(
             "Ranked candidate first actions by evidenced count: "
             + "; ".join(

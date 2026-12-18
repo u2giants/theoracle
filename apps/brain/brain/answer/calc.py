@@ -24,7 +24,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-KINDS = frozenset({"count", "rate", "median", "p90", "mean"})
+KINDS = frozenset({"count", "rate", "median", "p90", "mean", "first_action"})
 CALC_MARKER = re.compile(r"\[calc:([0-9a-f]{8})\]")
 GROUPED_CITATION = re.compile(r"\[(\d+(?:\s*,\s*\d+)+)\]")
 CALC_TAG = "(calculated)"
@@ -40,6 +40,15 @@ _STATISTICS = {
     "p90": "90th percentile",
     "count": "count",
     "rate": "rate",
+    "first_action": "recommended first action",
+}
+METHOD_LABELS = {
+    "count": "count",
+    "rate": "rate (%)",
+    "median": "median (linear interpolation)",
+    "p90": "90th percentile (linear interpolation)",
+    "mean": "arithmetic mean",
+    "first_action": "ranked first action by evidenced count",
 }
 _UNIT_WORDS = {"hours": r"(?:hours?|hrs?)", "days": r"days?", "percent": r"(?:%|percent)"}
 
@@ -86,14 +95,22 @@ class Calculation:
     id: str = field(default="")
     label: str = ""
     inputs_current: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
+    action_groups: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    undated_ids: tuple[str, ...] = ()
+    expected_action: str | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
             raise ValueError(f"unknown calculation kind {self.kind}")
         self.inputs = dedupe_inputs(self.inputs)
-        self.result, self.denominator = _compute(
-            self.kind, self.inputs, self.numerator_ids
-        )
+        if self.kind == "first_action":
+            self.expected_action, self.result, self.denominator = _compute_first_action(
+                self.inputs, self.action_groups, self.undated_ids
+            )
+        else:
+            self.result, self.denominator = _compute(
+                self.kind, self.inputs, self.numerator_ids
+            )
         if not self.id:
             self.id = _calc_id(self)
 
@@ -119,7 +136,37 @@ def _calc_id(calc: Calculation) -> str:
         sort_keys=True,
         default=str,
     )
+    if calc.kind == "first_action":
+        payload = json.dumps(
+            [payload, calc.action_groups, calc.undated_ids], sort_keys=True, default=str
+        )
     return hashlib.sha256(payload.encode()).hexdigest()[:8]
+
+
+def _compute_first_action(
+    inputs: list[Input],
+    action_groups: tuple[tuple[str, tuple[str, ...]], ...],
+    undated_ids: tuple[str, ...],
+) -> tuple[str | None, float | None, int]:
+    valid = {item.record_id for item in inputs}
+    cells = [
+        {"function": name, "exceptions": sum(1 for rid in exc_ids if rid in valid)}
+        for name, exc_ids in action_groups
+    ]
+    undated_count = sum(1 for rid in undated_ids if rid in valid)
+    ranked = rollup_actions({"cells": cells, "undated_exceptions": undated_count})
+    if not ranked:
+        return None, None, 0
+    if ranked[0].evidenced:
+        top = ranked[0].impact
+        tied = [a for a in ranked if a.evidenced and a.impact == top]
+        if len(tied) == 1:
+            action_text = tied[0].id
+        else:
+            names = sorted(a.id.removeprefix("review exceptions in ") for a in tied)
+            action_text = f"review exceptions in {' and '.join(names)} (tied)"
+        return action_text, top, len(inputs)
+    return ranked[0].id, float(undated_count), len(inputs)
 
 
 def _percentile(values: list[float], share: float) -> float:
@@ -164,6 +211,13 @@ def recompute(
         return None
     if calc.inputs_current is not None and not calc.inputs_current():
         return None
+    if calc.kind == "first_action":
+        action_text, result, denominator = _compute_first_action(
+            calc.inputs, calc.action_groups, calc.undated_ids
+        )
+        if action_text is None or denominator == 0 or action_text != calc.expected_action:
+            return None
+        return result
     result, denominator = _compute(calc.kind, calc.inputs, calc.numerator_ids)
     if result is None or denominator == 0:
         return None
@@ -187,6 +241,15 @@ def check_computed_claim(
     population = re.escape(calc.population)
     unit = _UNIT_WORDS.get(calc.unit, re.escape(calc.unit))
     prefix = rf"(?:the )?{label}(?: is |: ?| )"
+    if calc.kind == "first_action":
+        if not calc.expected_action:
+            return "inputs not reproducible for this reader"
+        pattern = rf"{prefix}{re.escape(calc.expected_action)}"
+        if re.fullmatch(pattern, " ".join(bare.split()), re.I) is None:
+            return "calculation wording does not match"
+        if recompute(calc, visible) is None:
+            return "inputs not reproducible for this reader"
+        return None
     if calc.kind == "count":
         pattern = rf"{prefix}(?P<value>{_INTEGER}) {population}"
     else:
@@ -309,6 +372,42 @@ def visible_source_ids(
         return {row[0] for row in rows}
 
     return check
+
+
+def display_value(calc: Calculation) -> str:
+    if calc.kind == "first_action":
+        return calc.expected_action or ""
+    if calc.result is None:
+        return ""
+    if calc.kind == "count":
+        return f"{int(calc.result):,}"
+    if calc.kind == "rate":
+        return f"{calc.result:.1f}%"
+    return f"{calc.result:,.1f} {calc.unit}"
+
+
+def reference_dict(
+    calc: Calculation,
+    verified_at: str,
+    permitted_sources: list[dict[str, str]],
+    total_permitted_sources: int,
+) -> dict[str, Any]:
+    return {
+        "id": calc.id,
+        "kind": calc.kind,
+        "method": METHOD_LABELS[calc.kind],
+        "label": calc.label or _STATISTICS[calc.kind],
+        "scope": calc.population,
+        "unit": calc.unit,
+        "result": calc.result,
+        "display_value": display_value(calc),
+        "denominator": calc.denominator,
+        "verified_at": verified_at,
+        "input_record_count": len(calc.inputs),
+        "input_source_count": total_permitted_sources,
+        "input_sources": permitted_sources,
+        "input_sources_truncated": total_permitted_sources > len(permitted_sources),
+    }
 
 
 def rollup_actions(rollup: dict[str, Any]) -> list[Action]:

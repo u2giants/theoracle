@@ -30,6 +30,7 @@ type Seed = {
   proactive_summary: string;
   contradiction_timeline_summary: string;
   contradiction_entity_id: string;
+  restricted_source_id: string;
 };
 
 const SHOTS = resolve(WEB_DIR, 'tests', '__screenshots__', 'map');
@@ -59,6 +60,22 @@ async function signIn(context: BrowserContext): Promise<void> {
       sameSite: 'Lax',
     },
   ]);
+}
+
+async function signInAsRestricted(context: BrowserContext): Promise<void> {
+  const session = {
+    access_token: e2eEnv.restrictedAccessToken,
+    token_type: 'bearer',
+    expires_in: 3600 * 24 * 365,
+    expires_at: Math.floor(Date.now() / 1000) + 3600 * 24 * 365,
+    refresh_token: 'map-e2e-restricted-refresh-token',
+    user: { id: e2eEnv.restrictedAuthUserId, aud: 'authenticated', email: 'map-e2e-restricted@test.invalid' },
+  };
+  const value = `base64-${Buffer.from(JSON.stringify(session)).toString('base64url')}`;
+  await context.addCookies([{
+    name: 'sb-localhost-auth-token', value, domain: 'localhost', path: '/',
+    httpOnly: false, secure: false, sameSite: 'Lax',
+  }]);
 }
 
 async function nodePosition(page: Page, entityId: string): Promise<[number, number] | null> {
@@ -1045,6 +1062,113 @@ test('Ask warns about uncertain mail coverage for a failed check or an unverifie
   await expect(page.getByTestId('records-freshness')).toHaveText(
     'Mail coverage is uncertain. Recent events may not be reflected in this answer.',
   );
+});
+
+test('C2: ask page shows calculation references beside direct citations on desktop and mobile', async ({ page, context }) => {
+  const ids = seed();
+  await signIn(context);
+  await page.route('**/api/brain/answer', (route) => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      answer_md: 'Synthetic count is 2 [1].',
+      citations: [{ source_id: ids.transcript_id, title: 'Synthetic transcript', chunk_id: null, quote: 'Synthetic evidence supports this count.', locator: null }],
+      calculations: [
+        { id: 'a1b2c3d4', kind: 'count', method: 'count', label: 'Exception count', scope: 'synthetic records', unit: 'records', result: 2, display_value: '2', denominator: 2, verified_at: '2026-12-17T15:30:00Z', input_record_count: 2, input_source_count: 1, input_sources: [{ source_id: ids.transcript_id, title: 'Synthetic transcript' }] },
+        { id: 'b2c3d4e5', kind: 'first_action', method: 'ranked first action by evidenced count', label: 'Recommended first action by evidenced count', scope: 'synthetic roll-up', unit: 'actions', result: 2, display_value: 'review exceptions in Design', denominator: 2, verified_at: '2026-12-17T15:30:00Z', input_record_count: 2, input_source_count: 1, input_sources: [{ source_id: ids.transcript_id, title: 'Synthetic transcript' }] },
+      ],
+      mode_used: 'local', entities: [], communities: [], unknowns: [],
+    }),
+  }));
+  await page.goto('/map/ask');
+  await page.getByLabel('Question').fill('What should be reviewed first?');
+  await page.getByRole('button', { name: 'Ask' }).click();
+  await expect(page.getByTestId('citation-marker')).toHaveAttribute('href', `/map/source/${ids.transcript_id}`);
+  const refs = page.getByTestId('calculation-references');
+  await expect(refs.getByTestId('calculation-reference')).toHaveCount(2);
+  await expect(refs).toContainText('ranked first action by evidenced count');
+  await expect(refs).toContainText('Scope: synthetic roll-up');
+  await expect(refs.getByTestId('calculation-verified-at').first()).toContainText('Dec 17');
+  const details = refs.getByTestId('calculation-inputs').first();
+  await details.locator('summary').press('Enter');
+  await expect(details.getByRole('link', { name: 'Synthetic transcript' })).toHaveAttribute('href', `/map/source/${ids.transcript_id}`);
+  await page.screenshot({ path: resolve(SHOTS, '31-ask-calculations.png'), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.locator('html').evaluate((node) => (node as HTMLElement).scrollWidth)).toBeLessThanOrEqual(392);
+  await page.screenshot({ path: resolve(SHOTS, '32-ask-calculations-mobile.png'), fullPage: true });
+});
+
+test('C2: restricted employee verifies ask, flows, eval and cannot read private source', async ({ page, context }) => {
+  const ids = seed();
+  await signInAsRestricted(context);
+  await page.route('**/api/brain/answer', (route) => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      answer_md: 'Synthetic restricted-reader answer [1].',
+      citations: [{ source_id: ids.transcript_id, title: 'Synthetic transcript', chunk_id: null, quote: 'Synthetic permitted evidence.', locator: null }],
+      calculations: [{ id: 'c3d4e5f6', kind: 'count', method: 'count', label: 'Synthetic count', scope: 'permitted evidence', unit: 'records', result: 1, display_value: '1', denominator: 1, verified_at: '2026-12-17T15:30:00Z', input_record_count: 1, input_source_count: 1, input_sources: [{ source_id: ids.transcript_id, title: 'Synthetic transcript' }] }],
+      mode_used: 'local', entities: [], communities: [], unknowns: [], trace_id: 'synthetic-trace',
+      records_freshness: { checked_through: '2026-12-17T15:00:00Z', behind: false, behind_since: null },
+    }),
+  }));
+  await page.goto('/map/ask');
+  await page.getByLabel('Question').fill('What does the permitted record show?');
+  await page.getByRole('button', { name: 'Ask' }).click();
+  await expect(page.getByTestId('answer')).toContainText('Synthetic restricted-reader answer');
+  await expect(page.getByTestId('citation-marker')).toBeVisible();
+  await expect(page.getByTestId('calculation-references')).toBeVisible();
+  await expect(page.getByTestId('records-freshness')).toBeVisible();
+  await expect(page.getByTestId('retrieval-trace')).toHaveCount(0);
+
+  await page.route('**/api/brain/item-journey/ZZ0SYN001', (route) => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      item_number: 'ZZ0SYN001', end_to_end: false, delivery_status: 'pod_received',
+      delivery_basis: 'Billed quantity; received quantity unverified.', stages_reached: ['Shipment'],
+      handoffs: [], missing_evidence: ['Synthetic missing evidence'],
+      records_freshness: { checked_through: '2026-12-17T15:00:00Z', behind: false, behind_since: null },
+      lines: [
+        { order_line: 'line-1', production_orders: ['PO-SYN-1'], pick_tickets: ['PICK-SYN-1'], invoices: ['INV-SYN-1'], receipts: [], chain_complete: false, production_allocation: 'order', dispatch: { status: 'partial', shipped_qty: 36, ordered_qty: 168 }, delivery_status: 'pod_received' },
+        { order_line: 'line-2', production_orders: [], pick_tickets: [], invoices: [], receipts: [], chain_complete: false, production_allocation: 'none', dispatch: 'unproven', delivery_status: 'unknown' },
+      ],
+      stage_proof: Array.from({ length: 12 }, (_, index) => ({ stage: `stage-${index + 1}`, name: `Synthetic stage ${index + 1}`, status: index === 11 ? 'pod_received' : index === 0 ? 'evidenced' : 'unknown', evidence_ids: [], missing: index === 1 ? 'Synthetic evidence is missing.' : null })),
+    }),
+  }));
+  await page.goto('/map/flows');
+  await expect(page.getByTestId('flows-page')).toBeVisible({ timeout: 60_000 });
+  await page.getByTestId('item-trace-input').fill('ZZ0SYN001');
+  await page.getByTestId('item-trace-go').click();
+  await expect(page.getByTestId('item-trace-delivery')).toContainText('proof of delivery received (billed; received qty unverified)');
+  await expect(page.getByTestId('item-trace-delivery')).toContainText('Full journey: incomplete');
+  const firstLine = page.getByTestId('item-trace-line').first();
+  await expect(firstLine).toContainText('POD received (billed; qty unverified)');
+  await expect(firstLine).toContainText('Partial: 36 of 168 shipped');
+  await expect(firstLine).toContainText('order-level; not proven for this line');
+  await expect(page.getByTestId('item-trace-line').nth(1)).toContainText('Not confirmed');
+  const stages = page.getByTestId('item-trace-stages');
+  await stages.locator('summary').press('Enter');
+  await expect(stages.getByText('Synthetic stage 12')).toBeVisible();
+  await expect(stages).toContainText('Synthetic evidence is missing.');
+  await page.screenshot({ path: resolve(SHOTS, '33-restricted-flows-desktop.png'), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.locator('html').evaluate((node) => (node as HTMLElement).scrollWidth)).toBeLessThanOrEqual(392);
+  await page.screenshot({ path: resolve(SHOTS, '34-restricted-flows-mobile.png'), fullPage: true });
+
+  await page.goto('/map/eval');
+  await expect(page.getByTestId('eval-runs')).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByTestId('eval-form')).toHaveCount(0);
+  await page.screenshot({ path: resolve(SHOTS, '35-restricted-eval.png'), fullPage: true });
+
+  await page.goto(`/map/source/${ids.restricted_source_id}`);
+  await expect(page.getByText('Executive restricted memo')).toHaveCount(0);
+  await expect(page.getByText('Restricted executive memo')).toHaveCount(0);
+  await expect(page.getByText(/Could not load:/)).toBeVisible();
+  await context.clearCookies();
+  await signIn(context);
+  await page.goto(`/map/source/${ids.restricted_source_id}`);
+  await expect(page.getByText('Executive restricted memo')).toBeVisible();
 });
 
 // #768 Step 5.2: the admin-only "Retrieval trace" drawer under an answer.

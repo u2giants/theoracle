@@ -318,7 +318,7 @@ def build_item_trace(
                 "and invoice; those records are split across lines."
             )
     missing.append(
-        "No sample-room records or DesignFlow RFQ costing records are connected."
+        "No sample-room records are connected; DesignFlow RFQ costing has no key linking RFQ style numbers to item numbers before the Item Details quoting stage."
     )
     for stage in STAGES:
         if stage not in reached:
@@ -508,7 +508,7 @@ NO_SOURCE = {
         "The item's ClickUp task has no buyer-approval step; mail and Teams name "
         "products by description, not item number."
     ),
-    "costing": "No ClickUp costing step; DesignFlow RFQ costing is not connected.",
+    "costing": "No ClickUp costing step; DesignFlow RFQ costing records have no key linking RFQ style numbers to item numbers before the Item Details quoting stage.",
     "packaging": "No licensor packaging-design approval in DesignFlow licensing.",
     "qc": "No inspection or QC-release record is held in Oracle.",
 }
