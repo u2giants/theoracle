@@ -1847,7 +1847,9 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
             (floor,),
         ).fetchall()
         if unheld:
-            mail_copies.invalidate_reports(conn)
+            mail_copies.invalidate_items_sources(
+                conn, [item_id for (item_id,) in unheld], explicit_revocation=False
+            )
         for (item_id,) in unheld:
             mail_copies._withdraw(
                 conn,

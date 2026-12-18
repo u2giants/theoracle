@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
@@ -67,10 +68,15 @@ def _identity(
     return provider_id, "provider_id"
 
 
-def advance_rights_version(conn: Any) -> int:
+def advance_rights_version(
+    conn: Any, *, map_change: bool = True, global_change: bool = True
+) -> int:
     return conn.execute(
-        "UPDATE cmap.rights_version SET version = version + 1, advanced_at = now() "
-        "WHERE id = 1 RETURNING version"
+        "UPDATE cmap.rights_version SET version = version + 1, "
+        "map_version = map_version + CASE WHEN %s THEN 1 ELSE 0 END, "
+        "global_version = global_version + CASE WHEN %s THEN 1 ELSE 0 END, "
+        "advanced_at = now() WHERE id = 1 RETURNING version",
+        (bool(map_change or global_change), bool(global_change)),
     ).fetchone()[0]
 
 
@@ -80,6 +86,14 @@ def current_rights_version(conn: Any) -> int:
     ).fetchone()[0]
 
 
+def current_map_rights_versions(conn: Any) -> tuple[int, int, int]:
+    version, map_version, global_version = conn.execute(
+        "SELECT version, map_version, global_version "
+        "FROM cmap.rights_version WHERE id = 1"
+    ).fetchone()
+    return int(version), int(map_version), int(global_version)
+
+
 def result_publishable(conn: Any, built_at_version: int) -> bool:
     """A derived result built under an older rights version is never published."""
     return built_at_version == current_rights_version(conn)
@@ -87,10 +101,43 @@ def result_publishable(conn: Any, built_at_version: int) -> bool:
 
 def require_current_report_inputs(conn: Any, built_at_version: int) -> None:
     """Hold the rights version through the report write's commit."""
+    conn.execute("SET LOCAL lock_timeout = '5s'")
     version = conn.execute(
-        "SELECT version FROM cmap.rights_version WHERE id = 1 FOR SHARE NOWAIT"
+        "SELECT version FROM cmap.rights_version WHERE id = 1 FOR SHARE"
     ).fetchone()[0]
     if version != built_at_version:
+        raise RuntimeError("mail permissions changed during report generation")
+
+
+def require_current_map_report_inputs(
+    conn: Any,
+    built_at_versions: tuple[int, int, int],
+    *,
+    source_ids: Sequence[str] | None = None,
+) -> None:
+    built_version, built_map_version, built_global_version = built_at_versions
+    conn.execute("SET LOCAL lock_timeout = '5s'")
+    version, map_version, global_version = conn.execute(
+        "SELECT version, map_version, global_version "
+        "FROM cmap.rights_version WHERE id = 1 FOR SHARE"
+    ).fetchone()
+    if int(global_version) != built_global_version:
+        raise RuntimeError("mail permissions changed during report generation")
+    if int(map_version) == built_map_version:
+        return
+    if source_ids is None:
+        raise RuntimeError("mail permissions changed during report generation")
+    unique_ids = sorted({str(sid) for sid in source_ids if sid})
+    if not unique_ids:
+        return
+    valid = conn.execute(
+        "SELECT count(*) FROM cmap.source s "
+        "WHERE s.id = ANY(%s::uuid[]) AND s.retracted_at IS NULL "
+        "AND s.visibility_scope = 'workspace' AND s.map_eligible = true "
+        "AND s.rights_version <= %s",
+        (unique_ids, built_version),
+    ).fetchone()[0]
+    if int(valid) != len(unique_ids):
         raise RuntimeError("mail permissions changed during report generation")
 
 
@@ -178,7 +225,7 @@ def record_occurrence(
             (item_id,),
         ).fetchone()
         if flagged:
-            _invalidate_item_sources(conn, item_id)
+            _invalidate_item_sources(conn, item_id, explicit_revocation=False)
             retract_intake_item(conn, ORIGIN, flagged[0])
     prior = conn.execute(
         "SELECT removed_at IS NOT NULL, allowed_employee_ids::text[] FROM cmap.mail_occurrence "
@@ -207,7 +254,7 @@ def record_occurrence(
         ),
     )
     if prior is not None and not prior[0] and set(prior[1]) - set(allowed_employee_ids):
-        _invalidate_item_sources(conn, item_id)
+        _invalidate_item_sources(conn, item_id, explicit_revocation=True)
     restored = None
     if (
         withdrawal in {"last_copy", "permission_loss"}
@@ -280,8 +327,12 @@ def remove_occurrence(
     if row is None:
         return "unknown"
     item_id = row[0]
-    _invalidate_item_sources(conn, item_id)
     live = usable_copies(conn, item_id)
+    if live and reason == "folder_removal":
+        return "copy_removed"
+    _invalidate_item_sources(
+        conn, item_id, explicit_revocation=(reason != "folder_removal")
+    )
     if live and reason != "mandatory_erasure":
         return "copy_removed"
     final_reason = "mandatory_erasure" if reason == "mandatory_erasure" else "last_copy"
@@ -312,33 +363,133 @@ def _withdraw(
     retract_intake_item(conn, ORIGIN, row[0])
 
 
-def _invalidate_item_sources(conn: Any, item_id: str) -> None:
-    invalidate_reports(conn)
-    _stamp_item_sources(conn, item_id)
+def invalidate_reports(
+    conn: Any,
+    *,
+    source_ids: Sequence[str] | None = None,
+    map_eligible: bool = True,
+    force_global: bool = False,
+    clear_legacy_communities: bool = False,
+) -> None:
+    """Invalidate shared reports globally or only where source lineage overlaps."""
+    if source_ids is None or force_global:
+        advance_rights_version(conn, map_change=True, global_change=True)
+        conn.execute(
+            "UPDATE cmap.community SET title = NULL, report_md = NULL, findings = NULL, "
+            "content_hash = NULL, incomplete = true "
+            "WHERE content_hash IS NOT NULL OR report_md IS NOT NULL OR findings IS NOT NULL"
+        )
+        conn.execute(
+            "UPDATE cmap.process_reality_snapshot SET invalidated_at = now() "
+            "WHERE invalidated_at IS NULL"
+        )
+        _queue_project(conn, {})
+        return
 
-
-def invalidate_reports(conn: Any) -> None:
-    """Withhold shared reports whose stored summaries lack complete mail lineage."""
-    advance_rights_version(conn)
-    conn.execute(
-        "UPDATE cmap.community SET title = NULL, report_md = NULL, findings = NULL, "
-        "content_hash = NULL, incomplete = true "
-        "WHERE content_hash IS NOT NULL OR report_md IS NOT NULL OR findings IS NOT NULL"
+    scoped_ids = sorted({str(sid) for sid in source_ids if sid})
+    advance_rights_version(
+        conn, map_change=bool(map_eligible and scoped_ids), global_change=False
     )
-    conn.execute(
-        "UPDATE cmap.process_reality_snapshot SET invalidated_at = now() "
-        "WHERE invalidated_at IS NULL"
+    cleared_communities = False
+    if map_eligible and scoped_ids:
+        cur = conn.execute(
+            "UPDATE cmap.community SET title = NULL, report_md = NULL, findings = NULL, "
+            "content_hash = NULL, incomplete = true "
+            "WHERE (content_hash IS NOT NULL OR report_md IS NOT NULL OR findings IS NOT NULL) "
+            "AND (source_ids IS NULL OR source_ids && %s::uuid[])",
+            (scoped_ids,),
+        )
+        cleared_communities = cur.rowcount > 0
+    elif clear_legacy_communities:
+        cur = conn.execute(
+            "UPDATE cmap.community SET title = NULL, report_md = NULL, findings = NULL, "
+            "content_hash = NULL, incomplete = true "
+            "WHERE (content_hash IS NOT NULL OR report_md IS NOT NULL OR findings IS NOT NULL) "
+            "AND source_ids IS NULL"
+        )
+        cleared_communities = cur.rowcount > 0
+
+    if scoped_ids:
+        conn.execute(
+            "UPDATE cmap.process_reality_snapshot SET invalidated_at = now() "
+            "WHERE invalidated_at IS NULL AND EXISTS ("
+            "SELECT 1 FROM cmap.process_event WHERE source_id = ANY(%s::uuid[]))",
+            (scoped_ids,),
+        )
+    elif clear_legacy_communities:
+        conn.execute(
+            "UPDATE cmap.process_reality_snapshot SET invalidated_at = now() "
+            "WHERE invalidated_at IS NULL AND EXISTS ("
+            "SELECT 1 FROM cmap.process_event WHERE origin = 'email')"
+        )
+    if cleared_communities:
+        _queue_project(conn, {})
+
+
+def _item_sources(conn: Any, item_ids: Sequence[str]) -> list[tuple[str, bool, bool]]:
+    if not item_ids:
+        return []
+    def _item_sources_sql() -> str:
+        return (
+            "WITH RECURSIVE linked(source_id) AS ("
+            "SELECT t.source_id FROM cmap.intake_item i "
+            "JOIN cmap.intake_thread t ON t.origin = i.origin AND t.thread_key = i.thread_key "
+            "WHERE i.id = ANY(%s::uuid[]) AND t.source_id IS NOT NULL "
+            "UNION SELECT spl.source_id FROM cmap.intake_item i "
+            "JOIN cmap.source_parent_link spl ON spl.parent_type = 'message' "
+            "AND spl.origin = i.origin AND spl.parent_id = i.external_id "
+            "WHERE i.id = ANY(%s::uuid[]) "
+            "), related(source_id) AS ("
+            "SELECT source_id FROM linked UNION "
+            "SELECT sv.supersedes_source_id FROM cmap.source_version sv "
+            "JOIN related r ON sv.source_id = r.source_id "
+            "WHERE sv.supersedes_source_id IS NOT NULL "
+            ") SELECT DISTINCT s.id::text, "
+            "(s.map_eligible AND s.visibility_scope = 'workspace') AS is_map_eligible, "
+            "(s.retracted_at IS NULL) AS is_live "
+            "FROM cmap.source s JOIN related r ON r.source_id = s.id"
+        )
+
+    return [
+        (str(source_id), bool(is_map_eligible), bool(is_live))
+        for source_id, is_map_eligible, is_live in conn.execute(
+            _item_sources_sql(),
+            (list(item_ids), list(item_ids)),
+        ).fetchall()
+    ]
+
+
+def invalidate_items_sources(
+    conn: Any, item_ids: Sequence[str], *, explicit_revocation: bool = False
+) -> bool:
+    rows = _item_sources(conn, item_ids)
+    live_rows = [(sid, is_map) for sid, is_map, is_live in rows if is_live]
+    if not live_rows and not explicit_revocation:
+        return False
+    live_all_ids = sorted({sid for sid, _ in live_rows})
+    live_map_ids = sorted({sid for sid, is_map in live_rows if is_map})
+    invalidate_reports(
+        conn,
+        source_ids=live_all_ids,
+        map_eligible=bool(live_map_ids),
+        force_global=False,
+        clear_legacy_communities=explicit_revocation,
     )
-    _queue_project(conn, {})
+    if live_all_ids:
+        conn.execute(
+            "UPDATE cmap.source SET rights_version = ("
+            "SELECT version FROM cmap.rights_version WHERE id = 1) "
+            "WHERE id = ANY(%s::uuid[])",
+            (live_all_ids,),
+        )
+    return True
 
 
-def _stamp_item_sources(conn: Any, item_id: str) -> None:
-    conn.execute(
-        "UPDATE cmap.source s SET rights_version = (SELECT version FROM cmap.rights_version) "
-        "FROM cmap.intake_thread t JOIN cmap.intake_item i "
-        "ON i.origin = t.origin AND i.thread_key = t.thread_key "
-        "WHERE i.id = %s AND s.id = t.source_id",
-        (item_id,),
+def _invalidate_item_sources(
+    conn: Any, item_id: str, *, explicit_revocation: bool = False
+) -> bool:
+    return invalidate_items_sources(
+        conn, [item_id], explicit_revocation=explicit_revocation
     )
 
 
@@ -396,9 +547,10 @@ def record_failure(
             (tenant_id, mailbox),
         ).fetchall()
         if items:
-            invalidate_reports(conn)
+            invalidate_items_sources(
+                conn, [item_id for (item_id,) in items], explicit_revocation=True
+            )
         for (item_id,) in items:
-            _stamp_item_sources(conn, item_id)
             if not usable_copies(conn, item_id):
                 _withdraw(
                     conn,

@@ -268,6 +268,12 @@ def test_leiden_groups_fixture_approval_nodes_together(
     run_project()
     _fake(monkeypatch)
     run_communities()
+    lineage = db.execute(
+        "SELECT level, count(*), bool_and(source_ids IS NOT NULL) "
+        "FROM cmap.community GROUP BY level"
+    ).fetchall()
+    assert {level for level, _count, _lineage in lineage} >= {0, 2}
+    assert all(lineage_ok for _level, _count, lineage_ok in lineage)
     jessica = _community_of(db, "Jessica Smith (Licensing Manager)")
     assert jessica == _community_of(db, "approval step")
     assert jessica == _community_of(db, "the approval step is the bottleneck")
@@ -1431,6 +1437,12 @@ def test_company_report_builds_from_level1_functions(
     assert "## Licensing" in company_prompt
     # Unassigned L0 clusters do not hijack the company-wide rollup when L1 reports exist.
     assert "Area 2" not in company_prompt
+    lineage = db.execute(
+        "SELECT level, bool_and(source_ids IS NOT NULL) "
+        "FROM cmap.community GROUP BY level"
+    ).fetchall()
+    assert {level for level, _ok in lineage} >= {0, 1, 2}
+    assert all(ok for _level, ok in lineage)
 
 
 def test_source_aliases_collision_free_and_6x_rollup_never_overflows() -> None:
