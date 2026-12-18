@@ -124,6 +124,40 @@ def test_chats_only_resumes_and_counts_apps_apart():
     assert rest["chats_finished"] == 1 and rest["chat_messages"] == 1
 
 
+def test_incomplete_chat_list_preserves_prior_marker():
+    def respond(request):
+        if request.url.path.endswith("/a/chats"):
+            return httpx.Response(200, json={"value": [{"id": "chat"}]})
+        return httpx.Response(403)
+
+    prior = "0" * 64
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        r = cov.count_sources(
+            client, ["a", "b"], SINCE, lambda: False, chats_only=True, chat_after=prior
+        )
+    assert r["errors"] == {"chat_list:http_403": 1}
+    assert r["chat_resume_after"] == prior and r["chats_finished"] == 0
+    assert r["unfinished"]["chats"] == 1
+
+
+def test_chat_read_error_stops_at_last_success():
+    chats = sorted(["a", "b", "c"], key=lambda chat: cov._digest([chat]))
+
+    def respond(request):
+        if request.url.path.endswith("/chats"):
+            return httpx.Response(200, json={"value": [{"id": c} for c in chats]})
+        if request.url.path.endswith(f"/{chats[1]}/messages"):
+            return httpx.Response(403)
+        return httpx.Response(200, json={"value": [_msg("m")]})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        r = cov.count_sources(client, ["a"], SINCE, lambda: False, chats_only=True)
+    assert r["errors"] == {"chat_messages:http_403": 1}
+    assert r["chat_resume_after"] == cov._digest([chats[0]])
+    assert r["chats_finished"] == r["chat_messages"] == 1
+    assert r["unfinished"]["chats"] == 2
+
+
 def test_result_is_stored_for_retrieval():
     calls = []
 
