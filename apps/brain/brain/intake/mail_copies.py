@@ -94,6 +94,22 @@ def require_current_report_inputs(conn: Any, built_at_version: int) -> None:
         raise RuntimeError("mail permissions changed during report generation")
 
 
+def _recover_history(conn: Any, item_id: str, extra: dict[str, Any]) -> bool:
+    """Reconsider reply-only drops when the first screened history arrives."""
+    captured = conn.execute(
+        "UPDATE cmap.intake_item SET raw = (raw - 'capture_gap') || %s::jsonb, "
+        "drop_reason = CASE WHEN drop_reason IN ('empty', 'duplicate', 'reaction') "
+        "THEN NULL ELSE drop_reason END "
+        "WHERE id = %s AND NOT raw ? 'body' AND NOT restricted_review "
+        "AND drop_reason IS DISTINCT FROM 'secret' AND retracted_at IS NULL "
+        "RETURNING thread_key",
+        (Json(extra), item_id),
+    ).fetchone()
+    if captured:
+        reopen_on_change(conn, ORIGIN, captured[0], recovered_body=True)
+    return bool(captured)
+
+
 def record_occurrence(
     conn: Any,
     *,
@@ -128,7 +144,8 @@ def record_occurrence(
         "tenant_id = COALESCE(cmap.intake_item.tenant_id, EXCLUDED.tenant_id), "
         "identity_basis = COALESCE(cmap.intake_item.identity_basis, EXCLUDED.identity_basis), "
         "normalized_internet_id = COALESCE(cmap.intake_item.normalized_internet_id, EXCLUDED.normalized_internet_id) "
-        "RETURNING id::text, content_hash, author_ref, withdrawal_reason",
+        "RETURNING id::text, content_hash, author_ref, withdrawal_reason, raw->'body', "
+        "raw->'uniqueBody'->>'content'",
         (
             external_id,
             thread_key,
@@ -143,11 +160,15 @@ def record_occurrence(
             drop,
         ),
     ).fetchone()
-    item_id, have_hash, have_sender, withdrawal = row
+    item_id, have_hash, have_sender, withdrawal, history, original = row
     if withdrawal in STICKY:
         return item_id
     # Contradictory sender or material body variant: keep, but restricted review.
-    conflict = (have_hash != digest) or (
+    # Cleaning may have shortened body_text. Compare provider replies when available.
+    if original is not None:
+        have_hash = hashlib.sha256(original.replace("\r\n", "\n").strip().encode()).hexdigest()
+    different_history = history is not None and raw.get("body") is not None and history != raw["body"]
+    conflict = different_history or (have_hash != digest) or (
         sender and have_sender and have_sender != sender.lower()
     )
     if conflict:
@@ -205,19 +226,11 @@ def record_occurrence(
         ).fetchone()
     # Add missing history after restoration, keeping the first captured body
     # and the reply text used to compare mailbox copies.
-    if not conflict and isinstance(raw, dict) and raw.get("body") is not None:
+    if not conflict and history is None and raw.get("body") is not None:
         extra = {"body": raw["body"]}
         if raw.get("capture_gap") is not None:
             extra["capture_gap"] = raw["capture_gap"]
-        captured = conn.execute(
-            "UPDATE cmap.intake_item SET raw = (raw - 'capture_gap') || %s::jsonb "
-            "WHERE id = %s AND NOT raw ? 'body' AND NOT restricted_review "
-            "AND drop_reason IS DISTINCT FROM 'secret' AND retracted_at IS NULL "
-            "RETURNING thread_key",
-            (Json(extra), item_id),
-        ).fetchone()
-        if captured:
-            reopen_on_change(conn, ORIGIN, captured[0], recovered_body=True)
+        _recover_history(conn, item_id, extra)
     if restored:
         queue_thread_reassembly(conn, ORIGIN, restored[0])
     return item_id
@@ -522,13 +535,8 @@ def backfill_bodies(
             if contains_secret(body_text, extra):
                 report["screened"] += 1
                 continue
-            conn.execute(
-                "UPDATE cmap.intake_item SET raw = (raw - 'capture_gap') || %s::jsonb "
-                "WHERE id = %s AND drop_reason IS DISTINCT FROM 'secret' "
-                "AND retracted_at IS NULL",
-                (Json(extra), item_id),
-            )
-            report["added"] += 1
+            if _recover_history(conn, item_id, extra):
+                report["added"] += 1
         conn.execute(
             "UPDATE cmap.connector_state SET cursor = cursor || jsonb_build_object(%s::text, %s::text) "
             "WHERE origin = 'email'",

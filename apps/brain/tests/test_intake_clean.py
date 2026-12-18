@@ -600,7 +600,7 @@ def test_partial_quote_spans_exclude_removed_lines_and_markup() -> None:
     text, record = clean.thread_evidence(rows)[1]
     assert text == "FYI.\n\nFrom: Pat\nSent: Monday\nSí now"
     assert record is not None
-    assert [(full[s["start"] : s["end"]], s["reason"]) for s in record["spans"]] == [
+    assert [(full.encode()[s["start"] : s["end"]].decode(), s["reason"]) for s in record["spans"]] == [
         ("From: Pat", "no_accessible_original"),
         ("Sent: Monday", "no_accessible_original"),
         ("To: Lee", "boilerplate"),
@@ -652,3 +652,55 @@ def test_apply_changed_threads_in_bounded_pages(db: Any) -> None:
         ).fetchall()
     )
     assert "> quoted" not in bodies["a"] and "> quoted" in bodies["c"]
+
+
+def test_inline_decisions_and_utf8_byte_ranges() -> None:
+    full = "Décision approuvée\nSí\nShip tomorrow"
+    text, record = clean.thread_evidence([_row("Sí", {"body": {"content": full}})])[0]
+    assert "Décision approuvée" in text and "Ship tomorrow" in text
+    assert record is not None
+    assert [full.encode()[s["start"]:s["end"]].decode() for s in record["spans"]] == [
+        "Décision approuvée", "Ship tomorrow"
+    ]
+
+
+def test_quote_requires_a_single_original_and_matching_context() -> None:
+    first = "Approve the blue artwork for order 1234."
+    second = "Approve the green sample for order 5678."
+    rows = [_row(first), _row(second)]
+    for day in ("Monday", "Tuesday"):
+        full = f"FYI\nFrom: Pat\nSent: {day}\n{first}\n{second}"
+        rows.append(_row("FYI", {"body": {"content": full}}))
+    for text, _ in clean.thread_evidence(rows)[2:]:
+        assert first in text and second in text
+
+
+def test_forwarded_approval_survives_cleaning_and_gate() -> None:
+    from unittest.mock import Mock
+
+    from brain.intake.gate import _load_gate_candidates
+
+    raw = {"body": {"content": "FYI\nFrom: Buyer\nSent: Monday\nApproved"}}
+    thread, = assemble([item("FYI", raw=raw)], chain_of=clean.subject_chain)
+    assert thread.drop_reason is None and thread.tokens > clean.count_tokens("FYI")
+    assert thread.messages[0].text == "FYI"
+    conn = Mock()
+    conn.execute.return_value.fetchall.side_effect = [
+        [("email", "t1", None, "digest")], [("author", "FYI", raw)]
+    ]
+    candidate, = _load_gate_candidates(conn)
+    assert "Approved" in candidate["items"][0]["body_text"]
+
+
+def test_duplicate_scope_independent_of_page_size() -> None:
+    from unittest.mock import MagicMock
+
+    def run(page: int) -> dict[str, int]:
+        conn = MagicMock()
+        cur = conn.cursor.return_value.__enter__.return_value
+        rows = [(i, k, ASK, {"subject": "Order"}) for i, k in enumerate(("a", "b"))]
+        cur.fetchall.side_effect = [rows[i:i + page] for i in range(0, 2, page)]
+        return clean.apply(conn, "email", thread_keys=["a", "b"], page=page)
+
+    assert run(1) == run(2)
+    assert run(2)["kept"] == 2

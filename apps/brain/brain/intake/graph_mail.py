@@ -221,6 +221,7 @@ def mailbox_messages(
         if m.get("isDraft"):
             stats.skip("draft")
             continue
+        capture_body(m)
         kept.append(m)
     if any(m.get("parentFolderId") for m in kept):
         if excluded_folders is None:
@@ -329,6 +330,7 @@ def _fetch_tracked(
             or message.get("isDraft")
         ):
             raise GraphPagingError("mail item changed during inventory")
+        capture_body(message)
         out.append((mailbox, message))
     return out
 
