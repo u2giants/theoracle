@@ -185,7 +185,8 @@ def collect(
                     code = str(exc.response.json()["error"]["code"])
                 except Exception:  # noqa: BLE001 - no JSON error body
                     code = "none"
-                key = f"{chat.get('chatType') or 'unknown'}:{code if code.isalpha() else 'other'}"
+                reason = code if code.replace("_", "").isalpha() else "other"
+                key = f"{chat.get('chatType') or 'unknown'}:{reason}"
                 stats.refused_by[key] = stats.refused_by.get(key, 0) + 1
                 continue
             stats.chats_read += 1
