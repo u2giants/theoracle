@@ -653,6 +653,21 @@ def _advance_partition(conn: Any, origin: str, employee_id: str, ts: datetime) -
     conn.commit()
 
 
+def _try_advance_partition(
+    conn: Any, origin: str, employee_id: str, now: datetime, report: dict[str, Any]
+) -> bool:
+    try:
+        _advance_partition(conn, origin, employee_id, now)
+    except Exception as exc:  # noqa: BLE001 - retry from the old watermark
+        conn.rollback()
+        error = type(exc).__name__
+        logger.warning("intake_collect %s watermark deferred: %s", origin, error)
+        report["partitions_failed"] += 1
+        report["failure_reasons"].append(f"{origin} watermark deferred {error}")
+        return False
+    return True
+
+
 def _record_failure(conn: Any, origin: str, status: str, error: str) -> None:
     conn.execute(
         "UPDATE cmap.connector_state SET status = %(s)s, "
@@ -805,6 +820,7 @@ def run_collect(
             seen: set[str] = set()
             mailbox_failure: tuple[str, str] | None = None
             origin_failed = False
+            watermark_deferred = False
             # A long history re-read compares the mailbox's inventory before and
             # after paging; a delta pass on the same mailbox meanwhile superseded
             # it every time (#768 C3, 2026-12-15). The delta waits for it instead.
@@ -869,8 +885,11 @@ def run_collect(
                         # mail from the outage is read when it returns (#768:
                         # advancing here skipped it for good). The mailbox shows
                         # as denied in mailbox_freshness with its last-good time.
-                        if origin != "email":
-                            _advance_partition(conn, origin, person.employee_id, now)
+                        if origin != "email" and not _try_advance_partition(
+                            conn, origin, person.employee_id, now, report
+                        ):
+                            watermark_deferred = True
+                            continue
                         no_acct += 1
                         continue
                     status, error = classify_error(exc)
@@ -923,21 +942,16 @@ def run_collect(
                     continue
                 report["retracted"] += retracted
                 seen |= res.seen
-                try:
-                    _advance_partition(conn, origin, person.employee_id, now)
-                except Exception as exc:  # noqa: BLE001 - one partition never stops others
-                    # The items are committed; this partition is read again from
-                    # its old watermark next pass (#768 B1: no whole-pass aborts).
-                    conn.rollback()
-                    logger.warning(
-                        "intake_collect %s watermark deferred: %s", origin, type(exc).__name__
-                    )
-                    full_pass = False
-                    backfill_complete = False
+                if not _try_advance_partition(conn, origin, person.employee_id, now, report):
+                    watermark_deferred = True
                     continue
                 ok += 1
             report["partitions_ok"] += ok
             report["partitions_failed"] += failed
+            if watermark_deferred:
+                # Health and refresh writes would hit the same potentially locked row.
+                backfill_complete = False
+                continue
             if failed:
                 backfill_complete = False
                 if (
