@@ -15,7 +15,7 @@ class _Src:
             rows = [("A100", date(2026, 11, 1), "REF-1")]
         elif "licensing_feedback" in sql:
             rows = [(3, 2)]
-        elif "licensingMilestone" in sql:
+        elif "FROM plm.licensing_status" in sql and "milestone" in sql:
             rows = [("submission", 5)]
         elif "GROUP BY status" in sql:
             rows = [("Concept Approved", 7, 5)] if "concept" in params["re"] else []
@@ -32,6 +32,12 @@ def test_stage_documents_cover_design_and_concept_only_when_rows_exist():
     assert "Concept Approved: 7 records across 5 items" in docs["licensor_concept"]
     assert "feedback notes on file: 3" in docs["licensor_concept"]
     assert "submission 5" in docs["licensor_concept"]
+
+
+def test_milestone_sql_reads_canonical_licensing_status_not_revoked_snapshot():
+    assert "plm.licensing_status" in dj.MILESTONE_SQL
+    assert "licensingMilestone" not in dj.MILESTONE_SQL
+    assert "nullif(btrim(milestone), '') IS NOT NULL" in dj.MILESTONE_SQL
 
 
 def test_sync_skips_without_url(monkeypatch):

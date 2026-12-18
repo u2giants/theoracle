@@ -52,7 +52,7 @@ reads through the shared database role `oracle_directory_reader`.
 
 ## 4. Oracle's 12 journey stages against DesignFlow
 
-Oracle reads today: `plm.designflow_item`, `plm.licensing_status`, `plm.licensing_feedback`, `plm."licensingMilestone"` (`apps/brain/brain/extract/designflow_journey.py`, `designflow_licensing.py`).
+Oracle reads today: `plm.designflow_item`, `plm.licensing_status` (including `milestone` rows; stale `plm."licensingMilestone"` snapshot access was revoked in `popcre/shared-db#7517`), `plm.licensing_feedback` (`apps/brain/brain/extract/designflow_journey.py`, `designflow_licensing.py`).
 
 | # | Oracle stage | DesignFlow record that proves it | Read today? |
 |---|---|---|---|
