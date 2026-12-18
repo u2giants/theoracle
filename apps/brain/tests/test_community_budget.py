@@ -10,10 +10,34 @@ from brain.graph import communities
 def test_partial_chunk_preserves_reserve():
     reserve = communities.TOP_LEVEL_RESERVE
     cost = communities.L0_CALLS_PER_REPORT
-    assert communities._l0_chunk_size(reserve - 1) == 0
-    assert communities._l0_chunk_size(reserve + cost - 1) == 0
-    assert communities._l0_chunk_size(reserve + 3 * cost) == 3
-    assert communities._l0_chunk_size(100_000) == communities.L0_ASK_CHUNK
+    assert communities._l0_chunk_size(reserve - 1, 100_000) == 0
+    assert communities._l0_chunk_size(reserve + cost - 1, 100_000) == 0
+    assert communities._l0_chunk_size(reserve + 3 * cost, 100_000) == 3
+    assert communities._l0_chunk_size(100_000, 100_000) == communities.L0_ASK_CHUNK
+
+
+def test_small_job_makes_progress_and_preserves_reserve():
+    assert communities._l0_chunk_size(408, 408) > 0
+    assert communities._l0_chunk_size(1000, 1000) > 0
+    assert communities._l0_chunk_size(500, 1000) == 0
+
+
+def test_bucket_vectors_bound_shared_cache_and_skip_disjoint(monkeypatch):
+    load = MagicMock(side_effect=lambda conn, ids: {eid: [1.0] for eid in ids})
+    monkeypatch.setattr(communities, "_entity_vectors", load)
+    monkeypatch.setattr(communities, "ENTITY_VECTOR_BATCH_SIZE", 1)
+    cache = {}
+    last = {"only": 0, "shared": 2, "overflow": 2, "other": 1}
+
+    def fetch(index, ids):
+        return communities._load_bucket_vectors(None, cache, last, index, ids)
+
+    assert len(fetch(0, ["only", "shared", "overflow"])) == 3
+    assert cache == {"shared": [1.0]}
+    assert fetch(1, ["other"]) == {"other": [1.0]}
+    assert cache == {"shared": [1.0]}
+    assert fetch(2, ["shared", "overflow"]) == {"shared": [1.0], "overflow": [1.0]}
+    load.assert_called_with(None, ["overflow"])
 
 
 @pytest.mark.parametrize(

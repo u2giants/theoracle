@@ -101,16 +101,17 @@ REPORT_WORKERS = 32
 L0_ASK_CHUNK = 64
 # Per-job frontier budget planning. Production showed about six calls per
 # level-0 report (context summaries, the report, retries, question rewrite and
-# vetting); eight leaves headroom. The reserve covers every function report,
-# the company report and the open-question refresh, so the cap can never
-# stop the job before the company-wide (level 2) report is written.
+# vetting); eight leaves headroom.
+# Keep up to half the starting budget for function and company reports
+# and the open-question refresh. Keep that reserve fixed as calls are spent.
 L0_CALLS_PER_REPORT = 8
 TOP_LEVEL_RESERVE = 1000
 
 
-def _l0_chunk_size(calls_left: int) -> int:
+def _l0_chunk_size(calls_left: int, job_limit: int) -> int:
     """Number of reports affordable after reserving the upper-level budget."""
-    return min(L0_ASK_CHUNK, max(0, calls_left - TOP_LEVEL_RESERVE) // L0_CALLS_PER_REPORT)
+    reserve = min(TOP_LEVEL_RESERVE, job_limit // 2)
+    return min(L0_ASK_CHUNK, max(0, calls_left - reserve) // L0_CALLS_PER_REPORT)
 
 
 # Repair C3: a level-0 cluster continues the previous build's cluster with the
@@ -1126,6 +1127,26 @@ def _entity_sources(conn: psycopg.Connection) -> dict[str, set[str]]:
         ).fetchall():
             out.setdefault(str(entity_id), set()).add(str(source_id))
     return out
+
+
+def _load_bucket_vectors(
+    conn: psycopg.Connection,
+    cache: dict[str, list[float] | None],
+    last_bucket: dict[str, int],
+    index: int,
+    ids: list[str],
+) -> dict[str, list[float]]:
+    """Keep at most one batch of shared vectors, including missing results."""
+    missing = [eid for eid in ids if eid not in cache]
+    loaded = _entity_vectors(conn, missing) if missing else {}
+    vectors = {}
+    for eid in ids:
+        vec = cache.get(eid, loaded.get(eid))
+        if vec is not None:
+            vectors[eid] = vec
+        if last_bucket[eid] > index and len(cache) < ENTITY_VECTOR_BATCH_SIZE:
+            cache[eid] = vec
+    return vectors
 
 
 def _entity_vectors(
@@ -2596,31 +2617,27 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             )
 
         # Level 0: one Leiden pass per function bucket — an entity assigned to
-        # several functions appears in one cluster per function. Cache fetched
-        # embeddings across buckets so multi-function entities are loaded once.
+        # several functions appears in one cluster per function.
         clusters: list[dict[str, Any]] = []
         vector_cache: dict[str, list[float] | None] = {}
-
-        def _load_bucket_vectors(ids: list[str]) -> dict[str, list[float]]:
-            missing = [eid for eid in ids if eid not in vector_cache]
-            if missing:
-                loaded = _entity_vectors(conn, missing)
-                for eid in missing:
-                    vector_cache[eid] = loaded.get(eid)
-            return {
-                eid: vec
-                for eid in ids
-                if (vec := vector_cache.get(eid)) is not None
-            }
-
-        for bucket in buckets:
+        last_bucket = {
+            member["id"]: index
+            for index, bucket in enumerate(buckets)
+            for member in bucket["nodes"]
+        }
+        for index, bucket in enumerate(buckets):
             bucket_ids = [member["id"] for member in bucket["nodes"]]
             membership = _level0_membership(
                 cluster_edges,
                 bucket_ids,
                 entity_sources,
-                vector_loader=_load_bucket_vectors,
+                vector_loader=functools.partial(
+                    _load_bucket_vectors, conn, vector_cache, last_bucket, index
+                ),
             )
+            for eid in bucket_ids:
+                if last_bucket[eid] == index:
+                    vector_cache.pop(eid, None)
             grouped: dict[int, list[str]] = {}
             for entity_id, community in membership.items():
                 grouped.setdefault(community, []).append(entity_id)
@@ -2642,8 +2659,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             )
         )
         stats["communities_l0"] = len(clusters)
-        vector_cache.clear()
-        del entity_sources, cluster_edges, buckets
+        del entity_sources, cluster_edges, buckets, vector_cache, last_bucket
 
         # Stable identities: each cluster continues the previous build's
         # cluster with the highest Jaccard overlap in the same function,
@@ -2710,8 +2726,9 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
         stats["l0_deferred"] = 0
         stats["l0_completed"] = 0
         start = 0
+        job_limit = frontier.calls_left()
         while start < total_ask:
-            size = _l0_chunk_size(frontier.calls_left())
+            size = _l0_chunk_size(frontier.calls_left(), job_limit)
             if not size:
                 stats["l0_deferred"] = total_ask - start
                 logger.warning(

@@ -1666,6 +1666,18 @@ def test_area_people_filters_lane_headers_and_resolves_employees(db: Any) -> Non
         db.commit()
 
 
+def test_thousand_call_cap_completes_new_level0_report(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    _seed_approval_map(db)
+    run_project()
+    _fake(monkeypatch)
+    settings = get_settings().model_copy(update={"brain_max_frontier_calls_per_job": 1000})
+    stats = run_communities(settings)
+    assert stats["l0_completed"] > 0
+    assert stats.get("frontier_calls", 0) <= 1000
+
+
 def test_cap_defers_level0_but_writes_company_report(
     monkeypatch: pytest.MonkeyPatch, db: Any
 ) -> None:
