@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -21,6 +22,7 @@ from test_resolve import _fake as _fake_resolve
 from brain.config import get_settings
 from brain.extract.flat import handle_classify_extract
 from brain.extract.relations import handle_relations
+from brain.graph import communities as communities_mod
 from brain.graph.communities import edge_rank, run_communities
 from brain.graph.project import run_project
 from brain.resolve import resolve as resolve_mod
@@ -130,6 +132,106 @@ def _fake(monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> FakeReport:
     fake = FakeReport(**kwargs)
     monkeypatch.setattr(resolve_mod, "_post_chat", fake)
     return fake
+
+
+def test_entity_vectors_batch_and_keyset_modes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(communities_mod, "ENTITY_VECTOR_BATCH_SIZE", 2)
+
+    class _BatchConn:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, Any]] = []
+
+        def execute(self, sql: str, params: Any) -> Any:
+            self.calls.append((sql, params))
+            if "id = ANY" in sql:
+                return SimpleNamespace(
+                    fetchall=lambda: [(item, "[1.0, 2.0]") for item in params[0]]
+                )
+            if "ORDER BY id LIMIT" in sql and len(self.calls) == 1:
+                return SimpleNamespace(
+                    fetchall=lambda: [
+                        ("00000000-0000-0000-0000-000000000001", "[1.0]"),
+                        ("00000000-0000-0000-0000-000000000002", "[2.0]"),
+                    ]
+                )
+            if "id > %s::uuid" in sql:
+                return SimpleNamespace(
+                    fetchall=lambda: [
+                        ("00000000-0000-0000-0000-000000000003", "[3.0]")
+                    ]
+                ) if params[0].endswith("0002") else SimpleNamespace(fetchall=lambda: [])
+            return SimpleNamespace(fetchall=lambda: [])
+
+    conn = _BatchConn()
+    ids = [f"00000000-0000-0000-0000-{index:012d}" for index in range(1, 6)]
+    assert communities_mod._entity_vectors(conn, ids) == {
+        item: [1.0, 2.0] for item in ids
+    }
+    assert len([call for call in conn.calls if "id = ANY" in call[0]]) == 3
+
+    conn = _BatchConn()
+    all_vectors = communities_mod._entity_vectors(conn)
+    assert len(all_vectors) == 3
+    assert len(conn.calls) == 3
+    assert all("ORDER BY id LIMIT %s" in sql for sql, _ in conn.calls)
+
+
+def test_level0_loads_vectors_only_for_leftovers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        communities_mod.leidenalg,
+        "find_partition",
+        lambda graph, *_args, **_kwargs: SimpleNamespace(membership=[0, 0, 0]),
+    )
+    monkeypatch.setattr(communities_mod, "MIN_COMMUNITY", 1)
+    skipped: list[list[str]] = []
+    result = communities_mod._level0_membership(
+        [], ["a", "b", "c"], vector_loader=lambda ids: skipped.append(ids) or {}
+    )
+    assert result == {"a": 0, "b": 0, "c": 0}
+    assert skipped == []
+
+    monkeypatch.setattr(
+        communities_mod.leidenalg,
+        "find_partition",
+        lambda graph, *_args, **_kwargs: SimpleNamespace(membership=[0, 1]),
+    )
+    monkeypatch.setattr(communities_mod, "MIN_COMMUNITY", 3)
+    monkeypatch.setattr(communities_mod, "_fold_leftovers", lambda *args: None)
+    loaded: list[list[str]] = []
+    communities_mod._level0_membership(
+        [], ["a", "b"], vector_loader=lambda ids: loaded.append(ids) or {}
+    )
+    assert loaded == [["a", "b"]]
+
+
+def test_community_bulk_reads_merge_uuid_slices(monkeypatch: pytest.MonkeyPatch) -> None:
+    ranges = [("00", "7f"), ("80", "ff")]
+    monkeypatch.setattr(communities_mod, "uuid_ranges", lambda _buckets: ranges)
+
+    class _Conn:
+        def execute(self, sql: str, params: Any = None) -> Any:
+            if "FROM cmap.entity e" in sql:
+                return SimpleNamespace(fetchall=lambda: [("entity-1", "stamp-1")])
+            if "FROM cmap.relation r" in sql:
+                value = "rel-a" if params[0] == "00" else "rel-b"
+                return SimpleNamespace(
+                    fetchall=lambda: [(value, f"stamp-{value}", "entity-1", None)]
+                )
+            if "FROM cmap.entity_function ef" in sql:
+                return SimpleNamespace(fetchall=lambda: [("entity-1", "function-1")])
+            if "eligible_chunks AS MATERIALIZED" in sql:
+                value = "source-a" if params[0] == "00" else "source-b"
+                return SimpleNamespace(fetchall=lambda: [("entity-1", value)])
+            return SimpleNamespace(fetchall=lambda: [])
+
+    conn = _Conn()
+    index = communities_mod._load_content_hash_index(conn)
+    assert index.entity_stamp == {"entity-1": "stamp-1"}
+    assert {row[0] for row in index.rels_by_entity["entity-1"]} == {"rel-a", "rel-b"}
+    assert index.ef_by_entity == {"entity-1": ["x:entity-1:function-1:"]}
+    assert communities_mod._entity_sources(conn) == {
+        "entity-1": {"source-a", "source-b"}
+    }
 
 
 def _community_of(db: Any, entity_name: str) -> str:

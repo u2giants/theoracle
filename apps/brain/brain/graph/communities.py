@@ -45,7 +45,7 @@ import math
 import re
 import unicodedata
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,7 +65,7 @@ from brain.contradictions import (
     disagreement_lines,
     gap_target,
 )
-from brain.db import get_pool
+from brain.db import get_pool, uuid_ranges
 from brain.embed import embed_texts, vector_literal
 from brain.graph.project import _enqueue_communities, _load_edges, _load_entities
 from brain.lang import detect_language, looks_english
@@ -89,6 +89,7 @@ RESOLUTION_L0 = 1.0
 MIN_COMMUNITY = 3
 MAX_MERGED_COMMUNITY = 60
 MAX_COMMUNITY = 150
+ENTITY_VECTOR_BATCH_SIZE = 2_500
 MAX_CONTEXT_TOKENS = 12000
 MAX_SUMMARY_ROUNDS = 4
 MAX_EDGES_IN_CONTEXT = 40
@@ -372,23 +373,26 @@ def _load_content_hash_index(conn: psycopg.Connection) -> _ContentHashIndex:
         ).fetchall()
     }
     rels_by_entity: dict[str, list[tuple[str, str, str | None, str | None]]] = {}
-    for rid, rstamp, feid, teid in conn.execute(
-        "SELECT r.id::text, r.updated_at::text, fm.entity_id::text, tm.entity_id::text "
-        "FROM cmap.relation r "
-        "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
-        "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
-        "WHERE fm.entity_id IS NOT NULL OR tm.entity_id IS NOT NULL"
-    ).fetchall():
-        entry = (
-            str(rid),
-            str(rstamp),
-            str(feid) if feid is not None else None,
-            str(teid) if teid is not None else None,
-        )
-        if entry[2] is not None:
-            rels_by_entity.setdefault(entry[2], []).append(entry)
-        if entry[3] is not None and entry[3] != entry[2]:
-            rels_by_entity.setdefault(entry[3], []).append(entry)
+    for lo, hi in uuid_ranges(32):
+        for rid, rstamp, feid, teid in conn.execute(
+            "SELECT r.id::text, r.updated_at::text, fm.entity_id::text, tm.entity_id::text "
+            "FROM cmap.relation r "
+            "LEFT JOIN cmap.mention fm ON fm.id = r.from_mention_id AND fm.entity_id IS NOT NULL "
+            "LEFT JOIN cmap.mention tm ON tm.id = r.to_mention_id AND tm.entity_id IS NOT NULL "
+            "WHERE r.id >= %s::uuid AND r.id <= %s::uuid "
+            "AND (fm.entity_id IS NOT NULL OR tm.entity_id IS NOT NULL)",
+            (lo, hi),
+        ).fetchall():
+            entry = (
+                str(rid),
+                str(rstamp),
+                str(feid) if feid is not None else None,
+                str(teid) if teid is not None else None,
+            )
+            if entry[2] is not None:
+                rels_by_entity.setdefault(entry[2], []).append(entry)
+            if entry[3] is not None and entry[3] != entry[2]:
+                rels_by_entity.setdefault(entry[3], []).append(entry)
     ef_by_entity: dict[str, list[str]] = {}
     for eid, fid in conn.execute(
         "SELECT ef.entity_id::text, ef.function_id::text FROM cmap.entity_function ef"
@@ -728,6 +732,8 @@ def _level0_membership(
     entity_ids: list[str],
     entity_sources: dict[str, set[str]] | None = None,
     entity_vectors: dict[str, list[float]] | None = None,
+    *,
+    vector_loader: Callable[[list[str]], dict[str, list[float]]] | None = None,
 ) -> dict[str, int]:
     """Leiden level 0, then fold communities smaller than MIN_COMMUNITY.
 
@@ -831,6 +837,17 @@ def _level0_membership(
             break
         if not merged:
             break
+    needs_fold = any(
+        len(members) < MIN_COMMUNITY or len(members) > MAX_COMMUNITY
+        for members in groups.values()
+    )
+    if not needs_fold:
+        return {
+            entity_id: membership[position]
+            for position, entity_id in enumerate(entity_ids)
+        }
+    if entity_vectors is None and vector_loader is not None:
+        entity_vectors = vector_loader(entity_ids)
     sources = [(entity_sources or {}).get(entity_id, set()) for entity_id in entity_ids]
     vectors = [(entity_vectors or {}).get(entity_id) for entity_id in entity_ids]
     _fold_leftovers(membership, adjacency, sources, vectors)
@@ -1096,23 +1113,57 @@ def _fold_leftovers(
 def _entity_sources(conn: psycopg.Connection) -> dict[str, set[str]]:
     """Entity id -> ids of map-eligible sources that mention it."""
     out: dict[str, set[str]] = {}
-    for entity_id, source_id in conn.execute(
-        "SELECT DISTINCT m.entity_id, ch.source_id FROM cmap.mention m "
-        "JOIN cmap.chunk ch ON ch.id = m.chunk_id "
-        "JOIN cmap.source s ON s.id = ch.source_id "
-        "WHERE m.entity_id IS NOT NULL AND s.map_eligible = true"
-    ).fetchall():
-        out.setdefault(str(entity_id), set()).add(str(source_id))
+    for lo, hi in uuid_ranges(32):
+        for entity_id, source_id in conn.execute(
+            "WITH eligible_chunks AS MATERIALIZED ("
+            "SELECT ch.id, ch.source_id FROM cmap.chunk ch "
+            "JOIN cmap.source s ON s.id = ch.source_id "
+            "WHERE ch.id >= %s::uuid AND ch.id <= %s::uuid AND s.map_eligible = true) "
+            "SELECT DISTINCT m.entity_id::text, ec.source_id::text "
+            "FROM eligible_chunks ec JOIN cmap.mention m ON m.chunk_id = ec.id "
+            "WHERE m.entity_id IS NOT NULL AND m.chunk_id >= %s::uuid AND m.chunk_id <= %s::uuid",
+            (lo, hi, lo, hi),
+        ).fetchall():
+            out.setdefault(str(entity_id), set()).add(str(source_id))
     return out
 
 
-def _entity_vectors(conn: psycopg.Connection) -> dict[str, list[float]]:
+def _entity_vectors(
+    conn: psycopg.Connection, entity_ids: Sequence[str] | None = None
+) -> dict[str, list[float]]:
     """Entity id -> embedding, for folding entities no edge or source can reach."""
     out: dict[str, list[float]] = {}
-    for entity_id, raw in conn.execute(
-        "SELECT id, embedding::text FROM cmap.entity WHERE embedding IS NOT NULL"
-    ).fetchall():
-        out[str(entity_id)] = [float(value) for value in json.loads(str(raw))]
+    if entity_ids is not None:
+        ids = list(entity_ids)
+        for offset in range(0, len(ids), ENTITY_VECTOR_BATCH_SIZE):
+            rows = conn.execute(
+                "SELECT id::text, embedding::text FROM cmap.entity "
+                "WHERE id = ANY(%s::uuid[]) AND embedding IS NOT NULL",
+                (ids[offset : offset + ENTITY_VECTOR_BATCH_SIZE],),
+            ).fetchall()
+            for entity_id, raw in rows:
+                out[str(entity_id)] = [float(value) for value in json.loads(str(raw))]
+    else:
+        last_id: str | None = None
+        while True:
+            if last_id is None:
+                rows = conn.execute(
+                    "SELECT id::text, embedding::text FROM cmap.entity "
+                    "WHERE embedding IS NOT NULL ORDER BY id LIMIT %s",
+                    (ENTITY_VECTOR_BATCH_SIZE,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id::text, embedding::text FROM cmap.entity "
+                    "WHERE embedding IS NOT NULL AND id > %s::uuid "
+                    "ORDER BY id LIMIT %s",
+                    (last_id, ENTITY_VECTOR_BATCH_SIZE),
+                ).fetchall()
+            if not rows:
+                break
+            for entity_id, raw in rows:
+                out[str(entity_id)] = [float(value) for value in json.loads(str(raw))]
+            last_id = str(rows[-1][0])
     return out
 
 
@@ -2524,7 +2575,6 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
         entity_ids = [node["id"] for node in nodes]
         cluster_edges = _clustering_edges(edges)
         entity_sources = _entity_sources(conn)
-        entity_vectors = _entity_vectors(conn)
         names = {node["id"]: node["name"] for node in nodes}
         function_names = _function_names(conn)
         hash_index = _load_content_hash_index(conn)
@@ -2551,7 +2601,10 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
         for bucket in buckets:
             bucket_ids = [member["id"] for member in bucket["nodes"]]
             membership = _level0_membership(
-                cluster_edges, bucket_ids, entity_sources, entity_vectors
+                cluster_edges,
+                bucket_ids,
+                entity_sources,
+                vector_loader=lambda ids: _entity_vectors(conn, ids),
             )
             grouped: dict[int, list[str]] = {}
             for entity_id, community in membership.items():
@@ -2574,7 +2627,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             )
         )
         stats["communities_l0"] = len(clusters)
-        del entity_vectors, entity_sources, cluster_edges, buckets
+        del entity_sources, cluster_edges, buckets
 
         # Stable identities: each cluster continues the previous build's
         # cluster with the highest Jaccard overlap in the same function,
