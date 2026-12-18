@@ -1236,14 +1236,22 @@ def run_clickup_content(
         "error": None,
     }
     target_task_ids = [str(t).strip() for t in (task_ids or []) if str(t).strip()]
-    resumed_from_cursor = ""
-    with get_pool(settings).connection() as conn:
+    unassigned_ids: list[str] = []
+    pool = get_pool(settings)
+
+    def record_interruption(conn: Any, exc: Exception) -> None:
+        status, err = classify_error(exc)
+        logger.warning("clickup_content interrupted: %s", err)
+        _record_failure(conn, "clickup", status, err)
+        report["status"] = status
+        report["error"] = err
+
+    with pool.connection() as conn:
         state_row = conn.execute(
             "SELECT cursor FROM cmap.connector_state WHERE origin = 'clickup'"
         ).fetchone()
         cursor = dict(state_row[0] or {}) if state_row else {}
         files_cursor = str(cursor.get("clickup_content_files_cursor") or "")
-        resumed_from_cursor = files_cursor
 
         api_cm = (
             nullcontext(client)
@@ -1563,27 +1571,30 @@ def run_clickup_content(
                         unassigned_ids = sorted(
                             set(unassigned_ids) | {str(r[0]) for r in thread_rows}
                         )
-                    if unassigned_ids:
-                        report["functions_assigned"] = (
-                            function_assign.assign_sources_functions(
-                                unassigned_ids, settings=settings
-                            )
-                        )
-                    else:
+                    if not unassigned_ids:
                         report["functions_assigned"] = {"classified": 0, "sources": 0}
 
-                _record_success(conn, "clickup")
+                if not unassigned_ids:
+                    _record_success(conn, "clickup")
             except Exception as exc:  # noqa: BLE001 - preserve committed progress and cursor
                 conn.rollback()
-                status, err = classify_error(exc)
-                logger.warning("clickup_content interrupted: %s", err)
-                _record_failure(conn, "clickup", status, err)
-                report["status"] = status
-                report["error"] = err
-                report["resumed_from"] = resumed_from_cursor
+                record_interruption(conn, exc)
+                report["resumed_from"] = files_cursor
                 return report
 
-    report["resumed_from"] = resumed_from_cursor
+    report["resumed_from"] = files_cursor
+    # Return the intake connection before the classifier waits on the model.
+    if unassigned_ids:
+        try:
+            report["functions_assigned"] = function_assign.assign_sources_functions(
+                unassigned_ids, settings=settings
+            )
+        except Exception as exc:  # noqa: BLE001
+            with pool.connection() as conn:
+                record_interruption(conn, exc)
+        else:
+            with pool.connection() as conn:
+                _record_success(conn, "clickup")
     return report
 
 
