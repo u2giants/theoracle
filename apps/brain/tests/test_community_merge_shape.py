@@ -174,6 +174,7 @@ def test_content_hash_index_matches_sql_parts() -> None:
             "x:e3:f2:",
         ]
     )
+    expected_parts.append("source-lineage-v2")
     assert digest == hashlib.sha256("\n".join(expected_parts).encode("utf-8")).hexdigest()
 
 
@@ -235,3 +236,43 @@ def test_context_l0_uses_preloaded_disagreements_with_dedup_and_cap(
     lines = [ln for ln in ctx.splitlines() if ln.startswith("- sources disagree:")]
     assert len(lines) == MAX_DISAGREEMENTS
     assert len(set(lines)) == MAX_DISAGREEMENTS
+
+
+def test_legacy_reports_require_regeneration_and_tracked_reports_keep_sources() -> None:
+    from brain.graph.communities import _parse_row
+
+    row = ["id", "Title", "# Title", [], ["entity"], "hash", False]
+    assert _parse_row([*row, None])["incomplete"]
+    assert not _parse_row([*row, []])["incomplete"]
+    assert _parse_row([*row, ["uncited"]])["source_ids"] == {"uncited"}
+
+
+def test_disagreement_text_and_sources_share_one_read() -> None:
+    from unittest.mock import MagicMock
+
+    from brain.graph.communities import _load_disagreements_by_entity
+
+    conn = MagicMock()
+    conn.execute.return_value.fetchall.return_value = [
+        ("id", "kind", "summary", "A", "B", "entity", "a", "b")
+    ]
+    lines, sources = _load_disagreements_by_entity(conn)
+    conn.execute.assert_called_once()
+    assert lines["entity"] == ["sources disagree: summary (A vs B)"]
+    assert sources["entity"] == {"a", "b"}
+
+
+def test_flow_sources_change_company_hash_without_changing_performers() -> None:
+    from unittest.mock import MagicMock
+
+    from brain.graph.communities import _content_hash, _ContentHashIndex, _flow_performer_pairs
+
+    conn = MagicMock()
+    index = _ContentHashIndex({}, {}, {})
+    steps = [("f", 1, "a", ["old"]), ("f", 2, "b", ["old"])]
+    changed = [(flow, n, person, ["new"]) for flow, n, person, _ in steps]
+    assert _flow_performer_pairs(steps) == [("a", "b")]
+    assert _content_hash(conn, ["a"], flows=steps, index=index) != _content_hash(
+        conn, ["a"], flows=changed, index=index
+    )
+    conn.execute.assert_not_called()
