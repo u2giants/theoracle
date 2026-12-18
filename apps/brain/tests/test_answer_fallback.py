@@ -71,6 +71,25 @@ def test_outage_falls_back_to_seated_model(
     assert answer_mod._MODEL_OVERRIDE.get() is None
 
 
+def test_eval_outage_never_substitutes_another_model(
+    seated: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def post(payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        assert not kwargs["_allow_model_fallback"]
+        seated.append(payload["model"])
+        raise httpx.ReadTimeout("timed out")
+
+    monkeypatch.setattr(answer_mod, "post_chat_with_rescue", post)
+    monkeypatch.setattr(answer_mod, "_record_trace", lambda *args: None)
+    monkeypatch.setattr(
+        answer_mod, "_answer_question_inner", lambda *a, **kw: answer_mod._ask("q", _settings(), {})
+    )
+    with pytest.raises(answer_mod.AnswerError):
+        answer_mod.answer_question("q", surface="eval")
+    assert seated == ["meta/primary"] * answer_mod.ASK_ATTEMPTS
+    assert answer_mod._ALLOW_MODEL_FALLBACK.get()
+
+
 def test_client_error_does_not_switch_model(
     seated: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

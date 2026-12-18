@@ -199,6 +199,8 @@ def _note_budget_stop(name: str) -> None:
         stops.append(name)
 
 
+# Evaluations credit the configured model, so neither retry layer may replace it.
+_ALLOW_MODEL_FALLBACK: ContextVar[bool] = ContextVar("answer_allow_fallback", default=True)
 # Set while the answer seat's provider is down: an already-seated model on
 # another provider answers instead (2026-12-13 outage: provider 503s).
 _MODEL_OVERRIDE: ContextVar[str | None] = ContextVar(
@@ -328,6 +330,7 @@ def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
         before_send=_check_deadline,
         error_cls=AnswerError,
         label="frontier answer",
+        _allow_model_fallback=_ALLOW_MODEL_FALLBACK.get(),
     )
 
 
@@ -450,7 +453,11 @@ def _ask_inner(
                 failures = _ASK_FAILURES.get()
                 if failures is not None:
                     failures.append(_failure_class(exc))
-                if override_token is None and _is_provider_outage(exc):
+                if (
+                    _ALLOW_MODEL_FALLBACK.get()
+                    and override_token is None
+                    and _is_provider_outage(exc)
+                ):
                     fallback = _fallback_answer_model(settings)
                     if fallback:
                         logger.warning(
@@ -4521,6 +4528,7 @@ def answer_question(
     stops_token = _BUDGET_STOPS.set(stops)
     failures: list[str] = []
     failures_token = _ASK_FAILURES.set(failures)
+    fallback_token = _ALLOW_MODEL_FALLBACK.set(surface != "eval")
     try:
         result = _answer_question_inner(
             question, mode, history, settings, usage, lens, employee_id=employee_id
@@ -4542,6 +4550,7 @@ def answer_question(
         _DEADLINE.reset(deadline_token)
         _BUDGET_STOPS.reset(stops_token)
         _ASK_FAILURES.reset(failures_token)
+        _ALLOW_MODEL_FALLBACK.reset(fallback_token)
     if stops:
         trace = result.setdefault("_trace", {})
         trace["strategies_fired"] = list(trace.get("strategies_fired") or []) + stops
