@@ -547,6 +547,9 @@ def _aggregate_sources(conn: Any, known: dict[str, str]) -> int:
         ).fetchall():
             key = (str(source_id), str(function_id))
             desired[key] = max(desired.get(key, float("-inf")), float(weight))
+    # Wait for in-flight source writers, then take a fresh READ COMMITTED
+    # snapshot. Different function IDs cannot serialize through ON CONFLICT.
+    conn.execute("LOCK TABLE cmap.source_function IN SHARE ROW EXCLUSIVE MODE")
     admin_keys: set[tuple[str, str]] = set()
     admin_sources: set[str] = set()
     existing_auto: dict[tuple[str, str], float] = {}
@@ -563,29 +566,45 @@ def _aggregate_sources(conn: Any, known: dict[str, str]) -> int:
     # A source with no row at all — no chunk function and no admin row — falls
     # back to the company-wide function so every source keeps >= 1 function.
     all_sources = {str(row[0]) for row in conn.execute("SELECT id::text FROM cmap.source").fetchall()}
-    empty = sorted(all_sources - {sid for sid, _ in desired} - admin_sources)
+    # Intake commits chunks separately. Re-read sources at risk of a stale
+    # write (including unchanged fallbacks) after the long range scan.
+    refresh = all_sources - {sid for sid, _ in desired} - admin_sources
+    refresh.update(
+        key[0]
+        for key in desired.keys() | existing_auto.keys()
+        if key not in admin_keys and desired.get(key) != existing_auto.get(key)
+    )
+    desired = {key: weight for key, weight in desired.items() if key[0] not in refresh}
+    ids = sorted(refresh)
+    for offset in range(0, len(ids), ENTITY_FUNCTION_BATCH_SIZE):
+        for sid, fid, weight in conn.execute(
+            "SELECT ch.source_id::text, cf.function_id::text, max(cf.weight) "
+            "FROM cmap.chunk ch JOIN cmap.chunk_function cf ON cf.chunk_id = ch.id "
+            "WHERE ch.source_id = ANY(%s::uuid[]) GROUP BY ch.source_id, cf.function_id",
+            (ids[offset : offset + ENTITY_FUNCTION_BATCH_SIZE],),
+        ).fetchall():
+            desired[(sid, fid)] = float(weight)
+
     fallback_id = known.get(FALLBACK_FUNCTION_KEY)
-    keep_fallback_keys: set[tuple[str, str]] = set()
-    if fallback_id is None:
-        for source_id in empty:
+    for sid in sorted(all_sources - {sid for sid, _ in desired} - admin_sources):
+        if fallback_id is None:
             logger.warning(
                 "source %s carried no function and %s is not in the vocabulary",
-                source_id,
+                sid,
                 FALLBACK_FUNCTION_KEY,
             )
-    else:
-        for source_id in empty:
-            key = (source_id, fallback_id)
-            if (
-                key in existing_auto
-                and abs(existing_auto[key] - FALLBACK_WEIGHT) <= 1e-6
-            ):
-                keep_fallback_keys.add(key)
+        else:
+            desired[(sid, fallback_id)] = FALLBACK_WEIGHT
+            if (sid, fallback_id) not in existing_auto:
+                logger.warning(
+                    "source %s carried no function; assigned %s at weight %.2f",
+                    sid, FALLBACK_FUNCTION_KEY, FALLBACK_WEIGHT,
+                )
     desired_auto = {key: weight for key, weight in desired.items() if key not in admin_keys}
     to_delete = [
         key
         for key in existing_auto
-        if key not in desired_auto and key not in keep_fallback_keys
+        if key not in desired_auto
     ]
     to_upsert = [
         (sid, fid, weight)
@@ -619,33 +638,6 @@ def _aggregate_sources(conn: Any, known: dict[str, str]) -> int:
             "SET weight = EXCLUDED.weight WHERE cmap.source_function.origin = 'auto'",
             (list(source_ids), list(function_ids), list(weights)),
         )
-    if fallback_id is not None and empty:
-        for offset in range(0, len(empty), ENTITY_FUNCTION_BATCH_SIZE):
-            batch = empty[offset : offset + ENTITY_FUNCTION_BATCH_SIZE]
-            inserted = conn.execute(
-                "INSERT INTO cmap.source_function (source_id, function_id, weight, origin) "
-                "SELECT s.id, %s::uuid, %s::real, 'auto' "
-                "FROM cmap.source s "
-                "WHERE s.id = ANY(%s::uuid[]) "
-                "AND NOT EXISTS ("
-                "  SELECT 1 FROM cmap.source_function sf WHERE sf.source_id = s.id"
-                ") "
-                "AND NOT EXISTS ("
-                "  SELECT 1 FROM cmap.chunk ch "
-                "  JOIN cmap.chunk_function cf ON cf.chunk_id = ch.id "
-                "  WHERE ch.source_id = s.id"
-                ") "
-                "ON CONFLICT (source_id, function_id) DO NOTHING "
-                "RETURNING source_id::text",
-                (fallback_id, FALLBACK_WEIGHT, batch),
-            ).fetchall()
-            for (source_id,) in inserted:
-                logger.warning(
-                    "source %s carried no function; assigned %s at weight %.2f",
-                    source_id,
-                    FALLBACK_FUNCTION_KEY,
-                    FALLBACK_WEIGHT,
-                )
     covered = conn.execute(
         "SELECT count(DISTINCT source_id) FROM cmap.source_function"
     ).fetchone()[0]
@@ -844,6 +836,7 @@ def _aggregate_sources_subset(
     """Recompute auto ``cmap.source_function`` rows for ``source_ids`` only."""
     if not source_ids:
         return 0
+    conn.execute("LOCK TABLE cmap.source_function IN SHARE ROW EXCLUSIVE MODE")
     conn.execute(
         "DELETE FROM cmap.source_function WHERE origin = 'auto' AND source_id = ANY(%s::uuid[])",
         (source_ids,),

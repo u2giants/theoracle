@@ -86,8 +86,19 @@ def test_licensing_records_are_tagged_with_the_licensing_function(
     ).fetchone()[0]
     assert dl._function_id(db) == fn
     dl.ingest_item(db, _item())
-    # Stored before tagging existed: the sync's tag pass backfills it.
+    # The full rollup finished first, before the licensing tags were visible.
+    fallback = db.execute(
+        "INSERT INTO cmap.function (key, name) VALUES ('executive-company-wide', 'Company') "
+        "RETURNING id::text"
+    ).fetchone()[0]
+    function_assign._aggregate_sources(db, {"executive-company-wide": fallback})
+    assert db.execute(
+        "SELECT 1 FROM cmap.source_function WHERE function_id = %s", (fallback,)
+    ).fetchone()
     assert dl.tag_licensing_function(db, fn) == 1
+    assert not db.execute(
+        "SELECT 1 FROM cmap.source_function WHERE function_id = %s", (fallback,)
+    ).fetchone()
     assert dl.tag_licensing_function(db, fn) == 0
     changed = _item()
     changed.records = changed.records[:1]
