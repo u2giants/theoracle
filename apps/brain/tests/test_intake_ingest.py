@@ -784,3 +784,15 @@ def test_never_ingested_kept_threads_come_first(db: Any) -> None:
 
     keys = [r[1] for r in ingest._threads(db, None, None)]
     assert keys == ["th-new", "th-old-ingested"]
+
+
+def test_forwarded_history_counts_toward_spend(monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = Mock()
+    conn.execute.return_value.fetchone.side_effect = [("kept", None), None]
+    raw = {"body": {"content": "FYI\nFrom: Buyer\nSent: Monday\n" + "approved " * 900}}
+    monkeypatch.setattr(ingest, "_items", lambda *_: [row("FYI", 0, raw=raw)])
+    monkeypatch.setattr(ingest, "email_visibility", lambda _c, _k, *v: v)
+    outcome, passages = ingest.ingest_thread(
+        conn, "email", "thread", None, NOW, can_afford=lambda n: n <= 1
+    )
+    assert outcome == "capped" and passages > 1

@@ -36,6 +36,7 @@ from brain.intake.clean import (
     _is_internal_human,
     portal_template_domain,
     sender_domain,
+    thread_evidence,
 )
 from brain.intake.screen import REMOVED_MARKER, contains_secret, safe_title
 from brain.intake.spend import RunBudget, usd_per_token
@@ -471,8 +472,8 @@ def _load_gate_candidates(
     where.append(
         "EXISTS (SELECT 1 FROM cmap.intake_item i WHERE i.origin = "
         "intake_thread.origin AND i.thread_key = intake_thread.thread_key "
-        "AND i.drop_reason IS NULL AND i.body_text <> '' "
-        "AND i.retracted_at IS NULL)"
+        "AND i.drop_reason IS NULL AND (i.body_text <> '' OR (i.origin = 'email' AND i.raw ? 'body')) "
+        "AND i.retracted_at IS NULL AND NOT i.restricted_review)"
     )
     if origin:
         where.append("origin = %(origin)s")
@@ -504,7 +505,8 @@ def _load_gate_candidates(
         item_rows = conn.execute(
             "SELECT author_ref, body_text, raw FROM cmap.intake_item "
             "WHERE origin = %s AND thread_key = %s "
-            "AND drop_reason IS NULL AND body_text <> '' AND retracted_at IS NULL "
+            "AND drop_reason IS NULL AND (body_text <> '' OR (origin = 'email' AND raw ? 'body')) "
+            "AND retracted_at IS NULL AND NOT restricted_review "
             "ORDER BY sent_at NULLS LAST, id",
             (th_origin, th_key),
         ).fetchall()
@@ -518,6 +520,9 @@ def _load_gate_candidates(
                 items.append(
                     {"author_ref": author, "body_text": body, "raw": raw or {}}
                 )
+        if th_origin == "email":
+            for item, (text, _) in zip(items, thread_evidence(items), strict=True):
+                item["body_text"] = text
         if not items:
             continue
         out.append(

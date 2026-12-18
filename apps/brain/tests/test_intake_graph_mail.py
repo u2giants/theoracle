@@ -870,3 +870,43 @@ def test_resolve_and_merge_split_exchange_conversations(db: Any) -> None:
         assert graph_mail.resolve_email_thread_key(db, c2b, "fb") == c2a
     finally:
         cleanup()
+
+
+def test_mailbox_bounds_body_before_buffering(monkeypatch: pytest.MonkeyPatch) -> None:
+    from brain.intake import clean
+
+    message = mail("x", "a", "2026-11-05T10:00:00Z", body={"content": "x" * 500})
+
+    def pages(*args: Any) -> Any:
+        yield message
+        assert len(message["body"]["content"]) == 100
+
+    monkeypatch.setattr(clean, "MAX_BODY_CHARS", 100)
+    monkeypatch.setattr(graph_mail, "graph_pages", pages)
+    with httpx.Client() as client:
+        assert graph_mail.mailbox_messages(client, BOX_A, SINCE, graph_mail.Stats()) == [message]
+
+
+def test_conflicting_history_restricts_same_reply(monkeypatch: pytest.MonkeyPatch) -> None:
+    import hashlib
+    from unittest.mock import Mock
+
+    from brain.intake import mail_copies
+
+    conn = Mock()
+    digest = hashlib.sha256(b"FYI").hexdigest()
+    conn.execute.return_value.fetchone.side_effect = [
+        ("item", digest, None, None, {"content": "FYI\nApproved"}, "FYI"),
+        ("external",),
+        None,
+    ]
+    retract = Mock()
+    monkeypatch.setattr(mail_copies, "_invalidate_item_sources", Mock())
+    monkeypatch.setattr(mail_copies, "retract_intake_item", retract)
+    mail_copies.record_occurrence(
+        conn, tenant_id="tenant", mailbox=BOX_B, provider_id="copy",
+        internet_id="external", thread_key="thread", sender=None, subject=None,
+        sent_at=SINCE, body_text="FYI", folder_id="inbox", allowed_employee_ids=[],
+        observed_at=SINCE, raw={"body": {"content": "FYI\nRejected"}},
+    )
+    retract.assert_called_once_with(conn, "email", "external")
