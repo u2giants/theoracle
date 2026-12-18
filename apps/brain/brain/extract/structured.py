@@ -929,13 +929,21 @@ def map_tabular_source(conn: Any, source_id: str) -> dict[str, Any]:
     try:
         _map_chunks(conn, source, source_id, chunks, mappings, totals)
     finally:
-        needs_prune = totals.pop("_needs_prune", False)
-        if needs_prune:
-            from brain.extract.events import prune_coverage  # noqa: PLC0415
+        conn.rollback()
+        # A retry may skip every chunk. Clear persisted requests in the same
+        # transaction as the prune so a timeout or restart preserves them.
+        with conn.transaction():
+            pending = conn.execute(
+                "UPDATE cmap.extraction e SET payload = e.payload #- '{counts,needs_prune}' "
+                "FROM cmap.chunk c WHERE c.id = e.chunk_id AND c.source_id = %s "
+                "AND e.stage = 'flat' AND e.model = %s "
+                "AND e.payload #>> '{counts,needs_prune}' = 'true'",
+                (source_id, MODEL),
+            )
+            if pending.rowcount:
+                from brain.extract.events import prune_coverage  # noqa: PLC0415
 
-            conn.rollback()
-            prune_coverage(conn)
-            conn.commit()
+                prune_coverage(conn)
     return totals
 
 
@@ -979,8 +987,6 @@ def _map_chunks(
                 continue
             if not counts or counts.get("skipped"):
                 continue
-            if counts.pop("needs_prune", False):
-                totals["_needs_prune"] = True
             totals["chunks"] += 1
             totals["errors"] += counts["errors"]
             totals["events"] += counts.get("events", 0)
