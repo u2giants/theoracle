@@ -405,6 +405,8 @@ def _actor(
     *,
     verified_viewer_event: bool = False,
 ) -> tuple[str | None, str | None]:
+    if team not in catalog.verified_workspaces:
+        return None, None
     actor_ref = _ref(event["actor_ref"])
     if actor_ref and _is_clickbot(actor_ref.casefold()):
         return None, None
