@@ -13,6 +13,7 @@ from uuid import UUID
 from psycopg.types.json import Json
 
 from brain.chain import handle_ensure_chain, maybe_queue_ensure_chain
+from brain.config import get_settings
 from brain.contradictions import handle_contradictions
 from brain.correction_triage import handle_triage_correction_note
 from brain.db import INTAKE_LANE, MAIN_LANE, current_lane, get_pool, insert_job
@@ -759,6 +760,9 @@ def run_worker(
     # on the linker's entity-write lock, and whole-map jobs such as the
     # directory sync waited behind it (#768, 2026-12-08).
     exclude = LINKER_KINDS + SCHEDULED_KINDS + WHOLE_MAP_KINDS if main else ()
+    # Leave long batch waits to relations workers unless this is their fallback.
+    if main and get_settings().brain_relations_workers > 0:
+        exclude += RELATIONS_KINDS
     scheduler_thread: threading.Thread | None = None
     if main:
         threading.Thread(
