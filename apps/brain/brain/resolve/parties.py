@@ -29,7 +29,6 @@ from datetime import date
 from typing import TYPE_CHECKING, Any
 
 from brain.extract.normalize import normalize_name
-from brain.intake.clickup_projection import _employee_alias
 
 if TYPE_CHECKING:
     from brain.config import Settings
@@ -71,6 +70,7 @@ class PartyFacts:
     last: Any = None
     sends_to: Counter = field(default_factory=Counter)
     hears_from: Counter = field(default_factory=Counter)
+    multi_recipients: Counter = field(default_factory=Counter)
     origins: Counter = field(default_factory=Counter)
     sent_samples: list[dict[str, str]] = field(default_factory=list)
     received_samples: list[dict[str, str]] = field(default_factory=list)
@@ -230,6 +230,8 @@ def gather(conn: Any) -> dict[str, PartyFacts]:
                 if _keep_sample(s.sent_samples, _sample(raw, body, sname), SAMPLES_SENT):
                     if item_id not in s.item_ids and len(s.item_ids) < 40:
                         s.item_ids.append(item_id)
+            if len(recips) > 1:
+                s.multi_recipients[origin, tuple(key for key, _ in recips)] += 1
             for rkey, rname in recips:
                 r = get(rkey)
                 r.names[rname] += 1
@@ -249,76 +251,50 @@ def gather(conn: Any) -> dict[str, PartyFacts]:
     return facts
 
 
-def _directory(conn: Any) -> tuple[dict[str, tuple], dict[str, tuple], dict[str, list[tuple]], dict[str, list[tuple]], set[str]]:
+def _directory(conn: Any) -> tuple[dict[str, tuple], dict[str, tuple], set[str]]:
     rows = conn.execute(
         "SELECT e.id::text, lower(btrim(coalesce(e.email,''))), coalesce(e.name,''), "
         "coalesce(nullif(btrim(e.role),''), nullif(btrim(f.job_title),''), ''), "
         "coalesce(e.department,''), (e.disabled_at IS NOT NULL) FROM public.employees e "
         "LEFT JOIN cmap.employee_flags f ON f.employee_id = e.id"
     ).fetchall()
-    parent = list(range(len(rows)))
-
-    def find(index: int) -> int:
-        while parent[index] != index:
-            parent[index] = parent[parent[index]]
-            index = parent[index]
-        return index
-
-    def join(left: int, right: int) -> None:
-        a, b = find(left), find(right)
-        if a != b:
-            parent[max(a, b)] = min(a, b)
-
-    for i, row in enumerate(rows):
-        email = row[1]
-        if "@" not in email:
-            continue
-        local, domain = email.split("@", 1)
-        if domain in ("example.invalid", "oracle.local") or domain not in POP_DOMAINS:
-            continue
-        norm = _norm_person_name(row[2])
-        for j in range(i):
-            other = rows[j]
-            if "@" not in other[1]:
-                continue
-            other_local, other_domain = other[1].split("@", 1)
-            if other_domain not in POP_DOMAINS or other_domain in ("example.invalid", "oracle.local"):
-                continue
-            if local.split("+", 1)[0] == other_local.split("+", 1)[0] or (norm and norm == _norm_person_name(other[2])):
-                join(i, j)
-
-    groups: dict[int, list[tuple]] = defaultdict(list)
-    for i, row in enumerate(rows):
-        groups[find(i)].append(row)
-
-    def preference(row: tuple) -> tuple:
-        domain = row[1].split("@", 1)[1] if "@" in row[1] else ""
-        return (bool(row[5]), domain != "popcre.com", not bool(row[3]), not bool(row[4]), row[1], row[0])
-
-    canonical_rows = {row[0]: min(group, key=preference) for group in groups.values() for row in group}
-    by_email = {row[1]: canonical_rows[row[0]] for row in rows if row[1]}
-    by_pop_local: dict[str, tuple] = {}
-    by_name: dict[str, list[tuple]] = defaultdict(list)
-    by_first: dict[str, list[tuple]] = defaultdict(list)
-    unique = {row[0]: row for row in canonical_rows.values()}.values()
-    for row in unique:
-        email, name = row[1], row[2]
-        if "@" in email:
-            local, domain = email.split("@", 1)
-            if domain in POP_DOMAINS:
-                by_pop_local.setdefault(local.split("+", 1)[0], row)
-        norm = _norm_person_name(name)
-        if norm:
-            by_name[norm].append(row)
-            first = norm.split()[0]
-            if not row[5] and len(first) >= 3:
-                by_first[first].append(row)
-    return by_email, by_pop_local, by_name, by_first, set(POP_DOMAINS)
+    # A retired mailbox may follow its sole active POP counterpart. Never
+    # collapse two active employees, even if their names and locals match.
+    employees = {row[0]: row for row in rows}
+    active: dict[str, list[tuple]] = defaultdict(list)
+    addresses = [(row[0], row[1]) for row in rows]
+    addresses.extend(conn.execute(
+        "SELECT employee_id::text, email FROM public.employee_identities WHERE email IS NOT NULL "
+        "UNION ALL SELECT employee_id::text, email FROM cmap.intake_roster WHERE email IS NOT NULL"
+    ).fetchall())
+    for row in rows:
+        local, _, domain = row[1].partition("@")
+        if domain in POP_DOMAINS and not row[5]:
+            active[local.split("+", 1)[0]].append(row)
+    by_local = {local: group[0] for local, group in active.items() if len(group) == 1}
+    owners: dict[str, set[str]] = defaultdict(set)
+    for employee_id, address in addresses:
+        row = employees.get(employee_id)
+        key = email_key(address)
+        if row and key:
+            local, _, domain = row[1].partition("@")
+            if row[5] and domain in POP_DOMAINS:
+                current = by_local.get(local.split("+", 1)[0])
+                if current and row[2] and _norm_person_name(row[2]) == _norm_person_name(current[2]):
+                    row = current
+            owners[key[6:]].add(row[0])
+    by_email = {addr: employees[next(iter(ids))] for addr, ids in owners.items() if len(ids) == 1}
+    for addr, ids in owners.items():
+        local, _, domain = addr.partition("@")
+        base = local.split("+", 1)[0]
+        if domain in POP_DOMAINS and base in by_local and ids != {by_local[base][0]}:
+            del by_local[base]
+    return by_email, by_local, set(POP_DOMAINS)
 
 
 def merge_identities(
     facts: dict[str, PartyFacts], by_email: dict[str, tuple], by_pop_local: dict[str, tuple],
-    by_name: dict[str, list[tuple]], by_first: dict[str, list[tuple]], internal_domains: set[str],
+    internal_domains: set[str],
 ) -> tuple[dict[str, PartyFacts], dict[str, tuple[str, str]], dict[str, tuple]]:
     """Deterministically group email, Teams, ClickUp and directory identities."""
     keys = sorted(facts)
@@ -356,15 +332,6 @@ def merge_identities(
         emp = None if is_auto else by_email.get(email)
         if emp is None and not is_auto and domain in internal_domains:
             emp = by_pop_local.get(local.split("+", 1)[0])
-        if emp is None and not is_auto and key.startswith(("teams:", "clickup:")):
-            cands = by_name.get(norm, [])
-            if len(cands) == 1:
-                emp = cands[0]
-            elif len(norm.split()) == 1 and len(by_first.get(norm, [])) == 1:
-                emp = by_first[norm][0]
-        if emp is None and not is_auto and (domain in internal_domains or domain in PERSONAL_DOMAINS) and _is_multi_word_person(norm):
-            cands = by_name.get(norm, [])
-            emp = cands[0] if len(cands) == 1 else None
         resolved[key] = (emp, is_auto, norm, domain, local)
 
     by_emp: dict[str, list[str]] = defaultdict(list)
@@ -386,6 +353,8 @@ def merge_identities(
         for key in group[1:]:
             union(group[0], key, "same_employee")
     for group in by_local.values():
+        if len({resolved[k][0][0] for k in group if resolved[k][0]}) > 1:
+            continue
         for key in group[1:]:
             union(group[0], key, "pop_domain_alias")
     for group in by_domain_norm.values():
@@ -471,21 +440,32 @@ def merge_identities(
                 if mapped != ckey:
                     out.hears_from[mapped] += count
         merged[ckey] = out
+    # Only multi-recipient envelopes can duplicate a delivery after merging.
+    for key, fact in facts.items():
+        sender = alias_to_canonical[key]
+        for (origin, recipients), count in fact.multi_recipients.items():
+            seen = set()
+            for recipient in recipients:
+                target = alias_to_canonical[recipient]
+                if target in seen:
+                    merged[target].received -= count
+                    merged[target].origins[origin] -= count
+                    if sender != target:
+                        merged[sender].sends_to[target] -= count
+                        merged[target].hears_from[sender] -= count
+                seen.add(target)
     return merged, aliases, emp_by_canonical
 
 
-def _person_entity(conn: Any, employee_id: str | None, name: str, side: str = "internal") -> tuple[str | None, str]:
+def _person_entity(conn: Any, employee_id: str | None) -> tuple[str | None, str]:
     """Person entity and its lifted role name (048), if any."""
     row = None
     if employee_id:
+        from brain.intake.clickup_projection import _employee_alias
+
         row = conn.execute(
             "SELECT a.entity_id::text FROM cmap.entity_alias a WHERE a.entity_type='Person' "
             "AND a.normalized_name = %s LIMIT 2", (_employee_alias(employee_id),)
-        ).fetchall()
-    if not row and side == "internal" and _is_multi_word_person(_norm_person_name(name)):
-        row = conn.execute(
-            "SELECT DISTINCT a.entity_id::text FROM cmap.entity_alias a WHERE a.entity_type='Person' "
-            "AND a.normalized_name = %s LIMIT 2", (_norm_person_name(name),)
         ).fetchall()
     if not row or len(row) != 1:
         return None, ""
@@ -500,13 +480,15 @@ def _person_entity(conn: Any, employee_id: str | None, name: str, side: str = "i
 def collect_parties(conn: Any) -> dict[str, Any]:
     """Write every identity with counts, side and directory link; no model calls."""
     facts = gather(conn)
-    by_email, by_pop_local, by_name, by_first, internal_domains = _directory(conn)
+    by_email, by_pop_local, internal_domains = _directory(conn)
     merged, aliases, emp_by_canonical = merge_identities(
-        facts, by_email, by_pop_local, by_name, by_first, internal_domains,
+        facts, by_email, by_pop_local, internal_domains,
     )
+    # Serialize alias replacement with correction writes, after the long scan.
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext('cmap.party_alias'))")
     existing_rows = conn.execute(
         "SELECT identity_key, side, organization, org_kind, role, job_context, role_basis, "
-        "confidence, open_question, profile, profiled_at FROM cmap.party"
+        "confidence, open_question, profile, profiled_at, messages_sent + messages_received FROM cmap.party"
     ).fetchall()
     existing = {row[0]: row for row in existing_rows}
     has_alias_table = bool(conn.execute("SELECT to_regclass('cmap.party_alias')").fetchone()[0])
@@ -522,10 +504,18 @@ def collect_parties(conn: Any) -> dict[str, Any]:
     for alias_key, (canonical_key, _) in aliases.items():
         aliases_by_canonical[canonical_key].append(alias_key)
 
+    corrections: dict[str, dict[str, str]] = defaultdict(dict)
+    for target, field_name, value in conn.execute(
+        "SELECT target_key, field, new_value FROM cmap.understanding_correction "
+        "WHERE active AND target_kind = 'party' ORDER BY created_at, id"
+    ).fetchall():
+        canonical = aliases[target][0] if target in aliases else target
+        corrections[canonical][field_name] = value
+
     stats = Counter()
     for key, f in merged.items():
         name = f.names.most_common(1)[0][0] if f.names else ""
-        emp = emp_by_canonical.get(key) or by_email.get(f.email or "")
+        emp = emp_by_canonical.get(key)
         domain = (f.email or "").split("@", 1)[1] if f.email and "@" in f.email else ""
         local = (f.email or "").split("@", 1)[0].split("+", 1)[0]
         group_aliases = sorted(aliases_by_canonical.get(key, ()))
@@ -547,14 +537,14 @@ def collect_parties(conn: Any) -> dict[str, Any]:
         )
         if is_auto:
             side = "automated"
-        elif emp is not None or domain in internal_domains or (key.startswith(("teams:", "clickup:")) and not external_address):
+        elif emp is not None or domain in internal_domains:
             side = "internal"
         elif f.email or external_address:
             side = "external"
         else:
             side = "unknown"
         dir_role = emp[3] if emp else ""
-        pid, lifted = _person_entity(conn, emp[0] if emp else None, name, side)
+        pid, lifted = _person_entity(conn, emp[0] if emp else None)
         role = lifted or dir_role
         basis = "automated" if side == "automated" else ("directory" if role and role.lower() != "employee" else "unknown")
         profile = {
@@ -582,8 +572,8 @@ def collect_parties(conn: Any) -> dict[str, Any]:
         profiled_at = None
         job_context = ""
         open_question = ""
-        if state:
-            _, old_side, old_org, old_kind, old_role, old_ctx, old_basis, old_conf, old_open_q, old_profile, old_profiled_at = state
+        if state and (not is_auto or state[6] == "corrected"):
+            _, old_side, old_org, old_kind, old_role, old_ctx, old_basis, old_conf, old_open_q, old_profile, old_profiled_at, old_total = state
             old_profile = old_profile if isinstance(old_profile, dict) else {}
             old_resp = old_profile.get("responsibilities") or {}
             if isinstance(old_resp, str):
@@ -591,17 +581,15 @@ def collect_parties(conn: Any) -> dict[str, Any]:
                     old_resp = json.loads(old_resp)
                 except ValueError:
                     old_resp = {}
-            corrupt_internal = (
-                old_side == "internal" and old_basis != "corrected" and emp is None
-                and domain not in internal_domains and domain not in PERSONAL_DOMAINS and bool(domain)
-            )
-            if corrupt_internal:
-                side, old_org, old_kind, old_role, old_ctx, old_basis, old_conf, old_open_q, old_profiled_at = (
-                    "external", domain, "", "", "", "unknown", 0.0, "", None,
-                )
+            if old_side == "internal" and old_basis != "corrected" and side != "internal":
+                old_profiled_at = None
             elif old_profiled_at is not None or old_basis == "corrected":
                 side = old_side
-            prev_total = old_resp.get("profiled_total_msgs") if isinstance(old_resp, dict) else None
+            if not isinstance(old_resp, dict):
+                old_resp = {}
+            prev_total = old_resp.get("profiled_total_msgs")
+            if prev_total is None:
+                old_resp["profiled_total_msgs"] = prev_total = old_total
             new_aliases = set(group_aliases) - old_aliases.get(key, set())
             if (
                 old_basis != "corrected" and (old_basis == "unknown" or float(old_conf or 0) < 0.5)
@@ -620,6 +608,13 @@ def collect_parties(conn: Any) -> dict[str, Any]:
         else:
             organization = "POP Creations" if side == "internal" else domain
             org_kind, confidence = "", (1.0 if basis == "directory" else 0.0)
+        if edits := corrections.get(key):
+            role = edits.get("role", role)
+            side = edits.get("side", side)
+            organization = edits.get("organization", organization)
+            org_kind = edits.get("org_kind", org_kind)
+            job_context = edits.get("job_context", job_context)
+            basis, confidence, open_question = "corrected", 1.0, ""
         conn.execute(
             """
             INSERT INTO cmap.party (identity_key, display_name, email, employee_id, person_entity_id,
@@ -830,7 +825,7 @@ def profile_parties(conn: Any, *, limit: int | None = None, only_unprofiled: boo
                   open_question = %s,
                   profile = profile || jsonb_build_object('responsibilities', %s::jsonb),
                   profiled_at = now(), updated_at = now()
-                WHERE identity_key = %s
+                WHERE identity_key = %s AND role_basis <> 'corrected' AND side <> 'automated'
                 """,
                 (side, org, str(p.get("org_kind") or ""), conf,
                  str(p.get("role") or ""), str(p.get("responsible_for") or ""), side, conf, conf,

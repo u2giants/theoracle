@@ -90,8 +90,6 @@ def record_correction(
     allowed = PARTY_FIELDS if kind == "party" else EXCHANGE_FIELDS
     if field not in allowed:
         raise ValueError(f"field {field!r} cannot be corrected on {kind}")
-    if kind == "party":
-        key = resolve_keys(conn, [key]).get(key, key)
     evidence = _evidence(conn, kind, key)
     old = str(evidence.get(field) or "")
     reply, _model = call_json(REASON_PROMPT.format(
@@ -102,6 +100,10 @@ def record_correction(
     final_reason = reason or str(reply.get("reason") or "")
     rule = str(reply.get("rule") or "")
     status = "given" if reason else "inferred"
+    if kind == "party":
+        # A sync may have moved the party while we were inferring the reason.
+        conn.execute("SELECT pg_advisory_xact_lock_shared(hashtext('cmap.party_alias'))")
+        key = resolve_keys(conn, [key]).get(key, key)
     corr_id = conn.execute(
         "INSERT INTO cmap.understanding_correction (target_kind, target_key, field, old_value, new_value, reason, "
         "reason_status, rule, corrected_by) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id::text",

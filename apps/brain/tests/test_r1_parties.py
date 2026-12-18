@@ -106,11 +106,12 @@ def test_merge_identities_links_staff_aliases_external_guests_and_automation() -
     }
     by_email = {"erica@popcre.com": emp, "erica@edgeho.me": emp}
     by_local = {"erica": emp}
-    by_name = {"erica nunez": [emp]}
+    by_email["erica.nunez@gmail.com"] = emp
     merged, aliases, emp_by_canonical = parties.merge_identities(
-        facts, by_email, by_local, by_name, {"erica": [emp]}, set(parties.POP_DOMAINS),
+        facts, by_email, by_local, set(parties.POP_DOMAINS),
     )
-    assert len({"email:erica@popcre.com", "email:erica@edgeho.me", "teams:erica", "email:erica.nunez@gmail.com"} & set(merged)) == 1
+    assert "teams:erica" in merged and "teams:erica" not in emp_by_canonical
+    assert len({"email:erica@popcre.com", "email:erica@edgeho.me", "email:erica.nunez@gmail.com"} & set(merged)) == 1
     assert emp_by_canonical["email:erica@popcre.com"] == emp
     assert aliases["email:erica@edgeho.me"][1] == "same_employee"
     assert len({"email:licensing@popcre.com", "email:licensing@edgeho.me", "email:licensing@pop-creations.com"} & set(merged)) == 1
@@ -128,7 +129,7 @@ def test_merge_identities_does_not_link_first_name_or_generic_company_name() -> 
         "email:two@acme.example": _facts("email:two@acme.example", "ACME Solutions", "two@acme.example"),
     }
     merged, aliases, _ = parties.merge_identities(
-        facts, {}, {}, {"emma employee": [emp]}, {"emma": [emp]}, set(parties.POP_DOMAINS),
+        facts, {emp[1]: emp}, {}, set(parties.POP_DOMAINS),
     )
     assert len(merged) == 3
     assert aliases == {}
@@ -269,3 +270,91 @@ def test_collect_parties_merges_aliases_and_preserves_corrected_state(db, monkey
     result = record_correction(db, kind="party", key="teams:r1fu-carol", field="role", new_value="Retail buyer", reason="confirmed")
     assert result["reason"] == "confirmed"
     assert db.execute("SELECT role,role_basis FROM cmap.party WHERE identity_key='email:carol@retail.example'").fetchone() == ("Retail buyer", "corrected")
+
+
+def test_directory_uses_verified_addresses_and_keeps_namesakes_separate():
+    from unittest.mock import Mock
+
+    first = ("1", "alex@popcre.com", "Alex Lee", "", "", False)
+    second = ("2", "other@popcre.com", "Alex Lee", "", "", False)
+    conn = Mock()
+    conn.execute.return_value.fetchall.side_effect = [
+        [first, second], [("1", "Alex@Gmail.com"), ("2", "other@edgeho.me")],
+    ]
+    addresses = [first[1], second[1], "alex@gmail.com", "other@edgeho.me", "guest@gmail.com"]
+    facts = {"email:" + a: _facts("email:" + a, "Alex Lee", a) for a in addresses}
+    facts["clickup:guest"] = _facts("clickup:guest", "Alex")
+    merged, aliases, employees = parties.merge_identities(facts, *parties._directory(conn))
+    assert employees == {"email:alex@popcre.com": first, "email:other@popcre.com": second}
+    assert aliases["email:alex@gmail.com"][0] == "email:alex@popcre.com"
+    assert aliases["email:other@edgeho.me"][0] == "email:other@popcre.com"
+    assert {"email:guest@gmail.com", "clickup:guest"} <= merged.keys()
+
+
+def test_delivery_counts_once_per_message_across_aliases():
+    from unittest.mock import MagicMock
+
+    conn = MagicMock()
+    raw = {"from": _addr("buyer@retail.example"), "toRecipients": [_addr("a@popcre.com")],
+           "ccRecipients": [_addr("a@edgeho.me"), _addr("b@popcre.com")]}
+    conn.cursor.return_value.__enter__.return_value.__iter__.return_value = [
+        (str(i), "email", raw, "", None) for i in range(2)
+    ]
+    merged, _, _ = parties.merge_identities(parties.gather(conn), {}, {}, set(parties.POP_DOMAINS))
+    recipient = merged["email:a@popcre.com"]
+    assert recipient.received == recipient.origins["email"] == 2
+    assert recipient.hears_from == {"email:buyer@retail.example": 2}
+    assert merged["email:buyer@retail.example"].sends_to == {"email:a@popcre.com": 2, "email:b@popcre.com": 2}
+
+
+def test_collect_combines_edits_resets_bots_and_tracks_legacy_totals():
+    from unittest.mock import Mock, patch
+
+    a, b = "email:a@popcre.com", "email:a@edgeho.me"
+    bot, unsure = "teams:bot", "email:x@retail.example"
+    facts = {key: _facts(key, "Test", key[6:]) for key in (a, b, unsure)}
+    facts[bot] = _facts(bot, "Fireflies.ai Notetaker")
+    facts[unsure].sent = 6
+    conn = Mock()
+    conn.execute.return_value.fetchone.return_value = (True,)
+    old = [(k, "internal", "", "", "Designer", "", "corrected", 1, "", {}, "then", 1) for k in (a, b)]
+    old.append((bot, "internal", "", "", "Human", "", "evidence", 1, "", {}, "then", 1))
+    old.append((unsure, "external", "", "", "", "", "unknown", 0, "", {}, "then", 5))
+
+    def collect():
+        conn.reset_mock()
+        conn.execute.return_value.fetchall.side_effect = [
+            [], [], old, [], [(a, "role", "Buyer"), (b, "organization", "Retail Co")],
+        ]
+        with patch.object(parties, "gather", return_value=facts):
+            parties.collect_parties(conn)
+        return {args[1][0]: args[1] for args, _ in conn.execute.call_args_list if "INSERT INTO cmap.party (" in args[0]}
+
+    rows = collect()
+    assert (rows[a][6], rows[a][17], rows[a][8]) == ("Buyer", "Retail Co", "corrected")
+    assert rows[bot][5:9] == ("automated", "", "", "automated")
+    profile = json.loads(rows[unsure][11])
+    assert profile["responsibilities"]["profiled_total_msgs"] == 5
+    old[-1] = (*old[-1][:9], profile, "then", 6)
+    facts[unsure].sent += 1
+    assert collect()[unsure][-1] is None
+
+
+def test_correction_resolves_alias_again_after_reading_evidence():
+    from unittest.mock import Mock, patch
+
+    from brain.resolve import understanding
+
+    conn = Mock()
+    conn.execute.return_value.fetchone.side_effect = [("Name", "", "unknown", "", "", {}), ("id",)]
+    key = "teams:guest"
+    new_key = "email:guest@retail.example"
+    with (
+        patch.object(understanding, "resolve_keys", side_effect=[{key: key}, {key: new_key}]),
+        patch.object(understanding, "call_json", return_value=({}, "test")),
+        patch.object(understanding, "reread_similar", return_value=(0, 0)),
+    ):
+        understanding.record_correction(conn, kind="party", key=key, field="role", new_value="Buyer")
+    writes = [args for args, _ in conn.execute.call_args_list if args[0].startswith(("INSERT", "UPDATE cmap.party"))]
+    assert writes[0][1][1] == new_key
+    assert writes[1][1] == ("Buyer", new_key)
