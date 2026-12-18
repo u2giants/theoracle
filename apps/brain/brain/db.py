@@ -15,6 +15,25 @@ from brain.config import Settings, get_settings
 
 _pool: ConnectionPool | None = None
 
+
+def uuid_ranges(buckets: int = 32) -> list[tuple[str, str]]:
+    """Partition the full UUID space into ``buckets`` contiguous inclusive ranges.
+
+    Slicing large whole-corpus scans on a leading UUID index key keeps each
+    query's hash/sort working set inside ``work_mem`` and well under the
+    role's 2-minute statement timeout (#1850).
+    """
+    if buckets <= 1 or 256 % buckets != 0:
+        raise ValueError(f"buckets must be a divisor of 256 > 1, got {buckets}")
+    step = 256 // buckets
+    return [
+        (
+            f"{start:02x}000000-0000-0000-0000-000000000000",
+            f"{start + step - 1:02x}ffffff-ffff-ffff-ffff-ffffffffffff",
+        )
+        for start in range(0, 256, step)
+    ]
+
 # The entity embedding index is IVFFlat (sql/063): the server has too little
 # memory to build HNSW over ~67k 1024-dim vectors (2026-12-08). Probing 10 of
 # its 100 lists keeps recall high; the iterative scan keeps reading lists

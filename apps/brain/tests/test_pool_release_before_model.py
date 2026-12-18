@@ -82,16 +82,46 @@ def test_process_pass_releases_connection_before_model(monkeypatch):
     assert pool.open == 0
 
 
-def test_pending_chunks_is_bounded_with_timeout():
+def test_pending_chunks_is_bounded_with_timeout(monkeypatch: Any):
     calls: list[tuple[str, Any]] = []
+    ranges = [("00", "07"), ("08", "0f"), ("10", "17")]
+    ids = [f"chunk-{index}" for index in range(7)]
 
     class _C:
         def execute(self, sql: str, params: Any = None) -> Any:
             calls.append((sql, params))
+            if "SELECT c.id::text FROM cmap.chunk" in sql:
+                offset = 0 if params[0] == ranges[0][0] else 4
+                count = 4 if offset == 0 else 3
+                return SimpleNamespace(
+                    fetchall=lambda: [(item,) for item in ids[offset : offset + count]]
+                )
+            if "SELECT c.id::text, c.text, c.locator" in sql:
+                return SimpleNamespace(
+                    fetchall=lambda: [
+                        (item, "text", {}, None, "origin", "source") for item in ids
+                    ]
+                )
             return SimpleNamespace(fetchall=lambda: [])
 
-    assert function_assign._pending_chunks(_C(), "h", limit=7) == []
-    assert "statement_timeout" in calls[0][0]
-    sql, params = calls[1]
-    assert "ORDER BY c.id LIMIT %s" in sql
-    assert params == ("h", 7)
+    from brain import function_assign as fa_mod
+
+    monkeypatch.setattr(fa_mod, "uuid_ranges", lambda _buckets: ranges)
+    result = function_assign._pending_chunks(_C(), "h", limit=7)
+    assert [item["chunk_id"] for item in result] == ids
+    assert calls[0][0] == f"SET LOCAL statement_timeout = '{fa_mod.PENDING_STATEMENT_TIMEOUT}'"
+    scan_calls = [call for call in calls if "SELECT c.id::text FROM cmap.chunk" in call[0]]
+    assert len(scan_calls) == 2  # stops once the limit is filled
+    for (sql, params), (lo, hi), remaining in zip(
+        scan_calls, ranges[:2], (7, 3), strict=True
+    ):
+        assert "c.id >= %s::uuid AND c.id <= %s::uuid" in sql
+        assert "ORDER BY c.id LIMIT %s" in sql
+        assert params == (lo, hi, "h", remaining)
+        assert "c.text" not in sql and "cmap.source" not in sql
+    detail_sql, detail_params = next(
+        call for call in calls if "SELECT c.id::text, c.text, c.locator" in call[0]
+    )
+    assert "WHERE c.id = ANY(%s::uuid[])" in detail_sql
+    assert detail_params == (ids,)
+    assert calls[-1][0] == "SET LOCAL statement_timeout = DEFAULT"

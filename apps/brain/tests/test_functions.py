@@ -309,6 +309,89 @@ def _function_rows(
     return {str(key): (float(weight), str(origin)) for key, weight, origin in rows}
 
 
+def test_rollups_apply_auto_diffs_without_touching_admin_rows(
+    db: Any, seeded: list[dict[str, Any]]
+) -> None:
+    from brain.function_assign import _aggregate_entities, _aggregate_sources
+
+    known = {row[0]: row[1] for row in db.execute("SELECT key, id::text FROM cmap.function")}
+    source = _seed_source(db, "Diff rollup")
+    chunk = _seed_chunk(db, source, "Current assignment")
+    entity = _seed_entity(db, "Diff rollup entity")
+    _seed_mention(db, chunk, entity)
+    db.execute(
+        "INSERT INTO cmap.chunk_function (chunk_id, function_id, weight, origin) "
+        "VALUES (%s, %s, 0.8, 'auto'), (%s, %s, 0.6, 'auto')",
+        (chunk, known["product-design-development"], chunk, known["sampling"]),
+    )
+    db.execute(
+        "INSERT INTO cmap.source_function (source_id, function_id, weight, origin) "
+        "VALUES (%s, %s, 0.4, 'auto'), (%s, %s, 0.7, 'auto'), "
+        "(%s, %s, 0.2, 'admin')",
+        (
+            source,
+            known["product-design-development"],
+            source,
+            known["finance-accounting"],
+            source,
+            known["licensing"],
+        ),
+    )
+    db.execute(
+        "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
+        "VALUES (%s, %s, 0.4, 'auto'), (%s, %s, 0.7, 'auto'), "
+        "(%s, %s, 0.2, 'admin')",
+        (
+            entity,
+            known["product-design-development"],
+            entity,
+            known["finance-accounting"],
+            entity,
+            known["licensing"],
+        ),
+    )
+
+    _aggregate_sources(db, known)
+    _aggregate_entities(db)
+
+    source_rows = _function_rows(db, "source_function", "source_id", source)
+    entity_rows = _function_rows(db, "entity_function", "entity_id", entity)
+    expected = {
+        "product-design-development": (pytest.approx(0.8), "auto"),
+        "sampling": (pytest.approx(0.6), "auto"),
+        "licensing": (pytest.approx(0.2), "admin"),
+    }
+    assert source_rows == expected
+    assert entity_rows == expected
+
+
+def test_pending_chunks_skips_classified_ids_and_honors_limit(db: Any) -> None:
+    from brain.function_assign import _pending_chunks
+
+    source = _seed_source(db, "Pending range scan")
+    ids = (
+        "01000000-0000-0000-0000-000000000001",
+        "09000000-0000-0000-0000-000000000001",
+        "11000000-0000-0000-0000-000000000001",
+    )
+    for index, chunk_id in enumerate(ids):
+        db.execute(
+            "INSERT INTO cmap.chunk (id, source_id, ordinal, locator, text, token_count) "
+            "VALUES (%s, %s, %s, %s, %s, 1)",
+            (chunk_id, source, index, Json({}), f"pending {index}"),
+        )
+    db.execute(
+        "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload) "
+        "VALUES (%s, 'function', 'same-prompt', 'test-model', '{}'::jsonb)",
+        (ids[0],),
+    )
+    db.commit()
+
+    rows = _pending_chunks(db, "same-prompt", limit=1)
+    assert [row["chunk_id"] for row in rows] == [ids[1]]
+    assert rows[0]["text"] == "pending 1"
+
+
 def test_handoff_entity_in_two_functions(
     db: Any, monkeypatch: pytest.MonkeyPatch, assign_env: None
 ) -> None:

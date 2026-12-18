@@ -52,3 +52,26 @@ def test_start_up_defers_concurrent_index_files(monkeypatch):
     ran.clear()
     migrate_mod.build_concurrent_indexes()
     assert ran == concurrent
+
+
+def test_timeout_repair_indexes_are_concurrent_and_build(db):
+    from brain import migrate as migrate_mod
+
+    names = (
+        "085_extraction_function_prompt_chunk_index.sql",
+        "086_mention_resolved_id_entity_index.sql",
+    )
+    for name in names:
+        path = migrate_mod.SQL_DIR / name
+        assert migrate_mod.is_concurrent_index(path)
+        run_sql(path)
+    with get_pool().connection() as conn:
+        for index_name in (
+            "extraction_function_prompt_chunk_idx",
+            "mention_resolved_id_entity_idx",
+        ):
+            assert conn.execute(
+                "SELECT i.indisvalid FROM pg_index i "
+                "JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = %s",
+                (index_name,),
+            ).fetchone() == (True,)

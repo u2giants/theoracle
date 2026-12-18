@@ -29,7 +29,7 @@ from brain.corrections import (
     entity_key_sets,
     load_corrections,
 )
-from brain.db import get_pool
+from brain.db import get_pool, uuid_ranges
 from brain.resolve.bitemporal import expire_exclusive_relations
 from brain.scoring import (
     authority_multiplier,
@@ -126,22 +126,37 @@ def _drop(graph_client: FalkorDB) -> Graph:
 
 def _load_entities(conn: psycopg.Connection) -> list[dict[str, Any]]:
     """Every entity as one node row."""
-    rows = conn.execute(
-        "SELECT e.id, e.entity_type, e.canonical_name, e.description, "
-        "e.mention_count, e.source_count FROM cmap.entity e "
-        # An entity nothing mentions any more is not part of the map (repair A7).
-        "WHERE EXISTS (SELECT 1 FROM cmap.mention m WHERE m.entity_id = e.id)"
-        # D2 & #607 phase 1: mentions whose only sources are superseded or
-        # marked map_eligible = false (rag_only) stay out of the Company Map.
-        "AND EXISTS (SELECT 1 FROM cmap.mention m "
-        "JOIN cmap.chunk ch ON ch.id = m.chunk_id "
-        "JOIN cmap.source s ON s.id = ch.source_id "
-        "WHERE m.entity_id = e.id AND s.map_eligible = true "
-        "AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace' "
-        "AND ch.source_id NOT IN "
-        "(SELECT supersedes_source_id FROM cmap.source_version "
-        "WHERE decided_at IS NOT NULL))"
-    ).fetchall()
+    live_entity_ids: set[str] = set()
+    for lo, hi in uuid_ranges(32):
+        live_entity_ids.update(
+            str(row[0])
+            for row in conn.execute(
+                "WITH live_chunks AS MATERIALIZED ("
+                "SELECT ch.id FROM cmap.chunk ch JOIN cmap.source s ON s.id = ch.source_id "
+                "WHERE ch.id >= %s::uuid AND ch.id <= %s::uuid "
+                "AND s.map_eligible = true AND s.retracted_at IS NULL "
+                "AND s.visibility_scope = 'workspace' AND NOT EXISTS ("
+                "SELECT 1 FROM cmap.source_version sv "
+                "WHERE sv.supersedes_source_id = ch.source_id AND sv.decided_at IS NOT NULL)) "
+                "SELECT DISTINCT m.entity_id::text FROM live_chunks lc "
+                "JOIN cmap.mention m ON m.chunk_id = lc.id "
+                "WHERE m.entity_id IS NOT NULL AND m.chunk_id >= %s::uuid AND m.chunk_id <= %s::uuid",
+                (lo, hi, lo, hi),
+            ).fetchall()
+        )
+    if not live_entity_ids:
+        return []
+    ordered_ids = sorted(live_entity_ids)
+    rows: list[tuple[Any, ...]] = []
+    for offset in range(0, len(ordered_ids), 10_000):
+        rows.extend(
+            conn.execute(
+                "SELECT e.id, e.entity_type, e.canonical_name, e.description, "
+                "e.mention_count, e.source_count FROM cmap.entity e "
+                "WHERE e.id = ANY(%s::uuid[]) ORDER BY e.id",
+                (ordered_ids[offset : offset + 10_000],),
+            ).fetchall()
+        )
     nodes: list[dict[str, Any]] = []
     for entity_id, entity_type, name, description, mentions, sources in rows:
         if entity_type not in ENTITY_TYPES:
@@ -201,35 +216,53 @@ def _load_edges(
     With ``entity_ids`` only edges whose both ends are in that set are read
     (the step-10 community graph); without it the whole corpus is read.
     """
-    scope = ""
-    params: tuple[Any, ...] = ()
-    if entity_ids is not None:
-        scope = " AND fm.entity_id = ANY(%s::uuid[]) AND tm.entity_id = ANY(%s::uuid[])"
-        params = (entity_ids, entity_ids)
-    # One whole-corpus read: on a busy or freshly restarted database it passed
-    # the role's 2-minute limit and failed every communities run (#1165).
+    rows: list[tuple[Any, ...]] = []
     conn.execute(f"SET LOCAL statement_timeout = '{EDGE_LOAD_TIMEOUT}'")
-    rows = conn.execute(
-        "SELECT fm.entity_id AS from_id, tm.entity_id AS to_id, r.rel_type, "
-        "ch.source_id, r.description, r.stance, r.confidence, r.quote, r.chunk_id, "
-        "s.source_role, s.authority_tier, s.effective_date, s.origin, s.kind "
-        "FROM cmap.relation r "
-        "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
-        "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
-        "JOIN cmap.chunk ch ON ch.id = r.chunk_id "
-        "JOIN cmap.source s ON s.id = ch.source_id "
-        "WHERE fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
-        "AND s.map_eligible = true AND s.retracted_at IS NULL "
-        "AND s.visibility_scope = 'workspace'"
-        # D2: superseded facts are excluded from projection weights (and so
-        # from the map, reports and answers built on it). A fact that also
-        # lives in a live source keeps status 'current' and stays.
-        " AND r.status = 'current'"
-        # #768 Step 3.3: expired or retracted edges are history, not current.
-        " AND r.valid_to IS NULL AND r.retracted_at IS NULL" + scope,
-        params,
-    ).fetchall()
-    conn.execute("SET LOCAL statement_timeout = DEFAULT")
+    try:
+        if entity_ids is not None:
+            rows.extend(
+                conn.execute(
+                    "SELECT fm.entity_id AS from_id, tm.entity_id AS to_id, r.rel_type, "
+                    "ch.source_id, r.description, r.stance, r.confidence, r.quote, r.chunk_id, "
+                    "s.source_role, s.authority_tier, s.effective_date, s.origin, s.kind "
+                    "FROM cmap.relation r "
+                    "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
+                    "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
+                    "JOIN cmap.chunk ch ON ch.id = r.chunk_id "
+                    "JOIN cmap.source s ON s.id = ch.source_id "
+                    "WHERE fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
+                    "AND s.map_eligible = true AND s.retracted_at IS NULL "
+                    "AND s.visibility_scope = 'workspace' AND r.status = 'current' "
+                    "AND r.valid_to IS NULL AND r.retracted_at IS NULL "
+                    "AND fm.entity_id = ANY(%s::uuid[]) AND tm.entity_id = ANY(%s::uuid[])",
+                    (entity_ids, entity_ids),
+                ).fetchall()
+            )
+        else:
+            for lo, hi in uuid_ranges(32):
+                rows.extend(
+                    conn.execute(
+                        "WITH live_chunks AS MATERIALIZED ("
+                        "SELECT ch.id, ch.source_id, s.source_role, s.authority_tier, "
+                        "s.effective_date, s.origin, s.kind FROM cmap.chunk ch "
+                        "JOIN cmap.source s ON s.id = ch.source_id "
+                        "WHERE ch.id >= %s::uuid AND ch.id <= %s::uuid "
+                        "AND s.map_eligible = true AND s.retracted_at IS NULL "
+                        "AND s.visibility_scope = 'workspace') "
+                        "SELECT fm.entity_id AS from_id, tm.entity_id AS to_id, r.rel_type, "
+                        "lc.source_id, r.description, r.stance, r.confidence, r.quote, r.chunk_id, "
+                        "lc.source_role, lc.authority_tier, lc.effective_date, lc.origin, lc.kind "
+                        "FROM live_chunks lc JOIN cmap.relation r ON r.chunk_id = lc.id "
+                        "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
+                        "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
+                        "WHERE r.chunk_id >= %s::uuid AND r.chunk_id <= %s::uuid "
+                        "AND fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
+                        "AND r.status = 'current' AND r.valid_to IS NULL AND r.retracted_at IS NULL",
+                        (lo, hi, lo, hi),
+                    ).fetchall()
+                )
+    finally:
+        conn.execute("SET LOCAL statement_timeout = DEFAULT")
     groups: dict[tuple[str, str, str], dict[str, Any]] = {}
     # #768 Step 3.2: concept-level authority rules boost the designated
     # system of record for the edge's functions, entity types and concepts.
