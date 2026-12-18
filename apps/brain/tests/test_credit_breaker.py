@@ -6,16 +6,18 @@ from typing import Any
 
 import pytest
 
-from brain import llm
+from brain import llm, llm_batch, route_guard
 
 
 class _Err(RuntimeError):
     pass
 
 
+@pytest.mark.parametrize("fallback", [llm.STRAITLY_BASE_URL, llm.OPENROUTER_BASE_URL])
 def test_out_of_credit_account_is_skipped_then_reprobed(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, fallback: str,
 ) -> None:
+    monkeypatch.setattr(route_guard, "active_guard", lambda *_: None)
     calls: list[str] = []
 
     def _fake_post(payload: dict[str, Any], *, base_url: str, **kwargs: Any) -> Any:
@@ -29,7 +31,7 @@ def test_out_of_credit_account_is_skipped_then_reprobed(
         "provider_chain",
         lambda model, settings: [
             (llm.OPENAI_BASE_URL, "k1"),
-            (llm.STRAITLY_BASE_URL, "k2"),
+            (fallback, "k2"),
         ],
     )
     monkeypatch.setattr(llm, "_post_chat_to", _fake_post)
@@ -45,11 +47,11 @@ def test_out_of_credit_account_is_skipped_then_reprobed(
         )
 
     assert _call() == {"ok": True}
-    assert calls == [llm.OPENAI_BASE_URL, llm.STRAITLY_BASE_URL]
+    assert calls == [llm.OPENAI_BASE_URL, fallback]
     assert llm.credit_breaker_open(llm.OPENAI_BASE_URL)
     calls.clear()
     assert _call() == {"ok": True}
-    assert calls == [llm.STRAITLY_BASE_URL], "breaker skips the doomed direct call"
+    assert calls == [fallback], "breaker skips the doomed direct call"
     llm._credit_out_until[llm.OPENAI_BASE_URL] = 0.0
     calls.clear()
     _call()
@@ -60,3 +62,20 @@ def test_straitly_calls_share_a_process_wide_cap() -> None:
     """#768: Straitly's plan allows 64 in flight; the brain never sends more."""
     assert llm.STRAITLY_MAX_IN_FLIGHT == 64
     assert llm._STRAITLY_SLOTS._value == 64  # type: ignore[attr-defined]
+
+
+def test_queued_flex_skips_reservation_and_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(llm, "_credit_out_until", {})
+    llm.trip_credit_breaker(llm.OPENAI_BASE_URL)
+    monkeypatch.setattr(llm_batch.httpx, "post", lambda *a, **kw: pytest.fail("sent"))
+    result = llm_batch._post_flex_response(
+        "openai/gpt-6-luna",
+        llm_batch.BatchItem(custom_id="queued", prompt="Return JSON."),
+        api_key="test",
+        base_url=llm.OPENAI_BASE_URL,
+        parse=lambda _: {},
+        timeout=1,
+        reserve_flex=lambda _: pytest.fail("reserved"),
+    )
+    assert result.status == "error"
+    assert result.error and llm.is_credit_exhausted(result.error)

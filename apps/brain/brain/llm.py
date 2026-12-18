@@ -936,7 +936,7 @@ def post_chat_with_rescue(
         credit_only_backup = not is_last and chain[index + 1][0] == STRAITLY_BASE_URL
         # A credit-only backup cannot take over for a rate-limited route.
         last_for_rate_limits = is_last or credit_only_backup
-        if credit_only_backup and credit_breaker_open(base_url):
+        if not is_last and credit_breaker_open(base_url):
             continue
         from brain import route_guard  # noqa: PLC0415
 

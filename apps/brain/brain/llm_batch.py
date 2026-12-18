@@ -483,6 +483,8 @@ def _post_flex_response(
     deadline: float | None = None,
 ) -> BatchResult:
     """Complete one stalled batch tail item via ``/v1/responses`` ``service_tier='flex'``."""
+    from brain.llm import credit_breaker_open, is_credit_exhausted, trip_credit_breaker
+
     bare_model = openai_model_name(model)
     content = item.prompt
     if "json" not in content.lower():
@@ -508,6 +510,13 @@ def _post_flex_response(
             return _flex_deadline_result(item)
         try:
             try:
+                if credit_breaker_open(base_url):
+                    return BatchResult(
+                        custom_id=item.custom_id,
+                        status="error",
+                        payload=None,
+                        error="flex credit_balance_exhausted",
+                    )
                 if reserve_flex is not None and not reserve_flex(body):
                     return BatchResult(
                         custom_id=item.custom_id, status="capped", payload=None
@@ -520,16 +529,12 @@ def _post_flex_response(
                     json=body,
                     timeout=max(timeout, 240.0),
                 )
+                if resp.status_code == 429 and is_credit_exhausted(resp.text):
+                    trip_credit_breaker(base_url)
+                    break
             finally:
                 _FLEX_SLOTS.release()
             if resp.status_code == 429:
-                from brain.llm import is_credit_exhausted  # noqa: PLC0415
-
-                if is_credit_exhausted(resp.text):
-                    from brain.llm import trip_credit_breaker  # noqa: PLC0415
-
-                    trip_credit_breaker(base_url)
-                    break
                 _pause_all_flex(_flex_retry_after(resp, attempt))
                 if attempt == 2:
                     break
