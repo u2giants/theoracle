@@ -131,9 +131,13 @@ def capture(
             no_mailbox += 1
         pairs.update((box, cid) for box in boxes)
 
+    def _norm(value: str) -> str:
+        return value.strip().strip("<>").strip().lower()
+
     failures: dict[str, int] = {}
     source_copies = 0
     source_ids: set[str] = set()
+    original_ids: dict[str, str] = {}
     source_conv: dict[str, set[str]] = {}
     coverage: dict[str, set[str]] = {}
     # Earliest in-window receipt, with the bounds of that same copy.
@@ -157,7 +161,8 @@ def capture(
         for m in msgs:
             if m.get("isDraft"):
                 continue
-            mid = m.get("internetMessageId") or m.get("id")
+            internet_id = m.get("internetMessageId")
+            mid = _norm(internet_id) if internet_id else m.get("id")
             source_copies += 1
             source_ids.add(mid)
             source_conv.setdefault(mid, set()).add(str(m.get("conversationId") or cid))
@@ -182,6 +187,7 @@ def capture(
             folder = m.get("_folder") or "unknown"
             folders.setdefault(mid, set()).add(folder)
             if private:
+                original_ids.setdefault(mid, internet_id or mid)
                 private_copies.setdefault(mid, []).append(
                     {
                         "mailbox": box,
@@ -206,6 +212,7 @@ def capture(
     rows = conn.execute(ORACLE_SQL, (sorted(conversations),)).fetchall()
     for cid, mid, retracted in rows:
         if mid:
+            mid = _norm(mid)
             (oracle_retracted if retracted else oracle_active).add(mid)
             if cid in source_conv.get(mid, ()):
                 oracle_same_conversation.add(mid)
@@ -215,26 +222,23 @@ def capture(
     # #768 B1 correction: a source message counts as held when Oracle stores it
     # under the same normalized internetMessageId in ANY thread (381 of 385
     # "in-window missing" were filed under another conversation).
-    def _norm(value: str) -> str:
-        return value.strip().strip("<>").strip().lower()
-
-    norms = sorted({_norm(s) for s in source_ids})
+    norms = sorted(source_ids)
     held = {
         r[0]: r[1]
         for r in (conn.execute(GLOBAL_SQL, (norms,)).fetchall() if norms else [])
     }
     per_conversation_missing = source_ids - oracle_same_conversation
     active_any = {
-        s for s in source_ids if s in oracle_active or held.get(_norm(s)) is True
+        s for s in source_ids if s in oracle_active or held.get(s) is True
     }
     retracted_any = {
-        s for s in source_ids if s in oracle_retracted or held.get(_norm(s)) is False
+        s for s in source_ids if s in oracle_retracted or held.get(s) is False
     }
     missing = source_ids - active_any - retracted_any
     # Classify messages held only under another key: counts, no content.
     other = sorted(per_conversation_missing - missing)
     stored = (
-        dict(conn.execute(CONV_SQL, (sorted({_norm(s) for s in other}),)).fetchall())
+        dict(conn.execute(CONV_SQL, (other,)).fetchall())
         if other
         else {}
     )
@@ -242,7 +246,7 @@ def capture(
 
     continuity: dict[str, int] = {}
     for s in other:
-        convs = set(stored.get(_norm(s)) or [])
+        convs = set(stored.get(s) or [])
         src_ex = {k for c in source_conv[s] if (k := exchange_conversation_key(c))}
         stored_ex = {k for c in convs if (k := exchange_conversation_key(c))}
         if source_conv[s] & convs:
@@ -292,7 +296,7 @@ def capture(
         # B1 trace: identifiers go to private storage only, never to logs.
         result["_private_in_window_missing"] = [
             {
-                "internet_message_id": mid,
+                "internet_message_id": original_ids[mid],
                 "graph_ids": sorted(
                     {c["graph_id"] for c in private_copies[mid] if c["graph_id"]}
                 ),
@@ -303,7 +307,7 @@ def capture(
                 "window_start": _iso(received[mid][1]),
                 "watermark": _iso(received[mid][2]),
             }
-            for mid in sorted(missing & received.keys())
+            for mid in sorted(missing & received.keys(), key=original_ids.__getitem__)
         ]
     return result
 
@@ -390,7 +394,6 @@ def _trace(
 ) -> dict[str, Any]:
     """Counts only: why in-window missing mail was not collected."""
     inside = missing & received.keys()
-    norm = {mid: mid.strip().strip("<>").strip().lower() for mid in inside}
     from brain.intake.graph_mail import exchange_conversation_key
 
     def thread(cid: str) -> str:
@@ -398,7 +401,7 @@ def _trace(
 
     stored = {}
     if inside:
-        rows = conn.execute(CONV_SQL, (sorted(set(norm.values())),)).fetchall()
+        rows = conn.execute(CONV_SQL, (sorted(inside),)).fetchall()
         stored = {key: {thread(c) for c in convs if c} for key, convs in rows}
     by_folder: dict[str, int] = {}
     late = no_lag_data = 0
@@ -417,8 +420,8 @@ def _trace(
         "stored_under_other_thread": sum(
             1
             for mid in inside
-            if stored.get(norm[mid])
-            and stored[norm[mid]].isdisjoint(map(thread, source_conv[mid]))
+            if stored.get(mid)
+            and stored[mid].isdisjoint(map(thread, source_conv[mid]))
         ),
         "arrived_over_15m_after_received": late,
         "lag_unknown": no_lag_data,

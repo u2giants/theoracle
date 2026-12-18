@@ -886,7 +886,10 @@ def run_collect(
                         # mail from the outage is read when it returns (#768:
                         # advancing here skipped it for good). The mailbox shows
                         # as denied in mailbox_freshness with its last-good time.
-                        if origin != "email" and not _try_advance_partition(
+                        if origin == "email":
+                            # Without a first watermark only a backfill can retry.
+                            backfill_complete = False
+                        elif not _try_advance_partition(
                             conn, origin, person.employee_id, now, report
                         ):
                             watermark_deferred = True

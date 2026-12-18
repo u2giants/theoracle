@@ -365,3 +365,15 @@ def test_a1_classifies_same_exchange_conversation_other_mailbox():
     assert r["held_under_other_key"] == {
         "same_exchange_conversation_other_mailbox": 1
     }
+
+
+def test_message_id_variants_count_once_on_both_sides():
+    replay = [("1", _raw("c1", "a@pop.com", "x@ext.com"))]
+    conn = _Conn(replay, ["a@pop.com"], {"c1": [("<Mail@X>", False), ("MAIL@X", False)]})
+    conn.held = [("mail@x", True)]
+    source = [{"internetMessageId": "mail@x"}, {"internetMessageId": " <mail@X> "}]
+    result = cap.capture(conn, lambda box, cid: source)
+    assert result["source_copies"] == 2
+    assert result["source_unique"] == result["oracle_active_unique"] == 1
+    assert result["matched"] == 1
+    assert result["in_oracle_not_at_source"] == result["missing_in_oracle"] == 0
