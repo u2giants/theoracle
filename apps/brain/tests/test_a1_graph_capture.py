@@ -27,8 +27,6 @@ class _Conn:
         if sql is cap.CONV_SQL:
             convs = getattr(self, "convs", {})
             return R([(m, convs[m]) for m in params[0] if m in convs])
-        if sql is cap.IDENTITY_SQL:
-            return R([(m,) for m in getattr(self, "identity", []) if m in params[0]])
         if sql.startswith("SET LOCAL"):
             return R([])
         if sql is cap.WINDOW_SQL:
@@ -135,6 +133,30 @@ def test_graph_lookup_filters_folders_and_keeps_urls_out_of_logs(caplog):
     assert "https://example.com/inbox" in caplog.text
 
 
+@pytest.mark.parametrize("timeout", [True, False])
+def test_optional_folder_failure_preserves_messages(timeout):
+    def respond(request):
+        endpoint = request.url.path.rsplit("/", 1)[-1]
+        if endpoint == "messages":
+            messages = [
+                {"id": folder, "parentFolderId": folder}
+                for folder in ("inbox", "archive", "deleteditems")
+            ]
+            return httpx.Response(200, json={"value": messages})
+        if endpoint == "inbox":
+            if timeout:
+                raise httpx.ReadTimeout("timeout")
+            return httpx.Response(429)
+        return httpx.Response(200, json={"id": endpoint})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        messages = cap._graph_lookup(client)("a@pop.com", "c1")
+    assert [(m["id"], m["_folder"]) for m in messages] == [
+        ("inbox", "unknown"),
+        ("archive", "archive"),
+    ]
+
+
 @pytest.mark.parametrize("status, expected", [(200, True), (429, None)])
 def test_collector_probe_keeps_requests_private_and_replays_mailbox_state(
     monkeypatch, caplog, status, expected
@@ -191,7 +213,8 @@ def test_collector_probe_keeps_requests_private_and_replays_mailbox_state(
     assert not caplog.records
 
 
-def test_missing_mail_is_split_by_collection_window():
+@pytest.mark.parametrize("stored_cid, other_threads", [("c1", 0), ("c2", 1)])
+def test_missing_mail_is_split_by_collection_window(stored_cid, other_threads):
     from datetime import UTC, datetime
 
     replay = [("1", _raw("c1", "a@pop.com", "x@ext.com"))]
@@ -220,7 +243,7 @@ def test_missing_mail_is_split_by_collection_window():
         },
         {"internetMessageId": "<new>", "receivedDateTime": "2026-12-05T00:00:00Z"},
     ]
-    conn.identity = ["moved"]
+    conn.convs = {"moved": [stored_cid]}
     r = cap.capture(conn, lambda box, cid: source)
     assert r["missing_in_oracle"] == 4
     assert (
@@ -236,10 +259,10 @@ def test_missing_mail_is_split_by_collection_window():
     assert r["missing_before_window_extra_days"] == {"<=180": 1}
     assert r["missing_in_window_trace"] == {
         "count": 2,
-        "stored_under_other_thread": 1,
+        "stored_under_other_thread": other_threads,
         "arrived_over_15m_after_received": 1,
         "lag_unknown": 0,
-        "lag_hours_median": 2.0,
+        "lag_hours_median": 1.01,
         "by_folder": {"archive": 1, "inbox": 1},
     }
     assert "lost" not in str(r)
