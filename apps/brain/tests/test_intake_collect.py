@@ -766,6 +766,22 @@ def test_collected_mailbox_that_404s_keeps_its_watermark(
     assert fresh == ("denied", "grant_lost")
 
 
+@pytest.mark.parametrize("history_days", [None, 180])
+def test_known_mailbox_404_leaves_backfill_pending(
+    db: Any, monkeypatch: pytest.MonkeyPatch, history_days: int | None
+) -> None:
+    _roster(db, EMP_A, ["email"], backfilled=False)
+    _cursor(db, "email", **{EMP_A: T0})
+    _fetchers(monkeypatch, email=_http_error(404))
+    report = collect.run_collect(_settings(), "backfill", EMP_A, history_days)
+    assert report["partitions_failed"] == 1
+    assert _state(db, "email")["cursor"][EMP_A] == T0.isoformat()
+    assert db.execute(
+        "SELECT backfill_done_at FROM cmap.intake_roster WHERE employee_id = %s",
+        (EMP_A,),
+    ).fetchone() == (None,)
+
+
 def test_person_without_account_neither_degrades_origin_nor_blocks_backfill(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
