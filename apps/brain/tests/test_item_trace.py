@@ -463,7 +463,9 @@ def test_dispatch_shows_partial_shipment_per_line(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.parametrize("activity", ["Invoiced", "Sales order line entered"])
-def test_invoiced_line_with_nothing_shipped_stays_unknown(activity: str) -> None:
+def test_invoiced_line_with_nothing_shipped_stays_unknown(
+    activity: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Auditor: a fully reversed or zero-quantity invoice is not POD evidence."""
     from brain.item_trace import line_results, stage_proof
 
@@ -475,3 +477,11 @@ def test_invoiced_line_with_nothing_shipped_stays_unknown(activity: str) -> None
     row = line_results(data)[0]
     assert row["delivery_status"] == "unknown" and row["delivery"] is None
     assert stage_proof(data)[-1]["status"] == "unknown"
+    data["events"][0].update(
+        at=datetime(2026, 3, 3, tzinfo=UTC), who=None, role=None,
+        source_id="source", quote="shipped 0", origin="order_history",
+    )
+    monkeypatch.setattr(item_trace, "collect", lambda *_: data)
+    monkeypatch.setattr(item_trace, "find_candidates", lambda *_: {})
+    trace = build_item_trace(NUMBER, conn=object())
+    assert "net shipped quantity is zero" in trace["delivery_basis"]

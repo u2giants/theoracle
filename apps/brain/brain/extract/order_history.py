@@ -286,8 +286,24 @@ def ingest_order(
     text = order_document(order, production)
     source_id, chunk_id, *changed = _store(conn, order, text)
     if changed == [False] and not force:
-        counts["skipped"] = 1
-        return counts
+        # Older snapshots already quote the quantity but lack it on the events.
+        # Refresh affected orders once, including lines with undated invoices.
+        keys = []
+        for line in order.lines:
+            invoices = order.invoices.get(line["id"])
+            if not invoices or line.get("shipped") is None or line["shipped"] > 0:
+                continue
+            prefix = f"{order.key}#{line['line_no']}"
+            keys.append(f"{prefix}:entered")
+            keys.extend(f"{prefix}:invoice:{inv}" for inv, _ in invoices)
+        if not keys or not conn.execute(
+            "SELECT 1 FROM cmap.process_event WHERE source_id = %s "
+            "AND external_event_key = ANY(%s) AND retracted_at IS NULL "
+            "AND attributes->>'line_shipped_qty' IS NULL LIMIT 1",
+            (source_id, keys),
+        ).fetchone():
+            counts["skipped"] = 1
+            return counts
     touched: set[tuple[str, str]] = set()
 
     def event(
