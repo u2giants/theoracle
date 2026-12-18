@@ -720,13 +720,24 @@ def merge_split_email_conversations(
                 (winner, active_losers),
             )
 
-        winner_sources = set(thread_source_ids(conn, "email", winner))
-        loser_sources = [
-            sid
-            for tk in active_losers
-            for sid in thread_source_ids(conn, "email", tk)
-            if sid not in winner_sources
-        ]
+        loser_sources = list(
+            dict.fromkeys(
+                sid
+                for tk in active_losers
+                for sid in thread_source_ids(conn, "email", tk)
+            )
+        )
+        if loser_sources:
+            shared = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT DISTINCT source_id::text FROM cmap.intake_thread "
+                    "WHERE source_id = ANY(%s::uuid[]) "
+                    "AND NOT (origin = 'email' AND thread_key = ANY(%s))",
+                    (loser_sources, active_losers),
+                ).fetchall()
+            }
+            loser_sources = [sid for sid in loser_sources if sid not in shared]
         if loser_sources:
             retract_or_delete_source_data(conn, loser_sources)
 
@@ -752,7 +763,7 @@ def merge_split_email_conversations(
             )
 
         with conn.cursor() as cur:
-            if reopen_on_change(cur, "email", winner):
+            if reopen_on_change(cur, "email", winner, recovered_body=bool(moved_items)):
                 report["reopened"] += 1
         w_verdict = conn.execute(
             "SELECT verdict FROM cmap.intake_thread WHERE origin = 'email' AND thread_key = %s",

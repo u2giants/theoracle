@@ -11,6 +11,7 @@ import psycopg
 from brain.config import get_settings
 
 EXPECTED_TABLES = {
+    "email_conversation_alias",  # added by #768 B3 (sql/085_email_conversation_alias.sql)
     "understanding_correction",  # added by #768 R1.4 (sql/084_r1_corrections_and_stage_timing.sql)
     "stage_timing_finding",  # added by #768 R1.7 (sql/084_r1_corrections_and_stage_timing.sql)
     "party",  # added by #768 R1 (sql/083_party_roles_and_exchange_readings.sql)
