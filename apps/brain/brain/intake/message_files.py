@@ -391,13 +391,13 @@ class ShortLinkError(PermissionError):
     """A short sharing link with no path that read-only app access cannot open."""
 
 
-_SITE_ROOT = re.compile(r"^/(sites|teams|personal)/([^/]+)(/.*)?$")
+_SITE_ROOT = re.compile(r"^/(sites|teams|personal)/([^/]+)(/.*)?$", re.IGNORECASE)
 
 
 def _path_item_url(client: httpx.Client, url: str) -> str | None:
     """Graph item URL for a path-style SharePoint/OneDrive link, else None."""
     parsed = urlparse(url)
-    path = unquote(parsed.path)
+    path = re.sub(r"^/:[a-z]:/r/", "/", unquote(parsed.path), flags=re.IGNORECASE)
     m = _SITE_ROOT.match(path)
     if not m or not m.group(3) or m.group(3).startswith("/_layouts/"):
         return None
@@ -415,11 +415,12 @@ def _path_item_url(client: httpx.Client, url: str) -> str | None:
     if drives.status_code in (401, 403, 404, 410):
         raise PermissionError(drives.status_code)
     drives.raise_for_status()
-    full = unquote(f"https://{host}{path}").rstrip("/")
+    full = f"https://{host}{path}".rstrip("/")
+    folded = (full + "/").casefold()
     best: tuple[int, str, str] | None = None
     for d in drives.json().get("value") or []:
         web = unquote(str(d.get("webUrl") or "")).rstrip("/")
-        if web and (full == web or full.startswith(web + "/")):
+        if web and folded.startswith(web.casefold() + "/"):
             if best is None or len(web) > best[0]:
                 best = (len(web), str(d["id"]), full[len(web) + 1 :])
     if best is None or not best[2]:

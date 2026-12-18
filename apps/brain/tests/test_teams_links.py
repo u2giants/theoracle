@@ -116,6 +116,15 @@ def _files(db: Any) -> list[tuple]:
     ).fetchall()
 
 
+def test_teams_path_preserves_literal_percent_and_filename_case() -> None:
+    url = "https://contoso.sharepoint.com/:x:/r/sites/Sales/shared%20documents/PO%2520Final.pdf"
+    with FakeShares().client() as client:
+        assert message_files._path_item_url(client, url) == (
+            f"{message_files.GRAPH}/drives/d1/root:/PO%2520Final.pdf"
+        )
+        assert message_files._path_item_url(client, LINK) is None
+
+
 def test_body_links_only_tenant_files() -> None:
     raw = {
         "body": {
