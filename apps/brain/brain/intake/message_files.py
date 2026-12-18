@@ -628,12 +628,51 @@ def _record(
 def _scope(
     conn: Any, origin: str, thread_key: str
 ) -> tuple[str, list[str], str | None]:
+    parent = conn.execute(
+        "SELECT s.quarantine_reason FROM cmap.intake_thread t "
+        "JOIN cmap.source s ON s.id = t.source_id "
+        "WHERE t.origin = %s AND t.thread_key = %s "
+        "AND s.visibility_scope = 'quarantined' LIMIT 1",
+        (origin, thread_key),
+    ).fetchone()
+    if parent is not None:
+        return "quarantined", [], parent[0] or "parent_thread_quarantined"
     if origin != "email":
         return "workspace", [], None
     from brain.intake.ingest import email_visibility  # noqa: PLC0415
 
     scope, allowed, reason = email_visibility(conn, thread_key, "workspace", [], None)
     return scope, list(allowed or []), reason
+
+
+def _other_live_unquarantined_carrier(
+    conn: Any, sha: str, origin: str, thread_key: str
+) -> bool:
+    return bool(
+        conn.execute(
+            "SELECT 1 FROM cmap.source s "
+            "JOIN cmap.source_parent_link l ON l.source_id = s.id "
+            "  AND l.parent_type = 'message' AND l.retracted_at IS NULL "
+            "JOIN cmap.intake_item i ON i.origin = l.origin "
+            "  AND i.external_id = l.parent_id AND i.retracted_at IS NULL "
+            "LEFT JOIN cmap.intake_thread t ON t.origin = i.origin "
+            "  AND t.thread_key = i.thread_key "
+            "LEFT JOIN cmap.source ts ON ts.id = t.source_id "
+            "WHERE s.sha256 = %s AND s.retracted_at IS NULL "
+            "  AND s.visibility_scope <> 'quarantined' "
+            "  AND NOT (i.origin = %s AND i.thread_key = %s) "
+            "  AND (ts.id IS NULL OR (ts.retracted_at IS NULL AND ts.visibility_scope <> 'quarantined')) "
+            "  AND (i.origin <> 'email' OR NOT EXISTS ("
+            "    SELECT 1 FROM cmap.mail_occurrence mo WHERE mo.intake_item_id = i.id"
+            "  ) OR EXISTS ("
+            "    SELECT 1 FROM cmap.mail_occurrence mo "
+            "    LEFT JOIN cmap.mailbox_freshness mf ON mf.tenant_id = mo.tenant_id AND mf.mailbox = mo.mailbox "
+            "    WHERE mo.intake_item_id = i.id AND mo.removed_at IS NULL "
+            "      AND COALESCE(mf.state, 'fresh') <> 'denied'"
+            "  )) LIMIT 1",
+            (sha, origin, thread_key),
+        ).fetchone()
+    )
 
 
 def _previous_revision(
@@ -692,6 +731,12 @@ def store_file(
     if exists is None:
         storage_mod.get_storage().upload(storage_path, data, "application/octet-stream")
     scope, allowed, qreason = _scope(conn, origin, thread_key)
+    if scope == "quarantined" and _other_live_unquarantined_carrier(
+        conn, sha, origin, thread_key
+    ):
+        # Consistent with retract.quarantine_or_revoke_source (#1660): a file
+        # stays usable while another live, unquarantined message carries it.
+        scope, allowed, qreason = "workspace", [], None
     locator = {
         "surface": ref.surface,
         "message": message_ref,
@@ -723,6 +768,20 @@ def store_file(
         surface=ref.surface,
         locator=locator,
     )
+    unquarantined = False
+    if scope == "workspace" and outcome == "linked_existing":
+        # A live, unquarantined carrier lifts a quarantine placed when only a
+        # quarantined thread held the file (#1660 order-independence).
+        row = conn.execute(
+            "UPDATE cmap.source SET visibility_scope = 'workspace', "
+            "quarantine_reason = NULL, map_eligible = true "
+            "WHERE id = %s::uuid AND retracted_at IS NULL "
+            "AND visibility_scope = 'quarantined' "
+            "AND origin IN ('email', 'teams_chat') AND provider_item_type = %s "
+            "RETURNING read_state",
+            (source_id, ITEM_TYPE),
+        ).fetchone()
+        unquarantined = bool(row and row[0] == "queued")
     _record(
         conn,
         origin,
@@ -735,7 +794,7 @@ def store_file(
         revision_of=revision_of,
         name=name,
     )
-    if enqueue_reads and scope != "quarantined" and outcome == "created":
+    if enqueue_reads and scope != "quarantined" and (outcome == "created" or unquarantined):
         insert_job(conn, "read_source", {"source_id": source_id}, lane=MAIN_LANE)
     return {"status": outcome, "source_id": source_id, "revision_of": revision_of}
 
@@ -1011,6 +1070,25 @@ def _requeue_denied_teams_links(conn: Any) -> None:
     )
 
 
+def _requeue_denied_teams_references(conn: Any) -> None:
+    """Queue pre-#1766 Teams shared-file reference denials once, without clearing gaps."""
+    conn.execute(
+        "WITH recovery AS ("
+        "  UPDATE cmap.connector_state "
+        "  SET cursor = cursor || '{\"teams_reference_access_recovery\": true}'::jsonb "
+        "  WHERE origin = 'teams_chat' AND NOT (cursor ? 'teams_reference_access_recovery') "
+        "  RETURNING origin"
+        ") "
+        "UPDATE cmap.intake_item i SET files_scanned_at = NULL FROM recovery "
+        "WHERE i.origin = recovery.origin AND i.retracted_at IS NULL "
+        "AND i.files_scanned_at IS NOT NULL AND i.drop_reason IS DISTINCT FROM 'secret' "
+        "AND EXISTS (SELECT 1 FROM cmap.message_file f WHERE f.origin = i.origin "
+        "AND f.message_ref = i.external_id AND f.surface = 'reference' "
+        "AND f.status = 'gap' AND f.gap_reason = %s)",
+        (GAP_DENIED,),
+    )
+
+
 def sweep(conn: Any, client: httpx.Client, *, limit: int = 200) -> dict[str, int]:
     """Capture files on up to ``limit`` collected messages; one commit per message."""
     report = {
@@ -1023,6 +1101,7 @@ def sweep(conn: Any, client: httpx.Client, *, limit: int = 200) -> dict[str, int
     }
     conn.execute("SET LOCAL statement_timeout = '5min'")  # ends at the commit below
     _requeue_denied_teams_links(conn)
+    _requeue_denied_teams_references(conn)
     rows = conn.execute(_PENDING_SQL, (limit,)).fetchall()
     conn.commit()
     for row in rows:

@@ -335,3 +335,82 @@ def test_quarantined_thread_takes_its_files_unless_another_copy_is_live(
     quarantine_or_revoke_source(db, tb, "b1_no_mailbox_copy")
     db.commit()
     assert _quarantined(db, files[b[2]])
+
+
+def test_file_captured_on_already_quarantined_thread_is_quarantined(
+    db: Any, storage: Any
+) -> None:
+    from brain.intake.retract import quarantine_or_revoke_source
+
+    graph = FakeGraph()
+    _, q_mail = _message(db, "q-pre", "conv-q-pre", T0)
+    _, live_mail = _message(db, "live-pre", "conv-live-pre", T0 + timedelta(minutes=5))
+    _, q_shared = _message(db, "q-shared", "conv-q-pre", T0 + timedelta(minutes=10))
+    tq = _thread_source(db, "conv-q-pre")
+    _thread_source(db, "conv-live-pre")
+    quarantine_or_revoke_source(db, tq, "b1_no_mailbox_copy")
+    db.commit()
+
+    # Exclusive file on an already-quarantined thread is born quarantined and never queued.
+    graph.files["q-pre"] = [("z1", "exclusive.xlsx", _sheet(42))]
+    # Shared bytes carried by a live unquarantined thread stay usable even if also seen on a quarantined thread.
+    shared_bytes = _sheet(88)
+    graph.files["live-pre"] = [("z2", "shared2.xlsx", shared_bytes)]
+    graph.files["q-shared"] = [("z3", "shared2.xlsx", shared_bytes)]
+
+    with graph.client() as client:
+        message_files.capture_message(db, client, q_mail)
+        message_files.capture_message(db, client, live_mail)
+        message_files.capture_message(db, client, q_shared)
+        db.commit()
+
+    by_msg = dict(
+        db.execute(
+            "SELECT message_ref, source_id::text FROM cmap.message_file"
+        ).fetchall()
+    )
+    assert _quarantined(db, by_msg[q_mail[2]])
+    assert not _quarantined(db, by_msg[live_mail[2]])
+    assert by_msg[q_shared[2]] == by_msg[live_mail[2]]
+    queued = {
+        r[0]
+        for r in db.execute(
+            "SELECT payload->>'source_id' FROM cmap.job WHERE kind = 'read_source'"
+        ).fetchall()
+    }
+    assert by_msg[q_mail[2]] not in queued
+    assert by_msg[live_mail[2]] in queued
+
+    # Reverse order: quarantined copy arrives first, then a live un-ingested thread
+    # carries the same bytes -> file is unquarantined and queued for reading.
+    _, q_first = _message(db, "q-first", "conv-q-pre", T0 + timedelta(minutes=15))
+    _, live_pending = _message(db, "live-pending", "conv-pending-no-src", T0 + timedelta(minutes=20))
+    _, q_after_pending = _message(db, "q-after-pend", "conv-q-pre", T0 + timedelta(minutes=25))
+    rev_bytes = _sheet(99)
+    pend_bytes = _sheet(123)
+    graph.files["q-first"] = [("z4", "rev.xlsx", rev_bytes)]
+    graph.files["live-pending"] = [("z5", "rev.xlsx", rev_bytes), ("z6", "pend.xlsx", pend_bytes)]
+    graph.files["q-after-pend"] = [("z7", "pend.xlsx", pend_bytes)]
+    with graph.client() as client:
+        message_files.capture_message(db, client, q_first)
+        db.commit()
+        rev_sid = db.execute(
+            "SELECT source_id::text FROM cmap.message_file WHERE message_ref = %s",
+            (q_first[2],),
+        ).fetchone()[0]
+        assert _quarantined(db, rev_sid)
+        message_files.capture_message(db, client, live_pending)
+        message_files.capture_message(db, client, q_after_pending)
+        db.commit()
+    assert not _quarantined(db, rev_sid)
+    pend_sid = db.execute(
+        "SELECT source_id::text FROM cmap.message_file WHERE file_ref = 'z6'"
+    ).fetchone()[0]
+    assert not _quarantined(db, pend_sid)
+    queued_after = {
+        r[0]
+        for r in db.execute(
+            "SELECT payload->>'source_id' FROM cmap.job WHERE kind = 'read_source'"
+        ).fetchall()
+    }
+    assert rev_sid in queued_after and pend_sid in queued_after

@@ -128,7 +128,8 @@ def _clean_cmap() -> None:
             "cmap.authority_rule, cmap.company_constitution, cmap.business_term, "
             "cmap.clickup_task_event, cmap.clickup_webhook, cmap.clickup_process_capture, "
             "cmap.clickup_content_item, cmap.source_parent_link, "
-            "cmap.openai_batch_item, cmap.flex_result_cache, cmap.model_route_guard CASCADE"
+            "cmap.openai_batch_item, cmap.flex_result_cache, cmap.model_route_guard, "
+            "cmap.email_conversation_alias CASCADE"
         )
         conn.execute(
             "INSERT INTO cmap.worker_setting (id, draining, reason, updated_by) "

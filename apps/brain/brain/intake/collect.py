@@ -447,7 +447,10 @@ def _record_mail_copies(
         "AND provider_id = ANY(%s)",
         (now, tenant, box, list(present)),
     )
-    by_key = {th.thread_key: th for th in pending_threads or ()}
+    by_key = {
+        (graph_mail.exchange_conversation_key(th.thread_key) or th.thread_key): th
+        for th in pending_threads or ()
+    }
     dirty: dict[str, Any] = {}
 
     def checkpoint() -> float:
@@ -493,13 +496,16 @@ def _record_mail_copies(
         if n and (n % COPY_BATCH == 0 or time.monotonic() - held >= LOCK_HOLD_SECONDS):
             held = checkpoint()
         it = graph_mail._item(m)
+        thread_key = graph_mail.resolve_email_thread_key(
+            conn, m.get("conversationId"), str(m["id"])
+        )
         mail_copies.record_occurrence(
             conn,
             tenant_id=tenant,
             mailbox=mailbox,
             provider_id=str(m["id"]),
             internet_id=m.get("internetMessageId"),
-            thread_key=it.thread_key,
+            thread_key=thread_key,
             sender=it.author_ref,
             subject=m.get("subject"),
             sent_at=it.sent_at,
@@ -509,8 +515,23 @@ def _record_mail_copies(
             observed_at=now,
             raw=m,
         )
-        if it.thread_key in by_key:
-            dirty[it.thread_key] = by_key[it.thread_key]
+        group_key = graph_mail.exchange_conversation_key(it.thread_key) or it.thread_key
+        if group_key in by_key:
+            src_th = by_key[group_key]
+            existing_th = dirty.get(thread_key)
+            if existing_th is None:
+                src_th.thread_key = thread_key
+                for ti in src_th.items:
+                    ti.thread_key = thread_key
+                dirty[thread_key] = src_th
+            elif existing_th is not src_th:
+                seen_ext = {ti.external_id for ti in existing_th.items}
+                for ti in src_th.items:
+                    if ti.external_id not in seen_ext:
+                        ti.thread_key = thread_key
+                        existing_th.items.append(ti)
+                        seen_ext.add(ti.external_id)
+                existing_th.items.sort(key=lambda ti: ti.sent_at)
     if not denied:
         remove_missing()
     if pending_threads is not None:
@@ -1022,10 +1043,44 @@ def run_message_files(
                 report["teams_links_rescan"] = message_files.mark_teams_links(conn)
                 conn.commit()
             report.update(message_files.sweep(conn, client, limit=limit))
+            if conn.execute(
+                "SELECT 1 FROM cmap.connector_state WHERE origin = 'email' "
+                "AND NOT (cursor ? 'email_conversation_merge_done')"
+            ).fetchone():
+                from brain.intake import graph_mail
+
+                merged = graph_mail.merge_split_email_conversations(conn, limit=50)
+                report["conversation_merge"] = merged
+                if merged["remaining_groups"] == 0:
+                    conn.execute(
+                        "UPDATE cmap.connector_state "
+                        "SET cursor = cursor || '{\"email_conversation_merge_done\": true}'::jsonb "
+                        "WHERE origin = 'email'"
+                    )
+                    conn.commit()
     except Exception as exc:  # noqa: BLE001 - file capture never fails collection
         logger.warning("message_files: deferred (%s)", type(exc).__name__)
         report["deferred"] = type(exc).__name__
     return report
+
+
+def run_merge_email_conversations(
+    settings: Settings | None = None, *, limit: int = 100
+) -> dict[str, int]:
+    """#768 B3: seed Exchange conversation aliases and merge split email threads."""
+    from brain.intake import graph_mail
+
+    settings = settings or get_settings()
+    with get_pool(settings).connection() as conn:
+        report = graph_mail.merge_split_email_conversations(conn, limit=limit)
+        if report["remaining_groups"] == 0:
+            conn.execute(
+                "UPDATE cmap.connector_state "
+                "SET cursor = cursor || '{\"email_conversation_merge_done\": true}'::jsonb "
+                "WHERE origin = 'email'"
+            )
+            conn.commit()
+        return report
 
 
 def run_clickup_workspace(settings: Settings) -> dict[str, Any]:
@@ -1848,6 +1903,15 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
                 get_settings(),
                 recover_days=payload.get("recover_days"),
                 limit=int(payload.get("limit") or FILES_PER_RUN),
+            ),
+        )
+        return
+    if payload.get("mode") == "merge_email_conversations":
+        logger.info(
+            "intake_collect: %s",
+            run_merge_email_conversations(
+                get_settings(),
+                limit=int(payload.get("limit") or 100),
             ),
         )
         return

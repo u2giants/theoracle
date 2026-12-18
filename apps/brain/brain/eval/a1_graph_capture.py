@@ -243,11 +243,17 @@ def capture(
         if other
         else {}
     )
+    from brain.intake.graph_mail import exchange_conversation_key
+
     continuity: dict[str, int] = {}
     for s in other:
         convs = set(stored.get(_norm(s)) or [])
+        src_ex = {k for c in source_conv[s] if (k := exchange_conversation_key(c))}
+        stored_ex = {k for c in convs if (k := exchange_conversation_key(c))}
         if source_conv[s] & convs:
             kind = "same_conversation_id_format_differs"
+        elif src_ex and (src_ex & stored_ex):
+            kind = "same_exchange_conversation_other_mailbox"
         elif convs == {""}:
             kind = "stored_without_conversation_id"
         elif len(convs) > 1:

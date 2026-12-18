@@ -679,3 +679,194 @@ def test_mail_freshness_waits_for_last_removal(monkeypatch: pytest.MonkeyPatch, 
     else:
         assert collect._fetch_mail(conn, person, SINCE).retracted == 2
         verified.assert_called_once()
+
+
+def _exchange_cid(mailbox_guid: str, suffix: bytes) -> str:
+    import base64
+
+    assert len(suffix) == 16
+    raw = b"\x00\x04\x24\x00" + mailbox_guid.encode("ascii") + b"\x00\x10\x00" + suffix
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def test_exchange_conversation_key_strips_mailbox_guid() -> None:
+    suffix = bytes(range(16))
+    cid_a = _exchange_cid("11111111-2222-3333-4444-555555555555", suffix)
+    cid_b = _exchange_cid("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", suffix)
+    cid_other = _exchange_cid("11111111-2222-3333-4444-555555555555", bytes(range(16, 32)))
+    key_a = graph_mail.exchange_conversation_key(cid_a)
+    assert key_a == f"exconv:{suffix.hex()}"
+    assert graph_mail.exchange_conversation_key(cid_b) == key_a
+    assert graph_mail.exchange_conversation_key(cid_other) != key_a
+    assert graph_mail.exchange_conversation_key("conv-1") is None
+    assert graph_mail.exchange_conversation_key("ilona-607-v1:abc") is None
+    assert graph_mail.exchange_conversation_key(None) is None
+
+
+def test_collect_groups_cross_mailbox_exchange_conversations() -> None:
+    suffix = b"\x12\x34" * 8
+    cid_a = _exchange_cid("11111111-2222-3333-4444-555555555555", suffix)
+    cid_b = _exchange_cid("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", suffix)
+    client = make_client(
+        {
+            f"/v1.0/users/{BOX_A}/messages": [
+                {"value": [mail("m1", cid_a, "2026-11-05T10:00:00Z", text="first")]}
+            ],
+            f"/v1.0/users/{BOX_B}/messages": [
+                {"value": [mail("m2", cid_b, "2026-11-06T10:00:00Z", text="reply")]}
+            ],
+        }
+    )
+    stats = graph_mail.Stats()
+    threads = graph_mail.collect(client, [(BOX_A, "a"), (BOX_B, "b")], SINCE, stats)
+    assert len(threads) == 1
+    assert threads[0].thread_key == cid_a
+    assert [i.external_id for i in threads[0].items] == [
+        "<m1@example.test>",
+        "<m2@example.test>",
+    ]
+    assert all(i.thread_key == cid_a for i in threads[0].items)
+
+
+def test_resolve_and_merge_split_exchange_conversations(db: Any) -> None:
+    migrate()
+    mbx_a = "11111111-2222-3333-4444-555555555555"
+    mbx_b = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    # Pair 1: dropped in mailbox A, late reply arrives in mailbox B (via store).
+    s1 = b"\xa1" * 16
+    c1a, c1b = _exchange_cid(mbx_a, s1), _exchange_cid(mbx_b, s1)
+    # Pair 2: pre-existing split fragments (kept winner + dropped loser with file).
+    s2 = b"\xb2" * 16
+    c2a, c2b = _exchange_cid(mbx_a, s2), _exchange_cid(mbx_b, s2)
+    keys = [c1a, c1b, c2a, c2b]
+    ckeys = [graph_mail.exchange_conversation_key(c1a), graph_mail.exchange_conversation_key(c2a)]
+
+    def cleanup() -> None:
+        db.execute(
+            "DELETE FROM cmap.message_file WHERE origin = 'email' AND thread_key = ANY(%s)",
+            (keys,),
+        )
+        db.execute(
+            "DELETE FROM cmap.intake_item WHERE origin = 'email' AND thread_key = ANY(%s)",
+            (keys,),
+        )
+        db.execute(
+            "DELETE FROM cmap.intake_thread WHERE origin = 'email' AND thread_key = ANY(%s)",
+            (keys,),
+        )
+        db.execute(
+            "DELETE FROM cmap.email_conversation_alias WHERE conversation_key = ANY(%s)",
+            (ckeys,),
+        )
+        db.commit()
+
+    cleanup()
+    try:
+        # 1. Store initial message in mailbox A, then mark it dropped.
+        graph_mail.store(
+            db,
+            [
+                graph_mail.Thread(
+                    c1a,
+                    "s1",
+                    [graph_mail._item(mail("reopen-1", c1a, "2026-11-05T10:00:00Z", text="ok"))],
+                )
+            ],
+        )
+        db.execute(
+            "UPDATE cmap.intake_thread SET verdict = 'dropped', gate_reason = 'short' "
+            "WHERE origin = 'email' AND thread_key = %s",
+            (c1a,),
+        )
+        db.commit()
+
+        # Late reply collected from mailbox B (different mailbox GUID, same 16-byte suffix).
+        graph_mail.store(
+            db,
+            [
+                graph_mail.Thread(
+                    c1b,
+                    "s1",
+                    [
+                        graph_mail._item(
+                            mail("reopen-2", c1b, "2026-11-06T10:00:00Z", text="approved for shipment")
+                        )
+                    ],
+                )
+            ],
+        )
+        verdict, item_cnt = db.execute(
+            "SELECT verdict, (SELECT count(*) FROM cmap.intake_item i "
+            "WHERE i.origin = 'email' AND i.thread_key = t.thread_key) "
+            "FROM cmap.intake_thread t WHERE origin = 'email' AND thread_key = %s",
+            (c1a,),
+        ).fetchone()
+        assert verdict == "pending" and item_cnt == 2
+        assert (
+            db.execute(
+                "SELECT count(*) FROM cmap.intake_thread WHERE origin = 'email' AND thread_key = %s",
+                (c1b,),
+            ).fetchone()[0]
+            == 0
+        )
+
+        # 2. Pre-existing split fragments in DB before alias existed.
+        for tk, mid, when, verdict_val in (
+            (c2a, "split-1", "2026-11-05T10:00:00Z", "kept"),
+            (c2b, "split-2", "2026-11-06T10:00:00Z", "dropped"),
+        ):
+            it = graph_mail._item(mail(mid, tk, when, text="details " + mid))
+            db.execute(
+                "INSERT INTO cmap.intake_item (origin, external_id, thread_key, author_ref, "
+                "sent_at, body_text, raw, content_hash) "
+                "VALUES ('email', %s, %s, %s, %s, %s, %s, %s)",
+                (
+                    it.external_id,
+                    tk,
+                    it.author_ref,
+                    it.sent_at,
+                    it.body_text,
+                    json.dumps(it.raw),
+                    it.content_hash,
+                ),
+            )
+            db.execute(
+                "INSERT INTO cmap.intake_thread (origin, thread_key, title, started_at, "
+                "ended_at, item_count, verdict) VALUES ('email', %s, 's2', %s, %s, 1, %s)",
+                (tk, it.sent_at, it.sent_at, verdict_val),
+            )
+        db.execute(
+            "INSERT INTO cmap.message_file (origin, message_ref, thread_key, file_ref, "
+            "surface, status) VALUES ('email', '<split-2@example.test>', %s, 'f1', 'attachment', 'ready')",
+            (c2b,),
+        )
+        db.commit()
+
+        rep = graph_mail.merge_split_email_conversations(db, limit=10)
+        assert rep["merged_groups"] == 1
+        assert rep["merged_threads"] == 1
+        assert rep["items_moved"] == 1
+        assert rep["files_moved"] == 1
+        assert (
+            db.execute(
+                "SELECT count(*) FROM cmap.intake_thread WHERE origin = 'email' AND thread_key = ANY(%s)",
+                ([c2a, c2b],),
+            ).fetchone()[0]
+            == 1
+        )
+        assert (
+            db.execute(
+                "SELECT count(*) FROM cmap.intake_item WHERE origin = 'email' AND thread_key = %s",
+                (c2a,),
+            ).fetchone()[0]
+            == 2
+        )
+        assert (
+            db.execute(
+                "SELECT thread_key FROM cmap.message_file WHERE message_ref = '<split-2@example.test>'"
+            ).fetchone()[0]
+            == c2a
+        )
+        assert graph_mail.resolve_email_thread_key(db, c2b, "fb") == c2a
+    finally:
+        cleanup()
