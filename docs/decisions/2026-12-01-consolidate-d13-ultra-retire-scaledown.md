@@ -10,6 +10,12 @@ read-when: configuring Brain decision/routing models, touching OpenRouter Decisi
 **Date:** `2026-12-01` (verified live in production `8:10 PM EST`)  
 **Tracking:** [u2giants/theoracle#768](https://github.com/u2giants/theoracle/issues/768), [PR #772](https://github.com/u2giants/theoracle/pull/772) (`0b881a56`), [PR #774](https://github.com/u2giants/theoracle/pull/774) (`41712719`)
 
+Settled decision: 2026-12-01 owner ruling: route openai/* via direct OpenAI key (PR #772), consolidate triage on OpenRouter liquid/d1.3-ultra (PR #774), and retire scaledown.ai.
+
+Evidence: docs/decisions/2026-12-01-consolidate-d13-ultra-retire-scaledown.md
+
+<!-- kb-decision {"id":"oracle.consolidate-d13-ultra-retire-scaledown-decision-consolidate-decisions-on-liquid-d1-3-ultra-route-openai-direct","kind":"rule","scope":"consolidate-d13-ultra-retire-scaledown","authority":"application","date":"2026-12-19","status":"settled","source":"docs/decisions/2026-12-01-consolidate-d13-ultra-retire-scaledown.md#decision--consolidate-decisions-on-liquidd13-ultra-route-openai-direct-and-retire-scaledownai","terms":["consolidate d13 ultra retire scaledown","configuring Brain decision/routing models, touching OpenRouter Decisions vs chat seats, or auditing why scaledown.ai was"],"bindings":["docs/decisions/2026-12-01-consolidate-d13-ultra-retire-scaledown.md"],"includes":["2026-12-01 owner ruling: route openai/* via direct OpenAI key (PR #772), consolidate triage on OpenRouter liquid/d1.3-ultra (PR #774), and retire scaledown.ai."],"excludes":["Do not override this settled decision without a newer equal-or-higher authority ruling."],"exception_to":[],"supersedes":[]} -->
+
 ## Rulings & Architecture
 
 1. **Direct OpenAI routing for `openai/*` (`PR #772`):** When `OPENAI_API_KEY` or `BRAIN_OPENAI_API_KEY` is configured, all `openai/*` chat completions (`gpt-6-luna`, etc.) route directly to `https://api.openai.com/v1` via [`apps/brain/brain/llm.py`](https://github.com/u2giants/theoracle/blob/main/apps/brain/brain/llm.py) rather than OpenRouter, translating OpenRouter `reasoning` objects into OpenAI `reasoning_effort` and `max_tokens` into `max_completion_tokens`.

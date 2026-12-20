@@ -40,12 +40,24 @@ Recall ──> /api/teams/live/recall ──> finished transcript recorded as a
 Colab GPU (ephemeral) ──POST /colab/lease, /colab/submit──> apps/brain (Coolify)
 ```
 
+Oracle separates its core services and API boundaries according to docs/architecture.md.
+
+Evidence: docs/architecture.md
+
+<!-- kb-decision {"id":"oracle.oracle-components-architecture-oracle-component-boundaries","kind":"incident","scope":"oracle-components-architecture","authority":"application","date":"2026-12-19","status":"settled","source":"docs/architecture.md#components","terms":["oracle components","service boundaries"],"bindings":["docs/architecture.md"],"includes":["Oracle separates its core services and API boundaries according to docs/architecture.md."],"excludes":["Do not bypass canonical sources or modify unrelated scopes."],"exception_to":[],"supersedes":[]} -->
+
 ## Google Colab GPU batch offload (`#664`)
 
 High-volume `relations` backfills and open-weight/QLoRA evaluations (`plan_colab_gpu_offload.md`) run on ephemeral Google Colab GPU runtimes without placing Colab in any live user or Teams request path:
 
 - **Offline JSONL packets (`apps/brain/brain/colab_packet.py`, `apps/brain/brain/colab_bakeoff.py`, `apps/brain/colab/run_vllm_batch.py`):** exports pending windows and a strict ontology JSON Schema for grammar-constrained vLLM decoding, then re-validates replies on `apps/brain` and scores bake-offs via `brain.intake.bakeoff`.
 - **Pull-based leases (`apps/brain/brain/sql/039_colab_leases.sql`, `apps/brain/brain/api/colab.py`, `apps/brain/colab/drain_leases.py`):** when `BRAIN_COLAB_LEASE_ENABLED=true`, workers authenticated with `BRAIN_COLAB_WORKER_TOKEN` claim 15-minute (`<=30m` DB-enforced) chunk leases from `colab_offload=true` sources (excluding live `awaits_reply` interview turns) and submit raw JSON back for server-side `validate_response` and mention embedding. Disabling `BRAIN_COLAB_LEASE_ENABLED` falls back immediately to the standard worker.
+
+GPU-heavy batch offload runs through the documented Colab pipeline described in docs/architecture.md.
+
+Evidence: docs/architecture.md
+
+<!-- kb-decision {"id":"oracle.oracle-colab-gpu-offload-google-colab-gpu-batch-offload-664","kind":"incident","scope":"oracle-colab-gpu-offload","authority":"application","date":"2026-12-19","status":"settled","source":"docs/architecture.md#google-colab-gpu-batch-offload-664","terms":["Colab GPU offload","batch offload"],"bindings":["docs/architecture.md"],"includes":["GPU-heavy batch offload runs through the documented Colab pipeline described in docs/architecture.md."],"excludes":["Excludes Oracle employee-facing operations and employee knowledge product."],"exception_to":[],"supersedes":[]} -->
 
 ## Project-manager message intake (`#607`)
 
@@ -54,6 +66,12 @@ Teams chat (`apps/brain/brain/intake/graph_chats.py`), ClickUp (`apps/brain/brai
 - **Three-pass `relations_messages` & OpenAI native batch (`apps/brain/brain/extract/relations.py`, `apps/brain/brain/llm_batch.py`):** message sources (`origin IS NOT NULL` when `relations_messages` is seated) group turns into intact `<=12,000`-character windows (`<=8,000` characters on mega-threads) and execute Pass 1 (`relations_messages.md`), Pass 2 (`relations_messages_audit.md`), and Pass 3 (`relations_messages_gate.md`, `<=25` relations per item) as three `/v1/responses` batch rounds on `https://api.openai.com/v1/batches` (`<=30m` bounded polling, strict `custom_id` reconciliation, automatic temporary file deletion, and automatic synchronous OpenRouter fallback when `OPENAI_API_KEY` / `BRAIN_OPENAI_API_KEY` is unset).
 - **Message business-function sorting (`apps/brain/brain/function_assign.py`):** routes `origin IS NOT NULL` passages to `BRAIN_MESSAGE_FUNCTION_MODEL` or `relations_messages` (`openai/gpt-6-luna`, never a frontier model) by default, with an opt-in ScaleDown `/classify` path (`BRAIN_SCALEDOWN_FUNCTION_ASSIGN_ENABLED`) that builds labels dynamically from active `cmap.function` rows and falls back to the model after three failed attempts.
 
+Project-manager message intake follows the architecture contract documented in docs/architecture.md.
+
+Evidence: docs/architecture.md
+
+<!-- kb-decision {"id":"oracle.oracle-pm-message-intake-project-manager-message-intake-607","kind":"incident","scope":"oracle-pm-message-intake","authority":"application","date":"2026-12-19","status":"settled","source":"docs/architecture.md#project-manager-message-intake-607","terms":["project manager message intake"],"bindings":["docs/architecture.md"],"includes":["Project-manager message intake follows the architecture contract documented in docs/architecture.md."],"excludes":["Excludes Oracle employee-facing operations and employee knowledge product."],"exception_to":[],"supersedes":[]} -->
+
 ## Teams live meetings (Recall.ai)
 
 An admin (`POST /api/teams/live/start`) or a Teams user (`@The Oracle join
@@ -61,6 +79,12 @@ An admin (`POST /api/teams/live/start`) or a Teams user (`@The Oracle join
 events to `/api/teams/live/recall`; the route verifies the signature, returns
 202, and when Recall reports a finished transcript (`transcript.done` or
 `bot.done`) records the final transcript in the brain as a `transcript` source.
+
+Teams live meeting recording uses the Recall.ai integration authorized for Oracle.
+
+Evidence: docs/architecture.md
+
+<!-- kb-decision {"id":"oracle.oracle-teams-live-meetings-teams-live-meetings-recall-ai","kind":"incident","scope":"oracle-teams-live-meetings","authority":"application","date":"2026-12-19","status":"settled","source":"docs/architecture.md#teams-live-meetings-recallai","terms":["Teams live meetings","Recall.ai"],"bindings":["docs/architecture.md"],"includes":["Teams live meeting recording uses the Recall.ai integration authorized for Oracle."],"excludes":["Excludes Oracle employee-facing operations and employee knowledge product."],"exception_to":[],"supersedes":[]} -->
 
 ## Teams-native command wrapper
 
@@ -83,6 +107,12 @@ So the user-facing flow originates inside Teams, while the live audio/STT work i
 
 Current production wiring (2026-06-09): Azure Bot resource `theoracle-popcre-teams-bot` routes the Microsoft Teams channel to `https://oracle.designflow.app/api/teams/bot/messages`; the Teams organization app `The Oracle` is uploaded with app id `17ccd7a1-b90b-428c-9966-33e7fb832923`. This does not replace Recall.ai for live audio/STT; it only provides the native Teams command surface.
 
+Teams interactions route through the Teams-native command wrapper documented in docs/architecture.md.
+
+Evidence: docs/architecture.md
+
+<!-- kb-decision {"id":"oracle.oracle-teams-command-wrapper-oracle-teams-native-command-wrapper","kind":"incident","scope":"oracle-teams-command-wrapper","authority":"application","date":"2026-12-19","status":"settled","source":"docs/architecture.md#teams-native-command-wrapper","terms":["teams command wrapper","oracle teams"],"bindings":["docs/architecture.md"],"includes":["Teams interactions route through the Teams-native command wrapper documented in docs/architecture.md."],"excludes":["Do not bypass canonical sources or modify unrelated scopes."],"exception_to":[],"supersedes":[]} -->
+
 ## Identity model
 
 One human → one `employees` row → many `employee_identities` rows.
@@ -95,3 +125,8 @@ One human → one `employees` row → many `employee_identities` rows.
 - `employees.departments text[]` (multi-value, authoritative) replaces `employees.department varchar` (single-value, nullable, deprecated). All new code reads `departments`; legacy code falls back to `department`.
 - Employee removal is a soft-disable: Admin -> Employees writes `employees.disabled_at` through `updateEmployeeAccess()`. Disabled employees cannot link or continue sessions (`packages/auth/src/link.ts`, `apps/web/lib/auth-guard.ts`, and RLS helpers check `disabled_at IS NULL`), but historical references remain intact. Do not hard-delete employees from the GUI without a separate archival/reference-cleanup design.
 
+Oracle enforces the identity model documented in docs/architecture.md across Brain and service paths.
+
+Evidence: docs/architecture.md
+
+<!-- kb-decision {"id":"oracle.oracle-identity-model-identity-model","kind":"incident","scope":"oracle-identity-model","authority":"application","date":"2026-12-19","status":"settled","source":"docs/architecture.md#identity-model","terms":["Oracle identity model"],"bindings":["docs/architecture.md"],"includes":["Oracle enforces the identity model documented in docs/architecture.md across Brain and service paths."],"excludes":["Excludes Oracle employee-facing operations and employee knowledge product."],"exception_to":[],"supersedes":[]} -->

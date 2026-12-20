@@ -29,9 +29,21 @@ plan-ordered work item. It does not copy any rule.
   <date>)` in the heading). Many pages are Proposed as a whole with individual
   Settled sections; one section can also be *Retired* (treat as Historical).
 
+POP business rules consumed by Oracle come from canonical shared-db documentation rather than Oracle code guesses.
+
+Evidence: docs/business-rules-in-oracle.md
+
+<!-- kb-decision {"id":"oracle.oracle-policy-source-of-truth-source-of-truth-verified-2026-12-13","kind":"incident","scope":"oracle-policy-source-of-truth","authority":"application","date":"2026-12-19","status":"settled","source":"docs/business-rules-in-oracle.md#source-of-truth-verified-2026-12-13","terms":["POP business rules source of truth","shared-db"],"bindings":["docs/business-rules-in-oracle.md"],"includes":["POP business rules consumed by Oracle come from canonical shared-db documentation rather than Oracle code guesses."],"excludes":["Excludes Oracle employee-facing operations and employee knowledge product."],"exception_to":[],"supersedes":[]} -->
+
 ## Implementation (2026-12-13)
 
 Built as `apps/brain/brain/intake/business_rules.py` (job `business_rules_sync`, every 6 hours; setting `business_rules_sync_enabled`). Differences from the design below: the repository is public, so no token is used; sources are stored already read, tier `full` (not the operational `rag_only` tier), outside the map (`map_eligible = false`) with role `ideal_policy`, so extraction never sees them; each passage's `cmap.chunk.locator` holds the rule status, authority, effective date, commit and permalink; the answer context replaces the generic source tag with the rule tag, and `answer_local.md` says how to use each status. Retrieval never applies the routed-function scope to rules and always offers the closest four rule passages (`POLICY_CHUNKS`). `README.md`, `application-map.md` and `audit-inventory*` are skipped as navigation pages. Tests: `apps/brain/tests/test_business_rules.py`.
+
+Oracle loads company policy records from the canonical shared-db library as implemented in docs/business-rules-in-oracle.md.
+
+Evidence: docs/business-rules-in-oracle.md
+
+<!-- kb-decision {"id":"oracle.oracle-policy-implementation-oracle-policy-library-loading","kind":"incident","scope":"oracle-policy-implementation","authority":"application","date":"2026-12-19","status":"settled","source":"docs/business-rules-in-oracle.md#implementation-2026-12-13","terms":["oracle policy loading","shared-db library"],"bindings":["docs/business-rules-in-oracle.md"],"includes":["Oracle loads company policy records from the canonical shared-db library as implemented in docs/business-rules-in-oracle.md."],"excludes":["Do not bypass canonical sources or modify unrelated scopes."],"exception_to":[],"supersedes":[]} -->
 
 ### Policy and transaction evidence in answers
 <!-- kb-decision {"id":"oracle.policy-and-transaction-evidence","kind":"contract","scope":"answer-source-evidence","authority":"application","date":"2026-12-13","status":"settled","source":"docs/business-rules-in-oracle.md#policy-and-transaction-evidence-in-answers","terms":["Delivery evidence and invoice limits","delivery","invoice","proof of delivery","receipt","partial shipment","citation","uncertainty"],"bindings":["apps/brain/brain/intake/business_rules.py","apps/brain/brain/item_trace.py","apps/brain/tests/test_item_trace.py"],"includes":["Oracle evaluates invoice, receipt and complete order-chain evidence separately","Policy passages state the expected process","An aligned invoice can support proof-of-delivery arrival on the billed order line"],"excludes":["A policy passage as proof of a transaction","An invoice alone as evidence of complete delivery or verified received quantity","A reversed or zero net shipment as proof of delivery"],"exception_to":[],"supersedes":[]} -->
@@ -86,6 +98,12 @@ as how POP operates.
    rule, the answer reports the deviation; it never rewrites the rule.
 6. **Freshness.** Show the commit date of the library read, like other
    sources' last-checked time.
+
+Oracle separates policy rules from transaction evidence when composing operational answers.
+
+Evidence: docs/business-rules-in-oracle.md
+
+<!-- kb-decision {"id":"oracle.oracle-policy-design-oracle-policy-answer-design","kind":"incident","scope":"oracle-policy-design","authority":"application","date":"2026-12-19","status":"settled","source":"docs/business-rules-in-oracle.md#design","terms":["oracle policy design","transaction evidence"],"bindings":["docs/business-rules-in-oracle.md"],"includes":["Oracle separates policy rules from transaction evidence when composing operational answers."],"excludes":["Do not bypass canonical sources or modify unrelated scopes."],"exception_to":[],"supersedes":[]} -->
 
 ## Plan placement and work item
 

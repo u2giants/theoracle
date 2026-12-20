@@ -1,3 +1,10 @@
+---
+summary: Dated owner rulings for The Oracle engineering and system intent.
+kind: decision
+status: current
+read-when: Checking Oracle system intent, email privacy, or licensing judgment boundaries
+---
+
 # Owner rulings — theoracle
 
 Dated decisions by Albert (owner). Newest first. Quote his exact words.
