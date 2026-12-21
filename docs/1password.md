@@ -129,3 +129,22 @@ production use. Do not copy values into docs or commits.
 Future sessions should use MCP or `op` to read these items by title and should
 avoid creating duplicate secret notes unless a value is demonstrably missing or
 has a materially different scope.
+
+## 4. Non-credential Oracle files & notes moved out of 1Password (2026-12-21)
+
+Per the 2026-12-21 owner ruling, **1Password is strictly for credentials** —
+never file storage, backups, non-secret reference notes, or handoffs. Items
+previously stored in 1Password were moved here:
+
+- **Coolify `/envs` plaintext exposure guardrail:**
+  [`docs/coolify-envs-api-plaintext-warning.md`](coolify-envs-api-plaintext-warning.md)
+  (short warning is also folded directly into both Coolify API token items).
+- **Native-v2 recovery zips (reconstructed & SHA-256 verified):**
+  `Dropbox/ai/oracle-private/native-v2-recovery/`
+  - `oracle-native-v2-job6714d4ed-source9b67a703d60b-27c8e9eac33201be.zip` (191,511 bytes, 70 files)
+  - `oracle-native-v2-job6714d4ed-source9b67a703d60b-e2fe7d6b5ec86a5d.zip` (80,915 bytes, 21 files)
+- **Independent #768 auditor record (`AUDITOR ONLY`):**
+  `Dropbox/ai/oracle-private/oracle-768-auditor-record/`
+- **Closed October `edge-dev3` continuation/closeout indexes & November Coolify logs:**
+  `Dropbox/ai/private-archives/from-1password-notes/` (indexed by
+  `Dropbox/ai/private-archives/1password-notes-migration-manifest-2026-12-21.json`).

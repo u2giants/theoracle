@@ -10,6 +10,7 @@ Read the summary; open a document only when it matches your task.
 |---|---|---|---|
 | [docs/decisions/2026-12-01-consolidate-d13-ultra-retire-scaledown.md](decisions/2026-12-01-consolidate-d13-ultra-retire-scaledown.md) | current | 2026-12-01 owner ruling: route openai/* via direct OpenAI key (PR #772), consolidate triage on OpenRouter liquid/d1.3-ultra (PR #774), and retire scaledown.ai. | configuring Brain decision/routing models, touching OpenRouter Decisions vs chat seats, or auditing why scaledown.ai was removed |
 | [docs/decisions/2026-12-12-oracle-advice-and-exceptions.md](decisions/2026-12-12-oracle-advice-and-exceptions.md) | current | Oracle acceptance scores the first recommended action and tests exceptions separately in each business group. | Designing or scoring Oracle advice, priority judgments, exception samples or the independent acceptance benchmark for #768. |
+| [docs/owner-rulings.md](owner-rulings.md) | current | Dated owner rulings for The Oracle engineering and system intent. | Checking Oracle system intent, email privacy, or licensing judgment boundaries |
 
 ## living
 
@@ -39,6 +40,7 @@ Read the summary; open a document only when it matches your task.
 |---|---|---|---|
 | [AGENT_ERROR_LOG.md](../AGENT_ERROR_LOG.md) | stale | Runtime failure log for the retired Trigger.dev worker system: error signatures, root causes, evidence and fix status (ERR entries). | tracing an old worker failure entry or a reliability-plan row that cites an ERR id |
 | [docs/1password.md](1password.md) | current | How to read secrets from the vibe_coding 1Password vault through the MCP server or the op CLI, with secret-reference format. | a task needs a secret, an op:// reference or 1Password setup |
+| [docs/coolify-envs-api-plaintext-warning.md](coolify-envs-api-plaintext-warning.md) | current | Coolify v4 /envs API returns every env var in plaintext even with log redaction enabled — filter narrowly and never print raw responses. | Reading or changing oracle-brain env vars through the Coolify API, or auditing the 2026-11-05 local transcript exposure |
 | [packages/db/migrations/sql/README.md](../packages/db/migrations/sql/README.md) | current | Rules for hand-written SQL migrations: run after Drizzle output, lexical order, must be idempotent, what belongs here and numbering. | adding or editing a hand-written SQL migration |
 
 ## spec
