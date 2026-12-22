@@ -1,6 +1,6 @@
 ---
 summary: "Blind comparison of seven models on 12 real Oracle sales-order investigations, including Savant 1.5 with expanded transaction history."
-kind: proof
+kind: decision
 status: current
 read-when: "Choosing an answer model for Oracle order investigations or evaluating whether more order evidence improves answers"
 ---
@@ -25,7 +25,7 @@ Five questions per case cover the reported shipped quantity, whether an aligned 
 
 The run used edge-dev4. The request runner randomized cases, arms and repeats. A deterministic scorer graded opaque IDs against the frozen exact answer key and checked cited source IDs against the packet. Model names and repeat numbers were joined after scoring. The scorer knew which evidence was present. There was no subjective model judge or human decision in the scoring loop. Missing or malformed responses count as misses. Numeric quantities and relative days, booleans and null must match as typed. A correct value counts as grounded only when its citation supports it, with safe abstention and an explicitly unverified full receipt allowed without a citation. A repeat agrees when its five typed values agree. This evaluates narrow factual questions rather than open-ended investigative advice.
 
-Savant used SubQ direct `subq-savant-1.5` with low reasoning. Haiku used Anthropic direct `claude-haiku-5-5`. Luna used OpenAI direct `gpt-6-luna` with low reasoning. GLM, Mistral, Hy4 and DeepSeek used OpenRouter's exact model IDs listed below with provider data collection denied, live provider selection and provider-default reasoning. Each arm had an 8,192-token completion cap, including hidden reasoning when the provider counts it. No model was substituted. The incumbent and Savant were called directly, their established routes.
+Savant used SubQ direct `subq-savant-1.5` at `api.subq.ai/v1/chat/completions` with low reasoning. Haiku used Anthropic direct `claude-haiku-5-5` at `api.anthropic.com/v1/messages` with provider-default settings. Luna used OpenAI direct `gpt-6-luna` at `api.openai.com/v1/chat/completions` with low reasoning. GLM, Mistral, Hy4 and DeepSeek used `openrouter.ai/api/v1/chat/completions` with the exact model IDs listed below, provider data collection denied, live provider selection and provider-default reasoning. Each arm had an 8,192-token completion cap, including hidden reasoning when the provider counts it. No model was substituted. The incumbent and Savant were called directly, their established routes.
 
 - `z-ai/glm-5.3-flash`: Crusoe, Doubleword, Friendli, InferenceNet, Inworld, Ionstream, Mistral, ModelRun, Particle AI, Pearl Research, Together, Wafer.
 - `mistralai/mistral-5-flash`: Mistral.

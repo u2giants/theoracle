@@ -9,7 +9,9 @@ read-when: looking for any model or tool comparison result
 
 All model and tool bake-off results live here. Other docs link here instead of holding results.
 
-- [Oracle order-investigation model bake-off](2026-12-21-oracle-order-context.md) — Seven models across 12 real sales orders. Savant 1.5 matched Haiku, Luna and DeepSeek on the common evidence. The expanded structured history added no correct answers on these cases.
+| Date (EST) | Task | Compared | Winner / decision | Record |
+| --- | --- | --- | --- | --- |
+| 2026-12-21 | Oracle order investigations on 12 real sales orders | Savant 1.5 with common and expanded evidence, Claude Haiku 5.5, GLM 5.3 Flash, GPT-6 Luna, Mistral 5 Flash, Hy4 Flash, and DeepSeek V4.1 Flash 1214 | Keep Haiku 5.5. Luna, DeepSeek, and Savant tied Haiku. Expanded structured history added no correct answers. | [Results and evidence archive](2026-12-21-oracle-order-context.md) |
 
 - 2026-12-17 Engineering evidence limits blind baseline. Codex Sol medium and Antigravity Gemini 3.1 Pro on Linux. Correct outputs 2/3 and 0/3. Primary section reads 1/3 and 2/3. Retain existing checks. [Independent pilot evidence and repeat trials](https://github.com/popcre/ai-devops/blob/main/evals/bakeoffs/repo-knowledge/README.md).
 
