@@ -1,6 +1,6 @@
 ---
 summary: "Index of every bake-off record in this repo."
-kind: index
+kind: living
 status: current
 read-when: looking for any model or tool comparison result
 ---
@@ -8,6 +8,8 @@ read-when: looking for any model or tool comparison result
 # Bake-off register
 
 All model and tool bake-off results live here. Other docs link here instead of holding results.
+
+- [Oracle order-investigation model bake-off](2026-12-21-oracle-order-context.md) — Seven models across 12 real sales orders. Savant 1.5 matched Haiku, Luna and DeepSeek on the common evidence. The expanded structured history added no correct answers on these cases.
 
 - 2026-12-17 Engineering evidence limits blind baseline. Codex Sol medium and Antigravity Gemini 3.1 Pro on Linux. Correct outputs 2/3 and 0/3. Primary section reads 1/3 and 2/3. Retain existing checks. [Independent pilot evidence and repeat trials](https://github.com/popcre/ai-devops/blob/main/evals/bakeoffs/repo-knowledge/README.md).
 
