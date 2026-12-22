@@ -11,6 +11,7 @@ All model and tool bake-off results live here. Other docs link here instead of h
 
 | Date (EST) | Task | Compared | Winner / decision | Record |
 | --- | --- | --- | --- | --- |
+| 2026-12-22 | Muse Ember 1.1 on the frozen Oracle sales-order benchmark | Muse Ember 1.1 against the original common-evidence results | Ember tied first at 120/120 grounded answers. Keep Haiku 5.5. | [Results and evidence archive](2026-12-22-oracle-order-ember.md) |
 | 2026-12-21 | Oracle order investigations on 12 real sales orders | Savant 1.5 with common and expanded evidence, Claude Haiku 5.5, GLM 5.3 Flash, GPT-6 Luna, Mistral 5 Flash, Hy4 Flash, and DeepSeek V4.1 Flash 1214 | Keep Haiku 5.5. Luna, DeepSeek, and Savant tied Haiku. Expanded structured history added no correct answers. | [Results and evidence archive](2026-12-21-oracle-order-context.md) |
 
 - 2026-12-17 Engineering evidence limits blind baseline. Codex Sol medium and Antigravity Gemini 3.1 Pro on Linux. Correct outputs 2/3 and 0/3. Primary section reads 1/3 and 2/3. Retain existing checks. [Independent pilot evidence and repeat trials](https://github.com/popcre/ai-devops/blob/main/evals/bakeoffs/repo-knowledge/README.md).
