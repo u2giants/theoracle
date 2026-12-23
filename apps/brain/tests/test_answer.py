@@ -1247,7 +1247,7 @@ def test_entity_search_preserves_scope_and_floor(answer_env: None, db: Any) -> N
 
     for entity_id, function_key in ((inside, "licensing"), (outside, "logistics")):
         db.execute(
-            "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
+            "INSERT INTO cmap.entity_function (entity_id, function_id, weight) "
             "VALUES (%s, %s, 0.9, 'auto')",
             (entity_id, functions[function_key]),
         )
@@ -1299,7 +1299,7 @@ def test_entity_search_retains_eligible_evidence(
     directory = _seed_search_entity(db, live_chunk, "Staff directory", 1.4)
     scope = [present, historical, retracted, lexical, alias, directory]
     db.execute(
-        "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
+        "INSERT INTO cmap.entity_function (entity_id, function_id, weight) "
         "SELECT entity_id, %s, 0.9, 'auto' FROM unnest(%s::uuid[]) AS entity_id",
         (licensing, scope),
     )
@@ -1965,3 +1965,25 @@ def test_renamed_entity_is_found_by_its_new_name_outside_the_pool(
     monkeypatch.setattr(answer_mod, "ENTITY_CANDIDATE_POOL", 1)
     selected = answer_mod._select_entities("Who owns Newbeacon?", _direction(0.0))
     assert [item["id"] for item in selected] == [near, renamed]
+
+
+@pytest.mark.parametrize("large_scope", [1, 30_000])
+def test_nearest_search_keeps_the_department_scope_at_any_size(
+    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any, large_scope: int
+) -> None:
+    functions = _seed_functions(db)
+    chunk = _seed_function_chunk(db, functions["licensing"], "A shared note.", "scoped")
+    inside = _seed_search_entity(db, chunk, "Scoped step", 0.4)
+    outside = _seed_search_entity(db, chunk, "Other step", 0.0)
+    db.execute(
+        "INSERT INTO cmap.entity_function (entity_id, function_id, weight) "
+        "VALUES (%s, %s, 1.0)",
+        (inside, functions["licensing"]),
+    )
+    db.commit()
+    monkeypatch.setattr(answer_mod, "LARGE_ENTITY_SCOPE", large_scope)
+    selected = answer_mod._select_entities(
+        "Zebra?", _direction(0.0), function_ids=[functions["licensing"]]
+    )
+    assert [item["id"] for item in selected] == [inside]
+    assert outside not in [item["id"] for item in selected]

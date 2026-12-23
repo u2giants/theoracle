@@ -128,6 +128,10 @@ TOP_ENTITIES = 8
 # #1920: entities the compact (binary) vector index hands to the exact ranking and
 # the word match. 1000 keeps about 98% of the exact nearest eight.
 ENTITY_CANDIDATE_POOL = 1000
+# #1920: from this many scoped assignments, the nearest search loads the scope
+# once instead of testing each candidate (an index read apiece, about 1 ms cold).
+# Smaller scopes keep the per-row test so Postgres can read the scope first.
+LARGE_ENTITY_SCOPE = 30_000
 NEAREST_ENTITY_POOL = 200
 GRAPH_NODE_CAP = 60
 GRAPH_EDGE_CAP = 150
@@ -1471,13 +1475,28 @@ def _select_entities(
         # #1920: the full-vector index reads tens of thousands of pages per
         # question. The binary index is about 20x smaller and picks candidates;
         # the exact cosine distance then ranks them.
+        pool_scope = scope
+        if scope_params and _bounded_rows(
+            conn,
+            "entity_scope",
+            "SELECT 1 FROM cmap.entity_function WHERE function_id = ANY(%s::uuid[]) "
+            "AND weight >= %s OFFSET %s LIMIT 1",
+            [*scope_params, LARGE_ENTITY_SCOPE - 1],
+            deadline=deadline,
+            strategies=strategies,
+        ):
+            # IS TRUE keeps this a hashed test on the vector index's own rows.
+            pool_scope = (
+                " AND (e.id IN (SELECT ef.entity_id FROM cmap.entity_function ef "
+                "WHERE ef.function_id = ANY(%s::uuid[]) AND ef.weight >= %s)) IS TRUE"
+            )
         pool_ids = [
             str(row[0])
             for row in _bounded_rows(
                 conn,
                 "entity_nearest",
                 "SELECT e.id::text FROM cmap.entity e WHERE e.embedding IS NOT NULL"
-                + scope
+                + pool_scope
                 + " ORDER BY binary_quantize(e.embedding)::bit(1024) "
                 "<~> binary_quantize(%s::vector)::bit(1024) LIMIT %s",
                 [*scope_params, vec, ENTITY_CANDIDATE_POOL],
