@@ -37,6 +37,7 @@ from brain.extract.events import (
 logger = logging.getLogger(__name__)
 
 ORIGIN = "designflow_licensing"
+TAG_BATCH = 500
 LICENSING_FUNCTION_KEY = "licensing"
 SCOPE = "pop-erp"  # same namespace as the ERP SKUs it links to
 FAMILY = "licensing"
@@ -287,33 +288,47 @@ def tag_licensing_function(conn: Any, function_id: str | None) -> int:
     """
     if function_id is None:
         return 0
-    added = conn.execute(
-        "INSERT INTO cmap.chunk_function (chunk_id, function_id, weight, origin) "
-        "SELECT c.id, %s, 1.0, 'auto' FROM cmap.chunk c "
-        "JOIN cmap.source s ON s.id = c.source_id "
-        "WHERE s.origin = %s AND s.retracted_at IS NULL "
-        "ON CONFLICT (chunk_id, function_id) DO NOTHING",
-        (function_id, ORIGIN),
-    ).rowcount
-    conn.execute(
-        "INSERT INTO cmap.source_function (source_id, function_id, weight, origin) "
-        "SELECT s.id, %s, 1.0, 'auto' FROM cmap.source s "
-        "WHERE s.origin = %s AND s.retracted_at IS NULL "
-        "ON CONFLICT (source_id, function_id) DO NOTHING",
-        (function_id, ORIGIN),
-    )
-    # The rollup may have committed a fallback while these tags were pending.
-    # Keep admin assignments and genuine company-wide chunk evidence.
-    conn.execute(
-        "DELETE FROM cmap.source_function sf USING cmap.source s, cmap.function f "
-        "WHERE s.id = sf.source_id AND s.origin = %s AND s.retracted_at IS NULL "
-        "AND sf.origin = 'auto' AND f.id = sf.function_id AND f.key = 'executive-company-wide' "
-        "AND EXISTS (SELECT 1 FROM cmap.source_function tag "
-        "  WHERE tag.source_id = s.id AND tag.function_id = %s) "
-        "AND NOT EXISTS (SELECT 1 FROM cmap.chunk c JOIN cmap.chunk_function cf "
-        "  ON cf.chunk_id = c.id WHERE c.source_id = s.id AND cf.function_id = sf.function_id)",
-        (ORIGIN, function_id),
-    )
+    ids = [
+        row[0]
+        for row in conn.execute(
+            "SELECT id FROM cmap.source WHERE origin = %s AND retracted_at IS NULL "
+            "ORDER BY id",
+            (ORIGIN,),
+        ).fetchall()
+    ]
+    added = 0
+    # #1921: one statement for every record passed the 2-minute limit under load.
+    for start in range(0, len(ids), TAG_BATCH):
+        batch = ids[start : start + TAG_BATCH]
+        added += conn.execute(
+            "INSERT INTO cmap.chunk_function (chunk_id, function_id, weight, origin) "
+            "SELECT c.id, %s, 1.0, 'auto' FROM cmap.chunk c "
+            "JOIN cmap.source s ON s.id = c.source_id "
+            "WHERE s.id = ANY(%s) AND s.retracted_at IS NULL "
+            "ON CONFLICT (chunk_id, function_id) DO NOTHING",
+            (function_id, batch),
+        ).rowcount
+        conn.execute(
+            "INSERT INTO cmap.source_function (source_id, function_id, weight, origin) "
+            "SELECT s.id, %s, 1.0, 'auto' FROM cmap.source s "
+            "WHERE s.id = ANY(%s) AND s.retracted_at IS NULL "
+            "ON CONFLICT (source_id, function_id) DO NOTHING",
+            (function_id, batch),
+        )
+        # The rollup may have committed a fallback while these tags were pending.
+        # Keep admin assignments and genuine company-wide chunk evidence.
+        conn.execute(
+            "DELETE FROM cmap.source_function sf USING cmap.source s, cmap.function f "
+            "WHERE s.id = sf.source_id AND s.id = ANY(%s) AND s.retracted_at IS NULL "
+            "AND sf.origin = 'auto' AND f.id = sf.function_id "
+            "AND f.key = 'executive-company-wide' "
+            "AND EXISTS (SELECT 1 FROM cmap.source_function tag "
+            "  WHERE tag.source_id = s.id AND tag.function_id = %s) "
+            "AND NOT EXISTS (SELECT 1 FROM cmap.chunk c JOIN cmap.chunk_function cf "
+            "  ON cf.chunk_id = c.id "
+            "  WHERE c.source_id = s.id AND cf.function_id = sf.function_id)",
+            (batch, function_id),
+        )
     return added
 
 

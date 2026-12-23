@@ -568,7 +568,8 @@ def _maybe_recompute_relation_status(conn: Any) -> bool:
             "WHERE v.decided_at IS NOT NULL AND r.status = 'current' LIMIT 1"
         ).fetchone() is None:
             return False
-    recompute_relation_status(conn)
+    with bulk_read(conn):
+        recompute_relation_status(conn)
     _last_status_recompute = now
     return True
 

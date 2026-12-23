@@ -1332,19 +1332,21 @@ def _quote_rows_bulk(
     out: dict[str, list[tuple[str, str, str, str, str, Any]]] = {}
     if not entity_ids:
         return out
-    rows = conn.execute(
-        "SELECT DISTINCT ON (m.entity_id, m.quote) "
-        "m.entity_id::text, m.quote, s.title, ch.source_id::text, "
-        "s.source_role, s.authority_tier, s.effective_date "
-        "FROM cmap.mention m "
-        "JOIN cmap.chunk ch ON ch.id = m.chunk_id "
-        "JOIN cmap.source s ON s.id = ch.source_id "
-        "WHERE m.entity_id = ANY(%s::uuid[]) AND s.map_eligible = true "
-        "AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace' "
-        "ORDER BY m.entity_id, m.quote, "
-        "(s.authority_tier = 'authoritative') DESC, s.effective_date DESC NULLS LAST, s.title",
-        (entity_ids,),
-    ).fetchall()
+    # #1921: the largest entities hold tens of thousands of mentions each.
+    with bulk_read(conn):
+        rows = conn.execute(
+            "SELECT DISTINCT ON (m.entity_id, m.quote) "
+            "m.entity_id::text, m.quote, s.title, ch.source_id::text, "
+            "s.source_role, s.authority_tier, s.effective_date "
+            "FROM cmap.mention m "
+            "JOIN cmap.chunk ch ON ch.id = m.chunk_id "
+            "JOIN cmap.source s ON s.id = ch.source_id "
+            "WHERE m.entity_id = ANY(%s::uuid[]) AND s.map_eligible = true "
+            "AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace' "
+            "ORDER BY m.entity_id, m.quote, "
+            "(s.authority_tier = 'authoritative') DESC, s.effective_date DESC NULLS LAST, s.title",
+            (entity_ids,),
+        ).fetchall()
     for eid, quote, title, source_id, source_role, authority_tier, eff_date in rows:
         out.setdefault(str(eid), []).append(
             (str(quote), str(title), str(source_id), str(source_role), str(authority_tier), eff_date)

@@ -409,8 +409,6 @@ def test_aggregate_sources_preserves_concurrent_intake_assignment(
             if (
                 not self._injected
                 and "FROM cmap.chunk ch JOIN cmap.chunk_function cf" in sql
-                and params
-                and str(params[0]).startswith("00")
             ):
                 self._injected = True
                 with get_pool().connection() as intake_conn:
