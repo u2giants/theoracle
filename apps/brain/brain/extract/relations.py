@@ -18,8 +18,9 @@ anchor), accepted ``new_mentions`` become ``cmap.mention`` rows, and the raw
 response is stored in ``cmap.extraction(stage='relations')``. Relations and
 mentions found by two overlapping windows are stored once. Dropped items are
 counted per source under ``cmap.source.read_notes->'drop_reasons'``. Each
-anchor chunk is written in its own transaction, so a job stopped by
-``BRAIN_MAX_FRONTIER_CALLS_PER_JOB`` resumes by skipping chunks that already
+anchor chunk normally has its own transaction. Upload replacements commit
+together to preserve the previous results. Other jobs stopped by
+``BRAIN_MAX_FRONTIER_CALLS_PER_JOB`` resume by skipping chunks that already
 have a row for the current prompt hash.
 """
 
@@ -33,6 +34,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -936,14 +938,15 @@ def _load_mentions(source_id: str) -> dict[str, list[tuple[str, str, str, str]]]
     return by_chunk
 
 
-def _load_done(source_id: str, prompt_hash: str) -> set[str]:
-    """Chunks that already have a relations row for the current prompt hash."""
+def _load_done(source_id: str, prompt_hash: str | None) -> set[str]:
+    """Completed chunks for this prompt, or any successful prompt when unspecified."""
     with get_pool().connection() as conn:
         rows = conn.execute(
             "SELECT e.chunk_id FROM cmap.extraction e "
             "JOIN cmap.chunk c ON c.id = e.chunk_id "
-            "WHERE c.source_id = %s AND e.stage = 'relations' AND e.prompt_hash = %s",
-            (source_id, prompt_hash),
+            "WHERE c.source_id = %s AND e.stage = 'relations' AND e.error IS NULL "
+            "AND (%s::text IS NULL OR e.prompt_hash = %s)",
+            (source_id, prompt_hash, prompt_hash),
         ).fetchall()
     return {str(row[0]) for row in rows}
 
@@ -976,10 +979,12 @@ def _mention_identity(mention: NewMention) -> tuple:
     )
 
 
-def _load_identity_index(source_id: str) -> _IdentityIndex:
+def _load_identity_index(source_id: str, *, transaction: Any = None) -> _IdentityIndex:
     """Seed the dedupe index with what this source already holds."""
     seen: set[tuple] = set()
-    with get_pool().connection() as conn:
+    with (
+        nullcontext(transaction) if transaction is not None else get_pool().connection()
+    ) as conn:
         rows = conn.execute(
             "SELECT fm.entity_type, fm.normalized_name, tm.entity_type, tm.normalized_name, "
             "r.rel_type, r.quote "
@@ -1003,7 +1008,8 @@ def _load_identity_index(source_id: str) -> _IdentityIndex:
 
 
 def _clear_relations(
-    source_id: str, *, generation: tuple[str | None] | None = None
+    source_id: str, *, generation: tuple[str | None] | None = None,
+    transaction: Any = None,
 ) -> bool:
     """Drop every relation of a source before a fresh extraction (plan A8).
 
@@ -1011,7 +1017,9 @@ def _clear_relations(
     new): its old relations are replaced, never added to. Replacing is done
     once per source because one window's relations now live on several chunks.
     """
-    with get_pool().connection() as conn:
+    with (
+        nullcontext(transaction) if transaction is not None else get_pool().connection()
+    ) as conn:
         if generation is not None and not lock_source_generation(
             conn, source_id, generation[0]
         ):
@@ -1024,12 +1032,12 @@ def _clear_relations(
             f"AND {deterministic_relation_ids_sql()}",
             (source_id,),
         )
-        conn.commit()
     return True
 
 
 def _write_result(
-    result: ChunkResult, prompt_hash: str, model: str, claimed: _IdentityIndex
+    result: ChunkResult, prompt_hash: str, model: str, claimed: _IdentityIndex,
+    *, transaction: Any = None,
 ) -> None:
     """Write one window's new mentions, relations and raw response together.
 
@@ -1039,7 +1047,9 @@ def _write_result(
     """
     ids = {key: item.mention_id for key, item in result.known.items()}
     by_key: dict[str, Any] = dict(result.known)
-    with get_pool().connection() as conn:
+    with (
+        nullcontext(transaction) if transaction is not None else get_pool().connection()
+    ) as conn:
         covered = result.covered_chunk_ids or (result.chunk_id,)
         for cid in covered:
             conn.execute(
@@ -1114,7 +1124,6 @@ def _write_result(
                 "ON CONFLICT (chunk_id, stage, prompt_hash) DO NOTHING",
                 (cid, prompt_hash, model, Json(marker_payload)),
             )
-        conn.commit()
 
 
 def _embed_new_mentions(result: ChunkResult, counters: _Counters) -> None:
@@ -2056,7 +2065,13 @@ def handle_relations(job: dict[str, Any]) -> None:
         if finish_source(source_id, generation=generation) is not None:
             source_chain_ended(source_id, failed=True, generation=generation)
         return
-    if not done and not pair_mode:
+    # Overlapping windows can put connections on other chunks. Only swap a
+    # previous upload's results once every replacement window has succeeded.
+    replacing = not origin and not defer_to_colab and not done and bool(
+        _load_done(source_id, None)
+    )
+    replacements: list[ChunkResult] = []
+    if not done and not pair_mode and not replacing:
         # A fresh extraction (first run, or a new prompt hash): replace the
         # source's old relations rather than adding to them (repair plan A8).
         if not _clear_relations(source_id, generation=generation):
@@ -2068,9 +2083,10 @@ def handle_relations(job: dict[str, Any]) -> None:
             len(pending),
         )
         return
-    # Uploads clear when their first new result is in hand, so an outage of the
-    # models leaves an already read document with the connections it had.
-    claimed = None if pair_mode and not done else _load_identity_index(source_id)
+    # Build the index after clearing so old connections cannot suppress new ones.
+    claimed = (
+        None if replacing or (pair_mode and not done) else _load_identity_index(source_id)
+    )
     claim_lock = threading.Lock()
     superseded = False
 
@@ -2281,6 +2297,8 @@ def handle_relations(job: dict[str, Any]) -> None:
             lambda: _embed_new_mentions(result, counters),
             f"embedding new mentions of chunk {item[0]}",
         )
+        if replacing:
+            return result
         index = _claimed()
         if index is not None:
             _write_result(result, prompt_hash, model, index)
@@ -2311,6 +2329,8 @@ def handle_relations(job: dict[str, Any]) -> None:
                     )
                     record_chunk_failure(futures[future], "relations", str(exc))
                     continue
+                if replacing:
+                    replacements.append(result)
                 written += 1
                 relation_count += len(result.relations)
     _record_usage(job.get("id"), counters.usage)
@@ -2335,6 +2355,13 @@ def handle_relations(job: dict[str, Any]) -> None:
         raise RelationsError(
             f"provider credit or key-limit error; job will retry: {billing_error}"
         ) from billing_error
+    if replacements and not failed:
+        with get_pool().connection() as conn:
+            if not _clear_relations(source_id, generation=generation, transaction=conn):
+                return
+            index = _load_identity_index(source_id, transaction=conn)
+            for result in replacements:
+                _write_result(result, prompt_hash, model, index, transaction=conn)
     if failed and not written and non_retryable_failed == failed:
         raise mark_non_retryable(
             RelationsError(f"all {failed} relations chunks failed with non-retryable errors")
