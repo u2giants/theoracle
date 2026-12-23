@@ -113,10 +113,12 @@ L0_ASK_CHUNK = 64
 # stop the job before the company-wide (level 2) report is written.
 L0_CALLS_PER_REPORT = 8
 TOP_LEVEL_RESERVE = 1000
-# #1921: 21,000 topics at about 750 a run never finish. Each department (and
-# the unassigned bucket) reports only its most-sourced topics, which fits one
-# run. The fallback caps bound a report assembled after a withdrawal.
-L0_TOPICS_PER_AREA = 50
+# #1921: 21,000 topics never finish. Each department (and the unassigned
+# bucket) reports only its most-sourced topics. All of them must fit one run's
+# call budget (about 370 reports), or departments stay incomplete: at 50 per
+# area a run wrote 302 of 700. The fallback caps bound a report assembled after
+# a withdrawal.
+L0_TOPICS_PER_AREA = 24
 FALLBACK_CHILDREN = 12
 FALLBACK_FINDINGS = 30
 FALLBACK_SUMMARY_CHARS = 600
@@ -3378,7 +3380,6 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             )
             question_entries: list[tuple[dict[str, Any], list[str]]] = []
             committed_chunk_sources: set[str] = set()
-            written: list[tuple[dict[str, Any], str, dict[str, Any], int]] = []
             for cluster, report in zip(chunk, asked, strict=True):
                 if report is None:
                     # A failed child leaves no row; its parents are regenerated
@@ -3410,9 +3411,19 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                         if str(source_id) in valid_sources
                     }
                 )
+                # One commit per report: a withdrawn source costs the reports
+                # that used it, not the whole chunk (#1921).
+                if not commit_report(cluster["source_ids"]):
+                    continue
                 committed_chunk_sources.update(cluster["source_ids"])
                 question_entries.append((report, cluster["member_ids"]))
-                written.append((cluster, row_id, report, dropped))
+                stats["findings_dropped"] += dropped
+                if not cluster["context_incomplete"]:
+                    stats["l0_completed"] += 1
+                cluster["row_id"] = row_id
+                cluster["summary"] = _summary_of(report)
+                cluster["kept"] = True
+                stats["reports"] += 1
             open_questions = _store_open_questions_chunk(
                 conn,
                 question_entries,
@@ -3423,14 +3434,6 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             )
             if commit_report(sorted(committed_chunk_sources)):
                 stats["open_questions"] += open_questions
-                for cluster, row_id, report, dropped in written:
-                    stats["findings_dropped"] += dropped
-                    if not cluster["context_incomplete"]:
-                        stats["l0_completed"] += 1
-                    cluster["row_id"] = row_id
-                    cluster["summary"] = _summary_of(report)
-                    cluster["kept"] = True
-                    stats["reports"] += 1
             start += len(chunk)
             logger.info(
                 "communities l0 progress: %d/%d",

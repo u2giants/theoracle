@@ -238,3 +238,28 @@ def test_a_source_in_every_topic_still_leaves_no_blank(db: Any, path: str) -> No
         ).fetchone()
         assert "kept decision" in report_md and "raw quote" not in report_md
         assert SECRET not in report_md and sources == [other]
+
+
+def test_a_withdrawal_costs_one_topic_report_not_the_chunk(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    _two_departments(db)
+    asked: list[bool] = []
+    refused: list[bool] = []
+    real = mail_copies.require_current_map_report_inputs
+
+    def require(*args: Any, **kwargs: Any) -> None:
+        if asked and not refused:
+            refused.append(True)
+            raise mail_copies.ReportInputsWithdrawn("withdrawn mid-run")
+        real(*args, **kwargs)
+
+    def hook(prompt: str) -> None:
+        if communities_mod.SCOPE_L0 in prompt:
+            asked.append(True)
+
+    monkeypatch.setattr(mail_copies, "require_current_map_report_inputs", require)
+    _fake(monkeypatch, hook=hook)
+    stats = run_communities()
+    assert refused and stats["communities_l0"] > 1
+    assert stats["l0_completed"] > 0 and stats["l0_remaining"] == 1
