@@ -410,7 +410,9 @@ def drop_reports_for_sources(conn: Any, source_ids: Sequence[str]) -> int:
     ids = sorted({str(sid) for sid in source_ids if sid})
     if not ids:
         return 0
-    cleared = _clear_reports(conn, " AND source_ids && %s::uuid[]", (ids,))
+    cleared = _clear_reports(
+        conn, " AND (source_ids IS NULL OR source_ids && %s::uuid[])", (ids,)
+    )
     if cleared:
         _refill_reports(conn, ids)
     return cleared
