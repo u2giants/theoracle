@@ -117,6 +117,8 @@ class RetryPartialExtractionsBody(BaseModel):
     origins: list[str] | None = None
     limit: int | None = Field(default=None, ge=1)
     dry_run: bool = False
+    # Uploads read in full by an earlier relations method, not failed ones.
+    outdated_uploads: bool = False
 
 
 def _safe_name(filename: str) -> str:
@@ -952,6 +954,28 @@ def retry_failed_jobs(
     }
 
 
+def _outdated_uploads(conn: Any) -> list[tuple[Any, ...]]:
+    """Read uploads with relations output, none of it from the current method."""
+    from brain.extract import pair_relations, relations  # noqa: PLC0415
+
+    current = (
+        pair_relations.prompt_hash()
+        if pair_relations.enabled(get_settings())
+        else relations.relations_prompt_hash()
+    )
+    return conn.execute(
+        "SELECT s.id::text, s.origin, false FROM cmap.source s "
+        "WHERE s.origin IS NULL AND s.retracted_at IS NULL "
+        "AND NOT s.colab_offload AND s.read_state = 'read' "
+        "AND EXISTS (SELECT 1 FROM cmap.chunk c JOIN cmap.extraction e ON e.chunk_id = c.id "
+        "  WHERE c.source_id = s.id AND e.stage = 'relations' AND e.error IS NULL) "
+        "AND NOT EXISTS (SELECT 1 FROM cmap.chunk c JOIN cmap.extraction e ON e.chunk_id = c.id "
+        "  WHERE c.source_id = s.id AND e.stage = 'relations' AND e.prompt_hash = %s) "
+        "ORDER BY s.created_at, s.id",
+        (current,),
+    ).fetchall()
+
+
 _RETRY_PARTIAL_LOCK_ID = 768_0001
 _ACTIVE_PIPELINE_KINDS = ("read_source", "classify_extract", "relations")
 
@@ -968,6 +992,9 @@ def retry_partial_extractions(
     when provided; ``unknown`` means uploads, which have no origin). Skips any
     source with a ``queued`` or ``running`` ``read_source``,
     ``classify_extract``, or ``relations`` job.
+
+    ``outdated_uploads`` instead targets uploads whose connections all came
+    from an earlier relations method. Their ``relations`` job replaces them.
     """
     del user
     opts = body or RetryPartialExtractionsBody()
@@ -986,23 +1013,27 @@ def retry_partial_extractions(
         ).fetchall()
         active_ids = {str(row[0]) for row in active_rows if row[0] is not None}
 
-        candidate_rows = conn.execute(
-            # Start from the few unfinished sources. Joined freely, the planner
-            # scanned every chunk and hit the 2-minute statement timeout.
-            "WITH unfinished AS MATERIALIZED ("
-            "  SELECT id, origin, created_at FROM cmap.source "
-            "  WHERE retracted_at IS NULL AND read_state IN ('partial', 'failed') "
-            "  AND (%s::text[] IS NULL OR COALESCE(origin, 'unknown') = ANY(%s::text[]))"
-            ") "
-            "SELECT s.id::text, s.origin, f.has_failed_flat FROM unfinished s "
-            "CROSS JOIN LATERAL ("
-            "  SELECT bool_or(e.stage = 'flat') AS has_failed_flat "
-            "  FROM (SELECT id FROM cmap.chunk WHERE source_id = s.id OFFSET 0) c "
-            "  JOIN cmap.extraction e ON e.chunk_id = c.id AND e.error IS NOT NULL"
-            ") f WHERE f.has_failed_flat IS NOT NULL "
-            "ORDER BY s.created_at, s.id",
-            (origins, origins),
-        ).fetchall()
+        candidate_rows = (
+            _outdated_uploads(conn)
+            if opts.outdated_uploads
+            else conn.execute(
+                # Start from the few unfinished sources. Joined freely, the planner
+                # scanned every chunk and hit the 2-minute statement timeout.
+                "WITH unfinished AS MATERIALIZED ("
+                "  SELECT id, origin, created_at FROM cmap.source "
+                "  WHERE retracted_at IS NULL AND read_state IN ('partial', 'failed') "
+                "  AND (%s::text[] IS NULL OR COALESCE(origin, 'unknown') = ANY(%s::text[]))"
+                ") "
+                "SELECT s.id::text, s.origin, f.has_failed_flat FROM unfinished s "
+                "CROSS JOIN LATERAL ("
+                "  SELECT bool_or(e.stage = 'flat') AS has_failed_flat "
+                "  FROM (SELECT id FROM cmap.chunk WHERE source_id = s.id OFFSET 0) c "
+                "  JOIN cmap.extraction e ON e.chunk_id = c.id AND e.error IS NOT NULL"
+                ") f WHERE f.has_failed_flat IS NOT NULL "
+                "ORDER BY s.created_at, s.id",
+                (origins, origins),
+            ).fetchall()
+        )
 
         skipped_active = 0
         eligible: list[tuple[str, str | None, bool]] = []
@@ -1072,7 +1103,9 @@ def _job_row(row: tuple) -> dict[str, Any]:
     return {
         "id": str(row[0]),
         "kind": row[1],
-        "payload": {key: val for key, val in row[2].items() if key != "attachment_vision_batch"},
+        "payload": {
+            key: val for key, val in row[2].items() if key != "attachment_vision_batch"
+        },
         "state": row[3],
         "attempts": int(row[4]),
         "error": row[5],
