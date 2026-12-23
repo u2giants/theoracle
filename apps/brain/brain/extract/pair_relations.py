@@ -52,24 +52,25 @@ CONFIDENCE_FIRST = 0.7
 CONFIDENCE_SECOND_ONLY = 0.6
 
 _PROMPTS = Path(__file__).resolve().parents[1] / "prompts"
+TYPES = "relations_types.txt"
 
 Pair = tuple[str, str]
 
 
 @lru_cache
 def _prompt(name: str) -> str:
-    return (_PROMPTS / f"{name}.md").read_text(encoding="utf-8")
+    return (_PROMPTS / name).read_text(encoding="utf-8")
 
 
 def _fill(name: str, **values: str) -> str:
     """Fill every placeholder in one pass, so text holding ``{{x}}`` stays text."""
-    return re.sub(r"\{\{(\w+)\}\}", lambda m: values[m.group(1)], _prompt(name))
+    return re.sub(r"\{\{(\w+)\}\}", lambda m: values[m.group(1)], _prompt(f"{name}.md"))
 
 
 def prompt_hash() -> str:
     combined = "\n---\n".join(
         _prompt(name)
-        for name in ("relations_types", "relations_reread", "relations_label")
+        for name in (TYPES, "relations_reread.md", "relations_label.md")
     )
     return hashlib.sha256(f"relations_pairs:{combined}".encode()).hexdigest()
 
@@ -206,7 +207,7 @@ class _Window:
     def reread_prompt(self) -> str:
         return _fill(
             "relations_reread",
-            types=_prompt("relations_types").strip(),
+            types=_prompt(TYPES).strip(),
             names="; ".join(self.names.values()),
             sentences="\n".join(f"[{n}] {s}" for n, s in enumerate(self.sentences, 1)),
         )
@@ -214,7 +215,7 @@ class _Window:
     def label_prompt(self, batch: list[Pair]) -> str:
         return _fill(
             "relations_label",
-            types=_prompt("relations_types").strip(),
+            types=_prompt(TYPES).strip(),
             text=self.text,
             pairs="\n".join(
                 f'{n}. A = "{self.names[a]}" | B = "{self.names[b]}"'

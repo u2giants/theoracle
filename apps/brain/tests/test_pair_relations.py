@@ -227,7 +227,7 @@ def test_text_holding_a_placeholder_is_not_filled(run) -> None:
 
 
 def test_type_table_covers_the_ontology() -> None:
-    lines = pairs._prompt("relations_types").strip().splitlines()
+    lines = pairs._prompt(pairs.TYPES).strip().splitlines()
     assert {line.split(":")[0] for line in lines} == set(rel.REL_TYPES)
 
 
