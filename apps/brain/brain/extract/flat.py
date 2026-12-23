@@ -778,7 +778,7 @@ def handle_classify_extract(
     last_ordinal = after
     paused = False
     deadline = time.monotonic() + CLAIM_SECONDS
-    with ThreadPoolExecutor(max_workers=CONCURRENCY) as pool:
+    with ThreadPoolExecutor(thread_name_prefix="brain-job", max_workers=CONCURRENCY) as pool:
         for start in range(0, len(pending), CONCURRENCY):
             if should_pause is not None and (
                 should_pause() or (start > 0 and time.monotonic() >= deadline)

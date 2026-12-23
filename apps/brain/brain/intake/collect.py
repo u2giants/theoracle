@@ -1749,7 +1749,7 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
                 lambda: (baseline, _read_mail(mailbox, since, baseline[0], since))
             )
 
-        with ThreadPoolExecutor(max_workers=REREAD_WORKERS) as pool:
+        with ThreadPoolExecutor(thread_name_prefix="brain-job", max_workers=REREAD_WORKERS) as pool:
             ahead: dict[Future, tuple[Person, datetime]] = {}
             while todo or ahead:
                 try:

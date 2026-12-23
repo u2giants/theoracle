@@ -646,7 +646,7 @@ def gate_pending_threads(
 
     if use_decisions:
         with ThreadPoolExecutor(
-            max_workers=min(SYNC_GATE_WORKERS, len(prepared))
+            thread_name_prefix="brain-job", max_workers=min(SYNC_GATE_WORKERS, len(prepared))
         ) as pool:
             futs = {
                 pool.submit(
@@ -788,7 +788,7 @@ def gate_pending_threads(
         )
         if missing:
             with ThreadPoolExecutor(
-                max_workers=min(SYNC_GATE_WORKERS, len(missing))
+                thread_name_prefix="brain-job", max_workers=min(SYNC_GATE_WORKERS, len(missing))
             ) as pool:
                 futs = {
                     pool.submit(

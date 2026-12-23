@@ -796,7 +796,7 @@ def profile_parties(conn: Any, *, limit: int | None = None, only_unprofiled: boo
             logger.warning("profile batch failed: %s", exc)
             return None
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with ThreadPoolExecutor(thread_name_prefix="brain-job", max_workers=workers) as pool:
         results = list(pool.map(run, prompts))
     collected = {r[0]: (r[5], r[6]) for r in rows}
     profiled_totals = {r[0]: int(r[3] or 0) + int(r[4] or 0) for r in rows}
