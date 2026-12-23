@@ -1487,8 +1487,8 @@ def _select_entities(
         )
         # #768 5.1: lexical arm on entity names/descriptions ('simple' config,
         # so codes and CJK names match exactly); no cosine floor. #1920: the
-        # per-entity evidence check runs on the best-ranked matches only, not on
-        # every entity whose name holds a common word.
+        # per-entity evidence check walks the matches best first and stops once it
+        # has enough, instead of testing every name that holds a common word.
         lexical_rows: list[Any] = []
         entity_query = lexical.entity_query_sql(question)
         if entity_query is not None:
@@ -1496,26 +1496,20 @@ def _select_entities(
                 lexical_rows = _bounded_rows(
                     conn,
                     "entity_lexical",
-                    "WITH best AS MATERIALIZED ("
-                    "SELECT e.id, ts_rank_cd(e.fts_simple, q.query) AS lex_rank "
-                    "FROM cmap.entity e CROSS JOIN (SELECT "
-                    + entity_query[0]
-                    + " AS query) q WHERE e.fts_simple @@ q.query "
-                    "AND ts_rank_cd(e.fts_simple, q.query) > 0"
-                    + scope
-                    + " ORDER BY lex_rank DESC, e.id LIMIT %s"
-                    ") SELECT e.id::text, e.entity_type, e.canonical_name, "
+                    "SELECT e.id::text, e.entity_type, e.canonical_name, "
                     "e.description, e.mention_count, e.source_count "
-                    "FROM best JOIN cmap.entity e ON e.id = best.id WHERE true"
+                    "FROM (SELECT c.*, ts_rank_cd(c.fts_simple, q.query) AS lex_rank "
+                    "FROM cmap.entity c CROSS JOIN (SELECT "
+                    + entity_query[0]
+                    + " AS query) q WHERE c.fts_simple @@ q.query "
+                    "AND ts_rank_cd(c.fts_simple, q.query) > 0"
+                    + scope.replace("e.id", "c.id")
+                    # OFFSET 0 keeps the sort inside, so the evidence check
+                    # below walks best first and stops at the eighth it accepts.
+                    + " ORDER BY lex_rank DESC, c.id OFFSET 0) e WHERE true"
                     + live
-                    + " ORDER BY best.lex_rank DESC, e.id LIMIT %s",
-                    [
-                        *entity_query[1],
-                        *scope_params,
-                        LEXICAL_CANDIDATE_POOL,
-                        *vis_params,
-                        TOP_ENTITIES,
-                    ],
+                    + " ORDER BY e.lex_rank DESC, e.id LIMIT %s",
+                    [*entity_query[1], *scope_params, *vis_params, TOP_ENTITIES],
                     deadline=deadline,
                     strategies=strategies,
                 )
@@ -2238,8 +2232,10 @@ def _lexical_arms(
     the names of the arms that matched anything. Only rows with
     ``ts_rank_cd > 0`` are verified lexical hits.
 
-    #1920: at most ``LEXICAL_CANDIDATE_POOL`` matching passages are ranked,
-    the ones nearest to the question (``vec``). With fewer matches, all are.
+    #1920: at most ``LEXICAL_CANDIDATE_POOL`` matching passages per search are
+    ranked, the ones nearest to the question (``vec``). With fewer matches, all
+    are. Each code is searched on its own, so a common one (a date) cannot
+    crowd an exact order or item number out of the pool.
     """
     columns = _CHUNK_COLUMNS.format(superseded=superseded_sql)
     select_rest = columns.removeprefix("SELECT ")
@@ -2250,9 +2246,8 @@ def _lexical_arms(
     english = lexical.english_query(question)
     if english:
         arms.append(("lexical_en", "c.fts_en", "to_tsquery('english', %s)", [english]))
-    simple = lexical.simple_query_sql(question)
-    if simple is not None:
-        arms.append(("lexical_simple", "c.fts_simple", simple[0], simple[1]))
+    for query_sql, query_params in lexical.simple_queries(question):
+        arms.append(("lexical_simple", "c.fts_simple", query_sql, query_params))
     tier_where = extra_where or " AND s.ingest_tier != 'rag_only'"
     for name, column, query_sql, query_params in arms:
         rank_sql = f"ts_rank_cd({column}, q.query, 1)"
@@ -2296,7 +2291,7 @@ def _lexical_arms(
                 exc.sqlstate,
             )
             continue
-        if found:
+        if found and name not in fired:
             fired.append(name)
         for position, row in enumerate(found, start=1):
             item = _chunk_row(row[1:])

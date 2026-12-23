@@ -894,6 +894,15 @@ def test_slow_passage_search_keeps_what_other_searches_found(
     assert "skipped_passages_open_timeout" in strategies
 
 
+def test_each_code_is_searched_on_its_own() -> None:
+    """#1920: a common date must not crowd an exact order number out."""
+    assert lexical.simple_queries("Status of PO-4471 on 2026-12-01?") == [
+        ("plainto_tsquery('simple', %s)", ["po-4471"]),
+        ("plainto_tsquery('simple', %s)", ["2026-12-01"]),
+    ]
+    assert lexical.simple_queries("who approves artwork") == []
+
+
 def test_search_past_its_deadline_is_not_started() -> None:
     conn = Mock()
     conn.transaction.return_value = nullcontext()

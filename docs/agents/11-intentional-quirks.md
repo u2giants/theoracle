@@ -629,6 +629,7 @@ Never pass a department's entity ids into a search (`id = ANY(...)`): a
 department holds hundreds of thousands and the query runs for minutes. Test
 membership with `EXISTS`, so Postgres picks the index or the scope first.
 Passage word search ranks only the `LEXICAL_CANDIDATE_POOL` matches nearest the
-question, because a common word matches hundreds of thousands of passages. Every
-search statement runs through `_bounded_rows`: its own timeout, and a cancelled
-one loses only itself.
+question, because a common word matches hundreds of thousands of passages; each
+code is searched on its own so a date cannot crowd out an order number. Passage
+and entity search statements run through `_bounded_rows`: their own timeout, and
+a cancelled one loses only itself.
