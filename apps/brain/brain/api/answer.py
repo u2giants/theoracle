@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import AsyncIterator
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -19,6 +20,7 @@ from brain.answer.lenses import lens_keys
 from brain.api.deps import User, current_user, require_admin
 from brain.db import get_pool
 from brain.intake.mail_copies import safe_mail_freshness
+from brain.questions import answering
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -40,7 +42,13 @@ class AnswerBody(BaseModel):
     lens: str | None = None
 
 
-@router.post("/answer")
+async def _question_priority() -> AsyncIterator[None]:
+    # Set the context in the request task so both sync thread calls inherit it.
+    with answering():
+        yield
+
+
+@router.post("/answer", dependencies=[Depends(_question_priority)])
 def post_answer(
     body: AnswerBody,
     user: Annotated[User, Depends(current_user)],

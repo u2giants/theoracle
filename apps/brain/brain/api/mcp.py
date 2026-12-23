@@ -23,6 +23,7 @@ import hmac
 import json
 import logging
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Any
@@ -33,6 +34,7 @@ from starlette.concurrency import run_in_threadpool
 
 from brain.config import get_settings
 from brain.db import get_pool
+from brain.questions import answering
 
 logger = logging.getLogger(__name__)
 
@@ -326,7 +328,10 @@ def _call_tool(params: dict[str, Any]) -> dict[str, Any]:
     args = params.get("arguments", {})
     if not isinstance(args, dict):
         raise RpcError(INVALID_PARAMS, "arguments must be an object")
-    payload = handler(args)
+    # Include the usage reservation, citation checks and final usage update.
+    is_question = name == "invoke_tool" and args.get("name") == "ask_company_map"
+    with answering() if is_question else nullcontext():
+        payload = handler(args)
     if name != "invoke_tool":
         _record_usage(_today(), 1, 0.0)
     return {
