@@ -11,6 +11,7 @@ All model and tool bake-off results live here. Other docs link here instead of h
 
 | Date (EST) | Task | Compared | Winner / decision | Record |
 | --- | --- | --- | --- | --- |
+| 2026-12-22 | Raising the document connection scores | Single prompts against a find-then-label pipeline of cheap models | The pipeline wins: 82% precision and 81% recall, against 77% and 27% for the best single prompt. | [Results and archive](2026-12-22-document-relations-pipeline.md) |
 | 2026-12-22 | Finding connections in uploaded documents (`relations` stage) | Gemini Decision 2, Mistral 5 Flash, DeepSeek V4.1 Flash 1214, Muse Ember 1.1, Savant 1.5, GLM-5.3 Flash, Haiku 5.5, Hy4 Flash, GPT-6 Luna, ScaleDown Extract | Gemini Decision 2 wins (F1 0.65) but needs an adapter. Mistral 5 Flash (0.47) is the best drop-in and backup. | [Results and archive](2026-12-22-document-relations.md) |
 | 2026-12-22 | Linked sales-order evidence | Eight models plus Savant expanded | Keep Haiku 5.5. Added evidence resolved 12 unknowns twice. | [Results and archive](2026-12-22-linked-orders.md) |
 | 2026-12-22 | Muse Ember 1.1 on the frozen Oracle sales-order benchmark | Muse Ember 1.1 against the original common-evidence results | Ember tied first at 120/120 grounded answers. Keep Haiku 5.5. | [Results and evidence archive](2026-12-22-oracle-order-ember.md) |
