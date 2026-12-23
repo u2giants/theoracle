@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from typing import Any
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 
+from brain import reembed
+from brain.config import get_settings
 from brain.resolve import parties, resolve
-from brain.resolve.index import EntityVectorCache, ResolveIndex
+from brain.resolve.index import EntityVectorCache, ResolveIndex, get_entity_vector_cache
 
 
 class _Result:
@@ -25,6 +28,7 @@ class _Items:
     def __init__(self) -> None:
         self.items: dict[str, tuple[str, str, str]] = {}
         self.fetched: list[str] = []
+        self.withdrawn: set[str] = set()  # listed, gone by the second read
 
     def execute(self, sql: str, params: Any = None) -> _Result:
         if params is None:
@@ -36,6 +40,7 @@ class _Items:
                  {"from": {"emailAddress": {"address": self.items[i][1], "name": "Sender"}}},
                  self.items[i][2], None)
                 for i in params[0]
+                if i not in self.withdrawn
             ]
         )
 
@@ -62,6 +67,17 @@ def test_a_retracted_item_leaves_the_scan_and_its_text_is_forgotten() -> None:
     db.items = {"a": ("1", "one@x.example", "private words")}
     assert parties.gather(db)["email:one@x.example"].sent_samples
     del db.items["a"]  # retracted and dropped items are not listed
+    assert parties.gather(db) == {}
+    assert parties._SCANNED == {}
+
+
+def test_an_item_withdrawn_between_the_two_reads_keeps_no_text() -> None:
+    parties._SCANNED.clear()
+    db = _Items()
+    db.items = {"a": ("1", "one@x.example", "private words")}
+    assert parties.gather(db)
+    db.items["a"] = ("2", "one@x.example", "private words")
+    db.withdrawn = {"a"}
     assert parties.gather(db) == {}
     assert parties._SCANNED == {}
 
@@ -144,3 +160,32 @@ def test_unlinked_mentions_are_walked_in_pages(monkeypatch: pytest.MonkeyPatch) 
     assert [m.id for m in resolve._load_unresolved(db, limit=2)] == ["0450"]
     assert db.pages == [200, 100]  # carried on where it stopped
     assert resolve._walk_after == {}  # and starts over next time
+
+
+def test_a_failed_batch_is_taken_again_by_its_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(resolve, "_walk_after", {})
+    db = _Mentions({"0001", "0250", "0450"})
+    taken: list[list[str]] = []
+
+    def failing_batch(*args: Any, **kwargs: Any) -> int:
+        taken.append([m.id for m in resolve._load_unresolved(db, limit=2)])
+        raise RuntimeError("write failed")
+
+    monkeypatch.setattr(resolve, "_resolve_batch", failing_batch)
+    monkeypatch.setattr(resolve, "get_pool", MagicMock())
+    monkeypatch.setattr(resolve, "load_corrections", MagicMock())
+    for _ in range(2):
+        with pytest.raises(RuntimeError):
+            resolve.run_resolve(get_settings())
+    assert taken == [["0001", "0250"], ["0001", "0250"]]
+
+
+def test_a_full_re_embed_drops_the_cached_vectors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A new embedding model rewrites vectors without changing their version."""
+    monkeypatch.setattr(reembed, "run_reembed", lambda *a, **k: {})
+    monkeypatch.setattr(reembed, "_merge_payload", lambda *a: None)
+    before = get_entity_vector_cache()
+    reembed.handle_reembed({"id": 1, "payload": {"missing_only": True}})
+    assert get_entity_vector_cache() is before
+    reembed.handle_reembed({"id": 2, "payload": {}})
+    assert get_entity_vector_cache() is not before

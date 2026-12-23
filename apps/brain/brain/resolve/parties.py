@@ -228,6 +228,10 @@ def _scan(conn: Any) -> Iterator[tuple[Any, ...]]:
         for gone in _SCANNED.keys() - {item_id for item_id, _ in live}:
             del _SCANNED[gone]
         changed = [i for i, version in live if _SCANNED.get(i, ("",))[0] != version]
+        # Forget old facts first: an item that no longer qualifies on the read
+        # below must not keep its earlier text.
+        for item_id in changed:
+            _SCANNED.pop(item_id, None)
         for start in range(0, len(changed), SCAN_BATCH):
             pause_job_thread()
             for item_id, version, origin, raw, body, sent_at in conn.execute(

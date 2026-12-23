@@ -457,6 +457,12 @@ _VECTOR_CACHES: dict[str, EntityVectorCache] = {}
 _VECTOR_CACHE_LOCK = threading.Lock()
 
 
+def drop_entity_vector_caches() -> None:
+    """A re-embed rewrites vectors without changing their version."""
+    with _VECTOR_CACHE_LOCK:
+        _VECTOR_CACHES.clear()
+
+
 def get_entity_vector_cache(settings: Settings | None = None) -> EntityVectorCache:
     """Process-wide entity embedding cache keyed by configured database URL."""
     cfg = settings if settings is not None else get_settings()

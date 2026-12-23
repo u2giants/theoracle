@@ -1416,7 +1416,7 @@ def _commit_wave(
                     ),
                 )
 
-            created_meta: list[tuple[Mention, list[Mention], str, str, str, Any, Any]] = []
+            created_meta: list[tuple[Mention, list[Mention], str, str, str, Any]] = []
             if remaining_new:
                 ords = list(range(len(remaining_new)))
                 etypes = [m.entity_type for m, _ in remaining_new]
@@ -2101,9 +2101,16 @@ def run_resolve(settings: Settings | None = None) -> dict[str, int]:
     stats: dict[str, int] = {}
     with get_pool().connection() as conn:
         corrections = load_corrections(conn)
-    loaded = _resolve_batch(
-        cfg, frontier, stats, corrections, limit=RESOLVE_BATCH_MENTIONS
-    )
+    walked = dict(_walk_after)
+    try:
+        loaded = _resolve_batch(
+            cfg, frontier, stats, corrections, limit=RESOLVE_BATCH_MENTIONS
+        )
+    except BaseException:
+        # The retry must take the failed batch again, not walk past it.
+        _walk_after.clear()
+        _walk_after.update(walked)
+        raise
     stats["more_pending"] = int(loaded >= RESOLVE_BATCH_MENTIONS)
     vec_cache = get_entity_vector_cache(cfg)
     stats["described"] = _describe(None, frontier, vec_cache=vec_cache)
