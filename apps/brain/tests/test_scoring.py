@@ -282,7 +282,7 @@ def test_configure_hnsw_scan_is_safe(db: Any) -> None:
     from brain.answer.answer import _configure_hnsw_scan
 
     _configure_hnsw_scan(db)
-    assert db.execute("SHOW hnsw.ef_search").fetchone()[0] == "100"
+    assert db.execute("SHOW hnsw.ef_search").fetchone()[0] == "400"
 
 
 def test_fuse_top_lexical_older_sop_beats_low_rank_recent() -> None:

@@ -2220,7 +2220,11 @@ def _configure_hnsw_scan(conn: Any) -> None:
     """Enable pgvector HNSW iterative scan for the active transaction (no-op if unsupported)."""
     try:
         conn.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
-        conn.execute("SET LOCAL hnsw.ef_search = 100")
+        # #1920: many passages are copies of each other, and a narrow walk stops
+        # among them and misses the closest ones. 400 beat 100 within the live time
+        # limit; 1000 cut off more searches than it helped. Stopgap until the
+        # search holds one row per distinct text.
+        conn.execute("SET LOCAL hnsw.ef_search = 400")
     except PostgresError:
         conn.rollback()
 
