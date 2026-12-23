@@ -811,7 +811,7 @@ def run_flex(
         if on_result is not None:
             on_result(res)
 
-    pool = ThreadPoolExecutor(max_workers=min(FLEX_CONCURRENCY, len(todo)))
+    pool = ThreadPoolExecutor(thread_name_prefix="brain-job", max_workers=min(FLEX_CONCURRENCY, len(todo)))
     try:
         pending = {pool.submit(_one, item): item for item in todo}
         # Queued work gets another wave while workers are making progress.
@@ -1311,7 +1311,7 @@ def _submit_and_wait_one(
             on_partial(dict(partial))
         if missing_ids:
             with ThreadPoolExecutor(
-                max_workers=min(FLEX_CONCURRENCY, len(missing_ids))
+                thread_name_prefix="brain-job", max_workers=min(FLEX_CONCURRENCY, len(missing_ids))
             ) as pool:
                 futs = [
                     pool.submit(

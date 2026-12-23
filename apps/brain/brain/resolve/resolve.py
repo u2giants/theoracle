@@ -1072,7 +1072,7 @@ def _describe(
                 logger.warning("describe skipped for entity %s: %s", eid_s, exc)
         else:
             max_w = min(frontier.settings.brain_resolve_judge_workers, len(prompts))
-            with ThreadPoolExecutor(max_workers=max_w) as pool:
+            with ThreadPoolExecutor(thread_name_prefix="brain-job", max_workers=max_w) as pool:
                 futures = [
                     (
                         item,
@@ -1926,7 +1926,7 @@ def _resolve_batch(
                             max_jw = min(
                                 cfg.brain_resolve_judge_workers, len(to_judge)
                             )
-                            with ThreadPoolExecutor(max_workers=max_jw) as pool:
+                            with ThreadPoolExecutor(thread_name_prefix="brain-job", max_workers=max_jw) as pool:
                                 futs = [
                                     (
                                         item,

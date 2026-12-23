@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -119,3 +121,32 @@ def test_a_running_job_pauses_at_its_next_connection(
     assert got.wait(5)
     first.join(5)
     waiting.join(5)
+
+
+def test_the_interview_worker_never_pauses() -> None:
+    got = threading.Event()
+
+    def talk() -> None:
+        questions.pause_job_thread()
+        got.set()
+
+    with questions.answering():
+        threading.Thread(target=talk, name="brain-worker-interview-0", daemon=True).start()
+        assert got.wait(2)
+
+
+def test_job_thread_pools_are_named_so_they_pause() -> None:
+    brain = Path(questions.__file__).parent
+    for name in (
+        "extract/relations.py",
+        "extract/flat.py",
+        "intake/clickup_projection.py",
+        "intake/collect.py",
+        "intake/gate.py",
+        "llm_batch.py",
+        "resolve/parties.py",
+        "resolve/resolve.py",
+    ):
+        source = (brain / name).read_text(encoding="utf-8")
+        calls = len(re.findall(r"ThreadPoolExecutor\(", source))
+        assert calls == source.count('thread_name_prefix="brain-job"'), name

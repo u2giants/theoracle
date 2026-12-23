@@ -728,7 +728,7 @@ def _load_catalog(
                 "ClickUp returned an incomplete workspace roster"
             )
         list_ids = [] if create_people else list(catalog.boards)
-        with ThreadPoolExecutor(max_workers=8) as executor:
+        with ThreadPoolExecutor(thread_name_prefix="brain-job", max_workers=8) as executor:
             list_definitions = executor.map(
                 lambda list_id: _clickup_get(
                     client, f"/list/{quote(list_id, safe='')}"
