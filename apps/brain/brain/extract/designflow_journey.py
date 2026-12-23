@@ -4,7 +4,9 @@ Reads, read-only, the shared company database tables Oracle was granted on
 2026-12-02 (popcre/shared-db#7422, plus licensing status from #7378; the stale
 ``plm."licensingMilestone"`` snapshot grant was revoked in #7517 in favor of
 ``plm.licensing_status``): DesignFlow items, licensing status (including
-licensing milestones), and licensor feedback. Writes nothing there.
+licensing milestones), and licensor feedback, plus RFQ costing from DesignFlow's
+live ``dflow_prod`` tables (``plm."RFQItem"`` stopped on 2026-07-10). Writes
+nothing there.
 
 For each journey stage DesignFlow covers (design, licensor concept approval,
 licensor sample approval) it stores one ``cmap.source`` whose text is built
@@ -87,19 +89,19 @@ COSTING_COUNTS_SQL = '''
 SELECT count(*),
        count(*) FILTER (WHERE "rfqItem_fob_cost" IS NOT NULL),
        count(*) FILTER (WHERE "rfqItem_choosen_vendor" IS NOT NULL)
-FROM plm."RFQItem"
+FROM dflow_prod."RFQItem"
 '''
 COSTING_QUOTES_SQL = """
 SELECT count(*), count(*) FILTER (WHERE req_status = 2)
-FROM plm."RFQVendor"
+FROM dflow_prod."RFQVendor"
 """
 COSTING_EXAMPLES_SQL = '''
 SELECT nullif(btrim(r."rfqItem_style_number"), ''),
        r."rfqItem_fob_cost",
        r."rfqItem_choosen_vendor",
        max(v.quote_date)::date AS latest_quote
-FROM plm."RFQItem" r
-LEFT JOIN plm."RFQVendor" v
+FROM dflow_prod."RFQItem" r
+LEFT JOIN dflow_prod."RFQVendor" v
   ON v."RFQitem_id_fk" = r."rfqItem_id"
  AND v.vendor_id_fk = r."rfqItem_choosen_vendor"
 GROUP BY r."rfqItem_id", r."rfqItem_style_number", r."rfqItem_fob_cost",

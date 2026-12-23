@@ -18,13 +18,13 @@ class _Src:
         self.rollbacks = 0
 
     def execute(self, sql, params=None):
-        if 'FROM plm."RFQItem" r' in sql:
+        if 'FROM dflow_prod."RFQItem" r' in sql:
             rows = self.examples
-        elif 'FROM plm."RFQItem"' in sql:
+        elif 'FROM dflow_prod."RFQItem"' in sql:
             if self.privilege:
                 raise psycopg.errors.InsufficientPrivilege("synthetic restricted grant")
             rows = [self.rfq]
-        elif 'FROM plm."RFQVendor"' in sql:
+        elif 'FROM dflow_prod."RFQVendor"' in sql:
             rows = [self.quotes]
         elif "FROM plm.designflow_item" in sql and "count(*)" in sql:
             rows = [(10, 4, 6)]
