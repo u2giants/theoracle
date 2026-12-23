@@ -29,8 +29,8 @@ reads through the shared database role `oracle_directory_reader`.
 ## 2. Lifecycle states (there is no single item status)
 
 - **Item activity:** active, availability and discontinued flags on `plm.itemHeader` / `plm.itemDetail`. The item library shows display pills (Concept, In Design, Submitted, Approved, In Sampling, Production, On Shelf, Discontinued) derived from these and licensing fields.
-- **RFQ step:** `plm.RFQItem.rfqItem_step` → `plm.RFQStep`. Enforced handoffs: to `@sourcing` (sales only, action `sales_sent_to_sourcing`) and to `px sent to sales` (sourcing only, action `price_sent_to_sales`); `@factories` stamps a timestamp. Every transition is logged in `dflow.item_workflow_action` (action, prior and new step, actor, time). Owners in `dflow.item_user_assignment`.
-- **Vendor quote:** `plm.RFQVendor.req_status` 1 requested, 2 quoted; plus requote and archived flags; chosen vendor on `RFQItem.rfqItem_choosen_vendor`.
+- **RFQ step:** `dflow_prod.RFQItem.rfqItem_step` → `plm.RFQStep`. Enforced handoffs: to `@sourcing` (sales only, action `sales_sent_to_sourcing`) and to `px sent to sales` (sourcing only, action `price_sent_to_sales`); `@factories` stamps a timestamp. Every transition is logged in `dflow.item_workflow_action` (action, prior and new step, actor, time). Owners in `dflow.item_user_assignment`.
+- **Vendor quote:** `dflow_prod.RFQVendor.req_status` 1 requested, 2 quoted; plus requote and archived flags; chosen vendor on `RFQItem.rfqItem_choosen_vendor`.
 - **Licensing:** flag-and-date pairs on `plm.itemHeader` (`lic_concept_*`, `lic_sample_*`, `lic_prepo_approved/rejected`, `lic_order_placed`, `lic_brand_assurance_number`, sample shipping legs) and a dated history in `plm.licensingStatus` / `plm.licensing_status` whose values come from the `plm.LicenseFeedBacks` catalog: Concept and Packaging Concept submitted / resubmitted / approved / approved with changes / needs revisions / not approved; Pre-Pro requested, submitted, resubmitted, photos received, approved, approved with changes, needs revisions, rejected, internal approval. Order of transitions is not enforced by the server. Milestones in `plm.licensingMilestone`.
 - **Style review:** `dflow.style_review` proposed → sent → in_review / waiting_missing → approved → sku_requested / sku_uncertain / sku_issued_elsewhere, or cancelled.
 - **Product type:** `dflow.product_type` pending / approved / retired.
@@ -41,7 +41,7 @@ reads through the shared database role `oracle_directory_reader`.
 
 | Domain | Tables (key columns) |
 |---|---|
-| RFQ / costing | `plm.RFQItem` (FOB and landed cost, duty, freight, royalty, quantity, per-Incoterm sell price / margin / buyer target / buyer margin, step, chosen vendor, dates), `plm.RFQVendor` (quote amount, quote date, lead time, price terms, FOB country/port, status), `plm.RFQStep`, `plm.RFQItemStatus`, `plm.RFQContainer`, `plm.RFQWhse`, `dflow.item_workflow_action` |
+| RFQ / costing | `dflow_prod.RFQItem` (FOB and landed cost, duty, freight, royalty, quantity, per-Incoterm sell price / margin / buyer target / buyer margin, step, chosen vendor, dates), `dflow_prod.RFQVendor` (quote amount, quote date, lead time, price terms, FOB country/port, status), `plm.RFQStep`, `plm.RFQItemStatus`, `plm.RFQContainer`, `plm.RFQWhse`, `dflow.item_workflow_action` |
 | Customer selection | `dflow.item_customer_selling`, `dflow.customers`, `core.externalCustomer`; RFQ handoff actions above |
 | Licensing | `plm.itemHeader.lic_*`, `plm.licensingStatus` / `plm.licensing_status`, `plm.licensing_feedback`, `plm.licensingMilestone`, `plm.LicenseFeedBacks`, `core.licenseList` (royalty rates) |
 | Packaging | `core.packaging_type`; item carton / inner-pack columns on `plm.itemHeader`; Packaging Concept licensing statuses (packaging approval runs as its own workstream) |
@@ -60,7 +60,7 @@ Oracle reads today: `plm.designflow_item`, `plm.licensing_status` (including `mi
 | 2 | Design and artwork | Item creation, art pieces, licensing concept submission | Partly |
 | 3 | Licensor concept approval | `licensing_status` Concept values, `lic_concept_*` | Yes |
 | 4 | Customer pitch and selection | `item_customer_selling`; RFQ `sales_sent_to_sourcing` / `price_sent_to_sales` actions | No |
-| 5 | Costing and quote | `RFQItem`, `RFQVendor` | No — read grant in flight (popcre/shared-db#7659) |
+| 5 | Costing and quote | `RFQItem`, `RFQVendor` | Yes, live since the reader moved to `dflow_prod` (popcre/designflow-data-syncing#356) |
 | 6 | Samples | `dflow.sample*`, `sample_movement`; production rows Sample Started / Photos | No |
 | 7 | Licensor sample / pre-production approval | `licensing_status` Pre-Pro values, `lic_prepo_*`, `prepro_approval_date` | Partly (licensing history) |
 | 8 | Packaging artwork | Packaging Concept licensing statuses; `packaging_type` | Partly (statuses in history, not separated) |
@@ -79,7 +79,7 @@ They all serve **B4** (its open blocker: "no feeds for idea / customer
 selection / costing / packaging / QC; factory allocation order-level only")
 and must land before C1 uses them.
 
-1. **B4-DF1 Costing (stage 5).** `plm."RFQItem"`, `plm."RFQVendor"`. Grant open as popcre/shared-db#7659 — finish that, then the reader. Done when a pilot item's journey cites its quote date, chosen vendor and FOB cost.
+1. **B4-DF1 Costing (stage 5).** Done: the reader uses the live `dflow_prod."RFQItem"` and `dflow_prod."RFQVendor"`. The `plm` copies stopped on 2026-07-10; do not read them.
 2. **B4-DF2 Production, QC and shipment at line level (stages 10–12).** `plm."ProdOrderHeader"`, `plm."ProdOrderDetail"`, `plm.item_prod_order_detail_associations`, `plm.v_prod_order_sales_order_link`. Gives per-line factory, quantity and milestone dates (closes "factory allocation order-level only") and the only structured QC result. Done when a split-line pilot shows per-line factory and QC date, and a missing QC date stays a named gap.
 3. **B4-DF3 Customer selection (stage 4).** `dflow.item_customer_selling`, `dflow.item_workflow_action`. Done when a pilot item shows which customer chose it and when pricing went to sales.
 4. **B4-DF4 Samples (stage 6).** `dflow.sample`, `dflow.sample_event`, `dflow.sample_movement`. Done when a pilot item shows sample request and customer delivery dates.

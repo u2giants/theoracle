@@ -18,13 +18,13 @@ class _Src:
         self.rollbacks = 0
 
     def execute(self, sql, params=None):
-        if 'FROM plm."RFQItem" r' in sql:
+        if 'FROM dflow_prod."RFQItem" r' in sql:
             rows = self.examples
-        elif 'FROM plm."RFQItem"' in sql:
+        elif 'FROM dflow_prod."RFQItem"' in sql:
             if self.privilege:
                 raise psycopg.errors.InsufficientPrivilege("synthetic restricted grant")
             rows = [self.rfq]
-        elif 'FROM plm."RFQVendor"' in sql:
+        elif 'FROM dflow_prod."RFQVendor"' in sql:
             rows = [self.quotes]
         elif "FROM plm.designflow_item" in sql and "count(*)" in sql:
             rows = [(10, 4, 6)]
@@ -79,6 +79,12 @@ def test_milestone_sql_reads_canonical_licensing_status_not_revoked_snapshot():
     assert "plm.licensing_status" in dj.MILESTONE_SQL
     assert "licensingMilestone" not in dj.MILESTONE_SQL
     assert "nullif(btrim(milestone), '') IS NOT NULL" in dj.MILESTONE_SQL
+
+
+def test_costing_reads_designflow_live_tables_not_the_stopped_copy():
+    for sql in (dj.COSTING_COUNTS_SQL, dj.COSTING_QUOTES_SQL, dj.COSTING_EXAMPLES_SQL):
+        assert 'dflow_prod."RFQ' in sql
+        assert 'plm."RFQ' not in sql
 
 
 def test_sync_skips_without_url(monkeypatch):
