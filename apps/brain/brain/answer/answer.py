@@ -2178,7 +2178,7 @@ def drop_retracted_refs(
         rows = conn.execute(
             f"SELECT s.id::text FROM cmap.source s WHERE s.id = ANY(%s::uuid[]) "
             f"AND {vis_sql}",
-            [[i for i in ids if _parse_uuid(i)], *vis_params],
+            [[u for u in map(_parse_uuid, ids) if u], *vis_params],
         ).fetchall()
     # Retracted or hard-deleted (row gone) both count as not live.
     retracted = set(ids) - {r[0] for r in rows}
