@@ -132,21 +132,27 @@ def test_unrouted_chunk_selection_applies_authority_rules(
         None,
         None,
     )
+    results = iter(
+        [
+            Mock(**{"fetchall.return_value": []}),
+            Mock(**{"fetchall.return_value": []}),  # #768 C1-BR business-rules arm
+            Mock(**{"fetchall.return_value": rows}),
+            Mock(**{"fetchone.return_value": ("cmap.authority_rule",)}),
+            Mock(**{"fetchall.return_value": [rule]}),
+        ]
+    )
     conn = Mock()
-    conn.execute.side_effect = [
-        Mock(**{"fetchall.return_value": []}),
-        Mock(**{"fetchall.return_value": []}),  # #768 C1-BR business-rules arm
-        Mock(**{"fetchall.return_value": rows}),
-        Mock(**{"fetchone.return_value": ("cmap.authority_rule",)}),
-        Mock(**{"fetchall.return_value": [rule]}),
-    ]
+    conn.transaction.return_value = nullcontext()
+    conn.execute.side_effect = lambda sql, *_: (
+        Mock() if sql.startswith("SET LOCAL") else next(results)
+    )
     monkeypatch.setattr(
         answer_mod,
         "get_pool",
         lambda: SimpleNamespace(connection=lambda: nullcontext(conn)),
     )
-    monkeypatch.setattr(answer_mod, "_lexical_arms", lambda *_: ([], []))
-    monkeypatch.setattr(answer_mod, "_named_document_hits", lambda *_: [])
+    monkeypatch.setattr(answer_mod, "_lexical_arms", lambda *_, **__: ([], []))
+    monkeypatch.setattr(answer_mod, "_named_document_hits", lambda *_, **__: [])
     monkeypatch.setattr(answer_mod, "_configure_hnsw_scan", lambda _conn: None)
     chunks = answer_mod._select_chunks(
         [1.0],

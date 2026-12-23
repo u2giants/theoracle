@@ -171,7 +171,7 @@ def test_nearest_entity_timeout_degrades_instead_of_failing(
         "who approves packaging artwork?", [0.0] * 4, strategies=strategies, employee_id=None
     )
     assert rows == []
-    assert "entity_nearest_timeout" in strategies
+    assert "skipped_entity_nearest_timeout" in strategies
 
 
 def test_optional_arm_skips_on_error_and_over_budget() -> None:

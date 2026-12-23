@@ -149,6 +149,14 @@ SIMILARITY_FLOOR = 0.25
 ROUTE_MIN_WEIGHT = 0.5
 # Bound on the nearest-entity query; on timeout the answer degrades.
 NEAREST_ENTITY_TIMEOUT_MS = 12000
+# #1920: every search statement has its own bound, and each stage stops
+# starting work before its caller's hard cap, so finished results are kept.
+SEARCH_QUERY_TIMEOUT_MS = 8000
+ENTITY_SEARCH_S = 27.0
+CHUNK_SEARCH_S = 17.0
+# #1920: a common word matches hundreds of thousands of passages, too many to
+# rank. Word matching ranks only this many matches, nearest to the question.
+LEXICAL_CANDIDATE_POOL = 60
 # Per-query bound on the graph store (ms); on failure the answer degrades.
 GRAPH_QUERY_TIMEOUT_MS = 15000
 _LENS: ContextVar[str | None] = ContextVar("answer_lens", default=None)
@@ -1351,6 +1359,43 @@ def _alias_matches(question: str, aliases: list[str]) -> bool:
     return False
 
 
+def _bounded_rows(
+    conn: Any,
+    name: str,
+    sql: str,
+    params: Any,
+    *,
+    deadline: float | None = None,
+    strategies: list[str] | None = None,
+    timeout_ms: int = SEARCH_QUERY_TIMEOUT_MS,
+) -> list[Any]:
+    """Run one search statement under its own timeout; on timeout, no rows.
+
+    The statement runs in a savepoint (or its own transaction), so a cancelled
+    or failed one is undone alone and the caller keeps what it already found.
+    Past ``deadline`` the statement is not started. Other database errors are
+    raised to the caller.
+    """
+    if deadline is not None:
+        timeout_ms = min(timeout_ms, int((deadline - time.monotonic()) * 1000))
+    if timeout_ms > 0:
+        try:
+            with conn.transaction():
+                conn.execute(f"SET LOCAL statement_timeout = '{timeout_ms}ms'")
+                rows = conn.execute(sql, params).fetchall()
+                # A released savepoint keeps SET LOCAL; do not pass this
+                # statement's remaining time on to the caller's later queries.
+                conn.execute("SET LOCAL statement_timeout TO DEFAULT")
+                return rows
+        except QueryCanceled:
+            pass
+    logger.warning("search statement %s timed out; answering without it", name)
+    note = f"skipped_{name}_timeout"
+    if strategies is not None and note not in strategies:
+        strategies.append(note)
+    return []
+
+
 def _function_entity_ids(conn: Any, function_ids: list[str]) -> list[str]:
     """Entities assigned to the routed functions at weight ≥ the floor."""
     rows = conn.execute(
@@ -1365,18 +1410,17 @@ def _select_entities(
     question: str,
     vector: list[float],
     include_history: bool = False,
-    universe_ids: list[str] | None = None,
+    function_ids: list[str] | None = None,
     strategies: list[str] | None = None,
     *,
     employee_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Top-8 entities by embedding cosine above the floor, plus lexical and alias matches.
 
-    C4: candidates are limited to ``universe_ids`` (the routed functions'
-    entities plus their one-hop hand-off neighbours) when given; a candidate
-    below ``SIMILARITY_FLOOR`` is never retrieved ("nearest of nothing").
-    D2: an entity whose only mentions sit in superseded sources is history and
-    is left out unless the question is about the past.
+    C4: candidates are limited to the entities of the routed ``function_ids``
+    when given; a candidate below ``SIMILARITY_FLOOR`` is never retrieved
+    ("nearest of nothing"). D2: an entity whose only mentions sit in superseded
+    sources is history and is left out unless the question is about the past.
     """
     # #768 1.2: an entity backed only by retracted or inaccessible sources is
     # never retrieved, even for history questions.
@@ -1395,85 +1439,110 @@ def _select_entities(
         )
         + ")"
     )
+    # #1920: the scope is tested per candidate, never sent as a list of ids (a
+    # department holds hundreds of thousands), so Postgres can read the vector
+    # or word index first for a large scope and the scope first for a small one.
     scope = ""
-    if universe_ids is not None:
-        if not universe_ids:
+    scope_params: list[Any] = []
+    if function_ids is not None:
+        if not function_ids:
             return []
-        scope = " AND e.id = ANY(%s::uuid[])"
-    near_params: list[Any] = [vector_literal(vector)]
-    if universe_ids is not None:
-        near_params.append(universe_ids)
-    near_params.extend(
-        [NEAREST_ENTITY_POOL, SIMILARITY_FLOOR, *vis_params, TOP_ENTITIES]
-    )
+        scope = (
+            " AND EXISTS (SELECT 1 FROM cmap.entity_function ef "
+            "WHERE ef.entity_id = e.id AND ef.function_id = ANY(%s::uuid[]) "
+            "AND ef.weight >= %s)"
+        )
+        scope_params = [function_ids, FUNCTION_WEIGHT_FLOOR]
+    vec = vector_literal(vector)
+    deadline = time.monotonic() + ENTITY_SEARCH_S
     with get_pool().connection() as conn:
         # #768: ranking with the live check inline made the planner join every
         # mention first and hit the 2-minute timeout (scoped and unscoped); the
-        # nearest entities are taken first (off the vector index when
-        # unscoped), then the floor and live checks apply.
+        # nearest entities are taken first, then the floor and live checks apply.
         # C2/#768: a slow nearest-entity query degrades the answer (no entity
         # narrowing, marked in the trace) instead of failing it.
-        try:
-            with conn.transaction():
-                conn.execute(
-                    f"SET LOCAL statement_timeout = '{NEAREST_ENTITY_TIMEOUT_MS}ms'"
-                )
-                rows = conn.execute(
-                    "WITH near AS MATERIALIZED ("
-                    "SELECT e.id, e.embedding <=> %s::vector AS distance "
-                    "FROM cmap.entity e WHERE e.embedding IS NOT NULL" + scope + " "
-                    "ORDER BY distance LIMIT %s"
-                    ") SELECT e.id::text, e.entity_type, e.canonical_name, e.description, "
-                    "e.mention_count, e.source_count "
-                    "FROM near JOIN cmap.entity e ON e.id = near.id "
-                    "WHERE 1 - near.distance >= %s" + live + " "
-                    "ORDER BY near.distance, e.id LIMIT %s",
-                    near_params,
-                ).fetchall()
-        except QueryCanceled:
-            logger.warning("nearest-entity query timed out; answering without it")
-            rows = []
-            if strategies is not None:
-                strategies.append("entity_nearest_timeout")
+        rows = _bounded_rows(
+            conn,
+            "entity_nearest",
+            "WITH near AS MATERIALIZED ("
+            "SELECT e.id, e.embedding <=> %s::vector AS distance "
+            "FROM cmap.entity e WHERE e.embedding IS NOT NULL" + scope + " "
+            "ORDER BY distance LIMIT %s"
+            ") SELECT e.id::text, e.entity_type, e.canonical_name, e.description, "
+            "e.mention_count, e.source_count "
+            "FROM near JOIN cmap.entity e ON e.id = near.id "
+            "WHERE 1 - near.distance >= %s" + live + " "
+            "ORDER BY near.distance, e.id LIMIT %s",
+            [
+                vec,
+                *scope_params,
+                NEAREST_ENTITY_POOL,
+                SIMILARITY_FLOOR,
+                *vis_params,
+                TOP_ENTITIES,
+            ],
+            deadline=deadline,
+            strategies=strategies,
+            timeout_ms=NEAREST_ENTITY_TIMEOUT_MS,
+        )
         # #768 5.1: lexical arm on entity names/descriptions ('simple' config,
-        # so codes and CJK names match exactly); no cosine floor.
+        # so codes and CJK names match exactly); no cosine floor. #1920: the
+        # per-entity evidence check walks the matches best first and stops once it
+        # has enough, instead of testing every name that holds a common word.
         lexical_rows: list[Any] = []
         entity_query = lexical.entity_query_sql(question)
         if entity_query is not None:
-            lex_params: list[Any] = list(entity_query[1]) + list(vis_params)
-            if universe_ids is not None:
-                lex_params.append(universe_ids)
-            lex_params.append(TOP_ENTITIES)
             try:
-                lexical_rows = conn.execute(
-                    "SELECT e.id::text, e.entity_type, e.canonical_name, e.description, "
-                    "e.mention_count, e.source_count "
-                    "FROM cmap.entity e CROSS JOIN (SELECT "
+                lexical_rows = _bounded_rows(
+                    conn,
+                    "entity_lexical",
+                    "SELECT e.id::text, e.entity_type, e.canonical_name, "
+                    "e.description, e.mention_count, e.source_count "
+                    "FROM (SELECT c.*, ts_rank_cd(c.fts_simple, q.query) AS lex_rank "
+                    "FROM cmap.entity c CROSS JOIN (SELECT "
                     + entity_query[0]
-                    + " AS query) q WHERE e.fts_simple @@ q.query "
-                    "AND ts_rank_cd(e.fts_simple, q.query) > 0"
+                    + " AS query) q WHERE c.fts_simple @@ q.query "
+                    "AND ts_rank_cd(c.fts_simple, q.query) > 0"
+                    + scope.replace("e.id", "c.id")
+                    # OFFSET 0 keeps the sort inside, so the evidence check
+                    # below walks best first and stops at the eighth it accepts.
+                    + " ORDER BY lex_rank DESC, c.id OFFSET 0) e WHERE true"
                     + live
-                    + scope
-                    + " ORDER BY ts_rank_cd(e.fts_simple, q.query) DESC, e.id LIMIT %s",
-                    lex_params,
-                ).fetchall()
-            except Exception:  # noqa: BLE001 — lexical is additive, never fatal
-                conn.rollback()
+                    + " ORDER BY e.lex_rank DESC, e.id LIMIT %s",
+                    [*entity_query[1], *scope_params, *vis_params, TOP_ENTITIES],
+                    deadline=deadline,
+                    strategies=strategies,
+                )
+            except PostgresError:  # lexical is additive, never fatal
                 logger.warning("entity lexical arm failed; continuing with vector only")
         if strategies is not None and lexical_rows:
             strategies.append("entity_lexical")
         selected_ids = {str(row[0]) for row in (*rows, *lexical_rows)}
+        # Only an alias that appears in the question can match it, so the
+        # database drops the rest before the word-boundary check below.
         alias_sql = (
             "SELECT a.entity_id::text, a.normalized_name FROM cmap.entity_alias a "
             "WHERE a.normalized_name <> '' AND length(a.normalized_name) >= %s "
+            "AND strpos(%s, a.normalized_name) > 0 "
             "AND a.source IS DISTINCT FROM 'directory_employee_identity'"
         )
-        alias_params: list[Any] = [ALIAS_MIN_CHARS]
-        if universe_ids is not None:
-            alias_sql += " AND a.entity_id = ANY(%s::uuid[])"
-            alias_params.append(universe_ids)
+        alias_params: list[Any] = [ALIAS_MIN_CHARS, _fold_question(question)]
+        if function_ids is not None:
+            alias_sql += (
+                " AND EXISTS (SELECT 1 FROM cmap.entity_function ef "
+                "WHERE ef.entity_id = a.entity_id "
+                "AND ef.function_id = ANY(%s::uuid[]) AND ef.weight >= %s)"
+            )
+            alias_params.extend(scope_params)
         aliases_by_id: dict[str, list[str]] = {}
-        for entity_id, alias in conn.execute(alias_sql, alias_params).fetchall():
+        for entity_id, alias in _bounded_rows(
+            conn,
+            "entity_alias",
+            alias_sql,
+            alias_params,
+            deadline=deadline,
+            strategies=strategies,
+        ):
             if entity_id not in selected_ids:
                 aliases_by_id.setdefault(entity_id, []).append(alias)
         matched_ids = [
@@ -1483,14 +1552,18 @@ def _select_entities(
         ]
         alias_entities: list[Any] = []
         if matched_ids:
-            alias_entities = conn.execute(
+            alias_entities = _bounded_rows(
+                conn,
+                "entity_alias",
                 "SELECT e.id::text, e.entity_type, e.canonical_name, "
                 "e.description, e.mention_count, e.source_count "
                 "FROM cmap.entity e WHERE e.id = ANY(%s::uuid[])"
                 + live
                 + " ORDER BY e.id",
                 (matched_ids, *vis_params),
-            ).fetchall()
+                deadline=deadline,
+                strategies=strategies,
+            )
     seen: dict[str, dict[str, Any]] = {}
     for row in (*rows, *lexical_rows, *alias_entities):
         entity_id = str(row[0])
@@ -2148,12 +2221,21 @@ def _lexical_arms(
     params: list[Any],
     extra_where: str = "",
     limit: int = lexical.LEXICAL_TOP_N,
+    *,
+    vec: str,
+    deadline: float | None = None,
+    strategies: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Ranked lexical hits: OR-query on ``fts_en`` and codes/CJK on ``fts_simple``.
 
     Returns hits in fused lexical order (best rank across the two arms) and
     the names of the arms that matched anything. Only rows with
     ``ts_rank_cd > 0`` are verified lexical hits.
+
+    #1920: at most ``LEXICAL_CANDIDATE_POOL`` matching passages per search are
+    ranked, the ones nearest to the question (``vec``). With fewer matches, all
+    are. Each code is searched on its own, so a common one (a date) cannot
+    crowd an exact order or item number out of the pool.
     """
     columns = _CHUNK_COLUMNS.format(superseded=superseded_sql)
     select_rest = columns.removeprefix("SELECT ")
@@ -2164,24 +2246,43 @@ def _lexical_arms(
     english = lexical.english_query(question)
     if english:
         arms.append(("lexical_en", "c.fts_en", "to_tsquery('english', %s)", [english]))
-    simple = lexical.simple_query_sql(question)
-    if simple is not None:
-        arms.append(("lexical_simple", "c.fts_simple", simple[0], simple[1]))
+    for query_sql, query_params in lexical.simple_queries(question):
+        arms.append(("lexical_simple", "c.fts_simple", query_sql, query_params))
     tier_where = extra_where or " AND s.ingest_tier != 'rag_only'"
     for name, column, query_sql, query_params in arms:
         rank_sql = f"ts_rank_cd({column}, q.query, 1)"
         sql = (
-            f"SELECT {rank_sql} AS lex_rank, {select_rest}"
+            "WITH near AS MATERIALIZED (SELECT c.id AS near_id FROM cmap.chunk c "
+            "JOIN cmap.source s ON s.id = c.source_id "
             f"CROSS JOIN (SELECT {query_sql} AS query) q "
-            f"WHERE {column} @@ q.query AND {rank_sql} > 0"
+            f"WHERE {column} @@ q.query"
             + where
             + tier_where
-            + " ORDER BY lex_rank DESC, c.id LIMIT %s"
+            + " ORDER BY c.embedding <=> %s::vector LIMIT %s) "
+            f"SELECT {rank_sql} AS lex_rank, {select_rest}"
+            "JOIN near ON near.near_id = c.id "
+            f"CROSS JOIN (SELECT {query_sql} AS query) q "
+            f"WHERE {rank_sql} > 0"
+            " ORDER BY lex_rank DESC, c.id LIMIT %s"
         )
+        sql_params = [
+            *query_params,
+            *params,
+            vec,
+            LEXICAL_CANDIDATE_POOL,
+            *query_params,
+            limit,
+        ]
         try:
-            found = conn.execute(sql, query_params + params + [limit]).fetchall()
+            found = _bounded_rows(
+                conn,
+                name,
+                sql,
+                sql_params,
+                deadline=deadline,
+                strategies=strategies,
+            )
         except PostgresError as exc:
-            conn.rollback()
             # Log the diagnostic code without query parameters or source text.
             logger.warning(
                 "lexical arm %s failed (%s, SQLSTATE %s); continuing without this arm",
@@ -2190,7 +2291,7 @@ def _lexical_arms(
                 exc.sqlstate,
             )
             continue
-        if found:
+        if found and name not in fired:
             fired.append(name)
         for position, row in enumerate(found, start=1):
             item = _chunk_row(row[1:])
@@ -2239,6 +2340,9 @@ def _named_document_hits(
     vec: str,
     include_history: bool,
     function_ids: list[str] | None = None,
+    *,
+    deadline: float | None = None,
+    strategies: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Best chunks of uploaded documents whose title shares a question word.
 
@@ -2274,11 +2378,15 @@ def _named_document_hits(
         "ORDER BY title_matches DESC, best, source_id, rn"
     )
     try:
-        rows = conn.execute(
-            sql, [vec, " ".join(words), *params, NAMED_DOC_CHUNKS_PER_SOURCE]
-        ).fetchall()
+        rows = _bounded_rows(
+            conn,
+            "named_document",
+            sql,
+            [vec, " ".join(words), *params, NAMED_DOC_CHUNKS_PER_SOURCE],
+            deadline=deadline,
+            strategies=strategies,
+        )
     except PostgresError as exc:
-        conn.rollback()
         logger.warning(
             "named-document arm failed (%s, SQLSTATE %s); continuing without it",
             type(exc).__name__,
@@ -2403,6 +2511,7 @@ def _select_chunks(
     join the primary hits under the same authority ranking. Fired arm names
     are appended to ``strategies`` when given.
     """
+    deadline = time.monotonic() + CHUNK_SEARCH_S
     vector_hits: list[dict[str, Any]] = []
     seen: set[str] = set()
     superseded_sql, where, function_params = _retrieval_filters(
@@ -2418,8 +2527,9 @@ def _select_chunks(
     floor_sql = " AND 1 - (c.embedding <=> %s::vector) >= %s"
     tail = " ORDER BY c.embedding <=> %s::vector LIMIT %s"
     vec = vector_literal(vector)
-    queries: list[tuple[str, list[Any]]] = [
+    queries: list[tuple[str, str, list[Any]]] = [
         (
+            "passages_authoritative",
             columns
             + "WHERE c.embedding IS NOT NULL AND s.authority_tier = 'authoritative'"
             + where
@@ -2431,6 +2541,7 @@ def _select_chunks(
     if source_ids:
         queries.append(
             (
+                "passages_linked",
                 columns
                 + "WHERE c.embedding IS NOT NULL AND c.source_id = ANY(%s::uuid[])"
                 + where
@@ -2445,6 +2556,7 @@ def _select_chunks(
     # thousands of emails cannot crowd the policy out.
     queries.append(
         (
+            "passages_rules",
             columns
             + "WHERE c.embedding IS NOT NULL AND s.origin = 'business_rules'"
             + where
@@ -2456,6 +2568,7 @@ def _select_chunks(
     open_tier = " AND s.ingest_tier != 'rag_only'" if question else ""
     queries.append(
         (
+            "passages_open",
             columns
             + "WHERE c.embedding IS NOT NULL"
             + open_tier
@@ -2468,8 +2581,10 @@ def _select_chunks(
     distances: dict[str, float] = {}
     with get_pool().connection() as conn:
         _configure_hnsw_scan(conn)
-        for sql, params in queries:
-            rows = conn.execute(sql, params).fetchall()
+        for name, sql, params in queries:
+            rows = _bounded_rows(
+                conn, name, sql, params, deadline=deadline, strategies=strategies
+            )
             for row in sorted(rows, key=lambda row: (row[13], row[0])):
                 item = _chunk_row(row)
                 if item["id"] in seen:
@@ -2486,7 +2601,14 @@ def _select_chunks(
         fired: list[str] = []
         if question:
             lexical_hits, fired = _lexical_arms(
-                conn, question, superseded_sql, where, function_params
+                conn,
+                question,
+                superseded_sql,
+                where,
+                function_params,
+                vec=vec,
+                deadline=deadline,
+                strategies=strategies,
             )
         matching_rules = _matching_rules(conn, function_ids, nodes or [])
         if strategies is not None:
@@ -2496,7 +2618,13 @@ def _select_chunks(
         if not question:
             return order_by_authority_rules(vector_hits, matching_rules)
         named_hits = _named_document_hits(
-            conn, question, vec, include_history, function_ids
+            conn,
+            question,
+            vec,
+            include_history,
+            function_ids,
+            deadline=deadline,
+            strategies=strategies,
         )
         if strategies is not None and named_hits:
             strategies.append("named_document")
@@ -2549,6 +2677,8 @@ def _select_chunks(
                 operational_origins,
                 conn,
                 include_general=is_op_lookup,
+                deadline=deadline,
+                strategies=strategies,
             )
             if operational_vectors or operational_lexical:
                 if strategies is not None:
@@ -2649,6 +2779,8 @@ def _select_operational(
     conn: Any,
     *,
     include_general: bool = True,
+    deadline: float | None = None,
+    strategies: list[str] | None = None,
 ) -> tuple[list[tuple[dict[str, Any], float]], list[dict[str, Any]]]:
     """Retrieve bounded operational candidates for fusion with primary hits."""
     superseded_sql, where, function_params = _retrieval_filters(
@@ -2663,13 +2795,14 @@ def _select_operational(
     vector_hits: list[tuple[dict[str, Any], float]] = []
     lexical_hits: dict[str, dict[str, Any]] = {}
     targets = ([None] if include_general else []) + list(origins)
+    _configure_hnsw_scan(conn)
     for origin in targets:
-        # Each designated origin gets its own candidate budget. A lexical
-        # rollback may have cleared the transaction-local HNSW settings.
-        _configure_hnsw_scan(conn)
+        # Each designated origin gets its own candidate budget.
         origin_filter = " AND lower(btrim(s.origin)) = %s" if origin else ""
         params = [*function_params, *([origin] if origin else [])]
-        rows = conn.execute(
+        rows = _bounded_rows(
+            conn,
+            "passages_operational",
             columns
             + "WHERE c.embedding IS NOT NULL"
             + where
@@ -2678,7 +2811,9 @@ def _select_operational(
             + " AND 1 - (c.embedding <=> %s::vector) >= %s"
             + " ORDER BY c.embedding <=> %s::vector LIMIT %s",
             [vec, *params, vec, SIMILARITY_FLOOR, vec, OPERATIONAL_CAP],
-        ).fetchall()
+            deadline=deadline,
+            strategies=strategies,
+        )
         for row in rows:
             item = _chunk_row(row)
             item["operational"] = True
@@ -2691,6 +2826,9 @@ def _select_operational(
             params,
             extra_where=tier + origin_filter,
             limit=OPERATIONAL_CAP if origin is not None else lexical.LEXICAL_TOP_N,
+            vec=vec,
+            deadline=deadline,
+            strategies=strategies,
         )
         for item in hits:
             item["operational"] = True
@@ -3361,7 +3499,7 @@ def _local_answer(
         entity_future = _ARM_POOL.submit(
             contextvars.copy_context().run,
             lambda: _select_entities(
-                question, vector, include_history, universe_ids, entity_strategies
+                question, vector, include_history, function_ids, entity_strategies
             ),
         )
         try:

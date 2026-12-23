@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from psycopg.errors import UndefinedColumn
+from psycopg.errors import QueryCanceled, UndefinedColumn
 
 from brain.answer import answer, lexical
 from brain.config import Settings
@@ -44,15 +44,22 @@ def test_lexical_database_failure_preserves_other_arm(
     )
     conn = Mock()
     conn.execute.side_effect = [
+        Mock(),  # SET LOCAL statement_timeout
         UndefinedColumn("private query detail"),
+        Mock(),
         Mock(**{"fetchall.return_value": [row]}),
+        Mock(),  # statement_timeout reset
     ]
 
-    hits, fired = answer._lexical_arms(conn, "Show PO-123", "false", "", [])
+    conn.transaction.return_value = nullcontext()
+
+    hits, fired = answer._lexical_arms(
+        conn, "Show PO-123", "false", "", [], vec="[1.0]"
+    )
 
     assert [hit["id"] for hit in hits] == ["chunk"]
     assert fired == ["lexical_simple"]
-    conn.rollback.assert_called_once_with()
+    assert conn.transaction.call_count == 2
     assert "lexical_en failed (UndefinedColumn, SQLSTATE 42703)" in caplog.text
     assert "private query detail" not in caplog.text
 
@@ -191,6 +198,7 @@ def test_targeted_exact_code_reaches_prompt_under_budget(
     }
     other_process = {**process, "id": "other-policy", "source_id": "other-policy"}
     conn = Mock()
+    conn.transaction.return_value = nullcontext()
     conn.execute.return_value.fetchall.return_value = []
     ask = Mock(return_value={})
     targeted_lookup = Mock(return_value=([], [record]))
@@ -199,8 +207,8 @@ def test_targeted_exact_code_reaches_prompt_under_budget(
         "embed_texts": lambda *_: [[1.0]],
         "_select_entities": lambda *_: [],
         "_graph_context": lambda *_: ([], []),
-        "_lexical_arms": lambda *_: ([process, other_process], ["lexical_en"]),
-        "_named_document_hits": lambda *_: [],
+        "_lexical_arms": lambda *_, **__: ([process, other_process], ["lexical_en"]),
+        "_named_document_hits": lambda *_, **__: [],
         "_matching_rules": lambda *_: [],
         "_select_operational": targeted_lookup,
         "apply_learning_tiebreaker": lambda _, hits, **__: hits,
@@ -257,7 +265,7 @@ def test_targeted_sales_order_record_outranks_primary_emails(
     process = [row(email, "email", "full") for email in emails]
 
     def execute(sql: str, params: list | None = None) -> Mock:
-        if "c.embedding <=>" in sql:
+        if "c.embedding <=>" in sql and "ts_rank_cd" not in sql:
             assert "ORDER BY c.embedding <=> %s::vector LIMIT %s" in sql
             assert sql.count("%s") == len(params)
             # The order is already present in the primary vector arm.
@@ -282,13 +290,13 @@ def test_targeted_sales_order_record_outranks_primary_emails(
             rows = []
         return Mock(**{"fetchall.return_value": rows})
 
-    conn = SimpleNamespace(execute=execute)
+    conn = SimpleNamespace(execute=execute, transaction=nullcontext)
     monkeypatch.setattr(
         answer,
         "get_pool",
         lambda: SimpleNamespace(connection=lambda: nullcontext(conn)),
     )
-    monkeypatch.setattr(answer, "_named_document_hits", lambda *_: [])
+    monkeypatch.setattr(answer, "_named_document_hits", lambda *_, **__: [])
     monkeypatch.setattr(answer, "_matching_rules", lambda *_: [rule])
     monkeypatch.setattr(answer, "apply_learning_tiebreaker", lambda _, hits, **kw: hits)
 
@@ -318,10 +326,12 @@ def test_targeted_sales_order_record_outranks_primary_emails(
 def test_lexical_arms_defaults_to_non_rag_only_and_length_normalized() -> None:
     """#768: primary lexical queries exclude rag_only and normalize by chunk length."""
     conn = Mock()
+    conn.transaction.return_value = nullcontext()
     conn.execute.return_value.fetchall.return_value = []
 
-    answer._lexical_arms(conn, "approval workflow", "false", "", [])
-    default_sql = conn.execute.call_args.args[0]
+
+    answer._lexical_arms(conn, "approval workflow", "false", "", [], vec="[1.0]")
+    default_sql = conn.execute.call_args_list[-2].args[0]
     assert "s.ingest_tier != 'rag_only'" in default_sql
     assert "ts_rank_cd(c.fts_en, q.query, 1)" in default_sql
 
@@ -333,8 +343,9 @@ def test_lexical_arms_defaults_to_non_rag_only_and_length_normalized() -> None:
         "",
         [],
         extra_where=" AND s.ingest_tier = 'rag_only'",
+        vec="[1.0]",
     )
-    op_sql = conn.execute.call_args.args[0]
+    op_sql = conn.execute.call_args_list[-2].args[0]
     assert "s.ingest_tier = 'rag_only'" in op_sql
     assert "!= 'rag_only'" not in op_sql
 
@@ -379,6 +390,7 @@ def test_operational_evidence_reaches_prompt_without_code(
         "weight_multiplier": 8.0,
     }
     conn = Mock()
+    conn.transaction.return_value = nullcontext()
     conn.execute.return_value.fetchall.return_value = []
     monkeypatch.setattr(
         answer,
@@ -393,7 +405,7 @@ def test_operational_evidence_reaches_prompt_without_code(
             ["lexical_en"],
         ),
     )
-    monkeypatch.setattr(answer, "_named_document_hits", lambda *_: [])
+    monkeypatch.setattr(answer, "_named_document_hits", lambda *_, **__: [])
     monkeypatch.setattr(answer, "_matching_rules", lambda *_: [rule] if with_rule else [])
     monkeypatch.setattr(answer, "apply_learning_tiebreaker", lambda _, hits, **kw: hits)
 
@@ -444,6 +456,7 @@ def test_route_functions_tie_breaks_by_key(
         {"id": "4", "key": "finance", "name": "Finance", "description": "Money"},
     ]
     conn = Mock()
+    conn.transaction.return_value = nullcontext()
     monkeypatch.setattr(
         answer,
         "get_pool",
@@ -474,6 +487,7 @@ def test_open_corpus_vector_excludes_rag_only_only_for_question_queries(
     """#768: hybrid questions exclude rag_only on open-corpus vector; vector-only keeps it."""
     def _run_select(question: str | None) -> list[str]:
         conn = Mock()
+        conn.transaction.return_value = nullcontext()
         conn.execute.return_value.fetchall.return_value = []
         monkeypatch.setattr(
             answer,
@@ -481,7 +495,7 @@ def test_open_corpus_vector_excludes_rag_only_only_for_question_queries(
             lambda: SimpleNamespace(connection=lambda: nullcontext(conn)),
         )
         monkeypatch.setattr(answer, "_lexical_arms", lambda *_, **__: ([], []))
-        monkeypatch.setattr(answer, "_named_document_hits", lambda *_: [])
+        monkeypatch.setattr(answer, "_named_document_hits", lambda *_, **__: [])
         monkeypatch.setattr(answer, "_matching_rules", lambda *_: [])
         monkeypatch.setattr(answer, "_select_operational", lambda *_, **__: ([], []))
         monkeypatch.setattr(answer, "apply_learning_tiebreaker", lambda _, hits, **kw: hits)
@@ -560,6 +574,7 @@ def test_function_scoped_authority_rule_does_not_flood_general_process_query(
         "weight_multiplier": 8.0,
     }
     conn = Mock()
+    conn.transaction.return_value = nullcontext()
     conn.execute.return_value.fetchall.return_value = []
     monkeypatch.setattr(
         answer,
@@ -569,13 +584,13 @@ def test_function_scoped_authority_rule_does_not_flood_general_process_query(
     monkeypatch.setattr(
         answer, "_lexical_arms", lambda *_, **__: (process_hits, ["lexical_en"])
     )
-    monkeypatch.setattr(answer, "_named_document_hits", lambda *_: [])
+    monkeypatch.setattr(answer, "_named_document_hits", lambda *_, **__: [])
     monkeypatch.setattr(answer, "apply_learning_tiebreaker", lambda _, hits, **kw: hits)
 
     op_calls: list[tuple[list[str], bool]] = []
     real_select_op = answer._select_operational
 
-    def _fake_op(_q, _vec, _fids, _hist, origins, _conn, *, include_general=True):
+    def _fake_op(_q, _vec, _fids, _hist, origins, _conn, *, include_general=True, **_):
         op_calls.append((list(origins), include_general))
         return [], []
 
@@ -596,7 +611,7 @@ def test_function_scoped_authority_rule_does_not_flood_general_process_query(
     # and skips origin=None when include_general=False.
     lex_calls: list[tuple[str | None, int | None]] = []
 
-    def _rec_lex(_c, _q, _s, _w, _p, *, extra_where="", limit=None):
+    def _rec_lex(_c, _q, _s, _w, _p, *, extra_where="", limit=None, **_):
         lex_calls.append((extra_where, limit))
         return [], []
 
@@ -629,6 +644,7 @@ def test_route_functions_uses_decision_classifier_and_scales_multi_function_weig
         {"id": "3", "key": "sampling", "name": "Sampling", "description": "Samples"},
     ]
     conn = Mock()
+    conn.transaction.return_value = nullcontext()
     monkeypatch.setattr(
         answer,
         "get_pool",
@@ -843,3 +859,80 @@ def test_lens_prior_scopes_reports_without_scoping_passages(
     assert kwargs["prioritized_report_ids"] == ["licensing-id", "logistics-id"]
     assert kwargs["function_ids"] is None
     assert kwargs["with_company_report"] is True
+
+
+def test_slow_passage_search_keeps_what_other_searches_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1920: one cancelled statement used to discard every passage found."""
+    row = (
+        "policy", "policy", "title", None, "approved first", False,
+        None, None, None, "full", "business_rules", "text", 0, 0.1,
+    )
+
+    def execute(sql: str, params: list | None = None) -> Mock:
+        if "s.origin = 'business_rules'" in sql and "ts_rank_cd" not in sql:
+            if "AND s.origin = 'business_rules'" in sql:
+                return Mock(**{"fetchall.return_value": [row]})
+        if "ORDER BY c.embedding" in sql and "ts_rank_cd" not in sql:
+            raise QueryCanceled("canceling statement due to statement timeout")
+        return Mock(**{"fetchall.return_value": []})
+
+    conn = SimpleNamespace(execute=execute, transaction=nullcontext)
+    monkeypatch.setattr(
+        answer,
+        "get_pool",
+        lambda: SimpleNamespace(connection=lambda: nullcontext(conn)),
+    )
+    monkeypatch.setattr(answer, "_configure_hnsw_scan", lambda _: None)
+    monkeypatch.setattr(answer, "_matching_rules", lambda *_: [])
+
+    strategies: list[str] = []
+    hits = answer._select_chunks([1.0], [], strategies=strategies)
+
+    assert [hit["id"] for hit in hits] == ["policy"]
+    assert "skipped_passages_open_timeout" in strategies
+
+
+def test_each_code_is_searched_on_its_own() -> None:
+    """#1920: a common date must not crowd an exact order number out."""
+    assert lexical.simple_queries("Status of PO-4471 on 2026-12-01?") == [
+        ("plainto_tsquery('simple', %s)", ["po-4471"]),
+        ("plainto_tsquery('simple', %s)", ["2026-12-01"]),
+    ]
+    assert lexical.simple_queries("who approves artwork") == []
+
+
+def test_search_past_its_deadline_is_not_started() -> None:
+    conn = Mock()
+    conn.transaction.return_value = nullcontext()
+    strategies: list[str] = []
+
+    assert (
+        answer._bounded_rows(
+            conn, "named_document", "SELECT 1", [], deadline=0.0, strategies=strategies
+        )
+        == []
+    )
+    conn.execute.assert_not_called()
+    assert strategies == ["skipped_named_document_timeout"]
+
+
+def test_word_search_ranks_a_bounded_pool_inside_the_scope() -> None:
+    """#1920: ranking every match of a common word ran past a minute."""
+    conn = Mock()
+    conn.transaction.return_value = nullcontext()
+    conn.execute.return_value.fetchall.return_value = []
+
+    answer._lexical_arms(
+        conn, "customer order", "false", " AND scope_marker", [], vec="[1.0]"
+    )
+
+    sql, params = next(
+        call.args for call in conn.execute.call_args_list if "WITH near" in call.args[0]
+    )
+    pool = sql.split("SELECT ts_rank_cd")[0]
+    assert "scope_marker" in pool
+    assert "ORDER BY c.embedding <=> %s::vector LIMIT %s" in pool
+    assert answer.LEXICAL_CANDIDATE_POOL in params
+    assert sql.count("%s") == len(params)
