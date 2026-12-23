@@ -625,3 +625,14 @@ This is the safety policy's generic SQL heuristic, and a repo-local declaration 
 
 
 
+
+### Reports after a withdrawal are assembled, not rewritten; only the top 50 topics per area are reported (#1921, 2026-12-22)
+
+Looks like:
+A department or company report that reads as a list of topic summaries, and tens of thousands of clusters with no level-0 report.
+
+Actually:
+When a source is withdrawn or retracted (mail, ClickUp, file), every report whose lineage holds it is blanked, and in the same transaction each blank department and company report is assembled from surviving reports that never used it (`communities.compose_fallbacks`, no model call). The next `communities` build rewrites it. Level 0 reports only `L0_TOPICS_PER_AREA` topics per department, ranked by distinct sources then size, so a build finishes within one run.
+
+Do not change because:
+Blanking alone left every department and the company empty for days, and reporting every cluster (about 21,000 at about 750 a run) never finished, so most departments never got a report. Every new path that retracts a source must go through `retract_or_delete_source_data` or `invalidate_reports`, or its text stays readable in reports.
