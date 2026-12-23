@@ -2715,12 +2715,13 @@ def compose_fallbacks(conn: psycopg.Connection) -> int:
         "SELECT id::text, report_md IS NOT NULL FROM cmap.community "
         "WHERE level = 2 ORDER BY graph_version DESC, created_at DESC LIMIT 1"
     ).fetchone()
-    if company is not None and not company[1]:
+    if company is None or not company[1]:
+        company_id = str(company[0]) if company else str(uuid.uuid4())
         for child_level in (1, 0):
             if _compose_report(
                 conn,
                 level=2,
-                row_id=str(company[0]),
+                row_id=company_id,
                 title="Company report",
                 function_id=None,
                 child_level=child_level,
@@ -2970,10 +2971,16 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     continue
                 cluster["previous"] = previous
                 cluster["row_id"] = previous["row_id"]
-                cluster["title_override"] = previous["title"] or None
+                # A carried title must remain covered by the new report's sources.
+                cluster["title_override"] = (
+                    previous["title"] or None
+                    if previous["source_ids"] is not None
+                    and previous["source_ids"].issubset(cluster["source_ids"])
+                    else None
+                )
                 cluster["reuse"] = (
                     not previous["incomplete"]
-                    and bool(previous["title"])
+                    and bool(cluster["title_override"])
                     and previous["content_hash"] == cluster["content_hash"]
                 )
                 stats["cluster_ids_reused"] += 1
@@ -3067,7 +3074,21 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             forgotten.update(dead)
             valid_sources.difference_update(dead)
             disagreements_by_entity = _load_disagreements_by_entity(conn)
+            affected = {
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT DISTINCT m.entity_id FROM cmap.chunk ch "
+                    "JOIN cmap.mention m ON m.chunk_id = ch.id "
+                    "WHERE ch.source_id = ANY(%s::uuid[]) AND m.entity_id IS NOT NULL",
+                    (sorted(dead),),
+                ).fetchall()
+            }
             for cluster in clusters:
+                for member in cluster["members"]:
+                    if member["id"] in affected:
+                        member["description"] = None
+                if not dead.isdisjoint(cluster["source_ids"]):
+                    cluster["title_override"] = None
                 cluster["source_ids"] = [
                     s for s in cluster["source_ids"] if s not in forgotten
                 ]
@@ -3315,12 +3336,12 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     "WHERE id = %s",
                     (graph_version, l1_source_ids, function_id),
                 )
-                level1_rows[function_id] = function_id
                 if not commit_report(l1_source_ids):
                     compose_fallbacks(conn)
                     conn.commit()
                     partial_function = True
                     continue
+                level1_rows[function_id] = function_id
                 reused_summary = _summary_of(existing)
                 reused_summary["title"] = function_name
                 reused_summary["row_id"] = function_id
@@ -3392,12 +3413,12 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 seen_questions,
                 departments=departments,
             )
-            level1_rows[function_id] = row_id
             if not commit_report(l1_source_ids):
                 compose_fallbacks(conn)
                 conn.commit()
                 partial_function = True
                 continue
+            level1_rows[function_id] = row_id
             stats["findings_dropped"] += dropped
             stats["open_questions"] += open_questions
             l1_summary = _summary_of(report)
@@ -3439,11 +3460,27 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             missing_inputs = bool(function_groups) or any(
                 cluster["summary"] is None for cluster in clusters
             )
-            company_inputs = [
-                cluster["summary"]
-                for cluster in clusters
-                if cluster["summary"] is not None
+            # A withdrawal may have blanked topics during department generation.
+            topic_ids = [
+                c["row_id"] for c in clusters if c["summary"] is not None and c["row_id"]
             ]
+            topics = {
+                str(row[0]): _parse_row(row)
+                for row in conn.execute(
+                    f"SELECT {_ROW_COLUMNS} FROM cmap.community "
+                    "WHERE id = ANY(%s::uuid[]) AND report_md IS NOT NULL "
+                    "AND source_ids IS NOT NULL",
+                    (topic_ids,),
+                ).fetchall()
+            }
+            company_inputs = []
+            for topic_id in topic_ids:
+                if topic_id not in topics:
+                    missing_inputs = True
+                    continue
+                topic = topics[topic_id]
+                input_sources.update(topic["source_ids"])
+                company_inputs.append(_summary_of(topic))
         incomplete_children = missing_inputs or stats["reports_failed"] > 0
         matrix_lines = _handoff_matrix_lines(
             edges, function_names, _flow_performer_pairs(conn)
