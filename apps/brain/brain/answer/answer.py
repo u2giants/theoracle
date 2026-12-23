@@ -124,6 +124,9 @@ SUPPORT_REWRITE_PROMPT_PATH = PROMPTS_DIR / "support_rewrite.md"
 
 TOP_ENTITIES = 8
 # Nearest entities read off the vector index before the live check (#768).
+# #1920: entities the compact (binary) vector index hands to the exact ranking and
+# the word match. 1000 keeps about 98% of the exact nearest eight.
+ENTITY_CANDIDATE_POOL = 1000
 NEAREST_ENTITY_POOL = 200
 GRAPH_NODE_CAP = 60
 GRAPH_EDGE_CAP = 150
@@ -1368,6 +1371,7 @@ def _bounded_rows(
     deadline: float | None = None,
     strategies: list[str] | None = None,
     timeout_ms: int = SEARCH_QUERY_TIMEOUT_MS,
+    setup: tuple[str, ...] = (),
 ) -> list[Any]:
     """Run one search statement under its own timeout; on timeout, no rows.
 
@@ -1382,6 +1386,8 @@ def _bounded_rows(
         try:
             with conn.transaction():
                 conn.execute(f"SET LOCAL statement_timeout = '{timeout_ms}ms'")
+                for statement in setup:
+                    conn.execute(statement)
                 rows = conn.execute(sql, params).fetchall()
                 # A released savepoint keeps SET LOCAL; do not pass this
                 # statement's remaining time on to the caller's later queries.
@@ -1461,30 +1467,53 @@ def _select_entities(
         # nearest entities are taken first, then the floor and live checks apply.
         # C2/#768: a slow nearest-entity query degrades the answer (no entity
         # narrowing, marked in the trace) instead of failing it.
-        rows = _bounded_rows(
-            conn,
-            "entity_nearest",
-            "WITH near AS MATERIALIZED ("
-            "SELECT e.id, e.embedding <=> %s::vector AS distance "
-            "FROM cmap.entity e WHERE e.embedding IS NOT NULL" + scope + " "
-            "ORDER BY distance LIMIT %s"
-            ") SELECT e.id::text, e.entity_type, e.canonical_name, e.description, "
-            "e.mention_count, e.source_count "
-            "FROM near JOIN cmap.entity e ON e.id = near.id "
-            "WHERE 1 - near.distance >= %s" + live + " "
-            "ORDER BY near.distance, e.id LIMIT %s",
-            [
-                vec,
-                *scope_params,
-                NEAREST_ENTITY_POOL,
-                SIMILARITY_FLOOR,
-                *vis_params,
-                TOP_ENTITIES,
-            ],
-            deadline=deadline,
-            strategies=strategies,
-            timeout_ms=NEAREST_ENTITY_TIMEOUT_MS,
-        )
+        # #1920: the full-vector index reads tens of thousands of pages per
+        # question. The binary index is about 20x smaller and picks candidates;
+        # the exact cosine distance then ranks them.
+        pool_ids = [
+            str(row[0])
+            for row in _bounded_rows(
+                conn,
+                "entity_nearest",
+                "SELECT e.id::text FROM cmap.entity e WHERE e.embedding IS NOT NULL"
+                + scope
+                + " ORDER BY binary_quantize(e.embedding)::bit(1024) "
+                "<~> binary_quantize(%s::vector)::bit(1024) LIMIT %s",
+                [*scope_params, vec, ENTITY_CANDIDATE_POOL],
+                deadline=deadline,
+                strategies=strategies,
+                timeout_ms=NEAREST_ENTITY_TIMEOUT_MS,
+                setup=(
+                    "SET LOCAL hnsw.iterative_scan = relaxed_order",
+                    "SET LOCAL hnsw.ef_search = 1000",
+                ),
+            )
+        ]
+        rows: list[Any] = []
+        if pool_ids:
+            rows = _bounded_rows(
+                conn,
+                "entity_nearest",
+                "WITH near AS MATERIALIZED ("
+                "SELECT e.id, e.embedding <=> %s::vector AS distance "
+                "FROM cmap.entity e WHERE e.id = ANY(%s::uuid[]) "
+                "ORDER BY distance LIMIT %s"
+                ") SELECT e.id::text, e.entity_type, e.canonical_name, e.description, "
+                "e.mention_count, e.source_count "
+                "FROM near JOIN cmap.entity e ON e.id = near.id "
+                "WHERE 1 - near.distance >= %s" + live + " "
+                "ORDER BY near.distance, e.id LIMIT %s",
+                [
+                    vec,
+                    pool_ids,
+                    NEAREST_ENTITY_POOL,
+                    SIMILARITY_FLOOR,
+                    *vis_params,
+                    TOP_ENTITIES,
+                ],
+                deadline=deadline,
+                strategies=strategies,
+            )
         # #768 5.1: lexical arm on entity names/descriptions ('simple' config,
         # so codes and CJK names match exactly); no cosine floor. #1920: the
         # per-entity evidence check walks the matches best first and stops once it
@@ -1492,6 +1521,20 @@ def _select_entities(
         lexical_rows: list[Any] = []
         entity_query = lexical.entity_query_sql(question)
         if entity_query is not None:
+            # #1920: reading every name that holds a common word takes longer
+            # than the whole stage. Words are matched among the nearest
+            # candidates and the entities not yet embedded; codes and CJK
+            # names are still matched across the whole table.
+            candidate_sql = [
+                "SELECT unnest(%s::uuid[]) AS id",
+                "SELECT id FROM cmap.entity WHERE embedding IS NULL",
+            ]
+            candidate_params: list[Any] = [pool_ids]
+            for query_sql, query_params in lexical.simple_queries(question):
+                candidate_sql.append(
+                    "SELECT id FROM cmap.entity WHERE fts_simple @@ " + query_sql
+                )
+                candidate_params.extend(query_params)
             try:
                 lexical_rows = _bounded_rows(
                     conn,
@@ -1499,7 +1542,8 @@ def _select_entities(
                     "SELECT e.id::text, e.entity_type, e.canonical_name, "
                     "e.description, e.mention_count, e.source_count "
                     "FROM (SELECT c.*, ts_rank_cd(c.fts_simple, q.query) AS lex_rank "
-                    "FROM cmap.entity c CROSS JOIN (SELECT "
+                    "FROM (" + " UNION ".join(candidate_sql) + ") cand "
+                    "JOIN cmap.entity c ON c.id = cand.id CROSS JOIN (SELECT "
                     + entity_query[0]
                     + " AS query) q WHERE c.fts_simple @@ q.query "
                     "AND ts_rank_cd(c.fts_simple, q.query) > 0"
@@ -1509,7 +1553,13 @@ def _select_entities(
                     + " ORDER BY lex_rank DESC, c.id OFFSET 0) e WHERE true"
                     + live
                     + " ORDER BY e.lex_rank DESC, e.id LIMIT %s",
-                    [*entity_query[1], *scope_params, *vis_params, TOP_ENTITIES],
+                    [
+                        *candidate_params,
+                        *entity_query[1],
+                        *scope_params,
+                        *vis_params,
+                        TOP_ENTITIES,
+                    ],
                     deadline=deadline,
                     strategies=strategies,
                 )

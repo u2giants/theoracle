@@ -138,7 +138,7 @@ class _Rows:
 
 class _SlowNearConn:
     def execute(self, sql: str, *_a: Any, **_k: Any) -> _Rows:
-        if "WITH near" in sql:
+        if "binary_quantize" in sql:
             from psycopg.errors import QueryCanceled
 
             raise QueryCanceled("canceling statement due to statement timeout")

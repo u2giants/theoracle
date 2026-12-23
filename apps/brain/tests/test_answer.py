@@ -1917,3 +1917,33 @@ def test_forwarded_and_revised_inputs_count_once() -> None:
     assert one.denominator == 2 and one.result == pytest.approx(12.0)
     assert one.id == two.id and one.result == two.result
     assert {i.record_id: i.source_ids for i in one.inputs}["PO-1"] == ("src-a",)
+
+
+def test_word_match_covers_entities_not_yet_embedded(answer_env: None, db: Any) -> None:
+    from brain.migrate import build_concurrent_indexes
+
+    licensing = _seed_functions(db)["licensing"]
+    chunk = _seed_function_chunk(db, licensing, "Licensing keeps a log.", "unembedded")
+    entity = db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name, mention_count, "
+        "source_count) VALUES ('Step', 'Lexicalghost', 1, 1) RETURNING id::text"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, "
+        "normalized_name, quote, entity_id) "
+        "SELECT id, 'Step', 'Lexicalghost', 'lexicalghost', text, %s "
+        "FROM cmap.chunk WHERE id = %s",
+        (entity, chunk),
+    )
+    db.commit()
+    build_concurrent_indexes()  # start-up builds these in the background
+    indexes = {
+        row[0]
+        for row in db.execute(
+            "SELECT indexname FROM pg_indexes WHERE schemaname = 'cmap' "
+            "AND tablename = 'entity'"
+        ).fetchall()
+    }
+    assert {"entity_embedding_bq_hnsw_idx", "entity_unembedded_idx"} <= indexes
+    selected = answer_mod._select_entities("Who owns Lexicalghost?", _direction(0.0))
+    assert [item["id"] for item in selected] == [entity]
