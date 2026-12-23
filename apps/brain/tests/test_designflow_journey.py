@@ -7,6 +7,7 @@ from datetime import date
 import psycopg
 
 from brain.extract import designflow_journey as dj
+from brain.extract import designflow_licensing as dl
 
 
 class _Src:
@@ -26,15 +27,15 @@ class _Src:
             rows = [self.rfq]
         elif 'FROM dflow_prod."RFQVendor"' in sql:
             rows = [self.quotes]
-        elif "FROM plm.designflow_item" in sql and "count(*)" in sql:
+        elif 'FROM dflow_prod."itemHeader"' in sql and "count(*)" in sql:
             rows = [(10, 4, 6)]
-        elif "FROM plm.designflow_item" in sql:
+        elif 'FROM dflow_prod."itemHeader"' in sql:
             rows = [("A100", date(2026, 11, 1), "REF-1")]
-        elif "licensing_feedback" in sql:
+        elif "licensingFeedbackReply" in sql:
             rows = [(3, 2)]
-        elif "FROM plm.licensing_status" in sql and "milestone" in sql:
+        elif "licensingMilestone" in sql:
             rows = [("submission", 5)]
-        elif "GROUP BY status" in sql:
+        elif "GROUP BY l.status" in sql:
             rows = [("Concept Approved", 7, 5)] if "concept" in params["re"] else []
         else:
             rows = [("A100", "Concept Approved", "11/2/2026")]
@@ -75,10 +76,16 @@ def test_stage_documents_skips_costing_on_insufficient_privilege():
     assert "costing" not in docs
 
 
-def test_milestone_sql_reads_canonical_licensing_status_not_revoked_snapshot():
-    assert "plm.licensing_status" in dj.MILESTONE_SQL
-    assert "licensingMilestone" not in dj.MILESTONE_SQL
-    assert "nullif(btrim(milestone), '') IS NOT NULL" in dj.MILESTONE_SQL
+def test_design_and_licensing_read_live_tables_not_the_stopped_copies():
+    live = (
+        dj.DESIGN_COUNTS_SQL, dj.DESIGN_EXAMPLES_SQL, dj.STATUS_COUNTS_SQL,
+        dj.STATUS_EXAMPLES_SQL, dj.FEEDBACK_SQL, dj.MILESTONE_SQL, dl.RECORDS_SQL,
+    )
+    for sql in live:
+        assert "FROM dflow_prod." in sql
+        assert "plm." not in sql
+    assert 'FROM dflow_prod."itemHeader" h' in dl.ITEMS_SQL
+    assert "nullif(btrim(stage), '') IS NOT NULL" in dj.MILESTONE_SQL
 
 
 def test_costing_reads_designflow_live_tables_not_the_stopped_copy():
