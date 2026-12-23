@@ -156,10 +156,12 @@ def search(
     bits = "".join("1" if value > 0 else "0" for value in vector)
     if scoped:
         # A function may hold very few texts: find them all, then rank them.
+        # IS TRUE keeps the test a hashed filter on one pass over the table;
+        # as a join the planner looked up each held text by key (1 s of 2.2 s).
         candidates = run(
             f"WITH held AS MATERIALIZED (SELECT DISTINCT c.key FROM {_COPIES}{where}) "
             "SELECT g.key FROM cmap.passage_signature g "
-            "WHERE g.key IN (SELECT key FROM held) "
+            "WHERE (g.key IN (SELECT key FROM held)) IS TRUE "
             "ORDER BY g.bits <~> %s::bit(1024), g.key LIMIT %s",
             [*where_params, bits, CANDIDATES],
         )
