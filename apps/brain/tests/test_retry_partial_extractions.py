@@ -248,3 +248,26 @@ def test_retry_partial_respects_limit_and_empty_body(
         "skipped_active": 0,
         "by_origin": {"clickup": 1},
     }
+
+
+def test_retry_partial_can_select_only_uploads(
+    db: Any, client: Any, admin_headers: dict[str, str]
+) -> None:
+    """Uploads have no origin; ``unknown`` picks them and nothing else."""
+    upload, _ = _seed_source(db, "upload", origin=None, read_state="failed", minute=9)
+    _seed_source(db, "older-email", origin="email", minute=1)
+    _seed_source(db, "upload-no-error", origin=None, minute=2, failed_stages=())
+
+    body = client.post(
+        "/jobs/retry-partial-extractions",
+        headers=admin_headers,
+        json={"origins": ["unknown"]},
+    ).json()
+
+    assert body["relations_queued"] == 1
+    assert body["classify_extract_queued"] == 0
+    assert body["by_origin"] == {"unknown": 1}
+    jobs = db.execute(
+        "SELECT payload->>'source_id' FROM cmap.job WHERE kind = 'relations'"
+    ).fetchall()
+    assert [row[0] for row in jobs] == [upload]
