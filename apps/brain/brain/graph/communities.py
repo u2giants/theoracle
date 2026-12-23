@@ -3378,8 +3378,6 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 frontier,
                 [(SCOPE_L0, "", context) for context in chunk_contexts],
             )
-            question_entries: list[tuple[dict[str, Any], list[str]]] = []
-            committed_chunk_sources: set[str] = set()
             for cluster, report in zip(chunk, asked, strict=True):
                 if report is None:
                     # A failed child leaves no row; its parents are regenerated
@@ -3411,12 +3409,22 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                         if str(source_id) in valid_sources
                     }
                 )
-                # One commit per report: a withdrawn source costs the reports
-                # that used it, not the whole chunk (#1921).
+                # Publish questions with their report. A rollback must also
+                # leave shared questions available to the next topic.
+                report_seen = seen_questions.copy()
+                open_questions = _store_open_questions(
+                    conn,
+                    report,
+                    cluster["member_ids"],
+                    frontier,
+                    cfg,
+                    report_seen,
+                    departments=departments,
+                )
                 if not commit_report(cluster["source_ids"]):
                     continue
-                committed_chunk_sources.update(cluster["source_ids"])
-                question_entries.append((report, cluster["member_ids"]))
+                seen_questions = report_seen
+                stats["open_questions"] += open_questions
                 stats["findings_dropped"] += dropped
                 if not cluster["context_incomplete"]:
                     stats["l0_completed"] += 1
@@ -3424,16 +3432,6 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 cluster["summary"] = _summary_of(report)
                 cluster["kept"] = True
                 stats["reports"] += 1
-            open_questions = _store_open_questions_chunk(
-                conn,
-                question_entries,
-                frontier,
-                cfg,
-                seen_questions,
-                departments=departments,
-            )
-            if commit_report(sorted(committed_chunk_sources)):
-                stats["open_questions"] += open_questions
             start += len(chunk)
             logger.info(
                 "communities l0 progress: %d/%d",
