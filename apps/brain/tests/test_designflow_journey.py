@@ -81,6 +81,12 @@ def test_milestone_sql_reads_canonical_licensing_status_not_revoked_snapshot():
     assert "nullif(btrim(milestone), '') IS NOT NULL" in dj.MILESTONE_SQL
 
 
+def test_costing_reads_designflow_live_tables_not_the_stopped_copy():
+    for sql in (dj.COSTING_COUNTS_SQL, dj.COSTING_QUOTES_SQL, dj.COSTING_EXAMPLES_SQL):
+        assert 'dflow_prod."RFQ' in sql
+        assert 'plm."RFQ' not in sql
+
+
 def test_sync_skips_without_url(monkeypatch):
     cfg = type("C", (), {
         "order_history_database_url": None,
