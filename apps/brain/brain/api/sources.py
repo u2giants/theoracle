@@ -965,8 +965,9 @@ def retry_partial_extractions(
 
     Targets only sources in ``partial`` or ``failed`` state that have failed
     ``cmap.extraction`` rows (never deleting chunks, and scoped to ``origins``
-    when provided). Skips any source with a ``queued`` or ``running``
-    ``read_source``, ``classify_extract``, or ``relations`` job.
+    when provided; ``unknown`` means uploads, which have no origin). Skips any
+    source with a ``queued`` or ``running`` ``read_source``,
+    ``classify_extract``, or ``relations`` job.
     """
     del user
     opts = body or RetryPartialExtractionsBody()
@@ -986,15 +987,19 @@ def retry_partial_extractions(
         active_ids = {str(row[0]) for row in active_rows if row[0] is not None}
 
         candidate_rows = conn.execute(
-            "SELECT s.id::text, s.origin, bool_or(e.stage = 'flat') AS has_failed_flat "
-            "FROM cmap.extraction e "
-            "JOIN cmap.chunk c ON c.id = e.chunk_id "
-            "JOIN cmap.source s ON s.id = c.source_id "
-            "WHERE e.error IS NOT NULL "
-            "AND s.retracted_at IS NULL "
-            "AND s.read_state IN ('partial', 'failed') "
-            "AND (%s::text[] IS NULL OR s.origin = ANY(%s::text[])) "
-            "GROUP BY s.id, s.origin, s.created_at "
+            # Start from the few unfinished sources. Joined freely, the planner
+            # scanned every chunk and hit the 2-minute statement timeout.
+            "WITH unfinished AS MATERIALIZED ("
+            "  SELECT id, origin, created_at FROM cmap.source "
+            "  WHERE retracted_at IS NULL AND read_state IN ('partial', 'failed') "
+            "  AND (%s::text[] IS NULL OR COALESCE(origin, 'unknown') = ANY(%s::text[]))"
+            ") "
+            "SELECT s.id::text, s.origin, f.has_failed_flat FROM unfinished s "
+            "CROSS JOIN LATERAL ("
+            "  SELECT bool_or(e.stage = 'flat') AS has_failed_flat "
+            "  FROM (SELECT id FROM cmap.chunk WHERE source_id = s.id OFFSET 0) c "
+            "  JOIN cmap.extraction e ON e.chunk_id = c.id AND e.error IS NOT NULL"
+            ") f WHERE f.has_failed_flat IS NOT NULL "
             "ORDER BY s.created_at, s.id",
             (origins, origins),
         ).fetchall()
