@@ -11,6 +11,10 @@ import psycopg
 from brain.config import get_settings
 
 EXPECTED_TABLES = {
+    "passage_signature",  # added by #1920 (sql/095_passage_signatures.sql)
+    "passage_vector",  # added by #1920 (sql/095_passage_signatures.sql)
+    "chunk_passage",  # added by #1920 (sql/095_passage_signatures.sql)
+    "passage_backfill",  # added by #1920 (sql/095_passage_signatures.sql)
     "email_conversation_alias",  # added by #768 B3 (sql/085_email_conversation_alias.sql)
     "understanding_correction",  # added by #768 R1.4 (sql/084_r1_corrections_and_stage_timing.sql)
     "stage_timing_finding",  # added by #768 R1.7 (sql/084_r1_corrections_and_stage_timing.sql)

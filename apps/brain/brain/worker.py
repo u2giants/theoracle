@@ -60,6 +60,7 @@ from brain.interview.tick import handle_interview_tick, maybe_queue_interview_ti
 from brain.learnings import handle_curate_learnings, maybe_queue_curate_learnings
 from brain.llm import background_pricing, is_non_retryable_exception
 from brain.meetings.sweep import handle_meeting_sweep, maybe_queue_meeting_sweep
+from brain.passage_index import handle_passage_index, maybe_queue_passage_index
 from brain.proactive import handle_proactive_tick, maybe_queue_proactive_tick
 from brain.process_mining import handle_process_mining, maybe_queue_process_mining
 from brain.process_pass import handle_process_pass
@@ -90,6 +91,7 @@ HANDLERS: dict[str, Handler] = {
     "proactive_tick": handle_proactive_tick,
     "curate_learnings": handle_curate_learnings,
     "resolve": handle_resolve,
+    "passage_index": handle_passage_index,
     "function_assign": handle_function_assign,
     "process_pass": handle_process_pass,
     "contradictions": handle_contradictions,
@@ -244,6 +246,8 @@ PRIORITY_KINDS: tuple[str, ...] = (
     # The whole-map function rollup after linking also waits behind per-source
     # decisions unless it gets a turn in the existing priority group (#768).
     "function_assign",
+    # The one-time fill of the passage search tables runs in short slices (#1920).
+    "passage_index",
     # New mail and chats become sources (bounded runs) ahead of a read backlog
     # that drains at about 36 an hour (#768, 2026-12-08).
     "intake_ingest",
@@ -379,6 +383,9 @@ def run_handler(job: dict[str, Any]) -> FlatProgress | AttachmentReadDeferred | 
             progress = handle_classify_extract(job, should_pause=is_draining)
             if progress is not None:
                 return replace(progress, claimed_at=job["started_at"])
+        if handler is handle_passage_index:
+            handle_passage_index(job, should_pause=is_draining)
+            return None
         if handler is handle_read_source:
             return handle_read_source(job)
         handler(job)
@@ -709,6 +716,7 @@ def _run_main_schedules(stop: threading.Event | None = None) -> None:
         ("structured backfill scheduling", _queue_structured_backfill_when_due),
         ("message intake scheduling", maybe_queue_intake),
         ("meeting sweep scheduling", maybe_queue_meeting_sweep),
+        ("passage index scheduling", maybe_queue_passage_index),
         ("chain healing scheduling", maybe_queue_ensure_chain),
         ("glossary drift scheduling", maybe_queue_glossary_drift),
         ("eval draft scheduling", maybe_queue_eval_draft),
