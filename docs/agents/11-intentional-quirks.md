@@ -623,9 +623,6 @@ This is the safety policy's generic SQL heuristic, and a repo-local declaration 
 2. **Persistent rejection guard + owner Teams alert (`brain.route_guard`, SQL `081_model_route_guard.sql`)**: On the first content/policy refusal (stage-scoped) or provider key/model disable (provider-wide `stage='*'`), Oracle immediately latches the stage onto its 2nd-best model in both memory and `cmap.model_route_guard` so subsequent calls never barrel through the rejecting provider across restarts, and sends one deduplicated 1:1 Teams alert to the owner via `/api/teams/bot/proactive` (`x-brain-token` + admin `x-user-id` from `public.employee_identities`). Inspect via `GET /models/route-guards` and clear via admin-only `POST /models/route-guards/{id}/clear`.
 3. **Seat baseline after Dec 14–16 Straitly incident (#1751)**: `grade` and `contradictions` remain on `meta-direct/muse-ember-1.1` (where Ember beat Luna on both judges in the Dec 9 bake-off); `relations_messages`, `resolve`, `process`, `reports`, `recommend`, `intake_gate`, and `vision` are seated on `openai-direct/gpt-6-luna` in POP Admin, with `relations_messages` auto-guarded to Ember whenever Straitly refuses raw messages until cleared.
 
-
-
-
 ### Reports after a withdrawal are assembled, not rewritten; only the top 50 topics per area are reported (#1921, 2026-12-22)
 
 Looks like:
@@ -636,3 +633,14 @@ When a source is withdrawn or retracted (mail, ClickUp, file), every report whos
 
 Do not change because:
 Blanking alone left every department and the company empty for days, and reporting every cluster (about 21,000 at about 750 a run) never finished, so most departments never got a report. Every new path that retracts a source must go through `retract_or_delete_source_data` or `invalidate_reports`, or its text stays readable in reports.
+
+### Answer searches: scope is tested per row, and word search ranks a bounded set (#1920)
+
+Never pass a department's entity ids into a search (`id = ANY(...)`): a
+department holds hundreds of thousands and the query runs for minutes. Test
+membership with `EXISTS`, so Postgres picks the index or the scope first.
+Passage word search ranks only the `LEXICAL_CANDIDATE_POOL` matches nearest the
+question, because a common word matches hundreds of thousands of passages; each
+code is searched on its own so a date cannot crowd out an order number. Passage
+and entity search statements run through `_bounded_rows`: their own timeout, and
+a cancelled one loses only itself.
