@@ -2056,7 +2056,7 @@ def handle_relations(job: dict[str, Any]) -> None:
         if finish_source(source_id, generation=generation) is not None:
             source_chain_ended(source_id, failed=True, generation=generation)
         return
-    if not done:
+    if not done and not pair_mode:
         # A fresh extraction (first run, or a new prompt hash): replace the
         # source's old relations rather than adding to them (repair plan A8).
         if not _clear_relations(source_id, generation=generation):
@@ -2068,7 +2068,11 @@ def handle_relations(job: dict[str, Any]) -> None:
             len(pending),
         )
         return
-    claimed = _load_identity_index(source_id)
+    # Uploads clear when their first new result is in hand, so an outage of the
+    # models leaves an already read document with the connections it had.
+    claimed = None if pair_mode and not done else _load_identity_index(source_id)
+    claim_lock = threading.Lock()
+    superseded = False
 
     cap_error: FrontierCapReached | None = None
     written = 0
@@ -2246,6 +2250,17 @@ def handle_relations(job: dict[str, Any]) -> None:
         else {}
     )
 
+    def _claimed() -> _IdentityIndex | None:
+        """The dedupe index, once old relations are gone; None if re-read since."""
+        nonlocal claimed, superseded
+        with claim_lock:
+            if claimed is None and not superseded:
+                if _clear_relations(source_id, generation=generation):
+                    claimed = _load_identity_index(source_id)
+                else:
+                    superseded = True
+            return claimed
+
     def _one(item: tuple[str, list[WindowEntry]]) -> ChunkResult:
         """Extract, embed and store one window's relations."""
         token = _ACTIVE_RELATIONS_STAGE.set(active_stage)
@@ -2266,7 +2281,9 @@ def handle_relations(job: dict[str, Any]) -> None:
             lambda: _embed_new_mentions(result, counters),
             f"embedding new mentions of chunk {item[0]}",
         )
-        _write_result(result, prompt_hash, model, claimed)
+        index = _claimed()
+        if index is not None:
+            _write_result(result, prompt_hash, model, index)
         return result
 
     if sync_pending:
@@ -2297,6 +2314,8 @@ def handle_relations(job: dict[str, Any]) -> None:
                 written += 1
                 relation_count += len(result.relations)
     _record_usage(job.get("id"), counters.usage)
+    if superseded:
+        return
     _record_drop_reasons(
         source_id, counters.drops, resuming=bool(done), generation=generation
     )

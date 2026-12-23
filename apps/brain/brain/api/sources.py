@@ -998,6 +998,8 @@ def retry_partial_extractions(
     """
     del user
     opts = body or RetryPartialExtractionsBody()
+    if opts.outdated_uploads and opts.origins is not None:
+        raise HTTPException(400, "outdated_uploads selects uploads; leave origins out")
     origins = (
         [str(origin) for origin in opts.origins] if opts.origins is not None else None
     )

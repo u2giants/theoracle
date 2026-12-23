@@ -261,3 +261,50 @@ def test_only_uploaded_documents_with_both_seats_use_pairs(
     rel.handle_relations({"payload": {"source_id": "s"}})
     wanted = pairs.prompt_hash() if expected == "pairs" else rel.relations_prompt_hash()
     assert used == [("hash", wanted), ("method", expected)]
+
+
+@pytest.mark.parametrize(
+    ("models_up", "reread_since", "expected"),
+    [
+        (False, False, []),
+        (True, False, ["clear", "index", "write", "write"]),
+        (True, True, ["clear"]),
+    ],
+)
+def test_old_connections_go_only_once_a_new_result_is_in_hand(
+    monkeypatch: pytest.MonkeyPatch, models_up: bool, reread_since: bool, expected: list[str]
+) -> None:
+    """An outage leaves an already read document with the connections it had."""
+    settings = Settings(
+        brain_colab_lease_enabled=False, brain_frontier_model="m1", brain_second_relations_model="m2"
+    )
+    events: list[str] = []
+
+    def extract(chunk_id: str, *_: Any) -> rel.ChunkResult:
+        if not models_up:
+            raise rel.RelationsError("both models are down")
+        return rel.ChunkResult(chunk_id, {}, {}, [], [], (chunk_id,))
+
+    monkeypatch.setattr(rel, "get_settings", lambda: settings)
+    monkeypatch.setattr(rel, "stage_model", lambda _s, _stage: "m1")
+    monkeypatch.setattr(pairs, "stage_model", lambda _s, _stage: "m1")
+    monkeypatch.setattr(rel, "message_relations_chosen", lambda _s: False)
+    monkeypatch.setattr(rel, "_source_origin", lambda _: None)
+    monkeypatch.setattr(rel, "_load_chunks", lambda _: ("docx", [("c1", CONTEXT, None), ("c2", ANCHOR, None)]))
+    monkeypatch.setattr(rel, "_load_mentions", lambda _: {})
+    monkeypatch.setattr(rel, "_load_done", lambda *_: set())
+    monkeypatch.setattr(rel, "_clear_relations", lambda *_a, **_k: events.append("clear") or not reread_since)
+    monkeypatch.setattr(rel, "_load_identity_index", lambda _: events.append("index") or rel._IdentityIndex(set()))
+    monkeypatch.setattr(rel, "_write_result", lambda *_a, **_k: events.append("write"))
+    monkeypatch.setattr(pairs, "extract_window", extract)
+    for name in ("_embed_new_mentions", "_record_usage", "_record_drop_reasons", "record_chunk_failure"):
+        monkeypatch.setattr(rel, name, lambda *_a, **_k: None)
+    monkeypatch.setattr(rel, "finish_source", lambda *_a, **_k: None)
+
+    job = {"payload": {"source_id": "s"}}
+    if models_up:
+        rel.handle_relations(job)
+    else:
+        with pytest.raises(rel.RelationsError):
+            rel.handle_relations(job)
+    assert events == expected

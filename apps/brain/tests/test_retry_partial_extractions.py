@@ -316,3 +316,9 @@ def test_retry_can_rerun_uploads_read_by_an_earlier_method(
     ).fetchall()
     assert [row[0] for row in jobs] == [old]
     assert post()["relations_queued"] == 0
+    both = client.post(
+        "/jobs/retry-partial-extractions",
+        headers=admin_headers,
+        json={"outdated_uploads": True, "origins": ["email"]},
+    )
+    assert both.status_code == 400
