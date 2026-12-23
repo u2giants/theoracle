@@ -1761,3 +1761,55 @@ def test_build_pauses_between_units_for_a_question(
     stats = run_communities()
     assert stats["reports"] > 0
     assert len(pauses) >= 3  # grouping, then each report level
+
+
+def test_trimmed_quote_load_picks_what_the_full_load_picks(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1921: one pass keeps only the quotes a report can use, and no others."""
+    vendor = str(_entity(db, "Vendor", "Sample Vendor"))
+    for number in range(4):
+        source = _seed_text(db, f"Sample Vendor file {number}.", f"trim-{number}")
+        for line in range(5):
+            mention = _mention(db, source, "Vendor", "Sample Vendor", vendor)
+            db.execute(
+                "UPDATE cmap.mention SET quote = %s WHERE id = %s",
+                (f"line {number}-{line}", mention),
+            )
+    monkeypatch.setattr(communities_mod, "MAX_QUOTES_IN_CONTEXT", 2)
+
+    loaded = communities_mod._quote_rows_bulk(db, [vendor])
+
+    assert len(loaded[vendor]) < 20
+    assert communities_mod._pick_quotes_from_rows(
+        loaded[vendor]
+    ) == communities_mod._quote_rows(db, [vendor])
+
+    gone = loaded[vendor][0][2]
+    db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (gone,))
+    readable = communities_mod._still_readable(db, loaded, [vendor])[vendor]
+    assert readable
+    assert gone not in {row[2] for row in readable}
+
+
+def test_build_reads_quotes_once_for_all_report_groups(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    _seed_approval_map(db)
+    _seed_second_cluster(db)
+    db.commit()
+    run_project()
+    _fake(monkeypatch)
+    reads: list[int] = []
+    load = communities_mod._quote_rows_bulk
+    monkeypatch.setattr(
+        communities_mod,
+        "_quote_rows_bulk",
+        lambda conn, ids: reads.append(len(ids)) or load(conn, ids),
+    )
+    monkeypatch.setattr(communities_mod, "L0_ASK_CHUNK", 1)
+
+    stats = run_communities()
+
+    assert stats["l0_completed"] >= 2
+    assert len(reads) == 1
