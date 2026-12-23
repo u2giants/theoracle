@@ -2622,7 +2622,7 @@ def _decision_children(
     """
     where = "d.function_id = %s" if function_id else "d.function_id IS NOT NULL"
     rows = conn.execute(
-        "SELECT d.title, d.summary, d.source_id::text FROM cmap.decision_record d "
+        "SELECT d.kind, d.title, d.summary, d.source_id::text FROM cmap.decision_record d "
         "JOIN cmap.source s ON s.id = d.source_id "
         f"WHERE {where} AND d.lifecycle_state = 'active' AND d.retracted_at IS NULL "
         "AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace' "
@@ -2636,12 +2636,12 @@ def _decision_children(
     ).fetchall()
     return [
         {
-            "title": str(title),
+            "title": f"{kind.capitalize()}: {title}",
             "summary": str(summary),
             "findings": [
                 {
-                    "kind": "rule",
-                    "stance": "practice",
+                    "kind": kind,
+                    "stance": "report",
                     "text": str(title),
                     "source_ids": [str(source_id)],
                 }
@@ -2649,7 +2649,7 @@ def _decision_children(
             "source_ids": frozenset([str(source_id)]),
             "entity_ids": [],
         }
-        for title, summary, source_id in rows
+        for kind, title, summary, source_id in rows
     ]
 
 
