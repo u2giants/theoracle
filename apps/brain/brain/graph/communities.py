@@ -722,8 +722,8 @@ def _saved_clusters(
 ) -> list[dict[str, Any]] | None:
     """The grouping an unfinished build of this map version saved, if any (#1921).
 
-    Members that are gone are dropped; entities added since wait for the next
-    map version.
+    Function assignments can change without a new graph version. Reuse only
+    when every current entity/function pair appears exactly once.
     """
     row = conn.execute(
         "SELECT clusters FROM cmap.community_clustering WHERE graph_version = %s "
@@ -739,18 +739,22 @@ def _saved_clusters(
     clusters: list[dict[str, Any]] = []
     for function_id, member_ids in row[0]:
         if function_id not in by_function:
-            continue
+            return None
         bucket, node_by_id = by_function[function_id]
-        present = [entity_id for entity_id in member_ids if entity_id in node_by_id]
-        if present:
-            clusters.append(
-                {
-                    "function_id": function_id,
-                    "function_name": bucket["function_name"],
-                    "member_ids": present,
-                    "members": [node_by_id[entity_id] for entity_id in present],
-                }
-            )
+        try:
+            members = [node_by_id.pop(entity_id) for entity_id in member_ids]
+        except KeyError:
+            return None
+        clusters.append(
+            {
+                "function_id": function_id,
+                "function_name": bucket["function_name"],
+                "member_ids": member_ids,
+                "members": members,
+            }
+        )
+    if any(remaining for _, remaining in by_function.values()):
+        return None
     return clusters
 
 
