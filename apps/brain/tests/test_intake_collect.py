@@ -439,6 +439,9 @@ def test_retraction_suppresses_derived_answers_before_and_after_rebuild(
     # #1920: ids are compared as ids; a reference that is not one is not live.
     junk = {**edge, "source_refs": [{"source_id": "not-an-id"}]}
     assert drop_retracted_refs([junk, edge]) == [edge]
+    # #1971: forms Python reads as an id but Postgres may not, beside a live one.
+    odd = {**edge, "source_refs": [{"source_id": f"urn:uuid:{src}"}, {"source_id": f" {src} "}]}
+    assert drop_retracted_refs([odd, edge]) == [edge]
 
     retract_or_delete_source_data(db, [src])
     db.commit()
