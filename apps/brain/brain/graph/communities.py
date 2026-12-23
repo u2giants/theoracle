@@ -2799,7 +2799,10 @@ def _compose_report(
 
 
 def compose_fallbacks(
-    conn: psycopg.Connection, exclude: frozenset[str] = frozenset()
+    conn: psycopg.Connection,
+    exclude: frozenset[str] = frozenset(),
+    *,
+    company_id: str | None = None,
 ) -> int:
     """Fill every blank department and company report from surviving reports.
 
@@ -2838,6 +2841,9 @@ def compose_fallbacks(
         "SELECT id::text, report_md IS NOT NULL FROM cmap.community "
         "WHERE level = 2 ORDER BY graph_version DESC, created_at DESC LIMIT 1"
     ).fetchone()
+    # A rolled-back first publication leaves no company row to refill.
+    if company is None and company_id is not None:
+        company = (company_id, False)
     if company is not None and not company[1]:
         for child_level in (1, 0, None):
             if _compose_report(
@@ -3100,9 +3106,17 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     continue
                 cluster["previous"] = previous
                 cluster["row_id"] = previous["row_id"]
-                cluster["title_override"] = previous["title"] or None
+                # Never carry text forward without all its original sources.
+                prior_sources = previous["source_ids"]
+                covered = prior_sources is not None and prior_sources.issubset(
+                    cluster["source_ids"]
+                )
+                cluster["title_override"] = (
+                    (previous["title"] or None) if covered else None
+                )
                 cluster["reuse"] = (
-                    not previous["incomplete"]
+                    covered
+                    and not previous["incomplete"]
                     and bool(previous["title"])
                     and previous["content_hash"] == cluster["content_hash"]
                 )
@@ -3200,6 +3214,12 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             valid_sources.difference_update(dead)
             disagreements_by_entity = _load_disagreements_by_entity(conn)
             for cluster in clusters:
+                if not dead.isdisjoint(cluster["source_ids"]):
+                    # Descriptions can blend mentions from several sources.
+                    for member in cluster["members"]:
+                        member["description"] = ""
+                    cluster["title_override"] = None
+                    cluster["summary"] = None
                 cluster["source_ids"] = [
                     s for s in cluster["source_ids"] if s not in forgotten
                 ]
@@ -3524,12 +3544,12 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 seen_questions,
                 departments=departments,
             )
-            level1_rows[function_id] = row_id
             if not commit_report(l1_source_ids):
                 compose_fallbacks(conn)
                 conn.commit()
                 partial_function = True
                 continue
+            level1_rows[function_id] = row_id
             stats["findings_dropped"] += dropped
             stats["open_questions"] += open_questions
             l1_summary = _summary_of(report)
@@ -3571,11 +3591,23 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             missing_inputs = bool(function_groups) or any(
                 cluster["summary"] is None for cluster in clusters
             )
-            company_inputs = [
-                cluster["summary"]
-                for cluster in clusters
-                if cluster["summary"] is not None
-            ]
+            # Topics too may have been blanked while departments were written.
+            topic_ids = [c["row_id"] for c in clusters if c["summary"] is not None]
+            rows = conn.execute(
+                f"SELECT {_ROW_COLUMNS} FROM cmap.community "
+                "WHERE id = ANY(%s::uuid[]) AND report_md IS NOT NULL "
+                "AND source_ids IS NOT NULL",
+                (topic_ids,),
+            ).fetchall()
+            topics = {str(row[0]): _parse_row(row) for row in rows}
+            company_inputs = []
+            for topic_id in topic_ids:
+                topic = topics.get(topic_id)
+                if topic is None or not topic["source_ids"] <= valid_sources:
+                    missing_inputs = True
+                    continue
+                input_sources.update(topic["source_ids"])
+                company_inputs.append(_summary_of(topic))
         incomplete_children = missing_inputs or stats["reports_failed"] > 0
         matrix_lines = _handoff_matrix_lines(
             edges, function_names, _flow_performer_pairs(conn)
@@ -3680,7 +3712,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 stats["findings_dropped"] += dropped
                 stats["open_questions"] += open_questions
             else:
-                compose_fallbacks(conn)
+                compose_fallbacks(conn, company_id=company_row)
                 conn.commit()
                 current = _company_row(conn)
                 company_row = current["row_id"] if current else None
