@@ -31,6 +31,7 @@ import logging
 import re
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -1357,11 +1358,14 @@ def _sanitize_message_payload(
 
 
 def _call_with_retries(
-    prompt: str, chunk_id: str, counters: _Counters
-) -> dict[str, Any]:
+    prompt: str,
+    chunk_id: str,
+    counters: _Counters,
+    call: Callable[[str, _Counters], Any] | None = None,
+) -> Any:
     for attempt in range(1, CALL_ATTEMPTS + 1):
         try:
-            return _call_model(prompt, counters)
+            return (call or _call_model)(prompt, counters)
         except FrontierCapReached:
             raise
         except (RelationsError, httpx.HTTPError) as exc:
@@ -2011,11 +2015,18 @@ def handle_relations(job: dict[str, Any]) -> None:
     message_mode = bool(origin) and message_relations_chosen(settings)
     if message_mode:
         _PEOPLE_CONTEXT.set(_people_context(source_id))
+    # Imported late: pair_relations builds on this module.
+    from brain.extract import pair_relations  # noqa: PLC0415
+
+    pair_mode = not origin and not defer_to_colab and pair_relations.enabled(settings)
     active_stage = "relations_messages" if message_mode else "relations"
     model = stage_model(settings, active_stage)
-    prompt_hash = (
-        message_relations_prompt_hash() if message_mode else relations_prompt_hash()
-    )
+    if message_mode:
+        prompt_hash = message_relations_prompt_hash()
+    elif pair_mode:
+        prompt_hash = pair_relations.prompt_hash()
+    else:
+        prompt_hash = relations_prompt_hash()
     mentions = _load_mentions(source_id)
     done = _load_done(source_id, prompt_hash)
     counters = _Counters(settings)
@@ -2239,13 +2250,16 @@ def handle_relations(job: dict[str, Any]) -> None:
         """Extract, embed and store one window's relations."""
         token = _ACTIVE_RELATIONS_STAGE.set(active_stage)
         try:
-            result = _process_window(
-                item[0],
-                item[1],
-                counters,
-                message_mode=message_mode,
-                prior_context=sync_prior.get(item[0], ""),
-            )
+            if pair_mode:
+                result = pair_relations.extract_window(item[0], item[1], counters)
+            else:
+                result = _process_window(
+                    item[0],
+                    item[1],
+                    counters,
+                    message_mode=message_mode,
+                    prior_context=sync_prior.get(item[0], ""),
+                )
         finally:
             _ACTIVE_RELATIONS_STAGE.reset(token)
         with_retries(

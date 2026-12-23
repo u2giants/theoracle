@@ -76,6 +76,9 @@ class Settings(BaseSettings):
     # Message-source relations model (plan_pm_message_intake.md step 2.3, #607).
     # Used for sources with origin IS NOT NULL when set or seated on relations_messages.
     brain_message_relations_model: str | None = None
+    # Second model for uploaded-document relations. When set, both models label
+    # every pair of names (extract/pair_relations.py); unset keeps one call per passage.
+    brain_second_relations_model: str | None = None
     # Pre-ingest thread business-relevance gate model (#607 phase 1).
     brain_intake_gate_model: str | None = None
     brain_intake_gate_batch_enabled: bool = True

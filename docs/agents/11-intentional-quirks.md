@@ -657,3 +657,9 @@ a cancelled one loses only itself.
 - The linked-passages search runs 40 documents at a time, strongest links first, within one statement's time limit. Finished batches are kept, so `skipped_passages_linked_timeout` can mean partial, not empty.
 - Name recounts commit every 50 names and give up the entity-write lock between batches.
 
+## Uploaded documents: two models label every pair of names (2026-12-23)
+
+- `extract/pair_relations.py` runs only for `origin IS NULL` sources with both the `relations` and `relations_second` seats filled. Emptying `relations_second` in POP Admin returns to one call per passage.
+- Never show either model the other's answer or a proposed relation: a model shown an answer tends to approve it, which is why finding and labeling are separate.
+- If one model's reply stays unusable, the other model's labels stand and `pairs_one_answer` counts them. The passage fails only when neither model answered for a pair.
+- Changing any `relations_types.md`, `relations_reread.md` or `relations_label.md` prompt changes the hash, so every uploaded document is due again. Results: `evals/bakeoffs/2026-12-23-document-relations-production.md`.
