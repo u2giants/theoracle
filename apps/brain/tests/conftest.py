@@ -417,6 +417,16 @@ def fake_relations(
 
 
 @pytest.fixture(autouse=True)
+def _no_retention_list(monkeypatch):
+    """Tests must not read OpenRouter's public list of no-retention hosts."""
+    import time  # noqa: PLC0415
+
+    from brain import provider_registry  # noqa: PLC0415
+
+    monkeypatch.setattr(provider_registry, "_ZDR_CACHE", (time.monotonic(), frozenset()))
+
+
+@pytest.fixture(autouse=True)
 def _no_embed_backoff(monkeypatch):
     """Embedding retries wait in production; tests must not."""
     import brain.embed as _embed  # noqa: PLC0415
