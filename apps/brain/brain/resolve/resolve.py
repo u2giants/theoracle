@@ -452,7 +452,8 @@ _walk_after: dict[str, str] = {}
 
 
 def _load_unresolved(
-    conn: psycopg.Connection, source_id: str | None = None, limit: int | None = None
+    conn: psycopg.Connection, source_id: str | None = None, limit: int | None = None,
+    *, walk_after: dict[str, str] | None = None,
 ) -> list[Mention]:
     """Unresolved mentions, longest names first so full names seed entities.
 
@@ -467,6 +468,8 @@ def _load_unresolved(
             (source_id, limit),
         ).fetchall()
         return _ordered(rows)
+    if walk_after is None:
+        walk_after = {}
     rank = " ".join(f"WHEN {group} THEN {n}" for n, group in enumerate(_ORIGIN_GROUPS))
     sources = conn.execute(
         f"SELECT s.id::text, CASE {rank} END FROM cmap.source s ORDER BY s.id"
@@ -474,7 +477,7 @@ def _load_unresolved(
     mentions: list[Mention] = []
     for number, group in enumerate(_ORIGIN_GROUPS):
         ids = [sid for sid, kind in sources if kind == number]
-        start = bisect_right(ids, _walk_after.get(group, ""))
+        start = bisect_right(ids, walk_after.get(group, ""))
         taken: list[Any] = []
         full = False
         while start < len(ids) and not full:
@@ -493,11 +496,11 @@ def _load_unresolved(
                 full = True  # this page may hold more; take it again next time
             else:
                 start += UNRESOLVED_PAGE_SOURCES
-                _walk_after[group] = page[-1]
+                walk_after[group] = page[-1]
         mentions.extend(_ordered(taken))
         if full:
             break
-        _walk_after.pop(group, None)
+        walk_after.pop(group, None)
     return mentions
 
 
@@ -1566,8 +1569,24 @@ def _resolve_batch(
     limit: int,
 ) -> int:
     """Resolve up to ``limit`` mentions using in-memory indexing and parallel waves."""
+    global _walk_after
+    # Publish the cursor only after all linking and count updates succeed.
+    pending = _walk_after.copy()
+    loaded = _link_batch(cfg, frontier, stats, corrections, limit, pending)
+    _walk_after = pending
+    return loaded
+
+
+def _link_batch(
+    cfg: Settings,
+    frontier: _Frontier,
+    stats: dict[str, int],
+    corrections: Corrections,
+    limit: int,
+    walk_after: dict[str, str],
+) -> int:
     with get_pool().connection() as conn:
-        mentions = _load_unresolved(conn, limit=limit)
+        mentions = _load_unresolved(conn, limit=limit, walk_after=walk_after)
         loaded = len(mentions)
         if not mentions:
             return 0
