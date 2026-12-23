@@ -301,9 +301,11 @@ def test_delivery_counts_once_per_message_across_aliases():
     conn = MagicMock()
     raw = {"from": _addr("buyer@retail.example"), "toRecipients": [_addr("a@popcre.com")],
            "ccRecipients": [_addr("a@edgeho.me"), _addr("b@popcre.com")]}
-    conn.cursor.return_value.__enter__.return_value.__iter__.return_value = [
-        (str(i), "email", raw, "", None) for i in range(2)
+    conn.execute.return_value.fetchall.side_effect = [
+        [(str(i), "1") for i in range(2)],
+        [(str(i), "1", "email", raw, "", None) for i in range(2)],
     ]
+    parties._SCANNED.clear()
     merged, _, _ = parties.merge_identities(parties.gather(conn), {}, {}, set(parties.POP_DOMAINS))
     recipient = merged["email:a@popcre.com"]
     assert recipient.received == recipient.origins["email"] == 2

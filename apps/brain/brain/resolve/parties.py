@@ -21,14 +21,19 @@ from __future__ import annotations
 
 import json
 import logging
+import pickle
 import re
+import threading
 import unicodedata
+import zlib
 from collections import Counter, defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import date
 from typing import TYPE_CHECKING, Any
 
 from brain.extract.normalize import normalize_name
+from brain.questions import pause_job_thread
 
 if TYPE_CHECKING:
     from brain.config import Settings
@@ -193,8 +198,58 @@ def _recipient_hints(name: str, email: str | None) -> set[str]:
     return hints
 
 
+# What each kept item adds, by item id: (row version, packed facts). Only new
+# or changed rows are read again; a restart reads them all once (#1920).
+_SCANNED: dict[str, tuple[str, bytes | None]] = {}
+_SCAN_LOCK = threading.Lock()
+SCAN_BATCH = 2000
+_KEPT = "retracted_at IS NULL AND drop_reason IS NULL"
+
+
+def _packed(origin: str, raw: Any, body: str, sent_at: Any) -> bytes | None:
+    if not isinstance(raw, dict):
+        return None
+    (skey, sname), recips = item_parties(origin, raw)
+    if not skey:
+        return None
+    sample = _sample(raw, body, sname) if (body or "").strip() else None
+    return zlib.compress(pickle.dumps((origin, skey, sname, recips, sample, sent_at)), 1)
+
+
+def _scan(conn: Any) -> Iterator[tuple[Any, ...]]:
+    """(item id, origin, sender, recipients, sample, sent) of every kept item.
+
+    A retracted or dropped item is no longer listed, so it is forgotten.
+    """
+    live = conn.execute(
+        f"SELECT id::text, xmin::text FROM cmap.intake_item WHERE {_KEPT}"
+    ).fetchall()
+    with _SCAN_LOCK:
+        for gone in _SCANNED.keys() - {item_id for item_id, _ in live}:
+            del _SCANNED[gone]
+        changed = [i for i, version in live if _SCANNED.get(i, ("",))[0] != version]
+        for start in range(0, len(changed), SCAN_BATCH):
+            pause_job_thread()
+            for item_id, version, origin, raw, body, sent_at in conn.execute(
+                "SELECT id::text, xmin::text, origin, CASE origin "
+                "WHEN 'email' THEN jsonb_build_object('from', raw->'from', 'sender', raw->'sender', "
+                "'toRecipients', raw->'toRecipients', 'ccRecipients', raw->'ccRecipients', 'subject', raw->'subject') "
+                "WHEN 'teams_chat' THEN jsonb_build_object('from', raw->'from', 'mentions', raw->'mentions', 'subject', raw->'subject') "
+                "ELSE jsonb_build_object('user', raw->'user', 'creator', raw->'creator', 'assignee', raw->'assignee', "
+                "'assignees', raw->'assignees', 'name', raw->'name') END, "
+                "left(coalesce(body_text, ''), 1200), sent_at FROM cmap.intake_item "
+                f"WHERE id = ANY(%s::uuid[]) AND {_KEPT} AND jsonb_typeof(raw) = 'object'",
+                (changed[start : start + SCAN_BATCH],),
+            ).fetchall():
+                _SCANNED[item_id] = (version, _packed(origin, raw, body, sent_at))
+        kept = [(i, _SCANNED[i][1]) for i, _ in live if i in _SCANNED]
+    for item_id, packed in kept:
+        if packed is not None:
+            yield (item_id, *pickle.loads(zlib.decompress(packed)))
+
+
 def gather(conn: Any) -> dict[str, PartyFacts]:
-    """One streaming pass over every collected, kept item."""
+    """One pass over every collected, kept item, reading only what changed."""
     facts: dict[str, PartyFacts] = {}
 
     def get(key: str) -> PartyFacts:
@@ -202,52 +257,37 @@ def gather(conn: Any) -> dict[str, PartyFacts]:
             facts[key] = PartyFacts(key)
         return facts[key]
 
-    with conn.cursor(name="party_scan") as cur:
-        cur.itersize = 2000
-        cur.execute(
-            "SELECT id::text, origin, CASE origin "
-            "WHEN 'email' THEN jsonb_build_object('from', raw->'from', 'sender', raw->'sender', "
-            "'toRecipients', raw->'toRecipients', 'ccRecipients', raw->'ccRecipients', 'subject', raw->'subject') "
-            "WHEN 'teams_chat' THEN jsonb_build_object('from', raw->'from', 'mentions', raw->'mentions', 'subject', raw->'subject') "
-            "ELSE jsonb_build_object('user', raw->'user', 'creator', raw->'creator', 'assignee', raw->'assignee', "
-            "'assignees', raw->'assignees', 'name', raw->'name') END, "
-            "left(coalesce(body_text, ''), 1200), sent_at FROM cmap.intake_item "
-            "WHERE retracted_at IS NULL AND drop_reason IS NULL AND jsonb_typeof(raw) = 'object'"
-        )
-        for item_id, origin, raw, body, sent_at in cur:
-            (skey, sname), recips = item_parties(origin, raw)
-            if not skey:
-                continue
-            s = get(skey)
-            s.names[sname] += 1
-            if skey.startswith("email:"):
-                s.email = skey[6:]
-            s.sent += 1
-            s.origins[origin] += 1
-            s.first = min(filter(None, [s.first, sent_at]), default=None)
-            s.last = max(filter(None, [s.last, sent_at]), default=None)
-            if (body or "").strip():
-                if _keep_sample(s.sent_samples, _sample(raw, body, sname), SAMPLES_SENT):
-                    if item_id not in s.item_ids and len(s.item_ids) < 40:
-                        s.item_ids.append(item_id)
-            if len(recips) > 1:
-                s.multi_recipients[origin, tuple(key for key, _ in recips)] += 1
-            for rkey, rname in recips:
-                r = get(rkey)
-                r.names[rname] += 1
-                if rkey.startswith("email:"):
-                    r.email = rkey[6:]
-                r.received += 1
-                r.origins[origin] += 1
-                r.first = min(filter(None, [r.first, sent_at]), default=None)
-                r.last = max(filter(None, [r.last, sent_at]), default=None)
-                s.sends_to[rkey] += 1
-                r.hears_from[skey] += 1
-                if (body or "").strip():
-                    _keep_sample(
-                        r.received_samples, _sample(raw, body, sname), SAMPLES_RECEIVED,
-                        _recipient_hints(rname, r.email),
-                    )
+    for item_id, origin, skey, sname, recips, sample, sent_at in _scan(conn):
+        s = get(skey)
+        s.names[sname] += 1
+        if skey.startswith("email:"):
+            s.email = skey[6:]
+        s.sent += 1
+        s.origins[origin] += 1
+        s.first = min(filter(None, [s.first, sent_at]), default=None)
+        s.last = max(filter(None, [s.last, sent_at]), default=None)
+        if sample is not None:
+            if _keep_sample(s.sent_samples, sample, SAMPLES_SENT):
+                if item_id not in s.item_ids and len(s.item_ids) < 40:
+                    s.item_ids.append(item_id)
+        if len(recips) > 1:
+            s.multi_recipients[origin, tuple(key for key, _ in recips)] += 1
+        for rkey, rname in recips:
+            r = get(rkey)
+            r.names[rname] += 1
+            if rkey.startswith("email:"):
+                r.email = rkey[6:]
+            r.received += 1
+            r.origins[origin] += 1
+            r.first = min(filter(None, [r.first, sent_at]), default=None)
+            r.last = max(filter(None, [r.last, sent_at]), default=None)
+            s.sends_to[rkey] += 1
+            r.hears_from[skey] += 1
+            if sample is not None:
+                _keep_sample(
+                    r.received_samples, sample, SAMPLES_RECEIVED,
+                    _recipient_hints(rname, r.email),
+                )
     return facts
 
 
