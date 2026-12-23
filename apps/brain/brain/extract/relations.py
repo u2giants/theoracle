@@ -2256,7 +2256,9 @@ def handle_relations(job: dict[str, Any]) -> None:
         return result
 
     if sync_pending:
-        with ThreadPoolExecutor(max_workers=CONCURRENCY) as pool:
+        with ThreadPoolExecutor(
+            max_workers=CONCURRENCY, thread_name_prefix="brain-relations"
+        ) as pool:
             futures = {pool.submit(_one, item): item[0] for item in sync_pending}
             for future in as_completed(futures):
                 try:
