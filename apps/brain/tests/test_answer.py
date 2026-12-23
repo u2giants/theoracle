@@ -1247,7 +1247,7 @@ def test_entity_search_preserves_scope_and_floor(answer_env: None, db: Any) -> N
 
     for entity_id, function_key in ((inside, "licensing"), (outside, "logistics")):
         db.execute(
-            "INSERT INTO cmap.entity_function (entity_id, function_id, weight) "
+            "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
             "VALUES (%s, %s, 0.9, 'auto')",
             (entity_id, functions[function_key]),
         )
@@ -1299,7 +1299,7 @@ def test_entity_search_retains_eligible_evidence(
     directory = _seed_search_entity(db, live_chunk, "Staff directory", 1.4)
     scope = [present, historical, retracted, lexical, alias, directory]
     db.execute(
-        "INSERT INTO cmap.entity_function (entity_id, function_id, weight) "
+        "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
         "SELECT entity_id, %s, 0.9, 'auto' FROM unnest(%s::uuid[]) AS entity_id",
         (licensing, scope),
     )
