@@ -9,11 +9,13 @@ interpolated into Cypher.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import logging
 import re
 import time
+from collections.abc import Iterator
 from typing import Any
 
 import psycopg
@@ -29,7 +31,7 @@ from brain.corrections import (
     entity_key_sets,
     load_corrections,
 )
-from brain.db import get_pool, uuid_ranges
+from brain.db import get_pool
 from brain.resolve.bitemporal import expire_exclusive_relations
 from brain.scoring import (
     authority_multiplier,
@@ -124,39 +126,55 @@ def _drop(graph_client: FalkorDB) -> Graph:
     return graph_client.select_graph(GRAPH_NAME)
 
 
+EDGE_LOAD_TIMEOUT = "20min"
+
+# #1921: mention and chunk keys are random, so index probes across the whole map
+# cost a disk seek each (hours). One pass over each table costs minutes.
+_BULK_READ_SETTINGS = (
+    ("statement_timeout", EDGE_LOAD_TIMEOUT),
+    ("enable_nestloop", "off"),
+    ("enable_indexscan", "off"),
+    ("enable_indexonlyscan", "off"),
+    ("enable_bitmapscan", "off"),
+    ("work_mem", "128MB"),
+    ("cursor_tuple_fraction", "1"),
+)
+
+
+@contextlib.contextmanager
+def bulk_read(conn: psycopg.Connection) -> Iterator[None]:
+    """Plan the whole-map reads inside this block as sequential passes.
+
+    The caller's settings come back afterwards; after a failed statement the
+    rollback restores them.
+    """
+    names = [name for name, _value in _BULK_READ_SETTINGS]
+    previous = conn.execute(
+        "SELECT " + ", ".join(["current_setting(%s)"] * len(names)), names
+    ).fetchone()
+    for setting in _BULK_READ_SETTINGS:
+        conn.execute("SELECT set_config(%s, %s, true)", setting)
+    yield
+    for setting in zip(names, previous, strict=True):
+        conn.execute("SELECT set_config(%s, %s, true)", setting)
+
+
 def _load_entities(conn: psycopg.Connection) -> list[dict[str, Any]]:
     """Every entity as one node row."""
-    live_entity_ids: set[str] = set()
-    for lo, hi in uuid_ranges(32):
-        live_entity_ids.update(
-            str(row[0])
-            for row in conn.execute(
-                "WITH live_chunks AS MATERIALIZED ("
-                "SELECT ch.id FROM cmap.chunk ch JOIN cmap.source s ON s.id = ch.source_id "
-                "WHERE ch.id >= %s::uuid AND ch.id <= %s::uuid "
-                "AND s.map_eligible = true AND s.retracted_at IS NULL "
-                "AND s.visibility_scope = 'workspace' AND NOT EXISTS ("
-                "SELECT 1 FROM cmap.source_version sv "
-                "WHERE sv.supersedes_source_id = ch.source_id AND sv.decided_at IS NOT NULL)) "
-                "SELECT DISTINCT m.entity_id::text FROM live_chunks lc "
-                "JOIN cmap.mention m ON m.chunk_id = lc.id "
-                "WHERE m.entity_id IS NOT NULL AND m.chunk_id >= %s::uuid AND m.chunk_id <= %s::uuid",
-                (lo, hi, lo, hi),
-            ).fetchall()
-        )
-    if not live_entity_ids:
-        return []
-    ordered_ids = sorted(live_entity_ids)
-    rows: list[tuple[Any, ...]] = []
-    for offset in range(0, len(ordered_ids), 10_000):
-        rows.extend(
-            conn.execute(
-                "SELECT e.id, e.entity_type, e.canonical_name, e.description, "
-                "e.mention_count, e.source_count FROM cmap.entity e "
-                "WHERE e.id = ANY(%s::uuid[]) ORDER BY e.id",
-                (ordered_ids[offset : offset + 10_000],),
-            ).fetchall()
-        )
+    with bulk_read(conn):
+        rows = conn.execute(
+            "WITH live_chunks AS MATERIALIZED ("
+            "SELECT ch.id FROM cmap.chunk ch JOIN cmap.source s ON s.id = ch.source_id "
+            "WHERE s.map_eligible = true AND s.retracted_at IS NULL "
+            "AND s.visibility_scope = 'workspace' AND NOT EXISTS ("
+            "SELECT 1 FROM cmap.source_version sv "
+            "WHERE sv.supersedes_source_id = ch.source_id AND sv.decided_at IS NOT NULL)) "
+            "SELECT e.id, e.entity_type, e.canonical_name, e.description, "
+            "e.mention_count, e.source_count FROM cmap.entity e WHERE e.id IN ("
+            "SELECT m.entity_id FROM live_chunks lc "
+            "JOIN cmap.mention m ON m.chunk_id = lc.id "
+            "WHERE m.entity_id IS NOT NULL) ORDER BY e.id"
+        ).fetchall()
     nodes: list[dict[str, Any]] = []
     for entity_id, entity_type, name, description, mentions, sources in rows:
         if entity_type not in ENTITY_TYPES:
@@ -205,9 +223,6 @@ def _rule_boost(
     ) / authority_multiplier(authority_tier)
 
 
-EDGE_LOAD_TIMEOUT = "10min"
-
-
 def _load_edges(
     conn: psycopg.Connection, entity_ids: list[str] | None = None
 ) -> list[dict[str, Any]]:
@@ -216,53 +231,43 @@ def _load_edges(
     With ``entity_ids`` only edges whose both ends are in that set are read
     (the step-10 community graph); without it the whole corpus is read.
     """
-    rows: list[tuple[Any, ...]] = []
-    conn.execute(f"SET LOCAL statement_timeout = '{EDGE_LOAD_TIMEOUT}'")
-    try:
-        if entity_ids is not None:
-            rows.extend(
-                conn.execute(
-                    "SELECT fm.entity_id AS from_id, tm.entity_id AS to_id, r.rel_type, "
-                    "ch.source_id, r.description, r.stance, r.confidence, r.quote, r.chunk_id, "
-                    "s.source_role, s.authority_tier, s.effective_date, s.origin, s.kind "
-                    "FROM cmap.relation r "
-                    "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
-                    "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
-                    "JOIN cmap.chunk ch ON ch.id = r.chunk_id "
-                    "JOIN cmap.source s ON s.id = ch.source_id "
-                    "WHERE fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
-                    "AND s.map_eligible = true AND s.retracted_at IS NULL "
-                    "AND s.visibility_scope = 'workspace' AND r.status = 'current' "
-                    "AND r.valid_to IS NULL AND r.retracted_at IS NULL "
-                    "AND fm.entity_id = ANY(%s::uuid[]) AND tm.entity_id = ANY(%s::uuid[])",
-                    (entity_ids, entity_ids),
-                ).fetchall()
-            )
-        else:
-            for lo, hi in uuid_ranges(32):
-                rows.extend(
-                    conn.execute(
-                        "WITH live_chunks AS MATERIALIZED ("
-                        "SELECT ch.id, ch.source_id, s.source_role, s.authority_tier, "
-                        "s.effective_date, s.origin, s.kind FROM cmap.chunk ch "
-                        "JOIN cmap.source s ON s.id = ch.source_id "
-                        "WHERE ch.id >= %s::uuid AND ch.id <= %s::uuid "
-                        "AND s.map_eligible = true AND s.retracted_at IS NULL "
-                        "AND s.visibility_scope = 'workspace') "
-                        "SELECT fm.entity_id AS from_id, tm.entity_id AS to_id, r.rel_type, "
-                        "lc.source_id, r.description, r.stance, r.confidence, r.quote, r.chunk_id, "
-                        "lc.source_role, lc.authority_tier, lc.effective_date, lc.origin, lc.kind "
-                        "FROM live_chunks lc JOIN cmap.relation r ON r.chunk_id = lc.id "
-                        "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
-                        "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
-                        "WHERE r.chunk_id >= %s::uuid AND r.chunk_id <= %s::uuid "
-                        "AND fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
-                        "AND r.status = 'current' AND r.valid_to IS NULL AND r.retracted_at IS NULL",
-                        (lo, hi, lo, hi),
-                    ).fetchall()
-                )
-    finally:
+    if entity_ids is not None:
+        conn.execute(f"SET LOCAL statement_timeout = '{EDGE_LOAD_TIMEOUT}'")
+        rows = conn.execute(
+            "SELECT fm.entity_id AS from_id, tm.entity_id AS to_id, r.rel_type, "
+            "ch.source_id, r.description, r.stance, r.confidence, r.quote, r.chunk_id, "
+            "s.source_role, s.authority_tier, s.effective_date, s.origin, s.kind "
+            "FROM cmap.relation r "
+            "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
+            "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
+            "JOIN cmap.chunk ch ON ch.id = r.chunk_id "
+            "JOIN cmap.source s ON s.id = ch.source_id "
+            "WHERE fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
+            "AND s.map_eligible = true AND s.retracted_at IS NULL "
+            "AND s.visibility_scope = 'workspace' AND r.status = 'current' "
+            "AND r.valid_to IS NULL AND r.retracted_at IS NULL "
+            "AND fm.entity_id = ANY(%s::uuid[]) AND tm.entity_id = ANY(%s::uuid[])",
+            (entity_ids, entity_ids),
+        ).fetchall()
         conn.execute("SET LOCAL statement_timeout = DEFAULT")
+    else:
+        with bulk_read(conn):
+            rows = conn.execute(
+                "WITH live_chunks AS MATERIALIZED ("
+                "SELECT ch.id, ch.source_id, s.source_role, s.authority_tier, "
+                "s.effective_date, s.origin, s.kind FROM cmap.chunk ch "
+                "JOIN cmap.source s ON s.id = ch.source_id "
+                "WHERE s.map_eligible = true AND s.retracted_at IS NULL "
+                "AND s.visibility_scope = 'workspace') "
+                "SELECT fm.entity_id AS from_id, tm.entity_id AS to_id, r.rel_type, "
+                "lc.source_id, r.description, r.stance, r.confidence, r.quote, r.chunk_id, "
+                "lc.source_role, lc.authority_tier, lc.effective_date, lc.origin, lc.kind "
+                "FROM live_chunks lc JOIN cmap.relation r ON r.chunk_id = lc.id "
+                "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
+                "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
+                "WHERE fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
+                "AND r.status = 'current' AND r.valid_to IS NULL AND r.retracted_at IS NULL"
+            ).fetchall()
     groups: dict[tuple[str, str, str], dict[str, Any]] = {}
     # #768 Step 3.2: concept-level authority rules boost the designated
     # system of record for the edge's functions, entity types and concepts.
@@ -352,7 +357,8 @@ def _load_edges(
     corrections = load_corrections(conn)
     edge_entity_ids = {item for key in groups for item in key[:2]}
     key_sets = entity_key_sets(conn, sorted(edge_entity_ids))
-    for (from_id, to_id, rel_type), group in groups.items():
+    # Sorted: clustering depends on edge order, and sequential scans give none.
+    for (from_id, to_id, rel_type), group in sorted(groups.items()):
         from_keys = key_sets.get(from_id, set())
         to_keys = key_sets.get(to_id, set())
         # G1: a rejected relation never reaches the graph; an edited one is

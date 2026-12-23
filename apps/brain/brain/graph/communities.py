@@ -65,13 +65,14 @@ from brain.contradictions import (
     disagreement_lines,
     gap_target,
 )
-from brain.db import get_pool, uuid_ranges
+from brain.db import get_pool
 from brain.embed import embed_texts, vector_literal
 from brain.graph.project import (
     EDGE_LOAD_TIMEOUT,
     _enqueue_communities,
     _load_edges,
     _load_entities,
+    bulk_read,
 )
 from brain.lang import detect_language, looks_english
 from brain.resolve.resolve import FrontierCapReached, _Frontier
@@ -386,33 +387,34 @@ class _ContentHashIndex:
 
 def _load_content_hash_index(conn: psycopg.Connection) -> _ContentHashIndex:
     """Load entity/relation timestamps and function links in three bulk queries."""
-    entity_stamp = {
-        str(eid): str(stamp)
-        for eid, stamp in conn.execute(
-            "SELECT e.id::text, e.updated_at::text FROM cmap.entity e"
-        ).fetchall()
-    }
-    rels_by_entity: dict[str, list[tuple[str, str, str | None, str | None]]] = {}
-    for lo, hi in uuid_ranges(32):
-        for rid, rstamp, feid, teid in conn.execute(
-            "SELECT r.id::text, r.updated_at::text, fm.entity_id::text, tm.entity_id::text "
-            "FROM cmap.relation r "
-            "LEFT JOIN cmap.mention fm ON fm.id = r.from_mention_id AND fm.entity_id IS NOT NULL "
-            "LEFT JOIN cmap.mention tm ON tm.id = r.to_mention_id AND tm.entity_id IS NOT NULL "
-            "WHERE r.id >= %s::uuid AND r.id <= %s::uuid "
-            "AND (fm.entity_id IS NOT NULL OR tm.entity_id IS NOT NULL)",
-            (lo, hi),
-        ).fetchall():
-            entry = (
-                str(rid),
-                str(rstamp),
-                str(feid) if feid is not None else None,
-                str(teid) if teid is not None else None,
+    with bulk_read(conn):
+        entity_stamp = {
+            str(eid): str(stamp)
+            for eid, stamp in conn.execute(
+                "SELECT e.id::text, e.updated_at::text FROM cmap.entity e"
+            ).fetchall()
+        }
+        rels_by_entity: dict[str, list[tuple[str, str, str | None, str | None]]] = {}
+        # A server-side cursor: a million rows are not held twice.
+        with conn.cursor(name="content_hash_relations") as cursor:
+            cursor.execute(
+                "SELECT r.id::text, r.updated_at::text, fm.entity_id::text, tm.entity_id::text "
+                "FROM cmap.relation r "
+                "LEFT JOIN cmap.mention fm ON fm.id = r.from_mention_id AND fm.entity_id IS NOT NULL "
+                "LEFT JOIN cmap.mention tm ON tm.id = r.to_mention_id AND tm.entity_id IS NOT NULL "
+                "WHERE fm.entity_id IS NOT NULL OR tm.entity_id IS NOT NULL"
             )
-            if entry[2] is not None:
-                rels_by_entity.setdefault(entry[2], []).append(entry)
-            if entry[3] is not None and entry[3] != entry[2]:
-                rels_by_entity.setdefault(entry[3], []).append(entry)
+            for rid, rstamp, feid, teid in cursor:
+                entry = (
+                    str(rid),
+                    str(rstamp),
+                    str(feid) if feid is not None else None,
+                    str(teid) if teid is not None else None,
+                )
+                if entry[2] is not None:
+                    rels_by_entity.setdefault(entry[2], []).append(entry)
+                if entry[3] is not None and entry[3] != entry[2]:
+                    rels_by_entity.setdefault(entry[3], []).append(entry)
     ef_by_entity: dict[str, list[str]] = {}
     for eid, fid in conn.execute(
         "SELECT ef.entity_id::text, ef.function_id::text FROM cmap.entity_function ef"
@@ -1133,19 +1135,20 @@ def _fold_leftovers(
 def _entity_sources(conn: psycopg.Connection) -> dict[str, set[str]]:
     """Entity id -> ids of map-eligible sources that mention it."""
     out: dict[str, set[str]] = {}
-    for lo, hi in uuid_ranges(32):
-        for entity_id, source_id in conn.execute(
-            "WITH eligible_chunks AS MATERIALIZED ("
-            "SELECT ch.id, ch.source_id FROM cmap.chunk ch "
-            "JOIN cmap.source s ON s.id = ch.source_id "
-            "WHERE ch.id >= %s::uuid AND ch.id <= %s::uuid AND s.map_eligible = true "
-            "AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace') "
-            "SELECT DISTINCT m.entity_id::text, ec.source_id::text "
-            "FROM eligible_chunks ec JOIN cmap.mention m ON m.chunk_id = ec.id "
-            "WHERE m.entity_id IS NOT NULL AND m.chunk_id >= %s::uuid AND m.chunk_id <= %s::uuid",
-            (lo, hi, lo, hi),
-        ).fetchall():
-            out.setdefault(str(entity_id), set()).add(str(source_id))
+    with bulk_read(conn):
+        with conn.cursor(name="entity_sources") as cursor:
+            cursor.execute(
+                "WITH eligible_chunks AS MATERIALIZED ("
+                "SELECT ch.id, ch.source_id FROM cmap.chunk ch "
+                "JOIN cmap.source s ON s.id = ch.source_id "
+                "WHERE s.map_eligible = true "
+                "AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace') "
+                "SELECT DISTINCT m.entity_id::text, ec.source_id::text "
+                "FROM eligible_chunks ec JOIN cmap.mention m ON m.chunk_id = ec.id "
+                "WHERE m.entity_id IS NOT NULL"
+            )
+            for entity_id, source_id in cursor:
+                out.setdefault(str(entity_id), set()).add(str(source_id))
     return out
 
 
@@ -2907,7 +2910,6 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             stats.update(frontier.usage)
             return stats
         edges = _load_edges(conn)
-        conn.execute(f"SET LOCAL statement_timeout = '{EDGE_LOAD_TIMEOUT}'")
         valid_sources = {
             str(row[0])
             for row in conn.execute(
