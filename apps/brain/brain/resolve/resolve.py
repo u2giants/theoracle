@@ -1657,9 +1657,8 @@ def _resolve_batch(
 
         pending = list(work_items)
         while pending:
-            # #1920: no lock is held here (each wave writes under its own), and
-            # this run's connection is never checked out again, so pause here.
-            conn.commit()
+            # #1920: between waves nothing is held (each wave writes on its own
+            # connection, under its own lock), so a question goes first here.
             pause_job_thread()
             wave: list[tuple[Mention, list[Mention]]] = []
             wave_by_type: dict[str, list[tuple[Mention, np.ndarray | None]]] = {}
