@@ -40,7 +40,7 @@ Claude Code uses .claudeignore. Other tools follow **What to ignore** in this fi
 
 ## Consultant overhaul discovery
 
-**Provider retention (Albert, 2026-12-10):** Use the provider and endpoint authorized for the work. Zero data retention is not an owner requirement for production or evaluations, including real Oracle records and diagrams. Independent contractual obligations still apply.
+**Provider retention (Albert, 2026-12-23, replacing 2026-12-10):** Stop OpenRouter hosts from retaining text "if it doesn't restrict us from using any models or slow us down or reduce accuracy/functionality". The shared provider rules (`apps/brain/brain/provider_registry.py`) ask for no-retention hosts whenever a model has one; a model without one is still allowed. Never set it account-wide: the embedding model has no such host. Independent contractual obligations still apply.
 
 **Quality before price — standing owner rule (Albert, 2026-12-08 3:21 PM EST):** "Don't use anything just because it's cheaper, if it's not of at least the same or higher quality output. not now, and not after Sunday." Never pick a model, provider or tool for lower cost unless a blind test on real inputs shows its output at least as good as the current one.
 
