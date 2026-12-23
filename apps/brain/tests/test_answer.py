@@ -1245,12 +1245,21 @@ def test_entity_search_preserves_scope_and_floor(answer_env: None, db: Any) -> N
     inside = _seed_search_entity(db, inside_chunk, "Refreshments", 1.4)
     db.commit()
 
+    for entity_id, function_key in ((inside, "licensing"), (outside, "logistics")):
+        db.execute(
+            "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
+            "VALUES (%s, %s, 0.9, 'auto')",
+            (entity_id, functions[function_key]),
+        )
+    db.commit()
+
     question = "Who approves artwork?"
     vector = _direction(0.0)
-    assert answer_mod._select_entities(question, vector, universe_ids=[]) == []
-    assert answer_mod._select_entities(question, vector, universe_ids=[inside]) == []
+    licensing, logistics = functions["licensing"], functions["logistics"]
+    assert answer_mod._select_entities(question, vector, function_ids=[]) == []
+    assert answer_mod._select_entities(question, vector, function_ids=[licensing]) == []
     selected = answer_mod._select_entities(
-        question, vector, universe_ids=[inside, outside]
+        question, vector, function_ids=[licensing, logistics]
     )
     assert [item["id"] for item in selected] == [outside]
 
@@ -1316,12 +1325,12 @@ def test_entity_search_retains_eligible_evidence(
     )
     strategies: list[str] = []
     current = answer_mod._select_entities(
-        question, _direction(0.0), universe_ids=scope, strategies=strategies
+        question, _direction(0.0), function_ids=[licensing], strategies=strategies
     )
     assert [item["id"] for item in current] == [present, lexical, alias]
     assert strategies == ["entity_lexical"]
     history = answer_mod._select_entities(
-        question, _direction(0.0), include_history=True, universe_ids=scope
+        question, _direction(0.0), include_history=True, function_ids=[licensing]
     )
     assert [item["id"] for item in history[:2]] == [present, lexical]
     assert {item["id"] for item in history[2:]} == {historical, alias}
