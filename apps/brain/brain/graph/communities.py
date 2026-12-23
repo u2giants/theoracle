@@ -75,6 +75,7 @@ from brain.graph.project import (
     bulk_read,
 )
 from brain.lang import detect_language, looks_english
+from brain.questions import pause_job_thread
 from brain.resolve.resolve import FrontierCapReached, _Frontier
 from brain.translate import ensure_english_question, upsert_translation
 
@@ -397,6 +398,7 @@ def _load_content_hash_index(conn: psycopg.Connection) -> _ContentHashIndex:
         rels_by_entity: dict[str, list[tuple[str, str, str | None, str | None]]] = {}
         # A server-side cursor: a million rows are not held twice.
         with conn.cursor(name="content_hash_relations") as cursor:
+            cursor.itersize = 10_000
             cursor.execute(
                 "SELECT r.id::text, r.updated_at::text, fm.entity_id::text, tm.entity_id::text "
                 "FROM cmap.relation r "
@@ -713,6 +715,58 @@ def _function_buckets(
     if unassigned:
         out.append({"function_id": None, "function_name": None, "nodes": unassigned})
     return out
+
+
+def _saved_clusters(
+    conn: psycopg.Connection, graph_version: int, buckets: list[dict[str, Any]]
+) -> list[dict[str, Any]] | None:
+    """The grouping an unfinished build of this map version saved, if any (#1921).
+
+    Members that are gone are dropped; entities added since wait for the next
+    map version.
+    """
+    row = conn.execute(
+        "SELECT clusters FROM cmap.community_clustering WHERE graph_version = %s "
+        "AND saved_at > now() - interval '24 hours'",
+        (graph_version,),
+    ).fetchone()
+    if row is None:
+        return None
+    by_function = {
+        bucket["function_id"]: (bucket, {node["id"]: node for node in bucket["nodes"]})
+        for bucket in buckets
+    }
+    clusters: list[dict[str, Any]] = []
+    for function_id, member_ids in row[0]:
+        if function_id not in by_function:
+            continue
+        bucket, node_by_id = by_function[function_id]
+        present = [entity_id for entity_id in member_ids if entity_id in node_by_id]
+        if present:
+            clusters.append(
+                {
+                    "function_id": function_id,
+                    "function_name": bucket["function_name"],
+                    "member_ids": present,
+                    "members": [node_by_id[entity_id] for entity_id in present],
+                }
+            )
+    return clusters
+
+
+def _save_clusters(
+    conn: psycopg.Connection, graph_version: int, clusters: list[dict[str, Any]]
+) -> None:
+    """Keep one saved grouping: the build's own."""
+    conn.execute("DELETE FROM cmap.community_clustering")
+    conn.execute(
+        "INSERT INTO cmap.community_clustering (graph_version, clusters) "
+        "VALUES (%s, %s::jsonb)",
+        (
+            graph_version,
+            json.dumps([[c["function_id"], c["member_ids"]] for c in clusters]),
+        ),
+    )
 
 
 def _match_previous(
@@ -1137,6 +1191,7 @@ def _entity_sources(conn: psycopg.Connection) -> dict[str, set[str]]:
     out: dict[str, set[str]] = {}
     with bulk_read(conn):
         with conn.cursor(name="entity_sources") as cursor:
+            cursor.itersize = 10_000
             cursor.execute(
                 "WITH eligible_chunks AS MATERIALIZED ("
                 "SELECT ch.id, ch.source_id FROM cmap.chunk ch "
@@ -1160,6 +1215,7 @@ def _entity_vectors(
     if entity_ids is not None:
         ids = list(entity_ids)
         for offset in range(0, len(ids), ENTITY_VECTOR_BATCH_SIZE):
+            pause_job_thread()  # a live question comes first (#1920)
             rows = conn.execute(
                 "SELECT id::text, embedding::text FROM cmap.entity "
                 "WHERE id = ANY(%s::uuid[]) AND embedding IS NOT NULL",
@@ -2943,43 +2999,47 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
         # Level 0: one Leiden pass per function bucket — an entity assigned to
         # several functions appears in one cluster per function. Cache fetched
         # embeddings across buckets so multi-function entities are loaded once.
-        clusters: list[dict[str, Any]] = []
-        vector_cache: dict[str, list[float] | None] = {}
+        saved = _saved_clusters(conn, graph_version, buckets)
+        stats["clustering_reused"] = int(saved is not None)
+        clusters: list[dict[str, Any]] = saved or []
+        if saved is None:
+            vector_cache: dict[str, list[float] | None] = {}
 
-        def _load_bucket_vectors(ids: list[str]) -> dict[str, list[float]]:
-            missing = [eid for eid in ids if eid not in vector_cache]
-            if missing:
-                loaded = _entity_vectors(conn, missing)
-                for eid in missing:
-                    vector_cache[eid] = loaded.get(eid)
-            return {
-                eid: vec
-                for eid in ids
-                if (vec := vector_cache.get(eid)) is not None
-            }
+            def _load_bucket_vectors(ids: list[str]) -> dict[str, list[float]]:
+                missing = [eid for eid in ids if eid not in vector_cache]
+                if missing:
+                    loaded = _entity_vectors(conn, missing)
+                    for eid in missing:
+                        vector_cache[eid] = loaded.get(eid)
+                return {
+                    eid: vec
+                    for eid in ids
+                    if (vec := vector_cache.get(eid)) is not None
+                }
 
-        for bucket in buckets:
-            bucket_ids = [member["id"] for member in bucket["nodes"]]
-            membership = _level0_membership(
-                cluster_edges,
-                bucket_ids,
-                entity_sources,
-                vector_loader=_load_bucket_vectors,
-            )
-            grouped: dict[int, list[str]] = {}
-            for entity_id, community in membership.items():
-                grouped.setdefault(community, []).append(entity_id)
-            node_by_id = {member["id"]: member for member in bucket["nodes"]}
-            for community in sorted(grouped):
-                member_ids = sorted(grouped[community])
-                clusters.append(
-                    {
-                        "function_id": bucket["function_id"],
-                        "function_name": bucket["function_name"],
-                        "member_ids": member_ids,
-                        "members": [node_by_id[entity_id] for entity_id in member_ids],
-                    }
+            for bucket in buckets:
+                pause_job_thread()
+                bucket_ids = [member["id"] for member in bucket["nodes"]]
+                membership = _level0_membership(
+                    cluster_edges,
+                    bucket_ids,
+                    entity_sources,
+                    vector_loader=_load_bucket_vectors,
                 )
+                grouped: dict[int, list[str]] = {}
+                for entity_id, community in membership.items():
+                    grouped.setdefault(community, []).append(entity_id)
+                node_by_id = {member["id"]: member for member in bucket["nodes"]}
+                for community in sorted(grouped):
+                    member_ids = sorted(grouped[community])
+                    clusters.append(
+                        {
+                            "function_id": bucket["function_id"],
+                            "function_name": bucket["function_name"],
+                            "member_ids": member_ids,
+                            "members": [node_by_id[entity_id] for entity_id in member_ids],
+                        }
+                    )
         clusters.sort(
             key=lambda cluster: (
                 cluster["function_id"] or "",
@@ -2987,6 +3047,10 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             )
         )
         stats["communities_l0"] = len(clusters)
+        if saved is None:
+            _save_clusters(conn, graph_version, clusters)
+            conn.commit()
+            conn.execute(f"SET LOCAL statement_timeout = '{EDGE_LOAD_TIMEOUT}'")
         disagreement_sources_by_entity = _load_disagreement_sources_by_entity(conn)
         for cluster in clusters:
             cluster["source_ids"] = sorted(
@@ -3001,7 +3065,6 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     for source_id in disagreement_sources_by_entity.get(entity_id, ())
                 }
             )
-        vector_cache.clear()
         del entity_sources, cluster_edges, buckets
 
         # Stable identities: each cluster continues the previous build's
@@ -3118,6 +3181,8 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
         def before_step() -> None:
             """Refresh the rights versions and forget sources retracted mid-run."""
             nonlocal rights_versions, edges, disagreements_by_entity
+            # Between units of work, after a commit: a live question comes first.
+            pause_job_thread()
             rights_versions = current_map_rights_versions(conn)
             if rights_versions[2] != start_versions[2]:
                 raise RuntimeError("mail permissions changed during report generation")
@@ -3668,6 +3733,9 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 conn, graph_version, selected
             )
             commit_report([])
+        if not stats.get("l0_deferred"):
+            conn.execute("DELETE FROM cmap.community_clustering")
+            conn.commit()
     single_source = sum(1 for n in nodes if int(n.get("source_count") or 0) <= 1)
     stats["source_count_1_entities"] = single_source
     stats["source_count_1_share"] = round(single_source / len(nodes), 4)
