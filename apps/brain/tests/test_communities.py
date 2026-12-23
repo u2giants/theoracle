@@ -204,34 +204,29 @@ def test_level0_loads_vectors_only_for_leftovers(monkeypatch: pytest.MonkeyPatch
     assert loaded == [["a", "b"]]
 
 
-def test_community_bulk_reads_merge_uuid_slices(monkeypatch: pytest.MonkeyPatch) -> None:
-    ranges = [("00", "7f"), ("80", "ff")]
-    monkeypatch.setattr(communities_mod, "uuid_ranges", lambda _buckets: ranges)
+def test_community_bulk_reads_are_single_sequential_passes(db: Any) -> None:
+    """#1921: no per-slice probing, and the session's planner settings come back."""
+    source = _seed_text(db, "Sample Vendor ships the order.", "bulk")
+    vendor = str(_entity(db, "Vendor", "Sample Vendor"))
+    buyer = str(_entity(db, "Role", "Sample Buyer"))
+    _relation(
+        db,
+        source,
+        _mention(db, source, "Vendor", "Sample Vendor", vendor),
+        _mention(db, source, "Role", "Sample Buyer", buyer),
+        "DEPENDS_ON",
+        "bulk edge",
+    )
+    before = db.execute("SHOW enable_nestloop").fetchone()[0]
 
-    class _Conn:
-        def execute(self, sql: str, params: Any = None) -> Any:
-            if "FROM cmap.entity e" in sql:
-                return SimpleNamespace(fetchall=lambda: [("entity-1", "stamp-1")])
-            if "FROM cmap.relation r" in sql:
-                value = "rel-a" if params[0] == "00" else "rel-b"
-                return SimpleNamespace(
-                    fetchall=lambda: [(value, f"stamp-{value}", "entity-1", None)]
-                )
-            if "FROM cmap.entity_function ef" in sql:
-                return SimpleNamespace(fetchall=lambda: [("entity-1", "function-1")])
-            if "eligible_chunks AS MATERIALIZED" in sql:
-                value = "source-a" if params[0] == "00" else "source-b"
-                return SimpleNamespace(fetchall=lambda: [("entity-1", value)])
-            return SimpleNamespace(fetchall=lambda: [])
+    index = communities_mod._load_content_hash_index(db)
+    sources = communities_mod._entity_sources(db)
 
-    conn = _Conn()
-    index = communities_mod._load_content_hash_index(conn)
-    assert index.entity_stamp == {"entity-1": "stamp-1"}
-    assert {row[0] for row in index.rels_by_entity["entity-1"]} == {"rel-a", "rel-b"}
-    assert index.ef_by_entity == {"entity-1": ["x:entity-1:function-1:"]}
-    assert communities_mod._entity_sources(conn) == {
-        "entity-1": {"source-a", "source-b"}
-    }
+    assert sources[vendor] == {str(source)}
+    assert sources[buyer] == {str(source)}
+    assert len(index.rels_by_entity[vendor]) == 1
+    assert index.rels_by_entity[vendor] == index.rels_by_entity[buyer]
+    assert db.execute("SHOW enable_nestloop").fetchone()[0] == before
 
 
 def _community_of(db: Any, entity_name: str) -> str:
