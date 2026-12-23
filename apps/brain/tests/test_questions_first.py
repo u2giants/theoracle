@@ -41,6 +41,22 @@ def test_a_worker_claims_nothing_while_a_question_is_answered(
     assert claims == ["claimed"]
 
 
+def test_back_to_back_questions_share_one_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(questions.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(questions, "_ended", float("-inf"))
+    with questions.answering():
+        clock[0] += questions.MAX_HOLD_S - 1
+    clock[0] += 1.5
+    with questions.answering():
+        assert not questions.jobs_should_wait()
+    clock[0] += questions.REST_S + 1
+    with questions.answering():
+        assert questions.jobs_should_wait()
+
+
 def test_a_question_has_its_own_connections(monkeypatch: pytest.MonkeyPatch) -> None:
     import brain.db as db_mod
 
