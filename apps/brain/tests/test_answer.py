@@ -1233,6 +1233,28 @@ def _seed_search_entity(db: Any, chunk_id: str, name: str, theta: float) -> str:
     return entity_id
 
 
+def test_renamed_entity_matches_outside_nearest_pool(
+    answer_env: None, db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    licensing = _seed_functions(db)["licensing"]
+    chunk = _seed_function_chunk(db, licensing, "Licensing keeps a log.", "renamed")
+    entity = _seed_search_entity(db, chunk, "Former practice", 1.4)
+    db.execute(
+        "UPDATE cmap.entity SET canonical_name = 'Licensing Ledger' WHERE id = %s",
+        (entity,),
+    )
+    db.execute(
+        "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, source) "
+        "VALUES (%s, 'Step', 'former practice', 'correction')",
+        (entity,),
+    )
+    db.commit()
+    # Exclude the stale embedding deterministically without seeding 1,000 rows.
+    monkeypatch.setattr(answer_mod, "ENTITY_CANDIDATE_POOL", 0)
+    selected = answer_mod._select_entities("Who owns licensing ledger?", _direction(0.0))
+    assert [item["id"] for item in selected] == [entity]
+
+
 def test_entity_search_preserves_scope_and_floor(answer_env: None, db: Any) -> None:
     functions = _seed_functions(db)
     outside_chunk = _seed_function_chunk(

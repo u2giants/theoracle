@@ -1523,13 +1523,22 @@ def _select_entities(
         if entity_query is not None:
             # #1920: reading every name that holds a common word takes longer
             # than the whole stage. Words are matched among the nearest
-            # candidates and the entities not yet embedded; codes and CJK
-            # names are still matched across the whole table.
+            # candidates and the entities not yet embedded. Exact names,
+            # codes and CJK names still match across the whole table.
             candidate_sql = [
                 "SELECT unnest(%s::uuid[]) AS id",
                 "SELECT id FROM cmap.entity WHERE embedding IS NULL",
             ]
             candidate_params: list[Any] = [pool_ids]
+            # Renames leave the old embedding in place. Use the text index
+            # to find candidates, keeping only names present in the question.
+            words = lexical.question_terms(question)
+            if words:
+                candidate_sql.append(
+                    "SELECT id FROM cmap.entity WHERE fts_simple @@ to_tsquery('simple', %s) "
+                    "AND strpos(lower(%s), lower(canonical_name)) > 0"
+                )
+                candidate_params.extend([" | ".join(words), question])
             for query_sql, query_params in lexical.simple_queries(question):
                 candidate_sql.append(
                     "SELECT id FROM cmap.entity WHERE fts_simple @@ " + query_sql
