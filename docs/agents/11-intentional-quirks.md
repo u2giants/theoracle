@@ -654,3 +654,6 @@ a cancelled one loses only itself.
 - While a question is in flight, workers claim no new job (`brain/questions.py`); the interview lane is exempt. The wait is held in process memory and never lasts more than three minutes, however many questions overlap. A running job (a thread named `brain-*`) pauses at its next connection checkout under the same limit; a thread already holding a connection never pauses, so no transaction or lock is left waiting. Name a new job thread `brain-...`; never give that prefix to a thread a question waits on.
 - Eval runs keep the old behaviour: they must not stall the jobs they share the process with.
 - The ClickUp header backfill check runs every 15 minutes, not every minute: it reads about 200 MB to find, usually, nothing.
+- The linked-passages search runs 40 documents at a time, strongest links first, within one statement's time limit. Finished batches are kept, so `skipped_passages_linked_timeout` can mean partial, not empty.
+- Name recounts commit every 50 names and give up the entity-write lock between batches.
+
