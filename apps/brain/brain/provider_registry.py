@@ -36,6 +36,10 @@ _ENDPOINT_LOCK = threading.Lock()
 _ENDPOINT_CACHE: dict[str, tuple[float, list[str]]] = {}
 # OpenRouter reports the serving host by display name ("Relace"); map it to a tag.
 _PROVIDER_NAME_CACHE: dict[str, dict[str, str]] = {}
+# Models with at least one host that keeps no text (OpenRouter's public list).
+_ZDR_CACHE_SECONDS = 3600.0
+_ZDR_LOCK = threading.Lock()
+_ZDR_CACHE: tuple[float, frozenset[str]] | None = None
 _OBSERVATION_WARNING_INTERVAL = 60.0
 _OBSERVATION_WARNING_LOCK = threading.Lock()
 _observation_next_warning = 0.0
@@ -311,6 +315,44 @@ def _apply_tips(payload: dict[str, Any], tips: dict[str, Any]) -> dict[str, Any]
     return out
 
 
+def zero_retention_models() -> frozenset[str]:
+    """Models with a host that keeps no text; the last good list if a read fails."""
+    global _ZDR_CACHE
+    with _ZDR_LOCK:
+        cached = _ZDR_CACHE
+        if cached and time.monotonic() - cached[0] < _ZDR_CACHE_SECONDS:
+            return cached[1]
+        models = cached[1] if cached else frozenset()
+        try:
+            response = httpx.get(
+                f"{OPENROUTER_BASE_URL}/endpoints/zdr", timeout=_ENDPOINT_TIMEOUT_SECONDS
+            )
+            response.raise_for_status()
+            models = frozenset(
+                _model_key(row.get("model_id")) for row in response.json()["data"]
+            )
+            kept_for = 0.0
+        except Exception as exc:  # noqa: BLE001 - this must never break a business call
+            logger.warning("OpenRouter no-retention list unavailable: %s", type(exc).__name__)
+            kept_for = _ZDR_CACHE_SECONDS - _ENDPOINT_TAG_CACHE_SECONDS
+        _ZDR_CACHE = (time.monotonic() - kept_for, models)
+        return models
+
+
+def _keep_no_text(payload: dict[str, Any]) -> dict[str, Any]:
+    """Ask for hosts that keep no text, when the model has one (owner, 2026-12-23).
+
+    A model without such a host, or a call pinned to one host, stays as it was.
+    """
+    provider = payload.get("provider")
+    provider = dict(provider) if isinstance(provider, dict) else {}
+    if "zdr" in provider or provider.get("allow_fallbacks") is False:
+        return payload
+    if _model_key(payload.get("model")) not in zero_retention_models():
+        return payload
+    return {**payload, "provider": {**provider, "zdr": True}}
+
+
 class ProviderRegistryUnavailable(RuntimeError):
     """An OpenRouter request cannot be sent before loading provider rules."""
 
@@ -325,7 +367,7 @@ def apply_to_payload(
         if rules is None:
             raise ProviderRegistryUnavailable("OpenRouter provider rules are temporarily unavailable")
         if not rules:
-            return payload
+            return _keep_no_text(payload)
         provider, tips = resolve_directive(
             model,
             task_scopes,
@@ -336,7 +378,7 @@ def apply_to_payload(
         out = _apply_tips(payload, tips)
         if provider is not None:
             out["provider"] = provider
-        return out
+        return _keep_no_text(out)
     except ProviderRegistryUnavailable:
         raise
     except Exception as exc:  # noqa: BLE001 - unexpected registry bugs must not break inference
@@ -344,7 +386,7 @@ def apply_to_payload(
             "OpenRouter provider directives unavailable; continuing without directives: %s",
             type(exc).__name__,
         )
-        return payload
+        return _keep_no_text(payload)
 
 
 def _send_observation(

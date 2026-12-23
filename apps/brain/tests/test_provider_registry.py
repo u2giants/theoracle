@@ -2,6 +2,7 @@
 
 import json
 import os
+import time
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -87,6 +88,41 @@ def test_apply_to_payload_without_any_rules_is_passthrough(monkeypatch):
     monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _settings: [])
     payload = {"model": "z-ai/test", "messages": []}
     assert provider_registry.apply_to_payload(payload, ("text",)) == payload
+
+
+@pytest.mark.parametrize(
+    ("model", "provider", "expected"),
+    [
+        ("z-ai/Test:free", None, {"zdr": True}),
+        ("z-ai/test", {"data_collection": "deny"}, {"data_collection": "deny", "zdr": True}),
+        ("voyageai/only-keeps", None, None),
+        ("z-ai/test", {"only": ["a"], "allow_fallbacks": False}, {"only": ["a"], "allow_fallbacks": False}),
+    ],
+)
+def test_text_goes_to_hosts_that_keep_nothing_when_the_model_has_one(monkeypatch, model, provider, expected):
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _settings: [])
+    monkeypatch.setattr(provider_registry, "_ZDR_CACHE", (time.monotonic(), frozenset({"z-ai/test"})))
+    payload = {"model": model} | ({"provider": provider} if provider else {})
+    assert provider_registry.apply_to_payload(payload, ("text",)).get("provider") == expected
+
+
+def test_no_retention_list_keeps_the_last_good_copy_when_a_read_fails(monkeypatch):
+    reads = []
+
+    def get(url, **_kwargs):
+        reads.append(url)
+        if len(reads) > 1:
+            raise provider_registry.httpx.ConnectError("down")
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"data": [{"model_id": "a/b"}]})
+
+    monkeypatch.setattr(provider_registry.httpx, "get", get)
+    monkeypatch.setattr(provider_registry, "_ZDR_CACHE", None)
+    assert provider_registry.zero_retention_models() == {"a/b"}
+    stale = time.monotonic() - provider_registry._ZDR_CACHE_SECONDS - 1
+    monkeypatch.setattr(provider_registry, "_ZDR_CACHE", (stale, frozenset({"a/b"})))
+    assert provider_registry.zero_retention_models() == {"a/b"}
+    assert provider_registry.zero_retention_models() == {"a/b"}
+    assert len(reads) == 2  # the failed read is not repeated on every call
 
 
 def test_endpoint_tags_sort_by_price(monkeypatch):
