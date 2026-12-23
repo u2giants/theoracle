@@ -644,3 +644,6 @@ question, because a common word matches hundreds of thousands of passages; each
 code is searched on its own so a date cannot crowd out an order number. Passage
 and entity search statements run through `_bounded_rows`: their own timeout, and
 a cancelled one loses only itself.
+
+**Entity candidates come from a binary index (#1920, second release).** `_select_entities` takes `ENTITY_CANDIDATE_POOL` (1000) candidates from `entity_embedding_bq_hnsw_idx` (one bit per dimension), then ranks them by exact cosine distance. The full-vector IVFFlat index is 4 GB and could not answer within the limit while the worker was reading. Plain words are matched only among those candidates and the not-yet-embedded entities; codes and CJK terms still search the whole table, and names written in the question are still found by the alias match. Do not rank every word match again: just reading them took 10 s.
+

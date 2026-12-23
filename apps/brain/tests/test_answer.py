@@ -1917,3 +1917,73 @@ def test_forwarded_and_revised_inputs_count_once() -> None:
     assert one.denominator == 2 and one.result == pytest.approx(12.0)
     assert one.id == two.id and one.result == two.result
     assert {i.record_id: i.source_ids for i in one.inputs}["PO-1"] == ("src-a",)
+
+
+def test_word_match_covers_entities_not_yet_embedded(answer_env: None, db: Any) -> None:
+    from brain.migrate import build_concurrent_indexes
+
+    licensing = _seed_functions(db)["licensing"]
+    chunk = _seed_function_chunk(db, licensing, "Licensing keeps a log.", "unembedded")
+    entity = db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name, mention_count, "
+        "source_count) VALUES ('Step', 'Lexicalghost', 1, 1) RETURNING id::text"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, "
+        "normalized_name, quote, entity_id) "
+        "SELECT id, 'Step', 'Lexicalghost', 'lexicalghost', text, %s "
+        "FROM cmap.chunk WHERE id = %s",
+        (entity, chunk),
+    )
+    db.commit()
+    build_concurrent_indexes()  # start-up builds these in the background
+    indexes = {
+        row[0]
+        for row in db.execute(
+            "SELECT indexname FROM pg_indexes WHERE schemaname = 'cmap' "
+            "AND tablename = 'entity'"
+        ).fetchall()
+    }
+    assert {"entity_embedding_bq_hnsw_idx", "entity_unembedded_idx"} <= indexes
+    selected = answer_mod._select_entities("Who owns Lexicalghost?", _direction(0.0))
+    assert [item["id"] for item in selected] == [entity]
+
+
+def test_renamed_entity_is_found_by_its_new_name_outside_the_pool(
+    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    licensing = _seed_functions(db)["licensing"]
+    chunk = _seed_function_chunk(db, licensing, "Licensing keeps a log.", "renamed")
+    near = _seed_search_entity(db, chunk, "Unrelated neighbour", 0.0)
+    renamed = _seed_search_entity(db, chunk, "Newbeacon", 1.4)
+    db.execute(
+        "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, source) "
+        "VALUES (%s, 'Step', 'formerbeacon', %s)",
+        (renamed, answer_mod._RENAME_ALIAS_SOURCE),
+    )
+    db.commit()
+    monkeypatch.setattr(answer_mod, "ENTITY_CANDIDATE_POOL", 1)
+    selected = answer_mod._select_entities("Who owns Newbeacon?", _direction(0.0))
+    assert [item["id"] for item in selected] == [near, renamed]
+
+
+@pytest.mark.parametrize("large_scope", [1, 30_000])
+def test_nearest_search_keeps_the_department_scope_at_any_size(
+    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any, large_scope: int
+) -> None:
+    functions = _seed_functions(db)
+    chunk = _seed_function_chunk(db, functions["licensing"], "A shared note.", "scoped")
+    inside = _seed_search_entity(db, chunk, "Scoped step", 0.4)
+    outside = _seed_search_entity(db, chunk, "Other step", 0.0)
+    db.execute(
+        "INSERT INTO cmap.entity_function (entity_id, function_id, weight) "
+        "VALUES (%s, %s, 1.0)",
+        (inside, functions["licensing"]),
+    )
+    db.commit()
+    monkeypatch.setattr(answer_mod, "LARGE_ENTITY_SCOPE", large_scope)
+    selected = answer_mod._select_entities(
+        "Zebra?", _direction(0.0), function_ids=[functions["licensing"]]
+    )
+    assert [item["id"] for item in selected] == [inside]
+    assert outside not in [item["id"] for item in selected]
