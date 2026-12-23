@@ -1698,6 +1698,20 @@ def test_cap_defers_level0_but_writes_company_report(
     assert company == 1
 
 
+def test_saved_grouping_rebuilds_after_reassignment() -> None:
+    saved = [["design", ["a", "b"]], ["sales", ["c"]]]
+    conn = SimpleNamespace(execute=lambda *_: SimpleNamespace(fetchone=lambda: (saved,)))
+    design = [{"id": "a"}, {"id": "b"}]
+    sales = [{"id": "c"}]
+    buckets = [
+        {"function_id": "design", "function_name": "Design", "nodes": design},
+        {"function_id": "sales", "function_name": "Sales", "nodes": sales},
+    ]
+    assert communities_mod._saved_clusters(conn, 1, buckets) is not None
+    sales.append(design.pop())
+    assert communities_mod._saved_clusters(conn, 1, buckets) is None
+
+
 def test_interrupted_build_reuses_its_saved_grouping(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
