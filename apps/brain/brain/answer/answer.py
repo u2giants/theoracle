@@ -1547,14 +1547,16 @@ def _select_entities(
             # than the whole stage. Words are matched among the nearest
             # candidates and the entities not yet embedded; codes and CJK
             # names are still matched across the whole table.
-            # A renamed entity keeps the vector of its old name, so the pool
-            # may miss its new one; renamed entities are always candidates.
+            # A rename keeps the old vector and may leave no correction alias
+            # if resolution already saved the old name. Include exact names too.
             candidate_sql = [
                 "SELECT unnest(%s::uuid[]) AS id",
                 "SELECT id FROM cmap.entity WHERE embedding IS NULL",
                 "SELECT entity_id FROM cmap.entity_alias WHERE source = %s",
+                "SELECT id FROM cmap.entity WHERE canonical_name <> '' "
+                "AND strpos(lower(%s), lower(canonical_name)) > 0",
             ]
-            candidate_params: list[Any] = [pool_ids, _RENAME_ALIAS_SOURCE]
+            candidate_params: list[Any] = [pool_ids, _RENAME_ALIAS_SOURCE, question]
             for query_sql, query_params in lexical.simple_queries(question):
                 candidate_sql.append(
                     "SELECT id FROM cmap.entity WHERE fts_simple @@ " + query_sql
