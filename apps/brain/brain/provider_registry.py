@@ -39,7 +39,7 @@ _PROVIDER_NAME_CACHE: dict[str, dict[str, str]] = {}
 # Models with at least one host that keeps no text (OpenRouter's public list).
 _ZDR_CACHE_SECONDS = 3600.0
 _ZDR_LOCK = threading.Lock()
-_ZDR_CACHE: tuple[float, frozenset[str]] | None = None
+_ZDR_CACHE: tuple[float, frozenset[str] | None] | None = None
 _OBSERVATION_WARNING_INTERVAL = 60.0
 _OBSERVATION_WARNING_LOCK = threading.Lock()
 _observation_next_warning = 0.0
@@ -315,14 +315,14 @@ def _apply_tips(payload: dict[str, Any], tips: dict[str, Any]) -> dict[str, Any]
     return out
 
 
-def zero_retention_models() -> frozenset[str]:
-    """Models with a host that keeps no text; the last good list if a read fails."""
+def zero_retention_models() -> frozenset[str] | None:
+    """Return the last good list, or None if no lookup has succeeded yet."""
     global _ZDR_CACHE
     with _ZDR_LOCK:
         cached = _ZDR_CACHE
         if cached and time.monotonic() - cached[0] < _ZDR_CACHE_SECONDS:
             return cached[1]
-        models = cached[1] if cached else frozenset()
+        models = cached[1] if cached else None
         try:
             response = httpx.get(
                 f"{OPENROUTER_BASE_URL}/endpoints/zdr", timeout=_ENDPOINT_TIMEOUT_SECONDS
@@ -348,7 +348,8 @@ def _keep_no_text(payload: dict[str, Any]) -> dict[str, Any]:
     provider = dict(provider) if isinstance(provider, dict) else {}
     if "zdr" in provider or provider.get("allow_fallbacks") is False:
         return payload
-    if _model_key(payload.get("model")) not in zero_retention_models():
+    models = zero_retention_models()
+    if models is not None and _model_key(payload.get("model")) not in models:
         return payload
     return {**payload, "provider": {**provider, "zdr": True}}
 
