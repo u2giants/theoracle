@@ -11,6 +11,8 @@ read-when: choosing or changing the model for the relations stage on uploaded do
 
 **Best drop-in and backup: Mistral 5 Flash.** It had the best score and best quotes of the models that run on today's code. DeepSeek V4.1 Flash 1214 is statistically tied with it at half the cost.
 
+**Follow-up:** a [find-then-label pipeline](2026-12-22-document-relations-pipeline.md) tested the same evening beat every single model here. Prefer it to the choices below.
+
 ## Question
 
 Which model should fill the `relations` stage for uploaded documents (sources with no message origin)? The seat was `muse-spark-1.3-contributor`, which the owner has retired. Its provider now returns 404. Albert named the ten candidates on 2026-12-22 because the [November test](company-map-2026-11/2026-11-03-stage-4-relations.md) was too old. This record replaces that result. The email, Teams and ClickUp seat (`relations_messages`) uses a different prompt and was not tested.
