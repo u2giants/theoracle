@@ -1,0 +1,201 @@
+"""#1921: a withdrawn source leaves no report readable with its content, and no
+department or company report empty."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+from test_communities import FakeReport, _assign_function, _entity_id, _seed_function
+from test_project import _seed_approval_map
+
+from brain.graph import communities as communities_mod
+from brain.graph.communities import compose_fallbacks, run_communities
+from brain.graph.project import run_project
+from brain.intake import mail_copies
+from brain.intake.retract import retract_or_delete_source_data
+from brain.resolve import resolve as resolve_mod
+from brain.translate import translations_for, upsert_translation
+
+SECRET = "WITHDRAWN-SENTENCE"
+
+
+def _source(db: Any, title: str) -> str:
+    return str(
+        db.execute(
+            "INSERT INTO cmap.source (kind, title, origin, visibility_scope, map_eligible, storage_path, sha256, bytes) "
+            "VALUES ('pdf', %s, 'upload', 'workspace', true, '', gen_random_uuid()::text, 0) RETURNING id::text",
+            (title,),
+        ).fetchone()[0]
+    )
+
+
+def _report(
+    db: Any,
+    level: int,
+    body: str,
+    sources: list[str],
+    function_id: str | None = None,
+    row_id: str | None = None,
+) -> str:
+    findings = [{"kind": "rule", "text": body, "source_ids": sources}]
+    return str(
+        db.execute(
+            "INSERT INTO cmap.community (id, level, title, report_md, findings, entity_ids, "
+            "graph_version, content_hash, function_id, source_ids) VALUES "
+            "(COALESCE(%s::uuid, gen_random_uuid()), %s, %s, %s, %s::jsonb, '{}', 1, %s, "
+            "%s, %s::uuid[]) RETURNING id::text",
+            (
+                row_id,
+                level,
+                body,
+                f"# {body}\n\n{body}\n\n## Findings",
+                json.dumps(findings),
+                body,
+                function_id,
+                sources,
+            ),
+        ).fetchone()[0]
+    )
+
+
+def _readable(db: Any) -> str:
+    rows = db.execute(
+        "SELECT concat_ws(' ', title, report_md, findings::text) FROM cmap.community"
+    ).fetchall()
+    texts = db.execute("SELECT text FROM cmap.translation").fetchall()
+    return " ".join(str(row[0]) for row in [*rows, *texts])
+
+
+def _board(db: Any) -> dict[str, str]:
+    function = _seed_function(db, "licensing-1921", "Licensing 1921")
+    bad, good = _source(db, "withdrawn doc"), _source(db, "kept doc")
+    _report(db, 0, f"{SECRET} topic", [bad], function)
+    _report(db, 0, "surviving topic", [good], function)
+    _report(db, 1, f"{SECRET} department", [bad, good], function, row_id=function)
+    company = _report(db, 2, f"{SECRET} company", [bad, good])
+    db.commit()
+    for row_id in (function, company):
+        upsert_translation("community", row_id, "summary", "zh-CN", SECRET)
+    return {"function": function, "company": company, "bad": bad, "good": good}
+
+
+def _assert_refilled(db: Any, ids: dict[str, str]) -> None:
+    assert SECRET not in _readable(db)
+    for key in ("function", "company"):
+        report_md, incomplete, sources = db.execute(
+            "SELECT report_md, incomplete, source_ids::text[] FROM cmap.community "
+            "WHERE id = %s",
+            (ids[key],),
+        ).fetchone()
+        assert "surviving topic" in report_md
+        assert incomplete and sources == [ids["good"]]
+    assert translations_for("community", ids["company"]) == {}
+
+
+@pytest.mark.parametrize("path", ["mail", "retraction"])
+def test_withdrawal_refills_department_and_company_at_once(db: Any, path: str) -> None:
+    ids = _board(db)
+    if path == "mail":
+        mail_copies.invalidate_reports(db, source_ids=[ids["bad"]])
+    else:
+        retract_or_delete_source_data(db, [ids["bad"]])
+    # Same transaction: no commit separates the withdrawal from the refill.
+    db.commit()
+    _assert_refilled(db, ids)
+
+
+def test_nothing_is_composed_from_a_dead_source(db: Any) -> None:
+    ids = _board(db)
+    db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (ids["good"],))
+    mail_copies.invalidate_reports(db, source_ids=[ids["bad"]])
+    compose_fallbacks(db)
+    db.commit()
+    assert SECRET not in _readable(db)
+    assert db.execute(
+        "SELECT count(*) FROM cmap.community WHERE level > 0 AND report_md IS NOT NULL"
+    ).fetchone()[0] == 0
+
+
+def _fake(monkeypatch: pytest.MonkeyPatch, hook: Any = None, **kwargs: Any) -> FakeReport:
+    fake = FakeReport(**kwargs)
+
+    def call(messages: list[dict[str, Any]], settings: Any, max_tokens: int = 4000) -> Any:
+        if hook is not None:
+            hook(str(messages[-1]["content"]))
+        return fake(messages, settings, max_tokens)
+
+    monkeypatch.setattr(resolve_mod, "_post_chat", call)
+    return fake
+
+
+def _two_departments(db: Any) -> list[str]:
+    _seed_approval_map(db)
+    first = _seed_function(db, "one-1921", "Department One")
+    second = _seed_function(db, "two-1921", "Department Two")
+    run_project()
+    _assign_function(db, _entity_id(db, "approval step"), first)
+    _assign_function(db, _entity_id(db, "Jessica Smith (Licensing Manager)"), second)
+    db.commit()
+    return [first, second]
+
+
+def test_build_reports_top_topics_only_and_converges(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    _two_departments(db)
+    monkeypatch.setattr(communities_mod, "L0_TOPICS_PER_AREA", 1)
+    _fake(monkeypatch)
+    stats = run_communities()
+    areas = db.execute(
+        "SELECT count(*) FROM cmap.community WHERE level = 0 GROUP BY function_id"
+    ).fetchall()
+    assert areas and all(count == 1 for (count,) in areas)
+    assert stats["l0_deferred"] == 0 and stats["l0_remaining"] == 0
+
+
+def test_a_blanked_topic_is_not_retitled_none(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    _two_departments(db)
+    _fake(monkeypatch)
+    run_communities()
+    mail_copies.invalidate_reports(db)
+    db.commit()
+    run_communities()
+    assert db.execute(
+        "SELECT count(*) FROM cmap.community WHERE title = 'None' OR report_md IS NULL "
+        "AND level = 0"
+    ).fetchone()[0] == 0
+
+
+def test_retraction_during_the_build_leaves_no_blank_and_no_content(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    _two_departments(db)
+    source = str(
+        db.execute(
+            "SELECT ch.source_id::text FROM cmap.mention m "
+            "JOIN cmap.chunk ch ON ch.id = m.chunk_id WHERE m.entity_id = %s LIMIT 1",
+            (_entity_id(db, "approval step"),),
+        ).fetchone()[0]
+    )
+    fired: list[bool] = []
+
+    def hook(prompt: str) -> None:
+        # Retract while the company report is being written.
+        if communities_mod.SCOPE_L2 in prompt and not fired:
+            fired.append(True)
+            retract_or_delete_source_data(db, [source])
+            db.commit()
+
+    _fake(monkeypatch, hook=hook)
+    run_communities()
+    assert fired
+    leaked = db.execute(
+        "SELECT count(*) FROM cmap.community WHERE report_md IS NOT NULL "
+        "AND %s::uuid = ANY(source_ids)",
+        (source,),
+    ).fetchone()[0]
+    assert leaked == 0

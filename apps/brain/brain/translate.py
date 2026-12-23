@@ -59,22 +59,30 @@ def ensure_english_question(
 
 
 def upsert_translation(
-    kind: str, ref_id: str, field: str, lang: str, text: str
+    kind: str, ref_id: str, field: str, lang: str, text: str, conn: Any = None
 ) -> None:
-    """Store (or overwrite) one translated field for one artifact."""
+    """Store (or overwrite) one translated field for one artifact.
+
+    With ``conn`` the row joins the caller's transaction (the caller commits),
+    so a translation never outlives a rolled-back artifact.
+    """
     body = text.strip()
     if not body:
         return
     if kind not in VALID_KINDS or lang not in VALID_LANGS:
         raise ValueError(f"invalid translation key: kind={kind!r} lang={lang!r}")
-    with get_pool().connection() as conn:
-        conn.execute(
-            "INSERT INTO cmap.translation (kind, ref_id, field, lang, text) "
-            "VALUES (%s, %s, %s, %s, %s) "
-            "ON CONFLICT (kind, ref_id, field, lang) DO UPDATE SET text = EXCLUDED.text",
-            (kind, ref_id, field, lang, body),
-        )
-        conn.commit()
+    sql = (
+        "INSERT INTO cmap.translation (kind, ref_id, field, lang, text) "
+        "VALUES (%s, %s, %s, %s, %s) "
+        "ON CONFLICT (kind, ref_id, field, lang) DO UPDATE SET text = EXCLUDED.text"
+    )
+    values = (kind, ref_id, field, lang, body)
+    if conn is not None:
+        conn.execute(sql, values)
+        return
+    with get_pool().connection() as own:
+        own.execute(sql, values)
+        own.commit()
 
 
 def translations_for(kind: str, ref_id: str) -> dict[str, dict[str, str]]:

@@ -86,6 +86,10 @@ def current_rights_version(conn: Any) -> int:
     ).fetchone()[0]
 
 
+class ReportInputsWithdrawn(RuntimeError):
+    """A report's own sources changed while it was written; do not publish it."""
+
+
 def current_map_rights_versions(conn: Any) -> tuple[int, int, int]:
     version, map_version, global_version = conn.execute(
         "SELECT version, map_version, global_version "
@@ -123,22 +127,28 @@ def require_current_map_report_inputs(
     ).fetchone()
     if int(global_version) != built_global_version:
         raise RuntimeError("mail permissions changed during report generation")
-    if int(map_version) == built_map_version:
-        return
+    unchanged = int(map_version) == built_map_version
     if source_ids is None:
+        if unchanged:
+            return
         raise RuntimeError("mail permissions changed during report generation")
     unique_ids = sorted({str(sid) for sid in source_ids if sid})
     if not unique_ids:
         return
+    # #1921: liveness is checked even when no mail moved (a ClickUp or file
+    # retraction does not advance the map version). FOR SHARE makes a
+    # concurrent retraction wait for this commit, then clear what it wrote.
     valid = conn.execute(
-        "SELECT count(*) FROM cmap.source s "
+        "SELECT s.id FROM cmap.source s "
         "WHERE s.id = ANY(%s::uuid[]) AND s.retracted_at IS NULL "
         "AND s.visibility_scope = 'workspace' AND s.map_eligible = true "
-        "AND s.rights_version <= %s",
-        (unique_ids, built_version),
-    ).fetchone()[0]
-    if int(valid) != len(unique_ids):
-        raise RuntimeError("mail permissions changed during report generation")
+        "AND (%s OR s.rights_version <= %s) FOR SHARE",
+        (unique_ids, unchanged, built_version),
+    ).fetchall()
+    if len(valid) != len(unique_ids):
+        raise ReportInputsWithdrawn(
+            "mail permissions changed during report generation"
+        )
 
 
 def _recover_history(conn: Any, item_id: str, extra: dict[str, Any]) -> bool:
@@ -363,6 +373,49 @@ def _withdraw(
     retract_intake_item(conn, ORIGIN, row[0])
 
 
+def _clear_reports(conn: Any, where: str, params: tuple[Any, ...] = ()) -> int:
+    """Blank the matching reports and their translations; return the count."""
+    ids = [
+        str(row[0])
+        for row in conn.execute(
+            "UPDATE cmap.community SET title = NULL, report_md = NULL, findings = NULL, "
+            "content_hash = NULL, incomplete = true "
+            "WHERE (content_hash IS NOT NULL OR report_md IS NOT NULL "
+            f"OR findings IS NOT NULL){where} RETURNING id::text",
+            params,
+        ).fetchall()
+    ]
+    if ids:
+        conn.execute(
+            "DELETE FROM cmap.translation WHERE kind = 'community' "
+            "AND ref_id::text = ANY(%s::text[])",
+            (ids,),
+        )
+    return len(ids)
+
+
+def _refill_reports(conn: Any) -> None:
+    """#1921: a withdrawal must not leave a department or the company empty."""
+    from brain.graph.communities import compose_fallbacks  # noqa: PLC0415
+
+    compose_fallbacks(conn)
+
+
+def drop_reports_for_sources(conn: Any, source_ids: Sequence[str]) -> int:
+    """Remove retracted sources from every report, whatever their origin.
+
+    Affected reports are blanked and, for departments and the company, rebuilt
+    in the same transaction from reports that never used those sources.
+    """
+    ids = sorted({str(sid) for sid in source_ids if sid})
+    if not ids:
+        return 0
+    cleared = _clear_reports(conn, " AND source_ids && %s::uuid[]", (ids,))
+    if cleared:
+        _refill_reports(conn)
+    return cleared
+
+
 def invalidate_reports(
     conn: Any,
     *,
@@ -374,11 +427,7 @@ def invalidate_reports(
     """Invalidate shared reports globally or only where source lineage overlaps."""
     if source_ids is None or force_global:
         advance_rights_version(conn, map_change=True, global_change=True)
-        conn.execute(
-            "UPDATE cmap.community SET title = NULL, report_md = NULL, findings = NULL, "
-            "content_hash = NULL, incomplete = true "
-            "WHERE content_hash IS NOT NULL OR report_md IS NOT NULL OR findings IS NOT NULL"
-        )
+        _clear_reports(conn, "")
         conn.execute(
             "UPDATE cmap.process_reality_snapshot SET invalidated_at = now() "
             "WHERE invalidated_at IS NULL"
@@ -392,22 +441,17 @@ def invalidate_reports(
     )
     cleared_communities = False
     if map_eligible and scoped_ids:
-        cur = conn.execute(
-            "UPDATE cmap.community SET title = NULL, report_md = NULL, findings = NULL, "
-            "content_hash = NULL, incomplete = true "
-            "WHERE (content_hash IS NOT NULL OR report_md IS NOT NULL OR findings IS NOT NULL) "
-            "AND (source_ids IS NULL OR source_ids && %s::uuid[])",
-            (scoped_ids,),
+        cleared_communities = bool(
+            _clear_reports(
+                conn,
+                " AND (source_ids IS NULL OR source_ids && %s::uuid[])",
+                (scoped_ids,),
+            )
         )
-        cleared_communities = cur.rowcount > 0
     elif clear_legacy_communities:
-        cur = conn.execute(
-            "UPDATE cmap.community SET title = NULL, report_md = NULL, findings = NULL, "
-            "content_hash = NULL, incomplete = true "
-            "WHERE (content_hash IS NOT NULL OR report_md IS NOT NULL OR findings IS NOT NULL) "
-            "AND source_ids IS NULL"
-        )
-        cleared_communities = cur.rowcount > 0
+        cleared_communities = bool(_clear_reports(conn, " AND source_ids IS NULL"))
+    if cleared_communities:
+        _refill_reports(conn)
 
     if scoped_ids:
         conn.execute(

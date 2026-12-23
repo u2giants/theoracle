@@ -209,6 +209,10 @@ def retract_or_delete_source_data(
         "WHERE id = ANY(%(ids)s::uuid[])",
         p,
     )
+    # #1921: no report keeps text built from a retracted source, any origin.
+    from brain.intake.mail_copies import drop_reports_for_sources
+
+    drop_reports_for_sources(conn, ids)
     # Keep only the remote cleanup receipt for an attachment being read.
     conn.execute(
         "UPDATE cmap.job SET payload = payload #- '{attachment_vision_batch,results}', "
