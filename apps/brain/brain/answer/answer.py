@@ -2745,11 +2745,13 @@ def _select_chunks(
                 item = _chunk_row(row)
                 if item["id"] in seen:
                     continue
-                if item["id"] in also_in:
-                    item["also_in"] = also_in[item["id"]]
                 seen.add(item["id"])
                 distances[item["id"]] = float(row[13])
                 vector_hits.append(item)
+        # After every arm: an earlier one may have taken the passage first.
+        for item in vector_hits:
+            if item["id"] in also_in:
+                item["also_in"] = also_in[item["id"]]
         # #768 Q4: the arms decide membership only; the vector rank fed to RRF
         # is pure similarity. Arm order used to rank every authoritative and
         # edge-source hit above a closer open-corpus chunk, double-counting
@@ -4690,6 +4692,9 @@ _trace_futures: list[Any] = []
 def _trace_source_ids(rows: list[dict[str, Any]], evidence: list[Any]) -> list[str]:
     """Canonical source IDs across retrieved rows and findings, including dropped items."""
     ids = [row.get("source_id") for row in rows]
+    for row in rows:
+        # Named under a passage (#1920): withdrawing one must reach the record.
+        ids.extend(other["source_id"] for other in row.get("also_in") or [])
     for item in evidence:
         if item:
             ids.extend(item.get("source_ids") or [])

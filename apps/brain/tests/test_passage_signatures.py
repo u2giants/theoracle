@@ -273,6 +273,21 @@ def test_setting_turns_the_search_on(
     assert "The same passage also appears in:" in A._passage_text(chunk)
 
 
+def test_found_first_elsewhere_still_names_and_records_every_source(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    official = _passage(db, SHARED, "official", authority_tier="authoritative")
+    copy = _passage(db, SHARED, "working-copy")
+    monkeypatch.setattr(get_settings(), "brain_passage_signature_search_enabled", True)
+
+    chunks = A._select_chunks(_direction(0.0), [], False, None, "zzzz")
+
+    (first,) = [chunk for chunk in chunks if chunk["source_id"] == official]
+    assert [other["source_id"] for other in first["also_in"]] == [copy]
+    # A saved answer is removed when any source it names is withdrawn.
+    assert A._trace_source_ids([first], []) == sorted([official, copy])
+
+
 def test_rewriting_every_signature_does_not_grow_the_table(db: Any) -> None:
     """A new embedding model rewrites every row, in batches.
 
