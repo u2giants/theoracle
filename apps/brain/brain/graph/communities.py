@@ -75,6 +75,7 @@ from brain.graph.project import (
     bulk_read,
 )
 from brain.lang import detect_language, looks_english
+from brain.questions import pause_job_thread
 from brain.resolve.resolve import FrontierCapReached, _Frontier
 from brain.translate import ensure_english_question, upsert_translation
 
@@ -1214,6 +1215,7 @@ def _entity_vectors(
     if entity_ids is not None:
         ids = list(entity_ids)
         for offset in range(0, len(ids), ENTITY_VECTOR_BATCH_SIZE):
+            pause_job_thread()  # a live question comes first (#1920)
             rows = conn.execute(
                 "SELECT id::text, embedding::text FROM cmap.entity "
                 "WHERE id = ANY(%s::uuid[]) AND embedding IS NOT NULL",
@@ -3016,6 +3018,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 }
 
             for bucket in buckets:
+                pause_job_thread()
                 bucket_ids = [member["id"] for member in bucket["nodes"]]
                 membership = _level0_membership(
                     cluster_edges,
@@ -3178,6 +3181,8 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
         def before_step() -> None:
             """Refresh the rights versions and forget sources retracted mid-run."""
             nonlocal rights_versions, edges, disagreements_by_entity
+            # Between units of work, after a commit: a live question comes first.
+            pause_job_thread()
             rights_versions = current_map_rights_versions(conn)
             if rights_versions[2] != start_versions[2]:
                 raise RuntimeError("mail permissions changed during report generation")

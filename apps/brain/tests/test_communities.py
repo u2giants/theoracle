@@ -1729,3 +1729,18 @@ def test_interrupted_build_reuses_its_saved_grouping(
 
     monkeypatch.setattr(communities_mod, "_level0_membership", group)
     assert run_communities()["clustering_reused"] == 0
+
+
+def test_build_pauses_between_units_for_a_question(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#1920/#1921: a build holding one connection still yields to a question."""
+    _seed_approval_map(db)
+    db.commit()
+    run_project()
+    _fake(monkeypatch)
+    pauses: list[None] = []
+    monkeypatch.setattr(communities_mod, "pause_job_thread", lambda: pauses.append(None))
+    stats = run_communities()
+    assert stats["reports"] > 0
+    assert len(pauses) >= 3  # grouping, then each report level
