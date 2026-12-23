@@ -25,6 +25,8 @@ from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from brain.config import Settings
 from brain.extract import relations as rel
 from brain.extract.flat import ENTITY_TYPES
@@ -50,7 +52,8 @@ CONFIDENCE_SECOND_ONLY = 0.6
 
 _PROMPTS = Path(__file__).resolve().parents[1] / "prompts"
 
-Pair = tuple[str, str]
+Name = tuple[str, str]  # normalized surface, entity type
+Pair = tuple[Name, Name]
 
 
 @lru_cache
@@ -131,11 +134,19 @@ def _parse_labels(content: str, *, count: int) -> dict[str, Any]:
     missing = [n for n in range(1, count + 1) if not isinstance(reply.get(str(n)), dict)]
     if missing:
         raise ValueError(f"{len(missing)} of {count} pairs have no answer")
+    for n in range(1, count + 1):
+        row = reply[str(n)]
+        kind = row.get("type")
+        if not isinstance(kind, str) or not kind.strip():
+            raise ValueError(f"pair {n} has no type")
+        direction = str(row.get("dir")).strip().upper()
+        if kind.strip().upper() != "NONE" and direction not in ("AB", "BA"):
+            raise ValueError(f"pair {n} has no valid direction")
     return reply
 
 
 def _choose_pairs(
-    known: list[str], found: set[Pair], anchor: str, sentences: list[str]
+    known: list[Name], found: set[Pair], anchor: str, sentences: list[str]
 ) -> tuple[list[Pair], int]:
     """Pairs to label (normalized, sorted names), and how many the cap left out.
 
@@ -145,13 +156,13 @@ def _choose_pairs(
     pairs = [
         pair
         for pair in sorted(found.union(itertools.combinations(sorted(known), 2)))
-        if pair[0] in anchor or pair[1] in anchor
+        if pair[0][0] in anchor or pair[1][0] in anchor
     ]
     if len(pairs) <= MAX_PAIRS:
         return pairs, 0
     folded = [_norm(sentence) for sentence in sentences]
     where = {
-        name: [n for n, text in enumerate(folded) if name in text]
+        name: [n for n, text in enumerate(folded) if name[0] in text]
         for name in set(itertools.chain.from_iterable(pairs))
     }
 
@@ -173,13 +184,20 @@ class _Window:
         self.text = "\n\n".join(texts)
         self.folded = _norm(self.text)
         self.sentences = _sentences(texts)
-        # Normalized name -> the name as written, its prompt key, a new name's type.
-        self.names: dict[str, str] = {}
-        self.keys: dict[str, str] = {}
-        self.kinds: dict[str, str] = {}
+        self.names: dict[Name, str] = {}
+        self.keys: dict[Name, str] = {}
+        self.by_surface: dict[str, set[Name]] = {}
         for item in self.known.values():
-            self.names.setdefault(_norm(item.name), item.name)
-            self.keys.setdefault(_norm(item.name), item.key)
+            name = (_norm(item.name), item.entity_type)
+            self.names.setdefault(name, item.name)
+            self.keys.setdefault(name, item.key)
+            self.by_surface.setdefault(name[0], set()).add(name)
+
+    def _display(self, name: Name) -> str:
+        surface, kind = name
+        if len(self.by_surface[surface]) > 1:
+            return f"{self.names[name]} ({kind})"
+        return self.names[name]
 
     def reread_prompt(self) -> str:
         return _fill(
@@ -195,18 +213,19 @@ class _Window:
             types=_prompt("relations_types").strip(),
             text=self.text,
             pairs="\n".join(
-                f'{n}. A = "{self.names[a]}" | B = "{self.names[b]}"'
+                f'{n}. A = "{self._display(a)}" | B = "{self._display(b)}"'
                 for n, (a, b) in enumerate(batch, 1)
             ),
         )
 
     def add_reread(self, reply: dict[str, Any]) -> set[Pair]:
         """Take a reread's new names, and return the pairs it linked."""
-        kinds = {
-            _norm(str(row.get("name") or "")): str(row.get("kind") or "")
-            for row in reply.get("new_names") or []
-            if isinstance(row, dict)
-        }
+        kinds: dict[str, set[str]] = {}
+        for row in reply.get("new_names") or []:
+            if isinstance(row, dict):
+                kind = str(row.get("kind") or "")
+                if kind in ENTITY_TYPES:
+                    kinds.setdefault(_norm(str(row.get("name") or "")), set()).add(kind)
         found: set[Pair] = set()
         for row in reply.get("relations") or []:
             if not isinstance(row, dict):
@@ -214,17 +233,17 @@ class _Window:
             ends = [str(row.get(side) or "").strip() for side in ("from", "to")]
             for name in ends:
                 folded = _norm(name)
-                if (
-                    folded not in self.names
-                    and 2 < len(folded) < 90
-                    and folded in self.folded
-                    and kinds.get(folded) in ENTITY_TYPES
-                ):
-                    self.names[folded] = name
-                    self.kinds[folded] = kinds[folded]
-            a, b = sorted(_norm(name) for name in ends)
-            if a != b and a in self.names and b in self.names:
-                found.add((a, b))
+                if not 2 < len(folded) < 90 or folded not in self.folded:
+                    continue
+                for kind in kinds.get(folded, ()):
+                    identity = (folded, kind)
+                    self.names.setdefault(identity, name)
+                    self.by_surface.setdefault(folded, set()).add(identity)
+            # Rereads give only surfaces. Let the labelers judge each possible type.
+            left, right = (self.by_surface.get(_norm(name), set()) for name in ends)
+            for a, b in itertools.product(left, right):
+                if a != b:
+                    found.add((min(a, b), max(a, b)))
         return found
 
     def payload(self, labels: dict[Pair, dict[str, dict[str, Any]]]) -> dict[str, Any]:
@@ -247,10 +266,10 @@ class _Window:
                 new_mentions.append(
                     {
                         "key": self.keys[name],
-                        "type": self.kinds[name],
+                        "type": name[1],
                         "name": self.names[name],
                         "quote": next(
-                            (s for s in self.sentences if name in _norm(s)),
+                            (s for s in self.sentences if name[0] in _norm(s)),
                             self.names[name],
                         ),
                     }
@@ -299,7 +318,7 @@ def extract_window(
                         replies.append(future.result())
                     except rel.FrontierCapReached:
                         raise
-                    except rel.RelationsError as exc:
+                    except (rel.RelationsError, httpx.HTTPError) as exc:
                         if is_non_retryable_exception(exc) or rel._is_billing_error(exc):
                             raise
                         # One reply is unusable: the other model may still cover it.
@@ -355,7 +374,7 @@ def extract_window(
             continue
         for n, pair in enumerate(batch, 1):
             row = reply[str(n)]
-            rel_type = str(row.get("type") or "NONE").strip().upper()
+            rel_type = row["type"].strip().upper()
             if rel_type == "NONE":
                 continue
             if rel_type not in rel.REL_TYPES:
@@ -364,7 +383,7 @@ def extract_window(
             if rel.find_quote(view.pairs, str(row.get("quote") or "")) is None:
                 counters.drop("quote_mismatch")
                 continue
-            reverse = str(row.get("dir") or "").strip().upper() == "BA"
+            reverse = row["dir"].strip().upper() == "BA"
             labels.setdefault(pair, {})[stage] = {
                 **row,
                 "type": rel_type,

@@ -6,6 +6,7 @@ import json
 import re
 from typing import Any
 
+import httpx
 import pytest
 
 from brain.config import Settings
@@ -226,3 +227,56 @@ def test_only_uploaded_documents_with_both_seats_use_pairs(
     rel.handle_relations({"payload": {"source_id": "s"}})
     wanted = pairs.prompt_hash() if expected == "pairs" else rel.relations_prompt_hash()
     assert used == [("hash", wanted), ("method", expected)]
+
+
+def test_same_name_keeps_department_and_process_distinct(run) -> None:
+    text = "Dana leads Design and performs Design."
+    window = [("c2", text, [
+        ("d", "Department", "Design", "design"),
+        ("p", "Process", "Design", "design"),
+        ("a", "Person", "Dana", "dana"),
+    ])]
+    fake = FakeModels({FIRST: {
+        ("Dana", "Design (Department)"): _label("OWNS", text),
+        ("Dana", "Design (Process)"): _label("PERFORMS", text),
+    }})
+    result, _ = run(fake, window)
+    assert {(r.rel_type, result.known[r.to_key].mention_id) for r in result.relations} == {
+        ("OWNS", "d"), ("PERFORMS", "p"),
+    }
+
+
+def test_timeout_on_one_model_preserves_other_answer(run) -> None:
+    label = _label("OWNS", "Dana approves the sample sheet.")
+    fake = FakeModels({SECOND: {("Dana", "sample sheet"): label}})
+
+    def slow(payload, *, stage, **kwargs):
+        if stage == FIRST:
+            raise httpx.ReadTimeout("timed out")
+        return fake(payload, stage=stage, **kwargs)
+
+    result, counters = run(slow)
+    assert counters.usage["rereads_failed"] == 1
+    assert result.payload["pairs_one_answer"] == 5
+    assert _found(result) == {("Dana", "OWNS", "sample sheet", pairs.CONFIDENCE_SECOND_ONLY)}
+
+
+@pytest.mark.parametrize("bad", [{}, {"type": " "}, {"type": "OWNS"}, {"type": "OWNS", "dir": "X"}])
+def test_incomplete_labels_cannot_count_as_answers(run, bad) -> None:
+    fake = FakeModels({stage: {("Dana", "sample sheet"): bad} for stage in pairs.STAGES})
+    with pytest.raises(rel.RelationsError):
+        run(fake)
+
+
+def test_reread_keeps_both_types_for_a_new_name(run) -> None:
+    text = "Dana leads Design and performs Design."
+    reread = {
+        "new_names": [{"name": "Design", "kind": kind} for kind in ("Department", "Process")],
+        "relations": [{"from": "Dana", "to": "Design"}],
+    }
+    fake = FakeModels({FIRST: {
+        ("Dana", "Design (Department)"): _label("OWNS", text),
+        ("Dana", "Design (Process)"): _label("PERFORMS", text),
+    }}, reread)
+    result, _ = run(fake, [("c2", text, [("a", "Person", "Dana", "dana")])])
+    assert {m.entity_type for m in result.new_mentions} == {"Department", "Process"}
