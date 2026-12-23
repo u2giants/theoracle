@@ -647,6 +647,8 @@ a cancelled one loses only itself.
 
 **Entity candidates come from a binary index (#1920, second release).** `_select_entities` takes `ENTITY_CANDIDATE_POOL` (1000) candidates from `entity_embedding_bq_hnsw_idx` (one bit per dimension), then ranks them by exact cosine distance. The full-vector IVFFlat index is 4 GB and could not answer within the limit while the worker was reading. Plain words are matched only among those candidates and the not-yet-embedded entities; codes and CJK terms still search the whole table, and names written in the question are still found by the alias match. Do not rank every word match again: just reading them took 10 s.
 
+**The name word match fetches each candidate by key (#1920).** The `CROSS JOIN LATERAL ... OFFSET 0` in `_select_entities` is deliberate. Written as a plain join, Postgres read every name holding any question word through the word index first: 1.4-21 s, against 0.7-4.4 s by key, for the same eight matches in the same order.
+
 
 ## Questions come before background reading (#1920)
 

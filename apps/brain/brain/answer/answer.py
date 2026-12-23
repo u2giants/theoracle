@@ -1569,8 +1569,12 @@ def _select_entities(
                     "SELECT e.id::text, e.entity_type, e.canonical_name, "
                     "e.description, e.mention_count, e.source_count "
                     "FROM (SELECT c.*, ts_rank_cd(c.fts_simple, q.query) AS lex_rank "
+                    # #1920: each candidate is fetched by key. A plain join let
+                    # Postgres read every name holding any question word
+                    # (15-25 s); the candidates are a few thousand.
                     "FROM (" + " UNION ".join(candidate_sql) + ") cand "
-                    "JOIN cmap.entity c ON c.id = cand.id CROSS JOIN (SELECT "
+                    "CROSS JOIN LATERAL (SELECT one.* FROM cmap.entity one "
+                    "WHERE one.id = cand.id OFFSET 0) c CROSS JOIN (SELECT "
                     + entity_query[0]
                     + " AS query) q WHERE c.fts_simple @@ q.query "
                     "AND ts_rank_cd(c.fts_simple, q.query) > 0"
@@ -2170,10 +2174,11 @@ def drop_retracted_refs(
     vis_sql, vis_params = source_visible_sql("s", emp)
     with get_pool().connection() as conn:
         _configure_hnsw_scan(conn)
+        # #1920: compare ids as ids; casting the column read every source.
         rows = conn.execute(
-            f"SELECT s.id::text FROM cmap.source s WHERE s.id::text = ANY(%s) "
+            f"SELECT s.id::text FROM cmap.source s WHERE s.id = ANY(%s::uuid[]) "
             f"AND {vis_sql}",
-            [ids, *vis_params],
+            [[i for i in ids if _parse_uuid(i)], *vis_params],
         ).fetchall()
     # Retracted or hard-deleted (row gone) both count as not live.
     retracted = set(ids) - {r[0] for r in rows}
