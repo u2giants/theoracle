@@ -325,7 +325,6 @@ def zero_retention_models() -> frozenset[str]:
         cached = _ZDR_CACHE
         if cached and time.monotonic() - cached[0] < _ZDR_CACHE_SECONDS:
             return cached[1]
-        models = cached[1] if cached else frozenset()
         try:
             response = httpx.get(
                 f"{OPENROUTER_BASE_URL}/endpoints/zdr", timeout=_ENDPOINT_TIMEOUT_SECONDS
@@ -337,6 +336,10 @@ def zero_retention_models() -> frozenset[str]:
             kept_for = 0.0
         except Exception as exc:  # noqa: BLE001 - this must never break a business call
             logger.warning("OpenRouter no-retention list unavailable: %s", type(exc).__name__)
+            if cached is None:
+                # Keep this call available, but retry on the next request.
+                return frozenset()
+            models = cached[1]
             kept_for = _ZDR_CACHE_SECONDS - _ENDPOINT_TAG_CACHE_SECONDS
         _ZDR_CACHE = (time.monotonic() - kept_for, models)
         return models
