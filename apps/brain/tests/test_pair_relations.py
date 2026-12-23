@@ -34,6 +34,7 @@ class FakeModels:
     def __call__(self, payload: dict[str, Any], *, stage: str, **_: Any) -> dict[str, Any]:
         prompt = payload["messages"][0]["content"]
         assert payload["model"] == f"model-{stage}"
+        assert payload["provider"] == {"data_collection": "deny"}
         self.prompts.append(prompt)
         if "\nPAIRS:\n" not in prompt:
             return self._body(self.reread)

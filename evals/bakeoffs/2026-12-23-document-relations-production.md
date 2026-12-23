@@ -45,8 +45,12 @@ These scores count only connections with at least one name in the passage itself
 ## Decision
 
 - Uploaded documents use this method when both the `relations` and `relations_second` seats are filled. With the second seat empty, the one-prompt method runs as before.
-- Seats: `relations` on DeepSeek V4.1 Flash 1214, `relations_second` on Mistral 5 Flash, both through OpenRouter.
+- Seats: `relations` on DeepSeek V4.1 Flash 1214, `relations_second` on Mistral 5 Flash, both through OpenRouter. The seat value needs the `openrouter/` prefix; without it Oracle sends these models to Straitly, which was not tested.
 - Not tested on email, Teams or ClickUp, which keep their own method.
+
+## After review fixes
+
+The table was measured before three review fixes: same-named things of different types stay apart, a timeout in one model no longer loses the passage, and an incomplete answer is asked again. Eight passages rerun after them gave 284 connections against 307, with 80% of the 262 already graded ones approved, against 79% before. Later changes fenced the source text in the prompts and limited calls to hosts that do not keep the text. Those two were not graded.
 
 ## Limits
 

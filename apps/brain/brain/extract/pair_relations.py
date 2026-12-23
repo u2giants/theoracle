@@ -111,6 +111,8 @@ def _ask(
                 "response_format": {"type": "json_object"},
                 # Default reasoning can use the whole budget and return nothing.
                 "reasoning": {"effort": "low"},
+                # Company documents: only hosts that do not keep or train on the text.
+                "provider": {"data_collection": "deny"},
             },
             settings=counters.settings,
             timeout=180.0,
