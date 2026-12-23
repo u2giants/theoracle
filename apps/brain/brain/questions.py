@@ -11,13 +11,12 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from brain.db import question_connections
-
 # Jobs never wait longer than this, however many questions overlap.
 MAX_HOLD_S = 180.0
 # A gap this short does not restart the limit: workers look every two seconds
 # and would miss it, so back-to-back questions could hold them for good.
 REST_S = 10.0
+PAUSE_STEP_S = 0.5
 
 _lock = threading.Lock()
 _active = 0
@@ -25,9 +24,25 @@ _since = 0.0
 _ended = float("-inf")
 
 
+def pause_job_thread() -> None:
+    """Hold a job thread while a question is answered (bounded, as above).
+
+    Job threads are the ones named ``brain-*`` (``brain/__main__.py``). Every
+    other thread, including all that a question starts, passes at once. The
+    interview lane talks to a person, so it passes too.
+    """
+    name = threading.current_thread().name
+    if not name.startswith("brain-") or name.startswith("brain-worker-interview"):
+        return
+    while jobs_should_wait():
+        time.sleep(PAUSE_STEP_S)
+
+
 @contextmanager
 def answering() -> Iterator[None]:
     """Mark one person's question as in flight."""
+    from brain.db import question_connections  # noqa: PLC0415 - db imports this module
+
     global _active, _since, _ended
     with _lock:
         if not _active and time.monotonic() - _ended > REST_S:

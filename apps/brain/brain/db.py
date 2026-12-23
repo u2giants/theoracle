@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -14,6 +15,7 @@ from psycopg.types.json import Json
 from psycopg_pool import ConnectionPool
 
 from brain.config import Settings, get_settings
+from brain.questions import pause_job_thread
 
 _pool: ConnectionPool | None = None
 # #1920: worker threads fill the shared pool, so a question (and the health
@@ -74,6 +76,30 @@ def _configure_connection(conn: psycopg.Connection) -> None:
             conn.rollback()
 
 
+_held = threading.local()
+
+
+class _SharedPool(ConnectionPool):
+    """The pool jobs share: a job waits here while a question runs (#1920).
+
+    Jobs already running would otherwise keep the disk busy for minutes. A
+    thread that already holds a connection never waits, so it cannot sit on a
+    transaction or a lock while paused.
+    """
+
+    @contextmanager
+    def connection(self, timeout: float | None = None) -> Iterator[psycopg.Connection]:
+        depth = getattr(_held, "depth", 0)
+        if not depth:
+            pause_job_thread()
+        with super().connection(timeout) as conn:
+            _held.depth = depth + 1
+            try:
+                yield conn
+            finally:
+                _held.depth = depth
+
+
 def get_pool(settings: Settings | None = None) -> ConnectionPool:
     """Return the process-wide connection pool, creating it on first use."""
     global _pool, _question_pool
@@ -83,7 +109,7 @@ def get_pool(settings: Settings | None = None) -> ConnectionPool:
         cfg = settings if settings is not None else get_settings()
         if cfg.database_url is None:
             raise RuntimeError("DATABASE_URL is not set")
-        pool = ConnectionPool(
+        pool = (ConnectionPool if for_question else _SharedPool)(
             conninfo=cfg.database_url,
             min_size=1,
             max_size=(
