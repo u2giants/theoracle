@@ -591,6 +591,12 @@ ORPHAN_FAIL_KINDS: tuple[str, ...] = ("read_source",)
 ORPHAN_FAILED_ERROR = "stopped: the brain restarted during this read 3 times"
 
 
+# Set once the start-up sweep has run. The rebuild worker waits for it, so a
+# job queued later cannot run ahead of the rebuild the restart interrupted
+# (#1921).
+_orphans_swept = threading.Event()
+
+
 def _sweep_orphans_after_grace(stop: threading.Event) -> None:
     """Requeue a dead process's jobs once the grace has passed.
 
@@ -612,6 +618,8 @@ def _sweep_orphans_after_grace(stop: threading.Event) -> None:
         requeue_orphans(booted_at)
     except Exception as exc:
         logger.warning("orphaned job sweep failed: %s", exc)
+    finally:
+        _orphans_swept.set()
 
 
 def requeue_orphans(started_before: Any) -> int:
@@ -806,6 +814,9 @@ def run_worker(
                 continue
             # #1920: the interview lane talks to a person, so it never waits.
             if draining or (lane != "interview" and jobs_should_wait()):
+                stop.wait(POLL_SECONDS)
+                continue
+            if kinds == WHOLE_MAP_KINDS and not _orphans_swept.is_set():
                 stop.wait(POLL_SECONDS)
                 continue
             # A queued priority job (one linking pass, a scheduled sync) goes

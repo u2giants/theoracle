@@ -1092,7 +1092,8 @@ def _fold_leftovers(
         def _central(vertex: int) -> float:
             if centre is None or entity_vectors[vertex] is None:
                 return 0.0
-            return _cosine(entity_vectors[vertex], centre)
+            # Plain floats: sum() adds numpy scalars less precisely.
+            return _cosine(np.asarray(entity_vectors[vertex]).tolist(), centre)
 
         ordered = sorted(members, key=lambda vertex: (-_central(vertex), vertex))
         size = len(ordered)
@@ -1215,9 +1216,12 @@ def _entity_sources(conn: psycopg.Connection) -> dict[str, set[str]]:
 
 def _entity_vectors(
     conn: psycopg.Connection, entity_ids: Sequence[str] | None = None
-) -> dict[str, list[float]]:
-    """Entity id -> embedding, for folding entities no edge or source can reach."""
-    out: dict[str, list[float]] = {}
+) -> dict[str, Any]:
+    """Entity id -> embedding, for folding entities no edge or source can reach.
+
+    Arrays, not lists: a quarter of the memory for the same values.
+    """
+    out: dict[str, Any] = {}
     if entity_ids is not None:
         ids = list(entity_ids)
         for offset in range(0, len(ids), ENTITY_VECTOR_BATCH_SIZE):
@@ -1228,7 +1232,7 @@ def _entity_vectors(
                 (ids[offset : offset + ENTITY_VECTOR_BATCH_SIZE],),
             ).fetchall()
             for entity_id, raw in rows:
-                out[str(entity_id)] = [float(value) for value in json.loads(str(raw))]
+                out[str(entity_id)] = np.asarray(json.loads(str(raw)), dtype=np.float64)
     else:
         last_id: str | None = None
         while True:
@@ -1248,7 +1252,7 @@ def _entity_vectors(
             if not rows:
                 break
             for entity_id, raw in rows:
-                out[str(entity_id)] = [float(value) for value in json.loads(str(raw))]
+                out[str(entity_id)] = np.asarray(json.loads(str(raw)), dtype=np.float64)
             last_id = str(rows[-1][0])
     return out
 
@@ -2994,8 +2998,12 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
         # so a withdrawal costs that step, not the whole multi-hour build.
         rights_versions = start_versions
 
-        def commit_report(report_source_ids: Sequence[str] | None = None) -> bool:
-            """Commit, or roll back and return False if a source was withdrawn."""
+        def hold_inputs(report_source_ids: Sequence[str] | None = None) -> bool:
+            """Lock a report's sources, or roll back if one was withdrawn.
+
+            Also called before a report row is written: a withdrawal locks the
+            source and then the report, so the same order cannot deadlock.
+            """
             try:
                 require_current_map_report_inputs(
                     conn, rights_versions, source_ids=report_source_ids
@@ -3005,6 +3013,12 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 logger.warning(
                     "communities: a source was withdrawn; report not published"
                 )
+                return False
+            return True
+
+        def commit_report(report_source_ids: Sequence[str] | None = None) -> bool:
+            """Commit, or roll back and return False if a source was withdrawn."""
+            if not hold_inputs(report_source_ids):
                 return False
             conn.commit()
             return True
@@ -3387,6 +3401,8 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     stats["reports_failed"] += 1
                     continue
                 report["handoffs"] = cluster["handoffs"]
+                # A withdrawn source is refused again by commit_report below.
+                hold_inputs(cluster["source_ids"])
                 row_id, dropped = _store(
                     conn,
                     0,
@@ -3581,6 +3597,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             partial_function |= not complete or context_incomplete
             _resolve_source_aliases(report, l1_aliases)
             report["handoffs"] = function_handoffs
+            hold_inputs(l1_source_ids)
             row_id, dropped = _store(
                 conn,
                 1,
@@ -3747,6 +3764,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 raise RuntimeError("company community report failed after retries")
             _resolve_source_aliases(company, l2_aliases)
             company["handoffs"] = matrix_lines
+            hold_inputs(company_source_ids)
             company_row, dropped = _store(
                 conn,
                 2,

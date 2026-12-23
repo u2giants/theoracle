@@ -249,7 +249,8 @@ def test_a_withdrawal_costs_one_topic_report_not_the_chunk(
     real = mail_copies.require_current_map_report_inputs
 
     def require(*args: Any, **kwargs: Any) -> None:
-        if asked and not refused:
+        # Both checks of the first report: before its row is written and at commit.
+        if asked and len(refused) < 2:
             refused.append(True)
             raise mail_copies.ReportInputsWithdrawn("withdrawn mid-run")
         real(*args, **kwargs)
@@ -263,3 +264,29 @@ def test_a_withdrawal_costs_one_topic_report_not_the_chunk(
     stats = run_communities()
     assert refused and stats["communities_l0"] > 1
     assert stats["l0_completed"] > 0 and stats["l0_remaining"] == 1
+
+
+def test_sources_are_locked_before_each_report_row(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """A withdrawal locks source then report; the build must do the same."""
+    _two_departments(db)
+    events: list[str] = []
+    real_require = mail_copies.require_current_map_report_inputs
+    real_store = communities_mod._store
+
+    def require(*args: Any, **kwargs: Any) -> None:
+        events.append("lock")
+        real_require(*args, **kwargs)
+
+    def store(*args: Any, **kwargs: Any) -> Any:
+        events.append(f"store {args[1]}")
+        return real_store(*args, **kwargs)
+
+    monkeypatch.setattr(mail_copies, "require_current_map_report_inputs", require)
+    monkeypatch.setattr(communities_mod, "_store", store)
+    _fake(monkeypatch)
+    run_communities()
+    stores = [i for i, event in enumerate(events) if event.startswith("store")]
+    assert {events[i] for i in stores} == {"store 0", "store 1", "store 2"}
+    assert all(events[i - 1] == "lock" for i in stores)
