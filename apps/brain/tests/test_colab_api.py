@@ -424,6 +424,22 @@ def test_submit_oversized_payload_rejected(
     assert resp.status_code == 413
 
 
+def test_submit_unreadable_body_answers_422(client: TestClient, colab_enabled_env) -> None:
+    """A body that is not JSON is the sender's error (422), never a server error."""
+    lenient = TestClient(client.app, raise_server_exceptions=False)
+    for body in (
+        b"not json",
+        b"",
+        b"\xff\xfe\x00binary",
+        b'{"lease_id": ',
+        b'[NaN]',
+        b'{"lease_id": NaN}',
+    ):
+        resp = lenient.post("/colab/submit", headers=_worker_headers(), content=body)
+        assert resp.status_code == 422, f"expected 422 for {body!r}, got {resp.status_code}"
+        assert resp.json()["detail"][0]["msg"]
+
+
 def test_model_tag_validation(client: TestClient, colab_enabled_env) -> None:
     """§9a: Injection strings, newlines, missing prefix, or huge model_tag rejected with 422."""
     p_hash = relations_prompt_hash()

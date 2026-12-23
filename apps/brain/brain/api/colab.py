@@ -304,7 +304,7 @@ async def submit_lease(
     except ValidationError as exc:
         raise HTTPException(
             status_code=422,
-            detail=exc.errors(include_url=False, include_context=False),
+            detail=exc.errors(include_url=False, include_context=False, include_input=False),
         ) from exc
 
     seen_chunks: set[str] = set()
