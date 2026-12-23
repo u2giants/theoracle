@@ -19,6 +19,7 @@ from brain.embed import vector_literal
 from brain.extract import relations as rel_mod
 from brain.graph import project as project_mod
 from brain.intake.retract import retract_or_delete_source_data
+from brain.resolve import bitemporal
 from brain.resolve.bitemporal import expire_exclusive_relations
 
 
@@ -352,3 +353,37 @@ def test_prior_context_disabled_by_default_and_never_breaks_quotes(
     )
     assert [r.description for r in kept] == ["grounded"]
     get_settings.cache_clear()
+
+
+def test_whole_table_retraction_sync_changes_only_differing_rows(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1921: one pass plus keyed batches selects what the single update did."""
+    subject = _entity(db, "Vendor", "Batch Vendor")
+    keep = _seed_text(db, "Batch Vendor keeps the order.", "keep")
+    gone = _seed_text(db, "Batch Vendor lost the order.", "gone")
+    for source, names in ((keep, ("kept",)), (gone, ("lost one", "lost two", "lost three"))):
+        for name in names:
+            target = _entity(db, "Role", name)
+            _relation(
+                db,
+                source,
+                _mention(db, source, "Vendor", "Batch Vendor", subject),
+                _mention(db, source, "Role", name, target),
+                "DEPENDS_ON",
+                name,
+            )
+    db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (gone,))
+    monkeypatch.setattr(bitemporal, "RETRACTION_BATCH", 2)
+    before = db.execute("SHOW enable_nestloop").fetchone()[0]
+
+    assert bitemporal.sync_relation_retraction(db) == 3
+    assert bitemporal.sync_relation_retraction(db) == 0
+    assert db.execute("SHOW enable_nestloop").fetchone()[0] == before
+    assert db.execute(
+        "SELECT array_agg(description ORDER BY description) FROM cmap.relation "
+        "WHERE retracted_at IS NOT NULL"
+    ).fetchone()[0] == ["lost one", "lost three", "lost two"]
+
+    db.execute("UPDATE cmap.source SET retracted_at = NULL WHERE id = %s", (gone,))
+    assert bitemporal.sync_relation_retraction(db) == 3
