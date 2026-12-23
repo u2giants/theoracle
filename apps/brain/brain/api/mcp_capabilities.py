@@ -19,6 +19,7 @@ from uuid import UUID
 
 from brain.api.mcp import Capability, CapabilityError, register
 from brain.db import LIVE_SOURCE_SQL, get_pool
+from brain.questions import answering
 
 MAX_LIMIT = 50
 DEFAULT_LIMIT = 20
@@ -178,22 +179,23 @@ def ask_company_map(args: dict[str, Any]) -> dict[str, Any]:
     lens = args.get("lens")
     if lens is not None and lens not in lens_keys():
         raise CapabilityError("lens must be one of " + ", ".join(lens_keys()))
-    usage: dict[str, int] = {}
-    try:
-        result = answer_question(question, mode, [], usage=usage, lens=lens, surface="mcp")
-    except AnswerError as exc:
-        raise CapabilityError(f"the Company Map could not answer: {str(exc)[:200]}") from exc
-    tokens = int(usage.get("frontier_tokens", 0)) + int(usage.get("support_tokens", 0))
-    with get_pool().connection() as conn:
-        cv = constitution_version(conn)
-        citations = [c for c in result.get("citations") or [] if isinstance(c, dict)]
-        sources = provenance(
-            conn,
-            [(str(c.get("source_id") or ""), c.get("quote"), "current") for c in citations],
-            cv,
-            cap=12,
-        )
-    freshness = safe_mail_freshness()
+    with answering():
+        usage: dict[str, int] = {}
+        try:
+            result = answer_question(question, mode, [], usage=usage, lens=lens, surface="mcp")
+        except AnswerError as exc:
+            raise CapabilityError(f"the Company Map could not answer: {str(exc)[:200]}") from exc
+        tokens = int(usage.get("frontier_tokens", 0)) + int(usage.get("support_tokens", 0))
+        with get_pool().connection() as conn:
+            cv = constitution_version(conn)
+            citations = [c for c in result.get("citations") or [] if isinstance(c, dict)]
+            sources = provenance(
+                conn,
+                [(str(c.get("source_id") or ""), c.get("quote"), "current") for c in citations],
+                cv,
+                cap=12,
+            )
+        freshness = safe_mail_freshness()
     response = {
         "answer": untrusted(result.get("answer_md"), MAX_ANSWER_TEXT),
         "mode_used": result.get("mode_used"),
