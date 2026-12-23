@@ -63,6 +63,7 @@ from brain.meetings.sweep import handle_meeting_sweep, maybe_queue_meeting_sweep
 from brain.proactive import handle_proactive_tick, maybe_queue_proactive_tick
 from brain.process_mining import handle_process_mining, maybe_queue_process_mining
 from brain.process_pass import handle_process_pass
+from brain.questions import jobs_should_wait
 from brain.read.attachment_batch import POLL_SECONDS as ATTACHMENT_BATCH_POLL_SECONDS
 from brain.read.attachment_batch import AttachmentReadDeferred
 from brain.read.dates import handle_backfill_dates
@@ -678,6 +679,22 @@ SCHEDULED_KINDS: tuple[str, ...] = tuple(
 FRESH_READER_KINDS: tuple[str, ...] = ("read_source", "intake_ingest")
 
 
+# The check for unmapped headers reads every ClickUp header chunk (about
+# 200 MB), almost always to find nothing (#1920).
+STRUCTURED_BACKFILL_CHECK_SECONDS = 900.0
+_last_backfill_check: float | None = None
+
+
+def _queue_structured_backfill_when_due() -> None:
+    global _last_backfill_check
+    now = time.monotonic()
+    last = _last_backfill_check
+    if last is not None and now - last < STRUCTURED_BACKFILL_CHECK_SECONDS:
+        return
+    _last_backfill_check = now
+    maybe_queue_structured_backfill()
+
+
 def _run_main_schedules(stop: threading.Event | None = None) -> None:
     """Queue any due main-lane periodic jobs and sweep stale conversations."""
     steps = (
@@ -689,7 +706,7 @@ def _run_main_schedules(stop: threading.Event | None = None) -> None:
         ("business rules sync scheduling", maybe_queue_business_rules_sync),
         ("designflow licensing sync scheduling", maybe_queue_designflow_licensing_sync),
         ("process mining scheduling", maybe_queue_process_mining),
-        ("structured backfill scheduling", maybe_queue_structured_backfill),
+        ("structured backfill scheduling", _queue_structured_backfill_when_due),
         ("message intake scheduling", maybe_queue_intake),
         ("meeting sweep scheduling", maybe_queue_meeting_sweep),
         ("chain healing scheduling", maybe_queue_ensure_chain),
@@ -787,7 +804,8 @@ def run_worker(
                 logger.warning("drain state check failed: %s", exc)
                 stop.wait(POLL_SECONDS)
                 continue
-            if draining:
+            # #1920: the interview lane talks to a person, so it never waits.
+            if draining or (lane != "interview" and jobs_should_wait()):
                 stop.wait(POLL_SECONDS)
                 continue
             # A queued priority job (one linking pass, a scheduled sync) goes

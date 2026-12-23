@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -14,6 +16,20 @@ from psycopg_pool import ConnectionPool
 from brain.config import Settings, get_settings
 
 _pool: ConnectionPool | None = None
+# #1920: worker threads fill the shared pool, so a question (and the health
+# check) waited for a connection until its searches ran out of time.
+_question_pool: ConnectionPool | None = None
+_FOR_QUESTION: ContextVar[bool] = ContextVar("for_question", default=False)
+
+
+@contextmanager
+def question_connections() -> Iterator[None]:
+    """Take connections from the questions' own pool inside this block."""
+    token = _FOR_QUESTION.set(True)
+    try:
+        yield
+    finally:
+        _FOR_QUESTION.reset(token)
 
 
 def uuid_ranges(buckets: int = 32) -> list[tuple[str, str]]:
@@ -60,20 +76,29 @@ def _configure_connection(conn: psycopg.Connection) -> None:
 
 def get_pool(settings: Settings | None = None) -> ConnectionPool:
     """Return the process-wide connection pool, creating it on first use."""
-    global _pool
-    if _pool is None:
+    global _pool, _question_pool
+    for_question = _FOR_QUESTION.get()
+    pool = _question_pool if for_question else _pool
+    if pool is None:
         cfg = settings if settings is not None else get_settings()
         if cfg.database_url is None:
             raise RuntimeError("DATABASE_URL is not set")
         pool = ConnectionPool(
             conninfo=cfg.database_url,
             min_size=1,
-            max_size=cfg.brain_db_pool_size,
+            max_size=(
+                cfg.brain_db_question_pool_size
+                if for_question
+                else cfg.brain_db_pool_size
+            ),
             configure=_configure_connection,
             open=True,
         )
-        _pool = pool
-    return _pool
+        if for_question:
+            _question_pool = pool
+        else:
+            _pool = pool
+    return pool
 
 
 def check_database(settings: Settings | None = None) -> bool:
@@ -85,7 +110,7 @@ def check_database(settings: Settings | None = None) -> bool:
     # clients filled the session pooler's 15 slots (2026-12-13 9:45 PM EST).
     try:
         # Leave room in the five-second probe for graph connect and read (2s each).
-        with get_pool(cfg).connection(timeout=0.5) as conn:
+        with question_connections(), get_pool(cfg).connection(timeout=0.5) as conn:
             conn.execute("SELECT 1")
     except Exception:
         return False

@@ -647,3 +647,10 @@ a cancelled one loses only itself.
 
 **Entity candidates come from a binary index (#1920, second release).** `_select_entities` takes `ENTITY_CANDIDATE_POOL` (1000) candidates from `entity_embedding_bq_hnsw_idx` (one bit per dimension), then ranks them by exact cosine distance. The full-vector IVFFlat index is 4 GB and could not answer within the limit while the worker was reading. Plain words are matched only among those candidates and the not-yet-embedded entities; codes and CJK terms still search the whole table, and names written in the question are still found by the alias match. Do not rank every word match again: just reading them took 10 s.
 
+
+## Questions come before background reading (#1920)
+
+- Questions (web and MCP) and `/health` use their own connection pool (`BRAIN_DB_QUESTION_POOL_SIZE`, `brain/db.py`). About 33 worker threads share the other 13, so a question otherwise waits for a connection until its searches time out.
+- While a question is in flight, workers claim no new job (`brain/questions.py`); the interview lane is exempt. The wait is held in process memory and never lasts more than three minutes, however many questions overlap. Running jobs finish normally.
+- Eval runs keep the old behaviour: they must not stall the jobs they share the process with.
+- The ClickUp header backfill check runs every 15 minutes, not every minute: it reads about 200 MB to find, usually, nothing.

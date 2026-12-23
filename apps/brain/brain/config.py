@@ -128,6 +128,8 @@ class Settings(BaseSettings):
     # max_connections 120) so jobs' direct connections and the web
     # Employees page no longer hit EMAXCONNSESSION beside this pool.
     brain_db_pool_size: int = 13
+    # Connections only questions and the health check use (#1920).
+    brain_db_question_pool_size: int = Field(default=10, ge=1, le=16)
     # Extra main-lane workers that read sources in parallel (#768). 0 = off.
     brain_main_readers: int = Field(default=3, ge=0, le=16)
     # Workers that only run per-source relations; a relations batch can wait

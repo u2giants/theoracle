@@ -49,6 +49,7 @@ import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeout
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -100,6 +101,7 @@ from brain.item_journey import (
 )
 from brain.learnings import apply_learning_tiebreaker
 from brain.llm import post_chat_with_rescue, resolve_provider
+from brain.questions import answering
 from brain.scoring import (
     effective_authority_multiplier,
     format_source_tag,
@@ -4740,10 +4742,19 @@ def answer_question(
     failures: list[str] = []
     failures_token = _ASK_FAILURES.set(failures)
     fallback_token = _ALLOW_MODEL_FALLBACK.set(surface != "eval")
+    # An eval run or background check must not stall the jobs it shares with.
+    in_front = answering() if surface in ("web", "mcp") else nullcontext()
     try:
-        result = _answer_question_inner(
-            question, mode, history, settings, usage, lens, employee_id=employee_id
-        )
+        with in_front:
+            result = _answer_question_inner(
+                question,
+                mode,
+                history,
+                settings,
+                usage,
+                lens,
+                employee_id=employee_id,
+            )
     except AnswerError as exc:
         # A failed answer leaves a queryable trace: failure classes only, no text.
         if isinstance(exc, AnswerCapReached):
