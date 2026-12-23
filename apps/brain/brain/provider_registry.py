@@ -68,7 +68,10 @@ def provider_sort(options: Any) -> str | None:
 
 
 def _model_key(model: Any) -> str:
-    return str(model or "").split(":", 1)[0].strip().lower()
+    """OpenRouter's own model id, without a variant or our ``openrouter/`` alias."""
+    key = str(model or "").split(":", 1)[0].strip().lower()
+    alias, _, rest = key.partition("/")
+    return rest if alias == "openrouter" and "/" in rest else key
 
 
 def _expand_rule(row: dict[str, Any], endpoint_tags: list[str]) -> list[str]:

@@ -94,6 +94,8 @@ def test_apply_to_payload_without_any_rules_is_passthrough(monkeypatch):
     ("model", "provider", "expected"),
     [
         ("z-ai/Test:free", None, {"zdr": True}),
+        ("openrouter/z-ai/test", None, {"zdr": True}),
+        ("openrouter/auto", None, None),
         ("z-ai/test", {"data_collection": "deny"}, {"data_collection": "deny", "zdr": True}),
         ("voyageai/only-keeps", None, None),
         ("z-ai/test", {"only": ["a"], "allow_fallbacks": False}, {"only": ["a"], "allow_fallbacks": False}),
@@ -123,6 +125,12 @@ def test_no_retention_list_keeps_the_last_good_copy_when_a_read_fails(monkeypatc
     assert provider_registry.zero_retention_models() == {"a/b"}
     assert provider_registry.zero_retention_models() == {"a/b"}
     assert len(reads) == 2  # the failed read is not repeated on every call
+
+
+def test_blocked_host_applies_to_a_model_named_with_our_alias():
+    rule = {"model_id": "z-ai/test", "provider_slug": "bad", "status": "block", "task_scope": "*"}
+    provider, _tips = provider_registry.resolve_directive("openrouter/z-ai/test", ("text",), None, [rule], [])
+    assert provider["ignore"] == ["bad"]
 
 
 def test_endpoint_tags_sort_by_price(monkeypatch):
