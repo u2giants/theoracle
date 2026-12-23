@@ -43,6 +43,7 @@ STAGES = (
     "embed",
     "flat",
     "relations",
+    "relations_second",
     "relations_messages",
     "resolve",
     "process",
@@ -62,7 +63,9 @@ STAGES = (
 )
 
 # Stages that may stay empty: the feature is off (or falls back) without a model.
-OPTIONAL_STAGES = frozenset({"decision", "workflow_vision", "message_function"})
+OPTIONAL_STAGES = frozenset(
+    {"decision", "workflow_vision", "message_function", "relations_second"}
+)
 
 # Seats change rarely; a short cache keeps one lookup per call off the hot path
 # while a page change still lands within seconds.
@@ -354,6 +357,8 @@ def env_model(settings: Settings, stage: str) -> str | None:
         return settings.brain_decision_model
     if stage == "workflow_vision":
         return settings.brain_workflow_vision_model
+    if stage == "relations_second":
+        return settings.brain_second_relations_model
     if stage == "message_function":
         return settings.brain_message_function_model
     if stage == "vision":
