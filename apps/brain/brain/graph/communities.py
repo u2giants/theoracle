@@ -122,6 +122,10 @@ FALLBACK_NOTE = (
     "Assembled from topic reports that did not use a withdrawn source; a "
     "rewritten report follows at the next build."
 )
+DECISION_NOTE = (
+    "Assembled from recorded decisions that did not use a withdrawn source; a "
+    "rewritten report follows at the next build."
+)
 
 
 def _l0_chunk_size(calls_left: int) -> int:
@@ -2607,6 +2611,48 @@ def _live_sources(conn: psycopg.Connection, source_ids: set[str]) -> set[str]:
     }
 
 
+def _decision_children(
+    conn: psycopg.Connection, function_id: str | None, exclude: frozenset[str]
+) -> list[dict[str, Any]]:
+    """#1921: the last resort, when every topic report used a withdrawn source.
+
+    One source can sit in all of a department's topic reports. A recorded
+    decision is written from one passage of one source, so what is left after a
+    withdrawal is exact. No quote is carried: reports never show raw messages.
+    """
+    where = "d.function_id = %s" if function_id else "d.function_id IS NOT NULL"
+    rows = conn.execute(
+        "SELECT d.title, d.summary, d.source_id::text FROM cmap.decision_record d "
+        "JOIN cmap.source s ON s.id = d.source_id "
+        f"WHERE {where} AND d.lifecycle_state = 'active' AND d.retracted_at IS NULL "
+        "AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace' "
+        "AND s.map_eligible = true AND NOT (d.source_id = ANY(%s::uuid[])) "
+        "ORDER BY d.decided_at DESC NULLS LAST, d.id LIMIT %s",
+        (
+            *([function_id] if function_id else []),
+            sorted(exclude),
+            FALLBACK_FINDINGS,
+        ),
+    ).fetchall()
+    return [
+        {
+            "title": str(title),
+            "summary": str(summary),
+            "findings": [
+                {
+                    "kind": "rule",
+                    "stance": "practice",
+                    "text": str(title),
+                    "source_ids": [str(source_id)],
+                }
+            ],
+            "source_ids": frozenset([str(source_id)]),
+            "entity_ids": [],
+        }
+        for title, summary, source_id in rows
+    ]
+
+
 def _compose_report(
     conn: psycopg.Connection,
     *,
@@ -2614,10 +2660,15 @@ def _compose_report(
     row_id: str,
     title: str,
     function_id: str | None,
-    child_level: int,
+    child_level: int | None,
     graph_version: int,
+    exclude: frozenset[str] = frozenset(),
 ) -> bool:
-    """Assemble one report from stored child reports, with no model call."""
+    """Assemble one report with no model call.
+
+    From stored ``child_level`` reports, or from recorded decisions when
+    ``child_level`` is None.
+    """
     where = "level = %s AND report_md IS NOT NULL AND source_ids IS NOT NULL"
     params: list[Any] = [child_level]
     if level == 1:
@@ -2635,6 +2686,10 @@ def _compose_report(
         conn, {sid for child in children for sid in child["source_ids"]}
     )
     used = [c for c in children if c["source_ids"] <= live][:FALLBACK_CHILDREN]
+    note = FALLBACK_NOTE
+    if child_level is None:
+        used = _decision_children(conn, function_id, exclude)
+        note = DECISION_NOTE
     if not used:
         return False
     sources = {sid for child in used for sid in child["source_ids"]}
@@ -2647,9 +2702,10 @@ def _compose_report(
                     str(finding.get("text") or ""), {**finding, "source_ids": cited}
                 )
     ranked = sorted(findings.values(), key=lambda item: -len(item["source_ids"]))
-    paragraphs = [FALLBACK_NOTE]
+    paragraphs = [note]
     for child in used:
-        body = child["summary"].replace(FALLBACK_NOTE, "").strip()
+        body = child["summary"].replace(FALLBACK_NOTE, "")
+        body = body.replace(DECISION_NOTE, "").strip()
         paragraphs.append(
             f"{child['title'] or 'Topic'}: {body[:FALLBACK_SUMMARY_CHARS]}"
         )
@@ -2683,13 +2739,17 @@ def _compose_report(
     return True
 
 
-def compose_fallbacks(conn: psycopg.Connection) -> int:
+def compose_fallbacks(
+    conn: psycopg.Connection, exclude: frozenset[str] = frozenset()
+) -> int:
     """Fill every blank department and company report from surviving reports.
 
     #1921. A withdrawal blanks a report whose sources it touches, and a full
     rebuild takes hours. Called in the same transaction, this publishes a body
-    taken only from reports that never used a withdrawn source. Rows are
-    stored incomplete, so the next build rewrites them. The caller commits.
+    taken only from reports that never used a withdrawn source, or else from
+    decisions recorded from other sources (``exclude`` names the withdrawn
+    ones). Rows are stored incomplete, so the next build rewrites them. The
+    caller commits.
     """
     graph_version = int(
         conn.execute(
@@ -2702,21 +2762,25 @@ def compose_fallbacks(conn: psycopg.Connection) -> int:
         "AND NOT EXISTS (SELECT 1 FROM cmap.community c "
         "WHERE c.id = f.id AND c.report_md IS NOT NULL) ORDER BY f.name"
     ).fetchall():
-        written += _compose_report(
-            conn,
-            level=1,
-            row_id=str(function_id),
-            title=str(name),
-            function_id=str(function_id),
-            child_level=0,
-            graph_version=graph_version,
-        )
+        for child_level in (0, None):
+            if _compose_report(
+                conn,
+                level=1,
+                row_id=str(function_id),
+                title=str(name),
+                function_id=str(function_id),
+                child_level=child_level,
+                graph_version=graph_version,
+                exclude=exclude,
+            ):
+                written += 1
+                break
     company = conn.execute(
         "SELECT id::text, report_md IS NOT NULL FROM cmap.community "
         "WHERE level = 2 ORDER BY graph_version DESC, created_at DESC LIMIT 1"
     ).fetchone()
     if company is not None and not company[1]:
-        for child_level in (1, 0):
+        for child_level in (1, 0, None):
             if _compose_report(
                 conn,
                 level=2,
@@ -2725,6 +2789,7 @@ def compose_fallbacks(conn: psycopg.Connection) -> int:
                 function_id=None,
                 child_level=child_level,
                 graph_version=graph_version,
+                exclude=exclude,
             ):
                 written += 1
                 break

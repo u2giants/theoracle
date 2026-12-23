@@ -394,11 +394,11 @@ def _clear_reports(conn: Any, where: str, params: tuple[Any, ...] = ()) -> int:
     return len(ids)
 
 
-def _refill_reports(conn: Any) -> None:
+def _refill_reports(conn: Any, withdrawn: Sequence[str] = ()) -> None:
     """#1921: a withdrawal must not leave a department or the company empty."""
     from brain.graph.communities import compose_fallbacks  # noqa: PLC0415
 
-    compose_fallbacks(conn)
+    compose_fallbacks(conn, frozenset(str(sid) for sid in withdrawn))
 
 
 def drop_reports_for_sources(conn: Any, source_ids: Sequence[str]) -> int:
@@ -412,7 +412,7 @@ def drop_reports_for_sources(conn: Any, source_ids: Sequence[str]) -> int:
         return 0
     cleared = _clear_reports(conn, " AND source_ids && %s::uuid[]", (ids,))
     if cleared:
-        _refill_reports(conn)
+        _refill_reports(conn, ids)
     return cleared
 
 
@@ -451,7 +451,7 @@ def invalidate_reports(
     elif clear_legacy_communities:
         cleared_communities = bool(_clear_reports(conn, " AND source_ids IS NULL"))
     if cleared_communities:
-        _refill_reports(conn)
+        _refill_reports(conn, scoped_ids)
 
     if scoped_ids:
         conn.execute(
