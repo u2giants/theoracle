@@ -40,6 +40,7 @@ import random
 import re
 import threading
 import time
+from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -443,15 +444,22 @@ _MENTION_COLUMNS = (
 )
 
 
+# Sources whose mentions one statement looks up. One statement over a whole
+# kind of source ran past the statement timeout and stopped all linking (#1920).
+UNRESOLVED_PAGE_SOURCES = 200
+# Where each kind's walk stopped; a restart starts it over.
+_walk_after: dict[str, str] = {}
+
+
 def _load_unresolved(
     conn: psycopg.Connection, source_id: str | None = None, limit: int | None = None
 ) -> list[Mention]:
     """Unresolved mentions, longest names first so full names seed entities.
 
     Documents come first, then ClickUp, Teams and email. Whole-corpus loads
-    take each group without a database-wide sort: sorting all unlinked
-    mentions read the whole table and hit the statement timeout (2026-12-08),
-    so only the rows taken are sorted, here.
+    walk each group a page of sources at a time, with no database-wide sort
+    or join: both hit the statement timeout (2026-12-08, #1920). Only the
+    rows taken are sorted, here.
     """
     if source_id is not None:
         rows = conn.execute(
@@ -459,15 +467,37 @@ def _load_unresolved(
             (source_id, limit),
         ).fetchall()
         return _ordered(rows)
+    rank = " ".join(f"WHEN {group} THEN {n}" for n, group in enumerate(_ORIGIN_GROUPS))
+    sources = conn.execute(
+        f"SELECT s.id::text, CASE {rank} END FROM cmap.source s ORDER BY s.id"
+    ).fetchall()
     mentions: list[Mention] = []
-    for group in _ORIGIN_GROUPS:
-        remaining = None if limit is None else limit - len(mentions)
-        if remaining is not None and remaining <= 0:
+    for number, group in enumerate(_ORIGIN_GROUPS):
+        ids = [sid for sid, kind in sources if kind == number]
+        start = bisect_right(ids, _walk_after.get(group, ""))
+        taken: list[Any] = []
+        full = False
+        while start < len(ids) and not full:
+            remaining = None if limit is None else limit - len(mentions) - len(taken)
+            if remaining is not None and remaining <= 0:
+                full = True
+                break
+            page = ids[start : start + UNRESOLVED_PAGE_SOURCES]
+            pause_job_thread()  # nothing is locked while loading
+            rows = conn.execute(
+                _MENTION_COLUMNS + "AND c.source_id = ANY(%s::uuid[]) LIMIT %s",
+                (page, remaining),
+            ).fetchall()
+            taken.extend(rows)
+            if remaining is not None and len(rows) >= remaining:
+                full = True  # this page may hold more; take it again next time
+            else:
+                start += UNRESOLVED_PAGE_SOURCES
+                _walk_after[group] = page[-1]
+        mentions.extend(_ordered(taken))
+        if full:
             break
-        rows = conn.execute(
-            _MENTION_COLUMNS + f"AND {group} LIMIT %s", (remaining,)
-        ).fetchall()
-        mentions.extend(_ordered(rows))
+        _walk_after.pop(group, None)
     return mentions
 
 
@@ -1147,7 +1177,7 @@ def _describe(
                     "FROM unnest(%s::uuid[], %s::text[], %s::text[], %s::int[], %s::vector[]) "
                     "AS v(id, name, descr, mcount, vec) "
                     "WHERE e.id = v.id "
-                    "RETURNING e.id::text, e.entity_type, e.updated_at, e.described_at_count",
+                    "RETURNING e.id::text, e.entity_type, e.described_at_count",
                     (eids_u, names_u, descs_u, counts_u, vecs_u),
                 ).fetchall()
                 wconn.commit()
@@ -1155,14 +1185,14 @@ def _describe(
             if vec_cache is not None and updated_rows:
                 vec_by_id = dict(zip(eids_u, vectors, strict=True))
                 cache_entries = []
-                for uid, utype, uat, ucount in updated_rows:
+                for uid, utype, ucount in updated_rows:
                     raw_v = vec_by_id.get(str(uid))
                     if raw_v is not None:
                         arr = np.asarray(raw_v, dtype=np.float32)
                         norm = float(np.linalg.norm(arr))
                         if norm:
                             cache_entries.append(
-                                (str(uid), str(utype), (uat, ucount), arr / norm)
+                                (str(uid), str(utype), ucount, arr / norm)
                             )
                 if cache_entries:
                     vec_cache.add_vectors(cache_entries)
@@ -1386,7 +1416,7 @@ def _commit_wave(
                     ),
                 )
 
-            created_meta: list[tuple[Mention, list[Mention], str, str, str, Any, Any]] = []
+            created_meta: list[tuple[Mention, list[Mention], str, str, str, Any]] = []
             if remaining_new:
                 ords = list(range(len(remaining_new)))
                 etypes = [m.entity_type for m, _ in remaining_new]
@@ -1407,10 +1437,10 @@ def _commit_wave(
                     "AS q(ord, entity_type, canonical_name, description, mention_id) "
                     "LEFT JOIN cmap.mention m ON m.id = q.mention_id "
                     "ORDER BY q.ord "
-                    "RETURNING id::text, updated_at, described_at_count",
+                    "RETURNING id::text, described_at_count",
                     (ords, etypes, cnames, descs, mids),
                 ).fetchall()
-                for (leader, followers), cname, desc, (new_id, uat, dcount) in zip(
+                for (leader, followers), cname, desc, (new_id, dcount) in zip(
                     remaining_new, cnames, descs, inserted, strict=True
                 ):
                     new_id_s = str(new_id)
@@ -1418,7 +1448,7 @@ def _commit_wave(
                     for f in followers:
                         kept_assignments.append((f, "alias", new_id_s))
                     created_meta.append(
-                        (leader, followers, new_id_s, cname, desc, uat, dcount)
+                        (leader, followers, new_id_s, cname, desc, dcount)
                     )
 
             if kept_assignments:
@@ -1463,11 +1493,11 @@ def _commit_wave(
 
     # Update in-memory caches and stats only after commit succeeded.
     vec_entries: list[tuple[str, str, Any, np.ndarray]] = []
-    for leader, _followers, new_id_s, cname, desc, uat, dcount in created_meta:
+    for leader, _followers, new_id_s, cname, desc, dcount in created_meta:
         index.add_entity(new_id_s, leader.entity_type, cname, desc)
         mvec = mention_vecs.get(leader.id)
         if mvec is not None:
-            vec_entries.append((new_id_s, leader.entity_type, (uat, dcount), mvec))
+            vec_entries.append((new_id_s, leader.entity_type, dcount, mvec))
     if vec_entries:
         vec_cache.add_vectors(vec_entries)
 
@@ -1543,7 +1573,7 @@ def _resolve_batch(
             return 0
         index = ResolveIndex.load(conn)
         vec_cache = get_entity_vector_cache(cfg)
-        vec_cache.sync(conn, index.entity_updated_at)
+        vec_cache.sync(conn, index.entity_vector_version)
 
         # Phase 2: deterministic fast-path (Rule 0 correction, Rule 1 alias, batched Rule 2 exact).
         phase2_pairs = list(
@@ -2071,9 +2101,16 @@ def run_resolve(settings: Settings | None = None) -> dict[str, int]:
     stats: dict[str, int] = {}
     with get_pool().connection() as conn:
         corrections = load_corrections(conn)
-    loaded = _resolve_batch(
-        cfg, frontier, stats, corrections, limit=RESOLVE_BATCH_MENTIONS
-    )
+    walked = dict(_walk_after)
+    try:
+        loaded = _resolve_batch(
+            cfg, frontier, stats, corrections, limit=RESOLVE_BATCH_MENTIONS
+        )
+    except BaseException:
+        # The retry must take the failed batch again, not walk past it.
+        _walk_after.clear()
+        _walk_after.update(walked)
+        raise
     stats["more_pending"] = int(loaded >= RESOLVE_BATCH_MENTIONS)
     vec_cache = get_entity_vector_cache(cfg)
     stats["described"] = _describe(None, frontier, vec_cache=vec_cache)

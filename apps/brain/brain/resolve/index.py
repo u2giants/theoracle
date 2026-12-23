@@ -14,6 +14,7 @@ import psycopg
 
 from brain.config import Settings, get_settings
 from brain.extract.normalize import normalize_name
+from brain.questions import pause_job_thread
 from brain.text_util import simplified_fold
 
 logger = logging.getLogger(__name__)
@@ -170,7 +171,9 @@ class ResolveIndex:
         self.alias_map: dict[tuple[str, str], str] = {}
         self.compact_map: dict[tuple[str, str], list[str]] = defaultdict(list)
         self.entity_meta: dict[str, tuple[str, str, str | None]] = {}
-        self.entity_updated_at: dict[str, tuple[str, Any]] = {}
+        # (type, described_at_count): a name's vector changes only when it is
+        # described. Recounts and renames must not reload it (#1920).
+        self.entity_vector_version: dict[str, tuple[str, Any]] = {}
         self.entity_counts: dict[str, int] = defaultdict(int)
         self.person_entities: list[tuple[str, str]] = []
         self.entity_keys: dict[str, set[str]] = defaultdict(set)
@@ -180,15 +183,15 @@ class ResolveIndex:
     def load(cls, conn: psycopg.Connection) -> ResolveIndex:
         index = cls()
         entities = conn.execute(
-            "SELECT id::text, entity_type, canonical_name, description, updated_at, described_at_count "
+            "SELECT id::text, entity_type, canonical_name, description, described_at_count "
             "FROM cmap.entity"
         ).fetchall()
-        for eid, etype, name, desc, updated_at, described_at_count in entities:
+        for eid, etype, name, desc, described_at_count in entities:
             eid_s = str(eid)
             et_s = str(etype)
             name_s = str(name)
             index.entity_meta[eid_s] = (et_s, name_s, desc)
-            index.entity_updated_at[eid_s] = (et_s, (updated_at, described_at_count))
+            index.entity_vector_version[eid_s] = (et_s, described_at_count)
             index.entity_counts[et_s] += 1
             if et_s == "Person":
                 index.person_entities.append((eid_s, name_s))
@@ -333,7 +336,7 @@ class EntityVectorCache:
     def sync(
         self, conn: psycopg.Connection, live_entities: dict[str, tuple[str, Any]]
     ) -> None:
-        """Incrementally drop deleted entities and fetch new or updated embeddings."""
+        """Incrementally drop deleted entities and fetch new or re-described embeddings."""
         with self._lock:
             stale = [eid for eid in self._by_id if eid not in live_entities]
             for eid in stale:
@@ -342,10 +345,10 @@ class EntityVectorCache:
 
             to_fetch = [
                 eid
-                for eid, (etype, updated_at) in live_entities.items()
+                for eid, (etype, version) in live_entities.items()
                 if eid not in self._by_id
                 or self._by_id[eid][0] != etype
-                or self._by_id[eid][1] != updated_at
+                or self._by_id[eid][1] != version
             ]
 
         if not to_fetch:
@@ -355,6 +358,8 @@ class EntityVectorCache:
         chunk_size = 5000
         use_halfvec = True
         for start in range(0, len(to_fetch), chunk_size):
+            # A full load is 75 chunks; let a question in flight go first.
+            pause_job_thread()
             batch = to_fetch[start : start + chunk_size]
             if use_halfvec:
                 try:
@@ -450,6 +455,12 @@ class EntityVectorCache:
 
 _VECTOR_CACHES: dict[str, EntityVectorCache] = {}
 _VECTOR_CACHE_LOCK = threading.Lock()
+
+
+def drop_entity_vector_caches() -> None:
+    """A re-embed rewrites vectors without changing their version."""
+    with _VECTOR_CACHE_LOCK:
+        _VECTOR_CACHES.clear()
 
 
 def get_entity_vector_cache(settings: Settings | None = None) -> EntityVectorCache:

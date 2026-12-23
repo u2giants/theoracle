@@ -663,3 +663,7 @@ a cancelled one loses only itself.
 - Never show either model the other's answer or a proposed relation: a model shown an answer tends to approve it, which is why finding and labeling are separate.
 - If one model's reply stays unusable, the other model's labels stand and `pairs_one_answer` counts them. The passage fails only when neither model answered for a pair.
 - Changing any `relations_types.txt`, `relations_reread.md` or `relations_label.md` prompt changes the hash, so every uploaded document is due again. Results: `evals/bakeoffs/2026-12-23-document-relations-production.md`.
+- Whole-corpus linking walks sources 200 at a time and remembers where it stopped (in memory). Do not turn it back into one join over a source kind: that ran past the statement timeout and stopped linking.
+- A name's cached vector is keyed on `described_at_count`, not `updated_at`: recounts bump `updated_at`.
+- The sender scan keeps each item's parsed facts in memory and reads only rows whose `xmin` changed. A restart reads everything once, pausing for questions.
+

@@ -30,6 +30,7 @@ from psycopg.types.json import Json
 from brain.config import Settings, get_settings
 from brain.db import get_pool
 from brain.embed import EMBED_BATCH, embed_texts, vector_literal
+from brain.resolve.index import drop_entity_vector_caches
 from brain.seats import stage_model
 
 logger = logging.getLogger(__name__)
@@ -186,4 +187,6 @@ def handle_reembed(job: dict[str, Any]) -> None:
                 "reembed: attempt %d failed; resume queued at %s", attempt, cursor
             )
         raise
+    if not payload.get("missing_only"):
+        drop_entity_vector_caches()
     _merge_payload(job["id"], {"stats": stats})
