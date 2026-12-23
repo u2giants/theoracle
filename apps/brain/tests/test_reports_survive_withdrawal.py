@@ -246,14 +246,24 @@ def test_a_withdrawal_costs_one_topic_report_not_the_chunk(
     _two_departments(db)
     asked: list[bool] = []
     refused: list[bool] = []
+    real_store = communities_mod._store
+    locked = False
+
+    def store(*args: Any, **kwargs: Any) -> Any:
+        assert locked
+        return real_store(*args, **kwargs)
+
+    monkeypatch.setattr(communities_mod, "_store", store)
     real = mail_copies.require_current_map_report_inputs
 
     def require(*args: Any, **kwargs: Any) -> None:
-        # Both checks of the first report: before its row is written and at commit.
-        if asked and len(refused) < 2:
+        nonlocal locked
+        locked = False
+        if asked and not refused:
             refused.append(True)
             raise mail_copies.ReportInputsWithdrawn("withdrawn mid-run")
         real(*args, **kwargs)
+        locked = True
 
     def hook(prompt: str) -> None:
         if communities_mod.SCOPE_L0 in prompt:
@@ -290,3 +300,20 @@ def test_sources_are_locked_before_each_report_row(
     stores = [i for i, event in enumerate(events) if event.startswith("store")]
     assert {events[i] for i in stores} == {"store 0", "store 1", "store 2"}
     assert all(events[i - 1] == "lock" for i in stores)
+
+
+def test_interrupted_questions_leave_no_reusable_topic(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    _two_departments(db)
+    _fake(monkeypatch, open_questions=["Who owns the sign-off?"])
+
+    def interrupt(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("interrupted before questions")
+
+    monkeypatch.setattr(communities_mod, "_store_open_questions_chunk", interrupt)
+    with pytest.raises(RuntimeError, match="interrupted before questions"):
+        run_communities()
+    assert not db.execute(
+        "SELECT 1 FROM cmap.community WHERE level = 0 AND report_md IS NOT NULL"
+    ).fetchone()

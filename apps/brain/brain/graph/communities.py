@@ -3190,10 +3190,53 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 stats["cluster_ids_reused"] += 1
 
         # Ask level 0 only where the content hash changed or the row is new,
-        # committing chunk by chunk so progress survives restarts and memory
+        # committing report by report so progress survives restarts and memory
         # stays bounded.
         disagreements_by_entity = _load_disagreements_by_entity(conn)
         departments = _departments(conn)
+
+        def publish_report(
+            level: int,
+            report: dict[str, Any],
+            members: list[str],
+            sources: Sequence[str],
+            **options: Any,
+        ) -> str | None:
+            """Lock all inputs before writing, then commit the report and questions together."""
+            inputs = sorted(
+                set(sources)
+                | {
+                    str(source_id)
+                    for finding in report.get("findings") or []
+                    for source_id in finding.get("source_ids") or []
+                    if str(source_id) in valid_sources
+                }
+            )
+            if not hold_inputs(inputs):
+                return None
+            stored_id, dropped = _store(
+                conn,
+                level,
+                None,
+                report,
+                members,
+                graph_version,
+                valid_sources,
+                source_ids=inputs,
+                **options,
+            )
+            # A rolled-back question must remain eligible in the next report.
+            pending_seen = seen_questions.copy()
+            written = _store_open_questions(
+                conn, report, members, frontier, cfg, pending_seen, departments=departments
+            )
+            if not commit_report(inputs):
+                return None
+            seen_questions.update(pending_seen)
+            stats["findings_dropped"] += dropped
+            stats["open_questions"] += written
+            return stored_id
+
         for cluster in clusters:
             if not cluster["reuse"]:
                 continue
@@ -3392,8 +3435,6 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 frontier,
                 [(SCOPE_L0, "", context) for context in chunk_contexts],
             )
-            question_entries: list[tuple[dict[str, Any], list[str]]] = []
-            committed_chunk_sources: set[str] = set()
             for cluster, report in zip(chunk, asked, strict=True):
                 if report is None:
                     # A failed child leaves no row; its parents are regenerated
@@ -3401,55 +3442,25 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     stats["reports_failed"] += 1
                     continue
                 report["handoffs"] = cluster["handoffs"]
-                # A withdrawn source is refused again by commit_report below.
-                hold_inputs(cluster["source_ids"])
-                row_id, dropped = _store(
-                    conn,
+                row_id = publish_report(
                     0,
-                    None,
                     report,
                     cluster["member_ids"],
-                    graph_version,
-                    valid_sources,
+                    cluster["source_ids"],
                     row_id=cluster["row_id"],
                     function_id=cluster["function_id"],
                     content_hash=cluster["content_hash"],
                     incomplete=cluster["context_incomplete"],
                     title_override=cluster["title_override"],
-                    source_ids=cluster["source_ids"],
                 )
-                cluster["source_ids"] = sorted(
-                    set(cluster["source_ids"])
-                    | {
-                        str(source_id)
-                        for finding in report.get("findings") or []
-                        for source_id in finding.get("source_ids") or []
-                        if str(source_id) in valid_sources
-                    }
-                )
-                # One commit per report: a withdrawn source costs the reports
-                # that used it, not the whole chunk (#1921).
-                if not commit_report(cluster["source_ids"]):
+                if row_id is None:
                     continue
-                committed_chunk_sources.update(cluster["source_ids"])
-                question_entries.append((report, cluster["member_ids"]))
-                stats["findings_dropped"] += dropped
                 if not cluster["context_incomplete"]:
                     stats["l0_completed"] += 1
                 cluster["row_id"] = row_id
                 cluster["summary"] = _summary_of(report)
                 cluster["kept"] = True
                 stats["reports"] += 1
-            open_questions = _store_open_questions_chunk(
-                conn,
-                question_entries,
-                frontier,
-                cfg,
-                seen_questions,
-                departments=departments,
-            )
-            if commit_report(sorted(committed_chunk_sources)):
-                stats["open_questions"] += open_questions
             start += len(chunk)
             logger.info(
                 "communities l0 progress: %d/%d",
@@ -3488,6 +3499,8 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     "UPDATE cmap.community SET graph_version = %s WHERE id = %s",
                     (graph_version, cluster["row_id"]),
                 )
+            elif cluster["kept"]:
+                cluster["source_ids"] = sorted(shown[cluster["row_id"]])
             if cluster["function_id"] is not None:
                 function_groups.setdefault(cluster["function_id"], []).append(cluster)
         conn.commit()  # no row lock is held across the next model calls
@@ -3597,48 +3610,23 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             partial_function |= not complete or context_incomplete
             _resolve_source_aliases(report, l1_aliases)
             report["handoffs"] = function_handoffs
-            hold_inputs(l1_source_ids)
-            row_id, dropped = _store(
-                conn,
+            row_id = publish_report(
                 1,
-                None,
                 report,
                 member_ids,
-                graph_version,
-                valid_sources,
+                l1_source_ids,
                 row_id=function_id,
                 function_id=function_id,
                 content_hash=content_hash,
                 incomplete=not complete or context_incomplete,
                 title_override=function_name,
-                source_ids=l1_source_ids,
             )
-            l1_source_ids = sorted(
-                set(l1_source_ids)
-                | {
-                    str(source_id)
-                    for finding in report.get("findings") or []
-                    for source_id in finding.get("source_ids") or []
-                    if str(source_id) in valid_sources
-                }
-            )
-            open_questions = _store_open_questions(
-                conn,
-                report,
-                member_ids,
-                frontier,
-                cfg,
-                seen_questions,
-                departments=departments,
-            )
-            if not commit_report(l1_source_ids):
+            if row_id is None:
                 compose_fallbacks(conn)
                 conn.commit()
                 partial_function = True
                 continue
             level1_rows[function_id] = row_id
-            stats["findings_dropped"] += dropped
-            stats["open_questions"] += open_questions
             l1_summary = _summary_of(report)
             l1_summary["title"] = function_name
             l1_summary["row_id"] = function_id
@@ -3764,42 +3752,18 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 raise RuntimeError("company community report failed after retries")
             _resolve_source_aliases(company, l2_aliases)
             company["handoffs"] = matrix_lines
-            hold_inputs(company_source_ids)
-            company_row, dropped = _store(
-                conn,
+            company_row = (
+                existing_company["row_id"] if existing_company else str(uuid.uuid4())
+            )
+            if publish_report(
                 2,
-                None,
                 company,
                 entity_ids,
-                graph_version,
-                valid_sources,
-                row_id=existing_company["row_id"] if existing_company else None,
+                company_source_ids,
+                row_id=company_row,
                 content_hash=company_hash,
                 incomplete=incomplete_children or context_incomplete,
-                source_ids=company_source_ids,
-            )
-            company_source_ids = sorted(
-                set(company_source_ids)
-                | {
-                    str(source_id)
-                    for finding in company.get("findings") or []
-                    for source_id in finding.get("source_ids") or []
-                    if str(source_id) in valid_sources
-                }
-            )
-            open_questions = _store_open_questions(
-                conn,
-                company,
-                entity_ids,
-                frontier,
-                cfg,
-                seen_questions,
-                departments=departments,
-            )
-            if commit_report(company_source_ids):
-                stats["findings_dropped"] += dropped
-                stats["open_questions"] += open_questions
-            else:
+            ) is None:
                 compose_fallbacks(conn, company_id=company_row)
                 conn.commit()
                 current = _company_row(conn)
