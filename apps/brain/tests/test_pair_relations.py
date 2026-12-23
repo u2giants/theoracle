@@ -6,6 +6,7 @@ import json
 import re
 from typing import Any
 
+import httpx
 import pytest
 
 from brain.config import Settings
@@ -175,6 +176,39 @@ def test_one_model_covers_for_the_other_but_never_for_both(run) -> None:
     assert counters.usage["pairs_one_answer"] == result.payload["pairs_one_answer"] == 5
     with pytest.raises(rel.RelationsError):
         run(_broken(fake, pairs.STAGES))
+
+
+def test_a_timeout_in_one_model_does_not_lose_the_passage(run) -> None:
+    label = _label("OWNS", "Dana approves the sample sheet.")
+    fake = FakeModels({SECOND: {("Dana", "sample sheet"): label}})
+
+    def call(payload: dict[str, Any], *, stage: str, **kwargs: Any) -> dict[str, Any]:
+        if stage == FIRST:
+            raise httpx.ReadTimeout("slow")
+        return fake(payload, stage=stage, **kwargs)
+
+    result, _ = run(call)
+    assert _found(result) == {("Dana", "OWNS", "sample sheet", pairs.CONFIDENCE_SECOND_ONLY)}
+
+
+@pytest.mark.parametrize("row", [{}, {"type": ""}, {"type": "OWNS"}, {"type": "OWNS", "dir": "A"}])
+def test_an_answer_without_type_or_direction_is_not_an_answer(row: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="1 of 2 pairs"):
+        pairs._parse_labels(json.dumps({"1": {"type": "none"}, "2": row}), count=2)
+
+
+def test_same_name_with_two_types_stays_two_things(run) -> None:
+    text = "Design hands the sketch to Dana. Dana then starts the design step."
+    window = [("c1", text, [
+        ("m-dept", "Department", "Design", "design"),
+        ("m-step", "Process", "Design", "design"),
+        ("m-dana", "Person", "Dana", "dana"),
+    ])]
+    label = _label("PERFORMS", "Dana then starts the design step.")
+    fake = FakeModels({stage: {("Dana", "Design (Process)"): label} for stage in pairs.STAGES})
+    result, _ = run(fake, window)
+    assert [result.known[r.to_key].entity_type for r in result.relations] == ["Process"]
+    assert ("Dana", "Design (Department)") in fake.asked[FIRST]
 
 
 def test_far_apart_pairs_are_left_out_past_the_cap(run, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -19,11 +19,14 @@ import json
 import logging
 import random
 import re
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from brain.config import Settings
 from brain.extract import relations as rel
@@ -123,19 +126,32 @@ def _ask(
         raise rel.RelationsError(f"relations pairs reply not usable: {exc}") from exc
 
 
+def _answered(row: Any) -> bool:
+    """A usable answer names a type and, for a relation, its direction."""
+    if not isinstance(row, dict) or not str(row.get("type") or "").strip():
+        return False
+    row["type"] = str(row["type"]).strip().upper()
+    row["dir"] = str(row.get("dir") or "").strip().upper()
+    return row["type"] == "NONE" or row["dir"] in {"AB", "BA"}
+
+
 def _parse_labels(content: str, *, count: int) -> dict[str, Any]:
     # strict=False: quotes copied from spreadsheets carry raw tabs.
     reply = json.loads(content[content.find("{") : content.rfind("}") + 1], strict=False)
     if not isinstance(reply, dict):
         raise ValueError("labels are not an object")
-    missing = [n for n in range(1, count + 1) if not isinstance(reply.get(str(n)), dict)]
+    missing = [n for n in range(1, count + 1) if not _answered(reply.get(str(n)))]
     if missing:
         raise ValueError(f"{len(missing)} of {count} pairs have no answer")
     return reply
 
 
 def _choose_pairs(
-    known: list[str], found: set[Pair], anchor: str, sentences: list[str]
+    known: list[str],
+    found: set[Pair],
+    anchor: str,
+    sentences: list[str],
+    in_text: dict[str, str],
 ) -> tuple[list[Pair], int]:
     """Pairs to label (normalized, sorted names), and how many the cap left out.
 
@@ -145,13 +161,13 @@ def _choose_pairs(
     pairs = [
         pair
         for pair in sorted(found.union(itertools.combinations(sorted(known), 2)))
-        if pair[0] in anchor or pair[1] in anchor
+        if in_text[pair[0]] in anchor or in_text[pair[1]] in anchor
     ]
     if len(pairs) <= MAX_PAIRS:
         return pairs, 0
     folded = [_norm(sentence) for sentence in sentences]
     where = {
-        name: [n for n, text in enumerate(folded) if name in text]
+        name: [n for n, text in enumerate(folded) if in_text[name] in text]
         for name in set(itertools.chain.from_iterable(pairs))
     }
 
@@ -173,13 +189,19 @@ class _Window:
         self.text = "\n\n".join(texts)
         self.folded = _norm(self.text)
         self.sentences = _sentences(texts)
-        # Normalized name -> the name as written, its prompt key, a new name's type.
+        # Normalized label -> the label shown, how the text spells it, its prompt
+        # key, a new name's type. A name used for two types is labeled "Design (Process)".
         self.names: dict[str, str] = {}
+        self.in_text: dict[str, str] = {}
         self.keys: dict[str, str] = {}
         self.kinds: dict[str, str] = {}
+        shared = Counter(_norm(item.name) for item in self.known.values())
         for item in self.known.values():
-            self.names.setdefault(_norm(item.name), item.name)
-            self.keys.setdefault(_norm(item.name), item.key)
+            name = _norm(item.name)
+            label = f"{item.name} ({item.entity_type})" if shared[name] > 1 else item.name
+            self.names.setdefault(_norm(label), label)
+            self.in_text.setdefault(_norm(label), name)
+            self.keys.setdefault(_norm(label), item.key)
 
     def reread_prompt(self) -> str:
         return _fill(
@@ -216,11 +238,13 @@ class _Window:
                 folded = _norm(name)
                 if (
                     folded not in self.names
+                    and folded not in self.in_text.values()
                     and 2 < len(folded) < 90
                     and folded in self.folded
                     and kinds.get(folded) in ENTITY_TYPES
                 ):
                     self.names[folded] = name
+                    self.in_text[folded] = folded
                     self.kinds[folded] = kinds[folded]
             a, b = sorted(_norm(name) for name in ends)
             if a != b and a in self.names and b in self.names:
@@ -299,7 +323,7 @@ def extract_window(
                         replies.append(future.result())
                     except rel.FrontierCapReached:
                         raise
-                    except rel.RelationsError as exc:
+                    except (rel.RelationsError, httpx.HTTPError) as exc:
                         if is_non_retryable_exception(exc) or rel._is_billing_error(exc):
                             raise
                         # One reply is unusable: the other model may still cover it.
@@ -322,7 +346,9 @@ def extract_window(
             if not isinstance(reply, Exception):
                 found |= view.add_reread(reply)
 
-        pairs, skipped = _choose_pairs(known, found, view.anchor, view.sentences)
+        pairs, skipped = _choose_pairs(
+            known, found, view.anchor, view.sentences, view.in_text
+        )
         counters.bump("pairs_labeled", len(pairs))
         if skipped:
             counters.bump("pairs_skipped", skipped)
@@ -355,7 +381,7 @@ def extract_window(
             continue
         for n, pair in enumerate(batch, 1):
             row = reply[str(n)]
-            rel_type = str(row.get("type") or "NONE").strip().upper()
+            rel_type = row["type"]
             if rel_type == "NONE":
                 continue
             if rel_type not in rel.REL_TYPES:
@@ -364,11 +390,10 @@ def extract_window(
             if rel.find_quote(view.pairs, str(row.get("quote") or "")) is None:
                 counters.drop("quote_mismatch")
                 continue
-            reverse = str(row.get("dir") or "").strip().upper() == "BA"
             labels.setdefault(pair, {})[stage] = {
                 **row,
                 "type": rel_type,
-                "ends": pair[::-1] if reverse else pair,
+                "ends": pair[::-1] if row["dir"] == "BA" else pair,
             }
 
     one_answer = sum(len(missed) for missed in failed.values())
