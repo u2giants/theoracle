@@ -75,6 +75,7 @@ from brain.embed import embed_texts, vector_literal
 from brain.extract.relations import DEFAULT_MAX_FRONTIER_CALLS, _complete_items
 from brain.lang import detect_language
 from brain.llm import is_non_retryable_exception, post_chat_with_rescue
+from brain.questions import pause_job_thread
 from brain.resolve.index import (
     EntityVectorCache,
     ResolveIndex,
@@ -944,6 +945,19 @@ def resolve_mention(
     return "new", _create_entity(conn, mention)
 
 
+# Names recounted per lock hold. One statement over every touched name held the
+# entity-write lock for up to two minutes (#1920).
+REFRESH_COUNTS_BATCH = 50
+
+
+def _count_batches(entity_ids: set[str]) -> list[set[str]]:
+    ordered = sorted(entity_ids)
+    return [
+        set(ordered[start : start + REFRESH_COUNTS_BATCH])
+        for start in range(0, len(ordered), REFRESH_COUNTS_BATCH)
+    ]
+
+
 def _refresh_counts(conn: psycopg.Connection, entity_ids: set[str]) -> None:
     conn.execute(
         "UPDATE cmap.entity e SET mention_count = c.mentions, source_count = c.sources, "
@@ -1643,6 +1657,10 @@ def _resolve_batch(
 
         pending = list(work_items)
         while pending:
+            # #1920: no lock is held here (each wave writes under its own), and
+            # this run's connection is never checked out again, so pause here.
+            conn.commit()
+            pause_job_thread()
             wave: list[tuple[Mention, list[Mention]]] = []
             wave_by_type: dict[str, list[tuple[Mention, np.ndarray | None]]] = {}
             wave_keys: set[str] = set()
@@ -1992,12 +2010,13 @@ def _resolve_batch(
     finally:
         if touched:
             with get_pool().connection() as conn:
-                try_entity_write_lock(conn, wait_seconds=float("inf"))
-                try:
-                    _refresh_counts(conn, touched)
-                    conn.commit()
-                finally:
-                    release_entity_write_lock(conn)
+                for batch in _count_batches(touched):
+                    try_entity_write_lock(conn, wait_seconds=float("inf"))
+                    try:
+                        _refresh_counts(conn, batch)
+                        conn.commit()
+                    finally:
+                        release_entity_write_lock(conn)
     return loaded
 
 
@@ -2039,9 +2058,10 @@ def _resolve_loop(
     finally:
         # Counts stay right for whatever was assigned, even if the cap hit.
         conn.rollback()
-        if touched:
-            _refresh_counts(conn, touched)
+        for batch in _count_batches(touched):
+            _refresh_counts(conn, batch)
             conn.commit()
+            yield_entity_write_lock(conn)
     return loaded
 
 

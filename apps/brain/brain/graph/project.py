@@ -32,6 +32,7 @@ from brain.corrections import (
     load_corrections,
 )
 from brain.db import get_pool
+from brain.questions import pause_job_thread
 from brain.resolve.bitemporal import expire_exclusive_relations
 from brain.scoring import (
     authority_multiplier,
@@ -590,8 +591,14 @@ def run_project(settings: Settings | None = None) -> dict[str, int]:
         # #768 Step 3.3: expire replaced exclusive edges before projecting.
         expire_exclusive_relations(conn)
         conn.commit()
+        # #1920: each load reads the whole corpus. Between them nothing is
+        # held, so a question in flight goes first.
         nodes = _load_entities(conn)
+        conn.commit()
+        pause_job_thread()
         edges = _load_edges(conn)
+        conn.commit()
+        pause_job_thread()
         object_links = _load_object_links(conn)
     graph = _drop(_client(cfg))
     _create_indexes(graph)

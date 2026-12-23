@@ -2558,6 +2558,44 @@ def _rank_fused_chunks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return _diversify_by_source(process_hits) + _diversify_by_source(rag_hits)
 
 
+# Linked documents searched per statement. 270 documents held 18,000 passages
+# and one statement over all of them could not finish under load (#1920).
+LINKED_BATCH_SOURCES = 40
+
+
+def _linked_rows(
+    conn: Any,
+    sql: str,
+    params: list[Any],
+    *,
+    deadline: float,
+    strategies: list[str] | None,
+) -> list[Any]:
+    """The closest passages of the linked documents (``params[1]``), in batches.
+
+    When every batch finishes, the result is what one statement would return.
+    All batches together get one statement's time; what finished is kept.
+    """
+    stop = min(deadline, time.monotonic() + SEARCH_QUERY_TIMEOUT_MS / 1000)
+    sources = params[1]
+    rows: list[Any] = []
+    for start in range(0, len(sources), LINKED_BATCH_SOURCES):
+        late = time.monotonic() >= stop
+        rows.extend(
+            _bounded_rows(
+                conn,
+                "passages_linked",
+                sql,
+                [params[0], sources[start : start + LINKED_BATCH_SOURCES], *params[2:]],
+                deadline=stop,
+                strategies=strategies,
+            )
+        )
+        if late or (strategies and "skipped_passages_linked_timeout" in strategies):
+            break
+    return sorted(rows, key=lambda row: (row[13], row[0]))[:CHUNKS_RESTRICTED]
+
+
 @dataclass
 class _ChunkRetrieval:
     is_operational_lookup: bool = False
@@ -2657,9 +2695,14 @@ def _select_chunks(
     with get_pool().connection() as conn:
         _configure_hnsw_scan(conn)
         for name, sql, params in queries:
-            rows = _bounded_rows(
-                conn, name, sql, params, deadline=deadline, strategies=strategies
-            )
+            if name == "passages_linked":
+                rows = _linked_rows(
+                    conn, sql, params, deadline=deadline, strategies=strategies
+                )
+            else:
+                rows = _bounded_rows(
+                    conn, name, sql, params, deadline=deadline, strategies=strategies
+                )
             for row in sorted(rows, key=lambda row: (row[13], row[0])):
                 item = _chunk_row(row)
                 if item["id"] in seen:
@@ -3619,13 +3662,15 @@ def _local_answer(
         strategies,
         time.monotonic(),
     )
-    edge_sources = sorted(
-        {
+    # Strongest links first (``edges`` is ranked): the linked search works
+    # through them in that order, so a slow database still returns the best.
+    edge_sources = list(
+        dict.fromkeys(
             ref["source_id"]
             for edge in edges
             for ref in edge["source_refs"]
             if ref["source_id"]
-        }
+        )
     )
     retrieval = _ChunkRetrieval()
     arms_started = time.monotonic()
