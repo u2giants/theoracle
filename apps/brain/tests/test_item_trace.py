@@ -496,3 +496,20 @@ def test_invoiced_line_with_nothing_shipped_stays_unknown(
     monkeypatch.setattr(item_trace, "find_candidates", lambda *_: {})
     trace = build_item_trace(NUMBER, conn=object())
     assert "net shipped quantity is zero" in trace["delivery_basis"]
+
+
+def test_licensing_tagging_covers_every_batch(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    fn = db.execute(
+        "INSERT INTO cmap.function (key, name) VALUES ('licensing', 'Brand Approvals') "
+        "RETURNING id::text"
+    ).fetchone()[0]
+    for legacy_id, number in ((91001, NUMBER), (91002, "ZZ0TEST002")):
+        item = _item(number)
+        item.legacy_id = legacy_id
+        item.records = [dict(rec, id=f"{legacy_id}-{rec['id']}") for rec in item.records]
+        dl.ingest_item(db, item)
+    monkeypatch.setattr(dl, "TAG_BATCH", 1)
+    assert dl.tag_licensing_function(db, fn) == 2
+    assert db.execute(
+        "SELECT count(*) FROM cmap.source_function WHERE function_id = %s", (fn,)
+    ).fetchone()[0] == 2

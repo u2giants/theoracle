@@ -37,6 +37,7 @@ from brain.db import get_pool, insert_job, uuid_ranges
 from brain.decisions import decision_model, decisions_available, post_decision
 from brain.extract.designflow_licensing import LICENSING_FUNCTION_KEY
 from brain.extract.designflow_licensing import ORIGIN as DESIGNFLOW_LICENSING_ORIGIN
+from brain.graph.project import bulk_read
 from brain.llm import message_content, post_chat_with_rescue
 from brain.seats import message_relations_chosen, screen_only, stage_model
 
@@ -413,6 +414,8 @@ def _hint_prior(conn: Any, department_hint: str | None) -> dict[str, float]:
 # sorted query held a pooled slot for minutes and saturated disk IO (#768).
 PENDING_BATCH = 500
 PENDING_STATEMENT_TIMEOUT = "60s"
+# #1921: with few chunks pending, a 1/32 slice took 66-86 s under load.
+PENDING_SLICES = 256
 
 
 def _pending_chunks(
@@ -425,24 +428,23 @@ def _pending_chunks(
     """
     conn.execute(f"SET LOCAL statement_timeout = '{PENDING_STATEMENT_TIMEOUT}'")
     pending_ids: list[str] = []
-    try:
-        for lo, hi in uuid_ranges(32):
-            remaining = limit - len(pending_ids)
-            if remaining <= 0:
-                break
-            rows = conn.execute(
-                "SELECT c.id::text FROM cmap.chunk c "
-                "WHERE c.id >= %s::uuid AND c.id <= %s::uuid "
-                "AND NOT EXISTS (SELECT 1 FROM cmap.extraction e "
-                "  WHERE e.chunk_id = c.id AND e.stage = 'function' AND e.prompt_hash = %s) "
-                "ORDER BY c.id LIMIT %s",
-                (lo, hi, prompt_hash, remaining),
-            ).fetchall()
-            pending_ids.extend(str(row[0]) for row in rows)
-            if len(pending_ids) >= limit:
-                break
-        if not pending_ids:
-            return []
+    for lo, hi in uuid_ranges(PENDING_SLICES):
+        remaining = limit - len(pending_ids)
+        if remaining <= 0:
+            break
+        rows = conn.execute(
+            "SELECT c.id::text FROM cmap.chunk c "
+            "WHERE c.id >= %s::uuid AND c.id <= %s::uuid "
+            "AND NOT EXISTS (SELECT 1 FROM cmap.extraction e "
+            "  WHERE e.chunk_id = c.id "
+            "  AND e.chunk_id >= %s::uuid AND e.chunk_id <= %s::uuid "
+            "  AND e.stage = 'function' AND e.prompt_hash = %s) "
+            "ORDER BY c.id LIMIT %s",
+            (lo, hi, lo, hi, prompt_hash, remaining),
+        ).fetchall()
+        pending_ids.extend(str(row[0]) for row in rows)
+    rows = []
+    if pending_ids:
         rows = conn.execute(
             "SELECT c.id::text, c.text, c.locator, s.department_hint, s.origin, "
             "c.source_id::text FROM cmap.chunk c "
@@ -450,8 +452,9 @@ def _pending_chunks(
             "WHERE c.id = ANY(%s::uuid[]) ORDER BY c.id",
             (pending_ids,),
         ).fetchall()
-    finally:
-        conn.execute("SET LOCAL statement_timeout = DEFAULT")
+    # No finally: after a failed statement the rollback restores the limit, and
+    # resetting it here would replace the real error with "transaction aborted".
+    conn.execute("SET LOCAL statement_timeout = DEFAULT")
     return [
         {
             "chunk_id": row[0],
@@ -535,18 +538,17 @@ def _aggregate_sources(conn: Any, known: dict[str, str]) -> int:
     function at all falls back to the company-wide function, logged, so the
     live "every source has >= 1 function" gate holds.
     """
-    desired: dict[tuple[str, str], float] = {}
-    for lo, hi in uuid_ranges(32):
-        for source_id, function_id, weight in conn.execute(
+    # #1921: one pass over each table; slice-by-slice index probes took hours.
+    with bulk_read(conn):
+        rows = conn.execute(
             "SELECT ch.source_id::text, cf.function_id::text, max(cf.weight) "
             "FROM cmap.chunk ch JOIN cmap.chunk_function cf ON cf.chunk_id = ch.id "
-            "WHERE ch.id >= %s::uuid AND ch.id <= %s::uuid "
-            "AND cf.chunk_id >= %s::uuid AND cf.chunk_id <= %s::uuid "
-            "GROUP BY ch.source_id, cf.function_id",
-            (lo, hi, lo, hi),
-        ).fetchall():
-            key = (str(source_id), str(function_id))
-            desired[key] = max(desired.get(key, float("-inf")), float(weight))
+            "GROUP BY ch.source_id, cf.function_id"
+        ).fetchall()
+    desired: dict[tuple[str, str], float] = {
+        (str(source_id), str(function_id)): float(weight)
+        for source_id, function_id, weight in rows
+    }
     # Wait for in-flight source writers, then take a fresh READ COMMITTED
     # snapshot. Different function IDs cannot serialize through ON CONFLICT.
     conn.execute("LOCK TABLE cmap.source_function IN SHARE ROW EXCLUSIVE MODE")
@@ -651,18 +653,17 @@ def _aggregate_entities(conn: Any) -> int:
     hand-off case (``test_handoff_entity_in_two_functions``). Admin rows
     survive; entities with no matching chunks simply keep none.
     """
-    desired: dict[tuple[str, str], float] = {}
-    for lo, hi in uuid_ranges(32):
-        for entity_id, function_id, weight in conn.execute(
+    with bulk_read(conn):
+        rows = conn.execute(
             "SELECT m.entity_id::text, cf.function_id::text, max(cf.weight) "
             "FROM cmap.mention m JOIN cmap.chunk_function cf ON cf.chunk_id = m.chunk_id "
-            "WHERE m.entity_id IS NOT NULL AND m.chunk_id >= %s::uuid AND m.chunk_id <= %s::uuid "
-            "AND cf.chunk_id >= %s::uuid AND cf.chunk_id <= %s::uuid "
-            "GROUP BY m.entity_id, cf.function_id",
-            (lo, hi, lo, hi),
-        ).fetchall():
-            key = (str(entity_id), str(function_id))
-            desired[key] = max(desired.get(key, float("-inf")), float(weight))
+            "WHERE m.entity_id IS NOT NULL "
+            "GROUP BY m.entity_id, cf.function_id"
+        ).fetchall()
+    desired: dict[tuple[str, str], float] = {
+        (str(entity_id), str(function_id)): float(weight)
+        for entity_id, function_id, weight in rows
+    }
     admin_keys: set[tuple[str, str]] = set()
     existing_auto: dict[tuple[str, str], float] = {}
     for entity_id, function_id, weight, origin in conn.execute(

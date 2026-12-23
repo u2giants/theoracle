@@ -8,6 +8,7 @@ relations, resolve) before projecting. No test calls a real model.
 
 from __future__ import annotations
 
+import contextlib
 import json
 from typing import Any
 
@@ -449,6 +450,7 @@ def test_run_project_creates_indexes_before_nodes_and_edges(monkeypatch: Any) ->
 
     monkeypatch.setattr(project_mod, "get_pool", lambda: _FakePool())
     monkeypatch.setattr(project_mod, "recompute_relation_status", lambda conn: None)
+    monkeypatch.setattr(project_mod, "bulk_read", lambda conn: contextlib.nullcontext())
     monkeypatch.setattr(project_mod, "load_corrections", lambda conn: None)
     monkeypatch.setattr(project_mod, "apply_renames", lambda conn, c: None)
     monkeypatch.setattr(project_mod, "apply_entity_edits", lambda conn, c: None)

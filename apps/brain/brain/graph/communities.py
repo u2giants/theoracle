@@ -1328,28 +1328,75 @@ def _pick_quotes_from_rows(
 def _quote_rows_bulk(
     conn: psycopg.Connection, entity_ids: list[str]
 ) -> dict[str, list[tuple[str, str, str, str, str, Any]]]:
-    """Load quote rows for a batch of entity ids in one SQL query."""
+    """Load each entity's quote candidates, in one pass for a whole build.
+
+    Keeps only the rows :func:`_pick_quotes_from_rows` can reach: each source's
+    best quote for the best ``MAX_QUOTES_IN_CONTEXT`` sources, and twice that
+    many quotes overall. The largest entities hold tens of thousands.
+    """
     out: dict[str, list[tuple[str, str, str, str, str, Any]]] = {}
     if not entity_ids:
         return out
-    rows = conn.execute(
-        "SELECT DISTINCT ON (m.entity_id, m.quote) "
-        "m.entity_id::text, m.quote, s.title, ch.source_id::text, "
-        "s.source_role, s.authority_tier, s.effective_date "
-        "FROM cmap.mention m "
-        "JOIN cmap.chunk ch ON ch.id = m.chunk_id "
-        "JOIN cmap.source s ON s.id = ch.source_id "
-        "WHERE m.entity_id = ANY(%s::uuid[]) AND s.map_eligible = true "
-        "AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace' "
-        "ORDER BY m.entity_id, m.quote, "
-        "(s.authority_tier = 'authoritative') DESC, s.effective_date DESC NULLS LAST, s.title",
-        (entity_ids,),
-    ).fetchall()
+    order = 'is_auth DESC, effective_date DESC NULLS LAST, quote COLLATE "C"'
+    # #1921: index reads of the largest entities alone pass the 2-minute limit.
+    with bulk_read(conn):
+        rows = conn.execute(
+            "WITH quoted AS ("
+            "SELECT DISTINCT ON (m.entity_id, m.quote) "
+            "m.entity_id, m.quote, s.title, ch.source_id, "
+            "s.source_role, s.authority_tier, s.effective_date, "
+            "(s.authority_tier = 'authoritative') AS is_auth "
+            "FROM cmap.mention m "
+            "JOIN cmap.chunk ch ON ch.id = m.chunk_id "
+            "JOIN cmap.source s ON s.id = ch.source_id "
+            "WHERE m.entity_id = ANY(%s::uuid[]) AND s.map_eligible = true "
+            "AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace' "
+            "ORDER BY m.entity_id, m.quote, "
+            "(s.authority_tier = 'authoritative') DESC, "
+            "s.effective_date DESC NULLS LAST, s.title"
+            "), placed AS ("
+            "SELECT q.*, "
+            f"row_number() OVER (PARTITION BY entity_id, source_id ORDER BY {order}) AS in_source, "
+            f"row_number() OVER (PARTITION BY entity_id ORDER BY {order}) AS overall "
+            "FROM quoted q"
+            "), ranked AS ("
+            "SELECT p.*, "
+            f"row_number() OVER (PARTITION BY entity_id, in_source = 1 ORDER BY {order}) "
+            "AS source_place FROM placed p"
+            ") SELECT entity_id::text, quote, title, source_id::text, "
+            "source_role, authority_tier, effective_date FROM ranked "
+            "WHERE overall <= %s OR (in_source = 1 AND source_place <= %s)",
+            (entity_ids, 2 * MAX_QUOTES_IN_CONTEXT, MAX_QUOTES_IN_CONTEXT),
+        ).fetchall()
     for eid, quote, title, source_id, source_role, authority_tier, eff_date in rows:
         out.setdefault(str(eid), []).append(
             (str(quote), str(title), str(source_id), str(source_role), str(authority_tier), eff_date)
         )
     return out
+
+
+def _still_readable(
+    conn: psycopg.Connection,
+    quotes: dict[str, list[tuple[str, str, str, str, str, Any]]],
+    entity_ids: list[str],
+) -> dict[str, list[tuple[str, str, str, str, str, Any]]]:
+    """The loaded quotes of ``entity_ids`` whose source may still be read now.
+
+    Quotes are loaded once per build, so a source withdrawn since then must not
+    reach a prompt.
+    """
+    wanted = {eid: quotes.get(eid, []) for eid in entity_ids}
+    source_ids = sorted({row[2] for rows in wanted.values() for row in rows})
+    live = {
+        str(row[0])
+        for row in conn.execute(
+            "SELECT id FROM cmap.source WHERE id = ANY(%s::uuid[]) "
+            "AND map_eligible = true AND retracted_at IS NULL "
+            "AND visibility_scope = 'workspace'",
+            (source_ids,),
+        ).fetchall()
+    }
+    return {eid: [row for row in rows if row[2] in live] for eid, rows in wanted.items()}
 
 
 def _quote_rows(
@@ -3263,6 +3310,8 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
         stats["l0_deferred"] = 0
         stats["l0_completed"] = 0
         start = 0
+        loaded_quotes: dict[str, list[tuple[str, str, str, str, str, Any]]] = {}
+        loaded_to = 0
         while start < total_ask:
             size = _l0_chunk_size(frontier.calls_left())
             if not size:
@@ -3278,7 +3327,21 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             chunk_eids = sorted(
                 {eid for cluster in chunk for eid in cluster["member_ids"]}
             )
-            quotes_by_entity = _quote_rows_bulk(conn, chunk_eids)
+            if start + len(chunk) > loaded_to:
+                # #1921: one read covers every report the call budget pays for.
+                affordable = max(0, frontier.calls_left() - TOP_LEVEL_RESERVE)
+                loaded_to = start + max(size, affordable // L0_CALLS_PER_REPORT)
+                loaded_quotes = _quote_rows_bulk(
+                    conn,
+                    sorted(
+                        {
+                            eid
+                            for cluster in ask_items[start:loaded_to]
+                            for eid in cluster["member_ids"]
+                        }
+                    ),
+                )
+            quotes_by_entity = _still_readable(conn, loaded_quotes, chunk_eids)
             raw_lines_list = [
                 _context_l0_lines(
                     conn,

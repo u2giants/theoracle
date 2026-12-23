@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from brain import function_assign, process_pass
 
 
@@ -117,7 +119,7 @@ def test_pending_chunks_is_bounded_with_timeout(monkeypatch: Any):
     ):
         assert "c.id >= %s::uuid AND c.id <= %s::uuid" in sql
         assert "ORDER BY c.id LIMIT %s" in sql
-        assert params == (lo, hi, "h", remaining)
+        assert params == (lo, hi, lo, hi, "h", remaining)
         assert "c.text" not in sql and "cmap.source" not in sql
     detail_sql, detail_params = next(
         call for call in calls if "SELECT c.id::text, c.text, c.locator" in call[0]
@@ -125,3 +127,19 @@ def test_pending_chunks_is_bounded_with_timeout(monkeypatch: Any):
     assert "WHERE c.id = ANY(%s::uuid[])" in detail_sql
     assert detail_params == (ids,)
     assert calls[-1][0] == "SET LOCAL statement_timeout = DEFAULT"
+
+
+def test_pending_read_failure_is_not_replaced_by_an_aborted_transaction() -> None:
+    """#1921: the job must record the timeout, not the reset that followed it."""
+    from brain.function_assign import _pending_chunks
+
+    class _Failing:
+        def execute(self, sql: str, params: object = None) -> object:
+            if "FROM cmap.chunk c" in sql:
+                raise TimeoutError("canceling statement due to statement timeout")
+            assert "DEFAULT" not in sql, "reset ran in a failed transaction"
+            return None
+
+    with pytest.raises(TimeoutError):
+        _pending_chunks(_Failing(), "h")
+
