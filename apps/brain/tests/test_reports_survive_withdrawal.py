@@ -199,3 +199,42 @@ def test_retraction_during_the_build_leaves_no_blank_and_no_content(
         (source,),
     ).fetchone()[0]
     assert leaked == 0
+
+
+def _decision(db: Any, function_id: str, source_id: str, text: str) -> None:
+    chunk = db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 0, '{}'::jsonb, %s, 1) RETURNING id",
+        (source_id, text),
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.decision_record (kind, title, summary, function_id, "
+        "source_id, chunk_id, quote, confidence) "
+        "VALUES ('decision', %s, %s, %s, %s, %s, %s, 0.9)",
+        (text, text, function_id, source_id, chunk, "raw quote"),
+    )
+
+
+@pytest.mark.parametrize("path", ["mail", "retraction"])
+def test_a_source_in_every_topic_still_leaves_no_blank(db: Any, path: str) -> None:
+    function = _seed_function(db, "licensing-1921", "Licensing 1921")
+    shared, other = _source(db, "in every topic"), _source(db, "other doc")
+    _report(db, 0, f"{SECRET} topic one", [shared, other], function)
+    _report(db, 0, f"{SECRET} topic two", [shared], function)
+    _report(db, 1, f"{SECRET} department", [shared, other], function, row_id=function)
+    company = _report(db, 2, f"{SECRET} company", [shared, other])
+    _decision(db, function, shared, f"{SECRET} decision")
+    _decision(db, function, other, "kept decision")
+    db.commit()
+    if path == "mail":
+        mail_copies.invalidate_reports(db, source_ids=[shared])
+    else:
+        retract_or_delete_source_data(db, [shared])
+    db.commit()
+    for row_id in (function, company):
+        report_md, sources = db.execute(
+            "SELECT report_md, source_ids::text[] FROM cmap.community WHERE id = %s",
+            (row_id,),
+        ).fetchone()
+        assert "kept decision" in report_md and "raw quote" not in report_md
+        assert SECRET not in report_md and sources == [other]
