@@ -69,6 +69,7 @@ from brain.config import Settings, get_settings
 from brain.constitution import framing_block
 from brain.contradictions import disagreement_evidence, disagreement_lines
 from brain.corrections import (
+    _RENAME_ALIAS_SOURCE,
     apply_edge_edit,
     entity_key,
     entity_key_sets,
@@ -1525,11 +1526,14 @@ def _select_entities(
             # than the whole stage. Words are matched among the nearest
             # candidates and the entities not yet embedded; codes and CJK
             # names are still matched across the whole table.
+            # A renamed entity keeps the vector of its old name, so the pool
+            # may miss its new one; renamed entities are always candidates.
             candidate_sql = [
                 "SELECT unnest(%s::uuid[]) AS id",
                 "SELECT id FROM cmap.entity WHERE embedding IS NULL",
+                "SELECT entity_id FROM cmap.entity_alias WHERE source = %s",
             ]
-            candidate_params: list[Any] = [pool_ids]
+            candidate_params: list[Any] = [pool_ids, _RENAME_ALIAS_SOURCE]
             for query_sql, query_params in lexical.simple_queries(question):
                 candidate_sql.append(
                     "SELECT id FROM cmap.entity WHERE fts_simple @@ " + query_sql

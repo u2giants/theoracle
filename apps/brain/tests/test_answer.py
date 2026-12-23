@@ -1947,3 +1947,21 @@ def test_word_match_covers_entities_not_yet_embedded(answer_env: None, db: Any) 
     assert {"entity_embedding_bq_hnsw_idx", "entity_unembedded_idx"} <= indexes
     selected = answer_mod._select_entities("Who owns Lexicalghost?", _direction(0.0))
     assert [item["id"] for item in selected] == [entity]
+
+
+def test_renamed_entity_is_found_by_its_new_name_outside_the_pool(
+    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    licensing = _seed_functions(db)["licensing"]
+    chunk = _seed_function_chunk(db, licensing, "Licensing keeps a log.", "renamed")
+    near = _seed_search_entity(db, chunk, "Unrelated neighbour", 0.0)
+    renamed = _seed_search_entity(db, chunk, "Newbeacon", 1.4)
+    db.execute(
+        "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, source) "
+        "VALUES (%s, 'Step', 'formerbeacon', %s)",
+        (renamed, answer_mod._RENAME_ALIAS_SOURCE),
+    )
+    db.commit()
+    monkeypatch.setattr(answer_mod, "ENTITY_CANDIDATE_POOL", 1)
+    selected = answer_mod._select_entities("Who owns Newbeacon?", _direction(0.0))
+    assert [item["id"] for item in selected] == [near, renamed]
