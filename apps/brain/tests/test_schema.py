@@ -34,6 +34,7 @@ EXPECTED_TABLES = {
     "entity_alias",
     "relation",
     "community",
+    "community_clustering",
     "job",
     "graph_version",
     "open_question",

@@ -1696,3 +1696,36 @@ def test_cap_defers_level0_but_writes_company_report(
         "SELECT count(*) FROM cmap.community WHERE level = 2 AND incomplete"
     ).fetchone()[0]
     assert company == 1
+
+
+def test_interrupted_build_reuses_its_saved_grouping(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1921: a restart skips the grouping, and a finished build keeps nothing."""
+    _fake(monkeypatch)
+    _seed_approval_map(db)
+    db.commit()
+    run_project()
+    group = communities_mod._level0_membership
+
+    def _count() -> int:
+        db.commit()
+        return db.execute("SELECT count(*) FROM cmap.community_clustering").fetchone()[0]
+
+    def _stop(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("restarted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(communities_mod, "_previous_l0_rows", _stop)
+        with pytest.raises(RuntimeError, match="restarted"):
+            run_communities()
+    assert _count() == 1
+
+    monkeypatch.setattr(communities_mod, "_level0_membership", _stop)
+    stats = run_communities()
+    assert stats["clustering_reused"] == 1
+    assert stats["reports"] > 0
+    assert _count() == 0
+
+    monkeypatch.setattr(communities_mod, "_level0_membership", group)
+    assert run_communities()["clustering_reused"] == 0
