@@ -9,7 +9,7 @@
     "start": "next start",
     "lint": "eslint . --max-warnings 0",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test lib/sign-in-return.test.ts lib/teams-quote.test.ts tests/pop-admin-config.test.ts tests/impersonation.test.ts tests/employee-actions.test.ts tests/recall-verify.test.ts"
+    "test": "node --experimental-strip-types --test lib/sign-in-return.test.ts lib/teams-quote.test.ts tests/pop-admin-config.test.ts tests/impersonation.test.ts tests/employee-actions.test.ts tests/recall-verify.test.ts tests/brain-proxy-policy.test.ts tests/teams-service-url.test.ts"
   },
   "dependencies": {
     "@oracle/auth": "workspace:*",
