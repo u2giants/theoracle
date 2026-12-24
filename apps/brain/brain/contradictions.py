@@ -43,6 +43,7 @@ from brain.db import get_pool
 from brain.function_assign import function_for_label
 from brain.llm import message_content, parse_json_reply, post_chat_json_body
 from brain.seats import stage_model
+from brain.visibility import source_visible_sql
 
 logger = logging.getLogger(__name__)
 
@@ -777,10 +778,20 @@ _LIVE_CONFLICT_EVIDENCE = (
 )
 
 
+def _both_sides_visible(employee_id: str | None) -> tuple[str, list[Any]]:
+    """Predicate for ``sa`` and ``sb``: a conflict is shown only to someone who may
+    read both documents, because its summary blends them (#2081). Without an
+    employee it means workspace documents only."""
+    vis_a, params_a = source_visible_sql("sa", employee_id)
+    vis_b, params_b = source_visible_sql("sb", employee_id)
+    return f"({vis_a}) AND ({vis_b})", [*params_a, *params_b]
+
+
 def _disagreement_rows(
-    conn: Any, entity_ids: Any | None = None
+    conn: Any, entity_ids: Any | None = None, *, employee_id: str | None = None
 ) -> list[dict[str, Any]]:
     """Open conflict rows with both quoted statements and their source titles."""
+    visible, visible_params = _both_sides_visible(employee_id)
     scoped_ids = _valid_uuids(entity_ids) if entity_ids is not None else None
     rows = conn.execute(
         "SELECT ct.id::text, ct.kind, ct.summary, "
@@ -795,14 +806,14 @@ def _disagreement_rows(
         "JOIN cmap.source sa ON sa.id = ca.source_id "
         "JOIN cmap.source sb ON sb.id = cb.source_id "
         "WHERE ct.status = 'open' AND ct.kind = ANY(%s) "
-        f"AND ({_LIVE_CONFLICT_EVIDENCE}) "
+        f"AND ({_LIVE_CONFLICT_EVIDENCE}) AND {visible} "
         "AND (%s::uuid[] IS NULL OR EXISTS ("
         "  SELECT 1 FROM cmap.relation r "
         "  JOIN cmap.mention m ON m.id IN (r.from_mention_id, r.to_mention_id) "
         "  WHERE r.id IN (ct.relation_a, ct.relation_b) "
         "  AND m.entity_id = ANY(%s::uuid[]))) "
         "ORDER BY ct.kind, sa.title",
-        (list(CONFLICT_KINDS), scoped_ids, scoped_ids),
+        [list(CONFLICT_KINDS), *visible_params, scoped_ids, scoped_ids],
     ).fetchall()
     return [
         {
@@ -831,7 +842,9 @@ def _disagreement_rows(
     ]
 
 
-def disagreement_evidence(conn: Any, entity_ids: Any | None = None) -> list[dict[str, Any]]:
+def disagreement_evidence(
+    conn: Any, entity_ids: Any | None = None, *, employee_id: str | None = None
+) -> list[dict[str, Any]]:
     """Open conflict summaries paired with both contributing sources."""
     return [
         {
@@ -841,17 +854,25 @@ def disagreement_evidence(conn: Any, entity_ids: Any | None = None) -> list[dict
             ),
             "source_ids": item["source_ids"],
         }
-        for item in _disagreement_rows(conn, entity_ids)[:MAX_DISAGREEMENTS]
+        for item in _disagreement_rows(conn, entity_ids, employee_id=employee_id)[
+            :MAX_DISAGREEMENTS
+        ]
     ]
 
 
-def disagreement_lines(conn: Any, entity_ids: Any | None = None) -> list[str]:
+def disagreement_lines(
+    conn: Any, entity_ids: Any | None = None, *, employee_id: str | None = None
+) -> list[str]:
     """``sources disagree: ...`` lines for the open conflicts in scope."""
-    return [item["text"] for item in disagreement_evidence(conn, entity_ids)]
+    return [
+        item["text"]
+        for item in disagreement_evidence(conn, entity_ids, employee_id=employee_id)
+    ]
 
 
-def list_rows(conn: Any) -> list[dict[str, Any]]:
-    """Every contradiction row with both quoted statements, for the map page."""
+def list_rows(conn: Any, *, employee_id: str | None = None) -> list[dict[str, Any]]:
+    """Contradiction rows ``employee_id`` may read, with both quoted statements."""
+    visible, visible_params = _both_sides_visible(employee_id)
     rows = conn.execute(
         "SELECT ct.id::text, ct.kind, ct.status, ct.summary, ct.resolution, "
         "ct.resolved_by::text, "
@@ -867,8 +888,9 @@ def list_rows(conn: Any) -> list[dict[str, Any]]:
         "JOIN cmap.source sa ON sa.id = ca.source_id "
         "JOIN cmap.source sb ON sb.id = cb.source_id "
         "WHERE ct.kind NOT IN ('same', 'refinement') "
-        f"AND (ct.status <> 'open' OR ({_LIVE_CONFLICT_EVIDENCE})) "
-        "ORDER BY ct.status, ct.kind, sa.title"
+        f"AND (ct.status <> 'open' OR ({_LIVE_CONFLICT_EVIDENCE})) AND {visible} "
+        "ORDER BY ct.status, ct.kind, sa.title",
+        visible_params,
     ).fetchall()
     items: list[dict[str, Any]] = []
     for row in rows:
@@ -933,8 +955,11 @@ def list_rows(conn: Any) -> list[dict[str, Any]]:
     return items
 
 
-def entity_contradictions(conn: Any, entity_id: str) -> list[dict[str, Any]]:
-    """Contradiction rows touching one entity, for its page section."""
+def entity_contradictions(
+    conn: Any, entity_id: str, *, employee_id: str | None = None
+) -> list[dict[str, Any]]:
+    """Contradiction rows touching one entity that ``employee_id`` may read."""
+    visible, visible_params = _both_sides_visible(employee_id)
     rows = conn.execute(
         "SELECT DISTINCT ct.id::text, ct.kind, ct.status, ct.summary, ct.resolution, "
         "sa.title, sb.title, sa.id::text, sb.id::text "
@@ -947,14 +972,14 @@ def entity_contradictions(conn: Any, entity_id: str) -> list[dict[str, Any]]:
         "JOIN cmap.source sb ON sb.id = cb.source_id "
         "WHERE ct.status <> 'resolved' "
         "AND ct.kind NOT IN ('same', 'refinement') "
-        f"AND (ct.status <> 'open' OR ({_LIVE_CONFLICT_EVIDENCE})) "
+        f"AND (ct.status <> 'open' OR ({_LIVE_CONFLICT_EVIDENCE})) AND {visible} "
         "AND EXISTS ("
         "  SELECT 1 FROM cmap.relation r "
         "  JOIN cmap.mention m ON m.id IN (r.from_mention_id, r.to_mention_id) "
         "  WHERE r.id IN (ct.relation_a, ct.relation_b) "
         "  AND m.entity_id = %s::uuid) "
         "ORDER BY ct.kind, sa.title",
-        (entity_id,),
+        [*visible_params, entity_id],
     ).fetchall()
     return [
         {

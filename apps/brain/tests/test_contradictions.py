@@ -19,10 +19,14 @@ import pytest
 
 from brain import contradictions as cx
 from brain import llm
+from brain.api.onboarding import _open_conflicts
 from brain.config import get_settings
+from brain.glossary import _load_disagreements
 from brain.graph import communities
 from brain.interview.tick import queued_for
+from brain.proactive import Budget, daily_stream_anomalies
 from brain.resolve.resolve import _Frontier
+from brain.visibility import _set_visibility
 
 
 @pytest.fixture()
@@ -1025,3 +1029,121 @@ def test_store_verdict_is_idempotent_on_concurrent_insert(db: Any) -> None:
 
     assert len(_contradictions(db)) == 1
     assert len(_gap_rows(db)) == 1
+
+
+# ------------------------------------------- visibility of both sides (#2081)
+
+HIDDEN_QUOTE = "Only the closed group may approve samples."
+HIDDEN_TITLE = "Closed approval note"
+HIDDEN_SUMMARY = "the closed note and the open guide name different approvers"
+EMPLOYEE_ID = "00000000-0000-4000-8000-0000000000b1"
+ADMIN_ID = "00000000-0000-4000-8000-0000000000a1"
+
+
+def _seed_conflict(db: Any, *, status: str = "open") -> tuple[str, str]:
+    """One conflict between an open guide and a note; returns (entity, note id)."""
+    person = _seed_entity(db, "Reviewer", "Role")
+    process = _seed_entity(db, "Sample approval")
+    guide = _seed_source(db, "Open approval guide", "2026-03-01")
+    note = _seed_source(db, HIDDEN_TITLE, "2026-03-01")
+    rel_a = _seed_relation(db, guide, person, process, "a", "Everyone may approve samples.")
+    rel_b = _seed_relation(db, note, person, process, "b", HIDDEN_QUOTE)
+    db.execute(
+        "INSERT INTO cmap.contradiction (relation_a, relation_b, kind, summary, status) "
+        "VALUES (%s::uuid, %s::uuid, 'true_contradiction', %s, %s)",
+        (rel_a, rel_b, HIDDEN_SUMMARY, status),
+    )
+    db.commit()
+    return person, note
+
+
+def _narrow(db: Any, source_id: str, scope: str, allowed: list[str]) -> None:
+    _set_visibility(db, source_id, scope, allowed, "test", False)
+    db.commit()
+
+
+def _assert_no_trace(response: Any) -> None:
+    assert response.status_code == 200
+    for secret in (HIDDEN_QUOTE, HIDDEN_TITLE, HIDDEN_SUMMARY):
+        assert secret not in response.text
+
+
+def test_contradictions_hide_restricted_side(
+    db: Any, client: Any, user_headers: dict[str, str]
+) -> None:
+    _, note = _seed_conflict(db)
+    before = client.get("/contradictions", headers=user_headers)
+    assert len(before.json()["contradictions"]) == 1
+    _narrow(db, note, "restricted", [ADMIN_ID])
+    after = client.get("/contradictions", headers=user_headers)
+    _assert_no_trace(after)
+    assert after.json()["contradictions"] == []
+
+
+def test_contradictions_show_restricted_side_to_audience(
+    db: Any, client: Any, user_headers: dict[str, str]
+) -> None:
+    person, note = _seed_conflict(db)
+    _narrow(db, note, "restricted", [EMPLOYEE_ID])
+    rows = client.get("/contradictions", headers=user_headers).json()["contradictions"]
+    assert [row["summary"] for row in rows] == [HIDDEN_SUMMARY]
+    page = client.get(f"/entities/{person}", headers=user_headers).json()
+    assert [row["summary"] for row in page["contradictions"]] == [HIDDEN_SUMMARY]
+
+
+def test_contradictions_hide_quarantined_side(
+    db: Any, client: Any, user_headers: dict[str, str], admin_headers: dict[str, str]
+) -> None:
+    _, note = _seed_conflict(db)
+    _narrow(db, note, "quarantined", [])
+    _assert_no_trace(client.get("/contradictions", headers=user_headers))
+    _assert_no_trace(client.get("/contradictions", headers=admin_headers))
+
+
+def test_entity_page_hides_restricted_contradiction(
+    db: Any, client: Any, user_headers: dict[str, str]
+) -> None:
+    person, note = _seed_conflict(db)
+    _narrow(db, note, "restricted", [ADMIN_ID])
+    page = client.get(f"/entities/{person}", headers=user_headers)
+    _assert_no_trace(page)
+    assert page.json()["contradictions"] == []
+
+
+def test_resolved_contradiction_respects_visibility(
+    db: Any, client: Any, user_headers: dict[str, str], admin_headers: dict[str, str]
+) -> None:
+    _, note = _seed_conflict(db, status="resolved")
+    _narrow(db, note, "restricted", [ADMIN_ID])
+    _assert_no_trace(client.get("/contradictions", headers=user_headers))
+    kept = client.get("/contradictions", headers=admin_headers).json()["contradictions"]
+    assert [row["status"] for row in kept] == ["resolved"]
+
+
+def test_disagreement_evidence_respects_visibility(db: Any) -> None:
+    """Scoped and unscoped reads, and no employee at all, which fails closed."""
+    person, note = _seed_conflict(db)
+    assert len(cx.disagreement_evidence(db, [person])) == 1
+    _narrow(db, note, "restricted", [ADMIN_ID])
+    for scope in (None, [person]):
+        assert cx.disagreement_evidence(db, scope) == []
+        assert cx.disagreement_evidence(db, scope, employee_id=EMPLOYEE_ID) == []
+        assert len(cx.disagreement_lines(db, scope, employee_id=ADMIN_ID)) == 1
+
+
+def test_shared_readers_skip_conflicts_with_a_closed_side(db: Any) -> None:
+    """The glossary draft, the daily feed and the onboarding count."""
+    person, note = _seed_conflict(db)
+
+    def feed() -> list[str]:
+        found = daily_stream_anomalies(db, Budget(0.0), get_settings())
+        return [f["text"] for f in found["findings"] if f["type"] == "new_contradiction"]
+
+    assert len(_load_disagreements(db)) == 1
+    assert feed() == [HIDDEN_SUMMARY]
+    assert _open_conflicts(db, EMPLOYEE_ID, [person]) == 1
+    _narrow(db, note, "restricted", [ADMIN_ID])
+    assert _load_disagreements(db) == []
+    assert feed() == []
+    assert _open_conflicts(db, EMPLOYEE_ID, [person]) == 0
+    assert _open_conflicts(db, ADMIN_ID, [person]) == 1

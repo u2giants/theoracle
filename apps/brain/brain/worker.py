@@ -11,6 +11,7 @@ from typing import Any
 from uuid import UUID
 
 from psycopg.types.json import Json
+from psycopg_pool import PoolTimeout
 
 from brain.chain import handle_ensure_chain, maybe_queue_ensure_chain
 from brain.config import get_settings
@@ -403,6 +404,34 @@ def retry_delay_seconds(attempts: int) -> float:
     return min(RETRY_BASE_SECONDS * 4 ** (max(attempts, 1) - 1), RETRY_MAX_SECONDS)
 
 
+# A job that found no free database connection did nothing wrong (#1922): it
+# goes back without using up a try, for this long, then counts as any failure.
+POOL_WAIT_RETRY_SECONDS = 60
+POOL_WAIT_MAX_SECONDS = 1800
+
+
+def _requeue_pool_wait(job_id: Any, error: str) -> bool:
+    """Requeue a job no connection was free for; False once its time is up."""
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            "UPDATE cmap.job SET state = 'queued', started_at = NULL, error = %s, "
+            "attempts = GREATEST(attempts - 1, 0), "
+            "run_after = now() + make_interval(secs => %s), "
+            "payload = jsonb_set(payload, '{pool_wait_since}', "
+            "COALESCE(payload->'pool_wait_since', to_jsonb(extract(epoch FROM now())))) "
+            "WHERE id = %s AND COALESCE((payload->>'pool_wait_since')::float8, "
+            "extract(epoch FROM now())) > extract(epoch FROM now()) - %s RETURNING id",
+            (error, POOL_WAIT_RETRY_SECONDS, job_id, POOL_WAIT_MAX_SECONDS),
+        ).fetchone()
+        if row is None:
+            conn.execute(
+                "UPDATE cmap.job SET payload = payload - 'pool_wait_since' WHERE id = %s",
+                (job_id,),
+            )
+        conn.commit()
+    return row is not None
+
+
 def finish_job(job_id: Any, error: str | None, *, non_retryable: bool = False) -> str:
     """Mark a job done; on error retry it with backoff, then mark it failed.
 
@@ -470,6 +499,7 @@ def _finish_flat_claim(job_id: Any, progress: FlatProgress) -> str | None:
         if row is None:
             return None
         payload, lane = row
+        payload.pop("pool_wait_since", None)
         usage = payload.setdefault("usage", {})
         for key, count in progress.usage.items():
             usage[key] = usage.get(key, 0) + count
@@ -521,7 +551,7 @@ def _finish_flat_claim(job_id: Any, progress: FlatProgress) -> str | None:
 
 def record_result(
     job_id: Any, error: str | None, progress: FlatProgress | AttachmentReadDeferred | None = None,
-    *, non_retryable: bool = False,
+    *, non_retryable: bool = False, pool_wait: bool = False,
 ) -> str | None:
     """Write the job's result, retrying a failed write (repair plan A7).
 
@@ -543,6 +573,10 @@ def record_result(
                 return "queued"
             if progress is not None:
                 return _finish_flat_claim(job_id, progress)
+            if pool_wait and error is not None:
+                if _requeue_pool_wait(job_id, error):
+                    return "queued"
+                pool_wait = False
             if non_retryable:
                 return finish_job(job_id, error, non_retryable=True)
             return finish_job(job_id, error)
@@ -920,6 +954,7 @@ def run_worker(
             prefer_priority = job["kind"] not in PRIORITY_KINDS
             error: str | None = None
             non_retryable = False
+            pool_wait = False
             progress = None
             token = current_lane.set(lane)
             try:
@@ -928,9 +963,12 @@ def run_worker(
                 logger.exception("job %s failed", job["id"])
                 error = str(exc)
                 non_retryable = is_non_retryable_exception(exc)
+                pool_wait = isinstance(exc, PoolTimeout)
             finally:
                 current_lane.reset(token)
-            state = record_result(job["id"], error, progress, non_retryable=non_retryable)
+            state = record_result(
+                job["id"], error, progress, non_retryable=non_retryable, pool_wait=pool_wait
+            )
             if error is not None:
                 after_job_failed(job, state)
     finally:
