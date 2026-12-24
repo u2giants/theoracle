@@ -9,7 +9,7 @@ person or system the employee never mentioned.
 
     cd apps/brain && uv run python scripts/replay_interview.py
 
-Needs ``DATABASE_URL`` (opened with ``default_transaction_read_only=on``) and
+Needs ``DATABASE_URL`` (every transaction is opened read only) and
 the OpenRouter key used by the ``converse`` seat. Nothing is written or sent.
 """
 
@@ -181,9 +181,9 @@ def main() -> int:
     if settings.database_url is None:
         print("DATABASE_URL is not set", file=sys.stderr)
         return 2
-    with psycopg.connect(
-        settings.database_url, options="-c default_transaction_read_only=on"
-    ) as conn:
+    with psycopg.connect(settings.database_url) as conn:
+        # Per transaction: a session setting would outlive us on the shared pooler.
+        conn.read_only = True
         return replay(conn, settings)
 
 

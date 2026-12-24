@@ -623,10 +623,9 @@ def inspect_oracle_db(
     doc_names: set[str],
 ) -> dict[str, Any]:
     """Read-only comparison of ClickUp inventory against Oracle ``cmap.*`` tables."""
-    with psycopg.connect(
-        database_url,
-        options="-c default_transaction_read_only=on",
-    ) as conn:
+    with psycopg.connect(database_url) as conn:
+        # Per transaction: a session setting would outlive us on the shared pooler.
+        conn.read_only = True
         intake_items_total, intake_tasks_distinct = conn.execute(
             "SELECT count(*), count(DISTINCT thread_key) FROM cmap.intake_item "
             "WHERE origin = 'clickup' AND retracted_at IS NULL"
