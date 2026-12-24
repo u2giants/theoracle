@@ -232,6 +232,19 @@ def _upsert_directory_entity(
     return entity_id, True
 
 
+def _wait_for_entity_lock(conn: psycopg.Connection) -> None:
+    """Take the entity-write lock, waiting out a resolve run (#604).
+
+    The wait alone outlived the 2-minute statement limit, so the sync (and
+    role lifting) never ran (#768, 2026-12-08). Returns at once when this
+    transaction already holds the lock.
+    """
+    (previous,) = conn.execute("SELECT current_setting('statement_timeout')").fetchone()
+    conn.execute("SET LOCAL statement_timeout = '25min'")
+    lock_entity_writes(conn)
+    conn.execute("SELECT set_config('statement_timeout', %s, true)", (previous,))
+
+
 def seed_directory_entities(
     conn: psycopg.Connection,
     rows: Sequence[Mapping[str, Any]],
@@ -251,12 +264,7 @@ def seed_directory_entities(
         if active_primary_locals is not None
         else _active_primary_locals(conn, rows)
     )
-    # Never interleaves with resolve's writes (#604). A resolve run holds the
-    # lock for minutes, so the wait alone outlived the 2-minute statement limit
-    # and the sync (and role lifting) never ran (#768, 2026-12-08).
-    conn.execute("SET LOCAL statement_timeout = '25min'")
-    lock_entity_writes(conn)
-    conn.execute("SET LOCAL statement_timeout = DEFAULT")
+    _wait_for_entity_lock(conn)
     live = [r for r in rows if _is_seedable(r, primary)]
     first_counts: dict[str, int] = {}
     for r in live:
@@ -336,6 +344,9 @@ def run_directory_sync(settings: Settings | None = None) -> dict[str, Any]:
         rows = fetch_directory_rows(dflow)
     pool = get_pool(cfg)
     with pool.connection() as conn:
+        # Before any employee row is written: a long wait that already held
+        # those rows blocked employees saving their own settings (#1134).
+        _wait_for_entity_lock(conn)
         counts = apply_directory(conn, rows)
         counts.update(seed_directory_entities(conn, rows))
         # #768 Step 3.1: the directory is role lifting's primary source, so

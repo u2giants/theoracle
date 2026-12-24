@@ -1,5 +1,7 @@
 """A concurrent index file rebuilds an index an interrupted build left invalid."""
 
+import pytest
+
 from brain.db import get_pool, run_sql
 
 _VALID = (
@@ -32,7 +34,7 @@ def test_invalid_concurrent_index_is_rebuilt(db, tmp_path):
         assert conn.execute(_VALID).fetchone()[0] is True
 
 
-def test_start_up_defers_concurrent_index_files(monkeypatch):
+def test_start_up_defers_concurrent_index_files(db, monkeypatch):
     """Start-up never waits on a CONCURRENTLY build; the background step runs it."""
     from brain import migrate as migrate_mod
 
@@ -44,14 +46,39 @@ def test_start_up_defers_concurrent_index_files(monkeypatch):
     ]
     assert "071_process_event_activity_index.sql" in concurrent
 
-    for path in sorted(migrate_mod.SQL_DIR.glob("*.sql")):
-        if not migrate_mod.is_concurrent_index(path):
-            migrate_mod.run_sql(path)
-    assert not set(ran) & set(concurrent)
+    migrate_mod.migrate()
+    assert ran == [n for n in names if n not in concurrent]
 
     ran.clear()
-    migrate_mod.build_concurrent_indexes()
+    assert migrate_mod.build_concurrent_indexes() == []
     assert ran == concurrent
+
+    # The standalone command has no background step, so it builds everything.
+    ran.clear()
+    migrate_mod.main()
+    assert sorted(ran) == names
+
+
+def test_standalone_migration_reports_a_failed_index(monkeypatch):
+    from brain import migrate as migrate_mod
+
+    def _fail(path):
+        raise RuntimeError("timed out")
+
+    monkeypatch.setattr(migrate_mod, "migrate", lambda: None)
+    monkeypatch.setattr(migrate_mod, "run_sql", _fail)
+    with pytest.raises(SystemExit, match="071_process_event_activity_index.sql"):
+        migrate_mod.main()
+
+
+def test_unique_concurrent_index_is_not_deferred(tmp_path):
+    from brain.migrate import is_concurrent_index
+
+    path = tmp_path / "x.sql"
+    path.write_text("CREATE UNIQUE INDEX CONCURRENTLY a_idx ON t (a);", encoding="utf-8")
+    assert not is_concurrent_index(path)
+    path.write_text("CREATE INDEX CONCURRENTLY unique_a_idx ON t (a);", encoding="utf-8")
+    assert is_concurrent_index(path)
 
 
 def test_timeout_repair_indexes_are_concurrent_and_build(db):
