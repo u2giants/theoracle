@@ -564,6 +564,11 @@ def test_eval_endpoints(
     second = client.post("/eval/run", headers=admin_headers).json()
     assert first["queued"] is True
     assert second["queued"] is False
+    # An approved question cannot be deleted, and this test deletes it below.
+    db.execute(
+        "UPDATE cmap.eval_question SET approved_at = NULL, approved_by = NULL"
+    )
+    db.commit()
     for score in (0.5, 0.75):
         db.execute(
             "INSERT INTO cmap.eval_run "

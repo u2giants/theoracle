@@ -172,7 +172,10 @@ def decide(
     if acceptance is not None:
         status = acceptance.get("status")
         return GateDecision(
-            passed=status == "pass", reason=f"acceptance {status}", **base
+            passed=status == "pass",
+            reason=f"acceptance {status}",
+            failure=REGRESSION if status == "fail" else UNMEASURED,
+            **base,
         )
     if drop is not None and drop > GATE_DROP:
         return GateDecision(

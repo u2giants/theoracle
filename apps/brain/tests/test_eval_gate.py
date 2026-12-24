@@ -165,5 +165,8 @@ def test_question_errors_are_an_outage_only_when_nothing_was_scored() -> None:
     assert decide({**run, "results": [failed]}, None).outcome == gate.UNMEASURED
     some = decide({**run, "results": [*run["results"], failed]}, None)
     assert some.outcome == gate.REGRESSION
+    for status, outcome in (("fail", gate.REGRESSION), ("incomplete", gate.UNMEASURED)):
+        sealed = {**run, "models": {"acceptance": {"status": status}}}
+        assert decide(sealed, None).outcome == outcome
     # A crash (1) or a bad argument (2) must never look like a verdict.
     assert not {1, 2} & set(gate.EXIT_CODES.values())
