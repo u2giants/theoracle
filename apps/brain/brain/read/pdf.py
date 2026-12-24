@@ -17,6 +17,7 @@ from PIL import Image
 
 from brain.read.chunk import Chunk, window_chunks
 from brain.read.pdfium_lock import pdfium_lock
+from brain.read.picture_secrets import PictureSecretError
 from brain.read.vision import (
     VisionError,
     build_visual_text,
@@ -209,7 +210,7 @@ def read_pdf(
             else:
                 text = _read_mixed_page(png, native, locator, usage)
             chunks.extend(window_chunks(text, locator))
-    except (PdfReadError, VisionError):
+    except (PdfReadError, VisionError, PictureSecretError):
         raise
     except Exception as exc:
         raise PdfReadError("PDF text extraction failed") from exc

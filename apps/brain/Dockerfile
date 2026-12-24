@@ -16,6 +16,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends nodejs npm \
     && npm install -g @openai/codex && npm cache clean --force \
     && rm -rf /var/lib/apt/lists/*
 
+# Reads mail and Teams pictures locally to hold back any that show a password
+# before a vision provider sees them (brain/read/picture_secrets.py).
+RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr \
+    && tesseract --version && rm -rf /var/lib/apt/lists/*
+
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 

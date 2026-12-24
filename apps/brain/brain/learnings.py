@@ -138,7 +138,8 @@ def _chunk_boosts(
 
 def authority_group(item: dict[str, Any]) -> tuple[Any, ...]:
     return (
-        bool(item.get("rag_only")),
+        # A rule-backed record ranks with the process evidence, not the routine one.
+        bool(item.get("rag_only")) and not item.get("rule_backed"),
         str(item.get("authority_tier") or "standard"),
         bool(item.get("superseded")),
     )

@@ -32,7 +32,7 @@ from brain.api.flows import company_chain
 from brain.db import get_pool
 from brain.extract.normalize import normalize_name
 from brain.flow_understanding import is_stale, load_main_flows
-from brain.insights import open_contradictions
+from brain.insights import insight_shown_sql, open_contradictions
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +53,7 @@ class Gap:
     target_role: str = ""
     flow_id: str | None = None
     entity_ids: list[str] = field(default_factory=list)
+    source_ids: list[str] = field(default_factory=list)
 
     @property
     def key(self) -> str:
@@ -73,16 +74,16 @@ def _names(steps: list[dict[str, Any]]) -> str:
 def _flow_gaps(flow: dict[str, Any], owned: set[str]) -> Iterable[Gap]:
     title, steps = flow["title"], flow["steps"]
     performers = [s["performer"]["name"] for s in steps if s["performer"]]
-    sources = len({src["id"] for s in steps for src in s["sources"]})
+    sources = sorted({src["id"] for s in steps for src in s["sources"]})
 
     def gap(kind: str, question: str, why: str, signature: str, holes: int = 1) -> Gap:
         return Gap(
             kind, flow["id"], question, why, signature,
-            weight=min(sources, 50) + 5 * holes,
+            weight=min(len(sources), 50) + 5 * holes,
             function_id=(flow["function"] or {}).get("id"),
             # Whoever does most of the process is the likeliest to know the rest.
             target_role=max(sorted(set(performers)), key=performers.count, default=""),
-            flow_id=flow["id"], entity_ids=[flow["process_entity_id"]],
+            flow_id=flow["id"], entity_ids=[flow["process_entity_id"]], source_ids=sources,
         )
 
     unknown = [s for s in steps if s["performer"] is None]
@@ -109,11 +110,18 @@ def _flow_gaps(flow: dict[str, Any], owned: set[str]) -> Iterable[Gap]:
         )
     if flow["process_entity_id"] not in owned:
         yield gap("flow_owner", f"Who is responsible for “{title}”?", "No source says.", "owner")
-    seen = max((s["last_confirmed"] for s in steps if s["last_confirmed"]), default=None)
-    if is_stale(seen):
+    old = [s for s in steps if is_stale(s["last_confirmed"])]
+    if old:
+        # One question for the whole process, or for the steps nothing recent shows.
+        seen = max(s["last_confirmed"] for s in old)[:7]
+        whole = len(old) == len(steps)
         yield gap(
-            "still_true", f"Is “{title}” still done this way?",
-            f"The newest source is from {seen[:7]}.", seen[:7],
+            "still_true",
+            f"Is “{title}” still done this way?" if whole
+            else f"In “{title}”, are these steps still done this way: {_numbered(old)}?",
+            f"The newest source is from {seen}." if whole
+            else f"Nothing newer than {seen} shows them.",
+            f"{seen}|{_names(old)}",
         )
 
 
@@ -168,10 +176,11 @@ def _function_gaps(conn: Any, flows: list[dict[str, Any]]) -> Iterable[Gap]:
 
 def _insight_gaps(conn: Any) -> Iterable[Gap]:
     """Unowned systems, and shared problems whose cause nobody has stated."""
-    for key, kind, title, entity_ids, function_ids, score in conn.execute(
+    for key, kind, title, entity_ids, function_ids, score, source_ids in conn.execute(
         "SELECT i.key, i.kind, COALESCE((SELECT canonical_name FROM cmap.entity e "
         "  WHERE i.kind = 'system_dependence' AND e.id = i.entity_ids[1]), i.title), "
-        "i.entity_ids::text[], i.function_ids::text[], i.score FROM cmap.insight i "
+        "i.entity_ids::text[], i.function_ids::text[], i.score, i.source_ids::text[] "
+        "FROM cmap.insight i "
         "WHERE i.resolved_at IS NULL AND (i.kind = 'system_dependence' "
         " OR (i.kind = 'company_pattern' AND NOT EXISTS ("
         "   SELECT 1 FROM cmap.mention m JOIN cmap.relation r ON r.to_mention_id = m.id "
@@ -186,12 +195,13 @@ def _insight_gaps(conn: Any) -> Iterable[Gap]:
             "Many processes need it." if system else "Several departments report it.",
             "none", min(float(score), 60),
             function_ids[0] if len(function_ids) == 1 else None, entity_ids=entity_ids,
+            source_ids=source_ids,
         )
 
 
 def _contradiction_gaps(conn: Any) -> Iterable[Gap]:
     for row in open_contradictions(conn, ("true_contradiction", "policy_vs_practice")):
-        contradiction_id, kind, summary, _, _, function_ids = row
+        contradiction_id, kind, summary, source_a, source_b, function_ids = row
         if not summary:
             continue
         practice = kind == "policy_vs_practice"
@@ -200,6 +210,7 @@ def _contradiction_gaps(conn: Any) -> Iterable[Gap]:
             f"Which is right today? {summary}",
             "The written rule and the practice differ." if practice else "Two sources disagree.",
             "none", 45, function_ids[0] if len(function_ids) == 1 else None,
+            source_ids=[source_a, source_b],
         )
 
 
@@ -219,16 +230,19 @@ def _exception_gaps(conn: Any) -> Iterable[Gap]:
 
 
 def _single_source_gaps(conn: Any) -> Iterable[Gap]:
-    for entity_id, entity_type, name in conn.execute(
-        "SELECT id::text, entity_type, canonical_name FROM cmap.entity "
-        "WHERE entity_type IN ('Process', 'System', 'Role') AND source_count = 1 "
-        "AND mention_count >= %s ORDER BY id",
+    for entity_id, entity_type, name, source_ids in conn.execute(
+        "SELECT e.id::text, e.entity_type, e.canonical_name, "
+        "ARRAY(SELECT DISTINCT c.source_id::text FROM cmap.mention m "
+        "      JOIN cmap.chunk c ON c.id = m.chunk_id WHERE m.entity_id = e.id) "
+        "FROM cmap.entity e "
+        "WHERE e.entity_type IN ('Process', 'System', 'Role') AND e.source_count = 1 "
+        "AND e.mention_count >= %s ORDER BY e.id",
         (SINGLE_SOURCE_MENTIONS,),
     ).fetchall():
         yield Gap(
             "single_source", entity_id, f"Is what we know about the {entity_type.lower()} “{name}” right?",
             "Everything known about it comes from one source.", "none", 15,
-            entity_ids=[entity_id],
+            entity_ids=[entity_id], source_ids=source_ids,
         )
 
 
@@ -289,27 +303,31 @@ def refresh_gaps() -> dict[str, int]:
         value = {
             g.key: g.weight * (2 - coverage.get(g.function_id or "", 100) / 100) for g in gaps
         }
+        # A dismissed question takes nobody's place, and returns when its hole changes.
+        dismissed = set(
+            conn.execute("SELECT key, signature FROM cmap.gap WHERE state = 'dismissed'").fetchall()
+        )
         by_kind: dict[str, list[Gap]] = defaultdict(list)
         for gap in sorted(gaps, key=lambda g: (-value[g.key], g.key)):
+            if (gap.key, _signature(gap)) in dismissed:
+                continue
             if len(by_kind[gap.kind]) < MAX_PER_KIND:
                 by_kind[gap.kind].append(gap)
         kept = [g for group in by_kind.values() for g in group]
         for g in kept:
             conn.execute(
                 "INSERT INTO cmap.gap AS old (key, kind, question, why, function_id, target_role, "
-                "value_score, signature, flow_id, entity_ids) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::uuid[]) "
+                "value_score, signature, flow_id, entity_ids, source_ids) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::uuid[], %s::uuid[]) "
                 "ON CONFLICT (key) DO UPDATE SET question = EXCLUDED.question, "
                 "why = EXCLUDED.why, function_id = EXCLUDED.function_id, "
                 "target_role = EXCLUDED.target_role, value_score = EXCLUDED.value_score, "
                 "flow_id = EXCLUDED.flow_id, entity_ids = EXCLUDED.entity_ids, "
-                "last_seen_at = now(), signature = EXCLUDED.signature, "
-                "state = CASE WHEN old.state = 'dismissed' "
-                "  AND old.signature = EXCLUDED.signature THEN 'dismissed' ELSE 'open' END, "
-                "closed_at = CASE WHEN old.state = 'dismissed' "
-                "  AND old.signature = EXCLUDED.signature THEN old.closed_at END",
+                "source_ids = EXCLUDED.source_ids, last_seen_at = now(), "
+                "signature = EXCLUDED.signature, state = 'open', closed_at = NULL",
                 (g.key, g.kind, g.question, g.why, g.function_id, g.target_role,
-                 round(value[g.key], 1), _signature(g), g.flow_id, g.entity_ids),
+                 round(value[g.key], 1), _signature(g), g.flow_id, g.entity_ids,
+                 g.source_ids),
             )
         filled = conn.execute(
             "UPDATE cmap.gap SET state = 'filled', closed_at = now() "
@@ -321,9 +339,13 @@ def refresh_gaps() -> dict[str, int]:
 
 
 def load_gaps(
-    conn: Any, function_id: str | None = None, limit: int = 200, *, asked: bool = False
+    conn: Any, employee_id: str | None = None, *, asked: bool = False
 ) -> list[dict[str, Any]]:
-    """Open gaps, the most valuable first; what employees asked only when ``asked``."""
+    """Every open gap this employee may see, the most valuable first.
+
+    What colleagues asked is included only when ``asked``.
+    """
+    shown_sql, shown_params = insight_shown_sql("g", employee_id)
     return [
         {
             "id": r[0], "kind": r[1], "question": r[2], "why": r[3], "function_id": r[4],
@@ -332,11 +354,9 @@ def load_gaps(
         }
         for r in conn.execute(
             "SELECT id::text, kind, question, why, function_id::text, target_role, value_score, "
-            "flow_id::text, first_seen_at FROM cmap.gap WHERE state = 'open' "
-            "AND (%s::uuid IS NULL OR function_id = %s::uuid) "
-            "AND (%s OR kind <> 'unanswered_question') "
-            "ORDER BY value_score DESC, key LIMIT %s",
-            (function_id, function_id, asked, limit),
+            f"flow_id::text, first_seen_at FROM cmap.gap g WHERE state = 'open' AND {shown_sql} "
+            "AND (%s OR kind <> 'unanswered_question') ORDER BY value_score DESC, key",
+            [*shown_params, asked],
         ).fetchall()
     ]
 
@@ -362,7 +382,7 @@ def coverage_parts(
     age = (today - newest).days if newest else None
     return [
         _part("sources", math.log10(1 + sources) / 3, f"{sources} sources"),
-        _part("people", people / 10, f"{people} people or roles named"),
+        _part("people", people / 10, f"{people} people named"),
         _part("processes", len(flows) / 5, f"{len(flows)} repeated processes described"),
         _part(
             "performers", named / len(steps) if steps else 0,
@@ -380,6 +400,37 @@ def coverage_parts(
             + ("no dated source" if age is None else f"newest source {newest:%Y-%m-%d}"),
         ),
     ]
+
+
+def process_scores(
+    flows: list[dict[str, Any]], gaps: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """How well each process is known, the least first: five equal parts."""
+    holes: dict[str, int] = defaultdict(int)
+    for gap in gaps:
+        if gap["flow_id"]:
+            holes[gap["flow_id"]] += 1
+    out = []
+    for flow in flows:
+        steps, n = flow["steps"], len(flow["steps"])
+        sources = len({src["id"] for s in steps for src in s["sources"]})
+        named = sum(1 for s in steps if s["performer"])
+        fresh = sum(1 for s in steps if not is_stale(s["last_confirmed"]))
+        ends = bool(flow["trigger"]) + bool(
+            flow["outcome"] or any(s["ends_process"] for s in steps)
+        )
+        known = [min(sources / 5, 1), named / n, fresh / n, ends / 2, max(0, 1 - holes[flow["id"]] / 5)]
+        out.append(
+            {
+                "id": flow["id"],
+                "title": flow["title"],
+                "function_id": (flow["function"] or {}).get("id"),
+                "score": round(100 * sum(known) / len(known)),
+                "reasons": f"{sources} sources · {named} of {n} steps say who does them · "
+                f"{fresh} of {n} seen lately · {holes[flow['id']]} open questions",
+            }
+        )
+    return sorted(out, key=lambda p: (p["score"], p["title"]))
 
 
 def refresh_coverage_scores(now: datetime | None = None) -> dict[str, int]:
@@ -401,7 +452,7 @@ def refresh_coverage_scores(now: datetime | None = None) -> dict[str, int]:
             "SELECT f.id::text, "
             "(SELECT count(*) FROM cmap.source_function sf WHERE sf.function_id = f.id), "
             "(SELECT count(*) FROM cmap.entity_function ef JOIN cmap.entity e "
-            "   ON e.id = ef.entity_id AND e.entity_type IN ('Person', 'Role') "
+            "   ON e.id = ef.entity_id AND e.entity_type = 'Person' "
             "   AND e.source_count > 0 WHERE ef.function_id = f.id AND ef.weight >= 0.5), "
             "(SELECT max(s.effective_date) FROM cmap.source_function sf JOIN cmap.source s "
             "   ON s.id = sf.source_id AND s.retracted_at IS NULL "

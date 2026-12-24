@@ -1584,6 +1584,8 @@ def test_content_resume_and_noop(
             return httpx.Response(429, headers={"Retry-After": "1"})
         if path.startswith("/api/v2/task/") and path.endswith("/comment"):
             return httpx.Response(200, json={"comments": []})
+        if path in ("/api/v2/task/T_RES_1", "/api/v2/task/T_RES_2"):
+            return httpx.Response(200, json=raw_t1 if path.endswith("1") else raw_t2)
         if request.url.host == "cdn.p.clickup-attachments.com":
             return httpx.Response(
                 200,

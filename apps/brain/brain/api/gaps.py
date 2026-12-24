@@ -9,19 +9,25 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from brain.api.deps import User, current_user, require_admin
 from brain.db import get_pool
-from brain.gaps import load_coverage, load_gaps
+from brain.flow_understanding import load_main_flows
+from brain.gaps import load_coverage, load_gaps, process_scores
 
 router = APIRouter()
 
 
 @router.get("/coverage")
 def get_coverage(user: Annotated[User, Depends(current_user)]) -> dict[str, Any]:
-    """Every function's score with its reasons, and the open gaps by value.
+    """Every function's and process's score with its reasons, and the open gaps by value.
 
     Only an admin sees what colleagues asked.
     """
     with get_pool().connection() as conn:
-        return {"functions": load_coverage(conn), "gaps": load_gaps(conn, asked=user.is_admin)}
+        gaps = load_gaps(conn, user.employee_id, asked=user.is_admin)
+        return {
+            "functions": load_coverage(conn),
+            "processes": process_scores(load_main_flows(conn, user.employee_id), gaps),
+            "gaps": gaps,
+        }
 
 
 @router.post("/gaps/{gap_id}/dismiss")
