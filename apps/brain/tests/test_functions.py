@@ -639,6 +639,31 @@ def test_eval_question_functions_backfilled(db: Any) -> None:
     assert list(row[0]) == ["Edited"]
 
 
+def test_eval_question_naming_one_department_is_linked_to_it(db: Any) -> None:
+    function_id = str(
+        db.execute(
+            "INSERT INTO cmap.function (key, name) VALUES ('link-2104', 'Link 2104') "
+            "RETURNING id"
+        ).fetchone()[0]
+    )
+    for question, names in (
+        ("one department", ["link 2104"]),
+        ("two departments", ["Link 2104", "Other"]),
+    ):
+        db.execute(
+            "INSERT INTO cmap.eval_question (question, expected_points, "
+            "expected_source_titles, author, function) "
+            "VALUES (%s, ARRAY['a','b','c'], ARRAY[]::text[], 'seed', %s)",
+            (question, names),
+        )
+    backfill_eval_functions(db)
+    assert dict(
+        db.execute(
+            "SELECT question, function_id::text FROM cmap.eval_question"
+        ).fetchall()
+    ) == {"one department": function_id, "two departments": None}
+
+
 # ------------------------------------ Step 2.5 Decisions & message sorting
 
 
