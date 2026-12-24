@@ -9,6 +9,21 @@ read-when: Checking Oracle system intent, email privacy, or licensing judgment b
 
 Dated decisions by Albert (owner). Newest first. Quote his exact words.
 
+## 2026-12-24 ~6:05 PM EST — late samples: find the step that failed (Q79, #2197)
+
+Asked whether Oracle should count a one-time allowance on one order or item, such as accepting one late sample, as an exception. The choices were A (count allowances, kept apart from exceptions to a company rule) and B (count only breaks of a standing rule). He picked neither. His exact words:
+
+"Q79: late samples are someone not doing their job correctly. did the factory take too long? did the licensor take too long with their approvals? Did designers not send the design files in time? This is the type of thing we need The Oracle to be looking at and telling us where our process is falling short. This is the perfect use-case for The Oracle."
+
+Applied:
+
+- A late sample is a process failure, not an allowance to file under exceptions.
+- Oracle finds which step took too long and reports the pattern: which step, how often, by how much and the suggested fix. This extends his 2026-12-17 ruling on stage times.
+- Where the data cannot tell, Oracle says "cause not known". It never guesses.
+- Not decided: whether one-time allowances other than late samples are counted.
+
+This records what he decided, not what is built; #2197 shows progress. Business rule: [Late samples](https://github.com/popcre/shared-db/blob/main/docs/business-rules/product-development-workflow.md#late-samples).
+
 ## 2026-12-24 ~5:07 PM EST — five answers: Teams files, email attachments, one-to-one questions, transcripts, leftovers
 
 Albert answered five questions in one message. His exact words are quoted.
