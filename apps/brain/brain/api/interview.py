@@ -292,7 +292,7 @@ def overview(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]:
             for eid, name, paused, connected, asked in conn.execute(
                 """
                 SELECT e.id::text, COALESCE(e.name, e.email),
-                       COALESCE(f.interviews_paused, false),
+                       COALESCE(f.interviews_paused, true),
                        tc.employee_id IS NOT NULL,
                        (SELECT count(*) FROM cmap.interview_send s
                WHERE s.employee_id = e.id AND s.sent_at > now() - interval '7 days')
