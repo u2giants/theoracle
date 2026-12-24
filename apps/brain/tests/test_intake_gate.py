@@ -838,17 +838,36 @@ def test_reopen_and_reject_stale(
         )
         add(key, f"{key}-1", "Licensor approved the concept today.")
     with db.cursor() as cur:
-        # First digest only records it: no mass reopen on rollout.
-        db.execute(
-            "UPDATE cmap.intake_thread SET verdict = 'dropped' WHERE thread_key = 'late'"
-        )
-        assert reopen_on_change(cur, "email", "late") is False
+        # A drop with no digest is judged again: nothing says what it saw.
+        drop = "UPDATE cmap.intake_thread SET verdict = 'dropped' WHERE thread_key = 'late'"
+        db.execute(drop)
+        assert reopen_on_change(cur, "email", "late") is True
         assert reopen_on_change(cur, "email", "busy") is False
+        db.execute(drop)
+        # A reply prefix is not a new subject.
+        db.execute(
+            "UPDATE cmap.intake_thread SET title = 'RE: FW: Subject' WHERE thread_key = 'late'"
+        )
         # Unchanged input leaves the decision alone.
         assert reopen_on_change(cur, "email", "late") is False
         # Late escalation on the dropped thread reopens it.
         add("late", "late-2", "Customer escalated: the shipment is two weeks late.")
+        db.execute(
+            "UPDATE cmap.intake_item SET sent_at = sent_at + interval '1 day' "
+            "WHERE external_id = 'late-2'"
+        )
         assert reopen_on_change(cur, "email", "late") is True
+        # So does a change of title, sender or message order (#1529).
+        for change in (
+            "UPDATE cmap.intake_thread SET title = 'Shipment' WHERE thread_key = 'late'",
+            "UPDATE cmap.intake_item SET author_ref = 'c@example.com' "
+            "WHERE external_id = 'late-2'",
+            "UPDATE cmap.intake_item SET sent_at = sent_at - interval '2 days' "
+            "WHERE external_id = 'late-2'",
+        ):
+            db.execute(drop)
+            db.execute(change)
+            assert reopen_on_change(cur, "email", "late") is True, change
     db.commit()
     assert db.execute(
         "SELECT verdict FROM cmap.intake_thread WHERE thread_key = 'late'"
