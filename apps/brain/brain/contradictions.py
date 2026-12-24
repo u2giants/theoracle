@@ -937,7 +937,7 @@ def entity_contradictions(conn: Any, entity_id: str) -> list[dict[str, Any]]:
     """Contradiction rows touching one entity, for its page section."""
     rows = conn.execute(
         "SELECT DISTINCT ct.id::text, ct.kind, ct.status, ct.summary, ct.resolution, "
-        "sa.title, sb.title "
+        "sa.title, sb.title, sa.id::text, sb.id::text "
         "FROM cmap.contradiction ct "
         "JOIN cmap.relation ra ON ra.id = ct.relation_a "
         "JOIN cmap.relation rb ON rb.id = ct.relation_b "
@@ -965,6 +965,8 @@ def entity_contradictions(conn: Any, entity_id: str) -> list[dict[str, Any]]:
             "resolution": str(row[4]) if row[4] is not None else None,
             "source_a_title": str(row[5]),
             "source_b_title": str(row[6]),
+            "source_a_id": row[7],
+            "source_b_id": row[8],
         }
         for row in rows
     ]
