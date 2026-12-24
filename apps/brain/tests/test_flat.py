@@ -744,6 +744,31 @@ def test_flat_changed_prompt_replays_checkpointed_passage(
     ).fetchone() == (1,)
 
 
+def test_passage_waiting_for_a_connection_is_not_recorded_as_failed(db, monkeypatch):
+    """#1922: no free connection says nothing about the passage."""
+    from psycopg_pool import PoolTimeout
+
+    from brain import worker
+    from brain.extract import flat
+
+    source = _seed_text(db, "First passage", "no-connection")
+    job_id = worker.insert_job(db, "classify_extract", {"source_id": source})
+    db.commit()
+
+    def no_connection(*_args):
+        raise PoolTimeout("couldn't get a connection after 30.00 sec")
+
+    monkeypatch.setattr(flat, "with_retries", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(flat, "_embed_outcomes", lambda *_args: None)
+    monkeypatch.setattr(flat, "_write_outcome", no_connection)
+    claimed = worker.claim_next_job(kinds=("classify_extract",))
+    assert str(claimed["id"]) == str(job_id)
+    with pytest.raises(PoolTimeout):
+        worker.run_handler(claimed)
+    failures = db.execute("SELECT count(*) FROM cmap.extraction WHERE error IS NOT NULL")
+    assert failures.fetchone() == (0,)
+
+
 @pytest.mark.parametrize("sliced", [True, False])
 def test_job_is_never_done_with_no_passage_read(db, monkeypatch, sliced):
     """#1922: every passage refused, yet the reading job finished done."""
