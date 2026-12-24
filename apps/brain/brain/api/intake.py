@@ -1,6 +1,6 @@
 """Admin listing of staged message-intake threads (plan_pm_message_intake.md 1.5).
 
-Returns title, dates, counts, verdict, gate scores and summary only. Never
+Returns title (never for mail or Teams), dates, counts, verdict, gate scores and summary only. Never
 message text.
 """
 
@@ -61,7 +61,9 @@ def list_threads(
         )
     with get_pool().connection() as conn:
         rows = conn.execute(
-            "SELECT origin, title, started_at, ended_at, item_count, token_count, "
+            # Nobody reads mail subjects or chat names (owner rulings, #2080).
+            "SELECT origin, CASE WHEN origin IN ('email', 'teams_chat') THEN NULL "
+            "ELSE title END, started_at, ended_at, item_count, token_count, "
             "verdict, gate_scores, summary FROM cmap.intake_thread "
             "WHERE %(v)s::text IS NULL OR verdict = %(v)s "
             "ORDER BY ended_at DESC NULLS LAST LIMIT %(n)s",
