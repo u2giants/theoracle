@@ -6,7 +6,10 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from conftest import TEST_TOKEN
 from test_flat import _seed_text
+
+from brain.api.deps import _token_ok
 
 NEW_ENDPOINTS = [
     "/sources/reread-all",
@@ -23,6 +26,20 @@ def test_new_endpoints_require_token(
     assert client.post(path).status_code == 401
     assert client.post(path, headers={"x-brain-token": "wrong"}).status_code == 401
     assert client.post(path, headers=user_headers).status_code == 403
+
+
+@pytest.mark.parametrize("token", ["", "wrong", TEST_TOKEN[:-1], TEST_TOKEN + "x"])
+def test_bad_token_is_401(token: str, client: Any) -> None:
+    """#2086: wrong, empty and different-length keys are all refused."""
+    assert client.get("/models", headers={"x-brain-token": token}).status_code == 401
+
+
+def test_non_ascii_token_is_401_not_500(client: Any) -> None:
+    """#2086: a key with non-English characters is refused, not a crash."""
+    response = client.get("/models", headers={"x-brain-token": "clé".encode("latin-1")})
+    assert response.status_code == 401
+    assert _token_ok("密钥", TEST_TOKEN) is False
+    assert _token_ok(TEST_TOKEN, TEST_TOKEN) is True
 
 
 def test_reread_actions_queue_once(

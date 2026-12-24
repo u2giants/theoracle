@@ -24,7 +24,11 @@ from brain.api.deps import (
 from brain.config import get_settings
 from brain.contradictions import question_shown_sql
 from brain.db import enqueue_job, get_pool
-from brain.interview.inbound import handle_inbound, store_conversation_ref
+from brain.interview.inbound import (
+    handle_inbound,
+    is_active_employee,
+    store_conversation_ref,
+)
 from brain.interview.tick import busy_employees, reachable_employees, select_target
 
 router = APIRouter()
@@ -57,6 +61,12 @@ class InboundBody(BaseModel):
     def _ids(cls, value: Any) -> list[str]:
         ids = [str(v) for v in (value or []) if _TEAMS_ID.fullmatch(str(v))]
         return list(dict.fromkeys(ids))[:5]
+
+
+class EmployeeCheckBody(BaseModel):
+    """The address of a Teams sender."""
+
+    email: str = Field(min_length=3, max_length=320)
 
 
 class SwitchBody(BaseModel):
@@ -104,6 +114,16 @@ def teams_inbound(body: InboundBody) -> dict[str, Any]:
         quoted_ids=body.quoted_ids,
         text_plain=body.text_plain,
     )
+
+
+@router.post("/interview/teams/is-employee", dependencies=[Depends(require_service)])
+def teams_is_employee(body: EmployeeCheckBody) -> dict[str, bool]:
+    """Whether a Teams sender is an active employee (#2083); writes nothing.
+
+    POST keeps the address out of URLs and access logs.
+    """
+    with get_pool().connection() as conn:
+        return {"active": is_active_employee(conn, body.email)}
 
 
 @router.get(

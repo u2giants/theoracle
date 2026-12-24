@@ -114,6 +114,8 @@ class Settings(BaseSettings):
     brain_decision_function_threshold: float = 0.1
     brain_message_function_model: str | None = None
     brain_shared_token: str | None = None
+    # Publish /docs, /redoc and /openapi.json. Off: the address is public (#2086).
+    brain_api_docs: bool = False
     brain_max_frontier_calls_per_job: int | None = None
     # Hard token ceiling for one answer's assembled context (repair C4).
     brain_answer_context_tokens: int = 12000

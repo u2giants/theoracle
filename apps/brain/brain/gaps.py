@@ -338,8 +338,13 @@ def refresh_gaps() -> dict[str, int]:
     return {**{k: len(v) for k, v in sorted(by_kind.items())}, "filled": filled}
 
 
-def load_gaps(conn: Any, employee_id: str | None = None) -> list[dict[str, Any]]:
-    """Every open gap this employee may see, the most valuable first."""
+def load_gaps(
+    conn: Any, employee_id: str | None = None, *, asked: bool = False
+) -> list[dict[str, Any]]:
+    """Every open gap this employee may see, the most valuable first.
+
+    What colleagues asked is included only when ``asked``.
+    """
     shown_sql, shown_params = insight_shown_sql("g", employee_id)
     return [
         {
@@ -350,8 +355,8 @@ def load_gaps(conn: Any, employee_id: str | None = None) -> list[dict[str, Any]]
         for r in conn.execute(
             "SELECT id::text, kind, question, why, function_id::text, target_role, value_score, "
             f"flow_id::text, first_seen_at FROM cmap.gap g WHERE state = 'open' AND {shown_sql} "
-            "ORDER BY value_score DESC, key",
-            shown_params,
+            "AND (%s OR kind <> 'unanswered_question') ORDER BY value_score DESC, key",
+            [*shown_params, asked],
         ).fetchall()
     ]
 

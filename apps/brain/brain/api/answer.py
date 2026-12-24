@@ -1,8 +1,9 @@
 """Question answering endpoint (plan step 9).
 
 ``POST /answer`` answers one question in ``auto``, ``local`` or ``global``
-mode. Any logged-in employee may ask; there is no approval gate and no
-server-side session store — conversation history rides on the request.
+mode. Any logged-in employee may ask; there is no approval gate. The server
+keeps the conversation (#520 H4): a caller sends back ``conversation_id``, and
+``history`` on the request is used only to start a new one.
 """
 
 from __future__ import annotations
@@ -17,7 +18,8 @@ from pydantic import BaseModel
 from brain.answer.answer import HISTORY_TURNS, AnswerError, answer_question
 from brain.answer.lenses import lens_keys
 from brain.api.deps import User, current_user, require_admin
-from brain.db import get_pool
+from brain.conversations import history_of, open_conversation, record_turn
+from brain.db import get_pool, question_connections
 from brain.intake.mail_copies import safe_mail_freshness
 from brain.questions import answering
 
@@ -39,6 +41,7 @@ class AnswerBody(BaseModel):
     mode: str = "auto"
     history: list[HistoryTurn] = []
     lens: str | None = None
+    conversation_id: str | None = None
 
 
 @router.post("/answer")
@@ -61,6 +64,9 @@ def post_answer(
     history = [{"role": turn.role, "content": turn.content} for turn in body.history][
         -HISTORY_TURNS:
     ]
+    conversation_id = open_conversation(body.conversation_id, user.employee_id)
+    with question_connections(), get_pool().connection() as conn:
+        history = history_of(conn, conversation_id, user.employee_id) or history
     with answering():
         try:
             result = answer_question(
@@ -81,7 +87,12 @@ def post_answer(
             ) from exc
         # C2/B1: every answer states how current the mail is (#768).
         result["records_freshness"] = safe_mail_freshness()
-        return result
+    result["conversation_id"] = conversation_id
+    try:
+        result.update(record_turn(conversation_id, question, result))
+    except Exception:  # noqa: BLE001 — a lost log line never costs the answer
+        logger.exception("question log failed")
+    return result
 
 
 _TRACE_COLUMNS = (
