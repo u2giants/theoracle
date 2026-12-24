@@ -31,6 +31,7 @@ type Seed = {
   contradiction_timeline_summary: string;
   contradiction_entity_id: string;
   restricted_source_id: string;
+  flow_id: string;
 };
 
 const SHOTS = resolve(WEB_DIR, 'tests', '__screenshots__', 'map');
@@ -111,6 +112,32 @@ async function clickGraphNode(page: Page, entityId: string): Promise<void> {
   await page.waitForTimeout(400);
   await page.mouse.click(box.x + x, box.y + y);
 }
+
+test('a sign-in link keeps the page and section it names (#1838)', async ({ page, context }) => {
+  const wanted = '/map/ask?tab=recent#results';
+  await page.goto(wanted);
+  const signInUrl = `/?${new URLSearchParams({ next: '/map/ask?tab=recent' })}#results`;
+  await expect(page).toHaveURL(signInUrl);
+
+  // The emailed link must come back to the section, which only the browser knows.
+  let returnTo = '';
+  await page.route('**/auth/v1/otp**', async (route) => {
+    returnTo = new URL(route.request().url()).searchParams.get('redirect_to') ?? '';
+    await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
+  });
+  await page.getByPlaceholder('you@popcreations.com').fill('someone@test.invalid');
+  await page.getByRole('button', { name: 'Email me a magic link' }).click();
+  await expect(page.getByText('A sign-in link has been sent to')).toBeVisible();
+  expect(new URL(returnTo).searchParams.get('next')).toBe(wanted);
+
+  // Sign-in finished in another tab: this one goes where its link pointed.
+  await signIn(context);
+  await page.goto('/map');
+  await page.goto(signInUrl);
+  await expect(page).toHaveURL(wanted);
+  await page.goto(`/?${new URLSearchParams({ next: 'https://example.test/map' })}`);
+  await expect(page).toHaveURL('/map');
+});
 
 test('map → licensing community → Jessica → quote → highlighted transcript chunk', async ({
   page,
@@ -1297,4 +1324,42 @@ test('map.spec.ts: journey diagram agrees with accessible evidence list', async 
   await expect(page.getByTestId('reality-slice')).toHaveCount(0);
   await page.getByTestId('reality-toggle').check();
   await page.screenshot({ path: resolve(SHOTS, '30-flows-reality.png'), fullPage: true });
+});
+
+// #520 E5: a process page draws its steps in order, one lane per performer,
+// and the company page says which stages and hand-offs are unknown.
+test('process flow renders in order with lanes, branch and unknown links', async ({
+  page,
+  context,
+}) => {
+  const ids = seed();
+  await signIn(context);
+  await page.goto('/map/flow');
+  await expect(page.getByTestId('company-stage')).toHaveCount(12, { timeout: 60_000 });
+  await expect(page.getByTestId('stage-unknown').first()).toBeVisible();
+  // Idea → design and design → licensor are described; the other hand-offs are not.
+  await expect(page.getByTestId('link-unknown')).toHaveCount(9);
+  await page.getByTestId('flow-link').first().click();
+  await expect(page).toHaveURL(new RegExp(`/map/flow/${ids.flow_id}`));
+  const steps = page.getByTestId('flow-step');
+  await expect(steps).toHaveCount(4, { timeout: 60_000 });
+  await expect(steps.nth(0)).toContainText('1. Draw the artwork');
+  await expect(steps.nth(3)).toContainText('4. Send to licensing');
+  await expect(page.getByTestId('flow-lane')).toHaveText([
+    'Designer',
+    'Art Director',
+    'Not known who',
+  ]);
+  await expect(page.getByTestId('flow-branch')).toContainText(
+    'If “No”, after the decision in step 2',
+  );
+  await steps.nth(0).getByTestId('found-in').click();
+  await expect(steps.nth(0).getByTestId('source-chip')).toBeVisible();
+  await page.screenshot({ path: resolve(SHOTS, '31-process-flow.png'), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 800 });
+  await expect(steps.nth(1)).toContainText('Art Director');
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
+  expect(overflow).toBeLessThanOrEqual(1);
 });

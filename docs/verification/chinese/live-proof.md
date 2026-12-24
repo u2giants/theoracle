@@ -8,7 +8,7 @@ read-when: checking evidence that Chinese reading and answering work in producti
 # Chinese (Mandarin) integration — live proof (plan step 4.2)
 
 Written 2026-11-10 by MiMo (ah-desktop session `ses_ffe5e3c778c43ffeJNqN2nnAd4`).
-Plan: [plan_chinese_integration.md](../../plan_chinese_integration.md) — tracking issue: https://github.com/u2giants/theoracle/issues/474
+Plan: [plan_chinese_integration.md](../../../plan_chinese_integration.md) — tracking issue: https://github.com/u2giants/theoracle/issues/474
 
 Production state at proof time: web https://oracle.designflow.app (Vercel, auto-deployed
 from main), brain https://oracle-brain.designflow.app on image

@@ -9,8 +9,8 @@ import { EntityDrawer } from './entity-panel';
 import { MarkWrongButton, relationItemId } from './mark-wrong';
 
 // Repair C5: the function page. Its report (the C3 per-function level-1
-// community, translated), its processes linking to their sources (E5's
-// ordered flow pages are not landed), its sub-topics, its people, and the
+// community, translated), its processes linking to their sources and
+// step-by-step flow (E5), its sub-topics, its people, and the
 // open gaps and disagreements that touch it.
 
 export function FunctionView({
@@ -163,6 +163,15 @@ export function FunctionView({
                       <span className="ml-2 text-xs text-muted-foreground">
                         {process.source_count} source{process.source_count === 1 ? '' : 's'}
                       </span>
+                      {process.flow_id && (
+                        <Link
+                          href={`/map/flow/${encodeURIComponent(process.flow_id)}`}
+                          className="ml-2 text-xs underline"
+                          data-testid="function-process-flow"
+                        >
+                          Step by step
+                        </Link>
+                      )}
                       <div className="mt-1 flex flex-wrap gap-1">
                         {process.sources.map((source) => (
                           <SourceChip key={source.id} source={source} />
@@ -171,9 +180,6 @@ export function FunctionView({
                     </li>
                   ))}
                 </ul>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  Ordered step-by-step flows arrive with the flow view.
-                </p>
               </div>
             )}
 

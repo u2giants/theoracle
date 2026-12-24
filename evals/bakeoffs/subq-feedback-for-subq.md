@@ -1,7 +1,7 @@
 ---
-summary: "Feedback written for SubQ (the vendor) on Savant 1.4 and Snap 1.2: how Oracle uses Savant, the concurrency we need, strengths, weaknesses, comparison with GPT-6 Luna and Claude Haiku, and what we want from their models."
+summary: "Feedback sent to SubQ on Savant 1.4 and Snap 1.2: our use, needed concurrency, strengths, weaknesses and comparison with Luna and Haiku."
 kind: archive
-status: closed
+status: done
 read-when: sending feedback to SubQ, or deciding whether to keep Savant after the free week
 ---
 

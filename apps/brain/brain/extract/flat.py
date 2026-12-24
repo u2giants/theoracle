@@ -21,6 +21,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -38,7 +39,12 @@ from brain.extract.structured import (
     map_tabular_source,
     parse_clickup_header,
 )
-from brain.llm import parse_json_reply, post_chat_with_rescue
+from brain.llm import (
+    is_non_retryable_exception,
+    mark_non_retryable,
+    parse_json_reply,
+    post_chat_with_rescue,
+)
 from brain.read.cleanup import drop_orphaned
 from brain.read.state import clear_chunk_failure, record_chunk_failure, with_retries
 from brain.seats import stage_model
@@ -702,6 +708,18 @@ def _source_generation(source_id: str) -> tuple[str | None] | None:
         ).fetchone()
 
 
+def _no_passage_read(source_id: str) -> bool:
+    """True when every passage tried in this source failed (#1922)."""
+    with get_pool().connection() as conn:
+        return conn.execute(
+            "SELECT bool_and(failed) FROM ("
+            " SELECT bool_or(e.error IS NOT NULL) AS failed FROM cmap.chunk c "
+            " JOIN cmap.extraction e ON e.chunk_id = c.id AND e.stage = 'flat' "
+            " WHERE c.source_id = %s GROUP BY c.id) tried",
+            (source_id,),
+        ).fetchone()[0] is True
+
+
 def handle_classify_extract(
     job: dict[str, Any], *, should_pause: Callable[[], bool] | None = None
 ) -> FlatProgress | None:
@@ -760,6 +778,8 @@ def handle_classify_extract(
 
     outcomes: list[ChunkOutcome] = []
     failed = 0
+    last_error: Exception | None = None
+    retryable = False
     cap_error: FlatCapReached | None = None
 
     def _one(
@@ -787,7 +807,8 @@ def handle_classify_extract(
                 break
             wave = pending[start : start + CONCURRENCY]
             futures = {
-                pool.submit(_one, chunk_id, text, classify_done): chunk_id
+                # Helper threads keep the job's pricing tier (#891).
+                pool.submit(copy_context().run, _one, chunk_id, text, classify_done): chunk_id
                 for chunk_id, text, _, classify_done in wave
             }
             for future in as_completed(futures):
@@ -799,6 +820,8 @@ def handle_classify_extract(
                 except Exception as exc:
                     # One bad chunk never costs the source its other chunks.
                     failed += 1
+                    last_error = exc
+                    retryable = retryable or not is_non_retryable_exception(exc)
                     logger.warning(
                         "flat chunk %s failed for good: %s", futures[future], exc
                     )
@@ -846,6 +869,16 @@ def handle_classify_extract(
         failed,
         counters.usage,
     )
+    if (failed or checkpoint) and not outcomes and _no_passage_read(source_id):
+        # Never finish done with nothing read (#1922).
+        _record_usage(job.get("id"), counters.usage, add=sliced)
+        error = FlatError(f"no passage could be read: {last_error}")
+        error.non_retryable = False
+        # An earlier slice may have failed for a reason that passes, so only a
+        # job that ran in one piece can be given up on at once.
+        if last_error is not None and not retryable and not checkpoint:
+            mark_non_retryable(error)
+        raise error from last_error
     if sliced:
         assert generation is not None
         return FlatProgress(

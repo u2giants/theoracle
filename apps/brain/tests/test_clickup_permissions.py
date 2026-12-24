@@ -1,0 +1,605 @@
+"""ClickUp permission, storage and reconciliation rules (#1092, #1101, #1104, #1108, #1139).
+
+All IDs, names, emails and URLs here are strictly synthetic.
+"""
+
+from __future__ import annotations
+
+import io
+from collections.abc import Callable
+from typing import Any
+
+import httpx
+import pytest
+
+from brain import storage as storage_mod
+from brain.intake import clickup_docs, clickup_files
+from brain.visibility import upsert_provider_source
+
+ADMIN = "00000000-0000-4000-8000-0000000000a1"
+STAFF = "00000000-0000-4000-8000-0000000000b1"
+CDN = "https://cdn.p.clickup-attachments.com"
+PDF = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
+
+
+def _public_dns(_host: str, _port: int) -> list[str]:
+    return ["93.184.216.34"]
+
+
+def _client(routes: dict[str, Any]) -> httpx.Client:
+    """Answer each path with JSON, ``(status, body)`` or a function of the request."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        found = routes.get(request.url.path, (404, {}))
+        if callable(found):
+            found = found(request)
+        status, body = found if isinstance(found, tuple) else (200, found)
+        if isinstance(body, bytes):
+            return httpx.Response(status, content=body)
+        return httpx.Response(status, json=body)
+
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def _open_only(key: str, items: list[dict[str, Any]]) -> Callable[[httpx.Request], Any]:
+    return lambda r: {key: [] if r.url.params.get("archived") == "true" else items}
+
+
+def _workspace(*spaces: dict[str, Any], **routes: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "/api/v2/team": {
+            "teams": [
+                {
+                    "id": "W1",
+                    "members": [
+                        {"user": {"id": 1, "email": "admin@test.invalid"}},
+                        {"user": {"id": 2, "email": "employee@test.invalid"}},
+                        {"user": {"id": 3, "email": "guest@test.invalid"}},
+                    ],
+                }
+            ]
+        },
+        "/api/v2/team/W1/space": _open_only("spaces", list(spaces)),
+    }
+    for space in spaces:
+        base[f"/api/v2/space/{space['id']}/folder"] = {"folders": []}
+        base[f"/api/v2/space/{space['id']}/list"] = {"lists": []}
+    return {**base, **routes}
+
+
+def _candidate(provider_id: str, task_id: str = "T1", **over: Any) -> Any:
+    fields: dict[str, Any] = {
+        "workspace_id": "W1",
+        "provider_id": provider_id,
+        "surface": "task_attachment",
+        "parent_type": "task",
+        "parent_id": task_id,
+        "task_id": task_id,
+        "filename": "spec.pdf",
+        "url": f"{CDN}/{provider_id}.pdf",
+        "visibility_scope": "workspace",
+        "locator": {"task_id": task_id, "attachment_id": provider_id},
+    }
+    return clickup_files.AttachmentCandidate(**{**fields, **over})
+
+
+def _ingest(db: Any, cand: Any, body: Any = PDF, **kw: Any) -> dict[str, Any]:
+    reply = body if isinstance(body, tuple) else (200, body)
+    with _client({f"/{cand.provider_id}.pdf": reply}) as cli:
+        res = clickup_files.ingest_attachment_candidate(
+            db, cli, cand, resolver=_public_dns, **{"enqueue_reads": False, **kw}
+        )
+    db.commit()
+    return res
+
+
+def _source(db: Any, source_id: str) -> tuple[Any, ...]:
+    return db.execute(
+        "SELECT visibility_scope, allowed_employee_ids::text[], retracted_at IS NULL "
+        "FROM cmap.source WHERE id = %s::uuid",
+        (source_id,),
+    ).fetchone()
+
+
+# --- Containers -------------------------------------------------------------
+
+
+def test_lists_inherit_and_unknown_containers_fail_closed(db: Any) -> None:
+    """#1092 pts 2, 4, 5: inherited privacy, unverified spaces and unseen lists."""
+    routes = _workspace(
+        {"id": "OPEN", "private": False},
+        {"id": "PRIV", "private": True, "members": [{"user": {"id": 1}}]},
+        {"id": "GUEST", "private": True, "members": [{"user": {"id": 3}}]},
+        {"id": "UNSAID"},
+    )
+    routes["/api/v2/space/OPEN/folder"] = _open_only(
+        "folders", [{"id": "F1", "lists": [{"id": "L_OPEN"}]}]
+    )
+    routes["/api/v2/folder/F1/list"] = {"lists": [{"id": "L_ARCHIVED"}]}
+    routes["/api/v2/space/PRIV/list"] = {"lists": [{"id": "L_PRIV"}]}
+    # A guest space nobody here belongs to, whose list names a real employee.
+    routes["/api/v2/space/GUEST/list"] = {
+        "lists": [{"id": "L_GUEST", "private": True, "members": [{"user": {"id": 2}}]}]
+    }
+    with _client(routes) as cli:
+        acl = clickup_docs.resolve_workspace_acl(cli, db, "W1")
+
+    def scope(list_id: str, space_id: str) -> tuple[str, list[str]]:
+        task = {"list": {"id": list_id}, "space": {"id": space_id}}
+        return acl.resolve_task_visibility(task)[:2]
+
+    assert scope("L_OPEN", "OPEN") == ("workspace", [])
+    assert scope("L_ARCHIVED", "OPEN") == ("workspace", [])
+    assert scope("L_PRIV", "PRIV") == ("restricted", [ADMIN])
+    assert scope("L_GUEST", "GUEST") == ("quarantined", [])
+    # An open space cannot vouch for a list the listing never showed.
+    assert acl.resolve_task_visibility(
+        {"list": {"id": "L_HIDDEN"}, "space": {"id": "OPEN"}}
+    ) == ("quarantined", [], "unknown_list_acl")
+    assert acl.spaces["UNSAID"].to_visibility()[2] == "space_privacy_unverified"
+
+
+# --- Shared files -----------------------------------------------------------
+
+
+def test_shared_file_keeps_the_narrowest_parent(db: Any, storage: Any) -> None:
+    """Replaying an open parent never widens; the last private parent leaving does."""
+    first = _ingest(db, _candidate("a1", "T1"))
+    sid = first["source_id"]
+    assert _source(db, sid)[0] == "workspace"
+
+    private = _candidate(
+        "a2", "T2", visibility_scope="restricted", allowed_employee_ids=[ADMIN]
+    )
+    assert _ingest(db, private)["source_id"] == sid
+    assert _source(db, sid) == ("restricted", [ADMIN], True)
+
+    _ingest(db, _candidate("a1", "T1"))
+    assert _source(db, sid) == ("restricted", [ADMIN], True)
+
+    # The private task no longer carries the file.
+    assert (
+        clickup_files.reconcile_file_links(db, "W1", seen=set(), task_id="T2") == 1
+    )
+    assert _source(db, sid) == ("workspace", [], True)
+    # Nor does the open one: nothing carries it now.
+    clickup_files.reconcile_file_links(db, "W1", seen=set(), task_id="T1")
+    db.commit()
+    row = db.execute(
+        "SELECT retracted_at FROM cmap.source WHERE id = %s::uuid", (sid,)
+    ).fetchone()
+    assert row is None or row[0] is not None
+
+
+def test_scan_keeps_seen_links_and_refusal_quarantines(db: Any, storage: Any) -> None:
+    sid = _ingest(db, _candidate("a1"))["source_id"]
+    seen = {("task_attachment", "T1", "a1")}
+    assert clickup_files.reconcile_file_links(db, "W1", seen=seen, task_id="T1") == 0
+    assert _source(db, sid) == ("workspace", [], True)
+    assert (
+        clickup_files.reconcile_file_links(
+            db, "W1", seen=set(), task_id="T1", denied_reason="http_403_denied"
+        )
+        == 1
+    )
+    row = db.execute(
+        "SELECT visibility_scope, retracted_at FROM cmap.source WHERE id = %s::uuid",
+        (sid,),
+    ).fetchone()
+    assert row is None or row[0] == "quarantined" or row[1] is not None
+
+
+def test_legacy_link_without_permission_keeps_the_current_audience(db: Any) -> None:
+    """A link stored before permissions were kept per parent still constrains."""
+    common: dict[str, Any] = {
+        "origin": "clickup",
+        "workspace_id": "W1",
+        "item_type": "attachment",
+        "provider_version": "v1",
+        "kind": "pdf",
+        "title": "Spec",
+        "original_filename": "spec.pdf",
+        "storage_path": "test/spec.pdf",
+        "sha256": "sha-legacy",
+        "size_bytes": 5,
+        "parent_type": "task",
+        "surface": "task_attachment",
+    }
+    _, sid = upsert_provider_source(
+        db,
+        provider_id="a1",
+        parent_id="T1",
+        visibility_scope="restricted",
+        allowed_employee_ids=[ADMIN],
+        **common,
+    )
+    db.execute("UPDATE cmap.source_parent_link SET locator = '{}'::jsonb")
+    upsert_provider_source(db, provider_id="a2", parent_id="T2", **common)
+    assert _source(db, sid)[:2] == ("restricted", [ADMIN])
+    # Scanning the original parent again settles its own permission.
+    upsert_provider_source(db, provider_id="a1", parent_id="T1", **common)
+    assert _source(db, sid)[:2] == ("workspace", [])
+
+
+def test_replaced_file_leaves_shared_bytes_with_the_other_attachment(
+    db: Any, storage: Any
+) -> None:
+    sid = _ingest(db, _candidate("a1", "T1"))["source_id"]
+    _ingest(db, _candidate("a2", "T2"))
+    changed = _ingest(db, _candidate("a1", "T1"), PDF + b"%v2\n")
+    assert changed["source_id"] != sid
+    assert _source(db, sid) == ("workspace", [], True)
+    assert db.execute(
+        "SELECT provider_item_id FROM cmap.source WHERE id = %s::uuid", (sid,)
+    ).fetchone() == ("a2",)
+
+
+def test_returning_bytes_are_current_again(db: Any, storage: Any) -> None:
+    """A -> B -> A reads A again and nothing supersedes it."""
+    _ingest(db, _candidate("a1"))
+    _ingest(db, _candidate("a1"), PDF + b"%v2\n")
+    back = _ingest(db, _candidate("a1"))
+    assert db.execute(
+        "SELECT retracted_at IS NULL, read_state FROM cmap.source WHERE id = %s::uuid",
+        (back["source_id"],),
+    ).fetchone() == (True, "queued")
+    assert (
+        db.execute(
+            "SELECT count(*) FROM cmap.source_version WHERE supersedes_source_id = %s::uuid",
+            (back["source_id"],),
+        ).fetchone()[0]
+        == 0
+    )
+
+
+def test_narrowing_a_source_clears_shared_text(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from brain.intake import mail_copies
+
+    cleared: list[list[str]] = []
+    monkeypatch.setattr(
+        mail_copies, "drop_reports_for_sources", lambda _c, ids: cleared.append(ids)
+    )
+    sid = _ingest(db, _candidate("a1"))["source_id"]
+    _ingest(db, _candidate("a1"))
+    assert cleared == []
+    private = _candidate(
+        "a1", visibility_scope="restricted", allowed_employee_ids=[STAFF]
+    )
+    _ingest(db, private)
+    assert cleared == [[sid]]
+    assert (
+        db.execute(
+            "SELECT count(*) FROM cmap.job WHERE kind = 'project' AND state = 'queued'"
+        ).fetchone()[0]
+        == 1
+    )
+
+
+# --- Storage ----------------------------------------------------------------
+
+
+def test_stored_bytes_are_reused_under_their_old_key(db: Any, storage: Any) -> None:
+    """#1104: a key written before names were sanitized must not cost an upload."""
+    sid = _ingest(db, _candidate("a1"))["source_id"]
+    db.execute(
+        "UPDATE cmap.source SET storage_path = 'old/key.pdf' WHERE id = %s::uuid",
+        (sid,),
+    )
+    db.commit()
+    storage.objects.clear()
+    assert _ingest(db, _candidate("a1"))["source_id"] == sid
+    assert storage.objects == {}
+
+
+def test_skipped_new_bytes_still_apply_the_new_permission(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = _ingest(db, _candidate("a1"))["source_id"]
+    monkeypatch.setattr(clickup_files, "MAX_RAW_STORAGE_BYTES", 20)
+    private = _candidate(
+        "a1",
+        filename="spec.png",
+        visibility_scope="restricted",
+        allowed_employee_ids=[ADMIN],
+    )
+    res = _ingest(db, private, b"\x89PNG\r\n\x1a\n" + b"\x00" * 60)
+    assert res["status"] == "skipped_oversized"
+    assert _source(db, sid)[:2] == ("restricted", [ADMIN])
+    # The new bytes were not stored, so the item may not claim to be ready.
+    assert (
+        db.execute(
+            "SELECT status FROM cmap.clickup_content_item WHERE provider_id = 'a1'"
+        ).fetchone()[0]
+        == "skipped"
+    )
+
+
+def _text_pdf(pages: int) -> bytes:
+    """A small real PDF whose pages carry selectable text."""
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Count %d /Kids [%s] >>"
+        % (pages, b" ".join(b"%d 0 R" % (4 + 2 * n) for n in range(pages))),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    for n in range(pages):
+        text = b"BT /F1 12 Tf 20 100 Td (Synthetic trim width on page %d) Tj ET" % (
+            n + 1
+        )
+        objects.append(
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents %d 0 R "
+            b"/Resources << /Font << /F1 3 0 R >> >> >>" % (5 + 2 * n)
+        )
+        objects.append(
+            b"<< /Length %d >>\nstream\n%s\nendstream" % (len(text), text)
+        )
+    out = io.BytesIO(b"%PDF-1.4\n")
+    out.seek(0, io.SEEK_END)
+    offsets = []
+    for number, body in enumerate(objects, 1):
+        offsets.append(out.tell())
+        out.write(b"%d 0 obj\n%s\nendobj\n" % (number, body))
+    xref = out.tell()
+    out.write(b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1))
+    out.write(b"".join(b"%010d 00000 n \n" % o for o in offsets))
+    out.write(
+        b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n"
+        % (len(objects) + 1, xref)
+    )
+    return out.getvalue()
+
+
+def test_storage_refusal_keeps_a_pdfs_text_with_its_pages(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1108: a 413 falls back to page text that says what it does not cover."""
+    from brain.read.pipeline import read_extracted_pdf
+    from brain.read.vision import start_read_notes
+
+    data = _text_pdf(3)
+    upload = storage.upload
+
+    def refuse_pdf(key: str, body: bytes, content_type: str) -> None:
+        if body == data:
+            raise storage_mod.StoragePayloadTooLargeError("too large")
+        upload(key, body, content_type)
+
+    monkeypatch.setattr(storage, "upload", refuse_pdf)
+    monkeypatch.setattr(clickup_files, "MAX_PDF_EXTRACT_PAGES", 2)
+    res = _ingest(db, _candidate("a1"), data)
+    assert res["status"] == "created"
+    path, size, kind = db.execute(
+        "SELECT storage_path, bytes, kind FROM cmap.source WHERE id = %s::uuid",
+        (res["source_id"],),
+    ).fetchone()
+    assert (size, kind) == (len(storage.objects[path]), "text")
+    assert db.execute(
+        "SELECT status, status_reason FROM cmap.clickup_content_item"
+    ).fetchone() == ("ready", "partial_pdf_text:2_of_3_pages")
+
+    notes = start_read_notes()
+    chunks = read_extracted_pdf(storage.objects[path].decode())
+    assert [c.locator["page"] for c in chunks] == [1, 2]
+    assert "trim width on page 2" in chunks[1].text
+    if notes is not None:
+        assert "2 of 3 pages" in str(notes)
+
+    # Once Storage accepts the real PDF it is not mistaken for the text copy.
+    monkeypatch.setattr(storage, "upload", upload)
+    again = _ingest(db, _candidate("a1"), data)
+    assert again["source_id"] != res["source_id"]
+
+
+# --- Discovery --------------------------------------------------------------
+
+
+def _scan(routes: dict[str, Any]) -> tuple[list[Any], dict[str, Any]]:
+    scan: dict[str, Any] = {}
+    with _client(routes) as cli:
+        found = clickup_files.discover_task_attachments(
+            cli, "W1", {"id": "T1"}, fetch_task_detail=True, scan=scan
+        )
+    return found, scan
+
+
+def test_discovery_reports_refusal_foreign_tasks_and_completeness() -> None:
+    task = {"id": "T1", "team_id": "W1", "attachments": [{"id": "a1", "url": f"{CDN}/a"}]}
+    comments = {"/api/v2/task/T1/comment": {"comments": []}}
+    assert _scan({"/api/v2/task/T1": (403, {})}) == (
+        [],
+        {"denied": 403, "complete": False},
+    )
+    # #1104 pt 4: another workspace's task is never filed under this one.
+    assert _scan({"/api/v2/task/T1": {**task, "team_id": "W2"}, **comments}) == (
+        [],
+        {"denied": None, "complete": False},
+    )
+    found, scan = _scan({"/api/v2/task/T1": task, **comments})
+    assert [c.provider_id for c in found] == ["a1"] and scan["complete"] is True
+    # Unread comments prove nothing about the files they may carry.
+    assert _scan({"/api/v2/task/T1": task})[1]["complete"] is False
+
+
+def test_comment_text_link_is_found_beside_a_real_attachment() -> None:
+    comment = {
+        "id": "C1",
+        "comment_text": f"See {CDN}/two.pdf and {CDN}/one.pdf?sig=9",
+        "attachments": [{"id": "a1", "title": "one.pdf", "url": f"{CDN}/one.pdf"}],
+    }
+    found, _ = _scan(
+        {
+            "/api/v2/task/T1": {"id": "T1"},
+            "/api/v2/task/T1/comment": {"comments": [comment]},
+            "/api/v2/comment/C1/reply": {"comments": []},
+        }
+    )
+    assert sorted(c.url.split("?")[0] for c in found) == [
+        f"{CDN}/one.pdf",
+        f"{CDN}/two.pdf",
+    ]
+
+
+def test_expired_link_is_refreshed_by_attachment_id() -> None:
+    fresh = {"id": "T1", "attachments": [{"id": "a1", "url": f"{CDN}/new.pdf"}]}
+    with _client({"/api/v2/task/T1": fresh}) as cli:
+        assert (
+            clickup_files.refresh_attachment_url(cli, _candidate("a1"))
+            == f"{CDN}/new.pdf"
+        )
+        assert clickup_files.refresh_attachment_url(cli, _candidate("gone")) is None
+
+
+# --- Docs -------------------------------------------------------------------
+
+
+class _Docs:
+    """One workspace with one Doc whose replies a test may change."""
+
+    def __init__(self, pages: list[dict[str, Any]]) -> None:
+        self.listed = True
+        self.routes = _workspace({"id": "OPEN", "private": False})
+        self.routes["/api/v3/workspaces/W1/docs"] = lambda r: {
+            "docs": [{"id": "D1", "name": "SOP", "parent": {"id": "OPEN", "type": 4}}]
+            if self.listed and r.url.params.get("archived") != "true"
+            else []
+        }
+        self.set(pages)
+
+    def set(self, pages: list[dict[str, Any]], listing: Any = None) -> None:
+        base = "/api/v3/workspaces/W1/docs/D1"
+        self.routes[f"{base}/pages"] = {"pages": pages}
+        self.routes[f"{base}/page_listing"] = {"pages": listing or pages}
+
+    def sync(self, db: Any) -> dict[str, Any]:
+        with _client(self.routes) as cli:
+            out = clickup_docs.sync_workspace_docs(db, cli, "W1", enqueue_reads=False)
+        db.commit()
+        return out
+
+
+def _live_pages(db: Any) -> dict[str, str]:
+    return dict(
+        db.execute(
+            "SELECT provider_item_id, visibility_scope FROM cmap.source "
+            "WHERE provider_item_type = 'doc_page' AND retracted_at IS NULL "
+            "AND visibility_scope <> 'quarantined'"
+        ).fetchall()
+    )
+
+
+PAGE = {"id": "P1", "name": "One", "content": "Synthetic guidance"}
+
+
+def test_protected_page_restricts_its_children(db: Any, storage: Any) -> None:
+    child = {"id": "P2", "name": "Two", "content": "Synthetic child"}
+    docs = _Docs([{**PAGE, "protected": True, "pages": [child]}])
+    docs.sync(db)
+    assert _live_pages(db) == {}
+    docs.set([{**PAGE, "pages": [child]}])
+    docs.sync(db)
+    assert _live_pages(db) == {"D1:P1": "workspace", "D1:P2": "workspace"}
+
+
+def test_refused_or_cleared_doc_withdraws_its_pages(db: Any, storage: Any) -> None:
+    base = "/api/v3/workspaces/W1/docs/D1"
+    docs = _Docs([PAGE])
+    docs.sync(db)
+    assert _live_pages(db) == {"D1:P1": "workspace"}
+
+    docs.set([{**PAGE, "content": ""}])
+    assert docs.sync(db)["pages_retracted"] == 1
+    assert _live_pages(db) == {}
+
+    docs.set([PAGE])
+    docs.sync(db)
+    assert _live_pages(db) == {"D1:P1": "workspace"}
+    # The listing still answers, but the pages themselves are refused.
+    docs.routes[f"{base}/pages"] = (403, {})
+    docs.routes[f"{base}/pages/P1"] = (403, {})
+    assert docs.sync(db)["docs_quarantined"] == 1
+    assert _live_pages(db) == {}
+
+
+def test_unlisted_doc_is_withdrawn_only_when_unreadable(db: Any, storage: Any) -> None:
+    """Leaving the listing is not deletion (#1921)."""
+    docs = _Docs([PAGE])
+    docs.sync(db)
+    docs.listed = False
+    docs.routes["/api/v3/workspaces/W1/docs/D1"] = {"id": "D1"}
+    assert docs.sync(db)["docs_withdrawn"] == 0
+    assert _live_pages(db) == {"D1:P1": "workspace"}
+    docs.routes["/api/v3/workspaces/W1/docs/D1"] = (404, {})
+    assert docs.sync(db)["docs_withdrawn"] == 1
+    assert _live_pages(db) == {}
+
+
+# --- Reading and recovery ---------------------------------------------------
+
+
+def test_unread_source_is_queued_once_allowed(db: Any, storage: Any) -> None:
+    hidden = _candidate(
+        "a1", visibility_scope="quarantined", quarantine_reason="unknown_list_acl"
+    )
+    sid = _ingest(db, hidden, enqueue_reads=True)["source_id"]
+
+    def jobs() -> int:
+        return db.execute(
+            "SELECT count(*) FROM cmap.job WHERE kind = 'read_source' "
+            "AND payload->>'source_id' = %s",
+            (sid,),
+        ).fetchone()[0]
+
+    assert jobs() == 0
+    _ingest(db, _candidate("a1"), enqueue_reads=True)
+    _ingest(db, _candidate("a1"), enqueue_reads=True)
+    assert _source(db, sid)[0] == "workspace"
+    assert jobs() == 1
+
+
+def test_giant_pdf_page_is_drawn_within_the_image_limits() -> None:
+    import pypdfium2 as pdfium
+    from PIL import Image
+
+    from brain.read import pdf
+
+    doc = pdfium.PdfDocument.new()
+    page = doc.new_page(14_000, 7_000)
+    image = Image.open(io.BytesIO(pdf._render_page_png(page)))
+    assert max(image.size) <= pdf.MAX_RENDER_DIM + 1
+    assert image.width * image.height <= pdf.MAX_RENDER_PIXELS * 1.01
+    doc.close()
+
+
+def test_failed_history_batch_is_the_next_one_read(db: Any) -> None:
+    from brain.intake.clickup_history_recovery import writeback_incomplete_page
+
+    for n in range(101):
+        db.execute(
+            "INSERT INTO cmap.clickup_process_capture (task_id, complete) VALUES (%s, false)",
+            (f"h{n:03}",),
+        )
+    db.commit()
+    bulk = "/api/v2/task/bulk_time_in_status/task_ids"
+
+    def second_batch_refused(request: httpx.Request) -> Any:
+        ids = request.url.params.get_list("task_ids")
+        return (403, {}) if ids == ["h100"] else {}
+
+    with _client({bulk: second_batch_refused}) as cli:
+        out = writeback_incomplete_page(db, cli, limit=200)
+        assert (out["failed"], out["next_after"]) == (True, "h099")
+        assert out["counts"]["tasks"] == 100
+        # An empty selection reads nothing instead of everything.
+        assert writeback_incomplete_page(db, cli, task_ids=[])["counts"]["tasks"] == 0
+
+
+def test_blank_task_selection_is_refused(client: Any, admin_headers: Any, db: Any) -> None:
+    url = "/intake/clickup/content-recovery"
+    for ids in ([], ["  "]):
+        assert (
+            client.post(url, headers=admin_headers, json={"task_ids": ids}).status_code
+            == 422
+        )
+    assert db.execute("SELECT count(*) FROM cmap.job").fetchone()[0] == 0

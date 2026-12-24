@@ -39,24 +39,33 @@ from brain.intake.clickup_inventory import (
     _extract_urls_from_text,
     extract_comment_attachments,
 )
-from brain.intake.retract import quarantine_or_revoke_source
+from brain.intake.retract import (
+    quarantine_or_revoke_source,
+    retract_or_delete_source_data,
+)
 from brain.intake.sizing import CLICKUP, task_comments
 from brain.read.attachment_relevance import (
     CLICKUP_IMAGE_DISABLED_REASON,
+    EXTRACTED_PDF_SUFFIX,
+    queue_unread,
     reconsider_design_skip,
 )
 from brain.read.detect import KIND_IMAGE, DetectError, detect_kind
 from brain.read.pdfium_lock import pdfium_lock
 from brain.visibility import (
     normalize_visibility,
-    upsert_parent_link,
+    refresh_linked_visibility,
+    release_provider,
+    restrict_skipped_provider,
     upsert_provider_source,
 )
 
 logger = logging.getLogger(__name__)
 
 MAX_ATTACHMENT_BYTES = 200 * 1024 * 1024
-MAX_RAW_STORAGE_BYTES = 45 * 1024 * 1024
+# Supabase Storage's global upload limit. Larger files are never sent: the
+# server drops the connection mid-upload instead of answering HTTP 413.
+MAX_RAW_STORAGE_BYTES = 50 * 1024 * 1024
 MAX_PDF_EXTRACT_PAGES = 200
 MAX_REDIRECTS = 3
 DEFAULT_ALLOWED_HOSTS: tuple[str, ...] = (
@@ -229,7 +238,8 @@ def safe_download_attachment(
         hop_url = current_url
         while True:
             req = _build_sanitized_request(client, hop_url)
-            resp = client.send(req, stream=True)
+            # Never let the client follow a redirect before it is checked here.
+            resp = client.send(req, stream=True, follow_redirects=False)
             try:
                 if resp.status_code in (301, 302, 303, 307, 308):
                     location = resp.headers.get("location")
@@ -269,14 +279,10 @@ def safe_download_attachment(
                 resp.raise_for_status()
 
                 declared_len = resp.headers.get("content-length")
-                if declared_len:
-                    try:
-                        if int(declared_len) > max_bytes:
-                            raise UnsafeDownloadError(
-                                f"attachment Content-Length {declared_len} exceeds max_bytes ({max_bytes})"
-                            )
-                    except ValueError:
-                        pass
+                if (declared_len or "").isdigit() and int(declared_len) > max_bytes:
+                    raise UnsafeDownloadError(
+                        f"attachment Content-Length {declared_len} exceeds max_bytes ({max_bytes})"
+                    )
 
                 buf = bytearray()
                 for chunk in resp.iter_bytes(chunk_size=65536):
@@ -481,9 +487,10 @@ def _comment_raw_attachments(
                     )
     # Fallback text URLs preserving inventory semantics when raw URLs appear in comment_text.
     desc = extract_comment_attachments(comment, task_id=task_id, surface=surface)
-    if not out and desc:
+    if desc:
+        linked = {urlparse(c.url).path for c in out}
         for url in _extract_urls_from_text(str(comment.get("comment_text") or "")):
-            if _is_allowed_attachment_url(url):
+            if _is_allowed_attachment_url(url) and urlparse(url).path not in linked:
                 _add(
                     _make_candidate(
                         workspace_id=workspace_id,
@@ -509,8 +516,19 @@ def discover_task_attachments(
     include_comments: bool = True,
     include_replies: bool = True,
     fetch_task_detail: bool = False,
+    scan: dict[str, Any] | None = None,
 ) -> list[AttachmentCandidate]:
-    """Discover all attachment candidates on one task across task, comment, reply & custom fields."""
+    """Discover all attachment candidates on one task across task, comment, reply & custom fields.
+
+    ``scan`` receives what the caller needs before it may drop old links:
+    ``denied`` (the HTTP status when ClickUp refused the task) and ``complete``
+    (every surface was read, so a file not returned is no longer attached).
+    """
+    scan = scan if scan is not None else {}
+    scan.update(
+        denied=None,
+        complete=fetch_task_detail and include_comments and include_replies,
+    )
     tid = str(task.get("id") or "")
     task_obj = task
     if fetch_task_detail and tid:
@@ -523,6 +541,12 @@ def discover_task_attachments(
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code not in (403, 404):
                 raise
+            scan.update(denied=exc.response.status_code, complete=False)
+            return []
+        team_id = task_obj.get("team_id")
+        if team_id is not None and str(team_id) != str(workspace_id):
+            # A token may open several workspaces; never file one under another.
+            scan["complete"] = False
             return []
 
     if acl is not None:
@@ -618,6 +642,7 @@ def discover_task_attachments(
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code not in (403, 404):
                 raise
+            scan["complete"] = False
             comments = []
         for comment in comments:
             if not isinstance(comment, dict):
@@ -645,6 +670,7 @@ def discover_task_attachments(
                 except httpx.HTTPStatusError as exc:
                     if exc.response.status_code not in (403, 404):
                         raise
+                    scan["complete"] = False
                     replies = []
                 for reply in replies:
                     if not isinstance(reply, dict):
@@ -661,6 +687,81 @@ def discover_task_attachments(
                     ):
                         _add(cand)
     return out
+
+
+def refresh_attachment_url(
+    client: httpx.Client, cand: AttachmentCandidate
+) -> str | None:
+    """Ask ClickUp for a fresh download URL of one task attachment by its id."""
+    if not cand.task_id or cand.surface != "task_attachment":
+        return None
+    try:
+        task = get_retry(client, f"{CLICKUP}/task/{cand.task_id}").json()
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code not in (403, 404):
+            raise
+        return None
+    for att in task.get("attachments") or []:
+        if isinstance(att, dict) and str(att.get("id")) == cand.provider_id:
+            return _pick_url_and_name(att)[0]
+    return None
+
+
+def reconcile_file_links(
+    conn: Any,
+    workspace_id: str,
+    *,
+    seen: set[tuple[str, str, str]],
+    task_id: str | None = None,
+    doc_id: str | None = None,
+    denied_reason: str | None = None,
+) -> int:
+    """Drop the file links of one scanned task or Doc that are gone from it.
+
+    ``seen`` holds ``(surface, parent_id, provider_id)`` of an authoritative
+    scan. With ``denied_reason`` the parent itself was refused, so all its links
+    go and a file nothing else carries is quarantined instead of retracted.
+    A file another live parent carries stays, under that parent's permission.
+    """
+    if task_id is not None:
+        parent_sql, param = "l.locator->>'task_id' = %s", task_id
+    else:
+        parent_sql, param = (
+            "l.parent_type = 'doc_page' AND starts_with(l.parent_id, %s)",
+            f"{doc_id}:",
+        )
+    rows = conn.execute(
+        "SELECT l.id, l.source_id::text, l.surface, l.parent_id, "
+        "COALESCE(l.locator->>'provider_id', l.locator->>'attachment_id') "
+        "FROM cmap.source_parent_link l JOIN cmap.source s ON s.id = l.source_id "
+        "WHERE l.origin = 'clickup' AND l.workspace_id = %s AND l.retracted_at IS NULL "
+        f"AND s.provider_item_type = 'attachment' AND {parent_sql}",
+        (workspace_id, param),
+    ).fetchall()
+    dropped = 0
+    for link_id, source_id, surface, parent_id, provider_id in rows:
+        # A link stored before provider ids were kept proves nothing by absence.
+        if denied_reason is None and (
+            provider_id is None or (surface, parent_id, provider_id) in seen
+        ):
+            continue
+        conn.execute(
+            "UPDATE cmap.source_parent_link SET retracted_at = now() WHERE id = %s",
+            (link_id,),
+        )
+        dropped += 1
+        still_linked = conn.execute(
+            "SELECT 1 FROM cmap.source_parent_link "
+            "WHERE source_id = %s::uuid AND retracted_at IS NULL LIMIT 1",
+            (source_id,),
+        ).fetchone()
+        if still_linked:
+            refresh_linked_visibility(conn, source_id)
+        elif denied_reason is not None:
+            quarantine_or_revoke_source(conn, source_id, denied_reason)
+        else:
+            retract_or_delete_source_data(conn, [source_id])
+    return dropped
 
 
 def probe_parent_attachments(
@@ -745,9 +846,13 @@ def _record_content_item(
         "status_reason = EXCLUDED.status_reason, "
         "source_id = COALESCE(EXCLUDED.source_id, cmap.clickup_content_item.source_id), "
         "locator_meta = EXCLUDED.locator_meta, last_seen_at = now(), updated_at = now() "
+        # A skip that proves nothing about the bytes keeps the ready row; one
+        # that downloaded different bytes must show they could not be stored.
         "WHERE NOT (cmap.clickup_content_item.status = 'ready' "
         "AND cmap.clickup_content_item.source_id IS NOT NULL "
-        "AND EXCLUDED.status = 'skipped')",
+        "AND EXCLUDED.status = 'skipped' "
+        "AND (EXCLUDED.content_sha256 IS NULL "
+        "OR EXCLUDED.content_sha256 = cmap.clickup_content_item.content_sha256))",
         (
             cand.workspace_id,
             cand.provider_id,
@@ -774,17 +879,22 @@ def _safe_storage_name(filename: str) -> str:
 
 def _extract_oversized_pdf_markdown(
     filename: str, raw_bytes: bytes
-) -> tuple[bytes, int] | None:
-    """Extract per-page native text as Markdown when a PDF exceeds Storage's upload limit."""
+) -> tuple[bytes | None, int, int] | None:
+    """Extract per-page native text as Markdown when a PDF exceeds Storage's upload limit.
+
+    Returns ``(markdown or None, pages inspected, total pages)``; ``None`` when
+    the PDF cannot be opened. ``read.pipeline`` reads the page headings back.
+    """
     import pypdfium2 as pdfium  # noqa: PLC0415
 
     with pdfium_lock:
         doc = None
         try:
             doc = pdfium.PdfDocument(raw_bytes)
-            total_pages = min(len(doc), MAX_PDF_EXTRACT_PAGES)
+            total_pages = len(doc)
+            inspected = min(total_pages, MAX_PDF_EXTRACT_PAGES)
             sections: list[str] = []
-            for idx in range(total_pages):
+            for idx in range(inspected):
                 page = doc[idx]
                 try:
                     tp = page.get_textpage()
@@ -797,9 +907,10 @@ def _extract_oversized_pdf_markdown(
                 if text:
                     sections.append(f"## Page {idx + 1}\n{text}")
             if not sections:
-                return None
-            md = f"# {filename}\n\n" + "\n\n".join(sections) + "\n"
-            return md.encode("utf-8"), len(doc)
+                return None, inspected, total_pages
+            head = f"# {filename}\n\nPages inspected: {inspected} of {total_pages}\n\n"
+            md = head + "\n\n".join(sections) + "\n"
+            return md.encode("utf-8"), inspected, total_pages
         except Exception:  # noqa: BLE001 - corrupt/unsupported oversized PDF skips cleanly
             return None
         finally:
@@ -831,6 +942,34 @@ def ingest_attachment_candidate(
         parent_type = "unknown"
         vis, allowed, qreason = "quarantined", [], "unknown_parent_acl"
 
+    def _skip(
+        outcome: str,
+        reason: str,
+        sha256: str | None = None,
+        placeholder: str | None = None,
+    ) -> dict[str, Any]:
+        """Record a file we could not store; its stored version keeps today's ACL."""
+        restrict_skipped_provider(
+            conn,
+            workspace_id=cand.workspace_id,
+            provider_id=cand.provider_id,
+            parent=(parent_type, parent_id, cand.surface),
+            visibility=(vis, allowed, qreason),
+        )
+        _record_content_item(
+            conn,
+            cand,
+            parent_type=parent_type,
+            parent_id=parent_id,
+            sha256=sha256,
+            vis="quarantined" if placeholder else vis,
+            allowed=[] if placeholder else allowed,
+            qreason=placeholder or qreason,
+            status="skipped",
+            status_reason=reason[:200],
+        )
+        return {"status": outcome, "reason": reason}
+
     try:
         raw_bytes, dl_meta = safe_download_attachment(
             client,
@@ -849,7 +988,13 @@ def ingest_attachment_candidate(
             "AND retracted_at IS NULL",
             (cand.workspace_id, cand.provider_id),
         ).fetchone()
-        if existing:
+        if existing and not release_provider(
+            conn,
+            existing[0],
+            workspace_id=cand.workspace_id,
+            item_type="attachment",
+            provider_id=cand.provider_id,
+        ):
             quarantine_or_revoke_source(conn, existing[0], reason)
         _record_content_item(
             conn,
@@ -865,36 +1010,16 @@ def ingest_attachment_candidate(
         )
         return {"status": "quarantined", "reason": reason}
     except UnsafeDownloadError as exc:
-        _record_content_item(
-            conn,
-            cand,
-            parent_type=parent_type,
-            parent_id=parent_id,
-            sha256=None,
-            vis="quarantined",
-            allowed=[],
-            qreason=str(exc)[:200],
-            status="skipped",
-            status_reason=str(exc)[:200],
-        )
-        return {"status": "rejected_unsafe", "reason": str(exc)}
+        return _skip("rejected_unsafe", str(exc), placeholder=str(exc)[:200])
 
     try:
         kind = detect_kind(cand.filename, raw_bytes[:4096])
     except DetectError as exc:
-        _record_content_item(
-            conn,
-            cand,
-            parent_type=parent_type,
-            parent_id=parent_id,
-            sha256=hashlib.sha256(raw_bytes).hexdigest(),
-            vis=vis,
-            allowed=allowed,
-            qreason=qreason,
-            status="skipped",
-            status_reason=f"unsupported_kind:{exc}"[:200],
+        return _skip(
+            "skipped_unsupported",
+            f"unsupported_kind:{exc}",
+            hashlib.sha256(raw_bytes).hexdigest(),
         )
-        return {"status": "skipped_unsupported", "reason": str(exc)}
 
     sha = hashlib.sha256(raw_bytes).hexdigest()
     safe_name = posixpath.basename(cand.filename.replace("\\", "/")) or "attachment"
@@ -906,82 +1031,61 @@ def ingest_attachment_candidate(
     )
     storage_path = f"clickup/attachments/{cand.workspace_id}/{sha}/{storage_name}"
     locator = dict(cand.locator)
+    coverage: str | None = None
 
-    if len(raw_bytes) > MAX_RAW_STORAGE_BYTES:
-        if kind == "pdf":
-            extracted = _extract_oversized_pdf_markdown(safe_name, raw_bytes)
-            if extracted is None:
-                _record_content_item(
-                    conn,
-                    cand,
-                    parent_type=parent_type,
-                    parent_id=parent_id,
-                    sha256=sha,
-                    vis=vis,
-                    allowed=allowed,
-                    qreason=qreason,
-                    status="skipped",
-                    status_reason="oversized_pdf_no_extractable_text",
-                )
-                return {
-                    "status": "skipped_oversized",
-                    "reason": "oversized_pdf_no_extractable_text",
-                }
-            md_bytes, page_count = extracted
-            upload_bytes = md_bytes
-            upload_kind = "text"
-            upload_ct = "text/markdown; charset=utf-8"
-            storage_path = f"clickup/attachments/{cand.workspace_id}/{sha}/{storage_name}.extracted.md"
-            locator["extracted_from_oversized_pdf"] = True
-            locator["page_count"] = page_count
-        else:
-            _record_content_item(
-                conn,
-                cand,
-                parent_type=parent_type,
-                parent_id=parent_id,
-                sha256=sha,
-                vis=vis,
-                allowed=allowed,
-                qreason=qreason,
-                status="skipped",
-                status_reason="storage_size_limit_exceeded",
-            )
-            return {
-                "status": "skipped_oversized",
-                "reason": "storage_size_limit_exceeded",
-            }
+    def _stored(digest: str) -> bool:
+        # Bytes already stored are reused under whatever key they have: keys
+        # written before filename sanitization never match today's (#1104).
+        return (
+            conn.execute(
+                "SELECT 1 FROM cmap.source "
+                "WHERE sha256 = %s AND retracted_at IS NULL LIMIT 1",
+                (digest,),
+            ).fetchone()
+            is not None
+        )
 
-    existing_src = conn.execute(
-        "SELECT 1 FROM cmap.source "
-        "WHERE sha256 = %s AND storage_path = %s AND retracted_at IS NULL "
-        "LIMIT 1",
-        (sha, storage_path),
-    ).fetchone()
-    if existing_src is None:
+    too_large = len(raw_bytes) > MAX_RAW_STORAGE_BYTES
+    if not too_large and not _stored(sha):
         try:
-            storage_mod.get_storage().upload(
-                storage_path,
-                upload_bytes,
-                upload_ct,
-            )
+            storage_mod.get_storage().upload(storage_path, upload_bytes, upload_ct)
         except storage_mod.StoragePayloadTooLargeError:
-            _record_content_item(
-                conn,
-                cand,
-                parent_type=parent_type,
-                parent_id=parent_id,
-                sha256=sha,
-                vis=vis,
-                allowed=allowed,
-                qreason=qreason,
-                status="skipped",
-                status_reason="storage_size_limit_exceeded",
+            too_large = True
+    source_sha = sha
+    if too_large:
+        if kind != "pdf":
+            return _skip("skipped_oversized", "storage_size_limit_exceeded", sha)
+        extracted = _extract_oversized_pdf_markdown(safe_name, raw_bytes)
+        md_bytes, inspected, total_pages = extracted or (None, 0, 0)
+        if md_bytes is None:
+            return _skip(
+                "skipped_oversized",
+                "oversized_pdf_no_extractable_text"
+                if inspected == total_pages
+                else f"oversized_pdf_no_text_in_first_{inspected}_of_{total_pages}_pages",
+                sha,
             )
-            return {
-                "status": "skipped_oversized",
-                "reason": "storage_size_limit_exceeded",
-            }
+        upload_bytes = md_bytes
+        upload_kind = "text"
+        # The stored file is the extracted text, so it carries its own digest: a
+        # later upload of the real PDF must not be taken for a duplicate of it.
+        source_sha = hashlib.sha256(md_bytes).hexdigest()
+        storage_path = (
+            f"clickup/attachments/{cand.workspace_id}/{sha}/"
+            f"{storage_name}{EXTRACTED_PDF_SUFFIX}"
+        )
+        locator["extracted_from_oversized_pdf"] = True
+        locator["page_count"] = total_pages
+        locator["pages_inspected"] = inspected
+        if inspected < total_pages:
+            coverage = f"partial_pdf_text:{inspected}_of_{total_pages}_pages"
+        if not _stored(source_sha):
+            try:
+                storage_mod.get_storage().upload(
+                    storage_path, md_bytes, "text/markdown; charset=utf-8"
+                )
+            except storage_mod.StoragePayloadTooLargeError:
+                return _skip("skipped_oversized", "storage_size_limit_exceeded", sha)
 
     outcome, source_id = upsert_provider_source(
         conn,
@@ -994,23 +1098,12 @@ def ingest_attachment_candidate(
         title=f"ClickUp attachment: {safe_name}"[:240],
         original_filename=safe_name,
         storage_path=storage_path,
-        sha256=sha,
-        size_bytes=len(raw_bytes),
+        sha256=source_sha,
+        size_bytes=len(upload_bytes),
         map_eligible=(vis == "workspace"),
         visibility_scope=vis,
         allowed_employee_ids=allowed,
         quarantine_reason=qreason,
-        parent_type=parent_type,
-        parent_id=parent_id,
-        surface=cand.surface,
-        locator=locator,
-    )
-    # Also ensure parent link is upserted cleanly on every run.
-    upsert_parent_link(
-        conn,
-        source_id=source_id,
-        origin="clickup",
-        workspace_id=cand.workspace_id,
         parent_type=parent_type,
         parent_id=parent_id,
         surface=cand.surface,
@@ -1026,7 +1119,7 @@ def ingest_attachment_candidate(
         allowed=allowed,
         qreason=qreason,
         status="quarantined" if vis == "quarantined" else "ready",
-        status_reason=qreason,
+        status_reason=qreason or coverage,
         source_id=source_id,
     )
     clickup_image_disabled = (
@@ -1043,7 +1136,7 @@ def ingest_attachment_candidate(
     if enqueue_reads and vis != "quarantined" and not clickup_image_disabled:
         if outcome in ("created", "versioned"):
             insert_job(conn, "read_source", {"source_id": source_id}, lane=MAIN_LANE)
-        else:
+        elif not queue_unread(conn, source_id):
             reconsider_design_skip(conn, source_id)
 
     return {"status": outcome, "source_id": source_id, "sha256": sha}

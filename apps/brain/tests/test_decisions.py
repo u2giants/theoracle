@@ -819,6 +819,21 @@ def test_policy_stale_flag_when_policy_source_superseded(
     assert body["stale_precedents"] == int(stale) == stale_precedent_count(db)
 
 
+def test_hidden_policy_is_not_named(models, db, client, user_headers) -> None:
+    policy = _source(db, "pol-hidden", source_role="ideal_policy")
+    sid = _source(db, "doc-open")
+    _record(db, sid, _chunk(db, sid, EXCEPTION_TEXT), policy_source_id=policy)
+    shown = client.get("/decisions", headers=user_headers).json()["decisions"][0]
+    assert shown["policy_source_id"] == policy and shown["policy_title"]
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'quarantined' WHERE id = %s",
+        (policy,),
+    )
+    db.commit()
+    hidden = client.get("/decisions", headers=user_headers).json()["decisions"][0]
+    assert (hidden["policy_source_id"], hidden["policy_title"]) == (None, None)
+
+
 def test_decision_lifecycle_patch_supersedes(models, db, client, admin_headers) -> None:
     sid = _source(db, "doc-patch")
     cid = _chunk(db, sid, EXCEPTION_TEXT)
@@ -872,3 +887,39 @@ def test_exception_rollup_filters_before_counting(db) -> None:
     assert total(allowed) - total(outsider) == 1 and total(outsider) >= 1
     assert all(c["population"] >= c["exceptions"] for c in allowed["cells"])
     assert outsider["undated_exceptions"] >= 1
+
+
+def test_exception_rollup_counts_a_quoted_copy_once(db) -> None:
+    """#768: replies repeat the mail above them; one decision counts once."""
+    from datetime import UTC, timedelta
+
+    from brain.api.decisions import exception_rollup
+
+    now = datetime.now(UTC)
+    recent = (now - timedelta(days=3)).isoformat()
+    old = (now - timedelta(days=800)).isoformat()
+    reader = str(uuid.uuid4())
+
+    def total() -> int:
+        cells = exception_rollup(db, reader)["cells"]
+        assert all(c["population"] >= c["exceptions"] for c in cells)
+        return sum(c["exceptions"] for c in cells)
+
+    before = total()
+    thread = _source(db, "doc-copies", origin="email", external_ref="thread-copies")
+    for ordinal in range(3):
+        cid = _chunk(db, thread, EXCEPTION_TEXT, ordinal=ordinal)
+        _record(db, thread, cid, decided_at=recent)
+    assert total() == before + 1
+
+    # The same words in another thread are another decision.
+    other = _source(db, "doc-copies-2", origin="email", external_ref="thread-other")
+    _record(db, other, _chunk(db, other, EXCEPTION_TEXT), decided_at=recent)
+    assert total() == before + 2
+
+    # A copy of a decision older than the period is not a new one.
+    aged = _source(db, "doc-copies-3", origin="email", external_ref="thread-aged")
+    _record(db, aged, _chunk(db, aged, EXCEPTION_TEXT), decided_at=old)
+    copy = _chunk(db, aged, EXCEPTION_TEXT, ordinal=1)
+    _record(db, aged, copy, decided_at=recent)
+    assert total() == before + 2

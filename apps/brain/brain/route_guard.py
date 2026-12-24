@@ -17,11 +17,11 @@ _GUARD_CACHE_TTL = 30.0
 _LOCK = threading.RLock()
 _GUARD_CACHE: dict[tuple[str, str, str], dict[str, Any]] = {}
 _CACHE_LOADED_AT = 0.0
-_CREDIT_MARKERS = (
-    "insufficient_quota", "no credits remaining", "credit balance is too low",
-    "exceeded your current quota", "credit_balance_exhausted", "billing_hard_limit_reached",
-    "billing hard limit has been reached",
-)
+# A billing refusal covers the provider's whole account. Its guard row only
+# keeps the owner alert to one: the credit breaker picks the fallback and tries
+# the account again every 10 minutes (#1922).
+BILLING_REFUSAL = "billing_refusal"
+BILLING_REALERT_HOURS = 6
 _CONTENT_MARKERS = (
     "content_refused", "content_filter", "content_policy_violation",
     "policy_violation", "declined to respond",
@@ -54,11 +54,13 @@ def _error_info(exc: BaseException) -> tuple[str, int | None, str | None, str]:
 
 
 def is_guardable_rejection(exc: BaseException) -> tuple[bool, str]:
+    from brain.llm import is_billing_refusal  # noqa: PLC0415
+
     code, status, _request_id, message = _error_info(exc)
     text = f"{code} {message}".lower()
     if status == 413 or "invalid_attachment" in text or "larger than the 10 mb" in text:
         return False, ""
-    if any(x in text for x in _CREDIT_MARKERS):
+    if is_billing_refusal(exc):
         return False, ""
     if status == 429 or (status is not None and 500 <= status <= 599):
         return False, ""
@@ -141,7 +143,10 @@ def trip_rejection_guard(
     notify_async: bool = True,
 ) -> dict[str, Any]:
     global _CACHE_LOADED_AT
-    guard_stage = "*" if reason == "route_disabled" else (stage or label or "*")
+    if reason == BILLING_REFUSAL:
+        guard_stage = BILLING_REFUSAL
+    else:
+        guard_stage = "*" if reason == "route_disabled" else (stage or label or "*")
     provider_lower = provider.strip().lower()
     norm_model = _norm_model(primary_model)
     key = (guard_stage, provider_lower, norm_model)
@@ -172,11 +177,17 @@ def trip_rejection_guard(
                 (guard_stage, provider_lower, norm_model, fallback_model, reason, code or None,
                  status, request_id, _sanitize(message)),
             ).fetchone()
+            with _LOCK:
+                cached["id"] = row[0]
+                _GUARD_CACHE[key] = dict(cached)
+            # An alert that failed to send is tried again on the next refusal.
+            resend = not row[1] and conn.execute(
+                "UPDATE cmap.model_route_guard SET notify_error = NULL WHERE id = %s "
+                "AND notified_at IS NULL AND notify_error IS NOT NULL RETURNING 1",
+                (row[0],),
+            ).fetchone()
             conn.commit()
-        with _LOCK:
-            cached["id"] = row[0]
-            _GUARD_CACHE[key] = dict(cached)
-        inserted = bool(row[1])
+        inserted = bool(row[1] or resend)
     except Exception:  # noqa: BLE001 - rejection must still fail over if persistence is unavailable
         logger.warning("could not persist model route guard for %s/%s", provider_lower, norm_model)
     snapshot = dict(cached, inserted=inserted)
@@ -189,6 +200,68 @@ def trip_rejection_guard(
     return snapshot
 
 
+def report_billing_refusal(
+    provider: str, exc: BaseException, settings: Any, *, fallback_model: str | None = None
+) -> None:
+    """Alert the owner once that ``provider`` refuses Oracle's calls over billing (#1922).
+
+    OpenAI and Anthropic credit running out is routine (owner ruling
+    2026-12-11), so those alert only when no fallback model takes the work.
+    """
+    if fallback_model and provider in ("openai", "anthropic"):
+        return
+    trip_rejection_guard(
+        stage=None, label="", provider=provider, primary_model="*",
+        fallback_model=fallback_model or "none", reason=BILLING_REFUSAL,
+        exc=exc, settings=settings,
+    )
+
+
+def billing_recovered(provider: str) -> None:
+    """Close ``provider``'s billing guard once a call succeeds again.
+
+    Calls already in flight at the refusal can still succeed, so only a guard
+    older than the credit breaker's window is closed.
+    """
+    from brain.llm import CREDIT_BREAKER_SECONDS  # noqa: PLC0415
+
+    key = _key(BILLING_REFUSAL, provider, "*")
+    with _LOCK:
+        if key not in _GUARD_CACHE:
+            return
+    try:
+        from brain.db import get_pool  # noqa: PLC0415
+
+        with get_pool().connection(timeout=2) as conn:
+            closed = conn.execute(
+                "UPDATE cmap.model_route_guard SET active = false, cleared_at = now() "
+                "WHERE active AND stage = %s AND provider = %s "
+                "AND created_at < now() - make_interval(secs => %s) RETURNING 1",
+                (BILLING_REFUSAL, key[1], CREDIT_BREAKER_SECONDS),
+            ).fetchone()
+            conn.commit()
+        if closed:
+            with _LOCK:
+                _GUARD_CACHE.pop(key, None)
+            logger.warning("%s accepts Oracle's calls again; billing guard closed", provider)
+    except Exception:  # noqa: BLE001 - bookkeeping never fails a good call
+        logger.debug("could not close billing guard for %s", provider, exc_info=True)
+
+
+def _billing_alert_text(guard: dict[str, Any], message: str, when: str) -> str:
+    fallback = guard["fallback_model"]
+    now = (
+        "No fallback model is available, so this work is waiting."
+        if fallback == "none"
+        else f"Oracle is using {fallback} meanwhile."
+    )
+    return "\n".join([
+        f"{guard['provider']} is refusing Oracle's calls because of billing. {now}",
+        f"Error: {_sanitize(message)}", f"Time: {when}.",
+        "Oracle tries the account again every 10 minutes and returns to it by itself once billing is fixed.",
+    ])
+
+
 def notify_owner_of_guard(guard: dict[str, Any], exc: BaseException, settings: Any) -> bool:
     error: str | None = None
     try:
@@ -199,6 +272,14 @@ def notify_owner_of_guard(guard: dict[str, Any], exc: BaseException, settings: A
         from brain.db import get_pool  # noqa: PLC0415
 
         with get_pool(settings).connection(timeout=3) as conn:
+            if guard["reason"] == BILLING_REFUSAL and conn.execute(
+                "SELECT 1 FROM cmap.model_route_guard WHERE stage = %s AND provider = %s "
+                "AND notified_at > now() - make_interval(hours => %s) LIMIT 1",
+                (BILLING_REFUSAL, guard["provider"], BILLING_REALERT_HOURS),
+            ).fetchone():
+                # A flapping account does not alert every time. Recorded as an
+                # error, so a lasting outage alerts once the window has passed.
+                raise RuntimeError("the owner was alerted about this account recently")
             owner = conn.execute(
                 "SELECT e.id::text, ei.auth_user_id::text, e.email "
                 "FROM public.employees e JOIN public.employee_identities ei ON ei.employee_id=e.id "
@@ -216,9 +297,12 @@ def notify_owner_of_guard(guard: dict[str, Any], exc: BaseException, settings: A
             details.append(f"Provider request_id: {request_id}.")
         details.extend([f"Error: {_sanitize(message)}", f"Time: {when}.",
                         f"Oracle will stay on {guard['fallback_model']} until this guard is cleared; it will not keep trying the rejected route."])
+        text = "\n".join(details)
+        if guard["reason"] == BILLING_REFUSAL:
+            text = _billing_alert_text(guard, message, when)
         response = httpx.post(
             f"{base.rstrip('/')}/api/teams/bot/proactive",
-            json={"employee_id": owner[0], "text": "\n".join(details)},
+            json={"employee_id": owner[0], "text": text},
             headers={"x-brain-token": token, "x-user-id": owner[1]}, timeout=20.0,
         )
         if not 200 <= response.status_code < 300:

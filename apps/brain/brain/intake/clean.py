@@ -598,7 +598,8 @@ def apply(
         _apply_page(conn, origin, sigs, None, counts)
     else:
         keys = sorted(set(thread_keys))
-        for i in range(0, len(keys), max(1, page)):
+        page = max(1, page)
+        for i in range(0, len(keys), page):
             _apply_page(conn, origin, sigs, keys[i : i + page], counts)
     return counts
 

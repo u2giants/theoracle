@@ -1,3 +1,10 @@
+---
+summary: "Step 2.3 proof: object-centric event log, object links, OCEL 2.0 export and coverage ledger (#768). Counts only."
+kind: proof
+status: done
+read-when: "working on process events, OCEL export or the coverage ledger"
+---
+
 # Context layer Step 2.3: object-centric event log, object links, OCEL 2.0, coverage ledger
 
 Issue #768, plan `plan_context_layer_and_messy_stream_brain.md` Step 2.3. Written 2026-12-02 1:50 AM EST.

@@ -1,7 +1,7 @@
 ---
-summary: "ScaleDown analysis of 2026-11-18: where small task-specific models can cut the cost of the brain, written ahead of bulk Teams, ClickUp and email intake for the two project managers."
-kind: reference
-status: current
+summary: "ScaleDown analysis of 2026-11-18: where small task-specific models could cut brain cost before bulk Teams, ClickUp and email intake."
+kind: proof
+status: done
 read-when: plan_pm_message_intake.md cites the cost analysis, or someone asks which brain calls could move to ScaleDown
 ---
 

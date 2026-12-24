@@ -1528,3 +1528,35 @@ def test_rate_limit_uses_one_retry_budget_then_runner_up(
     assert calls == [f"{direct}/chat/completions"] * attempts + [
         f"{llm.META_BASE_URL}/chat/completions"
     ] * 2
+
+
+def test_background_flex_calls_wait_long_enough_and_spare_waiting_employees(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#891: flex needs a long timeout, and an interview answer never uses it."""
+    from brain import llm
+    from brain.db import INTERVIEW_LANE, current_lane
+
+    sent: list[tuple[Any, float]] = []
+
+    def post(_url: str, *, json: dict[str, Any], timeout: float, **_kw: Any) -> Any:
+        sent.append((json.get("service_tier"), timeout))
+        return llm.httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+
+    def call() -> None:
+        with llm.background_pricing():
+            llm._post_chat_to(
+                {"model": "gpt-6-luna", "messages": []}, base_url=llm.OPENAI_BASE_URL, api_key="k",
+                timeout=8.0, error_cls=RuntimeError, label="t", settings=llm.Settings(),
+                task_scopes=None,
+            )
+
+    call()
+    token = current_lane.set(INTERVIEW_LANE)
+    try:
+        call()
+    finally:
+        current_lane.reset(token)
+    assert sent == [("flex", 240.0), (None, 8.0)]
