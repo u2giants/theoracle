@@ -233,7 +233,7 @@ def _load_edges(
     (the step-10 community graph); without it the whole corpus is read.
     """
     if entity_ids is not None:
-        conn.execute(f"SET LOCAL statement_timeout = '{EDGE_LOAD_TIMEOUT}'")
+        # A person is waiting on this read, so the caller's time limit stands (#1243).
         rows = conn.execute(
             "SELECT fm.entity_id AS from_id, tm.entity_id AS to_id, r.rel_type, "
             "ch.source_id, r.description, r.stance, r.confidence, r.quote, r.chunk_id, "
@@ -250,7 +250,6 @@ def _load_edges(
             "AND fm.entity_id = ANY(%s::uuid[]) AND tm.entity_id = ANY(%s::uuid[])",
             (entity_ids, entity_ids),
         ).fetchall()
-        conn.execute("SET LOCAL statement_timeout = DEFAULT")
     else:
         with bulk_read(conn):
             rows = conn.execute(
