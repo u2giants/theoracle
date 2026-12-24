@@ -203,6 +203,14 @@ Code: `apps/brain/brain/route_guard.py`, `stage_fallback_model`, `apps/brain/bra
 2. **Persistent rejection guard + owner Teams alert (`brain.route_guard`, SQL `081_model_route_guard.sql`)**: On the first content/policy refusal (stage-scoped) or provider key/model disable (provider-wide `stage='*'`), Oracle immediately latches the stage onto its 2nd-best model in both memory and `cmap.model_route_guard` so subsequent calls never barrel through the rejecting provider across restarts, and sends one deduplicated 1:1 Teams alert to the owner via `/api/teams/bot/proactive` (`x-brain-token` + admin `x-user-id` from `public.employee_identities`). Inspect via `GET /models/route-guards` and clear via admin-only `POST /models/route-guards/{id}/clear`.
 3. **Seat baseline after Dec 14–16 Straitly incident (#1751)**: `grade` and `contradictions` remain on `meta-direct/muse-ember-1.1` (where Ember beat Luna on both judges in the Dec 9 bake-off, whose [limits](../../evals/bakeoffs/muse-ember-1.1-2026-12.md) apply); `relations_messages`, `resolve`, `process`, `reports`, `recommend`, `intake_gate`, and `vision` are seated on `openai-direct/gpt-6-luna` in POP Admin, with `relations_messages` auto-guarded to Ember whenever Straitly refuses raw messages until cleared. This is the December 16 baseline; POP Admin holds the current seats.
 
+### Provider outcomes go through one worker and one connection (popcre/shared-db#8153, 2026-12-24)
+
+Code: `ProviderReporter`, `ObservationStore`, `flush_observations`
+
+- `report_observation` only adds to a queue (`apps/brain/brain/provider_reporter.py`): 1,000 reports, batches of 50, one thread, one held connection. Never open a connection per report. The shared login allows five; about 16 reports in one second once made the pooler retry refused connections 80 times a second for two minutes, 20,000 refusals a day.
+- A lost connection keeps its batch and retries (1 to 60 seconds). A full queue drops its oldest. `GET /health` → `provider_reports` counts `queued`, `sent`, `failed` and `dropped` since start-up.
+- The shutdown flush (5 seconds) runs in the FastAPI lifespan, because uvicorn raises SIGTERM again before code after `uvicorn.run` executes.
+
 ### Reports after a withdrawal are assembled, not rewritten; only the most-sourced topics per area are reported (#1921, 2026-12-22)
 
 Code: `compose_fallbacks`, `L0_TOPICS_PER_AREA`, `retract_or_delete_source_data`, `invalidate_reports`
