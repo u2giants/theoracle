@@ -200,9 +200,13 @@ def test_admin_sees_only_what_the_admin_may_read(
     )
     db.commit()
     mine = client.get("/onboarding/slice/me", headers=user_headers).json()
-    assert len(mine["threads"]) == 1 and mine["accounts"] and mine["decisions"]
+    assert len(mine["threads"]) == 1 and mine["accounts"] and mine["decisions"] and mine["flows"]
     seen = client.get(f"/onboarding/slice/{EMPLOYEE_ID}", headers=admin_headers).json()
-    assert (seen["threads"], seen["accounts"], seen["decisions"]) == ([], [], [])
+    for part in ("threads", "accounts", "decisions", "flows"):
+        assert seen[part] == [], part
+    prompts = " ".join(p["prompt"] for p in seen["starter_prompts"])
+    for hidden in ("Acme Retail", "Artwork approval", "Licensor review"):
+        assert hidden not in prompts
 
 
 def test_slice_indexes_exist(db: Any) -> None:

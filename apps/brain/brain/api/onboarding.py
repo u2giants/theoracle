@@ -123,16 +123,21 @@ def _accounts(
     return [{"id": r[0], "name": r[1], "type": r[2], "mentions": int(r[3])} for r in rows]
 
 
-def _flows(conn: Any, function_id: str | None, role_id: str | None) -> list[dict[str, Any]]:
+def _flows(
+    conn: Any, function_id: str | None, role_id: str | None, reader_id: str
+) -> list[dict[str, Any]]:
+    """Processes the reader can trace to at least one document they may open."""
     if function_id is None and role_id is None:
         return []
+    vis_sql, vis_params = source_visible_sql("s", reader_id)
     rows = conn.execute(
         "SELECT f.id::text, f.title FROM cmap.process_flow f "
         "WHERE f.lifecycle_state NOT IN ('deprecated', 'superseded') "
         "AND (f.function_id = %s::uuid OR EXISTS (SELECT 1 FROM cmap.flow_step st "
         "  WHERE st.flow_id = f.id AND st.performer_role_entity_id = %s::uuid)) "
+        f"AND EXISTS (SELECT 1 FROM cmap.source s WHERE s.id = ANY(f.sources) AND {vis_sql}) "
         "ORDER BY cardinality(f.sources) DESC, f.title LIMIT %s",
-        (function_id, role_id, MAX_FLOWS),
+        [function_id, role_id, *vis_params, MAX_FLOWS],
     ).fetchall()
     return [{"id": r[0], "title": r[1]} for r in rows]
 
@@ -280,7 +285,7 @@ def build_slice(
         else None,
         "threads": threads,
         "accounts": _accounts(conn, [t["source_id"] for t in threads], reader_id),
-        "flows": _flows(conn, function_id, role["id"] if role else None),
+        "flows": _flows(conn, function_id, role["id"] if role else None, reader_id),
         "function_summary": _function_summary(conn, function_id),
         "decisions": _decisions(conn, function_id, reader_id),
         "open_questions": _questions(conn, employee["id"], entity_ids, reader_id),
