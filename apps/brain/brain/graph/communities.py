@@ -37,6 +37,7 @@ report that lists it.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import hashlib
 import json
@@ -45,7 +46,7 @@ import math
 import re
 import unicodedata
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import copy_context
 from dataclasses import dataclass
@@ -411,6 +412,9 @@ class _ContentHashIndex:
     entity_stamp: dict[str, str]
     rels_by_entity: dict[str, list[tuple[str, str, str | None, str | None]]]
     ef_by_entity: dict[str, list[str]]
+    # Entity id -> open disagreement lines. A disagreement can open, close or
+    # change without its relations changing, and reports show it (#2049).
+    disagreements: Mapping[str, Iterable[str]] = dataclasses.field(default_factory=dict)
 
 
 def _load_content_hash_index(conn: psycopg.Connection) -> _ContentHashIndex:
@@ -497,6 +501,9 @@ def _content_hash(
                     neighbour_eids.add(teid)
         for eid in member_set | neighbour_eids:
             parts.extend(index.ef_by_entity.get(eid, ()))
+        parts.extend(
+            {f"d:{line}" for e in member_set for line in index.disagreements.get(e, ())}
+        )
         parts.sort()
     else:
         rows = conn.execute(
@@ -1476,10 +1483,15 @@ _DISAGREEMENT_LIVE_SQL = (
 )
 
 
-def _load_disagreements_by_entity(conn: psycopg.Connection) -> dict[str, list[str]]:
-    """Map entity id -> formatted open disagreement lines in canonical order."""
+def _load_disagreements_by_entity(
+    conn: psycopg.Connection,
+) -> dict[str, dict[str, set[str]]]:
+    """Entity id -> its open disagreement lines, in canonical order, each with the
+    sources behind it. One read, so no line appears without its sources (#2049).
+    """
     rows = conn.execute(
-        "SELECT DISTINCT ct.id::text, ct.kind, ct.summary, sa.title, sb.title, m.entity_id::text "
+        "SELECT DISTINCT ct.id::text, ct.kind, ct.summary, sa.title, sb.title, "
+        "m.entity_id::text, sa.id::text, sb.id::text "
         "FROM cmap.contradiction ct "
         "JOIN cmap.relation ra ON ra.id = ct.relation_a "
         "JOIN cmap.relation rb ON rb.id = ct.relation_b "
@@ -1494,42 +1506,10 @@ def _load_disagreements_by_entity(conn: psycopg.Connection) -> dict[str, list[st
         "ORDER BY ct.kind, sa.title, ct.id::text",
         (list(CONFLICT_KINDS),),
     ).fetchall()
-    out: dict[str, list[str]] = {}
-    seen_per_entity: dict[str, set[str]] = {}
-    for _cid, _kind, summary, title_a, title_b, eid in rows:
-        key = str(eid)
+    out: dict[str, dict[str, set[str]]] = {}
+    for _cid, _kind, summary, title_a, title_b, eid, source_a, source_b in rows:
         line = f"sources disagree: {summary} ({title_a} vs {title_b})"
-        seen = seen_per_entity.setdefault(key, set())
-        if line not in seen:
-            seen.add(line)
-            out.setdefault(key, []).append(line)
-    return out
-
-
-def _load_disagreement_sources_by_entity(
-    conn: psycopg.Connection,
-) -> dict[str, set[str]]:
-    """Map entities to both live workspace sources grounding open disagreements."""
-    rows = conn.execute(
-        "SELECT DISTINCT m.entity_id::text, src.source_id::text "
-        "FROM cmap.contradiction ct "
-        "JOIN cmap.relation ra ON ra.id = ct.relation_a "
-        "JOIN cmap.relation rb ON rb.id = ct.relation_b "
-        "JOIN cmap.chunk ca ON ca.id = ra.chunk_id "
-        "JOIN cmap.chunk cb ON cb.id = rb.chunk_id "
-        "JOIN cmap.source sa ON sa.id = ca.source_id "
-        "JOIN cmap.source sb ON sb.id = cb.source_id "
-        "JOIN cmap.relation r ON r.id IN (ct.relation_a, ct.relation_b) "
-        "JOIN cmap.mention m ON m.id IN (r.from_mention_id, r.to_mention_id) "
-        "CROSS JOIN LATERAL (VALUES (sa.id), (sb.id)) AS src(source_id) "
-        "WHERE ct.status = 'open' AND ct.kind = ANY(%s) "
-        "AND m.entity_id IS NOT NULL "
-        f"{_DISAGREEMENT_LIVE_SQL}",
-        (list(CONFLICT_KINDS),),
-    ).fetchall()
-    out: dict[str, set[str]] = {}
-    for entity_id, source_id in rows:
-        out.setdefault(str(entity_id), set()).add(str(source_id))
+        out.setdefault(eid, {}).setdefault(line, set()).update((source_a, source_b))
     return out
 
 
@@ -1540,7 +1520,7 @@ def _context_l0_lines(
     function_name: str | None = None,
     handoffs: list[str] | None = None,
     edges_by_entity: dict[str, list[dict[str, Any]]] | None = None,
-    disagreements_by_entity: dict[str, list[str]] | None = None,
+    disagreements_by_entity: Mapping[str, Iterable[str]] | None = None,
     quotes_by_entity: dict[str, list[tuple[Any, ...]]] | None = None,
 ) -> list[str]:
     """Build raw L0 context lines before token fitting."""
@@ -1646,7 +1626,7 @@ def _context_l0(
     function_name: str | None = None,
     handoffs: list[str] | None = None,
     edges_by_entity: dict[str, list[dict[str, Any]]] | None = None,
-    disagreements_by_entity: dict[str, list[str]] | None = None,
+    disagreements_by_entity: Mapping[str, Iterable[str]] | None = None,
 ) -> tuple[str, bool]:
     """Entity list, top edges, boundary hand-offs and quotes for one community.
 
@@ -3212,7 +3192,8 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             _save_clusters(conn, graph_version, clusters)
             conn.commit()
             conn.execute(f"SET LOCAL statement_timeout = '{EDGE_LOAD_TIMEOUT}'")
-        disagreement_sources_by_entity = _load_disagreement_sources_by_entity(conn)
+        disagreements_by_entity = _load_disagreements_by_entity(conn)
+        hash_index.disagreements = disagreements_by_entity
         for cluster in clusters:
             cluster["source_ids"] = sorted(
                 {
@@ -3223,7 +3204,8 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 | {
                     source_id
                     for entity_id in cluster["member_ids"]
-                    for source_id in disagreement_sources_by_entity.get(entity_id, ())
+                    for behind in disagreements_by_entity.get(entity_id, {}).values()
+                    for source_id in behind
                 }
             )
         del entity_sources, cluster_edges, buckets
@@ -3280,7 +3262,6 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
         # Ask level 0 only where the content hash changed or the row is new,
         # committing chunk by chunk so progress survives restarts and memory
         # stays bounded.
-        disagreements_by_entity = _load_disagreements_by_entity(conn)
         departments = _departments(conn)
         for cluster in clusters:
             if not cluster["reuse"]:
@@ -3368,7 +3349,11 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             forgotten.update(dead)
             valid_sources.difference_update(dead)
             tracked_sources.difference_update(dead)
-            disagreements_by_entity = _load_disagreements_by_entity(conn)
+            # Dropped, not read again: a line added since has no recorded source.
+            disagreements_by_entity = {
+                eid: {line: ids for line, ids in found.items() if ids.isdisjoint(dead)}
+                for eid, found in disagreements_by_entity.items()
+            }
             for cluster in clusters:
                 if not dead.isdisjoint(cluster["source_ids"]):
                     # Descriptions can blend mentions from several sources.

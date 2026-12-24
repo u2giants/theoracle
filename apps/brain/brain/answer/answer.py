@@ -101,7 +101,7 @@ from brain.item_journey import (
     item_trace_items,
     journey_items,
 )
-from brain.learnings import apply_learning_tiebreaker
+from brain.learnings import apply_learning_tiebreaker, authority_group
 from brain.llm import post_chat_with_rescue, resolve_provider
 from brain.questions import answering
 from brain.scoring import (
@@ -2592,6 +2592,19 @@ def _diversify_tiers(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return _diversify_by_source(process_hits) + _diversify_by_source(rag_hits)
 
 
+def _diversify_groups(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Interleave sources within each authority group, which keeps its positions.
+
+    As the usage boost itself does, so ordinary evidence never moves ahead of
+    authoritative evidence, nor superseded ahead of current (#2033).
+    """
+    groups: dict[Any, list[dict[str, Any]]] = {}
+    for item in items:
+        groups.setdefault(authority_group(item), []).append(item)
+    spread = {key: iter(_diversify_by_source(found)) for key, found in groups.items()}
+    return [next(spread[authority_group(item)]) for item in items]
+
+
 # Linked documents searched per statement. 270 documents held 18,000 passages
 # and one statement over all of them could not finish under load (#1920).
 LINKED_BATCH_SOURCES = 40
@@ -2879,9 +2892,10 @@ def _select_chunks(
         vector_hits.sort(key=lambda item: (distances[item["id"]], item["id"]))
         fused = _fuse(vector_hits, lexical_hits, matching_rules, named_hits)
         # #768 Step 8.2: bounded usage-learning tie-breaker (no-op while off).
-        # A boost re-sorts each authority group by score, so sources are
-        # interleaved again after it (#1121).
-        ranked = _diversify_tiers(apply_learning_tiebreaker(question, fused, conn=conn))
+        ranked = apply_learning_tiebreaker(question, fused, conn=conn)
+        if ranked is not fused:
+            # The boost re-sorted each group by score (#1121).
+            ranked = _diversify_groups(ranked)
         # Give the closest rules that cleared the vector floor first use of
         # the passage budget, while preserving exact-code record priority.
         policy_ids = [
