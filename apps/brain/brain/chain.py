@@ -145,9 +145,10 @@ def _heal_sources(conn: Any, stats: dict[str, int]) -> None:
         conn.execute(
             # Dated like its source, so a healed read is not put behind
             # newer backlogs (3,432 email threads from 12-08 waited, #768).
-            # Spend is counted by started_at, so this date does not hide it.
+            # queued_at keeps the real day, for today's spend (#1201).
             "INSERT INTO cmap.job (kind, payload, created_at) "
-            "VALUES ('read_source', jsonb_build_object('source_id', %s::text), "
+            "VALUES ('read_source', "
+            "jsonb_build_object('source_id', %s::text, 'queued_at', now()), "
             "LEAST(now(), %s))",
             (source_id, created_at),
         )

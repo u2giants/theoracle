@@ -1135,7 +1135,7 @@ def sources_health(user: Annotated[User, Depends(require_admin)]) -> dict[str, A
     - ``backlog`` is queued and running ``cmap.job`` counts per stage (job
       kind) with the oldest queued job's age in minutes (evidence plan C3).
     - ``spend_today`` sums the model usage counters each job records in
-      ``payload.usage`` for jobs last started in the New York day. There is no
+      ``payload.usage`` for jobs queued in the New York day. There is no
       dollar-cost store in the system; ``usage`` is kept per counter so
       nothing is hidden.
     """
@@ -1259,7 +1259,8 @@ def sources_health(user: Annotated[User, Depends(require_admin)]) -> dict[str, A
         ).fetchone()
         usage_rows = conn.execute(
             "SELECT payload -> 'usage' FROM cmap.job "
-            f"WHERE COALESCE(started_at, created_at) >= {_NY_DAY_START_SQL}"
+            "WHERE COALESCE((payload->>'queued_at')::timestamptz, created_at) "
+            f">= {_NY_DAY_START_SQL}"
         ).fetchall()
 
     usage_totals: dict[str, float] = {}
