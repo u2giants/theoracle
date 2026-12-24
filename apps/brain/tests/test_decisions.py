@@ -819,6 +819,21 @@ def test_policy_stale_flag_when_policy_source_superseded(
     assert body["stale_precedents"] == int(stale) == stale_precedent_count(db)
 
 
+def test_hidden_policy_is_not_named(models, db, client, user_headers) -> None:
+    policy = _source(db, "pol-hidden", source_role="ideal_policy")
+    sid = _source(db, "doc-open")
+    _record(db, sid, _chunk(db, sid, EXCEPTION_TEXT), policy_source_id=policy)
+    shown = client.get("/decisions", headers=user_headers).json()["decisions"][0]
+    assert shown["policy_source_id"] == policy and shown["policy_title"]
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'quarantined' WHERE id = %s",
+        (policy,),
+    )
+    db.commit()
+    hidden = client.get("/decisions", headers=user_headers).json()["decisions"][0]
+    assert (hidden["policy_source_id"], hidden["policy_title"]) == (None, None)
+
+
 def test_decision_lifecycle_patch_supersedes(models, db, client, admin_headers) -> None:
     sid = _source(db, "doc-patch")
     cid = _chunk(db, sid, EXCEPTION_TEXT)

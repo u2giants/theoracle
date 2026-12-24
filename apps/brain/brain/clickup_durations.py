@@ -23,7 +23,7 @@ _APPROVAL = re.compile(
     re.I,
 )
 _AGGREGATE = re.compile(
-    r"\b(?:how long|how much time|duration\w*|median|average|arithmetic mean|typically|typical|usually|"
+    r"\b(?:how long|how much time|duration\w*|median|percentile|p90|average|arithmetic mean|typically|typical|usually|"
     r"time\s+(?:between|from|to)|how complete|history coverage)\b",
     re.I,
 )

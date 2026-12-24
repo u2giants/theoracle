@@ -12,7 +12,11 @@ from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
-from brain.intake.retract import retract_or_delete_source_data
+from brain.intake.retract import (
+    _clear_orphan_entities,
+    _queue_project,
+    retract_or_delete_source_data,
+)
 
 VISIBILITY_SCOPES = frozenset({"workspace", "restricted", "quarantined"})
 
@@ -137,6 +141,151 @@ def _narrow_visibility(
     return "restricted", overlap, existing_reason or new_reason
 
 
+def _acl_record(scope: str, allowed: list[str], reason: str | None) -> dict[str, Any]:
+    return {"scope": scope, "allowed": allowed, "reason": reason}
+
+
+def _linked_visibility(
+    conn: Any,
+    source_id: str,
+    own: tuple[str, list[str], str | None] | None,
+    *,
+    parent: tuple[str | None, str | None, str | None] = (None, None, None),
+    constrain: bool = False,
+) -> tuple[str, list[str], str | None]:
+    """The narrowest audience over every live parent of a shared ClickUp file.
+
+    Each parent link carries its own permission (``locator.acl``), so replaying
+    one parent can neither widen nor forget what another parent requires. A
+    link stored before that record existed keeps the source's current audience
+    as a constraint until its own parent is scanned again.
+    """
+    current = conn.execute(
+        "SELECT visibility_scope, allowed_employee_ids::text[], quarantine_reason "
+        "FROM cmap.source WHERE id = %s::uuid",
+        (source_id,),
+    ).fetchone()
+    links = conn.execute(
+        "SELECT locator->'acl' FROM cmap.source_parent_link "
+        "WHERE source_id = %s::uuid AND retracted_at IS NULL "
+        "AND (parent_type, parent_id, surface) "
+        "IS DISTINCT FROM (%s::text, %s::text, %s::text)",
+        (source_id, *parent),
+    ).fetchall()
+    limits = [
+        (str(acl["scope"]), list(acl.get("allowed") or []), acl.get("reason"))
+        for (acl,) in links
+        if acl
+    ]
+    if constrain or len(limits) < len(links) or (own is None and not limits):
+        limits.append((str(current[0]), list(current[1] or []), current[2]))
+    merged = own if own is not None else limits.pop(0)
+    for limit in limits:
+        merged = _narrow_visibility(*merged, *limit)
+    return merged
+
+
+def _set_visibility(
+    conn: Any,
+    source_id: str,
+    scope: str,
+    allowed: list[str],
+    reason: str | None,
+    map_eligible: bool,
+) -> None:
+    """Store one source's audience and forget shared text it may no longer feed."""
+    was = conn.execute(
+        "SELECT visibility_scope FROM cmap.source WHERE id = %s::uuid FOR UPDATE",
+        (source_id,),
+    ).fetchone()
+    conn.execute(
+        "UPDATE cmap.source SET visibility_scope = %s, "
+        "allowed_employee_ids = %s::uuid[], quarantine_reason = %s, "
+        "map_eligible = %s WHERE id = %s::uuid",
+        (
+            scope,
+            allowed,
+            reason,
+            enforce_map_eligibility(scope, map_eligible),
+            source_id,
+        ),
+    )
+    if was and was[0] == "workspace" and scope != "workspace":
+        # Reports and entity descriptions are shared by everyone and blend many
+        # sources, so narrowing one source clears them exactly as retraction does.
+        from brain.intake.mail_copies import drop_reports_for_sources
+
+        drop_reports_for_sources(conn, [source_id])
+        _clear_orphan_entities(conn, [source_id])
+        _queue_project(conn, {"retracted_source_ids": [source_id]})
+
+
+def refresh_linked_visibility(conn: Any, source_id: str) -> None:
+    """Recompute a shared file's audience after one of its parents changed."""
+    scope, allowed, reason = _linked_visibility(conn, source_id, None)
+    _set_visibility(conn, source_id, scope, allowed, reason, scope == "workspace")
+
+
+def restrict_skipped_provider(
+    conn: Any,
+    *,
+    workspace_id: str,
+    provider_id: str,
+    parent: tuple[str, str, str],
+    visibility: tuple[str, list[str], str | None],
+) -> None:
+    """Apply a parent's current permission to a file whose new bytes were skipped."""
+    row = conn.execute(
+        "UPDATE cmap.source_parent_link l SET last_seen_at = now(), "
+        "locator = l.locator || jsonb_build_object('acl', %s::jsonb) "
+        "FROM cmap.clickup_content_item i WHERE i.source_id = l.source_id "
+        "AND i.workspace_id = %s AND i.item_type = 'attachment' AND i.provider_id = %s "
+        "AND l.origin = 'clickup' AND l.retracted_at IS NULL "
+        "AND (l.parent_type, l.parent_id, l.surface) = (%s, %s, %s) "
+        "RETURNING l.source_id::text",
+        (Jsonb(_acl_record(*visibility)), workspace_id, provider_id, *parent),
+    ).fetchone()
+    if row is not None:
+        refresh_linked_visibility(conn, row[0])
+
+
+def release_provider(
+    conn: Any, source_id: str, *, workspace_id: str, item_type: str, provider_id: str
+) -> bool:
+    """Detach one provider item from bytes that another live item still carries.
+
+    Returns False when nothing else carries the source, so the caller retracts
+    or quarantines it as before.
+    """
+    heir = conn.execute(
+        "SELECT provider_id FROM cmap.clickup_content_item "
+        "WHERE source_id = %s::uuid AND workspace_id = %s AND item_type = %s "
+        "AND provider_id <> %s AND status IN ('ready', 'indexed') "
+        "ORDER BY provider_id LIMIT 1",
+        (source_id, workspace_id, item_type, provider_id),
+    ).fetchone()
+    if heir is None:
+        return False
+    conn.execute(
+        "UPDATE cmap.source SET provider_item_id = %s, external_ref = %s "
+        "WHERE id = %s::uuid AND origin = 'clickup' AND provider_item_id = %s",
+        (heir[0], heir[0], source_id, provider_id),
+    )
+    conn.execute(
+        "UPDATE cmap.source_parent_link SET retracted_at = now() "
+        "WHERE source_id = %s::uuid AND origin = 'clickup' AND retracted_at IS NULL "
+        "AND COALESCE(locator->>'provider_id', locator->>'attachment_id') = %s",
+        (source_id, provider_id),
+    )
+    conn.execute(
+        "UPDATE cmap.clickup_content_item SET source_id = NULL, updated_at = now() "
+        "WHERE workspace_id = %s AND item_type = %s AND provider_id = %s",
+        (workspace_id, item_type, provider_id),
+    )
+    refresh_linked_visibility(conn, source_id)
+    return True
+
+
 def upsert_provider_source(
     conn: Any,
     *,
@@ -175,6 +324,17 @@ def upsert_provider_source(
         visibility_scope, allowed_employee_ids, quarantine_reason
     )
     effective_map = enforce_map_eligibility(scope, map_eligible)
+    # Only ClickUp parents carry their own permission; mail and Teams files
+    # follow their message threads (brain.intake.message_files).
+    per_parent = origin == "clickup"
+    parent = (parent_type, parent_id, surface)
+    if per_parent:
+        locator = {
+            **(locator or {}),
+            "provider_id": provider_id,
+            "acl": _acl_record(scope, allowed, reason),
+        }
+    released = False
     conn.execute(
         "SELECT pg_advisory_xact_lock(hashtext(%s))",
         (f"provider_source:{origin}:{workspace_id}:{item_type}:{provider_id}",),
@@ -203,63 +363,76 @@ def upsert_provider_source(
 
     if active is not None:
         active_id, active_sha, active_ver = active
+        if active_sha == sha256 and per_parent:
+            scope, allowed, reason = _linked_visibility(
+                conn, active_id, (scope, allowed, reason), parent=parent
+            )
         if active_sha == sha256 and active_ver == provider_version:
             conn.execute(
-                "UPDATE cmap.source SET title = %s, visibility_scope = %s, "
-                "allowed_employee_ids = %s::uuid[], quarantine_reason = %s, "
-                "map_eligible = %s WHERE id = %s::uuid",
-                (title, scope, allowed, reason, effective_map, active_id),
+                "UPDATE cmap.source SET title = %s WHERE id = %s::uuid",
+                (title, active_id),
             )
+            _set_visibility(conn, active_id, scope, allowed, reason, map_eligible)
             _link(active_id)
             return "unchanged", active_id
         if active_sha == sha256:
             # Same bytes, updated version key/metadata: update in place (sha256 is unique).
             conn.execute(
-                "UPDATE cmap.source SET title = %s, provider_version = %s, "
-                "visibility_scope = %s, allowed_employee_ids = %s::uuid[], "
-                "quarantine_reason = %s, map_eligible = %s WHERE id = %s::uuid",
-                (
-                    title,
-                    provider_version,
-                    scope,
-                    allowed,
-                    reason,
-                    effective_map,
-                    active_id,
-                ),
+                "UPDATE cmap.source SET title = %s, provider_version = %s "
+                "WHERE id = %s::uuid",
+                (title, provider_version, active_id),
             )
+            _set_visibility(conn, active_id, scope, allowed, reason, map_eligible)
             _link(active_id)
             return "versioned", active_id
-        # Different content bytes: retract old active source before inserting new version.
-        retract_or_delete_source_data(conn, [active_id])
+        # Different content bytes: retract old active source before inserting new
+        # version, unless another attachment still carries the old bytes.
+        released = per_parent and release_provider(
+            conn,
+            active_id,
+            workspace_id=workspace_id,
+            item_type=item_type,
+            provider_id=provider_id,
+        )
+        if released:
+            active = None
+        else:
+            retract_or_delete_source_data(conn, [active_id])
 
     by_sha = conn.execute(
         "SELECT id::text, visibility_scope, allowed_employee_ids::text[], "
-        "quarantine_reason, retracted_at, map_eligible "
+        "quarantine_reason, retracted_at, map_eligible, origin "
         "FROM cmap.source WHERE sha256 = %s FOR UPDATE",
         (sha256,),
     ).fetchone()
     if by_sha is not None and by_sha[4] is None:
-        existing_id, ex_scope, ex_allowed, ex_reason, _, ex_map = by_sha
-        merged_scope, merged_allowed, merged_reason = _narrow_visibility(
-            str(ex_scope),
-            list(ex_allowed or []),
-            ex_reason,
-            scope,
-            allowed,
-            reason,
-        )
-        conn.execute(
-            "UPDATE cmap.source SET visibility_scope = %s, "
-            "allowed_employee_ids = %s::uuid[], quarantine_reason = %s, "
-            "map_eligible = %s WHERE id = %s::uuid",
-            (
-                merged_scope,
-                merged_allowed,
-                merged_reason,
-                enforce_map_eligibility(merged_scope, bool(ex_map) and effective_map),
+        existing_id, ex_scope, ex_allowed, ex_reason, _, ex_map, ex_origin = by_sha
+        if per_parent and ex_origin == "clickup":
+            has_parent = conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM cmap.source_parent_link "
+                "WHERE source_id = %s::uuid AND retracted_at IS NULL)",
+                (existing_id,),
+            ).fetchone()[0]
+            merged_scope, merged_allowed, merged_reason = _linked_visibility(
+                conn,
                 existing_id,
-            ),
+                (scope, allowed, reason),
+                parent=parent,
+                constrain=not has_parent,
+            )
+            may_map = map_eligible
+        else:
+            merged_scope, merged_allowed, merged_reason = _narrow_visibility(
+                str(ex_scope),
+                list(ex_allowed or []),
+                ex_reason,
+                scope,
+                allowed,
+                reason,
+            )
+            may_map = bool(ex_map) and effective_map
+        _set_visibility(
+            conn, existing_id, merged_scope, merged_allowed, merged_reason, may_map
         )
         _link(existing_id)
         return "linked_existing", existing_id
@@ -272,7 +445,9 @@ def upsert_provider_source(
             "provider_workspace_id = %s, provider_item_type = %s, "
             "provider_item_id = %s, provider_version = %s, title = %s, "
             "visibility_scope = %s, allowed_employee_ids = %s::uuid[], "
-            "quarantine_reason = %s, map_eligible = %s, retracted_at = NULL "
+            "quarantine_reason = %s, map_eligible = %s, retracted_at = NULL, "
+            "kind = %s, original_filename = %s, storage_path = %s, bytes = %s, "
+            "read_state = 'queued', read_error = NULL "
             "WHERE id = %s::uuid",
             (
                 origin,
@@ -286,8 +461,17 @@ def upsert_provider_source(
                 allowed,
                 reason,
                 effective_map,
+                kind,
+                original_filename,
+                storage_path,
+                size_bytes,
                 restored_id,
             ),
+        )
+        # A -> B -> A: these bytes are current again, so nothing supersedes them.
+        conn.execute(
+            "DELETE FROM cmap.source_version WHERE supersedes_source_id = %s::uuid",
+            (restored_id,),
         )
         if active is not None:
             conn.execute(
@@ -298,7 +482,8 @@ def upsert_provider_source(
                 (restored_id, active[0]),
             )
         _link(restored_id)
-        return "versioned" if active is not None else "created", restored_id
+        changed = active is not None or released
+        return "versioned" if changed else "created", restored_id
 
     new_id = conn.execute(
         "INSERT INTO cmap.source "
@@ -343,4 +528,4 @@ def upsert_provider_source(
             (new_id, active[0]),
         )
     _link(new_id)
-    return ("versioned" if active is not None else "created"), new_id
+    return ("versioned" if active is not None or released else "created"), new_id
