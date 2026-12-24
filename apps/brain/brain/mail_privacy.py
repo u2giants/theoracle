@@ -37,6 +37,7 @@ RAW_KEYS = frozenset(
         "passage",
         "passages",
         "title",
+        "source_title",
         "original_filename",
         "storage_path",
         "external_ref",
@@ -60,7 +61,7 @@ DATE_KEYS = ("effective_date", "sent_at", "date", "created_at", "observed_at")
 
 def _walk(node: Any, sources: set[str], chunks: set[str]) -> None:
     if isinstance(node, dict):
-        for k in ("source_id", "supersedes_source_id"):
+        for k in ("source_id", "supersedes_source_id", "source_a_id", "source_b_id"):
             if isinstance(node.get(k), str):
                 sources.add(node[k])
         if isinstance(node.get("chunk_id"), str):
@@ -85,21 +86,24 @@ def _is_uuid(value: str) -> bool:
     return True
 
 
-_IN_PRIVATE_SPACE = (
-    "EXISTS (SELECT 1 FROM cmap.intake_item h, private p WHERE h.origin = 'clickup' "
+_IN_OPEN_SPACE = (
+    "EXISTS (SELECT 1 FROM cmap.intake_item h, known k WHERE h.origin = 'clickup' "
     "AND h.external_id = 'task:' || {task} || ':header' "
-    "AND p.spaces ? (h.raw->'space'->>'id'))"
+    "AND k.spaces->>(h.raw->'space'->>'id') = 'false')"
 )
-# A task's own thread, or a file some task of the space carries.
+# A task thread (it has no provider item), or a file some task carries, unless
+# the task's space is known to be open: not knowing is a reason to withhold.
 _WITHHELD = (
     "(s.origin = 'email' OR (s.origin = 'clickup' AND ("
-    + _IN_PRIVATE_SPACE.format(task="s.external_ref")
-    + " OR EXISTS (SELECT 1 FROM cmap.source_parent_link l "
+    "(s.provider_item_type IS NULL AND NOT "
+    + _IN_OPEN_SPACE.format(task="s.external_ref")
+    + ") OR EXISTS (SELECT 1 FROM cmap.source_parent_link l "
     "WHERE l.source_id = s.id AND l.origin = 'clickup' AND l.retracted_at IS NULL "
-    "AND (l.locator->>'private_space' = 'true' OR "
-    + _IN_PRIVATE_SPACE.format(task="(l.locator->>'task_id')")
-    + ")))))"
+    "AND l.locator->>'task_id' IS NOT NULL AND NOT "
+    + _IN_OPEN_SPACE.format(task="(l.locator->>'task_id')")
+    + "))))"
 )
+_PLACEHOLDER = {"email": "Email", "clickup": "ClickUp task"}
 
 
 def withheld_ids(
@@ -112,8 +116,8 @@ def withheld_ids(
         return {}, {}
     # Typed uuid arrays keep both lookups on their primary-key indexes.
     rows = conn.execute(
-        "WITH private AS (SELECT COALESCE((SELECT cursor->'clickup_private_spaces' "
-        "FROM cmap.connector_state WHERE origin = 'clickup'), '[]'::jsonb) AS spaces) "
+        "WITH known AS (SELECT cursor->'clickup_spaces' AS spaces "
+        "FROM cmap.connector_state WHERE origin = 'clickup') "
         "SELECT s.id::text, NULL, s.origin FROM cmap.source s "
         f"WHERE s.id = ANY(%s::uuid[]) AND {_WITHHELD} "
         "UNION ALL SELECT c.source_id::text, c.id::text, s.origin FROM cmap.chunk c "
@@ -144,7 +148,13 @@ def _redact(node: Any, mail_src: dict[str, str], mail_chunks: dict[str, str]) ->
         out["reference"] = ref
         out["raw_withheld"] = True
         return {k: _redact(v, mail_src, mail_chunks) for k, v in out.items()}
-    return {k: _redact(v, mail_src, mail_chunks) for k, v in node.items()}
+    out = {k: _redact(v, mail_src, mail_chunks) for k, v in node.items()}
+    for side in ("a", "b"):
+        # The two sides of a disagreement carry only their titles.
+        system = mail_src.get(str(node.get(f"source_{side}_id")))
+        if system is not None:
+            out[f"source_{side}_title"] = _PLACEHOLDER[system]
+    return out
 
 
 def _system(

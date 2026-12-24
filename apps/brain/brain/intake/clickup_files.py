@@ -56,7 +56,6 @@ from brain.visibility import (
     leave_shared_source,
     normalize_visibility,
     refresh_linked_visibility,
-    release_provider,
     restrict_skipped_provider,
     shared_source,
     upsert_provider_source,
@@ -556,15 +555,12 @@ def discover_task_attachments(
     else:
         vis, allowed, qreason = "quarantined", [], "missing_workspace_acl"
 
-    private_space = acl is not None and acl.in_private_space(task_obj)
     out: list[AttachmentCandidate] = []
     seen_surface_keys: set[tuple[str, str, str]] = set()
 
     def _add(cand: AttachmentCandidate | None) -> None:
         if cand is None:
             return
-        if private_space:
-            cand.locator["private_space"] = True
         k = (cand.surface, cand.parent_id, cand.provider_id)
         if k not in seen_surface_keys:
             seen_surface_keys.add(k)
@@ -758,7 +754,7 @@ def reconcile_file_links(
         "COALESCE(l.locator->>'provider_id', l.locator->>'attachment_id') "
         "FROM cmap.source_parent_link l JOIN cmap.source s ON s.id = l.source_id "
         "WHERE l.origin = 'clickup' AND l.workspace_id = %s AND l.retracted_at IS NULL "
-        f"AND s.provider_item_type = 'attachment' AND {parent_sql}",
+        f"AND s.provider_item_type IS DISTINCT FROM 'doc_page' AND {parent_sql}",
         (workspace_id, param),
     ).fetchall()
     dropped = 0
@@ -780,8 +776,11 @@ def reconcile_file_links(
                     "UPDATE cmap.clickup_content_item SET source_id = NULL, "
                     "status = 'retracted', updated_at = now() WHERE workspace_id = %s "
                     "AND item_type = 'attachment' AND provider_id = %s "
-                    "AND source_id = %s::uuid",
-                    (workspace_id, provider_id, source_id),
+                    "AND source_id = %s::uuid AND NOT EXISTS ("
+                    "SELECT 1 FROM cmap.source_parent_link l "
+                    "WHERE l.source_id = %s::uuid AND l.retracted_at IS NULL "
+                    "AND l.origin = 'clickup' AND l.locator->>'provider_id' = %s)",
+                    (workspace_id, provider_id, source_id, source_id, provider_id),
                 )
             refresh_linked_visibility(conn, source_id)
         elif denied_reason is not None:
@@ -1015,7 +1014,7 @@ def ingest_attachment_candidate(
             "AND retracted_at IS NULL",
             (cand.workspace_id, cand.provider_id),
         ).fetchone()
-        if existing and not release_provider(
+        if existing and not leave_shared_source(
             conn,
             existing[0],
             workspace_id=cand.workspace_id,

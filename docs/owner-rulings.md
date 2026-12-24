@@ -16,7 +16,7 @@ Asked whether Brain answers to every employee may use tasks from the private Cli
 Applied:
 
 - Tasks of a private space and the files attached to them may inform every employee's answers.
-- Their raw text, titles and files are withheld from every brain API reply, as for email (`apps/brain/brain/mail_privacy.py`). Users get what the Brain established, with the system and date.
+- Their raw text, titles and files are withheld from every brain API reply, as for email (`apps/brain/brain/mail_privacy.py`). Users get what the Brain established, with the system and date. When Oracle does not know whether a task's space is private, it withholds.
 - Not covered: ClickUp Docs, which keep their own permission, and anything ClickUp refused us.
 
 ## 2026-12-17 ~11:00 AM EST — what the finished system is for (#768)

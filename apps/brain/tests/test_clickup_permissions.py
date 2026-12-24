@@ -230,6 +230,47 @@ def test_file_used_elsewhere_survives_its_task(
     assert (row == ("workspace", [], True)) is kept
 
 
+@pytest.mark.parametrize("body", [PDF + b"%v2\n", (403, b"")])
+def test_message_keeps_a_file_its_task_replaced_or_refused(
+    db: Any, storage: Any, body: Any
+) -> None:
+    """#2095: ClickUp stored the file first, and a live message carries it too."""
+    sid = _ingest(db, _candidate("a1"))["source_id"]
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread CASCADE")
+    db.execute(
+        "INSERT INTO cmap.intake_item (origin, thread_key, external_id, author_ref, "
+        "body_text, raw, content_hash) VALUES ('teams_chat', 'C1', 'M1', 'Synthetic', "
+        "'Synthetic', '{}', 'h1')"
+    )
+    db.execute(
+        "INSERT INTO cmap.source_parent_link (source_id, origin, workspace_id, "
+        "parent_type, parent_id, surface) "
+        "VALUES (%s, 'teams_chat', 'T', 'message', 'M1', 'message')",
+        (sid,),
+    )
+    for _ in range(2):
+        _ingest(db, _candidate("a1"), body)
+        assert _source(db, sid) == ("workspace", [], True)
+
+
+def test_uploaded_file_follows_a_page_that_becomes_protected(
+    db: Any, storage: Any
+) -> None:
+    """#2095: the same rule as when an uploaded file is first linked to a page."""
+    from brain.visibility import restrict_parent_files
+
+    cand = _candidate("a1", parent_type="doc_page", parent_id="D1:P1", surface="doc_page")
+    sid = _ingest(db, cand)["source_id"]
+    db.execute(
+        "UPDATE cmap.source SET origin = NULL, provider_item_type = NULL WHERE id = %s",
+        (sid,),
+    )
+    restrict_parent_files(
+        db, "W1", "doc_page", "D1:P1", ("quarantined", [], "page_protected")
+    )
+    assert _source(db, sid)[0] == "quarantined"
+
+
 def test_legacy_link_without_permission_keeps_the_current_audience(db: Any) -> None:
     """A link stored before permissions were kept per parent still constrains."""
     common: dict[str, Any] = {
@@ -903,8 +944,8 @@ def test_private_space_is_used_company_wide_but_never_shown(sweep: _Sweep) -> No
     detail |= {"list": {"id": "L2"}, "space": {"id": "PRIV"}}
     db = sweep.db
     db.execute(
-        "UPDATE cmap.intake_item SET raw = %s WHERE thread_key = 'T2'",
-        (json.dumps({"id": "T2", "space": {"id": "PRIV"}}),),
+        "UPDATE cmap.intake_item SET raw = raw || jsonb_build_object('space', "
+        "jsonb_build_object('id', CASE thread_key WHEN 'T2' THEN 'PRIV' ELSE 'OPEN' END))"
     )
     db.execute(
         "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, "
@@ -946,18 +987,38 @@ def test_private_space_is_used_company_wide_but_never_shown(sweep: _Sweep) -> No
         "raw_withheld": True,
     }
 
-    # A space ClickUp leaves out keeps its rule; one opened to all loses it.
-    for spaces, kept in (([], ["PRIV"]), ([{"id": "PRIV", "private": False}], [])):
-        sweep.routes |= _workspace({"id": "OPEN", "private": False}, *spaces)
-        sweep.run(task_ids=["T1"])
-        db.rollback()
-        assert (
-            db.execute(
-                "SELECT cursor->'clickup_private_spaces' FROM cmap.connector_state "
-                "WHERE origin = 'clickup'"
-            ).fetchone()[0]
-            == kept
-        )
+    both = {"id": "X", "source_a_id": usable["a1"], "source_a_title": "a1"}
+    both |= {"source_b_id": usable["a2"], "source_b_title": "a2"}
+    shown = redact_mail(db, both)
+    assert (shown["source_a_title"], shown["source_b_title"]) == ("a1", "ClickUp task")
+    assert "source_title" not in redact_mail(
+        db, {"source_id": usable["a2"], "source_title": "a2"}
+    )
+
+    def hidden() -> list[bool]:
+        out = redact_mail(db, [{"source_id": s, "quote": "q"} for s in usable.values()])
+        return sorted("quote" not in c for c in out)
+
+    # A space ClickUp leaves out, or a failed read, keeps its rule; the hourly
+    # run learns that one was opened, and not knowing withholds everything.
+    for spaces, expected in (
+        ([], [False, True, True]),
+        (429, [False, True, True]),
+        ([{"id": "PRIV", "private": False}], [False, False, False]),
+        ([{"id": "PRIV"}], [False, True, True]),
+    ):
+        listed = spaces if isinstance(spaces, list) else []
+        sweep.routes |= _workspace({"id": "OPEN", "private": False}, *listed)
+        if spaces == 429:
+            sweep.routes["/api/v2/team/W1/space"] = (429, {})
+        with _client(sweep.routes) as cli:
+            clickup_docs.refresh_spaces(db, cli)
+        assert hidden() == expected
+    db.execute(
+        "UPDATE cmap.connector_state SET cursor = cursor - 'clickup_spaces' "
+        "WHERE origin = 'clickup'"
+    )
+    assert hidden() == [True, True, True]
 
 
 def test_expired_link_is_refreshed_in_the_sweep(sweep: _Sweep) -> None:
@@ -1020,3 +1081,11 @@ def test_hourly_intake_never_widens_a_task(db: Any, storage: Any, scope: str) ->
     assert ingest() == ("unchanged", (scope, allowed, False))
     db.execute("UPDATE cmap.intake_item SET body_text = 'Synthetic second wording'")
     assert ingest() == ("versioned", (scope, allowed, False))
+    # The first wording returns to a version that was open when it was stored.
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'workspace', map_eligible = true, "
+        "allowed_employee_ids = '{}' WHERE id <> (SELECT source_id FROM "
+        "cmap.intake_thread WHERE origin = 'clickup' AND thread_key = 'T1')"
+    )
+    db.execute("UPDATE cmap.intake_item SET body_text = 'Synthetic first wording'")
+    assert ingest() == ("unchanged", (scope, allowed, False))

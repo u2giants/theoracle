@@ -148,7 +148,7 @@ def _people(person: Person) -> list[tuple[str, str]]:
 
 
 def _fetch_clickup(conn: Any, person: Person, since: datetime) -> PartitionResult:
-    from brain.intake import clickup
+    from brain.intake import clickup, clickup_docs
 
     settings = get_settings()
     if not settings.clickup_api_token:
@@ -157,6 +157,7 @@ def _fetch_clickup(conn: Any, person: Person, since: datetime) -> PartitionResul
     with httpx.Client(
         headers={"Authorization": settings.clickup_api_token}, timeout=60
     ) as c:
+        clickup_docs.refresh_spaces(conn, c)
         for task, items in clickup.collect(
             c, _people(person), since, skip_unmatched=True
         ):
@@ -1309,7 +1310,9 @@ def run_clickup_content(
                         wid = str(teams[0]["id"])
                     report["workspace_id"] = wid
                     acl = clickup_docs.resolve_workspace_acl(cu_cli, conn, wid)
-                    clickup_docs.remember_private_spaces(conn, acl)
+                    clickup_docs.remember_spaces(
+                        conn, {sid: sp.private for sid, sp in acl.spaces.items()}
+                    )
                     conn.commit()
 
                 media_links: list[dict[str, Any]] = []

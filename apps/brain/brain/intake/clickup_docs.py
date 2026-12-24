@@ -158,21 +158,40 @@ class WorkspaceAcl:
         return self.lists.get(lid) == space if lid else True
 
 
-def remember_private_spaces(conn: Any, acl: WorkspaceAcl) -> None:
+def remember_spaces(conn: Any, private: dict[str, bool]) -> None:
     """Store which spaces are private, so replies can withhold their raw tasks.
 
     A space ClickUp did not return this time keeps what was known about it.
+    Writes nothing while nothing changed.
     """
-    private = [sid for sid, space in acl.spaces.items() if space.private]
     conn.execute(
         "UPDATE cmap.connector_state SET cursor = cursor || jsonb_build_object("
-        "'clickup_private_spaces', (SELECT COALESCE(jsonb_agg(DISTINCT sid), '[]') "
-        "FROM (SELECT unnest(%s::text[]) AS sid UNION "
-        "SELECT jsonb_array_elements_text(COALESCE(cursor->'clickup_private_spaces', '[]')) "
-        ") known WHERE sid = ANY(%s::text[]) OR sid <> ALL(%s::text[]))) "
-        "WHERE origin = 'clickup'",
-        (private, private, list(acl.spaces)),
+        "'clickup_spaces', COALESCE(cursor->'clickup_spaces', '{}') || %(new)s::jsonb) "
+        "WHERE origin = 'clickup' "
+        "AND NOT COALESCE(cursor->'clickup_spaces', '{}') @> %(new)s::jsonb",
+        {"new": Jsonb(private)},
     )
+
+
+def refresh_spaces(conn: Any, client: httpx.Client) -> None:
+    """Read and store the privacy of every space; on failure the old answer stays."""
+    private: dict[str, bool] = {}
+    try:
+        teams = get_retry(client, f"{CLICKUP}/team").json().get("teams") or []
+        for team in teams:
+            for archived in ("false", "true"):
+                body = get_retry(
+                    client,
+                    f"{CLICKUP}/team/{team['id']}/space",
+                    params={"archived": archived},
+                ).json()
+                for space in body.get("spaces") or []:
+                    # Unsaid is not open: only an explicit "not private" is.
+                    private[str(space["id"])] = space.get("private") is not False
+    except httpx.HTTPError as exc:
+        logger.warning("clickup spaces not read: %s", type(exc).__name__)
+        return
+    remember_spaces(conn, private)
 
 
 def _extract_member_user_ids(obj: dict[str, Any]) -> tuple[str, ...]:

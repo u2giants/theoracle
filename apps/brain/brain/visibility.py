@@ -261,7 +261,7 @@ def restrict_parent_files(
         "UPDATE cmap.source_parent_link l SET "
         "locator = l.locator || jsonb_build_object('acl', %s::jsonb) "
         "FROM cmap.source s WHERE s.id = l.source_id "
-        "AND s.provider_item_type = 'attachment' AND l.origin = 'clickup' "
+        "AND s.provider_item_type IS DISTINCT FROM 'doc_page' AND l.origin = 'clickup' "
         "AND l.workspace_id = %s AND l.parent_type = %s AND l.parent_id = %s "
         "AND l.retracted_at IS NULL RETURNING l.source_id::text",
         (Jsonb(_acl_record(*visibility)), workspace_id, parent_type, parent_id),
@@ -286,9 +286,10 @@ def shared_source(
 def leave_shared_source(
     conn: Any, source_id: str, *, workspace_id: str, item_type: str, provider_id: str
 ) -> bool:
-    """Detach an item from bytes stored under another item's id.
+    """Detach an item from bytes something else may still carry.
 
-    Returns False when nothing usable carries them any more.
+    Another attachment, a live message or an upload by hand keeps them. Returns
+    False when nothing usable does.
     """
     from brain.intake.message_files import has_usable_carrier  # noqa: PLC0415
 
@@ -303,6 +304,12 @@ def leave_shared_source(
     _drop_provider_links(conn, source_id, workspace_id, item_type, provider_id)
     if not has_usable_carrier(conn, source_id):
         return False
+    # The bytes stay, but no longer as this item's current version.
+    conn.execute(
+        "UPDATE cmap.source SET provider_item_id = NULL "
+        "WHERE id = %s::uuid AND origin = 'clickup' AND provider_item_id = %s",
+        (source_id, provider_id),
+    )
     refresh_linked_visibility(conn, source_id)
     return True
 
@@ -450,8 +457,8 @@ def upsert_provider_source(
             _link(active_id)
             return "versioned", active_id
         # Different content bytes: retract old active source before inserting new
-        # version, unless another attachment still carries the old bytes.
-        released = per_parent and release_provider(
+        # version, unless something else still carries the old bytes.
+        released = per_parent and leave_shared_source(
             conn,
             active_id,
             workspace_id=workspace_id,
