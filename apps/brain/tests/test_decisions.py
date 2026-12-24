@@ -475,16 +475,18 @@ def test_names_without_an_entity_are_kept_and_old_records_filled(
     )
     db.execute(
         "UPDATE cmap.extraction SET payload = jsonb_set(payload, "
-        "'{decisions,0,routine}', 'true') WHERE stage = 'decision'"
+        "'{decisions,0,routine}', 'true') WHERE stage = 'decision' "
+        "AND chunk_id IN (SELECT id FROM cmap.chunk WHERE source_id = %s)",
+        (header,),
     )
     db.commit()
     assert dec.fill_names(db, limit=1) == 1
     assert dec.fill_names(db) == 1
     assert dec.fill_names(db) == 0
-    # A routine item never names a decider.
+    # A routine item never names a decider; a real one gets its decider back.
     assert set(db.execute(names).fetchall()) == {
         (header, "Widget Lamp", "", True),
-        (sid, "Widget Lamp", "", True),
+        (sid, "Widget Lamp", "Manager Alpha", False),
     }
     db.commit()
 
@@ -982,3 +984,67 @@ def test_exception_rollup_months_and_exact_totals(db) -> None:
     before = (first - timedelta(days=1)).strftime("%Y-%m")
     assert cells(str(uuid.uuid4())) == {month: (1, 2), before: (1, 1)}
     assert cells(reader) == {month: (2, 3), before: (1, 1)}
+
+
+def test_exception_rollup_copies_and_subjects(db) -> None:
+    """#2037: one customer's separate threads count apart; a missed subject does not."""
+    from brain.api.decisions import exception_rollup
+
+    now = datetime.now(UTC)
+    recent = (now - timedelta(days=3)).isoformat()
+    old = (now - timedelta(days=800)).isoformat()
+    reader = str(uuid.uuid4())
+    lamp, vase = (
+        db.execute(
+            "INSERT INTO cmap.entity (entity_type, canonical_name) "
+            "VALUES ('Product', %s) RETURNING id",
+            (name,),
+        ).fetchone()[0]
+        for name in ("Rollup Lamp", "Rollup Vase")
+    )
+
+    def total() -> int:
+        return sum(c["exceptions"] for c in exception_rollup(db, reader)["cells"])
+
+    def add(source: str, ordinal: int, subject: Any, at: str) -> None:
+        chunk = _chunk(db, source, EXCEPTION_TEXT, ordinal=ordinal)
+        _record(db, source, chunk, decided_at=at, subject_id=subject)
+
+    before = total()
+    past = _source(db, "doc-subj-1", origin="email", external_ref="thread-subj-1")
+    add(past, 0, lamp, old)
+    thread = _source(db, "doc-subj-2", origin="email", external_ref="thread-subj-2")
+    add(thread, 0, lamp, recent)
+    assert total() == before + 1  # an old approval elsewhere does not hide it
+    add(thread, 1, None, recent)
+    assert total() == before + 1  # the quoted copy missed the subject
+    add(thread, 2, vase, recent)
+    assert total() == before + 2  # the same words about another product
+
+
+def test_answer_rollup_reads_written_dates_in_new_york(db) -> None:
+    """#1708: a decision dated the 1st counts in that month, as on the roll-up page."""
+    from brain.answer import answer as ans
+    from brain.answer import calc
+
+    this_month = db.execute(
+        "SELECT date_trunc('month', now() AT TIME ZONE 'America/New_York')"
+    ).fetchone()[0].replace(tzinfo=UTC)
+    last_month = (this_month - timedelta(days=1)).replace(day=1)
+    src = _source(db, "doc-answer-months")
+    for ordinal, at in enumerate((last_month, last_month, this_month)):
+        rid = _record(
+            db,
+            src,
+            _chunk(db, src, EXCEPTION_TEXT, ordinal=ordinal),
+            decided_at=at.isoformat(),
+            precision="date_only",
+        )
+        db.execute(
+            "UPDATE cmap.decision_record SET quote = %s WHERE id = %s",
+            (f"statement {ordinal}", rid),
+        )
+    db.commit()
+    calc.reset()
+    lines = ans._exception_rollup_lines("Exceptions last month?")
+    assert "Exceptions or overrides: 2 recorded in unassigned last month" in lines[1]
