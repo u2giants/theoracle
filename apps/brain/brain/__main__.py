@@ -18,10 +18,10 @@ from brain.worker import (
     LINKER_KINDS,
     READER_KINDS,
     RELATIONS_KINDS,
-    SCHEDULED_KINDS,
     WHOLE_MAP_KINDS,
     is_draining,
     run_worker,
+    scheduled_worker_kinds,
 )
 
 HOST = "0.0.0.0"
@@ -110,7 +110,7 @@ def main() -> None:
     workers.append(
         threading.Thread(
             target=run_worker,
-            args=(stop, MAIN_LANE, SCHEDULED_KINDS),
+            args=(stop, MAIN_LANE, scheduled_worker_kinds(settings.brain_main_readers)),
             name="brain-scheduled",
             daemon=True,
         )

@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from brain import worker
+from brain.__main__ import _reader_kinds
 
 
 class WorkerPriorityTest(unittest.TestCase):
@@ -232,6 +233,52 @@ class ScheduledWorkerTest(unittest.TestCase):
         self.assertNotIn("resolve", worker.SCHEDULED_KINDS)
         self.assertNotIn("decisions", worker.SCHEDULED_KINDS)
         self.assertNotIn("communities", worker.SCHEDULED_KINDS)
+
+
+class WorkerCoverageTest(unittest.TestCase):
+    """#1921: the split between workers never leaves a kind with no claimer."""
+
+    def _claimable(self, readers: int, relations: int) -> set[str]:
+        every = set(worker.HANDLERS)
+        claimed = every - set(worker.main_worker_excludes(readers, relations))
+        for n in range(readers):
+            claimed |= set(_reader_kinds(n))
+        if relations:
+            claimed |= set(worker.RELATIONS_KINDS)
+        claimed |= set(worker.LINKER_KINDS + worker.WHOLE_MAP_KINDS)
+        claimed |= set(worker.scheduled_worker_kinds(readers))
+        return claimed
+
+    def test_every_kind_has_a_claimer_at_every_worker_count(self):
+        for readers in range(17):
+            for relations in range(17):
+                with self.subTest(readers=readers, relations=relations):
+                    self.assertEqual(
+                        set(), set(worker.HANDLERS) - self._claimable(readers, relations)
+                    )
+
+    def test_intake_ingest_leaves_the_scheduled_worker_free(self):
+        self.assertNotIn("intake_ingest", worker.scheduled_worker_kinds(1))
+        self.assertIn("ensure_chain", worker.scheduled_worker_kinds(1))
+        self.assertIn("intake_ingest", worker.scheduled_worker_kinds(0))
+
+    def test_main_worker_leaves_reading_to_enough_readers(self):
+        # With 2 readers the only classifier takes new reads first.
+        for readers in (0, 1, 2):
+            self.assertNotIn("classify_extract", worker.main_worker_excludes(readers, 4))
+        excluded = worker.main_worker_excludes(16, 4)
+        self.assertTrue(set(worker.READER_KINDS) <= set(excluded))
+        self.assertNotIn("decisions", excluded)
+
+
+class ClassifyNeverStarvesTest(unittest.TestCase):
+    def test_something_takes_classify_extract_before_new_reads(self):
+        """#1921: an endless read backlog must not starve classification."""
+        for readers in range(17):
+            firsts = {_reader_kinds(n)[0] for n in range(readers)}
+            main = "classify_extract" not in worker.main_worker_excludes(readers, 4)
+            with self.subTest(readers=readers):
+                self.assertTrue(main or "classify_extract" in firsts)
 
 
 class RebuildWorkerTest(unittest.TestCase):
