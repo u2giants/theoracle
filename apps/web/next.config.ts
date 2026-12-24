@@ -2,6 +2,7 @@ import type { NextConfig } from 'next';
 import { config as loadEnv } from 'dotenv';
 import { resolve } from 'node:path';
 import { execSync } from 'node:child_process';
+import { SECURITY_HEADERS } from './lib/security-headers';
 
 // Load .env.local from the monorepo root so `pnpm --filter @oracle/web dev`
 // picks up secrets without us having to duplicate the file into apps/web/.
@@ -35,6 +36,10 @@ const git = getGitInfo();
 
 const nextConfig: NextConfig = {
   reactStrictMode: true,
+  poweredByHeader: false,
+  async headers() {
+    return SECURITY_HEADERS;
+  },
   // Transpile workspace packages — they ship as TypeScript source.
   transpilePackages: ['@oracle/shared', '@oracle/db', '@oracle/auth'],
   // Next 16 moved this out of `experimental`.

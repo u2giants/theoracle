@@ -2,7 +2,7 @@ name: Documentation health
 
 # Advisory documentation upkeep (popcre/designflow-backend issue 391).
 # Copied from popcre/designflow-backend; this repository is outside the popcre
-# organization, so both jobs run on plain ubuntu-latest (no runner routing).
+# organization, so all jobs run on plain ubuntu-latest (no runner routing).
 # Never add this workflow to required checks (owner ruling 2026-10-30).
 # Tool and rules: popcre/ai-devops docs/doc-health.md
 
@@ -12,6 +12,8 @@ on:
       - '**/*.md'
       - '.doc-health.json'
       - '.doc-reachability.json'
+      - '.github/workflows/doc-health.yml'
+      - 'scripts/*check-quirks-code-refs*'
   push:
     branches: [main]
     paths:
@@ -19,6 +21,7 @@ on:
       - '.doc-health.json'
       - '.doc-reachability.json'
       - '.github/workflows/doc-health.yml'
+      - 'scripts/*check-quirks-code-refs*'
   schedule:
     - cron: '0 11 * * 1' # Mondays 6:00 AM EST
   workflow_dispatch:
@@ -183,3 +186,25 @@ jobs:
           else
             echo "Clean; no issue open."
           fi
+
+  # Advisory, never a required check (owner ruling 2026-10-30). Fails when a
+  # `Code:` line in the quirks guide names something no longer in the
+  # repository; the weekly run catches code renamed without a documentation change.
+  quirks-code-refs:
+    name: Quirks guide code references
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Self-test the checker
+        run: bash scripts/test-check-quirks-code-refs.sh
+
+      - name: Check the quirks guide code references
+        run: python3 scripts/check-quirks-code-refs.py
