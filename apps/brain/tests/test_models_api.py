@@ -40,6 +40,17 @@ def test_models_requires_the_token(client: TestClient) -> None:
     assert client.get("/models", headers={"x-brain-token": "wrong"}).status_code == 401
 
 
+def test_models_need_admin_or_service(
+    client: TestClient, user_headers: dict[str, str], admin_headers: dict[str, str]
+) -> None:
+    """An ordinary employee may not read the model list (#2079)."""
+    for path in ("/models", "/models/route-guards"):
+        assert client.get(path, headers=user_headers).status_code == 403
+        assert client.get(path, headers=admin_headers).status_code == 200
+        service = client.get(path, headers={"x-brain-token": TEST_TOKEN})
+        assert service.status_code == 200
+
+
 def test_models_reports_env_seats(
     client: TestClient, fresh_settings: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
