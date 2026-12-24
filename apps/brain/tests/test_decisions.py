@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import uuid
 from contextlib import nullcontext
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import Mock
 
@@ -341,7 +341,7 @@ def test_offline_provider_failures_do_not_stop_source(monkeypatch) -> None:
     stats = dec.extract_source("source")
 
     assert stats["asked"] == stats["written"] == 1
-    assert stats["failed"] == stats["embed_failed"] == 1
+    assert stats["failed"] == stats["retryable_failed"] == stats["embed_failed"] == 1
     assert write.call_args.args[2] == chunks[1]
     assert write.call_args.args[4] == [[]]
     record_drops.assert_called_once_with(conn, "source", stats["drops"], 1)
@@ -860,8 +860,6 @@ def test_decision_lifecycle_patch_supersedes(models, db, client, admin_headers) 
 
 def test_exception_rollup_filters_before_counting(db) -> None:
     """C1: hidden records never enter a roll-up; undated ones are counted apart."""
-    from datetime import UTC, timedelta
-
     from brain.api.decisions import exception_rollup
 
     recent = (datetime.now(UTC) - timedelta(days=3)).isoformat()
@@ -891,8 +889,6 @@ def test_exception_rollup_filters_before_counting(db) -> None:
 
 def test_exception_rollup_counts_a_quoted_copy_once(db) -> None:
     """#768: replies repeat the mail above them; one decision counts once."""
-    from datetime import UTC, timedelta
-
     from brain.api.decisions import exception_rollup
 
     now = datetime.now(UTC)
@@ -923,3 +919,66 @@ def test_exception_rollup_counts_a_quoted_copy_once(db) -> None:
     copy = _chunk(db, aged, EXCEPTION_TEXT, ordinal=1)
     _record(db, aged, copy, decided_at=recent)
     assert total() == before + 2
+
+
+@pytest.mark.parametrize(
+    ("stored", "precision", "counted"),
+    [
+        ("2026-12-25T00:00:00Z", "date_only", False),
+        ("2026-12-24T00:00:00Z", "date_only", True),
+        ("2026-12-25T00:30:00Z", "timestamp", True),
+        ("2026-12-25T02:00:00Z", "timestamp", False),
+    ],
+)
+def test_tomorrows_written_date_waits_for_new_york_midnight(db, stored, precision, counted) -> None:
+    """#2038: at 8 PM EST on the 24th, a decision dated the 25th is still in the future."""
+    from brain.api.decisions import _NOT_FUTURE_SQL
+
+    sql = _NOT_FUTURE_SQL.replace("now()", "'2026-12-25T01:00:00Z'::timestamptz")
+    row = db.execute(
+        f"SELECT {sql} FROM (SELECT %s::timestamptz AS decided_at, %s AS decided_at_precision) d",
+        (stored, precision),
+    ).fetchone()
+    assert row[0] is counted
+
+
+def test_exception_rollup_months_and_exact_totals(db) -> None:
+    """#1708: written dates keep their month, future ones stay out, ordinary ones count."""
+    from brain.api.decisions import exception_rollup
+
+    first = db.execute(
+        "SELECT date_trunc('month', now() AT TIME ZONE 'UTC') - interval '2 months'"
+    ).fetchone()[0].replace(tzinfo=UTC)
+    open_src, hidden = _source(db, "doc-month-open"), _source(db, "doc-month-hidden")
+    reader = str(uuid.uuid4())
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', "
+        "allowed_employee_ids = ARRAY[%s::uuid] WHERE id = %s",
+        (reader, hidden),
+    )
+
+    def add(src: str, ordinal: int, kind: str, at: datetime, precision: str) -> None:
+        rid = _record(db, src, _chunk(db, src, EXCEPTION_TEXT, ordinal=ordinal), decided_at=at.isoformat())
+        db.execute(
+            "UPDATE cmap.decision_record SET kind = %s, decided_at_precision = %s, quote = %s "
+            "WHERE id = %s",
+            (kind, precision, f"statement {ordinal}", rid),  # copies of one quote count once
+        )
+
+    add(open_src, 0, "exception", first, "date_only")
+    add(open_src, 1, "decision", first, "date_only")
+    add(open_src, 2, "exception", first, "timestamp")  # still the evening before in New York
+    add(open_src, 3, "exception", datetime.now(UTC) + timedelta(days=40), "timestamp")
+    add(hidden, 0, "exception", first, "date_only")
+    db.commit()
+
+    def cells(who: str) -> dict[str, tuple[int, int]]:
+        return {
+            c["month"]: (c["exceptions"], c["population"])
+            for c in exception_rollup(db, who)["cells"]
+        }
+
+    month = first.strftime("%Y-%m")
+    before = (first - timedelta(days=1)).strftime("%Y-%m")
+    assert cells(str(uuid.uuid4())) == {month: (1, 2), before: (1, 1)}
+    assert cells(reader) == {month: (2, 3), before: (1, 1)}

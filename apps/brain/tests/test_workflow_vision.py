@@ -48,10 +48,17 @@ def test_workflow_route_only_reads_detected_flowcharts(monkeypatch, kind):
         assert usage == {"vision_calls": 1, "vision_tokens": 20}
 
 
-def test_missing_workflow_arrows_preserves_general_read_with_warning(monkeypatch):
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"edges": []}, {"edges": ["a -> b"]}, {"edges": [{}]}, {"edges": {"from": "a"}},
+        {"edges": [{"from": "a", "to": "b"}], "nodes": ["a"]},
+    ],
+)
+def test_unusable_workflow_read_preserves_general_read_with_warning(monkeypatch, bad):
     base = {"kind": "flowchart", "edges": [{"from": "a", "to": "b"}]}
     monkeypatch.setattr(vision, "_post_chat", lambda *_: reply(base))
-    monkeypatch.setattr(vision, "_send_vision", lambda *_, **_kw: reply({"kind": "flowchart", "edges": []}))
+    monkeypatch.setattr(vision, "_send_vision", lambda *_, **_kw: reply({"kind": "flowchart", **bad}))
     notes = vision.start_read_notes()
     try:
         visual = vision.visual_read(

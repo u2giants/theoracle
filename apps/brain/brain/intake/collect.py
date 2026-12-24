@@ -1664,14 +1664,16 @@ def rebuild_lookalike_retractions(conn: Any, limit: int = 200) -> dict[str, int]
 
     One-time repair, queued by hand. A thread qualifies when its source was retracted
     in the same transaction as a source it was merely guessed to resemble, and none of
-    its own messages were withdrawn then. The hidden version keeps its retraction; its
+    its own messages was ever withdrawn, dropped or held for review. The hidden version
+    keeps its retraction; its
     content hash is set aside so ordinary intake, with its gate, cap and mailbox checks,
     builds a new one from the live messages.
     """
     rows = conn.execute(
         "WITH hidden AS (SELECT s.id FROM cmap.source s "
         "WHERE s.origin = 'email' AND s.retracted_at IS NOT NULL "
-        "AND s.quarantine_reason IS NULL AND s.sha256 NOT LIKE '%%:look-alike-set-aside' "
+        "AND s.quarantine_reason IS NULL AND s.visibility_scope = 'workspace' "
+        "AND s.sha256 NOT LIKE '%%:look-alike-set-aside' "
         "AND EXISTS (SELECT 1 FROM cmap.source_version v "
         "  JOIN cmap.source n ON n.id = v.source_id WHERE v.supersedes_source_id = s.id "
         "  AND v.origin = 'auto_similarity' AND v.decided_at IS NULL "
@@ -1682,7 +1684,8 @@ def rebuild_lookalike_retractions(conn: Any, limit: int = 200) -> dict[str, int]
         "  AND i.retracted_at IS NULL AND i.drop_reason IS NULL) "
         "AND NOT EXISTS (SELECT 1 FROM cmap.intake_thread t JOIN cmap.intake_item i "
         "  ON i.origin = t.origin AND i.thread_key = t.thread_key "
-        "  WHERE t.source_id = s.id AND i.retracted_at = s.retracted_at) "
+        "  WHERE t.source_id = s.id AND (i.retracted_at IS NOT NULL "
+        "  OR i.drop_reason IS NOT NULL OR i.restricted_review)) "
         "ORDER BY s.id LIMIT %s) "
         "UPDATE cmap.source s SET sha256 = s.sha256 || ':look-alike-set-aside' "
         "FROM hidden WHERE s.id = hidden.id RETURNING s.id",

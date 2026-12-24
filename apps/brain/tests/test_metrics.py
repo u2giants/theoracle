@@ -116,6 +116,30 @@ def test_bad_rows_rejected_with_report(
     assert db.execute("SELECT count(*) FROM cmap.metric_def").fetchone()[0] == 0
 
 
+def test_ambiguous_files_and_changed_meaning_are_refused(
+    db: Any, client: TestClient, admin_headers: dict[str, str]
+) -> None:
+    def refused(csv: str, **kw: str) -> str:
+        reply = _upload(client, admin_headers, csv, function_key="", **kw)
+        assert reply.status_code == 422, reply.text
+        return str(reply.json()["detail"])
+
+    # Without quotes, 1,014 is two values and must not be stored as 1.
+    assert "row 2: more values than columns" in refused("Month,Days\n2026-10,1,014\n")
+    assert "two columns named 'Days'" in refused("Month,Days,Days\n2026-10,1,2\n")
+    assert "'2026-02-31' is not a month" in refused("Month,Days\n2026-02-31,1\n")
+    good = "Month,Days\n2026-10-31,12\n"
+    assert _upload(client, admin_headers, good, function_key="").status_code == 200
+    assert "another unit: 'days'" in refused(good, unit="weeks")
+    assert "another definition" in refused(good, definition="Average days, artwork only, by month.")
+    assert "another source system" in refused(good, source_system="Somebody's own list")
+    unit, value = db.execute(
+        "SELECT d.unit, v.value FROM cmap.metric_def d JOIN cmap.metric_value v "
+        "ON v.metric_id = d.id"
+    ).fetchone()
+    assert (unit, value) == ("days", 12)
+
+
 def test_no_write_path_exists() -> None:
     """The feed and its API write only to the brain's own two metric tables."""
     written: set[str] = set()

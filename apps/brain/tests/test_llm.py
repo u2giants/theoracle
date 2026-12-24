@@ -108,6 +108,7 @@ def _direct_settings() -> Settings:
         openai_api_key="ok",
         anthropic_api_key="ak",
         glm_api_key="gk",
+        brain_glm_subscription_enabled=True,
     )
 
 

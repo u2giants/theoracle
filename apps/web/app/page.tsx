@@ -1,5 +1,5 @@
 // Root page — landing / sign-in entry.
-// For an authenticated approved employee, redirect to /map.
+// For an authenticated approved employee, redirect to the page they asked for, else /map.
 // For an authenticated unapproved user, send to /denied.
 // For everyone else, render the login form.
 
@@ -17,6 +17,7 @@ export default async function HomePage({
 }: {
   searchParams: Promise<{ next?: string | string[] }>;
 }) {
+  const returnPath = signInReturnPath((await searchParams).next);
   let userId: string | null = null;
   try {
     const supabase = await getServerSupabase();
@@ -28,8 +29,8 @@ export default async function HomePage({
 
   if (userId) {
     const me = await getEmployeeForAuthUser(userId);
-    const target: '/map' | '/denied' = me && !me.disabledAt ? '/map' : '/denied';
-    redirect(target);
+    // Signing in from another tab leaves this one holding the link's destination.
+    redirect(me && !me.disabledAt ? (returnPath ?? '/map') : '/denied');
   }
 
   return (
@@ -43,7 +44,7 @@ export default async function HomePage({
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <LoginForm returnPath={signInReturnPath((await searchParams).next)} />
+          <LoginForm returnPath={returnPath} />
         </CardContent>
       </Card>
     </main>

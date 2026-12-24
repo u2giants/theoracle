@@ -207,18 +207,21 @@ def test_clarify_retries_once_when_a_name_is_flagged_and_sees_the_reply(
         "AND kind = 'question'", (cid,),
     ).fetchone()
     prompts: list[str] = []
+    stages: list[Any] = []
     outputs = [
         {"text": "The team asks whether Zorblax signs."},
         {"text": "Which person signs off this step? For example: the team lead signs."},
     ]
 
     def _call(
-        prompt: str, settings: Any, max_tokens: int, label: str, **_: Any
+        prompt: str, settings: Any, max_tokens: int, label: str, **kw: Any
     ) -> dict[str, Any]:
         prompts.append(prompt)
+        stages.append(kw.get("stage"))
         return outputs.pop(0)
 
     monkeypatch.setattr(converse, "_call", _call)
     text = converse._clarified(db, qid, "en", get_settings(), "that's vague")
     assert text.startswith("Which person signs off")
     assert len(prompts) == 2 and "that's vague" in prompts[0]
+    assert stages == ["interview_clarify", "interview_clarify"]

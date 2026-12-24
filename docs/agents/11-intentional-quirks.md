@@ -649,6 +649,14 @@ a cancelled one loses only itself.
 
 **The name word match fetches each candidate by key (#1920).** The `CROSS JOIN LATERAL ... OFFSET 0` in `_select_entities` is deliberate. Written as a plain join, Postgres read every name holding any question word through the word index first: 1.4-21 s, against 0.7-4.4 s by key, for the same eight matches in the same order.
 
+**Names written in the question are read from their own index (#1920).** No
+ordinary index answers "which stored name appears in this question", so every
+name is read. From the 328 MB entity table that took 6.3 s of the name search's
+8 s on a quiet database (2026-12-24) and the whole search timed out.
+`NAMED_IN_QUESTION_SQL` (`brain/answer/lexical.py`) is two parts so each matches
+a partial index (`sql/097`, `098`); names over 2,000 bytes do not fit an index
+entry. Keep each part's `WHERE` in step with its index.
+
 **General passages can be searched one entry per distinct text (#1920, off by
 default).** 45% of passages are copies, and the vector index stopped among them.
 `brain/passage_index.py` scans every text's signature, re-ranks by vector, then
