@@ -20,6 +20,9 @@ CREATE TABLE IF NOT EXISTS cmap.conversation_turn (
   trace_id uuid,
   -- Set when the question waits as a gap; seen_at once the asker was told.
   gap_id uuid REFERENCES cmap.gap(id) ON DELETE SET NULL,
+  -- Whether it can be answered is found out per turn: rights and context differ.
+  rechecked_at timestamptz,
+  answerable_at timestamptz,
   seen_at timestamptz
 );
 CREATE INDEX IF NOT EXISTS conversation_employee_idx
