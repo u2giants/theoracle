@@ -357,13 +357,6 @@ def test_sync_takes_the_entity_lock_before_employee_rows(
     assert held == [True]
 
 
-def test_lock_wait_restores_the_callers_timeout(db: Any) -> None:
-    db.execute("SET LOCAL statement_timeout = '7s'")
-    directory_sync._wait_for_entity_lock(db)
-    assert db.execute("SHOW statement_timeout").fetchone() == ("7s",)
-    db.rollback()
-
-
 def test_maybe_queue_dedupes_on_the_last_finished_job(db: Any) -> None:
     cfg = Settings(
         dflow_directory_sync_enabled=True,

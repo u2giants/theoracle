@@ -221,9 +221,17 @@ def lane_for(kind: str, lane: str | None = None) -> str:
 ENTITY_WRITE_LOCK = 604_0001
 
 
-def lock_entity_writes(conn: psycopg.Connection) -> None:
-    """Hold the entity-write lock until this transaction ends."""
+def lock_entity_writes(conn: psycopg.Connection, max_wait: str = "20min") -> None:
+    """Hold the entity-write lock until this transaction ends.
+
+    Only the wait gets ``max_wait``: the line alone outlived the 2-minute
+    statement limit and failed the job that stood in it (#768, #1920). The
+    caller's own limit is back before its next statement.
+    """
+    previous = conn.execute("SELECT current_setting('statement_timeout')").fetchone()[0]
+    conn.execute("SELECT set_config('statement_timeout', %s, true)", (max_wait,))
     conn.execute("SELECT pg_advisory_xact_lock(%s)", (ENTITY_WRITE_LOCK,))
+    conn.execute("SELECT set_config('statement_timeout', %s, true)", (previous,))
 
 
 def try_entity_write_lock(conn: psycopg.Connection, wait_seconds: float) -> bool:
