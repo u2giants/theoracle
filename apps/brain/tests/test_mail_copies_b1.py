@@ -998,6 +998,51 @@ def test_require_current_map_report_inputs_allows_unrelated_but_rejects_affected
         mail_copies.require_current_map_report_inputs(db, start, source_ids=[source_b])
 
 
+def test_withdrawing_routine_mail_clears_the_reports_that_rest_on_it(db: Any) -> None:
+    """#1894: a report may show a disagreement between two routine emails."""
+    older = _source(db, "routine, first version", map_eligible=False)
+    newer = _source(db, "routine, second version", map_eligible=False)
+    other = _source(db, "unrelated")
+    db.execute(
+        "INSERT INTO cmap.source_version "
+        "(source_id, supersedes_source_id, origin, decided_at) "
+        "VALUES (%s, %s, 'intake_update', now())",
+        (newer, older),
+    )
+    resting = _community(db, "Resting", [older, other])
+    unrelated = _community(db, "Unrelated", [other])
+    _mail_item(db, provider_id="routine-a", thread_key="routine")
+    _link_thread_source(db, "routine", newer)
+    start = mail_copies.current_map_rights_versions(db)
+    mail_copies.require_current_map_report_inputs(db, start, source_ids=[older, other])
+
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "routine-a", reason="folder_removal", evidence={}
+    )
+
+    # A build that read it before the withdrawal cannot publish it either.
+    with pytest.raises(mail_copies.ReportInputsWithdrawn):
+        mail_copies.require_current_map_report_inputs(db, start, source_ids=[older])
+    mail_copies.require_current_map_report_inputs(db, start, source_ids=[other])
+    texts = dict(
+        db.execute(
+            "SELECT id::text, report_md FROM cmap.community WHERE id = ANY(%s::uuid[])",
+            ([resting, unrelated],),
+        ).fetchall()
+    )
+    assert texts == {str(resting): None, str(unrelated): "# Unrelated report"}
+
+
+@pytest.mark.parametrize("change", ["retracted_at = now()", "visibility_scope = 'restricted'"])
+def test_a_routine_source_must_still_be_live_and_visible(db: Any, change: str) -> None:
+    source = _source(db, "routine", map_eligible=False)
+    start = mail_copies.current_map_rights_versions(db)
+    mail_copies.require_current_map_report_inputs(db, start, source_ids=[source])
+    db.execute(f"UPDATE cmap.source SET {change} WHERE id = %s", (source,))
+    with pytest.raises(mail_copies.ReportInputsWithdrawn):
+        mail_copies.require_current_map_report_inputs(db, start, source_ids=[source])
+
+
 def test_reread_unheld_without_sources_does_not_wipe_communities(db: Any) -> None:
     source = _source(db, "unrelated")
     community = _community(db, "Company", [source])
@@ -1041,3 +1086,219 @@ def test_superseded_source_version_community_is_invalidated_on_last_copy_loss(
     }
     assert rows[comm_v1] == (None, None, True)
     assert rows[comm_other] == ("# Other report", "Other", False)
+
+
+def test_withdrawal_spares_threads_that_only_look_alike(db: Any) -> None:
+    """#2030: a look-alike guess joined 1,176 threads to three withdrawn messages."""
+    from brain.intake.reopen import reopen_on_change
+
+    item = _copy(db, BOX_A, "pa", EMP_A)
+    current, previous, lookalike = (_source(db, t) for t in ("current", "previous", "other"))
+    _link_thread_source(db, "conv-1", current)
+    _link_thread_source(db, "conv-2", lookalike)
+    db.execute(
+        "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, decided_at) "
+        "VALUES (%s, %s, 'intake_update', now()), (%s, %s, 'auto_similarity', NULL)",
+        (current, previous, current, lookalike),
+    )
+    assert {s for s, *_ in mail_copies._item_sources(db, [item])} == {current, previous}
+    reopen_on_change(db, "email", "conv-1")
+    digest = "SELECT input_digest FROM cmap.intake_thread WHERE thread_key = 'conv-1'"
+    before = db.execute(digest).fetchone()
+
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "pa", reason="folder_removal", evidence={"verified": True}
+    )
+    hidden = {
+        r[0]
+        for r in db.execute(
+            "SELECT id::text FROM cmap.source WHERE retracted_at IS NOT NULL"
+        ).fetchall()
+    }
+    assert hidden == {current, previous}
+    # #1529: a verdict judged on the withdrawn message can no longer publish.
+    assert db.execute(digest).fetchone() != before
+
+
+@pytest.mark.parametrize("recorded_copy", [True, False])
+def test_reread_rebuilds_wrongly_quarantined_mail(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch, recorded_copy: bool
+) -> None:
+    """#1514: the queued rebuild really makes the hidden mail usable again."""
+    from brain.config import get_settings
+    from brain.intake import collect, ingest
+    from brain.intake.retract import quarantine_or_revoke_source
+
+    monkeypatch.setenv("BRAIN_INTAKE_MAX_USD", "5")
+    get_settings.cache_clear()
+    if recorded_copy:
+        _copy(db, BOX_A, "pa", EMP_A)
+    else:
+        db.execute(
+            "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, "
+            "body_text, content_hash, raw) VALUES ('email', '<old@x>', 'conv-1', "
+            "%s, 'older mail', md5('older mail'), %s)",
+            (T0, Json({"internetMessageId": "<old@x>"})),
+        )
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+        "VALUES ('email', 'conv-1', 'kept', 1)"
+    )
+    assert ingest.ingest_thread(db, "email", "conv-1", "t", T0)[0] == "created"
+    current = "SELECT source_id::text FROM cmap.intake_thread WHERE thread_key = 'conv-1'"
+    old_source = db.execute(current).fetchone()[0]
+    quarantine_or_revoke_source(db, old_source, "b1_no_mailbox_copy")
+    db.execute("DELETE FROM cmap.job WHERE kind = 'intake_ingest'")
+
+    floor = T0 - timedelta(days=1)
+    if not recorded_copy:
+        # Inside the reread window a missing copy is evidence; before it, none.
+        assert collect.requeue_wrongly_quarantined(db, floor) == 0
+        floor = T0 + timedelta(days=1)
+    assert collect.requeue_wrongly_quarantined(db, floor) == 1
+    assert collect.requeue_wrongly_quarantined(db, floor) == 0
+    payload = db.execute(
+        "SELECT payload FROM cmap.job WHERE kind = 'intake_ingest'"
+    ).fetchone()[0]
+    db.commit()
+    ingest.handle_intake_ingest({"payload": payload})
+    get_settings.cache_clear()
+
+    new_source, retracted_at = db.execute(
+        "SELECT s.id::text, s.retracted_at FROM cmap.intake_thread t "
+        "JOIN cmap.source s ON s.id = t.source_id WHERE t.thread_key = 'conv-1'"
+    ).fetchone()
+    assert new_source != old_source and retracted_at is None
+
+
+def test_rebuild_restores_only_threads_hidden_by_a_look_alike(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2030: bring back what the guess hid; a real withdrawal stays withdrawn."""
+    from brain.config import get_settings
+    from brain.intake import collect, ingest
+
+    monkeypatch.setenv("BRAIN_INTAKE_MAX_USD", "5")
+    get_settings.cache_clear()
+    sources = {}
+    held = ("private", "withdrawn-before", "denied")
+    for key in ("withdrawn", "bystander", "unlinked", *held):
+        _mail_item(db, provider_id=key, thread_key=key, body=f"plan {key}")
+        db.execute(
+            "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+            "VALUES ('email', %s, 'kept', 1)",
+            (key,),
+        )
+        assert ingest.ingest_thread(db, "email", key, key, T0)[0] == "created"
+        sources[key] = db.execute(
+            "SELECT source_id::text FROM cmap.intake_thread WHERE thread_key = %s", (key,)
+        ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin) VALUES "
+        "(%s, %s, 'auto_similarity'), (%s, %s, 'auto_similarity')",
+        (sources["withdrawn"], sources["bystander"], sources["bystander"], sources["withdrawn"]),
+    )
+    for key in held:
+        db.execute(
+            "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin) "
+            "VALUES (%s, %s, 'auto_similarity')",
+            (sources["withdrawn"], sources[key]),
+        )
+        # A second live message, so only the held one can exclude the thread.
+        _mail_item(db, provider_id=f"{key}-2", thread_key=key, body=f"reply {key}")
+    db.execute(
+        "UPDATE cmap.intake_item SET restricted_review = true WHERE external_id = "
+        "(SELECT min(external_id) FROM cmap.intake_item WHERE thread_key = 'private')"
+    )
+    db.execute(
+        "UPDATE cmap.intake_item SET retracted_at = %s WHERE external_id = "
+        "(SELECT min(external_id) FROM cmap.intake_item WHERE thread_key = 'withdrawn-before')",
+        (T0 - timedelta(days=1),),
+    )
+    # Denied since: the only copies are in a mailbox the Brain may no longer use.
+    db.execute(
+        "UPDATE cmap.mail_occurrence SET mailbox = 'gone@popcre.com' WHERE intake_item_id IN "
+        "(SELECT id FROM cmap.intake_item WHERE thread_key = 'denied')"
+    )
+    db.execute(
+        "INSERT INTO cmap.mailbox_freshness (tenant_id, mailbox, state) "
+        "VALUES (%s, 'gone@popcre.com', 'denied')",
+        (TENANT,),
+    )
+    # What the old code did in one transaction.
+    db.execute("UPDATE cmap.source SET retracted_at = %s WHERE origin = 'email'", (T0,))
+    db.execute(
+        "UPDATE cmap.intake_item SET retracted_at = %s, suppress_recollect = true "
+        "WHERE thread_key = 'withdrawn'",
+        (T0,),
+    )
+    db.execute("DELETE FROM cmap.job")
+    db.commit()
+
+    collect.handle_intake_collect({"payload": {"mode": "rebuild_lookalike_retractions"}})
+    payloads = db.execute(
+        "SELECT payload FROM cmap.job WHERE kind = 'intake_ingest' "
+        "ORDER BY payload->>'thread_prefix'"
+    ).fetchall()
+    db.commit()
+    assert [p["thread_prefix"] for (p,) in payloads] == ["bystander", "denied"]
+    assert collect.rebuild_lookalike_retractions(db) == {"sources": 0, "queued": 0}
+    db.commit()
+    for (payload,) in payloads:
+        ingest.handle_intake_ingest({"payload": payload})
+    get_settings.cache_clear()
+    live = db.execute(
+        "SELECT t.thread_key, s.visibility_scope, s.map_eligible FROM cmap.intake_thread t "
+        "JOIN cmap.source s ON s.id = t.source_id WHERE s.retracted_at IS NULL ORDER BY 1"
+    ).fetchall()
+    assert live == [("bystander", "workspace", True), ("denied", "quarantined", False)]
+
+
+@pytest.mark.parametrize("held", ["denied", "quarantined", "admin_deleted"])
+def test_withdrawing_a_message_never_brings_back_a_held_thread(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch, held: str
+) -> None:
+    """#1529: the reopen on withdrawal cannot make a held conversation usable."""
+    from brain.config import get_settings
+    from brain.intake import ingest
+    from brain.intake.retract import (
+        quarantine_or_revoke_source,
+        retract_intake_item,
+        retract_or_delete_source_data,
+    )
+
+    monkeypatch.setenv("BRAIN_INTAKE_MAX_USD", "5")
+    get_settings.cache_clear()
+    for provider_id in ("p1", "p2"):
+        _mail_item(db, provider_id=provider_id, thread_key="held", body=f"plan {provider_id}")
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+        "VALUES ('email', 'held', 'kept', 2)"
+    )
+    assert ingest.ingest_thread(db, "email", "held", "t", T0)[0] == "created"
+    source_id = db.execute("SELECT id::text FROM cmap.source").fetchone()[0]
+    if held == "admin_deleted":
+        retract_or_delete_source_data(db, [source_id], hard_delete=True)
+    else:
+        db.execute(
+            "INSERT INTO cmap.mailbox_freshness (tenant_id, mailbox, state) "
+            "VALUES (%s, %s, 'denied') ON CONFLICT (tenant_id, mailbox) "
+            "DO UPDATE SET state = 'denied'",
+            (TENANT, BOX_A),
+        )
+        if held == "quarantined":
+            quarantine_or_revoke_source(db, source_id, "no_usable_mail_copy")
+    db.execute("DELETE FROM cmap.job")
+    first = db.execute("SELECT min(external_id) FROM cmap.intake_item").fetchone()[0]
+
+    retract_intake_item(db, "email", first)
+    payloads = db.execute("SELECT payload FROM cmap.job WHERE kind = 'intake_ingest'").fetchall()
+    assert bool(payloads) is (held != "admin_deleted")
+    db.commit()
+    for (payload,) in payloads:
+        ingest.handle_intake_ingest({"payload": payload})
+    get_settings.cache_clear()
+    assert db.execute(
+        "SELECT count(*) FROM cmap.source WHERE retracted_at IS NULL "
+        "AND visibility_scope <> 'quarantined'"
+    ).fetchone() == (0,)

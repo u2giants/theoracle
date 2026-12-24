@@ -546,10 +546,12 @@ def queue_clickup_content_recovery(
         payload["max_tasks"] = cfg.max_tasks
     if cfg.max_attachments is not None:
         payload["max_attachments"] = cfg.max_attachments
-    if cfg.task_ids:
+    if cfg.task_ids is not None:
         cleaned_ids = [t.strip() for t in cfg.task_ids if t and t.strip()]
-        if cleaned_ids:
-            payload["task_ids"] = cleaned_ids
+        if not cleaned_ids:
+            # An empty selection must never widen into a sweep of every task.
+            raise HTTPException(status_code=422, detail="task_ids has no usable id")
+        payload["task_ids"] = cleaned_ids
     # Every content pass runs on the backfill lane: on the intake lane a
     # 25-minute sweep held back the 30-minute delta (#768, 2026-12-09). A
     # targeted or no-files pass still queues beside a full file sweep.
@@ -557,6 +559,10 @@ def queue_clickup_content_recovery(
         "targeted" if (payload.get("task_ids") or not cfg.include_files) else "full"
     )
     with get_pool().connection() as conn:
+        # One request at a time decides whether a pass is already queued.
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('cmap.clickup_content.queue'))"
+        )
         row = conn.execute(
             "INSERT INTO cmap.job (kind, payload, lane) "
             "SELECT 'intake_collect', %s, %s WHERE NOT EXISTS ("

@@ -309,6 +309,60 @@ def test_first_name_ambiguous_goes_to_judge(
     assert _entity_of(db, short) == _entity_of(db, wong)
 
 
+def test_first_name_waits_for_fuller_names_in_the_same_batch(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+) -> None:
+    """#1152: one known Jessica is not proof while another is still unlinked."""
+    fake = _fake(monkeypatch, same={"Jessica": "Wong"})
+    first = _seed_text(db, "Jessica Smith approves.", "batch-known")
+    _mention(db, first, "Person", "Jessica Smith", _unit("smith"))
+    run_resolve()
+    source = _seed_text(db, "Jessica Wong left. Jessica replied.", "batch-short")
+    wong = _mention(db, source, "Person", "Jessica Wong", _unit("wong"))
+    short = _mention(db, source, "Person", "Jessica", _unit("short"))
+    run_resolve()
+    assert [item["mention"]["name"] for item in fake.judge_prompts] == ["Jessica"]
+    assert _entity_of(db, short) == _entity_of(db, wong)
+
+
+def test_one_failed_judge_call_keeps_the_answers_beside_it(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env, name_vectors: Any
+) -> None:
+    """#1152: a retry must not pay again for judgments that succeeded."""
+    fake = _fake(monkeypatch, same={"tracker": "Artwork Log", "ledger": "Order Book"})
+    source = _seed_text(db, "Artwork log, tracker, order book, ledger.", "siblings")
+    for i in range(50):  # enough known systems for two judgments in one wave
+        db.execute(
+            "INSERT INTO cmap.entity (entity_type, canonical_name, embedding) "
+            "VALUES ('System', %s, %s::vector)",
+            (f"Filler {i}", vector_literal(_unit(f"filler {i}"))),
+        )
+    ids = {}
+    for known, spelling in (("Artwork Log", "tracker"), ("Order Book", "ledger")):
+        base = _unit(known)
+        db.execute(
+            "INSERT INTO cmap.entity (entity_type, canonical_name, embedding) "
+            "VALUES ('System', %s, %s::vector)",
+            (known, vector_literal(base)),
+        )
+        ids[spelling] = _mention(
+            db, source, "System", spelling, _at_cosine(base, 0.85, spelling)
+        )
+
+    def one_fails(messages: Any, *args: Any, **kwargs: Any) -> Any:
+        prompt = str(messages[-1]["content"])
+        if fake._block(prompt, "MENTION")["name"] == "tracker":
+            raise resolve_mod.ResolveError("provider returned HTTP 500")
+        return fake(messages, *args, **kwargs)
+
+    monkeypatch.setattr(resolve_mod, "_post_chat", one_fails)
+    with pytest.raises(resolve_mod.ResolveError, match="HTTP 500"):
+        run_resolve()
+    db.commit()
+    assert _entity_of(db, ids["ledger"]) != "None"
+    assert _entity_of(db, ids["tracker"]) == "None"
+
+
 def test_embedding_threshold(
     monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
 ) -> None:
@@ -1441,3 +1495,49 @@ def test_a_gone_mention_leaves_no_record_or_alias(db: Any, frontier_env) -> None
     aliases = db.execute("SELECT normalized_name FROM cmap.entity_alias").fetchall()
     assert [r[0] for r in aliases] == ["room booking"]
     assert _entity_of(db, follower) not in ("None", kept_id)
+
+
+def test_a_mention_linked_meanwhile_is_left_alone(db: Any, frontier_env) -> None:
+    """#1152: an interview answer's resolve can link a mention first."""
+    source = _seed_text(db, "Sample room booking.", "linked-first")
+    owner = db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name) "
+        "VALUES ('Process', 'Sample Room') RETURNING id"
+    ).fetchone()[0]
+    linked = _mention(db, source, "Process", "room booking", None)
+    db.execute("UPDATE cmap.mention SET entity_id = %s WHERE id = %s", (owner, linked))
+    db.commit()
+    leader = resolve_mod.Mention(
+        linked, "Process", "room booking", "room booking", None, "q", "", False
+    )
+    stats: dict[str, int] = {}
+    resolve_mod._commit_wave(
+        [], [(leader, [])], [], {}, MagicMock(), MagicMock(), None, set(), stats
+    )
+    db.commit()
+    assert stats == {}
+    assert db.execute("SELECT count(*) FROM cmap.entity").fetchone() == (1,)
+    assert db.execute("SELECT count(*) FROM cmap.entity_alias").fetchone() == (0,)
+
+
+def test_a_reread_during_the_describe_call_discards_the_answer(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+) -> None:
+    """#1152: the source stays, but the quotes the text came from are gone."""
+    fake = _fake(monkeypatch, names={"System": "Artwork Log"})
+    fake_embeddings(monkeypatch)
+    _two_sources(db)
+
+    def reread_first(messages: Any, *args: Any, **kwargs: Any) -> Any:
+        answer = fake(messages, *args, **kwargs)
+        if len(fake.describe_prompts) == 1:
+            with get_pool().connection() as conn:
+                conn.execute("DELETE FROM cmap.mention WHERE quote = 'WITHDRAWN words'")
+                conn.commit()
+        return answer
+
+    monkeypatch.setattr(resolve_mod, "_post_chat", reread_first)
+    run_resolve()
+    assert "WITHDRAWN" in fake.describe_prompts[0]
+    assert _described(db)[1] is None, "still waiting for a fresh description"
+    assert _descriptions_translated(db) == 0

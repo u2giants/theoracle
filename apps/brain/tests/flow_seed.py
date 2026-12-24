@@ -70,7 +70,7 @@ def make_flow(
 
     ``understood=False`` leaves the flow as the process pass writes it.
     """
-    src = source_id or source(db, f"{title} notes")
+    src = source_id or source(db, f"{title} notes", kind="transcript")
     process = entity(db, title, "Process")
     flow_id = db.execute(
         "INSERT INTO cmap.process_flow (process_entity_id, function_id, title, trigger, outcome, "

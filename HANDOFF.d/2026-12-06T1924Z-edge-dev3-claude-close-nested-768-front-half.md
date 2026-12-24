@@ -112,14 +112,14 @@ Done when: the proof PR is merged, a #768 comment links it, and the path summary
 Branch: fresh from main. Blockers: none.
 
 ### Task 5: New idea-to-customer test-question set (after Tasks 1, 3 and 4)
-Full detail: https://github.com/u2giants/theoracle/blob/main/HANDOFF.d/2026-12-06T1925Z-edge-dev3-claude-768-new-test-questions.md.
+Full detail: https://github.com/u2giants/theoracle/blob/3dd8286ef87d7afc3c74b9d6927dee8c4a9ec99b/HANDOFF.d/2026-12-06T1925Z-edge-dev3-claude-768-new-test-questions.md.
 Trigger (Albert, §0): email, Teams and ClickUp have been processed. Treat that as Task 1 done-when met, Task 3 PASS, and Task 4 read % at 98% or more.
 Next action: draft per-department questions on the idea-to-customer flow via POST `/eval/drafts`, and retire the old 45 via app routes.
 Done when: the new set is visible on `/map/eval`, the old 45 are retired, and counts are on #768. Then tell Albert the approver note can go out (§0 item 1).
 Branch: fresh from main.
 
 ### Task 6: Prove a real background Haiku job ran through Anthropic batch (after approvals or an interview tick)
-Full detail: https://github.com/u2giants/theoracle/blob/main/HANDOFF.d/2026-12-06T1925Z-ahazan-claude-haiku-batch-proof.md.
+Full detail: https://github.com/u2giants/theoracle/blob/3dd8286ef87d7afc3c74b9d6927dee8c4a9ec99b/HANDOFF.d/2026-12-06T1925Z-ahazan-claude-haiku-batch-proof.md.
 Next action: after the first approved-question eval run or interview tick, count Anthropic batches created after 2026-12-02T23:07Z and write a counts-only verification note.
 Done when: the note is merged and a signed #768 comment shows at least 1 brain batch succeeded.
 Blocker: no background Haiku job runs until questions are approved (§0 item 1) or interview jobs resume. The coordinator starts this only when one of those happens.
@@ -184,8 +184,8 @@ No session holds a shared-db claim or the release slot. The coordinator's `ai-sh
 ## Child handoffs
 
 - https://github.com/u2giants/theoracle/blob/main/HANDOFF.d/2026-12-06T1925Z-edge-dev3-claude-768-process-chart-reading.md (Task 2)
-- https://github.com/u2giants/theoracle/blob/main/HANDOFF.d/2026-12-06T1925Z-edge-dev3-claude-768-new-test-questions.md (Task 5)
-- https://github.com/u2giants/theoracle/blob/main/HANDOFF.d/2026-12-06T1925Z-ahazan-claude-haiku-batch-proof.md (Task 6)
+- https://github.com/u2giants/theoracle/blob/3dd8286ef87d7afc3c74b9d6927dee8c4a9ec99b/HANDOFF.d/2026-12-06T1925Z-edge-dev3-claude-768-new-test-questions.md (Task 5)
+- https://github.com/u2giants/theoracle/blob/3dd8286ef87d7afc3c74b9d6927dee8c4a9ec99b/HANDOFF.d/2026-12-06T1925Z-ahazan-claude-haiku-batch-proof.md (Task 6)
 
 ## Sub-agent blocks (shared-database work)
 

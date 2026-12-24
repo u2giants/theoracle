@@ -154,11 +154,13 @@ Magic-link delivery uses Brevo as the SMTP provider:
 |---|---|
 | Host | `smtp-relay.brevo.com` |
 | Port | `587` (STARTTLS) |
-| Username | Brevo-issued `XXXXXX@smtp-brevo.com` |
+| Username | The SMTP login shown in Brevo under Settings → SMTP & API (this account uses its account email, not an `@smtp-brevo.com` login) |
 | Password | Brevo SMTP key (NOT the API key — separate field on the same page) |
-| Sender email | A Brevo-verified sender (e.g. `noreply@popcre.com`) |
+| Sender email | `noreply@designflow.app` (verified in Brevo) |
 
 Brevo's free tier (300 emails/day) is plenty for development.
+
+**Brevo turns off an SMTP key after 90 days without a successful send,** whatever its expiry date. Staff mostly use Microsoft or Google sign-in, so this key can go quiet. The sign: email sign-in returns HTTP 500 `unexpected_failure`, and the Supabase auth log shows `535 "5.7.8 Authentication failed"` (#981). Check the key's status in Brevo. If a reactivated key is still refused, create a new one and set it as the Supabase Auth SMTP password. The current key expires December 24, 2027; it is in 1Password as **Brevo SMTP key - The Oracle sign-in email (production, Supabase Auth)**.
 
 ## Brain service settings added by the repair plan
 
@@ -179,8 +181,8 @@ Read by `apps/brain/brain/config.py`, passed through `apps/brain/deploy/compose.
 | `BRAIN_DECISIONS_IN_ANSWERS_ENABLED` | `false` | Decision precedents in answers (`plan_context_layer_and_messy_stream_brain.md` Step 4.2, `#768`). Off: `/decisions` and `/map/decisions` work, but `/answer` gets no precedents. Turn on only after `docs/verification/context-layer-decisions-precision.md` shows a 50-record single-function sample at >= 90% correct. |
 | `BRAIN_PASSAGE_SIGNATURE_SEARCH_ENABLED` | `false` | `#1920`. When on, general passages are searched by one entry per distinct text (`apps/brain/brain/passage_index.py`) instead of the vector index. It takes effect only after the one-time fill (a background thread) has finished (`cmap.passage_backfill.done_at` set); until then, and when off, search is unchanged. |
 | `BRAIN_GLM_SUBSCRIPTION_ENABLED` | `true` | `#768`. Owner ruling 2026-12-08: production sets `false`, so GLM fact-pulling skips the Z.ai subscription (6 calls at a time, ~52 s each) and goes to OpenRouter's cheapest provider (`sort: price`, Relace at ~16 s median). Set `true` to go back to subscription-first routing. |
-| `BRAIN_MAIN_READERS` | `3` | `#768`. Extra main-lane workers (0-16; production 16 since 2026-12-08, owner ruling: raise while the database stays idle) that only run per-source `read_source` and `classify_extract` jobs, so reading never waits behind one long whole-map job such as `function_assign`; reader 0 also runs `intake_ingest`, which the scheduled worker then leaves alone. With 3 or more readers the main worker leaves the two reading kinds to them, so `decisions` gets a turn (#1921). The main worker is the only one that schedules. `BRAIN_DB_POOL_SIZE` default raised to 16 to cover them. |
-| `BRAIN_INTAKE_BACKFILL_WORKERS` | `1` | `#768`. Workers (1-6) on the `intake_backfill` lane. Each loads one roster person's history, so a widened roster backfills in parallel. Each adds one database connection user; keep `BRAIN_DB_POOL_SIZE` at 16 or more when raising it. |
+| `BRAIN_MAIN_READERS` | `3` | `#768`. Extra main-lane workers (0-16; production 16 since 2026-12-08, owner ruling: raise while the database stays idle) that only run per-source `read_source` and `classify_extract` jobs, so reading never waits behind one long whole-map job such as `function_assign`; reader 0 also runs `intake_ingest`, which the scheduled worker then leaves alone. With 3 or more readers the main worker leaves the two reading kinds to them, so `decisions` gets a turn (#1921). The main worker is the only one that schedules. The database pool default is 13 (`BRAIN_DB_POOL_SIZE`). |
+| `BRAIN_INTAKE_BACKFILL_WORKERS` | `1` | `#768`. Workers (1-6) on the `intake_backfill` lane. Each loads one roster person's history, so a widened roster backfills in parallel. Each adds one database connection user. |
 | `BRAIN_INTAKE_COLLECT_INTERVAL_SECONDS` | `1800` | Delta collection cadence. Capped at 1800 s in code, so configuration can never create a hold over 30 minutes. |
 | `BRAIN_INTAKE_INITIAL_ROSTER` | unset | Comma-separated employee emails or ids, resolved against `public.employees` only while `cmap.intake_roster` is empty. Keep it in Coolify only; staff emails never go into SQL or the repository. |
 | `CLICKUP_API_TOKEN` | unset | Message intake. ClickUp API key (1Password `clickup.com API credentials`, field **api token**). Also read by `python -m brain.intake.sizing`. |
