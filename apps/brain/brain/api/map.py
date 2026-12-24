@@ -442,7 +442,8 @@ def get_function_detail(
             (function["name"], FUNCTION_SECTION_CAP),
         ).fetchall()
         contradictions = conn.execute(
-            "SELECT ct.id::text, ct.kind, ct.status, ct.summary, sa.title, sb.title "
+            "SELECT ct.id::text, ct.kind, ct.status, ct.summary, sa.title, sb.title, "
+            "sa.id::text, sb.id::text "
             "FROM cmap.contradiction ct "
             "JOIN cmap.relation ra ON ra.id = ct.relation_a "
             "JOIN cmap.relation rb ON rb.id = ct.relation_b "
@@ -488,6 +489,8 @@ def get_function_detail(
                 "summary": str(item[3]),
                 "source_a_title": str(item[4]),
                 "source_b_title": str(item[5]),
+                "source_a_id": item[6],
+                "source_b_id": item[7],
             }
             for item in contradictions
         ],
