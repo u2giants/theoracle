@@ -469,8 +469,9 @@ def mark_commit(conn: Any, commit: str) -> None:
     conn.execute(
         "UPDATE cmap.chunk c SET locator = jsonb_set(c.locator, '{library_commit}', "
         "to_jsonb(%s::text)) FROM cmap.source s WHERE s.id = c.source_id "
-        "AND s.origin = %s AND s.retracted_at IS NULL",
-        (commit, ORIGIN),
+        "AND s.origin = %s AND s.retracted_at IS NULL "
+        "AND c.locator->>'library_commit' IS DISTINCT FROM %s",
+        (commit, ORIGIN, commit),
     )
 
 

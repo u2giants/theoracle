@@ -3929,7 +3929,9 @@ def _local_answer(
 
     def _disagree() -> list[str]:
         with get_pool().connection() as conn:
-            return disagreement_lines(conn, [node["id"] for node in nodes])
+            return disagreement_lines(
+                conn, [node["id"] for node in nodes], employee_id=_EMPLOYEE_ID.get()
+            )
 
     disagreements = _optional("disagreements", _disagree, [], strategies, arms_started)
     if disagreements:
@@ -4676,7 +4678,9 @@ def _global_answer(
     ]
     report_entity_ids = _valid_report_entity_ids(reports)
     with get_pool().connection() as conn:
-        conflicts = disagreement_evidence(conn, report_entity_ids)
+        conflicts = disagreement_evidence(
+            conn, report_entity_ids, employee_id=_EMPLOYEE_ID.get()
+        )
     conflict_lines = [
         f"- {item['text']} (sources: {', '.join(item['source_ids'])})"
         for item in conflicts

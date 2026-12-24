@@ -229,7 +229,8 @@ def retract_or_delete_source_data(
         prune_direct_actor_evidence(conn, ids)
     # Retrieval: chunks of a retracted source leave every vector query at once.
     conn.execute(
-        "UPDATE cmap.chunk SET embedding = NULL WHERE source_id = ANY(%(ids)s::uuid[])",
+        "UPDATE cmap.chunk SET embedding = NULL "
+        "WHERE source_id = ANY(%(ids)s::uuid[]) AND embedding IS NOT NULL",
         p,
     )
     conn.execute("SELECT set_config('statement_timeout', %s, true)", (f"{budget}ms",))
