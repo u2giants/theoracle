@@ -1050,15 +1050,17 @@ def _describe(
 
     Describes at first threshold (3 mentions) and refreshes when mention count
     doubles, running frontier calls and embeddings in parallel batches outside
-    the entity write lock.
+    the entity write lock. An entity whose description a withdrawal cleared
+    (``described_at_count = 0``) goes first, whatever its mention count. Only
+    quotes from live sources are read (#1921).
     """
     with _describe_conn(conn) as rconn:
         rows = rconn.execute(
             "SELECT id::text, entity_type, mention_count, canonical_name, description "
             "FROM cmap.entity "
-            "WHERE mention_count >= %s "
-            "AND (described_at_count IS NULL OR mention_count >= described_at_count * 2) "
-            "ORDER BY id",
+            "WHERE described_at_count = 0 OR (mention_count >= %s "
+            "AND (described_at_count IS NULL OR mention_count >= described_at_count * 2)) "
+            "ORDER BY (described_at_count IS NOT DISTINCT FROM 0) DESC, id",
             (DESCRIBE_MIN_MENTIONS,),
         ).fetchall()
     if not rows:
@@ -1075,22 +1077,32 @@ def _describe(
         chunk_ids = [str(r[0]) for r in chunk]
         with _describe_conn(conn) as qconn:
             quote_rows = qconn.execute(
-                "SELECT c.cid::text, q.surface_name, q.quote "
+                "SELECT c.cid::text, q.surface_name, q.quote, q.source_id "
                 "FROM unnest(%s::uuid[]) AS c(cid) "
                 "CROSS JOIN LATERAL ("
-                "  SELECT DISTINCT ON (quote) surface_name, quote "
-                "  FROM cmap.mention WHERE entity_id = c.cid ORDER BY quote, id"
+                "  SELECT DISTINCT ON (m.quote) m.surface_name, m.quote, "
+                "  ch.source_id::text AS source_id "
+                "  FROM cmap.mention m "
+                "  LEFT JOIN cmap.chunk ch ON ch.id = m.chunk_id "
+                "  LEFT JOIN cmap.source s ON s.id = ch.source_id "
+                "  WHERE m.entity_id = c.cid AND s.retracted_at IS NULL "
+                "  ORDER BY m.quote, m.id"
                 ") q",
                 (chunk_ids,),
             ).fetchall()
         by_eid: dict[str, list[tuple[str, str]]] = {cid: [] for cid in chunk_ids}
-        for cid, sname, quote in quote_rows:
+        sources_by_eid: dict[str, set[str]] = {cid: set() for cid in chunk_ids}
+        for cid, sname, quote, source_id in quote_rows:
             by_eid[str(cid)].append((str(sname), str(quote)))
+            if source_id:
+                sources_by_eid[str(cid)].add(source_id)
 
         prompts: list[tuple[str, str, int, str, str | None, str]] = []
         for eid, etype, mcount, old_name, old_desc in chunk:
             eid_s = str(eid)
             mentions = by_eid.get(eid_s, [])
+            if not mentions:
+                continue
             names = sorted({s for s, _ in mentions})
             quotes = "\n".join(f"- {q}" for _, q in mentions[:DESCRIBE_MAX_QUOTES])
             prompt = (
@@ -1104,6 +1116,8 @@ def _describe(
 
         results: list[tuple[str, str, int, str, str | None, dict[str, Any]]] = []
         cap_exc: FrontierCapReached | None = None
+        if not prompts:
+            continue
         if len(prompts) == 1:
             eid_s, etype, mcount, old_name, old_desc, prompt = prompts[0]
             try:
@@ -1168,18 +1182,49 @@ def _describe(
             vecs_u = [vector_literal(v) for v in vectors]
 
             with _describe_conn(conn, lock=True) as wconn:
+                # A withdrawal during the model call makes that text withdrawn
+                # text. FOR SHARE waits for one still committing (#1921).
+                read_from = sorted(
+                    set().union(*(sources_by_eid[eid] for eid in eids_u))
+                )
+                gone = {
+                    str(row[0])
+                    for row in wconn.execute(
+                        "SELECT id, retracted_at FROM cmap.source "
+                        "WHERE id = ANY(%s::uuid[]) ORDER BY id FOR SHARE",
+                        (read_from,),
+                    ).fetchall()
+                    if row[1] is not None
+                }
+                usable = {eid for eid in eids_u if sources_by_eid[eid].isdisjoint(gone)}
                 updated_rows = wconn.execute(
                     "UPDATE cmap.entity AS e SET "
                     "canonical_name = COALESCE(NULLIF(v.name, ''), e.canonical_name), "
                     "description = COALESCE(NULLIF(v.descr, ''), e.description), "
-                    "described_at_count = v.mcount, "
+                    # An empty answer leaves a cleared entity waiting.
+                    "described_at_count = CASE WHEN e.described_at_count = 0 "
+                    "AND v.descr = '' THEN 0 ELSE GREATEST(v.mcount, 1) END, "
                     "embedding = v.vec "
                     "FROM unnest(%s::uuid[], %s::text[], %s::text[], %s::int[], %s::vector[]) "
                     "AS v(id, name, descr, mcount, vec) "
-                    "WHERE e.id = v.id "
+                    "WHERE e.id = v.id AND v.id = ANY(%s::uuid[]) "
                     "RETURNING e.id::text, e.entity_type, e.described_at_count",
-                    (eids_u, names_u, descs_u, counts_u, vecs_u),
+                    (eids_u, names_u, descs_u, counts_u, vecs_u, sorted(usable)),
                 ).fetchall()
+                for eid_s, _et, _mc, _nm, canon_desc, desc, desc_zh, _fn in prepared:
+                    if eid_s not in usable:
+                        continue
+                    upsert_translation(
+                        "entity", eid_s, "description", "en", canon_desc, conn=wconn
+                    )
+                    if desc_zh:
+                        upsert_translation(
+                            "entity", eid_s, "description", "zh-CN", desc_zh, conn=wconn
+                        )
+                    elif detect_language(desc) == "zh":
+                        upsert_translation(
+                            "entity", eid_s, "description", "zh-CN", desc, conn=wconn
+                        )
                 wconn.commit()
 
             if vec_cache is not None and updated_rows:
@@ -1197,19 +1242,7 @@ def _describe(
                 if cache_entries:
                     vec_cache.add_vectors(cache_entries)
 
-            for eid_s, _et, _mc, _nm, canon_desc, desc, desc_zh, _fn in prepared:
-                upsert_translation(
-                    "entity", eid_s, "description", "en", canon_desc
-                )
-                if desc_zh:
-                    upsert_translation(
-                        "entity", eid_s, "description", "zh-CN", desc_zh
-                    )
-                elif detect_language(desc) == "zh":
-                    upsert_translation(
-                        "entity", eid_s, "description", "zh-CN", desc
-                    )
-            written += len(prepared)
+            written += len(updated_rows)
         if cap_exc is not None:
             raise cap_exc
     return written

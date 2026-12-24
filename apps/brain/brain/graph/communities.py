@@ -1193,6 +1193,21 @@ def _fold_leftovers(
         _sync_unit(best)
 
 
+def _awaiting_description(
+    conn: psycopg.Connection, entity_ids: Sequence[str] | None = None
+) -> set[str]:
+    """Entities whose description a withdrawal cleared and nothing has rewritten."""
+    where, params = "", ()
+    if entity_ids is not None:
+        where, params = " AND id = ANY(%s::uuid[])", (list(entity_ids),)
+    return {
+        str(row[0])
+        for row in conn.execute(
+            "SELECT id FROM cmap.entity WHERE described_at_count = 0" + where, params
+        ).fetchall()
+    }
+
+
 def _entity_sources(conn: psycopg.Connection) -> dict[str, set[str]]:
     """Entity id -> ids of map-eligible sources that mention it."""
     out: dict[str, set[str]] = {}
@@ -3103,6 +3118,9 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
         # Level 0: one Leiden pass per function bucket — an entity assigned to
         # several functions appears in one cluster per function. Cache fetched
         # embeddings across buckets so multi-function entities are loaded once.
+        # Taken before members are loaded: a description rewritten later in
+        # this run is not in the copies loaded here (#1921).
+        awaiting_at_start = _awaiting_description(conn)
         saved = _saved_clusters(conn, graph_version, buckets)
         stats["clustering_reused"] = int(saved is not None)
         clusters: list[dict[str, Any]] = saved or []
@@ -3389,6 +3407,13 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     ),
                 )
             quotes_by_entity = _still_readable(conn, loaded_quotes, chunk_eids)
+            awaiting = awaiting_at_start.intersection(chunk_eids) | _awaiting_description(
+                conn, chunk_eids
+            )
+            for cluster in chunk:
+                for member in cluster["members"]:
+                    if member["id"] in awaiting:
+                        member["description"] = ""
             raw_lines_list = [
                 _context_l0_lines(
                     conn,
@@ -3418,7 +3443,8 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             chunk_contexts: list[str] = []
             for cluster, (context, incomplete) in zip(chunk, fit_results, strict=True):
                 chunk_contexts.append(context)
-                cluster["context_incomplete"] = incomplete
+                cluster["awaiting"] = not awaiting.isdisjoint(cluster["member_ids"])
+                cluster["context_incomplete"] = incomplete or cluster["awaiting"]
             asked = _ask_many(
                 frontier,
                 [(SCOPE_L0, "", context) for context in chunk_contexts],
@@ -3564,7 +3590,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             # later withdrawal of any of it reaches the parent.
             l1_source_ids = sorted(set(l1_source_ids).union(*shown.values()))
             complete = len(available) == len(reportable) and not any(
-                c["stale"] for c in reportable
+                c["stale"] or c.get("awaiting") for c in reportable
             )
             existing = _stored_row(conn, function_id)
             stats["communities_l1"] += 1
@@ -3735,7 +3761,11 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     continue
                 input_sources.update(topic["source_ids"])
                 company_inputs.append(_summary_of(topic))
-        incomplete_children = missing_inputs or stats["reports_failed"] > 0
+        incomplete_children = (
+            missing_inputs
+            or stats["reports_failed"] > 0
+            or any(c.get("awaiting") for c in clusters)
+        )
         matrix_lines = _handoff_matrix_lines(
             edges, function_names, _flow_performer_pairs(conn)
         )

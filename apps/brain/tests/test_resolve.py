@@ -24,9 +24,11 @@ from test_flat import TRANSCRIPT_FIXTURE, _seed_fixture, _seed_text
 
 from brain.config import get_settings
 from brain.corrections import entity_key, record_correction
+from brain.db import get_pool
 from brain.embed import vector_literal
 from brain.extract.flat import handle_classify_extract
 from brain.extract.normalize import normalize_name
+from brain.intake.retract import retract_or_delete_source_data
 from brain.read.pipeline import _store_chunks
 from brain.resolve import resolve as resolve_mod
 from brain.resolve.resolve import handle_resolve, run_resolve
@@ -1274,3 +1276,85 @@ def test_a_gone_candidate_or_mention_is_skipped(db: Any, frontier_env) -> None:
     assert [r[0] for r in rows] == [linked]
     assert _entity_of(db, linked) == kept_id
     assert _entity_of(db, lost) == "None"
+
+
+def _two_sources(db: Any) -> tuple[str, str]:
+    """One entity named by a source that stays and one that will be withdrawn."""
+    kept = _seed_text(db, "artwork log kept", "kept-1921")
+    gone = _seed_text(db, "artwork log secret", "gone-1921")
+    for index in range(2):
+        _mention(db, kept, "System", "artwork log", _unit("x"), quote=f"kept {index}")
+    _mention(db, gone, "System", "artwork log", _unit("x"), quote="WITHDRAWN words")
+    return kept, gone
+
+
+def _described(db: Any) -> tuple[str | None, int | None]:
+    return db.execute(
+        "SELECT description, described_at_count FROM cmap.entity"
+    ).fetchone()
+
+
+def _descriptions_translated(db: Any) -> int:
+    return db.execute(
+        "SELECT count(*) FROM cmap.translation "
+        "WHERE kind = 'entity' AND field = 'description' "
+        "AND ref_id IN (SELECT id FROM cmap.entity)"
+    ).fetchone()[0]
+
+
+def test_withdrawal_clears_a_shared_description_and_rewrites_it_from_live_quotes(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+) -> None:
+    """#1921: one live mention elsewhere does not make the old text safe."""
+    fake = _fake(monkeypatch, names={"System": "Artwork Log"})
+    fake_embeddings(monkeypatch)
+    _kept, gone = _two_sources(db)
+    run_resolve()
+    assert _described(db)[0]
+    assert _descriptions_translated(db)
+
+    retract_or_delete_source_data(db, [gone])
+    db.commit()
+    assert _described(db) == (None, 0)
+    assert _descriptions_translated(db) == 0
+
+    run_resolve()
+    assert len(fake.describe_prompts) == 2
+    assert "WITHDRAWN" not in fake.describe_prompts[-1]
+    description, count = _described(db)
+    assert description and count
+
+
+def test_withdrawing_the_only_source_leaves_nothing_waiting(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+) -> None:
+    fake = _fake(monkeypatch, names={"System": "Artwork Log"})
+    fake_embeddings(monkeypatch)
+    kept, gone = _two_sources(db)
+    run_resolve()
+    retract_or_delete_source_data(db, [kept, gone])
+    db.commit()
+    assert _described(db) == (None, None)
+    run_resolve()
+    assert len(fake.describe_prompts) == 1
+
+
+def test_a_withdrawal_during_the_describe_call_discards_the_answer(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+) -> None:
+    fake = _fake(monkeypatch, names={"System": "Artwork Log"})
+    fake_embeddings(monkeypatch)
+    _kept, gone = _two_sources(db)
+
+    def withdraw_first(messages: Any, *args: Any, **kwargs: Any) -> Any:
+        answer = fake(messages, *args, **kwargs)
+        if fake.describe_prompts and "WITHDRAWN" in str(messages[-1]["content"]):
+            with get_pool().connection() as conn:
+                retract_or_delete_source_data(conn, [gone])
+                conn.commit()
+        return answer
+
+    monkeypatch.setattr(resolve_mod, "_post_chat", withdraw_first)
+    run_resolve()
+    assert _described(db) == (None, 0)
+    assert _descriptions_translated(db) == 0

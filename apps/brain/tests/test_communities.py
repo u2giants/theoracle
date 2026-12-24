@@ -1814,3 +1814,27 @@ def test_build_reads_quotes_once_for_all_report_groups(
 
     assert stats["l0_completed"] >= 2
     assert len(reads) == 1
+
+
+def test_a_report_on_a_cleared_description_is_not_complete(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#1921: an entity waiting for a new description marks its report."""
+    _seed_approval_map(db)
+    run_project()
+    _fake(monkeypatch)
+    entity = _entity_id(db, "approval step")
+    db.execute(
+        "UPDATE cmap.entity SET description = NULL, described_at_count = 0 "
+        "WHERE id = %s",
+        (entity,),
+    )
+    db.commit()
+    run_communities()
+    flags = db.execute(
+        "SELECT level, incomplete FROM cmap.community "
+        "WHERE level = 0 AND %s = ANY(entity_ids) OR level = 2",
+        (entity,),
+    ).fetchall()
+    assert {level for level, _ in flags} == {0, 2}
+    assert all(incomplete for _, incomplete in flags)
