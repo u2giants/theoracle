@@ -17,9 +17,12 @@ router = APIRouter()
 
 @router.get("/coverage")
 def get_coverage(user: Annotated[User, Depends(current_user)]) -> dict[str, Any]:
-    """Every function's and process's score with its reasons, and the open gaps by value."""
+    """Every function's and process's score with its reasons, and the open gaps by value.
+
+    Only an admin sees what colleagues asked.
+    """
     with get_pool().connection() as conn:
-        gaps = load_gaps(conn, user.employee_id)
+        gaps = load_gaps(conn, user.employee_id, asked=user.is_admin)
         return {
             "functions": load_coverage(conn),
             "processes": process_scores(load_main_flows(conn, user.employee_id), gaps),

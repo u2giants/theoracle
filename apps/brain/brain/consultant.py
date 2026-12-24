@@ -14,6 +14,7 @@ from typing import Any
 
 from psycopg.types.json import Json
 
+from brain.conversations import refresh_unanswered
 from brain.db import get_pool
 from brain.flow_understanding import understand_flows
 from brain.gaps import refresh_coverage_scores, refresh_gaps
@@ -31,6 +32,7 @@ STEPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("insights", refresh_insights),
     ("patterns", refresh_patterns),
     ("gaps", refresh_gaps),
+    ("unanswered", refresh_unanswered),
     ("coverage", refresh_coverage_scores),
 )
 

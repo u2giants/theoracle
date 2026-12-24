@@ -21,6 +21,18 @@ def test_health_reports_db() -> None:
     assert "graph" in body
 
 
+def test_health_stays_open() -> None:
+    """Monitoring reads /health without a key."""
+    assert TestClient(app).get("/health").status_code == 200
+
+
+def test_api_docs_are_off_by_default() -> None:
+    """#2086: the public address does not publish the API guide."""
+    client = TestClient(app)
+    for path in ("/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"):
+        assert client.get(path).status_code == 404
+
+
 def test_check_graph_uses_bounded_socket_timeout(monkeypatch: Any) -> None:
     """Advisory /health FalkorDB probe never blocks without a socket timeout."""
     seen: dict[str, Any] = {}

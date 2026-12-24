@@ -9,6 +9,7 @@ from brain.api.answer import router as answer_router
 from brain.api.authority import router as authority_router
 from brain.api.colab import router as colab_router
 from brain.api.constitution import router as constitution_router
+from brain.api.conversations import router as conversations_router
 from brain.api.correction_notes import router as correction_notes_router
 from brain.api.decisions import router as decisions_router
 from brain.api.entities import router as entities_router
@@ -38,7 +39,13 @@ from brain.config import Settings, get_settings
 from brain.db import check_database
 from brain.mail_privacy import MailPrivacyMiddleware
 
-app = FastAPI(title="brain")
+_docs = get_settings().brain_api_docs
+app = FastAPI(
+    title="brain",
+    docs_url="/docs" if _docs else None,
+    redoc_url="/redoc" if _docs else None,
+    openapi_url="/openapi.json" if _docs else None,
+)
 # Owner ruling 2026-12-13 (#768 B1): no user reads raw mail on any route.
 app.add_middleware(MailPrivacyMiddleware)
 app.include_router(sources_router)
@@ -59,6 +66,7 @@ app.include_router(flows_router)
 app.include_router(metrics_router)
 app.include_router(insights_router)
 app.include_router(gaps_router)
+app.include_router(conversations_router)
 app.include_router(authority_router)
 app.include_router(decisions_router)
 app.include_router(proactive_router)
