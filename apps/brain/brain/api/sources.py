@@ -39,6 +39,7 @@ from brain.api.deps import User, admin_or_service, current_user, require_admin
 from brain.config import get_settings
 from brain.db import MAIN_LANE, enqueue_job, get_pool, insert_job, lock_entity_writes
 from brain.intake.retract import retract_or_delete_source_data
+from brain.meetings.sweep import stage_recall_transcript
 from brain.read.cleanup import drop_orphaned, touched_entities
 from brain.read.dates import (
     DATE_ORIGINS,
@@ -518,8 +519,9 @@ def create_transcript_source(
 ) -> dict[str, Any]:
     """Ingest a pasted transcript (VTT, Teams JSON, Recall JSON or speaker lines).
 
-    Admins call this from the Sources page; the Recall.ai meeting route calls
-    it as a service (shared token, no user) when a meeting transcript is done.
+    Admins call this from the Sources page. The Recall.ai meeting route calls
+    it as a service (shared token, no user) when a meeting transcript is done;
+    that one is only listed on ``/map/meetings``, never added to the map (#593).
     """
     text = body.text or ""
     line_count = text.count("\n") + 1 if text else 0
@@ -532,6 +534,8 @@ def create_transcript_source(
             ),
         )
     title = (body.title or "").strip() or "Transcript"
+    if user is None:
+        return stage_recall_transcript(text, title)
     effective = _parse_effective_date(body.effective_date)
     try:
         source_role = validate_source_role(body.source_role)
