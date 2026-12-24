@@ -15,11 +15,17 @@ Plan `plan_context_layer_and_messy_stream_brain.md` Step 4.2, issue #768. Counts
 
 ## Pilot
 
-Queue one worker job `decisions` with payload `{"function_id": "<id>", "limit": 200}`. The worker processes eligible sources and attempts to embed extracted decisions. After the job finishes, record how many decisions it wrote, then draw 50 records at random with `ORDER BY random()` from `cmap.decision_record` for that function. The pilot and its extraction results are still pending.
+Queue one worker job `decisions` with payload `{"function_id": "<id>", "limit": 200}`. The worker processes eligible sources and attempts to embed extracted decisions. After the job finishes, record how many decisions it wrote, then draw 50 records at random with `ORDER BY random()` from `cmap.decision_record` for that function. The first sample failed; the results are below.
 
 | Date (EST) | Function | Records extracted | Sampled | Correct | Result |
 |---|---|---|---|---|---|
-| _pending_ | | | | | not yet run |
+| 2026-12-24 12:10 PM | Licensing | 2,034 | 50 | 19 | **FAIL** (bar 45) |
+
+An independent reviewer that had not seen any other marks graded the sample. Failures by check (a row can fail more than one): quote or kind 12, decider 12 (2 more unproven), subject 19. Main causes:
+
+1. **Subject lost on save (15 rows).** The extractor named a subject, but only a link to an existing map entity was stored. In 576 of the 589 Licensing records with no subject, the stored extractor reply holds one; 139 deciders were lost the same way. Fixed by `096_decision_names.sql`, which keeps the names as written and fills older records from the stored replies with no model call.
+2. **Routine steps, status notices or requests recorded as decisions (9 rows).** Needs an extractor instruction change, then a new pilot extraction and a new sample.
+3. **Repeated copies.** 12 of the 50 rows were two standing notices quoted across email threads. Without them the score is 10 of 38. Draw the next sample from distinct quotes.
 
 ## Current state
 
