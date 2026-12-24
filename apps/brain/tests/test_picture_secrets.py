@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import os
 import shutil
+import subprocess
 import zipfile
 from collections.abc import Callable
 from typing import Any
@@ -102,6 +104,30 @@ def test_ordinary_picture_is_still_read(
     with picture_secrets.screen_pictures():
         chunks = read_chunks(kind, build(PLAIN_LINES))
     assert len(sent) == 1 and any("Approved" in c.text for c in chunks)
+
+
+def test_only_the_checked_frame_of_an_animated_picture_is_sent(sent: list[Any]) -> None:
+    out = io.BytesIO()
+    _image(PLAIN_LINES).save(
+        out, format="GIF", save_all=True, append_images=[_image(SECRET_LINES)]
+    )
+    with picture_secrets.screen_pictures():
+        read_chunks("image", out.getvalue())
+    url = sent[0][0]["content"][1]["image_url"]["url"]
+    with Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1]))) as image:
+        assert image.format == "PNG" and getattr(image, "n_frames", 1) == 1
+
+
+def test_picture_whose_check_times_out_is_not_sent(
+    sent: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def slow(*_: Any, **__: Any) -> Any:
+        raise subprocess.TimeoutExpired("tesseract", 60)
+
+    monkeypatch.setattr(picture_secrets.subprocess, "run", slow)
+    with picture_secrets.screen_pictures(), pytest.raises(vision.VisionError):
+        read_chunks("image", _saved(PLAIN_LINES))
+    assert sent == []
 
 
 def test_unchecked_picture_is_not_sent(
