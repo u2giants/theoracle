@@ -24,7 +24,7 @@ from brain.contradictions import (
     list_rows,
     question_shown_sql,
 )
-from brain.db import get_pool
+from brain.db import PASSAGE_KIND_SQL, get_pool
 from brain.flow_understanding import load_main_flows
 from brain.gaps import load_coverage
 from brain.graph.communities import _split_report_md
@@ -801,7 +801,7 @@ def get_source_chunks(
         if row is None:
             raise HTTPException(status_code=404, detail="source not found")
         chunks = conn.execute(
-            "SELECT id, ordinal, locator, text, passage_kind FROM cmap.chunk "
+            f"SELECT id, ordinal, locator, text, {PASSAGE_KIND_SQL} FROM cmap.chunk c "
             "WHERE source_id = %s ORDER BY ordinal",
             (key,),
         ).fetchall()

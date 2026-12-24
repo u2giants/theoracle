@@ -43,7 +43,7 @@ from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
 from brain.contradictions import after_source_relations
-from brain.db import current_lane, get_pool
+from brain.db import PASSAGE_KIND_SQL, current_lane, get_pool
 from brain.embed import embed_texts, vector_literal
 from brain.extract.flat import ENTITY_TYPES
 from brain.extract.normalize import normalize_name
@@ -910,7 +910,7 @@ def _load_chunks(source_id: str) -> tuple[str, list[tuple[str, str, str | None]]
             "SELECT kind FROM cmap.source WHERE id = %s", (source_id,)
         ).fetchone()
         rows = conn.execute(
-            "SELECT id, text, passage_kind, locator FROM cmap.chunk "
+            f"SELECT id, text, {PASSAGE_KIND_SQL}, locator FROM cmap.chunk c "
             "WHERE source_id = %s ORDER BY ordinal",
             (source_id,),
         ).fetchall()
