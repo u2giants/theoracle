@@ -1758,7 +1758,11 @@ def _exception_rollup_lines(
     """
     if not _ROLLUP_QUESTION.search(question):
         return []
-    from brain.api.decisions import ROLLUP_KINDS, distinct_decisions_sql
+    from brain.api.decisions import (
+        DECISION_DAY_SQL,
+        ROLLUP_KINDS,
+        distinct_decisions_sql,
+    )
     from brain.visibility import source_visible_sql
 
     period = "in the last 12 months"
@@ -1809,7 +1813,8 @@ def _exception_rollup_lines(
             "d.decided_at IS NULL "
             f"FROM {distinct_decisions_sql(vis_sql)} "
             "LEFT JOIN cmap.function f ON f.id = d.function_id "
-            f"WHERE ((d.decided_at >= {start} AND d.decided_at < {end}) "
+            # The session runs in New York time, so both sides compare local time.
+            f"WHERE (({DECISION_DAY_SQL} >= {start} AND {DECISION_DAY_SQL} < {end}) "
             f"OR (d.decided_at IS NULL AND d.kind = ANY(%s))){function_sql}"
         )
         rollup_params = (*vis_params, list(ROLLUP_KINDS), *([scope] if scope else []))
