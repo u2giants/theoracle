@@ -704,15 +704,15 @@ def scheduled_worker_kinds(readers: int) -> tuple[str, ...]:
 def main_worker_excludes(readers: int, relations_workers: int) -> tuple[str, ...]:
     """Kinds the main worker leaves to the workers that own them.
 
-    Two or more readers cover both reading kinds. The main worker then leaves
-    them alone: it claims oldest first, so thousands of older classify_extract
+    From three readers on, one of them classifies first (``_reader_kinds``), so
+    reads never starve it. The main worker then leaves both reading kinds alone: it claims oldest first, so thousands of older classify_extract
     jobs kept decisions, which only it claims, from getting a turn (#1921).
     """
     exclude = LINKER_KINDS + SCHEDULED_KINDS + WHOLE_MAP_KINDS
     # Leave long batch waits to relations workers unless this is their fallback.
     if relations_workers > 0:
         exclude += RELATIONS_KINDS
-    if readers >= 2:
+    if readers >= 3:
         exclude += READER_KINDS
     return exclude
 

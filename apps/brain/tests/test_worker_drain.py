@@ -369,6 +369,7 @@ def test_main_leaves_relations_to_dedicated_workers(workers: int) -> None:
         patch.object(stop, "wait", side_effect=lambda _: stop.set()),
     ):
         settings.return_value.brain_relations_workers = workers
+        settings.return_value.brain_main_readers = 0
         worker.run_worker(stop, MAIN_LANE)
 
     assert claims.call_count == 2
