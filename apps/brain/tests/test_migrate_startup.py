@@ -52,12 +52,10 @@ def test_status_recompute_timeout_does_not_stop_start_up(
 
     monkeypatch.setattr(migrate_mod, "run_sql", lambda path: None)
     monkeypatch.setattr(migrate_mod, "get_pool", lambda: _Pool(conn))
-    monkeypatch.setattr(migrate_mod, "migrate_review_flags", lambda c: {"migrated": 0})
     monkeypatch.setattr(migrate_mod, "recompute_relation_status", timed_out)
 
     migrate_mod.migrate()
 
-    assert conn.calls[0] == "commit"
     assert conn.calls[-1] == "rollback"
 
 
@@ -80,7 +78,6 @@ def test_migrate_logs_each_file_time_and_total(
     monkeypatch.setattr(migrate_mod, "SQL_DIR", tmp_path)
     monkeypatch.setattr(migrate_mod, "run_sql", lambda path: ran.append(path.name))
     monkeypatch.setattr(migrate_mod, "get_pool", lambda: _Pool(_Conn()))
-    monkeypatch.setattr(migrate_mod, "migrate_review_flags", lambda c: {"migrated": 0})
     monkeypatch.setattr(migrate_mod, "recompute_relation_status", lambda c: {})
     caplog.set_level(logging.INFO, logger="brain.migrate")
 

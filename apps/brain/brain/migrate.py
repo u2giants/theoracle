@@ -8,7 +8,6 @@ from pathlib import Path
 
 import psycopg
 
-from brain.corrections import migrate_review_flags
 from brain.db import _CONCURRENT_INDEX, get_pool, run_sql
 from brain.versions import recompute_relation_status
 
@@ -50,10 +49,8 @@ def migrate() -> None:
     """Apply every SQL file in ``brain/sql`` in filename order, then data steps.
 
     Each file is idempotent, so running this repeatedly is safe. The
-    review-flag backfill (G1) and the relation-status recompute (D2) run after
-    the SQL so their values come from the one shared Python code; both are
-    idempotent and log counts. Optional concurrent indexes are left to
-    ``build_concurrent_indexes``.
+    relation-status recompute (D2) runs after the SQL. Optional concurrent
+    indexes are left to ``build_concurrent_indexes``.
     """
     timings: list[tuple[str, float]] = []
     for path in sorted(SQL_DIR.glob("*.sql")):
@@ -75,8 +72,6 @@ def migrate() -> None:
         slowest,
     )
     with get_pool().connection() as conn:
-        counts = migrate_review_flags(conn)
-        conn.commit()
         # The whole-table status recompute outgrew the role's statement
         # timeout and crash-looped start-up (2026-12-07). Bounded at 15 min;
         # past that start-up goes on, and the next projection recomputes it.
@@ -88,11 +83,7 @@ def migrate() -> None:
             conn.rollback()
             status_counts = "skipped: timed out, the next projection recomputes it"
             logger.warning("relation status recompute timed out at start-up; skipped")
-    logger.info(
-        "migrate data steps: review_flag→correction %s, relation status %s",
-        counts,
-        status_counts,
-    )
+    logger.info("migrate data steps: relation status %s", status_counts)
 
 
 def main() -> None:
