@@ -30,6 +30,7 @@ import base64
 import hashlib
 import html
 import io
+import json
 import logging
 import posixpath
 import re
@@ -1372,6 +1373,51 @@ def sweep(conn: Any, client: httpx.Client, *, limit: int = 200) -> dict[str, Any
     return report
 
 
+def count_file_access(
+    conn: Any, client: httpx.Client, *, limit: int = 200
+) -> dict[str, int]:
+    """Count who may open a sample of the Teams files already stored (#2080).
+
+    Changes no file: only the counts are saved, on the Teams connector's cursor
+    as ``file_access_counts``. The sample is the same on every run. The caller
+    commits.
+    """
+    rows = conn.execute(
+        "SELECT f.file_ref, f.surface, i.author_ref, i.raw FROM cmap.message_file f "
+        "JOIN cmap.intake_item i ON i.origin = f.origin AND i.external_id = f.message_ref "
+        "WHERE f.origin = 'teams_chat' AND f.surface IN ('link', 'reference') "
+        "AND f.status = 'ready' AND i.retracted_at IS NULL "
+        "ORDER BY md5(f.message_ref || f.file_ref) LIMIT %s",
+        (limit,),
+    ).fetchall()
+    conn.commit()  # no open transaction while Graph answers
+    counts: dict[str, int] = {"checked": 0}
+    for file_ref, surface, sender, raw in rows:
+        ref = next((r for r in teams_files(raw or {}) if r.file_ref == file_ref), None)
+        if ref is None or ref.gap:
+            found = "not_on_message"
+        else:
+            try:
+                found = (
+                    file_audience(client, shared_meta(client, str(ref.url)), sender)
+                    or "not_proven"
+                )
+            except (NotAFileError, OverflowError):
+                found = "unreadable"
+            except (PermissionError, httpx.HTTPError, GraphPagingError) as exc:
+                _stop_if_graph_down(client, exc)
+                found = "unreadable"
+        counts["checked"] += 1
+        key = f"{surface}_{found}"
+        counts[key] = counts.get(key, 0) + 1
+    conn.execute(
+        "UPDATE cmap.connector_state SET cursor = COALESCE(cursor, '{}'::jsonb) || "
+        "jsonb_build_object('file_access_counts', %s::jsonb) WHERE origin = 'teams_chat'",
+        (json.dumps(counts),),
+    )
+    return counts
+
+
 def mark_mail_with_files(
     conn: Any, client: httpx.Client, mailbox: str, since: str
 ) -> int:
@@ -1454,6 +1500,7 @@ __all__ = [
     "FileRef",
     "Inspection",
     "capture_message",
+    "count_file_access",
     "file_audience",
     "has_usable_carrier",
     "inspect_untrusted",
