@@ -36,12 +36,18 @@ class User:
     is_admin: bool
 
 
+def _token_ok(candidate: str, expected: str) -> bool:
+    """Compare in constant time; encoded, because ``compare_digest`` raises on
+    non-ASCII text and a bad key must be a 401, not a 500 (#2086)."""
+    return hmac.compare_digest(candidate.encode(), expected.encode())
+
+
 def _check_token(x_brain_token: str) -> None:
     """Reject a caller that does not hold the shared token."""
     expected = get_settings().brain_shared_token
     if expected is None:
         raise HTTPException(status_code=503, detail="BRAIN_SHARED_TOKEN is not set")
-    if x_brain_token != expected:
+    if not _token_ok(x_brain_token, expected):
         raise HTTPException(status_code=401, detail="invalid x-brain-token")
 
 
