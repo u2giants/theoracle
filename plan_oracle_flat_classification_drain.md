@@ -11,7 +11,7 @@ read-when: a large classify_extract job blocks a Brain release or Oracle passage
 
 Oracle should keep processing a large document over time while making room to install updates safely. An employee should receive the same evidence and answers after an update as if the document had run without an interruption. If a step conflicts with this goal, the goal wins — stop and flag it.
 
-Start at steps 3 and 4 from current upstream. [Planning handoff](HANDOFF.d/2026-12-10T2209Z-edge-dev4-codex-flat-classification-drain.md). Track delivery and release on [#768](https://github.com/u2giants/theoracle/issues/768).
+Start at steps 3 and 4 from current upstream. [Planning handoff](https://github.com/u2giants/theoracle/blob/3dd8286ef87d7afc3c74b9d6927dee8c4a9ec99b/HANDOFF.d/2026-12-10T2209Z-edge-dev4-codex-flat-classification-drain.md). Track delivery and release on [#768](https://github.com/u2giants/theoracle/issues/768).
 
 | Step | Status, 2026-12-10 | Verification |
 |---|---|---|
