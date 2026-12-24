@@ -83,7 +83,7 @@ Start every task fresh from `main` of `u2giants/theoracle` unless noted.
 
 **Also open, owned outside this tree (check, don't duplicate):**
 - Answer quality (round 2): https://github.com/u2giants/theoracle/blob/main/HANDOFF.d/2026-12-10T2240Z-edge-dev4-claude-close-nested-768-answer-quality.md and https://github.com/u2giants/theoracle/blob/main/HANDOFF.d/2026-12-10T1746Z-edge-dev4-claude-768-answer-quality-round2.md
-- Flat classification drain: https://github.com/u2giants/theoracle/blob/main/HANDOFF.d/2026-12-10T2209Z-edge-dev4-codex-flat-classification-drain.md
+- Flat classification drain: https://github.com/u2giants/theoracle/blob/3dd8286ef87d7afc3c74b9d6927dee8c4a9ec99b/HANDOFF.d/2026-12-10T2209Z-edge-dev4-codex-flat-classification-drain.md
 - Function assign release & proof: https://github.com/u2giants/theoracle/blob/main/HANDOFF.d/2026-12-10T2259Z-edge-dev4-codex-function-assign-release-proof.md
 - Role follow-ups: https://github.com/u2giants/theoracle/blob/main/HANDOFF.d/2026-12-10T2205Z-edge-dev4-claude-close-nested-768-role-followups.md
 - ClickUp read recovery: https://github.com/u2giants/theoracle/blob/main/HANDOFF.d/2026-12-10T1715Z-edge-dev4-codex-clickup-read-recovery.md

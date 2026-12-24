@@ -22,3 +22,15 @@ export function signInReturnPath(value: unknown): string | null {
 
   return url.pathname + url.search + url.hash;
 }
+
+/**
+ * Add the page section ("#results") to a return path. Browsers never send it to
+ * the server but keep it across the redirect to the sign-in page, so only the
+ * browser can put it back. An OAuth reply in the fragment is not a section.
+ */
+export function withPageSection(returnPath: string | null, hash: string): string | null {
+  if (!returnPath || returnPath.includes('#') || /[#&](error|access_token)=/.test(hash)) {
+    return returnPath;
+  }
+  return signInReturnPath(returnPath + hash);
+}

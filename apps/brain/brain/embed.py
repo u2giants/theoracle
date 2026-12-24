@@ -28,7 +28,7 @@ from brain.llm import (
     mark_non_retryable,
 )
 from brain.provider_registry import ProviderRegistryUnavailable, apply_to_payload
-from brain.route_guard import report_billing_refusal
+from brain.route_guard import billing_recovered, report_billing_refusal
 from brain.seats import stage_model
 
 logger = logging.getLogger(__name__)
@@ -178,6 +178,7 @@ def _post_embeddings_once(
             provider_options=provider_options,
         )
         raise
+    billing_recovered("openrouter")
     try:
         parsed = _parse_embeddings(body, texts)
     except EmbedError:

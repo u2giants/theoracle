@@ -493,6 +493,25 @@ def test_answer_trace_records_kept_and_dropped_items(
         )
     fake = fake_answer(monkeypatch)
     fake.route_functions = [{"key": "licensing", "weight": 0.9}]
+    db.execute(
+        "INSERT INTO cmap.company_constitution (version, body_md, token_count, active) "
+        "VALUES (3, 'POP licenses and makes decor.', 6, true)"
+    )
+    db.commit()
+    real_framing = answer_mod.framing_block
+
+    def framing_then_edit(text: str = "") -> str:
+        block = real_framing(text)
+        # An admin saves version 4 while the answer is still being written.
+        db.execute("UPDATE cmap.company_constitution SET active = false")
+        db.execute(
+            "INSERT INTO cmap.company_constitution (version, body_md, token_count, active) "
+            "VALUES (4, 'Edited.', 1, true) ON CONFLICT DO NOTHING"
+        )
+        db.commit()
+        return block
+
+    monkeypatch.setattr(answer_mod, "framing_block", framing_then_edit)
     question = "How does the licensing desk record batches?"
     result = answer_mod.answer_question(
         question, "auto", [], surface="eval", employee_id=None
@@ -502,12 +521,13 @@ def test_answer_trace_records_kept_and_dropped_items(
     assert "lexical_en" in result["strategies_fired"]
     row = db.execute(
         "SELECT surface, question_hash, candidates_retrieved, items_kept_in_budget, "
-        "items_dropped_by_budget, context_tokens, strategies_fired "
-        "FROM cmap.answer_trace WHERE id = %s",
+        "items_dropped_by_budget, context_tokens, strategies_fired, "
+        "constitution_version FROM cmap.answer_trace WHERE id = %s",
         (result["trace_id"],),
     ).fetchone()
     assert row is not None
-    surface, qhash, candidates, kept, dropped, tokens, fired = row
+    surface, qhash, candidates, kept, dropped, tokens, fired, constitution = row
+    assert constitution == 3  # the one in the prompt, not the one active now
     assert surface == "eval"
     assert qhash == hashlib.sha256(question.encode()).hexdigest()
     assert len(candidates) == 8
@@ -522,6 +542,26 @@ def test_answer_trace_records_kept_and_dropped_items(
     assert listing[0]["kept_count"] == len(kept)
     detail = client.get(f"/answer/traces/{result['trace_id']}", headers=admin_headers)
     assert detail.json()["items_dropped_by_budget"] == dropped
+
+
+def test_trace_names_no_constitution_when_no_prompt_ran(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """An answer given without a framed prompt does not claim a version."""
+    db.execute(
+        "INSERT INTO cmap.company_constitution (version, body_md, token_count, active) "
+        "VALUES (3, 'POP licenses and makes decor.', 6, true)"
+    )
+    db.commit()
+    monkeypatch.setattr(
+        answer_mod, "_answer_core", lambda *_args, **_kw: {"mode_used": "local"}
+    )
+    result = answer_mod.answer_question("Anything?", surface="eval")
+    answer_mod.flush_traces()
+    assert db.execute(
+        "SELECT constitution_version FROM cmap.answer_trace WHERE id = %s",
+        (result["trace_id"],),
+    ).fetchone() == (None,)
 
 
 def test_trace_write_failure_never_fails_answer(

@@ -134,7 +134,7 @@ def _chunk_boosts(
     return boosts
 
 
-def _group(item: dict[str, Any]) -> tuple[Any, ...]:
+def authority_group(item: dict[str, Any]) -> tuple[Any, ...]:
     return (
         bool(item.get("rag_only")),
         str(item.get("authority_tier") or "standard"),
@@ -156,8 +156,8 @@ def rerank(
     slots: dict[tuple[Any, ...], list[int]] = {}
     members: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     for index, item in enumerate(candidates):
-        slots.setdefault(_group(item), []).append(index)
-        members.setdefault(_group(item), []).append(item)
+        slots.setdefault(authority_group(item), []).append(index)
+        members.setdefault(authority_group(item), []).append(item)
     out: list[dict[str, Any]] = list(candidates)
     for key, items in members.items():
         # Normalize within the group: its best passage scores 1.0.
