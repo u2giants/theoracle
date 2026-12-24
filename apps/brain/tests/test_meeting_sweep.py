@@ -435,3 +435,33 @@ def test_maybe_queue_meeting_sweep_single_enqueue_and_hourly_dedup(
         "SELECT count(*) FROM cmap.job WHERE kind = 'meeting_sweep'"
     ).fetchone()[0]
     assert total == 2
+
+
+def test_recall_transcript_is_listed_not_ingested(
+    client: Any, db: Any, admin_headers: dict[str, str]
+) -> None:
+    """A service call (Recall) lands on the meetings list once and adds no source."""
+    _clear_candidates(db)
+    service = {"x-brain-token": admin_headers["x-brain-token"]}
+    text = json.dumps(
+        [
+            {
+                "participant": {"name": "Jessica Cortazar"},
+                "words": [{"text": "Maria"}, {"text": "meets the buyer."}],
+            }
+        ]
+    )
+    body = {"text": text, "title": "Teams meeting transcript"}
+    before = db.execute("SELECT count(*) FROM cmap.source").fetchone()[0]
+    first = client.post("/sources/transcript", headers=service, json=body)
+    second = client.post("/sources/transcript", headers=service, json=body)
+    assert first.status_code == 200, first.text
+    assert first.json()["duplicate"] is False
+    assert second.json()["duplicate"] is True
+    rows = db.execute(
+        "SELECT source_kind, state, participants, raw_text FROM cmap.transcript_candidate"
+    ).fetchall()
+    assert rows == [
+        ("recall", "new", [{"name": "Jessica Cortazar"}], "Jessica Cortazar: Maria meets the buyer.")
+    ]
+    assert db.execute("SELECT count(*) FROM cmap.source").fetchone()[0] == before

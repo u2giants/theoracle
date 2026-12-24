@@ -77,9 +77,14 @@ The answer is in Chinese (the question's language), cites English evidence with
 English quotes verbatim, distinguishes 政策 from one person's report, and
 refuses to guess what the data does not say.
 
-## 3. zh employee conversation lands as a Teams contribution source — pending
+## 3. zh employee conversation lands as a Teams contribution source ✅
 
-Needs the China-office employee Albert picks (see open items). The China group
+Checked in production 2026-12-24. A China-office employee wrote to the bot in
+Chinese and the conversation became a source, fully read, on 2026-11-17:
+`00f881c4-c05e-4175-8c40-7bdf183c2509` (9 mentions). Two more Chinese
+conversations landed 2026-11-11 and 2026-11-12, with the bot replying in
+Chinese: `90ac81db-a8a5-4447-990b-18609fb6392c` (10 mentions) and
+`390e1e9f-4ec0-48d9-bb67-b81259ba38ac` (12 mentions). The China group
 is marked in Oracle as Billy Li, David Huang, Elise Sun, Emma Li, Kelly Hu,
 Wisdom Chen and (added 2026-11-10 on the owner's word) Yuchen Zhou.
 
@@ -148,15 +153,15 @@ famous-bystander scatter eliminated (defers instead). Production pool for
   source `5d051eb0-eb0b-4c03-b724-403e81302912`, fully integrated, retrieval
   rank #1).
 
-## Open items (not yet proof)
+## Open items
 
-- [ ] Item 3 + live proof: Emma Li's 10-minute acceptance pass (invited
-  2026-11-12). Her zh chat contribution is the live proof. Two sampling
-  questions re-created (`21a9d424-7e3e-4b28-91f4-eeaa81788108`,
-  `650a9c2f-7730-4d20-83ca-51fe85c3b0f9`) but waiting on her weekly allowance
-  (2 sends already used 2026-11-12/13) — owner to say exception or wait
-  (~Nov 19).
-- [ ] Browser screenshots of the live site (needs a signed-in human session).
+- [ ] Business acceptance: one China-office employee's 10-minute pass on the
+  Map in Chinese. Invited 2026-11-12; signed in to the site 2026-11-17; no marks
+  and no record of the pass. It waits for the staff review, which comes last.
+
+The synthetic sources used for item 1 are no longer in production (checked
+2026-12-24); the table above is the record of that run. The answer in item 2 is
+recorded as text, not as a browser screenshot.
 
 ## Notes
 

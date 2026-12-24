@@ -9,6 +9,7 @@ summarize only).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -21,6 +22,7 @@ from brain.config import Settings, get_settings
 from brain.db import get_pool
 from brain.graph_ms import GRAPH, get_retry, graph_pages, graph_token
 from brain.llm import message_content, post_chat_with_rescue
+from brain.read.transcript import TranscriptError, meeting_start_date, parse_turns
 from brain.seats import stage_model
 
 logger = logging.getLogger(__name__)
@@ -234,6 +236,37 @@ def run_sweep(settings: Settings | None = None) -> dict[str, int]:
                 counts["new"] += 1
     counts.update(summarize_pending(cfg))
     return counts
+
+
+def stage_recall_transcript(text: str, title: str) -> dict[str, Any]:
+    """List a finished Recall.ai transcript for review; it never becomes a source here.
+
+    Keyed by content, because Recall announces the same transcript twice
+    (``transcript.done`` and ``bot.done``). The next sweep adds the summary.
+    """
+    try:
+        turns = parse_turns(text)
+    except TranscriptError:
+        turns = []
+    speakers = list(dict.fromkeys(t.speaker for t in turns if t.speaker))
+    raw = "\n".join(f"{t.speaker}: {t.text}" for t in turns) or text
+    ref = "recall:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            "INSERT INTO cmap.transcript_candidate (external_ref, source_kind, "
+            "call_kind, title, meeting_at, participants, raw_text) "
+            "VALUES (%s, 'recall', 'meeting', %s, %s, %s::jsonb, %s) "
+            "ON CONFLICT (external_ref) DO NOTHING RETURNING id::text",
+            (
+                ref,
+                title,
+                meeting_start_date(text),
+                json.dumps([{"name": s} for s in speakers]),
+                raw,
+            ),
+        ).fetchone()
+        conn.commit()
+    return {"candidate_id": row[0] if row else None, "duplicate": row is None}
 
 
 def summarize_pending(cfg: Settings) -> dict[str, int]:

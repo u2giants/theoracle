@@ -8,7 +8,7 @@ Parent plan (the serial conversation this builds on, built and live):
 
 ## STATUS
 
-**A fresh session starts at row 6 (live proof only; code is deployed).** Then follow [HANDOFF.d/2026-11-19T0545Z-edge-dev-claude-604-finish.md](HANDOFF.d/2026-11-19T0545Z-edge-dev-claude-604-finish.md). Update a row when its step lands, citing a
+**On hold (checked 2026-12-24): the bot is off and waits on an owner answer; read the STATUS of [plan_interview_conversation_rebuild.md](plan_interview_conversation_rebuild.md) first.** After that, start at row 6 (live proof only; code is deployed). Then follow [HANDOFF.d/2026-11-19T0545Z-edge-dev-claude-604-finish.md](HANDOFF.d/2026-11-19T0545Z-edge-dev-claude-604-finish.md). Update a row when its step lands, citing a
 commit, test path or run id.
 
 | Step | What | State | Evidence |
