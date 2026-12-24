@@ -87,6 +87,12 @@ def run_backfill(stop: threading.Event, should_pause: Callable[[], bool]) -> Non
     It has its own thread, named ``brain-*`` so each batch also waits while a
     question is answered. As a queued job it sat behind hour-long syncs before
     every slice.
+
+    The saved position is locked while a batch runs, so two fills (old and new
+    container during a release) take turns and never redo or skip passages.
+
+    One-time code: once ``done_at`` is set, delete this, ``backfill_batch``,
+    its thread in ``__main__``, the ``passage_index`` handler and their tests.
     """
     while not stop.is_set():
         try:

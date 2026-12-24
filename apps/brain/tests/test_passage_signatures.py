@@ -6,10 +6,11 @@ import threading
 from collections.abc import Iterator
 from typing import Any
 
+import psycopg
 import pytest
 from test_answer import _direction, _seed_functions, _seed_text
 
-from brain import passage_index
+from brain import passage_index, worker
 from brain.answer import answer as A
 from brain.config import get_settings
 from brain.embed import vector_literal
@@ -255,6 +256,36 @@ def test_backfill_resumes_and_search_waits_for_it(db: Any) -> None:
     assert _count(db, "passage_vector") == 3
     assert _seen(_search(db)) == sources
     passage_index.run_backfill(threading.Event(), lambda: False)  # nothing left: ends
+
+
+def test_only_one_fill_runs_at_a_time(db: Any) -> None:
+    db.execute("ALTER TABLE cmap.chunk DISABLE TRIGGER chunk_passage_sync")
+    try:
+        _passage(db, SHARED, "early")
+    finally:
+        db.rollback()
+        db.execute("ALTER TABLE cmap.chunk ENABLE TRIGGER chunk_passage_sync")
+        db.commit()
+    db.execute(
+        "UPDATE cmap.passage_backfill SET done_at = NULL, "
+        "last_chunk = '00000000-0000-0000-0000-000000000000'"
+    )
+    db.commit()
+
+    with psycopg.connect(get_settings().database_url) as other:
+        db.execute("SELECT 1 FROM cmap.passage_backfill FOR UPDATE")  # a fill mid-batch
+        second = threading.Thread(target=passage_index.backfill_batch, args=(other,))
+        second.start()
+        second.join(1.0)
+        assert second.is_alive()  # it waits its turn
+        db.commit()
+        second.join(30)
+        assert not second.is_alive()
+    assert _count(db, "chunk_passage") == 1
+
+
+def test_a_job_queued_before_the_thread_is_finished_with_nothing_to_do() -> None:
+    assert worker.run_handler({"id": "old", "kind": "passage_index", "payload": {}}) is None
 
 
 @pytest.mark.parametrize("enabled", [True, False])
