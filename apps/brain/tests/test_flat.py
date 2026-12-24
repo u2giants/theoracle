@@ -624,7 +624,6 @@ def test_flat_frontier_cap_survives_a_yield_until_the_real_retry(db, monkeypatch
     calls = []
 
     def process(chunk_id, passage, counters, _classification):
-        counters.frontier_allowed()
         calls.append(passage)
         return flat.ChunkOutcome(
             chunk_id,
@@ -767,6 +766,40 @@ def test_passage_waiting_for_a_connection_is_not_recorded_as_failed(db, monkeypa
         worker.run_handler(claimed)
     failures = db.execute("SELECT count(*) FROM cmap.extraction WHERE error IS NOT NULL")
     assert failures.fetchone() == (0,)
+
+
+def test_connection_wait_keeps_the_passages_and_calls_already_paid(db, monkeypatch):
+    from psycopg_pool import PoolTimeout
+
+    from brain import worker
+    from brain.extract import flat
+
+    source = _seed_text(db, "First passage", "half-connected")
+    db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 1, '{}'::jsonb, 'Second passage', 4)",
+        (source,),
+    )
+    job_id = worker.insert_job(db, "classify_extract", {"source_id": source})
+    db.commit()
+
+    def read(chunk_id, text, counters, _classify_done):
+        counters.bump("frontier_calls")
+        return flat.ChunkOutcome(chunk_id=chunk_id, passage_kind=text)
+
+    def write(outcome):
+        if outcome.passage_kind == "Second passage":
+            raise PoolTimeout("couldn't get a connection after 30.00 sec")
+
+    monkeypatch.setattr(flat, "_process_chunk", read)
+    monkeypatch.setattr(flat, "_write_outcome", write)
+    claimed = worker.claim_next_job(kinds=("classify_extract",))
+    progress = worker.run_handler(claimed)
+    assert progress.checkpoint["frontier_calls"] == 2
+    assert progress.checkpoint["ordinal"] == -1, "the unsaved passage is read again"
+    assert worker.record_result(job_id, None, progress) == "queued"
+    attempts = db.execute("SELECT attempts FROM cmap.job WHERE id = %s", (job_id,)).fetchone()
+    assert attempts == (0,)
 
 
 @pytest.mark.parametrize("sliced", [True, False])

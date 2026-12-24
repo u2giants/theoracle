@@ -840,7 +840,9 @@ def handle_classify_extract(
         _record_usage(job.get("id"), counters.usage, add=sliced)
         raise cap_error
     if pool_error is not None:
-        raise pool_error
+        if not (sliced and outcomes):
+            raise pool_error
+        paused = True  # keep what was read, and count what it cost
     if paused or has_more:
         if not paused:
             last_ordinal = chunks[-1][2]
