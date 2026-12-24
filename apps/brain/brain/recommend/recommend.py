@@ -7,6 +7,10 @@ problem, 2-4 competing explanations (one is always "the data is incomplete"),
 3-5 options (one is always "no change") and one reversible experiment.
 Recommendations whose ``problem`` is a cosine >= 0.9 match of one already
 stored (any status, so a rejected card is never re-proposed) are dropped.
+
+#520 I3: every option and the experiment cite the sources that suggest them,
+and a card is linked to the weak point (``cmap.insight``) it would solve. One
+weak point has one card: a later card for it is merged into the first.
 """
 
 from __future__ import annotations
@@ -34,6 +38,7 @@ FINDING_KINDS = ("bottleneck", "complaint", "contradiction")
 MIN_SOURCES = 2
 DEDUPE_COSINE = 0.9
 MAX_QUOTES = 20
+MAX_INSIGHTS = 12
 MIN_EXPLANATIONS = 2
 MAX_EXPLANATIONS = 4
 MIN_OPTIONS = 3
@@ -132,8 +137,12 @@ def _explanations(raw: Any, valid_sources: set[str]) -> list[dict[str, Any]]:
     return others[: MAX_EXPLANATIONS - 1] + keep
 
 
-def _options(raw: Any) -> list[dict[str, Any]]:
-    """3-5 options; exactly one is "no change"."""
+def _options(raw: Any, valid_sources: set[str]) -> list[dict[str, Any]]:
+    """3-5 options; exactly one is "no change".
+
+    A change that cites no source is dropped. Changing nothing proposes
+    nothing, so it rests on the sources that show the problem.
+    """
     items: list[dict[str, Any]] = []
     for item in raw if isinstance(raw, list) else []:
         if not isinstance(item, dict):
@@ -151,6 +160,7 @@ def _options(raw: Any) -> list[dict[str, Any]]:
                 "effort": effort if effort in EFFORTS else "med",
                 "risk": str(item.get("risk") or "").strip(),
                 "includes_no_change": no_change,
+                "support": _source_ids(item.get("support"), valid_sources),
             }
         )
     keep = [item for item in items if item["includes_no_change"]][:1] or [
@@ -159,13 +169,17 @@ def _options(raw: Any) -> list[dict[str, Any]]:
             "effort": "low",
             "risk": "",
             "includes_no_change": True,
+            "support": [],
         }
     ]
-    changes = [item for item in items if not item["includes_no_change"]]
+    keep[0]["support"] = keep[0]["support"] or sorted(valid_sources)
+    changes = [i for i in items if i["support"] and not i["includes_no_change"]]
     return changes[: MAX_OPTIONS - 1] + keep
 
 
-def _experiment(raw: Any, numbers_in_data: bool) -> dict[str, Any]:
+def _experiment(
+    raw: Any, numbers_in_data: bool, valid_sources: set[str] | None = None
+) -> dict[str, Any]:
     experiment = raw if isinstance(raw, dict) else {}
     try:
         review_days = int(experiment.get("review_after_days") or DEFAULT_REVIEW_DAYS)
@@ -187,6 +201,7 @@ def _experiment(raw: Any, numbers_in_data: bool) -> dict[str, Any]:
         "baseline_needed": baseline_needed,
         "review_after_days": review_days,
         "owner_role": str(experiment.get("owner_role") or "").strip(),
+        "support": _source_ids(experiment.get("support"), valid_sources or set()),
     }
 
 
@@ -204,10 +219,15 @@ def _normalise(
     if not problem:
         return None
     explanations = _explanations(result.get("explanations"), valid_sources)
-    options = _options(result.get("options"))
+    options = _options(result.get("options"), valid_sources)
     if len(explanations) < MIN_EXPLANATIONS or len(options) < MIN_OPTIONS:
         return None
-    experiment = _experiment(result.get("experiment"), numbers_in_data)
+    experiment = _experiment(result.get("experiment"), numbers_in_data, valid_sources)
+    if not experiment["support"]:
+        # It tries out the options, so it rests on what they rest on.
+        experiment["support"] = sorted(
+            {s for o in options if not o["includes_no_change"] for s in o["support"]}
+        )
     if not numbers_in_data:
         problem = _scrub_claim(problem)
         for item in explanations:
@@ -352,10 +372,63 @@ def _context(
     return context
 
 
+def _insights(conn: psycopg.Connection, source_ids: list[str]) -> list[dict[str, str]]:
+    """The weak points that share evidence with a finding, most shared first."""
+    rows = conn.execute(
+        "SELECT i.id::text, i.title FROM cmap.insight i "
+        "WHERE i.resolved_at IS NULL AND i.source_ids && %(ids)s::uuid[] "
+        "ORDER BY (SELECT count(*) FROM unnest(i.source_ids) s "
+        "          WHERE s = ANY(%(ids)s::uuid[])) DESC, i.score DESC, i.key LIMIT %(n)s",
+        {"ids": source_ids, "n": MAX_INSIGHTS},
+    ).fetchall()
+    return [{"id": r[0], "title": str(r[1])} for r in rows]
+
+
+def _link(
+    conn: psycopg.Connection, rec_id: str, insight_id: str | None, source_ids: list[str]
+) -> bool:
+    """Add a finding's evidence to its card and tie the card to the weak point.
+
+    True when the card was merged into the one that already covers that weak
+    point. A card somebody has decided on is never merged away.
+    """
+    conn.execute(
+        "UPDATE cmap.recommendation SET source_ids = ARRAY("
+        "SELECT DISTINCT s FROM unnest(source_ids || %s::uuid[]) s ORDER BY s) WHERE id = %s",
+        (source_ids, rec_id),
+    )
+    if insight_id is None:
+        return False
+    holder = conn.execute(
+        "SELECT id::text FROM cmap.recommendation "
+        "WHERE insight_id = %s AND merged_into IS NULL",
+        (insight_id,),
+    ).fetchone()
+    if holder is None:
+        conn.execute(
+            "UPDATE cmap.recommendation SET insight_id = %s "
+            "WHERE id = %s AND insight_id IS NULL AND merged_into IS NULL",
+            (insight_id, rec_id),
+        )
+        return False
+    if holder[0] == rec_id:
+        return False
+    merged = conn.execute(
+        "UPDATE cmap.recommendation SET merged_into = %s, insight_id = %s "
+        "WHERE id = %s AND status = 'proposed' AND insight_id IS NULL "
+        "AND merged_into IS NULL RETURNING source_ids::text[]",
+        (holder[0], insight_id, rec_id),
+    ).fetchone()
+    if merged is None:
+        return False
+    _link(conn, holder[0], None, merged[0])
+    return True
+
+
 def _store(conn: psycopg.Connection, community_id: str, rec: dict[str, Any]) -> str:
     row = conn.execute(
         "INSERT INTO cmap.recommendation (community_id, problem, explanations, options, "
-        "experiment) VALUES (%s, %s, %s, %s, %s) RETURNING id",
+        "experiment) VALUES (%s, %s, %s, %s, %s) RETURNING id::text",
         (
             community_id,
             rec["problem"],
@@ -398,6 +471,7 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
         "candidates": 0,
         "recommendations": 0,
         "duplicates": 0,
+        "merged": 0,
         "failed": 0,
         "capped": False,
     }
@@ -406,12 +480,11 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
     pool = get_pool(cfg)
     with pool.connection() as conn:
         candidates = _candidates(conn)
-        existing_problems = [
-            str(row[0])
-            for row in conn.execute(
-                "SELECT problem FROM cmap.recommendation"
-            ).fetchall()
-        ]
+        stored = conn.execute(
+            "SELECT id::text, problem FROM cmap.recommendation ORDER BY created_at, id"
+        ).fetchall()
+    existing_ids = [row[0] for row in stored]
+    existing_problems = [str(row[1]) for row in stored]
     stats["candidates"] = len(candidates)
     existing_vectors = embed_texts(existing_problems, cfg) if existing_problems else []
     for candidate in candidates:
@@ -420,6 +493,7 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
             if len(titles) != len(candidate["source_ids"]):
                 continue
             quotes = _quotes(conn, candidate)
+            insights = _insights(conn, candidate["source_ids"])
         evidence = [str(candidate["finding"].get("text") or "")]
         evidence.extend(item["quote"] for item in quotes)
         try:
@@ -430,6 +504,7 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
                 )
                 .replace("{{context}}", _context(candidate, quotes, titles, frontier))
                 .replace("{{existing_problems}}", _existing_block(existing_problems))
+                .replace("{{insights}}", _existing_block([i["title"] for i in insights]))
             )
             result = frontier.ask(prompt)
         except FrontierCapReached:
@@ -439,8 +514,16 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
             logger.warning("recommendation failed: %s", exc)
             stats["failed"] += 1
             continue
-        if _duplicate_index(result.get("duplicate_of"), len(existing_problems)):
+        picked = _duplicate_index(result.get("insight"), len(insights))
+        insight_id = insights[picked - 1]["id"] if picked else None
+        known = _duplicate_index(result.get("duplicate_of"), len(existing_problems))
+        if known:
             stats["duplicates"] += 1
+            with pool.connection() as conn:
+                stats["merged"] += _link(
+                    conn, existing_ids[known - 1], insight_id, candidate["source_ids"]
+                )
+                conn.commit()
             continue
         rec = _normalise(result, set(titles), _has_numbers(evidence))
         if rec is None:
@@ -454,12 +537,26 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
             logger.warning("recommendation duplicate check failed: %s", exc)
             stats["failed"] += 1
             continue
-        if any(_cosine(vector, other) >= DEDUPE_COSINE for other in existing_vectors):
+        same = next(
+            (
+                n
+                for n, other in enumerate(existing_vectors)
+                if _cosine(vector, other) >= DEDUPE_COSINE
+            ),
+            None,
+        )
+        with pool.connection() as conn:
+            rec_id = (
+                _store(conn, candidate["community_id"], rec)
+                if same is None
+                else existing_ids[same]
+            )
+            stats["merged"] += _link(conn, rec_id, insight_id, candidate["source_ids"])
+            conn.commit()
+        if same is not None:
             stats["duplicates"] += 1
             continue
-        with pool.connection() as conn:
-            _store(conn, candidate["community_id"], rec)
-            conn.commit()
+        existing_ids.append(rec_id)
         existing_problems.append(rec["problem"])
         existing_vectors.append(vector)
         stats["recommendations"] += 1

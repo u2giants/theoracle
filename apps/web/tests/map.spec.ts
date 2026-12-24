@@ -221,8 +221,17 @@ test('recommendations page sorts by sources and hides rejected cards', async ({
   await expect(cards.first()).toContainText('The data is incomplete');
   await expect(cards.first().getByTestId('recommendation-options')).toContainText('No change');
   await page.screenshot({ path: resolve(SHOTS, '07-recommendations-page.png'), fullPage: true });
-  await cards.first().getByRole('button', { name: 'Accept' }).click();
-  await expect(cards.first().getByTestId('recommendation-status')).toContainText('accepted');
+  const first = cards.first();
+  await first.getByLabel('Owner').fill('Licensing Manager');
+  await first.getByLabel('Why').fill('One approver holds everything up');
+  await first.getByRole('button', { name: 'Accept' }).click();
+  await expect(first.getByTestId('recommendation-status')).toContainText('accepted');
+  await expect(first.getByTestId('recommendation-decision')).toContainText(
+    'Owner: Licensing Manager · One approver holds everything up',
+  );
+  await first.getByRole('button', { name: 'Done' }).click();
+  await expect(first.getByTestId('recommendation-checks')).toContainText('After 90 days');
+  await page.screenshot({ path: resolve(SHOTS, '38-recommendation-done.png'), fullPage: true });
   await cards.nth(1).getByRole('button', { name: 'Reject' }).click();
   await expect(cards).toHaveCount(1);
   await expect(page.getByTestId('recommendations')).not.toContainText(ids.rec_small);
