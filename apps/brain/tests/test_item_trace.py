@@ -73,8 +73,14 @@ def test_licensing_records_become_events_linked_by_item_number(db: Any) -> None:
 
 
 def test_shared_item_number_is_never_linked(db: Any) -> None:
+    assert dl.ingest_item(db, _item())["links"] == 1
     counts = dl.ingest_item(db, _item(unique=False))
     assert counts["links"] == 0
+    assert not db.execute(
+        "SELECT 1 FROM cmap.process_object_link WHERE retracted_at IS NULL"
+    ).fetchone()
+    assert dl.ingest_item(db, _item(unique=False))["skipped"] == 1
+    assert dl.ingest_item(db, _item())["links"] == 1
 
 
 def test_licensing_records_are_tagged_with_the_licensing_function(
