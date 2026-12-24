@@ -1659,6 +1659,44 @@ def requeue_wrongly_quarantined(conn: Any, floor: datetime) -> int:
     return sum(queue_thread_reassembly(conn, "email", key) for (key,) in keys)
 
 
+def rebuild_lookalike_retractions(conn: Any, limit: int = 200) -> dict[str, int]:
+    """Rebuild kept email threads hidden only because another thread was withdrawn (#2030).
+
+    One-time repair, queued by hand. A thread qualifies when its source was retracted
+    in the same transaction as a source it was merely guessed to resemble, and none of
+    its own messages were withdrawn then. The hidden version keeps its retraction; its
+    content hash is set aside so ordinary intake, with its gate, cap and mailbox checks,
+    builds a new one from the live messages.
+    """
+    rows = conn.execute(
+        "WITH hidden AS (SELECT s.id FROM cmap.source s "
+        "WHERE s.origin = 'email' AND s.retracted_at IS NOT NULL "
+        "AND s.quarantine_reason IS NULL AND s.sha256 NOT LIKE '%%:look-alike-set-aside' "
+        "AND EXISTS (SELECT 1 FROM cmap.source_version v "
+        "  JOIN cmap.source n ON n.id = v.source_id WHERE v.supersedes_source_id = s.id "
+        "  AND v.origin = 'auto_similarity' AND v.decided_at IS NULL "
+        "  AND n.retracted_at = s.retracted_at) "
+        "AND EXISTS (SELECT 1 FROM cmap.intake_thread t JOIN cmap.intake_item i "
+        "  ON i.origin = t.origin AND i.thread_key = t.thread_key "
+        "  WHERE t.source_id = s.id AND t.origin = 'email' AND t.verdict = 'kept' "
+        "  AND i.retracted_at IS NULL AND i.drop_reason IS NULL) "
+        "AND NOT EXISTS (SELECT 1 FROM cmap.intake_thread t JOIN cmap.intake_item i "
+        "  ON i.origin = t.origin AND i.thread_key = t.thread_key "
+        "  WHERE t.source_id = s.id AND i.retracted_at = s.retracted_at) "
+        "ORDER BY s.id LIMIT %s) "
+        "UPDATE cmap.source s SET sha256 = s.sha256 || ':look-alike-set-aside' "
+        "FROM hidden WHERE s.id = hidden.id RETURNING s.id",
+        (limit,),
+    ).fetchall()
+    keys = conn.execute(
+        "SELECT thread_key FROM cmap.intake_thread WHERE origin = 'email' "
+        "AND verdict = 'kept' AND source_id = ANY(%s::uuid[])",
+        ([r[0] for r in rows],),
+    ).fetchall()
+    queued = sum(queue_thread_reassembly(conn, "email", key) for (key,) in keys)
+    return {"sources": len(rows), "queued": queued}
+
+
 def restore_false_withdrawals(conn: Any) -> int:
     """Clear withdrawals the source disproves (auditor finding, #768 B1).
 
@@ -1961,6 +1999,12 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
         return
     if payload.get("mode") == "mail_reread":
         logger.info("intake_collect: %s", run_mail_reread(get_settings()))
+        return
+    if payload.get("mode") == "rebuild_lookalike_retractions":
+        with get_pool(get_settings()).connection() as conn:
+            report = rebuild_lookalike_retractions(conn, int(payload.get("limit") or 200))
+            conn.commit()
+        logger.info("intake_collect: %s", report)
         return
     if payload.get("mode") == "clickup_restore_archived":
         from brain.intake.clickup_restore import run as restore_archived

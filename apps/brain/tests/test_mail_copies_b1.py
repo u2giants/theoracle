@@ -1124,3 +1124,54 @@ def test_reread_rebuilds_wrongly_quarantined_mail(
         "JOIN cmap.source s ON s.id = t.source_id WHERE t.thread_key = 'conv-1'"
     ).fetchone()
     assert new_source != old_source and retracted_at is None
+
+
+def test_rebuild_restores_only_threads_hidden_by_a_look_alike(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2030: bring back what the guess hid; a real withdrawal stays withdrawn."""
+    from brain.config import get_settings
+    from brain.intake import collect, ingest
+
+    monkeypatch.setenv("BRAIN_INTAKE_MAX_USD", "5")
+    get_settings.cache_clear()
+    sources = {}
+    for key in ("withdrawn", "bystander", "unlinked"):
+        _mail_item(db, provider_id=key, thread_key=key, body=f"plan {key}")
+        db.execute(
+            "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+            "VALUES ('email', %s, 'kept', 1)",
+            (key,),
+        )
+        assert ingest.ingest_thread(db, "email", key, key, T0)[0] == "created"
+        sources[key] = db.execute(
+            "SELECT source_id::text FROM cmap.intake_thread WHERE thread_key = %s", (key,)
+        ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin) VALUES "
+        "(%s, %s, 'auto_similarity'), (%s, %s, 'auto_similarity')",
+        (sources["withdrawn"], sources["bystander"], sources["bystander"], sources["withdrawn"]),
+    )
+    # What the old code did in one transaction.
+    db.execute("UPDATE cmap.source SET retracted_at = %s WHERE origin = 'email'", (T0,))
+    db.execute(
+        "UPDATE cmap.intake_item SET retracted_at = %s, suppress_recollect = true "
+        "WHERE thread_key = 'withdrawn'",
+        (T0,),
+    )
+    db.execute("DELETE FROM cmap.job")
+    db.commit()
+
+    collect.handle_intake_collect({"payload": {"mode": "rebuild_lookalike_retractions"}})
+    payloads = db.execute("SELECT payload FROM cmap.job WHERE kind = 'intake_ingest'").fetchall()
+    db.commit()
+    assert payloads == [({"origin": "email", "thread_prefix": "bystander"},)]
+    assert collect.rebuild_lookalike_retractions(db) == {"sources": 0, "queued": 0}
+    db.commit()
+    ingest.handle_intake_ingest({"payload": payloads[0][0]})
+    get_settings.cache_clear()
+    live = db.execute(
+        "SELECT t.thread_key FROM cmap.intake_thread t JOIN cmap.source s "
+        "ON s.id = t.source_id WHERE s.retracted_at IS NULL"
+    ).fetchall()
+    assert live == [("bystander",)]
