@@ -1382,3 +1382,23 @@ def test_reread_withdraws_nothing_while_mail_is_left_unread(
         "SELECT retracted_at FROM cmap.intake_item WHERE external_id = '<late@x>'"
     ).fetchone() == (None,)
     assert mail_copies.freshness(db, TENANT, BOX_A)["state"] == "incomplete"
+
+
+@pytest.mark.parametrize("path", ["message", "admin_deleted"])
+def test_a_withdrawal_without_a_reason_is_marked_at_once(
+    db: Any, storage: Any, path: str
+) -> None:
+    """#2104: a restart used to add this marker; now the withdrawal does."""
+    from brain.intake.retract import retract_intake_item, retract_or_delete_source_data
+
+    _mail_item(db, provider_id="p1", thread_key="no-reason", body="plan")
+    if path == "message":
+        ext = db.execute("SELECT external_id FROM cmap.intake_item").fetchone()[0]
+        assert retract_intake_item(db, "email", ext)
+    else:
+        source_id = _source(db, "no reason")
+        _link_thread_source(db, "no-reason", source_id)
+        retract_or_delete_source_data(db, [source_id], hard_delete=True)
+    assert db.execute(
+        "SELECT withdrawal_reason FROM cmap.intake_item WHERE retracted_at IS NOT NULL"
+    ).fetchall() == [("unknown_legacy",)]

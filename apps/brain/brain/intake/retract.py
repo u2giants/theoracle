@@ -200,7 +200,8 @@ def retract_or_delete_source_data(
             "  UNION SELECT origin, thread_key FROM cmap.intake_thread "
             "  WHERE source_id = ANY(%(ids)s::uuid[])"
             ") UPDATE cmap.intake_item i "
-            "SET retracted_at = COALESCE(i.retracted_at, now()), suppress_recollect = true "
+            "SET retracted_at = COALESCE(i.retracted_at, now()), suppress_recollect = true, "
+            "withdrawal_reason = COALESCE(i.withdrawal_reason, 'unknown_legacy') "
             "FROM threads t WHERE i.origin = t.origin AND i.thread_key = t.thread_key",
             p,
         )
@@ -325,7 +326,9 @@ def retract_intake_item(
     if legacy_mail_only and has_mail_occurrence(conn, external_id):
         return False
     row = conn.execute(
-        "UPDATE cmap.intake_item SET retracted_at = now(), suppress_recollect = true "
+        # No recorded reason means never restored automatically (#2104).
+        "UPDATE cmap.intake_item SET retracted_at = now(), suppress_recollect = true, "
+        "withdrawal_reason = COALESCE(withdrawal_reason, 'unknown_legacy') "
         "WHERE origin = %s AND external_id = %s AND retracted_at IS NULL "
         "RETURNING thread_key",
         (origin, external_id),

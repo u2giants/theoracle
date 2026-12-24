@@ -107,6 +107,68 @@ def test_sweep_marks_a_lost_send_failed(
     assert _conv(db)[1] == "closed"
 
 
+@pytest.mark.parametrize("reason", ["done", "unusable", "send_failed", "no_answer"])
+def test_closing_releases_a_question_still_in_flight(
+    db: Any, enabled: None, sent: list[dict[str, Any]], reason: str
+) -> None:
+    """#2104: a restart used to repair these; now closing does."""
+    _open(db, sent)
+    states = "SELECT state FROM cmap.open_question"
+    assert [r[0] for r in db.execute(states).fetchall()].count("asked") == 1
+    conv_mod.close_conversation(db, _conv(db)[0], reason)
+    assert "asked" not in [r[0] for r in db.execute(states).fetchall()]
+
+
+@pytest.mark.parametrize("state", ["answered", "dismissed"])
+def test_closing_never_reopens_a_settled_question(
+    db: Any, enabled: None, sent: list[dict[str, Any]], state: str
+) -> None:
+    _open(db, sent)
+    db.execute(
+        "UPDATE cmap.open_question SET state = %s WHERE state = 'asked'", (state,)
+    )
+    conv_mod.close_conversation(db, _conv(db)[0], "done")
+    states = db.execute("SELECT state FROM cmap.open_question").fetchall()
+    assert (state,) in states
+
+
+def test_closing_leaves_a_question_live_with_someone_else(
+    db: Any, enabled: None, sent: list[dict[str, Any]]
+) -> None:
+    _open(db, sent)
+    first = _conv(db)[0]
+    other = conv_mod.open_conversation(
+        db, "00000000-0000-4000-8000-0000000000a1", "en"
+    )
+    db.execute(
+        "INSERT INTO cmap.interview_turn (conversation_id, seq, direction, kind, "
+        "text, question_id) SELECT %s, 1, 'out', 'question', 'again', id "
+        "FROM cmap.open_question WHERE state = 'asked'",
+        (other,),
+    )
+    conv_mod.close_conversation(db, first, "done")
+    states = [r[0] for r in db.execute("SELECT state FROM cmap.open_question").fetchall()]
+    assert states.count("asked") == 1
+
+
+@pytest.mark.parametrize("reason", ["done", "unusable", "send_failed"])
+def test_a_released_question_is_not_sent_straight_back(
+    db: Any, enabled: None, sent: list[dict[str, Any]], reason: str
+) -> None:
+    """Nothing more that day; after "done" or no usable reply, never to them."""
+    _open(db, sent, n=1)
+    conv_mod.close_conversation(db, _conv(db)[0], reason)
+    before = len(sent)
+    assert tick_mod.run_interview_tick()["asked"] == 0
+    assert len(sent) == before
+    db.execute(
+        "UPDATE cmap.interview_conversation SET opened_at = now() - interval '2 days'"
+    )
+    db.commit()
+    again = tick_mod.run_interview_tick()["asked"]
+    assert again == (1 if reason == "send_failed" else 0)
+
+
 # ------------------------------------------------------------------ lane switch
 
 
