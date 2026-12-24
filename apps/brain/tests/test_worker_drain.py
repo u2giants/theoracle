@@ -425,6 +425,72 @@ def test_intake_ingest_claimed_before_older_read_backlog(db: Any) -> None:
     assert first is not None and str(first["id"]) == ingest_id
 
 
+@pytest.mark.parametrize("prefer", [True, False])
+@pytest.mark.parametrize(
+    ("last_general", "scoped_waiting", "general_next"),
+    [
+        ("running", True, False),
+        ("5 minutes", True, False),
+        ("31 minutes", True, True),
+        (None, True, True),
+        ("5 minutes", False, True),
+    ],
+)
+def test_general_intake_and_single_conversations_take_turns(
+    db: Any,
+    last_general: str | None,
+    scoped_waiting: bool,
+    general_next: bool,
+    prefer: bool,
+) -> None:
+    """#2030: neither a general run nor the single-conversation jobs may starve."""
+    if last_general == "running":
+        db.execute(
+            "INSERT INTO cmap.job (kind, payload, lane, state, started_at) VALUES "
+            "('intake_ingest', '{}', %s, 'running', now() - interval '3 hours')",
+            (MAIN_LANE,),
+        )
+    elif last_general:
+        db.execute(
+            "INSERT INTO cmap.job (kind, payload, lane, state, finished_at) VALUES "
+            "('intake_ingest', '{}', %s, 'done', now() - %s::interval)",
+            (MAIN_LANE, last_general),
+        )
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane, created_at) VALUES "
+        "('intake_ingest', '{}', %s, now() - interval '1 day')",
+        (MAIN_LANE,),
+    )
+    if scoped_waiting:
+        db.execute(
+            "INSERT INTO cmap.job (kind, payload, lane) VALUES ('intake_ingest', "
+            "'{\"origin\": \"email\", \"thread_prefix\": \"t1\"}', %s)",
+            (MAIN_LANE,),
+        )
+    db.commit()
+    job = worker.claim_next_job(
+        MAIN_LANE, kinds=worker.FRESH_READER_KINDS, prefer_priority=prefer
+    )
+    assert job is not None and ("thread_prefix" not in job["payload"]) is general_next
+
+
+@pytest.mark.parametrize("prefer", [True, False])
+def test_due_general_intake_goes_before_older_single_conversations(
+    db: Any, prefer: bool
+) -> None:
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane, created_at) VALUES "
+        "('intake_ingest', '{\"thread_prefix\": \"t1\"}', %s, now() - interval '1 day'), "
+        "('intake_ingest', '{}', %s, now())",
+        (MAIN_LANE, MAIN_LANE),
+    )
+    db.commit()
+    job = worker.claim_next_job(
+        MAIN_LANE, kinds=worker.FRESH_READER_KINDS, prefer_priority=prefer
+    )
+    assert job is not None and job["payload"] == {}
+
+
 def test_reader_claims_read_source_before_older_classify_extract(db: Any) -> None:
     """#768: general readers drain fresh read_source jobs ahead of older classify_extract backlogs."""
     db.execute(
