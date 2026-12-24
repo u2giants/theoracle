@@ -556,12 +556,15 @@ def discover_task_attachments(
     else:
         vis, allowed, qreason = "quarantined", [], "missing_workspace_acl"
 
+    private_space = acl is not None and acl.in_private_space(task_obj)
     out: list[AttachmentCandidate] = []
     seen_surface_keys: set[tuple[str, str, str]] = set()
 
     def _add(cand: AttachmentCandidate | None) -> None:
         if cand is None:
             return
+        if private_space:
+            cand.locator["private_space"] = True
         k = (cand.surface, cand.parent_id, cand.provider_id)
         if k not in seen_surface_keys:
             seen_surface_keys.add(k)

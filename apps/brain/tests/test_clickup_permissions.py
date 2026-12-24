@@ -131,7 +131,13 @@ def test_lists_inherit_and_unknown_containers_fail_closed(db: Any) -> None:
 
     assert scope("L_OPEN", "OPEN") == ("workspace", [])
     assert scope("L_ARCHIVED", "OPEN") == ("workspace", [])
-    assert scope("L_PRIV", "PRIV") == ("restricted", [ADMIN])
+    # Owner ruling 2026-12-24 (#2053): tasks are usable company-wide, Docs are not.
+    assert scope("L_PRIV", "PRIV") == ("workspace", [])
+    assert acl.resolve_doc_visibility({"parent": {"id": "PRIV", "type": 4}})[:2] == (
+        "restricted",
+        [ADMIN],
+    )
+    assert scope("L_HIDDEN", "PRIV") == ("quarantined", [])
     assert scope("L_GUEST", "GUEST") == ("quarantined", [])
     # An open space cannot vouch for a list the listing never showed.
     assert acl.resolve_task_visibility(
@@ -878,6 +884,80 @@ def test_withdrawn_task_is_not_fetched_when_targeted(sweep: _Sweep) -> None:
     sweep.run(task_ids=["T1"])
     assert not [p for p in sweep.asked if p.startswith("/api/v2/task/")]
     assert sweep.live() == []
+
+
+def test_private_space_is_used_company_wide_but_never_shown(sweep: _Sweep) -> None:
+    """Owner ruling 2026-12-24 (#2053): "Company-wide, like email"."""
+    from brain.mail_privacy import redact_mail
+    from brain.visibility import source_visible_sql
+
+    sweep.routes |= _workspace(
+        {"id": "OPEN", "private": False},
+        {"id": "PRIV", "private": True, "members": [{"user": {"id": 1}}]},
+    )
+    sweep.routes["/api/v2/space/OPEN/list"] = {"lists": [{"id": "L1"}]}
+    sweep.routes["/api/v2/space/PRIV/list"] = {"lists": [{"id": "L2"}]}
+    sweep.task("T1", "a1")
+    sweep.task("T2", "a2")
+    detail = sweep.routes["/api/v2/task/T2"]
+    detail |= {"list": {"id": "L2"}, "space": {"id": "PRIV"}}
+    db = sweep.db
+    db.execute(
+        "UPDATE cmap.intake_item SET raw = %s WHERE thread_key = 'T2'",
+        (json.dumps({"id": "T2", "space": {"id": "PRIV"}}),),
+    )
+    db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, "
+        "external_ref) VALUES ('transcript', 'Synthetic thread', 'x', 'sha-t2', 1, "
+        "'clickup', 'T2')"
+    )
+    db.commit()
+    sweep.run()
+
+    # A non-member's answer may use both files.
+    vis_sql, params = source_visible_sql("s", STAFF)
+    usable = {
+        ref: sid
+        for ref, sid in db.execute(
+            f"SELECT s.external_ref, s.id::text FROM cmap.source s WHERE {vis_sql}",
+            params,
+        ).fetchall()
+    }
+    assert set(usable) == {"a1", "a2", "T2"}
+
+    # Nobody gets the private space's own text, title or file.
+    chunk = db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 0, '{}', 'Synthetic raw text', 3) RETURNING id::text",
+        (usable["a2"],),
+    ).fetchone()[0]
+    cites = [
+        {"source_id": sid, "title": ref, "quote": "Synthetic raw text"}
+        for ref, sid in sorted(usable.items())
+    ] + [{"chunk_id": chunk, "quote": "Synthetic raw text"}]
+    out = redact_mail(db, {"answer": "Synthetic finding.", "citations": cites})
+    withheld = [c.get("raw_withheld", False) for c in out["citations"]]
+    assert withheld == [True, False, True, True]
+    assert out["answer"] == "Synthetic finding."
+    assert out["citations"][1] == cites[1]
+    assert out["citations"][2] == {
+        "source_id": usable["a2"],
+        "reference": {"system": "clickup"},
+        "raw_withheld": True,
+    }
+
+    # A space ClickUp leaves out keeps its rule; one opened to all loses it.
+    for spaces, kept in (([], ["PRIV"]), ([{"id": "PRIV", "private": False}], [])):
+        sweep.routes |= _workspace({"id": "OPEN", "private": False}, *spaces)
+        sweep.run(task_ids=["T1"])
+        db.rollback()
+        assert (
+            db.execute(
+                "SELECT cursor->'clickup_private_spaces' FROM cmap.connector_state "
+                "WHERE origin = 'clickup'"
+            ).fetchone()[0]
+            == kept
+        )
 
 
 def test_expired_link_is_refreshed_in_the_sweep(sweep: _Sweep) -> None:

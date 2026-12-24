@@ -1309,6 +1309,8 @@ def run_clickup_content(
                         wid = str(teams[0]["id"])
                     report["workspace_id"] = wid
                     acl = clickup_docs.resolve_workspace_acl(cu_cli, conn, wid)
+                    clickup_docs.remember_private_spaces(conn, acl)
+                    conn.commit()
 
                 media_links: list[dict[str, Any]] = []
                 if include_docs:

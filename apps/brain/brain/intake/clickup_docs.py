@@ -123,7 +123,14 @@ class WorkspaceAcl:
     def resolve_task_visibility(
         self, task: dict[str, Any]
     ) -> tuple[str, list[str], str | None]:
-        """Resolve task visibility from its list/folder/space hierarchy."""
+        """Who may use a task and its files, from its list/folder/space hierarchy.
+
+        Tasks of a private space are usable company-wide (owner ruling
+        2026-12-24, #2053); ``brain.mail_privacy`` keeps their raw text and
+        files from everyone. Docs keep their own permission.
+        """
+        if self.in_private_space(task):
+            return "workspace", [], None
         lid = str((task.get("list") or {}).get("id") or "")
         if lid and lid in self.lists:
             return self.lists[lid].to_visibility()
@@ -140,6 +147,32 @@ class WorkspaceAcl:
         if not self.spaces:
             return "quarantined", [], "workspace_acl_unloaded"
         return "quarantined", [], "unknown_task_container_acl"
+
+
+    def in_private_space(self, task: dict[str, Any]) -> bool:
+        """True when only the task's space, nothing narrower, is what limits it."""
+        space = self.spaces.get(str((task.get("space") or {}).get("id") or ""))
+        if space is None or not space.private or space.denied:
+            return False
+        lid = str((task.get("list") or {}).get("id") or "")
+        return self.lists.get(lid) == space if lid else True
+
+
+def remember_private_spaces(conn: Any, acl: WorkspaceAcl) -> None:
+    """Store which spaces are private, so replies can withhold their raw tasks.
+
+    A space ClickUp did not return this time keeps what was known about it.
+    """
+    private = [sid for sid, space in acl.spaces.items() if space.private]
+    conn.execute(
+        "UPDATE cmap.connector_state SET cursor = cursor || jsonb_build_object("
+        "'clickup_private_spaces', (SELECT COALESCE(jsonb_agg(DISTINCT sid), '[]') "
+        "FROM (SELECT unnest(%s::text[]) AS sid UNION "
+        "SELECT jsonb_array_elements_text(COALESCE(cursor->'clickup_private_spaces', '[]')) "
+        ") known WHERE sid = ANY(%s::text[]) OR sid <> ALL(%s::text[]))) "
+        "WHERE origin = 'clickup'",
+        (private, private, list(acl.spaces)),
+    )
 
 
 def _extract_member_user_ids(obj: dict[str, Any]) -> tuple[str, ...]:
