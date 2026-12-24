@@ -442,7 +442,7 @@ def _department_target(
     return sorted(pool.values(), key=_rank)[0]
 
 
-def _busy_employees(conn: psycopg.Connection) -> set[str]:
+def busy_employees(conn: psycopg.Connection) -> set[str]:
     """People who may not be sent a new question now (issue #604).
 
     Serial rule: anyone with a conversation that is not closed, or who
@@ -626,7 +626,7 @@ def run_interview_tick(settings: Settings | None = None) -> dict[str, Any]:
             "AND (priority IS NOT NULL OR target_employee_id IS NOT NULL) "
             "ORDER BY priority DESC NULLS LAST, created_at, id"
         ).fetchall()
-        busy = _busy_employees(conn)
+        busy = busy_employees(conn)
         for qid, text, entity_ids, manual, skipped, person, department in questions:
             # Re-read the switch every question so turning it off stops a run.
             if not interviews_enabled(conn, cfg):

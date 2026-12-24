@@ -1021,7 +1021,13 @@ def test_overview_preview_matches_the_real_send(
     }
 
     run_interview_tick()
-    assert [employee for employee, _ in sent] == [shown[by_department]]
+    assert sent == [
+        (shown[by_department], MESSAGE_TEMPLATE.format(question="Who signs approvals?"))
+    ]
+
+    # Now mid-interview: the real send passes them over, so the preview does too.
+    body = client.get("/interview/overview", headers=admin_headers).json()
+    assert next(q for q in body["questions"] if q["id"] == by_person)["next_target"] is None
 
 
 def test_skipped_questions_still_count_toward_cap(

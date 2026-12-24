@@ -24,7 +24,7 @@ from brain.api.deps import (
 from brain.config import get_settings
 from brain.db import enqueue_job, get_pool
 from brain.interview.inbound import handle_inbound, store_conversation_ref
-from brain.interview.tick import reachable_employees, select_target
+from brain.interview.tick import busy_employees, reachable_employees, select_target
 
 router = APIRouter()
 
@@ -202,7 +202,14 @@ def overview(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]:
         switch = conn.execute(
             "SELECT enabled FROM cmap.interview_setting WHERE id"
         ).fetchone()
-        reachable = reachable_employees(conn, settings.brain_interview_weekly_cap)
+        busy = busy_employees(conn)
+        reachable = {
+            key: value
+            for key, value in reachable_employees(
+                conn, settings.brain_interview_weekly_cap
+            ).items()
+            if value.employee_id not in busy
+        }
         names = {
             str(eid): str(name)
             for eid, name in conn.execute(
