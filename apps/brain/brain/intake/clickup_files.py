@@ -707,6 +707,21 @@ def refresh_attachment_url(
     return None
 
 
+def workspace_readable(client: httpx.Client, workspace_id: str) -> bool:
+    """Whether this sign-in still reads the workspace when one task is refused.
+
+    An expired sign-in, a rate limit or an outage raises, so a refusal is only
+    ever blamed on the task while everything else still answers.
+    """
+    try:
+        body = get_retry(client, f"{CLICKUP}/team/{workspace_id}/space").json()
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code not in (403, 404):
+            raise
+        return False
+    return bool(body.get("spaces"))
+
+
 def reconcile_file_links(
     conn: Any,
     workspace_id: str,
