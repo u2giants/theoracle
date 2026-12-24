@@ -469,3 +469,79 @@ def test_relation_dated_view_inherits_source_date(db: Any) -> None:
     assert by_kind["relation"] == ("2026-03-14", ORIGIN_MEETING)
     assert by_kind["mention"] == ("2026-03-14", ORIGIN_MEETING)
     assert len(rows) == 3
+
+
+# ------------------------------------------------- #520 D4: is it still true?
+
+
+def _old_process(db: Any) -> dict[str, Any]:
+    from flow_seed import make_flow, source
+
+    return make_flow(
+        db, "Ship samples", [{"name": "Pack", "performer": "Clerk", "ends_process": True}],
+        trigger="Sample is ready", source_id=source(db, "Old notes", date="2024-01-10"),
+    )
+
+
+def _still_true(db: Any) -> list[str]:
+    from brain import gaps
+
+    gaps.refresh_gaps()
+    db.rollback()
+    return [g["question"] for g in gaps.load_gaps(db) if g["kind"] == "still_true"]
+
+
+def test_stale_fact_marked_and_gap_created(db: Any) -> None:
+    from brain.flow_understanding import load_main_flows, main_flow_lines
+
+    flow = _old_process(db)
+    (loaded,) = load_main_flows(db, flow_id=flow["id"])
+    assert loaded["steps"][0]["last_confirmed"] == "2024-01-10"
+    assert "[MAY BE OUT OF DATE: newest source is from 2024-01]" in main_flow_lines(loaded)[0]
+    assert _still_true(db) == ["Is “Ship samples” still done this way?"]
+
+
+def test_confirmation_refreshes_date(db: Any) -> None:
+    import json
+
+    from flow_seed import entity, mention, source
+
+    from brain.flow_understanding import load_main_flows, main_flow_lines
+
+    flow = _old_process(db)
+    assert _still_true(db)
+    recent = datetime.now(ZoneInfo("UTC")).date().isoformat()
+    step = flow["steps"][0]
+    step["evidence_ids"].append(
+        mention(db, source(db, "This month", date=recent), entity(db, "Pack", "Step"),
+                "Pack", "Step", "We still pack it.")
+    )
+    db.execute(
+        "UPDATE cmap.process_flow SET main_steps = %s::jsonb WHERE id = %s",
+        (json.dumps([step]), flow["id"]),
+    )
+    db.commit()
+    (loaded,) = load_main_flows(db, flow_id=flow["id"])
+    assert loaded["steps"][0]["last_confirmed"] == recent
+    assert "OUT OF DATE" not in main_flow_lines(loaded)[0]
+    assert _still_true(db) == []
+
+
+def test_one_recent_step_does_not_vouch_for_the_old_ones(db: Any) -> None:
+    from flow_seed import make_flow, source
+
+    from brain.flow_understanding import load_main_flows, main_flow_lines
+
+    recent = source(db, "This month", date=datetime.now(ZoneInfo("UTC")).date().isoformat())
+    flow = make_flow(
+        db, "Ship samples",
+        [{"name": "Pack"}, {"name": "Label", "source_id": recent}],
+        source_id=source(db, "Old notes", date="2024-01-10"),
+    )
+    (loaded,) = load_main_flows(db, flow_id=flow["id"])
+    lines = main_flow_lines(loaded)
+    assert "last seen 2024-01" in lines[1]
+    assert "OUT OF DATE" not in lines[0] + lines[2]
+    assert _still_true(db) == [
+        "In “Ship samples”, are these steps still done this way: 1. Pack?"
+    ]

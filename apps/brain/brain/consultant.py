@@ -16,6 +16,7 @@ from psycopg.types.json import Json
 
 from brain.db import get_pool
 from brain.flow_understanding import understand_flows
+from brain.gaps import refresh_coverage_scores, refresh_gaps
 from brain.insights import refresh_insights, refresh_patterns
 from brain.metrics import refresh_order_to_invoice
 
@@ -29,6 +30,8 @@ STEPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("order_to_invoice", refresh_order_to_invoice),
     ("insights", refresh_insights),
     ("patterns", refresh_patterns),
+    ("gaps", refresh_gaps),
+    ("coverage", refresh_coverage_scores),
 )
 
 

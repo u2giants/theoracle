@@ -22,6 +22,7 @@ from brain.api.functions import item_assignments
 from brain.contradictions import entity_contradictions, list_rows
 from brain.db import get_pool
 from brain.flow_understanding import load_main_flows
+from brain.gaps import load_coverage
 from brain.graph.communities import _split_report_md
 from brain.graph.project import _load_edges
 from brain.graph.version import current_graph_version
@@ -39,7 +40,7 @@ MAX_QUOTES_PER_NEIGHBOUR = 5
 COMPANY_ISSUES = 10
 # Repair C5: the map page is organised by function. The card "top issues"
 # degrade to what exists today — open D3 conflicts and the gap rows D3 writes
-# (department = function name) — until F6's coverage scorecard lands.
+# (department = function name).
 CONFLICT_KINDS = ("true_contradiction", "policy_vs_practice", "precedes_cycle")
 FUNCTION_CARD_ISSUES = 3
 FUNCTION_PEOPLE_TYPES = ("Person", "Role")
@@ -309,8 +310,7 @@ def get_function_cards(user: Annotated[User, Depends(current_user)]) -> dict[str
     """One card per active function for the map page (repair C5).
 
     Left of the cards the page keeps the company report; each card carries
-    counts and the top open issues. The coverage score from F6 is not landed,
-    so no score is returned yet — the counts are the honest fallback.
+    counts, the top open issues and the F6 coverage score (null until counted).
     """
     del user
     with get_pool().connection() as conn:
@@ -324,6 +324,7 @@ def get_function_cards(user: Annotated[User, Depends(current_user)]) -> dict[str
         ).fetchall()
         counts = _function_counts(conn)
         issues = _function_issues(conn)
+        scores = {c["function_id"]: c["score"] for c in load_coverage(conn)}
     cards: list[dict[str, Any]] = []
     for function_id, key, name, description, report_id, report_md in rows:
         _, summary = _split_report_md(str(report_md or ""))
@@ -342,6 +343,7 @@ def get_function_cards(user: Annotated[User, Depends(current_user)]) -> dict[str
                 "person_count": card.get("people", 0),
                 "open_contradictions": card.get("contradictions", 0),
                 "open_gaps": card.get("gaps", 0),
+                "coverage_score": scores.get(function_id),
                 "top_issues": issues.get(function_id, [])[:FUNCTION_CARD_ISSUES],
             }
         )

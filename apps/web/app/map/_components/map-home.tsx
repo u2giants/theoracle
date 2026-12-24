@@ -8,8 +8,8 @@ import { LoadState, Markdown, SourceChip, StanceBadge } from './bits';
 
 // Repair C5: the map page is organised by business function. Left stays the
 // company report; the centre column is one card per curated function with its
-// counts and the open issues known today (disagreements and gaps). The F6
-// coverage score is not landed, so no score is shown yet.
+// counts, the open issues known today (disagreements and gaps) and, once counted,
+// the F6 coverage score.
 
 type Company = {
   id: string;
@@ -32,6 +32,7 @@ type FunctionCardData = {
   person_count: number;
   open_contradictions: number;
   open_gaps: number;
+  coverage_score?: number | null;
   top_issues: { text: string; kind: string }[];
 };
 
@@ -116,6 +117,9 @@ export function MapHome({ isAdmin }: { isAdmin: boolean }) {
           <Link className="underline" href="/map/flow" data-testid="company-flows-link">
             How the company runs
           </Link>
+          <Link className="underline" href="/map/coverage">
+            Still to learn
+          </Link>
           <Link className="underline" href="/map/insights">
             Weak points
           </Link>
@@ -191,6 +195,9 @@ export function MapHome({ isAdmin }: { isAdmin: boolean }) {
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-2">
+                  {typeof card.coverage_score === 'number' && (
+                    <p className="text-sm">{card.coverage_score} of 100 known</p>
+                  )}
                   <p className="line-clamp-3 text-sm text-muted-foreground">
                     {card.summary || card.description}
                   </p>

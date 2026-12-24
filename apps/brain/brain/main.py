@@ -16,6 +16,7 @@ from brain.api.eval import router as eval_router
 from brain.api.flags import router as flags_router
 from brain.api.flows import router as flows_router
 from brain.api.functions import router as functions_router
+from brain.api.gaps import router as gaps_router
 from brain.api.insights import router as insights_router
 from brain.api.intake import router as intake_router
 from brain.api.interview import router as interview_router
@@ -57,6 +58,7 @@ app.include_router(functions_router)
 app.include_router(flows_router)
 app.include_router(metrics_router)
 app.include_router(insights_router)
+app.include_router(gaps_router)
 app.include_router(authority_router)
 app.include_router(decisions_router)
 app.include_router(proactive_router)

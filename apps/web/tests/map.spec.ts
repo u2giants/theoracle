@@ -1410,3 +1410,22 @@ test('weak points name the processes and steps they were counted from', async ({
   );
   await page.screenshot({ path: resolve(SHOTS, '33-insights.png'), fullPage: true });
 });
+
+test('coverage page shows each score with its reasons and lets an admin drop a gap', async ({
+  page,
+  context,
+}) => {
+  seed();
+  await signIn(context);
+  await page.goto('/map/coverage');
+  const licensing = page.getByTestId('coverage').filter({ hasText: '3 of 4 steps say who does them' });
+  await expect(licensing).toContainText('of 100 known', { timeout: 60_000 });
+  const question = 'In “Artwork design”, who does this: 4. Send to licensing?';
+  const gap = licensing.getByTestId('gap').filter({ hasText: question });
+  await expect(gap).toHaveCount(1);
+  await licensing.getByText('How well each process is known').click();
+  await expect(licensing.getByTestId('process-score').first()).toContainText('of 100');
+  await page.screenshot({ path: resolve(SHOTS, '34-coverage.png'), fullPage: true });
+  await gap.getByRole('button', { name: `Does not matter: ${question}` }).click();
+  await expect(gap).toHaveCount(0);
+});
