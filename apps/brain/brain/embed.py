@@ -333,8 +333,9 @@ def embed_and_store(
     with pool.connection() as conn:
         if len(chunks) == 1:
             conn.execute(
-                "UPDATE cmap.chunk SET embedding = %s::vector WHERE id = %s",
-                (vector_literal(vectors[0]), chunks[0][0]),
+                "UPDATE cmap.chunk SET embedding = %s::vector "
+                "WHERE id = %s AND embedding IS DISTINCT FROM %s::vector",
+                (vector_literal(vectors[0]), chunks[0][0], vector_literal(vectors[0])),
             )
         else:
             # UPDATE ... FROM requires one matching vector per chunk.
@@ -349,7 +350,7 @@ def embed_and_store(
                 conn.execute(
                     "UPDATE cmap.chunk AS c SET embedding = v.embedding "
                     "FROM unnest(%s::uuid[], %s::vector[]) AS v(id, embedding) "
-                    "WHERE c.id = v.id",
+                    "WHERE c.id = v.id AND c.embedding IS DISTINCT FROM v.embedding",
                     (
                         [chunk_id for chunk_id, _ in batch],
                         [vector_literal(vector) for _, vector in batch],

@@ -48,6 +48,7 @@ The brain owns the Supabase **session pooler** (port 5432): it allows 15 clients
 
 - Reads: use the Supabase MCP.
 - Writes and long scans from a session: use **transaction mode** (port 6543). Take the 1Password field `oracle_session_pooler` (item `qcuyabwseaptvuzvtjejffi2ou`, vault `vibe_coding`), replace `:5432/` with `:6543/`, and connect with `psycopg.connect(url, prepare_threshold=None)`. Do not use session-level state (`SET` without `LOCAL`, advisory session locks, cursors across commits).
+- Never use `SET default_transaction_read_only`, `SET SESSION CHARACTERISTICS` or that setting as a connection option on port 6543. Connections are shared, so the setting outlives the script: on 2026-12-24 it made Oracle's own writes fail. For a read-only script set `conn.read_only = True` (psycopg), or run `SET TRANSACTION READ ONLY` or `SET LOCAL` inside one transaction.
 - Never hold a connection while you wait; reconnect per check.
 
 | `ORACLE_MCP_TOKEN` | Static bearer token for the remote MCP knowledge endpoint (`/api/mcp/mcp`). External AI agents present it to query approved business knowledge. If unset, the endpoint rejects all requests. | `.env.local`, Vercel | optional | yes for MCP access |
