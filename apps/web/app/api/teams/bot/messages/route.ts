@@ -220,9 +220,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return new NextResponse(null, { status: 200 });
   } catch (err) {
     console.error('[teams/bot] turn failed', err);
-    return NextResponse.json(
-      { error: 'bot_turn_failed', detail: err instanceof Error ? err.message : String(err) },
-      { status: 500 },
-    );
+    // Anyone can post here, so the detail stays in the server log (#2083).
+    return NextResponse.json({ error: 'bot_turn_failed' }, { status: 500 });
   }
 }
