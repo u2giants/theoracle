@@ -19,6 +19,8 @@ from map_seed import (
     seed_map,
 )
 
+from brain.api.map import LINKS_TIMED_OUT
+
 
 @pytest.fixture()
 def seeded(db: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
@@ -79,6 +81,31 @@ def test_community_detail_has_findings_and_graph(
         assert edge["source"] in node_ids and edge["target"] in node_ids
         assert edge["weight"] >= 1
     assert body["graph"]["truncated"] is False
+
+
+def test_community_page_opens_when_its_links_time_out(
+    seeded: dict[str, Any],
+    client: TestClient,
+    user_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1243: a cancelled link read costs the links, never the whole page."""
+
+    def slow(conn: Any, entity_ids: list[str]) -> list[dict[str, Any]]:
+        conn.execute("SELECT pg_sleep(30)")
+        raise AssertionError("the link read was not cancelled")
+
+    monkeypatch.setattr("brain.api.map.GRAPH_LINKS_TIMEOUT", "100ms")
+    monkeypatch.setattr("brain.api.map._load_edges", slow)
+    response = client.get(
+        f"/communities/{seeded['licensing_community_id']}", headers=user_headers
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["title"] == LICENSING_TITLE
+    assert body["findings"]
+    assert body["graph"]["nodes"] and body["graph"]["edges"] == []
+    assert body["graph"]["notice"] == LINKS_TIMED_OUT
 
 
 def test_community_detail_hides_children_with_no_text(

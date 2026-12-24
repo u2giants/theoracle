@@ -423,6 +423,7 @@ def test_operational_evidence_reaches_prompt_without_code(
         "item_trace_items": lambda *_: ([], []),
         "_flow_items": lambda *_: [],
         "_select_decisions": lambda *_: ([], []),
+        "_origin_passage_ids": lambda *_, **__: None,
         "_tokens": lambda text: len(text.split()),
         "_ask": ask,
         "_mark_disputed": lambda _chunks: None,
@@ -695,6 +696,7 @@ def test_function_scoped_authority_rule_does_not_flood_general_process_query(
 
     monkeypatch.setattr(answer, "_lexical_arms", _rec_lex)
     monkeypatch.setattr(answer, "_select_operational", real_select_op)
+    monkeypatch.setattr(answer, "_origin_passage_ids", lambda *_, **__: None)
     answer._select_operational(
         "Which shipment rule applies?",
         "[1.0]",
