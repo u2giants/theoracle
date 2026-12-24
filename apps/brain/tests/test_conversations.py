@@ -134,6 +134,40 @@ def test_each_asker_is_told_only_when_theirs_can_be_answered(
     assert db.execute("SELECT state FROM cmap.gap").fetchall() == [("open",)]
 
 
+def test_rechecks_stay_in_the_background_and_within_the_days_few(
+    db: Any, ask: Any, monkeypatch: pytest.MonkeyPatch, user_headers: dict[str, str],
+) -> None:
+    for n in range(conversations.RECHECKS_PER_DAY + 2):
+        ask(f"Who signs number {n}?", user_headers, answered=False)
+    db.execute("UPDATE cmap.conversation_turn SET created_at = now() - interval '2 days'")
+    db.commit()
+    surfaces: list[str] = []
+
+    def failing(*_a: Any, surface: str, **_k: Any) -> dict[str, Any]:
+        surfaces.append(surface)
+        raise RuntimeError("no model")
+
+    monkeypatch.setattr(conversations, "answer_question", failing)
+    with pytest.raises(RuntimeError):
+        conversations.refresh_unanswered()
+
+    def slow(*_a: Any, surface: str, **_k: Any) -> dict[str, Any]:
+        surfaces.append(surface)
+        clock[0] += conversations.RECHECK_SECONDS
+        return {"answered": False}
+
+    clock = [0.0]
+    monkeypatch.setattr(conversations, "answer_question", slow)
+    with monkeypatch.context() as patch:
+        patch.setattr(conversations.time, "monotonic", lambda: clock[0])
+        assert conversations.refresh_unanswered()["asked_again"] == 1
+    monkeypatch.setattr(conversations, "RECHECK_SECONDS", 1e9)
+    conversations.refresh_unanswered()
+    assert conversations.refresh_unanswered()["asked_again"] == 0
+    assert len(surfaces) == conversations.RECHECKS_PER_DAY
+    assert not {"web", "mcp"} & set(surfaces)
+
+
 def test_answer_is_withheld_once_its_reader_loses_a_source(
     db: Any, ask: Any, user_headers: dict[str, str]
 ) -> None:

@@ -24,6 +24,7 @@ import {
 import { brainService, isBrainToken } from '@/lib/brain-service';
 import { getTeamsBotAdapter, teamsBotAppId } from '@/lib/teams-bot-adapter';
 import { listTenantUsers } from '@/lib/microsoft-graph';
+import { serviceUrlForNewChat, trustedRef } from '@/lib/teams-service-url';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -89,8 +90,10 @@ async function openConversation(
   }
   const appId = teamsBotAppId();
   const tenantId = botTenantId();
-  const serviceUrl =
-    lookup.service_url ?? process.env.TEAMS_SERVICE_URL ?? DEFAULT_TEAMS_SERVICE_URL;
+  const serviceUrl = serviceUrlForNewChat(
+    lookup.service_url,
+    process.env.TEAMS_SERVICE_URL ?? DEFAULT_TEAMS_SERVICE_URL,
+  );
   const displayName = user.name ?? lookup.name ?? 'employee';
   const holder: { ref: Partial<ConversationReference> | null } = { ref: null };
   const parameters: ConversationParameters = {
@@ -168,7 +171,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return NextResponse.json({ error: 'brain unreachable' }, { status: 502 });
   }
 
-  let ref = lookup.conversation_ref ?? null;
+  // An old row may name an untrusted address: open a fresh chat instead (#2079).
+  let ref = trustedRef(lookup.conversation_ref);
   if (ref && !isPersonalRef(ref)) ref = null;
   if (!ref) {
     try {
