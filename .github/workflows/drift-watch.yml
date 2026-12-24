@@ -60,7 +60,7 @@ jobs:
           cache: pnpm
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile=false
+        run: pnpm install --frozen-lockfile
 
       - name: Check journal drift against production
         run: pnpm -w run db:check-drift
