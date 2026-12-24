@@ -49,6 +49,7 @@ from brain.extract.flat import ENTITY_TYPES
 from brain.extract.normalize import normalize_name
 from brain.extract.structured import deterministic_relation_ids_sql
 from brain.extract.tables import plan_table
+from brain.intake import email_files
 from brain.interview.conversation import awaits_reply, source_chain_ended
 from brain.llm import (
     OPENAI_BASE_URL,
@@ -2094,6 +2095,8 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
         and not awaits_reply(source_id)
     )
     origin = _source_origin(source_id)
+    if origin == "email" and email_files.skip_unless_allowed(source_id):
+        return
     message_mode = bool(origin) and message_relations_chosen(settings)
     if message_mode:
         _PEOPLE_CONTEXT.set(_people_context(source_id))
