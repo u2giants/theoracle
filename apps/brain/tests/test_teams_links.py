@@ -646,6 +646,7 @@ def test_permission_pages_are_all_read() -> None:
         {**ORG_LINK, "expirationDateTime": "2020-01-01T00:00:00Z"},
         {**ORG_LINK, "expirationDateTime": "soon"},
         {**ORG_LINK, "hasPassword": True},
+        {**ORG_LINK, "link": {"scope": "organization", "preventsDownload": True}},
         _named("emp-1", expirationDateTime="2020-01-01T00:00:00Z"),
     ],
 )

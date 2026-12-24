@@ -511,7 +511,7 @@ def _grant_live(grant: dict[str, Any]) -> bool:
     """A grant that gives reading rights now; anything unreadable does not count."""
     if not {"read", "write", "owner"} & set(grant.get("roles") or []):
         return False
-    if grant.get("hasPassword"):
+    if grant.get("hasPassword") or (grant.get("link") or {}).get("preventsDownload"):
         return False
     expires = grant.get("expirationDateTime")
     if not expires or str(expires).startswith("0001-"):  # Graph's "never"
