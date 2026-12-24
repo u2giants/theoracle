@@ -1347,22 +1347,8 @@ def _commit_wave(
             else:
                 existing = set()
 
-            kept_assignments: list[tuple[Mention, str, str]] = []
-            for m, rule, eid in assignments:
-                if eid in existing:
-                    kept_assignments.append((m, rule, eid))
-            if len(kept_assignments) != len(assignments):
-                # Re-group demoted items cleanly by (entity_type, normalized_name).
-                by_key: dict[tuple[str, str], tuple[Mention, list[Mention]]] = {}
-                for m, _rule, eid in assignments:
-                    if eid in existing:
-                        continue
-                    key = (m.entity_type, m.normalized_name)
-                    if key not in by_key:
-                        by_key[key] = (m, [])
-                    else:
-                        by_key[key][1].append(m)
-                new_items = list(new_items) + list(by_key.values())
+            # A mention whose target is gone stays unlinked for a later pass.
+            kept_assignments = [a for a in assignments if a[2] in existing]
 
             # Re-check cmap.entity_alias for new_items in case another writer added one.
             remaining_new: list[tuple[Mention, list[Mention]]] = []
@@ -1407,6 +1393,9 @@ def _commit_wave(
                     "SELECT v.mid, v.cid, v.same, v.reason "
                     "FROM unnest(%s::uuid[], %s::uuid[], %s::boolean[], %s::text[]) "
                     "AS v(mid, cid, same, reason) "
+                    # Judged outside the lock: either side may be gone by now.
+                    "WHERE EXISTS (SELECT 1 FROM cmap.entity e WHERE e.id = v.cid) "
+                    "AND EXISTS (SELECT 1 FROM cmap.mention m WHERE m.id = v.mid) "
                     "ON CONFLICT (mention_id, candidate_entity_id) DO NOTHING",
                     (
                         [d[0] for d in decision_rows],
