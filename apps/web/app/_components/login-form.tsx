@@ -4,12 +4,14 @@ import { useState } from 'react';
 import { createSupabaseBrowserClient } from '@oracle/auth/client';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { withPageSection } from '@/lib/sign-in-return';
 
 type Status = 'idle' | 'sending' | 'sent' | 'error';
 
 function callbackUrl(returnPath: string | null) {
   const url = new URL('/auth/callback', window.location.origin);
-  if (returnPath) url.searchParams.set('next', returnPath);
+  const next = withPageSection(returnPath, window.location.hash);
+  if (next) url.searchParams.set('next', next);
   return url.href;
 }
 
