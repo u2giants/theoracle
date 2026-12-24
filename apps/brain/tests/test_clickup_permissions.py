@@ -269,6 +269,34 @@ def test_replaced_file_leaves_shared_bytes_with_the_other_attachment(
     ).fetchone() == ("a2",)
 
 
+@pytest.mark.parametrize("body", [PDF + b"%v2\n", (403, b"")])
+@pytest.mark.parametrize("owner_gone", [False, True])
+def test_shared_bytes_are_left_by_their_second_attachment(
+    db: Any, storage: Any, body: Any, owner_gone: bool
+) -> None:
+    """#2054: a2's bytes are stored under a1, so a2's own id finds nothing."""
+    sid = _ingest(db, _candidate("a1", "T1"))["source_id"]
+    private = _candidate(
+        "a2", "T2", visibility_scope="restricted", allowed_employee_ids=[ADMIN]
+    )
+    assert _ingest(db, private)["source_id"] == sid
+    if owner_gone:
+        clickup_files.reconcile_file_links(db, "W1", seen=set(), task_id="T1")
+    _ingest(db, private, body)
+    live = db.execute(
+        "SELECT visibility_scope FROM cmap.source WHERE id = %s::uuid "
+        "AND retracted_at IS NULL AND visibility_scope <> 'quarantined'",
+        (sid,),
+    ).fetchone()
+    # Only the open task still carries the old file, unless it dropped it too.
+    assert live == (None if owner_gone else ("workspace",))
+    assert not db.execute(
+        "SELECT 1 FROM cmap.source_parent_link WHERE source_id = %s::uuid "
+        "AND parent_id = 'T2' AND retracted_at IS NULL",
+        (sid,),
+    ).fetchone()
+
+
 def test_returning_bytes_are_current_again(db: Any, storage: Any) -> None:
     """A -> B -> A reads A again and nothing supersedes it."""
     _ingest(db, _candidate("a1"))
@@ -535,6 +563,35 @@ def test_protected_page_restricts_its_children(db: Any, storage: Any) -> None:
     docs.set([{**PAGE, "pages": [child]}])
     docs.sync(db)
     assert _live_pages(db) == {"D1:P1": "workspace", "D1:P2": "workspace"}
+
+
+def test_protection_shown_only_in_the_page_list_counts(db: Any, storage: Any) -> None:
+    """#2054: for the page itself as well as everything below it."""
+    child = {"id": "P2", "name": "Two", "content": "Synthetic child"}
+    tree = [{**PAGE, "pages": [child]}]
+    docs = _Docs(tree)
+    docs.sync(db)
+    assert _live_pages(db) == {"D1:P1": "workspace", "D1:P2": "workspace"}
+    docs.set(tree, listing=[{"id": "P1", "protected": True, "pages": [{"id": "P2"}]}])
+    docs.sync(db)
+    assert _live_pages(db) == {}
+
+
+def test_files_follow_a_page_that_becomes_protected(db: Any, storage: Any) -> None:
+    """#2054: even when the pass that downloads files is switched off."""
+    page = {**PAGE, "content": f"Synthetic ![pic]({CDN}/doc1.pdf)"}
+    docs = _Docs([page])
+    media = docs.sync(db)["media_links"]
+    (cand,) = clickup_files.candidates_from_doc_media("W1", media)
+    with _client({"/doc1.pdf": (200, PDF)}) as cli:
+        sid = clickup_files.ingest_attachment_candidate(
+            db, cli, cand, resolver=_public_dns, enqueue_reads=False
+        )["source_id"]
+    db.commit()
+    assert _source(db, sid) == ("workspace", [], True)
+    docs.set([{**page, "protected": True}])
+    docs.sync(db)
+    assert _source(db, sid)[0] == "quarantined"
 
 
 def test_refused_or_cleared_doc_withdraws_its_pages(db: Any, storage: Any) -> None:

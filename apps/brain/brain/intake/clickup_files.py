@@ -53,10 +53,12 @@ from brain.read.attachment_relevance import (
 from brain.read.detect import KIND_IMAGE, DetectError, detect_kind
 from brain.read.pdfium_lock import pdfium_lock
 from brain.visibility import (
+    leave_shared_source,
     normalize_visibility,
     refresh_linked_visibility,
     release_provider,
     restrict_skipped_provider,
+    shared_source,
     upsert_provider_source,
 )
 
@@ -769,6 +771,15 @@ def reconcile_file_links(
         )
         dropped += 1
         if has_usable_carrier(conn, source_id):
+            if provider_id not in {p for _, _, p in seen}:
+                # It no longer counts as another holder of these bytes.
+                conn.execute(
+                    "UPDATE cmap.clickup_content_item SET source_id = NULL, "
+                    "status = 'retracted', updated_at = now() WHERE workspace_id = %s "
+                    "AND item_type = 'attachment' AND provider_id = %s "
+                    "AND source_id = %s::uuid",
+                    (workspace_id, provider_id, source_id),
+                )
             refresh_linked_visibility(conn, source_id)
         elif denied_reason is not None:
             quarantine_or_revoke_source(conn, source_id, denied_reason)
@@ -1009,6 +1020,15 @@ def ingest_attachment_candidate(
             provider_id=cand.provider_id,
         ):
             quarantine_or_revoke_source(conn, existing[0], reason)
+        shared = shared_source(conn, cand.workspace_id, "attachment", cand.provider_id)
+        if shared and not leave_shared_source(
+            conn,
+            shared[0],
+            workspace_id=cand.workspace_id,
+            item_type="attachment",
+            provider_id=cand.provider_id,
+        ):
+            quarantine_or_revoke_source(conn, shared[0], reason)
         _record_content_item(
             conn,
             cand,
