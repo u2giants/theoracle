@@ -12,8 +12,10 @@ from __future__ import annotations
 import json
 import math
 import random
+import uuid
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import psycopg
 import pytest
@@ -1225,3 +1227,50 @@ def test_whole_corpus_batch_takes_documents_before_mail(db: Any) -> None:
     assert len(batch) == 1 and batch[0].id != mail_mention
     ids = [m.id for m in _load_unresolved(db)]
     assert ids.index(doc_mention) < ids.index(mail_mention)
+
+
+def test_a_gone_candidate_or_mention_is_skipped(db: Any, frontier_env) -> None:
+    """#1921: the judge runs outside the entity lock, so what it chose can vanish."""
+    source = _seed_text(db, "Sample room booking and sample room review.", "gone")
+    kept_id = str(
+        db.execute(
+            "INSERT INTO cmap.entity (entity_type, canonical_name) "
+            "VALUES ('Process', 'Sample Room') RETURNING id"
+        ).fetchone()[0]
+    )
+    db.commit()
+    gone_entity = str(uuid.uuid4())
+    gone_mention = str(uuid.uuid4())
+    lost = _mention(db, source, "Process", "room booking", None)
+    linked = _mention(db, source, "Process", "sample room review", None)
+
+    def mention(mention_id: str, surface: str) -> resolve_mod.Mention:
+        return resolve_mod.Mention(
+            mention_id, "Process", surface, surface, None, surface, "", False
+        )
+
+    resolve_mod._commit_wave(
+        [
+            (mention(lost, "room booking"), "judge", gone_entity),
+            (mention(linked, "sample room review"), "judge", kept_id),
+        ],
+        [],
+        [
+            (lost, gone_entity, True, "gone candidate"),
+            (gone_mention, kept_id, False, "gone mention"),
+            (linked, kept_id, True, "both exist"),
+        ],
+        {},
+        MagicMock(),
+        MagicMock(),
+        None,
+        set(),
+        {},
+    )
+    db.commit()
+    rows = db.execute(
+        "SELECT mention_id::text FROM cmap.resolve_decision"
+    ).fetchall()
+    assert [r[0] for r in rows] == [linked]
+    assert _entity_of(db, linked) == kept_id
+    assert _entity_of(db, lost) == "None"
