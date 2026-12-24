@@ -31,7 +31,8 @@ def _clean_interviews(db: Any) -> None:
     db.execute("UPDATE public.employees SET locale = NULL")
     db.execute(
         "INSERT INTO cmap.employee_flags (employee_id, department, job_title, profile_answer, "
-        "profile_asked_at) VALUES (%s, 'Design', 'Designer', 'Designer in Design', now())",
+        "profile_asked_at, interviews_paused) "
+        "VALUES (%s, 'Design', 'Designer', 'Designer in Design', now(), false)",
         (EMPLOYEE_ID,),
     )
     db.commit()

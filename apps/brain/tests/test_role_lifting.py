@@ -32,8 +32,8 @@ def _employee(db: Any, name: str, role: str, department: str | None = None) -> s
     )
     if department is not None:
         db.execute(
-            "INSERT INTO cmap.employee_flags (employee_id, department, job_title) "
-            "VALUES (%s, %s, %s)",
+            "INSERT INTO cmap.employee_flags (employee_id, department, job_title, interviews_paused) "
+            "VALUES (%s, %s, %s, false)",
             (emp_id, department, role),
         )
     return emp_id
