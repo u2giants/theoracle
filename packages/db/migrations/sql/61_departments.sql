@@ -98,10 +98,12 @@ ON CONFLICT (employee_id, department_id) DO NOTHING;
 -- ---------------------------------------------------------------------------
 -- 5. updated_at trigger so admin edits bump the timestamp.
 -- ---------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION departments_touch_updated_at()
-RETURNS trigger AS $$
+-- Pinned here too: every migration run replays this file before 62 (#1091).
+CREATE OR REPLACE FUNCTION public.departments_touch_updated_at()
+RETURNS trigger
+SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
-  NEW.updated_at = now();
+  NEW.updated_at = pg_catalog.now();
   RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;

@@ -31,6 +31,7 @@ import logging
 import re
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -48,9 +49,19 @@ from brain.extract.flat import ENTITY_TYPES
 from brain.extract.normalize import normalize_name
 from brain.extract.structured import deterministic_relation_ids_sql
 from brain.interview.conversation import awaits_reply, source_chain_ended
-from brain.llm import post_chat_with_rescue
+from brain.llm import (
+    OPENAI_BASE_URL,
+    credit_breaker_open,
+    has_credit_fallback,
+    is_credit_exhausted,
+    is_non_retryable_exception,
+    mark_non_retryable,
+    post_chat_with_rescue,
+)
 from brain.llm_batch import (
     DEFAULT_POLL_DEADLINE_SECONDS,
+    FLEX_CONCURRENCY,
+    FLEX_DEADLINE_ERROR,
     BatchError,
     BatchItem,
     BatchResult,
@@ -150,6 +161,7 @@ class FrontierCapReached(RelationsError):
 
 _BILLING_MARKERS = (
     "insufficient_quota",
+    "credit_balance_exhausted",
     "insufficient credits",
     "no credits remaining",
     "requires more credits",
@@ -190,10 +202,23 @@ def _raise_if_billing_error(exc: BaseException) -> None:
         ) from exc
 
 
-def _raise_if_batch_billing_error(res: BatchResult) -> None:
-    """Abort before fallback if a batch/flex item failed for credit/key limits (#992)."""
-    if res.error:
-        _raise_if_billing_error(RelationsError(res.error))
+def _raise_if_batch_billing_error(
+    res: BatchResult,
+    *,
+    model: str | None = None,
+    settings: Settings | None = None,
+) -> None:
+    """Abort before fallback on billing errors unless a credit fallback provider exists (#992, #1365)."""
+    if not res.error:
+        return
+    if (
+        model is not None
+        and settings is not None
+        and is_credit_exhausted(res.error)
+        and has_credit_fallback(model, settings)
+    ):
+        return
+    _raise_if_billing_error(RelationsError(res.error))
 
 
 @dataclass
@@ -476,6 +501,7 @@ def build_message_prompt(
         load_message_relations_prompt()
         .replace("{{mentions_json}}", mentions_json)
         .replace("{{previous_context}}", previous_context)
+        .replace("{{people_context}}", _PEOPLE_CONTEXT.get() or "(not known)")
         .replace("{{chunk_text}}", chunk_text)
     ) + _prior_block(prior_context)
 
@@ -539,6 +565,7 @@ def _post_chat(
         timeout=180.0,
         error_cls=RelationsError,
         label="frontier relations",
+        stage=stage,
     )
 
 
@@ -888,12 +915,18 @@ def _load_chunks(source_id: str) -> tuple[str, list[tuple[str, str, str | None]]
 
 def _load_mentions(source_id: str) -> dict[str, list[tuple[str, str, str, str]]]:
     """Each chunk's mentions as ``(mention_id, entity_type, surface, normalized)``."""
+    # Match the complementary partial indexes in 074 and 082. Only long
+    # names need a heap read. All three text columns are NOT NULL.
+    select = (
+        "SELECT m.chunk_id, m.id, m.entity_type, m.surface_name, m.normalized_name "
+        "FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
+        "WHERE c.source_id = %s AND octet_length(m.entity_type) + "
+        "octet_length(m.surface_name) + octet_length(m.normalized_name) "
+    )
     with get_pool().connection() as conn:
         rows = conn.execute(
-            "SELECT m.chunk_id, m.id, m.entity_type, m.surface_name, m.normalized_name "
-            "FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
-            "WHERE c.source_id = %s",
-            (source_id,),
+            select + "<= 2400 UNION ALL " + select + "> 2400",
+            (source_id, source_id),
         ).fetchall()
     by_chunk: dict[str, list[tuple[str, str, str, str]]] = {}
     for chunk_id, mention_id, entity_type, surface, normalized in rows:
@@ -1139,6 +1172,23 @@ def _record_drop_reasons(
         conn.commit()
 
 
+_PEOPLE_CONTEXT: ContextVar[str] = ContextVar(
+    "relations_people_context", default=""
+)
+
+
+def _people_context(source_id: str) -> str:
+    """R1.1: sender, recipients, their jobs and side for a message source."""
+    try:
+        from brain.resolve.parties import people_context_for_source
+
+        with get_pool().connection() as conn:
+            return people_context_for_source(conn, source_id)
+    except Exception as exc:  # noqa: BLE001 - context is help, never a blocker
+        logger.warning("people context unavailable for %s: %s", source_id, exc)
+        return ""
+
+
 def _source_origin(source_id: str) -> str | None:
     """Return ``cmap.source.origin`` (set on #607 message-intake sources)."""
     with get_pool().connection() as conn:
@@ -1308,14 +1358,19 @@ def _sanitize_message_payload(
 
 
 def _call_with_retries(
-    prompt: str, chunk_id: str, counters: _Counters
-) -> dict[str, Any]:
+    prompt: str,
+    chunk_id: str,
+    counters: _Counters,
+    call: Callable[[str, _Counters], Any] | None = None,
+) -> Any:
     for attempt in range(1, CALL_ATTEMPTS + 1):
         try:
-            return _call_model(prompt, counters)
+            return (call or _call_model)(prompt, counters)
         except FrontierCapReached:
             raise
         except (RelationsError, httpx.HTTPError) as exc:
+            if is_non_retryable_exception(exc) or _is_billing_error(exc):
+                raise
             if attempt == CALL_ATTEMPTS:
                 raise
             logger.warning(
@@ -1379,9 +1434,7 @@ def _process_window(
     else:
         anchor_text = window[-1][1]
         previous_context = "\n\n".join(text for _cid, text, _mentions in window[:-1])
-        prompt = build_prompt(
-            anchor_text, known, previous_context, prior_context
-        )
+        prompt = build_prompt(anchor_text, known, previous_context, prior_context)
         payload = _call_with_retries(prompt, chunk_id, counters)
         covered = (chunk_id,)
     relations, new_mentions, drops = validate_response(window_pairs, by_key, payload)
@@ -1406,6 +1459,26 @@ def _bump_batch_usage(usage: dict[str, int], counters: _Counters) -> None:
         counters.bump("frontier_cached_tokens", int(usage["cached_tokens"]))
     if usage.get("total_tokens"):
         counters.bump("frontier_tokens", int(usage["total_tokens"]))
+
+
+def _skip_slow_window(
+    res: BatchResult, cid: str, failed_ids: set[str], round_no: int
+) -> bool:
+    """Give up a window whose flex call ran past its deadline (#768).
+
+    A call still rate limited after its shared backoff is skipped the same
+    way: the inline fallback took 90-180 s per call and stalled bundles.
+    Retrying it inline would hold the whole bundle again, so it is recorded
+    as a failed passage for the retry sweep and the rest of the bundle lands.
+    """
+    err = res.error or ""
+    rate_limited = err.startswith("flex HTTP 429") and not is_credit_exhausted(err)
+    if err != FLEX_DEADLINE_ERROR and not rate_limited:
+        return False
+    failed_ids.add(cid)
+    logger.warning("relations chunk %s skipped in Pass %d: %s", cid, round_no, err[:60])
+    record_chunk_failure(cid, "relations", f"skipped: {err[:60]} in Pass {round_no}")
+    return True
 
 
 def _run_message_batch(
@@ -1461,6 +1534,7 @@ def _run_message_batch(
     failed = 0
     written = 0
     relation_count = 0
+    direct_credit_exhausted = False
     try:
         p1_items = [
             BatchItem(
@@ -1494,7 +1568,16 @@ def _run_message_batch(
             if res.status == "ok" and res.payload is not None:
                 p1_payloads[cid] = res.payload
                 continue
-            _raise_if_batch_billing_error(res)
+            _raise_if_batch_billing_error(res, model=model, settings=settings)
+            if (
+                res.error
+                and is_credit_exhausted(res.error)
+                and has_credit_fallback(model, settings)
+            ):
+                direct_credit_exhausted = True
+            if _skip_slow_window(res, cid, failed_ids, 1):
+                failed += 1
+                continue
             try:
                 p1_payloads[cid] = _call_with_retries(
                     build_message_prompt(
@@ -1536,19 +1619,38 @@ def _run_message_batch(
                 for cid in p2_ids
             ]
             try:
-                p2_out = _message_model_call(
-                    model,
-                    p2_items,
-                    settings=settings,
+                p2_out = (
+                    None
+                    if direct_credit_exhausted
+                    else _message_model_call(
+                        model,
+                        p2_items,
+                        settings=settings,
+                    )
                 )
-                counters.bump("batch_rounds")
+                if p2_out is not None:
+                    counters.bump("batch_rounds")
+                else:
+                    counters.bump("frontier_calls", -len(p2_ids))
                 for cid in p2_ids:
-                    res = p2_out[cid]
-                    _bump_batch_usage(res.usage, counters)
-                    if res.status == "ok" and res.payload is not None:
-                        p2_payloads[cid] = res.payload
-                        continue
-                    _raise_if_batch_billing_error(res)
+                    if p2_out is not None:
+                        res = p2_out[cid]
+                        _bump_batch_usage(res.usage, counters)
+                        if res.status == "ok" and res.payload is not None:
+                            p2_payloads[cid] = res.payload
+                            continue
+                        _raise_if_batch_billing_error(
+                            res, model=model, settings=settings
+                        )
+                        if (
+                            res.error
+                            and is_credit_exhausted(res.error)
+                            and has_credit_fallback(model, settings)
+                        ):
+                            direct_credit_exhausted = True
+                        if _skip_slow_window(res, cid, failed_ids, 2):
+                            failed += 1
+                            continue
                     try:
                         p2_payloads[cid] = _call_with_retries(
                             build_message_audit_prompt(
@@ -1628,21 +1730,42 @@ def _run_message_batch(
         p3_out_map: dict[str, dict[str, Any]] = {}
         if p3_items:
             try:
-                p3_out = _message_model_call(
-                    model,
-                    p3_items,
-                    settings=settings,
+                p3_out = (
+                    None
+                    if direct_credit_exhausted
+                    else _message_model_call(
+                        model,
+                        p3_items,
+                        settings=settings,
+                    )
                 )
-                counters.bump("batch_rounds")
+                if p3_out is not None:
+                    counters.bump("batch_rounds")
+                else:
+                    counters.bump("frontier_calls", -len(p3_items))
                 for item in p3_items:
                     scid = item.custom_id
                     parent_cid = scid.split("__s", 1)[0]
-                    res = p3_out[scid]
-                    _bump_batch_usage(res.usage, counters)
-                    if res.status == "ok" and res.payload is not None:
-                        p3_out_map[scid] = res.payload
-                        continue
-                    _raise_if_batch_billing_error(res)
+                    if p3_out is not None:
+                        res = p3_out[scid]
+                        _bump_batch_usage(res.usage, counters)
+                        if res.status == "ok" and res.payload is not None:
+                            p3_out_map[scid] = res.payload
+                            continue
+                        _raise_if_batch_billing_error(
+                            res, model=model, settings=settings
+                        )
+                        if (
+                            res.error
+                            and is_credit_exhausted(res.error)
+                            and has_credit_fallback(model, settings)
+                        ):
+                            direct_credit_exhausted = True
+                        if parent_cid in failed_ids:
+                            continue
+                        if _skip_slow_window(res, parent_cid, failed_ids, 3):
+                            failed += 1
+                            continue
                     try:
                         p3_out_map[scid] = _call_with_retries(
                             item.prompt, parent_cid, counters
@@ -1751,7 +1874,9 @@ FLEX_COALESCED_MESSAGE_JOBS = 15
 # at 48 windows (six waves x three rounds of multi-minute flex calls) bundles
 # ran 28-39 minutes with eight relations workers and wrote nothing until the
 # end, so every crash lost them (2026-12-09 9:30 PM EST, #768).
-FLEX_BUNDLE_MAX_WINDOWS = 8
+# 2026-12-14 (#768): the cap tracks FLEX_CONCURRENCY so a bundle is still one
+# wave per round (~25 minutes), now carrying three times the windows.
+FLEX_BUNDLE_MAX_WINDOWS = FLEX_CONCURRENCY
 # Owner ruling 2026-12-03 7:20 PM EST (#768): email/Teams relations keep the
 # batch discount. OpenAI flex is billed at the batch rate (owner ruling
 # 2026-12-08, #768), so after 30 minutes the batch is cancelled and its
@@ -1772,7 +1897,9 @@ def _message_model_call(
     inside the job and a brain restart no longer strands three batch rounds.
     """
     if settings.brain_relations_flex:
-        return run_flex(model, items, settings=settings, parse=parse_relations_json)
+        return run_flex(
+            model, items, settings=settings, parse=parse_relations_json, cache=True
+        )
     return submit_and_wait_batch(
         model,
         items,
@@ -1805,6 +1932,8 @@ def _claim_sibling_message_jobs(
             "WHERE j.kind = 'relations' AND j.state = 'queued' AND j.run_after <= now() "
             "  AND j.lane = %s "
             "  AND s.origin IS NOT NULL AND NOT COALESCE(s.colab_offload, false) "
+            # A drained worker claims nothing new, siblings included.
+            "  AND NOT COALESCE((SELECT draining FROM cmap.worker_setting WHERE id), false) "
             "  AND (NOT (j.payload ? 'generation') OR j.payload->>'generation' "
             "       IS NOT DISTINCT FROM generation.id) "
             "ORDER BY j.created_at "
@@ -1884,13 +2013,20 @@ def handle_relations(job: dict[str, Any]) -> None:
     )
     origin = _source_origin(source_id)
     message_mode = bool(origin) and message_relations_chosen(settings)
+    if message_mode:
+        _PEOPLE_CONTEXT.set(_people_context(source_id))
+    # Imported late: pair_relations builds on this module.
+    from brain.extract import pair_relations  # noqa: PLC0415
+
+    pair_mode = not origin and not defer_to_colab and pair_relations.enabled(settings)
     active_stage = "relations_messages" if message_mode else "relations"
     model = stage_model(settings, active_stage)
-    if model is None and not defer_to_colab:
-        raise RelationsError("BRAIN_FRONTIER_MODEL is not set")
-    prompt_hash = (
-        message_relations_prompt_hash() if message_mode else relations_prompt_hash()
-    )
+    if message_mode:
+        prompt_hash = message_relations_prompt_hash()
+    elif pair_mode:
+        prompt_hash = pair_relations.prompt_hash()
+    else:
+        prompt_hash = relations_prompt_hash()
     mentions = _load_mentions(source_id)
     done = _load_done(source_id, prompt_hash)
     counters = _Counters(settings)
@@ -1911,7 +2047,16 @@ def handle_relations(job: dict[str, Any]) -> None:
                 other_id, other_text, _kind = chunks[at]
                 window.append((other_id, other_text, mentions.get(other_id, [])))
             pending.append((chunk_id, window))
-    if not done:
+    if model is None and not defer_to_colab and pending:
+        # The retry sweep needs both a partial source and a failed passage
+        # whose marker the next successful extraction will clear.
+        reason = f"skipped: no model seat for stage {active_stage}"
+        logger.warning("relations source=%s %s", source_id, reason)
+        record_chunk_failure(pending[0][0], "relations", reason)
+        if finish_source(source_id, generation=generation) is not None:
+            source_chain_ended(source_id, failed=True, generation=generation)
+        return
+    if not done and not pair_mode:
         # A fresh extraction (first run, or a new prompt hash): replace the
         # source's old relations rather than adding to them (repair plan A8).
         if not _clear_relations(source_id, generation=generation):
@@ -1923,7 +2068,11 @@ def handle_relations(job: dict[str, Any]) -> None:
             len(pending),
         )
         return
-    claimed = _load_identity_index(source_id)
+    # Uploads clear when their first new result is in hand, so an outage of the
+    # models leaves an already read document with the connections it had.
+    claimed = None if pair_mode and not done else _load_identity_index(source_id)
+    claim_lock = threading.Lock()
+    superseded = False
 
     cap_error: FrontierCapReached | None = None
     written = 0
@@ -1931,6 +2080,7 @@ def handle_relations(job: dict[str, Any]) -> None:
     relation_count = 0
     any_sibling_succeeded = False
     billing_error: Exception | None = None
+    non_retryable_failed = 0
 
     sync_pending = pending
     more_left = False
@@ -1947,6 +2097,11 @@ def handle_relations(job: dict[str, Any]) -> None:
                 source_id,
                 model,
             )
+        elif credit_breaker_open(OPENAI_BASE_URL) and has_credit_fallback(model, settings):
+            # Keep the primary slice on sync fallback without touching siblings.
+            if settings.brain_relations_flex and len(pending) > FLEX_BUNDLE_MAX_WINDOWS:
+                sync_pending = pending[:FLEX_BUNDLE_MAX_WINDOWS]
+                more_left = True
         else:
             assert model is not None
             window_cap = (
@@ -2056,7 +2211,10 @@ def handle_relations(job: dict[str, Any]) -> None:
                         unsettled_siblings.pop(str(sib_jid), None)
                         continue
                     _record_drop_reasons(
-                        sib_sid, sib_drops, resuming=sib_resuming, generation=sib_generation
+                        sib_sid,
+                        sib_drops,
+                        resuming=sib_resuming,
+                        generation=sib_generation,
                     )
                     sib_state = finish_source(sib_sid, generation=sib_generation)
                     if sib_state is None:
@@ -2092,28 +2250,44 @@ def handle_relations(job: dict[str, Any]) -> None:
         else {}
     )
 
+    def _claimed() -> _IdentityIndex | None:
+        """The dedupe index, once old relations are gone; None if re-read since."""
+        nonlocal claimed, superseded
+        with claim_lock:
+            if claimed is None and not superseded:
+                if _clear_relations(source_id, generation=generation):
+                    claimed = _load_identity_index(source_id)
+                else:
+                    superseded = True
+            return claimed
+
     def _one(item: tuple[str, list[WindowEntry]]) -> ChunkResult:
         """Extract, embed and store one window's relations."""
         token = _ACTIVE_RELATIONS_STAGE.set(active_stage)
         try:
-            result = _process_window(
-                item[0],
-                item[1],
-                counters,
-                message_mode=message_mode,
-                prior_context=sync_prior.get(item[0], ""),
-            )
+            if pair_mode:
+                result = pair_relations.extract_window(item[0], item[1], counters)
+            else:
+                result = _process_window(
+                    item[0],
+                    item[1],
+                    counters,
+                    message_mode=message_mode,
+                    prior_context=sync_prior.get(item[0], ""),
+                )
         finally:
             _ACTIVE_RELATIONS_STAGE.reset(token)
         with_retries(
             lambda: _embed_new_mentions(result, counters),
             f"embedding new mentions of chunk {item[0]}",
         )
-        _write_result(result, prompt_hash, model, claimed)
+        index = _claimed()
+        if index is not None:
+            _write_result(result, prompt_hash, model, index)
         return result
 
     if sync_pending:
-        with ThreadPoolExecutor(max_workers=CONCURRENCY) as pool:
+        with ThreadPoolExecutor(thread_name_prefix="brain-job", max_workers=CONCURRENCY) as pool:
             futures = {pool.submit(_one, item): item[0] for item in sync_pending}
             for future in as_completed(futures):
                 try:
@@ -2130,6 +2304,8 @@ def handle_relations(job: dict[str, Any]) -> None:
                     # Keep every finished chunk; note this one and carry on, so a
                     # single bad call never stops the chain (repair plan A2).
                     failed += 1
+                    if is_non_retryable_exception(exc):
+                        non_retryable_failed += 1
                     logger.warning(
                         "relations chunk %s failed for good: %s", futures[future], exc
                     )
@@ -2138,6 +2314,8 @@ def handle_relations(job: dict[str, Any]) -> None:
                 written += 1
                 relation_count += len(result.relations)
     _record_usage(job.get("id"), counters.usage)
+    if superseded:
+        return
     _record_drop_reasons(
         source_id, counters.drops, resuming=bool(done), generation=generation
     )
@@ -2157,6 +2335,10 @@ def handle_relations(job: dict[str, Any]) -> None:
         raise RelationsError(
             f"provider credit or key-limit error; job will retry: {billing_error}"
         ) from billing_error
+    if failed and not written and non_retryable_failed == failed:
+        raise mark_non_retryable(
+            RelationsError(f"all {failed} relations chunks failed with non-retryable errors")
+        )
     if failed and not written:
         # Every chunk failed: never finish done with nothing written (#992).
         raise RelationsError(f"all {failed} relations chunks failed; job will retry")

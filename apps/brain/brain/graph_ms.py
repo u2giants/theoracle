@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import httpx
@@ -39,10 +39,38 @@ def graph_token() -> str:
     return r.json()["access_token"]
 
 
-def get_retry(client: httpx.Client, url: str, **kw: Any) -> httpx.Response:
+class GraphAuth(httpx.Auth):
+    """Bearer auth that re-mints the token and retries once on HTTP 401.
+
+    Graph intermittently rejects a freshly minted app-only token (seen three
+    times on #768, Dec 15-16, 4-16 min into ordinary delta passes); one fresh
+    token clears it instead of marking the whole email origin auth_expired.
+    """
+
+    def __init__(self) -> None:
+        self._token: str | None = None
+
+    def auth_flow(self, request: httpx.Request):  # type: ignore[override]
+        if self._token is None:
+            self._token = graph_token()
+        request.headers["Authorization"] = f"Bearer {self._token}"
+        response = yield request
+        if response.status_code == 401:
+            self._token = graph_token()
+            request.headers["Authorization"] = f"Bearer {self._token}"
+            yield request
+
+
+def get_retry(
+    client: httpx.Client, url: str, *, remaining: Callable[[], float] | None = None, **kw: Any
+) -> httpx.Response:
     """GET with up to eight tries on 429 and 5xx; other errors raise at once."""
     for attempt in range(8):
+        if remaining is not None:
+            kw["timeout"] = min(60.0, remaining())
         r = client.get(url, **kw)
+        if remaining is not None:
+            remaining()
         if r.status_code != 429 and r.status_code < 500:
             r.raise_for_status()
             return r
@@ -54,6 +82,8 @@ def get_retry(client: httpx.Client, url: str, **kw: Any) -> httpx.Response:
             delay = min(max(float(reset) - time.time(), 1.0), 60.0)
         else:
             delay = min(2**attempt, 60)
+        if remaining is not None and delay >= remaining():
+            raise TimeoutError("Graph retry exceeds collection deadline")
         time.sleep(delay)
     r.raise_for_status()
     return r
@@ -63,7 +93,8 @@ PAGING_DUPLICATES = [0]
 
 
 def graph_pages(
-    client: httpx.Client, url: str, params: dict | None = None
+    client: httpx.Client, url: str, params: dict | None = None, *, require_value: bool = False,
+    remaining: Callable[[], float] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Yield every ``value`` item across pages, following ``@odata.nextLink``.
 
@@ -79,9 +110,13 @@ def graph_pages(
         if url in seen_links:
             raise GraphPagingError("Graph paging loop: a nextLink repeated")
         seen_links.add(url)
-        body = get_retry(client, url, params=params).json()
+        body = get_retry(client, url, params=params, remaining=remaining).json()
+        if require_value and not isinstance(body.get("value"), list):
+            raise GraphPagingError("Graph collection page is missing its items")
         params = None  # the nextLink already carries the query
         for item in body.get("value", []):
+            if remaining is not None:
+                remaining()
             item_id = item.get("id") if isinstance(item, dict) else None
             if item_id is not None:
                 if item_id in seen_ids:

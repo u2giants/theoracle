@@ -249,3 +249,25 @@ def test_uncited_designflow_stage_records_are_added(monkeypatch):
     assert [item["source_id"] for item in result["citations"]] == [design]
     assert any("Licensor concept approval" in topic for topic in result["unknowns"])
     assert result["supported_share"] == 1.0
+
+
+def test_item_trace_answer_includes_delivery_evidence(monkeypatch):
+    monkeypatch.setattr(
+        item_journey, "get_pool", lambda: SimpleNamespace(connection=lambda: nullcontext(None))
+    )
+    trace = {
+        "steps_total": 0,
+        "records": {"order_lines": ["SO1:1"]},
+        "handoffs": [],
+        "delivery_status": "pod_received",
+        "delivery_basis": "Coldlion bills only after proof of delivery arrives.",
+        "delivery_source_ids": ["invoice-source"],
+        "missing_evidence": [],
+    }
+
+    lines, evidence = item_journey._item_trace_items(["ITEM1"], lambda *_: trace)
+
+    text = "Delivery status: proof of delivery received. " + trace["delivery_basis"]
+    assert lines[1] == f"- {text} (sources: invoice-source)"
+    assert evidence[1] == {"text": text, "source_ids": ["invoice-source"]}
+    assert len(lines) == len(evidence)

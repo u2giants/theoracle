@@ -7,6 +7,7 @@ stage replays recorded frontier responses from
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -535,7 +536,10 @@ def test_clean_message_quote_preserves_in_body_labels_and_strips_speaker() -> No
     )
 
     win_clickup = [("c1", "Task name: Fall Launch\nStatus: In Progress")]
-    assert _clean_message_quote(win_clickup, "Status: In Progress") == "Status: In Progress"
+    assert (
+        _clean_message_quote(win_clickup, "Status: In Progress")
+        == "Status: In Progress"
+    )
     assert (
         _clean_message_quote(win_clickup, "Task name: Fall Launch")
         == "Task name: Fall Launch"
@@ -547,8 +551,7 @@ def test_clean_message_quote_preserves_in_body_labels_and_strips_speaker() -> No
         == "We ship Tuesday"
     )
     assert (
-        _clean_message_quote(win_turn, "Jessica: We ship Tuesday")
-        == "We ship Tuesday"
+        _clean_message_quote(win_turn, "Jessica: We ship Tuesday") == "We ship Tuesday"
     )
 
 
@@ -607,7 +610,7 @@ def test_handle_relations_sibling_failure_propagates_to_source_chain_ended(
 
     fake_embeddings(monkeypatch)
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier")
-    monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-6-sol")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-sib")
     monkeypatch.setenv("BRAIN_RELATIONS_FLEX", "false")
     get_settings.cache_clear()
@@ -659,11 +662,25 @@ def test_handle_relations_sibling_failure_propagates_to_source_chain_ended(
                             }
                         ],
                         "new_mentions": [
-                            {"key": "x1", "type": "Decision", "name": f"dec {idx}", "quote": quote},
-                            {"key": "x2", "type": "Artifact", "name": f"spec {idx}", "quote": quote},
+                            {
+                                "key": "x1",
+                                "type": "Decision",
+                                "name": f"dec {idx}",
+                                "quote": quote,
+                            },
+                            {
+                                "key": "x2",
+                                "type": "Artifact",
+                                "name": f"spec {idx}",
+                                "quote": quote,
+                            },
                         ],
                     },
-                    usage={"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+                    usage={
+                        "prompt_tokens": 10,
+                        "completion_tokens": 10,
+                        "total_tokens": 20,
+                    },
                 )
             return out
 
@@ -677,8 +694,9 @@ def test_handle_relations_sibling_failure_propagates_to_source_chain_ended(
         monkeypatch.setattr(
             rel_mod,
             "source_chain_ended",
-            lambda sid, *, failed, **_kwargs: chain_calls.append((sid, failed))
-            or False,
+            lambda sid, *, failed, **_kwargs: (
+                chain_calls.append((sid, failed)) or False
+            ),
         )
         after_calls: list[str] = []
         monkeypatch.setattr(
@@ -746,6 +764,47 @@ def test_billing_error_retries_job_without_failing_chunks(
     assert failed_rows == 0
 
 
+def test_missing_relations_model_finishes_source_with_retryable_passage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from brain.extract import relations
+
+    events: list[tuple[Any, ...]] = []
+    settings = relations.Settings(brain_colab_lease_enabled=False)
+    monkeypatch.setattr(relations, "get_settings", lambda: settings)
+    monkeypatch.setattr(relations, "_source_origin", lambda _: None)
+    monkeypatch.setattr(relations, "stage_model", lambda *_: None)
+    chunks = [
+        ("chatter", "Hi", "chatter"),
+        ("done", "Already extracted", None),
+        ("pending", "Still needs extraction", None),
+    ]
+    monkeypatch.setattr(relations, "_load_chunks", lambda _: ("pdf", chunks))
+    monkeypatch.setattr(relations, "_load_mentions", lambda _: {})
+    monkeypatch.setattr(relations, "_load_done", lambda *_: {"done"})
+    monkeypatch.setattr(
+        relations,
+        "record_chunk_failure",
+        lambda cid, stage, _: events.append((cid, stage)),
+    )
+
+    def finish(source_id: str, *, generation: tuple[str | None]) -> str:
+        events.append((source_id, generation))
+        return "partial"
+
+    monkeypatch.setattr(relations, "finish_source", finish)
+    monkeypatch.setattr(
+        relations, "source_chain_ended",
+        lambda sid, *, failed, generation: events.append((sid, failed, generation)),
+    )
+    relations.handle_relations({"payload": {"source_id": "source"}})
+    assert events == [
+        ("pending", "relations"),
+        ("source", ("chatter",)),
+        ("source", True, ("chatter",)),
+    ]
+
+
 def test_is_billing_error_markers() -> None:
     """402, OpenAI insufficient_quota and OpenRouter key limits count as billing."""
     import httpx
@@ -763,6 +822,9 @@ def test_is_billing_error_markers() -> None:
         RelationsError(
             "provider openai returned HTTP 429: You have no credits remaining."
         )
+    )
+    assert _is_billing_error(
+        RelationsError('flex HTTP 429: {"error": {"code": "credit_balance_exhausted"}}')
     )
     assert _is_billing_error(RelationsError("403 Key limit exceeded (daily limit)"))
     assert not _is_billing_error(RelationsError("upstream 500"))
@@ -795,6 +857,9 @@ def test_message_batch_billing_error_aborts_without_failing_chunks_or_siblings(
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier")
     monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-6-luna")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-bill-batch")
+    monkeypatch.setattr(
+        "brain.seats.shared_model_routes", lambda _: {"gpt-6-luna": "openai-direct"}
+    )
     monkeypatch.setenv("BRAIN_RELATIONS_FLEX", "true")
     get_settings.cache_clear()
 
@@ -949,3 +1014,237 @@ def test_flex_relations_bundle_claims_few_siblings(
         assert len(claimed) == expected
     finally:
         get_settings.cache_clear()
+
+
+def test_message_batch_credit_exhausted_falls_back_to_straitly(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When OpenAI flex hits credit_balance_exhausted and Straitly is configured,
+    message relations fall back via post_chat_with_rescue instead of failing (#1365)."""
+    from brain.extract import relations as rel_mod
+    from brain.llm_batch import BatchItem, BatchResult
+
+    fake_embeddings(monkeypatch)
+    monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier")
+    monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai-direct/gpt-6-luna")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-oa")
+    monkeypatch.setenv("STRAITLY_API_KEY", "sk-test-straitly")
+    monkeypatch.setattr(
+        "brain.seats.shared_model_routes", lambda _: {"gpt-6-luna": "openai-direct"}
+    )
+    monkeypatch.setattr(
+        "brain.seats.shared_model_fallbacks",
+        lambda _: {"gpt-6-luna": "straitly-direct"},
+    )
+    monkeypatch.setenv("BRAIN_RELATIONS_FLEX", "true")
+    get_settings.cache_clear()
+
+    try:
+        sid = db.execute(
+            "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, read_state) "
+            "VALUES ('transcript', 'Fallback Msg', 'cmap/fallback/0', 'sha-fallback-0', 30, 'email', 'extracting') "
+            "RETURNING id::text"
+        ).fetchone()[0]
+        db.execute(
+            "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+            "VALUES (%s, 0, %s, %s, 10)",
+            (sid, Json({"turn": 1}), "Alex: Approve spec 0."),
+        )
+        jid = db.execute(
+            "INSERT INTO cmap.job (kind, payload, state) "
+            "VALUES ('relations', %s, 'running') RETURNING id",
+            (Json({"source_id": sid}),),
+        ).fetchone()[0]
+        db.commit()
+
+        flex_calls = 0
+
+        def fake_flex(
+            model: str, items: list[BatchItem], **_kw: Any
+        ) -> dict[str, BatchResult]:
+            nonlocal flex_calls
+            del model
+            flex_calls += 1
+            return {
+                item.custom_id: BatchResult(
+                    custom_id=item.custom_id,
+                    status="error",
+                    payload=None,
+                    error='flex HTTP 429: {"error": {"code": "credit_balance_exhausted", "message": "You have no credits remaining."}}',
+                )
+                for item in items
+            }
+
+        p_ok = {
+            "relations": [
+                {
+                    "from": "x1",
+                    "to": "x2",
+                    "type": "APPLIES_TO",
+                    "description": "Approve spec 0.",
+                    "stance": "report",
+                    "confidence": 0.9,
+                    "quote": "Approve spec 0.",
+                }
+            ],
+            "new_mentions": [
+                {
+                    "key": "x1",
+                    "type": "Decision",
+                    "name": "dec 0",
+                    "quote": "Approve spec 0.",
+                },
+                {
+                    "key": "x2",
+                    "type": "Artifact",
+                    "name": "spec 0",
+                    "quote": "Approve spec 0.",
+                },
+            ],
+        }
+        sync_calls = 0
+
+        def fake_sync(
+            messages: list[dict[str, Any]], settings: Any, max_tokens: int = 8000
+        ) -> dict[str, Any]:
+            nonlocal sync_calls
+            del messages, settings, max_tokens
+            sync_calls += 1
+            return {"choices": [{"message": {"content": json.dumps(p_ok)}}]}
+
+        monkeypatch.setattr(rel_mod, "run_flex", fake_flex)
+        monkeypatch.setattr(rel_mod, "_post_chat", fake_sync)
+
+        rel_mod.handle_relations({"id": jid, "payload": {"source_id": sid}})
+
+        assert flex_calls == 1  # Pass 2/3 skip OpenAI flex once direct credit fails
+        assert sync_calls == 3  # Pass 1, Pass 2, Pass 3
+        state = db.execute(
+            "SELECT read_state FROM cmap.source WHERE id = %s", (sid,)
+        ).fetchone()[0]
+        assert state == "read"
+    finally:
+        get_settings.cache_clear()
+
+
+def test_message_batch_credit_exhausted_still_aborts_if_straitly_also_billing_fails(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When both OpenAI flex and Straitly fallback hit billing errors, job retries (#992)."""
+    from brain.extract import relations as rel_mod
+    from brain.llm_batch import BatchResult
+
+    fake_embeddings(monkeypatch)
+    monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier")
+    monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai-direct/gpt-6-luna")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-oa")
+    monkeypatch.setenv("STRAITLY_API_KEY", "sk-test-straitly")
+    monkeypatch.setattr(
+        "brain.seats.shared_model_routes", lambda _: {"gpt-6-luna": "openai-direct"}
+    )
+    monkeypatch.setattr(
+        "brain.seats.shared_model_fallbacks",
+        lambda _: {"gpt-6-luna": "straitly-direct"},
+    )
+    monkeypatch.setenv("BRAIN_RELATIONS_FLEX", "true")
+    get_settings.cache_clear()
+
+    try:
+        sid = db.execute(
+            "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, read_state) "
+            "VALUES ('transcript', 'Both Billing Fail', 'cmap/fallback/1', 'sha-fallback-1', 30, 'email', 'extracting') "
+            "RETURNING id::text"
+        ).fetchone()[0]
+        db.execute(
+            "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+            "VALUES (%s, 0, %s, %s, 10)",
+            (sid, Json({"turn": 1}), "Alex: Approve spec 1."),
+        )
+        jid = db.execute(
+            "INSERT INTO cmap.job (kind, payload, state) "
+            "VALUES ('relations', %s, 'running') RETURNING id",
+            (Json({"source_id": sid}),),
+        ).fetchone()[0]
+        db.commit()
+
+        monkeypatch.setattr(
+            rel_mod,
+            "run_flex",
+            lambda model, items, **_kw: {
+                item.custom_id: BatchResult(
+                    custom_id=item.custom_id,
+                    status="error",
+                    payload=None,
+                    error='flex HTTP 429: {"error": {"code": "credit_balance_exhausted"}}',
+                )
+                for item in items
+            },
+        )
+        monkeypatch.setattr(
+            rel_mod,
+            "_post_chat",
+            lambda *_a, **_k: (_ for _ in ()).throw(
+                RelationsError(
+                    "provider straitly returned HTTP 402: insufficient credits"
+                )
+            ),
+        )
+
+        with pytest.raises(RelationsError, match="credit or key-limit"):
+            rel_mod.handle_relations({"id": jid, "payload": {"source_id": sid}})
+    finally:
+        get_settings.cache_clear()
+
+
+def test_slow_window_is_skipped_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#768: a window past its flex deadline is recorded failed, not retried inline."""
+    from brain.extract import relations as rel
+    from brain.llm_batch import FLEX_DEADLINE_ERROR, BatchResult
+
+    noted: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        rel, "record_chunk_failure", lambda cid, stage, err: noted.append((cid, err))
+    )
+    failed: set[str] = set()
+    slow = BatchResult(
+        custom_id="c1", status="error", payload=None, error=FLEX_DEADLINE_ERROR
+    )
+    other = BatchResult(custom_id="c2", status="error", payload=None, error="boom")
+    assert rel._skip_slow_window(slow, "c1", failed, 2) is True
+    assert rel._skip_slow_window(other, "c2", failed, 2) is False
+    assert failed == {"c1"} and noted[0][0] == "c1" and "Pass 2" in noted[0][1]
+
+
+def test_long_mentions_before_and_after_index_build(db: Any) -> None:
+    import random
+    import string
+
+    from brain.db import run_sql
+    from brain.extract.relations import _load_mentions
+    from brain.migrate import SQL_DIR
+
+    # Low repetition so PostgreSQL compression cannot hide an oversized entry.
+    rng = random.Random(1673)
+    names = ["".join(rng.choices(string.ascii_letters, k=1800)) for _ in range(2)]
+    source_id = _seed_text(db, " ".join(names), "long-mentions")
+    db.execute("DROP INDEX IF EXISTS cmap.mention_chunk_short_covering_idx")
+    db.execute("DROP INDEX IF EXISTS cmap.mention_chunk_overflow_idx")
+
+    def insert(name: str) -> None:
+        db.execute(
+            "INSERT INTO cmap.mention "
+            "(chunk_id, entity_type, surface_name, normalized_name, quote) "
+            "SELECT id, 'Person', %s, %s, %s FROM cmap.chunk WHERE source_id = %s",
+            (name, name.lower(), name, source_id),
+        )
+        db.commit()
+
+    insert(names[0])
+    run_sql(SQL_DIR / "074_mention_chunk_covering_index.sql")
+    run_sql(SQL_DIR / "082_mention_chunk_overflow_index.sql")
+    insert(names[1])
+    insert("Jessica")
+    rows = [row for chunk in _load_mentions(source_id).values() for row in chunk]
+    assert sorted(row[2:] for row in rows) == sorted(
+        (name, name.lower()) for name in [*names, "Jessica"]
+    )

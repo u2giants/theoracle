@@ -94,7 +94,7 @@ def _responses_line(
 
 def test_build_jsonl_appends_json_hint_and_strips_prefix() -> None:
     raw = build_responses_batch_jsonl(
-        "openai/gpt-6-luna",
+        "openai/gpt-5.2",
         [
             BatchItem(custom_id="p1", prompt="Extract operational facts."),
             BatchItem(custom_id="p2", prompt="Return JSON only for this passage."),
@@ -102,7 +102,7 @@ def test_build_jsonl_appends_json_hint_and_strips_prefix() -> None:
     )
     rows = [json.loads(line) for line in raw.splitlines()]
     assert [r["custom_id"] for r in rows] == ["p1", "p2"]
-    assert rows[0]["body"]["model"] == "gpt-6-luna"
+    assert rows[0]["body"]["model"] == "gpt-5.2"
     assert rows[0]["url"] == "/v1/responses"
     assert "json" in rows[0]["body"]["input"][0]["content"].lower()
     assert (
@@ -227,7 +227,7 @@ def test_submit_and_wait_batch_success_partial_failure_and_file_cleanup(
     monkeypatch.setattr(llm_batch.httpx, "delete", fake_delete)
 
     res = submit_and_wait_batch(
-        "openai/gpt-6-luna",
+        "openai/gpt-5.2",
         [
             BatchItem(custom_id="c-ok", prompt="Return JSON."),
             BatchItem(custom_id="c-err", prompt="Return JSON."),
@@ -259,7 +259,7 @@ def test_submit_and_wait_batch_expiry_and_thirty_minute_guard(
     timeouts cancel the remote batch and raise BatchTimeoutError."""
     with pytest.raises(ValueError, match="poll_deadline_seconds"):
         submit_and_wait_batch(
-            "openai/gpt-6-luna",
+            "openai/gpt-5.2",
             [BatchItem(custom_id="c1", prompt="Return JSON.")],
             settings=Settings(openai_api_key="sk-test"),
             parse=rel_mod.parse_relations_json,
@@ -283,7 +283,7 @@ def test_submit_and_wait_batch_expiry_and_thirty_minute_guard(
     )
     with pytest.raises(BatchExpiredError, match="expired"):
         submit_and_wait_batch(
-            "openai/gpt-6-luna",
+            "openai/gpt-5.2",
             [BatchItem(custom_id="c1", prompt="Return JSON.")],
             settings=Settings(openai_api_key="sk-test"),
             parse=rel_mod.parse_relations_json,
@@ -319,7 +319,7 @@ def test_submit_and_wait_batch_expiry_and_thirty_minute_guard(
     )
     with pytest.raises(BatchTimeoutError, match="deadline"):
         submit_and_wait_batch(
-            "openai/gpt-6-luna",
+            "openai/gpt-5.2",
             [BatchItem(custom_id="c1", prompt="Return JSON.")],
             settings=Settings(openai_api_key="sk-test"),
             parse=rel_mod.parse_relations_json,
@@ -342,7 +342,7 @@ def test_handle_relations_message_batch_three_rounds_and_missing_key_fallback(
     fake_embeddings(monkeypatch)
     monkeypatch.setattr(rel_mod, "after_source_relations", lambda _sid: None)
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier")
-    monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-5.2")
     monkeypatch.setenv("BRAIN_RELATIONS_FLEX", "false")
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("BRAIN_OPENAI_API_KEY", raising=False)
@@ -426,7 +426,7 @@ def test_handle_relations_message_batch_three_rounds_and_missing_key_fallback(
         **_kw: Any,
     ) -> dict[str, BatchResult]:
         del settings, parse
-        assert model == "openai/gpt-6-luna"
+        assert model == "openai/gpt-5.2"
         batch_rounds.append([it.custom_id for it in items])
         return {
             it.custom_id: BatchResult(
@@ -577,7 +577,7 @@ def test_submit_and_wait_batch_salvages_stalled_tail_via_flex(
     )
 
     out = submit_and_wait_batch(
-        "openai/gpt-6-luna",
+        "openai/gpt-5.2",
         [
             BatchItem(custom_id="c-done", prompt="Return JSON."),
             BatchItem(custom_id="c-tail", prompt="Return JSON."),
@@ -593,7 +593,7 @@ def test_submit_and_wait_batch_salvages_stalled_tail_via_flex(
     # #768: completed items reach the caller before the flex tail runs.
     assert partial_seen == [(["c-done"], [])]
     assert cancelled == ["batch_stall"]
-    assert flex_seen == ["gpt-6-luna"]
+    assert flex_seen == ["gpt-5.2"]
     assert out["c-done"].status == "ok"
     assert out["c-tail"].status == "ok"
     assert len(out["c-tail"].payload["relations"]) == 1
@@ -647,7 +647,7 @@ def test_zero_done_batch_polls_until_deadline_before_flex(
     )
 
     out = submit_and_wait_batch(
-        "openai/gpt-6-luna",
+        "openai/gpt-5.2",
         [BatchItem(custom_id="c1", prompt="Return JSON.")],
         settings=Settings(openai_api_key="sk-test"),
         parse=rel_mod.parse_relations_json,
@@ -678,7 +678,7 @@ def test_handle_relations_coalesces_queued_message_jobs_into_three_batch_rounds(
     fake_embeddings(monkeypatch)
     monkeypatch.setattr(rel_mod, "after_source_relations", lambda _sid: None)
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier")
-    monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-5.2")
     monkeypatch.setenv("BRAIN_RELATIONS_FLEX", "false")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-coalesce")
     get_settings.cache_clear()
@@ -713,7 +713,7 @@ def test_handle_relations_coalesces_queued_message_jobs_into_three_batch_rounds(
         items: list[BatchItem],
         **_kw: Any,
     ) -> dict[str, BatchResult]:
-        assert model == "openai/gpt-6-luna"
+        assert model == "openai/gpt-5.2"
         rounds.append(len(items))
         out: dict[str, BatchResult] = {}
         for item in items:
@@ -826,7 +826,7 @@ def test_restart_resumes_sent_batch_instead_of_resending(
     Only requests not already in a live batch go out as a new batch; a resumed
     batch's other callers' rows (and its files) are kept for them.
     """
-    model = "openai/gpt-6-luna"
+    model = "openai/gpt-5.2"
     old_item = BatchItem(custom_id="c-old", prompt="Return JSON. old")
     new_item = BatchItem(custom_id="c-new", prompt="Return JSON. new")
     other = BatchItem(custom_id="c-other", prompt="Return JSON. other")
@@ -913,7 +913,7 @@ def test_dead_remembered_batch_is_resent(
     monkeypatch: pytest.MonkeyPatch, db: Any
 ) -> None:
     """A remembered batch that failed or was cancelled is not reused (#993)."""
-    model = "openai/gpt-6-luna"
+    model = "openai/gpt-5.2"
     item = BatchItem(custom_id="c-1", prompt="Return JSON.")
     llm_batch._remember_batch("batch_dead", model, [item])
     out = (
@@ -972,7 +972,7 @@ def test_run_flex_reports_each_result_as_it_lands(
     seen: list[str] = []
     items = [lb.BatchItem(custom_id=f"c{i}", prompt="p json") for i in range(3)]
     out = lb.run_flex(
-        "openai/gpt-6-luna",
+        "openai/gpt-5.2",
         items,
         settings=lb.Settings(brain_openai_api_key="sk-test"),
         parse=lambda s: {},
@@ -982,9 +982,46 @@ def test_run_flex_reports_each_result_as_it_lands(
     for name in ("OPENAI_API_KEY", "BRAIN_OPENAI_API_KEY"):
         monkeypatch.delenv(name, raising=False)
     with pytest.raises(lb.BatchError):
-        lb.run_flex(
-            "openai/gpt-6-luna", items, settings=lb.Settings(), parse=lambda s: {}
+        lb.run_flex("openai/gpt-5.2", items, settings=lb.Settings(), parse=lambda s: {})
+
+
+def test_post_flex_response_stops_retrying_on_credit_exhausted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flex must fail fast on 429 credit_balance_exhausted so callers fall back at once."""
+    from brain import llm_batch as lb
+
+    calls = 0
+    delays: list[float] = []
+
+    def _fake_post(url: str, **kwargs: Any) -> Any:
+        nonlocal calls
+        del url, kwargs
+        calls += 1
+        return lb.httpx.Response(
+            429,
+            json={
+                "error": {
+                    "code": "credit_balance_exhausted",
+                    "message": "You have no credits remaining.",
+                }
+            },
         )
+
+    monkeypatch.setattr(lb.httpx, "post", _fake_post)
+    monkeypatch.setattr(lb.time, "sleep", delays.append)
+    res = lb._post_flex_response(
+        "openai-direct/gpt-6-luna",
+        lb.BatchItem(custom_id="c1", prompt="Return JSON."),
+        api_key="sk-test",
+        base_url=lb.OPENAI_BASE_URL,
+        parse=lambda s: {},
+        timeout=5.0,
+    )
+    assert res.status == "error"
+    assert "credit_balance_exhausted" in (res.error or "")
+    assert calls == 1
+    assert delays == []
 
 
 def test_resumed_old_batch_keeps_its_deadline_and_salvages_at_once(
@@ -995,7 +1032,7 @@ def test_resumed_old_batch_keeps_its_deadline_and_salvages_at_once(
     A batch sent 40 minutes ago is cancelled as soon as it is resumed; its
     finished results are kept and only the unfinished request runs on flex.
     """
-    model = "openai/gpt-6-luna"
+    model = "openai/gpt-5.2"
     done_item = BatchItem(custom_id="c-done", prompt="Return JSON. done")
     tail_item = BatchItem(custom_id="c-tail", prompt="Return JSON. tail")
     llm_batch._remember_batch("batch_old", model, [done_item, tail_item])
@@ -1093,9 +1130,9 @@ def test_message_relations_run_on_flex_by_default(
     monkeypatch.setattr(rel_mod, "run_flex", fake_flex)
     monkeypatch.setattr(rel_mod, "submit_and_wait_batch", fake_batch)
     items = [BatchItem(custom_id="c", prompt="Return JSON.")]
-    rel_mod._message_model_call("openai/gpt-6-luna", items, settings=Settings())
+    rel_mod._message_model_call("openai/gpt-5.2", items, settings=Settings())
     rel_mod._message_model_call(
-        "openai/gpt-6-luna", items, settings=Settings(brain_relations_flex=False)
+        "openai/gpt-5.2", items, settings=Settings(brain_relations_flex=False)
     )
     assert calls == ["flex", "batch"]
 
@@ -1112,7 +1149,7 @@ def test_flex_bundle_stops_at_window_cap(
     monkeypatch.setattr(rel_mod, "after_source_relations", lambda _sid: None)
     monkeypatch.setattr(rel_mod, "FLEX_BUNDLE_MAX_WINDOWS", 2)
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier")
-    monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-5.2")
     monkeypatch.setenv("BRAIN_RELATIONS_FLEX", "true")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-flex-cap")
     get_settings.cache_clear()
@@ -1142,7 +1179,9 @@ def test_flex_bundle_stops_at_window_cap(
 
     rounds: list[int] = []
 
-    def fake_flex(model: str, items: list[BatchItem], **_kw: Any) -> dict[str, BatchResult]:
+    def fake_flex(
+        model: str, items: list[BatchItem], **_kw: Any
+    ) -> dict[str, BatchResult]:
         rounds.append(len(items))
         return {
             item.custom_id: BatchResult(
@@ -1178,7 +1217,7 @@ def test_long_flex_thread_runs_one_slice_per_job(
     monkeypatch.setattr(rel_mod, "after_source_relations", lambda _sid: None)
     monkeypatch.setattr(rel_mod, "FLEX_BUNDLE_MAX_WINDOWS", 2)
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier")
-    monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-5.2")
     monkeypatch.setenv("BRAIN_RELATIONS_FLEX", "true")
     # One window per chunk, so three chunks make three windows.
     monkeypatch.setattr(rel_mod, "MESSAGE_INTACT_MAX_CHUNKS", 1)
@@ -1195,7 +1234,12 @@ def test_long_flex_thread_runs_one_slice_per_job(
         db.execute(
             "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
             "VALUES (%s, %s, %s, %s, 10)",
-            (sid, ordinal, Json({"turn": ordinal + 1}), f"Alex: Approve spec {ordinal}."),
+            (
+                sid,
+                ordinal,
+                Json({"turn": ordinal + 1}),
+                f"Alex: Approve spec {ordinal}.",
+            ),
         )
     jid = db.execute(
         "INSERT INTO cmap.job (kind, payload, state) "
@@ -1206,7 +1250,9 @@ def test_long_flex_thread_runs_one_slice_per_job(
 
     rounds: list[int] = []
 
-    def fake_flex(model: str, items: list[BatchItem], **_kw: Any) -> dict[str, BatchResult]:
+    def fake_flex(
+        model: str, items: list[BatchItem], **_kw: Any
+    ) -> dict[str, BatchResult]:
         rounds.append(len(items))
         return {
             item.custom_id: BatchResult(
@@ -1229,12 +1275,206 @@ def test_long_flex_thread_runs_one_slice_per_job(
         (jid, sid),
     ).fetchall()
     assert len(nxt) == 1, "the rest is queued in the job's place"
-    assert db.execute(
-        "SELECT read_state FROM cmap.source WHERE id = %s", (sid,)
-    ).fetchone()[0] == "extracting", "source not finished after the first slice"
+    assert (
+        db.execute(
+            "SELECT read_state FROM cmap.source WHERE id = %s", (sid,)
+        ).fetchone()[0]
+        == "extracting"
+    ), "source not finished after the first slice"
 
     rel_mod.handle_relations({"id": nxt[0][0], "payload": {"source_id": sid}})
     get_settings.cache_clear()
-    assert db.execute(
-        "SELECT read_state FROM cmap.source WHERE id = %s", (sid,)
-    ).fetchone()[0] != "extracting", "last slice finishes the source"
+    assert (
+        db.execute(
+            "SELECT read_state FROM cmap.source WHERE id = %s", (sid,)
+        ).fetchone()[0]
+        != "extracting"
+    ), "last slice finishes the source"
+
+
+def test_run_flex_replays_finished_answers_after_restart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#768: a restarted bundle reuses finished flex answers, not new calls."""
+    from brain import llm_batch as lb
+
+    posts: list[str] = []
+
+    def _fake_post(model: str, item: Any, **kwargs: Any) -> Any:
+        posts.append(item.custom_id)
+        return lb.BatchResult(custom_id=item.custom_id, status="ok", payload={"n": 1})
+
+    monkeypatch.setattr(lb, "_post_flex_response", _fake_post)
+    items = [lb.BatchItem(custom_id=f"r{i}", prompt="p json") for i in range(2)]
+    settings = lb.Settings(brain_openai_api_key="sk-test")
+    first = lb.run_flex(
+        "openai/gpt-5.2", items, settings=settings, parse=lambda s: {}, cache=True
+    )
+    second = lb.run_flex(
+        "openai/gpt-5.2", items, settings=settings, parse=lambda s: {}, cache=True
+    )
+    assert sorted(posts) == ["r0", "r1"]
+    # Callers that do not opt in (e.g. the intake gate) never use the cache.
+    lb.run_flex("openai/gpt-5.2", items, settings=settings, parse=lambda s: {})
+    assert sorted(posts) == ["r0", "r0", "r1", "r1"]
+    assert {k: v.payload for k, v in second.items()} == {
+        k: v.payload for k, v in first.items()
+    }
+
+
+def test_flex_cache_expires_within_hours(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#768 privacy: cached model output older than FLEX_CACHE_HOURS is never replayed."""
+    from psycopg.types.json import Json
+
+    from brain import llm_batch as lb
+
+    db.execute(
+        "INSERT INTO cmap.flex_result_cache (request_hash, payload, created_at) "
+        "VALUES ('old', %s, now() - make_interval(hours => %s))",
+        (Json({"n": 1}), lb.FLEX_CACHE_HOURS + 1),
+    )
+    db.commit()
+    assert lb._load_flex_cache(["old"]) == {}
+
+
+def test_run_flex_gives_up_a_call_past_its_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#768: one slow flex call no longer holds the whole round."""
+    import threading
+
+    from brain import llm_batch as lb
+
+    release = threading.Event()
+    finished = threading.Event()
+
+    def _fake_post(model: str, item: Any, **kwargs: Any) -> Any:
+        if item.custom_id == "slow":
+            release.wait(5)
+        return lb.BatchResult(custom_id=item.custom_id, status="ok", payload={"n": 1})
+
+    monkeypatch.setattr(lb, "_post_flex_response", _fake_post)
+    monkeypatch.setattr(lb, "_load_flex_cache", lambda _: {})
+    monkeypatch.setattr(lb, "_store_flex_cache", lambda *_: finished.set())
+    monkeypatch.setattr(lb, "FLEX_CALL_DEADLINE_SECONDS", 0.2)
+    monkeypatch.setattr(lb, "FLEX_CONCURRENCY", 1)
+    items = [lb.BatchItem(custom_id=c, prompt="p json") for c in ("slow", "queued")]
+    settings = lb.Settings(brain_openai_api_key="sk-test")
+    try:
+        out = lb.run_flex(
+            "openai/gpt-5.2", items, settings=settings, parse=lambda s: {}, cache=True
+        )
+    finally:
+        release.set()
+        assert finished.wait(2)
+    assert out["slow"].error == lb.FLEX_DEADLINE_ERROR
+    assert out["queued"].error == lb.FLEX_DEADLINE_ERROR
+
+
+def test_run_flex_delivers_late_uncached_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    from brain import llm_batch as lb
+
+    wait = lb.wait
+
+    def post(_model: str, item: Any, *, deadline: float, **_kwargs: Any) -> Any:
+        lb.time.sleep(max(0, deadline - lb.time.monotonic()) + 0.1)
+        return lb.BatchResult(custom_id=item.custom_id, status="ok", payload={"n": 1})
+
+    monkeypatch.setattr(lb, "_post_flex_response", post)
+    monkeypatch.setattr(
+        lb,
+        "wait",
+        lambda futures, *, timeout, return_when: wait(
+            futures, timeout=min(timeout, 0.01), return_when=return_when
+        ),
+    )
+    monkeypatch.setattr(lb, "FLEX_CALL_DEADLINE_SECONDS", 0.01)
+    seen: list[Any] = []
+    out = lb.run_flex(
+        "openai/gpt-5.2",
+        [lb.BatchItem(custom_id="late", prompt="p json")],
+        settings=lb.Settings(brain_openai_api_key="sk-test"),
+        parse=lambda _: {},
+        on_result=seen.append,
+    )
+    assert out["late"].status == "ok"
+    assert seen == [out["late"]]
+
+
+def test_flex_does_not_retry_after_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    from brain import llm_batch as lb
+
+    clock = [0.0]
+    calls: list[bool] = []
+
+    def post(*_args: Any, **_kwargs: Any) -> Any:
+        calls.append(True)
+        clock[0] = 2.0
+        return lb.httpx.Response(503)
+
+    monkeypatch.setattr(lb, "_flex_pause_until", 0.0)
+    monkeypatch.setattr(lb.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(lb.time, "sleep", lambda _: None)
+    monkeypatch.setattr(lb.httpx, "post", post)
+    result = lb._post_flex_response(
+        "openai/gpt-5.2",
+        lb.BatchItem(custom_id="expired", prompt="p json"),
+        api_key="sk-test",
+        base_url="https://example.invalid",
+        parse=lambda _: {},
+        timeout=1.0,
+        deadline=1.0,
+    )
+    assert result.error == lb.FLEX_DEADLINE_ERROR
+    assert calls == [True]
+
+
+def test_flex_429_pauses_with_retry_after_then_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#768: a rate-limit 429 honours retry-after once, for every caller."""
+    import httpx
+
+    from brain import llm_batch as lb
+
+    calls: list[int] = []
+
+    def _fake_post(url: str, **kwargs: Any) -> httpx.Response:
+        calls.append(1)
+        if len(calls) == 1:
+            return httpx.Response(
+                429,
+                headers={"retry-after": "0.5"},
+                json={"error": {"code": "rate_limit_exceeded"}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": "{}"}],
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(lb.httpx, "post", _fake_post)
+    monkeypatch.setattr(lb, "_flex_pause_until", 0.0)
+    assert (
+        lb._flex_retry_after(httpx.Response(429, headers={"retry-after": "3"}), 0) == 3
+    )
+    res = lb._post_flex_response(
+        "openai/gpt-5.2",
+        lb.BatchItem(custom_id="r", prompt="p json"),
+        api_key="sk-test",
+        base_url="https://example.invalid",
+        parse=lambda s: {},
+        timeout=1.0,
+    )
+    assert len(calls) == 2
+    assert res.custom_id == "r"
+    assert lb._flex_pause_until > 0

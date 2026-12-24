@@ -405,7 +405,9 @@ def is_bulk_marketing(item: dict[str, Any]) -> bool:
             return True
         if hname == "precedence" and hval in {"bulk", "list", "junk"}:
             return True
-        if hname == "auto-submitted" and hval.startswith(("auto-generated", "auto-replied")):
+        if hname == "auto-submitted" and hval.startswith(
+            ("auto-generated", "auto-replied")
+        ):
             return True
     text = item.get("body_text") or ""
     is_email = (
@@ -470,7 +472,17 @@ def clean_item(
         return Cleaned(item, None, "notification")
     if is_bulk_marketing(item):
         return Cleaned(item, None, "marketing")
+    # Keep the reply separate for citations. Its history can be the only evidence.
+    raw = item.get("raw") or {}
     kept, dropped = strip_lines(text, signatures)
+    if seen_lines is not None and isinstance(raw.get("body"), dict):
+        from brain.intake.screen import contains_secret
+
+        if contains_secret(text, raw):
+            return Cleaned(item, None, "secret")
+        evidence, _ = thread_evidence([item])[0]
+        if evidence != text:
+            return Cleaned(item, "\n".join(kept), None, dropped)
     if seen_lines is not None:
         kept = _drop_repeated(kept, seen_lines, dropped)
         while kept and not kept[-1].strip():
@@ -537,22 +549,43 @@ def assemble(
         )
     out: list[AssembledThread] = []
     for key, msgs in by_key.items():
-        tokens = sum(count_tokens(m.text) for m in msgs if m.text)
+        texts = [m.text for m in msgs if m.text is not None]
+        restored = False
+        if chain_of is subject_chain:
+            rows = [
+                {**m.item, "body_text": m.text}
+                for m in msgs if m.text is not None
+            ]
+            evidence = [text for text, _ in thread_evidence(rows)]
+            restored = evidence != texts
+            texts = evidence
+        tokens = sum(count_tokens(text) for text in texts if text)
         has_structured_fields = any(
             m.text and ("\nField [" in m.text or m.text.startswith("Field ["))
             for m in msgs
         )
         drop_reason = (
             None
-            if has_structured_fields or tokens >= MIN_THREAD_TOKENS
+            if restored or has_structured_fields or tokens >= MIN_THREAD_TOKENS
             else "too_short"
         )
         out.append(AssembledThread(key, msgs, tokens, drop_reason))
     return out
 
 
-def apply(conn: Any, origin: str, signatures: Iterable[str] = ()) -> dict[str, int]:
-    """Clean every staged item of one origin in place; return counts per drop reason.
+def apply(
+    conn: Any,
+    origin: str,
+    signatures: Iterable[str] = (),
+    thread_keys: Iterable[str] | None = None,
+    page: int = 200,
+) -> dict[str, int]:
+    """Clean staged items of one origin in place; return counts per drop reason.
+
+    B2: ``thread_keys`` limits the work to the changed threads, cleaned in
+    bounded pages of ``page`` threads with a commit after each page (a
+    restart repeats at most one page; every write is idempotent). Without it,
+    every staged item of the origin is cleaned in one pass, as before.
 
     Kept items get their cleaned text in ``body_text``; dropped items get a
     ``drop_reason``. A secret item has ``body_text`` and ``raw`` blanked.
@@ -560,18 +593,42 @@ def apply(conn: Any, origin: str, signatures: Iterable[str] = ()) -> dict[str, i
     ``{"rule": "too_short"}``. Re-running is harmless.
     """
     counts: dict[str, int] = {}
+    sigs = tuple(signatures)
+    if thread_keys is None:
+        _apply_page(conn, origin, sigs, None, counts)
+    else:
+        keys = sorted(set(thread_keys))
+        for i in range(0, len(keys), max(1, page)):
+            _apply_page(conn, origin, sigs, keys[i : i + page], counts)
+    return counts
+
+
+def _apply_page(
+    conn: Any,
+    origin: str,
+    signatures: tuple[str, ...],
+    keys: list[str] | None,
+    counts: dict[str, int],
+) -> None:
     with conn.cursor() as cur:
+        scope = "" if keys is None else " AND thread_key = ANY(%s)"
         cur.execute(
             "SELECT id, thread_key, body_text, raw FROM cmap.intake_item "
-            "WHERE origin = %s AND drop_reason IS NULL ORDER BY sent_at, id",
-            (origin,),
+            "WHERE origin = %s AND drop_reason IS NULL" + scope + " ORDER BY sent_at, id",
+            (origin,) if keys is None else (origin, keys),
         )
         rows = [
             {"id": r[0], "thread_key": r[1], "body_text": r[2], "raw": r[3]}
             for r in cur.fetchall()
         ]
         chain = subject_chain if origin == "email" else None
-        for th in assemble(rows, signatures, chain):
+        # A different conversation cannot stand in for this thread's evidence.
+        # Keep duplicate state local to a whole thread, independent of paging.
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            grouped.setdefault(row["thread_key"], []).append(row)
+        for group in grouped.values():
+            (th,) = assemble(group, signatures, chain)
             for m in th.messages:
                 if m.drop_reason == "secret":
                     cur.execute(
@@ -614,7 +671,271 @@ def apply(conn: Any, origin: str, signatures: Iterable[str] = ()) -> dict[str, i
                     (th.tokens, origin, th.thread_key),
                 )
     conn.commit()
-    return counts
+
+
+# --- B2: full-body capture and per-change quote cleaning (#768) ---------------
+
+CLEANER_VERSION = "b2-quotes-4"
+MAX_BODY_CHARS = 200_000  # bounded capture; larger bodies keep a visible gap
+
+
+def capture_body(m: dict[str, Any]) -> None:
+    """Bound and normalize a provider message's full ``body`` in place.
+
+    ``uniqueBody`` stays the message's own text (its identity hash never
+    changes). The full body is kept beside it only when it adds something;
+    HTML is converted to text and an oversized body is cut with a visible
+    ``capture_gap`` so the gap is never silent.
+    """
+    body = m.get("body")
+    if not isinstance(body, dict):
+        return
+    full = str(body.get("content") or "")
+    if str(body.get("contentType") or "").lower() == "html":
+        full = html_to_text(full)
+    full = full.replace("\r\n", "\n").strip()
+    unique = (
+        ((m.get("uniqueBody") or {}).get("content") or "").replace("\r\n", "\n").strip()
+    )
+    if not full or full == unique:
+        m.pop("body", None)
+        return
+    if len(full) > MAX_BODY_CHARS:
+        m["capture_gap"] = {"reason": "oversize", "chars": len(full)}
+        full = full[:MAX_BODY_CHARS]
+    m["body"] = {"contentType": "text", "content": full}
+
+
+def _norm(line: str) -> str:
+    return " ".join(line.lstrip("> \t").split()).lower()
+
+
+def _segments(tail: str) -> list[tuple[int, int]]:
+    """Offsets of quoted segments: each starts at a history header line."""
+    starts = [0]
+    pos = 0
+    lines = tail.split("\n")
+    for i, ln in enumerate(lines):
+        if i and not _is_header(lines[i - 1]) and (
+            _ON_WROTE.match(ln)
+            or _ORIGINAL.match(ln)
+            or (
+                _HISTORY_HEADER.match(ln)
+                and i + 1 < len(lines)
+                and _HISTORY_HEADER.match(lines[i + 1])
+            )
+        ):
+            starts.append(pos)
+        pos += len(ln) + 1
+    ends = starts[1:] + [len(tail)]
+    return [(a, b) for a, b in zip(starts, ends, strict=True) if tail[a:b].strip()]
+
+
+def _is_header(line: str) -> bool:
+    return bool(
+        _ON_WROTE.match(line) or _ORIGINAL.match(line) or _HISTORY_HEADER.match(line)
+    )
+
+
+# Whole lines that never carry a decision: image tags, bare links, banners,
+# separators and lone contact details. Full-line matches only.
+_NOISE_LINE = re.compile(
+    r"(?:\[(?:cid|image)[^\]]*\]|<?(?:https?|mailto):\S+>?|[\w.+-]+@[\w-]+(?:\.[\w-]+)+"
+    r"|[_=*~|-]{3,}|zjqc\w+|.*\bexternal (?:sender|email)\b.*(?:caution|abuse|suspicious).*"
+    r"|external: report suspicious.*"
+    r"|(?:mobile|office|direct|tel|phone|fax|cell|c|m|o)\s*[:.]\s*\+?[\d ()./-]{7,}"
+    r"|(?:收件人|抄送|主题)\s*[:：].*"
+    r"|\[(?:https?|图像)[^\]]*\]"
+    r"|(?:\*\*\s*)?(?:caution\b.{0,3}(?:this )?e-?mail|external e-?mail\b|this e-?mail (?:originated|was sent) from).*"
+    r"|.*\bsent from an external source\b.*|this message may contain confidential.*)",
+    re.IGNORECASE,
+)
+# Greetings and sign-offs stay beside new text but never make a block new.
+_COURTESY = re.compile(
+    r"(?:(?:hi|hello|hey|dear)(?:\s+(?:&\s+)?[^\s,.!?:]+){0,2}\s*[,:!]?"
+    r"|(?:(?:best|kind|warm)\s+)?(?:regards|wishes)[,.!]?|(?:best|thanks|thank you|sincerely)[,.!]?)",
+    re.IGNORECASE,
+)
+_LINK = re.compile(r"<mailto:[^<>]*(?:<[^<>]*>)?>|<(https?://[^<>\s]+)>")
+_RECIPIENT_HEADER = re.compile(r"^\*?(to|cc|subject|para|asunto)\*?\s*:", re.IGNORECASE)
+# Held lines shorter than this stay beside new text: a repeated "Yes" or
+# "Approved" may answer something different each time.
+_SHORT_LINE = 25
+
+
+def _visible(line: str, offset: int) -> tuple[str, list[tuple[int, int]]]:
+    """Return visible text and its exact source slices around omitted markup."""
+    pieces: list[tuple[int, int]] = []
+    pos = 0
+    for match in _LINK.finditer(line):
+        if match[1] and match[1] not in line[: match.start()]:
+            continue
+        pieces.append((pos, match.start()))
+        pos = match.end()
+    pieces.append((pos, len(line)))
+    # Trim only the outer whitespace of the assembled line.
+    first = next(
+        (b - len(line[a:b].lstrip()) for a, b in pieces if line[a:b].strip()),
+        len(line),
+    )
+    last = next(
+        (a + len(line[a:b].rstrip()) for a, b in reversed(pieces) if line[a:b].strip()),
+        0,
+    )
+    pieces = [(max(a, first), min(b, last)) for a, b in pieces if a < last and b > first]
+    return "".join(line[a:b] for a, b in pieces), [
+        (offset + a, offset + b) for a, b in pieces if a < b
+    ]
+
+
+def thread_evidence(rows: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any] | None]]:
+    """Per message: its evidence text and a derived-span record (or None).
+
+    Suppress a quote only with a matching source. Offsets refer to UTF-8 bytes.
+    """
+    holders: dict[str, set[int]] = {}
+    senders: dict[int, set[str]] = {}
+    for index, r in enumerate(rows):
+        if r.get("drop_reason") is None:
+            senders[index] = {
+                v.lower() for v in _sender_fields({"raw": r.get("raw")}) if v
+            }
+            for n in map(_norm, (r.get("body_text") or "").split("\n")):
+                if n:
+                    holders.setdefault(n, set()).add(index)
+    out: list[tuple[str, dict[str, Any] | None]] = []
+    for index, r in enumerate(rows):
+        base = r.get("body_text") or ""
+        raw = r.get("raw") or {}
+        full = str((raw.get("body") or {}).get("content") or "")
+        if not full or r.get("drop_reason") is not None:
+            out.append((base, None))
+            continue
+        reply = (raw.get("uniqueBody") or {}).get("content") or base
+        reply = reply.replace("\r\n", "\n").strip()
+        idx = full.find(reply) if reply else -1
+        regions = [(0, idx), (idx + len(reply), len(full))] if idx >= 0 else [(0, len(full))]
+        spans: list[dict[str, Any]] = []
+        kept: list[str] = []
+        for start, end in regions:
+            for a, b in _segments(full[start:end]):
+                text, parts = _new_text(
+                    full[start + a : start + b], start + a, holders, senders, index
+                )
+                spans.extend(parts)
+                if text:
+                    kept.append(text)
+        # Spans are ordered and disjoint. Encode each slice only once.
+        cursor = byte_pos = 0
+        for span in spans:
+            for key in ("start", "end"):
+                pos = span[key]
+                byte_pos += len(full[cursor:pos].encode())
+                span[key] = byte_pos
+                cursor = pos
+        text = base
+        if kept:
+            text = "\n\n".join([base, *kept]).strip() if base else "\n\n".join(kept)
+        record = {
+            "rule": CLEANER_VERSION,
+            "original_sha256": hashlib.sha256(full.encode("utf-8")).hexdigest(),
+            "spans": spans,
+        }
+        if raw.get("capture_gap"):
+            record["gap"] = raw["capture_gap"]
+        out.append((text, record))
+    return out
+
+
+def _new_text(
+    segment: str,
+    offset: int,
+    holders: dict[str, set[int]],
+    senders: dict[int, set[str]],
+    index: int,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Match lines against one original message or one earlier quoted block."""
+    pos = offset
+    sender = ""
+    headers = []
+    lines = []
+    content: set[str] = set()
+    for line in segment.split("\n"):
+        start = pos
+        pos += len(line) + 1
+        n = _norm(line)
+        if not n:
+            continue
+        shown, ranges = _visible(line, start)
+        bare = shown.lstrip("> \t")
+        if _is_header(line):
+            headers.append(n)
+        if (
+            not bare
+            or _NOISE_LINE.fullmatch(bare)
+            or _DISCLAIMER.search(bare)
+            or _RECIPIENT_HEADER.match(bare)
+        ):
+            lines.append((start, pos - 1, "", [], ""))
+            continue
+        if _is_header(line):
+            head = bare.lower().lstrip("*")
+            from_header = head.startswith(("from", "de:", "de*"))
+            if from_header or _ON_WROTE.match(line):
+                sender = head.split(":", 1)[-1].strip(" *") if from_header else head
+                address = re.search(r"<(?:mailto:)?([^<>\s]+@[^<>\s]+)>", line, re.I)
+                if address:
+                    sender = address[1].lower()
+        key = "" if _is_header(line) or _COURTESY.fullmatch(bare) else n
+        if key:
+            content.add(key)
+        lines.append((start, pos - 1, shown, ranges, key))
+
+    context = "\n".join(headers)
+    # Negative ids refer to earlier quote blocks, qualified by their headers.
+    def compatible(source: int, line: str) -> bool:
+        if source < 0:
+            return context in senders[source]
+        return not sender or sender in senders[source] or (
+            not senders[source] and len(line) >= _SHORT_LINE
+        )
+
+    matches = {
+        n: {
+            source for source in holders.get(n, ())
+            if source != index and compatible(source, n)
+        }
+        for n in content
+    }
+    held = {n for n, sources in matches.items() if sources}
+    # A patchwork of unrelated originals proves nothing about this block.
+    if held and not set.intersection(*(matches[n] for n in held)):
+        held.clear()
+    if held == content:
+        reason = "accessible_original" if held else "boilerplate"
+        return "", [{"start": offset, "end": offset + len(segment), "reason": reason}]
+
+    source = -len(senders) - 1
+    senders[source] = {context}
+    spans: list[dict[str, Any]] = []
+    keep: list[str] = []
+    seen: set[str] = set()
+    for start, end, shown, ranges, key in lines:
+        if not shown:
+            spans.append({"start": start, "end": end, "reason": "boilerplate"})
+            continue
+        if len(key) >= _SHORT_LINE and (key in held or key in seen):
+            spans.append({"start": start, "end": end, "reason": "accessible_original"})
+            continue
+        if key:
+            seen.add(key)
+            holders.setdefault(key, set()).add(source)
+        keep.append(shown)
+        spans.extend(
+            {"start": a, "end": b, "reason": "no_accessible_original"}
+            for a, b in ranges
+        )
+    return "\n".join(keep), spans
 
 
 def load_signatures(path: str | None) -> list[str]:

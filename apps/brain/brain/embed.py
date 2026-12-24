@@ -17,9 +17,16 @@ from typing import Any
 
 import httpx
 
-from brain.config import Settings, get_settings
+from brain.config import Settings, get_settings, openrouter_api_key
 from brain.db import get_pool
-from brain.llm import classify_call_error, log_openrouter_call
+from brain.llm import (
+    _parse_provider_error,
+    classify_call_error,
+    is_non_retryable_exception,
+    is_non_retryable_http_error,
+    log_openrouter_call,
+    mark_non_retryable,
+)
 from brain.provider_registry import ProviderRegistryUnavailable, apply_to_payload
 from brain.seats import stage_model
 
@@ -46,13 +53,22 @@ def _parse_retry_after_seconds(response: httpx.Response) -> float | None:
     headers = getattr(response, "headers", None)
     if headers is None:
         return None
-    raw = headers.get("retry-after") if callable(getattr(headers, "get", None)) else None
+    raw = (
+        headers.get("retry-after") if callable(getattr(headers, "get", None)) else None
+    )
     if not isinstance(raw, str):
         return None
     try:
         return min(max(float(raw.strip()), 0.0), EMBED_MAX_RETRY_AFTER_SECONDS)
     except ValueError:
         return None
+
+
+# Embeddings have their own scope. Shared "text" rules come from chat
+# completion probes; an embedding-only model always fails those, and
+# applying the resulting block here ignored the only embeddings provider
+# (voyageai) and failed every embed call from 2026-12-11 (#768).
+EMBED_SCOPES = ("embedding",)
 
 
 def vector_literal(vector: Sequence[float]) -> str:
@@ -77,6 +93,8 @@ def _post_embeddings(
         except ProviderRegistryUnavailable as exc:
             raise EmbedError(str(exc)) from exc
         except (EmbedError, httpx.HTTPError) as exc:
+            if is_non_retryable_exception(exc):
+                raise
             logger.warning("embeddings call failed: %s", exc)
             last_error = exc
     raise EmbedError("embeddings call failed after retries") from last_error
@@ -90,7 +108,7 @@ def _post_embeddings_once(
     settings: Settings,
 ) -> tuple[list[list[float]], dict[str, int]]:
     """POST one embeddings batch and return vectors plus token usage."""
-    if settings.openrouter_api_key is None:
+    if openrouter_api_key(settings) is None:
         raise EmbedError("OPENROUTER_API_KEY is not set")
     model = stage_model(settings, "embed")
     if model is None:
@@ -110,20 +128,23 @@ def _post_embeddings_once(
             error_class=classify_call_error(exc, None),
             base_url=OPENROUTER_BASE_URL,
             request_url=request_url,
-            task_scopes=("text",),
+            task_scopes=EMBED_SCOPES,
             provider_options=provider_options,
         )
         raise
     if response.status_code != 200:
+        non_retryable, reason = is_non_retryable_http_error(response)
+        _status, _type, err_code, _message, _retryable, request_id = _parse_provider_error(response)
         log_openrouter_call(
             model=model,
             caller="embed",
             started=started,
             response=response,
             error_class=classify_call_error(None, response.status_code),
+            error_code=err_code or None,
             base_url=OPENROUTER_BASE_URL,
             request_url=request_url,
-            task_scopes=("text",),
+            task_scopes=EMBED_SCOPES,
             provider_options=provider_options,
         )
         retry_after = (
@@ -131,10 +152,14 @@ def _post_embeddings_once(
             if response.status_code == 429
             else None
         )
-        raise EmbedError(
+        err = EmbedError(
             f"embeddings call failed: {response.status_code} {response.text[:200]}",
             retry_after=retry_after,
         )
+        if non_retryable:
+            mark_non_retryable(err, status_code=response.status_code, error_code=reason,
+                               provider="openrouter", request_id=request_id)
+        raise err
     try:
         body = response.json()
     except ValueError:
@@ -146,7 +171,7 @@ def _post_embeddings_once(
             error_class="invalid_json",
             base_url=OPENROUTER_BASE_URL,
             request_url=request_url,
-            task_scopes=("text",),
+            task_scopes=EMBED_SCOPES,
             provider_options=provider_options,
         )
         raise
@@ -164,7 +189,7 @@ def _post_embeddings_once(
             error_class=error_class,
             base_url=OPENROUTER_BASE_URL,
             request_url=request_url,
-            task_scopes=("text",),
+            task_scopes=EMBED_SCOPES,
             provider_options=provider_options,
         )
         raise
@@ -177,13 +202,15 @@ def _post_embeddings_once(
         error_class=None,
         base_url=OPENROUTER_BASE_URL,
         request_url=request_url,
-        task_scopes=("text",),
+        task_scopes=EMBED_SCOPES,
         provider_options=provider_options,
     )
     return parsed
 
 
-def _embeddings_payload(texts: list[str], settings: Settings, model: str) -> dict[str, Any]:
+def _embeddings_payload(
+    texts: list[str], settings: Settings, model: str
+) -> dict[str, Any]:
     """Embeddings request body with the shared provider rules applied."""
     return apply_to_payload(
         {
@@ -193,7 +220,7 @@ def _embeddings_payload(texts: list[str], settings: Settings, model: str) -> dic
             # BRAIN_EMBED_DIMS contract is 1024, so it must be asked for.
             "dimensions": settings.brain_embed_dims,
         },
-        ("text",),
+        EMBED_SCOPES,
     )
 
 
@@ -201,7 +228,7 @@ def _embeddings_request(payload: dict[str, Any], settings: Settings) -> httpx.Re
     """POST one embeddings request to OpenRouter."""
     return httpx.post(
         f"{OPENROUTER_BASE_URL}/embeddings",
-        headers={"Authorization": f"Bearer {settings.openrouter_api_key}"},
+        headers={"Authorization": f"Bearer {openrouter_api_key(settings)}"},
         json=payload,
         timeout=120.0,
     )
@@ -266,7 +293,9 @@ def embed_texts(
         results = [_post_embeddings(batch, cfg) for batch in batches]
     else:
         with ThreadPoolExecutor(max_workers=min(max_workers, len(batches))) as pool:
-            results = list(pool.map(lambda batch: _post_embeddings(batch, cfg), batches))
+            results = list(
+                pool.map(lambda batch: _post_embeddings(batch, cfg), batches)
+            )
     vectors: list[list[float]] = []
     dims = cfg.brain_embed_dims
     for batch_vectors, batch_usage in results:

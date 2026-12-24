@@ -15,20 +15,19 @@ import { NextResponse, type NextRequest } from 'next/server';
 import { linkOrRejectEmployee } from '@oracle/auth/link';
 import { resolveAuthProvider } from '@oracle/auth/server';
 import { getServerSupabase } from '@/lib/supabase/server';
+import { signInReturnPath } from '@/lib/sign-in-return';
 
 export async function GET(request: NextRequest) {
   const url = new URL(request.url);
   const code = url.searchParams.get('code');
-  const next = url.searchParams.get('next') ?? '/';
 
   // Diagnostics — when an OAuth provider denies/errors it usually sends ?error=…
-  // back instead of a code. Log everything so we can see what arrived.
+  // back instead of a code.
   if (!code) {
     const oauthError = url.searchParams.get('error');
     const oauthErrorDescription = url.searchParams.get('error_description');
     const oauthErrorUri = url.searchParams.get('error_uri');
-    console.error('[auth/callback] no code in callback. Full URL:', request.url);
-    console.error('[auth/callback] params:', Object.fromEntries(url.searchParams));
+    console.error('[auth/callback] no code in callback');
     if (oauthError) {
       console.error('[auth/callback] provider error:', {
         error: oauthError,
@@ -77,6 +76,6 @@ export async function GET(request: NextRequest) {
     return NextResponse.redirect(new URL(`/denied?reason=${link.reason}`, url.origin));
   }
 
-  const target = next === '/' ? '/map' : next;
+  const target = signInReturnPath(url.searchParams.get('next')) ?? '/map';
   return NextResponse.redirect(new URL(target, url.origin));
 }

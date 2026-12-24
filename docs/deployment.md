@@ -64,7 +64,7 @@ Release steps (updated 2026-12-01 with the durable worker drain switch in `cmap.
 > and rejects non-admins (`403`); token-only service calls cannot go through `/api/brain/*`.
 
 1. **Drain (`PUT /worker/drain`):** send `PUT https://oracle-brain.designflow.app/worker/drain` with
-   `x-brain-token` and `{"draining": true, "reason": "<release reason>"}` (or call `/api/brain/worker/drain`
+   `x-brain-token` and `{"draining": true, "reason": "<release reason>", "owner": "<release id>"}`; reuse the same `owner` on every later drain call. A drain held by another owner returns `409` (use `"force": true` only to clear a drain whose owner is confirmed dead) (or call `/api/brain/worker/drain`
    as a signed-in admin). Confirm `200` with `"draining": true`. This pauses the main-lane scheduler and
    stops `run_worker` from claiming `queued` jobs on every lane while letting any already-running job finish.
    External enqueuers and failed-job retries can still write `queued` rows while drained; they wait safely
@@ -85,7 +85,8 @@ Release steps (updated 2026-12-01 with the durable worker drain switch in `cmap.
    `"draining": true` (drain persists across restarts in `cmap.worker_setting`; `404` means old code is
    still serving) alongside any route or behavior added by the release.
 6. **Undrain (`PUT /worker/drain`):** only after Step 5 passes, send `PUT https://oracle-brain.designflow.app/worker/drain`
-   (`x-brain-token`) with `{"draining": false}` and confirm the response shows `"draining": false`.
+   (`x-brain-token`) with `{"draining": false, "owner": "<release id>"}` using the same release ID as Step 1.
+   Confirm the response shows `"draining": false`.
 7. **Confirm resumed:** poll `GET /worker/drain` (or `cmap.job`) to verify queued and scheduled jobs
    resume claiming and running.
 
@@ -144,7 +145,10 @@ None of these deploys:
 - `pr-check.yml` — Vercel contract guard, production `@oracle/web` build, DB guards, fresh-database
   migration gate, and the advisory Drizzle journal drift check (`PROD_DIRECT_URL`; skips if absent).
 - `task-gates.yml` — task-classification policy gate.
-- `brain-ci.yml` — brain service tests.
+- `brain-ci.yml` — brain service tests. **"brain tests" is a required check on `main`** (ruleset
+  "Require brain tests", no bypass, since 2026-12-13; auto-merge enabled). The review fixer had merged
+  [#1429](https://github.com/u2giants/theoracle/pull/1429) before its tests finished, breaking live retraction and
+  email collection. Keep the check reporting on every PR: filter paths in its scope job, never in `on:`.
 - `brain-image.yml` — builds the brain image on PRs; publishes to GHCR on `main`.
 - `ai-review.yml`, `review-fixer.yml` — advisory AI review and its fixer.
 

@@ -15,14 +15,14 @@ the thread's source and queues a clean re-assembly of the surviving siblings.
 
 from __future__ import annotations
 
-import logging
+import math
+import time
 from typing import Any
 
+import psycopg
 from psycopg.types.json import Json
 
 from brain.extract.events import PRUNE_COVERAGE_SQL
-
-logger = logging.getLogger(__name__)
 
 # Later-phase tables (047-053, #520 J1). Guarded with to_regclass so this
 # helper works before those migrations exist; each is invalidated when present.
@@ -151,6 +151,15 @@ def retract_or_delete_source_data(
     ids = [str(s) for s in dict.fromkeys(source_ids) if s]
     if not ids:
         return []
+    # Share one scan budget across all sources and nested file quarantines
+    # in this transaction. A timeout must abort the withdrawal too: after a
+    # hard delete the mentions needed to retry cleanup no longer exist.
+    prior, budget = conn.execute(
+        "SELECT current_setting('statement_timeout'), "
+        "COALESCE(NULLIF(current_setting('cmap.orphan_ms', true), '')::int, 20000)"
+    ).fetchone()
+    if budget <= 0:
+        raise psycopg.errors.QueryCanceled("orphan cleanup budget exhausted")
     have_projection = _exists(conn, "cmap.clickup_process_capture")
     if hard_delete or have_projection:
         lock_intake_source_changes(conn)
@@ -200,6 +209,10 @@ def retract_or_delete_source_data(
         "WHERE id = ANY(%(ids)s::uuid[])",
         p,
     )
+    # #1921: no report keeps text built from a retracted source, any origin.
+    from brain.intake.mail_copies import drop_reports_for_sources
+
+    drop_reports_for_sources(conn, ids)
     # Keep only the remote cleanup receipt for an attachment being read.
     conn.execute(
         "UPDATE cmap.job SET payload = payload #- '{attachment_vision_batch,results}', "
@@ -219,28 +232,15 @@ def retract_or_delete_source_data(
         "UPDATE cmap.chunk SET embedding = NULL WHERE source_id = ANY(%(ids)s::uuid[])",
         p,
     )
-    # Entities left with no live mention lose their generated text and translations.
-    orphan_rows = conn.execute(
-        "SELECT DISTINCT m.entity_id::text FROM cmap.mention m "
-        "JOIN cmap.chunk c ON c.id = m.chunk_id "
-        "WHERE c.source_id = ANY(%(ids)s::uuid[]) AND m.entity_id IS NOT NULL "
-        "AND NOT EXISTS (SELECT 1 FROM cmap.mention m2 "
-        "  JOIN cmap.chunk c2 ON c2.id = m2.chunk_id "
-        "  JOIN cmap.source s2 ON s2.id = c2.source_id "
-        "  WHERE m2.entity_id = m.entity_id AND s2.retracted_at IS NULL)",
-        p,
-    ).fetchall()
-    orphans = [r[0] for r in orphan_rows]
-    if orphans:
-        conn.execute(
-            "UPDATE cmap.entity SET description = NULL WHERE id = ANY(%s::uuid[])",
-            (orphans,),
-        )
-        conn.execute(
-            "DELETE FROM cmap.translation WHERE kind = 'entity' "
-            "AND ref_id = ANY(%s::uuid[])",
-            (orphans,),
-        )
+    conn.execute("SELECT set_config('statement_timeout', %s, true)", (f"{budget}ms",))
+    started = time.monotonic()
+    _clear_orphan_entities(conn, ids)
+    remaining = budget - math.ceil((time.monotonic() - started) * 1000)
+    conn.execute(
+        "SELECT set_config('statement_timeout', %s, true), "
+        "set_config('cmap.orphan_ms', %s, true)",
+        (prior, str(remaining)),
+    )
     conn.execute(
         "DELETE FROM cmap.contradiction c WHERE EXISTS ("
         "SELECT 1 FROM cmap.relation r JOIN cmap.chunk ch ON ch.id = r.chunk_id "
@@ -298,13 +298,27 @@ def thread_source_ids(conn: Any, origin: str, thread_key: str) -> list[str]:
     return [r[0] for r in rows]
 
 
-def retract_intake_item(conn: Any, origin: str, external_id: str) -> bool:
+def has_mail_occurrence(conn: Any, external_id: str) -> bool:
+    return conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM cmap.intake_item i "
+        "JOIN cmap.mail_occurrence o ON o.intake_item_id = i.id "
+        "WHERE i.origin = 'email' AND i.external_id = %s)",
+        (external_id,),
+    ).fetchone()[0]
+
+
+def retract_intake_item(
+    conn: Any, origin: str, external_id: str, legacy_mail_only: bool = False
+) -> bool:
     """Retract one collected message/task; siblings survive and are re-assembled.
 
     Returns False when the item is unknown or was already retracted. The
     caller commits.
     """
     lock_intake_source_changes(conn)
+    # Another collector may have recorded a copy between batch commits.
+    if legacy_mail_only and has_mail_occurrence(conn, external_id):
+        return False
     row = conn.execute(
         "UPDATE cmap.intake_item SET retracted_at = now(), suppress_recollect = true "
         "WHERE origin = %s AND external_id = %s AND retracted_at IS NULL "
@@ -314,6 +328,11 @@ def retract_intake_item(conn: Any, origin: str, external_id: str) -> bool:
     if row is None:
         return False
     thread_key = row[0]
+    if origin in ("email", "teams_chat"):
+        # B3: the message's files lose this parent; a file with none left goes too.
+        from brain.intake.message_files import withdraw_message_files  # noqa: PLC0415
+
+        withdraw_message_files(conn, origin, external_id)
     source_ids = thread_source_ids(conn, origin, thread_key)
     if (
         origin == "clickup"
@@ -341,19 +360,18 @@ def retract_intake_item(conn: Any, origin: str, external_id: str) -> bool:
         (live, origin, thread_key),
     )
     if live:
-        # Clean re-assembly of the surviving siblings as a new source version.
-        conn.execute(
-            "INSERT INTO cmap.job (kind, payload) SELECT 'intake_ingest', %s "
-            "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'intake_ingest' "
-            "AND state = 'queued' AND payload->>'thread_prefix' = %s "
-            "AND payload->>'origin' = %s)",
-            (
-                Json({"origin": origin, "thread_prefix": thread_key}),
-                thread_key,
-                origin,
-            ),
-        )
+        queue_thread_reassembly(conn, origin, thread_key)
     return True
+
+
+def queue_thread_reassembly(conn: Any, origin: str, thread_key: str) -> None:
+    conn.execute(
+        "INSERT INTO cmap.job (kind, payload) SELECT 'intake_ingest', %s "
+        "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'intake_ingest' "
+        "AND state = 'queued' AND payload->>'thread_prefix' = %s "
+        "AND payload->>'origin' = %s)",
+        (Json({"origin": origin, "thread_prefix": thread_key}), thread_key, origin),
+    )
 
 
 def quarantine_or_revoke_source(conn: Any, source_id: str, reason: str) -> list[str]:
@@ -373,4 +391,90 @@ def quarantine_or_revoke_source(conn: Any, source_id: str, reason: str) -> list[
             "WHERE source_id = %s::uuid",
             (reason, reason, source_id),
         )
+    # B1: a quarantined message thread takes its files with it, unless another
+    # live, unquarantined message still carries the same file.
+    files = conn.execute(
+        "SELECT DISTINCT l.source_id::text FROM cmap.intake_thread t "
+        "JOIN cmap.intake_item i ON i.origin = t.origin AND i.thread_key = t.thread_key "
+        "JOIN cmap.source_parent_link l ON l.parent_type = 'message' "
+        "  AND l.origin = i.origin AND l.parent_id = i.external_id "
+        "  AND l.retracted_at IS NULL "
+        "JOIN cmap.source f ON f.id = l.source_id AND f.retracted_at IS NULL "
+        "  AND f.visibility_scope <> 'quarantined' "
+        "WHERE t.source_id = %s::uuid "
+        "AND NOT EXISTS (SELECT 1 FROM cmap.source_parent_link o "
+        "  JOIN cmap.intake_item oi ON oi.origin = o.origin AND oi.external_id = o.parent_id "
+        "  AND oi.retracted_at IS NULL "
+        "  JOIN cmap.intake_thread ot ON ot.origin = oi.origin AND ot.thread_key = oi.thread_key "
+        "  JOIN cmap.source os ON os.id = ot.source_id AND os.retracted_at IS NULL "
+        "  AND os.visibility_scope <> 'quarantined' "
+        "  WHERE o.source_id = l.source_id AND o.parent_type = 'message' "
+        "  AND o.retracted_at IS NULL AND os.id <> %s::uuid)",
+        (source_id, source_id),
+    ).fetchall()
+    for (file_id,) in files:
+        paths += quarantine_or_revoke_source(conn, file_id, reason)
     return paths
+
+
+# What a shared description or report may be written from (the same filter as
+# ``brain.graph.project._load_entities``); ``s`` is cmap.source.
+SHARED_SOURCE_SQL = (
+    "s.map_eligible AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace' "
+    "AND NOT EXISTS (SELECT 1 FROM cmap.source_version sv "
+    "WHERE sv.supersedes_source_id = s.id AND sv.decided_at IS NOT NULL)"
+)
+
+
+def _clear_orphan_entities(conn: Any, ids: list[str]) -> None:
+    """Every entity a retracted source mentions loses its description.
+
+    A description blends quotes without recording which, so one live mention
+    elsewhere proves nothing about it (#1921). ``described_at_count = 0`` marks
+    an entity with a shared source left as waiting for a new one; an entity
+    with none also loses its name translations.
+    """
+    # One timed statement. Probe for a live mention once per affected entity,
+    # stopping at the first match instead of scanning all live mentions.
+    conn.execute(
+        """
+        WITH affected AS MATERIALIZED (
+            SELECT DISTINCT m.entity_id
+            FROM cmap.chunk c JOIN cmap.mention m ON m.chunk_id = c.id
+            WHERE c.source_id = ANY(%(ids)s::uuid[]) AND m.entity_id IS NOT NULL
+        ), state AS MATERIALIZED (
+            SELECT a.entity_id, live.found IS NOT NULL AS has_live FROM affected a
+            LEFT JOIN LATERAL (
+                SELECT true AS found FROM cmap.mention m
+                JOIN cmap.chunk c ON c.id = m.chunk_id
+                JOIN cmap.source s ON s.id = c.source_id
+                WHERE m.entity_id = a.entity_id AND """
+        + SHARED_SOURCE_SQL
+        + """
+                LIMIT 1
+            ) live ON true
+        ), cleared AS (
+            UPDATE cmap.entity e SET description = NULL,
+                described_at_count = CASE WHEN state.has_live THEN 0 END
+            FROM state
+            WHERE e.id = state.entity_id
+            AND (e.description IS NOT NULL OR e.described_at_count IS NOT NULL)
+        )
+        DELETE FROM cmap.translation t USING state
+        WHERE t.kind = 'entity' AND t.ref_id = state.entity_id
+        AND (t.field = 'description' OR NOT state.has_live)
+        """,
+        {"ids": ids},
+    )
+
+
+def handle_entity_orphans(job: dict[str, Any]) -> None:
+    """Job ``entity_orphans``: the deferred orphan cleanup, outside the intake lock."""
+    from brain.db import get_pool
+
+    ids = [str(s) for s in (job.get("payload") or {}).get("source_ids") or []]
+    if not ids:
+        return
+    with get_pool().connection() as conn:
+        _clear_orphan_entities(conn, ids)
+        conn.commit()

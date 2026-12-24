@@ -386,6 +386,12 @@ def compute_slice(
     conn: Any, object_type: str, function_id: str | None
 ) -> dict[str, Any]:
     """Compute and store one snapshot. Does not commit."""
+    from brain.intake.mail_copies import (
+        current_rights_version,
+        require_current_report_inputs,
+    )
+
+    rights_version = current_rights_version(conn)
     cases, coverage = load_cases(conn, object_type, function_id)
     keys, excluded, ok = qualify(cases, coverage)
     snap: dict[str, Any] = {
@@ -417,6 +423,7 @@ def compute_slice(
         "assumptions": "dates at noon UTC; ties ordered by activity name; "
         "poll-bounded transitions carry no duration",
     }
+    require_current_report_inputs(conn, rights_version)
     conn.execute(
         "UPDATE cmap.process_reality_snapshot SET invalidated_at = now() "
         "WHERE object_type = %s AND function_id IS NOT DISTINCT FROM %s "
@@ -485,7 +492,8 @@ def due_slices(conn: Any) -> list[tuple[str, str | None]]:
         last = conn.execute(
             "SELECT computed_at, input_case_hash, input_event_max "
             "FROM cmap.process_reality_snapshot WHERE object_type = %s "
-            "AND function_id IS NOT DISTINCT FROM %s ORDER BY computed_at DESC LIMIT 1",
+            "AND function_id IS NOT DISTINCT FROM %s AND invalidated_at IS NULL "
+            "ORDER BY computed_at DESC LIMIT 1",
             (ot, fn),
         ).fetchone()
         if not ok:

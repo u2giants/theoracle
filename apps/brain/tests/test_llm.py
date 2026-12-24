@@ -113,9 +113,9 @@ def _direct_settings() -> Settings:
 
 def test_resolve_provider_routes_by_provider_with_direct_keys() -> None:
     s = _direct_settings()
-    assert llm.resolve_provider("anthropic/claude-haiku-5.5", s) == (llm.ANTHROPIC_BASE_URL, "ak")
+    assert llm.resolve_provider("anthropic/claude-opus-5.5", s) == (llm.ANTHROPIC_BASE_URL, "ak")
     assert llm.resolve_provider("claude-sonnet-5-5", s) == (llm.ANTHROPIC_BASE_URL, "ak")
-    assert llm.resolve_provider("openai/gpt-6-luna", s) == (llm.OPENAI_BASE_URL, "ok")
+    assert llm.resolve_provider("openai/gpt-5.2", s) == (llm.OPENAI_BASE_URL, "ok")
     assert llm.resolve_provider("z-ai/glm-5.3-flash", s) == (llm.GLM_BASE_URL, "gk")
     assert llm.resolve_provider("qwen/qwen3.8-flash", s) == (llm.STRAITLY_BASE_URL, "sk")
 
@@ -139,7 +139,7 @@ def test_glm_single_provider_chain(glm_key, router_key, expected) -> None:
 
 
 def test_strip_prefix_for_direct_anthropic_and_glm() -> None:
-    assert llm.strip_provider_prefix("anthropic/claude-haiku-5.5", llm.ANTHROPIC_BASE_URL) == "claude-haiku-5-5"
+    assert llm.strip_provider_prefix("anthropic/claude-opus-5.5", llm.ANTHROPIC_BASE_URL) == "claude-opus-5-5"
     assert llm.strip_provider_prefix("claude-sonnet-5-5", llm.ANTHROPIC_BASE_URL) == "claude-sonnet-5-5"
     assert llm.strip_provider_prefix("z-ai/glm-5.3-flash", llm.GLM_BASE_URL) == "glm-5.3-flash"
     assert llm.strip_provider_prefix("z-ai/glm-5.3-flash", llm.OPENROUTER_BASE_URL) == "z-ai/glm-5.3-flash"
@@ -151,8 +151,10 @@ def test_provider_chain_only_glm_has_openrouter_fallback() -> None:
         (llm.GLM_BASE_URL, "gk"),
         (llm.OPENROUTER_BASE_URL, "k"),
     ]
-    assert llm.provider_chain("anthropic/claude-haiku-5.5", s) == [(llm.ANTHROPIC_BASE_URL, "ak")]
-    assert llm.provider_chain("openai/gpt-6-luna", s) == [(llm.OPENAI_BASE_URL, "ok")]
+    assert llm.provider_chain("anthropic/claude-opus-5.5", s) == [
+        (llm.ANTHROPIC_BASE_URL, "ak"), (llm.STRAITLY_BASE_URL, "sk")]
+    assert llm.provider_chain("openai/gpt-5.2", s) == [
+        (llm.OPENAI_BASE_URL, "ok"), (llm.STRAITLY_BASE_URL, "sk")]
 
 
 def test_anthropic_direct_call_sends_bare_dashed_model_and_no_reasoning(
@@ -166,12 +168,12 @@ def test_anthropic_direct_call_sends_bare_dashed_model_and_no_reasoning(
 
     monkeypatch.setattr(llm.httpx, "post", fake_post)
     llm.post_chat_with_rescue(
-        {"model": "anthropic/claude-haiku-5.5", "messages": [], "reasoning": {"effort": "low"}},
+        {"model": "anthropic/claude-opus-5.5", "messages": [], "reasoning": {"effort": "low"}},
         settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
     )
     url, body = calls[0]
     assert url == f"{llm.ANTHROPIC_BASE_URL}/chat/completions"
-    assert body["model"] == "claude-haiku-5-5"
+    assert body["model"] == "claude-opus-5-5"
     assert "reasoning" not in body
 
 
@@ -358,7 +360,7 @@ def test_non_glm_failure_does_not_fall_back(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(llm.httpx, "post", fake_post)
     with pytest.raises(_Boom):
         llm.post_chat_with_rescue(
-            {"model": "anthropic/claude-haiku-5.5", "messages": []},
+            {"model": "anthropic/claude-opus-5.5", "messages": []},
             settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
         )
     assert urls == [f"{llm.ANTHROPIC_BASE_URL}/chat/completions"]
@@ -586,15 +588,15 @@ def test_pop_admin_direct_prefixes_route_and_strip() -> None:
     assert "reasoning_effort" not in spark_gated
     assert spark_gated["max_tokens"] == 300
 
-    assert llm.resolve_provider("openai-direct/gpt-6-luna", s) == (llm.OPENAI_BASE_URL, "ok")
-    assert llm.strip_provider_prefix("openai-direct/gpt-6-luna", llm.OPENAI_BASE_URL) == "gpt-6-luna"
-    assert llm_batch.is_openai_batch_model("openai-direct/gpt-6-luna") is True
-    assert llm_batch.openai_model_name("openai-direct/gpt-6-luna") == "gpt-6-luna"
+    assert llm.resolve_provider("openai-direct/gpt-5.2", s) == (llm.OPENAI_BASE_URL, "ok")
+    assert llm.strip_provider_prefix("openai-direct/gpt-5.2", llm.OPENAI_BASE_URL) == "gpt-5.2"
+    assert llm_batch.is_openai_batch_model("openai-direct/gpt-5.2") is True
+    assert llm_batch.openai_model_name("openai-direct/gpt-5.2") == "gpt-5.2"
 
-    assert llm.resolve_provider("anthropic-direct/claude-haiku-5-5", s) == (llm.ANTHROPIC_BASE_URL, "ak")
+    assert llm.resolve_provider("anthropic-direct/claude-opus-5-5", s) == (llm.ANTHROPIC_BASE_URL, "ak")
     assert (
-        llm.strip_provider_prefix("anthropic-direct/claude-haiku-5-5", llm.ANTHROPIC_BASE_URL)
-        == "claude-haiku-5-5"
+        llm.strip_provider_prefix("anthropic-direct/claude-opus-5-5", llm.ANTHROPIC_BASE_URL)
+        == "claude-opus-5-5"
     )
 
 
@@ -858,10 +860,10 @@ def test_openai_direct_provider_resolution_and_parameter_gate(
 ) -> None:
     """openai-api/* models route to OpenAI directly and translate OpenRouter params."""
     s = Settings(openrouter_api_key="or-k", openai_api_key="oa-k")
-    base, key = llm.resolve_provider("openai-api/gpt-6-luna", s)
+    base, key = llm.resolve_provider("openai-api/gpt-5.2", s)
     assert base == llm.OPENAI_BASE_URL
     assert key == "oa-k"
-    assert llm.strip_provider_prefix("openai-api/gpt-6-luna") == "gpt-6-luna"
+    assert llm.strip_provider_prefix("openai-api/gpt-5.2") == "gpt-5.2"
 
     seen: list[dict[str, Any]] = []
 
@@ -874,7 +876,7 @@ def test_openai_direct_provider_resolution_and_parameter_gate(
     monkeypatch.setattr(llm.httpx, "post", fake_post)
     llm.post_chat_with_rescue(
         {
-            "model": "openai-api/gpt-6-luna",
+            "model": "openai-api/gpt-5.2",
             "messages": [{"role": "user", "content": "Return JSON."}],
             "temperature": 0,
             "top_p": 0.9,
@@ -889,7 +891,7 @@ def test_openai_direct_provider_resolution_and_parameter_gate(
         label="openai direct",
     )
     assert seen[0]["url"] == f"{llm.OPENAI_BASE_URL}/chat/completions"
-    assert seen[0]["json"]["model"] == "gpt-6-luna"
+    assert seen[0]["json"]["model"] == "gpt-5.2"
     assert seen[0]["json"]["max_completion_tokens"] == 2000
     assert seen[0]["json"]["reasoning_effort"] == "low"
     assert seen[0]["json"]["response_format"] == {"type": "json_object"}
@@ -974,7 +976,7 @@ def test_openai_request_errors_do_not_switch_accounts(monkeypatch, status: int) 
     monkeypatch.setattr(llm.httpx, "post", fake_post)
     with pytest.raises(_Boom, match=f"provider openai returned HTTP {status}"):
         llm.post_chat_with_rescue(
-            {"model": "openai/gpt-6-luna", "messages": []},
+            {"model": "openai/gpt-5.2", "messages": []},
             settings=_direct_settings(),
             timeout=5,
             error_cls=_Boom,
@@ -990,22 +992,22 @@ def test_openai_slash_dual_routing_and_direct_fallback(
     # When openai_api_key is set (even alongside openrouter_api_key), openai/* goes
     # directly to OpenAI with prefix stripped and OpenRouter params translated.
     s_both = Settings(openrouter_api_key="or-k", openai_api_key="oa-k")
-    base, key = llm.resolve_provider("openai/gpt-6-luna", s_both)
+    base, key = llm.resolve_provider("openai/gpt-5.2", s_both)
     assert base == llm.OPENAI_BASE_URL
     assert key == "oa-k"
     assert (
-        llm.strip_provider_prefix("openai/gpt-6-luna", llm.OPENAI_BASE_URL)
-        == "gpt-6-luna"
+        llm.strip_provider_prefix("openai/gpt-5.2", llm.OPENAI_BASE_URL)
+        == "gpt-5.2"
     )
 
     # Without a direct OpenAI key, openai/* falls back to OpenRouter with prefix kept.
     s_or_only = Settings(openrouter_api_key="or-k", openai_api_key=None)
-    base, key = llm.resolve_provider("openai/gpt-6-luna", s_or_only)
+    base, key = llm.resolve_provider("openai/gpt-5.2", s_or_only)
     assert base == llm.OPENROUTER_BASE_URL
     assert key == "or-k"
     assert (
-        llm.strip_provider_prefix("openai/gpt-6-luna", llm.OPENROUTER_BASE_URL)
-        == "openai/gpt-6-luna"
+        llm.strip_provider_prefix("openai/gpt-5.2", llm.OPENROUTER_BASE_URL)
+        == "openai/gpt-5.2"
     )
 
     seen: list[dict[str, Any]] = []
@@ -1022,7 +1024,7 @@ def test_openai_slash_dual_routing_and_direct_fallback(
     monkeypatch.setattr(llm.httpx, "post", fake_post)
     llm.post_chat_with_rescue(
         {
-            "model": "openai/gpt-6-luna",
+            "model": "openai/gpt-5.2",
             "messages": [{"role": "user", "content": "Return JSON."}],
             "temperature": 0,
             "max_tokens": 1000,
@@ -1036,7 +1038,7 @@ def test_openai_slash_dual_routing_and_direct_fallback(
     )
     assert len(seen) == 2
     assert seen[0]["url"] == f"{llm.OPENAI_BASE_URL}/chat/completions"
-    assert seen[0]["json"]["model"] == "gpt-6-luna"
+    assert seen[0]["json"]["model"] == "gpt-5.2"
     assert seen[0]["json"]["max_completion_tokens"] == 1000
     assert seen[0]["json"]["reasoning_effort"] == "low"
     assert "temperature" not in seen[0]["json"]
@@ -1102,7 +1104,64 @@ def test_has_provider_key_checks_resolved_provider() -> None:
     assert not llm.has_provider_key(None, s)
     assert not llm.has_provider_key("", s)
     assert not llm.has_provider_key("qwen/qwen3.8-flash", Settings(openrouter_api_key="or-k"))
-    assert not llm.has_provider_key("anthropic/claude-sonnet-5-5", Settings(straitly_api_key="sk"))
+    assert llm.has_provider_key("anthropic/claude-sonnet-5-5", Settings(straitly_api_key="sk"))
+
+
+def test_bare_luna_prefers_openai() -> None:
+    assert llm.resolve_provider("gpt-6-luna", _direct_settings()) == (llm.OPENAI_BASE_URL, "ok")
+
+
+@pytest.mark.parametrize(("model", "wire_model"), [
+    ("openai/gpt-6-luna", "gpt-6-luna"),
+    ("anthropic/claude-haiku-5.5", "claude-haiku-5-5"),
+    ("claude-haiku-5.5", "claude-haiku-5-5"),
+    ("anthropic-direct/claude-haiku-5.5", "claude-haiku-5-5"),
+])
+def test_straitly_model_ids(model: str, wire_model: str) -> None:
+    assert llm.strip_provider_prefix(model, llm.STRAITLY_BASE_URL) == wire_model
+    if not model.startswith("anthropic-direct/"):
+        assert llm.resolve_provider(model, Settings(straitly_api_key="sk")) == (
+            llm.STRAITLY_BASE_URL, "sk"
+        )
+
+
+@pytest.mark.parametrize("message", [
+    '{"error": {"code": "billing_hard_limit_reached"}}',
+    "Billing hard limit has been reached",
+])
+def test_openai_billing_hard_limit_counts_as_credit_exhausted(message: str) -> None:
+    assert llm._is_credit_exhausted(message)
+
+
+def test_native_anthropic_effort_survives_straitly_fallback(monkeypatch) -> None:
+    urls: list[str] = []
+
+    def fake_post(url: str, **kwargs: Any) -> llm.httpx.Response:
+        urls.append(url)
+        body = kwargs["json"]
+        assert body["model"] == "claude-opus-5-5"
+        assert "_anthropic_effort" not in body
+        if url == llm.anthropic_batch.MESSAGES_URL:
+            assert body["output_config"] == {"effort": "medium"}
+            return llm.httpx.Response(400, json={"error": {"message": "credit balance is too low"}})
+        assert body["reasoning"] == {"effort": "medium", "exclude": True}
+        return llm.httpx.Response(200, json=_body("ok"))
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    out = llm.post_chat_with_rescue(
+        {
+            "model": "anthropic-direct/claude-opus-5.5",
+            "messages": [{"role": "user", "content": "Read the flowchart."}],
+            "max_tokens": 16384,
+            "_anthropic_effort": "medium",
+        },
+        settings=_direct_settings(),
+        timeout=5,
+        error_cls=_Boom,
+        label="vision",
+    )
+    assert llm.message_content(out) == "ok"
+    assert urls == [llm.anthropic_batch.MESSAGES_URL, f"{llm.STRAITLY_BASE_URL}/chat/completions"]
 
 
 @pytest.mark.parametrize("fmt", [
@@ -1122,7 +1181,7 @@ def test_anthropic_sends_strict_schema(monkeypatch: pytest.MonkeyPatch) -> None:
     post = Mock(return_value=_Resp(_body("{}")))
     monkeypatch.setattr(llm.httpx, "post", post)
     llm.post_chat_with_rescue(
-        {"model": "anthropic/claude-haiku-5.5", "response_format": schema,
+        {"model": "anthropic/claude-opus-5.5", "response_format": schema,
          "messages": [{"role": "user", "content": "Return an empty object."}]},
         settings=_direct_settings(), timeout=5, error_cls=_Boom, label="test",
     )
@@ -1131,7 +1190,7 @@ def test_anthropic_sends_strict_schema(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize("content", ['Here is the result: {"entities":[]}', '```json\n{"entities":[]}\n```'])
 def test_anthropic_flat_extract_parses_wrapped_json(monkeypatch: pytest.MonkeyPatch, content: str) -> None:
-    monkeypatch.setattr(flat, "stage_model", lambda *_: "anthropic/claude-haiku-5.5")
+    monkeypatch.setattr(flat, "stage_model", lambda *_: "anthropic/claude-opus-5.5")
     post = Mock(return_value=_Resp(_body(content)))
     monkeypatch.setattr(llm.httpx, "post", post)
     assert flat._frontier_flat("test", flat._CallCounters(_direct_settings())) == {"entities": []}
@@ -1160,12 +1219,12 @@ def test_background_openai_calls_use_flex_and_live_calls_do_not(
         return _Resp(_body("ok"))
 
     monkeypatch.setattr(llm.httpx, "post", fake_post)
-    payload = {"model": "openai/gpt-6-luna", "messages": []}
+    payload = {"model": "openai/gpt-5.2", "messages": []}
     kw = dict(settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t")
     llm.post_chat_with_rescue(payload, **kw)
     with llm.background_pricing():
         llm.post_chat_with_rescue(payload, **kw)
-        llm.post_chat_with_rescue({"model": "anthropic/claude-haiku-5.5", "messages": []}, **kw)
+        llm.post_chat_with_rescue({"model": "anthropic/claude-opus-5.5", "messages": []}, **kw)
     assert "service_tier" not in calls[0]
     assert calls[1]["service_tier"] == "flex"
     assert "service_tier" not in calls[2]
@@ -1185,7 +1244,7 @@ def test_flex_capacity_error_retries_at_standard_tier(
     monkeypatch.setattr(llm.httpx, "post", fake_post)
     with llm.background_pricing():
         out = llm.post_chat_with_rescue(
-            {"model": "openai/gpt-6-luna", "messages": []},
+            {"model": "openai/gpt-5.2", "messages": []},
             settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
         )
     assert llm.message_content(out) == "ok"
@@ -1221,7 +1280,7 @@ def test_background_anthropic_calls_use_message_batches(
     monkeypatch.setattr(
         llm.httpx, "post", lambda url, **kw: (sync_calls.append(url), _Resp(_body("sync")))[1]
     )
-    payload = {"model": "anthropic/claude-haiku-5.5", "messages": [{"role": "user", "content": "hi"}]}
+    payload = {"model": "anthropic/claude-opus-5.5", "messages": [{"role": "user", "content": "hi"}]}
     kw = dict(settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t")
     assert llm.message_content(llm.post_chat_with_rescue(payload, **kw)) == "sync"
     with llm.background_pricing():
@@ -1241,7 +1300,7 @@ def test_anthropic_batch_failure_falls_back_to_normal_call(
     monkeypatch.setattr(llm.httpx, "post", lambda url, **kw: _Resp(_body("sync")))
     with llm.background_pricing():
         out = llm.post_chat_with_rescue(
-            {"model": "anthropic/claude-haiku-5.5", "messages": [{"role": "user", "content": "x"}]},
+            {"model": "anthropic/claude-opus-5.5", "messages": [{"role": "user", "content": "x"}]},
             settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
         )
     assert llm.message_content(out) == "sync"
@@ -1340,7 +1399,7 @@ def test_openai_rate_limit_retries_with_retry_after_and_succeeds(
     monkeypatch.setattr(llm.time, "sleep", delays.append)
     with llm.background_pricing():
         out = llm.post_chat_with_rescue(
-            {"model": "openai/gpt-6-luna", "messages": []},
+            {"model": "openai/gpt-5.2", "messages": []},
             settings=_direct_settings(),
             timeout=5,
             error_cls=_Boom,
@@ -1376,11 +1435,96 @@ def test_openai_insufficient_quota_fails_fast_without_retry(
     with llm.background_pricing():
         with pytest.raises(_Boom, match="HTTP 429"):
             llm.post_chat_with_rescue(
-                {"model": "openai/gpt-6-luna", "messages": []},
+                {"model": "openai/gpt-5.2", "messages": []},
                 settings=_direct_settings(),
                 timeout=5,
                 error_cls=_Boom,
                 label="t",
             )
-    assert len(calls) == 1
+    assert len(calls) == 2  # direct once, then Straitly once (credit fallback)
     assert delays == []
+
+
+def test_openai_credit_balance_exhausted_falls_back_to_straitly_without_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    urls: list[str] = []
+    delays: list[float] = []
+
+    def fake_post(url: str, **kwargs: Any) -> llm.httpx.Response:
+        del kwargs
+        urls.append(url)
+        if url.startswith(llm.OPENAI_BASE_URL):
+            return llm.httpx.Response(
+                429,
+                json={
+                    "error": {
+                        "code": "credit_balance_exhausted",
+                        "message": "You have no credits remaining.",
+                    }
+                },
+            )
+        return llm.httpx.Response(200, json=_body("ok"))
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    monkeypatch.setattr(llm.time, "sleep", delays.append)
+    out = llm.post_chat_with_rescue(
+        {"model": "openai/gpt-6-luna", "messages": []},
+        settings=_direct_settings(),
+        timeout=5,
+        error_cls=_Boom,
+        label="t",
+    )
+    assert llm.message_content(out) == "ok"
+    assert urls == [
+        f"{llm.OPENAI_BASE_URL}/chat/completions",
+        f"{llm.STRAITLY_BASE_URL}/chat/completions",
+    ]
+    assert delays == []
+
+
+def test_has_credit_fallback() -> None:
+    assert llm.has_credit_fallback("openai/gpt-6-luna", _direct_settings())
+    assert not llm.has_credit_fallback(
+        "openai/gpt-6-luna", Settings(openai_api_key="ok")
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "direct", "attempts"),
+    [
+        ("openai/gpt-5.2", llm.OPENAI_BASE_URL, 5),
+        ("anthropic/claude-opus-5.5", llm.ANTHROPIC_BASE_URL, 4),
+        ("subq/subq-savant-1.4", llm.SUBQ_BASE_URL, 5),
+        ("z-ai/glm-5.3-flash", llm.GLM_BASE_URL, 1),
+    ],
+)
+def test_rate_limit_uses_one_retry_budget_then_runner_up(
+    monkeypatch: pytest.MonkeyPatch, model: str, direct: str, attempts: int,
+) -> None:
+    settings = Settings(
+        openai_api_key="ok", anthropic_api_key="ak", straitly_api_key="sk",
+        glm_api_key="gk", subq_api_key="sq", brain_meta_api_key="mk",
+    )
+    calls: list[str] = []
+
+    def post(url: str, **kwargs: Any) -> llm.httpx.Response:
+        calls.append(url)
+        if url.startswith(llm.META_BASE_URL):
+            return llm.httpx.Response(200, json=_body("ok"))
+        code = "1302" if direct == llm.GLM_BASE_URL else "rate_limit_exceeded"
+        return llm.httpx.Response(429, json={"error": {"code": code}}, headers={"Retry-After": "60"})
+
+    monkeypatch.setattr(llm, "_route_disabled_until", {})
+    monkeypatch.setattr(llm, "_credit_out_until", {})
+    monkeypatch.setattr(llm.httpx, "post", post)
+    monkeypatch.setattr(llm.time, "sleep", lambda _: None)
+    for _ in range(2):
+        result = llm.post_chat_with_rescue(
+            {"model": model, "messages": []}, settings=settings, timeout=5,
+            error_cls=_Boom, label="t", fallback_model="meta-direct/muse-ember-1.1",
+        )
+        assert llm.message_content(result) == "ok"
+    assert calls == [f"{direct}/chat/completions"] * attempts + [
+        f"{llm.META_BASE_URL}/chat/completions"
+    ] * 2

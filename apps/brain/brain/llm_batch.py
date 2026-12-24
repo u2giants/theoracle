@@ -22,9 +22,10 @@ import hashlib
 import json
 import logging
 import re
+import threading
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -52,7 +53,61 @@ DEFAULT_CANCEL_GRACE_SECONDS = 300.0
 DEFAULT_INITIAL_BACKOFF_SECONDS = 2.0
 DEFAULT_MAX_BACKOFF_SECONDS = 30.0
 DEFAULT_HTTP_TIMEOUT_SECONDS = 60.0
+# One flex call takes ~4-5 minutes, so a job's throughput is set by how many
+# windows run in one wave, not by price (flex bills at the batch rate). At 8,
+# relations ran ~16 sources per 28 minutes with 12 workers (2026-12-14, #768).
+# At 24 no bundle finished within 30 minutes of a clean start (2:25 AM EST,
+# 2026-12-14), so it is held at 16.
+# 2026-12-14 (#768): 16 drew ~1,800 OpenAI 429s (rate_limit_exceeded) in a
+# few minutes and nothing finished; 8 is the last level that landed work.
 FLEX_CONCURRENCY = 8
+# Every flex call in the process also shares one ceiling. Pre-#1643 the
+# 12 relations workers ran ~96 calls in flight and still finished work, so
+# the ceiling sits at 64 and a 429 pauses every caller for its retry-after
+# (capped) instead of each hammering on.
+FLEX_PROCESS_INFLIGHT = 64
+_FLEX_SLOTS = threading.BoundedSemaphore(FLEX_PROCESS_INFLIGHT)
+_flex_pause_until = 0.0
+_flex_pause_lock = threading.Lock()
+FLEX_MAX_PAUSE_SECONDS = 30.0
+# After this budget, flex calls stop starting new attempts. Relations can
+# return early because an in-flight answer can still land in the result cache.
+FLEX_CALL_DEADLINE_SECONDS = 120.0
+FLEX_DEADLINE_ERROR = "flex deadline"
+
+
+def _flex_retry_after(resp: httpx.Response, attempt: int) -> float:
+    """Seconds to pause after a 429: the server's hint, else a growing backoff."""
+    raw_ms = resp.headers.get("retry-after-ms")
+    raw = resp.headers.get("retry-after")
+    try:
+        if raw_ms:
+            wait_s = float(raw_ms) / 1000.0
+        elif raw:
+            wait_s = float(raw)
+        else:
+            wait_s = 2.0 * (2**attempt)
+    except ValueError:
+        wait_s = 2.0 * (2**attempt)
+    return max(0.5, min(wait_s, FLEX_MAX_PAUSE_SECONDS))
+
+
+def _pause_all_flex(seconds: float) -> None:
+    global _flex_pause_until
+    with _flex_pause_lock:
+        _flex_pause_until = max(_flex_pause_until, time.monotonic() + seconds)
+
+
+def _wait_flex_pause(deadline: float | None) -> None:
+    while True:
+        with _flex_pause_lock:
+            left = _flex_pause_until - time.monotonic()
+        if deadline is not None:
+            left = min(left, deadline - time.monotonic())
+        if left <= 0:
+            return
+        time.sleep(min(left, FLEX_MAX_PAUSE_SECONDS))
+
 
 _OPENAI_PREFIXES: tuple[str, ...] = ("openai-api/", "openai-direct/", "openai/")
 _VALID_REMOTE_ID = re.compile(r"^[A-Za-z0-9_-]{3,200}$")
@@ -98,8 +153,17 @@ def openai_batch_key(settings: Settings) -> str | None:
 
 
 def is_openai_batch_model(model: str | None) -> bool:
-    """True when ``model`` names an OpenAI model eligible for ``/v1/batches``."""
+    """True when ``model`` names an OpenAI model eligible for ``/v1/batches``.
+
+    Models routed away from OpenAI are ineligible, including Luna on Straitly.
+    """
     if not model:
+        return False
+    from brain.config import get_settings  # noqa: PLC0415
+    from brain.llm import model_endpoint  # noqa: PLC0415 - llm imports llm_batch users
+
+    endpoint = model_endpoint(model, get_settings())
+    if endpoint is not None and endpoint != "openai-direct":
         return False
     return any(model.startswith(prefix) for prefix in _OPENAI_PREFIXES)
 
@@ -401,6 +465,12 @@ def _cancel_remote_batch(
         logger.warning("failed to cancel timed-out batch %s: %s", batch_id, exc)
 
 
+def _flex_deadline_result(item: BatchItem) -> BatchResult:
+    return BatchResult(
+        custom_id=item.custom_id, status="error", payload=None, error=FLEX_DEADLINE_ERROR
+    )
+
+
 def _post_flex_response(
     model: str,
     item: BatchItem,
@@ -410,8 +480,11 @@ def _post_flex_response(
     parse: Callable[[str], dict[str, Any]],
     timeout: float,
     reserve_flex: Callable[[dict[str, Any]], bool] | None = None,
+    deadline: float | None = None,
 ) -> BatchResult:
     """Complete one stalled batch tail item via ``/v1/responses`` ``service_tier='flex'``."""
+    from brain.llm import credit_breaker_open, is_credit_exhausted, trip_credit_breaker
+
     bare_model = openai_model_name(model)
     content = item.prompt
     if "json" not in content.lower():
@@ -429,16 +502,44 @@ def _post_flex_response(
     resp: httpx.Response | None = None
     last_exc: Exception | None = None
     for attempt in range(3):
-        if reserve_flex is not None and not reserve_flex(body):
-            return BatchResult(custom_id=item.custom_id, status="capped", payload=None)
+        _wait_flex_pause(deadline)
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if (remaining is not None and remaining <= 0) or not _FLEX_SLOTS.acquire(
+            timeout=remaining
+        ):
+            return _flex_deadline_result(item)
         try:
-            resp = httpx.post(
-                f"{base_url}/responses",
-                headers={"Authorization": f"Bearer {api_key}"},
-                json=body,
-                timeout=max(timeout, 240.0),
-            )
-            if resp.status_code not in {429, 500, 502, 503, 504} or attempt == 2:
+            try:
+                if credit_breaker_open(base_url):
+                    return BatchResult(
+                        custom_id=item.custom_id,
+                        status="error",
+                        payload=None,
+                        error="flex credit_balance_exhausted",
+                    )
+                if reserve_flex is not None and not reserve_flex(body):
+                    return BatchResult(
+                        custom_id=item.custom_id, status="capped", payload=None
+                    )
+                if deadline is not None and time.monotonic() >= deadline:
+                    return _flex_deadline_result(item)
+                resp = httpx.post(
+                    f"{base_url}/responses",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json=body,
+                    timeout=max(timeout, 240.0),
+                )
+                if resp.status_code == 429 and is_credit_exhausted(resp.text):
+                    trip_credit_breaker(base_url)
+                    break
+            finally:
+                _FLEX_SLOTS.release()
+            if resp.status_code == 429:
+                _pause_all_flex(_flex_retry_after(resp, attempt))
+                if attempt == 2:
+                    break
+                continue
+            if resp.status_code not in {500, 502, 503, 504} or attempt == 2:
                 break
         except httpx.HTTPError as exc:
             last_exc = exc
@@ -653,8 +754,12 @@ def run_flex(
     on_result: Callable[[BatchResult], None] | None = None,
     timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
     reserve_flex: Callable[[dict[str, Any]], bool] | None = None,
+    cache: bool = False,
 ) -> dict[str, BatchResult]:
     """Run each item on ``service_tier='flex'``: batch price, no batch queue (#768).
+
+    ``cache=True`` (relations only) replays answers finished within
+    ``FLEX_CACHE_HOURS`` so a restarted bundle does not ask again.
 
     ``on_result`` runs in the caller's thread as each item finishes, so a
     caller can save every result at once.
@@ -665,26 +770,154 @@ def run_flex(
     results: dict[str, BatchResult] = {}
     if not items:
         return results
-    with ThreadPoolExecutor(max_workers=min(FLEX_CONCURRENCY, len(items))) as pool:
-        futs = [
-            pool.submit(
-                _post_flex_response,
-                model,
-                item,
-                api_key=api_key,
-                base_url=OPENAI_BASE_URL,
-                parse=parse,
-                timeout=timeout,
-                reserve_flex=reserve_flex,
-            )
-            for item in items
-        ]
-        for fut in as_completed(futs):
-            res = fut.result()
-            results[res.custom_id] = res
-            if on_result is not None:
-                on_result(res)
+    hashes = {item.custom_id: _request_hash(model, item) for item in items}
+    cached = _load_flex_cache(list(hashes.values())) if cache else {}
+    todo: list[BatchItem] = []
+    for item in items:
+        hit = cached.get(hashes[item.custom_id])
+        if hit is None:
+            todo.append(item)
+            continue
+        payload, usage = hit
+        res = BatchResult(
+            custom_id=item.custom_id, status="ok", payload=payload, usage=usage
+        )
+        results[res.custom_id] = res
+        if on_result is not None:
+            on_result(res)
+    if not todo:
+        return results
+    deadlines: dict[str, float] = {}
+
+    def _one(item: BatchItem) -> BatchResult:
+        deadline = time.monotonic() + FLEX_CALL_DEADLINE_SECONDS
+        deadlines[item.custom_id] = deadline
+        res = _post_flex_response(
+            model,
+            item,
+            api_key=api_key,
+            base_url=OPENAI_BASE_URL,
+            parse=parse,
+            timeout=timeout,
+            reserve_flex=reserve_flex,
+            deadline=deadline,
+        )
+        if cache and res.status == "ok" and res.payload is not None:
+            _store_flex_cache(hashes[res.custom_id], res.payload, res.usage)
+        return res
+
+    def _finish(res: BatchResult) -> None:
+        results[res.custom_id] = res
+        if on_result is not None:
+            on_result(res)
+
+    pool = ThreadPoolExecutor(thread_name_prefix="brain-job", max_workers=min(FLEX_CONCURRENCY, len(todo)))
+    try:
+        pending = {pool.submit(_one, item): item for item in todo}
+        # Queued work gets another wave while workers are making progress.
+        # Uncached intake waits for in-flight HTTP responses so it can save
+        # paid decisions, including responses received after the retry budget.
+        queue_budget = FLEX_CALL_DEADLINE_SECONDS
+        if not cache:
+            queue_budget += max(timeout, 240.0)
+        queue_deadline = time.monotonic() + queue_budget
+        while pending:
+            done, _ = wait(pending, timeout=1.0, return_when=FIRST_COMPLETED)
+            if done:
+                queue_deadline = time.monotonic() + queue_budget
+            for fut in done:
+                pending.pop(fut)
+                _finish(fut.result())
+            now = time.monotonic()
+            for fut, item in list(pending.items()):
+                deadline = deadlines.get(item.custom_id)
+                if now >= queue_deadline and fut.cancel():
+                    pending.pop(fut)
+                    _finish(_flex_deadline_result(item))
+                elif cache and deadline is not None and now >= deadline:
+                    pending.pop(fut)
+                    _finish(fut.result() if fut.done() else _flex_deadline_result(item))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     return results
+
+
+# Finished flex answers survive a brain restart (#768): a bundle restarted
+# mid-round replays its finished requests from here instead of re-asking.
+# Rows are model output derived from already-screened chunk text and are not
+# tied to a source, so they live only a few hours: a retraction or quarantine
+# is never shadowed for longer than that, and nothing outlives a bundle's
+# restart window.
+FLEX_CACHE_HOURS = 6
+
+
+def _load_flex_cache(
+    request_hashes: list[str],
+) -> dict[str, tuple[dict[str, Any], dict[str, int]]]:
+    """Cached payloads for ``request_hashes``; empty on any database error."""
+    if not request_hashes:
+        return {}
+    try:
+        from brain.db import get_pool  # noqa: PLC0415
+
+        with get_pool().connection() as conn:
+            rows = conn.execute(
+                "SELECT request_hash, payload FROM cmap.flex_result_cache "
+                "WHERE request_hash = ANY(%s) "
+                "AND created_at > now() - make_interval(hours => %s)",
+                (request_hashes, FLEX_CACHE_HOURS),
+            ).fetchall()
+            conn.commit()
+    except Exception:  # noqa: BLE001 - the cache is an optimisation only
+        logger.warning("flex result cache read failed", exc_info=True)
+        return {}
+    hits = {}
+    for key, value in rows:
+        if isinstance(value, dict):  # Legacy rows have no usage.
+            hits[str(key)] = (value, {})
+        elif isinstance(value, str):
+            try:
+                result = json.loads(value)
+            except ValueError:
+                continue
+            if not (
+                isinstance(result, dict)
+                and isinstance(result.get("payload"), dict)
+                and isinstance(result.get("usage"), dict)
+            ):
+                continue
+            hits[str(key)] = (result["payload"], result["usage"])
+    return hits
+
+
+def _store_flex_cache(
+    request_hash: str, payload: dict[str, Any], usage: dict[str, int]
+) -> None:
+    """Remember one finished flex answer; best effort."""
+    try:
+        from psycopg.types.json import Json  # noqa: PLC0415
+
+        from brain.db import get_pool  # noqa: PLC0415
+
+        with get_pool().connection() as conn:
+            conn.execute(
+                "INSERT INTO cmap.flex_result_cache (request_hash, payload) "
+                "VALUES (%s, %s) ON CONFLICT (request_hash) DO UPDATE "
+                "SET payload = EXCLUDED.payload, created_at = now()",
+                # Store a JSON string so jsonb cannot reorder nested fields
+                # embedded in later prompts and change their request hashes.
+                (request_hash, Json(json.dumps({"payload": payload, "usage": usage}))),
+            )
+            conn.execute(
+                "DELETE FROM cmap.flex_result_cache WHERE created_at < "
+                "now() - make_interval(hours => %s) AND request_hash IN ("
+                "SELECT request_hash FROM cmap.flex_result_cache WHERE created_at < "
+                "now() - make_interval(hours => %s) LIMIT 50)",
+                (FLEX_CACHE_HOURS, FLEX_CACHE_HOURS),
+            )
+            conn.commit()
+    except Exception:  # noqa: BLE001 - the cache is an optimisation only
+        logger.warning("flex result cache write failed", exc_info=True)
 
 
 def submit_and_wait_batch(
@@ -1078,7 +1311,7 @@ def _submit_and_wait_one(
             on_partial(dict(partial))
         if missing_ids:
             with ThreadPoolExecutor(
-                max_workers=min(FLEX_CONCURRENCY, len(missing_ids))
+                thread_name_prefix="brain-job", max_workers=min(FLEX_CONCURRENCY, len(missing_ids))
             ) as pool:
                 futs = [
                     pool.submit(

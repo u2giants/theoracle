@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import logging
+import re
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -10,8 +15,42 @@ from psycopg.types.json import Json
 from psycopg_pool import ConnectionPool
 
 from brain.config import Settings, get_settings
+from brain.questions import pause_job_thread
 
 _pool: ConnectionPool | None = None
+# #1920: worker threads fill the shared pool, so a question (and the health
+# check) waited for a connection until its searches ran out of time.
+_question_pool: ConnectionPool | None = None
+_FOR_QUESTION: ContextVar[bool] = ContextVar("for_question", default=False)
+
+
+@contextmanager
+def question_connections() -> Iterator[None]:
+    """Take connections from the questions' own pool inside this block."""
+    token = _FOR_QUESTION.set(True)
+    try:
+        yield
+    finally:
+        _FOR_QUESTION.reset(token)
+
+
+def uuid_ranges(buckets: int = 32) -> list[tuple[str, str]]:
+    """Partition the full UUID space into ``buckets`` contiguous inclusive ranges.
+
+    Slicing large whole-corpus scans on a leading UUID index key keeps each
+    query's hash/sort working set inside ``work_mem`` and well under the
+    role's 2-minute statement timeout (#1850).
+    """
+    if buckets <= 1 or 256 % buckets != 0:
+        raise ValueError(f"buckets must be a divisor of 256 > 1, got {buckets}")
+    step = 256 // buckets
+    return [
+        (
+            f"{start:02x}000000-0000-0000-0000-000000000000",
+            f"{start + step - 1:02x}ffffff-ffff-ffff-ffff-ffffffffffff",
+        )
+        for start in range(0, 256, step)
+    ]
 
 # The entity embedding index is IVFFlat (sql/063): the server has too little
 # memory to build HNSW over ~67k 1024-dim vectors (2026-12-08). Probing 10 of
@@ -37,22 +76,55 @@ def _configure_connection(conn: psycopg.Connection) -> None:
             conn.rollback()
 
 
+_held = threading.local()
+
+
+class _SharedPool(ConnectionPool):
+    """The pool jobs share: a job waits here while a question runs (#1920).
+
+    Jobs already running would otherwise keep the disk busy for minutes. A
+    thread that already holds a connection never waits, so it cannot sit on a
+    transaction or a lock while paused.
+    """
+
+    @contextmanager
+    def connection(self, timeout: float | None = None) -> Iterator[psycopg.Connection]:
+        depth = getattr(_held, "depth", 0)
+        if not depth:
+            pause_job_thread()
+        with super().connection(timeout) as conn:
+            _held.depth = depth + 1
+            try:
+                yield conn
+            finally:
+                _held.depth = depth
+
+
 def get_pool(settings: Settings | None = None) -> ConnectionPool:
     """Return the process-wide connection pool, creating it on first use."""
-    global _pool
-    if _pool is None:
+    global _pool, _question_pool
+    for_question = _FOR_QUESTION.get()
+    pool = _question_pool if for_question else _pool
+    if pool is None:
         cfg = settings if settings is not None else get_settings()
         if cfg.database_url is None:
             raise RuntimeError("DATABASE_URL is not set")
-        pool = ConnectionPool(
+        pool = (ConnectionPool if for_question else _SharedPool)(
             conninfo=cfg.database_url,
             min_size=1,
-            max_size=cfg.brain_db_pool_size,
+            max_size=(
+                cfg.brain_db_question_pool_size
+                if for_question
+                else cfg.brain_db_pool_size
+            ),
             configure=_configure_connection,
             open=True,
         )
-        _pool = pool
-    return _pool
+        if for_question:
+            _question_pool = pool
+        else:
+            _pool = pool
+    return pool
 
 
 def check_database(settings: Settings | None = None) -> bool:
@@ -60,12 +132,21 @@ def check_database(settings: Settings | None = None) -> bool:
     cfg = settings if settings is not None else get_settings()
     if cfg.database_url is None:
         return False
+    # Use the shared pool: a separate connection was refused once other
+    # clients filled the session pooler's 15 slots (2026-12-13 9:45 PM EST).
     try:
-        with psycopg.connect(cfg.database_url, connect_timeout=3) as conn:
+        # Leave room in the five-second probe for graph connect and read (2s each).
+        with question_connections(), get_pool(cfg).connection(timeout=0.5) as conn:
             conn.execute("SELECT 1")
     except Exception:
         return False
     return True
+
+
+_CONCURRENT_INDEX = re.compile(
+    r"^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)",
+    re.I | re.M,
+)
 
 
 def run_sql(path: str | Path, settings: Settings | None = None) -> None:
@@ -73,6 +154,34 @@ def run_sql(path: str | Path, settings: Settings | None = None) -> None:
     cfg = settings if settings is not None else get_settings()
     sql = Path(path).read_text(encoding="utf-8")
     pool = get_pool(cfg)
+    concurrent = _CONCURRENT_INDEX.search(sql)
+    if concurrent:
+        # A concurrent index build cannot run in a transaction, and must be
+        # the file's only statement. It takes no write lock while workers run.
+        # An interrupted build leaves an INVALID index that IF NOT EXISTS would
+        # skip forever, so drop it (concurrently) and build again.
+        name = concurrent.group(1)
+        with pool.connection() as conn:
+            conn.autocommit = True
+            try:
+                conn.execute("SET statement_timeout = '15min'")
+                invalid = conn.execute(
+                    "SELECT format('%%I.%%I', n.nspname, c.relname) FROM pg_index i "
+                    "JOIN pg_class c ON c.oid = i.indexrelid "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE c.relname = %s AND NOT i.indisvalid",
+                    (name,),
+                ).fetchall()
+                for (qualified,) in invalid:
+                    logging.getLogger(__name__).warning(
+                        "dropping invalid index %s before rebuilding it", qualified
+                    )
+                    conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {qualified}")
+                conn.execute(sql)
+            finally:
+                conn.execute("RESET statement_timeout")
+                conn.autocommit = False
+        return
     with pool.connection() as conn:
         with conn.cursor() as cur:
             # Re-validating a constraint on a large table can pass the role's

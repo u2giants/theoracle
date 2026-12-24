@@ -9,10 +9,13 @@ interpolated into Cypher.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import logging
 import re
+import time
+from collections.abc import Iterator
 from typing import Any
 
 import psycopg
@@ -29,6 +32,7 @@ from brain.corrections import (
     load_corrections,
 )
 from brain.db import get_pool
+from brain.questions import pause_job_thread
 from brain.resolve.bitemporal import expire_exclusive_relations
 from brain.scoring import (
     authority_multiplier,
@@ -123,24 +127,55 @@ def _drop(graph_client: FalkorDB) -> Graph:
     return graph_client.select_graph(GRAPH_NAME)
 
 
+EDGE_LOAD_TIMEOUT = "20min"
+
+# #1921: mention and chunk keys are random, so index probes across the whole map
+# cost a disk seek each (hours). One pass over each table costs minutes.
+_BULK_READ_SETTINGS = (
+    ("statement_timeout", EDGE_LOAD_TIMEOUT),
+    ("enable_nestloop", "off"),
+    ("enable_indexscan", "off"),
+    ("enable_indexonlyscan", "off"),
+    ("enable_bitmapscan", "off"),
+    ("work_mem", "128MB"),
+    ("cursor_tuple_fraction", "1"),
+)
+
+
+@contextlib.contextmanager
+def bulk_read(conn: psycopg.Connection) -> Iterator[None]:
+    """Plan the whole-map reads inside this block as sequential passes.
+
+    The caller's settings come back afterwards; after a failed statement the
+    rollback restores them.
+    """
+    names = [name for name, _value in _BULK_READ_SETTINGS]
+    previous = conn.execute(
+        "SELECT " + ", ".join(["current_setting(%s)"] * len(names)), names
+    ).fetchone()
+    for setting in _BULK_READ_SETTINGS:
+        conn.execute("SELECT set_config(%s, %s, true)", setting)
+    yield
+    for setting in zip(names, previous, strict=True):
+        conn.execute("SELECT set_config(%s, %s, true)", setting)
+
+
 def _load_entities(conn: psycopg.Connection) -> list[dict[str, Any]]:
     """Every entity as one node row."""
-    rows = conn.execute(
-        "SELECT e.id, e.entity_type, e.canonical_name, e.description, "
-        "e.mention_count, e.source_count FROM cmap.entity e "
-        # An entity nothing mentions any more is not part of the map (repair A7).
-        "WHERE EXISTS (SELECT 1 FROM cmap.mention m WHERE m.entity_id = e.id)"
-        # D2 & #607 phase 1: mentions whose only sources are superseded or
-        # marked map_eligible = false (rag_only) stay out of the Company Map.
-        "AND EXISTS (SELECT 1 FROM cmap.mention m "
-        "JOIN cmap.chunk ch ON ch.id = m.chunk_id "
-        "JOIN cmap.source s ON s.id = ch.source_id "
-        "WHERE m.entity_id = e.id AND s.map_eligible = true "
-        "AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace' "
-        "AND ch.source_id NOT IN "
-        "(SELECT supersedes_source_id FROM cmap.source_version "
-        "WHERE decided_at IS NOT NULL))"
-    ).fetchall()
+    with bulk_read(conn):
+        rows = conn.execute(
+            "WITH live_chunks AS MATERIALIZED ("
+            "SELECT ch.id FROM cmap.chunk ch JOIN cmap.source s ON s.id = ch.source_id "
+            "WHERE s.map_eligible = true AND s.retracted_at IS NULL "
+            "AND s.visibility_scope = 'workspace' AND NOT EXISTS ("
+            "SELECT 1 FROM cmap.source_version sv "
+            "WHERE sv.supersedes_source_id = ch.source_id AND sv.decided_at IS NOT NULL)) "
+            "SELECT e.id, e.entity_type, e.canonical_name, e.description, "
+            "e.mention_count, e.source_count FROM cmap.entity e WHERE e.id IN ("
+            "SELECT m.entity_id FROM live_chunks lc "
+            "JOIN cmap.mention m ON m.chunk_id = lc.id "
+            "WHERE m.entity_id IS NOT NULL) ORDER BY e.id"
+        ).fetchall()
     nodes: list[dict[str, Any]] = []
     for entity_id, entity_type, name, description, mentions, sources in rows:
         if entity_type not in ENTITY_TYPES:
@@ -189,9 +224,6 @@ def _rule_boost(
     ) / authority_multiplier(authority_tier)
 
 
-EDGE_LOAD_TIMEOUT = "10min"
-
-
 def _load_edges(
     conn: psycopg.Connection, entity_ids: list[str] | None = None
 ) -> list[dict[str, Any]]:
@@ -200,35 +232,43 @@ def _load_edges(
     With ``entity_ids`` only edges whose both ends are in that set are read
     (the step-10 community graph); without it the whole corpus is read.
     """
-    scope = ""
-    params: tuple[Any, ...] = ()
     if entity_ids is not None:
-        scope = " AND fm.entity_id = ANY(%s::uuid[]) AND tm.entity_id = ANY(%s::uuid[])"
-        params = (entity_ids, entity_ids)
-    # One whole-corpus read: on a busy or freshly restarted database it passed
-    # the role's 2-minute limit and failed every communities run (#1165).
-    conn.execute(f"SET LOCAL statement_timeout = '{EDGE_LOAD_TIMEOUT}'")
-    rows = conn.execute(
-        "SELECT fm.entity_id AS from_id, tm.entity_id AS to_id, r.rel_type, "
-        "ch.source_id, r.description, r.stance, r.confidence, r.quote, r.chunk_id, "
-        "s.source_role, s.authority_tier, s.effective_date, s.origin, s.kind "
-        "FROM cmap.relation r "
-        "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
-        "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
-        "JOIN cmap.chunk ch ON ch.id = r.chunk_id "
-        "JOIN cmap.source s ON s.id = ch.source_id "
-        "WHERE fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
-        "AND s.map_eligible = true AND s.retracted_at IS NULL "
-        "AND s.visibility_scope = 'workspace'"
-        # D2: superseded facts are excluded from projection weights (and so
-        # from the map, reports and answers built on it). A fact that also
-        # lives in a live source keeps status 'current' and stays.
-        " AND r.status = 'current'"
-        # #768 Step 3.3: expired or retracted edges are history, not current.
-        " AND r.valid_to IS NULL AND r.retracted_at IS NULL" + scope,
-        params,
-    ).fetchall()
-    conn.execute("SET LOCAL statement_timeout = DEFAULT")
+        conn.execute(f"SET LOCAL statement_timeout = '{EDGE_LOAD_TIMEOUT}'")
+        rows = conn.execute(
+            "SELECT fm.entity_id AS from_id, tm.entity_id AS to_id, r.rel_type, "
+            "ch.source_id, r.description, r.stance, r.confidence, r.quote, r.chunk_id, "
+            "s.source_role, s.authority_tier, s.effective_date, s.origin, s.kind "
+            "FROM cmap.relation r "
+            "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
+            "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
+            "JOIN cmap.chunk ch ON ch.id = r.chunk_id "
+            "JOIN cmap.source s ON s.id = ch.source_id "
+            "WHERE fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
+            "AND s.map_eligible = true AND s.retracted_at IS NULL "
+            "AND s.visibility_scope = 'workspace' AND r.status = 'current' "
+            "AND r.valid_to IS NULL AND r.retracted_at IS NULL "
+            "AND fm.entity_id = ANY(%s::uuid[]) AND tm.entity_id = ANY(%s::uuid[])",
+            (entity_ids, entity_ids),
+        ).fetchall()
+        conn.execute("SET LOCAL statement_timeout = DEFAULT")
+    else:
+        with bulk_read(conn):
+            rows = conn.execute(
+                "WITH live_chunks AS MATERIALIZED ("
+                "SELECT ch.id, ch.source_id, s.source_role, s.authority_tier, "
+                "s.effective_date, s.origin, s.kind FROM cmap.chunk ch "
+                "JOIN cmap.source s ON s.id = ch.source_id "
+                "WHERE s.map_eligible = true AND s.retracted_at IS NULL "
+                "AND s.visibility_scope = 'workspace') "
+                "SELECT fm.entity_id AS from_id, tm.entity_id AS to_id, r.rel_type, "
+                "lc.source_id, r.description, r.stance, r.confidence, r.quote, r.chunk_id, "
+                "lc.source_role, lc.authority_tier, lc.effective_date, lc.origin, lc.kind "
+                "FROM live_chunks lc JOIN cmap.relation r ON r.chunk_id = lc.id "
+                "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
+                "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
+                "WHERE fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
+                "AND r.status = 'current' AND r.valid_to IS NULL AND r.retracted_at IS NULL"
+            ).fetchall()
     groups: dict[tuple[str, str, str], dict[str, Any]] = {}
     # #768 Step 3.2: concept-level authority rules boost the designated
     # system of record for the edge's functions, entity types and concepts.
@@ -318,7 +358,8 @@ def _load_edges(
     corrections = load_corrections(conn)
     edge_entity_ids = {item for key in groups for item in key[:2]}
     key_sets = entity_key_sets(conn, sorted(edge_entity_ids))
-    for (from_id, to_id, rel_type), group in groups.items():
+    # Sorted: clustering depends on edge order, and sequential scans give none.
+    for (from_id, to_id, rel_type), group in sorted(groups.items()):
         from_keys = key_sets.get(from_id, set())
         to_keys = key_sets.get(to_id, set())
         # G1: a rejected relation never reaches the graph; an edited one is
@@ -502,6 +543,37 @@ def _record_version(conn: psycopg.Connection, nodes: int, edges: int) -> int:
     return int(row[0])
 
 
+# The whole-table relation status recompute read ~71M blocks at a 48 s mean
+# on every project run and starved answer queries during the backlog (#768).
+# Supersession decisions still recompute at once (versions.decide_supersession);
+# throttle routine refreshes only when no replaced source has current rows.
+STATUS_RECOMPUTE_INTERVAL_SECONDS = 3 * 3600
+_last_status_recompute: float | None = None
+
+
+def _maybe_recompute_relation_status(conn: Any) -> bool:
+    """Run :func:`recompute_relation_status` unless it ran recently here."""
+    global _last_status_recompute
+    now = time.monotonic()
+    if (
+        _last_status_recompute is not None
+        and now - _last_status_recompute < STATUS_RECOMPUTE_INTERVAL_SECONDS
+    ):
+        # Re-extraction defaults to current even on a replaced source. Only
+        # the full recompute can tell whether a live source shares the fact.
+        if conn.execute(
+            "SELECT 1 FROM cmap.source_version v "
+            "JOIN cmap.chunk c ON c.source_id = v.supersedes_source_id "
+            "JOIN cmap.relation r ON r.chunk_id = c.id "
+            "WHERE v.decided_at IS NOT NULL AND r.status = 'current' LIMIT 1"
+        ).fetchone() is None:
+            return False
+    with bulk_read(conn):
+        recompute_relation_status(conn)
+    _last_status_recompute = now
+    return True
+
+
 def run_project(settings: Settings | None = None) -> dict[str, int]:
     """Rebuild the ``company`` graph from Postgres; return node/edge counts.
 
@@ -513,15 +585,21 @@ def run_project(settings: Settings | None = None) -> dict[str, int]:
     """
     cfg = settings if settings is not None else get_settings()
     with get_pool().connection() as conn:
-        recompute_relation_status(conn)
+        _maybe_recompute_relation_status(conn)
         corrections = load_corrections(conn)
         apply_renames(conn, corrections)
         apply_entity_edits(conn, corrections)
         # #768 Step 3.3: expire replaced exclusive edges before projecting.
         expire_exclusive_relations(conn)
         conn.commit()
+        # #1920: each load reads the whole corpus. Between them nothing is
+        # held, so a question in flight goes first.
         nodes = _load_entities(conn)
+        conn.commit()
+        pause_job_thread()
         edges = _load_edges(conn)
+        conn.commit()
+        pause_job_thread()
         object_links = _load_object_links(conn)
     graph = _drop(_client(cfg))
     _create_indexes(graph)
@@ -556,7 +634,9 @@ def handle_project(job: dict[str, Any]) -> None:
 def _enqueue_communities(payload: dict[str, Any] | None = None) -> None:
     """Queue one ``communities`` job (step 8) unless one is waiting."""
     with get_pool().connection() as conn:
-        conn.execute("SELECT pg_advisory_xact_lock(hashtext('cmap.enqueue_communities'))")
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('cmap.enqueue_communities'))"
+        )
         conn.execute(
             "INSERT INTO cmap.job (kind, payload) SELECT 'communities', %s::jsonb "
             "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'communities' "

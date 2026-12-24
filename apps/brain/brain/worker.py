@@ -13,12 +13,16 @@ from uuid import UUID
 from psycopg.types.json import Json
 
 from brain.chain import handle_ensure_chain, maybe_queue_ensure_chain
+from brain.config import get_settings
 from brain.contradictions import handle_contradictions
 from brain.correction_triage import handle_triage_correction_note
 from brain.db import INTAKE_LANE, MAIN_LANE, current_lane, get_pool, insert_job
 from brain.directory_sync import handle_directory_sync, maybe_queue_directory_sync
+from brain.eval.a1_graph_capture import handle_a1_graph_capture
+from brain.eval.audit_questions import handle_audit_question_candidates
 from brain.eval.draft import handle_eval_draft, maybe_queue_eval_draft
 from brain.eval.run import handle_evaluate
+from brain.eval.source_coverage import handle_audit_source_coverage
 from brain.extract.decisions import handle_decisions
 from brain.extract.designflow_journey import (
     handle_designflow_journey_sync,
@@ -42,18 +46,25 @@ from brain.function_assign import handle_function_assign
 from brain.glossary import handle_glossary_drift, maybe_queue_glossary_drift
 from brain.graph.communities import handle_communities
 from brain.graph.project import handle_project
+from brain.intake.business_rules import (
+    handle_business_rules_sync,
+    maybe_queue_business_rules_sync,
+)
 from brain.intake.collect import handle_intake_collect, maybe_queue_intake_collect
 from brain.intake.ingest import handle_intake_ingest, maybe_queue_intake
+from brain.intake.retract import handle_entity_orphans
 from brain.interview import conversation as conversation_mod
 from brain.interview.converse import handle_interview_reply
 from brain.interview.intake import close_stale_threads
 from brain.interview.tick import handle_interview_tick, maybe_queue_interview_tick
 from brain.learnings import handle_curate_learnings, maybe_queue_curate_learnings
-from brain.llm import background_pricing
+from brain.llm import background_pricing, is_non_retryable_exception
 from brain.meetings.sweep import handle_meeting_sweep, maybe_queue_meeting_sweep
+from brain.passage_index import keep_signatures_cached
 from brain.proactive import handle_proactive_tick, maybe_queue_proactive_tick
 from brain.process_mining import handle_process_mining, maybe_queue_process_mining
 from brain.process_pass import handle_process_pass
+from brain.questions import jobs_should_wait
 from brain.read.attachment_batch import POLL_SECONDS as ATTACHMENT_BATCH_POLL_SECONDS
 from brain.read.attachment_batch import AttachmentReadDeferred
 from brain.read.dates import handle_backfill_dates
@@ -61,6 +72,7 @@ from brain.read.pipeline import handle_read_source
 from brain.read.state import lock_source_generation
 from brain.recommend.recommend import handle_recommend
 from brain.reembed import handle_reembed
+from brain.resolve.parties import handle_party_sync, maybe_queue_party_sync
 from brain.resolve.resolve import handle_resolve
 
 logger = logging.getLogger(__name__)
@@ -79,6 +91,8 @@ HANDLERS: dict[str, Handler] = {
     "proactive_tick": handle_proactive_tick,
     "curate_learnings": handle_curate_learnings,
     "resolve": handle_resolve,
+    # Queued before the passage fill got its own thread (#1920); nothing to do.
+    "passage_index": lambda job: None,
     "function_assign": handle_function_assign,
     "process_pass": handle_process_pass,
     "contradictions": handle_contradictions,
@@ -86,11 +100,16 @@ HANDLERS: dict[str, Handler] = {
     "communities": handle_communities,
     "recommend": handle_recommend,
     "evaluate": handle_evaluate,
+    "a1_graph_capture": handle_a1_graph_capture,
+    "audit_source_coverage": handle_audit_source_coverage,
+    "audit_question_candidates": handle_audit_question_candidates,
     "interview_tick": handle_interview_tick,
     "reembed": handle_reembed,
     "directory_sync": handle_directory_sync,
+    "party_sync": handle_party_sync,
     "order_history_sync": handle_order_history_sync,
     "designflow_journey_sync": handle_designflow_journey_sync,
+    "business_rules_sync": handle_business_rules_sync,
     "designflow_licensing_sync": handle_designflow_licensing_sync,
     "process_mining": handle_process_mining,
     "structured_backfill": handle_structured_backfill,
@@ -98,6 +117,7 @@ HANDLERS: dict[str, Handler] = {
     "interview_reply": handle_interview_reply,
     "intake_ingest": handle_intake_ingest,
     "intake_collect": handle_intake_collect,
+    "entity_orphans": handle_entity_orphans,
     "meeting_sweep": handle_meeting_sweep,
     "triage_correction_note": handle_triage_correction_note,
     "glossary_drift": handle_glossary_drift,
@@ -121,15 +141,15 @@ def get_drain_state() -> dict[str, Any]:
     """Return the durable drain switch state and active ``cmap.job`` counts."""
     with get_pool().connection() as conn:
         row = conn.execute(
-            "SELECT draining, reason, updated_by, updated_at "
+            "SELECT draining, reason, updated_by, updated_at, owner "
             "FROM cmap.worker_setting WHERE id"
         ).fetchone()
         counts = conn.execute(
             "SELECT lane, state, count(*) FROM cmap.job "
             "WHERE state IN ('queued', 'running') GROUP BY lane, state"
         ).fetchall()
-    draining, reason, updated_by, updated_at = (
-        row if row is not None else (False, None, None, None)
+    draining, reason, updated_by, updated_at, owner = (
+        row if row is not None else (False, None, None, None, None)
     )
     lanes: dict[str, dict[str, int]] = {}
     total_queued = 0
@@ -148,6 +168,7 @@ def get_drain_state() -> dict[str, Any]:
         "draining": bool(draining),
         "reason": reason,
         "updated_by": updated_by,
+        "owner": owner,
         "updated_at": updated_at.isoformat() if updated_at is not None else None,
         "queued": total_queued,
         "running": total_running,
@@ -156,26 +177,57 @@ def get_drain_state() -> dict[str, Any]:
     }
 
 
+class DrainOwnerConflict(Exception):
+    """A drain held by one release owner was changed by another."""
+
+    def __init__(self, owner: str) -> None:
+        super().__init__(f"drain is held by {owner!r}")
+        self.owner = owner
+
+
 def set_draining(
     draining: bool,
     *,
     reason: str | None = None,
     updated_by: str | None = None,
+    owner: str | None = None,
+    force: bool = False,
 ) -> dict[str, Any]:
-    """Enable or disable the durable worker drain switch and return its state."""
+    """Enable or disable the durable worker drain switch and return its state.
+
+    An active drain with an owner may only be changed by that same owner
+    unless ``force`` is set (#768: two releases fought over one drain).
+    """
     clean_reason = reason.strip() if isinstance(reason, str) else None
     if clean_reason == "":
         clean_reason = None
+    clean_owner = owner.strip() if isinstance(owner, str) else None
+    if clean_owner == "":
+        clean_owner = None
     with get_pool().connection() as conn:
+        row = conn.execute(
+            "SELECT draining, owner FROM cmap.worker_setting WHERE id FOR UPDATE"
+        ).fetchone()
+        if (
+            row is not None
+            and row[0]
+            and row[1] is not None
+            and row[1] != clean_owner
+            and not force
+        ):
+            conn.rollback()
+            raise DrainOwnerConflict(row[1])
         conn.execute(
-            "INSERT INTO cmap.worker_setting (id, draining, reason, updated_by, updated_at) "
-            "VALUES (true, %s, %s, %s, now()) "
+            "INSERT INTO cmap.worker_setting "
+            "(id, draining, reason, updated_by, owner, updated_at) "
+            "VALUES (true, %s, %s, %s, %s, now()) "
             "ON CONFLICT (id) DO UPDATE SET "
             "draining = EXCLUDED.draining, "
             "reason = EXCLUDED.reason, "
             "updated_by = EXCLUDED.updated_by, "
+            "owner = EXCLUDED.owner, "
             "updated_at = now()",
-            (draining, clean_reason, updated_by),
+            (draining, clean_reason, updated_by, clean_owner if draining else None),
         )
         conn.commit()
     return get_drain_state()
@@ -187,6 +239,7 @@ def set_draining(
 PRIORITY_KINDS: tuple[str, ...] = (
     "order_history_sync",
     "designflow_journey_sync",
+    "business_rules_sync",
     "designflow_licensing_sync",
     "process_mining",
     # One entity-linking pass must not wait days behind a per-source backlog.
@@ -203,6 +256,7 @@ PRIORITY_KINDS: tuple[str, ...] = (
     # The staff directory sync (about 7 s) lifts people onto roles; it waited
     # over 24 hours behind the read backlog (#768, 2026-12-08).
     "directory_sync",
+    "party_sync",
     # The hourly healer queues reads for stranded sources; behind the
     # decisions backlog it last ran 12-07 and 3,457 email/Teams sources sat
     # unread with no job (#768, 2026-12-09).
@@ -346,7 +400,7 @@ def retry_delay_seconds(attempts: int) -> float:
     return min(RETRY_BASE_SECONDS * 4 ** (max(attempts, 1) - 1), RETRY_MAX_SECONDS)
 
 
-def finish_job(job_id: Any, error: str | None) -> str:
+def finish_job(job_id: Any, error: str | None, *, non_retryable: bool = False) -> str:
     """Mark a job done; on error retry it with backoff, then mark it failed.
 
     A failed job goes back to the queue until it has been tried
@@ -364,6 +418,13 @@ def finish_job(job_id: Any, error: str | None) -> str:
             )
             conn.commit()
             return "done"
+        if non_retryable:
+            conn.execute(
+                "UPDATE cmap.job SET state = 'failed', finished_at = now(), error = %s WHERE id = %s",
+                (error, job_id),
+            )
+            conn.commit()
+            return "failed"
         row = conn.execute(
             "UPDATE cmap.job SET "
             "state = CASE WHEN attempts < %s THEN 'queued' ELSE 'failed' END, "
@@ -456,7 +517,8 @@ def _finish_flat_claim(job_id: Any, progress: FlatProgress) -> str | None:
 
 
 def record_result(
-    job_id: Any, error: str | None, progress: FlatProgress | AttachmentReadDeferred | None = None
+    job_id: Any, error: str | None, progress: FlatProgress | AttachmentReadDeferred | None = None,
+    *, non_retryable: bool = False,
 ) -> str | None:
     """Write the job's result, retrying a failed write (repair plan A7).
 
@@ -478,6 +540,8 @@ def record_result(
                 return "queued"
             if progress is not None:
                 return _finish_flat_claim(job_id, progress)
+            if non_retryable:
+                return finish_job(job_id, error, non_retryable=True)
             return finish_job(job_id, error)
         except Exception as exc:
             logger.warning(
@@ -530,6 +594,12 @@ ORPHAN_FAIL_KINDS: tuple[str, ...] = ("read_source",)
 ORPHAN_FAILED_ERROR = "stopped: the brain restarted during this read 3 times"
 
 
+# Set once the start-up sweep has run. The rebuild worker waits for it, so a
+# job queued later cannot run ahead of the rebuild the restart interrupted
+# (#1921).
+_orphans_swept = threading.Event()
+
+
 def _sweep_orphans_after_grace(stop: threading.Event) -> None:
     """Requeue a dead process's jobs once the grace has passed.
 
@@ -551,6 +621,8 @@ def _sweep_orphans_after_grace(stop: threading.Event) -> None:
         requeue_orphans(booted_at)
     except Exception as exc:
         logger.warning("orphaned job sweep failed: %s", exc)
+    finally:
+        _orphans_swept.set()
 
 
 def requeue_orphans(started_before: Any) -> int:
@@ -603,9 +675,63 @@ RELATIONS_KINDS: tuple[str, ...] = ("relations",)
 # Linking has its own worker: on the main worker it waited behind a 45-minute
 # intake run after the 2026-12-08 release (#768).
 LINKER_KINDS: tuple[str, ...] = ("resolve",)
+# Scheduled housekeeping and syncs get one worker of their own: on the single
+# main worker they ran only between jobs, so the directory sync waited about
+# 90 minutes behind a long decisions job on 2026-12-13 (#768).
+# Whole-map rebuilds (minutes to an hour each) run on their own worker: on the
+# main worker they took ~51 of 60 minutes after the 2026-12-13 release and
+# decisions finished 4 an hour (#768).
+WHOLE_MAP_KINDS: tuple[str, ...] = ("communities", "function_assign", "project", "recommend")
+SCHEDULED_KINDS: tuple[str, ...] = tuple(
+    k for k in PRIORITY_KINDS if k not in LINKER_KINDS + WHOLE_MAP_KINDS
+)
 # The first reader also turns collected mail and chats into sources, so new
 # messages never wait behind an hours-long whole-map job (#768, 2026-12-03).
 FRESH_READER_KINDS: tuple[str, ...] = ("read_source", "intake_ingest")
+
+
+def scheduled_worker_kinds(readers: int) -> tuple[str, ...]:
+    """What the one scheduled worker claims.
+
+    An intake_ingest run can take hours, and on 2026-12-23 one held this
+    worker while every sync and chain check waited (#1921). Reader 0 claims
+    it, so the scheduled worker takes it only when there are no readers.
+    """
+    if readers:
+        return tuple(k for k in SCHEDULED_KINDS if k != "intake_ingest")
+    return SCHEDULED_KINDS
+
+
+def main_worker_excludes(readers: int, relations_workers: int) -> tuple[str, ...]:
+    """Kinds the main worker leaves to the workers that own them.
+
+    From three readers on, one of them classifies first (``_reader_kinds``), so
+    reads never starve it. The main worker then leaves both reading kinds alone: it claims oldest first, so thousands of older classify_extract
+    jobs kept decisions, which only it claims, from getting a turn (#1921).
+    """
+    exclude = LINKER_KINDS + SCHEDULED_KINDS + WHOLE_MAP_KINDS
+    # Leave long batch waits to relations workers unless this is their fallback.
+    if relations_workers > 0:
+        exclude += RELATIONS_KINDS
+    if readers >= 3:
+        exclude += READER_KINDS
+    return exclude
+
+
+# The check for unmapped headers reads every ClickUp header chunk (about
+# 200 MB), almost always to find nothing (#1920).
+STRUCTURED_BACKFILL_CHECK_SECONDS = 900.0
+_last_backfill_check: float | None = None
+
+
+def _queue_structured_backfill_when_due() -> None:
+    global _last_backfill_check
+    now = time.monotonic()
+    last = _last_backfill_check
+    if last is not None and now - last < STRUCTURED_BACKFILL_CHECK_SECONDS:
+        return
+    _last_backfill_check = now
+    maybe_queue_structured_backfill()
 
 
 def _run_main_schedules(stop: threading.Event | None = None) -> None:
@@ -613,11 +739,13 @@ def _run_main_schedules(stop: threading.Event | None = None) -> None:
     steps = (
         ("interview tick scheduling", maybe_queue_interview_tick),
         ("directory sync scheduling", maybe_queue_directory_sync),
+        ("party sync scheduling", maybe_queue_party_sync),
         ("order history sync scheduling", maybe_queue_order_history_sync),
         ("designflow journey sync scheduling", maybe_queue_designflow_journey_sync),
+        ("business rules sync scheduling", maybe_queue_business_rules_sync),
         ("designflow licensing sync scheduling", maybe_queue_designflow_licensing_sync),
         ("process mining scheduling", maybe_queue_process_mining),
-        ("structured backfill scheduling", maybe_queue_structured_backfill),
+        ("structured backfill scheduling", _queue_structured_backfill_when_due),
         ("message intake scheduling", maybe_queue_intake),
         ("meeting sweep scheduling", maybe_queue_meeting_sweep),
         ("chain healing scheduling", maybe_queue_ensure_chain),
@@ -627,6 +755,7 @@ def _run_main_schedules(stop: threading.Event | None = None) -> None:
         ("usage learning scheduling", maybe_queue_curate_learnings),
         ("teams intake sweep", close_stale_threads),
         ("interview conversation sweep", conversation_mod.sweep_conversations),
+        ("passage signature caching", keep_signatures_cached),
     )
     for label, fn in steps:
         if stop is not None and stop.is_set():
@@ -687,7 +816,12 @@ def run_worker(
     # The linker owns resolve. On the main worker a second resolve only waited
     # on the linker's entity-write lock, and whole-map jobs such as the
     # directory sync waited behind it (#768, 2026-12-08).
-    exclude = LINKER_KINDS if main else ()
+    exclude: tuple[str, ...] = ()
+    if main:
+        configured = get_settings()
+        exclude = main_worker_excludes(
+            configured.brain_main_readers, configured.brain_relations_workers
+        )
     scheduler_thread: threading.Thread | None = None
     if main:
         threading.Thread(
@@ -712,7 +846,11 @@ def run_worker(
                 logger.warning("drain state check failed: %s", exc)
                 stop.wait(POLL_SECONDS)
                 continue
-            if draining:
+            # #1920: the interview lane talks to a person, so it never waits.
+            if draining or (lane != "interview" and jobs_should_wait()):
+                stop.wait(POLL_SECONDS)
+                continue
+            if kinds == WHOLE_MAP_KINDS and not _orphans_swept.is_set():
                 stop.wait(POLL_SECONDS)
                 continue
             # A queued priority job (one linking pass, a scheduled sync) goes
@@ -754,6 +892,7 @@ def run_worker(
             # After a scheduled job, give the oldest eligible job the next turn.
             prefer_priority = job["kind"] not in PRIORITY_KINDS
             error: str | None = None
+            non_retryable = False
             progress = None
             token = current_lane.set(lane)
             try:
@@ -761,9 +900,10 @@ def run_worker(
             except Exception as exc:
                 logger.exception("job %s failed", job["id"])
                 error = str(exc)
+                non_retryable = is_non_retryable_exception(exc)
             finally:
                 current_lane.reset(token)
-            state = record_result(job["id"], error, progress)
+            state = record_result(job["id"], error, progress, non_retryable=non_retryable)
             if error is not None:
                 after_job_failed(job, state)
     finally:

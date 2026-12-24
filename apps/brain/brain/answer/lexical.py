@@ -113,6 +113,17 @@ def simple_query_sql(question: str) -> tuple[str, list[Any]] | None:
     return "(" + " || ".join(parts) + ")", params
 
 
+def simple_queries(question: str) -> list[tuple[str, list[Any]]]:
+    """The ``simple`` arm split per code, plus one for the CJK bigrams."""
+    queries: list[tuple[str, list[Any]]] = [
+        ("plainto_tsquery('simple', %s)", [code]) for code in code_tokens(question)
+    ]
+    prefix = [f"{gram}:*" for gram in cjk_bigrams(question)]
+    if prefix:
+        queries.append(("to_tsquery('simple', %s)", [" | ".join(prefix)]))
+    return queries
+
+
 def entity_query_sql(question: str) -> tuple[str, list[Any]] | None:
     """The ``simple`` query for entity names: codes, CJK bigrams and words."""
     base = simple_query_sql(question)

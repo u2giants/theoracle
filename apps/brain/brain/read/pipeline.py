@@ -20,6 +20,7 @@ from brain import versions as versions_mod
 from brain.config import get_settings
 from brain.db import enqueue_job, get_pool, lock_entity_writes
 from brain.embed import embed_and_store
+from brain.intake.message_files import secret_in_chunks, withhold_secret_file
 from brain.interview.conversation import source_chain_ended
 from brain.read.archive import (
     read_ai_postscript,
@@ -34,6 +35,7 @@ from brain.read.attachment_batch import (
     use_batch,
 )
 from brain.read.attachment_relevance import (
+    CLICKUP_IMAGE_DISABLED_REASON,
     DESIGN_SKIP_REASON,
     TASK_CONTEXT_SQL,
     is_routine_design_attachment,
@@ -85,11 +87,11 @@ def _decode_text(data: bytes) -> str:
 
 
 def read_chunks(
-    kind: str, data: bytes, usage: dict[str, int] | None = None
+    kind: str, data: bytes, usage: dict[str, int] | None = None, *, page_vision: bool = True
 ) -> list[Chunk]:
     """Read one stored source into its chunks, whatever the kind."""
     if kind == KIND_PDF:
-        return read_pdf(data, usage)
+        return read_pdf(data, usage, page_vision=page_vision)
     if kind == KIND_IMAGE:
         return read_image(data, usage)
     if kind == KIND_DOCX:
@@ -101,7 +103,7 @@ def read_chunks(
     if kind == KIND_TRANSCRIPT:
         return read_transcript(_decode_text(data))
     if kind == KIND_ZIP:
-        return read_zip_archive(data, usage)
+        return read_zip_archive(data, usage, page_vision=page_vision)
     if kind == KIND_PSD:
         return read_psd(data, usage)
     if kind == KIND_AI:
@@ -210,11 +212,17 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
             (upload_floor(row[6]), source_id),
         )
         conn.commit()
-    batch = AttachmentBatch(job, get_settings()) if provider_item_type == "attachment" else None
-    if batch is not None and retracted_at is not None:
+    # Luna vision runs through Straitly (no batch tier, owner ruling 2026-12-11);
+    # a batch already submitted before the switch is still collected.
+    is_attachment = provider_item_type == "attachment"
+    if is_attachment and retracted_at is not None:
+        if payload.get(CHECKPOINT) is None:
+            return None
+        batch = AttachmentBatch(job, get_settings())
         return None if batch.abandon() else AttachmentReadDeferred()
+    batch = AttachmentBatch(job, get_settings(), collect_only=True) if is_attachment else None
     # Finish collecting already-authorized work before reevaluating design context.
-    if batch is not None:
+    if batch is not None and payload.get(CHECKPOINT) is not None:
         try:
             collected = batch.collect(parse_visual_json)
             if collected is None:
@@ -226,6 +234,16 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
                 set_read_state(source_id, "failed", str(exc)[:MAX_READ_ERROR_CHARS])
             raise
     if origin == "clickup" and provider_item_type == "attachment":
+        if kind == KIND_IMAGE and not get_settings().brain_clickup_image_reading_enabled:
+            with pool.connection() as conn:
+                conn.execute(
+                    "UPDATE cmap.source SET read_state = 'skipped', read_error = %s "
+                    "WHERE id = %s AND NOT EXISTS "
+                    "(SELECT 1 FROM cmap.chunk WHERE source_id = %s)",
+                    (CLICKUP_IMAGE_DISABLED_REASON, source_id, source_id),
+                )
+                conn.commit()
+            return None
         with pool.connection() as conn:
             conn.execute(
                 "SELECT id FROM cmap.source WHERE id = %s FOR NO KEY UPDATE", (source_id,)
@@ -255,11 +273,29 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
                 # Message threads are packed into full passages (intake plan 1.6).
                 chunks = read_message_thread(_decode_text(data))
             else:
+                reader = read_kind(kind, storage_path)
+                page_vision = (
+                    origin != "clickup" or get_settings().brain_clickup_image_reading_enabled
+                )
                 with use_batch(batch) if batch is not None else nullcontext():
-                    chunks = read_chunks(read_kind(kind, storage_path), data, usage)
-                if batch is not None and batch.incomplete:
-                    batch.submit()
-                    return AttachmentReadDeferred()
+                    chunks = read_chunks(
+                        reader, data, usage, page_vision=page_vision
+                    )
+                if not chunks and not page_vision and reader in (KIND_PDF, KIND_ZIP):
+                    _record_read_notes(source_id, notes)
+                    set_read_state(source_id, "skipped", CLICKUP_IMAGE_DISABLED_REASON)
+                    return
+            if (
+                origin in ("email", "teams_chat")
+                and provider_item_type == "attachment"
+                and secret_in_chunks([c.text for c in chunks])
+            ):
+                # B2/B3: a credential seen only after reading (e.g. in an
+                # image) removes the file; nothing reaches chunks or models.
+                with pool.connection() as conn:
+                    withhold_secret_file(conn, source_id)
+                    conn.commit()
+                return
             _record_read_notes(source_id, notes)
             pairs = _store_chunks(source_id, chunks)
             with pool.connection() as conn:

@@ -546,7 +546,8 @@ def get_community(
         entity_ids = [str(item) for item in (row[6] or [])]
         graph = _community_graph(conn, entity_ids)
         children = conn.execute(
-            "SELECT id, title FROM cmap.community WHERE parent_id = %s ORDER BY title",
+            "SELECT id, title FROM cmap.community WHERE parent_id = %s "
+            "AND report_md IS NOT NULL ORDER BY title",
             (key,),
         ).fetchall()
     return {

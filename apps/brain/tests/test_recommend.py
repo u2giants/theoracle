@@ -207,7 +207,7 @@ def test_no_numbers_without_metric_source(
         data = UUID_RE.sub("", prompt.split("DATA:\n<<<\n", 1)[1].split("\n>>>", 1)[0])
         evidence = (
             data.split("SOURCES", 1)[0]
-            + data.split("QUOTES:", 1)[1].split("AREA REPORT", 1)[0]
+            + data.split("QUOTES:", 1)[1]
         )
         assert not re.search(r"\d", evidence), evidence
     rows = _rows(db)

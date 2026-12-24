@@ -19,6 +19,7 @@ from uuid import UUID
 
 from brain.api.mcp import Capability, CapabilityError, register
 from brain.db import LIVE_SOURCE_SQL, get_pool
+from brain.questions import answering
 
 MAX_LIMIT = 50
 DEFAULT_LIMIT = 20
@@ -169,6 +170,7 @@ def _entity_refs(conn: Any, entity_id: str, cap: int) -> list[tuple[str, Any, st
 def ask_company_map(args: dict[str, Any]) -> dict[str, Any]:
     from brain.answer.answer import AnswerError, answer_question  # noqa: PLC0415
     from brain.answer.lenses import lens_keys  # noqa: PLC0415
+    from brain.intake.mail_copies import safe_mail_freshness  # noqa: PLC0415
 
     question = _text(args, "question", limit=MAX_QUESTION)
     mode = str(args.get("mode") or "auto")
@@ -177,29 +179,35 @@ def ask_company_map(args: dict[str, Any]) -> dict[str, Any]:
     lens = args.get("lens")
     if lens is not None and lens not in lens_keys():
         raise CapabilityError("lens must be one of " + ", ".join(lens_keys()))
-    usage: dict[str, int] = {}
-    try:
-        result = answer_question(question, mode, [], usage=usage, lens=lens, surface="mcp")
-    except AnswerError as exc:
-        raise CapabilityError(f"the Company Map could not answer: {str(exc)[:200]}") from exc
-    tokens = int(usage.get("frontier_tokens", 0)) + int(usage.get("support_tokens", 0))
-    with get_pool().connection() as conn:
-        cv = constitution_version(conn)
-        citations = [c for c in result.get("citations") or [] if isinstance(c, dict)]
-        sources = provenance(
-            conn,
-            [(str(c.get("source_id") or ""), c.get("quote"), "current") for c in citations],
-            cv,
-            cap=12,
-        )
-    return {
+    with answering():
+        usage: dict[str, int] = {}
+        try:
+            result = answer_question(question, mode, [], usage=usage, lens=lens, surface="mcp")
+        except AnswerError as exc:
+            raise CapabilityError(f"the Company Map could not answer: {str(exc)[:200]}") from exc
+        tokens = int(usage.get("frontier_tokens", 0)) + int(usage.get("support_tokens", 0))
+        with get_pool().connection() as conn:
+            cv = constitution_version(conn)
+            citations = [c for c in result.get("citations") or [] if isinstance(c, dict)]
+            sources = provenance(
+                conn,
+                [(str(c.get("source_id") or ""), c.get("quote"), "current") for c in citations],
+                cv,
+                cap=12,
+            )
+        freshness = safe_mail_freshness()
+    response = {
         "answer": untrusted(result.get("answer_md"), MAX_ANSWER_TEXT),
         "mode_used": result.get("mode_used"),
         "unknowns": [untrusted(u) for u in (result.get("unknowns") or [])[:10]],
         "trace_id": result.get("trace_id"),
         "provenance": sources,
+        "records_freshness": freshness,
         "_estimated_usd": max(MIN_USD_PER_ANSWER, tokens / 1000 * USD_PER_1K_TOKENS),
     }
+    if freshness["behind"]:
+        response["mail_warning"] = "Some company mail is behind. Current records may be incomplete."
+    return response
 
 
 # ---------------------------------------------------------------- 2 list_business_functions
@@ -622,7 +630,9 @@ def trace_item_journey(args: dict[str, Any]) -> dict[str, Any]:
         handoffs = []
         for h in trace["handoffs"][:MAX_LIMIT]:
             cite = h["citation"]
-            refs.append((cite["source_id"], cite["quote"], "observed"))
+            # Owner ruling 2026-12-13: users see non-raw references (date,
+            # system, party role, what was established), never source text.
+            refs.append((cite["source_id"], None, "observed"))
             handoffs.append(
                 {
                     "from_stage": h["from_stage"],
@@ -630,15 +640,26 @@ def trace_item_journey(args: dict[str, Any]) -> dict[str, Any]:
                     "at": h["at"],
                     "activity": untrusted(h["activity"]),
                     "who": untrusted(h["who"]) if h["who"] else None,
-                    "source_id": cite["source_id"],
                     "event_id": cite["event_id"],
-                    "quote": untrusted(cite["quote"]),
+                    "reference": {
+                        "date": h["at"],
+                        "system": cite.get("system"),
+                        "party_role": h.get("role"),
+                        "established": untrusted(h["activity"]),
+                    },
                 }
             )
-        prov = provenance(conn, refs, cv, cap=MAX_LIMIT)
+        prov = [
+            {**row, "title": ""}
+            for row in provenance(conn, refs, cv, cap=MAX_LIMIT)
+        ]
     return {
         "item_number": trace["item_number"],
         "end_to_end": trace["end_to_end"],
+        "delivery_status": trace["delivery_status"],
+        "delivery_basis": trace["delivery_basis"],
+        "lines": trace["lines"],
+        "stage_proof": trace["stage_proof"],
         "stages_reached": trace["stages_reached"],
         "handoffs": handoffs,
         "steps_total": trace["steps_total"],

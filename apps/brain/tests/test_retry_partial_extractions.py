@@ -248,3 +248,77 @@ def test_retry_partial_respects_limit_and_empty_body(
         "skipped_active": 0,
         "by_origin": {"clickup": 1},
     }
+
+
+def test_retry_partial_can_select_only_uploads(
+    db: Any, client: Any, admin_headers: dict[str, str]
+) -> None:
+    """Uploads have no origin; ``unknown`` picks them and nothing else."""
+    upload, _ = _seed_source(db, "upload", origin=None, read_state="failed", minute=9)
+    _seed_source(db, "older-email", origin="email", minute=1)
+    _seed_source(db, "upload-no-error", origin=None, minute=2, failed_stages=())
+
+    body = client.post(
+        "/jobs/retry-partial-extractions",
+        headers=admin_headers,
+        json={"origins": ["unknown"]},
+    ).json()
+
+    assert body["relations_queued"] == 1
+    assert body["classify_extract_queued"] == 0
+    assert body["by_origin"] == {"unknown": 1}
+    jobs = db.execute(
+        "SELECT payload->>'source_id' FROM cmap.job WHERE kind = 'relations'"
+    ).fetchall()
+    assert [row[0] for row in jobs] == [upload]
+
+
+def test_retry_can_rerun_uploads_read_by_an_earlier_method(
+    db: Any, client: Any, admin_headers: dict[str, str]
+) -> None:
+    """Only read uploads with no output from the current method are queued."""
+    from brain.config import get_settings
+    from brain.extract import pair_relations, relations
+
+    current = (
+        pair_relations.prompt_hash()
+        if pair_relations.enabled(get_settings())
+        else relations.relations_prompt_hash()
+    )
+
+    def seed(tag: str, prompt_hash: str, **kwargs: Any) -> str:
+        source_id, chunk_id = _seed_source(
+            db, tag, read_state="read", failed_stages=(), **kwargs
+        )
+        db.execute(
+            "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload) "
+            "VALUES (%s, 'relations', %s, 'm', '{}'::jsonb)",
+            (chunk_id, prompt_hash),
+        )
+        db.commit()
+        return source_id
+
+    old = seed("old-upload", "earlier-method", origin=None)
+    seed("new-upload", current, origin=None)
+    seed("old-email", "earlier-method", origin="email")
+    _seed_source(db, "failed-upload", origin=None, read_state="failed")
+
+    def post() -> dict[str, Any]:
+        return client.post(
+            "/jobs/retry-partial-extractions",
+            headers=admin_headers,
+            json={"outdated_uploads": True},
+        ).json()
+
+    assert post()["relations_queued"] == 1
+    jobs = db.execute(
+        "SELECT payload->>'source_id' FROM cmap.job WHERE kind = 'relations'"
+    ).fetchall()
+    assert [row[0] for row in jobs] == [old]
+    assert post()["relations_queued"] == 0
+    both = client.post(
+        "/jobs/retry-partial-extractions",
+        headers=admin_headers,
+        json={"outdated_uploads": True, "origins": ["email"]},
+    )
+    assert both.status_code == 400

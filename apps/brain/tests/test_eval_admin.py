@@ -179,19 +179,19 @@ def test_b1_drafts_load_as_unapproved_drafts(eval_env: None, db: Any) -> None:
     """The B1 batch loads 30 drafts: unapproved, 5 abstention, 3-6 points
     each, recommendations present, and no duplicate of the seed set."""
     del eval_env
-    assert load_seed(B1_SEED_PATH) == 30
+    assert load_seed(B1_SEED_PATH) == 27
     assert load_seed(B1_SEED_PATH) == 0
     rows = db.execute(
         "SELECT question, expected_points, abstention, recommendation, "
         "approved_at, retired_at FROM cmap.eval_question"
     ).fetchall()
-    assert len(rows) == 30
+    assert len(rows) == 27
     for question, points, abstention, recommendation, approved_at, retired_at in rows:
         assert 3 <= len(points) <= 6, question
         assert abstention is False or abstention is True
         assert approved_at is None and retired_at is None
         assert recommendation, question
-    assert sum(1 for row in rows if row[2]) == 5
+    assert sum(1 for row in rows if row[2]) == 3
     seed_questions = {
         item["question"]
         for item in json.loads(SEED_PATH.read_text(encoding="utf-8"))["questions"]
@@ -223,4 +223,4 @@ def test_b1_drafts_meet_function_coverage(eval_env: None) -> None:
     for name in FUNCTIONS:
         assert covered[name] >= 2, f"{name} covered only {covered[name]} times"
     assert cross >= 5
-    assert abstention == 5
+    assert abstention == 3

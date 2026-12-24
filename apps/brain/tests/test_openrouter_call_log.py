@@ -61,6 +61,7 @@ def test_chat_http_errors(monkeypatch, caplog, status, expected) -> None:
         llm.httpx, "post", lambda *a, **k: httpx.Response(status, text="no")
     )
     caplog.set_level(logging.INFO, logger="brain.llm")
+    monkeypatch.setattr(llm, "RATE_LIMIT_RETRIES", 0)  # one call per log line
     with pytest.raises(RuntimeError):
         llm.post_chat_with_rescue(
             {"model": "m"},
@@ -326,7 +327,7 @@ def test_log_openrouter_call_tolerates_none_and_missing_status(caplog) -> None:
 _FRESH_RULES = [
     {
         "model_id": "m/embed", "provider_slug": "blocked/x", "status": "block",
-        "task_scope": "text",
+        "task_scope": "embedding",  # embeddings read their own scope (#768)
     },
 ]
 

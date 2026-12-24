@@ -10,14 +10,18 @@ import uvicorn
 from brain.config import get_settings
 from brain.db import INTAKE_BACKFILL_LANE, INTAKE_LANE, INTERVIEW_LANE, MAIN_LANE
 from brain.main import app
-from brain.migrate import migrate
+from brain.migrate import build_concurrent_indexes, migrate
+from brain.passage_index import run_backfill
 from brain.worker import (
     CLASSIFY_READER_KINDS,
     FRESH_READER_KINDS,
     LINKER_KINDS,
     READER_KINDS,
     RELATIONS_KINDS,
+    WHOLE_MAP_KINDS,
+    is_draining,
     run_worker,
+    scheduled_worker_kinds,
 )
 
 HOST = "0.0.0.0"
@@ -43,6 +47,10 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO)
     migrate()
     logging.getLogger(__name__).info("cmap schema applied")
+    # Optional CONCURRENTLY index builds run beside the API, never before it.
+    threading.Thread(
+        target=build_concurrent_indexes, name="concurrent-indexes", daemon=True
+    ).start()
     stop = threading.Event()
     # Two workers: the main lane, and the interview fast lane that processes
     # one employee answer at a time without waiting behind rebuilds (#604).
@@ -94,6 +102,35 @@ def main() -> None:
             target=run_worker,
             args=(stop, MAIN_LANE, LINKER_KINDS),
             name="brain-linker",
+            daemon=True,
+        )
+    )
+    # One scheduled-jobs worker, so syncs and housekeeping never wait behind
+    # the decisions backlog on the main worker (#768, 2026-12-13).
+    workers.append(
+        threading.Thread(
+            target=run_worker,
+            args=(stop, MAIN_LANE, scheduled_worker_kinds(settings.brain_main_readers)),
+            name="brain-scheduled",
+            daemon=True,
+        )
+    )
+    # One rebuild worker for the whole-map jobs, so the main worker
+    # drains decisions (#768, 2026-12-13).
+    workers.append(
+        threading.Thread(
+            target=run_worker,
+            args=(stop, MAIN_LANE, WHOLE_MAP_KINDS),
+            name="brain-rebuild",
+            daemon=True,
+        )
+    )
+    # The one-time fill of the passage search tables (#1920).
+    workers.append(
+        threading.Thread(
+            target=run_backfill,
+            args=(stop, is_draining),
+            name="brain-passage-index",
             daemon=True,
         )
     )

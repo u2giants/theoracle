@@ -744,7 +744,6 @@ def map_tabular_chunk(
     from brain.extract.events import (  # noqa: PLC0415
         EventError,
         clear_mapping_rows,
-        prune_coverage,
         tabular_events,
     )
 
@@ -853,9 +852,11 @@ def map_tabular_chunk(
                 }
             )
         errors.extend(event_counts.pop("errors", []))
-    if previous_rows or deleted_events:
-        prune_coverage(conn)
     counts = {
+        # The caller prunes coverage once per source, not per chunk: the
+        # whole-ledger recompute was the top disk reader (~1.7 TB over 15.6k
+        # calls) and starved answers during backfills (#768).
+        "needs_prune": bool(previous_rows or deleted_events),
         "mentions": len(mention_ids),
         "relations": rel_counts,
         "errors": len(errors),
@@ -925,6 +926,28 @@ def map_tabular_source(conn: Any, source_id: str) -> dict[str, Any]:
         "SELECT id::text, text FROM cmap.chunk WHERE source_id = %s ORDER BY ordinal",
         (source_id,),
     ).fetchall()
+    try:
+        _map_chunks(conn, source, source_id, chunks, mappings, totals)
+    finally:
+        needs_prune = totals.pop("_needs_prune", False)
+        if needs_prune:
+            from brain.extract.events import prune_coverage  # noqa: PLC0415
+
+            conn.rollback()
+            prune_coverage(conn)
+            conn.commit()
+    return totals
+
+
+def _map_chunks(
+    conn: Any,
+    source: dict[str, Any],
+    source_id: str,
+    chunks: list[Any],
+    mappings: list[dict[str, Any]],
+    totals: dict[str, Any],
+) -> None:
+    """Map every chunk with every mapping, committing each one."""
     for chunk_id, text in chunks:
         for mapping in mappings:
             try:
@@ -956,10 +979,11 @@ def map_tabular_source(conn: Any, source_id: str) -> dict[str, Any]:
                 continue
             if not counts or counts.get("skipped"):
                 continue
+            if counts.pop("needs_prune", False):
+                totals["_needs_prune"] = True
             totals["chunks"] += 1
             totals["errors"] += counts["errors"]
             totals["events"] += counts.get("events", 0)
             totals["object_links"] += counts.get("object_links", 0)
             for rt, n in counts["relations"].items():
                 totals["relations"][rt] = totals["relations"].get(rt, 0) + n
-    return totals

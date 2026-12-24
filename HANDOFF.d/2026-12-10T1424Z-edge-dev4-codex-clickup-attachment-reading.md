@@ -24,4 +24,4 @@ The read-only baseline was 2,461 of 16,654 ready attachments with chunks (14.78%
 
 ## Access
 
-Use the access references in [the previous ClickUp follow-up, section 8](2026-12-09T1632Z-edge-dev-antigravity-clickup-content-followup.md#8-access-and-environment) and [the release instructions](../docs/deployment.md). Claim the Brain release slot on #768 before draining. Verify health after deployment and always verify undrain before clearing the slot or ending work.
+Use the access references in [the previous ClickUp follow-up, section 8](https://github.com/u2giants/theoracle/blob/9b03292a/HANDOFF.d/2026-12-09T1632Z-edge-dev-antigravity-clickup-content-followup.md#8-access-and-environment) and [the release instructions](../docs/deployment.md). Claim the Brain release slot on #768 before draining. Verify health after deployment and always verify undrain before clearing the slot or ending work.

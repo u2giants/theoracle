@@ -241,6 +241,53 @@ def test_heal_waits_for_function_rollup_and_uses_extractor_filter(db) -> None:
     assert not dec.pending_sources(db)
 
 
+def test_heal_pages_newest_first_and_keeps_the_selection_rules(monkeypatch, db) -> None:
+    monkeypatch.setattr(dec, "PENDING_PAGE", 1)
+    fn = db.execute(
+        "INSERT INTO cmap.function (key, name) VALUES ('paged', 'Paged') RETURNING id"
+    ).fetchone()[0]
+
+    def source(name: str, days_ago: int, phrase: str = "Policy exceptions") -> str:
+        sid = _source(db, name)
+        cid = _chunk(db, sid, phrase, ordinal=0, passage_kind="other")
+        db.execute(
+            "INSERT INTO cmap.job (kind, state, payload, finished_at) VALUES ('relations', "
+            "'done', jsonb_build_object('source_id', %s::text), now() - %s * interval '1 day')",
+            (sid, days_ago),
+        )
+        db.execute(
+            "INSERT INTO cmap.source_function (source_id, function_id, weight) "
+            "VALUES (%s, %s, 1)",
+            (sid, fn),
+        )
+        db.execute(
+            "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload) "
+            "VALUES (%s, 'function', 'function-prompt', 'mock', '{}')",
+            (cid,),
+        )
+        return sid
+
+    newest = source("newest", 0)
+    older = source("older", 3)
+    source("ineligible", 1, phrase="exceptional")
+    source("too-old", 8)
+    for name, state in (("queued", "queued"), ("just-failed", "failed")):
+        db.execute(
+            "INSERT INTO cmap.job (kind, state, payload, finished_at) VALUES ('decisions', "
+            "%s, jsonb_build_object('source_id', %s::text), now())",
+            (state, source(name, 0)),
+        )
+    db.execute(
+        "UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (source("gone", 0),)
+    )
+    db.execute(
+        "INSERT INTO cmap.job (kind, state, payload, finished_at) "
+        "VALUES ('function_assign', 'done', '{}', now())"
+    )
+    assert dec.pending_sources(db) == [newest, older]
+    assert dec.pending_sources(db, limit=1) == [newest]
+
+
 def _message_chunk() -> Chunk:
     return read_message_thread(
         json.dumps(
@@ -274,14 +321,18 @@ def test_offline_provider_failures_do_not_stop_source(monkeypatch) -> None:
         "_load_source",
         lambda *_: dec.SourceInfo("source", None, None, None, "standard", False),
     )
-    chunks = [dec.ChunkRow(str(index), EXCEPTION_TEXT, {}, "rule") for index in range(2)]
+    chunks = [
+        dec.ChunkRow(str(index), EXCEPTION_TEXT, {}, "rule") for index in range(2)
+    ]
     monkeypatch.setattr(dec, "eligible_chunks", lambda *_: chunks)
     monkeypatch.setattr(
         dec,
         "call_model",
         Mock(side_effect=[httpx.ReadTimeout("timeout"), ([_item()], "mock")]),
     )
-    monkeypatch.setattr(dec, "embed_texts", Mock(side_effect=ValueError("invalid JSON")))
+    monkeypatch.setattr(
+        dec, "embed_texts", Mock(side_effect=ValueError("invalid JSON"))
+    )
     write = Mock(return_value=1)
     record_drops = Mock()
     monkeypatch.setattr(dec, "write_chunk", write)
@@ -747,3 +798,34 @@ def test_decision_lifecycle_patch_supersedes(models, db, client, admin_headers) 
         json={"lifecycle_state": "reverted", "superseded_by": new},
     )
     assert bad.status_code == 400
+
+
+def test_exception_rollup_filters_before_counting(db) -> None:
+    """C1: hidden records never enter a roll-up; undated ones are counted apart."""
+    from datetime import UTC, timedelta
+
+    from brain.api.decisions import exception_rollup
+
+    recent = (datetime.now(UTC) - timedelta(days=3)).isoformat()
+    open_src = _source(db, "doc-rollup-open")
+    hidden = _source(db, "doc-rollup-hidden")
+    reader = str(uuid.uuid4())
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', "
+        "allowed_employee_ids = ARRAY[%s::uuid] WHERE id = %s",
+        (reader, hidden),
+    )
+    db.commit()
+    _record(db, open_src, _chunk(db, open_src, EXCEPTION_TEXT), decided_at=recent)
+    _record(db, hidden, _chunk(db, hidden, EXCEPTION_TEXT), decided_at=recent)
+    undated_src = _source(db, "doc-rollup-undated")
+    _record(db, undated_src, _chunk(db, undated_src, EXCEPTION_TEXT), decided_at=None)
+
+    def total(result: dict[str, Any]) -> int:
+        return sum(c["exceptions"] for c in result["cells"])
+
+    outsider = exception_rollup(db, str(uuid.uuid4()))
+    allowed = exception_rollup(db, reader)
+    assert total(allowed) - total(outsider) == 1 and total(outsider) >= 1
+    assert all(c["population"] >= c["exceptions"] for c in allowed["cells"])
+    assert outsider["undated_exceptions"] >= 1

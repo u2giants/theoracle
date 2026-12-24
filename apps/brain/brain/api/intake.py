@@ -562,7 +562,9 @@ def queue_clickup_content_recovery(
             "SELECT 'intake_collect', %s, %s WHERE NOT EXISTS ("
             "  SELECT 1 FROM cmap.job WHERE kind = 'intake_collect' "
             "  AND payload->>'mode' = 'clickup_content' "
-            "  AND COALESCE(payload->>'pass', 'full') = %s "
+            # Before pass was recorded, only targeted jobs used the intake lane.
+            "  AND COALESCE(payload->>'pass', "
+            "      CASE WHEN lane = 'intake' THEN 'targeted' ELSE 'full' END) = %s "
             "  AND state IN ('queued', 'running')) RETURNING id::text",
             (Json(payload), INTAKE_BACKFILL_LANE, payload["pass"]),
         ).fetchone()

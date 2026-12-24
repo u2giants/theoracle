@@ -74,9 +74,17 @@ PICKS_SQL = (
     "WHERE line_id = ANY(%(ids)s::uuid[]) AND btrim(pick_ticket_no) <> ''"
 )
 INVOICES_SQL = (
-    "SELECT line_id::text, invoice_no, invoice_date FROM coldlion.order_history_invoice_ref "
+    "SELECT line_id::text, invoice_no, "
+    "CASE WHEN date_alignment_proven THEN invoice_date END "
+    "FROM coldlion.order_history_invoice_ref "
     "WHERE line_id = ANY(%(ids)s::uuid[]) AND btrim(invoice_no) <> '' "
-    "AND invoice_date IS NOT NULL AND date_alignment_proven"
+)
+# Shipped quantity per line (#768 B4 dispatch). The component table carries no
+# ship date or per-invoice quantity; use a dated invoice only on single-invoice lines.
+SHIPPED_SQL = (
+    "SELECT line_id::text, sum(ship_qty), sum(order_qty) "
+    "FROM coldlion.order_history_component WHERE line_id = ANY(%(ids)s::uuid[]) "
+    "GROUP BY line_id"
 )
 PRODUCTION_SQL = """
 SELECT po.production_order_number, po.factory_id::text, po.sent_po_date, po.etd, po.eta,
@@ -154,10 +162,15 @@ def fetch_orders(
         order, line = by_id[rid]
         order.picks[rid].append(str(ticket).strip())
     for rid, inv, when in src.execute(INVOICES_SQL, {"ids": ids}).fetchall():
-        if _at(when) is None:  # implausible ERP date: leave it out, never guess
-            continue
         order, line = by_id[rid]
-        order.invoices[rid].append((str(inv).strip(), when))
+        order.invoices[rid].append((str(inv).strip(), when if _at(when) else None))
+    try:
+        for rid, shipped, ordered in src.execute(SHIPPED_SQL, {"ids": ids}).fetchall():
+            by_id[rid][1]["shipped"] = shipped
+            by_id[rid][1]["ordered"] = ordered
+    except psycopg.errors.InsufficientPrivilege:
+        # Grant not yet in place (popcre/shared-db#7661): dispatch stays unproven.
+        src.rollback()
     production: dict[str, dict[str, Any]] = {}
     if nums:
         for row in src.execute(PRODUCTION_SQL, {"nums": sorted(nums)}).fetchall():
@@ -174,12 +187,22 @@ def fetch_orders(
 def _line_text(order: Order, line: dict[str, Any]) -> str:
     created = _at(line.get("created"))
     entered = created.date().isoformat() if created else "-"
-    return (
+    text = (
         f"Sales order {order.key} line {line['line_no']}: item {line['sku'] or '-'}, "
         f"customer {line.get('customer', order.customer) or '-'}, customer PO {line['po'] or '-'}, "
         f"qty {line['qty']}, entered {entered}, "
         f"production order {line['prod_ref'] or '-'}"
     )
+    if line.get("shipped") is not None:
+        text += f", shipped {line['shipped']}, component ordered qty {line.get('ordered')}"
+        if len({inv for inv, _ in order.invoices.get(line["id"], [])}) > 1:
+            text += ", multiple invoices"
+    return text
+
+
+def _invoice_text(inv: str, at: datetime | None, order_key: str, line_no: int) -> str:
+    dated = f" dated {at:%Y-%m-%d}" if at is not None else ""
+    return f"Invoice {inv}{dated} for sales order {order_key} line {line_no}"
 
 
 def order_document(order: Order, production: dict[str, dict[str, Any]]) -> str:
@@ -192,12 +215,7 @@ def order_document(order: Order, production: dict[str, dict[str, Any]]) -> str:
                 f"Pick ticket {ticket} for sales order {order.key} line {line['line_no']}"
             )
         for inv, when in sorted(order.invoices.get(line["id"], []), key=str):
-            if _at(when) is None:
-                continue
-            out.append(
-                f"Invoice {inv} dated {when:%Y-%m-%d} for sales order {order.key} "
-                f"line {line['line_no']}"
-            )
+            out.append(_invoice_text(inv, _at(when), order.key, line["line_no"]))
     for num in sorted(
         {ln["prod_ref"] for ln in order.lines if ln["prod_ref"] in production}
     ):
@@ -211,7 +229,7 @@ def order_document(order: Order, production: dict[str, dict[str, Any]]) -> str:
 
 
 def _store(conn: Any, order: Order, text: str) -> tuple[str, str] | None:
-    """Store (or reuse) the order's source and single chunk; None if unchanged."""
+    """Store (or reuse) the order's source and chunk; third item False if unchanged."""
     data = text.encode()
     existing = conn.execute(
         "SELECT s.id::text, c.id::text FROM cmap.source s JOIN cmap.chunk c "
@@ -220,7 +238,7 @@ def _store(conn: Any, order: Order, text: str) -> tuple[str, str] | None:
         (ORIGIN, order.key, text),
     ).fetchone()
     if existing:
-        return None
+        return (existing[0], existing[1], False)
     old = conn.execute(
         "SELECT id::text FROM cmap.source WHERE origin = %s AND external_ref = %s "
         "AND retracted_at IS NULL",
@@ -261,15 +279,31 @@ def ingest_order(
     order: Order,
     production: dict[str, dict[str, Any]],
     function_id: str | None = None,
+    force: bool = False,
 ) -> dict[str, int]:
     """Write one order's events, links and coverage. Does not commit."""
     counts = {"events": 0, "links": 0, "skipped": 0}
     text = order_document(order, production)
-    stored = _store(conn, order, text)
-    if stored is None:
-        counts["skipped"] = 1
-        return counts
-    source_id, chunk_id = stored
+    source_id, chunk_id, *changed = _store(conn, order, text)
+    if changed == [False] and not force:
+        # Older snapshots already quote the quantity but lack it on the events.
+        # Refresh affected orders once, including lines with undated invoices.
+        keys = []
+        for line in order.lines:
+            invoices = order.invoices.get(line["id"])
+            if not invoices or line.get("shipped") is None or line["shipped"] > 0:
+                continue
+            prefix = f"{order.key}#{line['line_no']}"
+            keys.append(f"{prefix}:entered")
+            keys.extend(f"{prefix}:invoice:{inv}" for inv, _ in invoices)
+        if not keys or not conn.execute(
+            "SELECT 1 FROM cmap.process_event WHERE source_id = %s "
+            "AND external_event_key = ANY(%s) AND retracted_at IS NULL "
+            "AND attributes->>'line_shipped_qty' IS NULL LIMIT 1",
+            (source_id, keys),
+        ).fetchone():
+            counts["skipped"] = 1
+            return counts
     touched: set[tuple[str, str]] = set()
 
     def event(
@@ -278,6 +312,7 @@ def ingest_order(
         when: datetime,
         quote: str,
         objects: list[tuple[str, str, str]],
+        extra: dict[str, Any] | None = None,
     ) -> None:
         upsert_event(
             conn,
@@ -290,7 +325,8 @@ def ingest_order(
             chunk_id=chunk_id,
             quote=quote,
             objects=objects,
-            attributes={"mapping": MAPPING_VERSION, "timestamp_semantics": "date"},
+            attributes={"mapping": MAPPING_VERSION, "timestamp_semantics": "date",
+                        **(extra or {})},
             function_id=function_id,
         )
         counts["events"] += 1
@@ -333,8 +369,12 @@ def ingest_order(
         objs = [("order", order.key, "subject"), ("order_line", line_key, "subject")]
         if line["sku"]:
             objs.append(("sku", line["sku"], "requested"))
+        shipped = line.get("shipped")
         if created is not None:
-            event(f"{line_key}:entered", "Sales order line entered", created, quote, objs)
+            event(
+                f"{line_key}:entered", "Sales order line entered", created, quote, objs,
+                {"line_shipped_qty": float(shipped)} if shipped is not None else None,
+            )
         link(line_obj, order_obj, "part_of", f"{line_key}:order", quote, created)
         if line["sku"]:
             link(
@@ -402,25 +442,40 @@ def ingest_order(
                 tq,
                 None,
             )
+        invoices = order.invoices.get(line["id"], [])
+        dated = {d for _, w in invoices if (d := _at(w))}
+        if shipped and len(dated) == 1 and len({inv for inv, _ in invoices}) == 1:
+            ordered = line.get("ordered")
+            event(
+                f"{line_key}:shipped",
+                "Shipped to customer",
+                next(iter(dated)),
+                # Verbatim line text (it names the shipped quantity): a quote
+                # must occur in the chunk.
+                quote,
+                [("order", order.key, "subject"), ("order_line", line_key, "subject")],
+                {"ship_qty": float(shipped),
+                 "ordered_qty": float((line["qty"] if ordered is None else ordered) or 0),
+                 "date_basis": "aligned_invoice_date"},
+            )
         for inv, when in sorted(order.invoices.get(line["id"], []), key=str):
             invoice_at = _at(when)
-            if invoice_at is None:
-                continue
-            iq = (
-                f"Invoice {inv} dated {when:%Y-%m-%d} for sales order {order.key} "
-                f"line {ln}"
-            )
-            event(
-                f"{line_key}:invoice:{inv}",
-                "Invoiced",
-                invoice_at,
-                iq,
-                [
-                    ("order", order.key, "subject"),
-                    ("order_line", line_key, "subject"),
-                    ("other", f"invoice:{inv}", "invoice"),
-                ],
-            )
+            iq = _invoice_text(inv, invoice_at, order.key, ln)
+            if invoice_at is not None:
+                event(
+                    f"{line_key}:invoice:{inv}",
+                    "Invoiced",
+                    invoice_at,
+                    iq,
+                    [
+                        ("order", order.key, "subject"),
+                        ("order_line", line_key, "subject"),
+                        ("other", f"invoice:{inv}", "invoice"),
+                    ],
+                    # Net quantity the line shipped: zero means the invoice is not
+                    # proof of delivery (reversed or nothing billed; #768 B4).
+                    {"line_shipped_qty": float(shipped)} if shipped is not None else None,
+                )
             link(
                 ("other", f"invoice:{inv}", f"Invoice {inv}"),
                 line_obj,
@@ -466,7 +521,11 @@ def _function_id(conn: Any, name: str = "Sales & Customer Accounts") -> str | No
     return row[0] if row else None
 
 
-def run_order_history_sync(settings: Settings | None = None) -> dict[str, Any]:
+def run_order_history_sync(
+    settings: Settings | None = None,
+    force: bool = False,
+    only: set[str] | None = None,
+) -> dict[str, Any]:
     """Read the granted tables and write the order process log; return counts."""
     cfg = settings if settings is not None else get_settings()
     result: dict[str, Any] = {
@@ -495,7 +554,9 @@ def run_order_history_sync(settings: Settings | None = None) -> dict[str, Any]:
         conn.commit()
         fn = _function_id(conn)
         for order in orders:
-            counts = ingest_order(conn, order, production, fn)
+            if only is not None and order.key not in only:
+                continue
+            counts = ingest_order(conn, order, production, fn, force=force)
             result["orders"] += 1
             result["events"] += counts["events"]
             result["links"] += counts["links"]
@@ -506,7 +567,16 @@ def run_order_history_sync(settings: Settings | None = None) -> dict[str, Any]:
 
 def handle_order_history_sync(job: dict[str, Any]) -> None:
     """Worker handler for ``order_history_sync`` jobs (counts only in logs)."""
-    logger.info("order_history_sync %s: %s", job.get("id"), run_order_history_sync())
+    # payload {"force": true} re-writes events of unchanged orders (new attributes).
+    # payload {"orders": [...]} limits the run to those order keys.
+    payload = job.get("payload") or {}
+    force = bool(payload.get("force"))
+    only = set(payload["orders"]) if payload.get("orders") else None
+    logger.info(
+        "order_history_sync %s: %s",
+        job.get("id"),
+        run_order_history_sync(force=force, only=only),
+    )
 
 
 def maybe_queue_order_history_sync(settings: Settings | None = None) -> bool:

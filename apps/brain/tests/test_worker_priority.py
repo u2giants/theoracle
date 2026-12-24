@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from brain import worker
+from brain.__main__ import _reader_kinds
 
 
 class WorkerPriorityTest(unittest.TestCase):
@@ -48,47 +49,11 @@ class WorkerPriorityTest(unittest.TestCase):
         self.assertEqual(handled, ["function_assign", "decisions", "function_assign"])
 
 
-class PriorityBeforeSchedulingTest(unittest.TestCase):
-    def test_queued_resolve_runs_before_the_scheduling_pass(self):
-        """#768: a slow scheduling pass must not hold back a queued linking run."""
-        stop = threading.Event()
-        events = []
-
-        def claim(lane, *, respect_drain, kinds, prefer_priority, exclude_kinds=()):
-            if kinds is not None and "resolve" in kinds and "resolve" not in events:
-                return {"id": 1, "kind": "resolve"}
-            return None
-
-        def handle(job):
-            events.append(job["kind"])
-            stop.set()
-
-        schedulers = {
-            name: (lambda *_a, _n=name, **_k: events.append(_n))
-            for name in dir(worker)
-            if name.startswith("maybe_queue_")
-        }
-        with (
-            patch.multiple(worker, **schedulers),
-            patch.object(worker, "close_stale_threads"),
-            patch.object(worker.conversation_mod, "sweep_conversations"),
-            patch.object(worker, "is_draining", return_value=False),
-            patch.object(worker, "boot_time", return_value=0),
-            patch.object(worker.time, "monotonic", return_value=10_000),
-            patch.object(worker, "requeue_orphans"),
-            patch.object(worker, "claim_next_job", side_effect=claim),
-            patch.object(worker, "run_handler", side_effect=handle),
-            patch.object(worker, "record_result"),
-        ):
-            worker.run_worker(stop)
-
-        self.assertEqual(events[0], "resolve")
-
-
 class DirectorySyncPriorityTest(unittest.TestCase):
     def test_directory_sync_is_a_priority_kind(self):
         """#768: role lifting must not wait a day behind the read backlog."""
         self.assertIn("directory_sync", worker.PRIORITY_KINDS)
+        self.assertIn("party_sync", worker.PRIORITY_KINDS)
 
 
 class CommunitiesPriorityTest(unittest.TestCase):
@@ -221,3 +186,66 @@ class BusyMainLaneSchedulingTest(unittest.TestCase):
             worker._run_main_schedules(threading.Event())
 
         self.assertFalse(second_called)
+
+
+class ScheduledWorkerTest(unittest.TestCase):
+    def test_scheduled_kinds_have_their_own_worker(self):
+        """#768: the directory sync waited 90 minutes behind a decisions job."""
+        self.assertIn("directory_sync", worker.SCHEDULED_KINDS)
+        self.assertIn("party_sync", worker.SCHEDULED_KINDS)
+        self.assertNotIn("resolve", worker.SCHEDULED_KINDS)
+        self.assertNotIn("decisions", worker.SCHEDULED_KINDS)
+        self.assertNotIn("communities", worker.SCHEDULED_KINDS)
+
+
+class WorkerCoverageTest(unittest.TestCase):
+    """#1921: the split between workers never leaves a kind with no claimer."""
+
+    def _claimable(self, readers: int, relations: int) -> set[str]:
+        every = set(worker.HANDLERS)
+        claimed = every - set(worker.main_worker_excludes(readers, relations))
+        for n in range(readers):
+            claimed |= set(_reader_kinds(n))
+        if relations:
+            claimed |= set(worker.RELATIONS_KINDS)
+        claimed |= set(worker.LINKER_KINDS + worker.WHOLE_MAP_KINDS)
+        claimed |= set(worker.scheduled_worker_kinds(readers))
+        return claimed
+
+    def test_every_kind_has_a_claimer_at_every_worker_count(self):
+        for readers in range(17):
+            for relations in range(17):
+                with self.subTest(readers=readers, relations=relations):
+                    self.assertEqual(
+                        set(), set(worker.HANDLERS) - self._claimable(readers, relations)
+                    )
+
+    def test_intake_ingest_leaves_the_scheduled_worker_free(self):
+        self.assertNotIn("intake_ingest", worker.scheduled_worker_kinds(1))
+        self.assertIn("ensure_chain", worker.scheduled_worker_kinds(1))
+        self.assertIn("intake_ingest", worker.scheduled_worker_kinds(0))
+
+    def test_main_worker_leaves_reading_to_enough_readers(self):
+        # With 2 readers the only classifier takes new reads first.
+        for readers in (0, 1, 2):
+            self.assertNotIn("classify_extract", worker.main_worker_excludes(readers, 4))
+        excluded = worker.main_worker_excludes(16, 4)
+        self.assertTrue(set(worker.READER_KINDS) <= set(excluded))
+        self.assertNotIn("decisions", excluded)
+
+
+class ClassifyNeverStarvesTest(unittest.TestCase):
+    def test_something_takes_classify_extract_before_new_reads(self):
+        """#1921: an endless read backlog must not starve classification."""
+        for readers in range(17):
+            firsts = {_reader_kinds(n)[0] for n in range(readers)}
+            main = "classify_extract" not in worker.main_worker_excludes(readers, 4)
+            with self.subTest(readers=readers):
+                self.assertTrue(main or "classify_extract" in firsts)
+
+
+class RebuildWorkerTest(unittest.TestCase):
+    def test_rebuilds_are_not_decisions(self):
+        """#768: whole-map rebuilds must not starve decisions on one worker."""
+        self.assertIn("function_assign", worker.WHOLE_MAP_KINDS)
+        self.assertNotIn("decisions", worker.WHOLE_MAP_KINDS)

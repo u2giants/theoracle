@@ -31,6 +31,8 @@ from psycopg.types.json import Json
 from brain.config import get_settings
 from brain.graph_ms import GRAPH, graph_pages, graph_token
 from brain.intake.clean import html_to_text
+from brain.intake.reopen import reopen_on_change
+from brain.intake.screen import safe_title, screen
 from brain.intake.sizing import THREAD_GAP, resolve_people
 from brain.read.chunk import count_tokens
 
@@ -65,6 +67,7 @@ class Stats:
     chats_listed: int = 0
     chats_read: int = 0
     chats_refused: int = 0  # 403 on a chat's messages: skipped, not fatal
+    refused_by: dict[str, int] = field(default_factory=dict)
     messages_read: int = 0
     skipped: dict[str, int] = field(default_factory=dict)
     messages_kept: int = 0
@@ -100,7 +103,10 @@ def window_messages(
     ends the read; the generator is abandoned and no further page is fetched.
     """
     kept: list[dict[str, Any]] = []
-    for m in graph_pages(client, f"{GRAPH}/chats/{chat_id}/messages", {"$top": 50}):
+    # Graph's default order is lastModifiedDateTime: one reaction on an old
+    # message ended the read early and skipped newer ones for good (#768 B1).
+    params = {"$top": 50, "$orderby": "createdDateTime desc"}
+    for m in graph_pages(client, f"{GRAPH}/chats/{chat_id}/messages", params):
         stats.messages_read += 1
         if _parse(m["createdDateTime"]) < since:
             break
@@ -156,12 +162,16 @@ def collect(
     done: set[str] = set()
     for email, _ in people:
         stats.people += 1
-        for chat in graph_pages(client, f"{GRAPH}/users/{email}/chats", {"$top": 50}):
+        params = {"$top": 50, "$expand": "lastMessagePreview"}
+        for chat in graph_pages(client, f"{GRAPH}/users/{email}/chats", params):
             stats.chats_listed += 1
             if chat["id"] in done:
                 continue
             done.add(chat["id"])
-            last = chat.get("lastUpdatedDateTime")
+            # #768 B1: lastUpdatedDateTime only changes on rename or membership,
+            # so it skipped active chats whole; use the last message's time.
+            preview = chat.get("lastMessagePreview") or {}
+            last = preview.get("createdDateTime")
             if last and _parse(last) < since:
                 continue
             try:
@@ -170,6 +180,14 @@ def collect(
                 if exc.response.status_code != 403:
                     raise
                 stats.chats_refused += 1
+                # #768 B1: why chats are refused, as counts (chat type + Graph code).
+                try:
+                    code = str(exc.response.json()["error"]["code"])
+                except Exception:  # noqa: BLE001 - no JSON error body
+                    code = "none"
+                reason = code if code.replace("_", "").isalpha() else "other"
+                key = f"{chat.get('chatType') or 'unknown'}:{reason}"
+                stats.refused_by[key] = stats.refused_by.get(key, 0) + 1
                 continue
             stats.chats_read += 1
             chat_threads = split_threads(chat, msgs)
@@ -182,9 +200,10 @@ def collect(
 
 _ITEM_SQL = """
 INSERT INTO cmap.intake_item
-  (origin, external_id, thread_key, author_ref, sent_at, body_text, raw, content_hash)
+  (origin, external_id, thread_key, author_ref, sent_at, body_text, raw, content_hash,
+   drop_reason)
 VALUES ('teams_chat', %(external_id)s, %(thread_key)s, %(author_ref)s,
-        %(sent_at)s, %(body_text)s, %(raw)s, %(content_hash)s)
+        %(sent_at)s, %(body_text)s, %(raw)s, %(content_hash)s, %(drop_reason)s)
 ON CONFLICT (origin, external_id) DO UPDATE SET
   thread_key = EXCLUDED.thread_key,
   author_ref = EXCLUDED.author_ref,
@@ -192,6 +211,7 @@ ON CONFLICT (origin, external_id) DO UPDATE SET
   body_text = EXCLUDED.body_text,
   raw = EXCLUDED.raw,
   content_hash = EXCLUDED.content_hash,
+  drop_reason = COALESCE(EXCLUDED.drop_reason, cmap.intake_item.drop_reason),
   collected_at = now()
 -- A row blanked by the secret rule (step 1.4) is never written back.
 WHERE cmap.intake_item.drop_reason IS DISTINCT FROM 'secret'
@@ -236,6 +256,8 @@ def store(conn: psycopg.Connection, threads: list[Thread]) -> None:
     with conn.cursor() as cur:
         for th in threads:
             for it in th.items:
+                # B2: screen credentials before anything is written.
+                body, raw, chash, drop = screen(it.body_text, it.raw, it.content_hash)
                 cur.execute(
                     _ITEM_SQL,
                     {
@@ -243,22 +265,24 @@ def store(conn: psycopg.Connection, threads: list[Thread]) -> None:
                         "thread_key": it.thread_key,
                         "author_ref": it.author_ref,
                         "sent_at": it.sent_at,
-                        "body_text": it.body_text,
-                        "raw": Json(it.raw),
-                        "content_hash": it.content_hash,
+                        "body_text": body,
+                        "raw": Json(raw),
+                        "content_hash": chash,
+                        "drop_reason": drop,
                     },
                 )
             cur.execute(
                 _THREAD_SQL,
                 {
                     "thread_key": th.thread_key,
-                    "title": th.title,
+                    "title": safe_title(th.title),
                     "started_at": th.items[0].sent_at,
                     "ended_at": th.items[-1].sent_at,
                     "item_count": len(th.items),
                     "token_count": th.tokens,
                 },
             )
+            reopen_on_change(cur, "teams_chat", th.thread_key)
         for chat_id in touched_chats:
             rows = cur.execute(
                 "SELECT t.thread_key, t.source_id, i.id IS NOT NULL, "

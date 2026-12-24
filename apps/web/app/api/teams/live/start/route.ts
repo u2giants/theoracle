@@ -6,7 +6,7 @@
 
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
-import { requireAdmin } from '@/lib/auth-guard';
+import { requireAdminForWrite } from '@/lib/auth-guard';
 import { createRecallLiveBot, type RecallSttProvider } from '@/lib/recall';
 
 export const dynamic = 'force-dynamic';
@@ -21,7 +21,7 @@ const BodySchema = z.object({
 export async function POST(req: NextRequest): Promise<NextResponse> {
   let admin;
   try {
-    admin = await requireAdmin();
+    admin = await requireAdminForWrite();
   } catch {
     return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
   }

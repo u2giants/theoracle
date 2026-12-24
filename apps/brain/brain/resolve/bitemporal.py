@@ -14,18 +14,43 @@ _CONFLICT_SUFFIX = (
 _AUTO_RESOLUTION = "No longer an unresolved exclusive-relation conflict."
 
 
+# Relations updated per statement by the whole-table retraction sync.
+RETRACTION_BATCH = 1000
+
+
 def sync_relation_retraction(conn: Any, source_ids: list[str] | None = None) -> int:
     """Mirror source retraction onto relations, optionally for just the affected sources."""
-    scope = "" if source_ids is None else " AND s.id = ANY(%s::uuid[])"
-    params = () if source_ids is None else (source_ids,)
-    return int(
-        conn.execute(
-            "UPDATE cmap.relation r SET retracted_at = s.retracted_at "
-            "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
-            "WHERE c.id = r.chunk_id AND r.retracted_at IS DISTINCT FROM s.retracted_at"
-            + scope,
-            params,
-        ).rowcount
+
+    def update(scope: str, keys: list[str]) -> int:
+        return int(
+            conn.execute(
+                "UPDATE cmap.relation r SET retracted_at = s.retracted_at "
+                "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
+                "WHERE c.id = r.chunk_id AND r.retracted_at IS DISTINCT FROM s.retracted_at "
+                f"AND {scope} = ANY(%s::uuid[])",
+                (keys,),
+            ).rowcount
+        )
+
+    if source_ids is not None:
+        return update("s.id", source_ids)
+    from brain.graph.project import bulk_read  # project imports this module
+
+    # #1921: comparing every relation by index probe passes the 2-minute limit.
+    # Find the differing rows in one pass, then update them by key.
+    with bulk_read(conn):
+        stale = [
+            str(row[0])
+            for row in conn.execute(
+                "SELECT r.id FROM cmap.relation r "
+                "JOIN cmap.chunk c ON c.id = r.chunk_id "
+                "JOIN cmap.source s ON s.id = c.source_id "
+                "WHERE r.retracted_at IS DISTINCT FROM s.retracted_at"
+            ).fetchall()
+        ]
+    return sum(
+        update("r.id", stale[start : start + RETRACTION_BATCH])
+        for start in range(0, len(stale), RETRACTION_BATCH)
     )
 
 

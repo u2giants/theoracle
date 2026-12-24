@@ -40,6 +40,7 @@ import random
 import re
 import threading
 import time
+from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -73,8 +74,10 @@ from brain.db import (
 )
 from brain.embed import embed_texts, vector_literal
 from brain.extract.relations import DEFAULT_MAX_FRONTIER_CALLS, _complete_items
+from brain.intake.retract import SHARED_SOURCE_SQL
 from brain.lang import detect_language
-from brain.llm import post_chat_with_rescue
+from brain.llm import is_non_retryable_exception, post_chat_with_rescue
+from brain.questions import pause_job_thread
 from brain.resolve.index import (
     EntityVectorCache,
     ResolveIndex,
@@ -179,7 +182,7 @@ def _post_chat(
 ) -> dict[str, Any]:
     """POST one frontier chat-completions request in JSON mode."""
     if settings.brain_frontier_model is None:
-        raise ResolveError("BRAIN_FRONTIER_MODEL is not set")
+        raise ResolveError("no model is set for this stage on POP Admin AI Settings")
     return post_chat_with_rescue(
         {
             "model": settings.brain_frontier_model,
@@ -192,6 +195,7 @@ def _post_chat(
         timeout=120.0,
         error_cls=ResolveError,
         label="frontier resolve",
+        stage="resolve",
     )
 
 
@@ -296,6 +300,8 @@ class _Frontier:
             except FrontierCapReached:
                 raise
             except (ResolveError, httpx.HTTPError) as exc:
+                if is_non_retryable_exception(exc):
+                    raise
                 msg = str(exc)
                 if "insufficient_quota" in msg.lower():
                     raise
@@ -439,15 +445,22 @@ _MENTION_COLUMNS = (
 )
 
 
+# Sources whose mentions one statement looks up. One statement over a whole
+# kind of source ran past the statement timeout and stopped all linking (#1920).
+UNRESOLVED_PAGE_SOURCES = 200
+# Where each kind's walk stopped; a restart starts it over.
+_walk_after: dict[str, str] = {}
+
+
 def _load_unresolved(
     conn: psycopg.Connection, source_id: str | None = None, limit: int | None = None
 ) -> list[Mention]:
     """Unresolved mentions, longest names first so full names seed entities.
 
     Documents come first, then ClickUp, Teams and email. Whole-corpus loads
-    take each group without a database-wide sort: sorting all unlinked
-    mentions read the whole table and hit the statement timeout (2026-12-08),
-    so only the rows taken are sorted, here.
+    walk each group a page of sources at a time, with no database-wide sort
+    or join: both hit the statement timeout (2026-12-08, #1920). Only the
+    rows taken are sorted, here.
     """
     if source_id is not None:
         rows = conn.execute(
@@ -455,15 +468,37 @@ def _load_unresolved(
             (source_id, limit),
         ).fetchall()
         return _ordered(rows)
+    rank = " ".join(f"WHEN {group} THEN {n}" for n, group in enumerate(_ORIGIN_GROUPS))
+    sources = conn.execute(
+        f"SELECT s.id::text, CASE {rank} END FROM cmap.source s ORDER BY s.id"
+    ).fetchall()
     mentions: list[Mention] = []
-    for group in _ORIGIN_GROUPS:
-        remaining = None if limit is None else limit - len(mentions)
-        if remaining is not None and remaining <= 0:
+    for number, group in enumerate(_ORIGIN_GROUPS):
+        ids = [sid for sid, kind in sources if kind == number]
+        start = bisect_right(ids, _walk_after.get(group, ""))
+        taken: list[Any] = []
+        full = False
+        while start < len(ids) and not full:
+            remaining = None if limit is None else limit - len(mentions) - len(taken)
+            if remaining is not None and remaining <= 0:
+                full = True
+                break
+            page = ids[start : start + UNRESOLVED_PAGE_SOURCES]
+            pause_job_thread()  # nothing is locked while loading
+            rows = conn.execute(
+                _MENTION_COLUMNS + "AND c.source_id = ANY(%s::uuid[]) LIMIT %s",
+                (page, remaining),
+            ).fetchall()
+            taken.extend(rows)
+            if remaining is not None and len(rows) >= remaining:
+                full = True  # this page may hold more; take it again next time
+            else:
+                start += UNRESOLVED_PAGE_SOURCES
+                _walk_after[group] = page[-1]
+        mentions.extend(_ordered(taken))
+        if full:
             break
-        rows = conn.execute(
-            _MENTION_COLUMNS + f"AND {group} LIMIT %s", (remaining,)
-        ).fetchall()
-        mentions.extend(_ordered(rows))
+        _walk_after.pop(group, None)
     return mentions
 
 
@@ -941,6 +976,19 @@ def resolve_mention(
     return "new", _create_entity(conn, mention)
 
 
+# Names recounted per lock hold. One statement over every touched name held the
+# entity-write lock for up to two minutes (#1920).
+REFRESH_COUNTS_BATCH = 50
+
+
+def _count_batches(entity_ids: set[str]) -> list[set[str]]:
+    ordered = sorted(entity_ids)
+    return [
+        set(ordered[start : start + REFRESH_COUNTS_BATCH])
+        for start in range(0, len(ordered), REFRESH_COUNTS_BATCH)
+    ]
+
+
 def _refresh_counts(conn: psycopg.Connection, entity_ids: set[str]) -> None:
     conn.execute(
         "UPDATE cmap.entity e SET mention_count = c.mentions, source_count = c.sources, "
@@ -1003,15 +1051,17 @@ def _describe(
 
     Describes at first threshold (3 mentions) and refreshes when mention count
     doubles, running frontier calls and embeddings in parallel batches outside
-    the entity write lock.
+    the entity write lock. An entity whose description a withdrawal cleared
+    (``described_at_count = 0``) goes first, whatever its mention count. Only
+    quotes a shared report may rest on are read (#1921).
     """
     with _describe_conn(conn) as rconn:
         rows = rconn.execute(
             "SELECT id::text, entity_type, mention_count, canonical_name, description "
             "FROM cmap.entity "
-            "WHERE mention_count >= %s "
-            "AND (described_at_count IS NULL OR mention_count >= described_at_count * 2) "
-            "ORDER BY id",
+            "WHERE described_at_count = 0 OR (mention_count >= %s "
+            "AND (described_at_count IS NULL OR mention_count >= described_at_count * 2)) "
+            "ORDER BY (described_at_count IS NOT DISTINCT FROM 0) DESC, id",
             (DESCRIBE_MIN_MENTIONS,),
         ).fetchall()
     if not rows:
@@ -1028,22 +1078,31 @@ def _describe(
         chunk_ids = [str(r[0]) for r in chunk]
         with _describe_conn(conn) as qconn:
             quote_rows = qconn.execute(
-                "SELECT c.cid::text, q.surface_name, q.quote "
+                "SELECT c.cid::text, q.surface_name, q.quote, q.source_id "
                 "FROM unnest(%s::uuid[]) AS c(cid) "
                 "CROSS JOIN LATERAL ("
-                "  SELECT DISTINCT ON (quote) surface_name, quote "
-                "  FROM cmap.mention WHERE entity_id = c.cid ORDER BY quote, id"
+                "  SELECT DISTINCT ON (m.quote) m.surface_name, m.quote, "
+                "  ch.source_id::text AS source_id "
+                "  FROM cmap.mention m "
+                "  JOIN cmap.chunk ch ON ch.id = m.chunk_id "
+                "  JOIN cmap.source s ON s.id = ch.source_id "
+                f"  WHERE m.entity_id = c.cid AND {SHARED_SOURCE_SQL} "
+                "  ORDER BY m.quote, m.id"
                 ") q",
                 (chunk_ids,),
             ).fetchall()
         by_eid: dict[str, list[tuple[str, str]]] = {cid: [] for cid in chunk_ids}
-        for cid, sname, quote in quote_rows:
+        sources_by_eid: dict[str, set[str]] = {cid: set() for cid in chunk_ids}
+        for cid, sname, quote, source_id in quote_rows:
             by_eid[str(cid)].append((str(sname), str(quote)))
+            sources_by_eid[str(cid)].add(source_id)
 
         prompts: list[tuple[str, str, int, str, str | None, str]] = []
         for eid, etype, mcount, old_name, old_desc in chunk:
             eid_s = str(eid)
             mentions = by_eid.get(eid_s, [])
+            if not mentions:
+                continue
             names = sorted({s for s, _ in mentions})
             quotes = "\n".join(f"- {q}" for _, q in mentions[:DESCRIBE_MAX_QUOTES])
             prompt = (
@@ -1057,6 +1116,8 @@ def _describe(
 
         results: list[tuple[str, str, int, str, str | None, dict[str, Any]]] = []
         cap_exc: FrontierCapReached | None = None
+        if not prompts:
+            continue
         if len(prompts) == 1:
             eid_s, etype, mcount, old_name, old_desc, prompt = prompts[0]
             try:
@@ -1069,7 +1130,7 @@ def _describe(
                 logger.warning("describe skipped for entity %s: %s", eid_s, exc)
         else:
             max_w = min(frontier.settings.brain_resolve_judge_workers, len(prompts))
-            with ThreadPoolExecutor(max_workers=max_w) as pool:
+            with ThreadPoolExecutor(thread_name_prefix="brain-job", max_workers=max_w) as pool:
                 futures = [
                     (
                         item,
@@ -1121,48 +1182,68 @@ def _describe(
             vecs_u = [vector_literal(v) for v in vectors]
 
             with _describe_conn(conn, lock=True) as wconn:
+                # A withdrawal during the model call makes that text withdrawn
+                # text. FOR SHARE waits for one still committing (#1921).
+                read_from = sorted(
+                    set().union(*(sources_by_eid[eid] for eid in eids_u))
+                )
+                # A permanently deleted source returns no row at all.
+                still_shared = {
+                    str(row[0])
+                    for row in wconn.execute(
+                        "SELECT s.id FROM cmap.source s "
+                        f"WHERE s.id = ANY(%s::uuid[]) AND {SHARED_SOURCE_SQL} "
+                        "ORDER BY s.id FOR SHARE OF s",
+                        (read_from,),
+                    ).fetchall()
+                }
+                usable = {eid for eid in eids_u if sources_by_eid[eid] <= still_shared}
                 updated_rows = wconn.execute(
                     "UPDATE cmap.entity AS e SET "
                     "canonical_name = COALESCE(NULLIF(v.name, ''), e.canonical_name), "
                     "description = COALESCE(NULLIF(v.descr, ''), e.description), "
-                    "described_at_count = v.mcount, "
+                    # An empty answer leaves a cleared entity waiting.
+                    "described_at_count = CASE WHEN e.described_at_count = 0 "
+                    "AND v.descr = '' THEN 0 ELSE GREATEST(v.mcount, 1) END, "
                     "embedding = v.vec "
                     "FROM unnest(%s::uuid[], %s::text[], %s::text[], %s::int[], %s::vector[]) "
                     "AS v(id, name, descr, mcount, vec) "
-                    "WHERE e.id = v.id "
-                    "RETURNING e.id::text, e.entity_type, e.updated_at, e.described_at_count",
-                    (eids_u, names_u, descs_u, counts_u, vecs_u),
+                    "WHERE e.id = v.id AND v.id = ANY(%s::uuid[]) "
+                    "RETURNING e.id::text, e.entity_type, e.described_at_count",
+                    (eids_u, names_u, descs_u, counts_u, vecs_u, sorted(usable)),
                 ).fetchall()
+                for eid_s, _et, _mc, _nm, canon_desc, desc, desc_zh, _fn in prepared:
+                    if eid_s not in usable:
+                        continue
+                    upsert_translation(
+                        "entity", eid_s, "description", "en", canon_desc, conn=wconn
+                    )
+                    if desc_zh:
+                        upsert_translation(
+                            "entity", eid_s, "description", "zh-CN", desc_zh, conn=wconn
+                        )
+                    elif detect_language(desc) == "zh":
+                        upsert_translation(
+                            "entity", eid_s, "description", "zh-CN", desc, conn=wconn
+                        )
                 wconn.commit()
 
             if vec_cache is not None and updated_rows:
                 vec_by_id = dict(zip(eids_u, vectors, strict=True))
                 cache_entries = []
-                for uid, utype, uat, ucount in updated_rows:
+                for uid, utype, ucount in updated_rows:
                     raw_v = vec_by_id.get(str(uid))
                     if raw_v is not None:
                         arr = np.asarray(raw_v, dtype=np.float32)
                         norm = float(np.linalg.norm(arr))
                         if norm:
                             cache_entries.append(
-                                (str(uid), str(utype), (uat, ucount), arr / norm)
+                                (str(uid), str(utype), ucount, arr / norm)
                             )
                 if cache_entries:
                     vec_cache.add_vectors(cache_entries)
 
-            for eid_s, _et, _mc, _nm, canon_desc, desc, desc_zh, _fn in prepared:
-                upsert_translation(
-                    "entity", eid_s, "description", "en", canon_desc
-                )
-                if desc_zh:
-                    upsert_translation(
-                        "entity", eid_s, "description", "zh-CN", desc_zh
-                    )
-                elif detect_language(desc) == "zh":
-                    upsert_translation(
-                        "entity", eid_s, "description", "zh-CN", desc
-                    )
-            written += len(prepared)
+            written += len(updated_rows)
         if cap_exc is not None:
             raise cap_exc
     return written
@@ -1300,22 +1381,30 @@ def _commit_wave(
             else:
                 existing = set()
 
-            kept_assignments: list[tuple[Mention, str, str]] = []
-            for m, rule, eid in assignments:
-                if eid in existing:
-                    kept_assignments.append((m, rule, eid))
-            if len(kept_assignments) != len(assignments):
-                # Re-group demoted items cleanly by (entity_type, normalized_name).
-                by_key: dict[tuple[str, str], tuple[Mention, list[Mention]]] = {}
-                for m, _rule, eid in assignments:
-                    if eid in existing:
-                        continue
-                    key = (m.entity_type, m.normalized_name)
-                    if key not in by_key:
-                        by_key[key] = (m, [])
-                    else:
-                        by_key[key][1].append(m)
-                new_items = list(new_items) + list(by_key.values())
+            # A deleted mention must leave no link, record or alias behind. The
+            # row lock keeps the rest from being deleted before the commit.
+            mention_ids = sorted(
+                {a[0].id for a in assignments}
+                | {m.id for lead, rest in new_items for m in (lead, *rest)}
+            )
+            alive = {
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT id::text FROM cmap.mention WHERE id = ANY(%s::uuid[]) "
+                    "FOR KEY SHARE",
+                    (mention_ids,),
+                ).fetchall()
+            }
+            new_items = [
+                (group[0], group[1:])
+                for lead, rest in new_items
+                if (group := [m for m in (lead, *rest) if m.id in alive])
+            ]
+
+            # A mention whose target is gone stays unlinked for a later pass.
+            kept_assignments = [
+                a for a in assignments if a[2] in existing and a[0].id in alive
+            ]
 
             # Re-check cmap.entity_alias for new_items in case another writer added one.
             remaining_new: list[tuple[Mention, list[Mention]]] = []
@@ -1360,6 +1449,9 @@ def _commit_wave(
                     "SELECT v.mid, v.cid, v.same, v.reason "
                     "FROM unnest(%s::uuid[], %s::uuid[], %s::boolean[], %s::text[]) "
                     "AS v(mid, cid, same, reason) "
+                    # Judged outside the lock: either side may be gone by now.
+                    "WHERE EXISTS (SELECT 1 FROM cmap.entity e WHERE e.id = v.cid) "
+                    "AND EXISTS (SELECT 1 FROM cmap.mention m WHERE m.id = v.mid) "
                     "ON CONFLICT (mention_id, candidate_entity_id) DO NOTHING",
                     (
                         [d[0] for d in decision_rows],
@@ -1369,7 +1461,7 @@ def _commit_wave(
                     ),
                 )
 
-            created_meta: list[tuple[Mention, list[Mention], str, str, str, Any, Any]] = []
+            created_meta: list[tuple[Mention, list[Mention], str, str, str, Any]] = []
             if remaining_new:
                 ords = list(range(len(remaining_new)))
                 etypes = [m.entity_type for m, _ in remaining_new]
@@ -1390,10 +1482,10 @@ def _commit_wave(
                     "AS q(ord, entity_type, canonical_name, description, mention_id) "
                     "LEFT JOIN cmap.mention m ON m.id = q.mention_id "
                     "ORDER BY q.ord "
-                    "RETURNING id::text, updated_at, described_at_count",
+                    "RETURNING id::text, described_at_count",
                     (ords, etypes, cnames, descs, mids),
                 ).fetchall()
-                for (leader, followers), cname, desc, (new_id, uat, dcount) in zip(
+                for (leader, followers), cname, desc, (new_id, dcount) in zip(
                     remaining_new, cnames, descs, inserted, strict=True
                 ):
                     new_id_s = str(new_id)
@@ -1401,7 +1493,7 @@ def _commit_wave(
                     for f in followers:
                         kept_assignments.append((f, "alias", new_id_s))
                     created_meta.append(
-                        (leader, followers, new_id_s, cname, desc, uat, dcount)
+                        (leader, followers, new_id_s, cname, desc, dcount)
                     )
 
             if kept_assignments:
@@ -1446,11 +1538,11 @@ def _commit_wave(
 
     # Update in-memory caches and stats only after commit succeeded.
     vec_entries: list[tuple[str, str, Any, np.ndarray]] = []
-    for leader, _followers, new_id_s, cname, desc, uat, dcount in created_meta:
+    for leader, _followers, new_id_s, cname, desc, dcount in created_meta:
         index.add_entity(new_id_s, leader.entity_type, cname, desc)
         mvec = mention_vecs.get(leader.id)
         if mvec is not None:
-            vec_entries.append((new_id_s, leader.entity_type, (uat, dcount), mvec))
+            vec_entries.append((new_id_s, leader.entity_type, dcount, mvec))
     if vec_entries:
         vec_cache.add_vectors(vec_entries)
 
@@ -1526,7 +1618,7 @@ def _resolve_batch(
             return 0
         index = ResolveIndex.load(conn)
         vec_cache = get_entity_vector_cache(cfg)
-        vec_cache.sync(conn, index.entity_updated_at)
+        vec_cache.sync(conn, index.entity_vector_version)
 
         # Phase 2: deterministic fast-path (Rule 0 correction, Rule 1 alias, batched Rule 2 exact).
         phase2_pairs = list(
@@ -1640,6 +1732,9 @@ def _resolve_batch(
 
         pending = list(work_items)
         while pending:
+            # #1920: between waves nothing is held (each wave writes on its own
+            # connection, under its own lock), so a question goes first here.
+            pause_job_thread()
             wave: list[tuple[Mention, list[Mention]]] = []
             wave_by_type: dict[str, list[tuple[Mention, np.ndarray | None]]] = {}
             wave_keys: set[str] = set()
@@ -1923,7 +2018,7 @@ def _resolve_batch(
                             max_jw = min(
                                 cfg.brain_resolve_judge_workers, len(to_judge)
                             )
-                            with ThreadPoolExecutor(max_workers=max_jw) as pool:
+                            with ThreadPoolExecutor(thread_name_prefix="brain-job", max_workers=max_jw) as pool:
                                 futs = [
                                     (
                                         item,
@@ -1989,12 +2084,13 @@ def _resolve_batch(
     finally:
         if touched:
             with get_pool().connection() as conn:
-                try_entity_write_lock(conn, wait_seconds=float("inf"))
-                try:
-                    _refresh_counts(conn, touched)
-                    conn.commit()
-                finally:
-                    release_entity_write_lock(conn)
+                for batch in _count_batches(touched):
+                    try_entity_write_lock(conn, wait_seconds=float("inf"))
+                    try:
+                        _refresh_counts(conn, batch)
+                        conn.commit()
+                    finally:
+                        release_entity_write_lock(conn)
     return loaded
 
 
@@ -2036,9 +2132,10 @@ def _resolve_loop(
     finally:
         # Counts stay right for whatever was assigned, even if the cap hit.
         conn.rollback()
-        if touched:
-            _refresh_counts(conn, touched)
+        for batch in _count_batches(touched):
+            _refresh_counts(conn, batch)
             conn.commit()
+            yield_entity_write_lock(conn)
     return loaded
 
 
@@ -2049,9 +2146,16 @@ def run_resolve(settings: Settings | None = None) -> dict[str, int]:
     stats: dict[str, int] = {}
     with get_pool().connection() as conn:
         corrections = load_corrections(conn)
-    loaded = _resolve_batch(
-        cfg, frontier, stats, corrections, limit=RESOLVE_BATCH_MENTIONS
-    )
+    walked = dict(_walk_after)
+    try:
+        loaded = _resolve_batch(
+            cfg, frontier, stats, corrections, limit=RESOLVE_BATCH_MENTIONS
+        )
+    except BaseException:
+        # The retry must take the failed batch again, not walk past it.
+        _walk_after.clear()
+        _walk_after.update(walked)
+        raise
     stats["more_pending"] = int(loaded >= RESOLVE_BATCH_MENTIONS)
     vec_cache = get_entity_vector_cache(cfg)
     stats["described"] = _describe(None, frontier, vec_cache=vec_cache)

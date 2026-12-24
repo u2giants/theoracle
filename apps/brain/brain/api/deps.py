@@ -16,7 +16,7 @@ from uuid import UUID
 from fastapi import Depends, Header, HTTPException
 
 from brain.config import get_settings
-from brain.db import get_pool
+from brain.db import get_pool, question_connections
 
 EMPLOYEE_LOOKUP_SQL = """
 SELECT e.id::text, e.is_admin
@@ -50,8 +50,7 @@ def current_user(
         auth_user_id = str(UUID(x_user_id))
     except (ValueError, AttributeError) as exc:
         raise HTTPException(status_code=401, detail="invalid x-user-id") from exc
-    pool = get_pool()
-    with pool.connection() as conn:
+    with question_connections(), get_pool().connection() as conn:
         row = conn.execute(EMPLOYEE_LOOKUP_SQL, (auth_user_id,)).fetchone()
     if row is None:
         raise HTTPException(status_code=403, detail="no active employee for x-user-id")

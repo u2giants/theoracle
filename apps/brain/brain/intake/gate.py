@@ -36,9 +36,16 @@ from brain.intake.clean import (
     _is_internal_human,
     portal_template_domain,
     sender_domain,
+    thread_evidence,
 )
+from brain.intake.screen import REMOVED_MARKER, contains_secret, safe_title
 from brain.intake.spend import RunBudget, usd_per_token
-from brain.llm import message_content, post_chat_json_body
+from brain.llm import (
+    has_credit_fallback,
+    is_credit_exhausted,
+    message_content,
+    post_chat_json_body,
+)
 from brain.llm_batch import (
     BatchError,
     BatchItem,
@@ -208,7 +215,7 @@ def thread_metadata_header(
     )
     return {
         "origin": origin,
-        "title": (title or "")[:240],
+        "title": (safe_title(title) or "")[:240],
         "item_count": item_count,
         "sender_mix": sender_mix,
         "employee_replied": employee_replied,
@@ -352,6 +359,10 @@ def _gate_decision_questions() -> dict[str, Any]:
     }
 
 
+class StaleVerdict(Exception):
+    """The thread changed after it was judged; the verdict is discarded."""
+
+
 class _GateBudgetExhausted(RuntimeError):
     """A request could not be reserved before dispatch."""
 
@@ -433,6 +444,7 @@ def _gate_sync_one(
         label="intake gate",
         parse=parse_gate_response,
         before_send=before_send,
+        stage="intake_gate",
     )
     return cid, parse_gate_response(message_content(body))
 
@@ -460,8 +472,8 @@ def _load_gate_candidates(
     where.append(
         "EXISTS (SELECT 1 FROM cmap.intake_item i WHERE i.origin = "
         "intake_thread.origin AND i.thread_key = intake_thread.thread_key "
-        "AND i.drop_reason IS NULL AND i.body_text <> '' "
-        "AND i.retracted_at IS NULL)"
+        "AND i.drop_reason IS NULL AND (i.body_text <> '' OR (i.origin = 'email' AND i.raw ? 'body')) "
+        "AND i.retracted_at IS NULL AND NOT i.restricted_review)"
     )
     if origin:
         where.append("origin = %(origin)s")
@@ -470,7 +482,7 @@ def _load_gate_candidates(
     if since is not None:
         where.append("COALESCE(ended_at, started_at, updated_at) >= %(since)s")
     sql = (
-        "SELECT origin, thread_key, title FROM cmap.intake_thread WHERE "
+        "SELECT origin, thread_key, title, input_digest FROM cmap.intake_thread WHERE "
         + " AND ".join(where)
         + " ORDER BY started_at NULLS LAST, thread_key"
         + (" LIMIT %(limit)s" if limit else "")
@@ -489,18 +501,28 @@ def _load_gate_candidates(
         },
     ).fetchall()
     out: list[dict[str, Any]] = []
-    for th_origin, th_key, th_title in rows:
+    for th_origin, th_key, th_title, th_digest in rows:
         item_rows = conn.execute(
             "SELECT author_ref, body_text, raw FROM cmap.intake_item "
             "WHERE origin = %s AND thread_key = %s "
-            "AND drop_reason IS NULL AND body_text <> '' AND retracted_at IS NULL "
+            "AND drop_reason IS NULL AND (body_text <> '' OR (origin = 'email' AND raw ? 'body')) "
+            "AND retracted_at IS NULL AND NOT restricted_review "
             "ORDER BY sent_at NULLS LAST, id",
             (th_origin, th_key),
         ).fetchall()
-        items = [
-            {"author_ref": r[0], "body_text": r[1], "raw": r[2] or {}}
-            for r in item_rows
-        ]
+        items = []
+        for author, body, raw in item_rows:
+            if contains_secret(body, raw) or contains_secret(author, None):
+                items.append(
+                    {"author_ref": None, "body_text": REMOVED_MARKER, "raw": {}}
+                )
+            else:
+                items.append(
+                    {"author_ref": author, "body_text": body, "raw": raw or {}}
+                )
+        if th_origin == "email":
+            for item, (text, _) in zip(items, thread_evidence(items), strict=True):
+                item["body_text"] = text
         if not items:
             continue
         out.append(
@@ -508,6 +530,7 @@ def _load_gate_candidates(
                 "origin": str(th_origin),
                 "thread_key": str(th_key),
                 "title": th_title,
+                "input_digest": th_digest,
                 "items": items,
             }
         )
@@ -587,7 +610,9 @@ def gate_pending_threads(
 
     prices = usd_per_token(effective_model) if budget is not None else None
     if budget is not None and prices is None:
-        logger.warning("intake_gate: no verified price for %s; left pending", effective_model)
+        logger.warning(
+            "intake_gate: no verified price for %s; left pending", effective_model
+        )
         stats.update(usd=0.0, left_unpriced=len(prepared), left_at_cap=0)
         return stats
 
@@ -621,7 +646,7 @@ def gate_pending_threads(
 
     if use_decisions:
         with ThreadPoolExecutor(
-            max_workers=min(SYNC_GATE_WORKERS, len(prepared))
+            thread_name_prefix="brain-job", max_workers=min(SYNC_GATE_WORKERS, len(prepared))
         ) as pool:
             futs = {
                 pool.submit(
@@ -666,6 +691,7 @@ def gate_pending_threads(
             )
             for cid, _cand, _hdr, _sliced, prompt in prepared
         ]
+        credit_failed_cids: set[str] = set()
         if use_flex:
 
             def keep_and_save(res: Any) -> None:
@@ -675,6 +701,17 @@ def gate_pending_threads(
                     save_parsed()
                 elif res.status == "capped":
                     left_at_cap += 1
+                elif (
+                    res.error
+                    and is_credit_exhausted(res.error)
+                    and has_credit_fallback(effective_model, settings)
+                ):
+                    credit_failed_cids.add(res.custom_id)
+                    logger.warning(
+                        "intake_gate flex item %s hit direct credit limit; falling back via sync provider chain: %s",
+                        res.custom_id,
+                        res.error,
+                    )
                 else:
                     # Left pending: the next hourly run retries it on flex,
                     # never at full price.
@@ -696,9 +733,22 @@ def gate_pending_threads(
                     **flex_options,
                 )
             except BatchError as exc:
-                logger.warning("intake_gate flex failed (%s); left pending", exc)
+                if is_credit_exhausted(str(exc)) and has_credit_fallback(
+                    effective_model, settings
+                ):
+                    for cid, _cand, _hdr, _sliced, _prompt in prepared:
+                        if cid not in parsed_by_cid:
+                            credit_failed_cids.add(cid)
+                    logger.warning(
+                        "intake_gate flex hit direct credit limit (%s); falling back via sync provider chain",
+                        exc,
+                    )
+                else:
+                    logger.warning("intake_gate flex failed (%s); left pending", exc)
         if use_batch and budget is not None:
-            batch_items, left_at_cap = _fit_batch_budget(effective_model, batch_items, reserve)
+            batch_items, left_at_cap = _fit_batch_budget(
+                effective_model, batch_items, reserve
+            )
             admitted = {item.custom_id for item in batch_items}
             prepared = [item for item in prepared if item[0] in admitted]
         if use_batch and batch_items:
@@ -728,17 +778,26 @@ def gate_pending_threads(
                 )
 
         missing = (
-            []
+            [
+                item
+                for item in prepared
+                if item[0] in credit_failed_cids and item[0] not in parsed_by_cid
+            ]
             if use_flex
             else [item for item in prepared if item[0] not in parsed_by_cid]
         )
         if missing:
             with ThreadPoolExecutor(
-                max_workers=min(SYNC_GATE_WORKERS, len(missing))
+                thread_name_prefix="brain-job", max_workers=min(SYNC_GATE_WORKERS, len(missing))
             ) as pool:
                 futs = {
                     pool.submit(
-                        _gate_sync_one, cid, prompt, effective_model, settings, **sync_options
+                        _gate_sync_one,
+                        cid,
+                        prompt,
+                        effective_model,
+                        settings,
+                        **sync_options,
                     ): cid
                     for cid, _cand, _hdr, _sliced, prompt in missing
                 }
@@ -755,7 +814,9 @@ def gate_pending_threads(
 
     save_parsed()
     if budget is not None:
-        stats.update(usd=round(budget.spent - initial_spend, 4), left_at_cap=left_at_cap)
+        stats.update(
+            usd=round(budget.spent - initial_spend, 4), left_at_cap=left_at_cap
+        )
     return stats
 
 
@@ -766,8 +827,10 @@ def _request_cost(body: dict[str, Any], prices: tuple[float, float]) -> float:
     input_bound += 256 + 64 * len(messages)
     # Decisions uses a single forward pass and generates no completion tokens.
     output_limit = (
-        body.get("max_completion_tokens") or body.get("max_output_tokens")
-        or body.get("max_tokens") or 0
+        body.get("max_completion_tokens")
+        or body.get("max_output_tokens")
+        or body.get("max_tokens")
+        or 0
     )
     return input_bound * prices[0] + output_limit * prices[1]
 
@@ -834,6 +897,9 @@ def _save_one(
             parsed,
             effective_model,
         )
+    except StaleVerdict:
+        stats["stale"] = stats.get("stale", 0) + 1
+        return
     except psycopg.Error as exc:
         # One row stuck behind a collector's lock must not throw away every
         # other paid verdict (#768: 4 runs lost ~9k verdicts this way).
@@ -857,11 +923,13 @@ def _save_verdict(
     effective_model: str,
 ) -> None:
     """Write one thread's verdict and commit it on its own."""
-    conn.execute(
+    cur = conn.execute(
         "UPDATE cmap.intake_thread SET verdict = %s, tier = %s, "
         "gate_scores = %s, gate_prompt_hash = %s, gate_reason = %s, "
         "gate_model = %s, updated_at = now() "
-        "WHERE origin = %s AND thread_key = %s",
+        "WHERE origin = %s AND thread_key = %s "
+        # B3 compare-and-set: only the input this verdict judged may publish.
+        "AND input_digest IS NOT DISTINCT FROM %s",
         (
             verdict,
             tier,
@@ -871,9 +939,13 @@ def _save_verdict(
             effective_model,
             cand["origin"],
             cand["thread_key"],
+            cand.get("input_digest"),
         ),
     )
+    stale = cur.rowcount == 0
     conn.commit()
+    if stale:
+        raise StaleVerdict
 
 
 def thread_verdict(

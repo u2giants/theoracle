@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -21,6 +22,7 @@ from test_resolve import _fake as _fake_resolve
 from brain.config import get_settings
 from brain.extract.flat import handle_classify_extract
 from brain.extract.relations import handle_relations
+from brain.graph import communities as communities_mod
 from brain.graph.communities import edge_rank, run_communities
 from brain.graph.project import run_project
 from brain.resolve import resolve as resolve_mod
@@ -132,6 +134,102 @@ def _fake(monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> FakeReport:
     return fake
 
 
+def test_entity_vectors_batch_and_keyset_modes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(communities_mod, "ENTITY_VECTOR_BATCH_SIZE", 2)
+
+    class _BatchConn:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, Any]] = []
+
+        def execute(self, sql: str, params: Any) -> Any:
+            self.calls.append((sql, params))
+            if "id = ANY" in sql:
+                return SimpleNamespace(
+                    fetchall=lambda: [(item, "[1.0, 2.0]") for item in params[0]]
+                )
+            if "ORDER BY id LIMIT" in sql and len(self.calls) == 1:
+                return SimpleNamespace(
+                    fetchall=lambda: [
+                        ("00000000-0000-0000-0000-000000000001", "[1.0]"),
+                        ("00000000-0000-0000-0000-000000000002", "[2.0]"),
+                    ]
+                )
+            if "id > %s::uuid" in sql:
+                return SimpleNamespace(
+                    fetchall=lambda: [
+                        ("00000000-0000-0000-0000-000000000003", "[3.0]")
+                    ]
+                ) if params[0].endswith("0002") else SimpleNamespace(fetchall=lambda: [])
+            return SimpleNamespace(fetchall=lambda: [])
+
+    conn = _BatchConn()
+    ids = [f"00000000-0000-0000-0000-{index:012d}" for index in range(1, 6)]
+    loaded = communities_mod._entity_vectors(conn, ids)
+    assert {key: value.tolist() for key, value in loaded.items()} == {
+        item: [1.0, 2.0] for item in ids
+    }
+    assert len([call for call in conn.calls if "id = ANY" in call[0]]) == 3
+
+    conn = _BatchConn()
+    all_vectors = communities_mod._entity_vectors(conn)
+    assert len(all_vectors) == 3
+    assert len(conn.calls) == 3
+    assert all("ORDER BY id LIMIT %s" in sql for sql, _ in conn.calls)
+
+
+def test_level0_loads_vectors_only_for_leftovers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        communities_mod.leidenalg,
+        "find_partition",
+        lambda graph, *_args, **_kwargs: SimpleNamespace(membership=[0, 0, 0]),
+    )
+    monkeypatch.setattr(communities_mod, "MIN_COMMUNITY", 1)
+    skipped: list[list[str]] = []
+    result = communities_mod._level0_membership(
+        [], ["a", "b", "c"], vector_loader=lambda ids: skipped.append(ids) or {}
+    )
+    assert result == {"a": 0, "b": 0, "c": 0}
+    assert skipped == []
+
+    monkeypatch.setattr(
+        communities_mod.leidenalg,
+        "find_partition",
+        lambda graph, *_args, **_kwargs: SimpleNamespace(membership=[0, 1]),
+    )
+    monkeypatch.setattr(communities_mod, "MIN_COMMUNITY", 3)
+    monkeypatch.setattr(communities_mod, "_fold_leftovers", lambda *args: None)
+    loaded: list[list[str]] = []
+    communities_mod._level0_membership(
+        [], ["a", "b"], vector_loader=lambda ids: loaded.append(ids) or {}
+    )
+    assert loaded == [["a", "b"]]
+
+
+def test_community_bulk_reads_are_single_sequential_passes(db: Any) -> None:
+    """#1921: no per-slice probing, and the session's planner settings come back."""
+    source = _seed_text(db, "Sample Vendor ships the order.", "bulk")
+    vendor = str(_entity(db, "Vendor", "Sample Vendor"))
+    buyer = str(_entity(db, "Role", "Sample Buyer"))
+    _relation(
+        db,
+        source,
+        _mention(db, source, "Vendor", "Sample Vendor", vendor),
+        _mention(db, source, "Role", "Sample Buyer", buyer),
+        "DEPENDS_ON",
+        "bulk edge",
+    )
+    before = db.execute("SHOW enable_nestloop").fetchone()[0]
+
+    index = communities_mod._load_content_hash_index(db)
+    sources = communities_mod._entity_sources(db)
+
+    assert sources[vendor] == {str(source)}
+    assert sources[buyer] == {str(source)}
+    assert len(index.rels_by_entity[vendor]) == 1
+    assert index.rels_by_entity[vendor] == index.rels_by_entity[buyer]
+    assert db.execute("SHOW enable_nestloop").fetchone()[0] == before
+
+
 def _community_of(db: Any, entity_name: str) -> str:
     row = db.execute(
         "SELECT c.id FROM cmap.community c "
@@ -166,6 +264,12 @@ def test_leiden_groups_fixture_approval_nodes_together(
     run_project()
     _fake(monkeypatch)
     run_communities()
+    lineage = db.execute(
+        "SELECT level, count(*), bool_and(source_ids IS NOT NULL) "
+        "FROM cmap.community GROUP BY level"
+    ).fetchall()
+    assert {level for level, _count, _lineage in lineage} >= {0, 2}
+    assert all(lineage_ok for _level, _count, lineage_ok in lineage)
     jessica = _community_of(db, "Jessica Smith (Licensing Manager)")
     assert jessica == _community_of(db, "approval step")
     assert jessica == _community_of(db, "the approval step is the bottleneck")
@@ -1192,7 +1296,7 @@ def test_edge_cap_keeps_once_stated_sequence(
 NEVER_SHRINKS = ("unshrinkable batch digest. " * 18).strip()
 
 
-def test_map_reduce_converges_and_marks_incomplete(
+def test_map_reduce_converges_and_says_what_was_cut(
     monkeypatch: pytest.MonkeyPatch, db: Any
 ) -> None:
     """#586: a never-shrinking summariser still yields a finished job.
@@ -1247,29 +1351,54 @@ def test_map_reduce_converges_and_marks_incomplete(
     assert comm.CONTEXT_CUT_MARKER in context
     assert context.startswith("COMBINED SUMMARIES") or "unshrinkable" in context
 
-    # The stored company report row carries incomplete=true, and the model saw
-    # the visible cut marker — the cut is never silent.
-    assert any(
-        flag is True
-        for _level, flag in db.execute(
-            "SELECT level, incomplete FROM cmap.community"
-        ).fetchall()
-    )
-    assert (
-        db.execute("SELECT incomplete FROM cmap.community WHERE level = 2").fetchone()[
-            0
-        ]
-        is True
-    )
+    # #1921: a cut report is as complete as it can be. It is not marked
+    # unfinished; the model saw the marker and its reader sees a plain line.
+    text, incomplete = db.execute(
+        "SELECT report_md, incomplete FROM cmap.community WHERE level = 2"
+    ).fetchone()
+    assert incomplete is False and comm.CUT_NOTE in text
+    assert comm.CUT_NOTE in comm._split_report_md(text)[1]
     assert any(comm.CONTEXT_CUT_MARKER in prompt for prompt in fake.prompts)
     assert all("context truncated" not in prompt for prompt in fake.prompts)
 
-    # An incomplete report never caches: the next run regenerates it (and
-    # finishes again instead of raising).
-    before = len(fake.prompts)
-    second = run_communities()
-    assert second["reports_reused"] < second["reports"]
-    assert any(comm.CONTEXT_CUT_MARKER in prompt for prompt in fake.prompts[before:])
+    # So the next run keeps it instead of writing it again.
+    before = db.execute(
+        "SELECT report_md FROM cmap.community WHERE level = 2"
+    ).fetchone()[0]
+    run_communities()
+    db.commit()
+    assert db.execute(
+        "SELECT report_md FROM cmap.community WHERE level = 2"
+    ).fetchone()[0] == before
+
+
+def test_a_parent_report_is_not_fed_a_childs_cut_note() -> None:
+    from brain.graph import communities as comm
+
+    stored = {
+        "title": "t",
+        "summary": f"body\n\n{comm.CUT_NOTE}",
+        "findings": [],
+    }
+    assert comm._summary_of(stored)["summary"] == "body"
+
+
+def test_many_children_that_fit_are_read_whole() -> None:
+    """#1921: grouping condenses findings, so it happens only when needed."""
+    from brain.graph import communities as comm
+
+    rows = [
+        {
+            "title": f"Area {i:02d}",
+            "summary": "handles one step.",
+            "findings": [{"kind": "rule", "text": f"Rule {i}.", "source_ids": []}],
+            "source_ids": [],
+        }
+        for i in range(comm.MAX_L1_CHILDREN + 1)
+    ]
+    ctx, incomplete = comm._context_reports(rows, frontier=None)
+    assert incomplete is False and "## Group" not in ctx
+    assert all(f"Rule {i}." in ctx for i in range(len(rows)))
 
 
 def test_hard_fallback_fits_at_sentence_boundaries() -> None:
@@ -1329,9 +1458,17 @@ def test_company_report_builds_from_level1_functions(
     assert "## Licensing" in company_prompt
     # Unassigned L0 clusters do not hijack the company-wide rollup when L1 reports exist.
     assert "Area 2" not in company_prompt
+    lineage = db.execute(
+        "SELECT level, bool_and(source_ids IS NOT NULL) "
+        "FROM cmap.community GROUP BY level"
+    ).fetchall()
+    assert {level for level, _ok in lineage} >= {0, 1, 2}
+    assert all(ok for _level, ok in lineage)
 
 
-def test_source_aliases_collision_free_and_6x_rollup_never_overflows() -> None:
+def test_source_aliases_collision_free_and_6x_rollup_never_overflows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """#607 phase 1: s<uuid8> aliasing survives prefix collisions and 240 clusters fit cleanly."""
     from brain.graph import communities as comm
 
@@ -1371,6 +1508,7 @@ def test_source_aliases_collision_free_and_6x_rollup_never_overflows() -> None:
         }
         for i in range(240)
     ]
+    monkeypatch.setattr(comm, "MAX_CONTEXT_TOKENS", 12_000)
     frontier = _FakeSummaryFrontier()
     aliases: dict[str, str] = {}
     ctx, incomplete = comm._context_reports(
@@ -1587,3 +1725,186 @@ def test_cap_defers_level0_but_writes_company_report(
         "SELECT count(*) FROM cmap.community WHERE level = 2 AND incomplete"
     ).fetchone()[0]
     assert company == 1
+
+
+def test_saved_clusters_reject_reassignment_at_same_graph_version() -> None:
+    saved = [["design", ["a", "b"]], ["sales", ["c"]]]
+    conn = SimpleNamespace(execute=lambda *_: SimpleNamespace(fetchone=lambda: (saved,)))
+    design = [{"id": "a"}, {"id": "b"}]
+    sales = [{"id": "c"}]
+    buckets: list[dict[str, Any]] = [
+        {"function_id": "design", "function_name": "Design", "nodes": design},
+        {"function_id": "sales", "function_name": "Sales", "nodes": sales},
+    ]
+    assert communities_mod._saved_clusters(conn, 7, buckets) is not None
+
+    sales.append(design[-1])
+    assert communities_mod._saved_clusters(conn, 7, buckets) is None
+    design.pop()
+    assert communities_mod._saved_clusters(conn, 7, buckets) is None
+
+
+def test_interrupted_build_reuses_its_saved_grouping(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1921: a restart skips the grouping, and a finished build keeps nothing."""
+    _fake(monkeypatch)
+    _seed_approval_map(db)
+    db.commit()
+    run_project()
+    group = communities_mod._level0_membership
+
+    def _count() -> int:
+        db.commit()
+        return db.execute("SELECT count(*) FROM cmap.community_clustering").fetchone()[0]
+
+    def _stop(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("restarted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(communities_mod, "_previous_l0_rows", _stop)
+        with pytest.raises(RuntimeError, match="restarted"):
+            run_communities()
+    assert _count() == 1
+
+    monkeypatch.setattr(communities_mod, "_level0_membership", _stop)
+    stats = run_communities()
+    assert stats["clustering_reused"] == 1
+    assert stats["reports"] > 0
+    assert _count() == 0
+
+    monkeypatch.setattr(communities_mod, "_level0_membership", group)
+    assert run_communities()["clustering_reused"] == 0
+
+
+def test_build_pauses_between_units_for_a_question(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#1920/#1921: a build holding one connection still yields to a question."""
+    _seed_approval_map(db)
+    db.commit()
+    run_project()
+    _fake(monkeypatch)
+    pauses: list[None] = []
+    monkeypatch.setattr(communities_mod, "pause_job_thread", lambda: pauses.append(None))
+    stats = run_communities()
+    assert stats["reports"] > 0
+    assert len(pauses) >= 3  # grouping, then each report level
+
+
+def test_trimmed_quote_load_picks_what_the_full_load_picks(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1921: one pass keeps only the quotes a report can use, and no others."""
+    vendor = str(_entity(db, "Vendor", "Sample Vendor"))
+    for number in range(4):
+        source = _seed_text(db, f"Sample Vendor file {number}.", f"trim-{number}")
+        for line in range(5):
+            mention = _mention(db, source, "Vendor", "Sample Vendor", vendor)
+            db.execute(
+                "UPDATE cmap.mention SET quote = %s WHERE id = %s",
+                (f"line {number}-{line}", mention),
+            )
+    monkeypatch.setattr(communities_mod, "MAX_QUOTES_IN_CONTEXT", 2)
+
+    loaded = communities_mod._quote_rows_bulk(db, [vendor])
+
+    assert len(loaded[vendor]) < 20
+    assert communities_mod._pick_quotes_from_rows(
+        loaded[vendor]
+    ) == communities_mod._quote_rows(db, [vendor])
+
+    gone = loaded[vendor][0][2]
+    db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (gone,))
+    readable = communities_mod._still_readable(db, loaded, [vendor])[vendor]
+    assert readable
+    assert gone not in {row[2] for row in readable}
+
+
+def test_build_reads_quotes_once_for_all_report_groups(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    _seed_approval_map(db)
+    _seed_second_cluster(db)
+    db.commit()
+    run_project()
+    _fake(monkeypatch)
+    reads: list[int] = []
+    load = communities_mod._quote_rows_bulk
+    monkeypatch.setattr(
+        communities_mod,
+        "_quote_rows_bulk",
+        lambda conn, ids: reads.append(len(ids)) or load(conn, ids),
+    )
+    monkeypatch.setattr(communities_mod, "L0_ASK_CHUNK", 1)
+
+    stats = run_communities()
+
+    assert stats["l0_completed"] >= 2
+    assert len(reads) == 1
+
+
+def test_a_report_on_a_cleared_description_is_rewritten_once_it_has_one(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#1921: waiting for a description marks a report incomplete, not cut."""
+    _seed_approval_map(db)
+    run_project()
+    fake = _fake(monkeypatch)
+    entity = _entity_id(db, "approval step")
+    db.execute(
+        "UPDATE cmap.entity SET description = NULL, described_at_count = 0 "
+        "WHERE id = %s",
+        (entity,),
+    )
+    db.commit()
+    reports = (
+        "SELECT level, incomplete, report_md FROM cmap.community "
+        "WHERE level = 0 AND %s = ANY(entity_ids) OR level = 2"
+    )
+    first = run_communities()
+    rows = db.execute(reports, (entity,)).fetchall()
+    assert {level for level, _, _ in rows} == {0, 2}
+    assert all(incomplete for _, incomplete, _ in rows)
+    assert not any(communities_mod.CUT_NOTE in text for _, _, text in rows)
+    waiting = db.execute(
+        "SELECT count(*) FROM cmap.community WHERE level = 0 AND incomplete"
+    ).fetchone()[0]
+    assert first["l0_remaining"] == waiting > 0
+
+    db.execute(
+        "UPDATE cmap.entity SET description = 'Rewritten.', described_at_count = 1 "
+        "WHERE id = %s",
+        (entity,),
+    )
+    db.commit()
+    asked = len(fake.prompts)
+    run_communities()
+    assert any("Rewritten." in prompt for prompt in fake.prompts[asked:])
+    assert not any(row[1] for row in db.execute(reports, (entity,)).fetchall())
+
+
+def test_a_report_uses_the_description_as_it_is_when_written(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#1921: a withdrawal and rewrite after members load must not be missed."""
+    _seed_approval_map(db)
+    run_project()
+    fake = _fake(monkeypatch)
+    entity = _entity_id(db, "approval step")
+    set_text = "UPDATE cmap.entity SET description = %s WHERE id = %s"
+    db.execute(set_text, ("OLD-WITHDRAWN", entity))
+    db.commit()
+    load = communities_mod._load_entities
+
+    def load_then_rewrite(conn: Any) -> Any:
+        nodes = load(conn)
+        db.execute(set_text, ("NEW-REWRITTEN", entity))
+        db.commit()
+        return nodes
+
+    monkeypatch.setattr(communities_mod, "_load_entities", load_then_rewrite)
+    run_communities()
+    prompts = " ".join(fake.prompts)
+    assert "NEW-REWRITTEN" in prompts
+    assert "OLD-WITHDRAWN" not in prompts

@@ -176,9 +176,8 @@ def _attachment_record(
         or raw_dict.get("file_name")
         or raw_dict.get("filename")
     )
-    resolved_id = (
-        att_id
-        or (str(raw_dict["id"]) if raw_dict.get("id") is not None else None)
+    resolved_id = att_id or (
+        str(raw_dict["id"]) if raw_dict.get("id") is not None else None
     )
     parsed = urlparse(str(resolved_url or ""))
     host = parsed.netloc.lower() or "(none)"
@@ -194,7 +193,11 @@ def _attachment_record(
     else:
         unique_key = f"name:{_norm_label(str(resolved_name or ''))}"
     resolved_mime = mimetype or raw_dict.get("mimetype") or raw_dict.get("mime_type")
-    if not resolved_mime and isinstance(raw_dict.get("type"), str) and "/" in raw_dict["type"]:
+    if (
+        not resolved_mime
+        and isinstance(raw_dict.get("type"), str)
+        and "/" in raw_dict["type"]
+    ):
         resolved_mime = raw_dict["type"]
     resolved_size = size_bytes
     if resolved_size is None and raw_dict.get("size") is not None:
@@ -252,7 +255,9 @@ def extract_comment_attachments(
             if not isinstance(seg, dict):
                 continue
             seg_type = str(seg.get("type") or "").lower()
-            attrs = seg.get("attributes") if isinstance(seg.get("attributes"), dict) else {}
+            attrs = (
+                seg.get("attributes") if isinstance(seg.get("attributes"), dict) else {}
+            )
             if isinstance(seg.get("attachment"), dict):
                 _add(
                     _attachment_record(
@@ -265,9 +270,7 @@ def extract_comment_attachments(
                 )
             elif seg_type in {"attachment", "image", "file", "frame"}:
                 payload = (
-                    seg.get(seg_type)
-                    if isinstance(seg.get(seg_type), dict)
-                    else seg
+                    seg.get(seg_type) if isinstance(seg.get(seg_type), dict) else seg
                 )
                 _add(
                     _attachment_record(
@@ -290,7 +293,9 @@ def extract_comment_attachments(
                             parent_id=comment_id,
                             task_id=task_id,
                             url=link,
-                            filename=seg.get("text") if isinstance(seg.get("text"), str) else None,
+                            filename=seg.get("text")
+                            if isinstance(seg.get("text"), str)
+                            else None,
                         )
                     )
     text = str(comment.get("comment_text") or "")
@@ -322,11 +327,16 @@ def extract_custom_field_attachments(
         if ctype in {"attachment", "attachments", "file", "files"} or (
             isinstance(val, list)
             and any(
-                isinstance(v, dict) and (v.get("url") or v.get("mimetype") or v.get("extension"))
+                isinstance(v, dict)
+                and (v.get("url") or v.get("mimetype") or v.get("extension"))
                 for v in val
             )
         ):
-            items = val if isinstance(val, list) else ([val] if isinstance(val, dict) else [])
+            items = (
+                val
+                if isinstance(val, list)
+                else ([val] if isinstance(val, dict) else [])
+            )
             for item in items:
                 if isinstance(item, dict):
                     out.append(
@@ -364,14 +374,16 @@ def _flatten_doc_pages(
         text = _page_text_content(page)
         urls = _extract_urls_from_text(text)
         has_nonblank_descendant = any(
-            not c["is_blank"] or c["has_nonblank_descendant"]
-            for c in child_records
+            not c["is_blank"] or c["has_nonblank_descendant"] for c in child_records
         )
         flat.append(
             {
                 "doc_id": doc_id,
                 "page_id": pid,
-                "parent_page_id": str(page.get("parent_page_id") or parent_page_id or "") or None,
+                "parent_page_id": str(
+                    page.get("parent_page_id") or parent_page_id or ""
+                )
+                or None,
                 "depth": depth,
                 "name": page.get("name"),
                 "archived": bool(page.get("archived")),
@@ -387,7 +399,11 @@ def _flatten_doc_pages(
                 "child_count": len(children),
                 "referenced_urls": urls,
                 "schema_shape": extract_schema_shape(
-                    {k: v for k, v in page.items() if k not in {"pages", "content", "text_content"}}
+                    {
+                        k: v
+                        for k, v in page.items()
+                        if k not in {"pages", "content", "text_content"}
+                    }
                 ),
             }
         )
@@ -480,8 +496,10 @@ def collect_doc_pages(
             client,
             f"{CLICKUP_V3}/workspaces/{workspace_id}/docs/{doc_id}/page_listing",
         ).json()
-        raw_listing = listing_resp if isinstance(listing_resp, list) else (
-            listing_resp.get("pages") or listing_resp.get("data") or []
+        raw_listing = (
+            listing_resp
+            if isinstance(listing_resp, list)
+            else (listing_resp.get("pages") or listing_resp.get("data") or [])
         )
 
         def _collect_ids(nodes: list[dict[str, Any]]) -> None:
@@ -505,8 +523,10 @@ def collect_doc_pages(
             f"{CLICKUP_V3}/workspaces/{workspace_id}/docs/{doc_id}/pages",
             params={"max_page_depth": -1, "content_format": "text/md"},
         ).json()
-        raw_pages = pages_resp if isinstance(pages_resp, list) else (
-            pages_resp.get("pages") or pages_resp.get("data") or []
+        raw_pages = (
+            pages_resp
+            if isinstance(pages_resp, list)
+            else (pages_resp.get("pages") or pages_resp.get("data") or [])
         )
         if isinstance(raw_pages, list):
             flat_pages = _flatten_doc_pages(raw_pages, doc_id=doc_id)
@@ -706,12 +726,10 @@ def inspect_oracle_db(
             for comp, supp, cnt, ws in capture_rows
         ],
         "process_capture_incomplete_reasons": [
-            {"reason": reason, "count": int(cnt)}
-            for reason, cnt in capture_reasons
+            {"reason": reason, "count": int(cnt)} for reason, cnt in capture_reasons
         ],
         "task_events_by_kind": [
-            {"kind": k, "events": int(ev), "tasks": int(t)}
-            for k, ev, t in event_kinds
+            {"kind": k, "events": int(ev), "tasks": int(t)} for k, ev, t in event_kinds
         ],
     }
 
@@ -722,7 +740,9 @@ class InventoryResult:
     private: dict[str, Any] = field(default_factory=dict)
 
 
-def _select_sample_tasks(tasks: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+def _select_sample_tasks(
+    tasks: list[dict[str, Any]], limit: int
+) -> list[dict[str, Any]]:
     if limit <= 0 or len(tasks) <= limit:
         return tasks
     prioritized: list[dict[str, Any]] = []
@@ -737,7 +757,11 @@ def _select_sample_tasks(tasks: list[dict[str, Any]], limit: int) -> list[dict[s
             key=lambda t: (
                 0 if t.get("attachments") else 1,
                 0 if t.get("parent") else 1,
-                0 if any(cf.get("value") is not None for cf in (t.get("custom_fields") or [])) else 1,
+                0
+                if any(
+                    cf.get("value") is not None for cf in (t.get("custom_fields") or [])
+                )
+                else 1,
                 str(t.get("id") or ""),
             )
         )
@@ -807,7 +831,10 @@ def collect_inventory(
             page_counts["denied_pages"] += len(doc_bundle["denied_pages"])
             doc_errors.extend(doc_bundle["denied_pages"])
 
-            if len(doc_schema_shapes) < 2 and dmeta["schema_shape"] not in doc_schema_shapes:
+            if (
+                len(doc_schema_shapes) < 2
+                and dmeta["schema_shape"] not in doc_schema_shapes
+            ):
                 doc_schema_shapes.append(dmeta["schema_shape"])
 
             doc_nonblank = 0
@@ -827,7 +854,10 @@ def collect_inventory(
                     page_counts["archived_pages"] += 1
                 if p["depth"] > 0:
                     page_counts["nested_pages"] += 1
-                if len(page_schema_shapes) < 2 and p["schema_shape"] not in page_schema_shapes:
+                if (
+                    len(page_schema_shapes) < 2
+                    and p["schema_shape"] not in page_schema_shapes
+                ):
                     page_schema_shapes.append(p["schema_shape"])
             if doc_nonblank > 0:
                 doc_counts["nonempty_docs"] += 1
@@ -904,7 +934,9 @@ def collect_inventory(
 
     # --- Sampled or full task detail + comment + reply + container ACL probes ---
     all_tasks = list(tasks_by_id.values())
-    sample = all_tasks if full_details else _select_sample_tasks(all_tasks, sample_details)
+    sample = (
+        all_tasks if full_details else _select_sample_tasks(all_tasks, sample_details)
+    )
     detail_counts = Counter[str]()
     task_detail_shapes: list[Any] = []
     comment_shapes: list[Any] = []
@@ -1103,7 +1135,11 @@ def main(argv: list[str] | None = None) -> None:
     token = settings.clickup_api_token or os.environ.get("CLICKUP_API_TOKEN")
     if not token:
         raise SystemExit("CLICKUP_API_TOKEN is not set")
-    db_url = None if args.skip_db else (settings.database_url or os.environ.get("DATABASE_URL"))
+    db_url = (
+        None
+        if args.skip_db
+        else (settings.database_url or os.environ.get("DATABASE_URL"))
+    )
 
     with httpx.Client(headers={"Authorization": token}, timeout=60) as client:
         result = collect_inventory(

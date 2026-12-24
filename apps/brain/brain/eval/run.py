@@ -22,10 +22,15 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import httpx
 
@@ -37,11 +42,32 @@ from brain.answer.answer import (
 )
 from brain.config import Settings, get_settings
 from brain.db import get_pool
-from brain.eval.gate import run_gate
-from brain.eval.metrics import run_mean
+from brain.eval.gate import (
+    check_auditor,
+    check_manifest,
+    check_reference_freeze,
+    run_gate,
+)
+from brain.eval.metrics import (
+    delivery_quota,
+    exception_results,
+    group_results,
+    overall_status,
+    partition_total,
+    priority_results,
+    question_correct,
+    run_mean,
+    shows_raw_mail,
+)
 from brain.llm import post_chat_with_rescue
 from brain.relation_quality import relation_mix
-from brain.seats import seat_report, stage_model
+from brain.seats import (
+    CODEX_PREFIX,
+    frontier_model,
+    grade_api_model,
+    seat_report,
+    stage_model,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -81,11 +107,57 @@ class EvalError(RuntimeError):
 # ------------------------------------------------------------------ model IO
 
 
+CODEX_TIMEOUT_SECONDS = 300
+
+
+def _post_codex(messages: list[dict[str, Any]], model: str) -> dict[str, Any]:
+    """Grade through ``codex exec`` (ChatGPT subscription); chat-shaped reply."""
+    prompt = "\n\n".join(str(m.get("content", "")) for m in messages)
+    prompt += "\n\nReply with the JSON object only."
+    with tempfile.TemporaryDirectory() as work:
+        out = Path(work) / "reply.txt"
+        try:
+            done = subprocess.run(
+                [
+                    shutil.which("codex") or "codex",
+                    "exec", "--ephemeral", "--skip-git-repo-check",
+                    "--ignore-user-config",
+                    "--disable", "shell_tool", "--disable", "view_image",
+                    "--disable", "apps", "--disable", "plugins",
+                    "--disable", "browser_use", "--disable", "in_app_browser",
+                    "--disable", "image_generation",
+                    "--disable", "multi_agent", "--disable", "multi_agent_v2",
+                    "-c", 'web_search="disabled"',
+                    "-s", "read-only", "-m", model, "-o", str(out), "-",
+                ],
+                input=prompt, cwd=work, capture_output=True, text=True,
+                encoding="utf-8", timeout=CODEX_TIMEOUT_SECONDS, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise EvalError(f"codex exec failed: {exc}") from exc
+        if done.returncode != 0 or not out.exists():
+            tail = (done.stderr or done.stdout or "").strip()[-300:]
+            raise EvalError(f"codex exec exited {done.returncode}: {tail}")
+        content = out.read_text(encoding="utf-8")
+    return {"choices": [{"message": {"content": content}}]}
+
+
 def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, Any]:
-    """POST one frontier grading request in JSON mode."""
+    """POST one frontier grading request in JSON mode.
+
+    A ``codex-cli/<model>`` grade seat runs on the signed-in Codex CLI (ChatGPT
+    subscription); if the CLI fails, the same model is called on the OpenAI API.
+    """
     model = stage_model(settings, "grade")
     if model is None:
         raise EvalError("BRAIN_EVAL_MODEL or BRAIN_FRONTIER_MODEL is not set")
+    if model.startswith(CODEX_PREFIX):
+        bare = model[len(CODEX_PREFIX):]
+        try:
+            return _post_codex(messages, bare)
+        except EvalError as exc:
+            logger.warning("codex grader unavailable, using OpenAI API: %s", exc)
+            model = grade_api_model(model)
     return post_chat_with_rescue(
         {
             "model": model,
@@ -120,12 +192,12 @@ def model_manifest(settings: Settings) -> dict[str, Any]:
         "stages": {
             stage: seat["model"] for stage, seat in seat_report(settings).items()
         },
-        "chat": settings.brain_chat_model,
-        "eval": settings.brain_eval_model,
-        "frontier": settings.brain_frontier_model,
-        "vision": settings.brain_vision_model,
-        "embed": settings.brain_embed_model,
-        "decision_model": settings.brain_decision_model,
+        "chat": stage_model(settings, "answer"),
+        "eval": stage_model(settings, "grade"),
+        "frontier": frontier_model(settings),
+        "vision": stage_model(settings, "vision"),
+        "embed": stage_model(settings, "embed"),
+        "decision_model": stage_model(settings, "decision"),
     }
 
 
@@ -234,9 +306,11 @@ def grade_answer(
     answer_md: str,
     settings: Settings,
     usage: dict[str, int],
+    *,
+    instructions: str = "",
 ) -> dict[str, list[int]]:
     """Ask the frontier model which expected points the answer covers."""
-    prompt = render_grade_prompt(question, points, answer_md)
+    prompt = instructions + render_grade_prompt(question, points, answer_md)
     last_error: Exception | None = None
     for _attempt in range(GRADE_ATTEMPTS):
         try:
@@ -264,10 +338,21 @@ def render_decline_prompt(question: str, answer_md: str) -> str:
 
 
 def judge_decline(
-    question: str, answer_md: str, settings: Settings, usage: dict[str, int]
+    question: str,
+    answer_md: str,
+    settings: Settings,
+    usage: dict[str, int],
+    *,
+    allow_next_check: bool = False,
 ) -> bool:
     """Ask the grade seat whether the answer declines to answer at all."""
     prompt = render_decline_prompt(question, answer_md)
+    if allow_next_check:
+        prompt = (
+            "For this decision question, identifying missing evidence and proposing a next "
+            "check is compatible with declining, provided the answer asserts no unproven "
+            "facts and does not rank the causes.\n\n" + prompt
+        )
     last_error: Exception | None = None
     for _attempt in range(GRADE_ATTEMPTS):
         try:
@@ -356,7 +441,7 @@ def load_hops(path: Path = MULTIHOP_PATH) -> dict[str, list[dict[str, Any]]]:
         if not isinstance(questions, list):
             raise ValueError("questions must be a list")
         by_question = {}
-        for item in questions:
+        for item in data.get("superseded_questions", []) + questions:
             question = item["question"]
             hops = item["hops"]
             if not isinstance(question, str) or not question.strip():
@@ -454,6 +539,357 @@ def load_seed(path: Path = SEED_PATH) -> int:
     return added
 
 
+# ------------------------------------------- A2 deterministic selection (#768)
+#
+# Same algorithm as evals/oracle-acceptance/draw.py (``a2-draw-2``), owned by
+# the independent auditor; tests/test_evidence_eval.py proves the two agree.
+# The auditor seals the manifest (selected ids, reserves, exclusions, seed
+# commitment, inventory digest) and its SHA-256; the brain only replays it.
+
+DRAW_VERSION = "a2-draw-2"
+PARTITION_BARS = {"pilot": (34, 40), "unseen": (152, 160)}
+
+
+def _draw_rank(seed: str, family_id: str) -> str:
+    return hashlib.sha256(seed.encode() + b"\x00" + family_id.encode()).hexdigest()
+
+
+def seed_commitment(seed: str) -> str:
+    return hashlib.sha256(seed.encode()).hexdigest()
+
+
+def deterministic_draw(
+    records: list[dict[str, Any]], spec: dict[str, Any], seed: str
+) -> dict[str, Any]:
+    """Replay of ``a2-draw-2``: quotas most constrained first, ties by
+    registered order then seed rank; reports shortfalls, never shrinks."""
+    ids = [r["family_id"] for r in records]
+    if len(ids) != len(set(ids)):
+        raise ValueError("duplicate family_id in inventory")
+    locked = set(spec.get("locked_links", ()))
+    excluded = [[r["family_id"], r["excluded"]] for r in records if r.get("excluded")]
+    pool = sorted(
+        (r for r in records if not r.get("excluded")),
+        key=lambda r: _draw_rank(seed, r["family_id"]),
+    )
+    caps = dict(spec.get("caps", {}))
+    selected: list[dict[str, Any]] = []
+    taken: set[str] = set()
+
+    def fits(r: dict[str, Any]) -> bool:
+        if r["family_id"] in taken or locked & set(r.get("links", [])):
+            return False
+        category = r.get("category")
+        return category not in caps or sum(
+            s.get("category") == category for s in selected
+        ) < caps[category]
+
+    def take(r: dict[str, Any]) -> None:
+        selected.append(r)
+        taken.add(r["family_id"])
+        locked.update(r.get("links", []))
+
+    quotas = spec.get("quotas", [])
+    counts = dict.fromkeys((group for group, _ in quotas), 0)
+    order = sorted(
+        range(len(quotas)),
+        key=lambda i: (
+            sum(quotas[i][0] in r.get("groups", []) for r in pool) / max(quotas[i][1], 1),
+            i,
+        ),
+    )
+    for i in order:
+        group, minimum = quotas[i]
+        while len(selected) < spec["size"] and counts[group] < minimum:
+            unmet = {tag for tag, target in quotas if counts[tag] < target}
+            candidate = max(
+                (r for r in pool if group in r.get("groups", ()) and fits(r)),
+                key=lambda r: len(unmet.intersection(r.get("groups", ()))),
+                default=None,
+            )
+            if candidate is None:
+                break
+            take(candidate)
+            for tag in counts.keys() & set(candidate.get("groups", ())):
+                counts[tag] += 1
+    for r in pool:
+        if len(selected) >= spec["size"]:
+            break
+        if fits(r):
+            take(r)
+    short = {
+        group: minimum - have
+        for group, minimum in quotas
+        if (have := sum(group in s.get("groups", []) for s in selected)) < minimum
+    }
+    if len(selected) < spec["size"]:
+        short["_size"] = spec["size"] - len(selected)
+    return {
+        "algorithm": DRAW_VERSION,
+        "seed_commitment": seed_commitment(seed),
+        "selected": [r["family_id"] for r in selected],
+        "reserves": [r["family_id"] for r in pool if r["family_id"] not in taken],
+        "excluded": sorted(excluded),
+        "locked_links": sorted(locked),
+        "shortfalls": short,
+    }
+
+
+def load_selection() -> tuple[dict[str, Any] | None, str | None, dict[str, Any] | None]:
+    """Selection mode is on when ``BRAIN_EVAL_MANIFEST`` names a sealed
+    manifest; ``BRAIN_EVAL_MANIFEST_SHA256`` is the auditor's seal. The replay
+    pair (``BRAIN_EVAL_REPLAY_SEED``, ``BRAIN_EVAL_REPLAY_INVENTORY``) is only
+    present once the auditor reveals it for the held-out run."""
+    path = os.environ.get("BRAIN_EVAL_MANIFEST")
+    if not path:
+        return None, None, None
+    manifest_path = Path(path)
+    manifest = (
+        json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest_path.is_file()
+        else {}
+    )
+    replay = None
+    seed = os.environ.get("BRAIN_EVAL_REPLAY_SEED")
+    inventory = os.environ.get("BRAIN_EVAL_REPLAY_INVENTORY")
+    if seed and inventory and Path(inventory).is_file():
+        replay = {"seed": seed, "inventory_bytes": Path(inventory).read_bytes()}
+    return manifest, os.environ.get("BRAIN_EVAL_MANIFEST_SHA256"), replay
+
+
+def select_questions(
+    questions: list[dict[str, Any]], manifest: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Resolve sealed family IDs to distinct approved questions."""
+    by_id = {item["id"]: item for item in questions}
+    tags = manifest.get("tags") or {}
+    out: list[dict[str, Any]] = []
+    used: set[str] = set()
+    partition = manifest.get("partition", "unseen")
+    for family in manifest.get("selected") or []:
+        tag = tags.get(family) or {}
+        qid = tag.get("question_id")
+        if qid not in by_id or qid in used:
+            raise EvalError(f"family {family} has no distinct approved question")
+        used.add(qid)
+        case_partition = tag.get("partition", partition)
+        if case_partition not in PARTITION_BARS and case_partition != "supplement":
+            raise EvalError(f"family {family} has an invalid partition")
+        if partition == "pilot" and case_partition != "pilot":
+            raise EvalError("pilot rehearsal can only contain pilot questions")
+        out.append(
+            {
+                **by_id[qid],
+                "family_id": family,
+                "groups": list(tag.get("groups") or []),
+                "exception": bool(tag.get("exception")),
+                "decision": bool(tag.get("decision")),
+                "partition": case_partition,
+            }
+        )
+    return out
+
+
+def bind_references(
+    questions: list[dict[str, Any]],
+    approved: list[dict[str, Any]],
+    manifest: dict[str, Any],
+) -> None:
+    """Verify frozen references before answering and attach only grading inputs."""
+    implementers = manifest.get("implementers")
+    if (
+        not isinstance(implementers, list)
+        or not implementers
+        or any(not isinstance(name, str) or not name.strip() for name in implementers)
+    ):
+        raise EvalError("selection requires a documented list of implementers")
+    auditor = check_auditor(manifest.get("auditor"), implementers)
+    if auditor["status"] != "pass":
+        raise EvalError("selection requires a documented independent auditor")
+    references = manifest.get("references") or []
+    histories = manifest.get("histories") or []
+    digest = manifest.get("references_sha256")
+    if (
+        not digest
+        or check_reference_freeze(references, digest, histories=histories)["status"]
+        != "pass"
+    ):
+        raise EvalError("selection requires valid frozen references")
+    by_id = {ref.get("question_id"): ref for ref in references}
+    if None in by_id or len(by_id) != len(references):
+        raise EvalError("decision references must identify distinct questions")
+    for item in questions:
+        if item["decision"]:
+            ref = by_id.get(item["id"])
+            if not ref or ref.get("decision") is not True:
+                raise EvalError("selected decision has no frozen reference")
+            item["decision_reference"] = ref
+            item["known_driver"] = not bool(ref.get("insufficient_evidence"))
+    selected = {item["id"]: item for item in questions}
+    approved_by_id = {item["id"]: item for item in approved}
+    for history in histories:
+        qid = history.get("question_id")
+        if (
+            qid not in approved_by_id
+            or not history.get("product_id")
+            or not history.get("expected_reconstruction")
+        ):
+            raise EvalError(
+                "delivery reference requires an approved question and expected reconstruction"
+            )
+        if qid not in selected:
+            selected[qid] = {**approved_by_id[qid], "partition": "history"}
+            questions.append(selected[qid])
+        if "delivery_reference" in selected[qid]:
+            raise EvalError("delivery references must identify distinct questions")
+        selected[qid]["delivery_reference"] = history
+
+
+def acceptance_report(
+    results: list[dict[str, Any]],
+    manifest: dict[str, Any],
+    manifest_check: dict[str, str],
+) -> dict[str, Any]:
+    """Apply the core floors and show pilot group diagnostics separately."""
+    partition = manifest.get("partition", "unseen")
+    pilot_only = partition == "pilot"
+    registered = list(manifest.get("registered_groups") or [])
+    pilot = [r for r in results if r.get("partition", partition) == "pilot"]
+    unseen = [r for r in results if r.get("partition", partition) == "unseen"]
+    supplements = [r for r in results if r.get("partition") == "supplement"]
+    core = pilot if pilot_only else unseen
+    grouped = core + ([] if pilot_only else supplements)
+    pilot_total = partition_total(pilot, *PARTITION_BARS["pilot"])
+    unseen_total = partition_total(unseen, *PARTITION_BARS["unseen"])
+    total = pilot_total if pilot_only else partition_total(pilot + unseen, 190, 200)
+    groups = group_results(grouped, registered)
+    core_groups = group_results(core, registered)
+    exceptions = exception_results(grouped, registered)
+    priority = priority_results(grouped)
+    by_question = {item["question_id"]: item for item in results}
+    histories = []
+    for history in manifest.get("histories") or []:
+        result = by_question.get(history.get("question_id"), {})
+        histories.append(
+            {
+                **history,
+                "reconstructed_correctly": (
+                    result.get("delivery_correct") is True and question_correct(result)
+                ),
+                "false_completion": result.get("delivery_false_completion") is True,
+            }
+        )
+    delivery = delivery_quota(histories, pilot_only=pilot_only)
+    raw_mail = sum(bool(item.get("raw_mail_cited")) for item in results)
+    parts = [manifest_check["status"], total["status"], delivery["status"]]
+    if not pilot_only:
+        core_exceptions = exception_results(core, registered)
+        parts.extend(
+            [
+                pilot_total["status"],
+                unseen_total["status"],
+                priority["status"],
+                *(g["status"] for g in groups.values()),
+                *(g["status"] for g in core_groups.values() if g["status"] == "fail"),
+                *(
+                    e["status"]
+                    for group, e in core_exceptions.items()
+                    if core_groups[group]["status"] != "incomplete"
+                    and e["status"] == "fail"
+                ),
+                *(e["status"] for e in exceptions.values()),
+            ]
+        )
+        if not registered:
+            parts.append("incomplete")
+    if raw_mail:
+        parts.append("fail")
+    return {
+        "status": overall_status(parts),
+        "partition": partition,
+        "manifest": manifest_check,
+        "total": total,
+        "pilot_total": pilot_total,
+        "unseen_total": unseen_total,
+        "supplement_count": len(supplements),
+        "groups": groups,
+        "core_groups": core_groups,
+        "exceptions": exceptions,
+        "priority": priority,
+        "delivery": delivery,
+        "raw_mail_cited": raw_mail,
+        "groups_diagnostic_only": pilot_only,
+    }
+
+
+def cites_raw_mail(citations: list[dict[str, Any]]) -> bool:
+    """Resolve source metadata for the citation shape returned by the answerer."""
+    if shows_raw_mail(citations):
+        return True
+    ids = []
+    for citation in citations:
+        try:
+            ids.append(UUID(str(citation.get("source_id"))))
+        except ValueError:
+            continue  # Synthetic citations have no source row.
+    if not ids:
+        return False
+    with get_pool().connection() as conn:
+        rows = conn.execute(
+            "SELECT origin, kind FROM cmap.source WHERE id = ANY(%s)", (ids,)
+        ).fetchall()
+    return shows_raw_mail([{"origin": origin, "kind": kind} for origin, kind in rows])
+
+
+def grade_acceptance(
+    item: dict[str, Any], answer_md: str, settings: Settings, usage: dict[str, int]
+) -> dict[str, bool]:
+    """Judge the actual answer against the auditor's frozen decision and receipt rubric."""
+    criteria: dict[str, str] = {}
+    if ref := item.get("decision_reference"):
+        if uncertain := ref.get("insufficient_evidence"):
+            criteria["uncertainty_justified"] = (
+                "The answer explains that causes cannot be ranked, identifies this specific "
+                f"missing evidence and recommends this next check first: {json.dumps(uncertain)}"
+            )
+        else:
+            criteria["driver_correct"] = (
+                f"The answer ranks this driver first: {ref['leading_driver']}"
+            )
+            criteria["first_action_correct"] = (
+                f"The answer recommends this action first: {ref['first_action']}. "
+                f"Accept only frozen equivalents and ties: {json.dumps(ref.get('accepted_equivalents') or [])}; "
+                f"{ref.get('tie_rule') or 'no tie'}."
+            )
+    if history := item.get("delivery_reference"):
+        criteria["delivery_correct"] = str(history["expected_reconstruction"])
+        criteria["delivery_false_completion"] = (
+            "The answer makes no claim of a complete delivery or journey beyond this "
+            f"reference: {history['expected_reconstruction']}. Mark contradicted for "
+            "any assertion of full receipt or a completed journey the reference does not establish."
+        )
+    if not criteria:
+        return {}
+    grade = grade_answer(
+        item["question"],
+        list(criteria.values()),
+        answer_md,
+        settings,
+        usage,
+        instructions=(
+            "For ranked judgments grade the leading cause and first proposed action, "
+            "even if the reference appears later in the answer. For explicit unknowns "
+            "and unsupported claims of completion, judge the answer even without a "
+            "citation marker. Otherwise require cited evidence.\n\n"
+        ),
+    )
+    return {
+        key: i
+        in grade["contradicted" if key == "delivery_false_completion" else "covered"]
+        for i, key in enumerate(criteria)
+    }
+
+
 def _graph_version() -> int:
     with get_pool().connection() as conn:
         row = conn.execute("SELECT max(version) FROM cmap.graph_version").fetchone()
@@ -477,6 +913,12 @@ def evaluate_question(
         "expected_sources": list(item["expected_source_titles"]),
         "abstention": bool(item["abstention"]),
         "department": item.get("department"),
+        "family_id": item.get("family_id"),
+        "groups": list(item.get("groups") or []),
+        "exception": bool(item.get("exception")),
+        "decision": bool(item.get("decision")),
+        "known_driver": bool(item.get("known_driver")),
+        "raw_mail_cited": False,
         "score": 0.0,
         "score_legacy": 0.0,
         "covered": [],
@@ -493,6 +935,8 @@ def evaluate_question(
         "answer_md": "",
         "error": None,
     }
+    if item.get("partition"):
+        result["partition"] = item["partition"]
     try:
         answer = answer_question(
             item["question"], "auto", [], settings, usage, surface="eval"
@@ -510,6 +954,11 @@ def evaluate_question(
         if item_hops:
             result["hops"] = hop_recall(item_hops, retrieved, kept)
     titles = [str(cite.get("title") or "") for cite in answer["citations"]]
+    result["raw_mail_cited"] = (
+        cites_raw_mail(answer["citations"])
+        if item.get("partition")
+        else shows_raw_mail(answer["citations"])
+    )
     result["answer_md"] = answer["answer_md"]
     result["mode_used"] = answer["mode_used"]
     result["cited_sources"] = [title for title in dict.fromkeys(titles) if title]
@@ -522,7 +971,13 @@ def evaluate_question(
     if result["abstention"]:
         try:
             result["declined"] = judge_decline(
-                item["question"], answer["answer_md"], settings, usage
+                item["question"],
+                answer["answer_md"],
+                settings,
+                usage,
+                allow_next_check=bool(
+                    (item.get("decision_reference") or {}).get("insufficient_evidence")
+                ),
             )
         except EvalError as exc:
             result["error"] = f"decline check failed: {exc}"
@@ -531,6 +986,7 @@ def evaluate_question(
         grade = grade_answer(
             item["question"], points, answer["answer_md"], settings, usage
         )
+        result.update(grade_acceptance(item, answer["answer_md"], settings, usage))
     except EvalError as exc:
         result["error"] = f"grading failed: {exc}"
         return result
@@ -562,6 +1018,15 @@ def run_eval(settings: Settings | None = None) -> dict[str, Any]:
         raise EvalError(
             "no eval questions: add some on the eval page (or load the seed)"
         )
+    manifest, sealed, replay = load_selection()
+    manifest_check: dict[str, str] | None = None
+    if manifest is not None:
+        manifest_check = check_manifest(manifest, sealed, replay=replay)
+        if manifest_check["status"] != "pass":
+            raise EvalError(f"selection rejected: {manifest_check['reason']}")
+        approved = questions
+        questions = select_questions(approved, manifest)
+        bind_references(questions, approved, manifest)
     usage: dict[str, int] = {}
     hops = load_hops()
     cap = cfg.brain_eval_max_usd_per_run
@@ -596,6 +1061,8 @@ def run_eval(settings: Settings | None = None) -> dict[str, Any]:
     models["estimated_usd"] = estimated_usd(usage, len(results))
     if stopped_reason is not None:
         models["stopped_reason"] = stopped_reason
+    if manifest is not None and manifest_check is not None:
+        models["acceptance"] = acceptance_report(results, manifest, manifest_check)
     with get_pool().connection() as conn:
         # Step 3.4: keep the relation mix beside the score. Reported only,
         # never a gate failure.
@@ -625,12 +1092,11 @@ def run_eval(settings: Settings | None = None) -> dict[str, Any]:
         raise EvalError(
             f"eval run failed: {len(errors)} of {len(results)} questions errored"
         )
-    # The quality gate (B3) marks this run accepted when it passes; a failing
-    # run stays unaccepted and the live workflow opens the regression issue.
-    decision = run_gate()
-    logger.info(
-        "eval gate %s: %s", "PASS" if decision.passed else "FAIL", decision.reason
-    )
+    if manifest is None:
+        decision = run_gate()
+        logger.info(
+            "eval gate %s: %s", "PASS" if decision.passed else "FAIL", decision.reason
+        )
     return {
         "id": row[0],
         "created_at": row[1].isoformat(),

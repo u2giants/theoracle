@@ -1,0 +1,45 @@
+---
+summary: Dated owner rulings for The Oracle engineering and system intent.
+kind: decision
+status: current
+read-when: Checking Oracle system intent, email privacy, or licensing judgment boundaries
+---
+
+# Owner rulings — theoracle
+
+Dated decisions by Albert (owner). Newest first. Quote his exact words.
+
+## 2026-12-17 ~11:00 AM EST — what the finished system is for (#768)
+
+Albert's answers to big-picture questions. Quotation marks show his exact words; the rest are options he picked.
+
+- **Main job:** answer like a veteran, spot trouble early, advise the owner on the company. He did not pick "do the routine work itself".
+- **Real practice or the wanted way:** "you've gotten to a central reason for this system: after seeing the WHOLE BIG picture of the company (which no human can keep in their brain), what does Oracle think is the best way for the company to work in each particular business function?"
+- **What "best" means most:** faster to the customer, and fewer costly mistakes.
+- **Whose job a question is:** "depends on the content of those 'many questions'. If they have to do with licensing ("would the licensor approve this?", "is this in our contract?", "what are the specific reasons the licensor called out for rejecting this?") then that's her job." For questions that are not licensing judgment (finding a file, checking a status), Oracle answers them and also shows what to fix.
+- **Starting production before licensor approval:** "me or sales decides, but licensing has to know to bring it to our attention. it should be rare if we're doing our job right. designflow PLM tracking functions are supposed to alert us in advance when it looks like there will be trouble. If we keep running into a problem, the system should automatically find a pattern, for example: every time we do a 3D product we budget (in the stages lists) 15 days for sampling and it takes on average 21 days. suggest us to change the stage, and why."
+- **Who hears about trouble first** (the person who can fix it, their manager, or the owner): "all 3 at the same time".
+- **When unsure:** ask the people involved.
+
+These describe the finished system. They do not lift the 2026-12-13 ruling against contacting approvers before Albert has checked the work.
+
+## 2026-12-17 ~10:36 AM EST — core intent: understand, learn, least human work (#768)
+
+Trigger: the A2 question list asked staff to sort 306 questions, with a menu to fix a wrong department. Albert rejected the list.
+
+Albert's exact words: "just telling you what department it goes into treats the symptoms, not the root cause. you need to look at the bigger picture the grand intent. I want to give as little work to humans as possible. you're not looking to learn from your mistakes to apply the fix at the root, otherwise you would have added a 'why?' text box. this needs to be ingrained into the root of the system. you and every future ai session need to understand this as the core intent of everything we're doing."
+
+"to minimize work for humans you need to *understand* what's going on in the email, not just rigidly try to make rules to process the emails. in this case, who is asking the question and for their job why do they need this information. who are they asking it to and why does that person have the needed information."
+
+Applied: `AGENTS.md` §0; step R1 in `plan_oracle_evidence_refactor.md`; the 306-question list is withdrawn.
+
+## 2026-12-13 ~12:00 AM EST — users never see mailboxes or individual emails (#768 B1)
+
+Albert's exact words: "users should not see mailboxes or individual emails. they're supposed to be able to interact with the 'Brain' of the system."
+
+Applied in B1:
+
+- No user role reads raw mailboxes, message bodies or individual emails through any screen, API, MCP tool, shared report or source link. The brain API removes raw email fields from every JSON response (`apps/brain/brain/mail_privacy.py`).
+- The Brain may still use mail company-wide for analysis. Users get the Brain's answers, citing email as non-raw references: system, date and what the email established.
+- Only the service, for the Brain, and the independent auditor, through its private evidence path, touch originals.
+- Mailbox copies decide only whether the Brain may still use a message: losing a copy, erasure, stale data during an outage, and loss of access.

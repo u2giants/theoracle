@@ -1,8 +1,9 @@
 """DesignFlow per-item licensing records → OCEL events and SKU links (#768 gap 6).
 
-Reads, read-only, the shared company database tables Oracle was granted
-(popcre/shared-db#7378 licensing status, #7422 DesignFlow items). Writes
-nothing there.
+Reads, read-only, DesignFlow's live ``dflow_prod`` licensing records and items
+(popcre/shared-db#8106); the ``plm.licensing_status`` copy stopped on 2026-11-24.
+Only the item match note still comes from ``plm.designflow_item``. Writes nothing
+there.
 
 Each DesignFlow item with licensing records becomes one ``cmap.source``. Its
 text has one header line naming the DesignFlow item and its item number, and
@@ -37,6 +38,7 @@ from brain.extract.events import (
 logger = logging.getLogger(__name__)
 
 ORIGIN = "designflow_licensing"
+TAG_BATCH = 500
 LICENSING_FUNCTION_KEY = "licensing"
 SCOPE = "pop-erp"  # same namespace as the ERP SKUs it links to
 FAMILY = "licensing"
@@ -47,23 +49,23 @@ ZONE_SLACK = timedelta(hours=14)
 EVENT_DATE_FORMATS = ("%m/%d/%Y, %I:%M:%S %p", "%Y-%m-%d", "%m/%d/%Y")
 
 RECORDS_SQL = """
-SELECT l.id::text, l.designflow_item_id, l.status, l.designflow_event_date,
-       l.designflow_source_label, l.designflow_package
-FROM plm.licensing_status l
-WHERE l.designflow_item_id IS NOT NULL AND nullif(btrim(l.status), '') IS NOT NULL
-ORDER BY l.designflow_item_id, l.id
+SELECT l.id::text, l.itemheader_id_fk, l.status, l."date", l."from", l.package
+FROM dflow_prod."licensingStatus" l
+WHERE l.itemheader_id_fk IS NOT NULL AND nullif(btrim(l.status), '') IS NOT NULL
+ORDER BY l.itemheader_id_fk, l.id
 """
 ITEMS_SQL = """
 WITH n AS (
-  SELECT btrim(legacy_item_number) AS number, count(*) AS same
-  FROM plm.designflow_item WHERE nullif(btrim(legacy_item_number), '') IS NOT NULL
+  SELECT btrim(item_num_id) AS number, count(*) AS same
+  FROM dflow_prod."itemHeader" WHERE nullif(btrim(item_num_id), '') IS NOT NULL
   GROUP BY 1
 )
-SELECT d.legacy_item_id, nullif(btrim(d.legacy_item_number), ''), d.match_disposition,
-       nullif(btrim(coalesce(d.item_descr_name, '')), ''), coalesce(n.same, 0)
-FROM plm.designflow_item d
-LEFT JOIN n ON n.number = btrim(d.legacy_item_number)
-WHERE d.legacy_item_id = ANY(%(ids)s)
+SELECT h.item_id_pk, nullif(btrim(h.item_num_id), ''), d.match_disposition,
+       nullif(btrim(coalesce(h.item_descr_name, '')), ''), coalesce(n.same, 0)
+FROM dflow_prod."itemHeader" h
+LEFT JOIN n ON n.number = btrim(h.item_num_id)
+LEFT JOIN plm.designflow_item d ON d.legacy_item_id = h.item_id_pk
+WHERE h.item_id_pk = ANY(%(ids)s)
 """
 
 
@@ -152,11 +154,15 @@ def item_document(item: Item) -> str:
 
 def _store(conn: Any, item: Item, text: str) -> tuple[str, str] | None:
     """Store the item's source and single chunk; None when unchanged."""
+    # Another item can take or release this number without changing our text.
     if conn.execute(
         "SELECT 1 FROM cmap.source s JOIN cmap.chunk c ON c.source_id = s.id "
         "WHERE s.origin = %s AND s.external_ref = %s AND s.retracted_at IS NULL "
-        "AND c.ordinal = 0 AND c.text = %s",
-        (ORIGIN, item.key, text),
+        "AND c.ordinal = 0 AND c.text = %s "
+        "AND EXISTS (SELECT 1 FROM cmap.process_object_link l "
+        "WHERE l.source_id = s.id AND l.chunk_id = c.id AND l.retracted_at IS NULL "
+        "AND l.qualifier = 'submitted_for' AND l.to_type = 'sku') = %s",
+        (ORIGIN, item.key, text, bool(item.number) and item.number_unique),
     ).fetchone():
         return None
     old = conn.execute(
@@ -282,25 +288,52 @@ def tag_licensing_function(conn: Any, function_id: str | None) -> int:
     Function-routed answers filter on ``chunk_function``; untagged records
     never reach a licensing question. Idempotent, and it also backfills
     records stored before tagging existed. Existing rows (admin or auto) are
-    left as they are. Returns the number of chunk rows added. Does not commit.
+    preserved except for unsupported automatic company-wide fallbacks.
+    Returns the number of chunk rows added. Does not commit.
     """
     if function_id is None:
         return 0
-    added = conn.execute(
-        "INSERT INTO cmap.chunk_function (chunk_id, function_id, weight, origin) "
-        "SELECT c.id, %s, 1.0, 'auto' FROM cmap.chunk c "
-        "JOIN cmap.source s ON s.id = c.source_id "
-        "WHERE s.origin = %s AND s.retracted_at IS NULL "
-        "ON CONFLICT (chunk_id, function_id) DO NOTHING",
-        (function_id, ORIGIN),
-    ).rowcount
-    conn.execute(
-        "INSERT INTO cmap.source_function (source_id, function_id, weight, origin) "
-        "SELECT s.id, %s, 1.0, 'auto' FROM cmap.source s "
-        "WHERE s.origin = %s AND s.retracted_at IS NULL "
-        "ON CONFLICT (source_id, function_id) DO NOTHING",
-        (function_id, ORIGIN),
-    )
+    ids = [
+        row[0]
+        for row in conn.execute(
+            "SELECT id FROM cmap.source WHERE origin = %s AND retracted_at IS NULL "
+            "ORDER BY id",
+            (ORIGIN,),
+        ).fetchall()
+    ]
+    added = 0
+    # #1921: one statement for every record passed the 2-minute limit under load.
+    for start in range(0, len(ids), TAG_BATCH):
+        batch = ids[start : start + TAG_BATCH]
+        added += conn.execute(
+            "INSERT INTO cmap.chunk_function (chunk_id, function_id, weight, origin) "
+            "SELECT c.id, %s, 1.0, 'auto' FROM cmap.chunk c "
+            "JOIN cmap.source s ON s.id = c.source_id "
+            "WHERE s.id = ANY(%s) AND s.retracted_at IS NULL "
+            "ON CONFLICT (chunk_id, function_id) DO NOTHING",
+            (function_id, batch),
+        ).rowcount
+        conn.execute(
+            "INSERT INTO cmap.source_function (source_id, function_id, weight, origin) "
+            "SELECT s.id, %s, 1.0, 'auto' FROM cmap.source s "
+            "WHERE s.id = ANY(%s) AND s.retracted_at IS NULL "
+            "ON CONFLICT (source_id, function_id) DO NOTHING",
+            (function_id, batch),
+        )
+        # The rollup may have committed a fallback while these tags were pending.
+        # Keep admin assignments and genuine company-wide chunk evidence.
+        conn.execute(
+            "DELETE FROM cmap.source_function sf USING cmap.source s, cmap.function f "
+            "WHERE s.id = sf.source_id AND s.id = ANY(%s) AND s.retracted_at IS NULL "
+            "AND sf.origin = 'auto' AND f.id = sf.function_id "
+            "AND f.key = 'executive-company-wide' "
+            "AND EXISTS (SELECT 1 FROM cmap.source_function tag "
+            "  WHERE tag.source_id = s.id AND tag.function_id = %s) "
+            "AND NOT EXISTS (SELECT 1 FROM cmap.chunk c JOIN cmap.chunk_function cf "
+            "  ON cf.chunk_id = c.id "
+            "  WHERE c.source_id = s.id AND cf.function_id = sf.function_id)",
+            (batch, function_id),
+        )
     return added
 
 

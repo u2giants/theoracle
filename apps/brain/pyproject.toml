@@ -19,6 +19,7 @@ dependencies = [
   "numpy",
   "webvtt-py",
   "python-multipart",
+  "cryptography>=51.0.1",
 ]
 
 [dependency-groups]

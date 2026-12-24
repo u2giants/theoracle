@@ -1,0 +1,1043 @@
+"""B1 release gates (plan_oracle_evidence_refactor.md §9, §10; issue #768).
+
+Written before the implementation: these fail until ``brain.intake.mail_copies``
+exists. No release of B1 while any of them fails.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+from psycopg.types.json import Json
+
+from brain.intake import mail_copies  # fails until B1 lands
+
+TENANT = "tenant-test"
+BOX_A = "a@test.invalid"
+BOX_B = "b@test.invalid"
+EMP_A = "00000000-0000-4000-8000-0000000000a1"
+EMP_B = "00000000-0000-4000-8000-0000000000b1"
+T0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def _reset(db: Any) -> None:
+    db.execute(
+        "TRUNCATE cmap.mail_occurrence, cmap.mailbox_freshness, "
+        "cmap.mail_folder_cursor, cmap.intake_item, cmap.intake_thread"
+    )
+    db.commit()
+
+
+def _copy(db: Any, box: str, pid: str, emp: str, *, body: str = "plan") -> str:
+    return mail_copies.record_occurrence(
+        db,
+        tenant_id=TENANT,
+        mailbox=box,
+        provider_id=pid,
+        internet_id="<m1@example.test>",
+        thread_key="conv-1",
+        sender="s@example.test",
+        subject="synthetic",
+        sent_at=T0,
+        body_text=body,
+        folder_id="inbox",
+        allowed_employee_ids=[emp],
+        observed_at=T0,
+    )
+
+
+def _active(db: Any, item_id: str) -> bool:
+    return db.execute(
+        "SELECT retracted_at IS NULL FROM cmap.intake_item WHERE id = %s", (item_id,)
+    ).fetchone()[0]
+
+
+def _source(db: Any, title: str, *, map_eligible: bool = True) -> str:
+    return str(
+        db.execute(
+            "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, map_eligible) "
+            "VALUES ('text', %s, %s, md5(random()::text), 1, %s) RETURNING id::text",
+            (title, f"test/{title}", map_eligible),
+        ).fetchone()[0]
+    )
+
+
+def _mail_item(
+    db: Any, *, provider_id: str, thread_key: str, body: str = "plan"
+) -> str:
+    return mail_copies.record_occurrence(
+        db,
+        tenant_id=TENANT,
+        mailbox=BOX_A,
+        provider_id=provider_id,
+        internet_id=f"<{provider_id}@example.test>",
+        thread_key=thread_key,
+        sender="s@example.test",
+        subject="synthetic",
+        sent_at=T0,
+        body_text=body,
+        folder_id="inbox",
+        allowed_employee_ids=[EMP_A],
+        observed_at=T0,
+    )
+
+
+def _link_thread_source(db: Any, thread_key: str, source_id: str) -> None:
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count, source_id) "
+        "VALUES ('email', %s, 'kept', 1, %s)",
+        (thread_key, source_id),
+    )
+
+
+def _community(db: Any, title: str, source_ids: list[str] | None) -> str:
+    return str(
+        db.execute(
+            "INSERT INTO cmap.community (level, title, report_md, findings, entity_ids, "
+            "graph_version, content_hash, source_ids) "
+            "VALUES (2, %s, %s, '[]'::jsonb, '{}', 1, %s, %s::uuid[]) "
+            "RETURNING id::text",
+            (title, f"# {title} report", title, source_ids),
+        ).fetchone()[0]
+    )
+
+
+def test_two_copies_are_one_logical_message(db: Any) -> None:
+    a = _copy(db, BOX_A, "pa", EMP_A)
+    b = _copy(db, BOX_B, "pb", EMP_B)
+    db.commit()
+    assert a == b
+    assert mail_copies.usable_copies(db, a) == [BOX_A, BOX_B]
+
+
+def test_surviving_copy_keeps_message_and_narrows_rights(db: Any) -> None:
+    item = _copy(db, BOX_A, "pa", EMP_A)
+    _copy(db, BOX_B, "pb", EMP_B)
+    before = mail_copies.current_rights_version(db)
+    outcome = mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "pa", reason="permission_loss", evidence={"probe": 403}
+    )
+    db.commit()
+    assert outcome == "copy_removed"
+    assert _active(db, item)
+    assert mail_copies.usable_copies(db, item) == [BOX_B]
+    assert mail_copies.current_rights_version(db) > before
+
+
+def test_repeated_or_unrecognized_removal_preserves_other_copy(
+    db: Any, monkeypatch: Any
+) -> None:
+    from brain.intake.collect import Person, _record_mail_copies
+    from brain.intake.graph_mail import Stats
+
+    monkeypatch.setenv("AZURE_TENANT_ID", TENANT)
+    person = Person(EMP_A, BOX_A, "Synthetic", ["email"], 90, None, T0)
+    item = _copy(db, BOX_A, "pa", EMP_A)
+    _copy(db, BOX_B, "pb", EMP_B)
+    stats = Stats(
+        removed=[
+            (BOX_A, "pa", "<m1@example.test>"),
+            (BOX_A, "pa", "<m1@example.test>"),
+            (BOX_A, "changed-id", "<m1@example.test>"),
+        ]
+    )
+    assert _record_mail_copies(db, person, stats, present=set()) == []
+    assert mail_copies.usable_copies(db, item) == [BOX_B]
+
+
+def test_conflicting_copy_cannot_overwrite_the_original(db: Any) -> None:
+    item = _copy(db, BOX_A, "pa", EMP_A, body="original")
+    assert _copy(db, BOX_B, "pb", EMP_B, body="conflicting") == item
+    assert db.execute(
+        "SELECT body_text, restricted_review FROM cmap.intake_item WHERE id = %s",
+        (item,),
+    ).fetchone() == ("original", True)
+    assert mail_copies.usable_copies(db, item) == []
+
+
+def test_last_copy_loss_retracts_with_reason(db: Any) -> None:
+    item = _copy(db, BOX_A, "pa", EMP_A)
+    outcome = mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "pa", reason="folder_removal", evidence={"verified": True}
+    )
+    db.commit()
+    assert outcome == "last_copy_retracted"
+    assert not _active(db, item)
+    reason = db.execute(
+        "SELECT withdrawal_reason FROM cmap.intake_item WHERE id = %s", (item,)
+    ).fetchone()[0]
+    assert reason == "last_copy"
+
+
+def test_mandatory_erasure_beats_later_copy(db: Any) -> None:
+    item = _copy(db, BOX_A, "pa", EMP_A)
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "pa", reason="mandatory_erasure", evidence={"case": "x"}
+    )
+    db.commit()
+    again = _copy(db, BOX_B, "pb", EMP_B)
+    db.commit()
+    assert again == item and not _active(db, item)
+    assert mail_copies.usable_copies(db, item) == []
+
+
+def test_mailbox_outage_preserves_authorized_history(db: Any) -> None:
+    item = _copy(db, BOX_A, "pa", EMP_A)
+    mail_copies.mark_verified(db, TENANT, BOX_A, T0)
+    db.commit()
+    # A simulated hour of throttling, on a fake clock: no real waiting.
+    for minute in range(0, 61, 10):
+        mail_copies.record_failure(
+            db, TENANT, BOX_A, kind="throttled", at=T0 + timedelta(minutes=minute)
+        )
+    db.commit()
+    assert _active(db, item)
+    assert mail_copies.usable_copies(db, item) == [BOX_A]
+    fresh = mail_copies.freshness(db, TENANT, BOX_A)
+    assert fresh["state"] == "stale" and fresh["last_verified_at"] == T0
+
+
+def test_revocation_during_outage(db: Any) -> None:
+    item = _copy(db, BOX_A, "pa", EMP_A)
+    _copy(db, BOX_B, "pb", EMP_B)
+    mail_copies.mark_verified(db, TENANT, BOX_A, T0)
+    mail_copies.record_failure(db, TENANT, BOX_A, kind="throttled", at=T0)
+    # Grant loss mid-outage takes effect at commit despite the stale snapshot.
+    mail_copies.record_failure(
+        db, TENANT, BOX_A, kind="grant_lost", at=T0 + timedelta(minutes=20)
+    )
+    db.commit()
+    assert mail_copies.usable_copies(db, item) == [BOX_B]
+    assert mail_copies.freshness(db, TENANT, BOX_A)["state"] == "denied"
+    # Recovery without duplicates once rights are re-verified.
+    _copy(db, BOX_A, "pa", EMP_A)
+    mail_copies.mark_verified(db, TENANT, BOX_A, T0 + timedelta(hours=1))
+    db.commit()
+    n = db.execute(
+        "SELECT count(*) FROM cmap.mail_occurrence WHERE intake_item_id = %s", (item,)
+    ).fetchone()[0]
+    assert n == 2
+
+
+def test_incomplete_page_is_not_deletion(db: Any) -> None:
+    item = _copy(db, BOX_A, "pa", EMP_A)
+    mail_copies.record_failure(db, TENANT, BOX_A, kind="incomplete_page", at=T0)
+    db.commit()
+    assert _active(db, item)
+    assert mail_copies.freshness(db, TENANT, BOX_A)["state"] == "incomplete"
+
+
+def test_private_exception_absent_from_shared_results(
+    db: Any, monkeypatch: Any
+) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from brain.api import map as map_api
+
+    monkeypatch.setattr(
+        map_api, "get_pool", lambda: SimpleNamespace(connection=lambda: nullcontext(db))
+    )
+    _copy(db, BOX_A, "pa", EMP_A, body="private exception")
+    _copy(db, BOX_B, "pb", EMP_B, body="private exception")
+    db.execute(
+        "INSERT INTO cmap.community (level, title, report_md, entity_ids, graph_version) "
+        "VALUES (2, 'Company', '# Company' || chr(10) || chr(10) || 'private exception', '{}', 1)"
+    )
+    user = SimpleNamespace(employee_id=EMP_A)
+    assert "private exception" in str(map_api.get_company(user))
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "pa", reason="permission_loss", evidence={"probe": 403}
+    )
+    db.commit()
+    assert "private exception" not in str(map_api.get_company(user))
+
+
+def test_returning_copy_reassembles_a_retracted_thread(db: Any, storage: Any) -> None:
+    from brain.intake import ingest
+
+    item = _copy(db, BOX_A, "pa", EMP_A)
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+        "VALUES ('email', 'conv-1', 'kept', 1)"
+    )
+    assert ingest.ingest_thread(db, "email", "conv-1", "t", T0)[0] == "created"
+
+    for _ in range(2):
+        mail_copies.remove_occurrence(
+            db,
+            TENANT,
+            BOX_A,
+            "pa",
+            reason="folder_removal",
+            evidence={"verified": True},
+        )
+        db.commit()
+        assert not _active(db, item)
+        assert _copy(db, BOX_A, "pa", EMP_A) == item
+        assert _active(db, item)
+        assert ingest.ingest_thread(db, "email", "conv-1", "t", T0)[0] == "versioned"
+        db.commit()
+
+
+def test_users_never_see_raw_mail_only_brain_references(db: Any, storage: Any) -> None:
+    """Owner ruling 2026-12-13: answers cite email as non-raw references."""
+    from brain.intake import ingest
+    from brain.mail_privacy import redact_mail
+
+    _copy(db, BOX_A, "pa", EMP_A, body="private exception terms")
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+        "VALUES ('email', 'conv-1', 'kept', 1)"
+    )
+    db.commit()
+    ingest.ingest_thread(db, "email", "conv-1", "t", T0)
+    db.commit()
+    src = db.execute(
+        "SELECT source_id::text FROM cmap.intake_thread WHERE thread_key = 'conv-1'"
+    ).fetchone()[0]
+    payload = {
+        "answer": "The partner agreed a late-delivery exception.",
+        "citations": [
+            {
+                "source_id": src,
+                "quote": "private exception terms",
+                "title": "t",
+                "effective_date": "2026-12-01",
+                "finding": "late-delivery exception agreed",
+            }
+        ],
+        "sources": [{"id": src, "title": "t", "storage_path": "x", "origin": "email"}],
+    }
+    out = redact_mail(db, payload)
+    text = str(out)
+    assert "private exception terms" not in text and "storage_path" not in text
+    cite = out["citations"][0]
+    assert cite["reference"] == {
+        "system": "email",
+        "date": "2026-12-01",
+        "established": "late-delivery exception agreed",
+    }
+    assert out["answer"] == payload["answer"]
+
+
+def test_brain_api_redacts_mail_on_every_json_route(db: Any, client: Any) -> None:
+    from brain.mail_privacy import MailPrivacyMiddleware
+    from brain.main import app
+
+    assert any(m.cls is MailPrivacyMiddleware for m in app.user_middleware)
+
+
+def test_email_thread_with_no_usable_copy_is_withheld(db: Any, storage: Any) -> None:
+    from brain.intake import ingest
+
+    _copy(db, BOX_A, "pa", EMP_A)
+    mail_copies.record_failure(db, TENANT, BOX_A, kind="grant_lost", at=T0)
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+        "VALUES ('email', 'conv-1', 'kept', 2)"
+    )
+    db.commit()
+    ingest.ingest_thread(db, "email", "conv-1", "t", T0)
+    db.commit()
+    source = db.execute(
+        "SELECT source_id FROM cmap.intake_thread WHERE thread_key = 'conv-1'"
+    ).fetchone()[0]
+    assert source is None
+
+
+def test_copy_path_screens_credentials_before_write(db: Any) -> None:
+    from brain.intake.screen import contains_secret
+
+    secret = "password: Hunter2-Synthetic-Only"
+    if not contains_secret(secret, None):
+        pytest.skip("screen rule does not flag this synthetic credential")
+    item = _copy(db, BOX_A, "pa", EMP_A, body=secret)
+    db.commit()
+    body, drop = db.execute(
+        "SELECT body_text, drop_reason FROM cmap.intake_item WHERE id = %s", (item,)
+    ).fetchone()
+    assert body == "" and drop == "secret"
+
+
+@pytest.fixture
+def departed_mailbox(db: Any, request: pytest.FixtureRequest) -> Any:
+    if request.param:
+        db.execute(
+            "UPDATE public.employees SET disabled_at = now() WHERE id = %s", (EMP_B,)
+        )
+        db.commit()
+    try:
+        yield request.param
+    finally:
+        if request.param:
+            db.rollback()
+            db.execute(
+                "UPDATE public.employees SET disabled_at = NULL WHERE id = %s", (EMP_B,)
+            )
+            db.commit()
+
+
+@pytest.mark.parametrize("departed_mailbox", [False, True], indirect=True)
+def test_one_time_reread_quarantines_only_unheld_recent_mail(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch, departed_mailbox: bool
+) -> None:
+    from brain.intake import collect, ingest
+
+    recent = datetime.now(UTC) - timedelta(days=1)
+    for key, ext in (
+        ("held", "<held@x>"),
+        ("unheld", "<unheld@x>"),
+        ("old", "<old@x>"),
+        ("imported", "import-1"),  # imported mail: never read from a mailbox
+    ):
+        sent = recent if key != "old" else recent - timedelta(days=4000)
+        raw = {} if key == "imported" else {"internetMessageId": ext}
+        db.execute(
+            "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, "
+            "body_text, content_hash, raw) VALUES ('email', %s, %s, %s, %s, md5(%s), %s)",
+            (ext, key, sent, f"legacy body {key}", key, Json(raw)),
+        )
+        db.execute(
+            "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+            "VALUES ('email', %s, 'kept', 1)",
+            (key,),
+        )
+        db.commit()
+        ingest.ingest_thread(db, "email", key, "t", recent)
+        db.commit()
+    db.execute(
+        "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, "
+        "body_text, content_hash, raw) VALUES ('email', '<missing-sibling@x>', "
+        "'held', %s, 'missing sibling', md5('missing sibling'), %s)",
+        (recent, Json({"internetMessageId": "<missing-sibling@x>"})),
+    )
+    # A source can hold several thread rows; one with no items must not hide
+    # a source whose other row keeps a live copy (#768 B1 fix).
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count, source_id) "
+        "SELECT 'email', 'held-orphan', 'kept', 0, source_id FROM cmap.intake_thread "
+        "WHERE origin = 'email' AND thread_key = 'held'"
+    )
+    db.execute("TRUNCATE cmap.intake_roster")
+    db.execute(
+        "INSERT INTO cmap.intake_roster (employee_id, email, display_name, origins) "
+        "VALUES (%s, %s, 'x', '{email}')",
+        (EMP_A, BOX_A),
+    )
+    if departed_mailbox:
+        db.execute(
+            "INSERT INTO cmap.intake_roster (employee_id, email, display_name, origins) "
+            "VALUES (%s, %s, 'x', '{email}')",
+            (EMP_B, BOX_B),
+        )
+    db.execute(
+        "UPDATE cmap.connector_state SET status = 'healthy', backoff_until = NULL, "
+        "cursor = '{}'::jsonb WHERE origin = 'email'"
+    )
+    db.commit()
+
+    def fake_fetch(conn: Any, person: Any, since: datetime, **kw: Any) -> Any:
+        # The provider read ran ahead in a worker thread and is handed over.
+        assert kw["prefetched"][1] == ("threads", "present", "stats")
+        mail_copies.record_occurrence(
+            conn,
+            tenant_id=TENANT,
+            mailbox=BOX_A,
+            provider_id="p-held",
+            internet_id="<held@x>",
+            thread_key="held",
+            sender=None,
+            subject=None,
+            sent_at=recent,
+            body_text="legacy body held",
+            folder_id="inbox",
+            allowed_employee_ids=[EMP_A],
+            observed_at=recent,
+        )
+        return collect.PartitionResult()
+
+    reads: list[str] = []
+
+    def fake_read(
+        mailbox: str, since: datetime, tracked: list, floor: Any = None
+    ) -> Any:
+        reads.append(mailbox)
+        return ("threads", "present", "stats")
+
+    monkeypatch.setattr(collect, "_fetch_mail", fake_fetch)
+    monkeypatch.setattr(collect, "_read_mail", fake_read)
+    report = collect.run_mail_reread()
+    assert reads == [BOX_A]
+    assert report["quarantined"] == (0 if departed_mailbox else 1)
+    assert report["failed"] == 0
+    scopes = dict(
+        db.execute(
+            "SELECT t.thread_key, s.visibility_scope FROM cmap.intake_thread t "
+            "JOIN cmap.source s ON s.id = t.source_id WHERE t.origin = 'email'"
+        ).fetchall()
+    )
+    scopes.pop("held-orphan", None)
+    if departed_mailbox:
+        assert report["quarantine"] == "skipped_unread_departed_mailbox"
+        assert scopes["unheld"] != "quarantined"
+    else:
+        assert scopes["unheld"] == "quarantined"
+    assert scopes["held"] != "quarantined" and scopes["old"] != "quarantined"
+    assert scopes["imported"] != "quarantined"
+    assert db.execute(
+        "SELECT retracted_at IS NOT NULL FROM cmap.intake_item "
+        "WHERE origin = 'email' AND external_id = '<missing-sibling@x>'"
+    ).fetchone()[0] is (not departed_mailbox)
+    # Resumable: a second run skips the finished mailbox and quarantines nothing new.
+    again = collect.run_mail_reread()
+    assert again["skipped_done"] == 1 and again["quarantined"] == 0
+
+
+def test_reread_clears_false_withdrawal_but_never_erasure(db: Any) -> None:
+    """Auditor regression: a withdrawn message still present at source is restored."""
+    from brain.intake import collect
+
+    src = db.execute(
+        "INSERT INTO cmap.source (kind, title, original_filename, storage_path, sha256, bytes, "
+        "origin) VALUES ('transcript', 't', 't.json', 'p', md5(random()::text), 1, 'email') "
+        "RETURNING id"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count, source_id) "
+        "VALUES ('email', 'conv-1', 'kept', 1, %s)",
+        (src,),
+    )
+    false_item = _copy(db, BOX_A, "pa", EMP_A)
+    erased = mail_copies.record_occurrence(
+        db,
+        tenant_id=TENANT,
+        mailbox=BOX_A,
+        provider_id="pe",
+        internet_id="<e@x>",
+        thread_key="conv-1",
+        sender=None,
+        subject=None,
+        sent_at=T0,
+        body_text="erased",
+        folder_id="inbox",
+        allowed_employee_ids=[EMP_A],
+        observed_at=T0,
+    )
+    past = T0 - timedelta(days=1)
+    db.execute(
+        "UPDATE cmap.intake_item SET retracted_at = %s, suppress_recollect = true, "
+        "withdrawal_reason = 'unknown_legacy' WHERE id = %s",
+        (past, false_item),
+    )
+    db.execute(
+        "UPDATE cmap.intake_item SET retracted_at = %s, suppress_recollect = true, "
+        "withdrawal_reason = 'mandatory_erasure' WHERE id = %s",
+        (past, erased),
+    )
+    db.commit()
+
+    assert collect.restore_false_withdrawals(db) == 1
+    db.commit()
+    assert _active(db, false_item) and not _active(db, erased)
+    queued = db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'intake_ingest' AND state = 'queued' "
+        "AND payload->>'thread_prefix' = 'conv-1'"
+    ).fetchone()[0]
+    assert queued == 1
+
+
+def test_evidence_restore_overrides_retracted_hash_for_only_message(
+    db: Any, storage: Any
+) -> None:
+    from brain.intake import collect, ingest
+    from brain.intake.retract import retract_intake_item
+
+    item = _copy(db, BOX_A, "pa", EMP_A, body="only message in thread")
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+        "VALUES ('email', 'conv-1', 'kept', 1)"
+    )
+    db.commit()
+    assert ingest.ingest_thread(db, "email", "conv-1", "t", T0)[0] == "created"
+    db.commit()
+    ext = db.execute(
+        "SELECT external_id FROM cmap.intake_item WHERE id = %s", (item,)
+    ).fetchone()[0]
+    retract_intake_item(db, "email", ext)
+    db.execute(
+        "UPDATE cmap.intake_item SET withdrawal_reason = 'unknown_legacy' WHERE id = %s",
+        (item,),
+    )
+    db.execute(
+        "UPDATE cmap.mail_occurrence SET last_verified_at = now() + interval '1 minute' "
+        "WHERE intake_item_id = %s",
+        (item,),
+    )
+    db.commit()
+    assert collect.restore_false_withdrawals(db) == 1
+    db.commit()
+    outcome, _ = ingest.ingest_thread(db, "email", "conv-1", "t", T0)
+    db.commit()
+    assert outcome == "versioned"
+    live = db.execute(
+        "SELECT s.retracted_at IS NULL FROM cmap.intake_thread t JOIN cmap.source s "
+        "ON s.id = t.source_id WHERE t.thread_key = 'conv-1'"
+    ).fetchone()[0]
+    assert live
+
+
+def test_mail_fetch_pages_graph_outside_any_transaction(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1429 follow-up: provider paging never holds a transaction or the intake lock."""
+    from psycopg.pq import TransactionStatus
+
+    from brain.intake import collect, graph_mail
+
+    seen: list[Any] = []
+
+    def fake_reconcile(
+        client: Any,
+        mailbox: str,
+        since: Any,
+        stats: Any,
+        baseline: Any,
+        floor: Any = None,
+        withdrawn: Any = frozenset(),
+    ):
+        seen.append(db.info.transaction_status)
+        return [], set()
+
+    monkeypatch.setattr(graph_mail, "reconcile_mailbox", fake_reconcile)
+    monkeypatch.setattr("brain.graph_ms.graph_token", lambda: "t")
+    person = collect.Person(EMP_A, BOX_A, "Synthetic", ["email"], 90, None, T0)
+    collect._fetch_mail(db, person, T0)
+    db.commit()
+    assert seen == [TransactionStatus.IDLE]
+
+
+def test_reread_adds_full_body_without_changing_identity(db: Any) -> None:
+    """B2: a message stored before full-body capture gains it on re-read."""
+    item = _copy(db, BOX_A, "pa", EMP_A)
+    db.commit()
+    before = db.execute(
+        "SELECT content_hash, body_text FROM cmap.intake_item WHERE id = %s", (item,)
+    ).fetchone()
+    full = {"contentType": "text", "content": "plan\n\nFrom: x\nolder text"}
+    mail_copies.record_occurrence(
+        db,
+        tenant_id=TENANT,
+        mailbox=BOX_A,
+        provider_id="pa",
+        internet_id="<m1@example.test>",
+        thread_key="conv-1",
+        sender="s@example.test",
+        subject="synthetic",
+        sent_at=T0,
+        body_text="plan",
+        folder_id="inbox",
+        allowed_employee_ids=[EMP_A],
+        observed_at=T0,
+        raw={"subject": "synthetic", "body": full},
+    )
+    db.commit()
+    row = db.execute(
+        "SELECT content_hash, body_text, raw->'body' FROM cmap.intake_item WHERE id = %s",
+        (item,),
+    ).fetchone()
+    assert row[:2] == before
+    assert row[2] == full
+    # A blanked row never takes content back.
+    db.execute(
+        "UPDATE cmap.intake_item SET drop_reason = 'secret', raw = '{}' WHERE id = %s",
+        (item,),
+    )
+    db.commit()
+    mail_copies.record_occurrence(
+        db,
+        tenant_id=TENANT,
+        mailbox=BOX_A,
+        provider_id="pa",
+        internet_id="<m1@example.test>",
+        thread_key="conv-1",
+        sender="s@example.test",
+        subject="synthetic",
+        sent_at=T0,
+        body_text="plan",
+        folder_id="inbox",
+        allowed_employee_ids=[EMP_A],
+        observed_at=T0,
+        raw={"subject": "synthetic", "body": full},
+    )
+    db.commit()
+    assert (
+        db.execute(
+            "SELECT raw FROM cmap.intake_item WHERE id = %s", (item,)
+        ).fetchone()[0]
+        == {}
+    )
+
+
+def test_reread_full_body_with_credential_is_never_stored(db: Any) -> None:
+    """B2: the added full body passes the same credential screen as new mail."""
+    item = _copy(db, BOX_A, "pa", EMP_A)
+    db.commit()
+    leak = {
+        "contentType": "text",
+        "content": "plan\n\npassword: Hunter2-Synthetic-Only",
+    }
+    mail_copies.record_occurrence(
+        db,
+        tenant_id=TENANT,
+        mailbox=BOX_A,
+        provider_id="pa",
+        internet_id="<m1@example.test>",
+        thread_key="conv-1",
+        sender="s@example.test",
+        subject="synthetic",
+        sent_at=T0,
+        body_text="plan",
+        folder_id="inbox",
+        allowed_employee_ids=[EMP_A],
+        observed_at=T0,
+        raw={"subject": "synthetic", "body": leak},
+    )
+    db.commit()
+    raw = db.execute(
+        "SELECT raw FROM cmap.intake_item WHERE id = %s", (item,)
+    ).fetchone()[0]
+    assert "Hunter2" not in str(raw)
+
+
+def test_body_backfill_is_bounded_screened_and_resumable(db: Any) -> None:
+    """B2: old mail gains its full body in checkpointed pages; hashes never move."""
+    db.execute(
+        "INSERT INTO cmap.connector_state (origin, cursor) VALUES ('email', '{}') "
+        "ON CONFLICT (origin) DO UPDATE SET cursor = '{}'"
+    )
+    ids = []
+    for n in range(3):
+        ids.append(
+            mail_copies.record_occurrence(
+                db,
+                tenant_id=TENANT,
+                mailbox=BOX_A,
+                provider_id=f"p{n}",
+                internet_id=f"<m{n}@example.test>",
+                thread_key="conv-1",
+                sender="s@example.test",
+                subject="synthetic",
+                sent_at=T0,
+                body_text=f"reply {n}",
+                folder_id="inbox",
+                allowed_employee_ids=[EMP_A],
+                observed_at=T0,
+            )
+        )
+    db.commit()
+    hashes = dict(
+        db.execute(
+            "SELECT id::text, content_hash FROM cmap.intake_item WHERE id = ANY(%s::uuid[])",
+            (ids,),
+        ).fetchall()
+    )
+
+    def fetch(mailbox: str, pid: str) -> dict[str, Any]:
+        n = pid[1:]
+        tail = "password: Hunter2-Synthetic-Only" if n == "1" else "older text"
+        return {
+            "uniqueBody": {"content": f"reply {n}"},
+            "body": {"contentType": "text", "content": f"reply {n}\n\nFrom: x\n{tail}"},
+        }
+
+    first = mail_copies.backfill_bodies(db, fetch, limit=1, page=1)
+    assert first["checked"] == 1 and not first["done"]
+    rest = mail_copies.backfill_bodies(db, fetch, limit=10, page=2)
+    assert rest["checked"] == 2 and rest["done"]
+    assert first["added"] + rest["added"] == 2
+    assert first["screened"] + rest["screened"] == 1
+    rows = db.execute(
+        "SELECT id::text, content_hash, raw::text FROM cmap.intake_item "
+        "WHERE id = ANY(%s::uuid[])",
+        (ids,),
+    ).fetchall()
+    assert {r[0]: r[1] for r in rows} == hashes
+    assert not any("Hunter2" in r[2] for r in rows)
+    assert mail_copies.backfill_bodies(db, fetch)["checked"] == 0
+
+
+def test_freshness_summary_uses_active_mail_roster(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only active mailboxes in the collector's tenant determine freshness."""
+    monkeypatch.setenv("AZURE_TENANT_ID", "t1")
+    db.execute("TRUNCATE cmap.intake_roster")
+    db.execute(
+        "INSERT INTO public.employees (id, disabled_at) "
+        "VALUES ('00000000-0000-4000-8000-0000000000ff', now())"
+    )
+    db.execute(
+        "INSERT INTO cmap.intake_roster (employee_id, email) VALUES "
+        "(%s, 'a@x'), (%s, 'b@x'), "
+        "('00000000-0000-4000-8000-0000000000ff', 'departed@x')",
+        (EMP_A, EMP_B),
+    )
+    now = datetime.now(UTC)
+    rows = [
+        ("t1", "a@x", "fresh", now - timedelta(minutes=10)),
+        ("t1", "b@x", "denied", None),
+        ("t1", "departed@x", "stale", now - timedelta(days=1)),
+        ("t1", "unrostered@x", "stale", now - timedelta(days=1)),
+        ("other", "a@x", "stale", now - timedelta(days=1)),
+    ]
+    for tenant, box, state, at in rows:
+        db.execute(
+            "INSERT INTO cmap.mailbox_freshness (tenant_id, mailbox, state, last_verified_at) "
+            "VALUES (%s, %s, %s, %s)",
+            (tenant, box, state, at),
+        )
+    summary = mail_copies.mail_freshness_summary(db)
+    assert summary["behind"] is False
+    assert summary["behind_since"] is None
+    assert "@" not in str(summary)
+    yesterday = now - timedelta(days=1)
+    mail_copies.mark_verified(db, "t1", "a@x", yesterday)
+    summary = mail_copies.mail_freshness_summary(db)
+    assert summary["behind"] is True
+    assert summary["behind_since"] == yesterday.isoformat()
+
+    db.execute(
+        "INSERT INTO cmap.intake_roster (employee_id, email) "
+        "VALUES ('00000000-0000-4000-8000-0000000000fe', 'new@x')"
+    )
+    assert mail_copies.mail_freshness_summary(db) == mail_copies.UNKNOWN_FRESHNESS
+
+
+def test_freshness_failure_never_breaks_a_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    """C2: a failed freshness lookup shows mail as behind instead of erroring."""
+    import brain.db
+
+    def broken(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("pool exhausted")
+
+    monkeypatch.setattr(brain.db, "get_pool", broken)
+    assert mail_copies.safe_mail_freshness() == {
+        "checked_through": None,
+        "behind": True,
+        "behind_since": None,
+    }
+
+
+def test_catch_up_floor_is_anchored_to_first_backfill() -> None:
+    """#768 B1: mail the first backfill missed never ages out of the catch-up."""
+    from datetime import UTC, datetime, timedelta
+
+    from brain.intake import collect
+
+    done = datetime(2026, 12, 2, 5, 18, tzinfo=UTC)
+    person = collect.Person(EMP_A, BOX_A, "Synthetic", ["email"], 90, done, done)
+    assert collect._catch_up_floor(person) == done - timedelta(days=90)
+    fresh = collect.Person(EMP_A, BOX_A, "Synthetic", ["email"], 90, None, done)
+    floor = collect._catch_up_floor(fresh)
+    assert abs(floor - (datetime.now(UTC) - timedelta(days=90))) < timedelta(minutes=1)
+
+
+def test_unreferenced_conflict_and_folder_removal_preserve_communities_and_rights_version(
+    db: Any,
+) -> None:
+    source_a = _source(db, "unrelated A")
+    source_b = _source(db, "unrelated B")
+    community_a = _community(db, "A", [source_a])
+    community_b = _community(db, "B", [source_b])
+
+    before_conflict = mail_copies.current_map_rights_versions(db)
+    item = _mail_item(db, provider_id="conflict-a", thread_key="conflict")
+    mail_copies.record_occurrence(
+        db,
+        tenant_id=TENANT,
+        mailbox=BOX_B,
+        provider_id="conflict-b",
+        internet_id="<conflict-a@example.test>",
+        thread_key="conflict",
+        sender="s@example.test",
+        subject="synthetic",
+        sent_at=T0,
+        body_text="different body",
+        folder_id="inbox",
+        allowed_employee_ids=[EMP_B],
+        observed_at=T0,
+    )
+    assert db.execute(
+        "SELECT restricted_review FROM cmap.intake_item WHERE id = %s", (item,)
+    ).fetchone()[0]
+    after_conflict = mail_copies.current_map_rights_versions(db)
+    assert after_conflict == before_conflict
+    assert db.execute(
+        "SELECT report_md, content_hash FROM cmap.community WHERE id = ANY(%s::uuid[]) "
+        "ORDER BY title",
+        ([community_a, community_b],),
+    ).fetchall() == [("# A report", "A"), ("# B report", "B")]
+
+    surviving = _mail_item(db, provider_id="survive-a", thread_key="survive")
+    mail_copies.record_occurrence(
+        db,
+        tenant_id=TENANT,
+        mailbox=BOX_B,
+        provider_id="survive-b",
+        internet_id="<survive-a@example.test>",
+        thread_key="survive",
+        sender="s@example.test",
+        subject="synthetic",
+        sent_at=T0,
+        body_text="plan",
+        folder_id="inbox",
+        allowed_employee_ids=[EMP_B],
+        observed_at=T0,
+    )
+    before_surviving_removal = mail_copies.current_map_rights_versions(db)
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "survive-a", reason="folder_removal", evidence={}
+    )
+    assert mail_copies.usable_copies(db, surviving) == [BOX_B]
+    assert mail_copies.current_map_rights_versions(db) == before_surviving_removal
+
+    non_map_source = _source(db, "non-map mail linked", map_eligible=False)
+    non_map_item = _mail_item(db, provider_id="non-map-a", thread_key="non-map")
+    _link_thread_source(db, "non-map", non_map_source)
+    mail_copies.record_occurrence(
+        db,
+        tenant_id=TENANT,
+        mailbox=BOX_B,
+        provider_id="non-map-b",
+        internet_id="<non-map-a@example.test>",
+        thread_key="non-map",
+        sender="s@example.test",
+        subject="synthetic",
+        sent_at=T0,
+        body_text="plan",
+        folder_id="inbox",
+        allowed_employee_ids=[EMP_B],
+        observed_at=T0,
+    )
+    before_non_map = mail_copies.current_map_rights_versions(db)
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "non-map-a", reason="folder_removal", evidence={}
+    )
+    assert mail_copies.usable_copies(db, non_map_item) == [BOX_B]
+    assert mail_copies.current_map_rights_versions(db) == before_non_map
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_B, "non-map-b", reason="folder_removal", evidence={}
+    )
+    after_non_map = mail_copies.current_map_rights_versions(db)
+    assert after_non_map == (before_non_map[0] + 1, before_non_map[1], before_non_map[2])
+    assert db.execute(
+        "SELECT report_md, content_hash FROM cmap.community WHERE id = ANY(%s::uuid[]) "
+        "ORDER BY title",
+        ([community_a, community_b],),
+    ).fetchall() == [("# A report", "A"), ("# B report", "B")]
+
+
+def test_last_copy_map_eligible_removal_invalidates_only_affected_and_legacy_communities(
+    db: Any,
+) -> None:
+    source_a = _source(db, "mail A")
+    source_b = _source(db, "mail B")
+    community_a = _community(db, "A", [source_a])
+    community_b = _community(db, "B", [source_b])
+    legacy = _community(db, "legacy", None)
+    _mail_item(db, provider_id="map-a", thread_key="map-a")
+    _link_thread_source(db, "map-a", source_a)
+    before = mail_copies.current_map_rights_versions(db)
+
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "map-a", reason="folder_removal", evidence={}
+    )
+    after = mail_copies.current_map_rights_versions(db)
+    assert after == (before[0] + 1, before[1] + 1, before[2])
+    rows = {
+        str(row[0]): row[1:]
+        for row in db.execute(
+            "SELECT id, report_md, content_hash, incomplete FROM cmap.community "
+            "WHERE id = ANY(%s::uuid[])",
+            ([community_a, community_b, legacy],),
+        ).fetchall()
+    }
+    assert rows[community_a] == (None, None, True)
+    assert rows[legacy] == (None, None, True)
+    assert rows[community_b] == ("# B report", "B", False)
+
+
+def test_require_current_map_report_inputs_allows_unrelated_but_rejects_affected_or_global(
+    db: Any,
+) -> None:
+    source_a = _source(db, "mail A")
+    source_b = _source(db, "mail B")
+    _mail_item(db, provider_id="map-a", thread_key="map-a")
+    _link_thread_source(db, "map-a", source_a)
+    start = mail_copies.current_map_rights_versions(db)
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "map-a", reason="folder_removal", evidence={}
+    )
+
+    mail_copies.require_current_map_report_inputs(db, start, source_ids=[source_b])
+    with pytest.raises(
+        RuntimeError, match="mail permissions changed during report generation"
+    ):
+        mail_copies.require_current_map_report_inputs(db, start, source_ids=[source_a])
+    with pytest.raises(
+        RuntimeError, match="mail permissions changed during report generation"
+    ):
+        mail_copies.require_current_map_report_inputs(db, start, source_ids=None)
+
+    mail_copies.invalidate_reports(db)
+    with pytest.raises(
+        RuntimeError, match="mail permissions changed during report generation"
+    ):
+        mail_copies.require_current_map_report_inputs(db, start, source_ids=[source_b])
+
+
+def test_reread_unheld_without_sources_does_not_wipe_communities(db: Any) -> None:
+    source = _source(db, "unrelated")
+    community = _community(db, "Company", [source])
+    item = _mail_item(db, provider_id="pending", thread_key="pending")
+    before = mail_copies.current_map_rights_versions(db)
+
+    assert mail_copies.invalidate_items_sources(db, [item], explicit_revocation=False) is False
+    assert mail_copies.current_map_rights_versions(db) == before
+    assert db.execute(
+        "SELECT report_md, content_hash, incomplete FROM cmap.community WHERE id = %s",
+        (community,),
+    ).fetchone() == ("# Company report", "Company", False)
+
+
+def test_superseded_source_version_community_is_invalidated_on_last_copy_loss(
+    db: Any,
+) -> None:
+    source_v1 = _source(db, "mail v1")
+    source_v2 = _source(db, "mail v2")
+    unrelated = _source(db, "unrelated")
+    db.execute(
+        "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, decided_at) "
+        "VALUES (%s::uuid, %s::uuid, 'intake_update', now())",
+        (source_v2, source_v1),
+    )
+    comm_v1 = _community(db, "V1", [source_v1])
+    comm_other = _community(db, "Other", [unrelated])
+    _mail_item(db, provider_id="ver-a", thread_key="ver-thread")
+    _link_thread_source(db, "ver-thread", source_v2)
+
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "ver-a", reason="folder_removal", evidence={}
+    )
+    rows = {
+        str(row[0]): row[1:]
+        for row in db.execute(
+            "SELECT id, report_md, content_hash, incomplete FROM cmap.community "
+            "WHERE id = ANY(%s::uuid[])",
+            ([comm_v1, comm_other],),
+        ).fetchall()
+    }
+    assert rows[comm_v1] == (None, None, True)
+    assert rows[comm_other] == ("# Other report", "Other", False)

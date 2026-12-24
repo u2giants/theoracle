@@ -101,15 +101,7 @@ These are the fixes for the seven errors in §1. They are **not** in the tree; t
 
 ## 3. Prior test results (so you don't repeat them)
 
-From `HANDOFF.md` (2026-06-26 "extraction bake-off", same test doc `9d09fa89…`), with **vision held constant at `qwen/qwen3-vl-235b-a22b-thinking`** and each extraction model isolated into a one-element pool (so fail-over couldn't hide failures):
-
-| Extraction model | Claims | Notes |
-|---|---|---|
-| `gpt-4o-mini` | 9 | thin |
-| `gpt-4.1-mini` | 12 | thin |
-| **`google/gemini-2.5-flash`** | **54** | **winner: best type variety, captured conditional branches, faithful verbatim edge quotes, 59.8s** |
-| `vertex/gemini-2.5-flash` | 52 | all flat dependency claims |
-| `gemini-3.1-flash-lite` | 5 | very thin |
+Prior extraction bake-off results (2026-06-26, vision held constant): see [evals/bakeoffs/test-code-extraction-model-comparison-2026-06.md](../../evals/bakeoffs/test-code-extraction-model-comparison-2026-06.md).
 
 **Current prod config (the baseline you are testing against):**
 - `default_vision_route = qwen/qwen3-vl-235b-a22b-thinking`
@@ -117,8 +109,6 @@ From `HANDOFF.md` (2026-06-26 "extraction bake-off", same test doc `9d09fa89…`
 - `default_extraction_route = google/gemini-2.5-flash`
 - `model_pool_extraction = [google/gemini-2.5-flash, vertex_gemini_2_5_flash_extraction_primary, openai/gpt-4.1-mini]`
 - `enforce_model_capabilities = true`, `default_extraction_reasoning_effort = off`
-
-**Vision side-finding from HANDOFF (important):** `google/gemini-2.5-flash` vision is ~3× faster than qwen3-vl (33s vs ~90s) and gave the richest extraction, **but** it labeled some person-lanes by *department* — e.g. it dropped "Carlos" as an owner. qwen3-vl was kept specifically because it does **person-level lane attribution**. This is exactly the kind of quality difference Test 2 must quantify, not eyeball.
 
 **The 241-claim re-run** analyzed in §1 came from a later rerun of the *whole* pipeline (`rerun-20260702T220901Z`), exported to a JSON snapshot with fields `document`, `chunks` (holds the transcription in `raw_text_preview`, truncated to 1000 chars each), and `claims` (each with `summary`, `claim_type`, `claim_kind`, `evidence[].exactQuote`). If such a snapshot exists for your run, it's the fastest way to diff; otherwise pull from the DB (§5).
 

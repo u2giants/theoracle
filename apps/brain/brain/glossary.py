@@ -23,7 +23,7 @@ from brain.config import Settings, get_settings
 from brain.constitution import clear_cache, sanitize
 from brain.db import get_pool
 from brain.llm import message_content, parse_json_reply, post_chat_json_body
-from brain.seats import stage_model
+from brain.seats import frontier_model, stage_model
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +48,7 @@ def normalize_term(term: str) -> str:
 
 def glossary_model(settings: Settings) -> str | None:
     """The first non-frontier seat in SEAT_ORDER, else None."""
-    frontier = (settings.brain_frontier_model or "").strip()
+    frontier = (frontier_model(settings) or "").strip()
     for stage in SEAT_ORDER:
         model = (stage_model(settings, stage) or "").strip()
         if model and model != frontier:

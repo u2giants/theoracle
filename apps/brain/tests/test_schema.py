@@ -11,9 +11,20 @@ import psycopg
 from brain.config import get_settings
 
 EXPECTED_TABLES = {
+    "passage_signature",  # added by #1920 (sql/095_passage_signatures.sql)
+    "passage_vector",  # added by #1920 (sql/095_passage_signatures.sql)
+    "chunk_passage",  # added by #1920 (sql/095_passage_signatures.sql)
+    "passage_backfill",  # added by #1920 (sql/095_passage_signatures.sql)
+    "email_conversation_alias",  # added by #768 B3 (sql/085_email_conversation_alias.sql)
+    "understanding_correction",  # added by #768 R1.4 (sql/084_r1_corrections_and_stage_timing.sql)
+    "stage_timing_finding",  # added by #768 R1.7 (sql/084_r1_corrections_and_stage_timing.sql)
+    "party",  # added by #768 R1 (sql/083_party_roles_and_exchange_readings.sql)
+    "party_alias",  # added by #768 R1 follow-up (sql/085_party_aliases.sql)
+    "exchange_reading",  # added by #768 R1 (sql/083_party_roles_and_exchange_readings.sql)
     "source_parent_link",  # added by #768 (sql/064_clickup_content_recovery.sql)
     "clickup_content_item",  # added by #768 (sql/064_clickup_content_recovery.sql)
     "openai_batch_item",  # added by #993 (sql/063_openai_batch_item.sql)
+    "flex_result_cache",  # added by #768 (sql/077_flex_result_cache.sql)
     "clickup_process_capture",
     "clickup_task_event",  # added by #768 (sql/055_clickup_task_path.sql)
     "clickup_webhook",
@@ -27,6 +38,7 @@ EXPECTED_TABLES = {
     "entity_alias",
     "relation",
     "community",
+    "community_clustering",
     "job",
     "graph_version",
     "open_question",
@@ -34,6 +46,7 @@ EXPECTED_TABLES = {
     "eval_run",
     "recommendation",
     "model_seat",
+    "model_route_guard",  # added by #1751 (sql/081_model_route_guard.sql)
     "employee_flags",
     "resolve_decision",  # added by step 6 (sql/002_resolve.sql)
     "teams_conversation",  # added by step 12 (sql/003_interviews.sql)
@@ -55,6 +68,11 @@ EXPECTED_TABLES = {
     "interview_conversation",  # added by #604 (sql/034_interview_conversation.sql)
     "interview_turn",  # added by #604 (sql/034_interview_conversation.sql)
     "intake_item",  # added by #607 (sql/036_message_intake.sql)
+    "mail_occurrence",  # B1 #768 (sql/067)
+    "message_file",  # B3 #768 (sql/069)
+    "mail_folder_cursor",  # B1 #768 (sql/067)
+    "mailbox_freshness",  # B1 #768 (sql/067)
+    "rights_version",  # B1 #768 (sql/067)
     "intake_thread",  # added by #607 (sql/036_message_intake.sql)
     "transcript_candidate",  # sql/042_meeting_transcript.sql
     "colab_lease",  # added by #664 (sql/039_colab_leases.sql)
@@ -176,6 +194,9 @@ def test_service_start_applies_schema_before_worker(monkeypatch) -> None:
 
     order: list[str] = []
     monkeypatch.setattr(entry, "migrate", lambda: order.append("migrate"))
+    monkeypatch.setattr(
+        entry, "build_concurrent_indexes", lambda: None
+    )
     monkeypatch.setattr(entry, "run_worker", lambda stop: order.append("worker"))
     monkeypatch.setattr(entry.uvicorn, "run", lambda *a, **k: order.append("serve"))
     entry.main()

@@ -15,9 +15,29 @@ type Citation = {
   locator: Record<string, unknown> | null;
 };
 
+type CalculationSource = { source_id: string; title: string };
+
+type CalculationRef = {
+  id: string;
+  kind: string;
+  method: string;
+  label: string;
+  scope: string;
+  unit: string;
+  result: number | null;
+  display_value: string;
+  denominator: number;
+  verified_at: string;
+  input_record_count: number;
+  input_source_count: number;
+  input_sources: CalculationSource[];
+  input_sources_truncated?: boolean;
+};
+
 type Answer = {
   answer_md: string;
   citations: Citation[];
+  calculations?: CalculationRef[];
   mode_used: string;
   entities: { id: string; name?: string; canonical_name?: string; type?: string }[];
   communities: { id: string; level: number; title: string }[];
@@ -26,7 +46,40 @@ type Answer = {
   context_tokens?: number;
   trace_id?: string;
   strategies_fired?: string[];
+  records_freshness?: {
+    checked_through: string | null;
+    behind: boolean;
+    behind_since: string | null;
+  };
 };
+
+const EST_TIME = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  month: 'short',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+  timeZoneName: 'short',
+});
+
+function RecordsFreshness({ freshness }: { freshness: NonNullable<Answer['records_freshness']> }) {
+  const at = (value: string | null) => (value ? EST_TIME.format(new Date(value)) : 'unknown');
+  if (freshness.behind) {
+    return (
+      <p className="rounded border border-amber-300 bg-amber-50 px-2 py-1 text-xs text-amber-900" data-testid="records-freshness" role="status">
+        {freshness.behind_since
+          ? `Some company mail is behind: records may be missing after ${at(freshness.behind_since)}.`
+          : 'Mail coverage is uncertain.'}{' '}Recent
+        events may not be reflected in this answer.
+      </p>
+    );
+  }
+  return (
+    <p className="text-xs text-muted-foreground" data-testid="records-freshness">
+      Company mail checked through {at(freshness.checked_through)}.
+    </p>
+  );
+}
 
 type TraceItem = {
   id: string;
@@ -61,6 +114,18 @@ const LENS_OPTIONS = [
 
 type Turn = { question: string; answer: Answer | null; error: string | null };
 
+function citationHref(cite: Citation): string {
+  const link = cite.locator?.permalink;
+  if (
+    cite.locator?.origin === 'business_rules' &&
+    typeof link === 'string' &&
+    link.startsWith('https://github.com/popcre/shared-db/blob/')
+  ) {
+    return link;
+  }
+  return sourceHref(cite.source_id, cite.chunk_id);
+}
+
 // Turn every [n] marker in rendered text into a link to the cited passage.
 function withCitationLinks(children: ReactNode, citations: Citation[]): ReactNode {
   if (typeof children === 'string') {
@@ -72,7 +137,7 @@ function withCitationLinks(children: ReactNode, citations: Citation[]): ReactNod
       return (
         <Link
           key={index}
-          href={sourceHref(cite.source_id, cite.chunk_id)}
+          href={citationHref(cite)}
           data-testid="citation-marker"
           title={`${cite.title}: “${cite.quote}”`}
           className="text-blue-700 underline"
@@ -204,7 +269,7 @@ function AnswerView({ answer, isAdmin }: { answer: Answer; isAdmin: boolean }) {
         <ol className="list-decimal space-y-1 pl-5 text-xs">
           {answer.citations.map((cite, index) => (
             <li key={`${cite.source_id}-${index}`}>
-              <Link href={sourceHref(cite.source_id, cite.chunk_id)} className="underline">
+              <Link href={citationHref(cite)} className="underline">
                 {cite.title}
               </Link>
               : “{cite.quote}”
@@ -212,6 +277,35 @@ function AnswerView({ answer, isAdmin }: { answer: Answer; isAdmin: boolean }) {
           ))}
         </ol>
       )}
+      {answer.calculations && answer.calculations.length > 0 && (
+        <section className="min-w-0 space-y-2 rounded border p-3 text-xs" aria-label="Calculation references" data-testid="calculation-references">
+          <h3 className="font-medium">Calculation references</h3>
+          {answer.calculations.map((calc) => (
+            <div key={calc.id} id={`calc-${calc.id}`} className="min-w-0 space-y-1 break-words border-t pt-2 first:border-t-0 first:pt-0" data-testid="calculation-reference">
+              <p className="break-words font-medium">{calc.label}: {calc.display_value} <span className="font-normal text-muted-foreground">(calc:{calc.id})</span></p>
+              <p className="break-words text-muted-foreground">Method: {calc.method}{calc.denominator > 0 ? ` · n=${calc.denominator.toLocaleString()}` : ''}</p>
+              <p className="break-words text-muted-foreground">Scope: {calc.scope}</p>
+              <p className="text-muted-foreground" data-testid="calculation-verified-at">Last verified: {EST_TIME.format(new Date(calc.verified_at))}</p>
+              <details data-testid="calculation-inputs">
+                <summary className="cursor-pointer underline">Permitted input records ({calc.input_record_count.toLocaleString()} across {calc.input_source_count.toLocaleString()} source{calc.input_source_count === 1 ? '' : 's'})</summary>
+                <ul className="mt-1 list-disc space-y-0.5 pl-5">
+                  {calc.input_sources.map((source) => (
+                    <li key={source.source_id} className="break-words"><Link href={sourceHref(source.source_id, null)} className="break-words underline">{source.title}</Link></li>
+                  ))}
+                </ul>
+                {calc.input_sources_truncated && <p className="mt-1 text-muted-foreground">Showing {calc.input_sources.length} of {calc.input_source_count.toLocaleString()} permitted sources.</p>}
+              </details>
+            </div>
+          ))}
+        </section>
+      )}
+      {answer.strategies_fired?.some((s) => s.startsWith('skipped_') || s.startsWith('answer_budget') || s.endsWith('_timeout')) && (
+        <p className="text-xs text-amber-900" data-testid="evidence-limited" role="status">
+          Some evidence could not be checked in time, so this answer rests on less evidence than
+          usual. Ask again later for a fuller answer.
+        </p>
+      )}
+      {answer.records_freshness && <RecordsFreshness freshness={answer.records_freshness} />}
       <div className="text-xs text-muted-foreground" data-testid="answer-meta">
         <p>Mode used: {answer.mode_used}</p>
         {answer.entities.length > 0 && (

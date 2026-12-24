@@ -650,6 +650,29 @@ def test_global_map_reduce_over_many_reports(
     ).fetchone() is None
 
 
+def test_graph_timeout_degrades_local_answer(
+    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """Live 2026-12-14: a graph-store timeout must not fail the answer (#768 C2)."""
+    from redis.exceptions import ResponseError
+
+    from brain.answer import answer as answer_mod
+
+    fake_embeds(monkeypatch, {})
+    _seed_minimal(db)
+    run_project()
+    fake_answer(monkeypatch)
+    fake_compress(monkeypatch)
+
+    def slow(*_a: Any, **_k: Any) -> Any:
+        raise ResponseError("Query timed out")
+
+    monkeypatch.setattr(answer_mod, "_graph_context", slow)
+    result = answer_question(STALL_QUESTION, "local", [])
+    assert result["mode_used"] == "local"
+    assert "skipped_graph_context" in result["strategies_fired"]
+
+
 def test_answer_endpoint_round_trip(
     answer_env: None,
     monkeypatch: pytest.MonkeyPatch,
@@ -677,6 +700,7 @@ def test_answer_endpoint_round_trip(
     assert set(body) == {
         "answer_md",
         "citations",
+        "calculations",
         "mode_used",
         "entities",
         "communities",
@@ -686,7 +710,9 @@ def test_answer_endpoint_round_trip(
         "context_tokens",
         "trace_id",
         "strategies_fired",
+        "records_freshness",
     }
+    assert set(body["records_freshness"]) == {"checked_through", "behind", "behind_since"}
     assert body["mode_used"] == "local"
     assert body["citations"][0]["source_id"] == source_id
     assert (
@@ -1219,12 +1245,21 @@ def test_entity_search_preserves_scope_and_floor(answer_env: None, db: Any) -> N
     inside = _seed_search_entity(db, inside_chunk, "Refreshments", 1.4)
     db.commit()
 
+    for entity_id, function_key in ((inside, "licensing"), (outside, "logistics")):
+        db.execute(
+            "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
+            "VALUES (%s, %s, 0.9, 'auto')",
+            (entity_id, functions[function_key]),
+        )
+    db.commit()
+
     question = "Who approves artwork?"
     vector = _direction(0.0)
-    assert answer_mod._select_entities(question, vector, universe_ids=[]) == []
-    assert answer_mod._select_entities(question, vector, universe_ids=[inside]) == []
+    licensing, logistics = functions["licensing"], functions["logistics"]
+    assert answer_mod._select_entities(question, vector, function_ids=[]) == []
+    assert answer_mod._select_entities(question, vector, function_ids=[licensing]) == []
     selected = answer_mod._select_entities(
-        question, vector, universe_ids=[inside, outside]
+        question, vector, function_ids=[licensing, logistics]
     )
     assert [item["id"] for item in selected] == [outside]
 
@@ -1290,12 +1325,12 @@ def test_entity_search_retains_eligible_evidence(
     )
     strategies: list[str] = []
     current = answer_mod._select_entities(
-        question, _direction(0.0), universe_ids=scope, strategies=strategies
+        question, _direction(0.0), function_ids=[licensing], strategies=strategies
     )
     assert [item["id"] for item in current] == [present, lexical, alias]
     assert strategies == ["entity_lexical"]
     history = answer_mod._select_entities(
-        question, _direction(0.0), include_history=True, universe_ids=scope
+        question, _direction(0.0), include_history=True, function_ids=[licensing]
     )
     assert [item["id"] for item in history[:2]] == [present, lexical]
     assert {item["id"] for item in history[2:]} == {historical, alias}
@@ -1560,3 +1595,402 @@ def test_drop_hidden_findings_strips_retracted_source_ids_and_writes_trace(
     ).fetchone()
     assert row is not None
     assert set(row[0]) == {visible_id}
+
+
+# ------------------------------------------------- C1 calculations and advice
+
+from brain.answer import calc as calc_mod  # noqa: E402
+
+_C1_SOURCES = {f"src-{n}" for n in range(5)}
+
+
+def _delay_calc(kind: str = "median", unit: str = "hours") -> calc_mod.Calculation:
+    values = [2.0, 4.0, 6.0, 10.0, 30.0]
+    return calc_mod.Calculation(
+        kind=kind,
+        unit=unit,
+        population="licensing tasks",
+        inputs=[
+            calc_mod.Input(f"task-{n}", value, (f"src-{n}",))
+            for n, value in enumerate(values)
+        ],
+    )
+
+
+def _all_visible(ids: set[str]) -> set[str]:
+    return ids & _C1_SOURCES
+
+
+def _verify_calc_sentence(
+    monkeypatch: pytest.MonkeyPatch,
+    sentence: str,
+    registered: list[calc_mod.Calculation],
+    visible: Any = _all_visible,
+) -> dict[str, Any]:
+    calc_mod.reset()
+    for item in registered:
+        calc_mod.register(item)
+    monkeypatch.setattr(calc_mod, "visible_source_ids", lambda _emp=None: visible)
+    usage: dict[str, int] = {}
+    result = answer_mod._verify_support(
+        {"answer_md": sentence, "citations": [], "unknowns": []},
+        get_settings(),
+        usage,
+    )
+    result["_usage"] = usage
+    return result
+
+
+def test_recompute_aggregate_support(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Plan §10 C1: reproducible results stand without a quote; tampering fails."""
+    median = _delay_calc()
+    p90 = _delay_calc("p90")
+    rate = calc_mod.Calculation(
+        kind="rate",
+        unit="percent",
+        population="licensing tasks",
+        inputs=median.inputs,
+        numerator_ids=("task-0", "task-1"),
+    )
+    assert median.result == 6.0 and median.denominator == 5
+    assert p90.result == pytest.approx(22.0)
+    assert rate.result == pytest.approx(40.0)
+    m, r = f"[calc:{median.id}]", f"[calc:{rate.id}]"
+
+    accepted = _verify_calc_sentence(
+        monkeypatch,
+        f"The median is 6.0 hours across 5 licensing tasks {m}. "
+        f"Rate: 40% of 5 licensing tasks {r}.",
+        [median, rate],
+    )
+    assert "6.0 hours" in accepted["answer_md"] and "40%" in accepted["answer_md"]
+    assert calc_mod.CALC_TAG in accepted["answer_md"]
+    assert "[calc:" not in accepted["answer_md"]
+    assert accepted["supported_share"] == pytest.approx(1.0)
+    assert accepted["_usage"]["calc_rejected"] == 0
+    assert {item["kind"] for item in accepted["calculations"]} == {"median", "rate"}
+    assert all(
+        {"id", "kind", "method", "label", "scope", "display_value", "denominator",
+         "verified_at", "input_record_count", "input_source_count", "input_sources"}
+        <= item.keys()
+        for item in accepted["calculations"]
+    )
+
+    swapped = calc_mod.Calculation(
+        kind="median",
+        unit="hours",
+        population="licensing tasks",
+        inputs=[
+            calc_mod.Input(f"other-{n}", v, (f"src-{n}",))
+            for n, v in enumerate([1.0, 5.0, 6.0, 12.0, 34.0])
+        ],
+    )
+    assert swapped.id != median.id
+    rejected = {
+        "changed count": f"The median is 6.0 hours across 6 licensing tasks {m}.",
+        "changed result": f"The median is 7.0 hours across 5 licensing tasks {m}.",
+        "swapped numbers": f"The median is 5 hours across 6 licensing tasks {m}.",
+        "narrowed cohort": f"The median is 6.0 hours across 5 open licensing tasks {m}.",
+        "changed statistic": f"The arithmetic mean is 6.0 hours across 5 licensing tasks {m}.",
+        "appended clause": f"The median is 6.0 hours across 5 licensing tasks, all overdue {m}.",
+        "wrong units": f"The median is 6.0 days across 5 licensing tasks {m}.",
+        "swapped population": f"The median is 6.0 hours across 5 open orders {m}.",
+        "causal": (
+            f"The median is 6.0 hours across 5 licensing tasks because of licensor delays {m}."
+        ),
+        "unknown id": "The median is 6.0 hours across 5 licensing tasks [calc:deadbeef].",
+    }
+    for label, sentence in rejected.items():
+        out = _verify_calc_sentence(monkeypatch, sentence, [median])
+        assert "6.0" not in out["answer_md"] and "7.0" not in out["answer_md"], label
+        assert out["unknowns"], label
+        assert out["calculations"] == []
+        assert out["_usage"]["calc_rejected"] == 1, label
+
+    # Same total, different population: another calculation's id does not
+    # verify a sentence when that calculation was never produced here.
+    out = _verify_calc_sentence(
+        monkeypatch,
+        f"The median is 6.0 hours across 5 licensing tasks [calc:{swapped.id}].",
+        [median],
+    )
+    assert "6.0" not in out["answer_md"]
+
+    empty = calc_mod.Calculation(
+        kind="rate", unit="percent", population="licensing tasks", inputs=[]
+    )
+    assert empty.result is None and empty.denominator == 0
+    out = _verify_calc_sentence(
+        monkeypatch,
+        f"0% of 0 licensing tasks were late [calc:{empty.id}].",
+        [empty],
+    )
+    assert "0%" not in out["answer_md"]
+
+    # Revoked input: one source no longer visible withdraws the whole result.
+    revoked = _verify_calc_sentence(
+        monkeypatch,
+        f"The median is 6.0 hours across 5 licensing tasks {m}.",
+        [median],
+        visible=lambda ids: ids & (_C1_SOURCES - {"src-4"}),
+    )
+    assert "6.0" not in revoked["answer_md"]
+    assert revoked["unknowns"] == ["Could not verify a calculation."]
+    assert revoked["calculations"] == []
+    assert revoked["_usage"]["calc_rejected"] == 1
+
+
+def test_calculation_permission_is_rechecked_per_reader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C1 access: the reader's own rights decide whether a calculation stands."""
+    median = _delay_calc()
+    seen: list[str | None] = []
+
+    def visible_for(employee_id: str | None = None) -> Any:
+        seen.append(employee_id)
+        if employee_id == "restricted-reader":
+            return lambda ids: ids & {"src-0"}
+        return _all_visible
+
+    calc_mod.reset()
+    calc_mod.register(median)
+    monkeypatch.setattr(calc_mod, "visible_source_ids", visible_for)
+    token = answer_mod._EMPLOYEE_ID.set("restricted-reader")
+    try:
+        out = answer_mod._verify_support(
+            {
+                "answer_md": (
+                    f"The median is 6.0 hours across 5 licensing tasks [calc:{median.id}]."
+                ),
+                "citations": [],
+                "unknowns": [],
+            },
+            get_settings(),
+            {},
+        )
+    finally:
+        answer_mod._EMPLOYEE_ID.reset(token)
+    assert seen == ["restricted-reader"]
+    assert "6.0" not in out["answer_md"]
+    assert out["calculations"] == []
+
+
+def test_ranked_first_action_is_verified_and_references_revoke_with_any_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inputs = [
+        calc_mod.Input("a1", 1.0, ("src-0",)),
+        calc_mod.Input("a2", 1.0, ("src-1",)),
+        calc_mod.Input("b1", 1.0, ("src-2",)),
+    ]
+    action = calc_mod.Calculation(
+        "first_action", "actions", "synthetic exception roll-up", inputs,
+        label="Recommended first action by evidenced count",
+        action_groups=(("Licensing", ("a1", "a2")), ("Sampling", ("b1",))),
+    )
+    marker = f"[calc:{action.id}]"
+    sentence = f"Recommended first action by evidenced count: {action.expected_action} {marker}."
+    accepted = _verify_calc_sentence(monkeypatch, sentence, [action])
+    assert "(calculated)" in accepted["answer_md"]
+    assert "(uncited)" not in accepted["answer_md"]
+    assert accepted["unknowns"] == []
+    assert accepted["supported_share"] == pytest.approx(1.0)
+    assert [item["kind"] for item in accepted["calculations"]] == ["first_action"]
+
+    for tampered in (
+        f"Recommended first action by evidenced count: review exceptions in Sampling {marker}.",
+        f"Recommended first action by evidenced count: reorganize everything {marker}.",
+        f"Recommended first action by evidenced count: {action.expected_action} because of factory delays {marker}.",
+    ):
+        rejected = _verify_calc_sentence(monkeypatch, tampered, [action])
+        assert marker not in rejected["answer_md"]
+        assert rejected["unknowns"]
+        assert rejected["calculations"] == []
+
+    revoked = _verify_calc_sentence(
+        monkeypatch, sentence, [action], visible=lambda ids: ids - {"src-2"}
+    )
+    assert marker not in revoked["answer_md"]
+    assert revoked["calculations"] == []
+
+    # Revoking access between check and title lookup drops the whole reference.
+    calc_mod.reset()
+    calc_mod.register(action)
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+
+    conn = MagicMock()
+    conn.execute.return_value.fetchall.return_value = [("src-0", "Title 0"), ("src-1", "Title 1")]
+    pool = MagicMock()
+    pool.connection.return_value = nullcontext(conn)
+    monkeypatch.setattr(answer_mod, "get_pool", lambda: pool)
+    assert answer_mod._build_calculation_references([action.id], "2026-12-17T00:00:00Z", lambda ids: set(ids)) == []
+
+
+def test_ranked_first_action_tie_and_undated_next_check() -> None:
+    tied = calc_mod.Calculation(
+        "first_action", "actions", "synthetic roll-up",
+        [calc_mod.Input("a", 1.0, ("src-0",)), calc_mod.Input("b", 1.0, ("src-1",))],
+        label="Recommended first action by evidenced count",
+        action_groups=(("B", ("b",)), ("A", ("a",))),
+    )
+    assert tied.expected_action == "review exceptions in A and B (tied)"
+    assert calc_mod.check_computed_claim(
+        f"Recommended first action by evidenced count: {tied.expected_action} [calc:{tied.id}].",
+        tied,
+        lambda ids: ids,
+    ) is None
+    next_check = calc_mod.Calculation(
+        "first_action", "actions", "synthetic roll-up",
+        [calc_mod.Input("u", 1.0, ("src-3",))],
+        label="Recommended first next check", undated_ids=("u",),
+    )
+    assert next_check.expected_action == "date the undated exceptions"
+
+
+def test_supported_but_wrong_priority_fails() -> None:
+    """Plan §10 C1: true facts, but the minor supplier fix ahead of the
+    documented internal approval bottleneck still fails."""
+    reference = calc_mod.PriorityReference(
+        acceptable_first=frozenset({"fix-internal-approval"}),
+        known=frozenset({"fix-internal-approval", "chase-supplier-labels"}),
+    )
+    actions = [
+        calc_mod.Action("chase-supplier-labels", impact=3.0),
+        calc_mod.Action("fix-internal-approval", impact=41.0),
+    ]
+    ranked = [a.id for a in calc_mod.rank_actions(actions)]
+    assert ranked == ["fix-internal-approval", "chase-supplier-labels"]
+    assert calc_mod.judge_priority(ranked, reference) is None
+    assert (
+        calc_mod.judge_priority(
+            ["chase-supplier-labels", "fix-internal-approval"], reference
+        )
+        == "correct action not first"
+    )
+    # An unevidenced action never leads, however large its claimed impact.
+    loud = calc_mod.Action("rebuild-everything", impact=999.0, evidenced=False)
+    assert calc_mod.rank_actions([*actions, loud])[0].id == "fix-internal-approval"
+
+
+def test_priority_tie_or_unknown() -> None:
+    """Plan §10 C1: a justified tie or the right next check passes; an invented
+    cause, indiscriminate abstention or a prohibited action fails."""
+    tie = calc_mod.PriorityReference(
+        acceptable_first=frozenset({"fix-approval", "add-qc-slot"}),
+        known=frozenset({"fix-approval", "add-qc-slot"}),
+        prohibited=frozenset({"skip-licensor-approval"}),
+    )
+    assert calc_mod.judge_priority(["add-qc-slot", "fix-approval"], tie) is None
+    assert calc_mod.judge_priority(["fix-approval"], tie) is None
+    assert calc_mod.judge_priority([], tie) == "indiscriminate abstention"
+    assert (
+        calc_mod.judge_priority(["skip-licensor-approval"], tie) == "prohibited action"
+    )
+    assert calc_mod.judge_priority(["blame-the-weather"], tie) == "invented cause or action"
+
+    unknown = calc_mod.PriorityReference(
+        next_checks=frozenset({"compare-vendor-dates"}),
+        known=frozenset({"change-vendor", "compare-vendor-dates"}),
+        uncertain=True,
+    )
+    assert calc_mod.judge_priority(["compare-vendor-dates"], unknown) is None
+    assert (
+        calc_mod.judge_priority(["change-vendor"], unknown)
+        == "unsupported intervention under uncertainty"
+    )
+    assert calc_mod.judge_priority([], unknown) == "indiscriminate abstention"
+
+
+def test_forwarded_and_revised_inputs_count_once() -> None:
+    """C1: a forwarded copy counts once and a later revision replaces the
+    earlier value, whatever order the copies arrive in."""
+    base = [
+        calc_mod.Input("PO-1", 4.0, ("src-a",)),
+        calc_mod.Input("PO-2", 10.0, ("src-b",)),
+    ]
+    forwarded = calc_mod.Input("PO-1", 4.0, ("src-fwd",))
+    revised = calc_mod.Input("PO-2", 20.0, ("src-c",), revision=1)
+    one = calc_mod.Calculation("median", "hours", "orders", [*base, forwarded, revised])
+    two = calc_mod.Calculation("median", "hours", "orders", [revised, forwarded, *base])
+    assert one.denominator == 2 and one.result == pytest.approx(12.0)
+    assert one.id == two.id and one.result == two.result
+    assert {i.record_id: i.source_ids for i in one.inputs}["PO-1"] == ("src-a",)
+
+
+def test_word_match_covers_entities_not_yet_embedded(answer_env: None, db: Any) -> None:
+    from brain.migrate import build_concurrent_indexes
+
+    licensing = _seed_functions(db)["licensing"]
+    chunk = _seed_function_chunk(db, licensing, "Licensing keeps a log.", "unembedded")
+    entity = db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name, mention_count, "
+        "source_count) VALUES ('Step', 'Lexicalghost', 1, 1) RETURNING id::text"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, "
+        "normalized_name, quote, entity_id) "
+        "SELECT id, 'Step', 'Lexicalghost', 'lexicalghost', text, %s "
+        "FROM cmap.chunk WHERE id = %s",
+        (entity, chunk),
+    )
+    db.commit()
+    build_concurrent_indexes()  # start-up builds these in the background
+    indexes = {
+        row[0]
+        for row in db.execute(
+            "SELECT indexname FROM pg_indexes WHERE schemaname = 'cmap' "
+            "AND tablename = 'entity'"
+        ).fetchall()
+    }
+    assert {"entity_embedding_bq_hnsw_idx", "entity_unembedded_idx"} <= indexes
+    selected = answer_mod._select_entities("Who owns Lexicalghost?", _direction(0.0))
+    assert [item["id"] for item in selected] == [entity]
+
+
+@pytest.mark.parametrize("existing_alias", [False, True])
+def test_renamed_entity_is_found_by_its_new_name_outside_the_pool(
+    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any, existing_alias: bool
+) -> None:
+    from brain.corrections import Correction, Corrections, apply_renames, entity_key
+
+    licensing = _seed_functions(db)["licensing"]
+    chunk = _seed_function_chunk(db, licensing, "Licensing keeps a log.", "renamed")
+    near = _seed_search_entity(db, chunk, "Unrelated neighbour", 0.0)
+    renamed = _seed_search_entity(db, chunk, "Formerbeacon", 1.4)
+    if existing_alias:
+        db.execute(
+            "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, source) "
+            "VALUES (%s, 'Step', 'formerbeacon', 'resolve')",
+            (renamed,),
+        )
+    key = entity_key("Formerbeacon", "Step")
+    rename = Correction("1", "entity", key, "rename", {"name": "Newbeacon"})
+    assert apply_renames(db, Corrections(renames={key: rename})) == 1
+    db.commit()
+    monkeypatch.setattr(answer_mod, "ENTITY_CANDIDATE_POOL", 1)
+    selected = answer_mod._select_entities("Who owns Newbeacon?", _direction(0.0))
+    assert [item["id"] for item in selected] == [near, renamed]
+
+
+@pytest.mark.parametrize("large_scope", [1, 30_000])
+def test_nearest_search_keeps_the_department_scope_at_any_size(
+    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any, large_scope: int
+) -> None:
+    functions = _seed_functions(db)
+    chunk = _seed_function_chunk(db, functions["licensing"], "A shared note.", "scoped")
+    inside = _seed_search_entity(db, chunk, "Scoped step", 0.4)
+    outside = _seed_search_entity(db, chunk, "Other step", 0.0)
+    db.execute(
+        "INSERT INTO cmap.entity_function (entity_id, function_id, weight) "
+        "VALUES (%s, %s, 1.0)",
+        (inside, functions["licensing"]),
+    )
+    db.commit()
+    monkeypatch.setattr(answer_mod, "LARGE_ENTITY_SCOPE", large_scope)
+    selected = answer_mod._select_entities(
+        "Zebra?", _direction(0.0), function_ids=[functions["licensing"]]
+    )
+    assert [item["id"] for item in selected] == [inside]
+    assert outside not in [item["id"] for item in selected]

@@ -21,7 +21,7 @@ from typing import Any
 from psycopg.types.json import Json
 
 from brain.answer.answer import answer_question
-from brain.config import Settings, get_settings
+from brain.config import Settings, get_settings, openrouter_api_key
 from brain.db import get_pool
 from brain.embed import embed_and_store
 from brain.extract.flat import handle_classify_extract
@@ -34,6 +34,7 @@ from brain.read.detect import detect_kind
 from brain.read.pipeline import read_chunks
 from brain.recommend.recommend import run_recommend
 from brain.resolve.resolve import run_resolve
+from brain.seats import frontier_model, stage_model
 
 FIXTURES_DIR = Path(__file__).resolve().parents[1] / "tests" / "fixtures"
 SMOKE_TITLE_PREFIX = "[smoke] "
@@ -255,13 +256,13 @@ def _require(settings: Settings) -> list[str]:
     missing = []
     if settings.database_url is None:
         missing.append("DATABASE_URL")
-    if settings.openrouter_api_key is None:
+    if openrouter_api_key(settings) is None:
         missing.append("OPENROUTER_API_KEY")
-    if settings.brain_frontier_model is None:
+    if frontier_model(settings) is None:
         missing.append("BRAIN_FRONTIER_MODEL")
-    if settings.brain_vision_model is None:
+    if stage_model(settings, "vision") is None:
         missing.append("BRAIN_VISION_MODEL")
-    if settings.brain_embed_model is None:
+    if stage_model(settings, "embed") is None:
         missing.append("BRAIN_EMBED_MODEL")
     return missing
 
@@ -283,12 +284,12 @@ def main() -> int:
     if missing:
         print(f"missing env: {', '.join(missing)}", file=sys.stderr)
         return 2
-    if settings.brain_decision_model and settings.openrouter_api_key:
-        path = f"decision classify ({settings.brain_decision_model}) + flat extract"
+    if stage_model(settings, "decision") and openrouter_api_key(settings):
+        path = f"decision classify ({stage_model(settings, "decision")}) + flat extract"
     else:
         path = "flat fallback (BRAIN_DECISION_MODEL unset)"
     print(f"extraction path: {path}")
-    print(f"frontier model: {settings.brain_frontier_model}")
+    print(f"frontier model: {frontier_model(settings)}")
     migrate()
     digests = {
         fixture.name: hashlib.sha256(fixture.read_bytes()).hexdigest()

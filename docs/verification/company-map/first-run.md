@@ -68,7 +68,7 @@ sources). The eval page is ready for them.
 Shared OpenRouter key, $25/day cap (kept at the owner's direction). The
 real-corpus run spent most of one day's cap on community reports (the cost
 center); the model bake-off's fixture micro-evals
-(`docs/verification/company-map/bake-off/2026-11-01-fixture-micro-evals.md`)
+(`evals/bakeoffs/company-map-2026-11/2026-11-01-fixture-micro-evals.md`)
 show `z-ai/glm-5.3-flash` as the heavy-seat finalist at roughly 1/100th of
 Sonnet's input price — seating waits for the real-corpus swap pass.
 

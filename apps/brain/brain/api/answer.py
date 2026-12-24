@@ -7,6 +7,7 @@ server-side session store — conversation history rides on the request.
 
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import Annotated, Any
 
@@ -17,7 +18,10 @@ from brain.answer.answer import HISTORY_TURNS, AnswerError, answer_question
 from brain.answer.lenses import lens_keys
 from brain.api.deps import User, current_user, require_admin
 from brain.db import get_pool
+from brain.intake.mail_copies import safe_mail_freshness
+from brain.questions import answering
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -57,17 +61,27 @@ def post_answer(
     history = [{"role": turn.role, "content": turn.content} for turn in body.history][
         -HISTORY_TURNS:
     ]
-    try:
-        return answer_question(
-            question,
-            body.mode,
-            history,
-            lens=body.lens,
-            surface="web",
-            employee_id=user.employee_id,
-        )
-    except AnswerError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    with answering():
+        try:
+            result = answer_question(
+                question,
+                body.mode,
+                history,
+                lens=body.lens,
+                surface="web",
+                employee_id=user.employee_id,
+            )
+        except AnswerError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001 — never a bare 500 to the user
+            logger.exception("answer failed with an unexpected error")
+            raise HTTPException(
+                status_code=502,
+                detail="The answer could not be completed right now; please try again.",
+            ) from exc
+        # C2/B1: every answer states how current the mail is (#768).
+        result["records_freshness"] = safe_mail_freshness()
+        return result
 
 
 _TRACE_COLUMNS = (

@@ -306,6 +306,13 @@ def _item_trace_items(
                 continue
             lines.append(f"## Journey of item {number} (Oracle records, time order)")
             evidence.append(None)
+            status = trace["delivery_status"].replace("_", " ")
+            if trace["delivery_status"] == "pod_received":
+                status = "proof of delivery received"
+            text = f"Delivery status: {status}. {trace['delivery_basis']}"
+            sources = trace["delivery_source_ids"]
+            lines.append(f"- {text} (sources: {', '.join(sources)})" if sources else f"- {text}")
+            evidence.append({"text": text, "source_ids": sources} if sources else None)
             for h in trace["handoffs"]:
                 who = f" by {h['who']}" if h["who"] else ""
                 text = (

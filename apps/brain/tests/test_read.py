@@ -6,6 +6,7 @@ proof the step-2 page walkthrough was deferred to (plan step 3 done-when).
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -16,7 +17,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
-from threading import Event, Lock
+from threading import Event, Lock, get_ident
 from typing import Any
 
 import httpx
@@ -27,6 +28,7 @@ from conftest import (
     fake_embeddings,
     fake_vision,
 )
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from fixtures.build_fixtures import build_pdf
 from fixtures.build_office_fixtures import (
@@ -47,8 +49,12 @@ from fixtures.build_office_fixtures import build_xlsx as build_office_xlsx
 from PIL import Image
 from pypdfium2 import PdfTextPage
 
+from brain.api import sources
 from brain.read import detect, office, vision
-from brain.read.attachment_relevance import is_routine_design_attachment
+from brain.read.attachment_relevance import (
+    CLICKUP_IMAGE_DISABLED_REASON,
+    is_routine_design_attachment,
+)
 from brain.read.chunk import WINDOW_TOKENS, pack_units
 from brain.read.image import read_image
 from brain.read.office import PICTURE_GAP, read_docx, read_pptx, read_xlsx
@@ -187,6 +193,24 @@ def test_blank_pdf_page_uses_vision(monkeypatch) -> None:
     assert "native text" in chunks[0].text
     assert chunks[1].locator == {"page": 2, "visual": True}
     assert "Approved by J. Smith 2026-03-14" in chunks[1].text
+
+
+def test_pdf_page_vision_off_keeps_native_text_only(monkeypatch) -> None:
+    """C3: ClickUp image reading off means scanned pages are never vision-read."""
+    calls = fake_vision(monkeypatch, "vision_blank_page.json")
+    data = build_blank_page_pdf(
+        "Native page text that is long enough to stand on its own as a chunk and "
+        "never needs the vision reader, repeated so it clears the page minimum of "
+        "two hundred readable characters easily in this test fixture page here."
+    )
+    from brain.read.vision import start_read_notes
+
+    notes = start_read_notes()
+    chunks = read_pdf(data, page_vision=False)
+    assert calls == []
+    assert [n["locator"] for n in notes] == [{"page": 2}]
+    assert "ClickUp image reading is off" in notes[0]["note"]
+    assert chunks and all("visual" not in c.locator for c in chunks)
 
 
 @pytest.mark.parametrize(
@@ -527,6 +551,136 @@ def test_xlsx_ignored_media_still_enforces_bomb_check() -> None:
         read_xlsx(archive_bytes.getvalue())
 
 
+@pytest.fixture
+def compactable_xlsx():
+    fixture = (FIXTURES_DIR / "open-po-exceptions.xlsx").read_bytes()
+    sheet = "xl/worksheets/sheet1.xml"
+    with zipfile.ZipFile(io.BytesIO(fixture)) as source:
+        entries = {name: source.read(name) for name in source.namelist()}
+    row = (
+        b'<row r="7999"><c r="A7999" s="0" t="n"><v>2</v></c></row>'
+        b'<row r="8000"><c r="A8000" s="0" t="n"><f>1+2</f><v>3</v></c></row>'
+    )
+    worksheet = entries[sheet].replace(b"</sheetData>", row + b"</sheetData>")
+    assert worksheet != entries[sheet]
+    budget = sum(map(len, entries.values())) + 512
+
+    def package(xml: bytes, *, styles: bytes | None = None) -> bytes:
+        archive = io.BytesIO()
+        parts = entries if styles is None else entries | {"xl/styles.xml": styles}
+        with zipfile.ZipFile(archive, "w") as output:
+            for name, data in parts.items():
+                output.writestr(name, xml if name == sheet else data)
+        return archive.getvalue()
+
+    empty = b"".join(
+        (
+            f'<row r="{number}" spans="1:1"><c r="A{number}" s="0"'
+            + (' t="n"' if number % 2 else "")
+            + "/></row>"
+        ).encode()
+        for number in range(20, 7500)
+    )
+    oversized = worksheet.replace(row, empty + row)
+    return package, sheet, worksheet, oversized, row, budget
+
+
+def test_read_xlsx_compacts_only_empty_layout_rows(compactable_xlsx, monkeypatch) -> None:
+    package, sheet, worksheet, oversized, row, budget = compactable_xlsx
+    expected = read_xlsx(package(worksheet))
+    assert any("8000" in chunk.locator["range"] for chunk in expected)
+    monkeypatch.setattr(office, "MAX_EXPANDED_BYTES", budget)
+    original = package(oversized)
+
+    assert read_xlsx(original) == expected
+    prepared = office._compact_xlsx_package(original)
+    with zipfile.ZipFile(io.BytesIO(prepared)) as archive:
+        assert archive.read(sheet) == worksheet
+        assert row in archive.read(sheet)
+
+
+@pytest.mark.parametrize("case", ["supported", "input limit", "malformed styles"])
+def test_upload_xlsx_validates_oversized_sheet(
+    compactable_xlsx, monkeypatch, case
+) -> None:
+    package, _, worksheet, oversized, _, budget = compactable_xlsx
+    expected = read_xlsx(package(worksheet))
+    monkeypatch.setattr(detect, "MAX_OFFICE_UNCOMPRESSED_BYTES", budget)
+    monkeypatch.setattr(office, "MAX_EXPANDED_BYTES", budget)
+    if case == "input limit":
+        monkeypatch.setattr(office, "MAX_XLSX_COMPACTION_BYTES", budget * 2)
+
+    stored = []
+    validation_threads = []
+
+    def ingest_bytes(*, kind, data, **_metadata):
+        stored.append((kind, data))
+        return {"id": "uploaded"}
+
+    def verify(stream, kind):
+        validation_threads.append(get_ident())
+        detect.verify_office_zip(stream, kind)
+
+    monkeypatch.setattr(sources, "ingest_bytes", ingest_bytes)
+    monkeypatch.setattr(sources, "verify_office_zip", verify)
+    app = FastAPI()
+    app.include_router(sources.router)
+
+    async def admin():
+        return sources.User(auth_user_id="admin", employee_id="employee", is_admin=True)
+
+    app.dependency_overrides[sources.require_admin] = admin
+    original = package(oversized, styles=b"<styles" if case == "malformed styles" else None)
+
+    async def upload():
+        request_thread = get_ident()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.post(
+                "/sources", files={"file": ("oversized.xlsx", original)}
+            )
+        assert len(validation_threads) == 1
+        assert validation_threads[0] != request_thread
+        return response
+
+    response = asyncio.run(upload())
+
+    if case == "supported":
+        assert response.status_code == 200, response.text
+        assert stored == [(detect.KIND_XLSX, original)]
+        assert read_chunks(*stored[0]) == expected
+    else:
+        assert response.status_code == 413, response.text
+        assert not stored
+
+
+@pytest.mark.parametrize(
+    "failure", ["truncated", "too much evidence", "input limit", "entity declaration"]
+)
+def test_read_xlsx_refuses_incomplete_or_unbounded_compaction(
+    compactable_xlsx, monkeypatch, failure
+) -> None:
+    package, _, _, oversized, _, budget = compactable_xlsx
+    monkeypatch.setattr(office, "MAX_EXPANDED_BYTES", budget)
+    if failure == "truncated":
+        data = package(oversized[:-13])
+    elif failure == "too much evidence":
+        data = package(oversized.replace(b' spans="1:1"', b' hidden="1"'))
+    elif failure == "entity declaration":
+        xml = oversized.replace(
+            b"<worksheet", b'<!DOCTYPE worksheet [<!ENTITY marker "a">]><worksheet', 1
+        )
+        assert xml != oversized
+        data = package(xml)
+    else:
+        data = package(oversized)
+        monkeypatch.setattr(office, "MAX_XLSX_COMPACTION_BYTES", budget * 2)
+
+    with pytest.raises(office.OfficeReadError, match="expansion limit|safely compacted"):
+        read_xlsx(data)
+
+
 def test_pptx_slide_chunks() -> None:
     """PPTX text is chunked per slide with slide locators."""
     data = build_pptx(
@@ -849,6 +1003,144 @@ def test_clickup_design_filter_skips_before_storage_download(db, storage, monkey
         "SELECT read_state, read_error FROM cmap.source WHERE id = %s", (source_id,)
     ).fetchone() == ("skipped", "dropped:clickup_design_asset")
     assert db.execute("SELECT count(*) FROM cmap.chunk").fetchone()[0] == 0
+
+
+def test_clickup_image_reading_is_disabled_by_default(db, storage, monkeypatch) -> None:
+    from brain.config import Settings
+    from brain.read import pipeline
+
+    monkeypatch.setattr(pipeline, "get_settings", lambda: Settings())
+    calls = fake_vision(monkeypatch, "vision_flowchart.json")
+    source_id = db.execute(
+        "INSERT INTO cmap.source "
+        "(kind, title, original_filename, storage_path, sha256, bytes, origin, provider_item_type) "
+        "VALUES ('image', 'ClickUp image', 'flow.png', 'test/clickup-flow.png', "
+        "'clickup-image-sha', 42, 'clickup', 'attachment') RETURNING id::text"
+    ).fetchone()[0]
+    db.commit()
+    downloads = []
+
+    def unexpected_download(path: str) -> bytes:
+        downloads.append(path)
+        pytest.fail(f"Disabled ClickUp image was downloaded: {path}")
+
+    monkeypatch.setattr(storage, "download", unexpected_download)
+    handle_read_source({"payload": {"source_id": source_id}})
+    assert db.execute(
+        "SELECT read_state, read_error FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone() == ("skipped", CLICKUP_IMAGE_DISABLED_REASON)
+    assert downloads == []
+    assert calls == []
+
+
+def test_disabled_clickup_image_with_chunks_returns_without_wiping_them(
+    db, storage, monkeypatch
+) -> None:
+    from brain.config import Settings
+    from brain.read import pipeline
+
+    monkeypatch.setattr(pipeline, "get_settings", lambda: Settings())
+    calls = fake_vision(monkeypatch, "vision_flowchart.json")
+    source_id = db.execute(
+        "INSERT INTO cmap.source "
+        "(kind, title, original_filename, storage_path, sha256, bytes, origin, provider_item_type) "
+        "VALUES ('image', 'ClickUp image', 'flow.png', 'test/clickup-existing.png', "
+        "'clickup-image-existing-sha', 42, 'clickup', 'attachment') RETURNING id::text"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 0, '{}'::jsonb, 'Previously read image evidence.', 4)",
+        (source_id,),
+    )
+    db.commit()
+
+    def unexpected_download(path: str) -> bytes:
+        pytest.fail(f"Disabled ClickUp image was downloaded: {path}")
+
+    monkeypatch.setattr(storage, "download", unexpected_download)
+    handle_read_source({"payload": {"source_id": source_id}})
+    assert db.execute(
+        "SELECT read_state, read_error FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone() == ("queued", None)
+    assert db.execute(
+        "SELECT text FROM cmap.chunk WHERE source_id = %s", (source_id,)
+    ).fetchone()[0] == "Previously read image evidence."
+    assert calls == []
+
+
+def test_uploaded_image_still_reads_and_clickup_image_can_be_enabled(
+    db, storage, monkeypatch
+) -> None:
+    from brain.config import Settings
+    from brain.read import pipeline
+
+    image_bytes = (FIXTURES_DIR / "licensing-approval-flowchart.png").read_bytes()
+    calls = fake_vision(monkeypatch, "vision_flowchart.json")
+    fake_embeddings(monkeypatch)
+
+    def insert_source(origin: str | None, title: str) -> str:
+        source_id = db.execute(
+            "INSERT INTO cmap.source "
+            "(kind, title, original_filename, storage_path, sha256, bytes, origin, provider_item_type) "
+            "VALUES ('image', %s, 'flow.png', %s, %s, %s, %s, %s) RETURNING id::text",
+            (
+                title,
+                f"test/{title}.png",
+                f"{title}-sha",
+                len(image_bytes),
+                origin,
+                "attachment" if origin == "clickup" else None,
+            ),
+        ).fetchone()[0]
+        storage.upload(f"test/{title}.png", image_bytes, "image/png")
+        db.commit()
+        return source_id
+
+    monkeypatch.setattr(pipeline, "get_settings", lambda: Settings())
+    uploaded_id = insert_source(None, "manual-flow")
+    handle_read_source({"payload": {"source_id": uploaded_id}})
+    assert db.execute(
+        "SELECT read_state FROM cmap.source WHERE id = %s", (uploaded_id,)
+    ).fetchone()[0] == "extracting"
+    assert len(calls) == 1
+
+    monkeypatch.setattr(
+        pipeline,
+        "get_settings",
+        lambda: Settings(brain_clickup_image_reading_enabled=True),
+    )
+    clickup_id = insert_source("clickup", "opted-in-clickup-flow")
+    handle_read_source({"payload": {"source_id": clickup_id}})
+    assert db.execute(
+        "SELECT read_state FROM cmap.source WHERE id = %s", (clickup_id,)
+    ).fetchone()[0] == "extracting"
+    assert len(calls) == 2
+
+
+def test_clickup_pdf_attachment_still_reads(db, storage, monkeypatch) -> None:
+    from brain.config import Settings
+    from brain.read import pipeline
+
+    monkeypatch.setattr(pipeline, "get_settings", lambda: Settings())
+    fake_embeddings(monkeypatch)
+    pdf_bytes = (FIXTURES_DIR / "licensing-approval-procedure.pdf").read_bytes()
+    storage.upload("test/clickup-procedure.pdf", pdf_bytes, "application/pdf")
+    source_id = db.execute(
+        "INSERT INTO cmap.source "
+        "(kind, title, original_filename, storage_path, sha256, bytes, origin, provider_item_type) "
+        "VALUES ('pdf', 'ClickUp PDF', 'procedure.pdf', 'test/clickup-procedure.pdf', "
+        "'clickup-pdf-sha', %s, 'clickup', 'attachment') RETURNING id::text",
+        (len(pdf_bytes),),
+    ).fetchone()[0]
+    db.commit()
+
+    handle_read_source({"payload": {"source_id": source_id}})
+    assert db.execute(
+        "SELECT read_state FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone()[0] == "extracting"
+    assert db.execute(
+        "SELECT count(*) FROM cmap.chunk WHERE source_id = %s", (source_id,)
+    ).fetchone()[0] > 0
 
 
 @pytest.mark.parametrize("context_change", ["new_parent", "renamed_task"])

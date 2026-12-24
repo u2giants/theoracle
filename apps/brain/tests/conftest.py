@@ -37,9 +37,11 @@ CREATE TABLE IF NOT EXISTS public.employees (
   role text,
   is_admin boolean NOT NULL DEFAULT false,
   disabled_at timestamp,
-  locale text
+  locale text,
+  created_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE public.employees ADD COLUMN IF NOT EXISTS locale text;
+ALTER TABLE public.employees ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
 ALTER TABLE public.employees ADD COLUMN IF NOT EXISTS department text;
 ALTER TABLE public.employees ADD COLUMN IF NOT EXISTS departments text[] DEFAULT '{}';
 CREATE TABLE IF NOT EXISTS public.employee_identities (
@@ -107,8 +109,13 @@ def _brain_env() -> None:
 def _clean_cmap() -> None:
     """Empty the intake tables so every test starts from zero sources."""
     from brain.answer.answer import flush_traces
+    from brain.graph import project as graph_project
 
     flush_traces()
+    graph_project._last_status_recompute = None
+    from brain import llm as _llm
+
+    _llm._credit_out_until.clear()
     get_settings.cache_clear()
     settings = get_settings()
     with psycopg.connect(settings.database_url, connect_timeout=5) as conn:
@@ -121,7 +128,8 @@ def _clean_cmap() -> None:
             "cmap.authority_rule, cmap.company_constitution, cmap.business_term, "
             "cmap.clickup_task_event, cmap.clickup_webhook, cmap.clickup_process_capture, "
             "cmap.clickup_content_item, cmap.source_parent_link, "
-            "cmap.openai_batch_item CASCADE"
+            "cmap.openai_batch_item, cmap.flex_result_cache, cmap.model_route_guard, "
+            "cmap.email_conversation_alias, cmap.community_clustering CASCADE"
         )
         conn.execute(
             "INSERT INTO cmap.worker_setting (id, draining, reason, updated_by) "
@@ -131,6 +139,9 @@ def _clean_cmap() -> None:
         )
         conn.commit()
     clear_seat_cache()
+    from brain.route_guard import clear_cache as clear_route_guard_cache
+
+    clear_route_guard_cache()
     from brain.constitution import clear_cache as _clear_constitution_cache
 
     _clear_constitution_cache()
@@ -278,7 +289,9 @@ def fake_scaledown(monkeypatch: pytest.MonkeyPatch, *names: str) -> FakeScaleDow
     monkeypatch.setenv("BRAIN_DECISION_MODEL", "liquid/d1.3-ultra")
     if not os.environ.get("OPENROUTER_API_KEY"):
         monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
-    if not os.environ.get("BRAIN_FLAT_MODEL") and not os.environ.get("BRAIN_FRONTIER_MODEL"):
+    if not os.environ.get("BRAIN_FLAT_MODEL") and not os.environ.get(
+        "BRAIN_FRONTIER_MODEL"
+    ):
         monkeypatch.setenv("BRAIN_FLAT_MODEL", "test/flat")
     get_settings.cache_clear()
 
@@ -401,6 +414,16 @@ def fake_relations(
     fake = FakeRelations(name)
     monkeypatch.setattr(relations, "_post_chat", fake)
     return fake
+
+
+@pytest.fixture(autouse=True)
+def _no_retention_list(monkeypatch):
+    """Tests must not read OpenRouter's public list of no-retention hosts."""
+    import time  # noqa: PLC0415
+
+    from brain import provider_registry  # noqa: PLC0415
+
+    monkeypatch.setattr(provider_registry, "_ZDR_CACHE", (time.monotonic(), frozenset()))
 
 
 @pytest.fixture(autouse=True)

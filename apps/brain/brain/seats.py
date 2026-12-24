@@ -1,13 +1,15 @@
-"""Per-stage model seats (Albert's direction 2026-11-03).
+"""Per-stage model seats, endpoints and provider keys.
 
-Each of the model-touching stages reads its model from
-``cmap.model_seat`` when the admin model page has set one, else from the env
-seat it always used (plan §11). Model ids still never appear in code: the
-table holds whatever the admin picked, and the env stays the fallback.
+When the shared POP database is configured (``SHARED_AI_DATABASE_URL``), the
+POP Admin AI Settings screen is the only source of models, endpoints and keys
+(Albert 2026-12-11, #1363): ``cmap.model_seat`` and every env model or key are
+ignored, and a stage the screen leaves empty has no model. Without the shared
+database (local dev, tests) the local page seat and env seat still apply.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import threading
@@ -28,6 +30,10 @@ _SHARED_CACHE_SECONDS = 3600.0
 _SHARED_ERROR_RETRY_SECONDS = 60.0
 _shared_cache: dict[str, str] = {}
 _shared_provider_rules_cache: list[dict[str, Any]] | None = None
+_shared_model_routes: dict[str, str] = {}
+_shared_model_fallbacks: dict[str, str] = {}
+_shared_stage_fallbacks: dict[str, str] = {}
+_shared_provider_keys: dict[str, str] = {}
 _shared_cache_at = 0.0
 _shared_next_attempt_at = 0.0
 _shared_lock = threading.Lock()
@@ -37,6 +43,7 @@ STAGES = (
     "embed",
     "flat",
     "relations",
+    "relations_second",
     "relations_messages",
     "resolve",
     "process",
@@ -50,6 +57,14 @@ STAGES = (
     "interview_helper",
     "interview_clarify",
     "intake_gate",
+    "decision",
+    "workflow_vision",
+    "message_function",
+)
+
+# Stages that may stay empty: the feature is off (or falls back) without a model.
+OPTIONAL_STAGES = frozenset(
+    {"decision", "workflow_vision", "message_function", "relations_second"}
 )
 
 # Seats change rarely; a short cache keeps one lookup per call off the hot path
@@ -71,6 +86,10 @@ def clear_cache() -> None:
     with _shared_lock:
         _shared_cache.clear()
         _shared_provider_rules_cache = None
+        _shared_model_routes.clear()
+        _shared_model_fallbacks.clear()
+        _shared_stage_fallbacks.clear()
+        _shared_provider_keys.clear()
         _shared_cache_at = 0.0
         _shared_next_attempt_at = 0.0
 
@@ -91,7 +110,76 @@ def _fetch_shared_ai_payload(supabase_url: str, service_role_key: str) -> dict[s
         },
     )
     with urllib.request.urlopen(req, timeout=5.0) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        payload = json.loads(resp.read().decode("utf-8"))
+    try:
+        routes_req = urllib.request.Request(
+            f"{supabase_url.rstrip('/')}/rest/v1/rpc/get_ai_model_routes",
+            data=body,
+            method="POST",
+            headers=dict(req.headers),
+        )
+        with urllib.request.urlopen(routes_req, timeout=5.0) as resp:
+            payload["model_routes"] = json.loads(resp.read().decode("utf-8"))
+    except Exception:  # noqa: BLE001 - older shared database: keep prefix routing
+        pass
+    return payload
+
+
+def screen_only(settings: Settings) -> bool:
+    """True when POP Admin is the only source of models, endpoints and keys (#1363)."""
+    return bool((settings.shared_ai_database_url or "").strip())
+
+
+def _encryption_key(secret: str) -> bytes:
+    """Derive the AES key as central_admin server/src/config.ts parseEncryptionSecret does."""
+    raw = secret.strip()
+    if len(raw) == 64 and all(c in "0123456789abcdefABCDEF" for c in raw):
+        return bytes.fromhex(raw)
+    try:
+        decoded = base64.b64decode(raw, validate=True)
+    except ValueError:
+        decoded = b""
+    if len(decoded) == 32:
+        return decoded
+    from cryptography.hazmat.primitives import hashes  # noqa: PLC0415
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF  # noqa: PLC0415
+
+    return HKDF(
+        algorithm=hashes.SHA256(), length=32,
+        salt=b"pop-central-admin", info=b"ai-provider-keys-v1",
+    ).derive(raw.encode("utf-8"))
+
+
+def _unseal_keys(rows: Any, secret: str | None) -> dict[str, str]:
+    """Unseal POP Admin's AES-256-GCM provider keys; never logs a value."""
+    if not isinstance(rows, list) or not rows:
+        return {}
+    if not secret:
+        logger.error("AI_KEY_ENCRYPTION_SECRET is not set; POP Admin provider keys stay sealed")
+        return {}
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: PLC0415
+
+    aes = AESGCM(_encryption_key(secret))
+    keys: dict[str, str] = {}
+    for row in rows:
+        if not isinstance(row, dict) or not row.get("provider_id"):
+            continue
+        provider = str(row["provider_id"]).strip().lower()
+        try:
+            sealed = base64.b64decode(row["ciphertext_b64"]) + base64.b64decode(row["auth_tag_b64"])
+            keys[provider] = aes.decrypt(
+                base64.b64decode(row["iv_b64"]), sealed, None,
+            ).decode("utf-8").strip()
+        except Exception:  # noqa: BLE001 - name the provider, never the value
+            logger.error("POP Admin key for provider %s could not be unsealed", provider)
+    return keys
+
+
+def screen_provider_key(settings: Settings, provider_id: str) -> str | None:
+    """The POP Admin key for a screen provider id (openai, anthropic, straitly, zai, ...)."""
+    _shared_ai_seats(settings)
+    with _shared_lock:
+        return _shared_provider_keys.get(provider_id) or None
 
 
 def _shared_backend_config(settings: Settings) -> tuple[str | None, str, str] | None:
@@ -126,14 +214,18 @@ def _shared_ai_seats(settings: Settings) -> dict[str, str]:
         )
         assignments = payload.get("assignments")
         next_seats: dict[str, str] = {}
+        next_stage_fallbacks: dict[str, str] = {}
         if isinstance(assignments, list):
             for row in assignments:
                 if not isinstance(row, dict):
                     continue
                 key = str(row.get("feature_key") or "").strip()
                 model = str(row.get("primary_model") or "").strip()
+                fallback_model = str(row.get("fallback_model") or "").strip()
                 if key in STAGES and model:
                     next_seats[key] = model
+                if key in STAGES and fallback_model:
+                    next_stage_fallbacks[key] = fallback_model
         rules_payload = payload.get("provider_rules")
         provider_rules = (
             [dict(row) for row in rules_payload if isinstance(row, dict)]
@@ -141,10 +233,37 @@ def _shared_ai_seats(settings: Settings) -> dict[str, str]:
             else None
         )
         complete_snapshot = isinstance(assignments, list) and provider_rules is not None
+        routes_payload = payload.get("model_routes")
+        next_routes = {
+            str(row.get("model_id") or "").strip().lower(): str(row.get("provider_endpoint") or "").strip().lower()
+            for row in (routes_payload if isinstance(routes_payload, list) else [])
+            if isinstance(row, dict) and row.get("model_id") and row.get("provider_endpoint")
+        }
+        # popcre/shared-db#7649: endpoint retried when the chosen one fails.
+        next_fallbacks = {
+            str(row.get("model_id") or "").strip().lower(): str(row.get("fallback_endpoint") or "").strip().lower()
+            for row in (routes_payload if isinstance(routes_payload, list) else [])
+            if isinstance(row, dict) and row.get("model_id") and row.get("provider_endpoint")
+        }
+        keys_payload = payload.get("provider_keys")
+        next_keys = (
+            _unseal_keys(keys_payload, settings.ai_key_encryption_secret)
+            if isinstance(keys_payload, list) else None
+        )
         with _shared_lock:
+            if next_keys is not None:
+                _shared_provider_keys.clear()
+                _shared_provider_keys.update(next_keys)
+            if isinstance(routes_payload, list):
+                _shared_model_routes.clear()
+                _shared_model_routes.update(next_routes)
+                _shared_model_fallbacks.clear()
+                _shared_model_fallbacks.update(next_fallbacks)
             if isinstance(assignments, list):
                 _shared_cache.clear()
                 _shared_cache.update(next_seats)
+                _shared_stage_fallbacks.clear()
+                _shared_stage_fallbacks.update(next_stage_fallbacks)
             if provider_rules is not None:
                 _shared_provider_rules_cache = provider_rules
             _shared_cache_at = time.monotonic()
@@ -158,6 +277,20 @@ def _shared_ai_seats(settings: Settings) -> dict[str, str]:
             return dict(_shared_cache)
 
 
+def shared_model_routes(settings: Settings) -> dict[str, str]:
+    """POP Admin endpoint per bare model id for Oracle (popcre/shared-db#7623)."""
+    _shared_ai_seats(settings)
+    with _shared_lock:
+        return dict(_shared_model_routes)
+
+
+def shared_model_fallbacks(settings: Settings) -> dict[str, str]:
+    """POP Admin fallback endpoint per bare model id ('' = none) (popcre/shared-db#7649)."""
+    _shared_ai_seats(settings)
+    with _shared_lock:
+        return dict(_shared_model_fallbacks)
+
+
 def shared_provider_rules(settings: Settings) -> list[dict[str, Any]] | None:
     """Return last-good rules, or None until a valid rule snapshot has loaded."""
     _shared_ai_seats(settings)
@@ -167,7 +300,22 @@ def shared_provider_rules(settings: Settings) -> list[dict[str, Any]] | None:
         return [dict(row) for row in _shared_provider_rules_cache]
 
 
+_MODEL_FIELDS = tuple(
+    name for name in Settings.model_fields
+    if name.startswith("brain_") and name.endswith("_model")
+)
+
+
+def _model_view(settings: Settings) -> Settings:
+    """In screen-only mode every env model reads as unset."""
+    if not screen_only(settings):
+        return settings
+    return settings.model_copy(update=dict.fromkeys(_MODEL_FIELDS))
+
+
 def _effective_seats(settings: Settings) -> dict[str, str]:
+    if screen_only(settings):
+        return _shared_ai_seats(settings)
     seats = _db_seats()
     shared = _shared_ai_seats(settings)
     if not shared:
@@ -203,7 +351,16 @@ def _db_seats() -> dict[str, str]:
 
 
 def env_model(settings: Settings, stage: str) -> str | None:
-    """The env seat a stage used before the admin page could choose."""
+    """The env seat a stage used before the admin page could choose (None when screen-only)."""
+    settings = _model_view(settings)
+    if stage == "decision":
+        return settings.brain_decision_model
+    if stage == "workflow_vision":
+        return settings.brain_workflow_vision_model
+    if stage == "relations_second":
+        return settings.brain_second_relations_model
+    if stage == "message_function":
+        return settings.brain_message_function_model
     if stage == "vision":
         return settings.brain_vision_model
     if stage == "embed":
@@ -240,6 +397,9 @@ def _resolve_stage(
     """Return ``(model, source)`` for ``stage``, keeping stage_model and seat_report aligned."""
     if stage not in STAGES:
         raise ValueError(f"unknown model stage {stage!r}")
+    if screen_only(settings):
+        model = seats.get(stage)
+        return (model, "page") if model else (None, "env")
     if stage == "relations_messages":
         if seats.get("relations_messages"):
             return seats["relations_messages"], "page"
@@ -278,6 +438,94 @@ def _resolve_stage(
 def stage_model(settings: Settings, stage: str) -> str | None:
     """The model a stage should call: POP Admin shared seat, else local page seat, else env seat."""
     model, _source = _resolve_stage(settings, stage, _effective_seats(settings))
+    if not model and stage not in OPTIONAL_STAGES and screen_only(settings):
+        logger.error("POP Admin AI Settings has no model for stage %s", stage)
+    return model
+
+
+# Runner-ups are drawn from the blind stage and image-reading evaluations in
+# evals/bakeoffs/muse-ember-1.1-2026-12.md,
+# evals/bakeoffs/image-reading-2026-12-10/results.md, and
+# evals/bakeoffs/company-map-model-stage-results.md.
+_STAGE_RUNNER_UPS: dict[str, dict[str, str]] = {
+    "relations_messages": {"gpt-6-luna": "meta-direct/muse-ember-1.1", "muse-ember-1.1": "openai-direct/gpt-6-luna"},
+    "relations": {"muse-spark-1.3-contributor": "z-ai/glm-5.3", "glm-5.3": "meta-direct/muse-spark-1.3-contributor"},
+    "vision": {"gpt-6-luna": "anthropic-direct/claude-haiku-5-5", "claude-haiku-5-5": "meta-direct/muse-ember-1.1"},
+    "flat": {"muse-ember-1.1": "z-ai/glm-5.3-flash", "glm-5.3-flash": "meta-direct/muse-ember-1.1"},
+}
+for _stage in ("resolve", "contradictions", "reports", "process", "recommend", "intake_gate", "grade"):
+    _STAGE_RUNNER_UPS[_stage] = {"gpt-6-luna": "meta-direct/muse-ember-1.1", "muse-ember-1.1": "openai-direct/gpt-6-luna"}
+# #768 C1 (coordinator, 2026-12-14): OpenAI direct is out of credit and Meta
+# rate-limits resolve, so resolve falls back to gpt-5-nano on Straitly
+# ($0.05/$0.40 per 1M, cheaper than both muse-ember and Luna).
+_STAGE_RUNNER_UPS["resolve"] = {
+    "gpt-6-luna": "meta-direct/muse-ember-1.1",
+    "muse-ember-1.1": "straitly-direct/openai/gpt-5-nano",
+}
+for _stage in ("answer", "converse", "interview_clarify"):
+    _STAGE_RUNNER_UPS[_stage] = {"claude-haiku-5-5": "meta-direct/muse-ember-1.1"}
+for _stage in ("answer_global", "interview_helper"):
+    _STAGE_RUNNER_UPS[_stage] = {"muse-ember-1.1": "anthropic-direct/claude-haiku-5-5"}
+_GENERIC_RUNNER_UPS = {
+    "gpt-6-luna": "meta-direct/muse-ember-1.1",
+    "muse-ember-1.1": "openai-direct/gpt-6-luna",
+    "claude-haiku-5-5": "meta-direct/muse-ember-1.1",
+    "muse-spark-1.3-contributor": "z-ai/glm-5.3",
+    "glm-5.3-flash": "meta-direct/muse-ember-1.1",
+}
+
+
+def stage_fallback_model(
+    settings: Settings,
+    stage: str | None = None,
+    *,
+    primary_model: str | None = None,
+    task_scopes: tuple[str, ...] = ("text",),
+) -> str | None:
+    """Return the first keyed POP Admin or bake-off runner-up for a stage."""
+    from brain.llm import _CLAUDE_VERSION_DOT, bare_model_id, has_provider_key  # noqa: PLC0415
+
+    def _norm(model_name: str) -> str:
+        return _CLAUDE_VERSION_DOT.sub("-", bare_model_id(model_name))
+
+    _shared_ai_seats(settings)
+    primary = _norm(primary_model or "")
+    candidates: list[str] = []
+    if stage:
+        with _shared_lock:
+            configured = _shared_stage_fallbacks.get(stage)
+        if configured:
+            candidates.append(configured)
+        # Keys are matched normalized: "muse-ember-1.1" normalizes to
+        # "muse-ember-1-1", so a raw lookup never found its runner-up.
+        stage_table = {_norm(k): v for k, v in _STAGE_RUNNER_UPS.get(stage, {}).items()}
+        if (candidate := stage_table.get(primary)):
+            candidates.append(candidate)
+    generic = {_norm(k): v for k, v in _GENERIC_RUNNER_UPS.items()}
+    if primary == "gpt-6-luna" and any("vision" in scope for scope in task_scopes):
+        candidates.append("anthropic-direct/claude-haiku-5-5")
+    elif primary in generic:
+        candidates.append(generic[primary])
+    for candidate in candidates:
+        if _norm(candidate) != primary and has_provider_key(candidate, settings):
+            return candidate
+    return None
+
+
+def frontier_model(settings: Settings) -> str | None:
+    """The general frontier model: env off the shared DB, else the screen's reports seat."""
+    if screen_only(settings):
+        return stage_model(settings, "reports")
+    return settings.brain_frontier_model
+
+
+CODEX_PREFIX = "codex-cli/"
+
+
+def grade_api_model(model: str | None) -> str | None:
+    """Resolve the API equivalent of a subscription-only grade seat."""
+    if model and model.startswith(CODEX_PREFIX):
+        return "openai/" + model.removeprefix(CODEX_PREFIX)
     return model
 
 
@@ -285,13 +533,13 @@ def message_relations_chosen(settings: Settings) -> bool:
     """Whether a dedicated message-relations seat or env model is configured (#607)."""
     return (
         "relations_messages" in _effective_seats(settings)
-        or settings.brain_message_relations_model is not None
+        or _model_view(settings).brain_message_relations_model is not None
     )
 
 
 def flat_model_chosen(settings: Settings) -> bool:
     """Whether a POP Admin / page seat or ``BRAIN_FLAT_MODEL`` configures the flat model."""
-    return "flat" in _effective_seats(settings) or settings.brain_flat_model is not None
+    return "flat" in _effective_seats(settings) or _model_view(settings).brain_flat_model is not None
 
 
 def seat_report(settings: Settings) -> dict[str, dict[str, Any]]:

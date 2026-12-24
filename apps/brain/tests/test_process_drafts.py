@@ -1,12 +1,19 @@
 """Keep demo questions out of the live process benchmark."""
 
+import json
+
 from brain.eval.process_drafts import process_examples, refresh
 from brain.eval.run import SEED_PATH, load_seed
 from brain.extract.designflow_licensing import Item, ingest_item
 
 
-def test_refresh_uses_actual_chronology_and_preserves_edited_drafts(db):
-    load_seed()
+def test_refresh_uses_actual_chronology_and_preserves_edited_drafts(db, tmp_path):
+    seed = json.loads(SEED_PATH.read_text(encoding="utf-8"))
+    old_seed = tmp_path / "old-seed.json"
+    old_seed.write_text(
+        json.dumps({"questions": seed["superseded_questions"]}), encoding="utf-8"
+    )
+    assert load_seed(old_seed) == 5
     db.execute(
         "UPDATE cmap.eval_question SET expected_points=ARRAY['staff correction'] "
         "WHERE question='Where does licensing approval stall and why?'"
@@ -29,7 +36,7 @@ def test_refresh_uses_actual_chronology_and_preserves_edited_drafts(db):
     assert points == ["Concept Approved", "3 days"]
     assert len(sources) == 1
     added, retired = refresh(db, (SEED_PATH,))
-    assert added == 1 and retired > 0
+    assert (added, retired) == (1, 4)
     assert refresh(db, (SEED_PATH,)) == (0, 0)
     assert db.execute(
         "SELECT retired_at FROM cmap.eval_question WHERE expected_points=ARRAY['staff correction']"

@@ -6,7 +6,9 @@ import hashlib
 import json
 import re
 from collections import Counter, defaultdict
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from threading import Lock
@@ -63,34 +65,87 @@ JOURNEY_STAGE_NAMES = (
 )
 _JOURNEY_STATUS_GROUPS: dict[str, tuple[str, ...]] = {
     "Design": (
-        "idea", "ideas", "idea new prod form", "new prod frmt idea", "idea adopted",
-        "idea adoptd", "idea notes", "buyers insight", "licensor insight",
-        "licensorinsight", "expansion notes", "store shopping", "dsn in work",
-        "dsn int apprv", "design in prog", "design brief", "design complete",
-        "design done", "design - done", "design -done", "prod creation",
-        "int apprvd/selections made", "int apprvd", "sku created", "tech packing",
-        "tech pack review", "factory files", "michele appr", "michele approval",
-        "mishel approval", "albert approv",
+        "idea",
+        "ideas",
+        "idea new prod form",
+        "new prod frmt idea",
+        "idea adopted",
+        "idea adoptd",
+        "idea notes",
+        "buyers insight",
+        "licensor insight",
+        "licensorinsight",
+        "expansion notes",
+        "store shopping",
+        "dsn in work",
+        "dsn int apprv",
+        "design in prog",
+        "design brief",
+        "design complete",
+        "design done",
+        "design - done",
+        "design -done",
+        "prod creation",
+        "int apprvd/selections made",
+        "int apprvd",
+        "sku created",
+        "tech packing",
+        "tech pack review",
+        "factory files",
+        "michele appr",
+        "michele approval",
+        "mishel approval",
+        "albert approv",
     ),
     "Licensing approval": (
-        "ready to submit", "concp subm", "concp apprv", "concp apprv comments",
-        "needs revision", "revisions", "lsheet ready to submit", "lsheet subm",
-        "lsheet submited", "lsheet apprv", "licensor approv", "licensor pr request",
+        "ready to submit",
+        "concp subm",
+        "concp apprv",
+        "concp apprv comments",
+        "needs revision",
+        "revisions",
+        "lsheet ready to submit",
+        "lsheet subm",
+        "lsheet submited",
+        "lsheet apprv",
+        "licensor approv",
+        "licensor pr request",
         "prepro apprvd",
     ),
     "Sampling": (
-        "smpl req", "sales asks smpl", "smpl recvd", "smpl recv", "smpl sent lic",
-        "smpl revision", "smpl shipd", "smpl apprvd", "sampling", "creating rfq",
-        "rfq lines", "task list rfq", "asking factories", "sourcing getting details",
-        "conversation with factory", "waiting for factory", "factory cannot",
-        "costing sheet elaboration", "costing sheet approval",
+        "smpl req",
+        "sales asks smpl",
+        "smpl recvd",
+        "smpl recv",
+        "smpl sent lic",
+        "smpl revision",
+        "smpl shipd",
+        "smpl apprvd",
+        "sampling",
+        "creating rfq",
+        "rfq lines",
+        "task list rfq",
+        "asking factories",
+        "sourcing getting details",
+        "conversation with factory",
+        "waiting for factory",
+        "factory cannot",
+        "costing sheet elaboration",
+        "costing sheet approval",
     ),
     "Production": ("prod apprv", "prod apprvd", "send out art for po", "pps audit"),
     "Shipping": (),
     "Customer": (
-        "with buyer for approval", "buyer approv", "buyer approval",
-        "price req/buyer aprroving", "check with sales", "fwd sales", "sales approved",
-        "approved for future orders", "customer project", "cust proj completed",
+        "with buyer for approval",
+        "buyer approv",
+        "buyer approval",
+        "price req/buyer aprroving",
+        "check with sales",
+        "fwd sales",
+        "sales approved",
+        "approved for future orders",
+        "customer project",
+        "cust proj completed",
     ),
 }
 JOURNEY_STAGES: dict[str, str] = {
@@ -100,9 +155,16 @@ JOURNEY_STAGES: dict[str, str] = {
 }
 NON_PRODUCT_LISTS = frozenset(
     {
-        "sprint 1", "sprint 2", "sprint 3", "freelancers generic",
-        "freelancers licensed", "licensing administration tasks",
-        "general presentations", "list", "nathalie - tasks", "carlos",
+        "sprint 1",
+        "sprint 2",
+        "sprint 3",
+        "freelancers generic",
+        "freelancers licensed",
+        "licensing administration tasks",
+        "general presentations",
+        "list",
+        "nathalie - tasks",
+        "carlos",
     }
 )
 
@@ -114,6 +176,8 @@ def journey_stage(status: str | None, list_name: str | None) -> str | None:
     if list_name and list_name.strip().casefold() in NON_PRODUCT_LISTS:
         return None
     return JOURNEY_STAGES.get(" ".join(status.split()).casefold())
+
+
 WEBHOOK_FIELDS = {
     "taskCreated": "created",
     "taskMoved": "list",
@@ -341,6 +405,8 @@ def _actor(
     *,
     verified_viewer_event: bool = False,
 ) -> tuple[str | None, str | None]:
+    if team not in catalog.verified_workspaces:
+        return None, None
     actor_ref = _ref(event["actor_ref"])
     if actor_ref and _is_clickbot(actor_ref.casefold()):
         return None, None
@@ -552,73 +618,82 @@ _CATALOG_KEYS = (
 
 
 def _load_catalog(
-    conn: Any, token: str | None, *, create_people: bool = False
+    pool: Any, token: str | None, *, create_people: bool = False
 ) -> Catalog:
     catalog = Catalog()
     observed_stages: dict[tuple[str, str], set[str]] = defaultdict(set)
     source_accounts: dict[str, list[dict]] = defaultdict(list)
     expected_workspaces: set[str] = set()
-    # Only the keys the catalog reads leave the database: whole task headers
-    # (descriptions, custom fields) are ~100 MB and made the reload time out.
-    for (raw,) in conn.execute(
-        f"SELECT {_CATALOG_KEYS.format(col='raw')} FROM cmap.intake_item "
-        "WHERE origin = 'clickup' "
-        "AND external_id = 'task:' || thread_key || ':header' "
-        "AND retracted_at IS NULL UNION ALL "
-        f"SELECT {_CATALOG_KEYS.format(col='context')} "
-        "FROM cmap.clickup_process_capture "
-        "WHERE context IS NOT NULL AND NOT suppressed"
-    ):
-        raw = raw or {}
-        list_info = raw.get("list") or {}
-        list_id, name = _ref(list_info.get("id")), _ref(list_info.get("name"))
-        team = _ref(raw.get("team_id")) or ""
-        if team:
-            expected_workspaces.add(team)
-            # These are provider account records. They establish aliases and email
-            # provenance only; each event must still supply its own actor reference.
-            source_accounts[team].extend(_header_accounts(raw))
-        if not list_id:
-            continue
-        if name:
-            catalog.names[(team, name.casefold())].add(list_id)
-        catalog.boards[list_id] = {
-            "name": name,
-            "folder_id": _name(raw.get("folder"), "id"),
-            "space_id": _name(raw.get("space"), "id"),
-        }
-        status = raw.get("status") or {}
-        label = _ref(status.get("status"))
-        if label and (stage := STAGES.get(status.get("type"))):
-            observed_stages[(list_id, label.casefold())].add(stage)
+    # Database reads and writes each take their own short checkout: the
+    # ClickUp HTTP calls below must not pin a pooled connection (#768).
+    with pool.connection() as conn:
+        # Reading every task header passes the 2-minute limit while the
+        # database is IO-bound (#768, 2026-12-08).
+        conn.execute("SET LOCAL statement_timeout = '10min'")
+        # Only the keys the catalog reads leave the database: whole task headers
+        # (descriptions, custom fields) are ~100 MB and made the reload time out.
+        for (raw,) in conn.execute(
+            f"SELECT {_CATALOG_KEYS.format(col='raw')} FROM cmap.intake_item "
+            "WHERE origin = 'clickup' "
+            "AND external_id = 'task:' || thread_key || ':header' "
+            "AND retracted_at IS NULL UNION ALL "
+            f"SELECT {_CATALOG_KEYS.format(col='context')} "
+            "FROM cmap.clickup_process_capture "
+            "WHERE context IS NOT NULL AND NOT suppressed"
+        ):
+            raw = raw or {}
+            list_info = raw.get("list") or {}
+            list_id, name = _ref(list_info.get("id")), _ref(list_info.get("name"))
+            team = _ref(raw.get("team_id")) or ""
+            if team:
+                expected_workspaces.add(team)
+                # These are provider account records. They establish aliases and email
+                # provenance only; each event must still supply its own actor reference.
+                source_accounts[team].extend(_header_accounts(raw))
+            if not list_id:
+                continue
+            if name:
+                catalog.names[(team, name.casefold())].add(list_id)
+            catalog.boards[list_id] = {
+                "name": name,
+                "folder_id": _name(raw.get("folder"), "id"),
+                "space_id": _name(raw.get("space"), "id"),
+            }
+            status = raw.get("status") or {}
+            label = _ref(status.get("status"))
+            if label and (stage := STAGES.get(status.get("type"))):
+                observed_stages[(list_id, label.casefold())].add(stage)
 
-    for team, user, assignee, resolver in conn.execute(
-        """
-        SELECT coalesce(h.raw->>'team_id', cap.context->>'team_id'),
-               i.raw->'user', i.raw->'assignee', i.raw->'resolved_by'
-        FROM cmap.intake_item i
-        LEFT JOIN cmap.intake_item h ON h.origin = 'clickup'
-          AND h.external_id = 'task:' || i.thread_key || ':header' AND h.retracted_at IS NULL
-        LEFT JOIN cmap.clickup_process_capture cap ON cap.task_id = i.thread_key AND NOT cap.suppressed
-        WHERE i.origin = 'clickup' AND i.retracted_at IS NULL
-          AND i.external_id <> 'task:' || i.thread_key || ':header'
-          AND (i.raw ? 'user' OR i.raw ? 'assignee' OR i.raw ? 'resolved_by')
-        """
-    ):
-        if team:
-            source_accounts[team].extend(
-                user for user in (user, assignee, resolver) if isinstance(user, dict)
-            )
+        for team, user, assignee, resolver in conn.execute(
+            """
+            SELECT coalesce(h.raw->>'team_id', cap.context->>'team_id'),
+                   i.raw->'user', i.raw->'assignee', i.raw->'resolved_by'
+            FROM cmap.intake_item i
+            LEFT JOIN cmap.intake_item h ON h.origin = 'clickup'
+              AND h.external_id = 'task:' || i.thread_key || ':header' AND h.retracted_at IS NULL
+            LEFT JOIN cmap.clickup_process_capture cap ON cap.task_id = i.thread_key AND NOT cap.suppressed
+            WHERE i.origin = 'clickup' AND i.retracted_at IS NULL
+              AND i.external_id <> 'task:' || i.thread_key || ':header'
+              AND (i.raw ? 'user' OR i.raw ? 'assignee' OR i.raw ? 'resolved_by')
+            """
+        ):
+            if team:
+                source_accounts[team].extend(
+                    user
+                    for user in (user, assignee, resolver)
+                    if isinstance(user, dict)
+                )
 
-    catalog.stages.update(
-        (key, next(iter(stages)))
-        for key, stages in observed_stages.items()
-        if len(stages) == 1
-    )
+        catalog.stages.update(
+            (key, next(iter(stages)))
+            for key, stages in observed_stages.items()
+            if len(stages) == 1
+        )
     if not token:
         if create_people:
             raise ActorRosterUnavailable("ClickUp roster verification is unavailable")
-        _load_identities(conn, [], catalog, source_accounts)
+        with pool.connection() as conn:
+            _load_identities(conn, [], catalog, source_accounts)
         return catalog
     with httpx.Client(headers={"Authorization": token}, timeout=5) as client:
         payload = _clickup_get(client, "/team")
@@ -653,7 +728,7 @@ def _load_catalog(
                 "ClickUp returned an incomplete workspace roster"
             )
         list_ids = [] if create_people else list(catalog.boards)
-        with ThreadPoolExecutor(max_workers=8) as executor:
+        with ThreadPoolExecutor(thread_name_prefix="brain-job", max_workers=8) as executor:
             list_definitions = executor.map(
                 lambda list_id: _clickup_get(
                     client, f"/list/{quote(list_id, safe='')}"
@@ -670,7 +745,10 @@ def _load_catalog(
                             catalog.stages[key] = stage
                         else:
                             catalog.stages.pop(key, None)
-    _load_identities(conn, teams, catalog, source_accounts, create_people=create_people)
+    with pool.connection() as conn:
+        _load_identities(
+            conn, teams, catalog, source_accounts, create_people=create_people
+        )
     return catalog
 
 
@@ -1421,6 +1499,22 @@ def _projection_header(header: dict | None, context: dict | None) -> dict:
     return merged
 
 
+@contextmanager
+def _without_prepared(conn: Any) -> Iterator[None]:
+    """No server-side prepared statements for this block (#768 C3).
+
+    Evicting a prepared statement sends a Close ("C") inside the write
+    pipeline; the pooler rejected it ("message contents do not agree with
+    length in message type C", then lost synchronization) on every full run.
+    """
+    threshold = conn.prepare_threshold
+    conn.prepare_threshold = None
+    try:
+        yield
+    finally:
+        conn.prepare_threshold = threshold
+
+
 def project_batch(
     settings: Any,
     after: str | None,
@@ -1507,7 +1601,7 @@ def project_batch(
                 raw_by_task[row["task_id"]].append(row)
 
         pending_actor_updates = []
-        with conn.pipeline():
+        with _without_prepared(conn), conn.pipeline():
             for task in tasks:
                 task_id = task["task_id"]
                 counts["tasks"] += 1
@@ -1649,17 +1743,15 @@ def load_catalog(settings: Any, *, create_people: bool = False) -> Catalog:
             or monotonic() - _catalog_cache[0] > CATALOG_TTL_SECONDS
             or _catalog_cache[1] != create_people
         ):
-            with get_pool(settings).connection() as conn:
-                # Reading every task header passes the 2-minute limit while
-                # the database is IO-bound (#768, 2026-12-08).
-                conn.execute("SET LOCAL statement_timeout = '10min'")
-                _catalog_cache = (
-                    monotonic(),
-                    create_people,
-                    _load_catalog(
-                        conn, settings.clickup_api_token, create_people=create_people
-                    ),
-                )
+            _catalog_cache = (
+                monotonic(),
+                create_people,
+                _load_catalog(
+                    get_pool(settings),
+                    settings.clickup_api_token,
+                    create_people=create_people,
+                ),
+            )
         return _catalog_cache[2]
 
 

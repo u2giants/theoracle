@@ -124,11 +124,34 @@ def test_shared_po_and_sku_never_cross_orders(db: Any) -> None:
     )
 
 
+def test_unchanged_zero_shipment_refreshes_missing_quantity_once() -> None:
+    order = _order("01-100")
+    order.lines[0]["shipped"] = 0
+    conn = MagicMock()
+    conn.execute.return_value.fetchone.side_effect = [(1,), None]
+    with (
+        patch.object(oh, "_store", return_value=("source", "chunk", False)),
+        patch.object(oh, "upsert_event") as event,
+        patch.object(oh, "refresh_coverage"),
+        patch.object(oh, "add_object_link", return_value=True),
+    ):
+        assert ingest_order(conn, order, PRODUCTION)["skipped"] == 0
+        assert conn.execute.call_args.args[1] == (
+            "source", ["01-100#1:entered", "01-100#1:invoice:INV1"]
+        )
+        invoice = next(c.kwargs for c in event.call_args_list if c.kwargs["activity"] == "Invoiced")
+        assert invoice["attributes"]["line_shipped_qty"] == 0
+        assert ingest_order(conn, order, PRODUCTION)["skipped"] == 1
+
+
 def test_rerun_is_noop_and_change_retracts_old_version(db: Any) -> None:
     ingest_order(db, _order("01-100"), PRODUCTION)
     db.commit()
     again = ingest_order(db, _order("01-100"), PRODUCTION)
     assert again["skipped"] == 1
+    # force re-writes events of an unchanged order (new attributes), same source.
+    forced = ingest_order(db, _order("01-100"), PRODUCTION, force=True)
+    assert forced["skipped"] == 0 and forced["events"] > 0
     changed = _order("01-100")
     changed.picks["01-100-l1"] = ["T1"]
     ingest_order(db, changed, PRODUCTION)
@@ -166,12 +189,14 @@ def test_fetch_groups_rows_and_validates_dates():
     ]
     results = [rows, [("a", "T")], [("a", "bad", date(2150, 1, 1)),
                                     ("b", "valid", date(2026, 1, 1))],
+               [("b", 1, 2)],
                [("P", None, None, None, None, None, None)]]
     src.execute.side_effect = [MagicMock(fetchall=lambda r=r: r) for r in results]
     orders, production = oh.fetch_orders(src, days=12)
     assert src.execute.call_args_list[0].args == (oh.LINES_SQL, {"days": 12})
     assert src.execute.call_args_list[-1].args == (oh.PRODUCTION_SQL, {"nums": ["P"]})
     order, = orders
+    assert [ln.get("shipped") for ln in order.lines] == [None, 1]
     order.invoices["a"].append(("invalid", None))
     with (
         patch.object(oh, "_store", return_value=("source", "chunk")) as store,
@@ -180,16 +205,53 @@ def test_fetch_groups_rows_and_validates_dates():
         patch.object(oh, "add_object_link", return_value=True) as link,
     ):
         counts = ingest_order(None, order, production)
-    assert counts["events"] == 1
-    assert event.call_args.kwargs["activity"] == "Invoiced"
+    # Line b: its shipped quantity (dated by its aligned invoice) and the invoice.
+    assert counts["events"] == 2
+    shipped, invoiced = (c.kwargs for c in event.call_args_list)
+    assert shipped["activity"] == "Shipped to customer"
+    assert shipped["attributes"]["ship_qty"] == 1.0
+    assert ", shipped 1" in shipped["quote"]
+    assert shipped["occurred_at"].date() == date(2026, 1, 1)
+    assert invoiced["activity"] == "Invoiced"
     text = store.call_args.args[2]
-    assert "invalid" not in text and "bad" not in text
+    assert shipped["quote"] in text
+    assert "component ordered qty 2" in text
+    order.lines[1]["ordered"] = 1
+    assert oh.order_document(order, production) != text
+    bills = [c.kwargs for c in link.call_args_list if c.kwargs["qualifier"] == "bills"]
+    assert {c["from_key"]: c["valid_from"] for c in bills} == {
+        "invoice:bad": None,
+        "invoice:invalid": None,
+        "invoice:valid": invoiced["occurred_at"],
+    }
+    assert all(c["quote"] in text for c in bills)
+    assert "2150" not in text
     assert text.count("entered -") == 2
     placed = [c.kwargs for c in link.call_args_list if c.kwargs["qualifier"] == "placed"]
     assert [(c["from_key"], c["quote"] in text) for c in placed] == [("A", True), ("B", True)]
     assert all(f"customer {c['from_key']}," in c["quote"] for c in placed)
     assert coverage.called
     assert all(c.kwargs["completeness_kind"] == "partial_snapshot" for c in coverage.call_args_list)
+
+
+@pytest.mark.parametrize("second_date", [date(2026, 1, 2), None])
+def test_split_invoices_do_not_date_total_shipped_quantity(second_date):
+    order = _order("01-100")
+    line = order.lines[0]
+    line.update(shipped=3, ordered=5)
+    with_one_invoice = oh.order_document(order, {})
+    order.invoices[line["id"]].append(("second", second_date))
+    assert oh.order_document(order, {}) != with_one_invoice
+    with (
+        patch.object(oh, "_store", return_value=("source", "chunk")),
+        patch.object(oh, "upsert_event") as event,
+        patch.object(oh, "refresh_coverage"),
+        patch.object(oh, "add_object_link"),
+    ):
+        ingest_order(None, order, {})
+    activities = [call.kwargs["activity"] for call in event.call_args_list]
+    assert "Shipped to customer" not in activities
+    assert activities.count("Invoiced") == (2 if second_date else 1)
 
 
 def test_fetch_empty():

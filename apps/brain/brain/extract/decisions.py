@@ -37,7 +37,14 @@ from brain.db import get_pool
 from brain.embed import EmbedError, embed_texts, vector_literal
 from brain.extract.normalize import normalize_name
 from brain.extract.relations import find_quote
-from brain.llm import message_content, parse_json_reply, post_chat_with_rescue
+from brain.llm import (
+    is_account_or_route_error,
+    is_non_retryable_exception,
+    mark_non_retryable,
+    message_content,
+    parse_json_reply,
+    post_chat_with_rescue,
+)
 from brain.seats import stage_model
 
 logger = logging.getLogger(__name__)
@@ -62,6 +69,7 @@ _FUNCTIONS_READY_SQL = (
     "(SELECT max(fj.finished_at) FROM cmap.job fj "
     "WHERE fj.kind = 'function_assign' AND fj.state = 'done')))"
 )
+PENDING_PAGE = 500
 MIN_CONFIDENCE = 0.5
 MAX_TOKENS = 4000
 UNKNOWN = "unknown_at_decision_time"
@@ -122,6 +130,7 @@ def _post_chat(
         timeout=180.0,
         error_cls=DecisionsError,
         label="decisions",
+        stage=stage,
     )
 
 
@@ -137,7 +146,7 @@ def call_model(
     except ValueError as exc:
         raise DecisionsError(f"decisions reply not JSON: {exc}") from exc
     items = parsed.get("decisions") if isinstance(parsed, dict) else None
-    return (items if isinstance(items, list) else []), str(stage_model(settings, stage))
+    return (items if isinstance(items, list) else []), str(body.get("model") or stage_model(settings, stage))
 
 
 # ------------------------------------------------------------------ validation
@@ -627,7 +636,7 @@ def write_chunk(
         "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload) "
         "VALUES (%s, 'decision', %s, %s, %s) "
         "ON CONFLICT (chunk_id, stage, prompt_hash) DO UPDATE SET payload = EXCLUDED.payload, "
-        "model = EXCLUDED.model, created_at = now()",
+        "model = EXCLUDED.model, error = NULL, created_at = now()",
         (
             chunk.chunk_id,
             p_hash,
@@ -673,6 +682,7 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
     written = 0
     asked = 0
     failed = 0
+    non_retryable_failed = 0
     embed_failed = 0
     for chunk in chunks:
         try:
@@ -681,6 +691,19 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
             # One bad call never stops the source; the chunk stays not-done
             # and the next run (or chain heal) asks again.
             failed += 1
+            if is_non_retryable_exception(exc):
+                non_retryable_failed += 1
+                if not is_account_or_route_error(exc):
+                    with pool.connection() as conn:
+                        conn.execute(
+                            "INSERT INTO cmap.extraction AS existing (chunk_id, stage, prompt_hash, model, payload, error) "
+                            "VALUES (%s, 'decision', %s, '-', '{}'::jsonb, %s) "
+                            "ON CONFLICT (chunk_id, stage, prompt_hash) DO UPDATE SET "
+                            "model = EXCLUDED.model, payload = EXCLUDED.payload, error = EXCLUDED.error, created_at = now() "
+                            "WHERE existing.error IS NOT NULL",
+                            (chunk.chunk_id, p_hash, str(exc)[:1000]),
+                        )
+                        conn.commit()
             logger.warning("decisions chunk %s failed: %s", chunk.chunk_id, exc)
             continue
         asked += 1
@@ -713,6 +736,8 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
         "drops": drops,
         "seat": stage,
     }
+    if failed and not asked and non_retryable_failed == failed:
+        raise mark_non_retryable(DecisionsError(f"every decisions call failed for source {source_id} with non-retryable errors"))
     if failed and not asked:
         raise DecisionsError(f"every decisions call failed for source {source_id}")
     logger.info("decisions source=%s %s", source_id, json.dumps(stats))
@@ -789,24 +814,43 @@ def pending_sources(conn: Any, limit: int = 50) -> list[str]:
     is backfilled one function at a time (``function_id`` jobs), never all at
     once.
     """
-    rows = conn.execute(
-        "SELECT DISTINCT s.id::text FROM cmap.source s JOIN cmap.chunk c ON c.source_id = s.id "
-        "WHERE s.read_state = 'read' AND s.map_eligible AND s.retracted_at IS NULL "
-        "AND EXISTS (SELECT 1 FROM cmap.job r WHERE r.kind = 'relations' AND r.state = 'done' "
-        "  AND r.payload->>'source_id' = s.id::text "
-        "  AND r.finished_at > now() - interval '7 days') "
-        f"AND {_FUNCTIONS_READY_SQL} AND {_ELIGIBLE_CHUNK_SQL} "
-        "AND NOT EXISTS (SELECT 1 FROM cmap.extraction e WHERE e.chunk_id = c.id "
-        "  AND e.stage = 'decision' AND e.prompt_hash = %s) "
-        "AND NOT EXISTS (SELECT 1 FROM cmap.job j WHERE j.kind = 'decisions' "
-        "  AND j.payload->>'source_id' = s.id::text AND (j.state IN ('queued','running') "
-        "  OR (j.state = 'failed' AND j.finished_at > now() - interval '6 hours'))) "
-        "ORDER BY s.id::text LIMIT %s",
-        (
-            list(ELIGIBLE_PASSAGE_KINDS),
-            _MENTION_PATTERN,
-            prompt_hash(),
-            limit,
-        ),
-    ).fetchall()
-    return [r[0] for r in rows]
+    # Start from the finished relations jobs, newest first: scanning every
+    # source against them ran into the statement timeout (#1921).
+    recent = [
+        row[0]
+        for row in conn.execute(
+            "SELECT r.payload->>'source_id' FROM cmap.job r "
+            "WHERE r.kind = 'relations' AND r.state = 'done' "
+            "AND r.finished_at > now() - interval '7 days' "
+            "AND r.payload->>'source_id' IS NOT NULL "
+            "AND NOT EXISTS (SELECT 1 FROM cmap.job j WHERE j.kind = 'decisions' "
+            "  AND j.payload->>'source_id' = r.payload->>'source_id' "
+            "  AND (j.state IN ('queued','running') "
+            "  OR (j.state = 'failed' AND j.finished_at > now() - interval '6 hours'))) "
+            "GROUP BY 1 ORDER BY max(r.finished_at) DESC, 1"
+        ).fetchall()
+    ]
+    found: list[str] = []
+    for start in range(0, len(recent), PENDING_PAGE):
+        rows = conn.execute(
+            "SELECT s.id::text FROM unnest(%s::uuid[]) WITH ORDINALITY AS p(id, n) "
+            "JOIN cmap.source s ON s.id = p.id "
+            "WHERE s.read_state = 'read' AND s.map_eligible AND s.retracted_at IS NULL "
+            f"AND {_FUNCTIONS_READY_SQL} "
+            "AND EXISTS (SELECT 1 FROM cmap.chunk c WHERE c.source_id = s.id "
+            f"  AND {_ELIGIBLE_CHUNK_SQL} "
+            "  AND NOT EXISTS (SELECT 1 FROM cmap.extraction e WHERE e.chunk_id = c.id "
+            "  AND e.stage = 'decision' AND e.prompt_hash = %s)) "
+            "ORDER BY p.n LIMIT %s",
+            (
+                recent[start : start + PENDING_PAGE],
+                list(ELIGIBLE_PASSAGE_KINDS),
+                _MENTION_PATTERN,
+                prompt_hash(),
+                limit - len(found),
+            ),
+        ).fetchall()
+        found += [r[0] for r in rows]
+        if len(found) >= limit:
+            break
+    return found

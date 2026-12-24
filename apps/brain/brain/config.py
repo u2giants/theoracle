@@ -76,6 +76,9 @@ class Settings(BaseSettings):
     # Message-source relations model (plan_pm_message_intake.md step 2.3, #607).
     # Used for sources with origin IS NOT NULL when set or seated on relations_messages.
     brain_message_relations_model: str | None = None
+    # Second model for uploaded-document relations. When set, both models label
+    # every pair of names (extract/pair_relations.py); unset keeps one call per passage.
+    brain_second_relations_model: str | None = None
     # Pre-ingest thread business-relevance gate model (#607 phase 1).
     brain_intake_gate_model: str | None = None
     brain_intake_gate_batch_enabled: bool = True
@@ -89,6 +92,7 @@ class Settings(BaseSettings):
     brain_anthropic_batch_enabled: bool = True
     brain_vision_model: str | None = None
     brain_workflow_vision_model: str | None = None
+    brain_clickup_image_reading_enabled: bool = False
     brain_embed_model: str | None = None
     brain_embed_dims: int = 1024
     # OpenRouter Decisions API model (e.g. liquid/d1.3-ultra) for high-volume
@@ -98,6 +102,9 @@ class Settings(BaseSettings):
     # precision sample (docs/verification/context-layer-decisions-precision.md)
     # shows >= 90% correct. Off: /decisions and /map/decisions still work.
     brain_decisions_in_answers_enabled: bool = False
+    # #1920: search general passages by one entry per distinct text
+    # (brain/passage_index.py). Takes effect once its one-time fill is done.
+    brain_passage_signature_search_enabled: bool = False
     # #768 Step 8.1: proactive jobs (anomalies, role changes, doctor,
     # offboarding). Off by default; each job also has its own enabled row.
     brain_proactive_jobs_enabled: bool = False
@@ -114,13 +121,21 @@ class Settings(BaseSettings):
     brain_community_prune_enabled: bool = True
     brain_interview_enabled: bool = False
     brain_interview_weekly_cap: int = 2
+    brain_party_sync_enabled: bool = True
+    brain_party_sync_interval_seconds: int = 900
+    brain_party_profile_batch_limit: int = 120
     # Rollback switch for the interview fast lane (#604 plan Step 4). Off sends
     # every job to the main lane and starts only the main worker.
     brain_interview_lane_enabled: bool = True
     # Database pool size (#604 plan Step 4): two worker lanes each fan out to
     # several threads, and the API shares the pool. The session pooler allows
     # 15 clients in all; 16 starved health checks (2026-12-08), so 13.
+    # 2026-12-14: Supavisor default_pool_size raised to 40 (Medium tier,
+    # max_connections 120) so jobs' direct connections and the web
+    # Employees page no longer hit EMAXCONNSESSION beside this pool.
     brain_db_pool_size: int = 13
+    # Connections only questions and the health check use (#1920).
+    brain_db_question_pool_size: int = Field(default=10, ge=1, le=16)
     # Extra main-lane workers that read sources in parallel (#768). 0 = off.
     brain_main_readers: int = Field(default=3, ge=0, le=16)
     # Workers that only run per-source relations; a relations batch can wait
@@ -158,6 +173,9 @@ class Settings(BaseSettings):
     # #768: read-only order history from the shared company database
     # (popcre/shared-db#7378). Falls back to the directory URL (same role).
     order_history_sync_enabled: bool = False
+    # #768 B4: customer receipt from Coldlion's customer-receivings endpoint
+    # (expected ~late Dec 2026); mapping only until that endpoint exists.
+    customer_receipt_enabled: bool = False
     # #768 Step 9.1: per-slice process reality; never global, default off.
     brain_process_mining_enabled: bool = False
     order_history_database_url: str | None = None
@@ -165,6 +183,9 @@ class Settings(BaseSettings):
     # (popcre/shared-db#7422). Uses the same read-only login; on by default,
     # still needs the database URL.
     designflow_journey_sync_enabled: bool = True
+    # #768 C1-BR: POP Business Logic Library (public popcre/shared-db) as
+    # policy knowledge; no token needed.
+    business_rules_sync_enabled: bool = True
     # Google Colab batch offload (plan_colab_gpu_offload.md Step 0.2).
     # Dedicated bearer token for /colab/*; never reuse brain_shared_token.
     brain_colab_worker_token: str | None = None
@@ -193,6 +214,20 @@ class Settings(BaseSettings):
     def _validate_colab_max_batch_size(cls, v: int) -> int:
         if not 1 <= v <= 256:
             raise ValueError("brain_colab_max_batch_size must be between 1 and 256")
+        return v
+
+    @field_validator("brain_party_sync_interval_seconds")
+    @classmethod
+    def _validate_party_sync_interval_seconds(cls, v: int) -> int:
+        if not 60 <= v <= 1800:
+            raise ValueError("brain_party_sync_interval_seconds must be between 60 and 1800")
+        return v
+
+    @field_validator("brain_party_profile_batch_limit")
+    @classmethod
+    def _validate_party_profile_batch_limit(cls, v: int) -> int:
+        if not 1 <= v <= 500:
+            raise ValueError("brain_party_profile_batch_limit must be between 1 and 500")
         return v
 
 
@@ -227,18 +262,48 @@ def eval_model(settings: Settings) -> str | None:
     return settings.brain_eval_model or settings.brain_frontier_model
 
 
+def _screen_key(settings: Settings, provider_id: str) -> tuple[bool, str | None]:
+    """``(True, key)`` when POP Admin is the only key source (#1363), else ``(False, None)``."""
+    if not (settings.shared_ai_database_url or "").strip():
+        return False, None
+    from brain.seats import screen_provider_key  # noqa: PLC0415 - seats imports config
+
+    return True, screen_provider_key(settings, provider_id)
+
+
+def openrouter_api_key(settings: Settings) -> str | None:
+    """OpenRouter key: POP Admin when the shared DB is configured, else env."""
+    screen, key = _screen_key(settings, "openrouter")
+    return key if screen else settings.openrouter_api_key
+
+
+def meta_api_key(settings: Settings) -> str | None:
+    """Direct Meta (Muse) key: POP Admin when the shared DB is configured, else env."""
+    screen, key = _screen_key(settings, "meta")
+    return key if screen else settings.brain_meta_api_key
+
+
 def openai_api_key(settings: Settings) -> str | None:
     """Direct OpenAI API key: BRAIN_OPENAI_API_KEY, else OPENAI_API_KEY."""
+    screen, key = _screen_key(settings, "openai")
+    if screen:
+        return key
     return settings.brain_openai_api_key or settings.openai_api_key
 
 
 def straitly_api_key(settings: Settings) -> str | None:
     """Straitly API key: BRAIN_STRAITLY_API_KEY, else STRAITLY_API_KEY."""
+    screen, key = _screen_key(settings, "straitly")
+    if screen:
+        return key
     return settings.brain_straitly_api_key or settings.straitly_api_key
 
 
 def anthropic_api_key(settings: Settings) -> str | None:
     """Direct Anthropic API key: BRAIN_ANTHROPIC_API_KEY, else ANTHROPIC_API_KEY."""
+    screen, key = _screen_key(settings, "anthropic")
+    if screen:
+        return key
     return settings.brain_anthropic_api_key or settings.anthropic_api_key
 
 
@@ -250,9 +315,15 @@ def glm_api_key(settings: Settings) -> str | None:
     """
     if not settings.brain_glm_subscription_enabled:
         return None
+    screen, key = _screen_key(settings, "zai")
+    if screen:
+        return key
     return settings.brain_glm_api_key or settings.glm_api_key
 
 
 def subq_api_key(settings: Settings) -> str | None:
     """SubQ key: BRAIN_SUBQ_API_KEY, else SUBQ_API_KEY."""
+    screen, key = _screen_key(settings, "subq")
+    if screen:
+        return key
     return settings.brain_subq_api_key or settings.subq_api_key

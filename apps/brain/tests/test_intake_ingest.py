@@ -6,6 +6,7 @@ fixtures (CI has Postgres).
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import deque
 from datetime import UTC, datetime, timedelta
@@ -85,6 +86,34 @@ def test_secret_message_is_a_marker_turn() -> None:
     )
 
 
+def test_email_quote_survives_when_legacy_original_is_hidden() -> None:
+    approval = "Approved to ship on Friday."
+    reply = f"Thanks.\n\nFrom: Buyer\nSent: Monday\nTo: Ops\nSubject: PO\n{approval}"
+    rows = [
+        row(approval, 0, raw={"headers": {"authorization": "synthetic"}}),
+        row("Thanks.", 1, raw={"body": {"content": reply}}),
+    ]
+
+    turns = json.loads(ingest.render_thread(rows, "email", NOW))
+
+    assert turns[0]["text"] == ingest.REMOVED_MARKER
+    assert approval in turns[1]["text"]
+    assert turns[1]["derived"]["spans"][0]["reason"] == "no_accessible_original"
+    assert rows[0]["drop_reason"] is None
+
+
+def test_suppressed_quote_keeps_audit_record() -> None:
+    approval = "Approved to ship on Friday."
+    full = f"Thanks.\nFrom: Buyer\nSent: Monday\n{approval}"
+    rows = [row(approval, 0), row("Thanks.", 1, raw={"body": {"content": full}})]
+    turn = json.loads(ingest.render_thread(rows, "email", NOW))[1]
+    assert turn["text"] == "Thanks."
+    assert turn["derived"]["original_sha256"] == hashlib.sha256(full.encode()).hexdigest()
+    span, = turn["derived"]["spans"]
+    assert span["reason"] == "accessible_original"
+    assert full[span["start"] : span["end"]].strip() == full.split("\n", 1)[1]
+
+
 def test_ingest_rejects_a_retracted_hash_without_item_retraction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -94,6 +123,7 @@ def test_ingest_rejects_a_retracted_hash_without_item_retraction(
         ("old-source", "full", True, "read", NOW),
         (False,),
     ]
+    monkeypatch.setattr(ingest, "email_visibility", lambda _c, _k, *v: v)
     monkeypatch.setattr(ingest, "_items", lambda *_: [row("withdrawn source", 0)])
     get_storage = Mock()
     monkeypatch.setattr(ingest.storage_mod, "get_storage", get_storage)
@@ -112,6 +142,7 @@ def test_ingest_reassembles_without_deleting_the_retracted_version(
         (True,),
         None,
     ]
+    monkeypatch.setattr(ingest, "email_visibility", lambda _c, _k, *v: v)
     monkeypatch.setattr(ingest, "_items", lambda *_: [row("surviving note", 0)])
     monkeypatch.setattr(ingest, "thread_source_ids", lambda *_: ["earlier-source"])
     storage = Mock()
@@ -402,11 +433,11 @@ def test_recent_collector_completion_does_not_suppress_hourly_sweep(db: Any) -> 
     assert ingest.maybe_queue_intake(settings) is False
 
 
-def test_days_window_and_3pass_cost_rate(
+def test_days_window(
     db: Any, storage: Any, capped: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """--days filters staged threads by recency so the 14-day pilot never drains
-    older staged backlog, and estimated_usd_per_passage reflects 3-pass batch vs sync."""
+    older staged backlog."""
     del storage
     _seed(db, "old-thread", ["Old factory tooling note."])
     db.execute(
@@ -421,23 +452,34 @@ def test_days_window_and_3pass_cost_rate(
     )
     db.commit()
 
+    out = ingest.run(capped, days=14)
+    assert out["created"] == 1
+    assert db.execute("SELECT external_ref FROM cmap.source").fetchall() == [
+        ("recent-thread",)
+    ]
+
+
+def test_3pass_cost_rate(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("brain.seats._effective_seats", lambda _: {})
     monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-6-luna")
+    monkeypatch.setenv("BRAIN_RELATIONS_BATCH_ENABLED", "true")
+    monkeypatch.delenv("BRAIN_OPENAI_API_KEY", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-batch")
     get_settings.cache_clear()
     s_batch = get_settings()
+    monkeypatch.setattr("brain.seats.shared_model_routes", lambda _: {})
+    assert ingest.estimated_usd_per_passage(s_batch) == pytest.approx(0.0018)
+
+    monkeypatch.setattr(
+        "brain.seats.shared_model_routes", lambda _: {"gpt-6-luna": "openai-direct"}
+    )
     assert ingest.estimated_usd_per_passage(s_batch) == pytest.approx(0.0018)
 
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     get_settings.cache_clear()
     s_sync = get_settings()
     assert ingest.estimated_usd_per_passage(s_sync) == pytest.approx(0.0032)
-
-    out = ingest.run(capped, days=14)
     get_settings.cache_clear()
-    assert out["created"] == 1
-    assert db.execute("SELECT external_ref FROM cmap.source").fetchall() == [
-        ("recent-thread",)
-    ]
 
 
 def test_spend_cap_never_uploads_orphan_objects(
@@ -742,3 +784,15 @@ def test_never_ingested_kept_threads_come_first(db: Any) -> None:
 
     keys = [r[1] for r in ingest._threads(db, None, None)]
     assert keys == ["th-new", "th-old-ingested"]
+
+
+def test_forwarded_history_counts_toward_spend(monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = Mock()
+    conn.execute.return_value.fetchone.side_effect = [("kept", None), None]
+    raw = {"body": {"content": "FYI\nFrom: Buyer\nSent: Monday\n" + "approved " * 900}}
+    monkeypatch.setattr(ingest, "_items", lambda *_: [row("FYI", 0, raw=raw)])
+    monkeypatch.setattr(ingest, "email_visibility", lambda _c, _k, *v: v)
+    outcome, passages = ingest.ingest_thread(
+        conn, "email", "thread", None, NOW, can_afford=lambda n: n <= 1
+    )
+    assert outcome == "capped" and passages > 1

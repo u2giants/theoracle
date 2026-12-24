@@ -32,6 +32,7 @@ import httpx
 from psycopg.types.json import Jsonb
 
 from brain import storage as storage_mod
+from brain.config import get_settings
 from brain.db import MAIN_LANE, insert_job
 from brain.graph_ms import get_retry
 from brain.intake.clickup_inventory import (
@@ -40,8 +41,11 @@ from brain.intake.clickup_inventory import (
 )
 from brain.intake.retract import quarantine_or_revoke_source
 from brain.intake.sizing import CLICKUP, task_comments
-from brain.read.attachment_relevance import reconsider_design_skip
-from brain.read.detect import DetectError, detect_kind
+from brain.read.attachment_relevance import (
+    CLICKUP_IMAGE_DISABLED_REASON,
+    reconsider_design_skip,
+)
+from brain.read.detect import KIND_IMAGE, DetectError, detect_kind
 from brain.read.pdfium_lock import pdfium_lock
 from brain.visibility import (
     normalize_visibility,
@@ -137,7 +141,9 @@ def default_public_dns_resolver(hostname: str, port: int) -> list[str]:
     try:
         infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
     except OSError as exc:
-        raise UnsafeDownloadError(f"DNS lookup failed for attachment host {hostname!r}") from exc
+        raise UnsafeDownloadError(
+            f"DNS lookup failed for attachment host {hostname!r}"
+        ) from exc
     ips = [str(info[4][0]) for info in infos if info[4]]
     if not ips:
         raise UnsafeDownloadError(f"DNS returned no addresses for {hostname!r}")
@@ -155,7 +161,9 @@ def validate_attachment_url(
         raise UnsafeDownloadError("empty attachment URL")
     parsed = urlparse(url.strip())
     if parsed.scheme.lower() != "https":
-        raise UnsafeDownloadError(f"non-HTTPS attachment URL rejected: {parsed.scheme!r}")
+        raise UnsafeDownloadError(
+            f"non-HTTPS attachment URL rejected: {parsed.scheme!r}"
+        )
     if parsed.username or parsed.password or not parsed.hostname:
         raise UnsafeDownloadError("attachment URL missing host or contains userinfo")
     hostname = parsed.hostname.lower()
@@ -226,7 +234,9 @@ def safe_download_attachment(
                 if resp.status_code in (301, 302, 303, 307, 308):
                     location = resp.headers.get("location")
                     if not location:
-                        raise UnsafeDownloadError("redirect response missing Location header")
+                        raise UnsafeDownloadError(
+                            "redirect response missing Location header"
+                        )
                     redirects += 1
                     if redirects > max_redirects:
                         raise UnsafeDownloadError(
@@ -411,7 +421,9 @@ def _comment_raw_attachments(
         for seg in segments:
             if not isinstance(seg, dict):
                 continue
-            attrs = seg.get("attributes") if isinstance(seg.get("attributes"), dict) else {}
+            attrs = (
+                seg.get("attributes") if isinstance(seg.get("attributes"), dict) else {}
+            )
             if isinstance(seg.get("attachment"), dict):
                 _add(
                     _make_candidate(
@@ -426,7 +438,12 @@ def _comment_raw_attachments(
                         quarantine_reason=qreason,
                     )
                 )
-            elif str(seg.get("type") or "").lower() in {"attachment", "image", "file", "frame"}:
+            elif str(seg.get("type") or "").lower() in {
+                "attachment",
+                "image",
+                "file",
+                "frame",
+            }:
                 payload = seg.get(str(seg.get("type")).lower())
                 _add(
                     _make_candidate(
@@ -454,7 +471,9 @@ def _comment_raw_attachments(
                             parent_id=cid,
                             task_id=task_id,
                             url=link,
-                            filename=seg.get("text") if isinstance(seg.get("text"), str) else None,
+                            filename=seg.get("text")
+                            if isinstance(seg.get("text"), str)
+                            else None,
                             visibility_scope=vis,
                             allowed_employee_ids=allowed,
                             quarantine_reason=qreason,
@@ -565,13 +584,16 @@ def discover_task_attachments(
         is_file_cf = ctype in {"attachment", "attachments", "file", "files"} or (
             isinstance(val, list)
             and any(
-                isinstance(v, dict) and (v.get("url") or v.get("mimetype") or v.get("extension"))
+                isinstance(v, dict)
+                and (v.get("url") or v.get("mimetype") or v.get("extension"))
                 for v in val
             )
         )
         if not is_file_cf:
             continue
-        items = val if isinstance(val, list) else ([val] if isinstance(val, dict) else [])
+        items = (
+            val if isinstance(val, list) else ([val] if isinstance(val, dict) else [])
+        )
         cf_pid = f"{tid}:{cf.get('id')}"
         for item in items:
             if isinstance(item, dict):
@@ -668,7 +690,11 @@ def candidates_from_doc_media(
         if not url:
             continue
         parent_id = str(item.get("parent_id") or "")
-        name = item.get("filename") or posixpath.basename(urlparse(url).path) or "doc_media"
+        name = (
+            item.get("filename")
+            or posixpath.basename(urlparse(url).path)
+            or "doc_media"
+        )
         out.append(
             AttachmentCandidate(
                 workspace_id=workspace_id,
@@ -875,7 +901,9 @@ def ingest_attachment_candidate(
     storage_name = _safe_storage_name(cand.filename)
     upload_bytes = raw_bytes
     upload_kind = kind
-    upload_ct = cand.mimetype or dl_meta.get("content_type") or "application/octet-stream"
+    upload_ct = (
+        cand.mimetype or dl_meta.get("content_type") or "application/octet-stream"
+    )
     storage_path = f"clickup/attachments/{cand.workspace_id}/{sha}/{storage_name}"
     locator = dict(cand.locator)
 
@@ -903,9 +931,7 @@ def ingest_attachment_candidate(
             upload_bytes = md_bytes
             upload_kind = "text"
             upload_ct = "text/markdown; charset=utf-8"
-            storage_path = (
-                f"clickup/attachments/{cand.workspace_id}/{sha}/{storage_name}.extracted.md"
-            )
+            storage_path = f"clickup/attachments/{cand.workspace_id}/{sha}/{storage_name}.extracted.md"
             locator["extracted_from_oversized_pdf"] = True
             locator["page_count"] = page_count
         else:
@@ -1003,7 +1029,18 @@ def ingest_attachment_candidate(
         status_reason=qreason,
         source_id=source_id,
     )
-    if enqueue_reads and vis != "quarantined":
+    clickup_image_disabled = (
+        upload_kind == KIND_IMAGE
+        and not get_settings().brain_clickup_image_reading_enabled
+    )
+    if clickup_image_disabled and vis != "quarantined":
+        conn.execute(
+            "UPDATE cmap.source SET read_state = 'skipped', read_error = %s "
+            "WHERE id = %s AND NOT EXISTS "
+            "(SELECT 1 FROM cmap.chunk WHERE source_id = %s)",
+            (CLICKUP_IMAGE_DISABLED_REASON, source_id, source_id),
+        )
+    if enqueue_reads and vis != "quarantined" and not clickup_image_disabled:
         if outcome in ("created", "versioned"):
             insert_job(conn, "read_source", {"source_id": source_id}, lane=MAIN_LANE)
         else:

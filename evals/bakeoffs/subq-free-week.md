@@ -1,8 +1,8 @@
 ---
-summary: "Owner rule: use SubQ Savant as much as possible until Sunday 2026-12-13 (free week) and log detailed feedback on where it falls short; includes how to call it and the running feedback log."
-kind: guide
-status: active
-read-when: any session in this repo needs an LLM for analysis, review, evals, drafting or a stage test before Monday 2026-12-14; or anyone compiles SubQ feedback
+summary: "Archived SubQ Savant free-week guide. The owner rule expired on 2026-12-13. Includes usage notes and the feedback log."
+kind: archive
+status: archived
+read-when: reviewing the December 2026 SubQ Savant evaluation or its feedback log
 ---
 
 # SubQ Savant free week (until Sunday 2026-12-13, 11:59 PM EST)

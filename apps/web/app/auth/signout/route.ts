@@ -3,6 +3,7 @@
 
 import { NextResponse, type NextRequest } from 'next/server';
 import { getServerSupabase } from '@/lib/supabase/server';
+import { IMPERSONATION_COOKIE } from '@/lib/impersonation-core';
 
 export async function POST(request: NextRequest) {
   const supabase = await getServerSupabase();
@@ -14,5 +15,8 @@ export async function POST(request: NextRequest) {
     console.error('[auth/signout] signOut error (continuing):', err);
   });
 
-  return NextResponse.redirect(new URL('/', request.url), { status: 303 });
+  const res = NextResponse.redirect(new URL('/', request.url), { status: 303 });
+  // Signing out also ends any "View as".
+  res.cookies.set(IMPERSONATION_COOKIE, '', { path: '/', maxAge: 0 });
+  return res;
 }

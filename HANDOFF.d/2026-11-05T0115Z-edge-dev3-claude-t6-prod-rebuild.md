@@ -40,7 +40,7 @@ Done:
 - **Flowchart gate MET.** Source `b74375da-…` (`Pop_Creations_Flow_12112025`),
   re-read by sonnet-5.5 at about 7:05 PM EST: 75 arrows, 62 labels, 0 invented,
   and all 67 of the 67 reference arrows (reference: `reference` in
-  https://github.com/u2giants/theoracle/blob/main/docs/verification/company-map/bake-off/2026-11-03-stage-1-vision.json ).
+  https://github.com/u2giants/theoracle/blob/main/evals/bakeoffs/company-map-2026-11/2026-11-03-stage-1-vision.json ).
   The Haiku re-read at 4:38 PM EST had given 79/62/0 and 65 of 67. Before that,
   the stored version had 0 arrows.
 - **Full re-read:** all 31 sources re-queued as `read_source` at 7:03 PM EST.

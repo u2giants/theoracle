@@ -28,7 +28,7 @@ from brain.db import get_pool
 from brain.decisions import decisions_available, post_decision
 from brain.interview.strings import strings
 from brain.llm import has_provider_key, message_content, post_chat_with_rescue
-from brain.seats import stage_model
+from brain.seats import grade_api_model, stage_model
 
 logger = logging.getLogger(__name__)
 
@@ -127,7 +127,7 @@ def is_profile_answer(text: str) -> bool:
             logger.warning("profile check failed; not treating the message as a profile")
             return False
 
-    model = stage_model(settings, "grade")
+    model = grade_api_model(stage_model(settings, "grade"))
     if not has_provider_key(model, settings):
         return False
     prompt = PROFILE_CHECK_PROMPT.read_text(encoding="utf-8").replace(

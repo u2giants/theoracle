@@ -29,7 +29,7 @@ from brain.interview import converse, followup, intake, profile
 from brain.interview.strings import reply_language, strings
 from brain.llm import has_provider_key, message_content, post_chat_with_rescue
 from brain.read.dates import ORIGIN_INTERVIEW
-from brain.seats import stage_model
+from brain.seats import grade_api_model, stage_model
 from brain.text_util import fold_key
 
 logger = logging.getLogger(__name__)
@@ -180,7 +180,7 @@ def _judge_intent(text: str) -> str:
             return "other"
         return kind if kind in {"stop", "resume"} else "other"
 
-    model = stage_model(settings, "grade")
+    model = grade_api_model(stage_model(settings, "grade"))
     if not has_provider_key(model, settings):
         return "other"
     prompt = INTENT_CHECK_PROMPT.read_text(encoding="utf-8").replace(
@@ -230,7 +230,7 @@ def match_reply(questions: list[str], reply: str) -> int | None:
     if len(questions) == 1:
         return 0
     settings = get_settings()
-    model = stage_model(settings, "grade")
+    model = grade_api_model(stage_model(settings, "grade"))
     if not has_provider_key(model, settings):
         return None
     listing = "\n".join(
@@ -298,6 +298,16 @@ def _ensure_employee(
         return None
     address = email.strip()
     if address.casefold().split("@")[-1:] != [TENANT_EMAIL_DOMAIN]:
+        return None
+    # A disabled (departed) person keeps their row: never register a second,
+    # active one for them (#768, 2026-12-13).
+    existing = conn.execute(
+        "SELECT 1 FROM public.employees e "
+        "LEFT JOIN public.employee_identities ei ON ei.employee_id = e.id "
+        "WHERE lower(e.email) = lower(%s) OR lower(ei.email) = lower(%s) LIMIT 1",
+        (address, address),
+    ).fetchone()
+    if existing is not None:
         return None
     display = (name or "").strip() or address.split("@")[0]
     row = conn.execute(

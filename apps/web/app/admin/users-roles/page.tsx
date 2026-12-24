@@ -2,7 +2,7 @@ import { requireAdmin } from '@/lib/auth-guard';
 import { PopAdminEmbed } from '../_components/pop-admin-embed';
 
 export default async function AdminUsersRolesPage() {
-  await requireAdmin();
+  await requireAdmin({ allowPreview: false });
 
   return (
     <div className="space-y-4">

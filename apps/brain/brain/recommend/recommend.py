@@ -214,7 +214,7 @@ def _candidates(conn: psycopg.Connection) -> list[dict[str, Any]]:
     levels, so an incomplete level-0-only build never hides the latest reports.
     """
     rows = conn.execute(
-        "SELECT c.id, c.level, c.title, c.report_md, c.findings, c.entity_ids "
+        "SELECT c.id, c.level, c.findings, c.entity_ids "
         "FROM cmap.community c "
         "WHERE c.level IN (1, 2) "
         "AND (c.level <> 1 OR c.function_id IS NULL OR EXISTS ("
@@ -236,7 +236,7 @@ def _candidates(conn: psycopg.Connection) -> list[dict[str, Any]]:
         "ORDER BY c.level DESC, c.title",
     ).fetchall()
     out: list[dict[str, Any]] = []
-    for community_id, level, title, report_md, findings, entity_ids in rows:
+    for community_id, level, findings, entity_ids in rows:
         items = findings if isinstance(findings, list) else json.loads(findings or "[]")
         for finding in items:
             if not isinstance(finding, dict):
@@ -252,8 +252,6 @@ def _candidates(conn: psycopg.Connection) -> list[dict[str, Any]]:
                 {
                     "community_id": str(community_id),
                     "level": int(level),
-                    "title": str(title or ""),
-                    "report_md": str(report_md or ""),
                     "entity_ids": [str(item) for item in entity_ids or []],
                     "finding": finding,
                     "source_ids": sources,
@@ -272,6 +270,7 @@ def _quotes(
         "JOIN cmap.chunk ch ON ch.id = m.chunk_id "
         "JOIN cmap.source s ON s.id = ch.source_id "
         "WHERE ch.source_id = ANY(%s::uuid[]) AND m.entity_id = ANY(%s::uuid[]) "
+        f"AND s.map_eligible AND {LIVE_SOURCE_SQL} "
         "ORDER BY m.quote",
         (candidate["source_ids"], candidate["entity_ids"]),
     ).fetchall()
@@ -318,8 +317,7 @@ def _context(
     lines.append("QUOTES:")
     for item in quotes:
         lines.append(f'- [{item["source_id"]}] "{item["quote"]}"')
-    lines.append(f"AREA REPORT ({candidate['title']}):")
-    lines.append(candidate["report_md"])
+    # Report titles and summaries can draw on sources outside this finding.
     context, cut = _fit(lines, frontier)
     if cut:
         logger.warning(

@@ -45,7 +45,7 @@ import math
 import re
 import unicodedata
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,8 +67,15 @@ from brain.contradictions import (
 )
 from brain.db import get_pool
 from brain.embed import embed_texts, vector_literal
-from brain.graph.project import _enqueue_communities, _load_edges, _load_entities
+from brain.graph.project import (
+    EDGE_LOAD_TIMEOUT,
+    _enqueue_communities,
+    _load_edges,
+    _load_entities,
+    bulk_read,
+)
 from brain.lang import detect_language, looks_english
+from brain.questions import pause_job_thread
 from brain.resolve.resolve import FrontierCapReached, _Frontier
 from brain.translate import ensure_english_question, upsert_translation
 
@@ -89,7 +96,11 @@ RESOLUTION_L0 = 1.0
 MIN_COMMUNITY = 3
 MAX_MERGED_COMMUNITY = 60
 MAX_COMMUNITY = 150
-MAX_CONTEXT_TOKENS = 12000
+ENTITY_VECTOR_BATCH_SIZE = 2_500
+# #1921: measured inputs reach 48,000 tokens (topics) and about 45,000
+# (departments); under this they are read whole, which also costs less than
+# summarising them first. The report model accepts far more.
+MAX_CONTEXT_TOKENS = 60_000
 MAX_SUMMARY_ROUNDS = 4
 MAX_EDGES_IN_CONTEXT = 40
 MAX_QUOTES_IN_CONTEXT = 25
@@ -104,7 +115,30 @@ L0_ASK_CHUNK = 64
 # the company report and the open-question refresh, so the cap can never
 # stop the job before the company-wide (level 2) report is written.
 L0_CALLS_PER_REPORT = 8
-TOP_LEVEL_RESERVE = 400
+TOP_LEVEL_RESERVE = 1000
+# #1921: 21,000 topics never finish. Each department (and the unassigned
+# bucket) reports only its most-sourced topics. All of them must fit one run's
+# call budget (about 370 reports), or departments stay incomplete: at 50 per
+# area a run wrote 302 of 700. The fallback caps bound a report assembled after
+# a withdrawal.
+L0_TOPICS_PER_AREA = 24
+FALLBACK_CHILDREN = 12
+FALLBACK_FINDINGS = 30
+FALLBACK_SUMMARY_CHARS = 600
+FALLBACK_NOTE = (
+    "Assembled from topic reports that did not use a withdrawn source; a "
+    "rewritten report follows at the next build."
+)
+# A report whose input had to be cut is as complete as it can be: it says so
+# to its reader and is not rebuilt for it (#1921).
+CUT_NOTE = (
+    "Note: there was too much material for this report, so part of it was left out."
+)
+CUT_NOTE_ZH = "注：本报告的资料过多，部分内容未纳入。"
+DECISION_NOTE = (
+    "Assembled from recorded decisions that did not use a withdrawn source; a "
+    "rewritten report follows at the next build."
+)
 
 
 def _l0_chunk_size(calls_left: int) -> int:
@@ -204,12 +238,12 @@ def _fit(lines: list[str], frontier: _Frontier, _round: int = 0) -> tuple[str, b
 
 
 # Repair #586: the marker every hard-fitted context ends with. The cut is
-# visible to the model AND the stored report carries incomplete=true, so a
-# sentence-boundary cut is never a silent truncation (audit C2's rule stands).
+# visible to the model AND the saved report says so to its reader (CUT_NOTE), so
+# a sentence-boundary cut is never a silent truncation (audit C2's rule stands).
 CONTEXT_CUT_MARKER = (
     "[CONTEXT INCOMPLETE: bounded map-reduce rounds could not fit every "
     "summary under the token budget; the rest was cut at a sentence boundary "
-    "and this report is stored incomplete (#586).]"
+    "and the saved report says so (#586).]"
 )
 
 _SENTENCE_END = re.compile(r"(?<=[.!?。！？…])\s+")
@@ -365,30 +399,35 @@ class _ContentHashIndex:
 
 def _load_content_hash_index(conn: psycopg.Connection) -> _ContentHashIndex:
     """Load entity/relation timestamps and function links in three bulk queries."""
-    entity_stamp = {
-        str(eid): str(stamp)
-        for eid, stamp in conn.execute(
-            "SELECT e.id::text, e.updated_at::text FROM cmap.entity e"
-        ).fetchall()
-    }
-    rels_by_entity: dict[str, list[tuple[str, str, str | None, str | None]]] = {}
-    for rid, rstamp, feid, teid in conn.execute(
-        "SELECT r.id::text, r.updated_at::text, fm.entity_id::text, tm.entity_id::text "
-        "FROM cmap.relation r "
-        "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
-        "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
-        "WHERE fm.entity_id IS NOT NULL OR tm.entity_id IS NOT NULL"
-    ).fetchall():
-        entry = (
-            str(rid),
-            str(rstamp),
-            str(feid) if feid is not None else None,
-            str(teid) if teid is not None else None,
-        )
-        if entry[2] is not None:
-            rels_by_entity.setdefault(entry[2], []).append(entry)
-        if entry[3] is not None and entry[3] != entry[2]:
-            rels_by_entity.setdefault(entry[3], []).append(entry)
+    with bulk_read(conn):
+        entity_stamp = {
+            str(eid): str(stamp)
+            for eid, stamp in conn.execute(
+                "SELECT e.id::text, e.updated_at::text FROM cmap.entity e"
+            ).fetchall()
+        }
+        rels_by_entity: dict[str, list[tuple[str, str, str | None, str | None]]] = {}
+        # A server-side cursor: a million rows are not held twice.
+        with conn.cursor(name="content_hash_relations") as cursor:
+            cursor.itersize = 10_000
+            cursor.execute(
+                "SELECT r.id::text, r.updated_at::text, fm.entity_id::text, tm.entity_id::text "
+                "FROM cmap.relation r "
+                "LEFT JOIN cmap.mention fm ON fm.id = r.from_mention_id AND fm.entity_id IS NOT NULL "
+                "LEFT JOIN cmap.mention tm ON tm.id = r.to_mention_id AND tm.entity_id IS NOT NULL "
+                "WHERE fm.entity_id IS NOT NULL OR tm.entity_id IS NOT NULL"
+            )
+            for rid, rstamp, feid, teid in cursor:
+                entry = (
+                    str(rid),
+                    str(rstamp),
+                    str(feid) if feid is not None else None,
+                    str(teid) if teid is not None else None,
+                )
+                if entry[2] is not None:
+                    rels_by_entity.setdefault(entry[2], []).append(entry)
+                if entry[3] is not None and entry[3] != entry[2]:
+                    rels_by_entity.setdefault(entry[3], []).append(entry)
     ef_by_entity: dict[str, list[str]] = {}
     for eid, fid in conn.execute(
         "SELECT ef.entity_id::text, ef.function_id::text FROM cmap.entity_function ef"
@@ -689,6 +728,62 @@ def _function_buckets(
     return out
 
 
+def _saved_clusters(
+    conn: psycopg.Connection, graph_version: int, buckets: list[dict[str, Any]]
+) -> list[dict[str, Any]] | None:
+    """The grouping an unfinished build of this map version saved, if any (#1921).
+
+    Function assignments can change without a new graph version. Reuse only
+    when every current entity/function pair appears exactly once.
+    """
+    row = conn.execute(
+        "SELECT clusters FROM cmap.community_clustering WHERE graph_version = %s "
+        "AND saved_at > now() - interval '24 hours'",
+        (graph_version,),
+    ).fetchone()
+    if row is None:
+        return None
+    by_function = {
+        bucket["function_id"]: (bucket, {node["id"]: node for node in bucket["nodes"]})
+        for bucket in buckets
+    }
+    clusters: list[dict[str, Any]] = []
+    for function_id, member_ids in row[0]:
+        if function_id not in by_function:
+            return None
+        bucket, node_by_id = by_function[function_id]
+        try:
+            members = [node_by_id.pop(entity_id) for entity_id in member_ids]
+        except KeyError:
+            return None
+        clusters.append(
+            {
+                "function_id": function_id,
+                "function_name": bucket["function_name"],
+                "member_ids": member_ids,
+                "members": members,
+            }
+        )
+    if any(remaining for _, remaining in by_function.values()):
+        return None
+    return clusters
+
+
+def _save_clusters(
+    conn: psycopg.Connection, graph_version: int, clusters: list[dict[str, Any]]
+) -> None:
+    """Keep one saved grouping: the build's own."""
+    conn.execute("DELETE FROM cmap.community_clustering")
+    conn.execute(
+        "INSERT INTO cmap.community_clustering (graph_version, clusters) "
+        "VALUES (%s, %s::jsonb)",
+        (
+            graph_version,
+            json.dumps([[c["function_id"], c["member_ids"]] for c in clusters]),
+        ),
+    )
+
+
 def _match_previous(
     clusters: list[dict[str, Any]], previous_rows: list[dict[str, Any]]
 ) -> dict[int, dict[str, Any]]:
@@ -728,6 +823,8 @@ def _level0_membership(
     entity_ids: list[str],
     entity_sources: dict[str, set[str]] | None = None,
     entity_vectors: dict[str, list[float]] | None = None,
+    *,
+    vector_loader: Callable[[list[str]], dict[str, list[float]]] | None = None,
 ) -> dict[str, int]:
     """Leiden level 0, then fold communities smaller than MIN_COMMUNITY.
 
@@ -831,6 +928,17 @@ def _level0_membership(
             break
         if not merged:
             break
+    needs_fold = any(
+        len(members) < MIN_COMMUNITY or len(members) > MAX_COMMUNITY
+        for members in groups.values()
+    )
+    if not needs_fold:
+        return {
+            entity_id: membership[position]
+            for position, entity_id in enumerate(entity_ids)
+        }
+    if entity_vectors is None and vector_loader is not None:
+        entity_vectors = vector_loader(entity_ids)
     sources = [(entity_sources or {}).get(entity_id, set()) for entity_id in entity_ids]
     vectors = [(entity_vectors or {}).get(entity_id) for entity_id in entity_ids]
     _fold_leftovers(membership, adjacency, sources, vectors)
@@ -993,7 +1101,8 @@ def _fold_leftovers(
         def _central(vertex: int) -> float:
             if centre is None or entity_vectors[vertex] is None:
                 return 0.0
-            return _cosine(entity_vectors[vertex], centre)
+            # Plain floats: sum() adds numpy scalars less precisely.
+            return _cosine(np.asarray(entity_vectors[vertex]).tolist(), centre)
 
         ordered = sorted(members, key=lambda vertex: (-_central(vertex), vertex))
         size = len(ordered)
@@ -1096,23 +1205,64 @@ def _fold_leftovers(
 def _entity_sources(conn: psycopg.Connection) -> dict[str, set[str]]:
     """Entity id -> ids of map-eligible sources that mention it."""
     out: dict[str, set[str]] = {}
-    for entity_id, source_id in conn.execute(
-        "SELECT DISTINCT m.entity_id, ch.source_id FROM cmap.mention m "
-        "JOIN cmap.chunk ch ON ch.id = m.chunk_id "
-        "JOIN cmap.source s ON s.id = ch.source_id "
-        "WHERE m.entity_id IS NOT NULL AND s.map_eligible = true"
-    ).fetchall():
-        out.setdefault(str(entity_id), set()).add(str(source_id))
+    with bulk_read(conn):
+        with conn.cursor(name="entity_sources") as cursor:
+            cursor.itersize = 10_000
+            cursor.execute(
+                "WITH eligible_chunks AS MATERIALIZED ("
+                "SELECT ch.id, ch.source_id FROM cmap.chunk ch "
+                "JOIN cmap.source s ON s.id = ch.source_id "
+                "WHERE s.map_eligible = true "
+                "AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace') "
+                "SELECT DISTINCT m.entity_id::text, ec.source_id::text "
+                "FROM eligible_chunks ec JOIN cmap.mention m ON m.chunk_id = ec.id "
+                "WHERE m.entity_id IS NOT NULL"
+            )
+            for entity_id, source_id in cursor:
+                out.setdefault(str(entity_id), set()).add(str(source_id))
     return out
 
 
-def _entity_vectors(conn: psycopg.Connection) -> dict[str, list[float]]:
-    """Entity id -> embedding, for folding entities no edge or source can reach."""
-    out: dict[str, list[float]] = {}
-    for entity_id, raw in conn.execute(
-        "SELECT id, embedding::text FROM cmap.entity WHERE embedding IS NOT NULL"
-    ).fetchall():
-        out[str(entity_id)] = [float(value) for value in json.loads(str(raw))]
+def _entity_vectors(
+    conn: psycopg.Connection, entity_ids: Sequence[str] | None = None
+) -> dict[str, Any]:
+    """Entity id -> embedding, for folding entities no edge or source can reach.
+
+    Arrays, not lists: a quarter of the memory for the same values.
+    """
+    out: dict[str, Any] = {}
+    if entity_ids is not None:
+        ids = list(entity_ids)
+        for offset in range(0, len(ids), ENTITY_VECTOR_BATCH_SIZE):
+            pause_job_thread()  # a live question comes first (#1920)
+            rows = conn.execute(
+                "SELECT id::text, embedding::text FROM cmap.entity "
+                "WHERE id = ANY(%s::uuid[]) AND embedding IS NOT NULL",
+                (ids[offset : offset + ENTITY_VECTOR_BATCH_SIZE],),
+            ).fetchall()
+            for entity_id, raw in rows:
+                out[str(entity_id)] = np.asarray(json.loads(str(raw)), dtype=np.float64)
+    else:
+        last_id: str | None = None
+        while True:
+            if last_id is None:
+                rows = conn.execute(
+                    "SELECT id::text, embedding::text FROM cmap.entity "
+                    "WHERE embedding IS NOT NULL ORDER BY id LIMIT %s",
+                    (ENTITY_VECTOR_BATCH_SIZE,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id::text, embedding::text FROM cmap.entity "
+                    "WHERE embedding IS NOT NULL AND id > %s::uuid "
+                    "ORDER BY id LIMIT %s",
+                    (last_id, ENTITY_VECTOR_BATCH_SIZE),
+                ).fetchall()
+            if not rows:
+                break
+            for entity_id, raw in rows:
+                out[str(entity_id)] = np.asarray(json.loads(str(raw)), dtype=np.float64)
+            last_id = str(rows[-1][0])
     return out
 
 
@@ -1193,27 +1343,75 @@ def _pick_quotes_from_rows(
 def _quote_rows_bulk(
     conn: psycopg.Connection, entity_ids: list[str]
 ) -> dict[str, list[tuple[str, str, str, str, str, Any]]]:
-    """Load quote rows for a batch of entity ids in one SQL query."""
+    """Load each entity's quote candidates, in one pass for a whole build.
+
+    Keeps only the rows :func:`_pick_quotes_from_rows` can reach: each source's
+    best quote for the best ``MAX_QUOTES_IN_CONTEXT`` sources, and twice that
+    many quotes overall. The largest entities hold tens of thousands.
+    """
     out: dict[str, list[tuple[str, str, str, str, str, Any]]] = {}
     if not entity_ids:
         return out
-    rows = conn.execute(
-        "SELECT DISTINCT ON (m.entity_id, m.quote) "
-        "m.entity_id::text, m.quote, s.title, ch.source_id::text, "
-        "s.source_role, s.authority_tier, s.effective_date "
-        "FROM cmap.mention m "
-        "JOIN cmap.chunk ch ON ch.id = m.chunk_id "
-        "JOIN cmap.source s ON s.id = ch.source_id "
-        "WHERE m.entity_id = ANY(%s::uuid[]) AND s.map_eligible = true "
-        "ORDER BY m.entity_id, m.quote, "
-        "(s.authority_tier = 'authoritative') DESC, s.effective_date DESC NULLS LAST, s.title",
-        (entity_ids,),
-    ).fetchall()
+    order = 'is_auth DESC, effective_date DESC NULLS LAST, quote COLLATE "C"'
+    # #1921: index reads of the largest entities alone pass the 2-minute limit.
+    with bulk_read(conn):
+        rows = conn.execute(
+            "WITH quoted AS ("
+            "SELECT DISTINCT ON (m.entity_id, m.quote) "
+            "m.entity_id, m.quote, s.title, ch.source_id, "
+            "s.source_role, s.authority_tier, s.effective_date, "
+            "(s.authority_tier = 'authoritative') AS is_auth "
+            "FROM cmap.mention m "
+            "JOIN cmap.chunk ch ON ch.id = m.chunk_id "
+            "JOIN cmap.source s ON s.id = ch.source_id "
+            "WHERE m.entity_id = ANY(%s::uuid[]) AND s.map_eligible = true "
+            "AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace' "
+            "ORDER BY m.entity_id, m.quote, "
+            "(s.authority_tier = 'authoritative') DESC, "
+            "s.effective_date DESC NULLS LAST, s.title"
+            "), placed AS ("
+            "SELECT q.*, "
+            f"row_number() OVER (PARTITION BY entity_id, source_id ORDER BY {order}) AS in_source, "
+            f"row_number() OVER (PARTITION BY entity_id ORDER BY {order}) AS overall "
+            "FROM quoted q"
+            "), ranked AS ("
+            "SELECT p.*, "
+            f"row_number() OVER (PARTITION BY entity_id, in_source = 1 ORDER BY {order}) "
+            "AS source_place FROM placed p"
+            ") SELECT entity_id::text, quote, title, source_id::text, "
+            "source_role, authority_tier, effective_date FROM ranked "
+            "WHERE overall <= %s OR (in_source = 1 AND source_place <= %s)",
+            (entity_ids, 2 * MAX_QUOTES_IN_CONTEXT, MAX_QUOTES_IN_CONTEXT),
+        ).fetchall()
     for eid, quote, title, source_id, source_role, authority_tier, eff_date in rows:
         out.setdefault(str(eid), []).append(
             (str(quote), str(title), str(source_id), str(source_role), str(authority_tier), eff_date)
         )
     return out
+
+
+def _still_readable(
+    conn: psycopg.Connection,
+    quotes: dict[str, list[tuple[str, str, str, str, str, Any]]],
+    entity_ids: list[str],
+) -> dict[str, list[tuple[str, str, str, str, str, Any]]]:
+    """The loaded quotes of ``entity_ids`` whose source may still be read now.
+
+    Quotes are loaded once per build, so a source withdrawn since then must not
+    reach a prompt.
+    """
+    wanted = {eid: quotes.get(eid, []) for eid in entity_ids}
+    source_ids = sorted({row[2] for rows in wanted.values() for row in rows})
+    live = {
+        str(row[0])
+        for row in conn.execute(
+            "SELECT id FROM cmap.source WHERE id = ANY(%s::uuid[]) "
+            "AND map_eligible = true AND retracted_at IS NULL "
+            "AND visibility_scope = 'workspace'",
+            (source_ids,),
+        ).fetchall()
+    }
+    return {eid: [row for row in rows if row[2] in live] for eid, rows in wanted.items()}
 
 
 def _quote_rows(
@@ -1227,6 +1425,7 @@ def _quote_rows(
         "JOIN cmap.chunk ch ON ch.id = m.chunk_id "
         "JOIN cmap.source s ON s.id = ch.source_id "
         "WHERE m.entity_id = ANY(%s::uuid[]) AND s.map_eligible = true "
+        "AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace' "
         "ORDER BY m.quote, "
         "(s.authority_tier = 'authoritative') DESC, s.effective_date DESC NULLS LAST, s.title",
         (entity_ids,),
@@ -1253,6 +1452,8 @@ def _load_disagreements_by_entity(conn: psycopg.Connection) -> dict[str, list[st
         "JOIN cmap.relation r ON r.id IN (ct.relation_a, ct.relation_b) "
         "JOIN cmap.mention m ON m.id IN (r.from_mention_id, r.to_mention_id) "
         "WHERE ct.status = 'open' AND ct.kind = ANY(%s) AND m.entity_id IS NOT NULL "
+        "AND sa.retracted_at IS NULL AND sa.visibility_scope = 'workspace' "
+        "AND sb.retracted_at IS NULL AND sb.visibility_scope = 'workspace' "
         "ORDER BY ct.kind, sa.title, ct.id::text",
         (list(CONFLICT_KINDS),),
     ).fetchall()
@@ -1265,6 +1466,37 @@ def _load_disagreements_by_entity(conn: psycopg.Connection) -> dict[str, list[st
         if line not in seen:
             seen.add(line)
             out.setdefault(key, []).append(line)
+    return out
+
+
+def _load_disagreement_sources_by_entity(
+    conn: psycopg.Connection,
+) -> dict[str, set[str]]:
+    """Map entities to both live workspace sources grounding open disagreements."""
+    rows = conn.execute(
+        "SELECT DISTINCT m.entity_id::text, src.source_id::text "
+        "FROM cmap.contradiction ct "
+        "JOIN cmap.relation ra ON ra.id = ct.relation_a "
+        "JOIN cmap.relation rb ON rb.id = ct.relation_b "
+        "JOIN cmap.chunk ca ON ca.id = ra.chunk_id "
+        "JOIN cmap.chunk cb ON cb.id = rb.chunk_id "
+        "JOIN cmap.source sa ON sa.id = ca.source_id "
+        "JOIN cmap.source sb ON sb.id = cb.source_id "
+        "JOIN cmap.relation r ON r.id IN (ct.relation_a, ct.relation_b) "
+        "JOIN cmap.mention m ON m.id IN (r.from_mention_id, r.to_mention_id) "
+        "CROSS JOIN LATERAL ("
+        "  VALUES (sa.id, sa.map_eligible), (sb.id, sb.map_eligible)"
+        ") AS src(source_id, map_eligible) "
+        "WHERE ct.status = 'open' AND ct.kind = ANY(%s) "
+        "AND m.entity_id IS NOT NULL "
+        "AND sa.retracted_at IS NULL AND sa.visibility_scope = 'workspace' "
+        "AND sb.retracted_at IS NULL AND sb.visibility_scope = 'workspace' "
+        "AND src.map_eligible = true",
+        (list(CONFLICT_KINDS),),
+    ).fetchall()
+    out: dict[str, set[str]] = {}
+    for entity_id, source_id in rows:
+        out.setdefault(str(entity_id), set()).add(str(source_id))
     return out
 
 
@@ -1516,8 +1748,8 @@ def _context_reports(
     """Level-1/2 context: child reports with compact aliases and K=40 tree rollup.
 
     Uses collision-free ``s<uuid8>`` aliases so citation validation survives
-    without burning 36-char UUID tokens. When ``len(rows) > MAX_L1_CHILDREN``,
-    partitions deterministically into groups of ``ROLLUP_GROUP_SIZE`` and
+    without burning 36-char UUID tokens. When ``len(rows) > MAX_L1_CHILDREN``
+    and they cannot be read whole, partitions deterministically into groups of ``ROLLUP_GROUP_SIZE`` and
     summarizes each group once before ``_fit``, eliminating context overflow at
     6x+ scale (#607 phase 1).
     """
@@ -1556,7 +1788,18 @@ def _context_reports(
         lines.extend(handoffs)
     lines.append(reports_heading)
 
-    if len(rows) > MAX_L1_CHILDREN:
+    # Condense children in groups only when they cannot be read whole.
+    if (
+        len(rows) > MAX_L1_CHILDREN
+        and _tokens(
+            "\n".join(
+                _render_report_block(
+                    rows, uuid_to_alias, max_findings_per_row=max_findings_per_row
+                )
+            )
+        )
+        > MAX_CONTEXT_TOKENS
+    ):
         ordered = sorted(
             rows,
             key=lambda r: (str(r.get("title") or ""), str(r.get("summary") or "")[:80]),
@@ -1687,6 +1930,8 @@ def _store(
     content_hash: str = "",
     incomplete: bool = False,
     title_override: str | None = None,
+    source_ids: Sequence[str] | None = None,
+    cut: bool = False,
 ) -> tuple[str, int]:
     """Write one report, updating its stable row in place when there is one.
 
@@ -1698,6 +1943,15 @@ def _store(
     """
     findings, dropped = _filter_findings(report, valid_sources)
     report["findings"] = findings
+    stored_sources = sorted(
+        {str(source) for source in (source_ids or ()) if source}
+        | {
+            str(source_id)
+            for finding in findings
+            for source_id in finding.get("source_ids") or []
+            if source_id
+        }
+    )
     if title_override is not None:
         report["title"] = title_override
         report["title_en"] = ""
@@ -1710,17 +1964,19 @@ def _store(
         "open_questions": report["open_questions"],
         "handoffs": report.get("handoffs") or [],
     }
+    if cut:
+        canonical["summary"] = f"{canonical['summary']}\n\n{CUT_NOTE}"
     community_id = row_id or str(uuid.uuid4())
     row = conn.execute(
         "INSERT INTO cmap.community (id, level, parent_id, title, report_md, "
-        "findings, entity_ids, graph_version, content_hash, incomplete, function_id) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+        "findings, entity_ids, graph_version, content_hash, incomplete, function_id, source_ids) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::uuid[]) "
         "ON CONFLICT (id) DO UPDATE SET parent_id = EXCLUDED.parent_id, "
         "title = EXCLUDED.title, report_md = EXCLUDED.report_md, "
         "findings = EXCLUDED.findings, entity_ids = EXCLUDED.entity_ids, "
         "graph_version = EXCLUDED.graph_version, "
         "content_hash = EXCLUDED.content_hash, incomplete = EXCLUDED.incomplete, "
-        "function_id = EXCLUDED.function_id "
+        "function_id = EXCLUDED.function_id, source_ids = EXCLUDED.source_ids "
         "RETURNING id",
         (
             community_id,
@@ -1734,19 +1990,23 @@ def _store(
             content_hash,
             incomplete,
             function_id,
+            stored_sources,
         ),
     ).fetchone()
     community_id = str(row[0])
-    upsert_translation("community", community_id, "title", "en", canonical["title"])
-    upsert_translation("community", community_id, "summary", "en", canonical["summary"])
+    translations = [
+        ("title", "en", canonical["title"]),
+        ("summary", "en", canonical["summary"]),
+    ]
     if (
         canonical["title"] != report["title"]
         or detect_language(str(report["title"])) == "zh"
     ):
-        upsert_translation("community", community_id, "title", "zh-CN", report["title"])
-        upsert_translation(
-            "community", community_id, "summary", "zh-CN", report["summary"]
-        )
+        translations.append(("title", "zh-CN", report["title"]))
+        summary_zh = report["summary"] + (f"\n\n{CUT_NOTE_ZH}" if cut else "")
+        translations.append(("summary", "zh-CN", summary_zh))
+    for field, lang, text in translations:
+        upsert_translation("community", community_id, field, lang, text, conn=conn)
     return community_id, dropped
 
 
@@ -2155,8 +2415,27 @@ def _store_open_questions_chunk(
     departments: list[str] | None = None,
 ) -> int:
     """Store vetted open questions for a chunk of reports in batched bulk calls."""
+    chosen = _prepare_open_questions(
+        conn, entries, frontier, settings, seen, departments=departments
+    )
+    return sum(
+        _insert_open_questions(conn, report, entity_ids, questions)
+        for (report, entity_ids), questions in zip(entries, chosen, strict=True)
+    )
+
+
+def _prepare_open_questions(
+    conn: psycopg.Connection,
+    entries: list[tuple[dict[str, Any], list[str]]],
+    frontier: _Frontier,
+    settings: Settings,
+    seen: set[str],
+    *,
+    departments: list[str] | None = None,
+) -> list[list[tuple[str, dict[str, Any]]]]:
+    """Every model call for a chunk's questions, writing nothing."""
     if not entries:
-        return 0
+        return []
     fresh_per_entry: list[list[str]] = []
     to_translate: list[tuple[int, int, str]] = []
     for entry_idx, (report, _entity_ids) in enumerate(entries):
@@ -2218,25 +2497,37 @@ def _store_open_questions_chunk(
     verdicts_per_entry = _vet_question_groups(
         conn, groups, frontier, settings, departments=departments
     )
-    written = 0
-    for (report, entity_ids), verdicts in zip(entries, verdicts_per_entry, strict=True):
-        for question in _worth_asking(verdicts, MAX_QUESTIONS_PER_AREA):
-            verdict = verdicts[question]
-            conn.execute(
-                "INSERT INTO cmap.open_question "
-                "(question, why, entity_ids, state, priority, suggested_person, department) "
-                "VALUES (%s, %s, %s, 'open', %s, %s, %s)",
-                (
-                    question,
-                    report["title"],
-                    entity_ids,
-                    verdict["importance"],
-                    verdict["person"] or None,
-                    verdict["department"],
-                ),
-            )
-            written += 1
-    return written
+    return [
+        [
+            (question, verdicts[question])
+            for question in _worth_asking(verdicts, MAX_QUESTIONS_PER_AREA)
+        ]
+        for verdicts in verdicts_per_entry
+    ]
+
+
+def _insert_open_questions(
+    conn: psycopg.Connection,
+    report: dict[str, Any],
+    entity_ids: list[str],
+    questions: list[tuple[str, dict[str, Any]]],
+) -> int:
+    """Write one report's prepared questions; the caller commits."""
+    for question, verdict in questions:
+        conn.execute(
+            "INSERT INTO cmap.open_question "
+            "(question, why, entity_ids, state, priority, suggested_person, department) "
+            "VALUES (%s, %s, %s, 'open', %s, %s, %s)",
+            (
+                question,
+                report["title"],
+                entity_ids,
+                verdict["importance"],
+                verdict["person"] or None,
+                verdict["department"],
+            ),
+        )
+    return len(questions)
 
 
 def _refresh_open_questions(
@@ -2355,11 +2646,17 @@ def _split_report_md(report_md: str) -> tuple[str, str]:
 
 def _parse_row(row: Any) -> dict[str, Any]:
     """One community row as reuse metadata (title/summary split from report_md)."""
-    title, summary = _split_report_md(row[2])
+    title, summary = _split_report_md(row[2] or "")
     findings = row[3] if isinstance(row[3], list) else json.loads(row[3] or "[]")
+    title = title or str(row[1] or "")
     return {
         "row_id": str(row[0]),
-        "title": title or str(row[1] or ""),
+        # #1921: blanked rows once came back titled "None"; never carry it on.
+        "title": "" if title == "None" else title,
+        "has_text": row[2] is not None,
+        "source_ids": None
+        if row[7] is None
+        else frozenset(str(item) for item in row[7]),
         "summary": summary,
         "findings": findings,
         "entity_ids": frozenset(str(item) for item in (row[4] or [])),
@@ -2369,7 +2666,8 @@ def _parse_row(row: Any) -> dict[str, Any]:
 
 
 _ROW_COLUMNS = (
-    "id::text, title, report_md, findings, entity_ids, content_hash, incomplete"
+    "id::text, title, report_md, findings, entity_ids, content_hash, incomplete, "
+    "source_ids::text[]"
 )
 
 
@@ -2387,7 +2685,7 @@ def _previous_l0_rows(conn: psycopg.Connection) -> list[dict[str, Any]]:
     out = []
     for row in rows:
         parsed = _parse_row(row)
-        parsed["function_id"] = str(row[7]) if row[7] is not None else None
+        parsed["function_id"] = str(row[8]) if row[8] is not None else None
         out.append(parsed)
     return out
 
@@ -2413,7 +2711,8 @@ def _summary_of(stored: dict[str, Any]) -> dict[str, Any]:
     """The parent-facing summary block of one report."""
     return {
         "title": stored["title"],
-        "summary": stored["summary"],
+        # The cut note is for readers; a parent report is not told to repeat it.
+        "summary": stored["summary"].replace(f"\n\n{CUT_NOTE}", ""),
         "findings": stored["findings"],
         "source_ids": sorted(
             {
@@ -2471,6 +2770,254 @@ def _ask_many(
     return results
 
 
+def _live_sources(conn: psycopg.Connection, source_ids: set[str]) -> set[str]:
+    """Which of ``source_ids`` a report may still rest on."""
+    return {
+        str(row[0])
+        for row in conn.execute(
+            "SELECT id::text FROM cmap.source WHERE id = ANY(%s::uuid[]) "
+            "AND retracted_at IS NULL AND visibility_scope = 'workspace' "
+            "AND map_eligible = true",
+            (sorted(source_ids),),
+        ).fetchall()
+    }
+
+
+def _decision_children(
+    conn: psycopg.Connection, function_id: str | None, exclude: frozenset[str]
+) -> list[dict[str, Any]]:
+    """#1921: the last resort, when every topic report used a withdrawn source.
+
+    One source can sit in all of a department's topic reports. A recorded
+    decision is written from one passage of one source, so what is left after a
+    withdrawal is exact. No quote is carried: reports never show raw messages.
+    """
+    where = "d.function_id = %s" if function_id else "d.function_id IS NOT NULL"
+    rows = conn.execute(
+        "SELECT d.kind, d.title, d.summary, d.source_id::text FROM cmap.decision_record d "
+        "JOIN cmap.source s ON s.id = d.source_id "
+        f"WHERE {where} AND d.lifecycle_state = 'active' AND d.retracted_at IS NULL "
+        "AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace' "
+        "AND s.map_eligible = true AND NOT (d.source_id = ANY(%s::uuid[])) "
+        "ORDER BY d.decided_at DESC NULLS LAST, d.id LIMIT %s",
+        (
+            *([function_id] if function_id else []),
+            sorted(exclude),
+            FALLBACK_FINDINGS,
+        ),
+    ).fetchall()
+    return [
+        {
+            "title": f"{kind.capitalize()}: {title}",
+            "summary": str(summary),
+            "findings": [
+                {
+                    "kind": kind,
+                    "stance": "report",
+                    "text": str(title),
+                    "source_ids": [str(source_id)],
+                }
+            ],
+            "source_ids": frozenset([str(source_id)]),
+            "entity_ids": [],
+        }
+        for kind, title, summary, source_id in rows
+    ]
+
+
+def _compose_report(
+    conn: psycopg.Connection,
+    *,
+    level: int,
+    row_id: str,
+    title: str,
+    function_id: str | None,
+    child_level: int | None,
+    graph_version: int,
+    exclude: frozenset[str] = frozenset(),
+) -> bool:
+    """Assemble one report with no model call.
+
+    From stored ``child_level`` reports, or from recorded decisions when
+    ``child_level`` is None.
+    """
+    where = "level = %s AND report_md IS NOT NULL AND source_ids IS NOT NULL"
+    params: list[Any] = [child_level]
+    if level == 1:
+        where += " AND function_id = %s"
+        params.append(function_id)
+    children = [
+        _parse_row(row)
+        for row in conn.execute(
+            f"SELECT {_ROW_COLUMNS} FROM cmap.community WHERE {where} "
+            "ORDER BY graph_version DESC, cardinality(source_ids) DESC, id",
+            params,
+        ).fetchall()
+    ]
+    live = _live_sources(
+        conn, {sid for child in children for sid in child["source_ids"]}
+    )
+    used = [c for c in children if c["source_ids"] <= live][:FALLBACK_CHILDREN]
+    note = FALLBACK_NOTE
+    if child_level is None:
+        used = _decision_children(conn, function_id, exclude)
+        note = DECISION_NOTE
+    if not used:
+        return False
+    sources = {sid for child in used for sid in child["source_ids"]}
+    findings: dict[str, dict[str, Any]] = {}
+    for child in used:
+        for finding in child["findings"]:
+            cited = [s for s in finding.get("source_ids") or [] if s in sources]
+            if cited:
+                findings.setdefault(
+                    str(finding.get("text") or ""), {**finding, "source_ids": cited}
+                )
+    ranked = sorted(findings.values(), key=lambda item: -len(item["source_ids"]))
+    paragraphs = [note]
+    for child in used:
+        body = child["summary"].replace(FALLBACK_NOTE, "")
+        body = body.replace(DECISION_NOTE, "").strip()
+        paragraphs.append(
+            f"{child['title'] or 'Topic'}: {body[:FALLBACK_SUMMARY_CHARS]}"
+        )
+    report = {
+        "title": title,
+        "summary": "\n\n".join(paragraphs),
+        "findings": ranked[:FALLBACK_FINDINGS],
+        "open_questions": [],
+    }
+    conn.execute(
+        "INSERT INTO cmap.community (id, level, title, report_md, findings, "
+        "entity_ids, graph_version, content_hash, incomplete, function_id, source_ids) "
+        "VALUES (%s, %s, %s, %s, %s, %s::uuid[], %s, NULL, true, %s, %s::uuid[]) "
+        "ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, "
+        "report_md = EXCLUDED.report_md, findings = EXCLUDED.findings, "
+        "entity_ids = EXCLUDED.entity_ids, graph_version = EXCLUDED.graph_version, "
+        "content_hash = NULL, incomplete = true, "
+        "function_id = EXCLUDED.function_id, source_ids = EXCLUDED.source_ids",
+        (
+            row_id,
+            level,
+            title,
+            _report_md(report),
+            json.dumps(report["findings"], ensure_ascii=False),
+            sorted({eid for child in used for eid in child["entity_ids"]}),
+            graph_version,
+            function_id,
+            sorted(sources),
+        ),
+    )
+    return True
+
+
+def compose_fallbacks(
+    conn: psycopg.Connection,
+    exclude: frozenset[str] = frozenset(),
+    *,
+    company_id: str | None = None,
+) -> int:
+    """Fill every blank department and company report from surviving reports.
+
+    #1921. A withdrawal blanks a report whose sources it touches, and a full
+    rebuild takes hours. Called in the same transaction, this publishes a body
+    taken only from reports that never used a withdrawn source, or else from
+    decisions recorded from other sources (``exclude`` names the withdrawn
+    ones). Rows are stored incomplete, so the next build rewrites them. The
+    caller commits.
+    """
+    graph_version = int(
+        conn.execute(
+            "SELECT COALESCE(MAX(graph_version), 0) FROM cmap.community"
+        ).fetchone()[0]
+    )
+    written = 0
+    for function_id, name in conn.execute(
+        "SELECT f.id::text, f.name FROM cmap.function f WHERE f.active "
+        "AND NOT EXISTS (SELECT 1 FROM cmap.community c "
+        "WHERE c.id = f.id AND c.report_md IS NOT NULL) ORDER BY f.name"
+    ).fetchall():
+        for child_level in (0, None):
+            if _compose_report(
+                conn,
+                level=1,
+                row_id=str(function_id),
+                title=str(name),
+                function_id=str(function_id),
+                child_level=child_level,
+                graph_version=graph_version,
+                exclude=exclude,
+            ):
+                written += 1
+                break
+    company = conn.execute(
+        "SELECT id::text, report_md IS NOT NULL FROM cmap.community "
+        "WHERE level = 2 ORDER BY graph_version DESC, created_at DESC LIMIT 1"
+    ).fetchone()
+    # A rolled-back first publication leaves no company row to refill.
+    if company is None and company_id is not None:
+        company = (company_id, False)
+    if company is not None and not company[1]:
+        for child_level in (1, 0, None):
+            if _compose_report(
+                conn,
+                level=2,
+                row_id=str(company[0]),
+                title="Company report",
+                function_id=None,
+                child_level=child_level,
+                graph_version=graph_version,
+                exclude=exclude,
+            ):
+                written += 1
+                break
+    return written
+
+
+def _with_text(conn: psycopg.Connection, row_ids: list[str]) -> dict[str, set[str]]:
+    """Still-readable reports (a withdrawal blanks them) -> their lineage."""
+    return {
+        str(row[0]): {str(item) for item in row[1] or []}
+        for row in conn.execute(
+            "SELECT id::text, source_ids::text[] FROM cmap.community "
+            "WHERE id = ANY(%s::uuid[]) AND report_md IS NOT NULL",
+            (row_ids,),
+        ).fetchall()
+    }
+
+
+def _show_parents(conn: psycopg.Connection, graph_version: int) -> None:
+    """Keep department and company reports on the map while level 0 is rebuilt.
+
+    The map page reads exactly the newest version.
+    """
+    conn.execute(
+        "UPDATE cmap.community SET graph_version = %s WHERE report_md IS NOT NULL "
+        "AND graph_version < %s "
+        "AND (id IN (SELECT id FROM cmap.function WHERE active) OR id = ("
+        "SELECT id FROM cmap.community WHERE level = 2 "
+        "ORDER BY graph_version DESC, created_at DESC LIMIT 1))",
+        (graph_version, graph_version),
+    )
+
+
+def _repair_reports(conn: psycopg.Connection) -> None:
+    """Before a build: drop dead-source text and refill blank parents."""
+    from brain.intake.mail_copies import drop_reports_for_sources
+
+    dead = [
+        str(row[0])
+        for row in conn.execute(
+            "SELECT DISTINCT x::text FROM cmap.community c "
+            "CROSS JOIN LATERAL unnest(c.source_ids) x "
+            "WHERE c.report_md IS NOT NULL AND NOT EXISTS ("
+            "SELECT 1 FROM cmap.source s WHERE s.id = x AND s.retracted_at IS NULL)"
+        ).fetchall()
+    ]
+    drop_reports_for_sources(conn, dead)
+    compose_fallbacks(conn)
+
+
 def run_communities(settings: Settings | None = None) -> dict[str, Any]:
     """Detect communities and write their reports at levels 0, 1 and 2.
 
@@ -2479,6 +3026,12 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
     reused only while its content hash is unchanged and every child report is
     present; otherwise it is regenerated in place under its stable id.
     """
+    from brain.intake.mail_copies import (
+        ReportInputsWithdrawn,
+        current_map_rights_versions,
+        require_current_map_report_inputs,
+    )
+
     cfg = settings if settings is not None else get_settings()
     frontier = _Frontier(cfg, "reports")
     stats: dict[str, Any] = {
@@ -2496,24 +3049,62 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
     seen_questions: set[str] = set()
     kept_sets: set[frozenset[str]] = set()
     with get_pool().connection() as conn:
+        start_versions = current_map_rights_versions(conn)
+        # Each model step is checked against the versions read just before it,
+        # so a withdrawal costs that step, not the whole multi-hour build.
+        rights_versions = start_versions
+
+        def hold_inputs(report_source_ids: Sequence[str] | None = None) -> bool:
+            """Lock a report's sources, or roll back if one was withdrawn.
+
+            Also called before a report row is written: a withdrawal locks the
+            source and then the report, so the same order cannot deadlock.
+            """
+            try:
+                require_current_map_report_inputs(
+                    conn, rights_versions, source_ids=report_source_ids
+                )
+            except ReportInputsWithdrawn:
+                conn.rollback()
+                logger.warning(
+                    "communities: a source was withdrawn; report not published"
+                )
+                return False
+            return True
+
+        def commit_report(report_source_ids: Sequence[str] | None = None) -> bool:
+            """Commit, or roll back and return False if a source was withdrawn."""
+            if not hold_inputs(report_source_ids):
+                return False
+            conn.commit()
+            return True
+
         run_started = conn.execute("SELECT now()").fetchone()[0]
+        graph_version = int(
+            conn.execute(
+                "SELECT COALESCE(MAX(version), 0) FROM cmap.graph_version"
+            ).fetchone()[0]
+        )
+        conn.execute(f"SET LOCAL statement_timeout = '{EDGE_LOAD_TIMEOUT}'")
+        _repair_reports(conn)
+        conn.commit()
+        # The bulk reads pass the role's 2-minute limit under load (#1921).
+        conn.execute(f"SET LOCAL statement_timeout = '{EDGE_LOAD_TIMEOUT}'")
         nodes = _load_entities(conn)
         if not nodes:
             stats.update(frontier.usage)
             return stats
         edges = _load_edges(conn)
         valid_sources = {
-            str(row[0]) for row in conn.execute("SELECT id FROM cmap.source").fetchall()
+            str(row[0])
+            for row in conn.execute(
+                "SELECT id FROM cmap.source WHERE retracted_at IS NULL "
+                "AND visibility_scope = 'workspace' AND map_eligible = true"
+            ).fetchall()
         }
-        graph_version = int(
-            conn.execute(
-                "SELECT COALESCE(MAX(version), 0) FROM cmap.graph_version"
-            ).fetchone()[0]
-        )
         entity_ids = [node["id"] for node in nodes]
         cluster_edges = _clustering_edges(edges)
         entity_sources = _entity_sources(conn)
-        entity_vectors = _entity_vectors(conn)
         names = {node["id"]: node["name"] for node in nodes}
         function_names = _function_names(conn)
         hash_index = _load_content_hash_index(conn)
@@ -2535,27 +3126,49 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             )
 
         # Level 0: one Leiden pass per function bucket — an entity assigned to
-        # several functions appears in one cluster per function.
-        clusters: list[dict[str, Any]] = []
-        for bucket in buckets:
-            bucket_ids = [member["id"] for member in bucket["nodes"]]
-            membership = _level0_membership(
-                cluster_edges, bucket_ids, entity_sources, entity_vectors
-            )
-            grouped: dict[int, list[str]] = {}
-            for entity_id, community in membership.items():
-                grouped.setdefault(community, []).append(entity_id)
-            node_by_id = {member["id"]: member for member in bucket["nodes"]}
-            for community in sorted(grouped):
-                member_ids = sorted(grouped[community])
-                clusters.append(
-                    {
-                        "function_id": bucket["function_id"],
-                        "function_name": bucket["function_name"],
-                        "member_ids": member_ids,
-                        "members": [node_by_id[entity_id] for entity_id in member_ids],
-                    }
+        # several functions appears in one cluster per function. Cache fetched
+        # embeddings across buckets so multi-function entities are loaded once.
+        saved = _saved_clusters(conn, graph_version, buckets)
+        stats["clustering_reused"] = int(saved is not None)
+        clusters: list[dict[str, Any]] = saved or []
+        if saved is None:
+            vector_cache: dict[str, list[float] | None] = {}
+
+            def _load_bucket_vectors(ids: list[str]) -> dict[str, list[float]]:
+                missing = [eid for eid in ids if eid not in vector_cache]
+                if missing:
+                    loaded = _entity_vectors(conn, missing)
+                    for eid in missing:
+                        vector_cache[eid] = loaded.get(eid)
+                return {
+                    eid: vec
+                    for eid in ids
+                    if (vec := vector_cache.get(eid)) is not None
+                }
+
+            for bucket in buckets:
+                pause_job_thread()
+                bucket_ids = [member["id"] for member in bucket["nodes"]]
+                membership = _level0_membership(
+                    cluster_edges,
+                    bucket_ids,
+                    entity_sources,
+                    vector_loader=_load_bucket_vectors,
                 )
+                grouped: dict[int, list[str]] = {}
+                for entity_id, community in membership.items():
+                    grouped.setdefault(community, []).append(entity_id)
+                node_by_id = {member["id"]: member for member in bucket["nodes"]}
+                for community in sorted(grouped):
+                    member_ids = sorted(grouped[community])
+                    clusters.append(
+                        {
+                            "function_id": bucket["function_id"],
+                            "function_name": bucket["function_name"],
+                            "member_ids": member_ids,
+                            "members": [node_by_id[entity_id] for entity_id in member_ids],
+                        }
+                    )
         clusters.sort(
             key=lambda cluster: (
                 cluster["function_id"] or "",
@@ -2563,7 +3176,25 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             )
         )
         stats["communities_l0"] = len(clusters)
-        del entity_vectors, entity_sources, cluster_edges, buckets
+        if saved is None:
+            _save_clusters(conn, graph_version, clusters)
+            conn.commit()
+            conn.execute(f"SET LOCAL statement_timeout = '{EDGE_LOAD_TIMEOUT}'")
+        disagreement_sources_by_entity = _load_disagreement_sources_by_entity(conn)
+        for cluster in clusters:
+            cluster["source_ids"] = sorted(
+                {
+                    source_id
+                    for entity_id in cluster["member_ids"]
+                    for source_id in entity_sources.get(entity_id, ())
+                }
+                | {
+                    source_id
+                    for entity_id in cluster["member_ids"]
+                    for source_id in disagreement_sources_by_entity.get(entity_id, ())
+                }
+            )
+        del entity_sources, cluster_edges, buckets
 
         # Stable identities: each cluster continues the previous build's
         # cluster with the highest Jaccard overlap in the same function,
@@ -2598,9 +3229,18 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     continue
                 cluster["previous"] = previous
                 cluster["row_id"] = previous["row_id"]
-                cluster["title_override"] = previous["title"]
+                # Never carry text forward without all its original sources.
+                prior_sources = previous["source_ids"]
+                covered = prior_sources is not None and prior_sources.issubset(
+                    cluster["source_ids"]
+                )
+                cluster["title_override"] = (
+                    (previous["title"] or None) if covered else None
+                )
                 cluster["reuse"] = (
-                    not previous["incomplete"]
+                    covered
+                    and not previous["incomplete"]
+                    and bool(previous["title"])
                     and previous["content_hash"] == cluster["content_hash"]
                 )
                 stats["cluster_ids_reused"] += 1
@@ -2615,21 +3255,135 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 continue
             cluster["summary"] = _summary_of(cluster["previous"])
             cluster["kept"] = True
+            cluster["source_ids"] = sorted(
+                set(cluster["source_ids"])
+                | {
+                    str(source_id)
+                    for finding in cluster["previous"].get("findings") or []
+                    for source_id in finding.get("source_ids") or []
+                    if str(source_id) in valid_sources
+                }
+            )
             conn.execute(
-                "UPDATE cmap.community SET graph_version = %s, "
-                "function_id = %s WHERE id = %s",
-                (graph_version, cluster["function_id"], cluster["row_id"]),
+                "UPDATE cmap.community SET graph_version = %s, function_id = %s, "
+                "source_ids = %s::uuid[] WHERE id = %s",
+                (
+                    graph_version,
+                    cluster["function_id"],
+                    cluster["source_ids"],
+                    cluster["row_id"],
+                ),
             )
             kept_sets.add(frozenset(cluster["member_ids"]))
             stats["reports_reused"] += 1
             stats["reports"] += 1
-        conn.commit()
+        _show_parents(conn, graph_version)
+        commit_report(
+            [
+                source_id
+                for cluster in clusters
+                if cluster["reuse"]
+                for source_id in cluster["source_ids"]
+            ]
+        )
 
-        ask_items = [cluster for cluster in clusters if not cluster["reuse"]]
+        # #1921: rank by importance (distinct sources, then size) and report the
+        # top topics of each area. Topics with no text go first, then rank order
+        # across areas, so a short budget never leaves a department empty.
+        for group in by_function.values():
+            ranked = sorted(
+                group,
+                key=lambda c: (
+                    -len(c["source_ids"]),
+                    -len(c["member_ids"]),
+                    c["member_ids"],
+                ),
+            )
+            for rank, cluster in enumerate(ranked):
+                previous = cluster["previous"]
+                cluster["rank"] = rank
+                cluster["selected"] = rank < L0_TOPICS_PER_AREA
+                cluster["stored"] = bool(
+                    previous
+                    and previous["has_text"]
+                    and previous["source_ids"] is not None
+                    and previous["source_ids"] <= valid_sources
+                )
+        ask_items = sorted(
+            (c for c in clusters if c["selected"] and not c["reuse"]),
+            key=lambda c: (c["stored"], c["rank"], c["function_id"] or ""),
+        )
+        forgotten: set[str] = set()
+
+        def before_step() -> None:
+            """Refresh the rights versions and forget sources retracted mid-run."""
+            nonlocal rights_versions, edges, disagreements_by_entity
+            # Between units of work, after a commit: a live question comes first.
+            pause_job_thread()
+            rights_versions = current_map_rights_versions(conn)
+            if rights_versions[2] != start_versions[2]:
+                raise RuntimeError("mail permissions changed during report generation")
+            dead = {
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT id::text FROM cmap.source "
+                    "WHERE retracted_at >= %s - interval '15 minutes'",
+                    (run_started,),
+                ).fetchall()
+            } - forgotten
+            if not dead:
+                return
+            forgotten.update(dead)
+            valid_sources.difference_update(dead)
+            disagreements_by_entity = _load_disagreements_by_entity(conn)
+            for cluster in clusters:
+                if not dead.isdisjoint(cluster["source_ids"]):
+                    # Descriptions can blend mentions from several sources.
+                    for member in cluster["members"]:
+                        member["description"] = ""
+                    cluster["title_override"] = None
+                    cluster["summary"] = None
+                cluster["source_ids"] = [
+                    s for s in cluster["source_ids"] if s not in forgotten
+                ]
+            gone = {
+                (str(a), str(b), str(kind))
+                for a, b, kind in conn.execute(
+                    "SELECT DISTINCT fm.entity_id, tm.entity_id, r.rel_type "
+                    "FROM cmap.chunk ch JOIN cmap.relation r ON r.chunk_id = ch.id "
+                    "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
+                    "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
+                    "WHERE ch.source_id = ANY(%s::uuid[])",
+                    (sorted(dead),),
+                ).fetchall()
+            }
+
+            if not gone:
+                return
+
+            def kept(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                return [
+                    e for e in items if (e["from"], e["to"], e["rel_type"]) not in gone
+                ]
+
+            edges = kept(edges)
+            for entity_id, items in edges_by_entity.items():
+                edges_by_entity[entity_id] = kept(items)
+            for cluster in clusters:
+                cluster["handoffs"] = _handoff_lines(
+                    edges,
+                    set(cluster["member_ids"]),
+                    names,
+                    function_names,
+                    edges_by_entity=edges_by_entity,
+                )
+
         total_ask = len(ask_items)
         stats["l0_deferred"] = 0
         stats["l0_completed"] = 0
         start = 0
+        loaded_quotes: dict[str, list[tuple[str, str, str, str, str, Any]]] = {}
+        loaded_to = 0
         while start < total_ask:
             size = _l0_chunk_size(frontier.calls_left())
             if not size:
@@ -2640,11 +3394,41 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     stats["l0_deferred"],
                 )
                 break
+            before_step()
             chunk = ask_items[start : start + size]
             chunk_eids = sorted(
                 {eid for cluster in chunk for eid in cluster["member_ids"]}
             )
-            quotes_by_entity = _quote_rows_bulk(conn, chunk_eids)
+            if start + len(chunk) > loaded_to:
+                # #1921: one read covers every report the call budget pays for.
+                affordable = max(0, frontier.calls_left() - TOP_LEVEL_RESERVE)
+                loaded_to = start + max(size, affordable // L0_CALLS_PER_REPORT)
+                loaded_quotes = _quote_rows_bulk(
+                    conn,
+                    sorted(
+                        {
+                            eid
+                            for cluster in ask_items[start:loaded_to]
+                            for eid in cluster["member_ids"]
+                        }
+                    ),
+                )
+            quotes_by_entity = _still_readable(conn, loaded_quotes, chunk_eids)
+            # Read again now: since members were loaded a withdrawal may have
+            # cleared a description, or it was rewritten from what is left.
+            current = {
+                str(row[0]): (str(row[1] or ""), row[2])
+                for row in conn.execute(
+                    "SELECT id, description, described_at_count FROM cmap.entity "
+                    "WHERE id = ANY(%s::uuid[])",
+                    (chunk_eids,),
+                ).fetchall()
+            }
+            awaiting = {eid for eid, (_, count) in current.items() if count == 0}
+            for cluster in chunk:
+                for member in cluster["members"]:
+                    if member["id"] in current:
+                        member["description"] = current[member["id"]][0]
             raw_lines_list = [
                 _context_l0_lines(
                     conn,
@@ -2674,12 +3458,26 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             chunk_contexts: list[str] = []
             for cluster, (context, incomplete) in zip(chunk, fit_results, strict=True):
                 chunk_contexts.append(context)
+                cluster["awaiting"] = not awaiting.isdisjoint(cluster["member_ids"])
                 cluster["context_incomplete"] = incomplete
             asked = _ask_many(
                 frontier,
                 [(SCOPE_L0, "", context) for context in chunk_contexts],
             )
-            question_entries: list[tuple[dict[str, Any], list[str]]] = []
+            prepared = iter(
+                _prepare_open_questions(
+                    conn,
+                    [
+                        (report, cluster["member_ids"])
+                        for cluster, report in zip(chunk, asked, strict=True)
+                        if report is not None
+                    ],
+                    frontier,
+                    cfg,
+                    seen_questions,
+                    departments=departments,
+                )
+            )
             for cluster, report in zip(chunk, asked, strict=True):
                 if report is None:
                     # A failed child leaves no row; its parents are regenerated
@@ -2687,6 +3485,9 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     stats["reports_failed"] += 1
                     continue
                 report["handoffs"] = cluster["handoffs"]
+                questions = next(prepared)
+                if not hold_inputs(cluster["source_ids"]):
+                    continue
                 row_id, dropped = _store(
                     conn,
                     0,
@@ -2698,26 +3499,36 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     row_id=cluster["row_id"],
                     function_id=cluster["function_id"],
                     content_hash=cluster["content_hash"],
-                    incomplete=cluster["context_incomplete"],
+                    # Cut input says so and is final; a member still waiting
+                    # for its description is rewritten once it has one.
+                    incomplete=cluster["awaiting"],
+                    cut=cluster["context_incomplete"],
                     title_override=cluster["title_override"],
+                    source_ids=cluster["source_ids"],
                 )
+                cluster["source_ids"] = sorted(
+                    set(cluster["source_ids"])
+                    | {
+                        str(source_id)
+                        for finding in report.get("findings") or []
+                        for source_id in finding.get("source_ids") or []
+                        if str(source_id) in valid_sources
+                    }
+                )
+                open_questions = _insert_open_questions(
+                    conn, report, cluster["member_ids"], questions
+                )
+                # One commit per report and its questions: a withdrawn source or
+                # a restart costs only what is not yet committed (#1921).
+                if not commit_report(cluster["source_ids"]):
+                    continue
+                stats["open_questions"] += open_questions
                 stats["findings_dropped"] += dropped
-                if not cluster["context_incomplete"]:
-                    stats["l0_completed"] += 1
-                question_entries.append((report, cluster["member_ids"]))
+                stats["l0_completed"] += not cluster["awaiting"]
                 cluster["row_id"] = row_id
                 cluster["summary"] = _summary_of(report)
                 cluster["kept"] = True
                 stats["reports"] += 1
-            stats["open_questions"] += _store_open_questions_chunk(
-                conn,
-                question_entries,
-                frontier,
-                cfg,
-                seen_questions,
-                departments=departments,
-            )
-            conn.commit()
             start += len(chunk)
             logger.info(
                 "communities l0 progress: %d/%d",
@@ -2730,9 +3541,35 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
         # Level 1: one report per function; the row id IS the function's id,
         # so it is stable for ever and references survive regeneration.
         function_groups: dict[str, list[dict[str, Any]]] = {}
+        before_step()
+        shown = _with_text(conn, [c["row_id"] for c in clusters if c["row_id"]])
         for cluster in clusters:
+            cluster["stale"] = False
+            if cluster["row_id"] not in shown:
+                # No text, or blanked since it was read: never a parent input.
+                cluster["summary"] = None
+                cluster["kept"] = False
+            elif (
+                cluster["summary"] is None
+                and cluster["selected"]
+                and cluster["stored"]
+                and cluster["previous"]["source_ids"] <= valid_sources
+            ):
+                # Not rewritten this run: its stored text still rests only on
+                # live sources, so parents may use it until it is rewritten.
+                previous = cluster["previous"]
+                cluster["summary"] = _summary_of(previous)
+                cluster["stale"] = cluster["kept"] = True
+                cluster["source_ids"] = sorted(
+                    set(cluster["source_ids"]) | previous["source_ids"]
+                )
+                conn.execute(
+                    "UPDATE cmap.community SET graph_version = %s WHERE id = %s",
+                    (graph_version, cluster["row_id"]),
+                )
             if cluster["function_id"] is not None:
                 function_groups.setdefault(cluster["function_id"], []).append(cluster)
+        conn.commit()  # no row lock is held across the next model calls
         level1_rows: dict[str, str] = {}
         level1_summaries: list[tuple[int, dict[str, Any]]] = []
         partial_function = False
@@ -2745,6 +3582,11 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             member_ids = sorted(
                 {member for cluster in group for member in cluster["member_ids"]}
             )
+            l1_source_ids = sorted(
+                {sid for cluster in group for sid in cluster["source_ids"]}
+            )
+            before_step()
+            l1_source_ids = [s for s in l1_source_ids if s not in forgotten]
             content_hash = _content_hash(conn, member_ids, index=hash_index)
             function_handoffs = _handoff_lines(
                 edges,
@@ -2753,12 +3595,20 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 function_names,
                 edges_by_entity=edges_by_entity,
             )
+            reportable = [c for c in group if c["selected"] or c["reuse"]]
+            # Re-read: a child blanked since its summary was taken is not used.
+            shown = _with_text(conn, [c["row_id"] for c in reportable if c["row_id"]])
             available = [
                 cluster["summary"]
-                for cluster in group
-                if cluster["summary"] is not None
+                for cluster in reportable
+                if cluster["summary"] is not None and cluster["row_id"] in shown
             ]
-            complete = len(available) == len(group)
+            # The parent carries the lineage of every child text it reads, so a
+            # later withdrawal of any of it reaches the parent.
+            l1_source_ids = sorted(set(l1_source_ids).union(*shown.values()))
+            complete = len(available) == len(reportable) and not any(
+                c["stale"] or c.get("awaiting") for c in reportable
+            )
             existing = _stored_row(conn, function_id)
             stats["communities_l1"] += 1
             if (
@@ -2767,15 +3617,30 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 and existing["content_hash"] == content_hash
                 and complete
             ):
+                l1_source_ids = sorted(
+                    set(l1_source_ids)
+                    | {
+                        str(source_id)
+                        for finding in existing.get("findings") or []
+                        for source_id in finding.get("source_ids") or []
+                        if str(source_id) in valid_sources
+                    }
+                )
                 kept_sets.add(frozenset(member_ids))
                 conn.execute(
-                    "UPDATE cmap.community SET graph_version = %s WHERE id = %s",
-                    (graph_version, function_id),
+                    "UPDATE cmap.community SET graph_version = %s, source_ids = %s::uuid[] "
+                    "WHERE id = %s",
+                    (graph_version, l1_source_ids, function_id),
                 )
-                conn.commit()
                 level1_rows[function_id] = function_id
+                if not commit_report(l1_source_ids):
+                    compose_fallbacks(conn)
+                    conn.commit()
+                    partial_function = True
+                    continue
                 reused_summary = _summary_of(existing)
                 reused_summary["title"] = function_name
+                reused_summary["row_id"] = function_id
                 level1_summaries.append((len(member_ids), reused_summary))
                 stats["reports_reused"] += 1
                 stats["reports"] += 1
@@ -2788,7 +3653,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                         "UPDATE cmap.community SET incomplete = true WHERE id = %s",
                         (function_id,),
                     )
-                    conn.commit()
+                    commit_report([])
                 continue
             l1_aliases: dict[str, str] = {}
             context, context_incomplete = _context_reports(
@@ -2806,11 +3671,16 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                         "UPDATE cmap.community SET incomplete = true WHERE id = %s",
                         (function_id,),
                     )
-                    conn.commit()
+                    commit_report([])
                 continue
-            partial_function |= not complete or context_incomplete
+            partial_function |= not complete
             _resolve_source_aliases(report, l1_aliases)
             report["handoffs"] = function_handoffs
+            if not hold_inputs(l1_source_ids):
+                compose_fallbacks(conn)
+                conn.commit()
+                partial_function = True
+                continue
             row_id, dropped = _store(
                 conn,
                 1,
@@ -2822,11 +3692,21 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 row_id=function_id,
                 function_id=function_id,
                 content_hash=content_hash,
-                incomplete=not complete or context_incomplete,
+                incomplete=not complete,
+                cut=context_incomplete,
                 title_override=function_name,
+                source_ids=l1_source_ids,
             )
-            stats["findings_dropped"] += dropped
-            stats["open_questions"] += _store_open_questions(
+            l1_source_ids = sorted(
+                set(l1_source_ids)
+                | {
+                    str(source_id)
+                    for finding in report.get("findings") or []
+                    for source_id in finding.get("source_ids") or []
+                    if str(source_id) in valid_sources
+                }
+            )
+            open_questions = _store_open_questions(
                 conn,
                 report,
                 member_ids,
@@ -2835,10 +3715,17 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 seen_questions,
                 departments=departments,
             )
-            conn.commit()
+            if not commit_report(l1_source_ids):
+                compose_fallbacks(conn)
+                conn.commit()
+                partial_function = True
+                continue
             level1_rows[function_id] = row_id
+            stats["findings_dropped"] += dropped
+            stats["open_questions"] += open_questions
             l1_summary = _summary_of(report)
             l1_summary["title"] = function_name
+            l1_summary["row_id"] = function_id
             level1_summaries.append((len(member_ids), l1_summary))
             stats["reports"] += 1
 
@@ -2847,6 +3734,21 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
         # thousands of raw Level-0 clusters so the company summary never
         # truncates or lets an unassigned/fringe cluster dominate the company
         # view. Fall back to Level-0 summaries only when no functions exist.
+        before_step()
+        # Department inputs are read back now: a withdrawal since they were
+        # written has already rebuilt or blanked the stored row.
+        current_inputs: list[tuple[int, dict[str, Any]]] = []
+        input_sources: set[str] = set()
+        for count, summary in level1_summaries:
+            stored = _stored_row(conn, summary["row_id"])
+            if stored is None or not stored["has_text"]:
+                partial_function = True
+                continue
+            input_sources.update(stored["source_ids"] or ())
+            current_inputs.append(
+                (count, {**_summary_of(stored), "title": summary["title"]})
+            )
+        level1_summaries = current_inputs
         if level1_summaries:
             missing_inputs = partial_function or len(level1_summaries) < len(function_groups)
             company_inputs = [
@@ -2860,14 +3762,48 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             missing_inputs = bool(function_groups) or any(
                 cluster["summary"] is None for cluster in clusters
             )
-            company_inputs = [
-                cluster["summary"]
-                for cluster in clusters
-                if cluster["summary"] is not None
-            ]
-        incomplete_children = missing_inputs or stats["reports_failed"] > 0
+            # Topics too may have been blanked while departments were written.
+            topic_ids = [c["row_id"] for c in clusters if c["summary"] is not None]
+            rows = conn.execute(
+                f"SELECT {_ROW_COLUMNS} FROM cmap.community "
+                "WHERE id = ANY(%s::uuid[]) AND report_md IS NOT NULL "
+                "AND source_ids IS NOT NULL",
+                (topic_ids,),
+            ).fetchall()
+            topics = {str(row[0]): _parse_row(row) for row in rows}
+            company_inputs = []
+            for topic_id in topic_ids:
+                topic = topics.get(topic_id)
+                if topic is None or not topic["source_ids"] <= valid_sources:
+                    missing_inputs = True
+                    continue
+                input_sources.update(topic["source_ids"])
+                company_inputs.append(_summary_of(topic))
+        incomplete_children = (
+            missing_inputs
+            or stats["reports_failed"] > 0
+            or any(c.get("awaiting") for c in clusters)
+        )
         matrix_lines = _handoff_matrix_lines(
             edges, function_names, _flow_performer_pairs(conn)
+        )
+        flow_source_ids = sorted(
+            str(row[0])
+            for row in conn.execute(
+                "SELECT DISTINCT s.id::text FROM cmap.process_flow pf "
+                "CROSS JOIN LATERAL unnest(pf.sources) AS src(source_id) "
+                "JOIN cmap.source s ON s.id = src.source_id "
+                "WHERE s.map_eligible = true AND s.retracted_at IS NULL "
+                "AND s.visibility_scope = 'workspace'"
+            ).fetchall()
+        )
+        company_source_ids = sorted(
+            (
+                {sid for cluster in clusters for sid in cluster["source_ids"]}
+                | set(flow_source_ids)
+            )
+            - forgotten
+            | input_sources
         )
         # The matrix is computed from relations and flows (E4): the hash covers
         # the flow-step hand-offs too, so a flow change regenerates it.
@@ -2879,14 +3815,27 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             and existing_company["content_hash"] == company_hash
             and not incomplete_children
         ):
+            company_source_ids = sorted(
+                set(company_source_ids)
+                | {
+                    str(source_id)
+                    for finding in existing_company.get("findings") or []
+                    for source_id in finding.get("source_ids") or []
+                    if str(source_id) in valid_sources
+                }
+            )
             company_row = existing_company["row_id"]
             kept_sets.add(frozenset(entity_ids))
             conn.execute(
-                "UPDATE cmap.community SET graph_version = %s WHERE id = %s",
-                (graph_version, company_row),
+                "UPDATE cmap.community SET graph_version = %s, source_ids = %s::uuid[] "
+                "WHERE id = %s",
+                (graph_version, company_source_ids, company_row),
             )
-            conn.commit()
-            stats["reports_reused"] += 1
+            if commit_report(company_source_ids):
+                stats["reports_reused"] += 1
+            else:
+                compose_fallbacks(conn)
+                conn.commit()
         else:
             l2_aliases: dict[str, str] = {}
             company_context, context_incomplete = _context_reports(
@@ -2903,29 +3852,54 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 raise RuntimeError("company community report failed after retries")
             _resolve_source_aliases(company, l2_aliases)
             company["handoffs"] = matrix_lines
-            company_row, dropped = _store(
-                conn,
-                2,
-                None,
-                company,
-                entity_ids,
-                graph_version,
-                valid_sources,
-                row_id=existing_company["row_id"] if existing_company else None,
-                content_hash=company_hash,
-                incomplete=incomplete_children or context_incomplete,
-            )
-            stats["findings_dropped"] += dropped
-            stats["open_questions"] += _store_open_questions(
-                conn,
-                company,
-                entity_ids,
-                frontier,
-                cfg,
-                seen_questions,
-                departments=departments,
-            )
-            conn.commit()
+            def company_fallback(row_id: str | None) -> str | None:
+                compose_fallbacks(conn, company_id=row_id)
+                conn.commit()
+                current = _company_row(conn)
+                return current["row_id"] if current else None
+
+            if not hold_inputs(company_source_ids):
+                company_row = company_fallback(
+                    existing_company["row_id"] if existing_company else None
+                )
+            else:
+                company_row, dropped = _store(
+                    conn,
+                    2,
+                    None,
+                    company,
+                    entity_ids,
+                    graph_version,
+                    valid_sources,
+                    row_id=existing_company["row_id"] if existing_company else None,
+                    content_hash=company_hash,
+                    incomplete=incomplete_children,
+                    cut=context_incomplete,
+                    source_ids=company_source_ids,
+                )
+                company_source_ids = sorted(
+                    set(company_source_ids)
+                    | {
+                        str(source_id)
+                        for finding in company.get("findings") or []
+                        for source_id in finding.get("source_ids") or []
+                        if str(source_id) in valid_sources
+                    }
+                )
+                open_questions = _store_open_questions(
+                    conn,
+                    company,
+                    entity_ids,
+                    frontier,
+                    cfg,
+                    seen_questions,
+                    departments=departments,
+                )
+                if commit_report(company_source_ids):
+                    stats["findings_dropped"] += dropped
+                    stats["open_questions"] += open_questions
+                else:
+                    company_row = company_fallback(company_row)
         stats["reports"] += 1
 
         # Wire the tree: level 0 under its function report (unassigned
@@ -2946,17 +3920,17 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             for cluster in clusters
             if cluster["function_id"] is None and cluster["kept"] and cluster["row_id"]
         ]
-        if unassigned_children:
+        if unassigned_children and company_row:
             conn.execute(
                 "UPDATE cmap.community SET parent_id = %s WHERE id = ANY(%s::uuid[])",
                 (company_row, unassigned_children),
             )
-        if level1_rows:
+        if level1_rows and company_row:
             conn.execute(
                 "UPDATE cmap.community SET parent_id = %s WHERE id = ANY(%s::uuid[])",
                 (company_row, list(level1_rows.values())),
             )
-        conn.commit()
+        commit_report([])
         try:
             stats["open_questions_retired"] = _refresh_open_questions(
                 conn, run_started, kept_sets, frontier, cfg, departments=departments
@@ -2964,7 +3938,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
         except FrontierCapReached as exc:
             conn.rollback()
             logger.warning("communities: open-question refresh skipped: %s", exc)
-        if cfg.brain_community_prune_enabled:
+        if cfg.brain_community_prune_enabled and company_row:
             selected = [
                 cluster["row_id"]
                 for cluster in clusters
@@ -2974,6 +3948,9 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             stats["communities_pruned"] = prune_old_versions(
                 conn, graph_version, selected
             )
+            commit_report([])
+        if not stats.get("l0_deferred"):
+            conn.execute("DELETE FROM cmap.community_clustering")
             conn.commit()
     single_source = sum(1 for n in nodes if int(n.get("source_count") or 0) <= 1)
     stats["source_count_1_entities"] = single_source

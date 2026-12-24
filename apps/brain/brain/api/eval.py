@@ -421,6 +421,7 @@ def accept_run(
     with get_pool().connection() as conn:
         row = conn.execute(
             "UPDATE cmap.eval_run SET accepted = true WHERE id = %s "
+            "AND NOT COALESCE(models ? 'acceptance', false) "
             "RETURNING id::text, mean_score, accepted",
             (key,),
         ).fetchone()

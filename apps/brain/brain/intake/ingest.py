@@ -30,20 +30,24 @@ from threading import Lock
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from psycopg.types.json import Json
+
 from brain import storage as storage_mod
 from brain.config import Settings, get_settings, intake_spend_cap, openai_api_key
 from brain.db import get_pool, insert_job
+from brain.intake.clean import _SECRET, thread_evidence
 from brain.intake.gate import gate_pending_threads
 from brain.intake.retract import lock_intake_source_changes, thread_source_ids
+from brain.intake.screen import REMOVED_MARKER, contains_secret, safe_title
 from brain.intake.spend import RunBudget
+from brain.llm_batch import is_openai_batch_model
 from brain.read.chunk import WINDOW_TOKENS, count_tokens
-from brain.seats import message_relations_chosen
+from brain.seats import message_relations_chosen, stage_model
 from brain.visibility import enforce_map_eligibility, normalize_visibility
 
 logger = logging.getLogger(__name__)
 
 EASTERN = ZoneInfo("America/New_York")
-REMOVED_MARKER = "[message removed]"
 # Upper bound per passage for flat + relations + function_assign (#607). Rounded
 # up so BRAIN_INTAKE_MAX_USD trips early rather than late.
 EST_USD_PER_PASSAGE = 0.001
@@ -65,7 +69,11 @@ def estimated_usd_per_passage(settings: Settings) -> float:
     """Conservative per-passage dollar ceiling for the active message route."""
     if not message_relations_chosen(settings):
         return EST_USD_PER_PASSAGE
-    if settings.brain_relations_batch_enabled and openai_api_key(settings):
+    if (
+        settings.brain_relations_batch_enabled
+        and openai_api_key(settings)
+        and is_openai_batch_model(stage_model(settings, "relations_messages"))
+    ):
         return EST_USD_PER_PASSAGE_BATCH_3PASS
     return EST_USD_PER_PASSAGE_SYNC_3PASS
 
@@ -102,20 +110,181 @@ def safe_time(
     return min(t, now)
 
 
+def file_note(files: dict[str, Any] | None) -> str | None:
+    """B3: say which files the message carried, so a gap is never silent."""
+    if not files:
+        return None
+    read, gaps = int(files.get("read") or 0), [g for g in files.get("gaps") or [] if g]
+    if not read and not gaps:
+        return None
+    parts = [f"{read} attached file(s) read separately"] if read else []
+    if gaps:
+        parts.append("some attached files could not be read (" + ", ".join(sorted(gaps)) + ")")
+    return "[" + "; ".join(parts) + "]"
+
+
 def render_thread(rows: list[dict[str, Any]], origin: str, now: datetime) -> str:
+    return json.dumps(_turns(rows, origin, now), ensure_ascii=False, indent=0)
+
+
+def _turns(rows: list[dict[str, Any]], origin: str, now: datetime) -> list[dict[str, Any]]:
     """JSON turn list; a secret-dropped message stays as a marker turn."""
     turns = []
-    for r in rows:
+    # A legacy message hidden from the source cannot stand in for a quote.
+    rows = [
+        {**r, "drop_reason": "secret"}
+        if r["drop_reason"] != "secret" and contains_secret(r["body_text"], r["raw"])
+        else r
+        for r in rows
+    ]
+    evidence = thread_evidence(rows) if origin == "email" else [(None, None)] * len(rows)
+    for r, (clean_text, derived) in zip(rows, evidence, strict=True):
         when = safe_time(r["sent_at"], r["collected_at"], now)
-        text = REMOVED_MARKER if r["drop_reason"] == "secret" else r["body_text"]
+        secret = r["drop_reason"] == "secret"
+        text = REMOVED_MARKER if secret else (clean_text or r["body_text"])
+        note = None if secret else file_note(r.get("files"))
+        if note:
+            text = f"{text}\n{note}" if text else note
+        speaker = speaker_of(origin, r["author_ref"], r["raw"] or {})
+        if contains_secret(speaker, None):
+            speaker = "Unknown"
         turns.append(
             {
-                "speaker": speaker_of(origin, r["author_ref"], r["raw"] or {}),
+                "speaker": speaker,
                 "text": text,
                 "timestamp": when.astimezone(UTC).isoformat(),
+                # Suppressed quotes also need their source hash and removal reason.
+                **(
+                    {"derived": derived}
+                    if derived and not secret and (derived["spans"] or "gap" in derived)
+                    else {}
+                ),
             }
         )
-    return json.dumps(turns, ensure_ascii=False, indent=0)
+    return turns
+
+
+# SQL prefilter mirroring clean._SECRET; line breaks are unescaped first so a
+# credential at the start of a line inside a raw field is not hidden.
+_LEGACY_SECRET_SQL = (
+    r"(-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}"
+    r"|(sk|rk|pk)[-_](live|test|proj|or)?[-_]?[A-Za-z0-9_-]{20,}"
+    r"|gh[pousr]_[A-Za-z0-9]{30,}|xox[abpr]-[A-Za-z0-9-]{10,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r"|(password|passwd|pwd|passcode|api[ _-]?key|secret|token)\s*[:=]\s*\S{4,})"
+)
+
+
+CREDENTIAL_REMOVED = "[credential removed]"
+
+
+def _redact(value: Any) -> Any:
+    """Replace credential matches in every string leaf (line breaks unescaped)."""
+    if isinstance(value, str):
+        return _SECRET.sub(CREDENTIAL_REMOVED, value)
+    if isinstance(value, dict):
+        return {k: _redact(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact(v) for v in value]
+    return value
+
+
+def _redact_text(text: str) -> str:
+    """Redact a chunk, also where a JSON-escaped line break hides a credential.
+
+    Pieces between literal backslash-n sequences are redacted separately and
+    rejoined, so no other byte of the chunk changes.
+    """
+    return "\\n".join(_SECRET.sub(CREDENTIAL_REMOVED, p) for p in text.split("\\n"))
+
+
+def screen_legacy_rows(conn: Any, page: int = 5000, storage: Any = None) -> int:
+    """B2 (#768): contain credentials stored before pre-storage screening.
+
+    Order is restart-safe (each step is found again until the last commits):
+    1. stored thread files of every source version built from an affected
+       thread or holding an affected chunk are redacted in place;
+    2. chunk text and extraction payloads have each credential replaced;
+    3. the intake row becomes ``drop_reason='secret'`` with text and raw blanked.
+    Reads in pages and blanks at most one page of intake rows per run.
+    Returns blanked intake rows.
+    """
+    hits = []
+    after_id = None
+    while len(hits) < page:
+        # Use the collector's full screen, including structured credentials.
+        # Advance past clean rows so they cannot consume the erasure limit.
+        rows = conn.execute(
+            "SELECT id, origin, thread_key, body_text, raw FROM cmap.intake_item "
+            + ("WHERE id > %s " if after_id is not None else "")
+            + "ORDER BY id LIMIT %s",
+            (after_id, page) if after_id is not None else (page,),
+        ).fetchall()
+        hits.extend([r for r in rows if contains_secret(r[3], r[4])][: page - len(hits)])
+        if len(rows) < page:
+            break
+        after_id = rows[-1][0]
+    chunks = [
+        (cid, sid, text)
+        for cid, sid, text in conn.execute(
+            "SELECT id, source_id::text, text FROM cmap.chunk "
+            "WHERE replace(text, '\\n', ' ') ~* %s LIMIT %s",
+            (_LEGACY_SECRET_SQL, page),
+        ).fetchall()
+        if _redact_text(text) != text
+    ]
+    extractions = [
+        (eid, payload)
+        for eid, payload in conn.execute(
+            "SELECT id, payload FROM cmap.extraction "
+            "WHERE replace(payload::text, '\\n', ' ') ~* %s LIMIT %s",
+            (_LEGACY_SECRET_SQL, page),
+        ).fetchall()
+        if _redact(payload) != payload
+    ]
+    if not (hits or chunks or extractions):
+        return 0
+    sources = {sid for _, sid, _ in chunks}
+    for _, origin, key, _, _ in hits:
+        sources.update(thread_source_ids(conn, origin, key))
+    paths = conn.execute(
+        "SELECT storage_path FROM cmap.source WHERE id = ANY(%s::uuid[]) "
+        "AND storage_path LIKE 'cmap/%%/thread.json'",
+        (sorted(sources),),
+    ).fetchall()
+    store = storage or storage_mod.get_storage()
+    for (path,) in paths:
+        try:
+            turns = json.loads(store.download(path))
+        except Exception:  # noqa: BLE001 - a missing file holds nothing to redact
+            continue
+        clean = _redact(turns)
+        if clean != turns:
+            store.upload(
+                path,
+                json.dumps(clean, ensure_ascii=False, indent=0).encode("utf-8"),
+                "application/json",
+            )
+    for cid, _, text in chunks:
+        conn.execute(
+            "UPDATE cmap.chunk SET text = %s WHERE id = %s",
+            (_redact_text(text), cid),
+        )
+    for eid, payload in extractions:
+        conn.execute(
+            "UPDATE cmap.extraction SET payload = %s WHERE id = %s",
+            (Json(_redact(payload)), eid),
+        )
+    ids = [r[0] for r in hits]
+    if ids:
+        conn.execute(
+            "UPDATE cmap.intake_item SET drop_reason = 'secret', body_text = '', "
+            "raw = '{}'::jsonb, content_hash = encode(sha256(''::bytea), 'hex') "
+            "WHERE id = ANY(%s)",
+            (ids,),
+        )
+    conn.commit()
+    return len(ids)
 
 
 def estimate_passages(text_tokens: int) -> int:
@@ -151,15 +320,20 @@ def _threads(
 
 def _items(conn: Any, origin: str, key: str) -> list[dict[str, Any]]:
     rows = conn.execute(
-        "SELECT author_ref, sent_at, body_text, raw, drop_reason, collected_at "
+        "SELECT author_ref, sent_at, body_text, raw, drop_reason, collected_at, "
+        # B3: files on the message: how many are readable, which could not be.
+        "(SELECT jsonb_build_object('read', count(*) FILTER (WHERE f.status = 'ready'), "
+        "'gaps', COALESCE(jsonb_agg(DISTINCT f.gap_reason) FILTER (WHERE f.status = 'gap'), "
+        "'[]'::jsonb)) FROM cmap.message_file f WHERE f.origin = intake_item.origin "
+        "AND f.message_ref = intake_item.external_id AND f.status <> 'withdrawn') "
         "FROM cmap.intake_item WHERE origin = %s AND thread_key = %s "
         "AND (drop_reason IS NULL OR drop_reason = 'secret') "
         # #768 1.2: a retracted message never re-enters a re-assembled thread.
-        "AND retracted_at IS NULL "
+        "AND retracted_at IS NULL AND NOT restricted_review "
         "ORDER BY sent_at NULLS LAST, id",
         (origin, key),
     ).fetchall()
-    cols = ("author_ref", "sent_at", "body_text", "raw", "drop_reason", "collected_at")
+    cols = ("author_ref", "sent_at", "body_text", "raw", "drop_reason", "collected_at", "files")
     return [dict(zip(cols, r, strict=True)) for r in rows]
 
 
@@ -167,6 +341,35 @@ def _source_routing_for_tier(tier: str | None) -> tuple[str, bool]:
     if tier == "transactional_routine":
         return "rag_only", False
     return "full", True
+
+
+def email_visibility(
+    conn: Any,
+    key: str,
+    scope: str,
+    allowed: list[str] | None,
+    qreason: str | None,
+) -> tuple[str, list[str] | None, str | None]:
+    """B1 Brain-use scope for one email thread (#768, owner ruling 2026-12-13).
+
+    No user reads raw mail on any route (brain.mail_privacy); scope here only
+    decides whether the Brain may use the thread. Recorded copies all lost or
+    denied: quarantine. Legacy threads without copy records keep their scope
+    until the one-time re-read establishes copies.
+    """
+    if scope == "quarantined":
+        return scope, allowed, qreason
+    total, usable = conn.execute(
+        "SELECT count(*), count(*) FILTER (WHERE o.removed_at IS NULL "
+        "AND COALESCE(f.state, 'fresh') <> 'denied' AND i.retracted_at IS NULL) "
+        "FROM cmap.mail_occurrence o JOIN cmap.intake_item i ON i.id = o.intake_item_id "
+        "LEFT JOIN cmap.mailbox_freshness f ON f.tenant_id = o.tenant_id "
+        "AND f.mailbox = o.mailbox WHERE i.origin = 'email' AND i.thread_key = %s",
+        (key,),
+    ).fetchone()
+    if total and not usable:
+        return "quarantined", [], "no_usable_mail_copy"
+    return scope, allowed, qreason
 
 
 def ingest_thread(
@@ -198,10 +401,15 @@ def ingest_thread(
     rows = _items(conn, origin, key)
     if not any(r["drop_reason"] is None for r in rows):
         return "empty", 0
-    rendered = render_thread(rows, origin, now)
+    turns = _turns(rows, origin, now)
+    rendered = json.dumps(turns, ensure_ascii=False, indent=0)
     data = rendered.encode("utf-8")
     sha = hashlib.sha256(data).hexdigest()
     ingest_tier, raw_map_eligible = _source_routing_for_tier(tier)
+    if origin == "email":
+        visibility_scope, allowed_employee_ids, quarantine_reason = email_visibility(
+            conn, key, visibility_scope, allowed_employee_ids, quarantine_reason
+        )
     scope, allowed, qreason = normalize_visibility(
         visibility_scope, allowed_employee_ids, quarantine_reason
     )
@@ -219,9 +427,10 @@ def ingest_thread(
         # retracted by such an operation may give way to a clean reassembly.
         item_retraction = conn.execute(
             "SELECT EXISTS (SELECT 1 FROM cmap.intake_item "
-            "WHERE origin = %s AND thread_key = %s AND suppress_recollect "
-            "AND retracted_at = %s)",
-            (origin, key, existing[4]),
+            "WHERE origin = %s AND thread_key = %s AND ("
+            "(suppress_recollect AND retracted_at = %s) OR "
+            "withdrawal_evidence->'restored_retractions' @> jsonb_build_array(%s::timestamptz)))",
+            (origin, key, existing[4], existing[4]),
         ).fetchone()[0]
         if not item_retraction or existing[0] not in thread_source_ids(
             conn, origin, key
@@ -245,7 +454,7 @@ def ingest_thread(
         needs_extract = promoting_to_full and existing_read_state == "read"
         passages = 0
         if needs_extract:
-            text_tokens = sum(count_tokens(r["body_text"] or "") for r in rows)
+            text_tokens = sum(count_tokens(turn["text"] or "") for turn in turns)
             passages = estimate_passages(text_tokens)
             if can_afford is not None and not can_afford(passages):
                 return "capped", passages
@@ -277,7 +486,7 @@ def ingest_thread(
             (existing_id, origin, key),
         )
         return "unchanged", passages
-    text_tokens = sum(count_tokens(r["body_text"] or "") for r in rows)
+    text_tokens = sum(count_tokens(turn["text"] or "") for turn in turns)
     passages = estimate_passages(text_tokens)
     if can_afford is not None and not can_afford(passages):
         return "capped", passages
@@ -293,7 +502,7 @@ def ingest_thread(
         "%s, %s, 'queued', %s, %s, %s, %s::uuid[], %s)",
         (
             source_id,
-            (title or f"{origin} thread")[:300],
+            (safe_title(title) or f"{origin} thread")[:300],
             storage_path,
             sha,
             len(data),
@@ -343,6 +552,20 @@ def run(
     counts: dict[str, Any] = {"estimated_usd": 0.0}
     pool = get_pool(settings)
     with pool.connection() as conn:
+        # B2 (#768): blank any secret row an older collector re-filled.
+        reblanked = conn.execute(
+            "UPDATE cmap.intake_item SET body_text = '', raw = '{}'::jsonb, "
+            "content_hash = encode(sha256(''::bytea), 'hex') "
+            "WHERE drop_reason = 'secret' "
+            "AND (body_text <> '' OR raw <> '{}'::jsonb)"
+        ).rowcount
+        conn.commit()
+        if reblanked:
+            counts["secret_reblanked"] = reblanked
+        # The one-time legacy scan is retired from ingest runs (#768): all 330
+        # legacy rows were blanked at 11:03 AM EST 2026-12-13, a batched rescan of
+        # all 133,713 open intake rows found 0, and new rows are screened before
+        # storage. screen_legacy_rows stays for a manual re-run.
         if run_gate:
             gate_stats = gate_pending_threads(
                 conn,
@@ -428,13 +651,19 @@ def handle_intake_ingest(job: dict[str, Any]) -> None:
         days=days,
     )
     logger.info("intake_ingest: %s", counts)
-    if payload.get("hourly_sweep") is True and "gate_usd" in counts and "estimated_usd" in counts:
+    if (
+        payload.get("hourly_sweep") is True
+        and "gate_usd" in counts
+        and "estimated_usd" in counts
+    ):
         with _cost_logs_lock:
-            _recent_cost_logs.append({
-                "timestamp": datetime.now(UTC).isoformat(),
-                "gate_usd": counts["gate_usd"],
-                "estimated_usd": counts["estimated_usd"],
-            })
+            _recent_cost_logs.append(
+                {
+                    "timestamp": datetime.now(UTC).isoformat(),
+                    "gate_usd": counts["gate_usd"],
+                    "estimated_usd": counts["estimated_usd"],
+                }
+            )
 
 
 def maybe_queue_intake(settings: Settings | None = None) -> bool:

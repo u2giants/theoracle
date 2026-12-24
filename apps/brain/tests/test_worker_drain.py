@@ -5,6 +5,9 @@ from __future__ import annotations
 import threading
 import time
 from typing import Any
+from unittest.mock import patch
+
+import pytest
 
 from brain import worker
 from brain.db import INTERVIEW_LANE, MAIN_LANE
@@ -106,6 +109,7 @@ def test_drain_stops_scheduler_lets_running_job_finish_and_resumes(
     for attr in (
         "maybe_queue_interview_tick",
         "maybe_queue_directory_sync",
+        "maybe_queue_party_sync",
         "maybe_queue_structured_backfill",
         "maybe_queue_intake",
         "maybe_queue_meeting_sweep",
@@ -353,6 +357,26 @@ def test_resolve_claimed_before_older_backlog(db: Any) -> None:
     assert first is not None and str(first["id"]) == resolve_id
 
 
+@pytest.mark.parametrize("workers", [0, 4])
+def test_main_leaves_relations_to_dedicated_workers(workers: int) -> None:
+    stop = threading.Event()
+
+    with (
+        patch.object(worker, "get_settings") as settings,
+        patch.object(worker, "is_draining", return_value=False),
+        patch.object(worker.threading, "Thread"),
+        patch.object(worker, "claim_next_job", return_value=None) as claims,
+        patch.object(stop, "wait", side_effect=lambda _: stop.set()),
+    ):
+        settings.return_value.brain_relations_workers = workers
+        settings.return_value.brain_main_readers = 0
+        worker.run_worker(stop, MAIN_LANE)
+
+    assert claims.call_count == 2
+    for call in claims.call_args_list:
+        assert ("relations" in call.kwargs["exclude_kinds"]) == (workers > 0)
+
+
 def test_claim_next_job_kinds_filter(db: Any) -> None:
     """Reader workers claim only their own kinds and leave whole-map jobs."""
     db.execute(
@@ -471,3 +495,23 @@ def test_ensure_chain_claimed_before_older_backlog(db: Any) -> None:
 
     first = worker.claim_next_job(MAIN_LANE)
     assert first is not None and str(first["id"]) == chain_id
+
+
+def test_drain_owner_refuses_a_different_release(db: Any) -> None:
+    try:
+        worker.set_draining(True, reason="release A", updated_by="service", owner="A")
+        with pytest.raises(worker.DrainOwnerConflict):
+            worker.set_draining(False, updated_by="service", owner="B")
+        with pytest.raises(worker.DrainOwnerConflict):
+            worker.set_draining(False, updated_by="service")
+        assert worker.get_drain_state()["draining"] is True
+        assert worker.get_drain_state()["owner"] == "A"
+        # Same owner can re-assert and release; force overrides a stuck drain.
+        worker.set_draining(True, reason="release A again", owner="A")
+        worker.set_draining(False, owner="A")
+        assert worker.get_drain_state()["owner"] is None
+        worker.set_draining(True, owner="A")
+        worker.set_draining(False, owner="B", force=True)
+        assert worker.get_drain_state()["draining"] is False
+    finally:
+        worker.set_draining(False, force=True)

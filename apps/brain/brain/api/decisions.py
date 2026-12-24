@@ -126,6 +126,68 @@ def list_decisions(
     return {"decisions": rows, "stale_precedents": stale}
 
 
+ROLLUP_KINDS = ("exception", "override")
+
+
+def exception_rollup(
+    conn: Any, employee_id: str | None, months: int = 12
+) -> dict[str, Any]:
+    """Exceptions and overrides by function and month (EST), C1 plan.
+
+    The reader's visibility filter is applied in WHERE, before any count, so a
+    hidden record never enters a total. Each cell carries its population (all
+    visible records for that function and month) as the denominator. Records
+    with no decision date are counted apart as missing, never placed in a month.
+    Counts describe frequency only: repetition never implies a policy.
+    """
+    vis_sql, vis_params = source_visible_sql("s", employee_id)
+    base = (
+        "FROM cmap.decision_record d JOIN cmap.source s ON s.id = d.source_id "
+        "LEFT JOIN cmap.function f ON f.id = d.function_id "
+        f"WHERE d.retracted_at IS NULL AND s.retracted_at IS NULL AND {vis_sql} "
+        "AND d.lifecycle_state <> 'reverted' "
+    )
+    rows = conn.execute(
+        "SELECT d.function_id::text, f.name, "
+        "to_char(date_trunc('month', d.decided_at AT TIME ZONE 'America/New_York'), 'YYYY-MM'), "
+        "count(*) FILTER (WHERE d.kind = ANY(%s)), count(*) "
+        + base
+        + "AND d.decided_at >= now() - make_interval(months => %s) "
+        "GROUP BY 1, 2, 3 ORDER BY 3 DESC, 2 NULLS LAST",
+        (list(ROLLUP_KINDS), *vis_params, months),
+    ).fetchall()
+    undated = conn.execute(
+        "SELECT count(*) FILTER (WHERE d.kind = ANY(%s)) "
+        + base
+        + "AND d.decided_at IS NULL",
+        (list(ROLLUP_KINDS), *vis_params),
+    ).fetchone()[0]
+    return {
+        "months": months,
+        "cells": [
+            {
+                "function_id": fid,
+                "function": name or "unassigned",
+                "month": month,
+                "exceptions": int(exc),
+                "population": int(pop),
+            }
+            for fid, name, month, exc, pop in rows
+        ],
+        "undated_exceptions": int(undated or 0),
+    }
+
+
+@router.get("/decisions/exception-rollup")
+def get_exception_rollup(
+    user: Annotated[User, Depends(current_user)],
+    months: Annotated[int, Query(ge=1, le=36)] = 12,
+) -> dict[str, Any]:
+    """Exception and override counts by function and month for this reader."""
+    with get_pool().connection() as conn:
+        return exception_rollup(conn, user.employee_id, months)
+
+
 class LifecycleBody(BaseModel):
     lifecycle_state: Lifecycle
     superseded_by: UUID | None = None

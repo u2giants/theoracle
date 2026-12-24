@@ -32,8 +32,11 @@ from brain.api.structured import router as structured_router
 from brain.api.worker import router as worker_router
 from brain.config import Settings, get_settings
 from brain.db import check_database
+from brain.mail_privacy import MailPrivacyMiddleware
 
 app = FastAPI(title="brain")
+# Owner ruling 2026-12-13 (#768 B1): no user reads raw mail on any route.
+app.add_middleware(MailPrivacyMiddleware)
 app.include_router(sources_router)
 app.include_router(structured_router)
 app.include_router(colab_router)

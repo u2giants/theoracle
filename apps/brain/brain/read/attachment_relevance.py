@@ -10,6 +10,7 @@ from psycopg import Connection
 from brain.db import MAIN_LANE, insert_job
 
 DESIGN_SKIP_REASON = "dropped:clickup_design_asset"
+CLICKUP_IMAGE_DISABLED_REASON = "skipped:clickup_image_reading_disabled"
 
 _DESIGN_NAME = re.compile(
     r"\b(?:tech ?packs?|mock ?ups?|renders?|renderings?|die ?lines?|cut ?lines?|"

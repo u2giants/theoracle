@@ -6,6 +6,30 @@ Read this first. It is the canonical operating guide for developers and AI codin
 
 Every new Markdown file opens with the four-key header (`summary`, `kind`, `status`, `read-when`); then regenerate the index with `ai-doc-health --repo . --fix-index` (never hand-edit `docs/INDEX.md`). Rules: `.doc-health.json`, and `docs/doc-health.md` in `popcre/ai-devops`.
 
+**Ask staff only in a shared group chat (owner rule, 2026-12-22).** An AI never messages a staff member privately. It asks in the Teams group with that person, Albert and Albert's Claude, named `<Name>+Claude+Albert`. This grants no permission to send. [Full rule](https://github.com/popcre/shared-db/blob/main/docs/business-rules/company-operations-and-systems-of-record.md#ops-10-ai-asks-staff-only-in-a-shared-group-chat).
+
+## 0. Core intent — read before anything else (owner, 2026-12-17)
+
+Albert has had to repeat this too often. It outranks any plan step or metric below it.
+
+**What the system must do:** understand the company the way a sharp long-time colleague would, and leave people as little work as possible. **We build it the same way.** Albert's words: "I want to give as little work to humans as possible"; "to minimize work for humans you need to *understand* what's going on in the email, not just rigidly try to make rules to process the emails."
+
+**The finished system** (owner answers, 2026-12-17; exact words in [`docs/owner-rulings.md`](docs/owner-rulings.md)):
+
+- Sees the whole company, which no person can hold in their head, and forms its own view of the best way to run each business function. "Best" means faster to the customer and fewer costly mistakes.
+- Answers like a veteran, spots trouble early, and advises the owner.
+- Finds patterns by itself and proposes the change with the reason. His example: 3D sampling is budgeted 15 days but averages 21, so suggest changing the stage, and why.
+- Judges whose job a question is by what the question needs, not by who sent or received it. When people keep asking the wrong person, it answers them and also shows what to fix so they stop needing to ask.
+- Tells the person who can fix a problem, their manager and the owner at the same time. When unsure, it asks the people involved.
+
+Test every piece of work against these, and say in the plan or PR how it passes:
+
+1. **Understand before processing.** For any message: who is asking, and why does their job need this? Whom are they asking, and why would that person know or decide? What is waiting on the answer? A label (department, category, tier) without that reasoning is not understanding.
+2. **Fix the root, not the instance.** A wrong answer is a symptom. Find what the system failed to understand and correct it there, so every similar case comes out right.
+3. **Learn from every human touch.** When a person corrects the system, learn *why*: infer it from evidence first and let them confirm in a word; ask only if it cannot be inferred. The reason must change the system's understanding, not sit in a log.
+4. **Spend human time last.** Use the mail, chats, tasks and records already here before asking anyone. Never hand people a list to sort. Ask only what settles many future cases, and bring your best guess.
+5. **Step back.** Name the larger purpose a small task serves. If it serves none, stop and say so. If the purpose is unclear, ask Albert: he invites big-picture questions, not detail questions.
+
 ## 1. Project summary
 
 The Oracle is the Company Map for POP Creations / Spruce Line. It reads company source documents and meeting transcripts into a map of how the business works, answers employee questions from that map, and interviews employees over Teams to fill gaps. Moving parts: the Next.js web app on Vercel (`apps/web`), the Python brain service on Coolify (`apps/brain`), and Supabase for database, auth and storage. The outcome that matters is explainable business knowledge: every fact keeps a verbatim quote and its source. The older claims system, Trigger.dev workers and Oracle 2 were removed in #398 (2026-11-04).
@@ -16,11 +40,11 @@ Claude Code uses .claudeignore. Other tools follow **What to ignore** in this fi
 
 ## Consultant overhaul discovery
 
-**Provider retention (Albert, 2026-12-10):** Use the provider and endpoint authorized for the work. Zero data retention is not an owner requirement for production or evaluations, including real Oracle records and diagrams. Independent contractual obligations still apply.
+**Provider retention (Albert, 2026-12-23, replacing 2026-12-10):** Stop OpenRouter hosts from retaining text "if it doesn't restrict us from using any models or slow us down or reduce accuracy/functionality". The shared provider rules (`apps/brain/brain/provider_registry.py`) ask for no-retention hosts whenever a model has one; a model without one is still allowed. Never set it account-wide: the embedding model has no such host. Independent contractual obligations still apply.
 
 **Quality before price — standing owner rule (Albert, 2026-12-08 3:21 PM EST):** "Don't use anything just because it's cheaper, if it's not of at least the same or higher quality output. not now, and not after Sunday." Never pick a model, provider or tool for lower cost unless a blind test on real inputs shows its output at least as good as the current one.
 
-**SubQ Savant free week — owner rule, expires Sunday 2026-12-13 11:59 PM EST:** use SubQ Savant first for all model work in this repo and log detailed feedback on every shortfall. A production seat stays on Savant only if it truly outperforms the incumbent in a blind test, never because it is free. Read [evals/bakeoffs/subq-free-week.md](evals/bakeoffs/subq-free-week.md) before any model call.
+**Oracle evidence refactor (#768).** Read [the evidence refactor STATUS](plan_oracle_evidence_refactor.md) first for reliable mail processing, order tracing, business evaluation and model trials. Do not re-plan.
 
 **Current program (2026-10-27):** read [plan_oracle_company_map.md](plan_oracle_company_map.md) STATUS first; older plans were removed in #398.
 
@@ -42,6 +66,8 @@ Claude Code uses .claudeignore. Other tools follow **What to ignore** in this fi
 **Google Colab GPU batch offload and fine-tuning (2026-11-21):** read [plan_colab_gpu_offload.md](plan_colab_gpu_offload.md) STATUS first; do not re-derive or re-plan. Offloads bulk relations extraction, open-weight vLLM bake-offs, and QLoRA tuning onto prepaid Colab Compute Units via pull leases; issue #664.
 
 **Context layer & messy-stream company brain upgrades (2026-12-01):** read [plan_context_layer_and_messy_stream_brain.md](plan_context_layer_and_messy_stream_brain.md) STATUS first; do not re-derive or re-plan. Continuous messy-stream connectors, structured mapping + OCEL 2.0 event log, Person-to-Role lifting, authority rules, decision precedents, hybrid lexical+vector retrieval + global thematic synthesis, constitution/glossary/lenses, read-only MCP, opt-in proactive loops, and conditional process reality/conformance (zero hand-kept wiki); issue #768.
+
+Production database scripts never use the session pooler (port 5432; the brain owns it): read via the Supabase MCP, write via transaction mode (port 6543). See [§12](docs/agents/12-credentials-and-environment.md).
 
 Database advisor implementation: read [the plan STATUS](plan_oracle_database_advisor.md) for employee search, source cleanup, embedding writes and trigger hardening (#1072).
 
@@ -65,11 +91,13 @@ to "AGENTS.md §N" means the file below. Read only the file(s) your task needs.
 | §14 Critical incidents | [`docs/agents/14-critical-incidents.md`](docs/agents/14-critical-incidents.md) | Investigating a bug/incident; touching providers, migrations, Drizzle journal, batch, webhooks, Trigger.dev environments, or Entra secrets |
 | §15 Pending work | [`docs/agents/15-pending-work.md`](docs/agents/15-pending-work.md) | Continuing unfinished work, choosing what to do next, or updating status |
 
-Always-read rules that stay in this file: §1, §2, the five-minute orientation, task
+Always-read rules that stay in this file: §0, §1, §2, the five-minute orientation, task
 declaration, §3a handoffs, §5 Prime Directive, §6, §10 ignore rules, and the host/server
 boundary at the end.
 
 ## Five-minute orientation
+
+Open the [knowledge map](docs/knowledge-map.md) for evidence and policy decisions used in Oracle engineering.
 
 If you are new to this repo, read only this path first:
 

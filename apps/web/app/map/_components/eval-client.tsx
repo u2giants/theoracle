@@ -719,7 +719,7 @@ function ApproverGuide({ waiting }: { waiting: number }) {
       <p className="font-medium">
         {waiting > 0
           ? `You have ${waiting} question${waiting === 1 ? '' : 's'} waiting for you below.`
-          : 'Nothing is waiting for you right now. Questions you approved or retired stay listed below.'}
+          : 'Nothing is waiting for you right now. Questions you approved stay listed below.'}
       </p>
       <p className="font-medium">
         What we need from you, for each question marked &quot;Draft&quot;:
@@ -899,9 +899,13 @@ export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
     id ? (departments.find((d) => d.function_id === id)?.name ?? 'Unknown department') : null;
   const hasApprover = (id: string | null) =>
     id ? (departments.find((d) => d.function_id === id)?.has_approver ?? false) : false;
-  const visible = questions.filter(
+  const [showRetired, setShowRetired] = useState(false);
+  const listed = questions.filter(
     (item) => isAdmin || mine.has(item.id) || item.approved_at || item.retired_at,
   );
+  // Retired questions no longer count; keep them out of the way unless asked.
+  const retiredCount = listed.filter((item) => item.retired_at).length;
+  const visible = showRetired ? listed : listed.filter((item) => !item.retired_at);
   const current = list.find((run) => run.id === selected) ?? list[0] ?? null;
 
   return (
@@ -1008,7 +1012,18 @@ export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
       )}
 
       <section className="space-y-2">
-        <h2 className="text-lg font-semibold">Questions ({visible.length})</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-lg font-semibold">Questions ({visible.length})</h2>
+          {retiredCount > 0 && (
+            <button
+              type="button"
+              className="text-sm underline"
+              onClick={() => setShowRetired((value) => !value)}
+            >
+              {showRetired ? 'Hide' : 'Show'} retired questions ({retiredCount})
+            </button>
+          )}
+        </div>
         <ul className="space-y-2 text-sm">
           {visible.map((item) => (
             <li

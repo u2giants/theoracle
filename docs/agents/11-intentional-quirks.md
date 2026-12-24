@@ -617,4 +617,62 @@ This is the safety policy's generic SQL heuristic, and a repo-local declaration 
 2. **Chat & interview sub-seats (PR #1147, SQL `066_muse_ember_sub_seats.sql`)**: `answer` and `converse` previously covered mixed tasks. Three backwards-compatible sub-seats (`answer_global`, `interview_helper`, `interview_clarify`) split out with parent fallback (`answer` / `converse`) so `muse-ember-1.1` runs `flat`, `answer_global`, `interview_helper`, and `converse` while Haiku keeps `answer` (local/map/reply checks) and `interview_clarify`, and all 8 Luna seats stay on GPT-6 Luna.
 3. **POP Admin `*-direct/` prefixes & dropdown assignment (PR #1156, `u2giants/central_admin` PR #16)**: POP Admin writes `meta-direct/*`, `openai-direct/*`, and `anthropic-direct/*` model IDs to `core.ai_app_feature_assignment` (served via `core.get_oracle_ai_routing()`). Both `brain.llm` and `brain.llm_batch` accept and strip those prefixes alongside legacy direct prefixes so Oracle chooses models from POP Admin AI Settings dropdowns with zero hardcoded models. Keep `embed` unassigned in POP Admin so `cmap.model_seat`'s `voyageai/voyage-4-lite` 1024-dim lock stays intact.
 
+### Non-retryable LLM fallback and persistent provider rejection guards (2026-12-16, PRs #1745, #1757, #1822, issue #1751)
+
+1. **Zero retries on non-retryable errors + 1× runner-up fallback (`brain.llm`, `brain.seats`, `brain.worker`)**: Non-retryable provider errors (`content_refused`, `content_filter`, `model_not_allowed_for_key`, HTTP 4xx with `retryable: false`, HTTP 200 `finish_reason=="content_filter"` / `message.refusal`) stop retrying immediately across `llm.py`, `relations.py`, `decisions.py`, `embed.py`, `resolve.py`, `vision.py`, and `worker.py`, log provider `request_id` and `error_code`, and try the stage's qualified 2nd-best model once (`seats.stage_fallback_model`). Oversized attachment errors (`413` / `invalid_attachment`) do not fall back.
+2. **Persistent rejection guard + owner Teams alert (`brain.route_guard`, SQL `081_model_route_guard.sql`)**: On the first content/policy refusal (stage-scoped) or provider key/model disable (provider-wide `stage='*'`), Oracle immediately latches the stage onto its 2nd-best model in both memory and `cmap.model_route_guard` so subsequent calls never barrel through the rejecting provider across restarts, and sends one deduplicated 1:1 Teams alert to the owner via `/api/teams/bot/proactive` (`x-brain-token` + admin `x-user-id` from `public.employee_identities`). Inspect via `GET /models/route-guards` and clear via admin-only `POST /models/route-guards/{id}/clear`.
+3. **Seat baseline after Dec 14–16 Straitly incident (#1751)**: `grade` and `contradictions` remain on `meta-direct/muse-ember-1.1` (where Ember beat Luna on both judges in the Dec 9 bake-off); `relations_messages`, `resolve`, `process`, `reports`, `recommend`, `intake_gate`, and `vision` are seated on `openai-direct/gpt-6-luna` in POP Admin, with `relations_messages` auto-guarded to Ember whenever Straitly refuses raw messages until cleared.
+
+### Reports after a withdrawal are assembled, not rewritten; only the top 50 topics per area are reported (#1921, 2026-12-22)
+
+Looks like:
+A department or company report that reads as a list of topic summaries, and tens of thousands of clusters with no level-0 report.
+
+Actually:
+When a source is withdrawn or retracted (mail, ClickUp, file), every report whose lineage holds it is blanked, and in the same transaction each blank department and company report is assembled from surviving reports that never used it (`communities.compose_fallbacks`, no model call). One source can sit in every topic report of a department, so when no clean report is left the parent is assembled from `cmap.decision_record` rows of other sources (title and summary only, never the quote). The next `communities` build rewrites it. Level 0 reports only `L0_TOPICS_PER_AREA` topics per department, ranked by distinct sources then size, so a build finishes within one run.
+
+Do not change because:
+Blanking alone left every department and the company empty for days, and reporting every cluster (about 21,000 at about 750 a run) never finished, so most departments never got a report. Every new path that retracts a source must go through `retract_or_delete_source_data` or `invalidate_reports`, or its text stays readable in reports.
+
+### Answer searches: scope is tested per row, and word search ranks a bounded set (#1920)
+
+Never pass a department's entity ids into a search (`id = ANY(...)`): a
+department holds hundreds of thousands and the query runs for minutes. Test
+membership with `EXISTS`, so Postgres picks the index or the scope first.
+Passage word search ranks only the `LEXICAL_CANDIDATE_POOL` matches nearest the
+question, because a common word matches hundreds of thousands of passages; each
+code is searched on its own so a date cannot crowd out an order number. Passage
+and entity search statements run through `_bounded_rows`: their own timeout, and
+a cancelled one loses only itself.
+
+**Entity candidates come from a binary index (#1920, second release).** `_select_entities` takes `ENTITY_CANDIDATE_POOL` (1000) candidates from `entity_embedding_bq_hnsw_idx` (one bit per dimension), then ranks them by exact cosine distance. The full-vector IVFFlat index is 4 GB and could not answer within the limit while the worker was reading. Plain words are matched only among those candidates and the not-yet-embedded entities; codes and CJK terms still search the whole table, and names written in the question are still found by the alias match. Do not rank every word match again: just reading them took 10 s.
+
+**The name word match fetches each candidate by key (#1920).** The `CROSS JOIN LATERAL ... OFFSET 0` in `_select_entities` is deliberate. Written as a plain join, Postgres read every name holding any question word through the word index first: 1.4-21 s, against 0.7-4.4 s by key, for the same eight matches in the same order.
+
+**General passages can be searched one entry per distinct text (#1920, off by
+default).** 45% of passages are copies, and the vector index stopped among them.
+`brain/passage_index.py` scans every text's signature, re-ranks by vector, then
+reads permitted passages. Deliberately no index on the signatures and no
+permission stored beside them. Every question reads that whole table, so keep
+its rows narrow; the scheduler re-reads it each minute to keep it in memory.
+The other search arms still use the vector index.
+
+## Questions come before background reading (#1920)
+
+- Questions (web and MCP) and `/health` use their own connection pool (`BRAIN_DB_QUESTION_POOL_SIZE`, `brain/db.py`). About 33 worker threads share the other 13, so a question otherwise waits for a connection until its searches time out.
+- While a question is in flight, workers claim no new job (`brain/questions.py`); the interview lane is exempt. The wait is held in process memory and never lasts more than three minutes, however many questions overlap. A running job (a thread named `brain-*`) pauses at its next connection checkout under the same limit; a thread already holding a connection never pauses, so no transaction or lock is left waiting. Name a new job thread `brain-...`; never give that prefix to a thread a question waits on.
+- Eval runs keep the old behaviour: they must not stall the jobs they share the process with.
+- The ClickUp header backfill check runs every 15 minutes, not every minute: it reads about 200 MB to find, usually, nothing.
+- The linked-passages search runs 40 documents at a time, strongest links first, within one statement's time limit. Finished batches are kept, so `skipped_passages_linked_timeout` can mean partial, not empty.
+- Name recounts commit every 50 names and give up the entity-write lock between batches.
+
+## Uploaded documents: two models label every pair of names (2026-12-23)
+
+- `extract/pair_relations.py` runs only for `origin IS NULL` sources with both the `relations` and `relations_second` seats filled. Emptying `relations_second` in POP Admin returns to one call per passage.
+- Never show either model the other's answer or a proposed relation: a model shown an answer tends to approve it, which is why finding and labeling are separate.
+- If one model's reply stays unusable, the other model's labels stand and `pairs_one_answer` counts them. The passage fails only when neither model answered for a pair.
+- Changing any `relations_types.txt`, `relations_reread.md` or `relations_label.md` prompt changes the hash, so every uploaded document is due again. Results: `evals/bakeoffs/2026-12-23-document-relations-production.md`.
+- Whole-corpus linking walks sources 200 at a time and remembers where it stopped (in memory). Do not turn it back into one join over a source kind: that ran past the statement timeout and stopped linking.
+- A name's cached vector is keyed on `described_at_count`, not `updated_at`: recounts bump `updated_at`.
+- The sender scan keeps each item's parsed facts in memory and reads only rows whose `xmin` changed. A restart reads everything once, pausing for questions.
 

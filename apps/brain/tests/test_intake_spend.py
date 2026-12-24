@@ -138,7 +138,7 @@ def one_candidate(monkeypatch: pytest.MonkeyPatch) -> Mock:
 def test_gate_reserves_malformed_reply_repair_separately(
     monkeypatch: pytest.MonkeyPatch, one_candidate: Mock, cap: float
 ) -> None:
-    monkeypatch.setattr(gate, "stage_model", lambda *_: "openai-direct/gpt-6-luna")
+    monkeypatch.setattr(gate, "stage_model", lambda *_: "openai-direct/gpt-6")
     monkeypatch.setattr(gate, "usd_per_token", lambda _: (0.0, 1.0))
     post = Mock(return_value=httpx.Response(
         200, json={"choices": [{"message": {"content": "malformed"}}]}
@@ -178,7 +178,7 @@ def test_gate_reserves_ember_effective_output_limit(
 def test_failed_batch_item_needs_another_reservation(
     monkeypatch: pytest.MonkeyPatch, one_candidate: Mock,
 ) -> None:
-    monkeypatch.setattr(gate, "stage_model", lambda *_: "openai-direct/gpt-6-luna")
+    monkeypatch.setattr(gate, "stage_model", lambda *_: "openai-direct/gpt-6")
     monkeypatch.setattr(gate, "usd_per_token", lambda _: (0.0, 1.0))
     monkeypatch.setattr(gate, "BATCH_MIN_THREADS", 1)
     batch = Mock(return_value={"t0": BatchResult("t0", "error", None)})
@@ -222,7 +222,7 @@ def test_request_cost_bounds_unicode_input_and_chat_framing() -> None:
 def test_gate_reserves_transport_retries(
     monkeypatch: pytest.MonkeyPatch, one_candidate: Mock, flex: bool,
 ) -> None:
-    model = "openai-direct/gpt-6-luna" if flex else "liquid/d1.3-ultra"
+    model = "openai-direct/gpt-6" if flex else "liquid/d1.3-ultra"
     monkeypatch.setattr(gate, "stage_model", lambda *_: model)
     monkeypatch.setattr(gate, "usd_per_token", lambda _: (1.0, 0.0))
     monkeypatch.setattr(gate, "_request_cost", lambda *_: 1.0)

@@ -185,11 +185,18 @@ def _routes() -> dict[str, list[dict[str, Any]]]:
         f"/v1.0/users/{PERSON_B}/chats": [
             {
                 "value": [
-                    {"id": "synthetic-chat-shared", "topic": None},
+                    # #768 B1: members last changed long ago, but a new message
+                    # arrived; lastUpdatedDateTime alone must not skip it.
+                    {
+                        "id": "synthetic-chat-shared",
+                        "topic": None,
+                        "lastUpdatedDateTime": "2026-10-01T00:00:00Z",
+                        "lastMessagePreview": {"createdDateTime": "2026-11-10T16:05:00Z"},
+                    },
                     {
                         "id": "synthetic-chat-stale",
                         "topic": None,
-                        "lastUpdatedDateTime": "2026-10-01T00:00:00Z",
+                        "lastMessagePreview": {"createdDateTime": "2026-10-01T00:00:00Z"},
                     },
                 ]
             }
@@ -225,12 +232,15 @@ def test_collect_filters_splits_and_skips_forbidden_chat():
     }
     assert stats.skipped == {"deleted": 1, "application": 1, "not_message": 1}
     assert stats.chats_refused == 1  # the 403 chat was skipped, not fatal
+    assert sum(stats.refused_by.values()) == 1  # counted by chat type and Graph code
     assert stats.chats_read == 2
     assert stats.people == 2
 
     # A chat both managers are in is read once.
     shared_reads = [u for u in record if "/chats/synthetic-chat-shared/messages" in u]
     assert len(shared_reads) == 1
+    # #768 B1: messages are read newest-CREATED first, so the window edge is exact.
+    assert "createdDateTime" in shared_reads[0]
     # The stale chat is never opened (its route does not exist; a 404 would raise).
     assert not any("synthetic-chat-stale" in url for url in record)
     # Paging stopped at the window edge: the page after the old message is not fetched.

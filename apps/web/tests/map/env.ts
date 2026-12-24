@@ -17,6 +17,8 @@ export const e2eEnv = {
   brainToken: 'map-e2e-brain-token',
   accessToken: 'map-e2e-access-token',
   authUserId: '00000000-0000-4000-8000-0000000000e2',
+  restrictedAccessToken: 'map-e2e-restricted-token',
+  restrictedAuthUserId: '00000000-0000-4000-8000-0000000000e5',
 };
 
 export const SEED_FILE = resolve(WEB_DIR, 'test-results', 'map-seed.json');

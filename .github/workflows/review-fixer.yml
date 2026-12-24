@@ -41,7 +41,10 @@ jobs:
     # pull_request_target for this workflow only (GitHub blocks it on public
     # repositories by default since 2026-12-02).
     if: >-
-      (github.event_name != 'issues' || github.event.label.name == 'review-finding') &&
+      (github.event_name != 'issues' ||
+        (github.event.action == 'labeled' &&
+          (github.event.label.name == 'review-finding' || github.event.label.name == 'ci-red')) ||
+        github.event.action == 'closed') &&
       (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.fork == false)
     uses: popcre/ai-devops/.github/workflows/review-fixer.yml@main
     with:

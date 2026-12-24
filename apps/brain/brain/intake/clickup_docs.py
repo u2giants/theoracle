@@ -69,7 +69,11 @@ class ContainerAcl:
             return "workspace", [], None
         if self.allowed_employee_ids:
             return normalize_visibility("restricted", list(self.allowed_employee_ids))
-        return "quarantined", [], self.reason or "private_container_no_matching_employee"
+        return (
+            "quarantined",
+            [],
+            self.reason or "private_container_no_matching_employee",
+        )
 
 
 @dataclass
@@ -176,7 +180,12 @@ def _build_container_acl(
             seen_eids.add(eid)
             allowed.append(eid)
 
-    if inherited is not None and inherited.private and inherited.allowed_employee_ids and allowed:
+    if (
+        inherited is not None
+        and inherited.private
+        and inherited.allowed_employee_ids
+        and allowed
+    ):
         allowed_set = set(inherited.allowed_employee_ids)
         allowed = [eid for eid in allowed if eid in allowed_set]
 
@@ -212,7 +221,9 @@ def resolve_workspace_acl(
         for member in team.get("members") or []:
             if not isinstance(member, dict):
                 continue
-            user = member.get("user") if isinstance(member.get("user"), dict) else member
+            user = (
+                member.get("user") if isinstance(member.get("user"), dict) else member
+            )
             uid = user.get("id")
             email = user.get("email")
             if uid is not None and isinstance(email, str) and email.strip():
@@ -387,7 +398,8 @@ def _walk_pages(
             DocPageRecord(
                 doc_id=doc_id,
                 page_id=pid,
-                parent_page_id=str(node.get("parent_page_id") or parent_page_id or "") or None,
+                parent_page_id=str(node.get("parent_page_id") or parent_page_id or "")
+                or None,
                 breadcrumb=crumb,
                 depth=depth,
                 name=title,
@@ -429,7 +441,9 @@ def collect_doc_tree(
             else (listing_resp.get("pages") or listing_resp.get("data") or [])
         )
 
-        def _collect_ids(nodes: list[dict[str, Any]], ancestors: tuple[str, ...] = ()) -> None:
+        def _collect_ids(
+            nodes: list[dict[str, Any]], ancestors: tuple[str, ...] = ()
+        ) -> None:
             for node in nodes:
                 if not isinstance(node, dict):
                     continue
@@ -599,7 +613,9 @@ def scan_docs(
         tree = collect_doc_tree(client, workspace_id, doc)
         if tree.listing_error == 403 or tree.pages_error == 403:
             denied_docs += 1
-            visibility_counts["quarantined"] = visibility_counts.get("quarantined", 0) + 1
+            visibility_counts["quarantined"] = (
+                visibility_counts.get("quarantined", 0) + 1
+            )
             continue
         readable_docs += 1
         visibility_counts[vis] = visibility_counts.get(vis, 0) + 1
@@ -856,9 +872,7 @@ def sync_workspace_docs(
                 quarantine_reason=page_reason,
                 parent_type="doc_page" if page.parent_page_id else "doc",
                 parent_id=(
-                    f"{doc_id}:{page.parent_page_id}"
-                    if page.parent_page_id
-                    else doc_id
+                    f"{doc_id}:{page.parent_page_id}" if page.parent_page_id else doc_id
                 ),
                 surface="doc_page",
                 locator={
@@ -876,9 +890,7 @@ def sync_workspace_docs(
                 provider_id=pkey,
                 parent_type="doc_page" if page.parent_page_id else "doc",
                 parent_id=(
-                    f"{doc_id}:{page.parent_page_id}"
-                    if page.parent_page_id
-                    else doc_id
+                    f"{doc_id}:{page.parent_page_id}" if page.parent_page_id else doc_id
                 ),
                 version_key=version_key,
                 content_sha256=sha,
@@ -900,13 +912,19 @@ def sync_workspace_docs(
             else:
                 stats["pages_unchanged"] += 1
 
-            if enqueue_reads and outcome in ("created", "versioned") and page_vis != "quarantined":
+            if (
+                enqueue_reads
+                and outcome in ("created", "versioned")
+                and page_vis != "quarantined"
+            ):
                 insert_job(conn, "read_source", {"source_id": source_id}, lane=lane)
                 stats["jobs_queued"] += 1
 
         # Clean missing-page retraction ONLY when page_listing returned HTTP 200.
         if tree.listing_error is None:
-            active_pids = set(tree.listing_ids) | denied_pids | {p.page_id for p in tree.pages}
+            active_pids = (
+                set(tree.listing_ids) | denied_pids | {p.page_id for p in tree.pages}
+            )
             stored = conn.execute(
                 "SELECT id::text, provider_item_id FROM cmap.source "
                 "WHERE origin = 'clickup' AND provider_workspace_id = %s "

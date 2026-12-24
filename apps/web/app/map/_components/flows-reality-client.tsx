@@ -186,7 +186,7 @@ type JourneyStage = {
   roles: string[];
   source_ids: string[];
   source_count: number;
-  handoff: { to_stage: string; to_role: string };
+  handoff: { to_stage: string; to_role: string; basis?: string };
   evidence: 'found' | 'missing';
 };
 type Journey = { title: string; stages: JourneyStage[]; gaps: string[] };
@@ -214,15 +214,10 @@ function ItemJourney() {
                   <span className="text-red-600"> — no evidence yet</span>
                 ) : (
                   <>
-                    {' '}— {s.roles.join(', ') || 'role not named'}. Hands to {s.handoff.to_role}.{' '}
+                    {' '}— {s.roles.join(', ') || 'role not named'}. Hands to {s.handoff.to_role}{s.handoff.basis === 'usual order' ? ' (usual order)' : ''}.{' '}
                     <span className="text-muted-foreground">
-                      {s.flow_count} flows, {s.source_count} sources:{' '}
+                      {s.flow_count} flows, {s.source_count} sources.
                     </span>
-                    {s.source_ids.slice(0, 3).map((id, i) => (
-                      <Link key={id} href={`/map/source/${id}`} className="underline">
-                        [{i + 1}]
-                      </Link>
-                    ))}
                   </>
                 )}
               </li>
@@ -246,15 +241,44 @@ type ItemHandoff = {
   at: string | null;
   activity: string;
   who: string | null;
-  citation: { event_id: string; source_id: string; quote: string };
+  citation?: { event_id: string };
+  reference?: { event_id: string; date: string | null; system: string | null; party_role: string | null; established: string };
+};
+type Dispatch = { status: 'full' | 'partial'; shipped_qty: number; ordered_qty: number; date_basis?: string | null };
+type TraceLine = {
+  order_line: string;
+  production_orders: string[];
+  pick_tickets: string[];
+  invoices: string[];
+  receipts: string[];
+  chain_complete: boolean;
+  production_allocation: string;
+  dispatch?: Dispatch | 'unproven';
+  delivery_status: string;
 };
 type ItemTrace = {
   item_number: string;
   end_to_end: boolean;
+  delivery_status?: string;
+  delivery_basis?: string;
+  lines?: TraceLine[];
+  records_freshness?: { checked_through: string | null; behind: boolean; behind_since: string | null };
   stages_reached: string[];
   handoffs: ItemHandoff[];
   missing_evidence: string[];
+  stage_proof?: StageProofItem[];
 };
+type StageProofItem = { stage: string; name: string; status: string; evidence_ids: string[]; missing: string | null };
+
+const EST_TIME = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  month: 'short',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+  timeZoneName: 'short',
+});
+const fmtEst = (v: string | null) => (v ? EST_TIME.format(new Date(v)) : 'unknown');
 
 // #768: one item's journey, idea to shipment, by item number.
 function ItemTraceView() {
@@ -262,6 +286,10 @@ function ItemTraceView() {
   const [trace, setTrace] = useState<ItemTrace | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const complete = trace?.end_to_end &&
+    trace.delivery_status === 'receipt_recorded' &&
+    trace.lines?.length &&
+    trace.lines.every((line) => line.chain_complete && line.delivery_status === 'receipt_recorded');
   function look(e: FormEvent) {
     e.preventDefault();
     const n = number.trim();
@@ -293,25 +321,91 @@ function ItemTraceView() {
       {trace && (
         <>
           <p className="text-sm" data-testid="item-trace-summary">
-            {trace.end_to_end
+            {complete
               ? 'Traced end to end from Oracle records.'
               : 'Not traceable end to end yet; see what is missing below.'}{' '}
             Stages seen: {trace.stages_reached.join(', ') || 'none'}.
           </p>
           <ol className="list-decimal space-y-1 pl-6 text-sm" data-testid="item-trace-handoffs">
-            {trace.handoffs.map((h) => (
-              <li key={h.citation.event_id} data-testid="item-trace-handoff">
+            {trace.handoffs.map((h, index) => (
+              <li key={h.reference?.event_id ?? h.citation?.event_id ?? index} data-testid="item-trace-handoff">
                 <span className="font-medium">
                   {h.at?.slice(0, 10) ?? '?'} — {h.from_stage ?? 'start'} → {h.to_stage}
                 </span>
                 : {h.activity}
                 {h.who ? ` (${h.who})` : ''}{' '}
-                <Link href={`/map/source/${h.citation.source_id}`} className="underline">
-                  [source]
-                </Link>
+                <span className="text-muted-foreground">
+                  [{h.reference?.system ?? 'record'}
+                  {h.reference?.party_role ? `, ${h.reference.party_role}` : ''}]
+                </span>
               </li>
             ))}
           </ol>
+          <p className="text-sm" data-testid="item-trace-delivery">
+            Delivery: {trace.delivery_status === 'receipt_recorded' ? 'customer receipt recorded' : trace.delivery_status === 'pod_received' ? 'proof of delivery received (billed; received qty unverified)' : 'not confirmed'}
+            {' · '}Full journey: {complete ? 'complete' : 'incomplete'}
+            {trace.delivery_basis ? <span className="block text-muted-foreground">{trace.delivery_basis}</span> : null}
+          </p>
+          {trace.lines && trace.lines.length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-sm" data-testid="item-trace-lines">
+                <caption className="sr-only">Order lines for this item</caption>
+                <thead>
+                  <tr>
+                    <th scope="col" className="pr-3">Order line</th>
+                    <th scope="col" className="pr-3">Shipment (dispatch)</th>
+                    <th scope="col" className="pr-3">Customer receipt</th>
+                    <th scope="col" className="pr-3">Production order</th>
+                    <th scope="col">Records</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {trace.lines.map((line) => (
+                    <tr key={line.order_line} className="border-t align-top" data-testid="item-trace-line">
+                      <td className="pr-3">{line.order_line}</td>
+                      <td className="pr-3">
+                        {!line.dispatch ? 'Shipment unknown' : line.dispatch === 'unproven'
+                          ? 'No shipment record'
+                          : `${line.dispatch.status === 'full' ? 'Complete' : 'Partial'}: ${line.dispatch.shipped_qty} of ${line.dispatch.ordered_qty} shipped`}
+                      </td>
+                      <td className="pr-3">
+                        {line.delivery_status === 'receipt_recorded' ? 'Received (recorded)' : line.delivery_status === 'pod_received' ? 'POD received (billed; qty unverified)' : 'Not confirmed'}
+                      </td>
+                      <td className="pr-3">
+                        {!line.production_orders.length || line.production_allocation === 'none'
+                          ? 'None linked'
+                          : `${line.production_orders.join(', ')} (order-level; not proven for this line)`}
+                      </td>
+                      <td>
+                        {line.pick_tickets.length} pick ticket(s), {line.invoices.length} invoice(s)
+                        {line.chain_complete ? '' : '; chain incomplete'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {trace.records_freshness && (
+            <p className="text-xs text-muted-foreground" data-testid="records-freshness" role="status">
+              {trace.records_freshness.behind
+                ? `Some company mail is behind since ${fmtEst(trace.records_freshness.behind_since)}; recent events may be missing.`
+                : `Company mail checked through ${fmtEst(trace.records_freshness.checked_through)}.`}
+            </p>
+          )}
+          {trace.stage_proof && trace.stage_proof.length > 0 && (
+            <details className="text-sm" data-testid="item-trace-stages">
+              <summary className="cursor-pointer underline">Stage proof ({trace.stage_proof.length})</summary>
+              <ol className="mt-2 list-decimal space-y-1 pl-6">
+                {trace.stage_proof.map((stage) => (
+                  <li key={stage.stage} className="break-words">
+                    <span className="font-medium">{stage.name}</span>: {stage.status}
+                    {stage.missing && <span className="text-muted-foreground"> — {stage.missing}</span>}
+                  </li>
+                ))}
+              </ol>
+            </details>
+          )}
           <h3 className="text-sm font-semibold">Missing evidence</h3>
           <ul className="list-disc pl-6 text-sm" data-testid="item-trace-gaps">
             {trace.missing_evidence.map((g) => (

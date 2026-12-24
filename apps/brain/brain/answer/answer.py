@@ -38,6 +38,7 @@ lists unverified topics as unknowns. History is supplied by the caller.
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import hashlib
 import json
@@ -47,16 +48,21 @@ import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FuturesTimeout
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from threading import Semaphore
+from threading import Lock
 from typing import Any
 
 import httpx
 from psycopg import Error as PostgresError
+from psycopg.errors import QueryCanceled
 
-from brain.answer import lexical
+from brain import passage_index
+from brain.answer import calc, lexical
 from brain.answer.impact import scenario_subject, trace_impact
 from brain.answer.lenses import apply_prior, default_lens_trace, lens_block, lens_keys
 from brain.authority import load_active_rules, rules_for
@@ -65,6 +71,7 @@ from brain.config import Settings, get_settings
 from brain.constitution import framing_block
 from brain.contradictions import disagreement_evidence, disagreement_lines
 from brain.corrections import (
+    _RENAME_ALIAS_SOURCE,
     apply_edge_edit,
     entity_key,
     entity_key_sets,
@@ -86,6 +93,7 @@ from brain.function_assign import (
 )
 from brain.graph.communities import EDGE_KIND_WEIGHTS, _tokens, edge_rank
 from brain.graph.project import connect as connect_graph
+from brain.intake.business_rules import rule_tag
 from brain.item_journey import (
     add_designflow_citations,
     is_journey_question,
@@ -93,7 +101,8 @@ from brain.item_journey import (
     journey_items,
 )
 from brain.learnings import apply_learning_tiebreaker
-from brain.llm import post_chat_with_rescue
+from brain.llm import post_chat_with_rescue, resolve_provider
+from brain.questions import answering
 from brain.scoring import (
     effective_authority_multiplier,
     format_source_tag,
@@ -106,6 +115,7 @@ from brain.versions import superseded_source_ids
 from brain.visibility import source_visible_sql
 
 _EMPLOYEE_ID: ContextVar[str | None] = ContextVar("_EMPLOYEE_ID", default=None)
+_ASK_FAILURES: ContextVar[list[str] | None] = ContextVar("_ASK_FAILURES", default=None)
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +128,13 @@ SUPPORT_REWRITE_PROMPT_PATH = PROMPTS_DIR / "support_rewrite.md"
 
 TOP_ENTITIES = 8
 # Nearest entities read off the vector index before the live check (#768).
+# #1920: entities the compact (binary) vector index hands to the exact ranking and
+# the word match. 1000 keeps about 98% of the exact nearest eight.
+ENTITY_CANDIDATE_POOL = 1000
+# #1920: from this many scoped assignments, the nearest search loads the scope
+# once instead of testing each candidate (an index read apiece, about 1 ms cold).
+# Smaller scopes keep the per-row test so Postgres can read the scope first.
+LARGE_ENTITY_SCOPE = 30_000
 NEAREST_ENTITY_POOL = 200
 GRAPH_NODE_CAP = 60
 GRAPH_EDGE_CAP = 150
@@ -141,8 +158,77 @@ SIMILARITY_FLOOR = 0.25
 # Below this top function weight, routing confidence is low and the answer
 # runs the top function's scope plus the company report in ONE prompt.
 ROUTE_MIN_WEIGHT = 0.5
+# Bound on the nearest-entity query; on timeout the answer degrades.
+NEAREST_ENTITY_TIMEOUT_MS = 12000
+# #1920: every search statement has its own bound, and each stage stops
+# starting work before its caller's hard cap, so finished results are kept.
+SEARCH_QUERY_TIMEOUT_MS = 8000
+ENTITY_SEARCH_S = 27.0
+CHUNK_SEARCH_S = 17.0
+# #1920: a common word matches hundreds of thousands of passages, too many to
+# rank. Word matching ranks only this many matches, nearest to the question.
+LEXICAL_CANDIDATE_POOL = 60
+# Per-query bound on the graph store (ms); on failure the answer degrades.
+GRAPH_QUERY_TIMEOUT_MS = 15000
 _LENS: ContextVar[str | None] = ContextVar("answer_lens", default=None)
 _ANSWER_STAGE: ContextVar[str] = ContextVar("answer_stage", default="answer")
+# C2/#768: one end-to-end answer budget, well under the web's 300 s cap. Every
+# stage checks the time left, stops adding work and answers from what it has;
+# each stop is recorded in strategies_fired so the screen flags less evidence.
+ANSWER_BUDGET_S = 150.0
+# Time kept back for the final answer call once evidence gathering stops.
+FINAL_CALL_RESERVE_S = 60.0
+_DEADLINE: ContextVar[float | None] = ContextVar("answer_deadline", default=None)
+_RESERVE_MAP_CALL: ContextVar[Callable[[bool], None] | None] = ContextVar(
+    "reserve_map_call", default=None
+)
+_BUDGET_STOPS: ContextVar[list[str] | None] = ContextVar(
+    "answer_budget_stops", default=None
+)
+
+
+@contextlib.contextmanager
+def _timed(stage: str) -> Any:
+    """Log one timing line per answer stage (C2/#768: find where the budget goes)."""
+    t0 = time.monotonic()
+    try:
+        yield
+    finally:
+        logger.info(
+            "answer stage %s took %.1fs (%.0fs left)",
+            stage,
+            time.monotonic() - t0,
+            _time_left(),
+        )
+
+
+def _time_left() -> float:
+    """Seconds left in this answer's budget (infinite outside an answer)."""
+    deadline = _DEADLINE.get()
+    if deadline is None:
+        return float("inf")
+    if _RESERVE_MAP_CALL.get() is not None:
+        deadline -= FINAL_CALL_RESERVE_S
+    return deadline - time.monotonic()
+
+
+def _note_budget_stop(name: str) -> None:
+    stops = _BUDGET_STOPS.get()
+    if stops is not None and name not in stops:
+        stops.append(name)
+
+
+# Evaluations credit the configured model, so neither retry layer may replace it.
+_ALLOW_MODEL_FALLBACK: ContextVar[bool] = ContextVar("answer_allow_fallback", default=True)
+# Set while the answer seat's provider is down: an already-seated model on
+# another provider answers instead (2026-12-13 outage: provider 503s).
+_MODEL_OVERRIDE: ContextVar[str | None] = ContextVar(
+    "answer_model_override", default=None
+)
+# Seats tried, in order, when the answer seat's provider fails. Only models
+# POP Admin already seats are used; this never seats a new model.
+FALLBACK_STAGES = ("reports", "recommend", "converse")
+_OUTAGE = re.compile(r"returned HTTP 5\d\d\b")
 # Relations that carry work across a function boundary (one hop only).
 HANDOFF_REL_TYPES = frozenset({"HANDS_OFF_TO", "PRECEDES"})
 # Alias seeding: word-boundary matches only, and never for short aliases.
@@ -235,11 +321,21 @@ class AnswerCapReached(AnswerError):
 # ------------------------------------------------------------------ model IO
 
 
+class _DeadlineReached(AnswerError):
+    """No time remains for another provider request."""
+
+
+def _check_deadline(_payload: dict[str, Any] | None = None) -> None:
+    if _time_left() <= 0:
+        raise _DeadlineReached("answer deadline reached")
+
+
 def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, Any]:
     """POST one frontier chat-completions request in JSON mode."""
-    model = stage_model(settings, _ANSWER_STAGE.get())
+    model = _MODEL_OVERRIDE.get() or stage_model(settings, _ANSWER_STAGE.get())
     if model is None:
         raise AnswerError("BRAIN_CHAT_MODEL or BRAIN_FRONTIER_MODEL is not set")
+    _check_deadline()
     return post_chat_with_rescue(
         {
             "model": model,
@@ -249,9 +345,11 @@ def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
             "response_format": {"type": "json_object"},
         },
         settings=settings,
-        timeout=120.0,
+        timeout=min(120.0, _time_left()),
+        before_send=_check_deadline,
         error_cls=AnswerError,
         label="frontier answer",
+        _allow_model_fallback=_ALLOW_MODEL_FALLBACK.get(),
     )
 
 
@@ -292,40 +390,112 @@ def parse_model_json(content: str, list_fields: tuple[str, ...]) -> dict[str, An
     raise AnswerError(f"answer response is not JSON: {content[:300]!r}")
 
 
-_RESERVE_MAP_RETRY: ContextVar[Callable[[], None] | None] = ContextVar(
-    "reserve_map_retry", default=None
-)
+def _is_provider_outage(exc: BaseException) -> bool:
+    """A 5xx or a timeout from the provider: worth another provider, not a retry."""
+    if isinstance(exc, httpx.TimeoutException | httpx.TransportError):
+        return True
+    cause = exc.__cause__
+    if isinstance(cause, httpx.TimeoutException | httpx.TransportError):
+        return True
+    return bool(_OUTAGE.search(str(exc)))
+
+
+def _failure_class(exc: Exception) -> str:
+    """A text-free label for one failed answer attempt: type and HTTP status."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    cause = exc.__cause__
+    if status is None and cause is not None:
+        status = getattr(getattr(cause, "response", None), "status_code", None)
+    if status is None and isinstance(exc, AnswerError):
+        # The provider embeds the status and private response body in the message.
+        match = re.search(r"returned HTTP ([1-5][0-9]{2})\b", str(exc))
+        if match:
+            status = int(match.group(1))
+    kind = type(cause or exc).__name__
+    return (
+        f"answer_attempt_failed:{kind}:{status}"
+        if status
+        else f"answer_attempt_failed:{kind}"
+    )
+
+
+def _fallback_answer_model(settings: Settings) -> str | None:
+    """The first already-seated model on another, keyed provider; None if none."""
+    primary = stage_model(settings, _ANSWER_STAGE.get())
+    if not primary:
+        return None
+    primary_base = resolve_provider(primary, settings)[0]
+    for stage in FALLBACK_STAGES:
+        candidate = stage_model(settings, stage)
+        if not candidate or candidate == primary:
+            continue
+        base, key = resolve_provider(candidate, settings)
+        if key and base != primary_base:
+            return candidate
+    return None
 
 
 def _ask(prompt: str, settings: Settings, usage: dict[str, int]) -> dict[str, Any]:
+    """One frontier JSON answer, with a timing line (see ``_ask_inner``)."""
+    with _timed("model_call"):
+        return _ask_inner(prompt, settings, usage)
+
+
+def _ask_inner(
+    prompt: str, settings: Settings, usage: dict[str, int]
+) -> dict[str, Any]:
     """One JSON answer from the frontier model, retrying transient failures.
 
     Retry an answer cut off at the output cap while attempts and budget remain.
     Return the best salvaged answer when no complete response is available.
+    When the answer seat's provider is down (5xx or timeout), the remaining
+    attempts go to an already-seated model on another provider.
     """
     last_error: Exception | None = None
     salvaged: dict[str, Any] | None = None
-    reserve_retry = _RESERVE_MAP_RETRY.get()
-    for attempt in range(ASK_ATTEMPTS):
-        try:
-            if attempt and reserve_retry is not None:
-                reserve_retry()
-            result = _ask_once(prompt, settings, usage)
-        except AnswerCapReached:
-            if salvaged is not None:
-                return salvaged
-            raise
-        except (AnswerError, httpx.HTTPError) as exc:
-            logger.warning("answer call failed: %s", exc)
-            last_error = exc
-            continue
-        if not result.get("truncated"):
-            return result
-        logger.warning("answer cut off at the output cap; asking again")
-        if salvaged is None or len(result.get("citations") or []) > len(
-            salvaged.get("citations") or []
-        ):
-            salvaged = result
+    reserve_call = _RESERVE_MAP_CALL.get()
+    override_token = None
+    try:
+        for attempt in range(ASK_ATTEMPTS):
+            try:
+                _check_deadline()
+                if reserve_call is not None:
+                    reserve_call(attempt > 0)
+                result = _ask_once(prompt, settings, usage)
+            except (AnswerCapReached, _DeadlineReached):
+                if salvaged is not None:
+                    return salvaged
+                raise
+            except (AnswerError, httpx.HTTPError) as exc:
+                logger.warning("answer call failed: %s", exc)
+                last_error = exc
+                failures = _ASK_FAILURES.get()
+                if failures is not None:
+                    failures.append(_failure_class(exc))
+                if (
+                    _ALLOW_MODEL_FALLBACK.get()
+                    and override_token is None
+                    and _is_provider_outage(exc)
+                ):
+                    fallback = _fallback_answer_model(settings)
+                    if fallback:
+                        logger.warning(
+                            "answer seat provider unavailable; answering with seated model %s",
+                            fallback,
+                        )
+                        override_token = _MODEL_OVERRIDE.set(fallback)
+                        usage["answer_fallback"] = usage.get("answer_fallback", 0) + 1
+                continue
+            if not result.get("truncated"):
+                return result
+            logger.warning("answer cut off at the output cap; asking again")
+            if salvaged is None or len(result.get("citations") or []) > len(
+                salvaged.get("citations") or []
+            ):
+                salvaged = result
+    finally:
+        if override_token is not None:
+            _MODEL_OVERRIDE.reset(override_token)
     if salvaged is not None:
         return salvaged
     raise AnswerError("frontier answer failed after retries") from last_error
@@ -341,7 +511,21 @@ def _ask_once(prompt: str, settings: Settings, usage: dict[str, int]) -> dict[st
             f"BRAIN_MAX_FRONTIER_CALLS_PER_JOB cap of {cap} reached while answering"
         )
     usage["frontier_calls"] = used + 1
-    body = _post_chat([{"role": "user", "content": prompt}], settings)
+    messages = [{"role": "user", "content": prompt}]
+    if _DEADLINE.get() is None or _RESERVE_MAP_CALL.get() is not None:
+        body = _post_chat(messages, settings)
+    else:
+        # Transport timeouts do not bound provider backoff or internal retries.
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            future = pool.submit(
+                contextvars.copy_context().run, _post_chat, messages, settings
+            )
+            body = future.result(timeout=max(0.0, _time_left()))
+        except FuturesTimeout as exc:
+            raise _DeadlineReached("answer deadline reached") from exc
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
     tokens = (body.get("usage") or {}).get("total_tokens")
     if isinstance(tokens, int):
         usage["frontier_tokens"] = usage.get("frontier_tokens", 0) + tokens
@@ -372,6 +556,7 @@ def _post_flat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
     model = stage_model(settings, "flat")
     if model is None:
         raise AnswerError("BRAIN_FLAT_MODEL or BRAIN_FRONTIER_MODEL is not set")
+    _check_deadline()
     return post_chat_with_rescue(
         {
             "model": model,
@@ -381,7 +566,8 @@ def _post_flat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
             "response_format": {"type": "json_object"},
         },
         settings=settings,
-        timeout=60.0,
+        timeout=min(60.0, _time_left()),
+        before_send=_check_deadline,
         error_cls=AnswerError,
         label="flat support",
     )
@@ -412,6 +598,8 @@ def _flat_ask(prompt: str, settings: Settings, field: str) -> tuple[str | None, 
     """One flat-seat JSON reply after retries; ``(value, tokens)``, value None on failure."""
     total = 0
     for _attempt in range(SUPPORT_ATTEMPTS):
+        if _time_left() <= 0:
+            break
         try:
             body = _post_flat([{"role": "user", "content": prompt}], settings)
         except (AnswerError, httpx.HTTPError) as exc:
@@ -480,7 +668,7 @@ def _has_factual_content(text: str) -> bool:
     text = text.strip()
     marker = _LIST_PREFIX.match(text)
     if marker:
-        text = text[marker.end():]
+        text = text[marker.end() :]
     return any(ch.isalnum() for ch in _MARKER.sub("", text))
 
 
@@ -512,29 +700,42 @@ def supported_share_of(answer_md: str, citations: list[dict[str, Any]]) -> float
     for sentence in sentences:
         if any(tag in sentence for tag in SUPPORT_TAGS):
             continue
-        if any(1 <= int(value) <= kept for value in _MARKER.findall(sentence)):
+        if calc.CALC_TAG in sentence or any(
+            1 <= int(value) <= kept for value in _MARKER.findall(sentence)
+        ):
             supported += 1
     return round(supported / len(sentences), 4)
 
 
 def _check_wave(
-    items: list[tuple[int, str, list[str]]], settings: Settings
+    items: list[tuple[int, str, list[str]]], settings: Settings, *, rewrite: bool = False
 ) -> tuple[dict[int, str | None], int]:
-    """Run the support checks of one wave in parallel on the flat seat."""
+    """Run one wave of checks or rewrites within the answer deadline."""
     verdicts: dict[int, str | None] = {}
     tokens = 0
     if not items:
         return verdicts, tokens
-    workers = min(SUPPORT_PARALLEL, len(items))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    if _time_left() <= 0:
+        _note_budget_stop("answer_budget_verify")
+        return verdicts, tokens
+    check = _rewrite_sentence if rewrite else _support_verdict
+    pool = ThreadPoolExecutor(max_workers=min(SUPPORT_PARALLEL, len(items)))
+    try:
         futures = {
-            pool.submit(_support_verdict, sentence, quotes, settings): index
+            pool.submit(
+                contextvars.copy_context().run, check, sentence, quotes, settings
+            ): index
             for index, sentence, quotes in items
         }
-        for future in as_completed(futures):
+        timeout = None if _DEADLINE.get() is None else max(0.0, _time_left())
+        for future in as_completed(futures, timeout=timeout):
             verdict, used = future.result()
             verdicts[futures[future]] = verdict
             tokens += used
+    except FuturesTimeout:
+        _note_budget_stop("answer_budget_verify")
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     return verdicts, tokens
 
 
@@ -562,18 +763,66 @@ def _run_checks(
     return verdicts, tokens
 
 
+def _check_calculations(
+    slices: list[tuple[str, str]], usage: dict[str, int]
+) -> tuple[set[int], set[int]]:
+    """C1 computed claims: recompute each ``[calc:id]`` under current rights.
+
+    A sentence passes only when every calculation it names reproduces the
+    stated result, population, denominator and units from inputs the reader
+    can still see; a quoted part of the same sentence is checked separately.
+    """
+    ok: set[int] = set()
+    failed: set[int] = set()
+    known = calc.registered()
+    visible = calc.visible_source_ids(_EMPLOYEE_ID.get())
+    rejected = 0
+    for index, (sentence, _separator) in enumerate(slices):
+        ids = calc.CALC_MARKER.findall(sentence)
+        if not ids:
+            continue
+        reasons = [
+            calc.check_computed_claim(sentence, known[cid], visible)
+            if cid in known
+            else "unknown calculation"
+            for cid in ids
+        ]
+        if any(reasons):
+            logger.warning(
+                "calculation check failed: %s",
+                "; ".join(r for r in reasons if r),
+            )
+            failed.add(index)
+            rejected += 1
+        else:
+            ok.add(index)
+    usage["calc_checked"] = usage.get("calc_checked", 0) + len(ok) + len(failed)
+    usage["calc_rejected"] = usage.get("calc_rejected", 0) + rejected
+    return ok, failed
+
+
 def _verify_support(
     result: dict[str, Any], settings: Settings, usage: dict[str, int]
 ) -> dict[str, Any]:
     """Keep verified sentences and move unresolved topics to unknowns."""
+    with _timed("verify_support"):
+        return _verify_support_inner(result, settings, usage)
+
+
+def _verify_support_inner(
+    result: dict[str, Any], settings: Settings, usage: dict[str, int]
+) -> dict[str, Any]:
+    """The support check behind ``_verify_support``."""
     answer_md = str(result.get("answer_md") or "")
     citations = [
         item for item in (result.get("citations") or []) if isinstance(item, dict)
     ]
     slices = _support_slices(answer_md)
+    calc_ok, calc_failed = _check_calculations(slices, usage)
+    verified_at = datetime.now(UTC).isoformat()
     planned: list[tuple[int, str, list[str]]] = []
     for index, (sentence, _separator) in enumerate(slices):
-        if not _has_factual_content(sentence):
+        if not _has_factual_content(sentence) or index in calc_failed:
             continue
         found = [int(value) for value in _MARKER.findall(sentence)]
         quotes = [
@@ -594,27 +843,16 @@ def _verify_support(
     failed = [
         index
         for index, _sentence, _quotes in planned
-        if verdicts.get(index) in ("partly", "not")
+        if verdicts.get(index) in ("partly", "not") and index not in calc_ok
     ]
     adopted: dict[int, str] = {}
     rechecks: list[tuple[int, str, list[str]]] = []
     if failed:
-        rewrites: dict[int, str | None] = {}
-        rewrite_tokens = 0
-        with ThreadPoolExecutor(max_workers=min(SUPPORT_PARALLEL, len(failed))) as pool:
-            futures = {
-                pool.submit(
-                    _rewrite_sentence,
-                    sentence_by_index[index],
-                    quotes_by_index[index],
-                    settings,
-                ): index
-                for index in failed
-            }
-            for future in as_completed(futures):
-                value, used = future.result()
-                rewrites[futures[future]] = value
-                rewrite_tokens += used
+        rewrites, rewrite_tokens = _check_wave(
+            [(i, sentence_by_index[i], quotes_by_index[i]) for i in failed],
+            settings,
+            rewrite=True,
+        )
         tokens += rewrite_tokens
         rewrite_calls = len(failed)
         for index in failed:
@@ -632,34 +870,56 @@ def _verify_support(
                 if recheck_verdicts.get(index) == "supported":
                     adopted[index] = rewritten
     pieces: list[str] = []
+    kept_calc_ids: list[str] = []
     unknowns = list(result.get("unknowns") or [])
+    if calc_failed:
+        unknowns = ["Could not verify a calculation."]
     abstained = bool(result.pop("_abstained", False))
     result.pop("_abstention", None)
     for index, (sentence, separator) in enumerate(slices):
         if index in adopted:
             pieces.append(adopted[index] + separator)
-        elif verdicts.get(index) != "supported" and (
-            index in sentence_by_index or UNCITED_TAG in sentence or _MARKER.search(sentence)
+        elif index in calc_failed or (
+            verdicts.get(index) != "supported"
+            and (
+                index in sentence_by_index
+                or UNCITED_TAG in sentence
+                or _MARKER.search(sentence)
+            )
         ):
-            topic = _MARKER.sub("", sentence.removesuffix(UNCITED_TAG)).strip()
-            if _has_factual_content(sentence.removesuffix(UNCITED_TAG)):
+            if not calc_failed and _has_factual_content(
+                sentence.removesuffix(UNCITED_TAG)
+            ):
+                topic = _MARKER.sub("", sentence.removesuffix(UNCITED_TAG)).strip()
                 unknowns.append(f"Could not verify: {topic}")
             if pieces and "\n" in separator:
                 pieces[-1] = pieces[-1].rstrip() + separator
+        elif index in calc_ok:
+            kept_calc_ids.extend(calc.CALC_MARKER.findall(sentence))
+            pieces.append(calc.CALC_MARKER.sub(calc.CALC_TAG, sentence) + separator)
         else:
-            pieces.append(sentence + separator)
+            pieces.append(calc.CALC_MARKER.sub("", sentence) + separator)
     verified_md = "".join(pieces).strip()
     verified_md, result["citations"] = _keep_referenced_citations(
         verified_md, citations
     )
     if not _has_factual_content(verified_md):
-        verified_md = "I couldn't verify an answer. Ask your manager who can confirm it."
+        verified_md = (
+            "I couldn't verify an answer. Ask your manager who can confirm it."
+        )
     elif abstained:
         verified_md = (
             "I couldn't verify a complete answer. Ask your manager who can confirm "
             f"the remaining details.\n\n{verified_md}"
         )
     result["answer_md"] = verified_md
+    result["calculations"] = (
+        _build_calculation_references(
+            kept_calc_ids, verified_at, calc.visible_source_ids(_EMPLOYEE_ID.get())
+        )
+        if kept_calc_ids
+        else []
+    )
     result["supported_share"] = supported_share_of(verified_md, result["citations"])
     result["unknowns"] = list(dict.fromkeys(unknowns))
     usage["support_calls"] = (
@@ -668,6 +928,59 @@ def _verify_support(
     usage["rewrite_calls"] = usage.get("rewrite_calls", 0) + rewrite_calls
     usage["support_tokens"] = usage.get("support_tokens", 0) + tokens
     return result
+
+
+MAX_CALC_INPUT_SOURCES = 20
+
+
+def _build_calculation_references(
+    calc_ids: list[str],
+    verified_at: str,
+    visible: Callable[[set[str]], set[str]],
+) -> list[dict[str, Any]]:
+    known = calc.registered()
+    unique = list(dict.fromkeys(cid for cid in calc_ids if cid in known))
+    calculations = [known[cid] for cid in unique]
+    needed = set().union(*(item.source_ids() for item in calculations)) if calculations else set()
+    if not needed:
+        return [calc.reference_dict(item, verified_at, [], 0) for item in calculations]
+    visible_ids = visible(needed)
+    titles: dict[str, str] = {}
+    if visible_ids:
+        try:
+            predicate, params = source_visible_sql("s", _EMPLOYEE_ID.get())
+            with get_pool().connection() as conn:
+                rows = conn.execute(
+                    "SELECT s.id::text, s.title FROM cmap.source s "
+                    f"WHERE s.id = ANY(%s::uuid[]) AND {predicate} ORDER BY s.title, s.id",
+                    [sorted(visible_ids), *params],
+                ).fetchall()
+            titles = {str(sid): str(title) for sid, title in rows}
+        except Exception:
+            # Offline unit tests may provide only the visibility callback. Live
+            # requests use the source policy query above to resolve permitted titles.
+            titles = {sid: sid for sid in visible_ids}
+    output: list[dict[str, Any]] = []
+    for item in calculations:
+        item_sources = item.source_ids()
+        if item_sources and not (item_sources <= visible_ids and item_sources <= titles.keys()):
+            continue
+        permitted = sorted(
+            (
+                {"source_id": sid, "title": titles[sid]}
+                for sid in item_sources
+            ),
+            key=lambda source: (source["title"].casefold(), source["source_id"]),
+        )
+        output.append(
+            calc.reference_dict(
+                item,
+                verified_at,
+                permitted[:MAX_CALC_INPUT_SOURCES],
+                len(permitted),
+            )
+        )
+    return output
 
 
 # ------------------------------------------------------------------- routing
@@ -759,7 +1072,7 @@ def _sentence_slices(text: str) -> list[tuple[str, str]]:
         boundary = blocks[index + 1] if index + 1 < len(blocks) else ""
         marker = _LIST_PREFIX.match(body)
         prefix = marker[0] if marker else body[: len(body) - len(body.lstrip())]
-        sentences = sentence_slices(body[len(prefix):]) or [("", "")]
+        sentences = sentence_slices(body[len(prefix) :]) or [("", "")]
         first, first_separator = sentences[0]
         sentences[0] = prefix + first, first_separator
         last, last_separator = sentences[-1]
@@ -808,12 +1121,14 @@ def _renumber(
         has_content = _has_factual_content(sentence)
         found = [int(value) for value in _MARKER.findall(sentence)]
         if not found:
-            if has_content:
+            if has_content and not calc.CALC_MARKER.search(sentence):
                 pieces.append(sentence + " " + UNCITED_TAG + separator)
             else:
                 pieces.append(sentence + separator)
             continue
-        kept = list(dict.fromkeys(old_to_new[value] for value in found if value in old_to_new))
+        kept = list(
+            dict.fromkeys(old_to_new[value] for value in found if value in old_to_new)
+        )
         kept = kept[:marker_limit]
         stripped = re.sub(r"\s*\[\d+\]", "", sentence)
         stripped = re.sub(r"\s{2,}", " ", stripped).strip()
@@ -825,6 +1140,11 @@ def _renumber(
                 pieces.append(stripped[:-1] + markers + stripped[-1] + separator)
             else:
                 pieces.append(stripped + markers + separator)
+        elif calc.CALC_MARKER.search(stripped):
+            # #768 C1: a verified calculation carries its own [calc:id] proof;
+            # a dropped citation beside it must not tag it "(uncited)", which
+            # the calculation check then rejects as reworded.
+            pieces.append(stripped + separator)
         else:
             if numeric_stop:
                 stripped = stripped[:-1]
@@ -867,6 +1187,10 @@ def _finalize_citations(
     the source must be present in the prompt's evidence and its quote is that
     evidence text. Global citations also name the exact finding.
     """
+    answer_md = calc.GROUPED_CITATION.sub(
+        lambda match: " ".join(f"[{value.strip()}]" for value in match[1].split(",")),
+        answer_md,
+    )
     by_id = {chunk["id"]: chunk for chunk in chunks}
     allowed: set[str] = set()
     texts_by_source: dict[str, list[str]] = {}
@@ -888,7 +1212,8 @@ def _finalize_citations(
                 chunk = by_id.get(chunk_id)
                 if (
                     chunk is None
-                    or count_units(" ".join(re.findall(r"[^\W_]+", quote))) < MIN_CITATION_UNITS
+                    or count_units(" ".join(re.findall(r"[^\W_]+", quote)))
+                    < MIN_CITATION_UNITS
                     or quote not in chunk["text"]
                 ):
                     continue
@@ -941,9 +1266,9 @@ def _finalize_citations(
                     "source_id": source_id,
                     "title": str(row[0]),
                     "chunk_id": None,
-                    "quote": finding if bind_findings else _supporting_text(
-                        paragraph, texts_by_source[source_id]
-                    ),
+                    "quote": finding
+                    if bind_findings
+                    else _supporting_text(paragraph, texts_by_source[source_id]),
                     "locator": None,
                 }
             )
@@ -1045,6 +1370,46 @@ def _alias_matches(question: str, aliases: list[str]) -> bool:
     return False
 
 
+def _bounded_rows(
+    conn: Any,
+    name: str,
+    sql: str,
+    params: Any,
+    *,
+    deadline: float | None = None,
+    strategies: list[str] | None = None,
+    timeout_ms: int = SEARCH_QUERY_TIMEOUT_MS,
+    setup: tuple[str, ...] = (),
+) -> list[Any]:
+    """Run one search statement under its own timeout; on timeout, no rows.
+
+    The statement runs in a savepoint (or its own transaction), so a cancelled
+    or failed one is undone alone and the caller keeps what it already found.
+    Past ``deadline`` the statement is not started. Other database errors are
+    raised to the caller.
+    """
+    if deadline is not None:
+        timeout_ms = min(timeout_ms, int((deadline - time.monotonic()) * 1000))
+    if timeout_ms > 0:
+        try:
+            with conn.transaction():
+                conn.execute(f"SET LOCAL statement_timeout = '{timeout_ms}ms'")
+                for statement in setup:
+                    conn.execute(statement)
+                rows = conn.execute(sql, params).fetchall()
+                # A released savepoint keeps SET LOCAL; do not pass this
+                # statement's remaining time on to the caller's later queries.
+                conn.execute("SET LOCAL statement_timeout TO DEFAULT")
+                return rows
+        except QueryCanceled:
+            pass
+    logger.warning("search statement %s timed out; answering without it", name)
+    note = f"skipped_{name}_timeout"
+    if strategies is not None and note not in strategies:
+        strategies.append(note)
+    return []
+
+
 def _function_entity_ids(conn: Any, function_ids: list[str]) -> list[str]:
     """Entities assigned to the routed functions at weight ≥ the floor."""
     rows = conn.execute(
@@ -1059,18 +1424,17 @@ def _select_entities(
     question: str,
     vector: list[float],
     include_history: bool = False,
-    universe_ids: list[str] | None = None,
+    function_ids: list[str] | None = None,
     strategies: list[str] | None = None,
     *,
     employee_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Top-8 entities by embedding cosine above the floor, plus lexical and alias matches.
 
-    C4: candidates are limited to ``universe_ids`` (the routed functions'
-    entities plus their one-hop hand-off neighbours) when given; a candidate
-    below ``SIMILARITY_FLOOR`` is never retrieved ("nearest of nothing").
-    D2: an entity whose only mentions sit in superseded sources is history and
-    is left out unless the question is about the past.
+    C4: candidates are limited to the entities of the routed ``function_ids``
+    when given; a candidate below ``SIMILARITY_FLOOR`` is never retrieved
+    ("nearest of nothing"). D2: an entity whose only mentions sit in superseded
+    sources is history and is left out unless the question is about the past.
     """
     # #768 1.2: an entity backed only by retracted or inaccessible sources is
     # never retrieved, even for history questions.
@@ -1089,71 +1453,178 @@ def _select_entities(
         )
         + ")"
     )
+    # #1920: the scope is tested per candidate, never sent as a list of ids (a
+    # department holds hundreds of thousands), so Postgres can read the vector
+    # or word index first for a large scope and the scope first for a small one.
     scope = ""
-    if universe_ids is not None:
-        if not universe_ids:
+    scope_params: list[Any] = []
+    if function_ids is not None:
+        if not function_ids:
             return []
-        scope = " AND e.id = ANY(%s::uuid[])"
-    near_params: list[Any] = [vector_literal(vector)]
-    if universe_ids is not None:
-        near_params.append(universe_ids)
-    near_params.extend([NEAREST_ENTITY_POOL, SIMILARITY_FLOOR, *vis_params, TOP_ENTITIES])
+        scope = (
+            " AND EXISTS (SELECT 1 FROM cmap.entity_function ef "
+            "WHERE ef.entity_id = e.id AND ef.function_id = ANY(%s::uuid[]) "
+            "AND ef.weight >= %s)"
+        )
+        scope_params = [function_ids, FUNCTION_WEIGHT_FLOOR]
+    vec = vector_literal(vector)
+    deadline = time.monotonic() + ENTITY_SEARCH_S
     with get_pool().connection() as conn:
         # #768: ranking with the live check inline made the planner join every
         # mention first and hit the 2-minute timeout (scoped and unscoped); the
-        # nearest entities are taken first (off the vector index when
-        # unscoped), then the floor and live checks apply.
-        rows = conn.execute(
-            "WITH near AS MATERIALIZED ("
-            "SELECT e.id, e.embedding <=> %s::vector AS distance "
-            "FROM cmap.entity e WHERE e.embedding IS NOT NULL" + scope + " "
-            "ORDER BY distance LIMIT %s"
-            ") SELECT e.id::text, e.entity_type, e.canonical_name, e.description, "
-            "e.mention_count, e.source_count "
-            "FROM near JOIN cmap.entity e ON e.id = near.id "
-            "WHERE 1 - near.distance >= %s" + live + " "
-            "ORDER BY near.distance, e.id LIMIT %s",
-            near_params,
-        ).fetchall()
+        # nearest entities are taken first, then the floor and live checks apply.
+        # C2/#768: a slow nearest-entity query degrades the answer (no entity
+        # narrowing, marked in the trace) instead of failing it.
+        # #1920: the full-vector index reads tens of thousands of pages per
+        # question. The binary index is about 20x smaller and picks candidates;
+        # the exact cosine distance then ranks them.
+        pool_scope = scope
+        if scope_params and _bounded_rows(
+            conn,
+            "entity_scope",
+            "SELECT 1 FROM cmap.entity_function WHERE function_id = ANY(%s::uuid[]) "
+            "AND weight >= %s OFFSET %s LIMIT 1",
+            [*scope_params, LARGE_ENTITY_SCOPE - 1],
+            deadline=deadline,
+            strategies=strategies,
+        ):
+            # IS TRUE keeps this a hashed test on the vector index's own rows.
+            pool_scope = (
+                " AND (e.id IN (SELECT ef.entity_id FROM cmap.entity_function ef "
+                "WHERE ef.function_id = ANY(%s::uuid[]) AND ef.weight >= %s)) IS TRUE"
+            )
+        pool_ids = [
+            str(row[0])
+            for row in _bounded_rows(
+                conn,
+                "entity_nearest",
+                "SELECT e.id::text FROM cmap.entity e WHERE e.embedding IS NOT NULL"
+                + pool_scope
+                + " ORDER BY binary_quantize(e.embedding)::bit(1024) "
+                "<~> binary_quantize(%s::vector)::bit(1024) LIMIT %s",
+                [*scope_params, vec, ENTITY_CANDIDATE_POOL],
+                deadline=deadline,
+                strategies=strategies,
+                timeout_ms=NEAREST_ENTITY_TIMEOUT_MS,
+                setup=(
+                    "SET LOCAL hnsw.iterative_scan = relaxed_order",
+                    "SET LOCAL hnsw.ef_search = 1000",
+                ),
+            )
+        ]
+        rows: list[Any] = []
+        if pool_ids:
+            rows = _bounded_rows(
+                conn,
+                "entity_nearest",
+                "WITH near AS MATERIALIZED ("
+                "SELECT e.id, e.embedding <=> %s::vector AS distance "
+                "FROM cmap.entity e WHERE e.id = ANY(%s::uuid[]) "
+                "ORDER BY distance LIMIT %s"
+                ") SELECT e.id::text, e.entity_type, e.canonical_name, e.description, "
+                "e.mention_count, e.source_count "
+                "FROM near JOIN cmap.entity e ON e.id = near.id "
+                "WHERE 1 - near.distance >= %s" + live + " "
+                "ORDER BY near.distance, e.id LIMIT %s",
+                [
+                    vec,
+                    pool_ids,
+                    NEAREST_ENTITY_POOL,
+                    SIMILARITY_FLOOR,
+                    *vis_params,
+                    TOP_ENTITIES,
+                ],
+                deadline=deadline,
+                strategies=strategies,
+            )
         # #768 5.1: lexical arm on entity names/descriptions ('simple' config,
-        # so codes and CJK names match exactly); no cosine floor.
+        # so codes and CJK names match exactly); no cosine floor. #1920: the
+        # per-entity evidence check walks the matches best first and stops once it
+        # has enough, instead of testing every name that holds a common word.
         lexical_rows: list[Any] = []
         entity_query = lexical.entity_query_sql(question)
         if entity_query is not None:
-            lex_params: list[Any] = list(entity_query[1]) + list(vis_params)
-            if universe_ids is not None:
-                lex_params.append(universe_ids)
-            lex_params.append(TOP_ENTITIES)
+            # #1920: reading every name that holds a common word takes longer
+            # than the whole stage. Words are matched among the nearest
+            # candidates and the entities not yet embedded; codes and CJK
+            # names are still matched across the whole table.
+            # A rename keeps the old vector and may leave no correction alias
+            # if resolution already saved the old name. Include exact names too.
+            candidate_sql = [
+                "SELECT unnest(%s::uuid[]) AS id",
+                "SELECT id FROM cmap.entity WHERE embedding IS NULL",
+                "SELECT entity_id FROM cmap.entity_alias WHERE source = %s",
+                "SELECT id FROM cmap.entity WHERE canonical_name <> '' "
+                "AND strpos(lower(%s), lower(canonical_name)) > 0",
+            ]
+            candidate_params: list[Any] = [pool_ids, _RENAME_ALIAS_SOURCE, question]
+            for query_sql, query_params in lexical.simple_queries(question):
+                candidate_sql.append(
+                    "SELECT id FROM cmap.entity WHERE fts_simple @@ " + query_sql
+                )
+                candidate_params.extend(query_params)
             try:
-                lexical_rows = conn.execute(
-                    "SELECT e.id::text, e.entity_type, e.canonical_name, e.description, "
-                    "e.mention_count, e.source_count "
-                    "FROM cmap.entity e CROSS JOIN (SELECT "
+                lexical_rows = _bounded_rows(
+                    conn,
+                    "entity_lexical",
+                    "SELECT e.id::text, e.entity_type, e.canonical_name, "
+                    "e.description, e.mention_count, e.source_count "
+                    "FROM (SELECT c.*, ts_rank_cd(c.fts_simple, q.query) AS lex_rank "
+                    # #1920: each candidate is fetched by key. A plain join let
+                    # Postgres read every name holding any question word
+                    # (15-25 s); the candidates are a few thousand.
+                    "FROM (" + " UNION ".join(candidate_sql) + ") cand "
+                    "CROSS JOIN LATERAL (SELECT one.* FROM cmap.entity one "
+                    "WHERE one.id = cand.id OFFSET 0) c CROSS JOIN (SELECT "
                     + entity_query[0]
-                    + " AS query) q WHERE e.fts_simple @@ q.query "
-                    "AND ts_rank_cd(e.fts_simple, q.query) > 0"
+                    + " AS query) q WHERE c.fts_simple @@ q.query "
+                    "AND ts_rank_cd(c.fts_simple, q.query) > 0"
+                    + scope.replace("e.id", "c.id")
+                    # OFFSET 0 keeps the sort inside, so the evidence check
+                    # below walks best first and stops at the eighth it accepts.
+                    + " ORDER BY lex_rank DESC, c.id OFFSET 0) e WHERE true"
                     + live
-                    + scope
-                    + " ORDER BY ts_rank_cd(e.fts_simple, q.query) DESC, e.id LIMIT %s",
-                    lex_params,
-                ).fetchall()
-            except Exception:  # noqa: BLE001 — lexical is additive, never fatal
-                conn.rollback()
+                    + " ORDER BY e.lex_rank DESC, e.id LIMIT %s",
+                    [
+                        *candidate_params,
+                        *entity_query[1],
+                        *scope_params,
+                        *vis_params,
+                        TOP_ENTITIES,
+                    ],
+                    deadline=deadline,
+                    strategies=strategies,
+                )
+            except PostgresError:  # lexical is additive, never fatal
                 logger.warning("entity lexical arm failed; continuing with vector only")
         if strategies is not None and lexical_rows:
             strategies.append("entity_lexical")
         selected_ids = {str(row[0]) for row in (*rows, *lexical_rows)}
+        # Only an alias that appears in the question can match it, so the
+        # database drops the rest before the word-boundary check below.
         alias_sql = (
             "SELECT a.entity_id::text, a.normalized_name FROM cmap.entity_alias a "
             "WHERE a.normalized_name <> '' AND length(a.normalized_name) >= %s "
+            "AND strpos(%s, a.normalized_name) > 0 "
             "AND a.source IS DISTINCT FROM 'directory_employee_identity'"
         )
-        alias_params: list[Any] = [ALIAS_MIN_CHARS]
-        if universe_ids is not None:
-            alias_sql += " AND a.entity_id = ANY(%s::uuid[])"
-            alias_params.append(universe_ids)
+        alias_params: list[Any] = [ALIAS_MIN_CHARS, _fold_question(question)]
+        if function_ids is not None:
+            alias_sql += (
+                " AND EXISTS (SELECT 1 FROM cmap.entity_function ef "
+                "WHERE ef.entity_id = a.entity_id "
+                "AND ef.function_id = ANY(%s::uuid[]) AND ef.weight >= %s)"
+            )
+            alias_params.extend(scope_params)
         aliases_by_id: dict[str, list[str]] = {}
-        for entity_id, alias in conn.execute(alias_sql, alias_params).fetchall():
+        for entity_id, alias in _bounded_rows(
+            conn,
+            "entity_alias",
+            alias_sql,
+            alias_params,
+            deadline=deadline,
+            strategies=strategies,
+        ):
             if entity_id not in selected_ids:
                 aliases_by_id.setdefault(entity_id, []).append(alias)
         matched_ids = [
@@ -1163,14 +1634,18 @@ def _select_entities(
         ]
         alias_entities: list[Any] = []
         if matched_ids:
-            alias_entities = conn.execute(
+            alias_entities = _bounded_rows(
+                conn,
+                "entity_alias",
                 "SELECT e.id::text, e.entity_type, e.canonical_name, "
                 "e.description, e.mention_count, e.source_count "
                 "FROM cmap.entity e WHERE e.id = ANY(%s::uuid[])"
                 + live
                 + " ORDER BY e.id",
                 (matched_ids, *vis_params),
-            ).fetchall()
+                deadline=deadline,
+                strategies=strategies,
+            )
     seen: dict[str, dict[str, Any]] = {}
     for row in (*rows, *lexical_rows, *alias_entities):
         entity_id = str(row[0])
@@ -1245,6 +1720,278 @@ def _apply_fact_corrections(
     return confirmed_nodes + kept_nodes, confirmed_edges + kept_edges
 
 
+# C2/#768: optional evidence arms never fail an answer. Each is skipped on any
+# error, or once the arm budget is spent, and the skip is recorded in the trace
+# so the answer is flagged as resting on less evidence.
+OPTIONAL_ARMS_BUDGET_S = 60.0
+# Hard cap per arm; an arm past it is abandoned, not waited for.
+ARM_TIMEOUT_S = 20.0
+# Hard cap on the whole entity-selection stage, connection wait included.
+ENTITY_STAGE_TIMEOUT_S = 30.0
+_ARM_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="answer-arm")
+
+
+_ROLLUP_QUESTION = re.compile(
+    r"\b(exceptions?|overrides?|where should we (start|focus)|what should we fix first|"
+    r"biggest (problem|bottleneck)s?|prioriti[sz]e)\b",
+    re.I,
+)
+
+
+def _exception_rollup_lines(
+    question: str, function_ids: list[str] | None = None
+) -> list[str]:
+    """C1: exception counts by function for this reader, as verified calculations.
+
+    Only for exception or priority questions. Each count is registered with its
+    decision records as inputs, so the answer can state it and the recheck
+    recomputes it under the reader's current rights. Counts show where
+    exceptions concentrate, never why.
+    """
+    if not _ROLLUP_QUESTION.search(question):
+        return []
+    from brain.api.decisions import ROLLUP_KINDS
+    from brain.visibility import source_visible_sql
+
+    period = "in the last 12 months"
+    start, end = "now() - interval '12 months'", "now()"
+    calendar = re.search(
+        r"\b(last|previous|this) (week|month|quarter|year)\b", question, re.I
+    )
+    rolling = re.search(
+        r"\b(last|past) (\d+) (days|weeks|months|years)\b", question, re.I
+    )
+    if calendar:
+        when, unit = calendar[1].lower(), calendar[2].lower()
+        boundary = f"date_trunc('{unit}', now())"
+        period = calendar[0].lower()
+        if when == "this":
+            start = boundary
+        else:
+            start, end = f"{boundary} - interval '1 {unit}'", boundary
+    elif rolling:
+        period = f"in the {rolling[0].lower()}"
+        start = f"now() - interval '{int(rolling[2])} {rolling[3].lower()}'"
+    elif re.search(
+        r"\b(?:today|yesterday|since|before|after|all time|20\d\d|q[1-4]|"
+        r"days?|weeks?|months?|quarters?|years?|january|february|march|april|may|june|"
+        r"july|august|september|october|november|december)\b",
+        question,
+        re.I,
+    ):
+        return []  # Never substitute a default window for an unsupported period.
+    vis_sql, vis_params = source_visible_sql("s", _EMPLOYEE_ID.get())
+    with get_pool().connection() as conn, conn.transaction():
+        conn.execute("SET LOCAL statement_timeout = '5s'")
+        conn.execute("SET LOCAL TIME ZONE 'America/New_York'")
+        named = [
+            f["id"]
+            for f in load_functions(conn)
+            if f["key"] != "executive-company-wide"
+            and any(
+                re.search(rf"(?<!\w){re.escape(label)}(?!\w)", question, re.I)
+                for label in (f["name"], f["key"], *f["aliases"])
+                if label
+            )
+        ]
+        scope = named or function_ids
+        function_sql = " AND d.function_id = ANY(%s::uuid[])" if scope else ""
+        rollup_sql = (
+            "SELECT d.id::text, d.source_id::text, coalesce(f.name, 'unassigned'), d.kind, "
+            "d.decided_at IS NULL "
+            "FROM cmap.decision_record d JOIN cmap.source s ON s.id = d.source_id "
+            "LEFT JOIN cmap.function f ON f.id = d.function_id "
+            f"WHERE d.retracted_at IS NULL AND s.retracted_at IS NULL AND {vis_sql} "
+            "AND d.lifecycle_state <> 'reverted' "
+            f"AND ((d.decided_at >= {start} AND d.decided_at < {end}) "
+            f"OR (d.decided_at IS NULL AND d.kind = ANY(%s))){function_sql}"
+        )
+        rollup_params = (*vis_params, list(ROLLUP_KINDS), *([scope] if scope else []))
+        rows = conn.execute(rollup_sql, rollup_params).fetchall()
+
+    def _current_first_action() -> str | None:
+        with get_pool().connection() as check_conn, check_conn.transaction():
+            check_conn.execute("SET LOCAL statement_timeout = '5s'")
+            check_conn.execute("SET LOCAL TIME ZONE 'America/New_York'")
+            latest = check_conn.execute(rollup_sql, rollup_params).fetchall()
+        cur_by_fn: dict[str, list[calc.Input]] = {}
+        cur_undated: list[calc.Input] = []
+        for record_id, source_id, name, kind, missing_date in latest:
+            if missing_date:
+                cur_undated.append(calc.Input(record_id, 1.0, (source_id,)))
+                continue
+            cur_by_fn.setdefault(str(name), []).append(
+                calc.Input(record_id, float(kind in ROLLUP_KINDS), (source_id,))
+            )
+        cur_inputs = calc.dedupe_inputs(
+            [item for group in cur_by_fn.values() for item in group] + cur_undated
+        )
+        cur_groups = tuple(
+            (name, tuple(item.record_id for item in group if item.value))
+            for name, group in sorted(cur_by_fn.items())
+        )
+        cur_action, _cur_impact, _cur_denom = calc._compute_first_action(
+            cur_inputs,
+            cur_groups,
+            tuple(item.record_id for item in cur_undated),
+        )
+        return cur_action
+    by_function: dict[str, list[calc.Input]] = {}
+    undated: list[calc.Input] = []
+    for record_id, source_id, name, kind, missing_date in rows:
+        if missing_date:
+            undated.append(calc.Input(record_id, 1.0, (source_id,)))
+            continue
+        by_function.setdefault(str(name), []).append(
+            calc.Input(record_id, float(kind in ROLLUP_KINDS), (source_id,))
+        )
+    if not by_function and not undated:
+        return []
+    lines = [
+        f"Exception roll-up, {period}, records this reader may see "
+        "(counts show concentration, not cause):"
+    ]
+    counts = {
+        name: calc.Calculation(
+            "count",
+            "records",
+            f"recorded in {name} {period} among {len(inputs):,} decisions",
+            inputs,
+            numerator_ids=tuple(item.record_id for item in inputs if item.value),
+            label="Exceptions or overrides",
+        )
+        for name, inputs in by_function.items()
+    }
+    ordered = [
+        counts[name]
+        for name in sorted(counts, key=lambda name: (-(counts[name].result or 0), name))
+    ]
+    if undated:
+        ordered.append(
+            calc.Calculation(
+                "count",
+                "records",
+                "with no decision date",
+                undated,
+                label="Exceptions or overrides",
+            )
+        )
+    for count in ordered:
+        marker = calc.register(count)
+        lines.append(
+            f"VERIFIED CALCULATION {marker}: Exceptions or overrides: "
+            f"{int(count.result or 0):,} {count.population} {marker}."
+        )
+    actions = calc.rollup_actions(
+        {
+            "cells": [
+                {"function": name, "exceptions": count.result}
+                for name, count in counts.items()
+            ],
+            "undated_exceptions": len(undated),
+        }
+    )
+    if actions:
+        all_inputs = [item for c in counts.values() for item in c.inputs] + list(undated)
+        action_groups = tuple(
+            (name, tuple(item.record_id for item in c.inputs if item.value))
+            for name, c in sorted(counts.items())
+        )
+        undated_ids = tuple(item.record_id for item in undated)
+        first_label = (
+            "Recommended first next check"
+            if actions[0].next_check
+            else "Recommended first action by evidenced count"
+        )
+        first_calc = calc.Calculation(
+            "first_action",
+            "actions",
+            f"exception roll-up {period}",
+            all_inputs,
+            label=first_label,
+            action_groups=action_groups,
+            undated_ids=undated_ids,
+        )
+        expected = first_calc.expected_action
+        first_calc.inputs_current = lambda: _current_first_action() == expected
+        if first_calc.expected_action:
+            first_marker = calc.register(first_calc)
+            lines.append(
+                f"VERIFIED CALCULATION {first_marker}: {first_label}: "
+                f"{first_calc.expected_action} {first_marker}."
+            )
+        lines.append(
+            "Ranked candidate first actions by evidenced count: "
+            + "; ".join(
+                f"{i}. {a.id}" for i, a in enumerate(actions, 1)
+            )
+        )
+    return lines
+
+
+def _prefetch(fn: Any) -> tuple[Any, float]:
+    """Start an independent arm now so it runs alongside the others (#768)."""
+    return _ARM_POOL.submit(contextvars.copy_context().run, fn), time.monotonic()
+
+
+def _optional(
+    name: str,
+    fn: Any,
+    default: Any,
+    strategies: list[str],
+    started: float,
+    prefetched: tuple[Any, float] | None = None,
+) -> Any:
+    """Run one optional evidence arm under a hard time cap; skip it on error or timeout.
+
+    The arm runs on a worker thread and is abandoned (not waited for) when its
+    cap passes, so one slow query can never hold the whole answer. Each arm
+    logs one timing line.
+    """
+    if prefetched is not None and prefetched[0].done():
+        # #768: an arm that already finished in parallel is always used.
+        try:
+            result = prefetched[0].result()
+        except Exception:  # noqa: BLE001 — optional evidence never fails an answer
+            logger.warning("answer arm %s failed; answering without it", name)
+            strategies.append(f"skipped_{name}")
+            return default
+        logger.info("answer arm %s finished in parallel", name)
+        return result
+    if (
+        time.monotonic() - started > OPTIONAL_ARMS_BUDGET_S
+        or _time_left() < FINAL_CALL_RESERVE_S
+    ):
+        strategies.append(f"skipped_{name}_budget")
+        logger.info("answer arm %s skipped: budget", name)
+        if prefetched is not None:
+            prefetched[0].cancel()
+        return default
+    if prefetched is None:
+        future, arm_started = (
+            _ARM_POOL.submit(contextvars.copy_context().run, fn),
+            time.monotonic(),
+        )
+    else:
+        future, arm_started = prefetched
+    already = time.monotonic() - arm_started
+    cap = min(ARM_TIMEOUT_S - already, _time_left() - FINAL_CALL_RESERVE_S)
+    try:
+        result = future.result(timeout=max(cap, 1.0))
+    except FuturesTimeout:
+        logger.warning(
+            "answer arm %s timed out after %.1fs; answering without it", name, cap
+        )
+        strategies.append(f"skipped_{name}_timeout")
+        return default
+    except Exception:  # noqa: BLE001 — optional evidence never fails an answer
+        logger.warning("answer arm %s failed; answering without it", name)
+        strategies.append(f"skipped_{name}")
+        return default
+    logger.info("answer arm %s took %.1fs", name, time.monotonic() - arm_started)
+    return result
+
+
 def _graph_context(
     entities: list[dict[str, Any]],
     settings: Settings,
@@ -1270,6 +2017,7 @@ def _graph_context(
             "MATCH (a:Entity)-[r]-(x:Entity) WHERE a.id IN $ids "
             "AND type(r) IN ['HANDS_OFF_TO', 'PRECEDES'] RETURN DISTINCT x.id",
             {"ids": universe_ids},
+            timeout=GRAPH_QUERY_TIMEOUT_MS,
         ).result_set
         allowed |= {str(row[0]) for row in rows}
         allowed |= set(ids)
@@ -1283,6 +2031,7 @@ def _graph_context(
             "MATCH (a:Entity)-[r]-(x:Entity) WHERE a.id IN $ids "
             "RETURN a.id, x.id, type(r)",
             {"ids": frontier},
+            timeout=GRAPH_QUERY_TIMEOUT_MS,
         ).result_set
         next_frontier: list[str] = []
         for _from_id, to_id, rel_type in rows:
@@ -1335,6 +2084,7 @@ def _graph_context(
         rows = graph.query(
             "MATCH (x:Entity {id: $id}) RETURN x.type, x.name, x.description",
             {"id": entity_id},
+            timeout=GRAPH_QUERY_TIMEOUT_MS,
         ).result_set
         if not rows:
             continue
@@ -1354,6 +2104,7 @@ def _graph_context(
         "RETURN a.id, b.id, type(r), r.weight, r.score, "
         "r.authority_sources, r.source_roles, r.descriptions, r.stances, r.source_refs",
         {"ids": node_ids},
+        timeout=GRAPH_QUERY_TIMEOUT_MS,
     ).result_set
     edges: list[dict[str, Any]] = []
     for (
@@ -1424,10 +2175,11 @@ def drop_retracted_refs(
     vis_sql, vis_params = source_visible_sql("s", emp)
     with get_pool().connection() as conn:
         _configure_hnsw_scan(conn)
+        # #1920: compare ids as ids; casting the column read every source.
         rows = conn.execute(
-            f"SELECT s.id::text FROM cmap.source s WHERE s.id::text = ANY(%s) "
+            f"SELECT s.id::text FROM cmap.source s WHERE s.id = ANY(%s::uuid[]) "
             f"AND {vis_sql}",
-            [ids, *vis_params],
+            [[u for u in map(_parse_uuid, ids) if u], *vis_params],
         ).fetchall()
     # Retracted or hard-deleted (row gone) both count as not live.
     retracted = set(ids) - {r[0] for r in rows}
@@ -1459,6 +2211,8 @@ NEIGHBOR_SHARE_OF_RESERVE = 0.25
 # sources were never retrieved; e.g. a named mockup SOP scored 0.54 cosine
 # against a 0.67 cut-off set by email threads.
 NAMED_DOC_SOURCES = 10
+# #768 C1-BR: business-rule passages always offered to the answer.
+POLICY_CHUNKS = 4
 NAMED_DOC_CHUNKS_PER_SOURCE = 3
 _TITLE_TSV = "to_tsvector('english', regexp_replace(s.title, '[_.-]+', ' ', 'g'))"
 
@@ -1467,9 +2221,14 @@ def _configure_hnsw_scan(conn: Any) -> None:
     """Enable pgvector HNSW iterative scan for the active transaction (no-op if unsupported)."""
     try:
         conn.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
-        conn.execute("SET LOCAL hnsw.ef_search = 100")
+        # #1920: many passages are copies of each other, and a narrow walk stops
+        # among them and misses the closest ones. 400 beat 100 within the live time
+        # limit; 1000 cut off more searches than it helped. Stopgap until the
+        # search holds one row per distinct text.
+        conn.execute("SET LOCAL hnsw.ef_search = 400")
     except PostgresError:
         conn.rollback()
+
 
 _CHUNK_COLUMNS = (
     "SELECT c.id::text, c.source_id::text, s.title, c.locator, c.text, "
@@ -1530,10 +2289,12 @@ def _retrieval_filters(
         where += f" AND NOT ({superseded_sql})" + _CURRENT_CHUNK
     params: list[Any] = list(vis_params)
     if function_ids is not None:
+        # #768 C1-BR: POP business rules are company-wide policy, so the
+        # routed-function scope never hides them.
         where += (
-            " AND EXISTS (SELECT 1 FROM cmap.chunk_function cf "
+            " AND (s.origin = 'business_rules' OR EXISTS (SELECT 1 FROM cmap.chunk_function cf "
             "WHERE cf.chunk_id = c.id AND cf.function_id = ANY(%s::uuid[]) "
-            "AND cf.weight >= %s)"
+            "AND cf.weight >= %s))"
         )
         params.extend([function_ids, FUNCTION_WEIGHT_FLOOR])
     return superseded_sql, where, params
@@ -1547,12 +2308,21 @@ def _lexical_arms(
     params: list[Any],
     extra_where: str = "",
     limit: int = lexical.LEXICAL_TOP_N,
+    *,
+    vec: str,
+    deadline: float | None = None,
+    strategies: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Ranked lexical hits: OR-query on ``fts_en`` and codes/CJK on ``fts_simple``.
 
     Returns hits in fused lexical order (best rank across the two arms) and
     the names of the arms that matched anything. Only rows with
     ``ts_rank_cd > 0`` are verified lexical hits.
+
+    #1920: at most ``LEXICAL_CANDIDATE_POOL`` matching passages per search are
+    ranked, the ones nearest to the question (``vec``). With fewer matches, all
+    are. Each code is searched on its own, so a common one (a date) cannot
+    crowd an exact order or item number out of the pool.
     """
     columns = _CHUNK_COLUMNS.format(superseded=superseded_sql)
     select_rest = columns.removeprefix("SELECT ")
@@ -1563,24 +2333,43 @@ def _lexical_arms(
     english = lexical.english_query(question)
     if english:
         arms.append(("lexical_en", "c.fts_en", "to_tsquery('english', %s)", [english]))
-    simple = lexical.simple_query_sql(question)
-    if simple is not None:
-        arms.append(("lexical_simple", "c.fts_simple", simple[0], simple[1]))
+    for query_sql, query_params in lexical.simple_queries(question):
+        arms.append(("lexical_simple", "c.fts_simple", query_sql, query_params))
     tier_where = extra_where or " AND s.ingest_tier != 'rag_only'"
     for name, column, query_sql, query_params in arms:
         rank_sql = f"ts_rank_cd({column}, q.query, 1)"
         sql = (
-            f"SELECT {rank_sql} AS lex_rank, {select_rest}"
+            "WITH near AS MATERIALIZED (SELECT c.id AS near_id FROM cmap.chunk c "
+            "JOIN cmap.source s ON s.id = c.source_id "
             f"CROSS JOIN (SELECT {query_sql} AS query) q "
-            f"WHERE {column} @@ q.query AND {rank_sql} > 0"
+            f"WHERE {column} @@ q.query"
             + where
             + tier_where
-            + " ORDER BY lex_rank DESC, c.id LIMIT %s"
+            + " ORDER BY c.embedding <=> %s::vector LIMIT %s) "
+            f"SELECT {rank_sql} AS lex_rank, {select_rest}"
+            "JOIN near ON near.near_id = c.id "
+            f"CROSS JOIN (SELECT {query_sql} AS query) q "
+            f"WHERE {rank_sql} > 0"
+            " ORDER BY lex_rank DESC, c.id LIMIT %s"
         )
+        sql_params = [
+            *query_params,
+            *params,
+            vec,
+            LEXICAL_CANDIDATE_POOL,
+            *query_params,
+            limit,
+        ]
         try:
-            found = conn.execute(sql, query_params + params + [limit]).fetchall()
+            found = _bounded_rows(
+                conn,
+                name,
+                sql,
+                sql_params,
+                deadline=deadline,
+                strategies=strategies,
+            )
         except PostgresError as exc:
-            conn.rollback()
             # Log the diagnostic code without query parameters or source text.
             logger.warning(
                 "lexical arm %s failed (%s, SQLSTATE %s); continuing without this arm",
@@ -1589,7 +2378,7 @@ def _lexical_arms(
                 exc.sqlstate,
             )
             continue
-        if found:
+        if found and name not in fired:
             fired.append(name)
         for position, row in enumerate(found, start=1):
             item = _chunk_row(row[1:])
@@ -1638,6 +2427,9 @@ def _named_document_hits(
     vec: str,
     include_history: bool,
     function_ids: list[str] | None = None,
+    *,
+    deadline: float | None = None,
+    strategies: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Best chunks of uploaded documents whose title shares a question word.
 
@@ -1673,11 +2465,15 @@ def _named_document_hits(
         "ORDER BY title_matches DESC, best, source_id, rn"
     )
     try:
-        rows = conn.execute(
-            sql, [vec, " ".join(words), *params, NAMED_DOC_CHUNKS_PER_SOURCE]
-        ).fetchall()
+        rows = _bounded_rows(
+            conn,
+            "named_document",
+            sql,
+            [vec, " ".join(words), *params, NAMED_DOC_CHUNKS_PER_SOURCE],
+            deadline=deadline,
+            strategies=strategies,
+        )
     except PostgresError as exc:
-        conn.rollback()
         logger.warning(
             "named-document arm failed (%s, SQLSTATE %s); continuing without it",
             type(exc).__name__,
@@ -1774,6 +2570,44 @@ def _rank_fused_chunks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return _diversify_by_source(process_hits) + _diversify_by_source(rag_hits)
 
 
+# Linked documents searched per statement. 270 documents held 18,000 passages
+# and one statement over all of them could not finish under load (#1920).
+LINKED_BATCH_SOURCES = 40
+
+
+def _linked_rows(
+    conn: Any,
+    sql: str,
+    params: list[Any],
+    *,
+    deadline: float,
+    strategies: list[str] | None,
+) -> list[Any]:
+    """The closest passages of the linked documents (``params[1]``), in batches.
+
+    When every batch finishes, the result is what one statement would return.
+    All batches together get one statement's time; what finished is kept.
+    """
+    stop = min(deadline, time.monotonic() + SEARCH_QUERY_TIMEOUT_MS / 1000)
+    sources = params[1]
+    rows: list[Any] = []
+    for start in range(0, len(sources), LINKED_BATCH_SOURCES):
+        late = time.monotonic() >= stop
+        rows.extend(
+            _bounded_rows(
+                conn,
+                "passages_linked",
+                sql,
+                [params[0], sources[start : start + LINKED_BATCH_SOURCES], *params[2:]],
+                deadline=stop,
+                strategies=strategies,
+            )
+        )
+        if late or (strategies and "skipped_passages_linked_timeout" in strategies):
+            break
+    return sorted(rows, key=lambda row: (row[13], row[0]))[:CHUNKS_RESTRICTED]
+
+
 @dataclass
 class _ChunkRetrieval:
     is_operational_lookup: bool = False
@@ -1802,6 +2636,7 @@ def _select_chunks(
     join the primary hits under the same authority ranking. Fired arm names
     are appended to ``strategies`` when given.
     """
+    deadline = time.monotonic() + CHUNK_SEARCH_S
     vector_hits: list[dict[str, Any]] = []
     seen: set[str] = set()
     superseded_sql, where, function_params = _retrieval_filters(
@@ -1817,8 +2652,9 @@ def _select_chunks(
     floor_sql = " AND 1 - (c.embedding <=> %s::vector) >= %s"
     tail = " ORDER BY c.embedding <=> %s::vector LIMIT %s"
     vec = vector_literal(vector)
-    queries: list[tuple[str, list[Any]]] = [
+    queries: list[tuple[str, str, list[Any]]] = [
         (
+            "passages_authoritative",
             columns
             + "WHERE c.embedding IS NOT NULL AND s.authority_tier = 'authoritative'"
             + where
@@ -1830,6 +2666,7 @@ def _select_chunks(
     if source_ids:
         queries.append(
             (
+                "passages_linked",
                 columns
                 + "WHERE c.embedding IS NOT NULL AND c.source_id = ANY(%s::uuid[])"
                 + where
@@ -1840,9 +2677,23 @@ def _select_chunks(
                 + [vec, SIMILARITY_FLOOR, vec, CHUNKS_RESTRICTED],
             )
         )
+    # #768 C1-BR: the closest POP business rules always get a seat, so
+    # thousands of emails cannot crowd the policy out.
+    queries.append(
+        (
+            "passages_rules",
+            columns
+            + "WHERE c.embedding IS NOT NULL AND s.origin = 'business_rules'"
+            + where
+            + floor_sql
+            + tail,
+            [vec] + function_params + [vec, SIMILARITY_FLOOR, vec, POLICY_CHUNKS],
+        )
+    )
     open_tier = " AND s.ingest_tier != 'rag_only'" if question else ""
     queries.append(
         (
+            "passages_open",
             columns
             + "WHERE c.embedding IS NOT NULL"
             + open_tier
@@ -1855,8 +2706,41 @@ def _select_chunks(
     distances: dict[str, float] = {}
     with get_pool().connection() as conn:
         _configure_hnsw_scan(conn)
-        for sql, params in queries:
-            rows = conn.execute(sql, params).fetchall()
+        by_text = (
+            get_settings().brain_passage_signature_search_enabled
+            and bool(question)
+            and passage_index.ready(conn)
+        )
+        also_in: dict[str, list[dict[str, str]]] = {}
+        for name, sql, params in queries:
+            if name == "passages_open" and by_text:
+                rows, also_in = passage_index.search(
+                    lambda sql, params: _bounded_rows(
+                        conn,
+                        "passages_open",
+                        sql,
+                        params,
+                        deadline=deadline,
+                        strategies=strategies,
+                        setup=("SET LOCAL work_mem = '64MB'",),
+                    ),
+                    vector,
+                    vec=vec,
+                    columns=columns,
+                    where=where,
+                    where_params=function_params,
+                    scoped=function_ids is not None,
+                    floor=SIMILARITY_FLOOR,
+                    limit=CHUNKS_UNRESTRICTED,
+                )
+            elif name == "passages_linked":
+                rows = _linked_rows(
+                    conn, sql, params, deadline=deadline, strategies=strategies
+                )
+            else:
+                rows = _bounded_rows(
+                    conn, name, sql, params, deadline=deadline, strategies=strategies
+                )
             for row in sorted(rows, key=lambda row: (row[13], row[0])):
                 item = _chunk_row(row)
                 if item["id"] in seen:
@@ -1864,6 +2748,10 @@ def _select_chunks(
                 seen.add(item["id"])
                 distances[item["id"]] = float(row[13])
                 vector_hits.append(item)
+        # After every arm: an earlier one may have taken the passage first.
+        for item in vector_hits:
+            if item["id"] in also_in:
+                item["also_in"] = also_in[item["id"]]
         # #768 Q4: the arms decide membership only; the vector rank fed to RRF
         # is pure similarity. Arm order used to rank every authoritative and
         # edge-source hit above a closer open-corpus chunk, double-counting
@@ -1873,7 +2761,14 @@ def _select_chunks(
         fired: list[str] = []
         if question:
             lexical_hits, fired = _lexical_arms(
-                conn, question, superseded_sql, where, function_params
+                conn,
+                question,
+                superseded_sql,
+                where,
+                function_params,
+                vec=vec,
+                deadline=deadline,
+                strategies=strategies,
             )
         matching_rules = _matching_rules(conn, function_ids, nodes or [])
         if strategies is not None:
@@ -1883,15 +2778,23 @@ def _select_chunks(
         if not question:
             return order_by_authority_rules(vector_hits, matching_rules)
         named_hits = _named_document_hits(
-            conn, question, vec, include_history, function_ids
+            conn,
+            question,
+            vec,
+            include_history,
+            function_ids,
+            deadline=deadline,
+            strategies=strategies,
         )
         if strategies is not None and named_hits:
             strategies.append("named_document")
-        full_count = len({
-            chunk["id"]
-            for chunk in vector_hits + lexical_hits + named_hits
-            if not chunk.get("rag_only")
-        })
+        full_count = len(
+            {
+                chunk["id"]
+                for chunk in vector_hits + lexical_hits + named_hits
+                if not chunk.get("rag_only") and chunk.get("origin") != "business_rules"
+            }
+        )
         is_op_lookup = _is_operational_lookup(question, full_count)
         if retrieval is not None:
             retrieval.is_operational_lookup = is_op_lookup
@@ -1922,7 +2825,9 @@ def _select_chunks(
             }
             - {"", "document", "transcript"}
         )
-        operational_origins = all_rule_origins if is_op_lookup else targeted_rule_origins
+        operational_origins = (
+            all_rule_origins if is_op_lookup else targeted_rule_origins
+        )
         if is_op_lookup or operational_origins:
             operational_vectors, operational_lexical = _select_operational(
                 question,
@@ -1932,6 +2837,8 @@ def _select_chunks(
                 operational_origins,
                 conn,
                 include_general=is_op_lookup,
+                deadline=deadline,
+                strategies=strategies,
             )
             if operational_vectors or operational_lexical:
                 if strategies is not None:
@@ -1950,9 +2857,15 @@ def _select_chunks(
         vector_hits.sort(key=lambda item: (distances[item["id"]], item["id"]))
         fused = _fuse(vector_hits, lexical_hits, matching_rules, named_hits)
         # #768 Step 8.2: bounded usage-learning tie-breaker (no-op while off).
-        return _promote_exact_code_records(
-            question, apply_learning_tiebreaker(question, fused, conn=conn)
-        )
+        ranked = apply_learning_tiebreaker(question, fused, conn=conn)
+        # Give the closest rules that cleared the vector floor first use of
+        # the passage budget, while preserving exact-code record priority.
+        policy_ids = [
+            hit["id"] for hit in vector_hits if hit.get("origin") == "business_rules"
+        ]
+        preferred_ids = set(policy_ids[:POLICY_CHUNKS])
+        ranked.sort(key=lambda item: item["id"] not in preferred_ids)
+        return _promote_exact_code_records(question, ranked)
 
 
 def _promote_exact_code_records(
@@ -2026,6 +2939,8 @@ def _select_operational(
     conn: Any,
     *,
     include_general: bool = True,
+    deadline: float | None = None,
+    strategies: list[str] | None = None,
 ) -> tuple[list[tuple[dict[str, Any], float]], list[dict[str, Any]]]:
     """Retrieve bounded operational candidates for fusion with primary hits."""
     superseded_sql, where, function_params = _retrieval_filters(
@@ -2040,13 +2955,14 @@ def _select_operational(
     vector_hits: list[tuple[dict[str, Any], float]] = []
     lexical_hits: dict[str, dict[str, Any]] = {}
     targets = ([None] if include_general else []) + list(origins)
+    _configure_hnsw_scan(conn)
     for origin in targets:
-        # Each designated origin gets its own candidate budget. A lexical
-        # rollback may have cleared the transaction-local HNSW settings.
-        _configure_hnsw_scan(conn)
+        # Each designated origin gets its own candidate budget.
         origin_filter = " AND lower(btrim(s.origin)) = %s" if origin else ""
         params = [*function_params, *([origin] if origin else [])]
-        rows = conn.execute(
+        rows = _bounded_rows(
+            conn,
+            "passages_operational",
             columns
             + "WHERE c.embedding IS NOT NULL"
             + where
@@ -2055,7 +2971,9 @@ def _select_operational(
             + " AND 1 - (c.embedding <=> %s::vector) >= %s"
             + " ORDER BY c.embedding <=> %s::vector LIMIT %s",
             [vec, *params, vec, SIMILARITY_FLOOR, vec, OPERATIONAL_CAP],
-        ).fetchall()
+            deadline=deadline,
+            strategies=strategies,
+        )
         for row in rows:
             item = _chunk_row(row)
             item["operational"] = True
@@ -2068,6 +2986,9 @@ def _select_operational(
             params,
             extra_where=tier + origin_filter,
             limit=OPERATIONAL_CAP if origin is not None else lexical.LEXICAL_TOP_N,
+            vec=vec,
+            deadline=deadline,
+            strategies=strategies,
         )
         for item in hits:
             item["operational"] = True
@@ -2133,14 +3054,34 @@ def _expand_parent_threads(
 
 def _passage_text(chunk: dict[str, Any]) -> str:
     """One passage as shown to the model: chunk_id, source tag, labels, verbatim text."""
-    operational = f"{OPERATIONAL_PREFIX} " if chunk.get("rag_only") else ""
     chunk_tag = f"[chunk_id: {chunk['id']}] " if chunk.get("id") else ""
+    policy = rule_tag(chunk.get("locator"))
+    if policy:
+        # #768 C1-BR: a library rule carries its own status, never the
+        # generic ideal-policy or operational-record tag.
+        return f"{chunk_tag}{policy} {chunk['text']}"
+    operational = f"{OPERATIONAL_PREFIX} " if chunk.get("rag_only") else ""
     return (
         f"{chunk_tag}{operational}"
         f"{format_source_tag(chunk.get('source_role'), chunk.get('authority_tier'), chunk.get('effective_date'))} "
         f"{_HISTORY_PREFIX if chunk.get('superseded') else ''}"
         f"{chunk['text']}"
+        f"{_also_in_line(chunk)}"
     )
+
+
+# Titles named in the prompt for a passage held by several sources.
+ALSO_IN_SHOWN = 8
+
+
+def _also_in_line(chunk: dict[str, Any]) -> str:
+    """Which other sources hold the same passage (the ids stay on the item)."""
+    others = chunk.get("also_in") or []
+    if not others:
+        return ""
+    titles = "; ".join(other["title"] for other in others[:ALSO_IN_SHOWN])
+    more = len(others) - ALSO_IN_SHOWN
+    return f"\n(The same passage also appears in: {titles}{f' and {more} more' if more > 0 else ''})"
 
 
 def order_by_authority_rules(
@@ -2720,92 +3661,215 @@ def _local_answer(
     until ``BRAIN_ANSWER_CONTEXT_TOKENS`` is spent, and never past it.
     """
     include_history = is_history_question(question)
-    vector = embed_texts([question], settings, usage)[0]
-    with get_pool().connection() as conn:
+    with _timed("embed"):
+        vector = embed_texts([question], settings, usage)[0]
+    with _timed("universe"), get_pool().connection() as conn:
         universe_ids = (
             None if function_ids is None else _function_entity_ids(conn, function_ids)
         )
     strategies: list[str] = []
-    entities = _select_entities(
-        question, vector, include_history, universe_ids, strategies
+    with _timed("entities"):
+        # #768: the whole stage, pool wait included, has a hard cap.
+        entity_strategies: list[str] = []
+        entity_future = _ARM_POOL.submit(
+            contextvars.copy_context().run,
+            lambda: _select_entities(
+                question, vector, include_history, function_ids, entity_strategies
+            ),
+        )
+        try:
+            entities = entity_future.result(timeout=ENTITY_STAGE_TIMEOUT_S)
+            strategies.extend(entity_strategies)
+        except FuturesTimeout:
+            logger.warning(
+                "answer stage entities timed out after %.0fs; answering without them",
+                ENTITY_STAGE_TIMEOUT_S,
+            )
+            strategies.append("skipped_entities_timeout")
+            entities = []
+    # #768: arms that need only the question start now and run in parallel
+    # with graph, chunks and each other, instead of one after another.
+    early = {
+        "item_trace": _prefetch(lambda: item_trace_items(question)),
+        "clickup_duration": _prefetch(lambda: clickup_duration_items(question)),
+        "flow": _prefetch(lambda: _flow_items(function_ids, include_history)),
+        "decisions": _prefetch(
+            lambda: _select_decisions(vector, function_ids, include_history, settings)
+        ),
+        "function_reports": _prefetch(
+            lambda: _function_report_items(
+                prioritized_report_ids or function_ids,
+                include_history,
+                level=1,
+                prioritize=prioritized_report_ids is not None,
+            )
+        ),
+    }
+    if with_company_report:
+        early["company_report"] = _prefetch(
+            lambda: _function_report_items(None, include_history, level=2)
+        )
+    if is_journey_question(question):
+        early["journey"] = _prefetch(journey_items)
+    # C2/#768: a slow or failing graph store degrades the answer instead of failing it.
+    nodes, edges = _optional(
+        "graph_context",
+        lambda: _graph_context(entities, settings, vector, universe_ids),
+        ([], []),
+        strategies,
+        time.monotonic(),
     )
-    nodes, edges = _graph_context(entities, settings, vector, universe_ids)
-    edge_sources = sorted(
-        {
+    # Strongest links first (``edges`` is ranked): the linked search works
+    # through them in that order, so a slow database still returns the best.
+    edge_sources = list(
+        dict.fromkeys(
             ref["source_id"]
             for edge in edges
             for ref in edge["source_refs"]
             if ref["source_id"]
-        }
+        )
     )
     retrieval = _ChunkRetrieval()
-    chunks = _select_chunks(
-        vector,
-        edge_sources,
-        include_history,
-        function_ids,
-        question,
+    arms_started = time.monotonic()
+    chunks = _optional(
+        "chunks",
+        lambda: _select_chunks(
+            vector,
+            edge_sources,
+            include_history,
+            function_ids,
+            question,
+            strategies,
+            nodes=nodes,
+            retrieval=retrieval,
+        ),
+        [],
         strategies,
-        nodes=nodes,
-        retrieval=retrieval,
+        arms_started,
     )
     ceiling = settings.brain_answer_context_tokens
-    with get_pool().connection() as conn:
-        neighbours = _expand_parent_threads(
-            chunks, conn, int(ceiling * EVIDENCE_RESERVE_SHARE), include_history
-        )
+
+    def _threads() -> list[Any]:
+        with get_pool().connection() as conn:
+            return _expand_parent_threads(
+                chunks, conn, int(ceiling * EVIDENCE_RESERVE_SHARE), include_history
+            )
+
+    neighbours = _optional("parent_threads", _threads, [], strategies, arms_started)
     if neighbours:
         strategies.append("parent_thread_expansion")
         chunks = chunks + neighbours
     quotes = _quotes_for(chunks, include_history)
     texts = [_passage_text(chunk) for chunk in chunks]
     graph_block = _render_graph(nodes, edges)
-    with get_pool().connection() as conn:
-        disagreements = disagreement_lines(conn, [node["id"] for node in nodes])
+
+    def _disagree() -> list[str]:
+        with get_pool().connection() as conn:
+            return disagreement_lines(conn, [node["id"] for node in nodes])
+
+    disagreements = _optional("disagreements", _disagree, [], strategies, arms_started)
     if disagreements:
         graph_block += "\n\nSOURCES DISAGREE:\n" + "\n".join(
             f"- {line}" for line in disagreements
         )
-    report_lines, report_rows, report_evidence = _function_report_items(
-        prioritized_report_ids or function_ids,
-        include_history,
-        level=1,
-        prioritize=prioritized_report_ids is not None,
+    report_lines, report_rows, report_evidence = _optional(
+        "function_reports",
+        lambda: _function_report_items(
+            prioritized_report_ids or function_ids,
+            include_history,
+            level=1,
+            prioritize=prioritized_report_ids is not None,
+        ),
+        ([], [], []),
+        strategies,
+        arms_started,
+        early["function_reports"],
     )
     company_lines: list[str] = []
     company_evidence: list[Any] = []
     if with_company_report:
-        company_lines, company_rows, company_evidence = _function_report_items(
-            None, include_history, level=2
+        company_lines, company_rows, company_evidence = _optional(
+            "company_report",
+            lambda: _function_report_items(None, include_history, level=2),
+            ([], [], []),
+            strategies,
+            arms_started,
+            early["company_report"],
         )
         report_rows = report_rows + company_rows
     if is_journey_question(question):
         # #768 Task C: the end-to-end item journey leads the company tier.
-        journey_lines, journey_evidence = journey_items()
+        journey_lines, journey_evidence = _optional(
+            "journey",
+            journey_items,
+            ([], []),
+            strategies,
+            arms_started,
+            early["journey"],
+        )
         company_lines = journey_lines + company_lines
         company_evidence = journey_evidence + company_evidence
     # #768: a question naming an item number gets that item's cited journey.
-    item_lines, item_evidence = item_trace_items(question)
+    item_lines, item_evidence = _optional(
+        "item_trace",
+        lambda: item_trace_items(question),
+        ([], []),
+        strategies,
+        arms_started,
+        early["item_trace"],
+    )
     company_lines = item_lines + company_lines
     company_evidence = item_evidence + company_evidence
-    duration_lines, duration_evidence = clickup_duration_items(question)
-    flow_lines = _flow_items(function_ids, include_history)
-    decision_lines, decision_rows = _select_decisions(
-        vector, function_ids, include_history, settings
+    duration_lines, duration_evidence = _optional(
+        "clickup_duration",
+        lambda: clickup_duration_items(question),
+        ([], []),
+        strategies,
+        arms_started,
+        early["clickup_duration"],
     )
+    flow_lines = _optional(
+        "flow",
+        lambda: _flow_items(function_ids, include_history),
+        [],
+        strategies,
+        arms_started,
+        early["flow"],
+    )
+    decision_lines, decision_rows = _optional(
+        "decisions",
+        lambda: _select_decisions(vector, function_ids, include_history, settings),
+        ([], []),
+        strategies,
+        arms_started,
+        early["decisions"],
+    )
+    rollup_lines = _optional(
+        "exception_rollup",
+        lambda: _exception_rollup_lines(question, function_ids),
+        [],
+        strategies,
+        arms_started,
+    )
+    decision_lines = rollup_lines + decision_lines
     # Priority (plan C4 step 4): function report → company report (hybrid
     # only) → ordered flow → relations → quotes → passages. Reserve 50% of the
     # context budget for direct quotes and passages when evidence exists.
     quote_items = [_serialize_quote(quote) for quote in quotes]
-    passage_reserve = int(
-        ceiling * EVIDENCE_RESERVE_SHARE * (1 - QUOTE_RESERVE_SHARE)
-    )
+    passage_reserve = int(ceiling * EVIDENCE_RESERVE_SHARE * (1 - QUOTE_RESERVE_SHARE))
     passage_cap, rag_token_cap = _operational_passage_caps(
         chunks, passage_reserve, retrieval.is_operational_lookup
     )
     evidence_reserve_cap = (
         (
-            {"clickup_duration", "function_reports", "company", "flow", "decisions", "graph"},
+            {
+                "clickup_duration",
+                "function_reports",
+                "company",
+                "flow",
+                "decisions",
+                "graph",
+            },
             int(ceiling * (1 - EVIDENCE_RESERVE_SHARE)),
         )
         if (quote_items or texts)
@@ -2833,7 +3897,9 @@ def _local_answer(
         ),
     )
     duration_kept, *kept = kept
-    company_text = "\n".join(filter(None, (rendered["clickup_duration"], rendered["company"])))
+    company_text = "\n".join(
+        filter(None, (rendered["clickup_duration"], rendered["company"]))
+    )
     passages_text = rendered["passages"]
     if passages_text and _tokens(passages_text) > COMPRESS_MIN_TOKENS:
         passages_text = _compress_passages(
@@ -2873,16 +3939,24 @@ def _local_answer(
     unknowns = [str(item) for item in (raw.get("unknowns") or []) if str(item).strip()]
     report_kept = set(kept[0])
     company_kept = set(kept[1])
-    evidence = [duration_evidence[index] for index in duration_kept] + [
-        item
-        for index, item in enumerate(report_evidence)
-        if index in report_kept and item is not None
-    ] + [
-        item
-        for index, item in enumerate(company_evidence)
-        if index in company_kept and item is not None
-    ]
-    decisions_kept = set(kept[3])
+    evidence = (
+        [
+            duration_evidence[index]
+            for index in duration_kept
+            if duration_evidence[index] is not None
+        ]
+        + [
+            item
+            for index, item in enumerate(report_evidence)
+            if index in report_kept and item is not None
+        ]
+        + [
+            item
+            for index, item in enumerate(company_evidence)
+            if index in company_kept and item is not None
+        ]
+    )
+    decisions_kept = {index - len(rollup_lines) for index in kept[3]}
     decision_chunks = _decision_chunks(
         [row for i, row in enumerate(decision_rows) if i in decisions_kept]
     )
@@ -3176,18 +4250,18 @@ def _map_batch(
     batch: list[dict[str, Any]],
     batch_idx: int,
     settings: Settings,
-    reserve_retry: Callable[[], None],
+    reserve_call: Callable[[bool], None],
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """One map call for one batch, with its own private usage counter."""
     usage: dict[str, int] = {}
     prompt = template.replace("{{question}}", question).replace(
         "{{reports}}", _reports_context(batch)
     )
-    token = _RESERVE_MAP_RETRY.set(reserve_retry)
+    token = _RESERVE_MAP_CALL.set(reserve_call)
     try:
         raw = _ask(prompt, settings, usage)
     finally:
-        _RESERVE_MAP_RETRY.reset(token)
+        _RESERVE_MAP_CALL.reset(token)
     sources_by_finding: dict[str, set[str]] = {}
     for report in batch:
         for finding in report.get("findings") or []:
@@ -3235,6 +4309,7 @@ def _map_points(
     reports: list[dict[str, Any]],
     settings: Settings,
     usage: dict[str, int],
+    consulted: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Map step: batches of 10 reports, up to 4 batches at once.
 
@@ -3242,6 +4317,9 @@ def _map_points(
     job budget. Private usage counters are merged after the workers finish.
     Ties keep a fixed order (relevance desc, batch asc, point asc).
     """
+    if _time_left() <= FINAL_CALL_RESERVE_S:
+        _note_budget_stop("answer_budget_map")
+        return []
     template = MAP_PROMPT_PATH.read_text(encoding="utf-8")
     batches = [
         reports[start : start + MAP_BATCH]
@@ -3258,16 +4336,26 @@ def _map_points(
     )
     if remaining < 0:
         raise AnswerCapReached(cap_message)
-    retry_slots = Semaphore(remaining)
+    lock = Lock()
+    closed = False
 
-    def reserve_retry() -> None:
-        if not retry_slots.acquire(blocking=False):
-            raise AnswerCapReached(cap_message)
+    def reserve_call(retry: bool) -> None:
+        # Charge before dispatch, even if this batch never returns a result.
+        nonlocal remaining
+        with lock:
+            if closed or _time_left() <= 0:
+                raise _DeadlineReached("map deadline reached")
+            if retry:
+                if remaining <= 0:
+                    raise AnswerCapReached(cap_message)
+                remaining -= 1
+            usage["frontier_calls"] = usage.get("frontier_calls", 0) + 1
 
     results: list[tuple[list[dict[str, Any]], dict[str, int]] | None] = [None] * len(
         batches
     )
-    with ThreadPoolExecutor(max_workers=min(MAP_WORKERS, len(batches))) as pool:
+    pool = ThreadPoolExecutor(max_workers=min(MAP_WORKERS, len(batches)))
+    try:
         futures = {
             pool.submit(
                 contextvars.copy_context().run,
@@ -3277,16 +4365,36 @@ def _map_points(
                 batch,
                 batch_idx,
                 settings,
-                reserve_retry,
+                reserve_call,
             ): batch_idx
             for batch_idx, batch in enumerate(batches)
         }
-        for future in as_completed(futures):
-            results[futures[future]] = future.result()
+        wait_s = _time_left() - FINAL_CALL_RESERVE_S
+        try:
+            for future in as_completed(
+                futures, timeout=None if wait_s == float("inf") else max(wait_s, 0.0)
+            ):
+                try:
+                    results[futures[future]] = future.result()
+                except _DeadlineReached:
+                    _note_budget_stop("answer_budget_map")
+        except FuturesTimeout:
+            logger.warning(
+                "answer budget reached in the map step; using finished batches"
+            )
+            _note_budget_stop("answer_budget_map")
+    finally:
+        with lock:
+            closed = True
+        pool.shutdown(wait=False, cancel_futures=True)
     points: list[dict[str, Any]] = []
-    for result in results:
-        assert result is not None
+    for batch, result in zip(batches, results, strict=True):
+        if result is None:
+            continue
+        if consulted is not None:
+            consulted.extend(batch)
         batch_points, batch_usage = result
+        batch_usage.pop("frontier_calls", None)  # already charged at dispatch
         _usage_add(usage, batch_usage)
         points.extend(batch_points)
     points.sort(key=lambda point: (-point["relevance"], point["_order"]))
@@ -3368,8 +4476,9 @@ def _global_answer(
     reports = _load_reports(include_history)
     company_reports = [report for report in reports if report["level"] == 2]
     function_reports = [report for report in reports if report["level"] == 1]
+    consulted: list[dict[str, Any]] = []
     points = (
-        _map_points(question, function_reports, settings, usage)
+        _map_points(question, function_reports, settings, usage, consulted)
         if function_reports
         else []
     )
@@ -3386,6 +4495,12 @@ def _global_answer(
     duration_lines, duration_evidence = clickup_duration_items(question)
     company_lines = duration_lines + company_lines
     company_evidence = duration_evidence + company_evidence
+    try:
+        rollup_lines = _exception_rollup_lines(question)
+        company_lines = rollup_lines + company_lines
+        company_evidence = [None] * len(rollup_lines) + company_evidence
+    except Exception:  # noqa: BLE001 — optional evidence never fails an answer
+        logger.warning("answer arm exception_rollup failed; answering without it")
     point_items = [
         f"- [{point.get('relevance', '')}] {point.get('text', '')} "
         f"(sources: {', '.join(point['source_ids'])})"
@@ -3439,9 +4554,7 @@ def _global_answer(
         ],
         ceiling,
         group_cap=(
-            ({"company", "points", "disagreements"}, report_cap)
-            if has_chunks
-            else None
+            ({"company", "points", "disagreements"}, report_cap) if has_chunks else None
         ),
         item_cap=passage_cap,
         item_token_cap=rag_token_cap,
@@ -3566,7 +4679,7 @@ def _global_answer(
             for report in reports
         ],
         "unknowns": unknowns,
-        "functions_consulted": _consulted_functions(function_reports),
+        "functions_consulted": _consulted_functions(consulted),
         "context_tokens": context_tokens,
     }
 
@@ -3579,6 +4692,9 @@ _trace_futures: list[Any] = []
 def _trace_source_ids(rows: list[dict[str, Any]], evidence: list[Any]) -> list[str]:
     """Canonical source IDs across retrieved rows and findings, including dropped items."""
     ids = [row.get("source_id") for row in rows]
+    for row in rows:
+        # Named under a passage (#1920): withdrawing one must reach the record.
+        ids.extend(other["source_id"] for other in row.get("also_in") or [])
     for item in evidence:
         if item:
             ids.extend(item.get("source_ids") or [])
@@ -3594,6 +4710,8 @@ def _trace_item(chunk: dict[str, Any]) -> dict[str, Any]:
         "title": chunk["title"],
         "arms": list(chunk.get("arms") or []),
     }
+    if chunk.get("also_in"):
+        item["also_in"] = [other["source_id"] for other in chunk["also_in"]]
     if chunk.get("rag_only"):
         item["rag_only"] = True
     if chunk.get("neighbor_of"):
@@ -3725,9 +4843,46 @@ def answer_question(
     ``cmap.answer_trace`` row is written best-effort in the background.
     """
     started = time.monotonic()
-    result = _answer_question_inner(
-        question, mode, history, settings, usage, lens, employee_id=employee_id
-    )
+    deadline_token = _DEADLINE.set(started + ANSWER_BUDGET_S)
+    stops: list[str] = []
+    stops_token = _BUDGET_STOPS.set(stops)
+    failures: list[str] = []
+    failures_token = _ASK_FAILURES.set(failures)
+    fallback_token = _ALLOW_MODEL_FALLBACK.set(surface != "eval")
+    # An eval run or background check must not stall the jobs it shares with.
+    in_front = answering() if surface in ("web", "mcp") else nullcontext()
+    try:
+        with in_front:
+            result = _answer_question_inner(
+                question,
+                mode,
+                history,
+                settings,
+                usage,
+                lens,
+                employee_id=employee_id,
+            )
+    except AnswerError as exc:
+        # A failed answer leaves a queryable trace: failure classes only, no text.
+        if isinstance(exc, AnswerCapReached):
+            failures.append(_failure_class(exc))
+        if failures:
+            _record_trace(
+                {"mode_used": "failed", "_trace": {"strategies_fired": failures}},
+                question.strip(),
+                surface,
+                employee_id,
+                started,
+            )
+        raise
+    finally:
+        _DEADLINE.reset(deadline_token)
+        _BUDGET_STOPS.reset(stops_token)
+        _ASK_FAILURES.reset(failures_token)
+        _ALLOW_MODEL_FALLBACK.reset(fallback_token)
+    if stops:
+        trace = result.setdefault("_trace", {})
+        trace["strategies_fired"] = list(trace.get("strategies_fired") or []) + stops
     return _record_trace(result, question.strip(), surface, employee_id, started)
 
 
@@ -3766,6 +4921,7 @@ def _answer_question_inner(
         raise AnswerError("unknown lens")
     token = _LENS.set(lens)
     emp_token = _EMPLOYEE_ID.set(employee_id)
+    calc.reset()
     try:
         result = _answer_core(
             text, mode, turns, cfg, counters, lens, employee_id=employee_id
@@ -3794,7 +4950,8 @@ def _answer_core(
         return _verify_support(
             _global_answer(text, turns, cfg, counters), cfg, counters
         )
-    subject = scenario_subject(text)
+    with _timed("scenario"):
+        subject = scenario_subject(text)
     if subject is not None:
         # The impact traversal is deterministic and does not use an advisor prompt.
         answer_md, citations, unknown = trace_impact(
@@ -3807,7 +4964,8 @@ def _answer_core(
             unknowns=[unknown] if unknown else [],
         )
         return _verify_support(result, cfg, counters)
-    routed = _route_functions(text, turns, cfg, counters)
+    with _timed("route"):
+        routed = _route_functions(text, turns, cfg, counters)
     if routed is None:
         if mode == "auto":
             return _verify_support(
