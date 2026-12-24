@@ -288,6 +288,27 @@ def test_a_job_queued_before_the_thread_is_finished_with_nothing_to_do() -> None
     assert worker.run_handler({"id": "old", "kind": "passage_index", "payload": {}}) is None
 
 
+def test_signatures_are_kept_in_memory_only_while_the_search_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unused() -> Any:
+        raise AssertionError("read the database with the setting off")
+
+    with monkeypatch.context() as off:
+        off.setattr(get_settings(), "brain_passage_signature_search_enabled", False)
+        off.setattr(passage_index, "get_pool", unused)
+        passage_index.keep_signatures_cached()
+
+    monkeypatch.setattr(get_settings(), "brain_passage_signature_search_enabled", True)
+    passage_index.keep_signatures_cached()  # the statement runs
+
+    ran: list[bool] = []
+    monkeypatch.setattr(worker, "keep_signatures_cached", lambda: ran.append(True))
+    monkeypatch.setattr(worker, "is_draining", lambda: False)
+    worker._run_main_schedules()
+    assert ran == [True]
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 def test_setting_turns_the_search_on(
     db: Any, monkeypatch: pytest.MonkeyPatch, enabled: bool

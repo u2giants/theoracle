@@ -654,7 +654,8 @@ default).** 45% of passages are copies, and the vector index stopped among them.
 `brain/passage_index.py` scans every text's signature, re-ranks by vector, then
 reads permitted passages. Deliberately no index on the signatures and no
 permission stored beside them. Every question reads that whole table, so keep
-its rows narrow. The other search arms still use the vector index.
+its rows narrow; the scheduler re-reads it each minute to keep it in memory.
+The other search arms still use the vector index.
 
 ## Questions come before background reading (#1920)
 
