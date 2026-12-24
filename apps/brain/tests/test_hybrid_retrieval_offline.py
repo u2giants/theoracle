@@ -109,6 +109,7 @@ def test_hybrid_budget_caps_shown_records_and_binds_citations(
         "_select_decisions": lambda *_: ([], []),
         "_tokens": lambda text: len(text.split()),
         "_ask": ask,
+        "_mark_disputed": lambda _chunks: None,
     }
     for name, stub in stubs.items():
         monkeypatch.setattr(answer, name, stub)
@@ -221,6 +222,7 @@ def test_targeted_exact_code_reaches_prompt_under_budget(
         "_select_decisions": lambda *_: ([], []),
         "_tokens": lambda text: len(text.split()),
         "_ask": ask,
+        "_mark_disputed": lambda _chunks: None,
     }
     for name, stub in stubs.items():
         monkeypatch.setattr(answer, name, stub)
@@ -423,6 +425,7 @@ def test_operational_evidence_reaches_prompt_without_code(
         "_select_decisions": lambda *_: ([], []),
         "_tokens": lambda text: len(text.split()),
         "_ask": ask,
+        "_mark_disputed": lambda _chunks: None,
     }
     for name, stub in stubs.items():
         monkeypatch.setattr(answer, name, stub)
@@ -863,6 +866,7 @@ def test_global_budget_caps_operational_passages(
         "_quotes_for": lambda *_: [],
         "_tokens": lambda text: len(text.split()),
         "_ask": ask,
+        "_mark_disputed": lambda _chunks: None,
     }
     for name, stub in stubs.items():
         monkeypatch.setattr(answer, name, stub)
