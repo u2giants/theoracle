@@ -5,6 +5,8 @@ from __future__ import annotations
 import threading
 from typing import Any
 
+import pytest
+
 from brain import worker
 
 
@@ -30,3 +32,27 @@ def test_sweep_runs_while_main_worker_is_busy(monkeypatch: Any) -> None:
     finally:
         stop.set()
         thread.join(timeout=5.0)
+
+
+def test_rebuild_worker_waits_for_the_start_up_sweep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    swept, claimed, stop = threading.Event(), threading.Event(), threading.Event()
+    monkeypatch.setattr(worker, "_orphans_swept", swept)
+    monkeypatch.setattr(worker, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(worker, "is_draining", lambda: False)
+    monkeypatch.setattr(worker, "jobs_should_wait", lambda: False)
+    monkeypatch.setattr(worker, "claim_next_job", lambda *a, **k: claimed.set())
+    thread = threading.Thread(
+        target=worker.run_worker,
+        args=(stop, worker.MAIN_LANE, worker.WHOLE_MAP_KINDS),
+        daemon=True,
+    )
+    thread.start()
+    try:
+        assert not claimed.wait(0.2)
+        swept.set()
+        assert claimed.wait(5)
+    finally:
+        stop.set()
+        thread.join(5)

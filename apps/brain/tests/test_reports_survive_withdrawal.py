@@ -4,10 +4,17 @@ department or company report empty."""
 from __future__ import annotations
 
 import json
+import threading
 from typing import Any
 
 import pytest
-from test_communities import FakeReport, _assign_function, _entity_id, _seed_function
+from test_communities import (
+    FakeReport,
+    _assign_function,
+    _entity_id,
+    _seed_function,
+    fake_embeddings,
+)
 from test_project import _seed_approval_map
 
 from brain.graph import communities as communities_mod
@@ -238,3 +245,118 @@ def test_a_source_in_every_topic_still_leaves_no_blank(db: Any, path: str) -> No
         ).fetchone()
         assert "kept decision" in report_md and "raw quote" not in report_md
         assert SECRET not in report_md and sources == [other]
+
+
+def test_a_withdrawal_costs_one_topic_report_not_the_chunk(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    _two_departments(db)
+    asked: list[bool] = []
+    refused: list[bool] = []
+    real = mail_copies.require_current_map_report_inputs
+
+    def require(*args: Any, **kwargs: Any) -> None:
+        if asked and not refused:
+            refused.append(True)
+            raise mail_copies.ReportInputsWithdrawn("withdrawn mid-run")
+        real(*args, **kwargs)
+
+    def hook(prompt: str) -> None:
+        if communities_mod.SCOPE_L0 in prompt:
+            asked.append(True)
+
+    monkeypatch.setattr(mail_copies, "require_current_map_report_inputs", require)
+    _fake(monkeypatch, hook=hook)
+    stats = run_communities()
+    assert refused and stats["communities_l0"] > 1
+    assert stats["l0_completed"] > 0 and stats["l0_remaining"] == 1
+
+
+def test_sources_are_locked_before_each_report_row(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """A withdrawal locks source then report; the build must do the same."""
+    _two_departments(db)
+    events: list[str] = []
+    real_require = mail_copies.require_current_map_report_inputs
+    real_store = communities_mod._store
+
+    def require(*args: Any, **kwargs: Any) -> None:
+        events.append("lock")
+        real_require(*args, **kwargs)
+
+    def store(*args: Any, **kwargs: Any) -> Any:
+        events.append(f"store {args[1]}")
+        return real_store(*args, **kwargs)
+
+    monkeypatch.setattr(mail_copies, "require_current_map_report_inputs", require)
+    monkeypatch.setattr(communities_mod, "_store", store)
+    _fake(monkeypatch)
+    run_communities()
+    stores = [i for i, event in enumerate(events) if event.startswith("store")]
+    assert {events[i] for i in stores} == {"store 0", "store 1", "store 2"}
+    assert all(events[i - 1] == "lock" for i in stores)
+
+
+@pytest.mark.parametrize("level", [0, 1, 2])
+def test_a_report_whose_source_was_withdrawn_is_not_written(
+    monkeypatch: pytest.MonkeyPatch, db: Any, level: int
+) -> None:
+    _two_departments(db)
+    source = str(
+        db.execute(
+            "SELECT ch.source_id::text FROM cmap.mention m "
+            "JOIN cmap.chunk ch ON ch.id = m.chunk_id WHERE m.entity_id = %s LIMIT 1",
+            (_entity_id(db, "approval step"),),
+        ).fetchone()[0]
+    )
+    scope = (communities_mod.SCOPE_L0, communities_mod.SCOPE_L1, communities_mod.SCOPE_L2)
+    fired: list[bool] = []
+    written: list[int] = []
+    lock = threading.Lock()
+    real_store = communities_mod._store
+
+    def hook(prompt: str) -> None:
+        with lock:
+            if scope[level] in prompt and not fired:
+                retract_or_delete_source_data(db, [source])
+                db.commit()
+                fired.append(True)
+
+    def store(*args: Any, **kwargs: Any) -> Any:
+        if fired and source in (kwargs.get("source_ids") or []):
+            written.append(args[1])
+        return real_store(*args, **kwargs)
+
+    monkeypatch.setattr(communities_mod, "_store", store)
+    _fake(monkeypatch, hook=hook)
+    run_communities()
+    assert fired and written == []
+    assert db.execute(
+        "SELECT count(*) FROM cmap.community WHERE report_md IS NOT NULL "
+        "AND %s::uuid = ANY(source_ids)",
+        (source,),
+    ).fetchone()[0] == 0
+
+
+def test_a_report_and_its_questions_are_saved_together(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """A restart after one report keeps that report's questions."""
+    _two_departments(db)
+    fake_embeddings(monkeypatch)
+    stored: list[int] = []
+    real_store = communities_mod._store
+
+    def store(*args: Any, **kwargs: Any) -> Any:
+        if stored:
+            raise RuntimeError("restart")
+        stored.append(args[1])
+        return real_store(*args, **kwargs)
+
+    monkeypatch.setattr(communities_mod, "_store", store)
+    _fake(monkeypatch, open_questions=["Who owns the sign-off?"])
+    with pytest.raises(RuntimeError, match="restart"):
+        run_communities()
+    db.commit()
+    assert db.execute("SELECT count(*) FROM cmap.open_question").fetchone()[0] == 1

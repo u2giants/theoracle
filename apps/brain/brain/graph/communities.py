@@ -113,10 +113,12 @@ L0_ASK_CHUNK = 64
 # stop the job before the company-wide (level 2) report is written.
 L0_CALLS_PER_REPORT = 8
 TOP_LEVEL_RESERVE = 1000
-# #1921: 21,000 topics at about 750 a run never finish. Each department (and
-# the unassigned bucket) reports only its most-sourced topics, which fits one
-# run. The fallback caps bound a report assembled after a withdrawal.
-L0_TOPICS_PER_AREA = 50
+# #1921: 21,000 topics never finish. Each department (and the unassigned
+# bucket) reports only its most-sourced topics. All of them must fit one run's
+# call budget (about 370 reports), or departments stay incomplete: at 50 per
+# area a run wrote 302 of 700. The fallback caps bound a report assembled after
+# a withdrawal.
+L0_TOPICS_PER_AREA = 24
 FALLBACK_CHILDREN = 12
 FALLBACK_FINDINGS = 30
 FALLBACK_SUMMARY_CHARS = 600
@@ -1090,7 +1092,8 @@ def _fold_leftovers(
         def _central(vertex: int) -> float:
             if centre is None or entity_vectors[vertex] is None:
                 return 0.0
-            return _cosine(entity_vectors[vertex], centre)
+            # Plain floats: sum() adds numpy scalars less precisely.
+            return _cosine(np.asarray(entity_vectors[vertex]).tolist(), centre)
 
         ordered = sorted(members, key=lambda vertex: (-_central(vertex), vertex))
         size = len(ordered)
@@ -1213,9 +1216,12 @@ def _entity_sources(conn: psycopg.Connection) -> dict[str, set[str]]:
 
 def _entity_vectors(
     conn: psycopg.Connection, entity_ids: Sequence[str] | None = None
-) -> dict[str, list[float]]:
-    """Entity id -> embedding, for folding entities no edge or source can reach."""
-    out: dict[str, list[float]] = {}
+) -> dict[str, Any]:
+    """Entity id -> embedding, for folding entities no edge or source can reach.
+
+    Arrays, not lists: a quarter of the memory for the same values.
+    """
+    out: dict[str, Any] = {}
     if entity_ids is not None:
         ids = list(entity_ids)
         for offset in range(0, len(ids), ENTITY_VECTOR_BATCH_SIZE):
@@ -1226,7 +1232,7 @@ def _entity_vectors(
                 (ids[offset : offset + ENTITY_VECTOR_BATCH_SIZE],),
             ).fetchall()
             for entity_id, raw in rows:
-                out[str(entity_id)] = [float(value) for value in json.loads(str(raw))]
+                out[str(entity_id)] = np.asarray(json.loads(str(raw)), dtype=np.float64)
     else:
         last_id: str | None = None
         while True:
@@ -1246,7 +1252,7 @@ def _entity_vectors(
             if not rows:
                 break
             for entity_id, raw in rows:
-                out[str(entity_id)] = [float(value) for value in json.loads(str(raw))]
+                out[str(entity_id)] = np.asarray(json.loads(str(raw)), dtype=np.float64)
             last_id = str(rows[-1][0])
     return out
 
@@ -2385,8 +2391,27 @@ def _store_open_questions_chunk(
     departments: list[str] | None = None,
 ) -> int:
     """Store vetted open questions for a chunk of reports in batched bulk calls."""
+    chosen = _prepare_open_questions(
+        conn, entries, frontier, settings, seen, departments=departments
+    )
+    return sum(
+        _insert_open_questions(conn, report, entity_ids, questions)
+        for (report, entity_ids), questions in zip(entries, chosen, strict=True)
+    )
+
+
+def _prepare_open_questions(
+    conn: psycopg.Connection,
+    entries: list[tuple[dict[str, Any], list[str]]],
+    frontier: _Frontier,
+    settings: Settings,
+    seen: set[str],
+    *,
+    departments: list[str] | None = None,
+) -> list[list[tuple[str, dict[str, Any]]]]:
+    """Every model call for a chunk's questions, writing nothing."""
     if not entries:
-        return 0
+        return []
     fresh_per_entry: list[list[str]] = []
     to_translate: list[tuple[int, int, str]] = []
     for entry_idx, (report, _entity_ids) in enumerate(entries):
@@ -2448,25 +2473,37 @@ def _store_open_questions_chunk(
     verdicts_per_entry = _vet_question_groups(
         conn, groups, frontier, settings, departments=departments
     )
-    written = 0
-    for (report, entity_ids), verdicts in zip(entries, verdicts_per_entry, strict=True):
-        for question in _worth_asking(verdicts, MAX_QUESTIONS_PER_AREA):
-            verdict = verdicts[question]
-            conn.execute(
-                "INSERT INTO cmap.open_question "
-                "(question, why, entity_ids, state, priority, suggested_person, department) "
-                "VALUES (%s, %s, %s, 'open', %s, %s, %s)",
-                (
-                    question,
-                    report["title"],
-                    entity_ids,
-                    verdict["importance"],
-                    verdict["person"] or None,
-                    verdict["department"],
-                ),
-            )
-            written += 1
-    return written
+    return [
+        [
+            (question, verdicts[question])
+            for question in _worth_asking(verdicts, MAX_QUESTIONS_PER_AREA)
+        ]
+        for verdicts in verdicts_per_entry
+    ]
+
+
+def _insert_open_questions(
+    conn: psycopg.Connection,
+    report: dict[str, Any],
+    entity_ids: list[str],
+    questions: list[tuple[str, dict[str, Any]]],
+) -> int:
+    """Write one report's prepared questions; the caller commits."""
+    for question, verdict in questions:
+        conn.execute(
+            "INSERT INTO cmap.open_question "
+            "(question, why, entity_ids, state, priority, suggested_person, department) "
+            "VALUES (%s, %s, %s, 'open', %s, %s, %s)",
+            (
+                question,
+                report["title"],
+                entity_ids,
+                verdict["importance"],
+                verdict["person"] or None,
+                verdict["department"],
+            ),
+        )
+    return len(questions)
 
 
 def _refresh_open_questions(
@@ -2992,8 +3029,12 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
         # so a withdrawal costs that step, not the whole multi-hour build.
         rights_versions = start_versions
 
-        def commit_report(report_source_ids: Sequence[str] | None = None) -> bool:
-            """Commit, or roll back and return False if a source was withdrawn."""
+        def hold_inputs(report_source_ids: Sequence[str] | None = None) -> bool:
+            """Lock a report's sources, or roll back if one was withdrawn.
+
+            Also called before a report row is written: a withdrawal locks the
+            source and then the report, so the same order cannot deadlock.
+            """
             try:
                 require_current_map_report_inputs(
                     conn, rights_versions, source_ids=report_source_ids
@@ -3003,6 +3044,12 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 logger.warning(
                     "communities: a source was withdrawn; report not published"
                 )
+                return False
+            return True
+
+        def commit_report(report_source_ids: Sequence[str] | None = None) -> bool:
+            """Commit, or roll back and return False if a source was withdrawn."""
+            if not hold_inputs(report_source_ids):
                 return False
             conn.commit()
             return True
@@ -3376,9 +3423,20 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 frontier,
                 [(SCOPE_L0, "", context) for context in chunk_contexts],
             )
-            question_entries: list[tuple[dict[str, Any], list[str]]] = []
-            committed_chunk_sources: set[str] = set()
-            written: list[tuple[dict[str, Any], str, dict[str, Any], int]] = []
+            prepared = iter(
+                _prepare_open_questions(
+                    conn,
+                    [
+                        (report, cluster["member_ids"])
+                        for cluster, report in zip(chunk, asked, strict=True)
+                        if report is not None
+                    ],
+                    frontier,
+                    cfg,
+                    seen_questions,
+                    departments=departments,
+                )
+            )
             for cluster, report in zip(chunk, asked, strict=True):
                 if report is None:
                     # A failed child leaves no row; its parents are regenerated
@@ -3386,6 +3444,9 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     stats["reports_failed"] += 1
                     continue
                 report["handoffs"] = cluster["handoffs"]
+                questions = next(prepared)
+                if not hold_inputs(cluster["source_ids"]):
+                    continue
                 row_id, dropped = _store(
                     conn,
                     0,
@@ -3410,27 +3471,21 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                         if str(source_id) in valid_sources
                     }
                 )
-                committed_chunk_sources.update(cluster["source_ids"])
-                question_entries.append((report, cluster["member_ids"]))
-                written.append((cluster, row_id, report, dropped))
-            open_questions = _store_open_questions_chunk(
-                conn,
-                question_entries,
-                frontier,
-                cfg,
-                seen_questions,
-                departments=departments,
-            )
-            if commit_report(sorted(committed_chunk_sources)):
+                open_questions = _insert_open_questions(
+                    conn, report, cluster["member_ids"], questions
+                )
+                # One commit per report and its questions: a withdrawn source or
+                # a restart costs only what is not yet committed (#1921).
+                if not commit_report(cluster["source_ids"]):
+                    continue
                 stats["open_questions"] += open_questions
-                for cluster, row_id, report, dropped in written:
-                    stats["findings_dropped"] += dropped
-                    if not cluster["context_incomplete"]:
-                        stats["l0_completed"] += 1
-                    cluster["row_id"] = row_id
-                    cluster["summary"] = _summary_of(report)
-                    cluster["kept"] = True
-                    stats["reports"] += 1
+                stats["findings_dropped"] += dropped
+                if not cluster["context_incomplete"]:
+                    stats["l0_completed"] += 1
+                cluster["row_id"] = row_id
+                cluster["summary"] = _summary_of(report)
+                cluster["kept"] = True
+                stats["reports"] += 1
             start += len(chunk)
             logger.info(
                 "communities l0 progress: %d/%d",
@@ -3578,6 +3633,11 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             partial_function |= not complete or context_incomplete
             _resolve_source_aliases(report, l1_aliases)
             report["handoffs"] = function_handoffs
+            if not hold_inputs(l1_source_ids):
+                compose_fallbacks(conn)
+                conn.commit()
+                partial_function = True
+                continue
             row_id, dropped = _store(
                 conn,
                 1,
@@ -3744,45 +3804,53 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 raise RuntimeError("company community report failed after retries")
             _resolve_source_aliases(company, l2_aliases)
             company["handoffs"] = matrix_lines
-            company_row, dropped = _store(
-                conn,
-                2,
-                None,
-                company,
-                entity_ids,
-                graph_version,
-                valid_sources,
-                row_id=existing_company["row_id"] if existing_company else None,
-                content_hash=company_hash,
-                incomplete=incomplete_children or context_incomplete,
-                source_ids=company_source_ids,
-            )
-            company_source_ids = sorted(
-                set(company_source_ids)
-                | {
-                    str(source_id)
-                    for finding in company.get("findings") or []
-                    for source_id in finding.get("source_ids") or []
-                    if str(source_id) in valid_sources
-                }
-            )
-            open_questions = _store_open_questions(
-                conn,
-                company,
-                entity_ids,
-                frontier,
-                cfg,
-                seen_questions,
-                departments=departments,
-            )
-            if commit_report(company_source_ids):
-                stats["findings_dropped"] += dropped
-                stats["open_questions"] += open_questions
-            else:
-                compose_fallbacks(conn, company_id=company_row)
+            def company_fallback(row_id: str | None) -> str | None:
+                compose_fallbacks(conn, company_id=row_id)
                 conn.commit()
                 current = _company_row(conn)
-                company_row = current["row_id"] if current else None
+                return current["row_id"] if current else None
+
+            if not hold_inputs(company_source_ids):
+                company_row = company_fallback(
+                    existing_company["row_id"] if existing_company else None
+                )
+            else:
+                company_row, dropped = _store(
+                    conn,
+                    2,
+                    None,
+                    company,
+                    entity_ids,
+                    graph_version,
+                    valid_sources,
+                    row_id=existing_company["row_id"] if existing_company else None,
+                    content_hash=company_hash,
+                    incomplete=incomplete_children or context_incomplete,
+                    source_ids=company_source_ids,
+                )
+                company_source_ids = sorted(
+                    set(company_source_ids)
+                    | {
+                        str(source_id)
+                        for finding in company.get("findings") or []
+                        for source_id in finding.get("source_ids") or []
+                        if str(source_id) in valid_sources
+                    }
+                )
+                open_questions = _store_open_questions(
+                    conn,
+                    company,
+                    entity_ids,
+                    frontier,
+                    cfg,
+                    seen_questions,
+                    departments=departments,
+                )
+                if commit_report(company_source_ids):
+                    stats["findings_dropped"] += dropped
+                    stats["open_questions"] += open_questions
+                else:
+                    company_row = company_fallback(company_row)
         stats["reports"] += 1
 
         # Wire the tree: level 0 under its function report (unassigned

@@ -164,7 +164,8 @@ def test_entity_vectors_batch_and_keyset_modes(monkeypatch: pytest.MonkeyPatch) 
 
     conn = _BatchConn()
     ids = [f"00000000-0000-0000-0000-{index:012d}" for index in range(1, 6)]
-    assert communities_mod._entity_vectors(conn, ids) == {
+    loaded = communities_mod._entity_vectors(conn, ids)
+    assert {key: value.tolist() for key, value in loaded.items()} == {
         item: [1.0, 2.0] for item in ids
     }
     assert len([call for call in conn.calls if "id = ANY" in call[0]]) == 3
