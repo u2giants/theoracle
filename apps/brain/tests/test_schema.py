@@ -106,6 +106,7 @@ EXPECTED_TABLES = {
     "metric_def",  # added by #520 J1 (sql/101_metrics.sql)
     "metric_value",  # added by #520 J1 (sql/101_metrics.sql)
     "insight",  # added by #520 I1 (sql/102_insights.sql)
+    "sample_delay",  # added by #2197 (sql/110_sample_delay.sql)
     "gap",  # added by #520 F1 (sql/103_gaps.sql)
     "function_coverage",  # added by #520 F6 (sql/103_gaps.sql)
     "conversation",  # added by #520 H4 (sql/104_conversations.sql)
