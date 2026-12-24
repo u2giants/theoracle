@@ -263,3 +263,106 @@ def test_guarded_fallback_does_not_call_guarded_provider(monkeypatch: pytest.Mon
         )
     assert llm.is_non_retryable_exception(caught.value)
     assert called == []
+
+
+@pytest.fixture()
+def billing(db: Any, monkeypatch: pytest.MonkeyPatch):
+    """Meta refuses every call over billing; Teams alerts are captured."""
+    db.execute(
+        "INSERT INTO public.employees (id,email,name,role,is_admin) VALUES "
+        "('00000000-0000-4000-8000-0000000000c1','albert@popcre.com','Albert Hazan','Owner',true) "
+        "ON CONFLICT (id) DO UPDATE SET email=excluded.email, is_admin=true, disabled_at=NULL"
+    )
+    db.execute(
+        "INSERT INTO public.employee_identities (id,employee_id,auth_user_id) VALUES "
+        "('00000000-0000-4000-8000-0000000000c3','00000000-0000-4000-8000-0000000000c1',"
+        "'00000000-0000-4000-8000-0000000000c2') ON CONFLICT (id) DO NOTHING"
+    )
+    db.commit()
+    state: dict[str, Any] = {"alerts": [], "meta": 0, "teams_status": 200, "meta_ok": False}
+
+    def post(url: str, **kwargs: Any) -> httpx.Response:
+        if "teams/bot/proactive" in url:
+            state["alerts"].append(kwargs["json"]["text"])
+            return httpx.Response(state["teams_status"])
+        if url.startswith(llm.META_BASE_URL):
+            state["meta"] += 1
+            if not state["meta_ok"]:
+                return httpx.Response(402, json={"error": {
+                    "code": "billing_not_configured", "message": "Billing is not configured for this team.",
+                }})
+        return _success()
+
+    monkeypatch.setattr(route_guard.threading, "Thread", lambda *, target, **_kw: type("T", (), {"start": lambda self: target()})())
+    monkeypatch.setattr(route_guard, "notify_owner_of_guard", _real_notify_owner)
+    monkeypatch.setattr(llm.httpx, "post", post)
+    monkeypatch.setattr(llm, "_credit_out_until", {})
+
+    def call(fallback: str | None = LUNA) -> dict[str, Any]:
+        return llm.post_chat_with_rescue(
+            {"model": EMBER, "messages": []},
+            settings=_settings(brain_web_base_url="https://web.invalid", brain_shared_token="test-token"),
+            timeout=1, error_cls=RuntimeError, label="flat", stage="flat", fallback_model=fallback,
+        )
+
+    state["call"] = call
+    return state
+
+
+def _billing_rows(db: Any) -> list[tuple[Any, ...]]:
+    db.commit()
+    return db.execute(
+        "SELECT provider, active, notified_at IS NOT NULL FROM cmap.model_route_guard "
+        "WHERE reason = 'billing_refusal'"
+    ).fetchall()
+
+
+def test_billing_refusal_uses_the_fallback_and_alerts_once(db: Any, billing: dict[str, Any]) -> None:
+    """#1922: Meta refused every call for four days and nobody was told."""
+    for _ in range(3):
+        assert billing["call"]()["model"] == LUNA
+    assert billing["meta"] == 1, "a refusing account is not asked again for 10 minutes"
+    assert _billing_rows(db) == [("meta", True, True)]
+    assert len(billing["alerts"]) == 1
+    assert "meta is refusing" in billing["alerts"][0] and LUNA in billing["alerts"][0]
+
+
+def test_billing_refusal_without_a_fallback_alerts_and_fails(db: Any, billing: dict[str, Any]) -> None:
+    with pytest.raises(RuntimeError, match="billing_not_configured"):
+        billing["call"](None)
+    assert _billing_rows(db) == [("meta", True, True)]
+    assert "waiting" in billing["alerts"][0]
+
+
+def test_billing_alert_that_failed_is_sent_on_the_next_refusal(
+    db: Any, billing: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    billing["teams_status"] = 500
+    billing["call"]()
+    assert _billing_rows(db) == [("meta", True, False)]
+    billing["teams_status"] = 200
+    monkeypatch.setattr(llm, "_credit_out_until", {})  # 10 minutes later
+    billing["call"]()
+    assert _billing_rows(db) == [("meta", True, True)]
+    assert len(billing["alerts"]) == 2
+
+
+def test_billing_guard_closes_itself_once_calls_succeed(
+    db: Any, billing: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    billing["call"]()
+    db.execute("UPDATE cmap.model_route_guard SET created_at = now() - interval '1 hour'")
+    db.commit()
+    billing["meta_ok"] = True
+    monkeypatch.setattr(llm, "_credit_out_until", {})
+    billing["call"]()
+    assert billing["meta"] == 2
+    assert _billing_rows(db) == [("meta", False, True)]
+
+
+def test_routine_credit_exhaustion_with_a_fallback_stays_silent(db: Any, billing: dict[str, Any]) -> None:
+    """Owner ruling 2026-12-11: OpenAI and Anthropic running out is normal."""
+    exc = RuntimeError("insufficient_quota")
+    for provider in ("openai", "anthropic"):
+        route_guard.report_billing_refusal(provider, exc, _settings(), fallback_model=EMBER)
+    assert _billing_rows(db) == [] and billing["alerts"] == []

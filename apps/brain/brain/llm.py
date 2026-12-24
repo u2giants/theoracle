@@ -210,6 +210,8 @@ _GLM_EFFORT_BY_MODEL = {
 # (answers, live Teams replies) never set this flag and keep the standard tier.
 _BACKGROUND: ContextVar[bool] = ContextVar("brain_llm_background", default=False)
 _FLEX_TIER = "flex"
+# Flex promises no latency: a shorter wait abandons calls OpenAI still bills (#891).
+_FLEX_MIN_TIMEOUT_SECONDS = 240.0
 
 
 @contextmanager
@@ -223,8 +225,13 @@ def background_pricing() -> Iterator[None]:
 
 
 def is_background() -> bool:
-    """True inside ``background_pricing()``."""
-    return _BACKGROUND.get()
+    """True inside :func:`background_pricing`, except while an employee waits.
+
+    Interview-lane jobs process an answer the employee expects a reply to (#891).
+    """
+    from brain.db import INTERVIEW_LANE, current_lane  # noqa: PLC0415
+
+    return _BACKGROUND.get() and current_lane.get() != INTERVIEW_LANE
 
 
 _OPENAI_REASONING_FAMILY = re.compile(r"^(?:gpt-[56](?=[.-]|$)|o[134](?=-|$))")
@@ -936,8 +943,12 @@ def post_chat_with_rescue(
         credit_only_backup = not is_last and chain[index + 1][0] == STRAITLY_BASE_URL
         # A credit-only backup cannot take over for a rate-limited route.
         last_for_rate_limits = is_last or credit_only_backup
-        if not is_last and credit_breaker_open(base_url):
-            continue
+        if credit_breaker_open(base_url):
+            if not is_last:
+                continue
+            if (fb := _resolve_second_best()) is not None:
+                fallback_target = (fb, "billing refusal", provider_name(base_url))
+                break
         from brain import route_guard  # noqa: PLC0415
 
         guard = route_guard.active_guard(stage or label, provider_name(base_url), model)
@@ -985,7 +996,7 @@ def post_chat_with_rescue(
                 base_url: str = base_url,
                 api_key: str | None = api_key,
             ) -> dict[str, Any]:
-                return _post_chat_to(
+                body = _post_chat_to(
                     attempt_payload,
                     base_url=base_url,
                     api_key=api_key,
@@ -996,6 +1007,8 @@ def post_chat_with_rescue(
                     task_scopes=task_scopes,
                     before_send=before_send,
                 )
+                route_guard.billing_recovered(provider_name(base_url))
+                return body
 
             # These providers already handle retries and Retry-After in _post_chat_to.
             if not last_for_rate_limits or base_url in (OPENAI_BASE_URL, SUBQ_BASE_URL, GLM_BASE_URL):
@@ -1034,12 +1047,23 @@ def post_chat_with_rescue(
                         )
                         break
                 raise
-            if is_last:
-                raise
-            if credit_only_backup and not _is_credit_exhausted(str(exc)):
-                raise  # Straitly backs up direct accounts only when credit runs out
-            if _is_credit_exhausted(str(exc)):
+            refused = is_billing_refusal(exc)
+            if refused:
                 trip_credit_breaker(base_url)
+            if is_last:
+                if not refused:
+                    raise
+                # No other account serves this model (#1922).
+                fb = _resolve_second_best()
+                route_guard.report_billing_refusal(
+                    provider_name(base_url), exc, settings, fallback_model=fb
+                )
+                if fb is None:
+                    raise
+                fallback_target = (fb, "billing refusal", provider_name(base_url))
+                break
+            if credit_only_backup and not refused:
+                raise  # Straitly backs up direct accounts only when credit runs out
             logger.warning(
                 "%s: provider %s failed for model %s; falling back to %s: %s",
                 label,
@@ -1080,6 +1104,7 @@ _CREDIT_EXHAUSTED_MARKERS = (
     "credit_balance_exhausted",
     "billing_hard_limit_reached",
     "billing hard limit has been reached",
+    "billing_not_configured",
 )
 
 
@@ -1087,6 +1112,11 @@ def _is_credit_exhausted(message: str) -> bool:
     """True when a direct OpenAI/Anthropic error says the account is out of credit."""
     text = message.lower()
     return any(marker in text for marker in _CREDIT_EXHAUSTED_MARKERS)
+
+
+def is_billing_refusal(exc: BaseException) -> bool:
+    """True when a provider refused the call over billing, whatever its wording (#1922)."""
+    return getattr(exc, "http_status", None) == 402 or _is_credit_exhausted(str(exc))
 
 
 def _extract_request_id(response: Any, data: Any = None) -> str | None:
@@ -1381,6 +1411,7 @@ def _post_chat_to(
         body["reasoning_effort"] = native_effort
     if base_url == OPENAI_BASE_URL and is_background():
         body.setdefault("service_tier", _FLEX_TIER)
+        timeout = max(timeout, _FLEX_MIN_TIMEOUT_SECONDS)
 
     def post(
         url: str, *, headers: dict[str, str], json: dict[str, Any], timeout: float
@@ -1525,6 +1556,7 @@ def _post_chat_to(
                                    provider=provider, request_id=request_id)
             else:
                 exc.non_retryable = False
+                exc.http_status = response.status_code
             raise exc
         try:
             data = response.json()
