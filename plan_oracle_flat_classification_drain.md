@@ -11,14 +11,14 @@ read-when: a large classify_extract job blocks a Brain release or Oracle passage
 
 Oracle should keep processing a large document over time while making room to install updates safely. An employee should receive the same evidence and answers after an update as if the document had run without an interruption. If a step conflicts with this goal, the goal wins — stop and flag it.
 
-Start at steps 3 and 4 from current upstream. [Planning handoff](HANDOFF.d/2026-12-10T2209Z-edge-dev4-codex-flat-classification-drain.md). Track delivery and release on [#768](https://github.com/u2giants/theoracle/issues/768).
+Start at steps 3 and 4 from current upstream. [Planning handoff](https://github.com/u2giants/theoracle/blob/3dd8286ef87d7afc3c74b9d6927dee8c4a9ec99b/HANDOFF.d/2026-12-10T2209Z-edge-dev4-codex-flat-classification-drain.md). Track delivery and release on [#768](https://github.com/u2giants/theoracle/issues/768).
 
 | Step | Status, 2026-12-10 | Verification |
 |---|---|---|
 | 1. Bound the work and document the state contract | Done | The isolated old-handler reproduction and debate evidence are recorded below. |
 | 2. Implement resumable classification | Done | Implementation on [#1288](https://github.com/u2giants/theoracle/pull/1288). The four flat checkpoint regressions in `apps/brain/tests/test_flat.py` passed. |
-| 3. Exercise the drain and measure quality/capacity | Partial | 1,553 tests and Ruff passed on the isolated stores. The drain fixture below confirmed bounded admission. A read-only production sample observed two stored checkpoints and one same-job advance with its attempt count unchanged. Measure the provider and terminal mapping tail on the live candidate. |
-| 4. Release and prove it | Partial | [The 7:04 PM EST release](https://github.com/u2giants/theoracle/issues/768#issuecomment-7604839756) served image `57406938`, which contains #1288. Controlled drain timing, correct downstream handoff, and repeatable non-admin answers still need proof. |
+| 3. Exercise the drain and measure quality/capacity | Partial | 1,553 tests and Ruff passed on the isolated stores. The drain fixture below confirmed bounded admission. A read-only production sample observed two stored checkpoints and one same-job advance with its attempt count unchanged. Measured live on December 11: during one drain [two attachment classifiers stopped at checkpoints](https://github.com/u2giants/theoracle/issues/768#issuecomment-7621791398) and active work fell from four jobs to one. Provider delay and final table-mapping time are still unmeasured. |
+| 4. Release and prove it | Partial | [The 7:04 PM EST release](https://github.com/u2giants/theoracle/issues/768#issuecomment-7604839756) served image `57406938`, which contains #1288. Releases on December 11 [reached zero active jobs before deploying](https://github.com/u2giants/theoracle/issues/768#issuecomment-7621370172). Repeatable non-admin answers still need proof; that is the Phase 5 regrade in `plan_context_layer_and_messy_stream_brain.md`. |
 
 ## 2. Application
 

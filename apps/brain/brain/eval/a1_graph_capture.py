@@ -51,11 +51,20 @@ ROSTER_SQL = (
     " AND 'email' = ANY(origins)"
 )
 
-# Per mailbox: start of its collection window, and its newest collected watermark.
+# Per mailbox: start of its collection window, its newest collected watermark, and
+# whether that start was recorded by the collector (``mail_floor:<employee>:<days>``).
+# Older backfills recorded none. Completion time minus today's window length is then
+# only the latest the start can have been: mail after it was covered, mail before it
+# may have been (#1437).
 WINDOW_SQL = (
-    "SELECT lower(r.email), r.backfill_done_at - make_interval(days => r.backfill_days), "
-    "(cs.cursor->>r.employee_id::text)::timestamptz FROM cmap.intake_roster r "
+    "SELECT lower(r.email), "
+    "LEAST(f.floor, r.backfill_done_at - make_interval(days => r.backfill_days)), "
+    "(cs.cursor->>r.employee_id::text)::timestamptz, f.floor IS NOT NULL "
+    "FROM cmap.intake_roster r "
     "LEFT JOIN cmap.connector_state cs ON cs.origin = 'email' "
+    "LEFT JOIN LATERAL (SELECT min(k.value::timestamptz) AS floor "
+    "FROM jsonb_each_text(cs.cursor) k "
+    "WHERE starts_with(k.key, 'mail_floor:' || r.employee_id::text || ':')) f ON true "
     "WHERE r.active AND r.email IS NOT NULL AND 'email' = ANY(r.origins)"
 )
 
@@ -145,7 +154,9 @@ def capture(
     lag: dict[str, float] = {}
     folders: dict[str, set[str]] = {}
     private_copies: dict[str, list[dict[str, Any]]] = {}
-    windows = {r[0]: (r[1], r[2]) for r in conn.execute(WINDOW_SQL).fetchall()}
+    windows = {r[0]: r[1:] for r in conn.execute(WINDOW_SQL).fetchall()}
+    # Release the read snapshot: every Graph lookup below may be slow (#1698).
+    conn.commit()
     before_need: dict[str, int] = {}
     found: set[str] = set()
     incomplete: set[str] = set()
@@ -168,8 +179,8 @@ def capture(
             source_conv.setdefault(mid, set()).add(str(m.get("conversationId") or cid))
             found.add(cid)
             when = _parse_ts(m.get("receivedDateTime"))
-            start, mark = windows.get(box, (None, None))
-            position = _window_position(when, start, mark)
+            start, mark, recorded = windows.get(box, (None, None, False))
+            position = _window_position(when, start, mark, recorded=recorded)
             coverage.setdefault(mid, set()).add(position)
             if position == "before":
                 # C3: days a window must widen to reach this copy (least needed).
@@ -337,13 +348,15 @@ def _need_buckets(
     return dict(sorted(out.items()))
 
 
-def _window_position(when: Any, start: Any, mark: Any) -> str:
-    if when is None or start is None:
+def _window_position(when: Any, start: Any, mark: Any, *, recorded: bool) -> str:
+    if when is None:
         return "unknown"
-    if when < start:
-        return "before"
     if mark is not None and when > mark:
         return "after"
+    if start is None or mark is None:
+        return "unknown"
+    if when < start:
+        return "before" if recorded else "unknown"
     return "in_window"
 
 

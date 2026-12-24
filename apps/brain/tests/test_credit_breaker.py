@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
+import httpx
 import pytest
 
 from brain import llm, llm_batch, route_guard
@@ -79,3 +81,34 @@ def test_queued_flex_skips_reservation_and_request(monkeypatch: pytest.MonkeyPat
     )
     assert result.status == "error"
     assert result.error and llm.is_credit_exhausted(result.error)
+
+
+def _straitly(timeout: float) -> Any:
+    return llm._post_chat_to(
+        {"model": "deepseek/x", "messages": []}, base_url=llm.STRAITLY_BASE_URL, api_key="k",
+        settings=None, timeout=timeout, error_cls=_Err, label="t", task_scopes=("text",),  # type: ignore[arg-type]
+    )
+
+
+def test_straitly_wait_is_bounded_and_needs_a_free_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1692: no slot within the caller's timeout is a timeout, never a late send."""
+    slots = threading.BoundedSemaphore(1)
+    sent = threading.Event()
+
+    def post(*_a: Any, **_k: Any) -> httpx.Response:
+        sent.set()
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    monkeypatch.setattr(llm, "_STRAITLY_SLOTS", slots)
+    monkeypatch.setattr(llm.httpx, "post", post)
+    slots.acquire()
+    with pytest.raises(httpx.PoolTimeout):
+        _straitly(0.05)
+    assert not sent.is_set()
+    waiter = threading.Thread(target=_straitly, args=(10.0,))
+    waiter.start()
+    assert not sent.wait(0.1)
+    slots.release()
+    assert sent.wait(5)
+    waiter.join(5)
+    assert slots.acquire(blocking=False), "the slot is given back"

@@ -22,6 +22,7 @@ import re
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any
@@ -311,6 +312,7 @@ def extract_window(
         def ask_all(jobs: list[tuple[str, str, Callable[[str], Any]]]) -> list[Any]:
             futures = [
                 pool.submit(
+                    copy_context().run,
                     rel._call_with_retries,
                     prompt,
                     chunk_id,

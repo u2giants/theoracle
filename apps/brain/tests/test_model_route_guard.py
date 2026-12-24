@@ -360,6 +360,41 @@ def test_billing_guard_closes_itself_once_calls_succeed(
     assert _billing_rows(db) == [("meta", False, True)]
 
 
+def test_second_outage_soon_after_the_first_alerts_once_the_window_passes(
+    db: Any, billing: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    billing["call"]()
+    db.execute("UPDATE cmap.model_route_guard SET active = false, cleared_at = now()")
+    db.commit()
+    route_guard.clear_cache()
+    monkeypatch.setattr(llm, "_credit_out_until", {})
+    billing["call"]()
+    assert len(billing["alerts"]) == 1, "an account that flaps does not alert every time"
+    db.execute("UPDATE cmap.model_route_guard SET notified_at = now() - interval '7 hours' WHERE NOT active")
+    db.commit()
+    monkeypatch.setattr(llm, "_credit_out_until", {})
+    billing["call"]()
+    assert len(billing["alerts"]) == 2
+
+
+def test_embedding_success_closes_its_own_billing_guard(
+    db: Any, billing: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from brain import embed
+
+    settings = _settings(openrouter_api_key="or-key", brain_embed_model="test/embed")
+    route_guard.report_billing_refusal("openrouter", RuntimeError("HTTP 402"), settings)
+    db.execute("UPDATE cmap.model_route_guard SET created_at = now() - interval '1 hour'")
+    db.commit()
+    vector = [0.1] * settings.brain_embed_dims
+    monkeypatch.setattr(
+        embed.httpx, "post",
+        lambda *_a, **_k: httpx.Response(200, json={"data": [{"index": 0, "embedding": vector}], "usage": {}}),
+    )
+    embed._post_embeddings(["text"], settings)
+    assert [row[:2] for row in _billing_rows(db)] == [("openrouter", False)]
+
+
 def test_routine_credit_exhaustion_with_a_fallback_stays_silent(db: Any, billing: dict[str, Any]) -> None:
     """Owner ruling 2026-12-11: OpenAI and Anthropic running out is normal."""
     exc = RuntimeError("insufficient_quota")

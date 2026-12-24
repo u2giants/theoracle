@@ -49,7 +49,9 @@ MIN_SYSTEM_FLOWS = 3
 MIN_APPROVER_FLOWS = 2
 MIN_HANDOFF_ISSUES = 2
 MIN_TRIBAL_STEPS = 3
-DOCUMENT_KINDS = ("pdf", "docx", "pptx", "xlsx")
+# ClickUp Docs, rule files and uploaded notes are stored as text; so are these data feeds.
+DOCUMENT_KINDS = ("pdf", "docx", "pptx", "xlsx", "text")
+FEED_ORIGINS = ("clickup_activity", "order_history", "designflow_licensing")
 
 COUNTED_KINDS = (
     "key_person", "approval_chokepoint", "system_dependence",
@@ -152,6 +154,24 @@ def _step_facts(conn: Any, flows: list[dict[str, Any]]) -> dict[tuple[str, int],
             who = step["performer"]
             if who and who["type"] == "Person":
                 out[(flow["id"], step["n"])].people[who["id"]] = who["name"]
+    # Somebody seen doing the step anywhere else counts too, even in a source not
+    # everyone may read: their name is never shown, but the work has a second person.
+    doing: dict[str, list[StepFacts]] = defaultdict(list)
+    for facts in out.values():
+        for entity_id in facts.step_entities:
+            doing[entity_id].append(facts)
+    for step_id, person_id, name in conn.execute(
+        "SELECT DISTINCT tm.entity_id::text, pe.id::text, pe.canonical_name "
+        "FROM cmap.mention tm "
+        "JOIN cmap.relation r ON r.to_mention_id = tm.id AND r.rel_type = 'PERFORMS' "
+        " AND r.retracted_at IS NULL "
+        "JOIN cmap.mention pm ON pm.id = r.from_mention_id "
+        "JOIN cmap.entity pe ON pe.id = pm.entity_id AND pe.entity_type = 'Person' "
+        "WHERE tm.entity_id = ANY(%s::uuid[])",
+        (sorted(doing),),
+    ).fetchall():
+        for facts in doing[step_id]:
+            facts.people[person_id] = str(name)
     return out
 
 
@@ -200,7 +220,7 @@ def _key_people(
         insight.breadth = len(insight.flows)
         insight.detail = (
             f"{_plural(steps, 'step')} in {_plural(insight.breadth, 'process')} "
-            f"were only ever seen done by {insight.title}. Nobody else is recorded as able to do them."
+            f"were only ever seen done by {insight.title}. No source shows anybody else doing them."
         )
         insight.title = f"Work depends on one person: {insight.title}"
         yield insight
@@ -277,6 +297,18 @@ def _systems(conn: Any, flows: list[dict[str, Any]]) -> Iterable[Insight]:
         yield insight
 
 
+def _step_before(steps: list[dict[str, Any]], at: int) -> dict[str, Any]:
+    """The step that hands over to this one: on a branch, never one from another branch."""
+    step = steps[at]
+    if not step["branch_of"]:
+        return steps[at - 1]
+    branch = (step["branch_of"], step["branch_label"])
+    for earlier in reversed(steps[:at]):
+        if (earlier["branch_of"], earlier["branch_label"]) == branch:
+            return earlier
+    return next((s for s in steps if s["n"] == step["branch_of"]), steps[at - 1])
+
+
 def _handoffs(
     flows: list[dict[str, Any]],
     facts: dict[tuple[str, int], StepFacts],
@@ -285,7 +317,8 @@ def _handoffs(
     found: dict[tuple[str, str], Insight] = {}
     reports: dict[tuple[str, str], set[str]] = defaultdict(set)
     for flow in flows:
-        for left, right in zip(flow["steps"], flow["steps"][1:], strict=False):
+        for at, right in enumerate(flow["steps"][1:], start=1):
+            left = _step_before(flow["steps"], at)
             giver, taker = left["performer"], right["performer"]
             if left["ends_process"] or not giver or not taker or giver["id"] == taker["id"]:
                 continue
@@ -323,8 +356,8 @@ def _undocumented(conn: Any, flows: list[dict[str, Any]]) -> Iterable[Insight]:
         r[0]
         for r in conn.execute(
             "SELECT id::text FROM cmap.source WHERE id = ANY(%s::uuid[]) "
-            "AND (kind = ANY(%s) OR origin = 'business_rules')",
-            (ids, list(DOCUMENT_KINDS)),
+            "AND kind = ANY(%s) AND NOT COALESCE(origin, '') = ANY(%s)",
+            (ids, list(DOCUMENT_KINDS), list(FEED_ORIGINS)),
         ).fetchall()
     }
     for flow in flows:
@@ -514,7 +547,8 @@ def build_patterns(
         used |= set(members)
         subject = next(
             (s for s, old in free.items() if 2 * len(old & set(members)) >= len(members)),
-            min(members),
+            # Never the name of another stored pattern.
+            min(set(members) - set(known), default=min(members)),
         )
         free.pop(subject, None)
         out.append(
@@ -572,22 +606,36 @@ def refresh_patterns(settings: Settings | None = None) -> dict[str, int]:
 # ------------------------------------------------------------------ reading
 
 
+def insight_shown_sql(alias: str = "i", employee_id: str | None = None) -> tuple[str, list[Any]]:
+    """True while this employee may still read every source an insight was written from.
+
+    Its words mix all of them, so one withdrawn source hides it until the next
+    daily recount writes it again without that source.
+    """
+    vis_sql, vis_params = source_visible_sql("seen", employee_id)
+    return (
+        f"NOT EXISTS (SELECT 1 FROM unnest({alias}.source_ids) used(id) WHERE NOT EXISTS ("
+        f"SELECT 1 FROM cmap.source seen WHERE seen.id = used.id AND {vis_sql}))",
+        vis_params,
+    )
+
+
 def load_insights(
     conn: Any, employee_id: str | None = None, function_ids: list[str] | None = None
 ) -> list[dict[str, Any]]:
     """Current insights, widest first, each with the sources this employee may see."""
-    vis_sql, vis_params = source_visible_sql("src", employee_id)
+    shown_sql, shown_params = insight_shown_sql("i", employee_id)
     rows = conn.execute(
         "SELECT i.id::text, i.kind, i.title, i.detail, i.score, i.evidence, "
         "i.first_seen_at, i.function_ids::text[], found.sources "
         "FROM cmap.insight i JOIN LATERAL (SELECT jsonb_agg(jsonb_build_object("
         "  'id', src.id, 'title', src.title, 'kind', src.kind, 'origin', src.origin) "
         "  ORDER BY src.title, src.id) AS sources FROM cmap.source src "
-        f"  WHERE src.id = ANY(i.source_ids) AND {vis_sql}) found ON found.sources IS NOT NULL "
-        "WHERE i.resolved_at IS NULL "
+        "  WHERE src.id = ANY(i.source_ids)) found ON found.sources IS NOT NULL "
+        f"WHERE i.resolved_at IS NULL AND {shown_sql} "
         "AND (%s::uuid[] IS NULL OR i.function_ids && %s::uuid[]) "
         "ORDER BY i.score DESC, i.key",
-        [*vis_params, function_ids, function_ids],
+        [*shown_params, function_ids, function_ids],
     ).fetchall()
     return [
         {

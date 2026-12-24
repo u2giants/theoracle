@@ -145,11 +145,11 @@ class BadRows(ValueError):
 
 
 def _month(text: str) -> date | None:
-    match = re.fullmatch(r"(\d{4})-(\d{2})(?:-\d{2})?", text)
+    match = re.fullmatch(r"(\d{4})-(\d{2})(?:-(\d{2}))?", text)
     if match is None:
         return None
     try:
-        return date(int(match[1]), int(match[2]), 1)
+        return date(int(match[1]), int(match[2]), int(match[3] or 1)).replace(day=1)
     except ValueError:
         return None
 
@@ -168,11 +168,20 @@ def parse_rows(text: str, period_column: str, value_column: str) -> list[tuple[d
     missing = [c for c in (period_column, value_column) if c not in columns]
     if missing:
         raise BadRows([f"the file has no column named {c!r}" for c in missing])
+    twice = sorted({c for c in columns if columns.count(c) > 1})
+    if twice:
+        raise BadRows([f"the file has two columns named {c!r}" for c in twice])
     out: dict[date, float] = {}
     problems: list[str] = []
     for n, row in enumerate(reader, start=2):
         if n > MAX_UPLOAD_ROWS + 1:
             raise BadRows([f"the file has more than {MAX_UPLOAD_ROWS} rows"])
+        if None in row:
+            # Usually 1,014 without quotes, which would be read as 1.
+            problems.append(
+                f"row {n}: more values than columns (put quotes around a number with a comma)"
+            )
+            continue
         raw_period = (row[period_column] or "").strip()
         raw_value = (row[value_column] or "").strip()
         period, value = _month(raw_period), _number(raw_value)
@@ -199,6 +208,25 @@ def load_upload(
         raise BadRows([f"{spec.key} is counted by Oracle and cannot be uploaded"])
     rows = parse_rows(text, period_column, value_column)
     with get_pool().connection() as conn:
+        stored = conn.execute(
+            "SELECT unit, definition, source_system FROM cmap.metric_def d WHERE key = %s "
+            "AND EXISTS (SELECT 1 FROM cmap.metric_value v WHERE v.metric_id = d.id)",
+            (spec.key,),
+        ).fetchone()
+        if stored is not None:
+            # New words on old numbers would change what the old numbers say.
+            changed = [
+                f"{spec.key} already holds numbers with another {label}: {old!r}. "
+                "Keep it the same, or load this file under another name"
+                for label, old, new in (
+                    ("unit", stored[0], spec.unit),
+                    ("definition", stored[1], spec.definition),
+                    ("source system", stored[2], spec.source_system),
+                )
+                if old != new
+            ]
+            if changed:
+                raise BadRows(changed)
         metric_id = save_metric(conn, spec)
         for period, value in rows:
             conn.execute(

@@ -113,6 +113,32 @@ async function clickGraphNode(page: Page, entityId: string): Promise<void> {
   await page.mouse.click(box.x + x, box.y + y);
 }
 
+test('a sign-in link keeps the page and section it names (#1838)', async ({ page, context }) => {
+  const wanted = '/map/ask?tab=recent#results';
+  await page.goto(wanted);
+  const signInUrl = `/?${new URLSearchParams({ next: '/map/ask?tab=recent' })}#results`;
+  await expect(page).toHaveURL(signInUrl);
+
+  // The emailed link must come back to the section, which only the browser knows.
+  let returnTo = '';
+  await page.route('**/auth/v1/otp**', async (route) => {
+    returnTo = new URL(route.request().url()).searchParams.get('redirect_to') ?? '';
+    await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
+  });
+  await page.getByPlaceholder('you@popcreations.com').fill('someone@test.invalid');
+  await page.getByRole('button', { name: 'Email me a magic link' }).click();
+  await expect(page.getByText('A sign-in link has been sent to')).toBeVisible();
+  expect(new URL(returnTo).searchParams.get('next')).toBe(wanted);
+
+  // Sign-in finished in another tab: this one goes where its link pointed.
+  await signIn(context);
+  await page.goto('/map');
+  await page.goto(signInUrl);
+  await expect(page).toHaveURL(wanted);
+  await page.goto(`/?${new URLSearchParams({ next: 'https://example.test/map' })}`);
+  await expect(page).toHaveURL('/map');
+});
+
 test('map → licensing community → Jessica → quote → highlighted transcript chunk', async ({
   page,
   context,

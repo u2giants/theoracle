@@ -1129,6 +1129,7 @@ def test_message_relations_run_on_flex_by_default(
 
     monkeypatch.setattr(rel_mod, "run_flex", fake_flex)
     monkeypatch.setattr(rel_mod, "submit_and_wait_batch", fake_batch)
+    monkeypatch.delenv("BRAIN_RELATIONS_FLEX", raising=False)
     items = [BatchItem(custom_id="c", prompt="Return JSON.")]
     rel_mod._message_model_call("openai/gpt-5.2", items, settings=Settings())
     rel_mod._message_model_call(
@@ -1211,6 +1212,8 @@ def test_long_flex_thread_runs_one_slice_per_job(
     """#768: a thread over the window cap saves one slice and queues the rest."""
     from psycopg.types.json import Json
 
+    from brain.read.state import record_chunk_failure
+    from brain.worker import claim_next_job
     from tests.conftest import fake_embeddings
 
     fake_embeddings(monkeypatch)
@@ -1248,12 +1251,20 @@ def test_long_flex_thread_runs_one_slice_per_job(
     ).fetchone()[0]
     db.commit()
 
-    rounds: list[int] = []
+    chunk_ids = [
+        str(row[0])
+        for row in db.execute(
+            "SELECT id FROM cmap.chunk WHERE source_id = %s ORDER BY ordinal", (sid,)
+        ).fetchall()
+    ]
+    # A window that failed before waits until the unread ones are done.
+    record_chunk_failure(chunk_ids[0], "relations", "upstream 500")
+    rounds: list[list[str]] = []
 
     def fake_flex(
         model: str, items: list[BatchItem], **_kw: Any
     ) -> dict[str, BatchResult]:
-        rounds.append(len(items))
+        rounds.append([item.custom_id for item in items])
         return {
             item.custom_id: BatchResult(
                 custom_id=item.custom_id,
@@ -1267,7 +1278,11 @@ def test_long_flex_thread_runs_one_slice_per_job(
     monkeypatch.setattr(rel_mod, "run_flex", fake_flex)
     rel_mod.handle_relations({"id": jid, "payload": {"source_id": sid}})
 
-    assert rounds and max(rounds) == 2, "one slice at the 2-window cap"
+    assert rounds == [chunk_ids[1:]] * 2, "extraction and audit of the first slice"
+    assert (
+        db.execute("SELECT state FROM cmap.job WHERE id = %s", (jid,)).fetchone()[0]
+        == "done"
+    ), "the finished slice cannot be requeued beside its successor"
     nxt = db.execute(
         "SELECT j.id FROM cmap.job j JOIN cmap.job o ON o.id = %s "
         "WHERE j.kind = 'relations' AND j.state = 'queued' "
@@ -1282,13 +1297,17 @@ def test_long_flex_thread_runs_one_slice_per_job(
         == "extracting"
     ), "source not finished after the first slice"
 
-    rel_mod.handle_relations({"id": nxt[0][0], "payload": {"source_id": sid}})
+    db.commit()
+    continuation = claim_next_job(kinds=("relations",))
+    assert continuation is not None and continuation["id"] == nxt[0][0]
+    rel_mod.handle_relations(continuation)
     get_settings.cache_clear()
+    assert rounds[2:] == [chunk_ids[:1]] * 2, "the last window runs once"
     assert (
         db.execute(
             "SELECT read_state FROM cmap.source WHERE id = %s", (sid,)
         ).fetchone()[0]
-        != "extracting"
+        == "read"
     ), "last slice finishes the source"
 
 
@@ -1478,3 +1497,84 @@ def test_flex_429_pauses_with_retry_after_then_succeeds(
     assert len(calls) == 2
     assert res.custom_id == "r"
     assert lb._flex_pause_until > 0
+
+
+def test_failed_download_keeps_the_paid_answers_for_the_retry(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#1066: one bad download threw away a finished batch, so it was bought again."""
+    model = "openai/gpt-5.2"
+    item = BatchItem(custom_id="c-1", prompt="Return JSON.")
+    line = json.dumps(_responses_line("c-1", {"relations": [], "new_mentions": []})) + "\n"
+    downloads = iter([_FakeHttpResp(b"", 503), _FakeHttpResp(line.encode(), 200)])
+    sent: list[str] = []
+    deleted: list[str] = []
+
+    def post(url: str, **_kw: Any) -> _FakeHttpResp:
+        sent.append(url)
+        if url.endswith("/files"):
+            return _FakeHttpResp({"id": "file_in"}, 200)
+        return _FakeHttpResp({"id": "batch_1", "status": "validating"}, 200)
+
+    def get(url: str, **_kw: Any) -> _FakeHttpResp:
+        if url.endswith("/content"):
+            return next(downloads)
+        return _FakeHttpResp(
+            {"id": "batch_1", "status": "completed", "input_file_id": "file_in", "output_file_id": "file_out"}, 200
+        )
+
+    monkeypatch.setattr(llm_batch.httpx, "post", post)
+    monkeypatch.setattr(llm_batch.httpx, "get", get)
+    monkeypatch.setattr(
+        llm_batch.httpx, "delete", lambda url, **_kw: deleted.append(url) or _FakeHttpResp({}, 200)
+    )
+
+    def run() -> dict[str, BatchResult]:
+        return submit_and_wait_batch(
+            model, [item], settings=Settings(openai_api_key="sk-test"),
+            parse=rel_mod.parse_relations_json, sleep_fn=lambda _s: None,
+        )
+
+    with pytest.raises(BatchError, match="download failed"):
+        run()
+    assert deleted == []
+    assert run()["c-1"].status == "ok"
+    assert len(sent) == 2, "uploaded and created once"
+    assert len(deleted) == 2
+
+
+def test_duplicate_ids_and_provider_reasons_are_reported() -> None:
+    item = BatchItem(custom_id="c", prompt="Return JSON.")
+    with pytest.raises(BatchError, match="duplicate"):
+        submit_and_wait_batch(
+            "openai/gpt-5.2", [item, item], settings=Settings(), parse=rel_mod.parse_relations_json
+        )
+    row = {
+        "custom_id": "c",
+        "response": {"status_code": 429, "body": {"error": {"code": "insufficient_quota"}}},
+    }
+    result = llm_batch.reconcile_batch_results(["c"], [row], parse=rel_mod.parse_relations_json)["c"]
+    assert result.error is not None and "insufficient_quota" in result.error
+
+
+def test_run_flex_turns_an_unexpected_error_into_one_failed_item(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1081: one item's crash lost every other paid answer."""
+
+    def post(_model: str, item: BatchItem, **_kw: Any) -> BatchResult:
+        if item.custom_id == "bad":
+            raise RuntimeError("unexpected")
+        return BatchResult(custom_id=item.custom_id, status="ok", payload={})
+
+    monkeypatch.setattr(llm_batch, "_post_flex_response", post)
+    landed: list[str] = []
+    out = llm_batch.run_flex(
+        "openai/gpt-5.2",
+        [BatchItem(custom_id=cid, prompt="p") for cid in ("bad", "good")],
+        settings=Settings(openai_api_key="sk-test"),
+        parse=rel_mod.parse_relations_json,
+        on_result=lambda res: landed.append(res.custom_id),
+    )
+    assert (out["bad"].status, out["good"].status) == ("error", "ok")
+    assert sorted(landed) == ["bad", "good"]

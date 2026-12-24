@@ -827,7 +827,9 @@ def test_is_billing_error_markers() -> None:
         RelationsError('flex HTTP 429: {"error": {"code": "credit_balance_exhausted"}}')
     )
     assert _is_billing_error(RelationsError("403 Key limit exceeded (daily limit)"))
+    assert _is_billing_error(RelationsError("batch HTTP 402: payment required"))
     assert not _is_billing_error(RelationsError("upstream 500"))
+    assert not _is_billing_error(RelationsError("reply is not JSON: 'the billing team approves'"))
     rate = httpx.Response(429, request=request, json={"error": {"code": "rate_limit"}})
     assert not _is_billing_error(
         httpx.HTTPStatusError("429", request=request, response=rate)
@@ -891,6 +893,7 @@ def test_message_batch_billing_error_aborts_without_failing_chunks_or_siblings(
         db.commit()
 
         round_num = 0
+        round_sizes: list[int] = []
         p1_ok = {
             "relations": [
                 {
@@ -925,6 +928,7 @@ def test_message_batch_billing_error_aborts_without_failing_chunks_or_siblings(
             nonlocal round_num
             del model
             round_num += 1
+            round_sizes.append(len(items))
             if round_num == fail_pass:
                 return {
                     item.custom_id: BatchResult(
@@ -932,6 +936,7 @@ def test_message_batch_billing_error_aborts_without_failing_chunks_or_siblings(
                         status="error",
                         payload=None,
                         error=batch_error,
+                        usage={"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
                     )
                     for item in items
                 }
@@ -950,18 +955,25 @@ def test_message_batch_billing_error_aborts_without_failing_chunks_or_siblings(
             }
 
         monkeypatch.setattr(rel_mod, "run_flex", fake_flex)
-        monkeypatch.setattr(
-            rel_mod,
-            "_post_chat",
-            lambda *_a, **_k: (_ for _ in ()).throw(
-                RelationsError(
-                    "provider openai returned HTTP 429: You have no credits remaining."
-                )
-            ),
-        )
+        sync_calls: list[int] = []
+
+        def no_credit(*_a: Any, **_k: Any) -> dict[str, Any]:
+            sync_calls.append(1)
+            raise RelationsError(
+                "provider openai returned HTTP 429: You have no credits remaining."
+            )
+
+        monkeypatch.setattr(rel_mod, "_post_chat", no_credit)
 
         with pytest.raises(RelationsError, match="credit or key-limit"):
             rel_mod.handle_relations({"id": jids[0], "payload": {"source_id": sids[0]}})
+        if batch_error is not None:
+            assert not sync_calls, "a refusal never falls back to one-by-one calls"
+        spent = db.execute(
+            "SELECT (payload #>> '{usage,frontier_tokens}')::int FROM cmap.job WHERE id = %s",
+            (jids[0],),
+        ).fetchone()[0]
+        assert spent == 10 * sum(round_sizes), "tokens of a refused round are counted (#1302)"
 
         failed_chunks = db.execute(
             "SELECT count(*) FROM cmap.extraction e JOIN cmap.chunk c ON c.id = e.chunk_id "
@@ -1248,3 +1260,104 @@ def test_long_mentions_before_and_after_index_build(db: Any) -> None:
     assert sorted(row[2:] for row in rows) == sorted(
         (name, name.lower()) for name in [*names, "Jessica"]
     )
+
+
+def _seed_connected(db: Any) -> tuple[str, list[str]]:
+    """A read document whose two passages each hold one connection from an old prompt."""
+    source_id = str(
+        db.execute(
+            "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, read_state) "
+            "VALUES ('docx', 'Rerun', 'cmap/rerun', 'sha-rerun', 30, 'read') RETURNING id"
+        ).fetchone()[0]
+    )
+    chunks = []
+    for ordinal in range(2):
+        chunk = str(
+            db.execute(
+                "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+                "VALUES (%s, %s, '{}'::jsonb, %s, 5) RETURNING id",
+                (source_id, ordinal, f"Sales briefs Design {ordinal}."),
+            ).fetchone()[0]
+        )
+        ends = [
+            db.execute(
+                "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, quote) "
+                "VALUES (%s, 'Department', %s, %s, %s) RETURNING id",
+                (chunk, name, name.lower(), f"Sales briefs Design {ordinal}."),
+            ).fetchone()[0]
+            for name in ("Sales", "Design")
+        ]
+        db.execute(
+            "INSERT INTO cmap.relation (chunk_id, from_mention_id, to_mention_id, rel_type, "
+            "description, stance, confidence, quote) "
+            "VALUES (%s, %s, %s, 'RELATED_TO', 'old', 'practice', 0.9, %s)",
+            (chunk, *ends, f"Sales briefs Design {ordinal}."),
+        )
+        db.execute(
+            "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload) "
+            "VALUES (%s, 'relations', 'old-prompt', 'm', '{}'::jsonb)",
+            (chunk,),
+        )
+        chunks.append(chunk)
+    db.commit()
+    return source_id, chunks
+
+
+def _connections(db: Any, source_id: str) -> list[tuple[int, str]]:
+    db.commit()
+    return db.execute(
+        "SELECT c.ordinal, r.description FROM cmap.relation r JOIN cmap.chunk c ON c.id = r.chunk_id "
+        "WHERE c.source_id = %s ORDER BY 1, 2",
+        (source_id,),
+    ).fetchall()
+
+
+def test_rerun_replaces_connections_only_as_each_replacement_is_saved(
+    monkeypatch: pytest.MonkeyPatch, db: Any, pipeline_env
+) -> None:
+    """#1962: a rerun deleted every connection first, so a failed one left nothing."""
+    from brain.extract import relations as rel
+    from brain.llm import background_pricing, is_background
+
+    source_id, (first, second) = _seed_connected(db)
+    up: set[str] = set()
+    background: list[bool] = []
+
+    def process(chunk_id: str, window: Any, *_a: Any, **_k: Any) -> rel.ChunkResult:
+        background.append(is_background())
+        if chunk_id not in up:
+            raise RelationsError("upstream 500")
+        known = {item.key: item for item in rel.known_mentions(window)}
+        # The second passage's window also finds a connection quoted in the first.
+        found = [(chunk_id, "new")] + ([(first, "new, seen from the second")] if chunk_id == second else [])
+        relations = [
+            rel.Relation(
+                from_key="m1", to_key="m2", rel_type="RELATED_TO",
+                description=text, stance="practice", confidence=0.9,
+                quote=f"Sales briefs Design {0 if at == first else 1}.", quote_chunk_id=at,
+            )
+            for at, text in found
+        ]
+        payload = {"relations": [{"type": r.rel_type, "quote": r.quote} for r in relations]}
+        return rel.ChunkResult(chunk_id, known, payload, relations, [], (chunk_id,))
+
+    monkeypatch.setattr(rel, "_process_window", process)
+    monkeypatch.setattr(rel, "after_source_relations", lambda _sid: None)
+    job = {"payload": {"source_id": source_id}}
+
+    with background_pricing(), pytest.raises(RelationsError, match="relations chunks failed"):
+        handle_relations(job)
+    assert background == [True, True], "helper threads keep the background price (#891)"
+    assert _connections(db, source_id) == [(0, "old"), (1, "old")]
+
+    up.add(second)
+    handle_relations(job)
+    assert _connections(db, source_id) == [
+        (0, "new, seen from the second"), (0, "old"), (1, "new"),
+    ]
+
+    up.add(first)
+    handle_relations(job)
+    assert _connections(db, source_id) == [
+        (0, "new, seen from the second"), (1, "new"),
+    ], "the old one is gone and the same finding is stored once"
