@@ -24,7 +24,7 @@ from brain.api.deps import (
 from brain.config import get_settings
 from brain.db import enqueue_job, get_pool
 from brain.interview.inbound import handle_inbound, store_conversation_ref
-from brain.interview.tick import reachable_employees, select_target
+from brain.interview.tick import busy_employees, reachable_employees, select_target
 
 router = APIRouter()
 
@@ -202,7 +202,14 @@ def overview(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]:
         switch = conn.execute(
             "SELECT enabled FROM cmap.interview_setting WHERE id"
         ).fetchone()
-        reachable = reachable_employees(conn, settings.brain_interview_weekly_cap)
+        busy = busy_employees(conn)
+        reachable = {
+            key: value
+            for key, value in reachable_employees(
+                conn, settings.brain_interview_weekly_cap
+            ).items()
+            if value.employee_id not in busy
+        }
         names = {
             str(eid): str(name)
             for eid, name in conn.execute(
@@ -212,7 +219,8 @@ def overview(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]:
         questions = []
         for row in conn.execute(
             "SELECT id::text, question, why, entity_ids, target_employee_id::text, state, "
-            "asked_at, answer, answered_at, answer_source_id::text, skipped_by, created_at "
+            "asked_at, answer, answered_at, answer_source_id::text, skipped_by, created_at, "
+            "suggested_person, department, priority "
             "FROM cmap.open_question ORDER BY "
             "CASE state WHEN 'open' THEN 0 WHEN 'asked' THEN 1 ELSE 2 END, "
             "COALESCE(answered_at, asked_at, created_at) DESC LIMIT 500"
@@ -230,9 +238,14 @@ def overview(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]:
                 source_id,
                 skipped,
                 created_at,
+                person,
+                department,
+                priority,
             ) = row
             next_target = None
-            if state == "open":
+            # Same inputs and the same gate as the real send (interview/tick.py):
+            # a never-vetted question goes out only when routed by hand.
+            if state == "open" and (priority is not None or target):
                 picked = select_target(
                     conn,
                     {
@@ -240,6 +253,8 @@ def overview(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]:
                         "entity_ids": entity_ids,
                         "target_employee_id": target,
                         "skipped_by": skipped,
+                        "suggested_person": person,
+                        "department": department,
                     },
                     reachable,
                 )
