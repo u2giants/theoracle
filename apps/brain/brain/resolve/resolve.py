@@ -1347,8 +1347,30 @@ def _commit_wave(
             else:
                 existing = set()
 
+            # A deleted mention must leave no link, record or alias behind. The
+            # row lock keeps the rest from being deleted before the commit.
+            mention_ids = sorted(
+                {a[0].id for a in assignments}
+                | {m.id for lead, rest in new_items for m in (lead, *rest)}
+            )
+            alive = {
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT id::text FROM cmap.mention WHERE id = ANY(%s::uuid[]) "
+                    "FOR KEY SHARE",
+                    (mention_ids,),
+                ).fetchall()
+            }
+            new_items = [
+                (group[0], group[1:])
+                for lead, rest in new_items
+                if (group := [m for m in (lead, *rest) if m.id in alive])
+            ]
+
             # A mention whose target is gone stays unlinked for a later pass.
-            kept_assignments = [a for a in assignments if a[2] in existing]
+            kept_assignments = [
+                a for a in assignments if a[2] in existing and a[0].id in alive
+            ]
 
             # Re-check cmap.entity_alias for new_items in case another writer added one.
             remaining_new: list[tuple[Mention, list[Mention]]] = []

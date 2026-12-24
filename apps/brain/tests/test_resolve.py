@@ -1274,3 +1274,45 @@ def test_a_gone_candidate_or_mention_is_skipped(db: Any, frontier_env) -> None:
     assert [r[0] for r in rows] == [linked]
     assert _entity_of(db, linked) == kept_id
     assert _entity_of(db, lost) == "None"
+
+
+def test_a_gone_mention_leaves_no_record_or_alias(db: Any, frontier_env) -> None:
+    """#1993: deleted evidence must not name an entity."""
+    source = _seed_text(db, "Sample room booking and sample room review.", "gone-2")
+    kept_id = str(
+        db.execute(
+            "INSERT INTO cmap.entity (entity_type, canonical_name) "
+            "VALUES ('Process', 'Sample Room') RETURNING id"
+        ).fetchone()[0]
+    )
+    db.commit()
+    follower = _mention(db, source, "Process", "room booking", None)
+
+    def mention(mention_id: str, surface: str) -> resolve_mod.Mention:
+        return resolve_mod.Mention(
+            mention_id, "Process", surface, surface, None, surface, "", False
+        )
+
+    def gone(surface: str) -> resolve_mod.Mention:
+        return mention(str(uuid.uuid4()), surface)
+
+    resolve_mod._commit_wave(
+        [(gone("vanished assignment"), "judge", kept_id)],
+        [
+            (gone("vanished alone"), []),
+            (gone("room booking"), [mention(follower, "room booking")]),
+        ],
+        [],
+        {},
+        MagicMock(),
+        MagicMock(),
+        None,
+        set(),
+        {},
+    )
+    db.commit()
+    names = db.execute("SELECT canonical_name FROM cmap.entity ORDER BY 1").fetchall()
+    assert [r[0] for r in names] == ["Room Booking", "Sample Room"]
+    aliases = db.execute("SELECT normalized_name FROM cmap.entity_alias").fetchall()
+    assert [r[0] for r in aliases] == ["room booking"]
+    assert _entity_of(db, follower) not in ("None", kept_id)
