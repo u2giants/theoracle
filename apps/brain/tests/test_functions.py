@@ -15,8 +15,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
+from psycopg.errors import ForeignKeyViolation
 from psycopg.types.json import Json
 
 from brain.config import get_settings
@@ -949,11 +951,11 @@ def test_assign_sources_functions_scoped_and_preserves_admin(
     db.commit()
     real, seen = fa_mod._classify_and_write, []
 
-    def second_fails(item: Any, *args: Any) -> None:
+    def second_fails(item: Any, *args: Any) -> bool:
         seen.append(item["source_id"])
         if len(seen) == 2:
             raise RuntimeError("provider down")
-        real(item, *args)
+        return real(item, *args)
 
     monkeypatch.setattr(fa_mod, "_classify_and_write", second_fails)
     with pytest.raises(RuntimeError, match="provider down"):
@@ -968,3 +970,35 @@ def test_assign_sources_functions_scoped_and_preserves_admin(
     get_settings.cache_clear()
     assert fa_mod.assign_sources_functions([s_other]) == {"classified": 0, "sources": 0}
 
+
+
+def test_a_passage_removed_after_listing_is_skipped(
+    seeded: list[dict[str, Any]], assign_env: None, db: Any, monkeypatch: Any
+) -> None:
+    """#1921: a source rebuilt mid-run must not fail the whole job."""
+    import brain.function_assign as fa_mod
+
+    source = _seed_source(db, "Rebuilt doc")
+    kept = _seed_chunk(db, source, "Sketch the new concept.", 0)
+    gone = _seed_chunk(db, source, "Confirm the freight booking.", 1)
+    db.commit()
+
+    def classify(text: str, functions: Any, *_: Any, **__: Any) -> Any:
+        if "freight" in text:
+            db.execute("DELETE FROM cmap.chunk WHERE id = %s", (gone,))
+            db.commit()
+        return {functions[0]["key"]: 0.8}, "test-model"
+
+    monkeypatch.setattr(fa_mod, "_classify_chunk_with_model", classify)
+    stats = fa_mod.run_function_assign()
+
+    assert (stats["classified"], stats["skipped"]) == (1, 1)
+    assert _function_rows(db, "chunk_function", "chunk_id", kept)
+    assert _function_rows(db, "source_function", "source_id", source)
+
+    # A missing function is still a real error.
+    with pytest.raises(ForeignKeyViolation):
+        fa_mod._write_chunk_functions(
+            db, kept, {"x": 1.0}, {"x": str(uuid4())}, "h", "m", {}
+        )
+    db.rollback()
