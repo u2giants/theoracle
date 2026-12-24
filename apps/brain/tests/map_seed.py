@@ -796,6 +796,27 @@ def seed_restricted_source(db: Any) -> dict[str, Any]:
     return {"restricted_source_id": sid}
 
 
+def seed_flow(db: Any, function_id: str) -> dict[str, Any]:
+    """#520 E5 page seed: a process with a decision, a branch and an unknown performer."""
+    from flow_seed import make_flow
+
+    flow = make_flow(
+        db,
+        "Artwork design",
+        [
+            {"name": "Draw the artwork", "performer": "Designer", "output": "Artwork file"},
+            {"name": "Review the artwork", "performer": "Art Director", "decision": "Good to send?"},
+            {"name": "Correct the artwork", "performer": "Designer", "branch_of": 2,
+             "branch_label": "No"},
+            {"name": "Send to licensing", "ends_process": True},
+        ],
+        function_id=function_id,
+        trigger="Concept is chosen",
+        outcome="Submission to the licensor",
+    )
+    return {"flow_id": flow["id"]}
+
+
 def main() -> None:
     """Seed the database in ``DATABASE_URL`` (never the shared test DB)."""
     import psycopg
@@ -823,6 +844,7 @@ def main() -> None:
         ids.update(seed_contradictions(db))
         ids.update(seed_decisions(db))
         ids.update(seed_process_reality(db))
+        ids.update(seed_flow(db, ids["licensing_function_id"]))
         ids.update(seed_restricted_source(db))
         ids.update(seed_translations(db, ids))
     print(json.dumps(ids))

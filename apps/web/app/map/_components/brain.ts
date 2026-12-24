@@ -95,6 +95,7 @@ export type FunctionDetail = {
     type: string;
     source_count: number;
     sources: SourceRef[];
+    flow_id: string | null;
   }[];
   people: { id: string; name: string; type: string; source_count: number }[];
   gaps: {

@@ -80,6 +80,7 @@ from brain.corrections import (
 from brain.db import get_pool
 from brain.embed import embed_texts, vector_literal
 from brain.extract.relations import DEFAULT_MAX_FRONTIER_CALLS, _complete_items
+from brain.flow_understanding import load_main_flows, main_flow_lines
 from brain.function_assign import (
     _call_decision_classify,
     load_functions,
@@ -3394,9 +3395,13 @@ _FLOW_LIFECYCLE_LABELS = {
 
 
 def _flow_items(
-    function_ids: list[str] | None, include_history: bool = False
+    function_ids: list[str] | None, include_history: bool = False, question: str = ""
 ) -> list[str]:
     """Ordered process flows (E2) in scope, one line per flow and step.
+
+    #520 E5: repeated processes lead, the one the question names first, with
+    their consolidated steps. A flow read as one single job is left out, and
+    one not read yet keeps its collected steps.
 
     #768 Step 3.2: deprecated and superseded flows are left out of current
     answers; a history question keeps them, labelled.
@@ -3421,8 +3426,22 @@ def _flow_items(
             ).fetchall()
         else:
             flows = []
-        items: list[str] = []
+        main = {f["id"]: f for f in load_main_flows(conn)}
+        single_jobs = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT id::text FROM cmap.process_flow WHERE scope = 'case'"
+            ).fetchall()
+        }
+        wanted = set(lexical.question_terms(question))
+        in_scope = [main[f[0]] for f in flows if f[0] in main]
+        in_scope.sort(
+            key=lambda f: -len(wanted & set(lexical.question_terms(f"{f['title']} {f['trigger']}")))
+        )
+        items: list[str] = [line for f in in_scope for line in main_flow_lines(f)]
         for flow_id, title, trigger, outcome, state in flows:
+            if flow_id in main or (flow_id in single_jobs and not include_history):
+                continue
             label = _FLOW_LIFECYCLE_LABELS.get(str(state or ""), "")
             items.append(
                 f"{label}FLOW {title} (trigger: {trigger or '?'} → outcome: {outcome or '?'})"
@@ -3712,7 +3731,7 @@ def _local_answer(
     early = {
         "item_trace": _prefetch(lambda: item_trace_items(question)),
         "clickup_duration": _prefetch(lambda: clickup_duration_items(question)),
-        "flow": _prefetch(lambda: _flow_items(function_ids, include_history)),
+        "flow": _prefetch(lambda: _flow_items(function_ids, include_history, question)),
         "decisions": _prefetch(
             lambda: _select_decisions(vector, function_ids, include_history, settings)
         ),
@@ -3850,7 +3869,7 @@ def _local_answer(
     )
     flow_lines = _optional(
         "flow",
-        lambda: _flow_items(function_ids, include_history),
+        lambda: _flow_items(function_ids, include_history, question),
         [],
         strategies,
         arms_started,

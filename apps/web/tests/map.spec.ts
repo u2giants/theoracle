@@ -31,6 +31,7 @@ type Seed = {
   contradiction_timeline_summary: string;
   contradiction_entity_id: string;
   restricted_source_id: string;
+  flow_id: string;
 };
 
 const SHOTS = resolve(WEB_DIR, 'tests', '__screenshots__', 'map');
@@ -1297,4 +1298,42 @@ test('map.spec.ts: journey diagram agrees with accessible evidence list', async 
   await expect(page.getByTestId('reality-slice')).toHaveCount(0);
   await page.getByTestId('reality-toggle').check();
   await page.screenshot({ path: resolve(SHOTS, '30-flows-reality.png'), fullPage: true });
+});
+
+// #520 E5: a process page draws its steps in order, one lane per performer,
+// and the company page says which stages and hand-offs are unknown.
+test('process flow renders in order with lanes, branch and unknown links', async ({
+  page,
+  context,
+}) => {
+  const ids = seed();
+  await signIn(context);
+  await page.goto('/map/flow');
+  await expect(page.getByTestId('company-stage')).toHaveCount(12, { timeout: 60_000 });
+  await expect(page.getByTestId('stage-unknown').first()).toBeVisible();
+  // Idea → design and design → licensor are described; the other hand-offs are not.
+  await expect(page.getByTestId('link-unknown')).toHaveCount(9);
+  await page.getByTestId('flow-link').first().click();
+  await expect(page).toHaveURL(new RegExp(`/map/flow/${ids.flow_id}`));
+  const steps = page.getByTestId('flow-step');
+  await expect(steps).toHaveCount(4, { timeout: 60_000 });
+  await expect(steps.nth(0)).toContainText('1. Draw the artwork');
+  await expect(steps.nth(3)).toContainText('4. Send to licensing');
+  await expect(page.getByTestId('flow-lane')).toHaveText([
+    'Designer',
+    'Art Director',
+    'Not known who',
+  ]);
+  await expect(page.getByTestId('flow-branch')).toContainText(
+    'If “No”, after the decision in step 2',
+  );
+  await steps.nth(0).getByTestId('found-in').click();
+  await expect(steps.nth(0).getByTestId('source-chip')).toBeVisible();
+  await page.screenshot({ path: resolve(SHOTS, '31-process-flow.png'), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 800 });
+  await expect(steps.nth(1)).toContainText('Art Director');
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
+  expect(overflow).toBeLessThanOrEqual(1);
 });
