@@ -217,7 +217,11 @@ def test_trace_never_names_a_task_an_employee_may_not_open(db: Any) -> None:
         "INSERT INTO cmap.clickup_process_capture (task_id, context) VALUES ('t-1', %s)",
         (Jsonb({"name": f"{NUMBER} Synthetic lap desk"}),),
     )
-    _seed_clickup_task(db)
+    db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, "
+        "external_ref) VALUES ('text', %s, '', %s, 1, 'clickup', 't-1')",
+        (f"{NUMBER} Synthetic lap desk", "d" * 64),
+    )
     assert item_trace.collect(db, NUMBER)["tasks"] == ["t-1"]
     for scope in ("restricted", "quarantined"):
         db.execute(
