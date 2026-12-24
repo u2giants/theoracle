@@ -924,7 +924,7 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
     label: str,
     task_scopes: tuple[str, ...] = ("text",),
     before_send: Callable[[dict[str, Any]], None] | None = None,
-    stage: str | None = None,
+    stage: str | None,
     fallback_model: str | None = None,
     _allow_model_fallback: bool = True,
 ) -> dict[str, Any]:
@@ -1667,7 +1667,7 @@ def post_chat_json_body(
     parse: Callable[[str], Any],
     task_scopes: tuple[str, ...] = ("text",),
     before_send: Callable[[dict[str, Any]], None] | None = None,
-    stage: str | None = None,
+    stage: str | None,
     fallback_model: str | None = None,
     _allow_model_fallback: bool = True,
 ) -> dict[str, Any]:

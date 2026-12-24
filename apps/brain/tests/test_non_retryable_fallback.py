@@ -457,6 +457,7 @@ def test_json_repair_doubles_the_budget_really_sent(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(llm.httpx, "post", post)
     llm.post_chat_json_body(
         {"model": "meta-direct/muse-ember-1.1", "messages": [], "max_tokens": 2000},
+        stage=None,
         settings=_settings(), timeout=1, error_cls=RuntimeError, label="test", parse=parse,
     )
     assert budgets == [llm._META_EMBER_MIN_TOKENS, 2 * llm._META_EMBER_MIN_TOKENS]

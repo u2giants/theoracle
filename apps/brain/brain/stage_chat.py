@@ -74,11 +74,10 @@ def stage_chat(
         "timeout": timeout,
         "error_cls": error_cls,
         "label": label,
-        "stage": stage,
         "task_scopes": task_scopes,
         "before_send": before_send,
         "_allow_model_fallback": _allow_model_fallback,
     }
     if parse is not None:
-        return llm.post_chat_json_body(payload, parse=parse, **options)
-    return llm.post_chat_with_rescue(payload, **options)
+        return llm.post_chat_json_body(payload, stage=stage, parse=parse, **options)
+    return llm.post_chat_with_rescue(payload, stage=stage, **options)

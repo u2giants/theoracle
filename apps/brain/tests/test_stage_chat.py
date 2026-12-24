@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import json
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -199,3 +201,33 @@ def test_malformed_reply_gets_one_repair_re_ask(monkeypatch: pytest.MonkeyPatch)
     assert len(requests) == 2
     assert requests[1]["messages"][:1] == MESSAGES
     assert requests[1]["messages"][1]["content"] == "not json"
+
+
+def _calls_without_a_stage(source: str) -> list[int]:
+    """Lines that call a shared sender without saying which job it is for."""
+    senders = {"post_chat_with_rescue", "post_chat_json_body"}
+    return [
+        node.lineno
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "attr", getattr(node.func, "id", None)) in senders
+        and "stage" not in {keyword.arg for keyword in node.keywords}
+    ]
+
+
+def test_every_ai_call_names_its_stage() -> None:
+    assert _calls_without_a_stage("llm.post_chat_with_rescue({}, label='x')") == [1]
+    assert _calls_without_a_stage("post_chat_json_body({}, stage=None)") == []
+
+    package = Path(stage_chat.__file__).parent
+    missing: list[str] = []
+    direct: set[str] = set()
+    for path in sorted(package.rglob("*.py")):
+        name = path.relative_to(package).as_posix()
+        source = path.read_text(encoding="utf-8")
+        missing += [f"{name}:{line}" for line in _calls_without_a_stage(source)]
+        if "post_chat_with_rescue(" in source or "post_chat_json_body(" in source:
+            direct.add(name)
+    assert missing == []
+    # Everything else goes through stage_chat; grading has no backup, on purpose.
+    assert direct == {"llm.py", "stage_chat.py", "eval/run.py"}
