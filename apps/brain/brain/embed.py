@@ -28,6 +28,7 @@ from brain.llm import (
     mark_non_retryable,
 )
 from brain.provider_registry import ProviderRegistryUnavailable, apply_to_payload
+from brain.route_guard import report_billing_refusal
 from brain.seats import stage_model
 
 logger = logging.getLogger(__name__)
@@ -159,6 +160,8 @@ def _post_embeddings_once(
         if non_retryable:
             mark_non_retryable(err, status_code=response.status_code, error_code=reason,
                                provider="openrouter", request_id=request_id)
+        elif response.status_code == 402:
+            report_billing_refusal("openrouter", err, settings)
         raise err
     try:
         body = response.json()
