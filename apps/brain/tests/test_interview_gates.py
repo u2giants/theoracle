@@ -155,6 +155,29 @@ def test_cleanup_and_resolve_never_interleave(db: Any) -> None:
         db.rollback()
 
 
+def test_a_long_line_for_the_lock_does_not_fail_the_waiter(db: Any) -> None:
+    """The line outlived the statement limit and failed the waiting job (#1920)."""
+    holder = _second()
+    try:
+        lock_entity_writes(holder)
+        release = threading.Timer(1.5, holder.rollback)
+        release.start()
+        db.execute("SET LOCAL statement_timeout = '500ms'")
+        lock_entity_writes(db)
+        release.join()
+        assert db.execute("SHOW statement_timeout").fetchone() == ("500ms",)
+        with pytest.raises(psycopg.errors.QueryCanceled):
+            db.execute("SELECT pg_sleep(5)")
+        db.rollback()
+        # The wait itself is still bounded.
+        lock_entity_writes(holder)
+        with pytest.raises(psycopg.errors.QueryCanceled):
+            lock_entity_writes(db, max_wait="300ms")
+    finally:
+        db.rollback()
+        holder.close()
+
+
 def test_source_resolve_skips_when_lock_busy(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
