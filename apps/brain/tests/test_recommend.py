@@ -61,6 +61,7 @@ class FakeRecommend:
         insight: int | None = None,
     ):
         self.insight = insight
+        self.metric: int | None = None
         self.option_text = option_text
         self.problem = problem
         self.duplicate_of = duplicate_of
@@ -78,6 +79,7 @@ class FakeRecommend:
             "problem": self.problem or f"Problem: {finding}",
             "duplicate_of": self.duplicate_of,
             "insight": self.insight,
+            "metric": self.metric,
             "explanations": [
                 {
                     "hypothesis": "Only one person can sign off, so work queues behind her.",
@@ -722,3 +724,39 @@ def test_followup_check_scheduled_and_recorded(
     # Undoing "done" takes the checks with it.
     post(status="running")
     assert card()["checks"] == []
+
+
+def test_recommendation_sized_when_metric_exists(
+    monkeypatch: pytest.MonkeyPatch, db: Any, client: Any, user_headers: Any
+) -> None:
+    from test_answer import _stored_metric
+
+    from brain.api.recommend import _worth
+
+    _seed(db, monkeypatch)
+    fake = FakeRecommend(problem="Artwork waits on one approver")
+    fake.metric = 1
+    monkeypatch.setattr(resolve_mod, "_post_chat", fake)
+    run_recommend()
+
+    def card() -> dict[str, Any]:
+        return client.get("/recommendations", headers=user_headers).json()["recommendations"][0]
+
+    unsized = card()
+    assert unsized["size"] is None  # nothing is measured yet, so no number is offered
+    _stored_metric(db, ("2026-09-01", 10), ("2026-10-01", 12), ("2026-11-01", 22))
+    # The next pass meets the same finding and links the stored card.
+    run_recommend()
+    assert "1. Licensor approval time (days): Median days" in fake.prompts[-1]
+    sized = card()
+    assert sized["id"] == unsized["id"]
+    assert sized["size"] == (
+        "Licensor approval time was 22 days in Nov 2026 according to DesignFlow PLM. "
+        "The months just before averaged 11."
+    )
+    assert sized["worth"] == pytest.approx(2 * unsized["worth"])
+    better = {
+        "better": "lower",
+        "values": [{"period": f"2026-1{n}", "value": v, "dims": {}} for n, v in ((0, 9), (1, 3))],
+    }
+    assert _worth(40, 1, 1, [{"effort": "low"}], better) == 40
