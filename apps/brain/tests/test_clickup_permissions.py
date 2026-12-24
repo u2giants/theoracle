@@ -8,6 +8,7 @@ from __future__ import annotations
 import io
 import json
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -973,7 +974,16 @@ def test_private_space_is_used_company_wide_but_never_shown(sweep: _Sweep) -> No
         (usable["a2"],),
     ).fetchone()[0]
     cites = [
-        {"source_id": sid, "title": ref, "quote": "Synthetic raw text"}
+        {
+            "source_id": sid,
+            "title": ref,
+            "quote": "Synthetic raw text",
+            "source_title": ref,
+            "original_filename": "spec.pdf",
+            "external_ref": ref,
+            "storage_path": f"clickup/{ref}",
+            "url": f"{CDN}/{ref}.pdf",
+        }
         for ref, sid in sorted(usable.items())
     ] + [{"chunk_id": chunk, "quote": "Synthetic raw text"}]
     out = redact_mail(db, {"answer": "Synthetic finding.", "citations": cites})
@@ -1006,6 +1016,8 @@ def test_private_space_is_used_company_wide_but_never_shown(sweep: _Sweep) -> No
         (429, [False, True, True]),
         ([{"id": "PRIV", "private": False}], [False, False, False]),
         ([{"id": "PRIV"}], [False, True, True]),
+        ([{"id": "PRIV", "private": False}], [False, False, False]),
+        ([{"id": "PRIV", "private": True}], [False, True, True]),
     ):
         listed = spaces if isinstance(spaces, list) else []
         sweep.routes |= _workspace({"id": "OPEN", "private": False}, *listed)
@@ -1019,6 +1031,41 @@ def test_private_space_is_used_company_wide_but_never_shown(sweep: _Sweep) -> No
         "WHERE origin = 'clickup'"
     )
     assert hidden() == [True, True, True]
+
+
+def test_hourly_run_stores_spaces_without_holding_a_lock(
+    sweep: _Sweep, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime
+
+    from psycopg.pq import TransactionStatus
+
+    from brain.intake import clickup, collect
+
+    db = sweep.db
+    db.execute(
+        "UPDATE cmap.connector_state SET cursor = '{\"kept\": 1}' WHERE origin = 'clickup'"
+    )
+    db.commit()
+    sweep.routes |= _workspace({"id": "PRIV", "private": True})
+    seen = []
+
+    def tasks(*_a: Any, **_k: Any) -> Any:
+        seen.append(db.info.transaction_status)
+        return iter(())
+
+    monkeypatch.setattr(clickup, "collect", tasks)
+    stub = _client(sweep.routes)
+    monkeypatch.setattr(collect.httpx, "Client", lambda **_k: stub)
+    monkeypatch.setattr(
+        collect, "get_settings", lambda: SimpleNamespace(clickup_api_token="synthetic")
+    )
+    monkeypatch.setattr(collect, "_people", lambda _p: [])
+    collect._fetch_clickup(db, SimpleNamespace(), datetime.now(UTC))
+    assert seen == [TransactionStatus.IDLE]
+    assert db.execute(
+        "SELECT cursor FROM cmap.connector_state WHERE origin = 'clickup'"
+    ).fetchone()[0] == {"kept": 1, "clickup_spaces": {"PRIV": True}}
 
 
 def test_expired_link_is_refreshed_in_the_sweep(sweep: _Sweep) -> None:

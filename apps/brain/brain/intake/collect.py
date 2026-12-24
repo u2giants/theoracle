@@ -158,6 +158,7 @@ def _fetch_clickup(conn: Any, person: Person, since: datetime) -> PartitionResul
         headers={"Authorization": settings.clickup_api_token}, timeout=60
     ) as c:
         clickup_docs.refresh_spaces(conn, c)
+        conn.commit()  # hold no lock across the task requests
         for task, items in clickup.collect(
             c, _people(person), since, skip_unmatched=True
         ):
