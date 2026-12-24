@@ -97,6 +97,30 @@ function GapList({ gaps, isAdmin }: { gaps: Coverage['gaps']; isAdmin: boolean }
   );
 }
 
+type Asked = { question: string; times: number; answered: number; people: number };
+
+// #520 H4: only an admin sees what colleagues ask.
+function KeptAsking() {
+  const { data } = useBrain<{ asked: Asked[] }>('conversations/asked');
+  if (!data?.asked?.length) return null;
+  return (
+    <section className="space-y-2 rounded border p-4" data-testid="kept-asking">
+      <h2 className="font-semibold">What people keep asking</h2>
+      <ul className="space-y-1 text-sm">
+        {data.asked.map((item) => (
+          <li key={item.question}>
+            {item.question}{' '}
+            <span className="text-muted-foreground">
+              {item.times} times by {item.people} {item.people === 1 ? 'person' : 'people'},
+              answered {item.answered}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 function ProcessScores({ processes }: { processes: NonNullable<Coverage['processes']> }) {
   if (processes.length === 0) return null;
   return (
@@ -135,6 +159,7 @@ export function CoverageView({ isAdmin }: { isAdmin: boolean }) {
           {data.functions.length === 0 && data.gaps.length === 0 && (
             <p className="text-sm">Not counted yet.</p>
           )}
+          {isAdmin && <KeptAsking />}
           {company.length > 0 && (
             <section className="space-y-2 rounded border p-4">
               <h2 className="font-semibold">Across the company</h2>
