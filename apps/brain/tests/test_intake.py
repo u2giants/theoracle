@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import httpx
 import pytest
 from conftest import FIXTURES_DIR
 from fastapi.testclient import TestClient
@@ -378,7 +379,7 @@ def test_delete_answer_source(
     ).fetchone() == ("Jessica does", None)
 
 
-@pytest.mark.parametrize("route", ["bucket", "folder"])
+@pytest.mark.parametrize("route", ["bucket", "folder", "bucket-timeout"])
 def test_one_failed_file_does_not_stop_a_bulk_import(
     client: TestClient,
     admin_headers: dict[str, str],
@@ -400,6 +401,15 @@ def test_one_failed_file_does_not_stop_a_bulk_import(
         upload(key, data, content_type)
 
     monkeypatch.setattr(storage, "upload", flaky)
+    if route == "bucket-timeout":
+        route, download = "bucket", storage.download
+
+        def slow(key: str) -> bytes:
+            if key.endswith("a-bad.txt"):
+                raise httpx.ReadTimeout("")
+            return download(key)
+
+        monkeypatch.setattr(storage, "download", slow)
     body = {"json": {"path": str(tmp_path)}} if route == "folder" else {}
     response = client.post(f"/sources/import-{route}", headers=admin_headers, **body)
     assert response.status_code == 200, response.text

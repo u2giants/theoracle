@@ -1834,12 +1834,14 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
                     # A slow mailbox must not hold up another's access denial.
                     future = next(as_completed(ahead))
                     person, since = ahead.pop(future)
-                    _fetch_mail(
-                        conn,
-                        person,
-                        since,
-                        prefetched=future.result(),
-                    )
+                    prefetched = future.result()
+                    _fetch_mail(conn, person, since, prefetched=prefetched)
+                    if prefetched[1][2].skipped.get("catch_up_deferred"):
+                        # Unread mail would look absent below: read this
+                        # mailbox again before anything is withdrawn (#2072).
+                        conn.commit()
+                        report["failed"] += 1
+                        continue
                     conn.execute(
                         "UPDATE cmap.connector_state SET cursor = jsonb_set(cursor, "
                         "'{b1_reread_done}', COALESCE(cursor->'b1_reread_done', '[]'::jsonb) "

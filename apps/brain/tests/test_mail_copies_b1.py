@@ -386,6 +386,7 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
     db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch, departed_mailbox: bool
 ) -> None:
     from brain.intake import collect, ingest
+    from brain.intake.graph_mail import Stats
 
     recent = datetime.now(UTC) - timedelta(days=1)
     for key, ext in (
@@ -442,7 +443,7 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
 
     def fake_fetch(conn: Any, person: Any, since: datetime, **kw: Any) -> Any:
         # The provider read ran ahead in a worker thread and is handed over.
-        assert kw["prefetched"][1] == ("threads", "present", "stats")
+        assert kw["prefetched"][1] == ("threads", "present", Stats())
         mail_copies.record_occurrence(
             conn,
             tenant_id=TENANT,
@@ -466,7 +467,7 @@ def test_one_time_reread_quarantines_only_unheld_recent_mail(
         mailbox: str, since: datetime, tracked: list, floor: Any = None
     ) -> Any:
         reads.append(mailbox)
-        return ("threads", "present", "stats")
+        return ("threads", "present", Stats())
 
     monkeypatch.setattr(collect, "_fetch_mail", fake_fetch)
     monkeypatch.setattr(collect, "_read_mail", fake_read)
@@ -1343,3 +1344,41 @@ def test_mail_left_for_the_next_run_keeps_the_mailbox_incomplete(
         )
     full = run({})
     assert full["state"] == "fresh" and full["last_verified_at"] > T0
+
+
+def test_reread_withdraws_nothing_while_mail_is_left_unread(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2072: mail the re-read put off must not look absent from the mailbox."""
+    from brain.intake import collect
+    from brain.intake.graph_mail import Stats
+
+    monkeypatch.setenv("AZURE_TENANT_ID", TENANT)
+    recent = datetime.now(UTC) - timedelta(days=1)
+    db.execute(
+        "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, body_text, "
+        "content_hash, raw) VALUES ('email', '<late@x>', 'late', %s, 'late', md5('late'), %s)",
+        (recent, Json({"internetMessageId": "<late@x>"})),
+    )
+    db.execute("TRUNCATE cmap.intake_roster")
+    db.execute(
+        "INSERT INTO cmap.intake_roster (employee_id, email, display_name, origins) "
+        "VALUES (%s, %s, 'x', '{email}')",
+        (EMP_A, BOX_A),
+    )
+    db.execute(
+        "UPDATE cmap.connector_state SET status = 'healthy', backoff_until = NULL, "
+        "cursor = '{}'::jsonb WHERE origin = 'email'"
+    )
+    db.commit()
+    unread = ([], set(), Stats(skipped={"catch_up_deferred": 1}))
+    monkeypatch.setattr(collect, "_read_mail", lambda *_: unread)
+    with pytest.raises(RuntimeError, match="incomplete"):
+        collect.run_mail_reread()
+    assert db.execute(
+        "SELECT cursor->'b1_reread_done' FROM cmap.connector_state WHERE origin = 'email'"
+    ).fetchone() == ([],)
+    assert db.execute(
+        "SELECT retracted_at FROM cmap.intake_item WHERE external_id = '<late@x>'"
+    ).fetchone() == (None,)
+    assert mail_copies.freshness(db, TENANT, BOX_A)["state"] == "incomplete"

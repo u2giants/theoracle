@@ -26,6 +26,7 @@ from typing import Annotated, Any
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from psycopg import Connection
 from psycopg.types.json import Json
@@ -568,8 +569,8 @@ def import_bucket(user: Annotated[User, Depends(require_admin)]) -> dict[str, An
             kind = detect_kind(name, data[:8192])
             if kind in _ZIP_KINDS:
                 verify_office_zip(io.BytesIO(data), kind)
-        except (DetectError, storage_mod.StorageError) as exc:
-            errors.append({"key": key, "error": str(exc)})
+        except (DetectError, storage_mod.StorageError, httpx.HTTPError) as exc:
+            errors.append({"key": key, "error": str(exc) or type(exc).__name__})
             continue
         try:
             result = ingest_bytes(
