@@ -116,11 +116,15 @@ def test_one_embedding_failure_does_not_abort_the_run(monkeypatch):
         ("The 3-5-day delay.", "The unmeasured delay."),
         ("1,200 late orders.", "an unmeasured amount."),
         ("2000 units were late.", "an unmeasured amount were late."),
+        ("2000 late orders.", "an unmeasured amount."),
+        ("12 of 2000 customer orders.", "an unmeasured amount."),
         # Labels and dates are not measurements.
         ("Section 4.2 and PO 4512 for orders.", None),
         ("Since March 2026 the orders wait.", None),
         ("In 2026, customer orders declined.", None),
         ("In 2026 customer orders declined.", None),
+        ("In 2026, orders declined.", None),
+        ("Since March 2026 orders declined.", None),
     ],
 )
 def test_counts_are_found_in_common_phrasings(claim, kept):
