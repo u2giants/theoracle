@@ -100,3 +100,24 @@ def test_one_embedding_failure_does_not_abort_the_run(monkeypatch):
 
     assert stats["failed"] == 1 and stats["recommendations"] == 1
     assert stored == ["Second problem"]
+
+
+@pytest.mark.parametrize(
+    "claim, kept",
+    [
+        ("There is a 21-day delay.", "There is an unmeasured delay."),
+        ("The 21-day delay grew.", "The unmeasured delay grew."),
+        ("A 5-business-day wait.", "an unmeasured wait."),
+        ("12 late orders.", "an unmeasured amount."),
+        ("12 of 40 late customer orders.", "an unmeasured amount."),
+        ("It takes 3 to 5 days.", "It takes an unmeasured amount."),
+        # Labels and dates are not measurements.
+        ("Section 4.2 and PO 4512 for orders.", None),
+        ("Since March 2026 the orders wait.", None),
+    ],
+)
+def test_counts_are_found_in_common_phrasings(claim, kept):
+    """#2050: hyphens and describing words must not hide an invented count."""
+    assert recommend._scrub_claim(claim) == (kept or claim)
+    # The same phrasing in the evidence is a real number, so nothing is removed.
+    assert recommend._has_numbers([claim]) is (kept is not None)
