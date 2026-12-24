@@ -1,0 +1,79 @@
+"""One way to send a chat request for a named job (#2101).
+
+Every feature used to build its own request, and many forgot to say which job
+it was for, so the backup model chosen for that job in POP Admin was not used.
+Here the stage picks the model and always travels with the request.
+
+Quality grading (``eval/run.py``) does not use this module: a different grader
+would change scores without the answers changing.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+from brain import llm, seats
+from brain.config import Settings
+
+
+def stage_chat(
+    stage: str,
+    messages: list[dict[str, Any]],
+    settings: Settings,
+    *,
+    error_cls: type[Exception],
+    label: str,
+    timeout: float,
+    temperature: float | None = 0,
+    max_tokens: int | None = None,
+    response_format: dict[str, Any] | None = None,
+    reasoning: dict[str, Any] | None = None,
+    extra: dict[str, Any] | None = None,
+    model: str | None = None,
+    missing_model: str | None = None,
+    parse: Callable[[str], Any] | None = None,
+    task_scopes: tuple[str, ...] = ("text",),
+    before_send: Callable[[dict[str, Any]], None] | None = None,
+    _allow_model_fallback: bool = True,
+) -> dict[str, Any]:
+    """Send ``messages`` for ``stage`` and return the response body.
+
+    ``model`` overrides the stage's own model; the backup still comes from the
+    stage. ``missing_model`` is the caller's text for "no model is set".
+    Options left as ``None`` are not sent. ``extra`` holds any other request
+    field, such as ``provider``. With ``parse``, a reply that is not the wanted
+    JSON gets one repair re-ask (``llm.post_chat_json_body``).
+    """
+    if stage not in seats.STAGES:
+        raise ValueError(f"unknown model stage {stage!r}")
+    model = model or seats.stage_model(settings, stage)
+    if not model:
+        raise error_cls(
+            missing_model or f"no model is set for stage {stage} on POP Admin AI Settings"
+        )
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+    }
+    optional = {
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "response_format": response_format,
+        "reasoning": reasoning,
+    }
+    payload.update({key: value for key, value in optional.items() if value is not None})
+    payload.update(extra or {})
+    options: dict[str, Any] = {
+        "settings": settings,
+        "timeout": timeout,
+        "error_cls": error_cls,
+        "label": label,
+        "stage": stage,
+        "task_scopes": task_scopes,
+        "before_send": before_send,
+        "_allow_model_fallback": _allow_model_fallback,
+    }
+    if parse is not None:
+        return llm.post_chat_json_body(payload, parse=parse, **options)
+    return llm.post_chat_with_rescue(payload, **options)

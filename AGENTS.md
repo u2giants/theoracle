@@ -6,7 +6,7 @@ Read this first. It is the canonical operating guide for developers and AI codin
 
 Every new Markdown file opens with the four-key header (`summary`, `kind`, `status`, `read-when`); then regenerate the index with `ai-doc-health --repo . --fix-index` (never hand-edit `docs/INDEX.md`). Rules: `.doc-health.json`, and `docs/doc-health.md` in `popcre/ai-devops`.
 
-**Ask staff only in a shared group chat (owner rule, 2026-12-22).** An AI never messages a staff member privately. It asks in the Teams group with that person, Albert and Albert's Claude, named `<Name>+Claude+Albert`. This grants no permission to send. [Full rule](https://github.com/popcre/shared-db/blob/main/docs/business-rules/company-operations-and-systems-of-record.md#ops-10-ai-asks-staff-only-in-a-shared-group-chat).
+**Ask staff only in a shared group chat (owner rule, 2026-12-22).** An AI never messages a staff member privately. It asks in the Teams group with that person, Albert and Albert's Claude, named `<Name>+Claude+Albert`. This grants no permission to send. **Exception (owner, 2026-12-24):** Oracle's own interview bot may ask people one to one; it stays off until the accuracy work is complete. [Full rule](https://github.com/popcre/shared-db/blob/main/docs/business-rules/company-operations-and-systems-of-record.md#ops-10-ai-asks-staff-only-in-a-shared-group-chat).
 
 ## 0. Core intent — read before anything else (owner, 2026-12-17)
 
@@ -85,7 +85,7 @@ to "AGENTS.md §N" means the file below. Read only the file(s) your task needs.
 | §7 Task-to-file navigation | [`docs/agents/07-task-to-file-navigation.md`](docs/agents/07-task-to-file-navigation.md) | Deciding which files to edit for a common change (workers, Teams/Recall, UI, APIs) |
 | §8 Data model and external identifiers | [`docs/agents/08-data-model-and-external-identifiers.md`](docs/agents/08-data-model-and-external-identifiers.md) | Schema, migrations, external IDs, data flow |
 | §9 Container and service inventory | [`docs/agents/09-container-and-service-inventory.md`](docs/agents/09-container-and-service-inventory.md) | Which services/projects exist and where they run |
-| §11 Intentional quirks and non-obvious decisions | [`docs/agents/11-intentional-quirks.md`](docs/agents/11-intentional-quirks.md) | **Before changing any behavior** that looks odd — model routing, providers, retrieval, extraction, quotes, migrations, MCP, Teams, caches, China layer |
+| §11 Intentional quirks and non-obvious decisions | [`docs/agents/11-intentional-quirks.md`](docs/agents/11-intentional-quirks.md) | **Before changing any behavior** that looks odd — model routing, providers, answer search, reports, uploaded documents, employee access, migrations, MCP, Teams, Chinese |
 | §12 Credentials and environment | [`docs/agents/12-credentials-and-environment.md`](docs/agents/12-credentials-and-environment.md) | Env vars, secrets, 1Password, local `.env.local`, production database access |
 | §13 Deployment, incl. **Release & CI/CD policy** | [`docs/agents/13-deployment.md`](docs/agents/13-deployment.md) | **Before any commit, push, branch/PR decision, deploy, worker deploy, or migration** — it holds the binding branch model, release path, and migration-path rules |
 | §14 Critical incidents | [`docs/agents/14-critical-incidents.md`](docs/agents/14-critical-incidents.md) | Investigating a bug/incident; touching providers, migrations, Drizzle journal, batch, webhooks, Trigger.dev environments, or Entra secrets |

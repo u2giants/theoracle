@@ -188,6 +188,27 @@ def test_slice_routes_respect_auth(
     assert missing.status_code == 404
 
 
+def test_admin_sees_only_what_the_admin_may_read(
+    db: Any, client: Any, user_headers: dict[str, str], admin_headers: dict[str, str]
+) -> None:
+    """#2156: another person's slice is filtered for the administrator reading it."""
+    _seed(db)
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', "
+        "allowed_employee_ids = ARRAY[%s::uuid]",
+        (EMPLOYEE_ID,),
+    )
+    db.commit()
+    mine = client.get("/onboarding/slice/me", headers=user_headers).json()
+    assert len(mine["threads"]) == 1 and mine["accounts"] and mine["decisions"] and mine["flows"]
+    seen = client.get(f"/onboarding/slice/{EMPLOYEE_ID}", headers=admin_headers).json()
+    for part in ("threads", "accounts", "decisions", "flows"):
+        assert seen[part] == [], part
+    prompts = " ".join(p["prompt"] for p in seen["starter_prompts"])
+    for hidden in ("Acme Retail", "Artwork approval", "Licensor review"):
+        assert hidden not in prompts
+
+
 def test_slice_indexes_exist(db: Any) -> None:
     """The slice's three lookups each have an index (production took 7.6 s without)."""
     names = {

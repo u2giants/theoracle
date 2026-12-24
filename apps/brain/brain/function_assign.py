@@ -716,7 +716,8 @@ def backfill_eval_functions(conn: Any) -> int:
     """Pre-fill ``cmap.eval_question.function`` from the B1 question metadata.
 
     Idempotent: only rows whose ``function`` is still NULL are filled, so an
-    admin's later edit on the eval page is never clobbered.
+    admin's later edit on the eval page is never clobbered. A question naming
+    exactly one known department also gets its ``function_id`` (#2104).
     """
     if not B1_SEED_PATH.exists():
         return 0
@@ -738,6 +739,12 @@ def backfill_eval_functions(conn: Any) -> int:
         ).fetchone()
         if row is not None:
             filled += 1
+    # The array holds keys or display names.
+    conn.execute(
+        "UPDATE cmap.eval_question q SET function_id = f.id FROM cmap.function f "
+        "WHERE q.function_id IS NULL AND cardinality(q.function) = 1 "
+        "AND (f.key = q.function[1] OR lower(f.name) = lower(q.function[1]))"
+    )
     return filled
 
 

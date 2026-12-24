@@ -123,16 +123,21 @@ def _accounts(
     return [{"id": r[0], "name": r[1], "type": r[2], "mentions": int(r[3])} for r in rows]
 
 
-def _flows(conn: Any, function_id: str | None, role_id: str | None) -> list[dict[str, Any]]:
+def _flows(
+    conn: Any, function_id: str | None, role_id: str | None, reader_id: str
+) -> list[dict[str, Any]]:
+    """Processes the reader can trace to at least one document they may open."""
     if function_id is None and role_id is None:
         return []
+    vis_sql, vis_params = source_visible_sql("s", reader_id)
     rows = conn.execute(
         "SELECT f.id::text, f.title FROM cmap.process_flow f "
         "WHERE f.lifecycle_state NOT IN ('deprecated', 'superseded') "
         "AND (f.function_id = %s::uuid OR EXISTS (SELECT 1 FROM cmap.flow_step st "
         "  WHERE st.flow_id = f.id AND st.performer_role_entity_id = %s::uuid)) "
+        f"AND EXISTS (SELECT 1 FROM cmap.source s WHERE s.id = ANY(f.sources) AND {vis_sql}) "
         "ORDER BY cardinality(f.sources) DESC, f.title LIMIT %s",
-        (function_id, role_id, MAX_FLOWS),
+        [function_id, role_id, *vis_params, MAX_FLOWS],
     ).fetchall()
     return [{"id": r[0], "title": r[1]} for r in rows]
 
@@ -172,9 +177,9 @@ def _decisions(
 
 
 def _questions(
-    conn: Any, employee_id: str, entity_ids: list[str]
+    conn: Any, employee_id: str, entity_ids: list[str], reader_id: str | None = None
 ) -> list[dict[str, Any]]:
-    shown_sql, shown_params = question_shown_sql("q", employee_id)
+    shown_sql, shown_params = question_shown_sql("q", reader_id or employee_id)
     rows = conn.execute(
         "SELECT id::text, question FROM cmap.open_question q "
         "WHERE state IN ('open', 'asked') AND (target_employee_id = %s "
@@ -252,7 +257,11 @@ def starter_prompts(slice_: dict[str, Any]) -> list[dict[str, str]]:
     ]
 
 
-def build_slice(conn: Any, employee_id: str) -> dict[str, Any] | None:
+def build_slice(
+    conn: Any, employee_id: str, reader_id: str | None = None
+) -> dict[str, Any] | None:
+    """The employee's slice, holding only what ``reader_id`` (default: they) may read."""
+    reader_id = reader_id or employee_id
     employee = _employee(conn, employee_id)
     if employee is None:
         return None
@@ -261,7 +270,7 @@ def build_slice(conn: Any, employee_id: str) -> dict[str, Any] | None:
         "department"
     ] else None
     function_id = function["id"] if function else None
-    threads = _threads(conn, employee["email"], employee_id)
+    threads = _threads(conn, employee["email"], reader_id)
     entity_ids = [x for x in (person_id, role and role["id"]) if x]
     slice_: dict[str, Any] = {
         "employee": {
@@ -275,12 +284,12 @@ def build_slice(conn: Any, employee_id: str) -> dict[str, Any] | None:
         if function
         else None,
         "threads": threads,
-        "accounts": _accounts(conn, [t["source_id"] for t in threads], employee_id),
-        "flows": _flows(conn, function_id, role["id"] if role else None),
+        "accounts": _accounts(conn, [t["source_id"] for t in threads], reader_id),
+        "flows": _flows(conn, function_id, role["id"] if role else None, reader_id),
         "function_summary": _function_summary(conn, function_id),
-        "decisions": _decisions(conn, function_id, employee_id),
-        "open_questions": _questions(conn, employee["id"], entity_ids),
-        "open_conflicts": _open_conflicts(conn, employee_id, entity_ids),
+        "decisions": _decisions(conn, function_id, reader_id),
+        "open_questions": _questions(conn, employee["id"], entity_ids, reader_id),
+        "open_conflicts": _open_conflicts(conn, reader_id, entity_ids),
         "playbook_available": _playbook_available(conn),
     }
     slice_["starter_prompts"] = starter_prompts(slice_)
@@ -300,9 +309,8 @@ def my_slice(user: Annotated[User, Depends(current_user)]) -> dict[str, Any]:
 def employee_slice(
     employee_id: UUID, admin: Annotated[User, Depends(require_admin)]
 ) -> dict[str, Any]:
-    del admin
     with get_pool().connection() as conn:
-        body = build_slice(conn, str(employee_id))
+        body = build_slice(conn, str(employee_id), admin.employee_id)
     if body is None:
         raise HTTPException(status_code=404, detail="employee not found")
     return body

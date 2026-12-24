@@ -103,6 +103,8 @@ EXPECTED_TABLES = {
     "insight",  # added by #520 I1 (sql/102_insights.sql)
     "gap",  # added by #520 F1 (sql/103_gaps.sql)
     "function_coverage",  # added by #520 F6 (sql/103_gaps.sql)
+    "conversation",  # added by #520 H4 (sql/104_conversations.sql)
+    "conversation_turn",  # added by #520 H4 (sql/104_conversations.sql)
 }
 
 

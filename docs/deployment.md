@@ -34,13 +34,17 @@ This file describes the current deploy and release path that exists in the repo 
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "nextjs",
   "buildCommand": "pnpm run build:vercel",
-  "installCommand": "pnpm install --frozen-lockfile=false",
+  "installCommand": "pnpm install --frozen-lockfile",
   "outputDirectory": "apps/web/.next"
 }
 ```
 
 `build:vercel` runs the production web build. Keeping `vercel.json` short is required because Vercel rejects `buildCommand` values over 256
 characters. `verify:vercel-contract` enforces that limit and the delegation in CI.
+
+Browser protection headers for every reply are set in `apps/web/lib/security-headers.ts`, loaded by `next.config.ts`, and
+nowhere else. Only Oracle itself may show Oracle in a frame; to allow another POP application, add its address to
+`frame-ancestors` and remove `X-Frame-Options`.
 
 ### Brain service
 
@@ -191,10 +195,7 @@ Unknowns to verify through dashboards when CLI/API cannot expose them: the Supab
 ### FalkorDB graph stores (hetz / Coolify)
 
 - Follow `docs/implementation/falkordb-coolify-deploy-plan.md` §10 (stop, then delete each role's service with volumes kept).
-- [ ] **Remove DNS record `oracle-graph.designflow.app`** (DNS-only `A` → hetz, Cloudflare record id
-  `32019fc3aeb47e529ba7287cb0c84b2e`) — only when BOTH roles are being removed, because the record is shared.
-  Pass: `dig +short oracle-graph.designflow.app` returns nothing. Tick the matching rollback item on
-  u2giants/theoracle#27.
+- [x] DNS record `oracle-graph.designflow.app` was removed on 2026-12-24 (u2giants/theoracle#2016).
 
 ### Database
 
