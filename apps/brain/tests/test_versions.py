@@ -631,6 +631,19 @@ def test_trigger_lookup_path_preserves_contract(db: Any) -> None:
     assert _relation_status(db, rel_id) == "current"
 
 
+def test_replayed_migration_keeps_the_guard_pinned(db: Any) -> None:
+    """#1091: start-up replays 028 before 065; the guard is pinned throughout."""
+    from brain.db import run_sql
+    from brain.migrate import SQL_DIR
+
+    run_sql(SQL_DIR / "028_source_versions.sql")
+    (config,) = db.execute(
+        "SELECT proconfig FROM pg_catalog.pg_proc "
+        "WHERE oid = 'cmap.relation_status_guard()'::regprocedure"
+    ).fetchone()
+    assert config == ["search_path=pg_catalog, pg_temp"]
+
+
 def test_title_key_folds_extensions_and_case() -> None:
     """Same normalised title for the revision cases detection must catch."""
     assert title_key("Widget Policy.pdf") == title_key("WIDGET POLICY")
