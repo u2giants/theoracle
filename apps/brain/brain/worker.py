@@ -91,8 +91,6 @@ HANDLERS: dict[str, Handler] = {
     "proactive_tick": handle_proactive_tick,
     "curate_learnings": handle_curate_learnings,
     "resolve": handle_resolve,
-    # Queued before the passage fill got its own thread (#1920); nothing to do.
-    "passage_index": lambda job: None,
     "function_assign": handle_function_assign,
     "process_pass": handle_process_pass,
     "contradictions": handle_contradictions,

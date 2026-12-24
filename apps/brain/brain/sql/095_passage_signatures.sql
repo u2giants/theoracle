@@ -41,13 +41,16 @@ CREATE TABLE IF NOT EXISTS cmap.chunk_passage (
 CREATE INDEX IF NOT EXISTS chunk_passage_key_idx
   ON cmap.chunk_passage (key, source_id, chunk_id);
 
--- Progress of the one-time fill; search uses the tables only once done_at is set.
+-- Search uses the tables only once done_at is set. The one-time fill of older
+-- passages set it; a new database has none to fill, so it starts done.
 CREATE TABLE IF NOT EXISTS cmap.passage_backfill (
   id boolean PRIMARY KEY DEFAULT true CHECK (id),
   last_chunk uuid NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000',
   done_at timestamptz
 );
-INSERT INTO cmap.passage_backfill (id) VALUES (true) ON CONFLICT DO NOTHING;
+INSERT INTO cmap.passage_backfill (id, done_at)
+SELECT true, CASE WHEN NOT EXISTS (SELECT 1 FROM cmap.chunk) THEN now() END
+ON CONFLICT DO NOTHING;
 
 -- A shared entry is written once and rewritten only when the same text gets a
 -- really different vector (a new embedding model). Copies, the fill and daily

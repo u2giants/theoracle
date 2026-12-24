@@ -8,29 +8,17 @@ reads the passages that hold those texts under the same filters as every other
 passage search. Visibility, function scope, supersession and retraction are
 read from the passage and its source at question time, never stored here.
 
-``brain/sql/095`` keeps the tables current with a trigger; ``run_backfill``
-fills them once for passages written before it.
+``brain/sql/095`` keeps the tables current with a trigger. Passages written
+before it were filled in once, on 2026-12-23.
 """
 
 from __future__ import annotations
 
-import logging
-import threading
 from collections.abc import Callable
 from typing import Any
 
-import psycopg
-
 from brain.config import get_settings
 from brain.db import get_pool
-
-logger = logging.getLogger(__name__)
-
-# The fill takes a fresh connection per batch, which pauses it while a question
-# is being answered (brain/questions.py).
-BACKFILL_BATCH = 500
-BACKFILL_REST_S = 0.2
-BACKFILL_WAIT_S = 30.0  # after a failed batch, and while draining
 
 # Texts re-ranked by vector. Measured 2026-12-24 on 609,000 production texts,
 # 44 questions company-wide: 98.5% of the closest found on average and never
@@ -39,85 +27,6 @@ CANDIDATES = 1000
 # Company-wide, the most signatures looked through for that many permitted texts.
 # Looking stops as soon as there are enough.
 SCANNED = 40_000
-
-_BACKFILL_SQL = """
-WITH b AS MATERIALIZED (
-  SELECT id, source_id, cmap.passage_key(text) AS key, embedding
-  FROM cmap.chunk WHERE id > %(after)s ORDER BY id LIMIT %(size)s FOR SHARE
-), e AS (
-  SELECT DISTINCT ON (key) key, embedding FROM b WHERE embedding IS NOT NULL ORDER BY key
-), v AS (
-  INSERT INTO cmap.passage_vector (key, embedding)
-  SELECT key, l2_normalize(embedding)::halfvec(1024) FROM e ORDER BY key
-  ON CONFLICT (key) DO NOTHING
-), g AS (
-  INSERT INTO cmap.passage_signature (key, bits)
-  SELECT key, binary_quantize(embedding)::bit(1024) FROM e ORDER BY key
-  ON CONFLICT (key) DO NOTHING
-), m AS (
-  INSERT INTO cmap.chunk_passage (chunk_id, key, source_id)
-  SELECT id, key, source_id FROM b WHERE embedding IS NOT NULL
-  ON CONFLICT (chunk_id) DO NOTHING
-)
-SELECT count(*), (SELECT id FROM b ORDER BY id DESC LIMIT 1) FROM b
-"""
-
-
-def backfill_batch(conn: psycopg.Connection, size: int = BACKFILL_BATCH) -> bool:
-    """Fill the next ``size`` passages and commit; True once nothing is left."""
-    conn.execute("SET LOCAL statement_timeout = '60s'")
-    after, done_at = conn.execute(
-        "SELECT last_chunk, done_at FROM cmap.passage_backfill FOR UPDATE"
-    ).fetchone()
-    if done_at is not None:
-        conn.commit()
-        return True
-    count, last = conn.execute(_BACKFILL_SQL, {"after": after, "size": size}).fetchone()
-    done = count < size
-    conn.execute(
-        "UPDATE cmap.passage_backfill SET last_chunk = COALESCE(%s, last_chunk), "
-        "done_at = CASE WHEN %s THEN now() END",
-        (last, done),
-    )
-    conn.commit()
-    return done
-
-
-def run_backfill(stop: threading.Event, should_pause: Callable[[], bool]) -> None:
-    """Fill the tables, then end; ``should_pause`` holds it during a drain.
-
-    It has its own thread, named ``brain-*`` so each batch also waits while a
-    question is answered. As a queued job it sat behind hour-long syncs before
-    every slice.
-
-    The saved position is locked while a batch runs, so two fills (old and new
-    container during a release) take turns and never redo or skip passages.
-
-    One-time code: once ``done_at`` is set, delete this, ``backfill_batch``,
-    its thread in ``__main__``, the ``passage_index`` handler and their tests.
-    """
-    while not stop.is_set():
-        try:
-            if should_pause():
-                stop.wait(BACKFILL_WAIT_S)
-                continue
-            with get_pool().connection() as conn:
-                if ready(conn):
-                    return
-                done = backfill_batch(conn)
-            if done:
-                with get_pool().connection() as conn:
-                    conn.execute(
-                        "ANALYZE cmap.passage_signature, cmap.passage_vector, cmap.chunk_passage"
-                    )
-                    conn.commit()
-                logger.info("passage index fill finished")
-                return
-        except Exception:  # noqa: BLE001 - the cursor is saved; try again
-            logger.warning("passage index fill batch failed", exc_info=True)
-            stop.wait(BACKFILL_WAIT_S)
-            continue
-        stop.wait(BACKFILL_REST_S)
 
 
 def keep_signatures_cached() -> None:
