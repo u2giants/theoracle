@@ -40,9 +40,10 @@ def test_sweep_runs_while_main_worker_is_busy(monkeypatch: Any) -> None:
 
 def test_failed_sweep_is_retried_with_the_same_cutoff(monkeypatch: Any) -> None:
     """#1226: a database hiccup must not leave dead jobs running until a restart."""
-    stop, cutoffs = threading.Event(), []
+    stop, swept, cutoffs = threading.Event(), threading.Event(), []
 
     def _requeue(cutoff: Any) -> int:
+        assert not swept.is_set(), "rebuilds wait until the sweep succeeds"
         cutoffs.append(cutoff)
         if len(cutoffs) == 1:
             raise RuntimeError("database unavailable")
@@ -50,10 +51,11 @@ def test_failed_sweep_is_retried_with_the_same_cutoff(monkeypatch: Any) -> None:
 
     monkeypatch.setattr(worker, "ORPHAN_GRACE_SECONDS", 0.0)
     monkeypatch.setattr(worker, "POLL_SECONDS", 0.01)
-    monkeypatch.setattr(worker, "_orphans_swept", threading.Event())
+    monkeypatch.setattr(worker, "_orphans_swept", swept)
     monkeypatch.setattr(worker, "requeue_orphans", _requeue)
     worker._sweep_orphans_after_grace(stop, "boot")
     assert cutoffs == ["boot", "boot"]
+    assert swept.is_set()
 
 
 def test_cutoff_is_read_before_any_worker_starts(monkeypatch: Any) -> None:

@@ -58,8 +58,8 @@ def test_read_killed_by_restarts_too_often_fails(db: Any, monkeypatch: Any) -> N
     assert requeue_orphans(boot_time()) == 1
     assert ended == [(sid, True)], "a waiting interview hears about the failed read"
     assert db.execute(
-        "SELECT payload FROM cmap.job WHERE id = %s", (first,)
-    ).fetchone() == ({"restarts": 1},)
+        "SELECT payload, attempts FROM cmap.job WHERE id = %s", (first,)
+    ).fetchone() == ({"restarts": 1}, 2), "a restart uses up no ordinary try"
     states = dict(db.execute("SELECT id, state FROM cmap.job").fetchall())
     assert states[poison] == "failed"
     assert states[first] == "queued"

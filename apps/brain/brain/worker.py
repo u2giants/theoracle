@@ -626,11 +626,10 @@ def _sweep_orphans_after_grace(stop: threading.Event, booted_at: Any) -> None:
     while not stop.is_set():
         try:
             requeue_orphans(booted_at)
+            _orphans_swept.set()
             return
         except Exception as exc:
             logger.warning("orphaned job sweep failed: %s", exc)
-        finally:
-            _orphans_swept.set()
         stop.wait(POLL_SECONDS)
 
 
@@ -665,9 +664,12 @@ def requeue_orphans(started_before: Any) -> int:
         rows = conn.execute(
             "UPDATE cmap.job SET state = 'queued', started_at = NULL, "
             "payload = CASE WHEN kind = ANY(%s) THEN jsonb_set(payload, '{restarts}', "
-            "to_jsonb(COALESCE((payload->>'restarts')::int, 0) + 1)) ELSE payload END "
+            "to_jsonb(COALESCE((payload->>'restarts')::int, 0) + 1)) ELSE payload END, "
+            # Counted above, so it does not also use up one of the ordinary tries.
+            "attempts = CASE WHEN kind = ANY(%s) THEN GREATEST(attempts - 1, 0) "
+            "ELSE attempts END "
             "WHERE state = 'running' AND started_at < %s RETURNING id",
-            (list(ORPHAN_FAIL_KINDS), started_before),
+            (list(ORPHAN_FAIL_KINDS), list(ORPHAN_FAIL_KINDS), started_before),
         ).fetchall()
         conn.commit()
     for source_id in source_ids:
