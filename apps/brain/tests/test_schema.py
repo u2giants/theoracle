@@ -100,6 +100,7 @@ EXPECTED_TABLES = {
     "eval_approver",  # added by #768 Step 5.5 (sql/050_hybrid_lexical_and_trace.sql)
     "metric_def",  # added by #520 J1 (sql/101_metrics.sql)
     "metric_value",  # added by #520 J1 (sql/101_metrics.sql)
+    "insight",  # added by #520 I1 (sql/102_insights.sql)
 }
 
 
