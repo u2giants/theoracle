@@ -15,6 +15,7 @@ from psycopg_pool import PoolTimeout
 
 from brain.chain import handle_ensure_chain, maybe_queue_ensure_chain
 from brain.config import get_settings
+from brain.consultant import handle_consultant_refresh, maybe_queue_consultant_refresh
 from brain.contradictions import handle_contradictions
 from brain.correction_triage import handle_triage_correction_note
 from brain.db import INTAKE_LANE, MAIN_LANE, current_lane, get_pool, insert_job
@@ -122,6 +123,7 @@ HANDLERS: dict[str, Handler] = {
     "meeting_sweep": handle_meeting_sweep,
     "triage_correction_note": handle_triage_correction_note,
     "glossary_drift": handle_glossary_drift,
+    "consultant_refresh": handle_consultant_refresh,
     "eval_draft": handle_eval_draft,
 }
 
@@ -271,6 +273,9 @@ PRIORITY_KINDS: tuple[str, ...] = (
     # The hourly Teams transcript collection (about 6 minutes) sat queued from
     # 2026-12-22 behind about 29,000 mail reads and decisions (#593).
     "meeting_sweep",
+    # The daily consultant pass, about 10 minutes a run, would wait behind the
+    # same backlog (#520).
+    "consultant_refresh",
 )
 
 
@@ -827,6 +832,7 @@ def _run_main_schedules(stop: threading.Event | None = None) -> None:
         ("meeting sweep scheduling", maybe_queue_meeting_sweep),
         ("chain healing scheduling", maybe_queue_ensure_chain),
         ("glossary drift scheduling", maybe_queue_glossary_drift),
+        ("consultant refresh scheduling", maybe_queue_consultant_refresh),
         ("eval draft scheduling", maybe_queue_eval_draft),
         ("proactive tick scheduling", maybe_queue_proactive_tick),
         ("usage learning scheduling", maybe_queue_curate_learnings),
