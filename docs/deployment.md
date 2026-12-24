@@ -42,6 +42,10 @@ This file describes the current deploy and release path that exists in the repo 
 `build:vercel` runs the production web build. Keeping `vercel.json` short is required because Vercel rejects `buildCommand` values over 256
 characters. `verify:vercel-contract` enforces that limit and the delegation in CI.
 
+Browser protection headers for every reply are set in `apps/web/lib/security-headers.ts`, loaded by `next.config.ts`, and
+nowhere else. Only Oracle itself may show Oracle in a frame; to allow another POP application, add its address to
+`frame-ancestors` and remove `X-Frame-Options`.
+
 ### Brain service
 
 Every `apps/brain` change merged to `main` publishes `ghcr.io/u2giants/theoracle-brain:<sha>` and `:latest`
