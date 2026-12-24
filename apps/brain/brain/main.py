@@ -52,7 +52,14 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await asyncio.to_thread(flush_observations)
 
 
-app = FastAPI(title="brain", lifespan=_lifespan)
+_docs = get_settings().brain_api_docs
+app = FastAPI(
+    title="brain",
+    lifespan=_lifespan,
+    docs_url="/docs" if _docs else None,
+    redoc_url="/redoc" if _docs else None,
+    openapi_url="/openapi.json" if _docs else None,
+)
 # Owner ruling 2026-12-13 (#768 B1): no user reads raw mail on any route.
 app.add_middleware(MailPrivacyMiddleware)
 app.include_router(sources_router)
