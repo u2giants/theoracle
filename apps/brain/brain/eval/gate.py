@@ -16,6 +16,12 @@ the same rule; a passing run is marked accepted through the brain's own
 ``POST /eval/runs/{id}/accept`` so the baseline chain survives without CI
 touching the database. ``.github/workflows/brain-quality.yml`` runs this after
 every verified deploy and nightly.
+
+A failed gate says which kind of failure it is (#546), in ``outcome`` and in
+the exit code, so an outage never reads as a quality drop:
+``regression`` (answers got worse or failed), ``unmeasured`` (the brain could
+not be reached or the run did not finish) and ``no_questions`` (no approved
+question exists, so there is nothing to score).
 """
 
 from __future__ import annotations
@@ -43,6 +49,24 @@ RECALL_KEYS = ("retrieval_recall", "budget_survival_recall")
 LIVE_ATTEMPTS = 60
 LIVE_INTERVAL_SECONDS = 20.0
 HTTP_TIMEOUT_SECONDS = 30.0
+# A restart or a busy moment answers 502/503 for a minute or two; only this
+# many failed polls in a row count as an outage.
+MAX_POLL_ERRORS = 6
+
+PASS = "pass"
+REGRESSION = "regression"
+UNMEASURED = "unmeasured"
+NO_QUESTIONS = "no_questions"
+# Not 1 or 2: a crash or a bad argument exits with those and must not be read
+# as a verdict on quality.
+EXIT_CODES = {PASS: 0, REGRESSION: 10, UNMEASURED: 11, NO_QUESTIONS: 12}
+HEADLINES = {
+    PASS: "gate PASS",
+    REGRESSION: "gate FAIL (quality)",
+    UNMEASURED: "gate NOT MEASURED (outage)",
+    NO_QUESTIONS: "gate NOT MEASURED (no approved questions)",
+}
+NO_QUESTIONS_ERROR = "no eval questions"
 
 
 @dataclass(frozen=True)
@@ -59,6 +83,21 @@ class GateDecision:
     recall: dict[str, float | None] | None = None
     department_scores: dict[str, float] | None = None
     acceptance: dict[str, Any] | None = None
+    failure: str = REGRESSION
+
+    @property
+    def outcome(self) -> str:
+        """``pass``, or which kind of failure this is."""
+        return PASS if self.passed else self.failure
+
+
+def _unmeasured(reason: str) -> GateDecision:
+    """No quality verdict: the run could not be made or read."""
+    return GateDecision(passed=False, reason=reason, failure=UNMEASURED)
+
+
+def _no_questions(reason: str) -> GateDecision:
+    return GateDecision(passed=False, reason=reason, failure=NO_QUESTIONS)
 
 
 def _question_errors(run: Mapping[str, Any]) -> list[str]:
@@ -116,12 +155,18 @@ def decide(
     }
     stopped = _models(latest).get("stopped_reason")
     if stopped:
-        return GateDecision(passed=False, reason=f"run stopped: {stopped}", **base)
+        return GateDecision(
+            passed=False, reason=f"run stopped: {stopped}", failure=UNMEASURED, **base
+        )
     if errors:
+        # Every question failing means nothing was scored; some failing while
+        # others answer is a fault in the answers.
+        nothing_scored = len(errors) == len(latest.get("results") or [])
         return GateDecision(
             passed=False,
             reason=f"{len(errors)} question error(s): {'; '.join(errors)}",
             error_count=len(errors),
+            failure=UNMEASURED if nothing_scored else REGRESSION,
             **base,
         )
     if acceptance is not None:
@@ -300,7 +345,7 @@ def run_gate() -> GateDecision:
             "FROM cmap.eval_run ORDER BY created_at DESC, id DESC LIMIT 1"
         ).fetchone()
         if row is None:
-            return GateDecision(passed=False, reason="no eval run to gate")
+            return _unmeasured("no eval run to gate")
         latest = {
             "id": row[0],
             "mean_score": row[2],
@@ -373,14 +418,23 @@ def live_gate(
         )
         response.raise_for_status()
     except httpx.HTTPError as exc:
-        return GateDecision(passed=False, reason=f"eval endpoint error: {exc}")
-    logger.info("live gate: eval queued=%s", response.json().get("queued"))
+        return _unmeasured(f"eval endpoint error: {exc}")
+    queued = response.json()
+    if queued.get("reason") == NO_QUESTIONS:
+        return _no_questions(str(queued.get("detail") or NO_QUESTIONS_ERROR))
+    logger.info("live gate: eval queued=%s", queued.get("queued"))
+    poll_errors = 0
+    job: Mapping[str, Any] = {}
     for _ in range(attempts):
         time.sleep(interval)
         try:
             payload = _run_payload(base, headers)
         except httpx.HTTPError as exc:
-            return GateDecision(passed=False, reason=f"run list error: {exc}")
+            poll_errors += 1
+            if poll_errors >= MAX_POLL_ERRORS:
+                return _unmeasured(f"run list error, {poll_errors} in a row: {exc}")
+            continue
+        poll_errors = 0
         runs = list(payload.get("runs") or [])
         for position, run in enumerate(runs):
             if str(run.get("id")) in before:
@@ -403,6 +457,7 @@ def live_gate(
                     return replace(
                         decision,
                         passed=False,
+                        failure=UNMEASURED,
                         reason=(
                             f"quality check passed but the accept call failed: "
                             f"{exc} (run not recorded as the baseline)"
@@ -414,16 +469,18 @@ def live_gate(
         # re-queues it: the plan fails the gate on "any error occurs", and
         # waiting out the backoff only delays the same verdict.
         if job.get("state") == "failed" or job.get("error"):
-            return GateDecision(
-                passed=False,
-                reason=f"eval job failed: {job.get('error') or 'no error text'}",
-            )
-    return GateDecision(passed=False, reason="timed out waiting for the eval run")
+            error = str(job.get("error") or "no error text")
+            if NO_QUESTIONS_ERROR in error:
+                return _no_questions(f"eval job failed: {error}")
+            return _unmeasured(f"eval job failed: {error}")
+    return _unmeasured(
+        "timed out waiting for the eval run "
+        f"(eval job {job.get('state') or 'not seen'})"
+    )
 
 
 def _summary(decision: GateDecision) -> str:
-    head = "gate PASS" if decision.passed else "gate FAIL"
-    parts = [f"{head}: {decision.reason}"]
+    parts = [f"{HEADLINES[decision.outcome]}: {decision.reason}"]
     if decision.run_id:
         parts.append(f"run {decision.run_id}")
     if decision.mean_score is not None:
@@ -464,12 +521,12 @@ def main(argv: list[str] | None = None) -> int:
         token = os.environ.get("BRAIN_SHARED_TOKEN") or ""
         if not base or not token:
             print("BRAIN_BASE_URL and BRAIN_SHARED_TOKEN are required with --live")
-            return 1
+            return EXIT_CODES[UNMEASURED]
         decision = live_gate(base, token)
     else:
         decision = run_gate()
     print(_summary(decision))
-    return 0 if decision.passed else 1
+    return EXIT_CODES[decision.outcome]
 
 
 if __name__ == "__main__":
