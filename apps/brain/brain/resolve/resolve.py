@@ -75,7 +75,7 @@ from brain.embed import embed_texts, vector_literal
 from brain.extract.relations import DEFAULT_MAX_FRONTIER_CALLS, _complete_items
 from brain.intake.retract import SHARED_SOURCE_SQL
 from brain.lang import detect_language
-from brain.llm import is_non_retryable_exception, post_chat_with_rescue
+from brain.llm import is_non_retryable_exception
 from brain.questions import pause_job_thread
 from brain.resolve.index import (
     EntityVectorCache,
@@ -84,6 +84,7 @@ from brain.resolve.index import (
     get_entity_vector_cache,
 )
 from brain.seats import stage_model
+from brain.stage_chat import stage_chat
 from brain.text_util import simplified_fold
 from brain.translate import upsert_translation
 
@@ -173,6 +174,12 @@ _NAME_VECTOR_CACHE_MAX = 50000
 _NAME_VECTOR_CACHE: OrderedDict[tuple[str, int, str], list[float]] = OrderedDict()
 _NAME_CACHE_LOCK = threading.Lock()
 
+# The job a _Frontier is asking for, so a refused call uses that job's backup
+# model. _post_chat keeps its signature: many tests replace it.
+_FRONTIER_STAGE: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "frontier_stage", default="resolve"
+)
+
 
 def _post_chat(
     messages: list[dict[str, Any]],
@@ -182,19 +189,16 @@ def _post_chat(
     """POST one frontier chat-completions request in JSON mode."""
     if settings.brain_frontier_model is None:
         raise ResolveError("no model is set for this stage on POP Admin AI Settings")
-    return post_chat_with_rescue(
-        {
-            "model": settings.brain_frontier_model,
-            "messages": messages,
-            "temperature": 0,
-            "max_tokens": max_tokens,
-            "response_format": {"type": "json_object"},
-        },
-        settings=settings,
+    return stage_chat(
+        _FRONTIER_STAGE.get(),
+        messages,
+        settings,
+        model=settings.brain_frontier_model,
+        max_tokens=max_tokens,
+        response_format={"type": "json_object"},
         timeout=120.0,
         error_cls=ResolveError,
         label="frontier resolve",
-        stage="resolve",
     )
 
 
@@ -209,6 +213,7 @@ class _Frontier:
     def __init__(self, settings: Settings, stage: str = "resolve") -> None:
         # Resolve, community reports and recommendations share this client;
         # each gets its own seat, carried as the frontier model of a copy.
+        self.stage = stage
         self.settings = settings.model_copy(
             update={"brain_frontier_model": stage_model(settings, stage)}
         )
@@ -324,9 +329,13 @@ class _Frontier:
                     "rerun the resolve job to continue (resolved mentions are skipped)"
                 )
             self.usage["frontier_calls"] = used + 1
-        body = _post_chat(
-            [{"role": "user", "content": prompt}], self.settings, self.max_tokens
-        )
+        token = _FRONTIER_STAGE.set(self.stage)
+        try:
+            body = _post_chat(
+                [{"role": "user", "content": prompt}], self.settings, self.max_tokens
+            )
+        finally:
+            _FRONTIER_STAGE.reset(token)
         tokens = (body.get("usage") or {}).get("total_tokens")
         if isinstance(tokens, int):
             with self._lock:
