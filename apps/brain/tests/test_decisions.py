@@ -446,6 +446,49 @@ def test_routine_approval_sender_and_system_authors_are_not_deciders(
     assert dec.decider_allowed(cand, speaker="Manager Alpha", portal_template=False)
 
 
+def test_names_without_an_entity_are_kept_and_old_records_filled(
+    models, db, client, admin_headers, monkeypatch
+) -> None:
+    """#768 Step 4.2: a subject the map has no entity for is not lost."""
+    sid = _source(db, "doc-names")
+    _chunk(db, sid, EXCEPTION_TEXT)
+    header = _source(db, "doc-names-system")
+    _chunk(db, header, f"ClickUp: {EXCEPTION_QUOTE}", {"speaker": "ClickUp"})
+    monkeypatch.setattr(dec, "_post_chat", FakeModel([_item()]))
+    dec.extract_source(sid)
+    dec.extract_source(header)
+    names = (
+        "SELECT source_id::text, subject_text, decider_text, routine "
+        "FROM cmap.decision_record"
+    )
+    assert set(db.execute(names).fetchall()) == {
+        (header, "Widget Lamp", "", False),
+        (sid, "Widget Lamp", "Manager Alpha", False),
+    }
+    shown = client.get("/decisions", headers=admin_headers).json()["decisions"]
+    assert {d["subject_name"] for d in shown} == {"Widget Lamp"}
+    assert {d["decider_name"] for d in shown} == {"Manager Alpha", None}
+
+    # Records saved before the columns existed are filled from the stored reply.
+    db.execute(
+        "UPDATE cmap.decision_record SET subject_text = NULL, decider_text = NULL"
+    )
+    db.execute(
+        "UPDATE cmap.extraction SET payload = jsonb_set(payload, "
+        "'{decisions,0,routine}', 'true') WHERE stage = 'decision'"
+    )
+    db.commit()
+    assert dec.fill_names(db, limit=1) == 1
+    assert dec.fill_names(db) == 1
+    assert dec.fill_names(db) == 0
+    # A routine item never names a decider.
+    assert set(db.execute(names).fetchall()) == {
+        (header, "Widget Lamp", "", True),
+        (sid, "Widget Lamp", "", True),
+    }
+    db.commit()
+
+
 @pytest.mark.parametrize("confirmed_at", [None, "2026-06-01T00:00:00+00:00"])
 def test_snapshot_excludes_post_decision_state_and_marks_unknown(
     models, db, monkeypatch, confirmed_at

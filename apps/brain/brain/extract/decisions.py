@@ -70,6 +70,7 @@ _FUNCTIONS_READY_SQL = (
     "WHERE fj.kind = 'function_assign' AND fj.state = 'done')))"
 )
 PENDING_PAGE = 500
+NAME_FILL_BATCH = 500
 MIN_CONFIDENCE = 0.5
 MAX_TOKENS = 4000
 UNKNOWN = "unknown_at_decision_time"
@@ -581,7 +582,10 @@ def write_chunk(
         )
         person_id = None
         role_id = None
-        if decider_allowed(cand, speaker=speaker, portal_template=src.portal_template):
+        named = decider_allowed(
+            cand, speaker=speaker, portal_template=src.portal_template
+        )
+        if named:
             person_id = _entity_by_name(conn, cand.decider, ("Person",))
             role_id = _role_for_person(conn, person_id) or _entity_by_name(
                 conn, cand.decider_role, ("Role",)
@@ -603,8 +607,9 @@ def write_chunk(
             "decider_person_entity_id, function_id, condition_text, rationale_text, "
             "outcome_text, decided_at, decided_at_precision, source_id, chunk_id, quote, "
             "confidence, authority_tier, context_snapshot, snapshot_timing, embedding, "
-            "prompt_hash) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
-            "%s, %s, %s, %s, %s, %s, %s, %s::vector, %s)",
+            "prompt_hash, subject_text, decider_text, routine) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+            "%s, %s, %s, %s, %s, %s, %s, %s::vector, %s, %s, %s, %s)",
             (
                 cand.kind,
                 cand.title,
@@ -629,6 +634,9 @@ def write_chunk(
                 timing,
                 vector_literal(vector) if vector else None,
                 p_hash,
+                cand.subject,
+                cand.decider if named else "",
+                cand.routine,
             ),
         )
         written += 1
@@ -645,6 +653,52 @@ def write_chunk(
         ),
     )
     return written
+
+
+def fill_names(conn: Any, limit: int = NAME_FILL_BATCH) -> int:
+    """Fill subject, decider and routine on records saved before 096.
+
+    Reads the stored extractor reply, so nothing is asked again. A record with
+    no stored reply gets an empty subject and is not looked at twice.
+    """
+    rows = conn.execute(
+        "SELECT d.id, c.locator, c.text, x.item, "
+        " (SELECT t.gate_scores->>'portal_template_domain' FROM cmap.intake_thread t "
+        "  WHERE t.source_id = d.source_id LIMIT 1) "
+        "FROM (SELECT * FROM cmap.decision_record WHERE subject_text IS NULL "
+        "  LIMIT %s FOR UPDATE SKIP LOCKED) d "
+        "JOIN cmap.chunk c ON c.id = d.chunk_id "
+        "LEFT JOIN LATERAL (SELECT i.item FROM cmap.extraction e "
+        "  CROSS JOIN LATERAL jsonb_array_elements(e.payload->'decisions') AS i(item) "
+        "  WHERE e.chunk_id = d.chunk_id AND e.stage = 'decision' "
+        "  AND e.prompt_hash = d.prompt_hash AND i.item->>'kind' = d.kind "
+        "  AND i.item->>'quote' = d.quote AND i.item->>'title' = d.title "
+        "  LIMIT 1) x ON true",
+        (limit,),
+    ).fetchall()
+    for record_id, locator, text, item, portal in rows:
+        raw = item or {}
+        cand = Candidate(
+            kind="",
+            title="",
+            summary="",
+            quote="",
+            confidence=0.0,
+            decider=_text(raw.get("decider"), 200),
+            subject=_text(raw.get("subject"), 300),
+            routine=bool(raw.get("routine")),
+        )
+        named = decider_allowed(
+            cand,
+            speaker=_speaker(dict(locator or {}), text),
+            portal_template=bool(portal),
+        )
+        conn.execute(
+            "UPDATE cmap.decision_record SET subject_text = %s, decider_text = %s, "
+            "routine = %s WHERE id = %s",
+            (cand.subject, cand.decider if named else "", cand.routine, record_id),
+        )
+    return len(rows)
 
 
 def _record_drops(
@@ -763,6 +817,9 @@ def handle_decisions(job: dict[str, Any]) -> None:
     ``{"function_id": ..., "limit": N}`` is the single-function pilot backfill
     Step 4.2 samples before decisions may reach answers.
     """
+    with get_pool().connection() as conn:
+        fill_names(conn)
+        conn.commit()
     payload = job.get("payload") or {}
     source_id = str(payload.get("source_id") or "")
     function_id = str(payload.get("function_id") or "")
