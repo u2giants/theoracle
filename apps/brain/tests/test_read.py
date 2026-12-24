@@ -1024,6 +1024,7 @@ def test_clickup_image_reading_is_disabled_by_default(db, storage, monkeypatch) 
     from brain.config import Settings
     from brain.read import pipeline
 
+    monkeypatch.delenv("BRAIN_CLICKUP_IMAGE_READING_ENABLED", raising=False)
     monkeypatch.setattr(pipeline, "get_settings", lambda: Settings())
     calls = fake_vision(monkeypatch, "vision_flowchart.json")
     source_id = db.execute(
@@ -1054,6 +1055,7 @@ def test_disabled_clickup_image_with_chunks_returns_without_wiping_them(
     from brain.config import Settings
     from brain.read import pipeline
 
+    monkeypatch.delenv("BRAIN_CLICKUP_IMAGE_READING_ENABLED", raising=False)
     monkeypatch.setattr(pipeline, "get_settings", lambda: Settings())
     calls = fake_vision(monkeypatch, "vision_flowchart.json")
     source_id = db.execute(
@@ -1136,6 +1138,7 @@ def test_clickup_pdf_attachment_still_reads(db, storage, monkeypatch) -> None:
     from brain.config import Settings
     from brain.read import pipeline
 
+    monkeypatch.delenv("BRAIN_CLICKUP_IMAGE_READING_ENABLED", raising=False)
     monkeypatch.setattr(pipeline, "get_settings", lambda: Settings())
     fake_embeddings(monkeypatch)
     pdf_bytes = (FIXTURES_DIR / "licensing-approval-procedure.pdf").read_bytes()

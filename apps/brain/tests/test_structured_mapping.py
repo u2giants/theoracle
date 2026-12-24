@@ -481,18 +481,19 @@ def test_metric_hook_runs_only_when_metric_def_exists(
     structured.register_metric_hook(lambda conn, s, c, m, rows: seen.append(len(rows)))
     _add_mapping(client, admin_headers, MAPPING)
     source_id = _seed_csv(db)
-    assert db.execute("SELECT to_regclass('cmap.metric_def')").fetchone()[0] is None
-    structured.map_tabular_source(db, source_id)
-    assert seen == []
-    db.execute("CREATE TABLE cmap.metric_def (id int)")
-    db.execute("DELETE FROM cmap.extraction")
+    # A database that has not had sql/101_metrics.sql applied yet.
+    db.execute("ALTER TABLE cmap.metric_def RENAME TO metric_def_away")
     db.commit()
     try:
         structured.map_tabular_source(db, source_id)
-        assert seen == [2]
+        assert seen == []
     finally:
-        db.execute("DROP TABLE cmap.metric_def")
+        db.rollback()
+        db.execute("ALTER TABLE cmap.metric_def_away RENAME TO metric_def")
+        db.execute("DELETE FROM cmap.extraction")
         db.commit()
+    structured.map_tabular_source(db, source_id)
+    assert seen == [2]
 
 
 # ------------------------------------------------- review findings #789/#793

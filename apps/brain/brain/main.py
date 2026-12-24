@@ -22,6 +22,7 @@ from brain.api.learnings import router as learnings_router
 from brain.api.map import router as map_router
 from brain.api.mcp import router as mcp_router
 from brain.api.meetings import router as meetings_router
+from brain.api.metrics import router as metrics_router
 from brain.api.models import router as models_router
 from brain.api.onboarding import router as onboarding_router
 from brain.api.proactive import router as proactive_router
@@ -53,6 +54,7 @@ app.include_router(entities_router)
 app.include_router(eval_router)
 app.include_router(functions_router)
 app.include_router(flows_router)
+app.include_router(metrics_router)
 app.include_router(authority_router)
 app.include_router(decisions_router)
 app.include_router(proactive_router)

@@ -72,6 +72,12 @@ Evidence: docs/architecture.md
 
 <!-- kb-decision {"id":"oracle.oracle-pm-message-intake-project-manager-message-intake-607","kind":"incident","scope":"oracle-pm-message-intake","authority":"application","date":"2026-12-19","status":"settled","source":"docs/architecture.md#project-manager-message-intake-607","terms":["project manager message intake"],"bindings":["docs/architecture.md"],"includes":["Project-manager message intake follows the architecture contract documented in docs/architecture.md."],"excludes":["Excludes Oracle employee-facing operations and employee knowledge product."],"exception_to":[],"supersedes":[]} -->
 
+ClickUp's API returns the private flag on spaces only, never on folders or lists, so folders and lists inherit their space's permission and a list missing from the listing is quarantined.
+
+Evidence: apps/brain/brain/intake/clickup_docs.py
+
+<!-- kb-decision {"id":"oracle.clickup-permission-inheritance-clickup-permission-inheritance","kind":"incident","scope":"clickup-permission-inheritance","authority":"application","date":"2026-12-24","status":"settled","source":"docs/architecture.md#project-manager-message-intake-607","terms":["ClickUp private flag","ClickUp list permission","folder and list inherit space"],"bindings":[],"includes":["ClickUp's API returns the private flag on spaces only, never on folders or lists, so folders and lists inherit their space's permission and a list missing from the listing is quarantined."],"excludes":[],"exception_to":[],"supersedes":[]} -->
+
 ## Teams live meetings (Recall.ai)
 
 An admin (`POST /api/teams/live/start`) or a Teams user (`@The Oracle join

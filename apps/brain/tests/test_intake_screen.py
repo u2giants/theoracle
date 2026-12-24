@@ -115,9 +115,9 @@ def test_gate_prompt_masks_legacy_items_and_title() -> None:
     conn.execute.return_value.fetchall.side_effect = [
         [("email", KEY, FAKE_PW, None)],
         [
-            (None, FAKE_PW, {}),
-            (None, "legacy private text", {"headers": [{"name": "X-Api-Key", "value": "opaque"}]}),
-            (None, "Approved, ship Friday.", {}),
+            (None, FAKE_PW, {}, []),
+            (None, "legacy private text", {"headers": [{"name": "X-Api-Key", "value": "opaque"}]}, []),
+            (None, "Approved, ship Friday.", {}, []),
         ],
     ]
     (cand,) = gate._load_gate_candidates(conn)

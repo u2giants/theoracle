@@ -553,6 +553,28 @@ def test_sources_stay_interleaved_after_a_learning_boost(
     assert [hit["id"] for hit in hits] == ["a1", "b0", "a0", "a2", "a3"]
 
 
+def test_a_boost_never_moves_ordinary_evidence_ahead_of_authoritative() -> None:
+    """#2033: spreading sources again keeps each group's positions."""
+    from brain.learnings import authority_group, rerank
+
+    def hit(chunk_id: str, source_id: str, score: float, **extra: object) -> dict:
+        return {"id": chunk_id, "source_id": source_id, "score": score, **extra}
+
+    ranked = [
+        hit("gold1", "G", 0.9, authority_tier="gold"),
+        hit("gold2", "G", 0.8, authority_tier="gold"),
+        hit("a0", "A", 0.7),
+        hit("a1", "A", 0.69),
+        hit("b0", "B", 0.6),
+        hit("old", "C", 0.5, superseded=True),
+    ]
+    spread = answer._diversify_groups(rerank(ranked, {"a1": 0.15}))
+    assert [item["id"] for item in spread] == ["gold1", "gold2", "a1", "b0", "a0", "old"]
+    assert [authority_group(item) for item in spread] == [
+        authority_group(item) for item in ranked
+    ]
+
+
 def test_diversify_by_source_interleaves_round_robin() -> None:
     """#768: distinct sources lead round-robin before any source claims extra slots."""
     items = [

@@ -138,11 +138,13 @@ def require_current_map_report_inputs(
     # #1921: liveness is checked even when no mail moved (a ClickUp or file
     # retraction does not advance the map version). FOR SHARE makes a
     # concurrent retraction wait for this commit, then clear what it wrote.
+    # A source outside the map can be behind a disagreement or a flow (#1894).
+    # Its changes do not advance the map version, so its own is always compared.
     valid = conn.execute(
         "SELECT s.id FROM cmap.source s "
         "WHERE s.id = ANY(%s::uuid[]) AND s.retracted_at IS NULL "
-        "AND s.visibility_scope = 'workspace' AND s.map_eligible = true "
-        "AND (%s OR s.rights_version <= %s) FOR SHARE",
+        "AND s.visibility_scope = 'workspace' "
+        "AND ((s.map_eligible AND %s) OR s.rights_version <= %s) FOR SHARE",
         (unique_ids, unchanged, built_version),
     ).fetchall()
     if len(valid) != len(unique_ids):
@@ -451,8 +453,16 @@ def invalidate_reports(
                 (scoped_ids,),
             )
         )
-    elif clear_legacy_communities:
-        cleared_communities = bool(_clear_reports(conn, " AND source_ids IS NULL"))
+    else:
+        # Outside the map, but a disagreement or flow in a report may rest on it.
+        if scoped_ids:
+            cleared_communities = bool(
+                _clear_reports(conn, " AND source_ids && %s::uuid[]", (scoped_ids,))
+            )
+        if clear_legacy_communities:
+            cleared_communities |= bool(
+                _clear_reports(conn, " AND source_ids IS NULL")
+            )
     if cleared_communities:
         _refill_reports(conn, scoped_ids)
 

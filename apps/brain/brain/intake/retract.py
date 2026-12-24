@@ -401,8 +401,10 @@ def quarantine_or_revoke_source(conn: Any, source_id: str, reason: str) -> list[
             "WHERE source_id = %s::uuid",
             (reason, reason, source_id),
         )
-    # B1: a quarantined message thread takes its files with it, unless another
-    # live, unquarantined message still carries the same file.
+    # B1: a quarantined message thread takes its files with it, unless something
+    # else usable still carries the same file (#1661).
+    from brain.intake.message_files import has_usable_carrier  # noqa: PLC0415
+
     files = conn.execute(
         "SELECT DISTINCT l.source_id::text FROM cmap.intake_thread t "
         "JOIN cmap.intake_item i ON i.origin = t.origin AND i.thread_key = t.thread_key "
@@ -411,19 +413,12 @@ def quarantine_or_revoke_source(conn: Any, source_id: str, reason: str) -> list[
         "  AND l.retracted_at IS NULL "
         "JOIN cmap.source f ON f.id = l.source_id AND f.retracted_at IS NULL "
         "  AND f.visibility_scope <> 'quarantined' "
-        "WHERE t.source_id = %s::uuid "
-        "AND NOT EXISTS (SELECT 1 FROM cmap.source_parent_link o "
-        "  JOIN cmap.intake_item oi ON oi.origin = o.origin AND oi.external_id = o.parent_id "
-        "  AND oi.retracted_at IS NULL "
-        "  JOIN cmap.intake_thread ot ON ot.origin = oi.origin AND ot.thread_key = oi.thread_key "
-        "  JOIN cmap.source os ON os.id = ot.source_id AND os.retracted_at IS NULL "
-        "  AND os.visibility_scope <> 'quarantined' "
-        "  WHERE o.source_id = l.source_id AND o.parent_type = 'message' "
-        "  AND o.retracted_at IS NULL AND os.id <> %s::uuid)",
-        (source_id, source_id),
+        "WHERE t.source_id = %s::uuid",
+        (source_id,),
     ).fetchall()
     for (file_id,) in files:
-        paths += quarantine_or_revoke_source(conn, file_id, reason)
+        if not has_usable_carrier(conn, file_id):
+            paths += quarantine_or_revoke_source(conn, file_id, reason)
     return paths
 
 
