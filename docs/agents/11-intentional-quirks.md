@@ -650,16 +650,11 @@ a cancelled one loses only itself.
 **The name word match fetches each candidate by key (#1920).** The `CROSS JOIN LATERAL ... OFFSET 0` in `_select_entities` is deliberate. Written as a plain join, Postgres read every name holding any question word through the word index first: 1.4-21 s, against 0.7-4.4 s by key, for the same eight matches in the same order.
 
 **General passages can be searched one entry per distinct text (#1920, off by
-default).** 45% of passages are word-for-word copies, one of them 72,000 times,
-and the vector index stopped among the copies. With
-`BRAIN_PASSAGE_SIGNATURE_SEARCH_ENABLED` on and the one-time fill done,
-`brain/passage_index.py` scans every text's 1,024-bit signature, re-ranks by
-half-precision vector and then reads permitted passages. There is deliberately
-no index on the signatures and no permission or department stored beside them:
-both are read from the passage and its source at question time. Keep the
-signature row narrow; every question reads the whole table. Texts no passage
-holds any more stay behind and are filtered out. The other search arms still use
-the vector index.
+default).** 45% of passages are copies, and the vector index stopped among them.
+`brain/passage_index.py` scans every text's signature, re-ranks by vector, then
+reads permitted passages. Deliberately no index on the signatures and no
+permission stored beside them. Every question reads that whole table, so keep
+its rows narrow. The other search arms still use the vector index.
 
 ## Questions come before background reading (#1920)
 
