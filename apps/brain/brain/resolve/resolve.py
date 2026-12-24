@@ -1334,6 +1334,28 @@ def _commit_wave(
     with get_pool().connection() as conn:
         try_entity_write_lock(conn, wait_seconds=float("inf"))
         try:
+            # Keep supporting mentions alive through the entity and alias writes.
+            mention_ids = [m.id for m, _, _ in assignments]
+            for leader, followers in new_items:
+                mention_ids.append(leader.id)
+                mention_ids.extend(f.id for f in followers)
+            if mention_ids:
+                live = {
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT id::text FROM cmap.mention WHERE id = ANY(%s::uuid[]) "
+                        "FOR KEY SHARE",
+                        (mention_ids,),
+                    ).fetchall()
+                }
+                assignments = [a for a in assignments if a[0].id in live]
+                # If the leader vanished, leave its group for a fresh resolution.
+                new_items = [
+                    (leader, [f for f in followers if f.id in live])
+                    for leader, followers in new_items
+                    if leader.id in live
+                ]
+
             # Verify any pre-resolved entity targets still exist (drop_orphaned safety).
             target_ids = sorted({eid for _, _, eid in assignments})
             if target_ids:
