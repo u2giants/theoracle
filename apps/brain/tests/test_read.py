@@ -1005,6 +1005,21 @@ def test_clickup_design_filter_skips_before_storage_download(db, storage, monkey
     assert db.execute("SELECT count(*) FROM cmap.chunk").fetchone()[0] == 0
 
 
+def test_zip_pictures_wait_while_image_reading_is_off(monkeypatch) -> None:
+    from brain.read.archive import read_zip_archive
+
+    calls = fake_vision(monkeypatch, "vision_flowchart.json")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr(
+            "flow.png", (FIXTURES_DIR / "licensing-approval-flowchart.png").read_bytes()
+        )
+        archive.writestr("notes.txt", "Synthetic packing notes")
+    chunks = read_zip_archive(buf.getvalue(), page_vision=False)
+    assert [c.locator["archive_member"] for c in chunks] == ["notes.txt"]
+    assert calls == []
+
+
 def test_clickup_image_reading_is_disabled_by_default(db, storage, monkeypatch) -> None:
     from brain.config import Settings
     from brain.read import pipeline
@@ -1061,7 +1076,7 @@ def test_disabled_clickup_image_with_chunks_returns_without_wiping_them(
     handle_read_source({"payload": {"source_id": source_id}})
     assert db.execute(
         "SELECT read_state, read_error FROM cmap.source WHERE id = %s", (source_id,)
-    ).fetchone() == ("queued", None)
+    ).fetchone() == ("read", None)
     assert db.execute(
         "SELECT text FROM cmap.chunk WHERE source_id = %s", (source_id,)
     ).fetchone()[0] == "Previously read image evidence."

@@ -23,6 +23,7 @@ from psycopg.types.json import Jsonb
 from brain import storage as storage_mod
 from brain.db import MAIN_LANE, insert_job
 from brain.graph_ms import get_retry
+from brain.intake.clickup_files import candidates_from_doc_media, reconcile_file_links
 from brain.intake.clickup_inventory import (
     CLICKUP_V3,
     _attachment_record,
@@ -36,6 +37,7 @@ from brain.intake.retract import (
     retract_or_delete_source_data,
 )
 from brain.intake.sizing import CLICKUP
+from brain.read.attachment_relevance import queue_unread
 from brain.visibility import normalize_visibility, upsert_provider_source
 
 logger = logging.getLogger(__name__)
@@ -121,6 +123,10 @@ class WorkspaceAcl:
         lid = str((task.get("list") or {}).get("id") or "")
         if lid and lid in self.lists:
             return self.lists[lid].to_visibility()
+        if lid and self.spaces:
+            # A list missing from the enumeration may be private: its folder or
+            # space cannot vouch for it.
+            return "quarantined", [], "unknown_list_acl"
         fid = str((task.get("folder") or {}).get("id") or "")
         if fid and fid in self.folders:
             return self.folders[fid].to_visibility()
@@ -157,6 +163,13 @@ def _build_container_acl(
 ) -> ContainerAcl:
     if inherited is not None and inherited.denied:
         return inherited
+    if inherited is None and "private" not in obj:
+        # ClickUp reports ``private`` on spaces only (live check 2026-12-24:
+        # present on all 4 spaces, absent on every folder and list), so folders
+        # and lists inherit while a space without it stays unverified.
+        return ContainerAcl(
+            private=True, denied=True, reason="space_privacy_unverified"
+        )
     is_private = bool(obj.get("private"))
     if inherited is not None and inherited.private:
         is_private = True
@@ -180,12 +193,7 @@ def _build_container_acl(
             seen_eids.add(eid)
             allowed.append(eid)
 
-    if (
-        inherited is not None
-        and inherited.private
-        and inherited.allowed_employee_ids
-        and allowed
-    ):
+    if inherited is not None and inherited.private:
         allowed_set = set(inherited.allowed_employee_ids)
         allowed = [eid for eid in allowed if eid in allowed_set]
 
@@ -293,6 +301,27 @@ def resolve_workspace_acl(
                         inherited=folder_acl,
                     )
 
+            # The folder response lists open lists only; archived ones need
+            # their own request or their tasks would have no known permission.
+            try:
+                archived_lists = get_retry(
+                    client,
+                    f"{CLICKUP}/folder/{fid}/list",
+                    params={"archived": "true"},
+                ).json()
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in (403, 404):
+                    raise
+                archived_lists = {}
+            for lst in archived_lists.get("lists") or []:
+                if isinstance(lst, dict) and lst.get("id") is not None:
+                    acl.lists[str(lst["id"])] = _build_container_acl(
+                        lst,
+                        team_emails=team_emails,
+                        employee_by_email=employee_by_email,
+                        inherited=folder_acl,
+                    )
+
         for archived in ("false", "true"):
             try:
                 lresp = get_retry(
@@ -350,6 +379,7 @@ def _walk_pages(
     ancestors: tuple[str, ...] = (),
     parent_page_id: str | None = None,
     depth: int = 0,
+    restricted: bool = False,
 ) -> list[DocPageRecord]:
     records: list[DocPageRecord] = []
     for node in nodes:
@@ -361,12 +391,15 @@ def _walk_pages(
         title = str(node.get("name") or f"Page {pid}").strip() or f"Page {pid}"
         crumb = ancestors + (title,)
         children = node.get("pages") if isinstance(node.get("pages"), list) else []
+        # A protected page restricts everything below it.
+        protected = restricted or bool(node.get("protected"))
         child_records = _walk_pages(
             children,
             doc_id=doc_id,
             ancestors=crumb,
             parent_page_id=pid,
             depth=depth + 1,
+            restricted=protected,
         )
         content = _page_text_content(node)
         has_nonblank_descendant = any(
@@ -407,7 +440,7 @@ def _walk_pages(
                 date_updated=node.get("date_updated"),
                 date_edited=node.get("date_edited"),
                 archived=bool(node.get("archived")),
-                protected=bool(node.get("protected")),
+                protected=protected,
                 has_nonblank_descendant=has_nonblank_descendant,
                 referenced_media=media,
             )
@@ -425,6 +458,8 @@ def collect_doc_tree(
     doc_id = str(doc["id"])
     listing_ids: list[str] = []
     listing_titles: dict[str, tuple[str, ...]] = {}
+    listing_parents: dict[str, str | None] = {}
+    restricted_ids: set[str] = set()
     listing_error: int | None = None
     pages_error: int | None = None
     denied_pages: list[dict[str, Any]] = []
@@ -442,7 +477,9 @@ def collect_doc_tree(
         )
 
         def _collect_ids(
-            nodes: list[dict[str, Any]], ancestors: tuple[str, ...] = ()
+            nodes: list[dict[str, Any]],
+            ancestors: tuple[str, ...] = (),
+            parent: str | None = None,
         ) -> None:
             for node in nodes:
                 if not isinstance(node, dict):
@@ -453,8 +490,11 @@ def collect_doc_tree(
                 if pid:
                     listing_ids.append(pid)
                     listing_titles[pid] = crumb
+                    listing_parents[pid] = parent
+                    if node.get("protected"):
+                        restricted_ids.add(pid)
                 if isinstance(node.get("pages"), list):
-                    _collect_ids(node["pages"], crumb)
+                    _collect_ids(node["pages"], crumb, pid or parent)
 
         if isinstance(raw_listing, list):
             _collect_ids(raw_listing)
@@ -501,6 +541,22 @@ def collect_doc_tree(
             if exc.response.status_code not in (403, 404):
                 raise
             denied_pages.append({"page_id": pid, "status": exc.response.status_code})
+
+    # A page read on its own never shows its ancestors, so apply their
+    # restrictions here: protected, or refused to us outright.
+    restricted_ids |= {p.page_id for p in records if p.protected}
+    restricted_ids |= {d["page_id"] for d in denied_pages if d["status"] == 403}
+    parents = {
+        **{p.page_id: p.parent_page_id for p in records},
+        **{pid: parent for pid, parent in listing_parents.items() if parent},
+    }
+    for page in records:
+        walked: set[str] = set()
+        above = parents.get(page.page_id)
+        while above and above not in walked and not page.protected:
+            page.protected = above in restricted_ids
+            walked.add(above)
+            above = parents.get(above)
 
     return DocTreeResult(
         doc_id=doc_id,
@@ -591,6 +647,78 @@ def _quarantine_doc_sources(
     return len(rows)
 
 
+def _quarantine_doc(
+    conn: Any,
+    workspace_id: str,
+    doc_id: str,
+    reason: str,
+    *,
+    parent_type: str | None = None,
+    parent_id: str | None = None,
+    version_key: str | None = None,
+) -> None:
+    """Withdraw one unreadable Doc: its row, every indexed page and their files."""
+    _upsert_content_item(
+        conn,
+        workspace_id=workspace_id,
+        item_type="doc",
+        provider_id=doc_id,
+        parent_type=parent_type,
+        parent_id=parent_id,
+        version_key=version_key,
+        content_sha256=None,
+        visibility_scope="quarantined",
+        allowed_employee_ids=[],
+        quarantine_reason=reason,
+        status="quarantined",
+        status_reason=reason,
+    )
+    pages = [
+        r[0]
+        for r in conn.execute(
+            "SELECT provider_item_id FROM cmap.source "
+            "WHERE origin = 'clickup' AND provider_workspace_id = %s "
+            "AND provider_item_type = 'doc_page' "
+            "AND starts_with(provider_item_id, %s) AND retracted_at IS NULL",
+            (workspace_id, f"{doc_id}:"),
+        ).fetchall()
+    ]
+    _quarantine_doc_sources(conn, workspace_id, [doc_id, *pages], reason)
+    reconcile_file_links(
+        conn, workspace_id, seen=set(), doc_id=doc_id, denied_reason=reason
+    )
+
+
+def _withdraw_missing_docs(
+    conn: Any, client: httpx.Client, workspace_id: str, listed: set[str]
+) -> int:
+    """Withdraw stored Docs that left the workspace listing and cannot be read.
+
+    Leaving a listing is not deletion (#1921: archived tasks were lost that
+    way), so each one is asked for by id and kept while ClickUp still serves it.
+    """
+    stored = conn.execute(
+        "SELECT provider_id FROM cmap.clickup_content_item "
+        "WHERE workspace_id = %s AND item_type = 'doc' "
+        "AND status NOT IN ('retracted', 'quarantined') ORDER BY provider_id",
+        (workspace_id,),
+    ).fetchall()
+    withdrawn = 0
+    for (doc_id,) in stored:
+        if doc_id in listed:
+            continue
+        try:
+            get_retry(client, f"{CLICKUP_V3}/workspaces/{workspace_id}/docs/{doc_id}")
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in (403, 404):
+                raise
+            reason = f"http_{exc.response.status_code}_not_listed"
+            _quarantine_doc(conn, workspace_id, str(doc_id), reason)
+            conn.commit()
+            withdrawn += 1
+    return withdrawn
+
+
 def scan_docs(
     client: httpx.Client,
     workspace_id: str,
@@ -671,6 +799,8 @@ def sync_workspace_docs(
         "pages_skipped_blank": 0,
         "pages_quarantined": 0,
         "pages_retracted": 0,
+        "files_unlinked": 0,
+        "docs_withdrawn": 0,
         "jobs_queued": 0,
     }
     discovered_media: list[dict[str, Any]] = []
@@ -684,64 +814,20 @@ def sync_workspace_docs(
         vis, allowed, qreason = acl.resolve_doc_visibility(doc)
 
         tree = collect_doc_tree(client, workspace_id, doc)
-        if tree.listing_error == 403 and tree.pages_error in (403, None):
+        if (tree.listing_error == 403 and tree.pages_error in (403, None)) or (
+            tree.pages_error == 403 and not tree.pages
+        ):
             stats["docs_quarantined"] += 1
-            _upsert_content_item(
+            _quarantine_doc(
                 conn,
-                workspace_id=workspace_id,
-                item_type="doc",
-                provider_id=doc_id,
+                workspace_id,
+                doc_id,
+                "http_403_denied",
                 parent_type=doc_parent_type,
                 parent_id=doc_parent_id,
                 version_key=str(doc.get("date_updated") or ""),
-                content_sha256=None,
-                visibility_scope="quarantined",
-                allowed_employee_ids=[],
-                quarantine_reason="http_403_denied",
-                status="quarantined",
-                status_reason="http_403_denied",
             )
-            existing_pages = [
-                r[0]
-                for r in conn.execute(
-                    "SELECT provider_id FROM cmap.clickup_content_item "
-                    "WHERE workspace_id = %s AND item_type = 'doc_page' "
-                    "AND parent_id = %s",
-                    (workspace_id, doc_id),
-                ).fetchall()
-            ]
-            # Also match prefix doc_id:% in cmap.source for pre-existing pages.
-            prefixed = [
-                r[0]
-                for r in conn.execute(
-                    "SELECT provider_item_id FROM cmap.source "
-                    "WHERE origin = 'clickup' AND provider_workspace_id = %s "
-                    "AND provider_item_type = 'doc_page' "
-                    "AND provider_item_id LIKE %s AND retracted_at IS NULL",
-                    (workspace_id, f"{doc_id}:%"),
-                ).fetchall()
-            ]
-            to_q = list({doc_id, *existing_pages, *prefixed})
-            _quarantine_doc_sources(conn, workspace_id, to_q, "http_403_denied")
-            continue
-
-        if tree.pages_error == 403 and not tree.pages:
-            stats["docs_quarantined"] += 1
-            _upsert_content_item(
-                conn,
-                workspace_id=workspace_id,
-                item_type="doc",
-                provider_id=doc_id,
-                parent_type=doc_parent_type,
-                parent_id=doc_parent_id,
-                version_key=str(doc.get("date_updated") or ""),
-                content_sha256=None,
-                visibility_scope="quarantined",
-                allowed_employee_ids=[],
-                quarantine_reason="http_403_denied",
-                status="quarantined",
-                status_reason="http_403_denied",
-            )
+            conn.commit()
             continue
 
         _upsert_content_item(
@@ -784,6 +870,7 @@ def sync_workspace_docs(
             )
             _quarantine_doc_sources(conn, workspace_id, [pkey], reason)
 
+        page_files: set[tuple[str, str, str]] = set()
         for page in tree.pages:
             pkey = f"{doc_id}:{page.page_id}"
             page_vis, page_allowed, page_reason = (
@@ -799,6 +886,10 @@ def sync_workspace_docs(
                 m_copy["doc_title"] = doc_name
                 m_copy["page_title"] = page.name
                 discovered_media.append(m_copy)
+            page_files |= {
+                (c.surface, c.parent_id, c.provider_id)
+                for c in candidates_from_doc_media(workspace_id, page.referenced_media)
+            }
 
             if not page.content.strip():
                 stats["pages_skipped_blank"] += 1
@@ -830,6 +921,20 @@ def sync_workspace_docs(
                         "has_nonblank_descendant": page.has_nonblank_descendant,
                     },
                 )
+                # A page cleared in ClickUp no longer says what we indexed.
+                cleared = [
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT id::text FROM cmap.source "
+                        "WHERE origin = 'clickup' AND provider_workspace_id = %s "
+                        "AND provider_item_type = 'doc_page' "
+                        "AND provider_item_id = %s AND retracted_at IS NULL",
+                        (workspace_id, pkey),
+                    ).fetchall()
+                ]
+                if cleared:
+                    retract_or_delete_source_data(conn, cleared)
+                    stats["pages_retracted"] += len(cleared)
                 continue
 
             md_bytes = _render_doc_page_markdown(doc, page)
@@ -919,6 +1024,8 @@ def sync_workspace_docs(
             ):
                 insert_job(conn, "read_source", {"source_id": source_id}, lane=lane)
                 stats["jobs_queued"] += 1
+            elif enqueue_reads and queue_unread(conn, source_id):
+                stats["jobs_queued"] += 1
 
         # Clean missing-page retraction ONLY when page_listing returned HTTP 200.
         if tree.listing_error is None:
@@ -944,6 +1051,17 @@ def sync_workspace_docs(
                         (workspace_id, str(prov_id)),
                     )
                     stats["pages_retracted"] += 1
+            if tree.pages_error is None:
+                stats["files_unlinked"] += reconcile_file_links(
+                    conn, workspace_id, seen=page_files, doc_id=doc_id
+                )
+        # One Doc at a time: a later failure keeps the Docs already collected.
+        conn.commit()
+
+    if not list_meta.get("error_details"):
+        stats["docs_withdrawn"] = _withdraw_missing_docs(
+            conn, client, workspace_id, {str(d["id"]) for d in docs}
+        )
 
     return {
         **stats,

@@ -7,10 +7,13 @@ from pathlib import PurePosixPath
 
 from psycopg import Connection
 
+from brain.config import get_settings
 from brain.db import MAIN_LANE, insert_job
 
 DESIGN_SKIP_REASON = "dropped:clickup_design_asset"
 CLICKUP_IMAGE_DISABLED_REASON = "skipped:clickup_image_reading_disabled"
+# Text taken from a PDF too large to store, one "## Page N" heading per page.
+EXTRACTED_PDF_SUFFIX = ".extracted.md"
 
 _DESIGN_NAME = re.compile(
     r"\b(?:tech ?packs?|mock ?ups?|renders?|renderings?|die ?lines?|cut ?lines?|"
@@ -73,6 +76,43 @@ def is_routine_design_attachment(filename: str, task_titles: Iterable[str | None
         _DESIGN_CONTEXT.search(title) or (named_design and _DESIGN_TASK.search(title))
         for title in contexts
     )
+
+
+def queue_unread(conn: Connection, source_id: str) -> bool:
+    """Queue a readable ClickUp source that no job has read.
+
+    Two cases never produce a new version to read: a source first stored while
+    quarantined and later allowed, and a file skipped while ClickUp image
+    reading was off and wanted now that it is on.
+    """
+    row = conn.execute(
+        "SELECT read_state, read_error FROM cmap.source s "
+        "WHERE id = %s AND origin = 'clickup' AND retracted_at IS NULL "
+        "AND visibility_scope <> 'quarantined' "
+        "AND NOT EXISTS (SELECT 1 FROM cmap.chunk c WHERE c.source_id = s.id) "
+        "FOR NO KEY UPDATE",
+        (source_id,),
+    ).fetchone()
+    if row is None:
+        return False
+    image_wanted = (
+        tuple(row) == ("skipped", CLICKUP_IMAGE_DISABLED_REASON)
+        and get_settings().brain_clickup_image_reading_enabled
+    )
+    if row[0] != "queued" and not image_wanted:
+        return False
+    if conn.execute(
+        "SELECT 1 FROM cmap.job WHERE kind = 'read_source' "
+        "AND state IN ('queued', 'running') AND payload->>'source_id' = %s LIMIT 1",
+        (str(source_id),),
+    ).fetchone():
+        return False
+    conn.execute(
+        "UPDATE cmap.source SET read_state = 'queued', read_error = NULL WHERE id = %s",
+        (source_id,),
+    )
+    insert_job(conn, "read_source", {"source_id": str(source_id)}, lane=MAIN_LANE)
+    return True
 
 
 def reconsider_design_skip(conn: Connection, source_id: str) -> None:

@@ -22,6 +22,7 @@ from brain.worker import (
     is_draining,
     run_worker,
     scheduled_worker_kinds,
+    wait_for_boot_time,
 )
 
 HOST = "0.0.0.0"
@@ -52,6 +53,8 @@ def main() -> None:
         target=build_concurrent_indexes, name="concurrent-indexes", daemon=True
     ).start()
     stop = threading.Event()
+    # Read before any worker can claim a job (#1226).
+    booted_at = wait_for_boot_time(stop)
     # Two workers: the main lane, and the interview fast lane that processes
     # one employee answer at a time without waiting behind rebuilds (#604).
     # Continuous intake (#768) adds its delta and backfill lanes when enabled.
@@ -65,7 +68,7 @@ def main() -> None:
     workers = [
         threading.Thread(
             target=run_worker,
-            args=(stop, lane),
+            args=(stop, lane, None, booted_at),
             name=f"brain-worker-{lane}-{n}",
             daemon=True,
         )

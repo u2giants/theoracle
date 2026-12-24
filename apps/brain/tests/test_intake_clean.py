@@ -652,6 +652,8 @@ def test_apply_changed_threads_in_bounded_pages(db: Any) -> None:
         ).fetchall()
     )
     assert "> quoted" not in bodies["a"] and "> quoted" in bodies["c"]
+    # A page of zero still cleans every thread, one at a time (#1491).
+    assert clean.apply(db, "email", thread_keys=["a", "b"], page=0)["kept"] == 2
 
 
 def test_inline_decisions_and_utf8_byte_ranges() -> None:
@@ -686,7 +688,7 @@ def test_forwarded_approval_survives_cleaning_and_gate() -> None:
     assert thread.messages[0].text == "FYI"
     conn = Mock()
     conn.execute.return_value.fetchall.side_effect = [
-        [("email", "t1", None, "digest")], [("author", "FYI", raw)]
+        [("email", "t1", None, "digest")], [("author", "FYI", raw, [])]
     ]
     candidate, = _load_gate_candidates(conn)
     assert "Approved" in candidate["items"][0]["body_text"]

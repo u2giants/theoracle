@@ -209,6 +209,11 @@ ON CONFLICT (origin, external_id) DO UPDATE SET
   author_ref = EXCLUDED.author_ref,
   sent_at = EXCLUDED.sent_at,
   body_text = EXCLUDED.body_text,
+  -- An edit can add or remove files (#1545); a reaction cannot.
+  files_scanned_at = CASE
+    WHEN cmap.intake_item.raw->'body' IS DISTINCT FROM EXCLUDED.raw->'body'
+      OR cmap.intake_item.raw->'attachments' IS DISTINCT FROM EXCLUDED.raw->'attachments'
+    THEN NULL ELSE cmap.intake_item.files_scanned_at END,
   raw = EXCLUDED.raw,
   content_hash = EXCLUDED.content_hash,
   drop_reason = COALESCE(EXCLUDED.drop_reason, cmap.intake_item.drop_reason),
@@ -282,7 +287,6 @@ def store(conn: psycopg.Connection, threads: list[Thread]) -> None:
                     "token_count": th.tokens,
                 },
             )
-            reopen_on_change(cur, "teams_chat", th.thread_key)
         for chat_id in touched_chats:
             rows = cur.execute(
                 "SELECT t.thread_key, t.source_id, i.id IS NOT NULL, "
@@ -317,6 +321,8 @@ def store(conn: psycopg.Connection, threads: list[Thread]) -> None:
                             "AND source_id IS NULL",
                             (thread_key,),
                         )
+                    else:
+                        reopen_on_change(cur, "teams_chat", thread_key)
                     continue
                 times = [sent_at for _, sent_at, _ in items if sent_at is not None]
                 tokens = sum(
@@ -338,6 +344,8 @@ def store(conn: psycopg.Connection, threads: list[Thread]) -> None:
                         thread_key,
                     ),
                 )
+                # Also covers a thread whose messages just moved to another one.
+                reopen_on_change(cur, "teams_chat", thread_key)
     conn.commit()
 
 

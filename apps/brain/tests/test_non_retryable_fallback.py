@@ -6,6 +6,7 @@ import json
 import logging
 import time
 from typing import Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -321,7 +322,7 @@ def test_decisions_account_error_does_not_permanently_skip_passage(
     )
     with pytest.raises(decisions.DecisionsError) as caught:
         decisions.extract_source(source_id, _settings())
-    assert getattr(caught.value, "non_retryable", False)
+    assert not llm.is_non_retryable_exception(caught.value), "the job must retry after the outage"
     with db.cursor() as cur:
         assert len(decisions.eligible_chunks(cur, source_id, decisions.prompt_hash())) == 1
     db.commit()
@@ -377,3 +378,85 @@ def test_rate_limit_is_never_non_retryable() -> None:
     assert llm.is_non_retryable_http_error(
         httpx.Response(429, json={"error": {"code": "rate_limit_exceeded"}})
     ) == (False, None)
+
+
+@pytest.mark.parametrize(
+    ("status", "error", "account"),
+    [
+        (401, {"code": "invalid_api_key"}, True),
+        (403, {"code": "model_not_allowed_for_key"}, True),
+        (403, {"message": "Forbidden"}, True),
+        (403, {"code": "content_policy_violation"}, False),
+        (403, {"code": 403, "message": "Your input was flagged by moderation"}, False),
+    ],
+)
+def test_policy_refusal_sent_as_403_is_not_an_account_error(
+    status: int, error: dict[str, Any], account: bool,
+) -> None:
+    response = httpx.Response(status, json={"error": error})
+    _permanent, reason = llm.is_non_retryable_http_error(response)
+    exc = llm.mark_non_retryable(
+        RuntimeError(f"HTTP {status}: {response.text[:200]}"), status_code=status, error_code=reason,
+    )
+    assert llm.is_account_or_route_error(exc) is account
+    # #2038: a refused message only moves its own stage; a route failure moves every stage.
+    assert route_guard.is_guardable_rejection(exc) == (True, "route_disabled" if account else "content_refusal")
+
+
+def test_backfill_continues_past_a_failed_source_and_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1758: one source's outage neither skips later sources nor ends the job."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    asked: list[str] = []
+    errors = {
+        "refused": llm.mark_non_retryable(decisions.DecisionsError("content_refused")),
+        "outage": decisions.DecisionsError("every call failed"),
+    }
+
+    def extract(sid: str) -> dict[str, int]:
+        asked.append(sid)
+        if sid in errors:
+            raise errors[sid]
+        return {"retryable_failed": 1 if sid == "partial" else 0}
+
+    monkeypatch.setattr(decisions, "get_pool", lambda: SimpleNamespace(connection=lambda: nullcontext(Mock())))
+    monkeypatch.setattr(decisions, "fill_names", lambda _conn: 0)
+    sources = ["refused", "outage", "fine"]
+    monkeypatch.setattr(decisions, "function_sources", lambda *_: sources)
+    monkeypatch.setattr(decisions, "extract_source", extract)
+    with pytest.raises(decisions.DecisionsError) as caught:
+        decisions.handle_decisions({"payload": {"function_id": "f"}})
+    assert asked == ["refused", "outage", "fine"]
+    assert caught.value is errors["outage"]
+
+    # #2038: a source that saved some passages and missed others is asked again.
+    sources[:] = ["partial", "fine"]
+    with pytest.raises(decisions.DecisionsError, match="source partial") as caught:
+        decisions.handle_decisions({"payload": {"function_id": "f"}})
+    assert not llm.is_non_retryable_exception(caught.value)
+    sources[:] = ["fine"]
+    decisions.handle_decisions({"payload": {"function_id": "f"}})
+
+
+def test_json_repair_doubles_the_budget_really_sent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1148: the gate raises a small Ember budget, so the repair must start from that."""
+    budgets: list[int] = []
+
+    def post(_url: str, **kwargs: Any) -> httpx.Response:
+        budgets.append(kwargs["json"]["max_tokens"])
+        content = "cut off" if len(budgets) == 1 else "{}"
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    def parse(content: str) -> Any:
+        try:
+            return json.loads(content)
+        except ValueError as exc:
+            raise RuntimeError("not JSON") from exc
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    llm.post_chat_json_body(
+        {"model": "meta-direct/muse-ember-1.1", "messages": [], "max_tokens": 2000},
+        settings=_settings(), timeout=1, error_cls=RuntimeError, label="test", parse=parse,
+    )
+    assert budgets == [llm._META_EMBER_MIN_TOKENS, 2 * llm._META_EMBER_MIN_TOKENS]
