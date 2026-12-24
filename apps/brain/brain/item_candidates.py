@@ -351,7 +351,9 @@ def _talk(conn: Any, params: dict[str, Any]) -> list[tuple[Any, ...]] | None:
             on,
             [
                 part
-                for before, at, text in zip([-1, *ordinals], ordinals, texts)
+                for before, at, text in zip(
+                    [-1, *ordinals[:-1]], ordinals, texts, strict=True
+                )
                 for part in ([None, text] if at - before > 1 else [text])
             ],
             source,
