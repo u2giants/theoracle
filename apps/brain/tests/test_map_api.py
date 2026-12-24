@@ -223,6 +223,27 @@ def test_function_cards_carry_counts_and_top_issues(
     )
 
 
+def test_function_cards_hide_restricted_conflicts(
+    seeded_with_issues: dict[str, Any],
+    db: Any,
+    client: TestClient,
+    user_headers: dict[str, str],
+) -> None:
+    """#2081: cards are shared, so a conflict with a closed side leaves the count
+    and the summary; the function's gaps stay."""
+    del seeded_with_issues
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', allowed_employee_ids = "
+        "ARRAY['00000000-0000-4000-8000-0000000000a1']::uuid[] WHERE title = 'Ownership memo'"
+    )
+    db.commit()
+    response = client.get("/map/functions", headers=user_headers)
+    assert CONTRADICTION_SUMMARY not in response.text
+    card = next(c for c in response.json()["functions"] if c["key"] == "licensing")
+    assert card["open_contradictions"] == 0
+    assert card["open_gaps"] == 1
+
+
 def test_function_detail_composes_the_function_page(
     seeded_with_issues: dict[str, Any], client: TestClient, user_headers: dict[str, str]
 ) -> None:
