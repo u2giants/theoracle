@@ -1339,8 +1339,9 @@ def test_withdrawing_the_only_source_leaves_nothing_waiting(
     assert len(fake.describe_prompts) == 1
 
 
+@pytest.mark.parametrize("hard_delete", [False, True])
 def test_a_withdrawal_during_the_describe_call_discards_the_answer(
-    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env, hard_delete: bool
 ) -> None:
     fake = _fake(monkeypatch, names={"System": "Artwork Log"})
     fake_embeddings(monkeypatch)
@@ -1350,7 +1351,7 @@ def test_a_withdrawal_during_the_describe_call_discards_the_answer(
         answer = fake(messages, *args, **kwargs)
         if fake.describe_prompts and "WITHDRAWN" in str(messages[-1]["content"]):
             with get_pool().connection() as conn:
-                retract_or_delete_source_data(conn, [gone])
+                retract_or_delete_source_data(conn, [gone], hard_delete=hard_delete)
                 conn.commit()
         return answer
 
@@ -1358,3 +1359,23 @@ def test_a_withdrawal_during_the_describe_call_discards_the_answer(
     run_resolve()
     assert _described(db) == (None, 0)
     assert _descriptions_translated(db) == 0
+
+
+@pytest.mark.parametrize(
+    "exclude",
+    [
+        "UPDATE cmap.source SET visibility_scope = 'quarantined' WHERE id = %s",
+        "UPDATE cmap.source SET map_eligible = false WHERE id = %s",
+    ],
+)
+def test_a_description_never_reads_a_source_reports_may_not(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env, exclude: str
+) -> None:
+    fake = _fake(monkeypatch, names={"System": "Artwork Log"})
+    fake_embeddings(monkeypatch)
+    _kept, gone = _two_sources(db)
+    db.execute(exclude, (gone,))
+    db.commit()
+    run_resolve()
+    assert len(fake.describe_prompts) == 1
+    assert "WITHDRAWN" not in fake.describe_prompts[0]

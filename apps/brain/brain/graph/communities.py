@@ -1193,21 +1193,6 @@ def _fold_leftovers(
         _sync_unit(best)
 
 
-def _awaiting_description(
-    conn: psycopg.Connection, entity_ids: Sequence[str] | None = None
-) -> set[str]:
-    """Entities whose description a withdrawal cleared and nothing has rewritten."""
-    where, params = "", ()
-    if entity_ids is not None:
-        where, params = " AND id = ANY(%s::uuid[])", (list(entity_ids),)
-    return {
-        str(row[0])
-        for row in conn.execute(
-            "SELECT id FROM cmap.entity WHERE described_at_count = 0" + where, params
-        ).fetchall()
-    }
-
-
 def _entity_sources(conn: psycopg.Connection) -> dict[str, set[str]]:
     """Entity id -> ids of map-eligible sources that mention it."""
     out: dict[str, set[str]] = {}
@@ -3118,9 +3103,6 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
         # Level 0: one Leiden pass per function bucket — an entity assigned to
         # several functions appears in one cluster per function. Cache fetched
         # embeddings across buckets so multi-function entities are loaded once.
-        # Taken before members are loaded: a description rewritten later in
-        # this run is not in the copies loaded here (#1921).
-        awaiting_at_start = _awaiting_description(conn)
         saved = _saved_clusters(conn, graph_version, buckets)
         stats["clustering_reused"] = int(saved is not None)
         clusters: list[dict[str, Any]] = saved or []
@@ -3407,13 +3389,21 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     ),
                 )
             quotes_by_entity = _still_readable(conn, loaded_quotes, chunk_eids)
-            awaiting = awaiting_at_start.intersection(chunk_eids) | _awaiting_description(
-                conn, chunk_eids
-            )
+            # Read again now: since members were loaded a withdrawal may have
+            # cleared a description, or it was rewritten from what is left.
+            current = {
+                str(row[0]): (str(row[1] or ""), row[2])
+                for row in conn.execute(
+                    "SELECT id, description, described_at_count FROM cmap.entity "
+                    "WHERE id = ANY(%s::uuid[])",
+                    (chunk_eids,),
+                ).fetchall()
+            }
+            awaiting = {eid for eid, (_, count) in current.items() if count == 0}
             for cluster in chunk:
                 for member in cluster["members"]:
-                    if member["id"] in awaiting:
-                        member["description"] = ""
+                    if member["id"] in current:
+                        member["description"] = current[member["id"]][0]
             raw_lines_list = [
                 _context_l0_lines(
                     conn,

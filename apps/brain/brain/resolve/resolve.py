@@ -74,6 +74,7 @@ from brain.db import (
 )
 from brain.embed import embed_texts, vector_literal
 from brain.extract.relations import DEFAULT_MAX_FRONTIER_CALLS, _complete_items
+from brain.intake.retract import SHARED_SOURCE_SQL
 from brain.lang import detect_language
 from brain.llm import is_non_retryable_exception, post_chat_with_rescue
 from brain.questions import pause_job_thread
@@ -1052,7 +1053,7 @@ def _describe(
     doubles, running frontier calls and embeddings in parallel batches outside
     the entity write lock. An entity whose description a withdrawal cleared
     (``described_at_count = 0``) goes first, whatever its mention count. Only
-    quotes from live sources are read (#1921).
+    quotes a shared report may rest on are read (#1921).
     """
     with _describe_conn(conn) as rconn:
         rows = rconn.execute(
@@ -1083,9 +1084,9 @@ def _describe(
                 "  SELECT DISTINCT ON (m.quote) m.surface_name, m.quote, "
                 "  ch.source_id::text AS source_id "
                 "  FROM cmap.mention m "
-                "  LEFT JOIN cmap.chunk ch ON ch.id = m.chunk_id "
-                "  LEFT JOIN cmap.source s ON s.id = ch.source_id "
-                "  WHERE m.entity_id = c.cid AND s.retracted_at IS NULL "
+                "  JOIN cmap.chunk ch ON ch.id = m.chunk_id "
+                "  JOIN cmap.source s ON s.id = ch.source_id "
+                f"  WHERE m.entity_id = c.cid AND {SHARED_SOURCE_SQL} "
                 "  ORDER BY m.quote, m.id"
                 ") q",
                 (chunk_ids,),
@@ -1094,8 +1095,7 @@ def _describe(
         sources_by_eid: dict[str, set[str]] = {cid: set() for cid in chunk_ids}
         for cid, sname, quote, source_id in quote_rows:
             by_eid[str(cid)].append((str(sname), str(quote)))
-            if source_id:
-                sources_by_eid[str(cid)].add(source_id)
+            sources_by_eid[str(cid)].add(source_id)
 
         prompts: list[tuple[str, str, int, str, str | None, str]] = []
         for eid, etype, mcount, old_name, old_desc in chunk:
@@ -1187,16 +1187,17 @@ def _describe(
                 read_from = sorted(
                     set().union(*(sources_by_eid[eid] for eid in eids_u))
                 )
-                gone = {
+                # A permanently deleted source returns no row at all.
+                still_shared = {
                     str(row[0])
                     for row in wconn.execute(
-                        "SELECT id, retracted_at FROM cmap.source "
-                        "WHERE id = ANY(%s::uuid[]) ORDER BY id FOR SHARE",
+                        "SELECT s.id FROM cmap.source s "
+                        f"WHERE s.id = ANY(%s::uuid[]) AND {SHARED_SOURCE_SQL} "
+                        "ORDER BY s.id FOR SHARE OF s",
                         (read_from,),
                     ).fetchall()
-                    if row[1] is not None
                 }
-                usable = {eid for eid in eids_u if sources_by_eid[eid].isdisjoint(gone)}
+                usable = {eid for eid in eids_u if sources_by_eid[eid] <= still_shared}
                 updated_rows = wconn.execute(
                     "UPDATE cmap.entity AS e SET "
                     "canonical_name = COALESCE(NULLIF(v.name, ''), e.canonical_name), "

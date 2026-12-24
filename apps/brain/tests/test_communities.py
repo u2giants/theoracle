@@ -1838,3 +1838,29 @@ def test_a_report_on_a_cleared_description_is_not_complete(
     ).fetchall()
     assert {level for level, _ in flags} == {0, 2}
     assert all(incomplete for _, incomplete in flags)
+
+
+def test_a_report_uses_the_description_as_it_is_when_written(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#1921: a withdrawal and rewrite after members load must not be missed."""
+    _seed_approval_map(db)
+    run_project()
+    fake = _fake(monkeypatch)
+    entity = _entity_id(db, "approval step")
+    set_text = "UPDATE cmap.entity SET description = %s WHERE id = %s"
+    db.execute(set_text, ("OLD-WITHDRAWN", entity))
+    db.commit()
+    load = communities_mod._load_entities
+
+    def load_then_rewrite(conn: Any) -> Any:
+        nodes = load(conn)
+        db.execute(set_text, ("NEW-REWRITTEN", entity))
+        db.commit()
+        return nodes
+
+    monkeypatch.setattr(communities_mod, "_load_entities", load_then_rewrite)
+    run_communities()
+    prompts = " ".join(fake.prompts)
+    assert "NEW-REWRITTEN" in prompts
+    assert "OLD-WITHDRAWN" not in prompts

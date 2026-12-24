@@ -417,13 +417,22 @@ def quarantine_or_revoke_source(conn: Any, source_id: str, reason: str) -> list[
     return paths
 
 
+# What a shared description or report may be written from (the same filter as
+# ``brain.graph.project._load_entities``); ``s`` is cmap.source.
+SHARED_SOURCE_SQL = (
+    "s.map_eligible AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace' "
+    "AND NOT EXISTS (SELECT 1 FROM cmap.source_version sv "
+    "WHERE sv.supersedes_source_id = s.id AND sv.decided_at IS NOT NULL)"
+)
+
+
 def _clear_orphan_entities(conn: Any, ids: list[str]) -> None:
     """Every entity a retracted source mentions loses its description.
 
     A description blends quotes without recording which, so one live mention
     elsewhere proves nothing about it (#1921). ``described_at_count = 0`` marks
-    an entity with live mentions as waiting for a new one; an entity with no
-    live mention also loses its name translations.
+    an entity with a shared source left as waiting for a new one; an entity
+    with none also loses its name translations.
     """
     # One timed statement. Probe for a live mention once per affected entity,
     # stopping at the first match instead of scanning all live mentions.
@@ -439,7 +448,9 @@ def _clear_orphan_entities(conn: Any, ids: list[str]) -> None:
                 SELECT true AS found FROM cmap.mention m
                 JOIN cmap.chunk c ON c.id = m.chunk_id
                 JOIN cmap.source s ON s.id = c.source_id
-                WHERE m.entity_id = a.entity_id AND s.retracted_at IS NULL
+                WHERE m.entity_id = a.entity_id AND """
+        + SHARED_SOURCE_SQL
+        + """
                 LIMIT 1
             ) live ON true
         ), cleared AS (
