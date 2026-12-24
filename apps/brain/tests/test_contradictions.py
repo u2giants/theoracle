@@ -1298,3 +1298,18 @@ def test_narrowing_forgets_saved_summaries_and_unreviewed_terms(db: Any) -> None
     assert [run["summary_md"] for run in feed(db)] == ["open"]
     terms = db.execute("SELECT term FROM cmap.business_term ORDER BY term").fetchall()
     assert [t[0] for t in terms] == ["kept", "open"]
+
+
+def test_a_returning_question_takes_the_reason_of_its_own_documents(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An old question of unknown origin never shows its old reason (#2156)."""
+    person, note = _seed_conflict(db)
+    question = _seed_question(db, monkeypatch, person, note)
+    db.execute(
+        "UPDATE cmap.open_question SET source_ids = NULL, why = 'Sources disagree: old secret'"
+    )
+    assert not cx._write_gap(db, question, "new reason", [person], [note])
+    assert not cx._write_gap(db, question, "later reason", [person], [note])
+    rows = db.execute("SELECT why, source_ids::text[] FROM cmap.open_question").fetchall()
+    assert rows == [("Sources disagree: new reason", [note])]
