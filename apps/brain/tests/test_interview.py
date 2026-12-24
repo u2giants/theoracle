@@ -1174,6 +1174,7 @@ def test_overview_reads_the_evidence_once_for_all_questions(
             "ON CONFLICT (employee_id) DO UPDATE SET department = 'Licensing'",
             (employee_id,),
         )
+    _unpause(db, other_id)
     topic = _thing(db, "Licensing approval")
     _evidence(db, EMPLOYEE_ID, EMPLOYEE_NAME, {topic: "Licensing approval"})
     # The question uses a name the employee did not, known only as an alias.
