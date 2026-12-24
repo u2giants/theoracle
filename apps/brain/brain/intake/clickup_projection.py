@@ -1049,7 +1049,9 @@ def _evidence_chunk(conn: Any, task_id: str, evidence: list[str]) -> tuple[str, 
     conn.execute(
         "INSERT INTO cmap.chunk (id, source_id, ordinal, locator, text, token_count) "
         "VALUES (%s, %s, 0, %s, %s, 0) "
-        "ON CONFLICT (id) DO UPDATE SET text = EXCLUDED.text",
+        # #1920: rewriting the same text re-indexes the passage in every index.
+        "ON CONFLICT (id) DO UPDATE SET text = EXCLUDED.text "
+        "WHERE cmap.chunk.text IS DISTINCT FROM EXCLUDED.text",
         (chunk_id, source_id, Jsonb({"clickup_activity": True}), body),
     )
     conn.execute(

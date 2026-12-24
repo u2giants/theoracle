@@ -32,6 +32,7 @@ from brain.db import get_pool
 from brain.llm import message_content, parse_json_reply, post_chat_with_rescue
 from brain.recommend.follow_up import recent_results
 from brain.seats import stage_model
+from brain.visibility import source_visible_sql
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +124,8 @@ def daily_stream_anomalies(
     graph_row = conn.execute("SELECT MAX(graph_version) FROM cmap.community").fetchone()
     graph_version = graph_row[0] if graph_row else None
 
+    # The feed is shared, so both documents must be open to everyone (#2081).
+    visible, visible_params = source_visible_sql("s")
     rows = conn.execute(
         "SELECT ct.id::text, ct.kind, ct.summary, array_agg(DISTINCT ch.source_id::text) "
         "FROM cmap.contradiction ct "
@@ -130,7 +133,8 @@ def daily_stream_anomalies(
         "JOIN cmap.chunk ch ON ch.id = r.chunk_id "
         "JOIN cmap.source s ON s.id = ch.source_id "
         "WHERE ct.detected_at > now() - interval '24 hours' AND ct.status = 'open' "
-        "GROUP BY ct.id HAVING bool_and(s.retracted_at IS NULL) LIMIT 50"
+        f"GROUP BY ct.id HAVING bool_and({visible}) LIMIT 50",
+        visible_params,
     ).fetchall()
     for cid, kind, summary, srcs in rows:
         findings.append(
