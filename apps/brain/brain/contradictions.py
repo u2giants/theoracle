@@ -41,6 +41,7 @@ from psycopg.types.json import Json
 from brain.config import Settings, get_settings
 from brain.db import get_pool
 from brain.function_assign import function_for_label
+from brain.insights import insight_shown_sql
 from brain.llm import message_content, parse_json_reply, post_chat_json_body
 from brain.seats import stage_model
 from brain.visibility import source_visible_sql
@@ -224,7 +225,7 @@ def _load_relations(conn: Any) -> list[dict[str, Any]]:
         "SELECT r.id::text, r.rel_type, r.stance, r.description, r.quote, "
         "r.chunk_id::text, fm.entity_id::text, tm.entity_id::text, "
         "fm.entity_type, tm.entity_type, "
-        "c.source_id::text, s.title, s.effective_date "
+        "c.source_id::text, s.title, s.effective_date, s.visibility_scope "
         "FROM cmap.relation r "
         "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
         "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
@@ -250,6 +251,7 @@ def _load_relations(conn: Any) -> list[dict[str, Any]]:
             "source_id": row[10],
             "source_title": str(row[11]),
             "effective_date": row[12],
+            "visibility_scope": str(row[13]),
         }
         for row in rows
     ]
@@ -461,6 +463,22 @@ def gap_target(
     return function_name, None, None
 
 
+def question_shown_sql(
+    alias: str, employee_id: str | None = None
+) -> tuple[str, list[Any]]:
+    """True while this employee may still read both documents a question quotes (#2139).
+
+    A question from a disagreement whose documents are unknown is not shown;
+    questions from anything else are unaffected.
+    """
+    shown, params = insight_shown_sql(alias, employee_id)
+    return (
+        f"({alias}.source_ids IS NOT NULL "
+        f"OR NOT starts_with(COALESCE({alias}.why, ''), '{GAP_WHY_PREFIX}')) AND {shown}",
+        params,
+    )
+
+
 def _write_gap(
     conn: Any,
     question: str,
@@ -478,10 +496,10 @@ def _write_gap(
         (question.strip().lower(),),
     )
     existing = conn.execute(
-        "SELECT 1 FROM cmap.open_question "
+        "UPDATE cmap.open_question SET source_ids = COALESCE(source_ids, %s::uuid[]) "
         "WHERE state IN ('open', 'asked') "
-        "AND lower(btrim(question)) = lower(btrim(%s)) LIMIT 1",
-        (question,),
+        "AND lower(btrim(question)) = lower(btrim(%s)) RETURNING 1",
+        (source_ids, question),
     ).fetchone()
     if existing is not None:
         return False
@@ -490,14 +508,16 @@ def _write_gap(
     )
     conn.execute(
         "INSERT INTO cmap.open_question "
-        "(question, why, entity_ids, state, department, suggested_person, target_employee_id) "
-        "VALUES (%s, %s, %s, 'open', %s, %s, NULL)",
+        "(question, why, entity_ids, state, department, suggested_person, "
+        "target_employee_id, source_ids) "
+        "VALUES (%s, %s, %s, 'open', %s, %s, NULL, %s::uuid[])",
         (
             question,
             f"{GAP_WHY_PREFIX}{summary}",
             entity_ids,
             department,
             suggested_person,
+            source_ids,
         ),
     )
     return True
@@ -652,6 +672,13 @@ def run_contradictions(
         for cycle in precedes_cycles(relations):
             rel_a_id, rel_b_id, summary, names_label = _cycle_record(cycle, names)
             if rel_a_id not in rel_by_id or rel_b_id not in rel_by_id:
+                continue
+            # Readers check only the first and last document (#2148), so the ones
+            # between must be open to everyone.
+            if any(
+                rel_by_id[edge]["visibility_scope"] != "workspace"
+                for edge in cycle["edges"][1:-1]
+            ):
                 continue
             conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtext('precedes_cycle'), hashtext(%s))",

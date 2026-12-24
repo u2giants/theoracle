@@ -217,7 +217,34 @@ def _set_visibility(
 
         drop_reports_for_sources(conn, [source_id])
         _clear_orphan_entities(conn, [source_id])
+        _forget_shared_text(conn, source_id)
         _queue_project(conn, {"retracted_source_ids": [source_id]})
+
+
+def _forget_shared_text(conn: Any, source_id: str) -> None:
+    """Drop stored text everyone may read that was written from this source (#2148)."""
+    # Readers check a step cycle's first and last document; this covers the rest.
+    conn.execute(
+        "DELETE FROM cmap.contradiction ct WHERE ct.kind = 'precedes_cycle' AND EXISTS ("
+        "SELECT 1 FROM regexp_matches(ct.summary, "
+        "  '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', 'g') used(id) "
+        "JOIN cmap.relation r ON r.id = used.id[1]::uuid "
+        "JOIN cmap.chunk c ON c.id = r.chunk_id "
+        "WHERE c.source_id = %s::uuid AND r.id NOT IN (ct.relation_a, ct.relation_b))",
+        (source_id,),
+    )
+    conn.execute(
+        "UPDATE cmap.proactive_run SET invalidated_at = now() "
+        "WHERE invalidated_at IS NULL AND %s::uuid = ANY(source_ids)",
+        (source_id,),
+    )
+    # Unreviewed drafts only: the next draft proposes the term again from open
+    # documents. A term an administrator wrote or edited is theirs to change.
+    conn.execute(
+        "DELETE FROM cmap.business_term WHERE status = 'proposed' "
+        "AND updated_by IS NULL AND %s::uuid = ANY(evidence_source_ids)",
+        (source_id,),
+    )
 
 
 def refresh_linked_visibility(conn: Any, source_id: str) -> None:

@@ -33,6 +33,7 @@ import httpx
 import psycopg
 
 from brain.config import Settings, get_settings
+from brain.contradictions import question_shown_sql
 from brain.db import get_pool
 from brain.extract.normalize import normalize_name
 from brain.interview import conversation as conv_mod
@@ -494,11 +495,15 @@ def queued_for(
     if not reachable:
         return []
     picked: list[tuple[str, str]] = []
+    # Only questions everyone may read are ever sent (#2139).
+    shown_sql, shown_params = question_shown_sql("q")
     for qid, text, entity_ids, manual, skipped, person, department in conn.execute(
         "SELECT id::text, question, entity_ids, target_employee_id::text, skipped_by, "
-        "suggested_person, department FROM cmap.open_question WHERE state = 'open' "
+        "suggested_person, department FROM cmap.open_question q WHERE state = 'open' "
         "AND (priority IS NOT NULL OR target_employee_id IS NOT NULL) "
-        "ORDER BY priority DESC NULLS LAST, created_at, id"
+        f"AND {shown_sql} "
+        "ORDER BY priority DESC NULLS LAST, created_at, id",
+        shown_params,
     ).fetchall():
         target = select_target(
             conn,
@@ -618,13 +623,16 @@ def run_interview_tick(settings: Settings | None = None) -> dict[str, Any]:
         if in_quiet_hours():
             result["quiet_hours"] = True
             return result
+        shown_sql, shown_params = question_shown_sql("q")
         questions = conn.execute(
             "SELECT id::text, question, entity_ids, target_employee_id::text, skipped_by, "
             "suggested_person, department "
-            "FROM cmap.open_question WHERE state = 'open' "
+            "FROM cmap.open_question q WHERE state = 'open' "
             # Never-vetted questions go out only when an admin routed them by hand.
             "AND (priority IS NOT NULL OR target_employee_id IS NOT NULL) "
-            "ORDER BY priority DESC NULLS LAST, created_at, id"
+            f"AND {shown_sql} "
+            "ORDER BY priority DESC NULLS LAST, created_at, id",
+            shown_params,
         ).fetchall()
         busy = busy_employees(conn)
         for qid, text, entity_ids, manual, skipped, person, department in questions:

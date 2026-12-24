@@ -36,16 +36,27 @@ class User:
     is_admin: bool
 
 
+def _token_ok(candidate: str, expected: str) -> bool:
+    """Compare in constant time; encoded, because ``compare_digest`` raises on
+    non-ASCII text and a bad key must be a 401, not a 500 (#2086)."""
+    return hmac.compare_digest(candidate.encode(), expected.encode())
+
+
+def _check_token(x_brain_token: str) -> None:
+    """Reject a caller that does not hold the shared token."""
+    expected = get_settings().brain_shared_token
+    if expected is None:
+        raise HTTPException(status_code=503, detail="BRAIN_SHARED_TOKEN is not set")
+    if not _token_ok(x_brain_token, expected):
+        raise HTTPException(status_code=401, detail="invalid x-brain-token")
+
+
 def current_user(
     x_brain_token: str = Header(default=""),
     x_user_id: str = Header(default=""),
 ) -> User:
     """Authenticate the shared token and resolve the proxied employee."""
-    expected = get_settings().brain_shared_token
-    if expected is None:
-        raise HTTPException(status_code=503, detail="BRAIN_SHARED_TOKEN is not set")
-    if x_brain_token != expected:
-        raise HTTPException(status_code=401, detail="invalid x-brain-token")
+    _check_token(x_brain_token)
     try:
         auth_user_id = str(UUID(x_user_id))
     except (ValueError, AttributeError) as exc:
@@ -69,16 +80,20 @@ def require_admin(user: Annotated[User, Depends(current_user)]) -> User:
     return user
 
 
-def require_service(x_brain_token: str = Header(default="")) -> None:
+def require_service(
+    x_brain_token: str = Header(default=""),
+    x_user_id: str = Header(default=""),
+) -> None:
     """Accept a server-to-server call carrying only the shared token.
 
-    Used by the Teams bot routes, which act for no logged-in employee.
+    Used by the Teams bot route, which acts for no logged-in employee. The web
+    proxy attaches the same token to every employee's request, so the token
+    alone does not prove a service call: a request that also carries a
+    signed-in person's id is refused (#2079).
     """
-    expected = get_settings().brain_shared_token
-    if expected is None:
-        raise HTTPException(status_code=503, detail="BRAIN_SHARED_TOKEN is not set")
-    if x_brain_token != expected:
-        raise HTTPException(status_code=401, detail="invalid x-brain-token")
+    _check_token(x_brain_token)
+    if x_user_id:
+        raise HTTPException(status_code=403, detail="service-only endpoint")
 
 
 def admin_or_service(
@@ -87,7 +102,7 @@ def admin_or_service(
 ) -> User | None:
     """An admin employee, or ``None`` for a service call with no user header."""
     if not x_user_id:
-        require_service(x_brain_token)
+        _check_token(x_brain_token)
         return None
     user = current_user(x_brain_token=x_brain_token, x_user_id=x_user_id)
     return require_admin(user)
@@ -99,7 +114,7 @@ def employee_or_service(
 ) -> User | None:
     """An active employee, or ``None`` for a service call with no user header."""
     if not x_user_id:
-        require_service(x_brain_token)
+        _check_token(x_brain_token)
         return None
     return current_user(x_brain_token=x_brain_token, x_user_id=x_user_id)
 
@@ -128,7 +143,7 @@ def admin_or_enabled_service(
     keeps working while the free-form channel stays closed otherwise.
     """
     if not x_user_id:
-        require_service(x_brain_token)
+        _check_token(x_brain_token)
         if not _interviews_enabled():
             raise HTTPException(status_code=403, detail="interviews are disabled")
         return None
