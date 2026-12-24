@@ -474,7 +474,10 @@ def test_general_intake_and_single_conversations_take_turns(
     assert job is not None and ("thread_prefix" not in job["payload"]) is general_next
 
 
-def test_due_general_intake_goes_before_older_single_conversations(db: Any) -> None:
+@pytest.mark.parametrize("prefer", [True, False])
+def test_due_general_intake_goes_before_older_single_conversations(
+    db: Any, prefer: bool
+) -> None:
     db.execute(
         "INSERT INTO cmap.job (kind, payload, lane, created_at) VALUES "
         "('intake_ingest', '{\"thread_prefix\": \"t1\"}', %s, now() - interval '1 day'), "
@@ -482,7 +485,9 @@ def test_due_general_intake_goes_before_older_single_conversations(db: Any) -> N
         (MAIN_LANE, MAIN_LANE),
     )
     db.commit()
-    job = worker.claim_next_job(MAIN_LANE, kinds=worker.FRESH_READER_KINDS)
+    job = worker.claim_next_job(
+        MAIN_LANE, kinds=worker.FRESH_READER_KINDS, prefer_priority=prefer
+    )
     assert job is not None and job["payload"] == {}
 
 

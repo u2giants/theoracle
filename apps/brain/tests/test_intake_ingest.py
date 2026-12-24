@@ -346,24 +346,35 @@ def test_general_run_resumes_and_takes_changed_threads_first(
     )
     db.execute("UPDATE cmap.intake_thread SET updated_at = now() WHERE thread_key = 'c'")
     db.commit()
+    _seed(db, "new", ["The factory creates the final proof."])
     clock = [0.0]
+    gate_limits: list[Any] = []
+    monkeypatch.setattr(
+        ingest,
+        "gate_pending_threads",
+        lambda *a, **k: gate_limits.append(k["limit"]) or {"judged": 0, "errors": 0},
+    )
     real, seen = ingest.ingest_thread, []
 
     def one_per_run(conn: Any, origin: str, key: str, *args: Any, **kwargs: Any) -> Any:
         seen.append(key)
         clock[0] += ingest.GENERAL_RUN_SECONDS
-        if key == "a":
+        if key in ("new", "a"):
             raise RuntimeError("this thread always fails")
         return real(conn, origin, key, *args, **kwargs)
 
     monkeypatch.setattr(ingest, "ingest_thread", one_per_run)
     monkeypatch.setattr(ingest.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(ingest, "get_settings", lambda: capped)
-    ingest.handle_intake_ingest({"payload": {}})
-    with pytest.raises(RuntimeError, match="always fails"):
-        ingest.handle_intake_ingest({"payload": {}})
-    ingest.handle_intake_ingest({"payload": {}})
-    assert seen == ["c", "a", "b"]
+    for fails in (True, False, True, False):
+        if fails:
+            with pytest.raises(RuntimeError, match="always fails"):
+                ingest.handle_intake_ingest({"payload": {}})
+        else:
+            ingest.handle_intake_ingest({"payload": {}})
+    # A new thread that always fails is tried first once, then waits its turn.
+    assert seen == ["new", "c", "a", "b"]
+    assert gate_limits == [ingest.GENERAL_RUN_GATE_THREADS] * 4
 
 
 def test_cli_scope_ignores_threads_outside_literal_prefix(

@@ -63,6 +63,8 @@ INTAKE_SWEEP_SECONDS = 3600
 # A general run stops here and the next one carries on: whole walks took 2 to 5
 # hours, started over at every release and kept other jobs waiting (#2030).
 GENERAL_RUN_SECONDS = 1200.0
+# Sorting comes before that clock, so a general run also sorts fewer threads.
+GENERAL_RUN_GATE_THREADS = 500
 _MARK_INGESTED = (
     "UPDATE cmap.intake_thread SET ingested_at = now() "
     "WHERE origin = %s AND thread_key = %s"
@@ -321,8 +323,10 @@ def _threads(
             else ""
         )
         # Never-ingested threads first (#768), then changed ones, then the one
-        # checked longest ago, so a run that stops early is resumed (#2030).
-        + "ORDER BY (source_id IS NOT NULL), (updated_at > ingested_at) DESC, "
+        # checked longest ago, so a run that stops early is resumed (#2030). A new
+        # thread already tried without success waits with the last group.
+        + "ORDER BY (source_id IS NULL AND updated_at >= ingested_at) DESC, "
+        "(updated_at > ingested_at) DESC, "
         "ingested_at, ended_at DESC NULLS LAST, thread_key"
         + (" LIMIT %(n)s" if limit else "")
     )
@@ -607,7 +611,8 @@ def run(
                 conn,
                 settings,
                 origin=origin,
-                limit=limit,
+                limit=limit
+                or (GENERAL_RUN_GATE_THREADS if max_seconds is not None else None),
                 thread_prefix=thread_prefix,
                 since=since,
                 budget=budget,

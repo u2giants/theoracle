@@ -313,7 +313,8 @@ def claim_next_job(
             "AND EXISTS (SELECT 1 FROM cmap.job WHERE state = 'queued' AND run_after <= now() "
             "AND kind = 'intake_ingest' AND payload ? 'thread_prefix')) "
         )
-        priority_order += f"({GENERAL_INTAKE_SQL}) DESC, " if prefer_priority else ""
+        # On every turn: after a single job, older ones must not go first.
+        priority_order += f"({GENERAL_INTAKE_SQL}) DESC, "
     kind_clause = "AND kind = ANY(%s) " if kinds else ""
     exclude_clause = "AND NOT (kind = ANY(%s)) " if exclude_kinds else ""
     drain_clause = (
