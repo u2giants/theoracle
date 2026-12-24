@@ -128,6 +128,30 @@ def list_decisions(
 
 ROLLUP_KINDS = ("exception", "override")
 
+_STATEMENT_KEY = (
+    "md5(lower(regexp_replace(btrim(d.quote), '\\s+', ' ', 'g'))), "
+    "coalesce(d.subject_entity_id::text, s.external_ref, s.id::text)"
+)
+
+
+def distinct_decisions_sql(vis_sql: str) -> str:
+    """Subquery ``d``: each statement once, not once per quoted copy (#768).
+
+    A reply quotes the mail above it, so one decision is stored again in every
+    later message. The earliest copy this reader may see stands for all of
+    them. The same words about another subject, or in another thread when no
+    subject is known, stay a separate decision. Callers filter by date outside
+    this, so a late copy never moves an old decision into a new period.
+    """
+    return (
+        f"(SELECT DISTINCT ON ({_STATEMENT_KEY}) "
+        "d.id, d.source_id, d.function_id, d.kind, d.decided_at "
+        "FROM cmap.decision_record d JOIN cmap.source s ON s.id = d.source_id "
+        f"WHERE d.retracted_at IS NULL AND s.retracted_at IS NULL AND {vis_sql} "
+        "AND d.lifecycle_state <> 'reverted' "
+        f"ORDER BY {_STATEMENT_KEY}, d.decided_at NULLS LAST, d.created_at, d.id) d"
+    )
+
 
 def exception_rollup(
     conn: Any, employee_id: str | None, months: int = 12
@@ -135,17 +159,16 @@ def exception_rollup(
     """Exceptions and overrides by function and month (EST), C1 plan.
 
     The reader's visibility filter is applied in WHERE, before any count, so a
-    hidden record never enters a total. Each cell carries its population (all
+    hidden record never enters a total, and quoted copies of one statement
+    count once. Each cell carries its population (all
     visible records for that function and month) as the denominator. Records
     with no decision date are counted apart as missing, never placed in a month.
     Counts describe frequency only: repetition never implies a policy.
     """
     vis_sql, vis_params = source_visible_sql("s", employee_id)
     base = (
-        "FROM cmap.decision_record d JOIN cmap.source s ON s.id = d.source_id "
-        "LEFT JOIN cmap.function f ON f.id = d.function_id "
-        f"WHERE d.retracted_at IS NULL AND s.retracted_at IS NULL AND {vis_sql} "
-        "AND d.lifecycle_state <> 'reverted' "
+        f"FROM {distinct_decisions_sql(vis_sql)} "
+        "LEFT JOIN cmap.function f ON f.id = d.function_id WHERE true "
     )
     rows = conn.execute(
         "SELECT d.function_id::text, f.name, "
