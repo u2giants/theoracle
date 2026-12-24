@@ -664,3 +664,10 @@ The other search arms still use the vector index.
 - The web proxy attaches `x-brain-token` to every signed-in employee's request. "Service call" therefore means token present AND no `x-user-id`: `require_service` refuses anyone signed in, administrators included. Inside `api/deps.py` call `_check_token`, never `require_service`, as a plain function: its `x_user_id` default is a FastAPI `Header` object, which is truthy.
 - `apps/web/lib/brain-proxy-policy.ts` is the second layer: it refuses `interview/teams/*`, dot segments and slashes inside a segment. A new service-only brain route must be added there too.
 - Teams service addresses are matched to one exact Microsoft host, in `interview/inbound.py` on store and `apps/web/lib/teams-service-url.ts` on send, because the Bot Framework library sends the bot's token to any address it is given.
+
+
+## Provider outcomes go through one worker and one connection (popcre/shared-db#8153, 2026-12-24)
+
+- `report_observation` only adds to a queue (`brain/provider_reporter.py`): 1,000 reports, batches of 50, one thread, one held connection. Never open a connection per report. The shared login allows five; about 16 reports in one second once made the pooler retry refused connections 80 times a second for two minutes, 20,000 refusals a day.
+- A lost connection keeps its batch and retries (1 to 60 seconds). A full queue drops its oldest. `GET /health` → `provider_reports` counts `queued`, `sent`, `failed` and `dropped` since start-up.
+- The shutdown flush (5 seconds) runs in the FastAPI lifespan, because uvicorn raises SIGTERM again before code after `uvicorn.run` executes.

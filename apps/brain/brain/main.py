@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+
 from falkordb import FalkorDB
 from fastapi import FastAPI
 
@@ -37,8 +42,17 @@ from brain.api.worker import router as worker_router
 from brain.config import Settings, get_settings
 from brain.db import check_database
 from brain.mail_privacy import MailPrivacyMiddleware
+from brain.provider_registry import flush_observations, observation_stats
 
-app = FastAPI(title="brain")
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    yield
+    # Not after uvicorn.run: uvicorn raises the stop signal again as it returns.
+    await asyncio.to_thread(flush_observations)
+
+
+app = FastAPI(title="brain", lifespan=_lifespan)
 # Owner ruling 2026-12-13 (#768 B1): no user reads raw mail on any route.
 app.add_middleware(MailPrivacyMiddleware)
 app.include_router(sources_router)
@@ -88,11 +102,12 @@ def check_graph(settings: Settings | None = None) -> bool:
 
 
 @app.get("/health")
-def health() -> dict[str, bool]:
+def health() -> dict[str, Any]:
     """Report process and dependency reachability.
 
     ``ok`` and ``db`` track the required Postgres store; ``graph`` is
     advisory because FalkorDB is rebuildable from Postgres.
+    ``provider_reports`` counts AI provider outcomes since start-up.
     """
     settings = get_settings()
     db_ok = check_database(settings)
@@ -101,5 +116,6 @@ def health() -> dict[str, bool]:
         "ok": db_ok,
         "db": db_ok,
         "graph": graph_ok,
+        "provider_reports": observation_stats(),
     }
     return body
