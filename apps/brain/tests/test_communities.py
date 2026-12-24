@@ -1921,6 +1921,16 @@ def test_a_report_uses_the_description_as_it_is_when_written(
 # --- #1894, #1890: what a report is written from, and what it costs ----------
 
 
+def _disagree(db: Any) -> None:
+    db.execute(
+        "INSERT INTO cmap.contradiction (relation_a, relation_b, kind, summary) "
+        "SELECT a.id, b.id, 'true_contradiction', 'They differ on the review' "
+        "FROM cmap.relation a CROSS JOIN cmap.relation b "
+        "WHERE a.description = 'Jessica reviews the package' "
+        "AND b.description = 'Jessica records the sign-off'"
+    )
+
+
 def _supersede(db: Any, older: str) -> None:
     newer = _seed_text(db, "The newer version of that conversation.", "newer")
     db.execute(
@@ -1929,6 +1939,10 @@ def _supersede(db: Any, older: str) -> None:
         "VALUES (%s, %s, 'intake_update', now())",
         (newer, older),
     )
+
+
+def _behind(found: dict[str, dict[str, set[str]]], entity_id: str) -> set[str]:
+    return {source for ids in found[entity_id].values() for source in ids}
 
 
 WITHDRAWN = {
@@ -1943,13 +1957,7 @@ def test_a_disagreement_keeps_routine_sources_and_drops_withdrawn_ones(
     db: Any, change: str
 ) -> None:
     entities = _seed_approval_map(db)
-    db.execute(
-        "INSERT INTO cmap.contradiction (relation_a, relation_b, kind, summary) "
-        "SELECT a.id, b.id, 'true_contradiction', 'They differ on the review' "
-        "FROM cmap.relation a CROSS JOIN cmap.relation b "
-        "WHERE a.description = 'Jessica reviews the package' "
-        "AND b.description = 'Jessica records the sign-off'"
-    )
+    _disagree(db)
     jessica = entities["jessica"]
     both = {
         str(row[0])
@@ -1961,7 +1969,7 @@ def test_a_disagreement_keeps_routine_sources_and_drops_withdrawn_ones(
     }
     assert len(both) == 2
     assert len(communities_mod._load_disagreements_by_entity(db)[jessica]) == 1
-    assert communities_mod._load_disagreement_sources_by_entity(db)[jessica] == both
+    assert _behind(communities_mod._load_disagreements_by_entity(db), jessica) == both
 
     # Routine mail and an older version stay, with both sides recorded.
     db.execute(
@@ -1969,11 +1977,10 @@ def test_a_disagreement_keeps_routine_sources_and_drops_withdrawn_ones(
     )
     _supersede(db, max(both))
     assert len(communities_mod._load_disagreements_by_entity(db)[jessica]) == 1
-    assert communities_mod._load_disagreement_sources_by_entity(db)[jessica] == both
+    assert _behind(communities_mod._load_disagreements_by_entity(db), jessica) == both
 
     db.execute(WITHDRAWN[change], (min(both),))
     assert communities_mod._load_disagreements_by_entity(db) == {}
-    assert communities_mod._load_disagreement_sources_by_entity(db) == {}
 
 
 @pytest.mark.parametrize("change", sorted(WITHDRAWN))
@@ -2072,6 +2079,34 @@ def test_upper_report_is_rewritten_when_its_lineage_is_not_covered(
         ).fetchone()[0]
         == 0
     )
+
+
+def test_reports_are_rewritten_when_only_a_disagreement_changes(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#2049: older reports recorded one side of a disagreement, or none."""
+    entities = _seed_approval_map(db)
+    licensing = _seed_function(db, "licensing", "Licensing")
+    for entity_id in entities.values():
+        _assign_function(db, entity_id, licensing)
+    run_project()
+    fake = _fake(monkeypatch)
+    levels = ("one area of how a company operates", "one part of the company", "the whole company")
+
+    def written() -> list[int]:
+        fake.prompts.clear()
+        run_communities()
+        return [sum(level in prompt for prompt in fake.prompts) for level in levels]
+
+    assert all(written())
+    assert not any(written())  # nothing changed: every report is kept
+    _disagree(db)
+    db.commit()
+    assert all(written())
+    assert not any(written())
+    db.execute("UPDATE cmap.contradiction SET status = 'explained'")
+    db.commit()
+    assert all(written())
 
 
 def test_entity_vectors_are_held_as_stored() -> None:
