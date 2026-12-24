@@ -862,6 +862,56 @@ def test_skip_reopens_for_someone_else(
     assert len(sent) == 2
 
 
+def test_ignored_question_rerouted(
+    db: Any, enabled: None, sent: list[tuple[str, str]]
+) -> None:
+    """#520 F3: somebody who stayed silent is not asked the same thing again."""
+    from brain.interview.conversation import sweep_conversations
+
+    person = _person(db, EMPLOYEE_NAME)
+    qid = _question(db, "Who approves samples?", [person])
+    _connect()
+    run_interview_tick()
+    assert len(sent) == 1
+    db.execute(
+        "UPDATE cmap.interview_conversation SET last_activity_at = now() - interval '30 days'"
+    )
+    db.commit()
+    assert sweep_conversations()["closed_idle"] == 1
+    assert _states(db)[qid] == "open"
+    _new_day(db)
+    assert run_interview_tick()["unrouted"] == 1
+    assert len(sent) == 1
+    # An admin may still pick that person by hand once the question is released.
+    db.execute(
+        "UPDATE cmap.open_question SET target_employee_id = %s, skipped_by = '{}' WHERE id = %s",
+        (EMPLOYEE_ID, qid),
+    )
+    db.commit()
+    assert run_interview_tick()["asked"] == 1
+
+
+def test_three_people_asked_leaves_it_to_an_admin(
+    db: Any, enabled: None, sent: list[tuple[str, str]]
+) -> None:
+    person = _person(db, EMPLOYEE_NAME)
+    qid = _question(db, "Who approves samples?", [person])
+    _connect()
+    db.execute(
+        "UPDATE cmap.open_question SET skipped_by = ARRAY[gen_random_uuid(), "
+        "gen_random_uuid(), gen_random_uuid()] WHERE id = %s",
+        (qid,),
+    )
+    db.commit()
+    assert run_interview_tick()["unrouted"] == 1
+    assert sent == []
+    db.execute(
+        "UPDATE cmap.open_question SET target_employee_id = %s WHERE id = %s", (EMPLOYEE_ID, qid)
+    )
+    db.commit()
+    assert run_interview_tick()["asked"] == 1
+
+
 def test_disabled_sends_nothing(
     db: Any, sent: list[tuple[str, str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:

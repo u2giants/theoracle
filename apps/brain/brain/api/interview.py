@@ -212,7 +212,8 @@ def overview(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]:
         questions = []
         for row in conn.execute(
             "SELECT id::text, question, why, entity_ids, target_employee_id::text, state, "
-            "asked_at, answer, answered_at, answer_source_id::text, skipped_by, created_at "
+            "asked_at, answer, answered_at, answer_source_id::text, skipped_by, created_at, "
+            "suggested_person, department "
             "FROM cmap.open_question ORDER BY "
             "CASE state WHEN 'open' THEN 0 WHEN 'asked' THEN 1 ELSE 2 END, "
             "COALESCE(answered_at, asked_at, created_at) DESC LIMIT 500"
@@ -230,6 +231,8 @@ def overview(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]:
                 source_id,
                 skipped,
                 created_at,
+                suggested_person,
+                department,
             ) = row
             next_target = None
             if state == "open":
@@ -240,6 +243,8 @@ def overview(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]:
                         "entity_ids": entity_ids,
                         "target_employee_id": target,
                         "skipped_by": skipped,
+                        "suggested_person": suggested_person,
+                        "department": department,
                     },
                     reachable,
                 )

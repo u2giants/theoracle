@@ -297,7 +297,10 @@ def close_conversation(conn: Any, conversation_id: str, reason: str) -> None:
     )
     conn.commit()
     if last is not None and last["question_id"] and reason in {"no_answer", "stopped"}:
-        release_question(conn, last["question_id"], None, skipped=False)
+        # Silence is an answer too: the question goes to somebody else (#520 F3).
+        release_question(
+            conn, last["question_id"], str(conv["employee_id"]), skipped=reason == "no_answer"
+        )
 
 
 def _queue_reply(conn: Any, conversation_id: str, payload: dict[str, Any]) -> bool:
