@@ -1,5 +1,5 @@
 ---
-summary: "38-function, 1,140-pair blind bake-off of Meta Muse Ember 1.1 vs Oracle incumbents (GPT-6 Luna, Haiku 5.5, GLM-5.3-Flash), judged by Opus 5.5 and Gemini 4. Corrected 2026-12-24: several tasks did not test production inputs."
+summary: "Muse Ember 1.1 vs GPT-6 Luna, Haiku 5.5 and GLM-5.3-Flash on 38 functions. Corrected 2026-12-24: several tasks did not test production inputs."
 kind: archive
 status: done
 read-when: evaluating Muse Ember 1.1 for any Oracle model seat or reviewing December 2026 model bake-off evidence
