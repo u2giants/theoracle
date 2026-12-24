@@ -28,6 +28,7 @@ from brain.db import get_pool
 from brain.embed import vector_literal
 from brain.extract.flat import handle_classify_extract
 from brain.extract.normalize import normalize_name
+from brain.graph.project import _load_entities
 from brain.intake.retract import retract_or_delete_source_data
 from brain.read.pipeline import _store_chunks
 from brain.resolve import resolve as resolve_mod
@@ -1379,3 +1380,22 @@ def test_a_description_never_reads_a_source_reports_may_not(
     run_resolve()
     assert len(fake.describe_prompts) == 1
     assert "WITHDRAWN" not in fake.describe_prompts[0]
+
+
+def test_a_waiting_entity_that_loses_its_last_shared_source_leaves_the_reports(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+) -> None:
+    """#1921: it can never be described, so no report may wait for it."""
+    fake = _fake(monkeypatch, names={"System": "Artwork Log"})
+    fake_embeddings(monkeypatch)
+    kept, gone = _two_sources(db)
+    run_resolve()
+    retract_or_delete_source_data(db, [gone])
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'quarantined' WHERE id = %s", (kept,)
+    )
+    db.commit()
+    assert _described(db) == (None, 0)
+    assert _load_entities(db) == []
+    run_resolve()
+    assert len(fake.describe_prompts) == 1
