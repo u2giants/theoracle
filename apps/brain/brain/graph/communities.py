@@ -47,6 +47,7 @@ import unicodedata
 import uuid
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -74,7 +75,6 @@ from brain.graph.project import (
     _load_entities,
     bulk_read,
 )
-from brain.intake.retract import SHARED_SOURCE_SQL
 from brain.lang import detect_language, looks_english
 from brain.questions import pause_job_thread
 from brain.resolve.resolve import FrontierCapReached, _Frontier
@@ -167,6 +167,12 @@ EDGE_KIND_WEIGHTS = {"PRECEDES": 2.0, "HANDS_OFF_TO": 2.0, "MENTIONS": 0.1}
 # One step of a process flow: flow id, ordinal, performer, the flow's sources.
 FlowStep = tuple[str, int, str | None, list[str]]
 
+# What a disagreement or a flow may rest on; ``s`` is cmap.source. Being kept
+# for search only (``map_eligible = false``) or having a newer version is no
+# privacy limit, so such a source counts here. Every one is recorded in the
+# report's ``source_ids``, so that withdrawing it clears the report.
+TRACKED_SOURCE_SQL = "s.retracted_at IS NULL AND s.visibility_scope = 'workspace'"
+
 SCOPE_L0 = "one area of how a company operates"
 SCOPE_L1 = "one part of the company"
 SCOPE_L2 = "the whole company"
@@ -234,7 +240,7 @@ def _fit(lines: list[str], frontier: _Frontier, _round: int = 0) -> tuple[str, b
         summaries = [""] * len(batches)
         with ThreadPoolExecutor(max_workers=min(REPORT_WORKERS, len(batches))) as pool:
             futures = {
-                pool.submit(_ask_summary, frontier, "\n".join(batch)): index
+                pool.submit(copy_context().run, _ask_summary, frontier, "\n".join(batch)): index
                 for index, batch in enumerate(batches)
             }
             for future in as_completed(futures):
@@ -610,9 +616,8 @@ def _load_flow_steps(conn: psycopg.Connection) -> list[FlowStep]:
     """Every step of the flows a report may be written from.
 
     One read gives the hand-off matrix, the content hash and the lineage, so a
-    withdrawal in between cannot separate them (#1894). A flow counts only when
-    every source it was built from may be shared; one with no recorded source
-    could never be withdrawn, so it does not count either.
+    withdrawal in between cannot separate them (#1894). A flow is left out when
+    any source it was built from was withdrawn or is not visible to everyone.
     """
     return [
         (str(flow_id), int(ordinal), performer, list(sources))
@@ -620,9 +625,9 @@ def _load_flow_steps(conn: psycopg.Connection) -> list[FlowStep]:
             "SELECT fs.flow_id::text, fs.ordinal, fs.performer_entity_id::text, "
             "pf.sources::text[] "
             "FROM cmap.flow_step fs JOIN cmap.process_flow pf ON pf.id = fs.flow_id "
-            "WHERE cardinality(pf.sources) > 0 AND NOT EXISTS ("
+            "WHERE NOT EXISTS ("
             "  SELECT 1 FROM unnest(pf.sources) AS src(source_id) "
-            f"  LEFT JOIN cmap.source s ON s.id = src.source_id AND {SHARED_SOURCE_SQL} "
+            f"  LEFT JOIN cmap.source s ON s.id = src.source_id AND {TRACKED_SOURCE_SQL} "
             "  WHERE s.id IS NULL) "
             "ORDER BY fs.flow_id, fs.ordinal"
         ).fetchall()
@@ -1463,11 +1468,11 @@ def _quote_rows(
     )
 
 
-# Both sides of a disagreement must be sources a report may be written from: its
-# summary draws on both, and withdrawing either has to reach the report (#1894).
-_DISAGREEMENT_SHARED_SQL = (
+# A disagreement's summary draws on both sides, so both must be live and visible
+# to everyone, and both are recorded (#1894).
+_DISAGREEMENT_LIVE_SQL = (
     "AND NOT EXISTS (SELECT 1 FROM cmap.source s "
-    f"WHERE s.id IN (sa.id, sb.id) AND ({SHARED_SOURCE_SQL}) IS NOT TRUE) "
+    f"WHERE s.id IN (sa.id, sb.id) AND NOT ({TRACKED_SOURCE_SQL})) "
 )
 
 
@@ -1485,7 +1490,7 @@ def _load_disagreements_by_entity(conn: psycopg.Connection) -> dict[str, list[st
         "JOIN cmap.relation r ON r.id IN (ct.relation_a, ct.relation_b) "
         "JOIN cmap.mention m ON m.id IN (r.from_mention_id, r.to_mention_id) "
         "WHERE ct.status = 'open' AND ct.kind = ANY(%s) AND m.entity_id IS NOT NULL "
-        f"{_DISAGREEMENT_SHARED_SQL}"
+        f"{_DISAGREEMENT_LIVE_SQL}"
         "ORDER BY ct.kind, sa.title, ct.id::text",
         (list(CONFLICT_KINDS),),
     ).fetchall()
@@ -1519,7 +1524,7 @@ def _load_disagreement_sources_by_entity(
         "CROSS JOIN LATERAL (VALUES (sa.id), (sb.id)) AS src(source_id) "
         "WHERE ct.status = 'open' AND ct.kind = ANY(%s) "
         "AND m.entity_id IS NOT NULL "
-        f"{_DISAGREEMENT_SHARED_SQL}",
+        f"{_DISAGREEMENT_LIVE_SQL}",
         (list(CONFLICT_KINDS),),
     ).fetchall()
     out: dict[str, set[str]] = {}
@@ -1847,7 +1852,7 @@ def _context_reports(
         summaries = [""] * len(groups)
         with ThreadPoolExecutor(max_workers=min(REPORT_WORKERS, len(groups))) as pool:
             futures = {
-                pool.submit(_ask_summary, frontier, text): idx
+                pool.submit(copy_context().run, _ask_summary, frontier, text): idx
                 for idx, text in enumerate(group_texts)
             }
             for future in as_completed(futures):
@@ -2323,7 +2328,7 @@ def _vet_question_groups(
     else:
         with ThreadPoolExecutor(max_workers=min(REPORT_WORKERS, len(tasks))) as pool:
             futures = {
-                pool.submit(frontier.ask, prompt): idx
+                pool.submit(copy_context().run, frontier.ask, prompt): idx
                 for idx, (_pk, _items, prompt) in enumerate(tasks)
             }
             for future in as_completed(futures):
@@ -2490,7 +2495,7 @@ def _prepare_open_questions(
                 max_workers=min(REPORT_WORKERS, len(to_translate))
             ) as pool:
                 futures = {
-                    pool.submit(ensure_english_question, q_text, frontier.ask): (
+                    pool.submit(copy_context().run, ensure_english_question, q_text, frontier.ask): (
                         e_idx,
                         q_idx,
                     )
@@ -2790,7 +2795,7 @@ def _ask_many(
     results: list[dict[str, Any] | None] = [None] * len(tasks)
     with ThreadPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
         futures = {
-            pool.submit(_ask_with_retry, frontier, scope, extra, context): index
+            pool.submit(copy_context().run, _ask_with_retry, frontier, scope, extra, context): index
             for index, (scope, extra, context) in enumerate(tasks)
         }
         for future in as_completed(futures):
@@ -2803,9 +2808,8 @@ def _live_sources(conn: psycopg.Connection, source_ids: set[str]) -> set[str]:
     return {
         str(row[0])
         for row in conn.execute(
-            "SELECT id::text FROM cmap.source WHERE id = ANY(%s::uuid[]) "
-            "AND retracted_at IS NULL AND visibility_scope = 'workspace' "
-            "AND map_eligible = true",
+            "SELECT s.id::text FROM cmap.source s WHERE s.id = ANY(%s::uuid[]) "
+            f"AND {TRACKED_SOURCE_SQL}",
             (sorted(source_ids),),
         ).fetchall()
     }
@@ -3124,13 +3128,12 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             stats.update(frontier.usage)
             return stats
         edges = _load_edges(conn)
-        valid_sources = {
-            str(row[0])
-            for row in conn.execute(
-                "SELECT id FROM cmap.source WHERE retracted_at IS NULL "
-                "AND visibility_scope = 'workspace' AND map_eligible = true"
-            ).fetchall()
-        }
+        # What a finding may cite, and the wider set a stored report may rest on.
+        source_rows = conn.execute(
+            f"SELECT s.id, s.map_eligible FROM cmap.source s WHERE {TRACKED_SOURCE_SQL}"
+        ).fetchall()
+        valid_sources = {str(row[0]) for row in source_rows if row[1]}
+        tracked_sources = {str(row[0]) for row in source_rows}
         entity_ids = [node["id"] for node in nodes]
         cluster_edges = _clustering_edges(edges)
         entity_sources = _entity_sources(conn)
@@ -3323,7 +3326,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             ranked = sorted(
                 group,
                 key=lambda c: (
-                    -len(c["source_ids"]),
+                    -len(valid_sources.intersection(c["source_ids"])),
                     -len(c["member_ids"]),
                     c["member_ids"],
                 ),
@@ -3336,7 +3339,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     previous
                     and previous["has_text"]
                     and previous["source_ids"] is not None
-                    and previous["source_ids"] <= valid_sources
+                    and previous["source_ids"] <= tracked_sources
                 )
         ask_items = sorted(
             (c for c in clusters if c["selected"] and not c["reuse"]),
@@ -3364,6 +3367,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 return
             forgotten.update(dead)
             valid_sources.difference_update(dead)
+            tracked_sources.difference_update(dead)
             disagreements_by_entity = _load_disagreements_by_entity(conn)
             for cluster in clusters:
                 if not dead.isdisjoint(cluster["source_ids"]):
@@ -3479,7 +3483,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     max_workers=min(REPORT_WORKERS, len(chunk))
                 ) as pool:
                     futures = {
-                        pool.submit(_fit, lines, frontier): idx
+                        pool.submit(copy_context().run, _fit, lines, frontier): idx
                         for idx, lines in enumerate(raw_lines_list)
                     }
                     for future in as_completed(futures):
@@ -3582,7 +3586,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 cluster["summary"] is None
                 and cluster["selected"]
                 and cluster["stored"]
-                and cluster["previous"]["source_ids"] <= valid_sources
+                and cluster["previous"]["source_ids"] <= tracked_sources
             ):
                 # Not rewritten this run: its stored text still rests only on
                 # live sources, so parents may use it until it is rewritten.
@@ -3806,7 +3810,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             company_inputs = []
             for topic_id in topic_ids:
                 topic = topics.get(topic_id)
-                if topic is None or not topic["source_ids"] <= valid_sources:
+                if topic is None or not topic["source_ids"] <= tracked_sources:
                     missing_inputs = True
                     continue
                 input_sources.update(topic["source_ids"])

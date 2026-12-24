@@ -22,10 +22,6 @@ _CACHE_LOADED_AT = 0.0
 # the account again every 10 minutes (#1922).
 BILLING_REFUSAL = "billing_refusal"
 BILLING_REALERT_HOURS = 6
-_CONTENT_MARKERS = (
-    "content_refused", "content_filter", "content_policy_violation",
-    "policy_violation", "declined to respond",
-)
 _ROUTE_MARKERS = (
     "model_not_allowed_for_key", "model_not_found", "invalid_api_key", "key_revoked",
     "turned off for this api key",
@@ -54,7 +50,7 @@ def _error_info(exc: BaseException) -> tuple[str, int | None, str | None, str]:
 
 
 def is_guardable_rejection(exc: BaseException) -> tuple[bool, str]:
-    from brain.llm import is_billing_refusal  # noqa: PLC0415
+    from brain.llm import _CONTENT_REFUSAL_RE, is_billing_refusal  # noqa: PLC0415
 
     code, status, _request_id, message = _error_info(exc)
     text = f"{code} {message}".lower()
@@ -66,7 +62,7 @@ def is_guardable_rejection(exc: BaseException) -> tuple[bool, str]:
         return False, ""
     if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
         return False, ""
-    if any(marker in text for marker in _CONTENT_MARKERS):
+    if _CONTENT_REFUSAL_RE.search(text):
         return True, "content_refusal"
     if any(marker in text for marker in _ROUTE_MARKERS) or status in (401, 403, 404):
         return True, "route_disabled"

@@ -25,7 +25,7 @@ An independent reviewer that had not seen any other marks graded the sample. Fai
 
 1. **Subject lost on save (15 rows).** The extractor named a subject, but only a link to an existing map entity was stored. In 576 of the 589 Licensing records with no subject, the stored extractor reply holds one; 139 deciders were lost the same way. Fixed by `096_decision_names.sql`, which keeps the names as written and fills older records from the stored replies with no model call.
 2. **Routine steps, status notices or requests recorded as decisions (9 rows).** Needs an extractor instruction change, then a new pilot extraction and a new sample.
-3. **Repeated copies.** 12 of the 50 rows were two standing notices quoted across email threads. Without them the score is 10 of 38. Draw the next sample from distinct quotes.
+3. **Repeated copies.** 12 of the 50 rows were two standing notices quoted across email threads. Without them the score is 10 of 38. The bar stays 45 of 50 records drawn at random, copies included; report the score without copies beside it, never instead of it.
 
 ## Current state
 

@@ -56,6 +56,13 @@ def test_brain_env_comes_from_variables_not_values() -> None:
     assert brain["image"].startswith("ghcr.io/u2giants/theoracle-brain:")
 
 
+def test_reader_and_glm_switches_reach_the_container() -> None:
+    """#1093, #1103: a Coolify override must not be lost at the compose boundary."""
+    env = _env(_load(COMPOSE)["services"]["oracle-brain"])
+    assert env["BRAIN_MAIN_READERS"] == "${BRAIN_MAIN_READERS:-3}"
+    assert env["BRAIN_GLM_SUBSCRIPTION_ENABLED"] == "${BRAIN_GLM_SUBSCRIPTION_ENABLED:-true}"
+
+
 def test_interviews_default_off() -> None:
     env = _env(_load(COMPOSE)["services"]["oracle-brain"])
     assert env["BRAIN_INTERVIEW_ENABLED"] == "${BRAIN_INTERVIEW_ENABLED:-false}"

@@ -68,7 +68,7 @@ from brain.answer.lenses import apply_prior, default_lens_trace, lens_block, len
 from brain.authority import load_active_rules, rules_for
 from brain.clickup_durations import clickup_duration_items
 from brain.config import Settings, get_settings
-from brain.constitution import framing_block
+from brain.constitution import framing_block, framing_used
 from brain.contradictions import disagreement_evidence, disagreement_lines
 from brain.corrections import (
     _RENAME_ALIAS_SOURCE,
@@ -1559,10 +1559,13 @@ def _select_entities(
                 "SELECT unnest(%s::uuid[]) AS id",
                 "SELECT id FROM cmap.entity WHERE embedding IS NULL",
                 "SELECT entity_id FROM cmap.entity_alias WHERE source = %s",
-                "SELECT id FROM cmap.entity WHERE canonical_name <> '' "
-                "AND strpos(lower(%s), lower(canonical_name)) > 0",
+                *lexical.NAMED_IN_QUESTION_SQL,
             ]
-            candidate_params: list[Any] = [pool_ids, _RENAME_ALIAS_SOURCE, question]
+            candidate_params: list[Any] = [
+                pool_ids,
+                _RENAME_ALIAS_SOURCE,
+                *[question] * len(lexical.NAMED_IN_QUESTION_SQL),
+            ]
             for query_sql, query_params in lexical.simple_queries(question):
                 candidate_sql.append(
                     "SELECT id FROM cmap.entity WHERE fts_simple @@ " + query_sql
@@ -4776,9 +4779,10 @@ def _write_trace(row: dict[str, Any]) -> None:
                 "INSERT INTO cmap.answer_trace (id, surface, employee_id, question_hash, "
                 "mode_used, lens, functions_consulted, strategies_fired, "
                 "candidates_retrieved, items_kept_in_budget, items_dropped_by_budget, "
-                "context_tokens, supported_share, latency_ms, source_ids) VALUES "
+                "context_tokens, supported_share, latency_ms, source_ids, "
+                "constitution_version) VALUES "
                 "(%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s::jsonb, %s::jsonb, %s::jsonb, "
-                "%s, %s, %s, %s::uuid[])",
+                "%s, %s, %s, %s::uuid[], %s)",
                 (
                     row["id"],
                     row["surface"],
@@ -4795,6 +4799,7 @@ def _write_trace(row: dict[str, Any]) -> None:
                     row["supported_share"],
                     row["latency_ms"],
                     ids,
+                    row["constitution_version"],
                 ),
             )
             conn.commit()
@@ -4847,6 +4852,7 @@ def _record_trace(
         "context_tokens": int(result.get("context_tokens") or 0),
         "supported_share": result.get("supported_share"),
         "latency_ms": int((time.monotonic() - started) * 1000),
+        "constitution_version": (framing_used.get() or [None])[-1],
     }
     try:
         _trace_futures.append(_TRACE_POOL.submit(_write_trace, row))
@@ -4882,6 +4888,7 @@ def answer_question(
     ``cmap.answer_trace`` row is written best-effort in the background.
     """
     started = time.monotonic()
+    framing_used.set([])
     deadline_token = _DEADLINE.set(started + ANSWER_BUDGET_S)
     stops: list[str] = []
     stops_token = _BUDGET_STOPS.set(stops)

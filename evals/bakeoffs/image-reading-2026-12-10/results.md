@@ -37,7 +37,7 @@ Highest dense-arrow F1 was 100.0% for Sonnet 5.5 low, Muse Ember 1.1 medium, Mus
 
 ## Controlled images with explicit answers
 
-| Setting | Images | Usable JSON | Reference text recall | Arrow precision / recall | Wrong arrows | Rows exact | p50 / p95 seconds | Metered $ per 1,000 | Recall vs Sonnet, pp (95% paired interval) |
+| Setting | Images | Usable JSON | Reference text recall | Arrow precision / recall | Wrong arrows | Tables with all rows correct (of 21) | p50 / p95 seconds | Metered $ per 1,000 | Recall vs Sonnet, pp (95% paired interval) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | 6-Luna low | 64 | 100.0% | 100.0% | 100.0% / 100.0% | 0 | 95.2% | 3.6 / 5.6 | $0.45 | +0.0 [+0.0, +0.0] (n=64) |
 | 6-Luna medium | 64 | 100.0% | 100.0% | 100.0% / 100.0% | 0 | 71.4% | 3.6 / 6.7 | $0.47 | +0.0 [+0.0, +0.0] (n=64) |
@@ -60,7 +60,7 @@ Highest dense-arrow F1 was 100.0% for Sonnet 5.5 low, Muse Ember 1.1 medium, Mus
 
 The first controls reached a ceiling for the leading models. This additional set of 20 crossed-arrow diagrams and four dense tables was scored separately using the same prompt and candidates.
 
-| Setting | Images | Usable JSON | Reference text recall | Arrow precision / recall | Wrong arrows | Rows exact | p50 / p95 seconds | Metered $ per 1,000 | Diagram F1 vs Sonnet, pp (95% paired interval) |
+| Setting | Images | Usable JSON | Reference text recall | Arrow precision / recall | Wrong arrows | Tables with all rows correct (of 4) | p50 / p95 seconds | Metered $ per 1,000 | Diagram F1 vs Sonnet, pp (95% paired interval) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | 6-Luna low | 24 | 100.0% | 100.0% | 97.7% / 98.1% | 12 | 100.0% | 9.8 / 12.3 | $1.08 | -2.1 [-3.4, -0.8] |
 | 6-Luna medium | 24 | 100.0% | 100.0% | 98.7% / 99.2% | 7 | 100.0% | 15.9 / 20.4 | $1.48 | -1.0 [-2.1, -0.3] |
@@ -144,7 +144,7 @@ The first controls reached a ceiling for the leading models. This additional set
 - Actual attachments were selected deterministically from workspace-visible ClickUp sources and checked against their stored hashes. One page per source was retained. The cohort favors files with at least three high-confidence, locally extracted text anchors. A visual audit checked 12 sampled anchors (four per source type). Eleven were correct after accounting for spacing and punctuation. The one misread symbol was corrected before scoring. Other OCR reference errors may remain. On real attachments, the measured quality criterion is text-anchor recall.
 - Controlled images have known text, table row membership, and directed diagram links. Wrong arrows include reversed, invented, and unanchored links. Arrow precision and recall are pooled across controls. Exact table rows require the cell text to occur on a common output line. Normalized labels ignore case, whitespace and punctuation.
 - Every attempted image counts toward quality. Provider failures and unusable answers receive zero overall recall. The conditional column evaluates usable responses only, so its denominator varies when delivery failed. Latency uses completed provider calls and sums call time when a capped or unusable reply was retried. The first call used an 8,192-token ceiling. Output capped at that ceiling received a 16,384-token rescue request. The first-pass table keeps the original failure counts visible. Prices use reported charges where available. The Meta-direct estimate uses reported tokens at $0.10/M input and $0.50/M output.
-- The paired intervals resample images within each file group with a fixed seed. Dense-diagram intervals compare each image’s harmonic mean of arrow precision and recall. They describe per-model uncertainty without multiplicity adjustment. Generated variants share templates, so the controlled intervals may be optimistic. Close comparisons remain uncertain.
+- The paired intervals resample images within each file group with a fixed seed. The seed, resample count and interval construction were not recorded here, so the point estimates can be recomputed from the scores but the interval endpoints cannot be reproduced exactly. Dense-diagram intervals compare each image’s harmonic mean of arrow precision and recall. They describe per-model uncertainty without multiplicity adjustment. Generated variants share templates, so the controlled intervals may be optimistic. Close comparisons remain uncertain.
 - During this historical run, protected requests used OpenRouter’s then-selected retention controls. This records the test conditions. Albert later removed that preference. Models that lacked a working privacy-approved route received controlled images only. The two Ember control rows use the complete Meta-direct control repeat after the gateway's free route rate-limited. Their real-attachment rows use the ZDR gateway.
 - Qwen3.8 Max refers to the standard 0902 release. Candidates without a requested effort used their routed default. The specified low and medium settings were passed per request. Sampling temperature was left at the provider default. Latency and cost reflect the routes tested.
 
@@ -155,8 +155,8 @@ The first controls reached a ceiling for the leading models. This additional set
 | Haiku 5.5 low | `anthropic/claude-haiku-5.5` | low | real and controlled | Amazon Bedrock, Google | ok=176 |
 | Haiku 5.5 medium | `anthropic/claude-haiku-5.5` | medium | real and controlled | Amazon Bedrock, Google | ok=176 |
 | Sonnet 5.5 low | `anthropic/claude-sonnet-5.5` | low | real and controlled | Amazon Bedrock | ok=176 |
-| Muse Ember 1.1 low | `meta/muse-ember-1.1:free` | low | real and controlled | Google, Meta direct | 429=9, ok=167 |
-| Muse Ember 1.1 medium | `meta/muse-ember-1.1:free` | medium | real and controlled | Google, Meta direct | 429=8, ok=168 |
+| Muse Ember 1.1 low | OpenRouter: `meta/muse-ember-1.1:free`; Meta direct: `muse-ember-1.1` | low | real and controlled | Google, Meta direct | 429=9, ok=167 |
+| Muse Ember 1.1 medium | OpenRouter: `meta/muse-ember-1.1:free`; Meta direct: `muse-ember-1.1` | medium | real and controlled | Google, Meta direct | 429=8, ok=168 |
 | DeepSeek V4.1 Flash 1017 | `deepseek/deepseek-v4.1-flash-1017` | default | real and controlled | Cloudflare, Cohere, DeepInfra, DigitalOcean, Fireworks, InferenceNet, Ionstream, Makora, ModelRun, Morph, Nebius, Pearl Research, PrimaLabs, PrimeIntellect, Reka, Relace, River, Together, Venice, Wafer | ok=176 |
 | GLM 5.3 Flash | `z-ai/glm-5.3-flash` | default | real and controlled | Cohere, CoreWeave, Crusoe, DeepInfra, Doubleword, Fireworks, Makora, Mistral, Modal, Particle AI, Reka, River, Together, Wafer | ok=176 |
 | Muse Spark 1.3 Contributor | `meta/muse-spark-1.3-contributor` | default | controlled only (private: no_route) | Meta | ok=88 |
