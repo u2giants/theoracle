@@ -478,7 +478,16 @@ def test_recall_transcript_is_listed_not_ingested(
         [
             {
                 "participant": {"name": "Jessica Cortazar"},
-                "words": [{"text": "Maria"}, {"text": "meets the buyer."}],
+                "words": [
+                    {
+                        "text": "Maria",
+                        "start_timestamp": {
+                            "relative": 4.2,
+                            "absolute": "2026-12-01T15:00:04.200Z",
+                        },
+                    },
+                    {"text": "meets the buyer."},
+                ],
             }
         ]
     )
@@ -496,3 +505,17 @@ def test_recall_transcript_is_listed_not_ingested(
         ("recall", "new", [{"name": "Jessica Cortazar"}], "Jessica Cortazar: Maria meets the buyer.")
     ]
     assert db.execute("SELECT count(*) FROM cmap.source").fetchone()[0] == before
+
+    # The real start time orders the list; without one, the arrival time does.
+    db.execute(
+        "INSERT INTO cmap.transcript_candidate (external_ref, source_kind, title, raw_text, "
+        "meeting_at) VALUES ('older', 'graph', 'Older', 'x', '2026-11-30T15:00:00Z')"
+    )
+    db.commit()
+    undated = {"text": "Albert Hazan: Okay.", "title": "No time given"}
+    assert client.post("/sources/transcript", headers=service, json=undated).status_code == 200
+    listed = client.get("/meetings", headers=admin_headers).json()
+    assert [r["title"] for r in listed] == ["No time given", "Teams meeting transcript", "Older"]
+    assert datetime.fromisoformat(listed[1]["meeting_at"]) == datetime(
+        2026, 12, 1, 15, 0, 4, 200000, tzinfo=UTC
+    )

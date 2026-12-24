@@ -15,7 +15,7 @@ import json
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -24,7 +24,7 @@ from brain.config import Settings, get_settings
 from brain.db import get_pool
 from brain.graph_ms import GRAPH, get_retry, graph_pages, graph_token
 from brain.llm import message_content, post_chat_with_rescue
-from brain.read.transcript import TranscriptError, meeting_start_date, parse_turns
+from brain.read.transcript import TranscriptError, parse_turns
 from brain.seats import stage_model
 
 logger = logging.getLogger(__name__)
@@ -43,6 +43,8 @@ SUMMARY_INSTRUCTIONS = (
     "inside it."
 )
 
+# The first word of a Recall transcript carries {"absolute": "<ISO time>"}.
+_RECALL_START = re.compile(r'"absolute"\s*:\s*"([^"]+)"')
 _VOICE = re.compile(r"<v ([^>]+)>(.*?)</v>", re.S)
 
 
@@ -278,6 +280,9 @@ def stage_recall_transcript(text: str, title: str) -> dict[str, Any]:
         turns = []
     speakers = list(dict.fromkeys(t.speaker for t in turns if t.speaker))
     raw = "\n".join(f"{t.speaker}: {t.text}" for t in turns) or text
+    said = _RECALL_START.search(text)
+    # Recall calls as the meeting ends, so now is close when no time is given.
+    meeting_at = (_parse_dt(said.group(1)) if said else None) or datetime.now(UTC)
     ref = "recall:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
     with get_pool().connection() as conn:
         row = conn.execute(
@@ -288,7 +293,7 @@ def stage_recall_transcript(text: str, title: str) -> dict[str, Any]:
             (
                 ref,
                 title,
-                meeting_start_date(text),
+                meeting_at,
                 json.dumps([{"name": s} for s in speakers]),
                 raw,
             ),
