@@ -241,6 +241,53 @@ def test_heal_waits_for_function_rollup_and_uses_extractor_filter(db) -> None:
     assert not dec.pending_sources(db)
 
 
+def test_heal_pages_newest_first_and_keeps_the_selection_rules(monkeypatch, db) -> None:
+    monkeypatch.setattr(dec, "PENDING_PAGE", 1)
+    fn = db.execute(
+        "INSERT INTO cmap.function (key, name) VALUES ('paged', 'Paged') RETURNING id"
+    ).fetchone()[0]
+
+    def source(name: str, days_ago: int, phrase: str = "Policy exceptions") -> str:
+        sid = _source(db, name)
+        cid = _chunk(db, sid, phrase, ordinal=0, passage_kind="other")
+        db.execute(
+            "INSERT INTO cmap.job (kind, state, payload, finished_at) VALUES ('relations', "
+            "'done', jsonb_build_object('source_id', %s::text), now() - %s * interval '1 day')",
+            (sid, days_ago),
+        )
+        db.execute(
+            "INSERT INTO cmap.source_function (source_id, function_id, weight) "
+            "VALUES (%s, %s, 1)",
+            (sid, fn),
+        )
+        db.execute(
+            "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload) "
+            "VALUES (%s, 'function', 'function-prompt', 'mock', '{}')",
+            (cid,),
+        )
+        return sid
+
+    newest = source("newest", 0)
+    older = source("older", 3)
+    source("ineligible", 1, phrase="exceptional")
+    source("too-old", 8)
+    for name, state in (("queued", "queued"), ("just-failed", "failed")):
+        db.execute(
+            "INSERT INTO cmap.job (kind, state, payload, finished_at) VALUES ('decisions', "
+            "%s, jsonb_build_object('source_id', %s::text), now())",
+            (state, source(name, 0)),
+        )
+    db.execute(
+        "UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (source("gone", 0),)
+    )
+    db.execute(
+        "INSERT INTO cmap.job (kind, state, payload, finished_at) "
+        "VALUES ('function_assign', 'done', '{}', now())"
+    )
+    assert dec.pending_sources(db) == [newest, older]
+    assert dec.pending_sources(db, limit=1) == [newest]
+
+
 def _message_chunk() -> Chunk:
     return read_message_thread(
         json.dumps(

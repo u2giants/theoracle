@@ -69,6 +69,7 @@ _FUNCTIONS_READY_SQL = (
     "(SELECT max(fj.finished_at) FROM cmap.job fj "
     "WHERE fj.kind = 'function_assign' AND fj.state = 'done')))"
 )
+PENDING_PAGE = 500
 MIN_CONFIDENCE = 0.5
 MAX_TOKENS = 4000
 UNKNOWN = "unknown_at_decision_time"
@@ -813,24 +814,43 @@ def pending_sources(conn: Any, limit: int = 50) -> list[str]:
     is backfilled one function at a time (``function_id`` jobs), never all at
     once.
     """
-    rows = conn.execute(
-        "SELECT DISTINCT s.id::text FROM cmap.source s JOIN cmap.chunk c ON c.source_id = s.id "
-        "WHERE s.read_state = 'read' AND s.map_eligible AND s.retracted_at IS NULL "
-        "AND EXISTS (SELECT 1 FROM cmap.job r WHERE r.kind = 'relations' AND r.state = 'done' "
-        "  AND r.payload->>'source_id' = s.id::text "
-        "  AND r.finished_at > now() - interval '7 days') "
-        f"AND {_FUNCTIONS_READY_SQL} AND {_ELIGIBLE_CHUNK_SQL} "
-        "AND NOT EXISTS (SELECT 1 FROM cmap.extraction e WHERE e.chunk_id = c.id "
-        "  AND e.stage = 'decision' AND e.prompt_hash = %s) "
-        "AND NOT EXISTS (SELECT 1 FROM cmap.job j WHERE j.kind = 'decisions' "
-        "  AND j.payload->>'source_id' = s.id::text AND (j.state IN ('queued','running') "
-        "  OR (j.state = 'failed' AND j.finished_at > now() - interval '6 hours'))) "
-        "ORDER BY s.id::text LIMIT %s",
-        (
-            list(ELIGIBLE_PASSAGE_KINDS),
-            _MENTION_PATTERN,
-            prompt_hash(),
-            limit,
-        ),
-    ).fetchall()
-    return [r[0] for r in rows]
+    # Start from the finished relations jobs, newest first: scanning every
+    # source against them ran into the statement timeout (#1921).
+    recent = [
+        row[0]
+        for row in conn.execute(
+            "SELECT r.payload->>'source_id' FROM cmap.job r "
+            "WHERE r.kind = 'relations' AND r.state = 'done' "
+            "AND r.finished_at > now() - interval '7 days' "
+            "AND r.payload->>'source_id' IS NOT NULL "
+            "AND NOT EXISTS (SELECT 1 FROM cmap.job j WHERE j.kind = 'decisions' "
+            "  AND j.payload->>'source_id' = r.payload->>'source_id' "
+            "  AND (j.state IN ('queued','running') "
+            "  OR (j.state = 'failed' AND j.finished_at > now() - interval '6 hours'))) "
+            "GROUP BY 1 ORDER BY max(r.finished_at) DESC, 1"
+        ).fetchall()
+    ]
+    found: list[str] = []
+    for start in range(0, len(recent), PENDING_PAGE):
+        rows = conn.execute(
+            "SELECT s.id::text FROM unnest(%s::uuid[]) WITH ORDINALITY AS p(id, n) "
+            "JOIN cmap.source s ON s.id = p.id "
+            "WHERE s.read_state = 'read' AND s.map_eligible AND s.retracted_at IS NULL "
+            f"AND {_FUNCTIONS_READY_SQL} "
+            "AND EXISTS (SELECT 1 FROM cmap.chunk c WHERE c.source_id = s.id "
+            f"  AND {_ELIGIBLE_CHUNK_SQL} "
+            "  AND NOT EXISTS (SELECT 1 FROM cmap.extraction e WHERE e.chunk_id = c.id "
+            "  AND e.stage = 'decision' AND e.prompt_hash = %s)) "
+            "ORDER BY p.n LIMIT %s",
+            (
+                recent[start : start + PENDING_PAGE],
+                list(ELIGIBLE_PASSAGE_KINDS),
+                _MENTION_PATTERN,
+                prompt_hash(),
+                limit - len(found),
+            ),
+        ).fetchall()
+        found += [r[0] for r in rows]
+        if len(found) >= limit:
+            break
+    return found
