@@ -553,6 +553,23 @@ def test_sources_stay_interleaved_after_a_learning_boost(
     assert [hit["id"] for hit in hits] == ["a1", "b0", "a0", "a2", "a3"]
 
 
+def test_learning_interleaves_only_within_authority_and_history_slots() -> None:
+    from brain.learnings import rerank
+
+    def hit(chunk: str, score: float) -> dict:
+        return {
+            "id": chunk,
+            "source_id": chunk[0],
+            "score": score,
+            "authority_tier": "standard" if chunk == "c1" else "authoritative",
+            "superseded": chunk == "d1",
+        }
+
+    fused = [hit("a1", 1), hit("b1", 0.8), hit("c1", 0.7), hit("d1", 0.6), hit("a2", 0.9)]
+    ranked = answer._diversify_after_learning(rerank(fused, {"a2": 0.15}))
+    assert [item["id"] for item in ranked] == ["a2", "b1", "c1", "d1", "a1"]
+
+
 def test_diversify_by_source_interleaves_round_robin() -> None:
     """#768: distinct sources lead round-robin before any source claims extra slots."""
     items = [

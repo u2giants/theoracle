@@ -101,6 +101,7 @@ from brain.item_journey import (
     item_trace_items,
     journey_items,
 )
+from brain.learnings import _group as _learning_group
 from brain.learnings import apply_learning_tiebreaker
 from brain.llm import post_chat_with_rescue, resolve_provider
 from brain.questions import answering
@@ -2592,6 +2593,19 @@ def _diversify_tiers(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return _diversify_by_source(process_hits) + _diversify_by_source(rag_hits)
 
 
+def _diversify_after_learning(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Interleave sources only in the slots each learning group already holds."""
+    ranked = sorted(items, key=_operational_tier)
+    groups: dict[tuple[Any, ...], list[int]] = {}
+    for index, item in enumerate(ranked):
+        groups.setdefault((_operational_tier(item), *_learning_group(item)), []).append(index)
+    for slots in groups.values():
+        hits = _diversify_by_source([ranked[index] for index in slots])
+        for index, hit in zip(slots, hits, strict=True):
+            ranked[index] = hit
+    return ranked
+
+
 # Linked documents searched per statement. 270 documents held 18,000 passages
 # and one statement over all of them could not finish under load (#1920).
 LINKED_BATCH_SOURCES = 40
@@ -2881,7 +2895,9 @@ def _select_chunks(
         # #768 Step 8.2: bounded usage-learning tie-breaker (no-op while off).
         # A boost re-sorts each authority group by score, so sources are
         # interleaved again after it (#1121).
-        ranked = _diversify_tiers(apply_learning_tiebreaker(question, fused, conn=conn))
+        ranked = apply_learning_tiebreaker(question, fused, conn=conn)
+        if ranked is not fused:
+            ranked = _diversify_after_learning(ranked)
         # Give the closest rules that cleared the vector floor first use of
         # the passage budget, while preserving exact-code record priority.
         policy_ids = [
