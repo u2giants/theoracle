@@ -6,6 +6,7 @@ import json
 import logging
 import time
 from typing import Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -398,6 +399,8 @@ def test_policy_refusal_sent_as_403_is_not_an_account_error(
         RuntimeError(f"HTTP {status}: {response.text[:200]}"), status_code=status, error_code=reason,
     )
     assert llm.is_account_or_route_error(exc) is account
+    # #2038: a refused message only moves its own stage; a route failure moves every stage.
+    assert route_guard.is_guardable_rejection(exc) == (True, "route_disabled" if account else "content_refusal")
 
 
 def test_backfill_continues_past_a_failed_source_and_retries(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -411,18 +414,29 @@ def test_backfill_continues_past_a_failed_source_and_retries(monkeypatch: pytest
         "outage": decisions.DecisionsError("every call failed"),
     }
 
-    def extract(sid: str) -> None:
+    def extract(sid: str) -> dict[str, int]:
         asked.append(sid)
         if sid in errors:
             raise errors[sid]
+        return {"retryable_failed": 1 if sid == "partial" else 0}
 
-    monkeypatch.setattr(decisions, "get_pool", lambda: SimpleNamespace(connection=lambda: nullcontext()))
-    monkeypatch.setattr(decisions, "function_sources", lambda *_: ["refused", "outage", "fine"])
+    monkeypatch.setattr(decisions, "get_pool", lambda: SimpleNamespace(connection=lambda: nullcontext(Mock())))
+    monkeypatch.setattr(decisions, "fill_names", lambda _conn: 0)
+    sources = ["refused", "outage", "fine"]
+    monkeypatch.setattr(decisions, "function_sources", lambda *_: sources)
     monkeypatch.setattr(decisions, "extract_source", extract)
     with pytest.raises(decisions.DecisionsError) as caught:
         decisions.handle_decisions({"payload": {"function_id": "f"}})
     assert asked == ["refused", "outage", "fine"]
     assert caught.value is errors["outage"]
+
+    # #2038: a source that saved some passages and missed others is asked again.
+    sources[:] = ["partial", "fine"]
+    with pytest.raises(decisions.DecisionsError, match="source partial") as caught:
+        decisions.handle_decisions({"payload": {"function_id": "f"}})
+    assert not llm.is_non_retryable_exception(caught.value)
+    sources[:] = ["fine"]
+    decisions.handle_decisions({"payload": {"function_id": "f"}})
 
 
 def test_json_repair_doubles_the_budget_really_sent(monkeypatch: pytest.MonkeyPatch) -> None:

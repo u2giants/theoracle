@@ -341,7 +341,7 @@ def test_offline_provider_failures_do_not_stop_source(monkeypatch) -> None:
     stats = dec.extract_source("source")
 
     assert stats["asked"] == stats["written"] == 1
-    assert stats["failed"] == stats["embed_failed"] == 1
+    assert stats["failed"] == stats["retryable_failed"] == stats["embed_failed"] == 1
     assert write.call_args.args[2] == chunks[1]
     assert write.call_args.args[4] == [[]]
     record_drops.assert_called_once_with(conn, "source", stats["drops"], 1)
@@ -919,6 +919,27 @@ def test_exception_rollup_counts_a_quoted_copy_once(db) -> None:
     copy = _chunk(db, aged, EXCEPTION_TEXT, ordinal=1)
     _record(db, aged, copy, decided_at=recent)
     assert total() == before + 2
+
+
+@pytest.mark.parametrize(
+    ("stored", "precision", "counted"),
+    [
+        ("2026-12-25T00:00:00Z", "date_only", False),
+        ("2026-12-24T00:00:00Z", "date_only", True),
+        ("2026-12-25T00:30:00Z", "timestamp", True),
+        ("2026-12-25T02:00:00Z", "timestamp", False),
+    ],
+)
+def test_tomorrows_written_date_waits_for_new_york_midnight(db, stored, precision, counted) -> None:
+    """#2038: at 8 PM EST on the 24th, a decision dated the 25th is still in the future."""
+    from brain.api.decisions import _NOT_FUTURE_SQL
+
+    sql = _NOT_FUTURE_SQL.replace("now()", "'2026-12-25T01:00:00Z'::timestamptz")
+    row = db.execute(
+        f"SELECT {sql} FROM (SELECT %s::timestamptz AS decided_at, %s AS decided_at_precision) d",
+        (stored, precision),
+    ).fetchone()
+    assert row[0] is counted
 
 
 def test_exception_rollup_months_and_exact_totals(db) -> None:

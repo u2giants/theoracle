@@ -136,6 +136,7 @@ DECISION_DAY_SQL = (
     "(d.decided_at AT TIME ZONE CASE WHEN d.decided_at_precision = 'date_only' "
     "THEN 'UTC' ELSE 'America/New_York' END)"
 )
+_NOT_FUTURE_SQL = f"{DECISION_DAY_SQL} <= (now() AT TIME ZONE 'America/New_York')"
 
 _STATEMENT_KEY = (
     "md5(lower(regexp_replace(btrim(d.quote), '\\s+', ' ', 'g'))), "
@@ -186,7 +187,7 @@ def exception_rollup(
         f"to_char({DECISION_DAY_SQL}, 'YYYY-MM'), "
         "count(*) FILTER (WHERE d.kind = ANY(%s)), count(*) "
         + base
-        + "AND d.decided_at >= now() - make_interval(months => %s) AND d.decided_at <= now() "
+        + f"AND d.decided_at >= now() - make_interval(months => %s) AND {_NOT_FUTURE_SQL} "
         "GROUP BY 1, 2, 3 ORDER BY 3 DESC, 2 NULLS LAST",
         (list(ROLLUP_KINDS), *vis_params, months),
     ).fetchall()

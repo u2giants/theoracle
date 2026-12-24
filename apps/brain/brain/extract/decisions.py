@@ -786,6 +786,7 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
         "asked": asked,
         "written": written,
         "failed": failed,
+        "retryable_failed": failed - non_retryable_failed,
         "embed_failed": embed_failed,
         "drops": drops,
         "seat": stage,
@@ -839,7 +840,9 @@ def handle_decisions(job: dict[str, Any]) -> None:
         failures: list[DecisionsError] = []
         for sid in ids:
             try:
-                extract_source(sid)
+                missed = extract_source(sid).get("retryable_failed", 0)
+                if missed:
+                    failures.append(DecisionsError(f"{missed} decisions calls failed for source {sid}"))
             except DecisionsError as exc:
                 failures.append(exc)  # one source never stops the rest
         if failures:
