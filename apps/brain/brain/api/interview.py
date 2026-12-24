@@ -22,6 +22,7 @@ from brain.api.deps import (
     require_service,
 )
 from brain.config import get_settings
+from brain.contradictions import question_shown_sql
 from brain.db import enqueue_job, get_pool
 from brain.interview.inbound import handle_inbound, store_conversation_ref
 from brain.interview.tick import busy_employees, reachable_employees, select_target
@@ -195,7 +196,7 @@ def _iso(value: Any) -> str | None:
 @router.get("/interview/overview")
 def overview(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]:
     """Everything the admin questions page shows."""
-    del user
+    shown_sql, shown_params = question_shown_sql("q", user.employee_id)
     settings = get_settings()
     pool = get_pool()
     with pool.connection() as conn:
@@ -221,9 +222,10 @@ def overview(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]:
             "SELECT id::text, question, why, entity_ids, target_employee_id::text, state, "
             "asked_at, answer, answered_at, answer_source_id::text, skipped_by, created_at, "
             "suggested_person, department, priority "
-            "FROM cmap.open_question ORDER BY "
+            f"FROM cmap.open_question q WHERE {shown_sql} ORDER BY "
             "CASE state WHEN 'open' THEN 0 WHEN 'asked' THEN 1 ELSE 2 END, "
-            "COALESCE(answered_at, asked_at, created_at) DESC LIMIT 500"
+            "COALESCE(answered_at, asked_at, created_at) DESC LIMIT 500",
+            shown_params,
         ).fetchall():
             (
                 qid,

@@ -8,6 +8,7 @@ end, so a broken step is never reported as a finished pass.
 It shares one worker with the syncs, so a run lasts about ten minutes. While
 processes are still unread, a run reads only those and queues the next one; the
 other steps count over all of them, so they wait until the reading is done.
+A retry runs only the steps that failed or never ran, so nothing is paid twice.
 """
 
 from __future__ import annotations
@@ -76,14 +77,34 @@ def _reading_continues(result: dict[str, int], took: float) -> bool:
     return True
 
 
+def _save_results(job: dict[str, Any], results: dict[str, Any]) -> None:
+    """Keep each step's result with the job, where a retry of it reads them."""
+    if job.get("id") is None:
+        return
+    with get_pool().connection() as conn:
+        conn.execute(
+            "UPDATE cmap.job SET payload = jsonb_set(payload, '{stats}', %s::jsonb) "
+            "WHERE id = %s",
+            (Json(results), job["id"]),
+        )
+        conn.commit()
+
+
 def handle_consultant_refresh(job: dict[str, Any]) -> None:
-    """Run every step; record each result; fail when any step failed."""
-    results: dict[str, Any] = {}
+    """Run every step not done yet; record each result; fail when any failed."""
+    earlier = (job.get("payload") or {}).get("stats") or {}
+    results: dict[str, Any] = {
+        name: result for name, result in earlier.items()
+        if not (isinstance(result, dict) and "error" in result)
+    }
     failed: list[str] = []
     for name, step in STEPS:
+        if name in results:
+            continue
         started = time.monotonic()
         try:
             results[name] = step()
+            _save_results(job, results)
             if name == "flows" and _reading_continues(
                 results[name], time.monotonic() - started
             ):
@@ -92,13 +113,6 @@ def handle_consultant_refresh(job: dict[str, Any]) -> None:
             logger.exception("consultant step %s failed", name)
             results[name] = {"error": str(exc)[:300]}
             failed.append(name)
-    if job.get("id") is not None:
-        with get_pool().connection() as conn:
-            conn.execute(
-                "UPDATE cmap.job SET payload = jsonb_set(payload, '{stats}', %s::jsonb) "
-                "WHERE id = %s",
-                (Json(results), job["id"]),
-            )
-            conn.commit()
+            _save_results(job, results)
     if failed:
         raise RuntimeError(f"consultant steps failed: {', '.join(failed)}: {results}")

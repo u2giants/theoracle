@@ -19,7 +19,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException
 
 from brain.api.deps import User, current_user, require_admin
-from brain.contradictions import CONFLICT_KINDS
+from brain.contradictions import CONFLICT_KINDS, question_shown_sql
 from brain.db import get_pool
 from brain.extract.normalize import normalize_name
 from brain.function_assign import function_for_label
@@ -172,11 +172,13 @@ def _decisions(
 def _questions(
     conn: Any, employee_id: str, entity_ids: list[str]
 ) -> list[dict[str, Any]]:
+    shown_sql, shown_params = question_shown_sql("q", employee_id)
     rows = conn.execute(
-        "SELECT id::text, question FROM cmap.open_question "
+        "SELECT id::text, question FROM cmap.open_question q "
         "WHERE state IN ('open', 'asked') AND (target_employee_id = %s "
-        "OR entity_ids && %s::uuid[]) ORDER BY asked_at DESC NULLS LAST LIMIT %s",
-        (employee_id, entity_ids, MAX_QUESTIONS),
+        f"OR entity_ids && %s::uuid[]) AND {shown_sql} "
+        "ORDER BY asked_at DESC NULLS LAST LIMIT %s",
+        [employee_id, entity_ids, *shown_params, MAX_QUESTIONS],
     ).fetchall()
     return [{"id": r[0], "question": r[1]} for r in rows]
 
