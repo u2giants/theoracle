@@ -162,7 +162,10 @@ def refresh_unanswered() -> dict[str, int]:
             "  JOIN cmap.conversation c ON c.id = t.conversation_id "
             "  WHERE g.kind = %s AND g.state = 'open' "
             "  ORDER BY g.id, c.id, t.created_at DESC) q "
-            "WHERE waiting_since < now() - interval '20 hours' ORDER BY waiting_since LIMIT %s",
+            "WHERE waiting_since < now() - interval '20 hours' ORDER BY waiting_since "
+            # A retry of a failed pass gets only what is left of the day's few.
+            "LIMIT GREATEST(0, %s - (SELECT count(DISTINCT (gap_id, conversation_id)) "
+            "FROM cmap.conversation_turn WHERE rechecked_at > now() - interval '20 hours'))",
             (UNANSWERED, RECHECKS_PER_DAY),
         ).fetchall()
         asked = [(*row, history_of(conn, row[4], row[5], row[2])) for row in due]
@@ -174,14 +177,23 @@ def refresh_unanswered() -> dict[str, int]:
         if time.monotonic() >= deadline:
             break  # the longest-waiting go first again tomorrow
         done += 1
+        with get_pool().connection() as conn:
+            # Marked before asking, so a question that fails also waits its turn.
+            conn.execute(
+                "UPDATE cmap.conversation_turn SET rechecked_at = now() "
+                "WHERE gap_id = %s AND conversation_id = %s AND answerable_at IS NULL",
+                (gap_id, conversation_id),
+            )
+            conn.commit()
+        # Not "web": nobody is waiting, so other jobs and live questions go on.
         result = answer_question(
-            question, "auto", history, surface="web", employee_id=employee_id
+            question, "auto", history, surface="recheck", employee_id=employee_id
         )
         known = bool(result.get("answered", True))
         filled += known
         with get_pool().connection() as conn:
             conn.execute(
-                "UPDATE cmap.conversation_turn SET rechecked_at = now(), "
+                "UPDATE cmap.conversation_turn SET "
                 "answerable_at = CASE WHEN %s THEN now() END "
                 "WHERE gap_id = %s AND conversation_id = %s AND answerable_at IS NULL",
                 (known, gap_id, conversation_id),
