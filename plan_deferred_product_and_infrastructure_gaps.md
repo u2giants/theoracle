@@ -297,7 +297,8 @@ Release-gate evidence (2026-07-29):
 
 ### GAP-3: Authentik disposition
 
-Closed on 2026-12-24 by Albert's ruling (step 2 applied). The steps below are history.
+Closed on 2026-12-24 by Albert's ruling (step 2 applied to the screen and documents; two comments in
+`packages/db/src/schema.ts` still name Authentik). The steps below are history.
 
 1. Confirm whether POP Creations needs Authentik in addition to Supabase email and Microsoft.
 2. If no, remove Authentik claims from schema comments, architecture diagrams, and configuration
