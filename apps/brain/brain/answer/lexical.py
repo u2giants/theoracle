@@ -124,6 +124,18 @@ def simple_queries(question: str) -> list[tuple[str, list[Any]]]:
     return queries
 
 
+# Entities whose name is written in the question (one parameter each). Two
+# parts so each matches one partial index (sql/097, 098): names short enough for
+# a B-tree entry are read from the index alone, the rest from the table.
+NAMED_IN_QUESTION_SQL = (
+    "SELECT id FROM cmap.entity WHERE canonical_name <> '' "
+    "AND octet_length(canonical_name) <= 2000 "
+    "AND strpos(lower(%s), lower(canonical_name)) > 0",
+    "SELECT id FROM cmap.entity WHERE octet_length(canonical_name) > 2000 "
+    "AND strpos(lower(%s), lower(canonical_name)) > 0",
+)
+
+
 def entity_query_sql(question: str) -> tuple[str, list[Any]] | None:
     """The ``simple`` query for entity names: codes, CJK bigrams and words."""
     base = simple_query_sql(question)

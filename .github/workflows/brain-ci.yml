@@ -10,6 +10,8 @@ name: Brain CI
 # email collection (production data damage).
 on:
   pull_request:
+  # A merge queue tests its own commit; without this the required check never reports.
+  merge_group:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -32,7 +34,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
+          CHANGED: ${{ github.event.pull_request.changed_files }}
         run: |
+          # No pull request to read (merge queue), or more files than GitHub
+          # lists (3,000): run the tests instead of guessing.
+          if [ -z "$PR" ] || [ "${CHANGED:-3000}" -ge 3000 ]; then
+            echo "brain=true" | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
           files=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files" --paginate --jq '.[] | .filename, .previous_filename // empty')
           brain=false
           if grep -qE '^(apps/brain/|apps/web/app/map/|apps/web/app/api/brain/|apps/web/tests/map/|apps/web/tests/map\.spec\.ts$|apps/web/playwright\.map\.config\.ts$|\.github/workflows/brain-ci\.yml$)' <<<"$files"; then
