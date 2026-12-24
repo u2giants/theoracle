@@ -22,6 +22,7 @@ import argparse
 import hashlib
 import json
 import logging
+import time
 import uuid
 from collections import deque
 from collections.abc import Callable
@@ -59,6 +60,13 @@ EST_USD_PER_PASSAGE_BATCH_3PASS = 0.0018
 EST_USD_PER_PASSAGE_SYNC_3PASS = 0.0032
 EST_USD_PER_PASSAGE_RAG_ONLY = 0.0002
 INTAKE_SWEEP_SECONDS = 3600
+# A general run stops here and the next one carries on: whole walks took 2 to 5
+# hours, started over at every release and kept other jobs waiting (#2030).
+GENERAL_RUN_SECONDS = 1200.0
+_MARK_INGESTED = (
+    "UPDATE cmap.intake_thread SET ingested_at = now() "
+    "WHERE origin = %s AND thread_key = %s"
+)
 _recent_cost_logs: deque[dict[str, str | float]] = deque(maxlen=100)
 _cost_logs_lock = Lock()
 
@@ -312,9 +320,10 @@ def _threads(
             if since is not None
             else ""
         )
-        # Never-ingested threads first: a whole-corpus run re-walks every kept
-        # thread and can time out before it reaches the new ones (#768).
-        + "ORDER BY (source_id IS NOT NULL), started_at NULLS LAST, thread_key"
+        # Never-ingested threads first (#768), then changed ones, then the one
+        # checked longest ago, so a run that stops early is resumed (#2030).
+        + "ORDER BY (source_id IS NOT NULL), (updated_at > ingested_at) DESC, "
+        "ingested_at, ended_at DESC NULLS LAST, thread_key"
         + (" LIMIT %(n)s" if limit else "")
     )
     return conn.execute(
@@ -566,6 +575,7 @@ def run(
     thread_prefix: str | None = None,
     days: int | None = None,
     run_gate: bool = True,
+    max_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Gate pending threads, then ingest kept threads until done or spend cap reached."""
     if thread_prefix is not None and not thread_prefix.strip():
@@ -609,24 +619,36 @@ def run(
             counts["gate_usd"] = round(budget.spent, 4)
         # Extraction gets what sorting left of this run's cap.
         cap = budget.remaining
+        walk_started = time.monotonic()
         for th_origin, key, title, tier in _threads(
             conn, origin, limit, thread_prefix, since=since
         ):
+            if max_seconds is not None and time.monotonic() - walk_started >= max_seconds:
+                counts["stopped_at_time"] = True
+                break
             per_passage = estimated_usd_per_thread_passage(settings, tier)
-            outcome, passages = ingest_thread(
-                conn,
-                th_origin,
-                key,
-                title,
-                now,
-                tier=tier,
-                can_afford=lambda p, rate=per_passage: (
-                    counts["estimated_usd"] + p * rate <= cap
-                ),
-            )
+            try:
+                outcome, passages = ingest_thread(
+                    conn,
+                    th_origin,
+                    key,
+                    title,
+                    now,
+                    tier=tier,
+                    can_afford=lambda p, rate=per_passage: (
+                        counts["estimated_usd"] + p * rate <= cap
+                    ),
+                )
+            except Exception:
+                # One thread that always fails must not be first in every run.
+                conn.rollback()
+                conn.execute(_MARK_INGESTED, (th_origin, key))
+                conn.commit()
+                raise
             if outcome == "capped":
                 counts["stopped_at_cap"] = True
                 break
+            conn.execute(_MARK_INGESTED, (th_origin, key))
             cost = passages * per_passage
             if outcome in ("created", "versioned"):
                 counts["estimated_usd"] += cost
@@ -675,6 +697,7 @@ def handle_intake_ingest(job: dict[str, Any]) -> None:
         limit,
         thread_prefix=payload.get("thread_prefix"),
         days=days,
+        max_seconds=None if payload.get("thread_prefix") else GENERAL_RUN_SECONDS,
     )
     logger.info("intake_ingest: %s", counts)
     if (

@@ -300,6 +300,20 @@ def claim_next_job(
     else:
         priority_kinds = PRIORITY_KINDS
     priority_order = "(kind = ANY(%s)) DESC, " if prefer_priority else ""
+    turn_clause = ""
+    if kinds == FRESH_READER_KINDS:
+        # #2030: a general intake run re-walks every conversation, and older
+        # ones kept 968 single-conversation jobs waiting. Single jobs go first,
+        # but a general run is due once none has run for GENERAL_INTAKE_GAP.
+        turn_clause = (
+            f"AND NOT ({GENERAL_INTAKE_SQL} "
+            "AND EXISTS (SELECT 1 FROM cmap.job "
+            f"WHERE {GENERAL_INTAKE_SQL} AND (state = 'running' OR (state IN ('done', 'failed') "
+            f"AND finished_at > now() - interval '{GENERAL_INTAKE_GAP}'))) "
+            "AND EXISTS (SELECT 1 FROM cmap.job WHERE state = 'queued' AND run_after <= now() "
+            "AND kind = 'intake_ingest' AND payload ? 'thread_prefix')) "
+        )
+        priority_order += f"({GENERAL_INTAKE_SQL}) DESC, " if prefer_priority else ""
     kind_clause = "AND kind = ANY(%s) " if kinds else ""
     exclude_clause = "AND NOT (kind = ANY(%s)) " if exclude_kinds else ""
     drain_clause = (
@@ -313,7 +327,7 @@ def claim_next_job(
             cur.execute(
                 "SELECT id, kind, payload, attempts FROM cmap.job "
                 "WHERE state = 'queued' AND run_after <= now() AND lane = %s "
-                f"{kind_clause}{exclude_clause}{drain_clause}"
+                f"{kind_clause}{exclude_clause}{drain_clause}{turn_clause}"
                 f"ORDER BY {priority_order}created_at, id "
                 "FOR UPDATE SKIP LOCKED "
                 "LIMIT 1",
@@ -712,6 +726,10 @@ SCHEDULED_KINDS: tuple[str, ...] = tuple(
 # The first reader also turns collected mail and chats into sources, so new
 # messages never wait behind an hours-long whole-map job (#768, 2026-12-03).
 FRESH_READER_KINDS: tuple[str, ...] = ("read_source", "intake_ingest")
+# An intake run that is not for one conversation. Keep it aligned with
+# 107_job_general_intake_index.sql.
+GENERAL_INTAKE_SQL = "kind = 'intake_ingest' AND NOT (payload ? 'thread_prefix')"
+GENERAL_INTAKE_GAP = "30 minutes"
 
 
 def scheduled_worker_kinds(readers: int) -> tuple[str, ...]:
