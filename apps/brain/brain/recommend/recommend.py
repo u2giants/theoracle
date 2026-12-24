@@ -28,6 +28,7 @@ from brain.constitution import framing_block
 from brain.db import LIVE_SOURCE_SQL, get_pool
 from brain.embed import embed_texts
 from brain.graph.communities import _cosine, _fit
+from brain.metrics import load_metrics
 from brain.resolve.resolve import FrontierCapReached, _Frontier
 
 logger = logging.getLogger(__name__)
@@ -384,8 +385,16 @@ def _insights(conn: psycopg.Connection, source_ids: list[str]) -> list[dict[str,
     return [{"id": r[0], "title": str(r[1])} for r in rows]
 
 
+def _metric_lines(metrics: list[dict[str, Any]]) -> list[str]:
+    return [f"{m['name']} ({m['unit']}): {m['definition']}" for m in metrics]
+
+
 def _link(
-    conn: psycopg.Connection, rec_id: str, insight_id: str | None, source_ids: list[str]
+    conn: psycopg.Connection,
+    rec_id: str,
+    insight_id: str | None,
+    source_ids: list[str],
+    metric_id: str | None = None,
 ) -> bool:
     """Add a finding's evidence to its card and tie the card to the weak point.
 
@@ -394,8 +403,9 @@ def _link(
     """
     conn.execute(
         "UPDATE cmap.recommendation SET source_ids = ARRAY("
-        "SELECT DISTINCT s FROM unnest(source_ids || %s::uuid[]) s ORDER BY s) WHERE id = %s",
-        (source_ids, rec_id),
+        "SELECT DISTINCT s FROM unnest(source_ids || %s::uuid[]) s ORDER BY s), "
+        "metric_id = COALESCE(metric_id, %s) WHERE id = %s",
+        (source_ids, metric_id, rec_id),
     )
     if insight_id is None:
         return False
@@ -421,7 +431,7 @@ def _link(
     ).fetchone()
     if merged is None:
         return False
-    _link(conn, holder[0], None, merged[0])
+    _link(conn, holder[0], None, merged[0], metric_id)
     return True
 
 
@@ -483,6 +493,7 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
         stored = conn.execute(
             "SELECT id::text, problem FROM cmap.recommendation ORDER BY created_at, id"
         ).fetchall()
+        metrics = load_metrics(conn)
     existing_ids = [row[0] for row in stored]
     existing_problems = [str(row[1]) for row in stored]
     stats["candidates"] = len(candidates)
@@ -504,6 +515,7 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
                 )
                 .replace("{{context}}", _context(candidate, quotes, titles, frontier))
                 .replace("{{existing_problems}}", _existing_block(existing_problems))
+                .replace("{{metrics}}", _existing_block(_metric_lines(metrics)))
                 .replace("{{insights}}", _existing_block([i["title"] for i in insights]))
             )
             result = frontier.ask(prompt)
@@ -516,12 +528,14 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
             continue
         picked = _duplicate_index(result.get("insight"), len(insights))
         insight_id = insights[picked - 1]["id"] if picked else None
+        numbered = _duplicate_index(result.get("metric"), len(metrics))
+        metric_id = metrics[numbered - 1]["id"] if numbered else None
         known = _duplicate_index(result.get("duplicate_of"), len(existing_problems))
         if known:
             stats["duplicates"] += 1
             with pool.connection() as conn:
                 stats["merged"] += _link(
-                    conn, existing_ids[known - 1], insight_id, candidate["source_ids"]
+                    conn, existing_ids[known - 1], insight_id, candidate["source_ids"], metric_id
                 )
                 conn.commit()
             continue
@@ -551,7 +565,9 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
                 if same is None
                 else existing_ids[same]
             )
-            stats["merged"] += _link(conn, rec_id, insight_id, candidate["source_ids"])
+            stats["merged"] += _link(
+                conn, rec_id, insight_id, candidate["source_ids"], metric_id
+            )
             conn.commit()
         if same is not None:
             stats["duplicates"] += 1

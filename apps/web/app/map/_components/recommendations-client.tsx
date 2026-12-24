@@ -54,6 +54,7 @@ type Recommendation = {
     title: string;
     flows: { id: string; title: string; steps: number[] }[];
   } | null;
+  size?: string | null;
   history?: { status: string; note: string | null; at: string }[];
   checks?: Check[];
 };
@@ -136,6 +137,14 @@ function Card({
               · {flow.title}, step {flow.steps.join(', ')}
             </span>
           ))}
+        </p>
+      )}
+      {rec.size && (
+        <p className="text-sm" data-testid="recommendation-size">
+          {rec.size}{' '}
+          <Link className="underline" href="/map/metrics">
+            What this counts
+          </Link>
         </p>
       )}
       <section>
