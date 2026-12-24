@@ -124,7 +124,8 @@ def _reconcile(conn: Any, current: dict[str, tuple]) -> int:
     ).fetchall():
         case = current.get(evidence["question"])
         points, sources, dept = case[1:] if case else (None, evidence["sources"], None)
-        if points == evidence["points"] and sources == evidence["sources"]:
+        moved = untouched and case and dept != evidence["function_id"]
+        if points == evidence["points"] and sources == evidence["sources"] and not moved:
             continue
         if untouched and case:
             conn.execute(

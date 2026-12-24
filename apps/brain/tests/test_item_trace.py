@@ -212,6 +212,21 @@ def test_item_trace_end_to_end_with_citations_and_named_gaps(db: Any) -> None:
     assert trace["records"]["designflow_items"] == ["designflow_item:91001"]
 
 
+def test_trace_never_names_a_task_an_employee_may_not_open(db: Any) -> None:
+    db.execute(
+        "INSERT INTO cmap.clickup_process_capture (task_id, context) VALUES ('t-1', %s)",
+        (Jsonb({"name": f"{NUMBER} Synthetic lap desk"}),),
+    )
+    _seed_clickup_task(db)
+    assert item_trace.collect(db, NUMBER)["tasks"] == ["t-1"]
+    for scope in ("restricted", "quarantined"):
+        db.execute(
+            "UPDATE cmap.source SET visibility_scope = %s WHERE external_ref = 't-1'",
+            (scope,),
+        )
+        assert item_trace.collect(db, NUMBER)["tasks"] == []
+
+
 def test_unknown_item_names_every_gap(db: Any) -> None:
     trace = build_item_trace("ZZ0NOTHING9", conn=db)
     assert trace["end_to_end"] is False

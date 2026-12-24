@@ -129,6 +129,13 @@ def test_candidates_never_evidence_a_stage() -> None:
         (["Spider-Man MDF block attached.", "It passed inspection."], set()),
         (["Grogu MDF block, 6x5.3, passed AQL"], {"qc"}),
         (["Final inspection: Grogu MDF block failed"], {"qc"}),
+        # A product named before a colon is not a speaker.
+        (["Grogu MDF block: passed inspection"], {"qc"}),
+        (["Grogu MDF block attached.", "Elsa canvas: passed inspection"], set()),
+        # The talk turns to another product, or stays on this one.
+        (["Grogu MDF block attached. Now Elsa. It failed inspection."], set()),
+        (["Grogu MDF block attached. Thanks Karen. It failed inspection."], {"qc"}),
+        (["Grogu MDF block attached. Now it passed inspection."], {"qc"}),
     ],
 )
 def test_wording_counts_only_for_the_product_it_is_about(

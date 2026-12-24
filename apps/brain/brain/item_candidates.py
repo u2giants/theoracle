@@ -54,8 +54,11 @@ OPENERS = frozenset(
     we i you he she they it its this that these those yes no ok okay hi hello thanks thank
     please all both our your their the a an and or so but final buyer customer factory team
     selected approved picked passed failed selection placement inspection inspected qc aql
+    now next then also
     """.split()
 )
+# "Now Elsa." turns to another product even without naming its kind.
+TURN = re.compile(r"\s*(?:now|next|then|moving on to|on to|as for|regarding)\b", re.I)
 NO_MATCH: tuple[float, list[str]] = (0.0, [])
 # Candidates go to any employee, so only records every employee may see count.
 VISIBLE, _ = source_visible_sql("s")
@@ -207,7 +210,7 @@ def window(data: dict[str, Any]) -> tuple[date, date] | None:
     return lo, hi
 
 
-def _clauses(passages: list[str]) -> list[str]:
+def _clauses(key: ProductKey, passages: list[str]) -> list[str]:
     out: list[str] = []
     for passage in passages:
         for line in (passage or "").splitlines():
@@ -215,6 +218,9 @@ def _clauses(passages: list[str]) -> list[str]:
             if speaker and not (
                 QC_WORDS.search(speaker.group())
                 or SELECTION_WORDS.search(speaker.group())
+                # "Grogu MDF block: passed" opens with a product, not a person.
+                or {w.lower() for w in WORD.findall(speaker.group())}
+                & (TYPE_WORDS | key.properties)
             ):
                 line = line[speaker.end() :]
             out += [part for part in CLAUSE.split(line) if part.strip()]
@@ -246,7 +252,7 @@ def _follow(
         and not (t.lower() in OPENERS and (i == 0 or t.isupper()))
     ]
     if names:
-        return NO_MATCH, NO_MATCH if types else context
+        return NO_MATCH, NO_MATCH if types or TURN.match(clause) else context
     return context, context
 
 
@@ -273,7 +279,7 @@ def classify_talk(
             stage: context if words.search(title or "") else NO_MATCH
             for stage, (words, _) in stages.items()
         }
-        for clause in _clauses(passages):
+        for clause in _clauses(key, passages):
             match, context = _follow(key, clause, context)
             for stage, (words, _) in stages.items():
                 if match[0] > best[stage][0] and words.search(clause):
