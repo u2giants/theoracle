@@ -40,6 +40,8 @@ logger = logging.getLogger(__name__)
 # Shown and kept per kind; the rest wait their turn. Closing looks at all.
 MAX_PER_KIND = 40
 SINGLE_SOURCE_MENTIONS = 10
+# These repeat what a colleague asked.
+ASKED_KINDS = ("unanswered_question", "disputed_answer")
 
 
 @dataclass
@@ -367,8 +369,8 @@ def load_gaps(
         for r in conn.execute(
             "SELECT id::text, kind, question, why, function_id::text, target_role, value_score, "
             f"flow_id::text, first_seen_at FROM cmap.gap g WHERE state = 'open' AND {shown_sql} "
-            "AND (%s OR kind <> 'unanswered_question') ORDER BY value_score DESC, key",
-            [*shown_params, asked],
+            "AND (%s OR NOT kind = ANY(%s)) ORDER BY value_score DESC, key",
+            [*shown_params, asked, list(ASKED_KINDS)],
         ).fetchall()
     ]
 
