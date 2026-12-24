@@ -28,7 +28,7 @@ from brain.colab_packet import (
     validate_chunk_submission,
 )
 from brain.config import get_settings
-from brain.db import get_pool
+from brain.db import PASSAGE_KIND_SQL, get_pool
 from brain.extract.relations import DROP_REASONS, relations_prompt_hash
 
 router = APIRouter(prefix="/colab", tags=["colab"])
@@ -54,11 +54,11 @@ FROM cmap.chunk AS c
 JOIN cmap.source AS s ON s.id = c.source_id
 WHERE s.colab_offload = true
   AND (
-    c.passage_kind IS NOT NULL
+    """ + PASSAGE_KIND_SQL + """ IS NOT NULL
     OR EXISTS (SELECT 1 FROM cmap.mention AS m0 WHERE m0.chunk_id = c.id)
   )
   AND (
-    COALESCE(c.passage_kind, '') <> 'chatter'
+    COALESCE(""" + PASSAGE_KIND_SQL + """, '') <> 'chatter'
     OR EXISTS (SELECT 1 FROM cmap.mention AS m1 WHERE m1.chunk_id = c.id)
   )
   AND NOT EXISTS (
@@ -479,8 +479,8 @@ def colab_status(
             "SELECT count(*) FROM cmap.chunk AS c "
             "JOIN cmap.source AS s ON s.id = c.source_id "
             "WHERE s.colab_offload = true "
-            "AND (c.passage_kind IS NOT NULL OR EXISTS (SELECT 1 FROM cmap.mention m0 WHERE m0.chunk_id = c.id)) "
-            "AND (COALESCE(c.passage_kind, '') <> 'chatter' OR EXISTS (SELECT 1 FROM cmap.mention m1 WHERE m1.chunk_id = c.id)) "
+            f"AND ({PASSAGE_KIND_SQL} IS NOT NULL OR EXISTS (SELECT 1 FROM cmap.mention m0 WHERE m0.chunk_id = c.id)) "
+            f"AND (COALESCE({PASSAGE_KIND_SQL}, '') <> 'chatter' OR EXISTS (SELECT 1 FROM cmap.mention m1 WHERE m1.chunk_id = c.id)) "
             "AND NOT EXISTS ("
             "  SELECT 1 FROM cmap.extraction e "
             "  WHERE e.chunk_id = c.id AND e.stage = 'relations' AND e.prompt_hash = %s"

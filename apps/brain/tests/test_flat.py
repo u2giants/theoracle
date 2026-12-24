@@ -20,6 +20,7 @@ from conftest import (
 from psycopg.types.json import Json
 
 from brain.config import get_settings
+from brain.db import PASSAGE_KIND_SQL
 from brain.extract.flat import (
     handle_classify_extract,
     mentions_from_entities,
@@ -195,8 +196,8 @@ def test_transcript_finds_jessica_role_process_and_stall_issue(
     kinds = {
         row[0]: row[1]
         for row in db.execute(
-            "SELECT passage_kind, count(*) FROM cmap.chunk "
-            "WHERE source_id = %s GROUP BY passage_kind",
+            f"SELECT kind, count(*) FROM (SELECT {PASSAGE_KIND_SQL} AS kind "
+            "FROM cmap.chunk c WHERE source_id = %s) labelled GROUP BY kind",
             (source_id,),
         ).fetchall()
     }
@@ -221,7 +222,7 @@ def test_pdf_yields_a_step_for_each_procedure_step(
     for expected in PROCEDURE_STEP_SURFACES:
         assert expected.lower() in step_surfaces
     procedure_kind = db.execute(
-        "SELECT passage_kind FROM cmap.chunk WHERE source_id = %s AND text LIKE %s",
+        f"SELECT {PASSAGE_KIND_SQL} FROM cmap.chunk c WHERE source_id = %s AND text LIKE %s",
         (source_id, "%4.1 Design submits%"),
     ).fetchone()[0]
     assert procedure_kind == "process"
@@ -238,11 +239,15 @@ def test_chatter_chunks_skip_extraction(
     source_id = _seed_fixture(db, TRANSCRIPT_FIXTURE, "transcript")
     handle_classify_extract({"payload": {"source_id": source_id}})
     row = db.execute(
-        "SELECT id, passage_kind FROM cmap.chunk WHERE source_id = %s AND text LIKE %s",
+        f"SELECT id, {PASSAGE_KIND_SQL} FROM cmap.chunk c WHERE source_id = %s AND text LIKE %s",
         (source_id, "Ilona: Morning Marco%"),
     ).fetchone()
     chunk_id, passage_kind = str(row[0]), row[1]
     assert passage_kind == "chatter"
+    # #1920: labelling leaves the wide passage row alone.
+    assert not db.execute(
+        "SELECT 1 FROM cmap.chunk WHERE passage_kind IS NOT NULL"
+    ).fetchone()
     assert not any("Morning Marco" in text for text in fake.extract_calls)
     mentions = db.execute(
         "SELECT count(*) FROM cmap.mention WHERE chunk_id = %s",
@@ -285,7 +290,7 @@ def test_flat_fallback_matches_shape(
     labels = {
         row[0]
         for row in db.execute(
-            "SELECT passage_kind FROM cmap.chunk WHERE source_id IN (%s, %s)",
+            f"SELECT {PASSAGE_KIND_SQL} FROM cmap.chunk c WHERE source_id IN (%s, %s)",
             (scaledown_source, frontier_source),
         ).fetchall()
     }
