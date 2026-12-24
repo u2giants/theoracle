@@ -16,13 +16,17 @@ from psycopg.types.json import Json
 
 from brain.db import get_pool
 from brain.flow_understanding import understand_flows
+from brain.metrics import refresh_order_to_invoice
 
 logger = logging.getLogger(__name__)
 
 KIND = "consultant_refresh"
 INTERVAL_SECONDS = 24 * 3600
 
-STEPS: tuple[tuple[str, Callable[[], Any]], ...] = (("flows", understand_flows),)
+STEPS: tuple[tuple[str, Callable[[], Any]], ...] = (
+    ("flows", understand_flows),
+    ("order_to_invoice", refresh_order_to_invoice),
+)
 
 
 def maybe_queue_consultant_refresh() -> bool:
