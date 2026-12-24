@@ -617,9 +617,14 @@ def _write_outcome(outcome: ChunkOutcome) -> None:
     with pool.connection() as conn:
         if outcome.passage_kind is not None:
             conn.execute(
-                "UPDATE cmap.chunk SET passage_kind = %s "
-                "WHERE id = %s AND passage_kind IS DISTINCT FROM %s",
-                (outcome.passage_kind, outcome.chunk_id, outcome.passage_kind),
+                # #1920: its own narrow table, so the wide passage row and
+                # its indexes are not rewritten (sql/105).
+                "INSERT INTO cmap.chunk_kind (chunk_id, passage_kind) "
+                "VALUES (%s, %s) ON CONFLICT (chunk_id) "
+                "DO UPDATE SET passage_kind = EXCLUDED.passage_kind "
+                "WHERE cmap.chunk_kind.passage_kind IS DISTINCT FROM "
+                "EXCLUDED.passage_kind",
+                (outcome.chunk_id, outcome.passage_kind),
             )
         for record in outcome.records:
             conn.execute(

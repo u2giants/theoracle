@@ -10,6 +10,7 @@ from conftest import fake_embeddings, fake_frontier, fake_scaledown
 from test_flat import _mentions, _seed_text
 
 from brain.config import get_settings
+from brain.db import PASSAGE_KIND_SQL
 from brain.extract.flat import ENTITY_TYPES, handle_classify_extract
 
 ZH_FIXTURE = (
@@ -66,7 +67,7 @@ def test_zh_names_and_quotes_verbatim(
         assert kind in ENTITY_TYPES
         assert normalized
     kind_row = db.execute(
-        "SELECT passage_kind FROM cmap.chunk WHERE source_id = %s", (source_id,)
+        f"SELECT {PASSAGE_KIND_SQL} FROM cmap.chunk c WHERE source_id = %s", (source_id,)
     ).fetchone()
     assert kind_row[0] == "process"
 
