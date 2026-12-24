@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 from brain.api.deps import User, current_user, require_admin
 from brain.api.map import _source_titles
 from brain.db import get_pool
+from brain.insights import insight_shown_sql
 from brain.recommend.follow_up import record_status
 
 router = APIRouter()
@@ -99,6 +100,7 @@ def list_recommendations(
     user: Annotated[User, Depends(current_user)],
 ) -> dict[str, Any]:
     """Every open recommendation, the most worthwhile first."""
+    shown_sql, shown_params = insight_shown_sql("i", user.employee_id)
     with get_pool().connection() as conn:
         rows = conn.execute(
             "SELECT r.id::text, r.community_id::text, c.title, r.problem, r.explanations, "
@@ -106,8 +108,9 @@ def list_recommendations(
             "r.owner, r.target_date, r.decision_note, r.decided_at, "
             "i.id::text, i.title, i.score, cardinality(i.function_ids), i.evidence->'flows' "
             "FROM cmap.recommendation r LEFT JOIN cmap.community c ON c.id = r.community_id "
-            "LEFT JOIN cmap.insight i ON i.id = r.insight_id "
-            "WHERE r.status <> 'rejected' AND r.merged_into IS NULL"
+            f"LEFT JOIN cmap.insight i ON i.id = r.insight_id AND {shown_sql} "
+            "WHERE r.status <> 'rejected' AND r.merged_into IS NULL",
+            shown_params,
         ).fetchall()
         history, checks = _follow_up(conn)
         parsed = [
