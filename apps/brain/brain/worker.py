@@ -689,6 +689,34 @@ SCHEDULED_KINDS: tuple[str, ...] = tuple(
 FRESH_READER_KINDS: tuple[str, ...] = ("read_source", "intake_ingest")
 
 
+def scheduled_worker_kinds(readers: int) -> tuple[str, ...]:
+    """What the one scheduled worker claims.
+
+    An intake_ingest run can take hours, and on 2026-12-23 one held this
+    worker while every sync and chain check waited (#1921). Reader 0 claims
+    it, so the scheduled worker takes it only when there are no readers.
+    """
+    if readers:
+        return tuple(k for k in SCHEDULED_KINDS if k != "intake_ingest")
+    return SCHEDULED_KINDS
+
+
+def main_worker_excludes(readers: int, relations_workers: int) -> tuple[str, ...]:
+    """Kinds the main worker leaves to the workers that own them.
+
+    Two or more readers cover both reading kinds. The main worker then leaves
+    them alone: it claims oldest first, so thousands of older classify_extract
+    jobs kept decisions, which only it claims, from getting a turn (#1921).
+    """
+    exclude = LINKER_KINDS + SCHEDULED_KINDS + WHOLE_MAP_KINDS
+    # Leave long batch waits to relations workers unless this is their fallback.
+    if relations_workers > 0:
+        exclude += RELATIONS_KINDS
+    if readers >= 2:
+        exclude += READER_KINDS
+    return exclude
+
+
 # The check for unmapped headers reads every ClickUp header chunk (about
 # 200 MB), almost always to find nothing (#1920).
 STRUCTURED_BACKFILL_CHECK_SECONDS = 900.0
@@ -786,10 +814,12 @@ def run_worker(
     # The linker owns resolve. On the main worker a second resolve only waited
     # on the linker's entity-write lock, and whole-map jobs such as the
     # directory sync waited behind it (#768, 2026-12-08).
-    exclude = LINKER_KINDS + SCHEDULED_KINDS + WHOLE_MAP_KINDS if main else ()
-    # Leave long batch waits to relations workers unless this is their fallback.
-    if main and get_settings().brain_relations_workers > 0:
-        exclude += RELATIONS_KINDS
+    exclude: tuple[str, ...] = ()
+    if main:
+        configured = get_settings()
+        exclude = main_worker_excludes(
+            configured.brain_main_readers, configured.brain_relations_workers
+        )
     scheduler_thread: threading.Thread | None = None
     if main:
         threading.Thread(
