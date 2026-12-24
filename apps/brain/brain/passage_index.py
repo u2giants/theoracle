@@ -8,14 +8,14 @@ reads the passages that hold those texts under the same filters as every other
 passage search. Visibility, function scope, supersession and retraction are
 read from the passage and its source at question time, never stored here.
 
-``brain/sql/095`` keeps the tables current with a trigger;
-``handle_passage_index`` fills them once for passages written before it.
+``brain/sql/095`` keeps the tables current with a trigger; ``run_backfill``
+fills them once for passages written before it.
 """
 
 from __future__ import annotations
 
 import logging
-import time
+import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 # is being answered (brain/questions.py).
 BACKFILL_BATCH = 500
 BACKFILL_REST_S = 0.2
-BACKFILL_SLICE_S = 240.0
+BACKFILL_WAIT_S = 30.0  # after a failed batch, and while draining
 
 # Texts re-ranked by vector. Measured 2026-12-23 on 597,000 texts: 99.8% of
 # the closest found on average and never less than 91%.
@@ -81,41 +81,35 @@ def backfill_batch(conn: psycopg.Connection, size: int = BACKFILL_BATCH) -> bool
     return done
 
 
-def handle_passage_index(
-    job: dict[str, Any], should_pause: Callable[[], bool] = lambda: False
-) -> None:
-    """Worker job ``passage_index``: fill for one time slice, then give way."""
-    stop = time.monotonic() + BACKFILL_SLICE_S
-    batches = 0
-    while time.monotonic() < stop and not should_pause():
-        with get_pool().connection() as conn:
-            done = backfill_batch(conn)
-        batches += 1
-        if done:
+def run_backfill(stop: threading.Event, should_pause: Callable[[], bool]) -> None:
+    """Fill the tables, then end; ``should_pause`` holds it during a drain.
+
+    It has its own thread, named ``brain-*`` so each batch also waits while a
+    question is answered. As a queued job it sat behind hour-long syncs before
+    every slice.
+    """
+    while not stop.is_set():
+        try:
+            if should_pause():
+                stop.wait(BACKFILL_WAIT_S)
+                continue
             with get_pool().connection() as conn:
-                conn.execute(
-                    "ANALYZE cmap.passage_signature, cmap.passage_vector, cmap.chunk_passage"
-                )
-                conn.commit()
-            break
-        time.sleep(BACKFILL_REST_S)
-    logger.info("passage_index %s: %d batches", job.get("id"), batches)
-
-
-def maybe_queue_passage_index() -> bool:
-    """Queue one ``passage_index`` while the one-time fill is not done."""
-    with get_pool().connection() as conn:
-        conn.execute("SET LOCAL statement_timeout = '15s'")
-        row = conn.execute(
-            "INSERT INTO cmap.job (kind, payload) SELECT 'passage_index', '{}'::jsonb "
-            "WHERE EXISTS (SELECT 1 FROM cmap.passage_backfill WHERE done_at IS NULL) "
-            "AND NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'passage_index' "
-            "AND (state IN ('queued', 'running') OR (state = 'failed' "
-            "AND COALESCE(finished_at, created_at) > now() - interval '30 minutes'))) "
-            "RETURNING id"
-        ).fetchone()
-        conn.commit()
-    return row is not None
+                if ready(conn):
+                    return
+                done = backfill_batch(conn)
+            if done:
+                with get_pool().connection() as conn:
+                    conn.execute(
+                        "ANALYZE cmap.passage_signature, cmap.passage_vector, cmap.chunk_passage"
+                    )
+                    conn.commit()
+                logger.info("passage index fill finished")
+                return
+        except Exception:  # noqa: BLE001 - the cursor is saved; try again
+            logger.warning("passage index fill batch failed", exc_info=True)
+            stop.wait(BACKFILL_WAIT_S)
+            continue
+        stop.wait(BACKFILL_REST_S)
 
 
 def ready(conn: Any) -> bool:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 from typing import Any
 
@@ -234,24 +235,26 @@ def test_backfill_resumes_and_search_waits_for_it(db: Any) -> None:
     )
     db.commit()
 
-    assert passage_index.maybe_queue_passage_index() is True
-    assert passage_index.maybe_queue_passage_index() is False  # one at a time
     assert passage_index.backfill_batch(db, size=2) is False
     assert passage_index.ready(db) is False
     db.rollback()
     assert _count(db, "chunk_passage") == 2
 
-    passage_index.handle_passage_index({"id": "paused"}, should_pause=lambda: True)
+    stop = threading.Event()
+
+    def draining() -> bool:
+        stop.set()
+        return True
+
+    passage_index.run_backfill(stop, draining)
     assert _count(db, "chunk_passage") == 2
-    passage_index.handle_passage_index({"id": "resumed"})
+    passage_index.run_backfill(threading.Event(), lambda: False)
     assert passage_index.ready(db) is True
     db.rollback()
     assert _count(db, "chunk_passage") == 5
     assert _count(db, "passage_vector") == 3
     assert _seen(_search(db)) == sources
-    db.execute("DELETE FROM cmap.job WHERE kind = 'passage_index'")
-    db.commit()
-    assert passage_index.maybe_queue_passage_index() is False  # nothing left
+    passage_index.run_backfill(threading.Event(), lambda: False)  # nothing left: ends
 
 
 @pytest.mark.parametrize("enabled", [True, False])
