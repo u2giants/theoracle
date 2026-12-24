@@ -3279,11 +3279,6 @@ _DECISION_COLUMNS = (
     "d.subject_entity_id::text, d.function_id::text, d.source_id::text, "
     "d.chunk_id::text, d.quote, ps.title AS policy_title"
 )
-_DECISION_FROM = (
-    "FROM cmap.decision_record d JOIN cmap.source s ON s.id = d.source_id "
-    "LEFT JOIN cmap.source ps ON ps.id = d.policy_source_id "
-    "WHERE d.retracted_at IS NULL AND s.retracted_at IS NULL"
-)
 
 
 def _rows(cur: Any) -> list[dict[str, Any]]:
@@ -3308,12 +3303,14 @@ def _related_precedents(
         return []
     emp = employee_id if employee_id is not None else _EMPLOYEE_ID.get()
     vis_sql, vis_params = source_visible_sql("s", emp)
+    # The policy has its own audience; a hidden one is not named.
+    policy_sql, policy_params = source_visible_sql("ps", emp)
     cur = conn.execute(
         f"SELECT {_DECISION_COLUMNS}, "
         "(d.decided_at_precision = 'date_only' OR %s = 'date_only') "
         "AND d.decided_at::date = %s::date AS same_day "
         "FROM cmap.decision_record d JOIN cmap.source s ON s.id = d.source_id "
-        "LEFT JOIN cmap.source ps ON ps.id = d.policy_source_id "
+        f"LEFT JOIN cmap.source ps ON ps.id = d.policy_source_id AND {policy_sql} "
         f"WHERE d.retracted_at IS NULL AND {vis_sql} AND d.lifecycle_state = 'active' "
         "AND d.id <> ALL(%s::uuid[]) AND d.decided_at IS NOT NULL "
         "AND (d.subject_entity_id = %s::uuid OR d.function_id = %s::uuid) "
@@ -3323,6 +3320,7 @@ def _related_precedents(
         [
             row["decided_at_precision"],
             row["decided_at"],
+            *policy_params,
             *vis_params,
             list(exclude),
             row.get("subject_entity_id"),
@@ -3357,13 +3355,15 @@ def _select_decisions(
         return [], []
     emp = employee_id if employee_id is not None else _EMPLOYEE_ID.get()
     vis_sql, vis_params = source_visible_sql("s", emp)
+    # The policy has its own audience; a hidden one is not named.
+    policy_sql, policy_params = source_visible_sql("ps", emp)
     state_sql = "" if include_history else " AND d.lifecycle_state = 'active'"
     function_sql = (
         ""
         if function_ids is None
         else " AND (d.function_id IS NULL OR d.function_id = ANY(%s::uuid[]))"
     )
-    params: list[Any] = list(vis_params) + (
+    params: list[Any] = [*policy_params, *vis_params] + (
         [] if function_ids is None else [function_ids]
     )
     with get_pool().connection() as conn:
@@ -3375,7 +3375,7 @@ def _select_decisions(
         cur = conn.execute(
             f"SELECT {_DECISION_COLUMNS} "
             "FROM cmap.decision_record d JOIN cmap.source s ON s.id = d.source_id "
-            "LEFT JOIN cmap.source ps ON ps.id = d.policy_source_id "
+            f"LEFT JOIN cmap.source ps ON ps.id = d.policy_source_id AND {policy_sql} "
             f"WHERE d.retracted_at IS NULL AND {vis_sql} AND d.embedding IS NOT NULL"
             + state_sql
             + function_sql
