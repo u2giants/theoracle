@@ -34,8 +34,8 @@ def seeded_with_issues(db: Any, seeded: dict[str, Any]) -> dict[str, Any]:
     one gap row carrying the function name in ``department``."""
     seed_contradictions(db)
     db.execute(
-        "INSERT INTO cmap.open_question (question, why, entity_ids, state, department) "
-        "VALUES (%s, 'Sources disagree: fixture', '{}', 'open', %s)",
+        "INSERT INTO cmap.open_question (question, why, entity_ids, state, department, "
+        "source_ids) VALUES (%s, 'Sources disagree: fixture', '{}', 'open', %s, '{}')",
         (INTERVIEW_OPEN, LICENSING_TITLE),
     )
     db.commit()
