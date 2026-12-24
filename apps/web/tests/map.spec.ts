@@ -1401,3 +1401,48 @@ test('coverage page shows each score with its reasons and lets an admin drop a g
   await gap.getByRole('button', { name: `Does not matter: ${question}` }).click();
   await expect(gap).toHaveCount(0);
 });
+
+test('Ask keeps an unanswered question and later offers it, in the same conversation', async ({
+  page,
+  context,
+}) => {
+  await signIn(context);
+  const sent: { question: string; conversation_id?: string }[] = [];
+  await page.route('**/api/brain/conversations/answerable', (route) =>
+    route.fulfill({
+      json: { questions: [{ turn_id: 't1', question: 'Who approves toys?', conversation_id: 'c0' }] },
+    }),
+  );
+  await page.route('**/api/brain/conversations/turns/t1/seen', (route) =>
+    route.fulfill({ json: { seen: true } }),
+  );
+  await page.route('**/api/brain/answer', (route) => {
+    const body = route.request().postDataJSON();
+    sent.push(body);
+    return route.fulfill({
+      json: {
+        answer_md: "I couldn't verify an answer.",
+        citations: [],
+        mode_used: 'local',
+        entities: [],
+        communities: [],
+        conversation_id: body.conversation_id ?? 'c1',
+        noted: 'Oracle has kept your question.',
+      },
+    });
+  });
+  const seen = page.waitForRequest('**/api/brain/conversations/turns/t1/seen');
+  await page.goto('/map/ask');
+  await page.getByTestId('now-answerable').getByRole('button').click({ timeout: 60_000 });
+  await seen;
+  await expect(page.getByTestId('now-answerable')).toHaveCount(0);
+  await expect(page.getByTestId('noted')).toHaveText('Oracle has kept your question.');
+  await page.getByLabel('Question').fill('And shirts?');
+  await page.getByRole('button', { name: 'Ask', exact: true }).click();
+  await expect(page.getByTestId('noted')).toHaveCount(2);
+  expect(sent.map((body) => [body.question, body.conversation_id])).toEqual([
+    ['Who approves toys?', 'c0'],
+    ['And shirts?', 'c0'],
+  ]);
+  await page.screenshot({ path: resolve(SHOTS, '35-ask-kept.png'), fullPage: true });
+});

@@ -717,7 +717,7 @@ def _reset(db: Any) -> None:
     db.execute(
         "TRUNCATE cmap.source, cmap.job, cmap.entity, cmap.community, "
         "cmap.graph_version, cmap.eval_question, cmap.eval_run, cmap.translation, "
-        "cmap.review_flag, cmap.proactive_run, cmap.insight, cmap.gap CASCADE"
+        "cmap.review_flag, cmap.proactive_run, cmap.insight, cmap.gap, cmap.conversation CASCADE"
     )
     db.commit()
 

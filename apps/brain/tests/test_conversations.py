@@ -1,0 +1,108 @@
+"""#520 H4: the question log, its retention rules, and what is asked most."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from flow_seed import source
+
+from brain import conversations
+from brain.api import answer as api_answer
+
+
+@pytest.fixture()
+def ask(monkeypatch: pytest.MonkeyPatch, client: TestClient) -> Any:
+    def _ask(question: str, headers: dict[str, str], **result: Any) -> dict[str, Any]:
+        reply = {"answer_md": "Because.", "citations": [], "answered": True, **result}
+        monkeypatch.setattr(api_answer, "answer_question", lambda *_a, **_k: dict(reply))
+        return client.post("/answer", json={"question": question}, headers=headers).json()
+
+    return _ask
+
+
+def test_question_log_written(db: Any, ask: Any, user_headers: dict[str, str]) -> None:
+    src = source(db, "Approval guide")
+    function_id = db.execute(
+        "INSERT INTO cmap.function (key, name) VALUES ('licensing', 'Licensing') "
+        "RETURNING id::text"
+    ).fetchone()[0]
+    db.commit()
+    body = ask(
+        "Who approves art?", user_headers, citations=[{"source_id": src, "quote": "x"}],
+        functions_consulted=[{"id": function_id, "name": "Licensing"}], supported_share=0.5,
+    )
+    row = db.execute(
+        "SELECT question, answer_md, answered, source_ids::text[], function_ids::text[], "
+        "supported_share, gap_id FROM cmap.conversation_turn WHERE id = %s",
+        (body["turn_id"],),
+    ).fetchone()
+    assert row == ("Who approves art?", "Because.", True, [src], [function_id], 0.5, None)
+
+
+def test_answer_cut_short_is_not_a_gap(db: Any, ask: Any, user_headers: dict[str, str]) -> None:
+    body = ask("Why?", user_headers, answered=False, strategies_fired=["graph_timeout"])
+    assert "noted" not in body
+    assert db.execute("SELECT count(*) FROM cmap.gap").fetchone()[0] == 0
+
+
+def test_lost_log_never_costs_the_answer(
+    ask: Any, user_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*_a: Any) -> None:
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(api_answer, "record_turn", broken)
+    assert ask("Who?", user_headers)["answer_md"] == "Because."
+
+
+def test_answer_is_dropped_with_its_source(
+    db: Any, ask: Any, user_headers: dict[str, str]
+) -> None:
+    src = source(db, "Guide")
+    db.commit()
+    body = ask("Who?", user_headers, citations=[{"source_id": src}])
+    assert len(conversations.history_of(db, body["conversation_id"])) == 2
+    db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (src,))
+    db.commit()
+    assert conversations.history_of(db, body["conversation_id"]) == [
+        {"role": "user", "content": "Who?"}
+    ]
+    db.rollback()
+    conversations.refresh_unanswered()
+    assert db.execute("SELECT answer_md FROM cmap.conversation_turn").fetchone()[0] == ""
+
+
+def test_clearing_history_removes_only_mine(
+    db: Any, ask: Any, client: TestClient, user_headers: dict[str, str],
+    admin_headers: dict[str, str],
+) -> None:
+    ask("Mine?", user_headers, answered=False)
+    ask("Shared?", user_headers, answered=False)
+    ask("Shared?", admin_headers, answered=False)
+    assert client.delete("/conversations", headers=user_headers).json() == {"deleted": 2}
+    left = db.execute("SELECT question FROM cmap.conversation_turn").fetchall()
+    gaps = db.execute("SELECT question FROM cmap.gap").fetchall()
+    assert left == gaps == [("Shared?",)]
+
+
+def test_what_people_keep_asking(
+    ask: Any, client: TestClient, user_headers: dict[str, str], admin_headers: dict[str, str]
+) -> None:
+    ask("Who approves Disney artwork?", user_headers)
+    ask("Who approves the Disney artwork", admin_headers, answered=False)
+    ask("When do containers ship?", user_headers)
+    assert client.get("/conversations/asked", headers=user_headers).status_code == 403
+    asked = client.get("/conversations/asked", headers=admin_headers).json()["asked"]
+    assert [(a["times"], a["answered"], a["people"]) for a in asked] == [(2, 1, 2)]
+
+
+def test_dismissed_question_stays_dismissed(
+    db: Any, ask: Any, user_headers: dict[str, str]
+) -> None:
+    ask("What is for lunch?", user_headers, answered=False)
+    db.execute("UPDATE cmap.gap SET state = 'dismissed', closed_at = now()")
+    db.commit()
+    ask("What is for lunch?", user_headers, answered=False)
+    assert db.execute("SELECT state FROM cmap.gap").fetchall() == [("dismissed",)]

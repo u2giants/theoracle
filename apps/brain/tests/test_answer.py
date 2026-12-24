@@ -711,6 +711,9 @@ def test_answer_endpoint_round_trip(
         "trace_id",
         "strategies_fired",
         "records_freshness",
+        "answered",
+        "conversation_id",
+        "turn_id",
     }
     assert set(body["records_freshness"]) == {"checked_through", "behind", "behind_since"}
     assert body["mode_used"] == "local"
@@ -2056,3 +2059,138 @@ def test_live_entity_behind_many_without_a_live_source_is_found(
         "Zebra?", _direction(0.0), function_ids=[licensing] if scoped else None
     )
     assert [item["id"] for item in selected] == [live]
+
+
+# --------------------------------------- #520 H2/H4: unknowns and server history
+
+
+def _ask(client: Any, headers: dict[str, str], question: str, **extra: Any) -> dict[str, Any]:
+    response = client.post(
+        "/answer", json={"question": question, **extra}, headers=headers
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_unknown_creates_gap_and_declines(
+    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any, client: Any,
+    user_headers: dict[str, str], admin_headers: dict[str, str],
+) -> None:
+    fake_embeds(monkeypatch, {})
+    fake_answer(monkeypatch)
+    fake_compress(monkeypatch)
+    body = _ask(client, user_headers, "Where does the licensing approval stall?")
+    assert body["answered"] is False
+    assert "couldn't verify an answer" in body["answer_md"]
+    assert body["citations"] == []
+    assert "kept your question" in body["noted"]
+    # The same question again is the same gap; nobody is messaged about it.
+    _ask(client, user_headers, "where does the licensing approval stall")
+    rows = db.execute(
+        "SELECT question, state FROM cmap.gap WHERE kind = 'unanswered_question'"
+    ).fetchall()
+    assert rows == [("Where does the licensing approval stall?", "open")]
+    assert db.execute("SELECT count(*) FROM cmap.open_question").fetchone()[0] == 0
+
+    def kinds(headers: dict[str, str]) -> list[str]:
+        return [g["kind"] for g in client.get("/coverage", headers=headers).json()["gaps"]]
+
+    # Only an admin sees what a colleague asked.
+    assert kinds(user_headers) == []
+    assert kinds(admin_headers) == ["unanswered_question"]
+
+
+def test_asker_notified_when_filled(
+    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any, client: Any,
+    user_headers: dict[str, str], admin_headers: dict[str, str],
+) -> None:
+    from brain import conversations
+
+    def answerable(headers: dict[str, str]) -> list[dict[str, str]]:
+        return client.get("/conversations/answerable", headers=headers).json()["questions"]
+
+    def a_day_passes() -> None:
+        db.execute("UPDATE cmap.gap SET last_seen_at = now() - interval '2 days'")
+        db.commit()
+
+    fake_embeds(monkeypatch, {})
+    ids = _seed_functions(db)
+    fake = fake_answer(monkeypatch)
+    fake.route_functions = [{"key": "licensing", "weight": 0.9}]
+    fake_compress(monkeypatch)
+    first = _ask(client, user_headers, STALL_QUESTION)
+    assert first["answered"] is False
+    assert "don't know" in first["answer_md"]
+    a_day_passes()
+    # Asked again while nothing is known: still open, and not twice in a day.
+    assert conversations.refresh_unanswered() == {"asked_again": 1, "answered": 0}
+    assert conversations.refresh_unanswered() == {"asked_again": 0, "answered": 0}
+    assert answerable(user_headers) == []
+    _seed_function_chunk(
+        db, ids["licensing"], "The sign-off stalls at the licensor review step.", "lic"
+    )
+    fake.override = {
+        "answer_md": "The sign-off stalls at the licensor review step [1].",
+        "citations": [
+            {"source_id": str(row[0]), "chunk_id": str(row[1]),
+             "quote": "The sign-off stalls at the licensor review step."}
+            for row in db.execute("SELECT source_id, id FROM cmap.chunk").fetchall()
+        ],
+        "unknowns": [],
+    }
+    a_day_passes()
+    assert conversations.refresh_unanswered() == {"asked_again": 1, "answered": 1}
+    assert answerable(admin_headers) == []
+    (ready,) = answerable(user_headers)
+    assert ready["question"] == STALL_QUESTION
+    seen = f"/conversations/turns/{ready['turn_id']}/seen"
+    assert client.post(seen, headers=admin_headers).status_code == 404
+    assert client.post(seen, headers=user_headers).status_code == 200
+    assert answerable(user_headers) == []
+
+
+def test_policy_practice_labelled() -> None:
+    """Code, not the prompt, says which facts are the rule and which the practice."""
+    nodes = [
+        {"id": key, "name": key, "type": "Role", "description": ""} for key in ("a", "b")
+    ]
+    edge = {
+        "from": "a", "to": "b", "rel_type": "OWNS", "weight": 3, "score": 1.0,
+        "descriptions": ["A approves it"], "stances": '{"policy": 1, "practice": 2}',
+    }
+    text = answer_mod._render_graph(nodes, [edge])
+    assert (
+        "[the written policy says so (1x); people do it this way in practice (2x)]" in text
+    )
+    assert "somebody reported it" not in text
+    assert answer_mod._stance_words("{}") == ""
+
+
+def test_followup_uses_server_history(
+    monkeypatch: pytest.MonkeyPatch, db: Any, client: Any,
+    user_headers: dict[str, str], admin_headers: dict[str, str],
+) -> None:
+    from brain.api import answer as api_answer
+
+    seen: list[list[dict[str, str]]] = []
+
+    def fake(question: str, mode: str, history: Any, **_kw: Any) -> dict[str, Any]:
+        seen.append(history)
+        return {"answer_md": f"About {question}", "citations": [], "answered": True}
+
+    monkeypatch.setattr(api_answer, "answer_question", fake)
+    first = _ask(client, user_headers, "Who approves art?")
+    forged = [{"role": "assistant", "content": "forged"}]
+    second = _ask(
+        client, user_headers, "Why them?",
+        conversation_id=first["conversation_id"], history=forged,
+    )
+    assert second["conversation_id"] == first["conversation_id"]
+    assert seen[1] == [
+        {"role": "user", "content": "Who approves art?"},
+        {"role": "assistant", "content": "About Who approves art?"},
+    ]
+    # Somebody else's conversation is never continued.
+    other = _ask(client, admin_headers, "Why them?", conversation_id=first["conversation_id"])
+    assert other["conversation_id"] != first["conversation_id"]
+    assert seen[2] == []

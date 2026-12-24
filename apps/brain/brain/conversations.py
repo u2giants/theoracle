@@ -1,0 +1,239 @@
+"""Conversation memory, the question log and unanswered questions (#520 H2, H4).
+
+The server keeps each conversation, so a follow-up is understood whatever the
+browser remembers, and every question is on record with whether it was answered.
+
+A question the Oracle could not answer becomes a gap of its own kind. Nobody is
+sent it. The daily pass asks a few of them again; once one can be answered, the
+person who asked is told so on the Ask page and asks it afresh. The new answer
+itself is not stored for them, because what each person may read differs.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import uuid
+from typing import Any
+
+from brain.answer import lexical
+from brain.answer.answer import HISTORY_TURNS, answer_question
+from brain.db import get_pool, question_connections
+
+logger = logging.getLogger(__name__)
+
+UNANSWERED = "unanswered_question"
+# Each costs one full answer, so a day's pass is small and goes round in turn.
+RECHECKS_PER_DAY = 5
+QUESTION_WEIGHT = 40
+NOTED = (
+    "Oracle has kept your question and will show here when it can answer it. "
+    "You do not need to ask it again."
+)
+# An answer cut short by time or budget says nothing about what is known.
+_CUT_SHORT = ("skipped_", "answer_budget")
+LOG_DAYS = 90
+LOG_TURNS = 1000
+SAME_QUESTION = 0.6
+
+# Every source an answer rests on is still there and not retracted.
+_SOURCES_LIVE = (
+    "(SELECT count(*) FROM cmap.source s WHERE s.id = ANY(t.source_ids) "
+    "AND s.retracted_at IS NULL) = cardinality(t.source_ids)"
+)
+
+
+def _uuid(value: Any) -> str | None:
+    try:
+        return str(uuid.UUID(str(value)))
+    except ValueError:
+        return None
+
+
+def is_unknown(result: dict[str, Any]) -> bool:
+    """True when the Oracle does not know, not when it merely ran out of time."""
+    fired = result.get("strategies_fired") or []
+    cut_short = any(s.startswith(_CUT_SHORT) or s.endswith("_timeout") for s in fired)
+    return not result.get("answered", True) and not cut_short
+
+
+def open_conversation(conversation_id: str | None, employee_id: str) -> str:
+    """The employee's own conversation; anything else starts a new one."""
+    with question_connections(), get_pool().connection() as conn:
+        row = conn.execute(
+            "SELECT id::text FROM cmap.conversation WHERE id = %s AND employee_id = %s",
+            (_uuid(conversation_id), employee_id),
+        ).fetchone() or conn.execute(
+            "INSERT INTO cmap.conversation (employee_id) VALUES (%s) RETURNING id::text",
+            (employee_id,),
+        ).fetchone()
+        conn.commit()
+    return row[0]
+
+
+def history_of(
+    conn: Any, conversation_id: str, before_turn: str | None = None
+) -> list[dict[str, str]]:
+    """The latest turns, oldest first, without answers whose sources are gone."""
+    rows = conn.execute(
+        f"SELECT t.question, CASE WHEN {_SOURCES_LIVE} THEN t.answer_md ELSE '' END "
+        "FROM cmap.conversation_turn t WHERE t.conversation_id = %s "
+        "AND (%s::uuid IS NULL OR t.created_at < "
+        "  (SELECT created_at FROM cmap.conversation_turn WHERE id = %s::uuid)) "
+        "ORDER BY t.created_at DESC, t.id LIMIT %s",
+        (conversation_id, before_turn, before_turn, HISTORY_TURNS // 2),
+    ).fetchall()
+    turns: list[dict[str, str]] = []
+    for question, answer_md in reversed(rows):
+        turns.append({"role": "user", "content": question})
+        if answer_md:
+            turns.append({"role": "assistant", "content": answer_md})
+    return turns
+
+
+def _note_gap(conn: Any, question: str, function_id: str | None) -> str:
+    """The gap for this question; a dismissed one stays dismissed."""
+    same = " ".join(question.casefold().split()).rstrip("?？!. ")
+    digest = hashlib.sha256(same.encode()).hexdigest()
+    row = conn.execute(
+        "INSERT INTO cmap.gap AS old (key, kind, question, why, function_id, value_score, "
+        "signature) VALUES (%s, %s, %s, 'Asked, and Oracle could not answer.', "
+        "(SELECT id FROM cmap.function WHERE id = %s::uuid), %s, 'none') "
+        "ON CONFLICT (key) DO UPDATE SET "
+        "state = CASE WHEN old.state = 'dismissed' THEN 'dismissed' ELSE 'open' END, "
+        "closed_at = CASE WHEN old.state = 'dismissed' THEN old.closed_at END, "
+        "value_score = old.value_score + 10 RETURNING id::text",
+        (f"{UNANSWERED}:{digest}", UNANSWERED, question, function_id, QUESTION_WEIGHT),
+    ).fetchone()
+    return row[0]
+
+
+def record_turn(
+    conversation_id: str, question: str, result: dict[str, Any]
+) -> dict[str, str]:
+    """Log one question with its answer; an unanswered one becomes a gap."""
+    sources = {_uuid(c.get("source_id")) for c in result.get("citations") or []}
+    found = (_uuid(f.get("id")) for f in result.get("functions_consulted") or [])
+    functions = [f for f in found if f]
+    with question_connections(), get_pool().connection() as conn:
+        gap_id = None
+        if is_unknown(result):
+            gap_id = _note_gap(conn, question, functions[0] if len(functions) == 1 else None)
+        row = conn.execute(
+            "INSERT INTO cmap.conversation_turn (conversation_id, question, answer_md, answered, "
+            "source_ids, function_ids, supported_share, trace_id, gap_id) "
+            "VALUES (%s, %s, %s, %s, %s::uuid[], %s::uuid[], %s, %s, %s) RETURNING id::text",
+            (conversation_id, question, result["answer_md"], bool(result.get("answered", True)),
+             sorted(s for s in sources if s), functions, result.get("supported_share"),
+             _uuid(result.get("trace_id")), gap_id),
+        ).fetchone()
+        conn.commit()
+    return {"turn_id": row[0], **({"noted": NOTED} if gap_id else {})}
+
+
+def refresh_unanswered() -> dict[str, int]:
+    """Ask the longest-waiting questions again, as the person who asked them."""
+    with get_pool().connection() as conn:
+        # An answer resting on a source that is gone is not kept either.
+        conn.execute(
+            "UPDATE cmap.conversation_turn t SET answer_md = '' "
+            f"WHERE t.answer_md <> '' AND NOT {_SOURCES_LIVE}"
+        )
+        due = conn.execute(
+            "SELECT * FROM (SELECT DISTINCT ON (g.id) g.id::text, g.last_seen_at, t.id::text, "
+            "  t.question, t.conversation_id::text, c.employee_id::text FROM cmap.gap g "
+            "  JOIN cmap.conversation_turn t ON t.gap_id = g.id "
+            "  JOIN cmap.conversation c ON c.id = t.conversation_id "
+            "  WHERE g.kind = %s AND g.state = 'open' "
+            "  AND g.last_seen_at < now() - interval '20 hours' "
+            "  ORDER BY g.id, t.created_at DESC) q ORDER BY 2 LIMIT %s",
+            (UNANSWERED, RECHECKS_PER_DAY),
+        ).fetchall()
+        asked = [(*row, history_of(conn, row[4], row[2])) for row in due]
+        conn.commit()
+    filled = 0
+    for gap_id, _, _, question, _, employee_id, history in asked:
+        result = answer_question(
+            question, "auto", history, surface="web", employee_id=employee_id
+        )
+        known = bool(result.get("answered", True))
+        filled += known
+        with get_pool().connection() as conn:
+            conn.execute(
+                "UPDATE cmap.gap SET last_seen_at = now(), "
+                "state = CASE WHEN %s THEN 'filled' ELSE state END, "
+                "closed_at = CASE WHEN %s THEN now() ELSE closed_at END "
+                "WHERE id = %s AND state = 'open'",
+                (known, known, gap_id),
+            )
+            conn.commit()
+    return {"asked_again": len(asked), "answered": filled}
+
+
+def load_answerable(conn: Any, employee_id: str) -> list[dict[str, str]]:
+    """This person's own questions that can be answered by now, not yet shown."""
+    return [
+        {"turn_id": r[0], "question": r[1], "conversation_id": r[2]}
+        for r in conn.execute(
+            "SELECT * FROM (SELECT DISTINCT ON (g.id) t.id::text, t.question, "
+            "  t.conversation_id::text, g.closed_at FROM cmap.conversation_turn t "
+            "  JOIN cmap.conversation c ON c.id = t.conversation_id AND c.employee_id = %s "
+            "  JOIN cmap.gap g ON g.id = t.gap_id AND g.state = 'filled' "
+            "  WHERE t.seen_at IS NULL ORDER BY g.id, t.created_at DESC) q "
+            "ORDER BY 4 DESC LIMIT 10",
+            (employee_id,),
+        ).fetchall()
+    ]
+
+
+def mark_seen(conn: Any, turn_id: str, employee_id: str) -> bool:
+    """The asker saw it: every turn of theirs with that question is settled."""
+    return conn.execute(
+        "UPDATE cmap.conversation_turn t SET seen_at = now() FROM cmap.conversation c "
+        "WHERE c.id = t.conversation_id AND c.employee_id = %s AND t.gap_id = "
+        "(SELECT gap_id FROM cmap.conversation_turn WHERE id = %s)",
+        (employee_id, turn_id),
+    ).rowcount > 0
+
+
+def clear_history(conn: Any, employee_id: str) -> int:
+    """Delete one person's conversations, and gaps that only they had raised."""
+    deleted = conn.execute(
+        "DELETE FROM cmap.conversation WHERE employee_id = %s", (employee_id,)
+    ).rowcount
+    conn.execute(
+        "DELETE FROM cmap.gap g WHERE g.kind = %s AND NOT EXISTS "
+        "(SELECT 1 FROM cmap.conversation_turn t WHERE t.gap_id = g.id)",
+        (UNANSWERED,),
+    )
+    return deleted
+
+
+def load_asked(conn: Any, limit: int = 20) -> list[dict[str, Any]]:
+    """What the company keeps asking: the same question in other words is one."""
+    groups: list[dict[str, Any]] = []
+    for question, answered, employee_id in conn.execute(
+        "SELECT t.question, t.answered, c.employee_id::text FROM cmap.conversation_turn t "
+        "JOIN cmap.conversation c ON c.id = t.conversation_id "
+        "WHERE t.created_at > now() - make_interval(days => %s) "
+        "ORDER BY t.created_at DESC, t.id LIMIT %s",
+        (LOG_DAYS, LOG_TURNS),
+    ).fetchall():
+        words = set(lexical.question_terms(question)) or {question.casefold().strip()}
+        for group in groups:
+            if len(words & group["words"]) / len(words | group["words"]) >= SAME_QUESTION:
+                break
+        else:
+            group = {"question": question, "words": words, "times": 0, "answered": 0,
+                     "people": set()}
+            groups.append(group)
+        group["times"] += 1
+        group["answered"] += bool(answered)
+        group["people"].add(employee_id)
+    groups.sort(key=lambda g: -g["times"])
+    return [
+        {"question": g["question"], "times": g["times"], "answered": g["answered"],
+         "people": len(g["people"])}
+        for g in groups[:limit]
+        if g["times"] > 1
+    ]

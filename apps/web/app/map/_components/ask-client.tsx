@@ -1,10 +1,10 @@
 'use client';
 
 import Link from 'next/link';
-import { Fragment, useState, type FormEvent, type ReactNode } from 'react';
+import { Fragment, useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { Button } from '@/components/ui/button';
-import { brainGet, brainPost, sourceHref } from './brain';
+import { brainDelete, brainGet, brainPost, sourceHref } from './brain';
 import { OnboardingCard } from './onboarding-card';
 
 type Citation = {
@@ -46,6 +46,8 @@ type Answer = {
   context_tokens?: number;
   trace_id?: string;
   strategies_fired?: string[];
+  conversation_id?: string;
+  noted?: string;
   records_freshness?: {
     checked_through: string | null;
     behind: boolean;
@@ -255,6 +257,11 @@ function AnswerView({ answer, isAdmin }: { answer: Answer; isAdmin: boolean }) {
           {answer.answer_md}
         </ReactMarkdown>
       </div>
+      {answer.noted && (
+        <p className="rounded border px-3 py-2 text-sm" role="status" data-testid="noted">
+          {answer.noted}
+        </p>
+      )}
       {answer.unknowns && answer.unknowns.length > 0 && (
         <div className="space-y-1 text-sm">
           <p className="font-medium">Unresolved topics</p>
@@ -348,17 +355,72 @@ function AnswerView({ answer, isAdmin }: { answer: Answer; isAdmin: boolean }) {
   );
 }
 
+type Answerable = { turn_id: string; question: string; conversation_id: string };
+
+// #520 H2: questions this person asked that Oracle could not answer then and can now.
+function NowAnswerable({ onAsk }: { onAsk: (item: Answerable) => void }) {
+  const [items, setItems] = useState<Answerable[]>([]);
+  useEffect(() => {
+    let cancelled = false;
+    brainGet<{ questions?: Answerable[] }>('conversations/answerable')
+      .then((body) => {
+        if (!cancelled) setItems(body.questions ?? []);
+      })
+      .catch(() => undefined); // asking still works without it
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  if (items.length === 0) return null;
+  return (
+    <section className="space-y-2 rounded border p-4" data-testid="now-answerable">
+      <h2 className="font-semibold">Oracle can now answer what you asked</h2>
+      <ul className="list-disc space-y-1 pl-5 text-sm">
+        {items.map((item) => (
+          <li key={item.turn_id}>
+            <button
+              type="button"
+              className="text-left underline"
+              onClick={() => {
+                setItems((all) => all.filter((other) => other !== item));
+                onAsk(item);
+              }}
+            >
+              {item.question}
+            </button>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 export function AskClient({ isAdmin = false }: { isAdmin?: boolean }) {
   const [question, setQuestion] = useState('');
   const [turns, setTurns] = useState<Turn[]>([]);
   const [busy, setBusy] = useState(false);
   const [lens, setLens] = useState('');
+  // The server keeps the conversation; this only says which one it is.
+  const [conversationId, setConversationId] = useState<string | undefined>();
+  const [cleared, setCleared] = useState('');
 
-  async function ask(event: FormEvent) {
-    event.preventDefault();
-    const text = question.trim();
+  async function clearHistory() {
+    if (!window.confirm('Delete every question you asked Oracle, with its answer?')) return;
+    try {
+      await brainDelete('conversations');
+      setTurns([]);
+      setConversationId(undefined);
+      setCleared('Your question history is deleted.');
+    } catch (err) {
+      setCleared(err instanceof Error ? err.message : 'That did not work');
+    }
+  }
+
+  async function submit(asked: string, conversation: string | undefined) {
+    const text = asked.trim();
     if (!text || busy) return;
     setBusy(true);
+    setCleared('');
     setQuestion('');
     const history = turns
       .filter((turn) => turn.answer)
@@ -371,10 +433,15 @@ export function AskClient({ isAdmin = false }: { isAdmin?: boolean }) {
     try {
       const answer = await brainPost<Answer>(
         'answer',
-        lens
-          ? { question: text, mode: 'auto', history, lens }
-          : { question: text, mode: 'auto', history },
+        {
+          question: text,
+          mode: 'auto',
+          history,
+          ...(lens && { lens }),
+          ...(conversation && { conversation_id: conversation }),
+        },
       );
+      setConversationId(answer.conversation_id);
       setTurns((prev) =>
         prev.map((turn, index) => (index === prev.length - 1 ? { ...turn, answer } : turn)),
       );
@@ -394,6 +461,12 @@ export function AskClient({ isAdmin = false }: { isAdmin?: boolean }) {
         ← Company Map
       </Link>
       <h1 className="text-2xl font-semibold">Ask the Company Map</h1>
+      <NowAnswerable
+        onAsk={(item) => {
+          void brainPost(`conversations/turns/${item.turn_id}/seen`, {}).catch(() => undefined);
+          void submit(item.question, item.conversation_id);
+        }}
+      />
       {turns.length === 0 && <OnboardingCard onPick={setQuestion} />}
       <div className="space-y-6">
         {turns.map((turn, index) => (
@@ -407,7 +480,13 @@ export function AskClient({ isAdmin = false }: { isAdmin?: boolean }) {
           </div>
         ))}
       </div>
-      <form onSubmit={ask} className="space-y-2">
+      <form
+        onSubmit={(event: FormEvent) => {
+          event.preventDefault();
+          void submit(question, conversationId);
+        }}
+        className="space-y-2"
+      >
         <textarea
           value={question}
           onChange={(event) => setQuestion(event.target.value)}
@@ -436,6 +515,13 @@ export function AskClient({ isAdmin = false }: { isAdmin?: boolean }) {
           {busy ? 'Answering…' : 'Ask'}
         </Button>
       </form>
+      <p className="text-xs text-muted-foreground">
+        Oracle keeps your questions to learn what is missing.{' '}
+        <button type="button" onClick={clearHistory} className="underline">
+          Delete my question history
+        </button>{' '}
+        <span role="status">{cleared}</span>
+      </p>
     </main>
   );
 }

@@ -902,6 +902,10 @@ def _verify_support_inner(
     verified_md, result["citations"] = _keep_referenced_citations(
         verified_md, citations
     )
+    # #520 H2: whether the question itself was answered, for the question log.
+    result["answered"] = (
+        result.get("answered", True) and not abstained and _has_factual_content(verified_md)
+    )
     if not _has_factual_content(verified_md):
         verified_md = (
             "I couldn't verify an answer. Ask your manager who can confirm it."
@@ -3631,6 +3635,25 @@ def _render_history(history: list[dict[str, str]]) -> str:
     return "\n".join(lines)
 
 
+_STANCE_WORDS = {
+    "policy": "the written policy says so",
+    "practice": "people do it this way in practice",
+    "report": "somebody reported it",
+    "inference": "inferred, nobody stated it",
+}
+
+
+def _stance_words(stances: str) -> str:
+    """#520 H2: say in words whether a fact is the rule or the practice."""
+    try:
+        counts = json.loads(stances)
+        known = [f"{words} ({counts[key]}x)" for key, words in _STANCE_WORDS.items()
+                 if counts.get(key)]
+    except (ValueError, AttributeError, TypeError):
+        known = []
+    return f"[{'; '.join(known)}]" if known else ""
+
+
 def _render_graph(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> str:
     """Render the entity/edge list with stances for the prompt."""
     names = {node["id"]: node["name"] for node in nodes}
@@ -3651,7 +3674,7 @@ def _render_graph(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> s
         lines.append(
             f"- {names.get(edge['from'], edge['from'])} -[{edge['rel_type']}]-> "
             f"{names.get(edge['to'], edge['to'])} weight={edge['weight']}{score_part} "
-            f"stances={edge['stances']}{auth_tag} {descriptions}"
+            f"{_stance_words(edge['stances'])}{auth_tag} {descriptions}"
         )
     return "\n".join(lines)
 
@@ -3677,6 +3700,7 @@ def _dont_know(
         "entities": [],
         "communities": [],
         "unknowns": ["nothing in scope matched the question closely enough"],
+        "answered": False,
         "functions_consulted": functions_consulted,
         "context_tokens": 0,
     }
@@ -5003,6 +5027,7 @@ def _answer_core(
             answer_md=unknown or answer_md,
             citations=citations,
             unknowns=[unknown] if unknown else [],
+            answered=not unknown,
         )
         return _verify_support(result, cfg, counters)
     with _timed("route"):

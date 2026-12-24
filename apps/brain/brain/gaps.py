@@ -321,9 +321,9 @@ def refresh_gaps() -> dict[str, int]:
 
 
 def load_gaps(
-    conn: Any, function_id: str | None = None, limit: int = 200
+    conn: Any, function_id: str | None = None, limit: int = 200, *, asked: bool = False
 ) -> list[dict[str, Any]]:
-    """Open gaps, the most valuable first."""
+    """Open gaps, the most valuable first; what employees asked only when ``asked``."""
     return [
         {
             "id": r[0], "kind": r[1], "question": r[2], "why": r[3], "function_id": r[4],
@@ -334,8 +334,9 @@ def load_gaps(
             "SELECT id::text, kind, question, why, function_id::text, target_role, value_score, "
             "flow_id::text, first_seen_at FROM cmap.gap WHERE state = 'open' "
             "AND (%s::uuid IS NULL OR function_id = %s::uuid) "
+            "AND (%s OR kind <> 'unanswered_question') "
             "ORDER BY value_score DESC, key LIMIT %s",
-            (function_id, function_id, limit),
+            (function_id, function_id, asked, limit),
         ).fetchall()
     ]
 
