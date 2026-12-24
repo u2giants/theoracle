@@ -421,6 +421,10 @@ def seed_interviews(db: Any, jessica_id: str) -> dict[str, Any]:
         '\'{"conversation": {"id": "a:map-e2e"}}\'::jsonb)'
     )
     db.execute(
+        "INSERT INTO cmap.employee_flags (employee_id, interviews_paused) "
+        "VALUES ('00000000-0000-4000-8000-0000000000e1', false)"
+    )
+    db.execute(
         "INSERT INTO cmap.open_question (question, why, entity_ids, department) "
         "VALUES (%s, %s, %s, %s)",
         (INTERVIEW_OPEN, "Licensing approval", [jessica_id], LICENSING_TITLE),

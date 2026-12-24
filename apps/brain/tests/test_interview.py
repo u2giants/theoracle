@@ -588,6 +588,25 @@ def test_manual_target_reaches_the_exact_duplicate_name_employee(
     assert result["asked"] == 2
 
 
+def test_one_candidate_is_picked_without_the_evidence_search(
+    db: Any, enabled: None, sent: list[tuple[str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The search is slow on the full map and cannot change a pool of one."""
+
+    def _never(*_args: Any) -> list[Any]:
+        raise AssertionError("ranked a single candidate")
+
+    monkeypatch.setattr(tick_mod, "_own_evidence_rows", _never)
+    db.execute(
+        "UPDATE cmap.employee_flags SET department = 'Licensing' WHERE employee_id = %s",
+        (EMPLOYEE_ID,),
+    )
+    db.commit()
+    _question(db, "Who signs approvals?", [], department="Licensing")
+    run_interview_tick()
+    assert [employee for employee, _ in sent] == [EMPLOYEE_ID]
+
+
 def test_new_employee_is_paused_until_unpaused(
     db: Any,
     client: Any,

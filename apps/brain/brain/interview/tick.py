@@ -415,6 +415,10 @@ def _department_target(
             pool[target.employee_id] = target
     if not pool:
         return None
+    if len(pool) == 1:
+        # Nothing to rank. The evidence search takes most of a minute on the
+        # full map, and the admin preview runs this for up to 500 questions.
+        return next(iter(pool.values()))
     evidence = {
         employee_id: (sources, entities)
         for employee_id, sources, entities in _own_evidence_rows(conn, question)
