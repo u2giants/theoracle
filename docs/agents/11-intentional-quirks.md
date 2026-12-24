@@ -10,7 +10,11 @@ read-when: code looks wrong, duplicated or odd and you are about to change it
 
 ## 11. Intentional quirks and non-obvious decisions
 
+Every section has a `Code:` line with the files or names it protects, or `Code: none` and a reason. An item with a slash is a path that must exist; any other item must appear in the code. `scripts/check-quirks-code-refs.py` checks this. When you remove the code, move its section to [retired quirks](../history/retired-quirks-2026-12.md).
+
 ### Answer support
+
+Code: `_verify_support`, `_global_answer`, `_global_passages`, `GLOBAL_CITATIONS_PER_SENTENCE`
 
 For #768, the answer verifier supersedes the original H1 display rule. A
 sentence without verified support moves to the answer's unknowns after at most
@@ -19,14 +23,16 @@ Company-wide citations pair a source with the exact finding supplied to the
 model and are limited to three per sentence. Since PR #1305, `_global_answer`
 also retrieves map-wide verbatim `PASSAGES`/`QUOTES` (`_global_passages`) so
 cross-company detail queries cite verbatim chunks alongside report findings,
-`_verify_support` preserves `_abstention` at the top when `abstained` is true
-even if cited background sentences also remain, and local/hybrid routing
+`_verify_support` opens a partly supported answer with a fixed "couldn't verify
+a complete answer" line and drops the model's own abstention text, and local/hybrid routing
 searches map-wide when confidence is low or only `executive-company-wide`
 matched.
 
 Oracle 2 and the old workers were removed in #398 (2026-11-04). The quirks that described them are kept in [retired quirks](../history/retired-quirks-2026-12.md).
 
 ### One employee can have many auth identities
+
+Code: `packages/db/src/schema.ts`, `employee_identities`
 
 Looks like:
 The old employee auth columns are gone, so identity data may look missing from `employees`.
@@ -42,37 +48,44 @@ Collapsing back to one auth identity per employee breaks real user linkage and R
 
 ### Employee removal is soft-disable, not hard delete
 
+Code: `updateEmployeeAccess`, `apps/web/app/admin/employees/_components/employee-access-form.tsx`, `disabled_at`
+
 What changed:
 Admin -> Employees exposes Disable/Re-enable controls backed by `employees.disabled_at`.
 
 Why:
-Employee rows are referenced by identities, messages, claims/evidence, documents, assignments, review events, and audit history. Hard-deleting a person can break provenance and historical records, while `disabled_at` already blocks login/linking and active RLS helpers.
+Employee rows are referenced by identities, department and directory roles, interviews, corrections, conversations, and the impersonation audit. Hard-deleting a person can break provenance and historical records, while `disabled_at` already blocks login/linking and active RLS helpers.
 
 Future sessions should:
 Use `apps/web/app/admin/employees/_components/employee-access-form.tsx` and `updateEmployeeAccess()` for GUI access changes. Do not add hard-delete employee buttons unless you first design archival/reference cleanup across all employee FKs.
 
-### Teams transcript ids + the getAllTranscripts PULL endpoint (don't reintroduce these bugs)
+### Teams transcripts: list them per user, never through the subscription address
 
-What changed:
-Two non-obvious things in the scheduled-meeting transcript path (2026-06-24), both found by hitting them in prod:
-1. `teams-transcript-ingestion` hashes a long derived transcript id to 32 chars for `client_message_id` (`deriveTranscriptId`). Scheduled online-meeting transcript ids are ~230-char base64 blobs; `teams:<id>:<n>` overflows `messages.client_message_id varchar(255)` and every insert fails. The full id is still kept in `metadata_json.transcriptId`.
-2. The PULL endpoint for listing a user's transcripts is `users/{id}/onlineMeetings/getAllTranscripts(...)` — NOT `communications/onlineMeetings/getAllTranscripts(...)`. The `communications/...` form is the tenant-wide **subscription** resource only; using it for a GET silently 404s (and a swallowed 404 looks like "no transcripts", so the scan returns 0 with no error).
+Code: `apps/brain/brain/meetings/sweep.py`, `transcript_refs`, `getAllTranscripts`
+
+Looks like:
+The two `getAllTranscripts` addresses are the same thing, so one could be simplified into the other.
+
+Actually:
+To list a user's scheduled-meeting transcripts, call `users/{id}/onlineMeetings/getAllTranscripts(...)`, as `transcript_refs` in the hourly sweep does. `communications/onlineMeetings/getAllTranscripts` is only the tenant-wide **subscription** resource. A GET on it returns 404.
 
 Why:
-Both look like harmless simplifications but break ingestion/discovery for scheduled meetings specifically (ad-hoc "Meet Now" ids are short, so neither bug showed before).
+Found in production on 2026-06-24. The sweep skips a user on 400, 403 or 404, because an unlicensed account answers that way. A wrong address therefore looks like "no transcripts", with no error.
 
-Future sessions should:
-Keep the id hashing (don't revert to the raw id) and keep the two endpoints distinct (subscription resource vs per-user pull). `getOnlineMeetingTranscripts` is also deliberately resilient — a first-page 403 throws (real access gap), but a request timeout or Graph's `startIndex=-1` nextLink 400 keeps partial results; don't make it throw on every non-404.
+Do not change because:
+Swapping the addresses silently stops the meeting list. If the list is suddenly empty for everyone, check the address and the app's permissions before believing it.
 
-Supabase cutovers, the IPv6-only direct host and the old `.env.local` target: see [§12](12-credentials-and-environment.md).
+Supabase cutovers, the IPv6-only direct host and the old `.env.local` target: see [§12](12-credentials-and-environment.md). Scripts never use the session pooler (port 5432); the brain owns it. Read production through the Supabase connection and write through transaction mode (port 6543).
 
 ### Hand-written SQL migrations are authoritative for constraints, views, and data fixes
+
+Code: `packages/db/src/migrate.ts`, `packages/db/migrations/sql/`, `apps/brain/brain/sql/`
 
 Looks like:
 Drizzle-generated SQL should be enough, so editing old generated files might be acceptable.
 
 Actually:
-Generated files cover schema DDL only. Constraints, RLS, views, and data migrations live in `packages/db/migrations/sql/*.sql`.
+Generated files cover schema DDL only. Constraints, RLS, views, and data migrations for the `public` tables live in `packages/db/migrations/sql/*.sql`. The `cmap` schema is separate: its SQL is in `apps/brain/brain/sql/`, and the brain applies it.
 
 Why:
 The migration runner applies generated DDL plus hand-written SQL in deterministic order.
@@ -80,60 +93,43 @@ The migration runner applies generated DDL plus hand-written SQL in deterministi
 Do not change because:
 Editing old generated files breaks replay expectations and production drift recovery.
 
-### The Drizzle snapshot was baselined at migration 0007 — some tables exist only via hand SQL
+### The Drizzle snapshot does not match `schema.ts` — trim every generated migration
+
+Code: `packages/db/src/schema.ts`, `packages/db/migrations/meta/0011_snapshot.json`, `packages/db/migrations/sql/15_employee_directory_roles.sql`, `packages/db/migrations/sql/61_departments.sql`
 
 Looks like:
-`drizzle-kit generate` wants to CREATE tables that already exist in production —
-`departments`, `employee_departments`, `provider_batch_jobs`,
-`provider_response_sessions` — plus columns like `documents.context`,
-`model_runs.dispatch_mode`, `provider_cached_content.provider_metadata_json`.
-After the macro-understanding rollout, it may also want to re-emit the
-`source_outlines`, `source_groups`, `macro_relationships`, and
-`source_coverage_findings` tables from `sql/79_macro_understanding.sql`.
-It looks like a fresh, legitimate migration.
+`drizzle-kit generate` compares `schema.ts` with the latest snapshot, so its output should be a fresh, legitimate migration.
 
 Actually:
-Those objects were added to `schema.ts` and materialized via **hand-written
-`migrations/sql/*.sql`** files, but were never captured in a *generated* Drizzle
-migration, so the Drizzle snapshot can drift behind `schema.ts`. Migration `0007`
-re-syncs the snapshot through the China bilingual layer, but its **SQL was
-trimmed by hand** to only the genuinely-new objects (`claim_translations`,
-`claims.source_lang`, `employees.locale`). Migration `0008_sour_agent_brand.sql`
-is intentionally SQL-empty: it exists only to commit Drizzle's generated
-`meta/0008_snapshot.json` after the macro tables were added to `schema.ts` by
-hand SQL. The macro tables are deliberately owned by hand-written
-`sql/79_macro_understanding.sql`; if a future generated migration includes them,
-hand-trim or explicitly document the reconciliation instead of replaying
-already-applied objects.
+The two are far apart. The latest snapshot (`0011`) still lists 94 tables, nearly all from the system removed in #398, while `schema.ts` declares only the five `public` tables in use. A plain `generate` therefore also proposes to drop the tables it no longer sees, and to create `employee_directory_roles`, which hand-written SQL (`sql/15_employee_directory_roles.sql`) already owns. `departments` and `employee_departments` also came from hand-written SQL (`sql/61_departments.sql`).
 
 Why:
-A fresh DB still gets those tables — the hand-written `sql/` files create them in
-the migrate runner's step 3 (after generated migrations in step 2). So both paths
-work: existing DBs already have them; fresh DBs get them from hand SQL.
+Tables were added by hand-written SQL, and the old system was removed without a generated migration. Snapshots `0007` to `0009` were reconciled by hand for the same reason; `0008` and `0009` contain no SQL on purpose.
 
 Do not change because:
-Do NOT "fix" a future `generate` by committing its full output if it re-emits
-`departments`/`provider_*`/macro tables/etc. — trim those statements (they already exist) and
-keep only your new objects, exactly as `0007` does. Re-emitting them breaks
-`pnpm db:migrate` on every already-migrated database.
+Never commit the full output of a `generate`. Trim it to your own new objects, as `0007` was. Committing the rest replays objects that exist, which breaks `pnpm db:migrate`, or drops tables nobody reviewed.
 
 ### Microsoft Graph Teams transcripts arrive after the call
+
+Code: `apps/brain/brain/meetings/sweep.py`, `apps/web/app/api/teams/live/recall/route.ts`, `apps/web/app/api/teams/live/start/route.ts`, `recordFinishedTranscript`
 
 Looks like:
 The Oracle could "sit in" a Teams call and react live, or read the live transcript panel a bot can see on screen.
 
 Actually:
-Microsoft Graph exposes **no** live caption/transcript API, and Teams does not pipe spoken words into the meeting text chat. The Graph transcript path is therefore after-the-fact, and only if transcription was turned on. Ad-hoc "Meet Now" calls are reachable **only** through a `communications/adhocCalls/getAllTranscripts` change-notification subscription (beta endpoint; v1.0 rejects it), which is "listen going forward" — a transcript notifies only if the subscription existed before transcription started.
+Microsoft Graph exposes **no** live caption/transcript API, and Teams does not pipe spoken words into the meeting text chat. The Graph transcript path is therefore after-the-fact, and only if transcription was turned on. The brain lists both scheduled meetings and ad-hoc "Meet Now" calls (`users/{id}/adhocCalls/getAllTranscripts`) once an hour in `apps/brain/brain/meetings/sweep.py`. It stores and summarizes them; it never adds them to the Company Map by itself. The subscription helpers in `apps/web/lib/microsoft-graph.ts` have no caller today.
 
-Live spoken participation now exists through the optional Recall.ai path: Recall provides the meeting bot and STT stream; The Oracle receives finalized `transcript.data` utterances via `/api/teams/live/recall`, writes them as `messages`, and posts only gated questions back to Teams chat through Recall.
+The optional Recall.ai path puts a bot in a live meeting (`/api/teams/live/start`). It is not live participation: `/api/teams/live/recall` ignores the running `transcript.data` events and records only the finished transcript, which appears on `/map/meetings`. The bot posts one fixed message when it joins and asks nothing.
 
 Why:
-Native live spoken awareness would require Microsoft media-bot infrastructure. Recall avoids changing Oracle's infrastructure by externalizing the Teams audio/STT transport while keeping Oracle's durable state in Postgres.
+Native live spoken awareness would require Microsoft media-bot infrastructure. Recall provides the audio and speech-to-text without changing Oracle's infrastructure.
 
 Do not change because:
-Do not confuse the two paths. Graph is post-call evidence/backfill; Recall is live optional participation. Both must still write utterances to `messages` and let candidate-before-claim handle durable knowledge. See `docs/architecture.md` § "Teams transcript ingestion" and § "Teams live participation (Recall.ai)".
+Do not confuse the two paths, and do not promise live reactions from either. Both end as a finished transcript in the brain's meeting list, and a person chooses what enters the Company Map.
 
 ### ESLint config imports eslint-config-next natively, not via FlatCompat
+
+Code: `apps/web/eslint.config.mjs`
 
 Looks like:
 `apps/web/eslint.config.mjs` imports `eslint-config-next/core-web-vitals` and spreads it directly, instead of the `FlatCompat`-based pattern `create-next-app` generates.
@@ -145,6 +141,8 @@ Do not change because:
 Reverting to `FlatCompat` reintroduces the circular-structure crash; reverting to `next lint` breaks entirely (`next lint` no longer exists in Next 16).
 
 ### The Oracle MCP server is lazy-loaded on purpose — `tools/list` stays at five tools
+
+Code: `apps/brain/brain/api/mcp.py`, `apps/web/app/api/mcp/[transport]/route.ts`, `test_mcp_tools_list_exact_five_readonly`, `ORACLE_MCP_TOKEN`
 
 Looks like:
 `apps/brain/brain/api/mcp.py` keeps its real read-only operations in a hidden `CAPABILITIES` registry, and `tools/list` shows only five generic tools (`health`, `list_capabilities`, `tool_search`, `get_capability_details`, `invoke_tool`). It looks like indirection that could be simplified by registering each operation as its own MCP tool.
@@ -162,11 +160,13 @@ Do not change because:
 
 ### The Company Map brain speaks Chinese per employee; quotes and names never translate
 
+Code: `apps/brain/brain/interview/strings.py`, `apps/brain/brain/sql/011_translation.sql`, `simplified_fold`, `normalize_name`, `pickText`
+
 Looks like:
 A `zh-CN` employee sees Chinese descriptions on the Map and gets Chinese bot replies, so it looks like the system translates content on read — or that a separate Chinese map exists for the Ningbo office.
 
 Actually:
-One brain, one map. Chinese lives in three bounded places (plan `plan_chinese_integration.md`, steps 2.1/1.3/1.1): (1) `brain/interview/strings.py` — every Teams-bot string written natively per `public.employees.locale`, with a per-thread pin (`cmap.teams_intake.lang`, migration `013`) when a Chinese opening message arrives from an English-locale employee; (2) the `cmap.translation` sidecar (migration `011`) — write-time companions (`description_en`/`description_zh`, `title_en`/`summary_en`) with English canonical prose kept in the existing columns and zh-CN rows rendered by the Map's `pickText` when the viewer's locale is `zh-CN`; (3) extraction and resolution keep names and quotes verbatim in their source language — `normalize_name` strips full-width punctuation but never rewrites text, cross-lingual identity is alias rows (`cmap.entity_alias.lang`, migration `012`), and Traditional folds to Simplified only inside match keys (`text_util.simplified_fold`). UI chrome stays English; interview questions for zh employees are translated once through the answer seat and cached (`kind='question'`, migration `014`).
+One brain, one map. Chinese lives in three bounded places (plan `plan_chinese_integration.md`, steps 2.1/1.3/1.1): (1) `brain/interview/strings.py` — every Teams-bot string written natively per `public.employees.locale`, with a per-thread pin (`cmap.teams_intake.lang`, migration `013`) when a Chinese opening message arrives from an English-locale employee; (2) the `cmap.translation` sidecar (migration `011`) — write-time companions (`description_en`/`description_zh`, `title_en`/`summary_en`) with English canonical prose kept in the existing columns and zh-CN rows rendered by the Map's `pickText` when the viewer's locale is `zh-CN`; (3) extraction and resolution keep names and quotes verbatim in their source language — `normalize_name` strips full-width punctuation but never rewrites text, cross-lingual identity is alias rows (`cmap.entity_alias.lang`, migration `012`), and Traditional folds to Simplified only inside match keys (`text_util.simplified_fold`). UI chrome stays English; interview questions for zh employees are translated once through the `interview_helper` seat and cached (`kind='question'`, migration `014`).
 
 Why:
 Quotes are evidence and must round-trip byte-for-byte; canonical names stay source-language so the map reflects the documents; native per-locale strings keep operational instructions ("say done" / 「完成」) unambiguous; one brain keeps Chinese and English knowledge as neighbours on the same map.
@@ -175,6 +175,8 @@ Do not change because:
 Translating a quote breaks the quote validator; machine-rewriting canonical names into English splits identity; folding trad→simp into stored text rewrites evidence; a per-view model call makes the Map slow and non-reproducible; a Chinese map fork fragments the company picture. `china_imp.md` holds the retired claims-system design (principles only — its "Brain synthesis is English-only" line is what this layer replaces).
 
 ### Any `*.sql` change classifies as `shared-db` in ai-task-gates — database writes need the class redeclared
+
+Code: `.ai-devops/task-gates.json`
 
 Looks like:
 Adding `apps/brain/brain/sql/00N_*.sql` (or any SQL file anywhere) is ordinary application code, so a `code` task declaration covers it and `ai-task-gates check --before database` should pass.
@@ -187,28 +189,36 @@ This is the safety policy's generic SQL heuristic, and a repo-local declaration 
 
 ### Muse Ember 1.1 Meta API gating, chat sub-seats, and POP Admin *-direct/ routing (2026-12-09)
 
+Code: `gate_payload_for_provider`, `strip_provider_prefix`, `apps/brain/brain/sql/066_muse_ember_sub_seats.sql`, `answer_global`, `interview_helper`, `interview_clarify`
+
 1. **Meta `muse-ember*` parameter gating (`brain.llm.gate_payload_for_provider`)**: Meta's `muse-ember-1.1` defaults to `reasoning_effort="max"` (>30 s timeouts on small prompts) and consumes `max_tokens` for reasoning tokens, returning empty content on 200–800 token budgets. The Meta provider gate defaults `reasoning_effort="low"` (translating any explicit `reasoning.effort`) and floors integer `max_tokens` to `16000` for `muse-ember*` only — leaving `muse-spark*` untouched and still stripping OpenRouter's `reasoning` parameter.
-2. **Chat & interview sub-seats (PR #1147, SQL `066_muse_ember_sub_seats.sql`)**: `answer` and `converse` previously covered mixed tasks. Three backwards-compatible sub-seats (`answer_global`, `interview_helper`, `interview_clarify`) split out with parent fallback (`answer` / `converse`) so `muse-ember-1.1` runs `flat`, `answer_global`, `interview_helper`, and `converse` while Haiku keeps `answer` (local/map/reply checks) and `interview_clarify`, and all 8 Luna seats stay on GPT-6 Luna.
+2. **Chat & interview sub-seats (PR #1147, SQL `066_muse_ember_sub_seats.sql`)**: `answer` and `converse` previously covered mixed tasks. Three backwards-compatible sub-seats (`answer_global`, `interview_helper`, `interview_clarify`) split out with parent fallback (`answer` / `converse`) so `muse-ember-1.1` runs `flat`, `answer_global`, `interview_helper`, and `converse` while Haiku keeps `answer` (local/map/reply checks) and `interview_clarify`, and all 8 Luna seats stay on GPT-6 Luna. That is the choice of December 9, 2026; POP Admin AI Settings decides which model holds a seat now.
 3. **POP Admin `*-direct/` prefixes & dropdown assignment (PR #1156, `u2giants/central_admin` PR #16)**: POP Admin writes `meta-direct/*`, `openai-direct/*`, and `anthropic-direct/*` model IDs to `core.ai_app_feature_assignment` (served via `core.get_oracle_ai_routing()`). Both `brain.llm` and `brain.llm_batch` accept and strip those prefixes alongside legacy direct prefixes so Oracle chooses models from POP Admin AI Settings dropdowns with zero hardcoded models. Keep `embed` unassigned in POP Admin so `cmap.model_seat`'s `voyageai/voyage-4-lite` 1024-dim lock stays intact.
 
 ### Non-retryable LLM fallback and persistent provider rejection guards (2026-12-16, PRs #1745, #1757, #1822, issue #1751)
 
+Code: `apps/brain/brain/route_guard.py`, `stage_fallback_model`, `apps/brain/brain/sql/081_model_route_guard.sql`
+
 1. **Zero retries on non-retryable errors + 1× runner-up fallback (`brain.llm`, `brain.seats`, `brain.worker`)**: Non-retryable provider errors (`content_refused`, `content_filter`, `model_not_allowed_for_key`, HTTP 4xx with `retryable: false`, HTTP 200 `finish_reason=="content_filter"` / `message.refusal`) stop retrying immediately across `llm.py`, `relations.py`, `decisions.py`, `embed.py`, `resolve.py`, `vision.py`, and `worker.py`, log provider `request_id` and `error_code`, and try the stage's qualified 2nd-best model once (`seats.stage_fallback_model`). Oversized attachment errors (`413` / `invalid_attachment`) do not fall back.
 2. **Persistent rejection guard + owner Teams alert (`brain.route_guard`, SQL `081_model_route_guard.sql`)**: On the first content/policy refusal (stage-scoped) or provider key/model disable (provider-wide `stage='*'`), Oracle immediately latches the stage onto its 2nd-best model in both memory and `cmap.model_route_guard` so subsequent calls never barrel through the rejecting provider across restarts, and sends one deduplicated 1:1 Teams alert to the owner via `/api/teams/bot/proactive` (`x-brain-token` + admin `x-user-id` from `public.employee_identities`). Inspect via `GET /models/route-guards` and clear via admin-only `POST /models/route-guards/{id}/clear`.
-3. **Seat baseline after Dec 14–16 Straitly incident (#1751)**: `grade` and `contradictions` remain on `meta-direct/muse-ember-1.1` (where Ember beat Luna on both judges in the Dec 9 bake-off, whose [limits](../../evals/bakeoffs/muse-ember-1.1-2026-12.md) apply); `relations_messages`, `resolve`, `process`, `reports`, `recommend`, `intake_gate`, and `vision` are seated on `openai-direct/gpt-6-luna` in POP Admin, with `relations_messages` auto-guarded to Ember whenever Straitly refuses raw messages until cleared.
+3. **Seat baseline after Dec 14–16 Straitly incident (#1751)**: `grade` and `contradictions` remain on `meta-direct/muse-ember-1.1` (where Ember beat Luna on both judges in the Dec 9 bake-off, whose [limits](../../evals/bakeoffs/muse-ember-1.1-2026-12.md) apply); `relations_messages`, `resolve`, `process`, `reports`, `recommend`, `intake_gate`, and `vision` are seated on `openai-direct/gpt-6-luna` in POP Admin, with `relations_messages` auto-guarded to Ember whenever Straitly refuses raw messages until cleared. This is the December 16 baseline; POP Admin holds the current seats.
 
-### Reports after a withdrawal are assembled, not rewritten; only the top 50 topics per area are reported (#1921, 2026-12-22)
+### Reports after a withdrawal are assembled, not rewritten; only the most-sourced topics per area are reported (#1921, 2026-12-22)
+
+Code: `compose_fallbacks`, `L0_TOPICS_PER_AREA`, `retract_or_delete_source_data`, `invalidate_reports`
 
 Looks like:
 A department or company report that reads as a list of topic summaries, and tens of thousands of clusters with no level-0 report.
 
 Actually:
-When a source is withdrawn or retracted (mail, ClickUp, file), every report whose lineage holds it is blanked, and in the same transaction each blank department and company report is assembled from surviving reports that never used it (`communities.compose_fallbacks`, no model call). One source can sit in every topic report of a department, so when no clean report is left the parent is assembled from `cmap.decision_record` rows of other sources (title and summary only, never the quote). The next `communities` build rewrites it. Level 0 reports only `L0_TOPICS_PER_AREA` topics per department, ranked by distinct sources then size, so a build finishes within one run.
+When a source is withdrawn or retracted (mail, ClickUp, file), every report whose lineage holds it is blanked, and in the same transaction each blank department and company report is assembled from surviving reports that never used it (`communities.compose_fallbacks`, no model call). One source can sit in every topic report of a department, so when no clean report is left the parent is assembled from `cmap.decision_record` rows of other sources (title and summary only, never the quote). The next `communities` build rewrites it. Level 0 reports only `L0_TOPICS_PER_AREA` topics per department (24; 50 did not fit one run), ranked by distinct sources then size, so a build finishes within one run.
 
 Do not change because:
 Blanking alone left every department and the company empty for days, and reporting every cluster (about 21,000 at about 750 a run) never finished, so most departments never got a report. Every new path that retracts a source must go through `retract_or_delete_source_data` or `invalidate_reports`, or its text stays readable in reports.
 
 ### Answer searches: scope is tested per row, and word search ranks a bounded set (#1920)
+
+Code: `_bounded_rows`, `LEXICAL_CANDIDATE_POOL`, `ENTITY_CANDIDATE_POOL`, `entity_embedding_bq_hnsw_idx`, `NAMED_IN_QUESTION_SQL`, `OPERATIONAL_EXACT_MAX_PASSAGES`, `apps/brain/brain/passage_index.py`
 
 Never pass a department's entity ids into a search (`id = ANY(...)`): a
 department holds hundreds of thousands and the query runs for minutes. Test
@@ -250,6 +260,8 @@ The other search arms still use the vector index.
 
 ## Questions come before background reading (#1920)
 
+Code: `apps/brain/brain/questions.py`, `apps/brain/brain/db.py`, `brain_db_question_pool_size`, `skipped_passages_linked_timeout`
+
 - Questions (web and MCP) and `/health` use their own connection pool (`BRAIN_DB_QUESTION_POOL_SIZE`, `brain/db.py`). About 33 worker threads share the other 13, so a question otherwise waits for a connection until its searches time out.
 - While a question is in flight, workers claim no new job (`brain/questions.py`); the interview lane is exempt. The wait is held in process memory and never lasts more than three minutes, however many questions overlap. A running job (a thread named `brain-*`) pauses at its next connection checkout under the same limit; a thread already holding a connection never pauses, so no transaction or lock is left waiting. Name a new job thread `brain-...`; never give that prefix to a thread a question waits on.
 - Eval runs keep the old behaviour: they must not stall the jobs they share the process with.
@@ -258,6 +270,8 @@ The other search arms still use the vector index.
 - Name recounts commit every 50 names and give up the entity-write lock between batches.
 
 ## Uploaded documents: two models label every pair of names (2026-12-23)
+
+Code: `apps/brain/brain/extract/pair_relations.py`, `relations_second`, `pairs_one_answer`, `described_at_count`
 
 - `extract/pair_relations.py` runs only for `origin IS NULL` sources with both the `relations` and `relations_second` seats filled. Emptying `relations_second` in POP Admin returns to one call per passage.
 - Never show either model the other's answer or a proposed relation: a model shown an answer tends to approve it, which is why finding and labeling are separate.
@@ -270,11 +284,15 @@ The other search arms still use the vector index.
 
 ## The shared brain token does not prove the Teams bot is calling (#2079, 2026-12-24)
 
+Code: `apps/brain/brain/api/deps.py`, `require_service`, `apps/web/lib/brain-proxy-policy.ts`, `apps/web/lib/teams-service-url.ts`, `is_trusted_service_url`
+
 - The web proxy attaches `x-brain-token` to every signed-in employee's request. "Service call" therefore means token present AND no `x-user-id`: `require_service` refuses anyone signed in, administrators included. Inside `api/deps.py` call `_check_token`, never `require_service`, as a plain function: its `x_user_id` default is a FastAPI `Header` object, which is truthy.
 - `apps/web/lib/brain-proxy-policy.ts` is the second layer: it refuses `interview/teams/*`, dot segments and slashes inside a segment. A new service-only brain route must be added there too.
 - Teams service addresses are matched to one exact Microsoft host, in `interview/inbound.py` on store and `apps/web/lib/teams-service-url.ts` on send, because the Bot Framework library sends the bot's token to any address it is given.
 
 ## Teams files: Oracle's own read right never counts (#2080, 2026-12-24)
+
+Code: `apps/brain/brain/intake/message_files.py`, `file_audience`, `sender_access_not_proven`
 
 - Oracle's Graph app can open every company file, so opening one proves nothing about the person who shared it. `file_audience` in `apps/brain/brain/intake/message_files.py` asks Graph first: a live company-wide link or all-staff grant, or the sender named on the item or owning its drive. Otherwise nothing is read and the gap is `sender_access_not_proven`.
 - Access through a group counts as unproven, because the permission list does not say who is in the group. A refused file is a recorded gap, not a fault.

@@ -1,5 +1,5 @@
 ---
-summary: "Warnings about the claims system removed in #398 (2026-11-04), moved word for word from the intentional quirks guide. None of it describes code that exists today."
+summary: "Warnings about the claims system removed in #398 (2026-11-04), moved word for word from the intentional quirks guide. None describes code that exists today."
 kind: archive
 status: done
 read-when: "tracing why the removed claims system, its model routing or its taxonomy worked as they did"
