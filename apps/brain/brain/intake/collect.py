@@ -2065,6 +2065,12 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
 
         logger.info("intake_collect: %s", project_clickup(get_settings()))
         return
+    if payload.get("mode") == "clickup_process_tasks":
+        from brain.intake.clickup_projection import run as project_clickup
+
+        ids = payload.get("task_ids") or []
+        logger.info("intake_collect: %s", project_clickup(get_settings(), ids))
+        return
     if payload.get("mode") == "message_files":
         logger.info(
             "intake_collect: %s",

@@ -7,7 +7,12 @@ from psycopg.types.json import Jsonb
 
 from brain.config import get_settings
 from brain.intake.clickup_path import activity_events, insert_events, webhook_events
-from brain.intake.clickup_projection import Catalog, canonical_events, make_projection
+from brain.intake.clickup_projection import (
+    Catalog,
+    canonical_events,
+    make_projection,
+    project_batch,
+)
 from brain.intake.retract import retract_intake_item, retract_or_delete_source_data
 from brain.process_mining import load_cases, qualify
 
@@ -1146,3 +1151,14 @@ def test_without_prepared_restores_threshold_even_on_error() -> None:
     except RuntimeError:
         pass
     assert conn.prepare_threshold == 5
+
+
+def test_a_listed_page_projects_only_those_tasks(db):
+    for task in ("listed", "other"):
+        db.execute(
+            "INSERT INTO cmap.clickup_process_capture (task_id, context) VALUES (%s, %s)",
+            (task, Jsonb(context())),
+        )
+    db.commit()
+    page = project_batch(get_settings(), None, 200, Catalog(), only=["listed"])
+    assert page["counts"]["tasks"] == 1
