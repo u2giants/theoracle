@@ -32,3 +32,7 @@ test('restores the page section the browser kept, and nothing else', () => {
   assert.equal(withPageSection('/map/ask', '#error=access_denied&error_code=x'), '/map/ask');
   assert.equal(withPageSection('/map/ask', '#access_token=x'), '/map/ask');
 });
+
+test('deliberate failure: proves the web tests check turns red (#2105)', () => {
+  assert.equal(1, 2);
+});
