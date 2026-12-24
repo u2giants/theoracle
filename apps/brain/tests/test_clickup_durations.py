@@ -136,6 +136,21 @@ def test_unsupported_question_skips_query(monkeypatch, question):
     assert clickup_duration_items(question) == ([], [])
 
 
+@pytest.mark.parametrize("statistic", ["90th percentile", "p90"])
+def test_percentile_question_uses_the_calculation(monkeypatch, statistic):
+    class Asked(Exception):
+        pass
+
+    def asked():
+        raise Asked
+
+    monkeypatch.setattr("brain.clickup_durations.get_pool", asked)
+    with pytest.raises(Asked):
+        clickup_duration_items(
+            f"What is the {statistic} from concept submission to approval?"
+        )
+
+
 def test_duration_pairs_keep_the_open_filter_separate_from_visibility(duration_sources):
     open_findings, _ = clickup_duration_items(QUESTION)
     all_findings, _ = clickup_duration_items(QUESTION.replace("open licensing", "licensing"))

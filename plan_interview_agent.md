@@ -1,14 +1,20 @@
+---
+summary: "Plan for the interview bot to understand replies and act on them (#604): agent reply step, live proof remaining."
+kind: plan
+status: open
+read-when: "working on how the Teams interview bot handles a reply; read STATUS first"
+---
+
 # Plan: the interview bot understands replies and acts on them (agent reply step)
 
 Written 2026-11-18 (EST) by the #604 delivery session (Claude, edge-dev). Issue:
-https://github.com/u2giants/theoracle/issues/604. Registering handoff:
-[HANDOFF.d/2026-11-19T0545Z-edge-dev-claude-604-finish.md](HANDOFF.d/2026-11-19T0545Z-edge-dev-claude-604-finish.md).
+https://github.com/u2giants/theoracle/issues/604.
 Parent plan (the serial conversation this builds on, built and live):
 [plan_interview_conversation_rebuild.md](plan_interview_conversation_rebuild.md).
 
 ## STATUS
 
-**On hold (checked 2026-12-24): the bot is off and waits on an owner answer; read the STATUS of [plan_interview_conversation_rebuild.md](plan_interview_conversation_rebuild.md) first.** After that, start at row 6 (live proof only; code is deployed). Then follow [HANDOFF.d/2026-11-19T0545Z-edge-dev-claude-604-finish.md](HANDOFF.d/2026-11-19T0545Z-edge-dev-claude-604-finish.md). Update a row when its step lands, citing a
+**A fresh session starts at row 6 (live proof only; code is deployed).** Then follow "What Step 11 still needs" in [the parent plan](plan_interview_conversation_rebuild.md). Update a row when its step lands, citing a
 commit, test path or run id.
 
 | Step | What | State | Evidence |

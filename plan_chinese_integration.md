@@ -8,7 +8,7 @@ read-when: working on any Chinese-language step; read STATUS first
 # Chinese (Mandarin) integration — implementation plan
 
 Written 2026-11-08, 12:20 PM EST, by MiMo (ah-desktop session `ses_ffe5e4443fa74ffeHY8R68xzp4`) for Albert Hazan.
-Registered handoff: [HANDOFF.d/2026-11-08T1616Z-ah-desktop-mimo-chinese-integration-plan.md](HANDOFF.d/2026-11-08T1616Z-ah-desktop-mimo-chinese-integration-plan.md).
+Registering handoff retired 2026-12-24; lessons kept in [docs/history/retired-handoffs-2026-12-24.md](docs/history/retired-handoffs-2026-12-24.md).
 Prior art (old claims system, superseded — read for principles only): [china_imp.md](china_imp.md).
 Parent program (separate scope): [plan_oracle_company_map.md](plan_oracle_company_map.md) STATUS first.
 

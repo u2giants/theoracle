@@ -24,3 +24,5 @@ Issue #768. No staff names or emails here; the live screenshot shows the connect
 `https://oracle.designflow.app/map/sources` (admin): "Stream connectors" shows ClickUp, Email, Teams chat — all healthy, 0 min behind, last success 1:34 AM EST, each with Pause. "Monitored staff roster" expands to the 4 roster members, all active, histories loaded. Production jobs: delta `intake_collect` ran on lane `intake`.
 
 ![live connectors](assets/context-layer-step-1-3-live-connectors.jpg)
+
+Follow-up: [causes and fix of the failed email and Teams reads](2026-12-02-768-failed-email-teams-reads.md), measured 2026-12-02.

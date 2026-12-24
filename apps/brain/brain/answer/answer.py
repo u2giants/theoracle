@@ -80,6 +80,7 @@ from brain.corrections import (
 from brain.db import get_pool
 from brain.embed import embed_texts, vector_literal
 from brain.extract.relations import DEFAULT_MAX_FRONTIER_CALLS, _complete_items
+from brain.flow_understanding import load_main_flows, main_flow_lines
 from brain.function_assign import (
     _call_decision_classify,
     load_functions,
@@ -127,7 +128,6 @@ SUPPORT_CHECK_PROMPT_PATH = PROMPTS_DIR / "support_check.md"
 SUPPORT_REWRITE_PROMPT_PATH = PROMPTS_DIR / "support_rewrite.md"
 
 TOP_ENTITIES = 8
-# Nearest entities read off the vector index before the live check (#768).
 # #1920: entities the compact (binary) vector index hands to the exact ranking and
 # the word match. 1000 keeps about 98% of the exact nearest eight.
 ENTITY_CANDIDATE_POOL = 1000
@@ -135,7 +135,6 @@ ENTITY_CANDIDATE_POOL = 1000
 # once instead of testing each candidate (an index read apiece, about 1 ms cold).
 # Smaller scopes keep the per-row test so Postgres can read the scope first.
 LARGE_ENTITY_SCOPE = 30_000
-NEAREST_ENTITY_POOL = 200
 GRAPH_NODE_CAP = 60
 GRAPH_EDGE_CAP = 150
 CHUNKS_RESTRICTED = 20
@@ -1520,16 +1519,22 @@ def _select_entities(
                 "WITH near AS MATERIALIZED ("
                 "SELECT e.id, e.embedding <=> %s::vector AS distance "
                 "FROM cmap.entity e WHERE e.id = ANY(%s::uuid[]) "
-                "ORDER BY distance LIMIT %s"
+                "ORDER BY distance"
                 ") SELECT e.id::text, e.entity_type, e.canonical_name, e.description, "
                 "e.mention_count, e.source_count "
-                "FROM near JOIN cmap.entity e ON e.id = near.id "
-                "WHERE 1 - near.distance >= %s" + live + " "
-                "ORDER BY near.distance, e.id LIMIT %s",
+                "FROM (SELECT c.*, near.distance FROM near "
+                "JOIN cmap.entity c ON c.id = near.id "
+                "WHERE 1 - near.distance >= %s "
+                # OFFSET 0 keeps the sort inside, so the evidence check walks
+                # every candidate nearest first and stops at the eighth it
+                # accepts. About a quarter of entities have no live source
+                # (2026-12-24), so a smaller cut could drop a valid one (#1063).
+                "ORDER BY near.distance, c.id OFFSET 0) e WHERE true"
+                + live
+                + " ORDER BY e.distance, e.id LIMIT %s",
                 [
                     vec,
                     pool_ids,
-                    NEAREST_ENTITY_POOL,
                     SIMILARITY_FLOOR,
                     *vis_params,
                     TOP_ENTITIES,
@@ -1750,7 +1755,7 @@ def _exception_rollup_lines(
     """
     if not _ROLLUP_QUESTION.search(question):
         return []
-    from brain.api.decisions import ROLLUP_KINDS
+    from brain.api.decisions import ROLLUP_KINDS, distinct_decisions_sql
     from brain.visibility import source_visible_sql
 
     period = "in the last 12 months"
@@ -1799,11 +1804,9 @@ def _exception_rollup_lines(
         rollup_sql = (
             "SELECT d.id::text, d.source_id::text, coalesce(f.name, 'unassigned'), d.kind, "
             "d.decided_at IS NULL "
-            "FROM cmap.decision_record d JOIN cmap.source s ON s.id = d.source_id "
+            f"FROM {distinct_decisions_sql(vis_sql)} "
             "LEFT JOIN cmap.function f ON f.id = d.function_id "
-            f"WHERE d.retracted_at IS NULL AND s.retracted_at IS NULL AND {vis_sql} "
-            "AND d.lifecycle_state <> 'reverted' "
-            f"AND ((d.decided_at >= {start} AND d.decided_at < {end}) "
+            f"WHERE ((d.decided_at >= {start} AND d.decided_at < {end}) "
             f"OR (d.decided_at IS NULL AND d.kind = ANY(%s))){function_sql}"
         )
         rollup_params = (*vis_params, list(ROLLUP_KINDS), *([scope] if scope else []))
@@ -1929,8 +1932,14 @@ def _exception_rollup_lines(
     return lines
 
 
-def _prefetch(fn: Any) -> tuple[Any, float]:
-    """Start an independent arm now so it runs alongside the others (#768)."""
+def _prefetch(fn: Any) -> tuple[Any, float] | None:
+    """Start an independent arm now so it runs alongside the others (#768).
+
+    Not started once only the final answer's time is left: its result could not
+    be used, and the query would slow other questions (#1675).
+    """
+    if _time_left() < FINAL_CALL_RESERVE_S:
+        return None
     return _ARM_POOL.submit(contextvars.copy_context().run, fn), time.monotonic()
 
 
@@ -1977,8 +1986,9 @@ def _optional(
     already = time.monotonic() - arm_started
     cap = min(ARM_TIMEOUT_S - already, _time_left() - FINAL_CALL_RESERVE_S)
     try:
-        result = future.result(timeout=max(cap, 1.0))
+        result = future.result(timeout=max(cap, 0.0))
     except FuturesTimeout:
+        future.cancel()  # still queued: never run it for a result nobody reads
         logger.warning(
             "answer arm %s timed out after %.1fs; answering without it", name, cap
         )
@@ -2557,16 +2567,25 @@ def _fuse(
     return _rank_fused_chunks(list(merged.values()))
 
 
-def _rank_fused_chunks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    def operational_tier(item: dict[str, Any]) -> bool:
-        return bool(item.get("rag_only")) and not item["rule_backed"]
+def _operational_tier(item: dict[str, Any]) -> bool:
+    return bool(item.get("rag_only")) and not item.get("rule_backed")
 
+
+def _rank_fused_chunks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ranked = sorted(
         items,
-        key=lambda item: (operational_tier(item), -item["score"], item["id"]),
+        key=lambda item: (_operational_tier(item), -item["score"], item["id"]),
     )
-    process_hits = [item for item in ranked if not operational_tier(item)]
-    rag_hits = [item for item in ranked if operational_tier(item)]
+    return _diversify_tiers(ranked)
+
+
+def _diversify_tiers(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Interleave sources within the process tier, then within the operational one.
+
+    Applying it again to its own result changes nothing.
+    """
+    process_hits = [item for item in items if not _operational_tier(item)]
+    rag_hits = [item for item in items if _operational_tier(item)]
     return _diversify_by_source(process_hits) + _diversify_by_source(rag_hits)
 
 
@@ -2857,7 +2876,9 @@ def _select_chunks(
         vector_hits.sort(key=lambda item: (distances[item["id"]], item["id"]))
         fused = _fuse(vector_hits, lexical_hits, matching_rules, named_hits)
         # #768 Step 8.2: bounded usage-learning tie-breaker (no-op while off).
-        ranked = apply_learning_tiebreaker(question, fused, conn=conn)
+        # A boost re-sorts each authority group by score, so sources are
+        # interleaved again after it (#1121).
+        ranked = _diversify_tiers(apply_learning_tiebreaker(question, fused, conn=conn))
         # Give the closest rules that cleared the vector floor first use of
         # the passage budget, while preserving exact-code record priority.
         policy_ids = [
@@ -3374,9 +3395,13 @@ _FLOW_LIFECYCLE_LABELS = {
 
 
 def _flow_items(
-    function_ids: list[str] | None, include_history: bool = False
+    function_ids: list[str] | None, include_history: bool = False, question: str = ""
 ) -> list[str]:
     """Ordered process flows (E2) in scope, one line per flow and step.
+
+    #520 E5: repeated processes lead, the one the question names first, with
+    their consolidated steps. A flow read as one single job is left out, and
+    one not read yet keeps its collected steps.
 
     #768 Step 3.2: deprecated and superseded flows are left out of current
     answers; a history question keeps them, labelled.
@@ -3401,8 +3426,22 @@ def _flow_items(
             ).fetchall()
         else:
             flows = []
-        items: list[str] = []
+        main = {f["id"]: f for f in load_main_flows(conn)}
+        single_jobs = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT id::text FROM cmap.process_flow WHERE scope = 'case'"
+            ).fetchall()
+        }
+        wanted = set(lexical.question_terms(question))
+        in_scope = [main[f[0]] for f in flows if f[0] in main]
+        in_scope.sort(
+            key=lambda f: -len(wanted & set(lexical.question_terms(f"{f['title']} {f['trigger']}")))
+        )
+        items: list[str] = [line for f in in_scope for line in main_flow_lines(f)]
         for flow_id, title, trigger, outcome, state in flows:
+            if flow_id in main or (flow_id in single_jobs and not include_history):
+                continue
             label = _FLOW_LIFECYCLE_LABELS.get(str(state or ""), "")
             items.append(
                 f"{label}FLOW {title} (trigger: {trigger or '?'} → outcome: {outcome or '?'})"
@@ -3692,7 +3731,7 @@ def _local_answer(
     early = {
         "item_trace": _prefetch(lambda: item_trace_items(question)),
         "clickup_duration": _prefetch(lambda: clickup_duration_items(question)),
-        "flow": _prefetch(lambda: _flow_items(function_ids, include_history)),
+        "flow": _prefetch(lambda: _flow_items(function_ids, include_history, question)),
         "decisions": _prefetch(
             lambda: _select_decisions(vector, function_ids, include_history, settings)
         ),
@@ -3830,7 +3869,7 @@ def _local_answer(
     )
     flow_lines = _optional(
         "flow",
-        lambda: _flow_items(function_ids, include_history),
+        lambda: _flow_items(function_ids, include_history, question),
         [],
         strategies,
         arms_started,

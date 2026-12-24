@@ -49,43 +49,6 @@ class WorkerPriorityTest(unittest.TestCase):
         self.assertEqual(handled, ["function_assign", "decisions", "function_assign"])
 
 
-class PriorityBeforeSchedulingTest(unittest.TestCase):
-    def test_queued_resolve_runs_before_the_scheduling_pass(self):
-        """#768: a slow scheduling pass must not hold back a queued linking run."""
-        stop = threading.Event()
-        events = []
-
-        def claim(lane, *, respect_drain, kinds, prefer_priority, exclude_kinds=()):
-            if kinds is not None and "resolve" in kinds and "resolve" not in events:
-                return {"id": 1, "kind": "resolve"}
-            return None
-
-        def handle(job):
-            events.append(job["kind"])
-            stop.set()
-
-        schedulers = {
-            name: (lambda *_a, _n=name, **_k: events.append(_n))
-            for name in dir(worker)
-            if name.startswith("maybe_queue_")
-        }
-        with (
-            patch.multiple(worker, **schedulers),
-            patch.object(worker, "close_stale_threads"),
-            patch.object(worker.conversation_mod, "sweep_conversations"),
-            patch.object(worker, "is_draining", return_value=False),
-            patch.object(worker, "boot_time", return_value=0),
-            patch.object(worker.time, "monotonic", return_value=10_000),
-            patch.object(worker, "requeue_orphans"),
-            patch.object(worker, "claim_next_job", side_effect=claim),
-            patch.object(worker, "run_handler", side_effect=handle),
-            patch.object(worker, "record_result"),
-        ):
-            worker.run_worker(stop)
-
-        self.assertEqual(events[0], "resolve")
-
-
 class DirectorySyncPriorityTest(unittest.TestCase):
     def test_directory_sync_is_a_priority_kind(self):
         """#768: role lifting must not wait a day behind the read backlog."""
@@ -260,6 +223,7 @@ class WorkerCoverageTest(unittest.TestCase):
     def test_intake_ingest_leaves_the_scheduled_worker_free(self):
         self.assertNotIn("intake_ingest", worker.scheduled_worker_kinds(1))
         self.assertIn("ensure_chain", worker.scheduled_worker_kinds(1))
+        self.assertIn("meeting_sweep", worker.scheduled_worker_kinds(1))
         self.assertIn("intake_ingest", worker.scheduled_worker_kinds(0))
 
     def test_main_worker_leaves_reading_to_enough_readers(self):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from datetime import UTC, datetime
 from typing import Any
@@ -435,6 +436,36 @@ def test_maybe_queue_meeting_sweep_single_enqueue_and_hourly_dedup(
         "SELECT count(*) FROM cmap.job WHERE kind = 'meeting_sweep'"
     ).fetchone()[0]
     assert total == 2
+
+
+def _token(roles: list[str]) -> str:
+    body = base64.urlsafe_b64encode(json.dumps({"roles": roles}).encode()).decode()
+    return f"h.{body.rstrip('=')}.s"
+
+
+def test_run_sweep_fails_loudly_without_transcript_permission(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#593: a lost permission reported success from 2026-12-14 on."""
+    _clear_candidates(db)
+    assert sweep.missing_roles("tok") == []
+    assert sweep.missing_roles(_token(list(sweep.REQUIRED_ROLES))) == []
+
+    users = [{"id": "u-1", "displayName": "Alice", "accountEnabled": True}]
+
+    def fake_pages(_client: httpx.Client, url: str, params: dict | None = None) -> list[dict]:
+        del params
+        if url.endswith("/users"):
+            return users
+        raise _http_status_error(403, url)
+
+    monkeypatch.setattr(sweep, "graph_pages", fake_pages)
+    monkeypatch.setattr(sweep, "graph_token", lambda: _token(["Mail.Read"]))
+    monkeypatch.setattr(
+        sweep, "summarize_pending", lambda _cfg: {"summarized": 0, "summary_failed": 0}
+    )
+    with pytest.raises(RuntimeError, match="OnlineMeetingTranscript.Read.All"):
+        sweep.run_sweep(get_settings())
 
 
 def test_recall_transcript_is_listed_not_ingested(

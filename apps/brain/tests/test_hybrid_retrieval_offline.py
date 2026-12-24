@@ -485,7 +485,7 @@ def test_open_corpus_vector_excludes_rag_only_only_for_question_queries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """#768: hybrid questions exclude rag_only on open-corpus vector; vector-only keeps it."""
-    def _run_select(question: str | None) -> list[str]:
+    def _run_select(question: str | None) -> list[tuple[str, int]]:
         conn = Mock()
         conn.transaction.return_value = nullcontext()
         conn.execute.return_value.fetchall.return_value = []
@@ -501,16 +501,56 @@ def test_open_corpus_vector_excludes_rag_only_only_for_question_queries(
         monkeypatch.setattr(answer, "apply_learning_tiebreaker", lambda _, hits, **kw: hits)
         answer._select_chunks([1.0], [], question=question)
         return [
-            call.args[0]
+            (call.args[0], call.args[1][-1])
             for call in conn.execute.call_args_list
             if "WHERE c.embedding IS NOT NULL" in call.args[0]
         ]
 
+    # Only the open-corpus query (told apart by its limit) carries the filter.
     q_sqls = _run_select("How do licensing approvals work?")
-    assert any("AND s.ingest_tier != 'rag_only'" in sql for sql in q_sqls)
+    filtered = [limit for sql, limit in q_sqls if "AND s.ingest_tier != 'rag_only'" in sql]
+    assert filtered == [answer.CHUNKS_UNRESTRICTED]
+    assert len(q_sqls) > 1
 
     v_sqls = _run_select(None)
-    assert v_sqls and all("!= 'rag_only'" not in sql for sql in v_sqls)
+    assert v_sqls and all("!= 'rag_only'" not in sql for sql, _ in v_sqls)
+
+
+def test_sources_stay_interleaved_after_a_learning_boost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1121, #1208: a boosted re-sort cannot hand the first places to one source."""
+    from brain.learnings import rerank
+
+    def row(chunk_id: str, source_id: str, distance: float) -> tuple:
+        return (
+            chunk_id, source_id, source_id, None, "approval steps", False,
+            None, None, None, "full", "email", "text", 0, distance,
+        )
+
+    found = [row(f"a{n}", "A", 0.1 + n / 100) for n in range(4)] + [row("b0", "B", 0.2)]
+
+    def execute(sql: str, params: list | None = None) -> Mock:
+        rows = found if "AND s.ingest_tier != 'rag_only'" in sql else []
+        return Mock(**{"fetchall.return_value": rows})
+
+    conn = SimpleNamespace(execute=execute, transaction=nullcontext)
+    monkeypatch.setattr(
+        answer,
+        "get_pool",
+        lambda: SimpleNamespace(connection=lambda: nullcontext(conn)),
+    )
+    monkeypatch.setattr(answer, "_lexical_arms", lambda *_, **__: ([], []))
+    monkeypatch.setattr(answer, "_named_document_hits", lambda *_, **__: [])
+    monkeypatch.setattr(answer, "_matching_rules", lambda *_: [])
+    monkeypatch.setattr(answer, "_select_operational", lambda *_, **__: ([], []))
+    monkeypatch.setattr(
+        answer,
+        "apply_learning_tiebreaker",
+        lambda _, hits, **__: rerank(hits, {"a1": 0.15}),
+    )
+    hits = answer._select_chunks([1.0], [], question="How do approvals work?")
+    assert [hit["id"] for hit in hits] == ["a1", "b0", "a0", "a2", "a3"]
 
 
 def test_diversify_by_source_interleaves_round_robin() -> None:

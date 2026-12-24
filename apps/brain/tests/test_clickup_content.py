@@ -2011,7 +2011,8 @@ def test_content_recovery_fetches_task_detail_and_targeted_task_ids(
     assert detail_fetched == 1
     assert rep["files_created"] == 1
     assert rep["fields_refreshed"] == 1
-    assert rep["fields_reingested"] == 1
+    # No earlier source says who may see it: ordinary intake decides (#1117).
+    assert rep["fields_reingested"] == 0
     cursor_after = db.execute(
         "SELECT cursor->>'clickup_content_files_cursor' FROM cmap.connector_state WHERE origin = 'clickup'"
     ).fetchone()[0]
@@ -2216,7 +2217,7 @@ def test_oversized_pdf_extracts_compact_markdown_and_skips_oversized_binary(
     monkeypatch.setattr(
         clickup_files,
         "_extract_oversized_pdf_markdown",
-        lambda name, _raw: (f"# {name}\n\n## Page 1\nTrim Width: 2.5 cm\n".encode(), 4),
+        lambda name, _raw: (f"# {name}\n\n## Page 1\nTrim Width: 2.5 cm\n".encode(), 4, 4),
     )
 
     psd_bytes = (
@@ -2477,7 +2478,12 @@ def test_targeted_fields_refresh_versions_source_with_acl(
     )
     db.commit()
 
-    settings = Settings(database_url=str(db.info.dsn), clickup_api_token=None)
+    settings = Settings(
+        database_url=str(db.info.dsn),
+        clickup_api_token=None,
+        brain_intake_enabled=True,
+        brain_intake_max_usd=5.0,
+    )
     rep = collect.run_clickup_content(
         settings,
         include_docs=False,
@@ -2508,3 +2514,75 @@ def test_targeted_fields_refresh_versions_source_with_acl(
     )
     assert "SYN-420" in storage.objects[f"cmap/{new_sid}/thread.json"].decode("utf-8")
 
+
+@pytest.mark.parametrize("case", ["disabled", "no_budget", "pending", "no_source", "quarantined"])
+def test_targeted_refresh_respects_gate_budget_and_quarantine(
+    db: Any, storage: Any, case: str
+) -> None:
+    """#1117: a named task gets no shortcut past ordinary intake's rules."""
+    from brain.config import Settings
+    from brain.intake import collect
+
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread")
+    sid = None
+    if case != "no_source":
+        scope = "quarantined" if case == "quarantined" else "workspace"
+        sid = db.execute(
+            "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, "
+            "external_ref, read_state, visibility_scope, quarantine_reason, map_eligible) "
+            "VALUES ('transcript', 'T', 'cmap/old/thread.json', %s, 50, 'clickup', 'T_G_1', "
+            "'read', %s, %s, false) RETURNING id::text",
+            (f"sha-g-{case}", scope, "acl_unknown" if scope == "quarantined" else None),
+        ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.connector_state (origin, status, cursor, last_error) "
+        "VALUES ('clickup', 'auth_expired', '{}'::jsonb, 'HTTP 401') "
+        "ON CONFLICT (origin) DO UPDATE SET cursor = '{}'::jsonb, "
+        "status = 'auth_expired', last_error = 'HTTP 401'"
+    )
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, title, verdict, tier, source_id) "
+        "VALUES ('clickup', 'T_G_1', 'T', %s, 'knowledge', %s::uuid)",
+        ("pending" if case == "pending" else "kept", sid),
+    )
+    raw = _synthetic_task(
+        "T_G_1",
+        custom_fields=[{"id": "c", "name": "SKU", "type": "short_text", "value": "SYN-1"}],
+    )
+    db.execute(
+        "INSERT INTO cmap.intake_item (origin, thread_key, external_id, author_ref, body_text, "
+        "raw, content_hash) VALUES ('clickup', 'T_G_1', 'task:T_G_1:header', 'ClickUp', "
+        "'old header', %s::jsonb, 'h')",
+        (json.dumps(raw),),
+    )
+    db.commit()
+    rep = collect.run_clickup_content(
+        Settings(
+            database_url=str(db.info.dsn),
+            clickup_api_token=None,
+            brain_intake_enabled=case != "disabled",
+            brain_intake_max_usd=0.0000001 if case == "no_budget" else 5.0,
+        ),
+        include_docs=False,
+        include_files=False,
+        task_ids=["T_G_1"],
+    )
+    assert rep["error"] is None and rep["fields_refreshed"] == 1
+    assert rep["fields_reingested"] == (1 if case == "quarantined" else 0)
+    assert rep.get("stopped_at_cap", False) is (case == "no_budget")
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'read_source'"
+    ).fetchone() == (0,)
+    assert db.execute(
+        "SELECT verdict FROM cmap.intake_thread WHERE thread_key = 'T_G_1'"
+    ).fetchone() == ("pending" if case == "pending" else "kept",)
+    # Nothing contacted ClickUp, so its state and the all-tasks marker stand.
+    assert db.execute(
+        "SELECT status, last_error, cursor ? 'clickup_content_fields_version' "
+        "FROM cmap.connector_state WHERE origin = 'clickup'"
+    ).fetchone() == ("auth_expired", "HTTP 401", False)
+    db.execute(
+        "UPDATE cmap.connector_state SET status = 'healthy', last_error = NULL "
+        "WHERE origin = 'clickup'"
+    )
+    db.commit()

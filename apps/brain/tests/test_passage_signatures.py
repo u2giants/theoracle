@@ -101,6 +101,26 @@ def test_copies_share_one_entry_and_name_every_source(db: Any) -> None:
     assert found[shared] == copies - {shared}
 
 
+def test_closer_texts_are_found_behind_many_copies(db: Any) -> None:
+    """#1976: copies filling every place must not hide the other close texts."""
+    copies = {
+        _passage(db, SHARED, f"copy-{n}", theta=0.1) for n in range(A.CHUNKS_UNRESTRICTED + 5)
+    }
+    others = [_passage(db, f"{OTHER} {n}", f"other-{n}", theta=0.2 + n / 10) for n in range(4)]
+
+    # The nearest passages, copies counted one by one, are all the same text.
+    nearest = db.execute(
+        "SELECT source_id::text FROM cmap.chunk ORDER BY embedding <=> %s::vector LIMIT %s",
+        (vector_literal(_direction(0.0)), A.CHUNKS_UNRESTRICTED),
+    ).fetchall()
+    db.rollback()
+    assert {row[0] for row in nearest} <= copies
+
+    found = list(_search(db))
+    assert found[0] in copies
+    assert found[1:] == others  # every other text, closest first
+
+
 def test_a_person_never_gets_a_source_they_may_not_see(db: Any) -> None:
     public = _passage(db, SHARED, "public")
     private = _passage(

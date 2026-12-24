@@ -553,10 +553,22 @@ def test_eval_endpoints(
     listed = client.get("/eval/questions", headers=user_headers).json()["questions"]
     assert [item["question"] for item in listed] == ["Who signs off licensing?"]
     assert client.post("/eval/run", headers=user_headers).status_code == 403
+    # Nothing approved: say so instead of queueing a job that can only fail (#546).
+    empty = client.post("/eval/run", headers=admin_headers).json()
+    assert empty["queued"] is False and empty["reason"] == "no_questions"
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'evaluate'"
+    ).fetchone() == (0,)
+    _approve_all(db)
     first = client.post("/eval/run", headers=admin_headers).json()
     second = client.post("/eval/run", headers=admin_headers).json()
     assert first["queued"] is True
     assert second["queued"] is False
+    # An approved question cannot be deleted, and this test deletes it below.
+    db.execute(
+        "UPDATE cmap.eval_question SET approved_at = NULL, approved_by = NULL"
+    )
+    db.commit()
     for score in (0.5, 0.75):
         db.execute(
             "INSERT INTO cmap.eval_run "
@@ -646,8 +658,8 @@ def test_gate_detects_drop(
     monkeypatch.setattr(eval_mod, "_post_chat", broken_grade)
     broken = run_eval()
     assert broken["mean_score"] < good["mean_score"] - 0.05
-    assert gate.run_gate().passed is False
-    assert gate.main([]) == 1
+    assert gate.run_gate().outcome == gate.REGRESSION
+    assert gate.main([]) == gate.EXIT_CODES[gate.REGRESSION]
 
 
 def test_gate_accepts_first_run_and_keeps_baseline(db: Any) -> None:
@@ -702,7 +714,8 @@ def test_gate_fails_on_question_error(db: Any) -> None:
     decision = gate.run_gate()
     assert decision.passed is False
     assert decision.error_count == 1
-    assert gate.main([]) == 1
+    # The only question failed, so nothing was scored: an outage, not a drop.
+    assert gate.main([]) == gate.EXIT_CODES[gate.UNMEASURED]
     db.execute(
         "INSERT INTO cmap.eval_run "
         "(graph_version, prompt_hashes, results, mean_score, models) "
@@ -711,6 +724,14 @@ def test_gate_fails_on_question_error(db: Any) -> None:
     )
     db.commit()
     assert gate.run_gate().passed is True
+
+
+def _approve_all(db: Any) -> None:
+    db.execute(
+        "UPDATE cmap.eval_question SET approved_at = now(), "
+        "approved_by = '00000000-0000-4000-8000-0000000000a1'"
+    )
+    db.commit()
 
 
 def test_eval_service_calls_queue_and_read_runs(
@@ -724,6 +745,12 @@ def test_eval_service_calls_queue_and_read_runs(
     assert (
         client.post("/eval/run", headers={"x-brain-token": "wrong"}).status_code == 401
     )
+    db.execute(
+        "INSERT INTO cmap.eval_question "
+        "(question, expected_points, expected_source_titles, author) "
+        "VALUES ('q', '{a,b,c}', '{}', 'test')"
+    )
+    _approve_all(db)
     queued = client.post("/eval/run", headers=service).json()
     assert queued["queued"] is True
     assert client.post("/eval/run", headers=service).json() == {
@@ -918,4 +945,5 @@ def test_live_gate_bails_on_job_error_while_retrying(
     monkeypatch.setattr(httpx, "post", brain.post)
     decision = gate.live_gate("https://brain.example", "token", attempts=2, interval=0)
     assert decision.passed is False
+    assert decision.outcome == gate.NO_QUESTIONS
     assert "no eval questions" in decision.reason

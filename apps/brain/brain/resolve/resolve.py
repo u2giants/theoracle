@@ -70,7 +70,6 @@ from brain.db import (
     get_pool,
     release_entity_write_lock,
     try_entity_write_lock,
-    yield_entity_write_lock,
 )
 from brain.embed import embed_texts, vector_literal
 from brain.extract.relations import DEFAULT_MAX_FRONTIER_CALLS, _complete_items
@@ -419,8 +418,6 @@ def name_part_matches(surface: str, normalized: str, canonical: str) -> bool:
 # releases the entity-write lock and queues the next batch (#768: a
 # 1.1M-mention backlog held the lock for hours and never finished).
 RESOLVE_BATCH_MENTIONS = 5000
-# How often a resolve run lets queued entity-lock waiters go first.
-RESOLVE_YIELD_SECONDS = 30.0
 # Consecutive timed-out lookups before a batch gives up (database is down).
 RESOLVE_MAX_SLOW_IN_A_ROW = 10
 
@@ -1078,10 +1075,10 @@ def _describe(
         chunk_ids = [str(r[0]) for r in chunk]
         with _describe_conn(conn) as qconn:
             quote_rows = qconn.execute(
-                "SELECT c.cid::text, q.surface_name, q.quote, q.source_id "
+                "SELECT c.cid::text, q.surface_name, q.quote, q.source_id, q.id::text "
                 "FROM unnest(%s::uuid[]) AS c(cid) "
                 "CROSS JOIN LATERAL ("
-                "  SELECT DISTINCT ON (m.quote) m.surface_name, m.quote, "
+                "  SELECT DISTINCT ON (m.quote) m.id, m.surface_name, m.quote, "
                 "  ch.source_id::text AS source_id "
                 "  FROM cmap.mention m "
                 "  JOIN cmap.chunk ch ON ch.id = m.chunk_id "
@@ -1093,7 +1090,10 @@ def _describe(
             ).fetchall()
         by_eid: dict[str, list[tuple[str, str]]] = {cid: [] for cid in chunk_ids}
         sources_by_eid: dict[str, set[str]] = {cid: set() for cid in chunk_ids}
-        for cid, sname, quote, source_id in quote_rows:
+        read_mentions: dict[str, set[str]] = {cid: set() for cid in chunk_ids}
+        for cid, sname, quote, source_id, mention_id in quote_rows:
+            if len(by_eid[str(cid)]) < DESCRIBE_MAX_QUOTES:
+                read_mentions[str(cid)].add(mention_id)
             by_eid[str(cid)].append((str(sname), str(quote)))
             sources_by_eid[str(cid)].add(source_id)
 
@@ -1197,7 +1197,20 @@ def _describe(
                         (read_from,),
                     ).fetchall()
                 }
-                usable = {eid for eid in eids_u if sources_by_eid[eid] <= still_shared}
+                # A re-read keeps the source but replaces its quotes (#1152).
+                still_quoted = {
+                    str(row[0])
+                    for row in wconn.execute(
+                        "SELECT id FROM cmap.mention WHERE id = ANY(%s::uuid[])",
+                        (sorted(set().union(*(read_mentions[eid] for eid in eids_u))),),
+                    ).fetchall()
+                }
+                usable = {
+                    eid
+                    for eid in eids_u
+                    if sources_by_eid[eid] <= still_shared
+                    and read_mentions[eid] <= still_quoted
+                }
                 updated_rows = wconn.execute(
                     "UPDATE cmap.entity AS e SET "
                     "canonical_name = COALESCE(NULLIF(v.name, ''), e.canonical_name), "
@@ -1318,6 +1331,13 @@ def _try_deterministic_match(
     return None
 
 
+def _is_person_part(mention: Mention) -> bool:
+    """A first name or initials, which a fuller name may turn out to own."""
+    return mention.entity_type == "Person" and (
+        len(mention.normalized_name.split()) == 1 or is_initials(mention.surface_name)
+    )
+
+
 def _conflicts_with_wave(
     mention: Mention,
     m_vec: np.ndarray | None,
@@ -1391,7 +1411,8 @@ def _commit_wave(
                 str(r[0])
                 for r in conn.execute(
                     "SELECT id::text FROM cmap.mention WHERE id = ANY(%s::uuid[]) "
-                    "FOR KEY SHARE",
+                    # One interview answer's resolve may have linked it first.
+                    "AND entity_id IS NULL FOR KEY SHARE",
                     (mention_ids,),
                 ).fetchall()
             }
@@ -1657,7 +1678,9 @@ def _resolve_batch(
         remaining: list[Mention] = []
         for m in mentions:
             hit = _try_deterministic_match(m, index, corrections, exact_map)
-            if hit is not None:
+            # A first name matches one known person only until this batch adds
+            # another, so it waits for the fuller names (#1152).
+            if hit is not None and hit[0] != "name_part":
                 rule, eid = hit
                 deterministic.append((m, rule, eid))
             else:
@@ -1730,8 +1753,11 @@ def _resolve_batch(
                 norm = float(np.linalg.norm(arr))
                 leader_name_vecs[name] = (arr / norm) if norm else arr
 
-        pending = list(work_items)
-        while pending:
+        short_names = [w for w in work_items if _is_person_part(w[0])]
+        pending = [w for w in work_items if not _is_person_part(w[0])]
+        while pending or short_names:
+            if not pending:
+                pending, short_names = short_names, []
             # #1920: between waves nothing is held (each wave writes on its own
             # connection, under its own lock), so a question goes first here.
             pause_job_thread()
@@ -1785,7 +1811,7 @@ def _resolve_batch(
                 else:
                     unresolved_wave.append((leader, followers))
 
-            cap_exc: FrontierCapReached | None = None
+            cap_exc: Exception | None = None
             if unresolved_wave:
                 # Step 2: shortlist + lexical + multi-candidate Person name_part.
                 name_part_items: list[tuple[Mention, list[Mention], list[str]]] = []
@@ -2035,7 +2061,8 @@ def _resolve_batch(
                                         verdicts.append(
                                             (leader, followers, fresh, fut.result())
                                         )
-                                    except FrontierCapReached as exc:
+                                    # Keep the answers already paid for.
+                                    except (ResolveError, httpx.HTTPError) as exc:
                                         if cap_exc is None:
                                             cap_exc = exc
 
@@ -2108,11 +2135,9 @@ def _resolve_loop(
         mentions = _load_unresolved(conn, source_id, limit)
         loaded = len(mentions)
         slow_in_a_row = 0
-        last_yield = time.monotonic()
+        # The caller holds the entity lock throughout: handing it over mid-way
+        # let another writer delete mentions this list still names (#1136).
         for mention in mentions:
-            if time.monotonic() - last_yield >= RESOLVE_YIELD_SECONDS:
-                yield_entity_write_lock(conn)
-                last_yield = time.monotonic()
             try:
                 rule, entity_id = resolve_mention(conn, mention, frontier, corrections)
             except psycopg.errors.QueryCanceled:
@@ -2135,7 +2160,6 @@ def _resolve_loop(
         for batch in _count_batches(touched):
             _refresh_counts(conn, batch)
             conn.commit()
-            yield_entity_write_lock(conn)
     return loaded
 
 

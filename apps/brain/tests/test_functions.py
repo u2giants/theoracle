@@ -943,6 +943,24 @@ def test_assign_sources_functions_scoped_and_preserves_admin(
     assert _function_rows(db, "chunk_function", "chunk_id", c_other) == {}
     assert _function_rows(db, "source_function", "source_id", s_other) == {}
 
+    # #1117: a failure on the second source leaves the first one rolled up.
+    s_third = _seed_source(db, "Third doc")
+    _seed_chunk(db, s_third, "Review packaging artwork proof again.", 0)
+    db.commit()
+    real, seen = fa_mod._classify_and_write, []
+
+    def second_fails(item: Any, *args: Any) -> None:
+        seen.append(item["source_id"])
+        if len(seen) == 2:
+            raise RuntimeError("provider down")
+        real(item, *args)
+
+    monkeypatch.setattr(fa_mod, "_classify_and_write", second_fails)
+    with pytest.raises(RuntimeError, match="provider down"):
+        fa_mod.assign_sources_functions([s_other, s_third])
+    assert _function_rows(db, "source_function", "source_id", seen[0])
+    assert _function_rows(db, "source_function", "source_id", seen[1]) == {}
+
     # No-op cleanly when model is unconfigured.
     monkeypatch.delenv("BRAIN_FRONTIER_MODEL", raising=False)
     monkeypatch.delenv("BRAIN_FLAT_MODEL", raising=False)

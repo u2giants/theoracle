@@ -1,5 +1,7 @@
 ---
 summary: "A1 counts-only baseline for the Oracle evidence refactor (#768): release identity, model routes, corpus funnel and failure inventory."
+kind: proof
+status: done
 read-when: "Starting B1-B4 or comparing a later run against the A1 baseline."
 ---
 
@@ -58,3 +60,5 @@ The frozen replay was reproduced exactly (138 items, digest matches). Its 131 co
 
 ## Reference trial
 Independent auditor session assigned (recorded privately). The auditor caught both blind canaries, including the planted swapped order link. The coordinator verified the auditor's reference fingerprint against its sealed value.
+
+The sample design, quotas and draw rules are in the [independent acceptance registration](../../evals/oracle-acceptance/README.md).

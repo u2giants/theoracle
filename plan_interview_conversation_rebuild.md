@@ -1,7 +1,14 @@
+---
+summary: "Plan for the serial Teams interview conversation (#604): built and live; staff proof in Step 11 remains."
+kind: plan
+status: open
+read-when: "working on the Teams interview conversation; read STATUS first"
+---
+
 # Plan — rebuild the Teams interview bot as a real, serial conversation
 
-Written 2026-11-18 (EST) by the diagnosing session. Handoff that registers this plan:
-[HANDOFF.d/2026-11-18T1936Z-edge-dev-claude-interview-conversation-rebuild.md](HANDOFF.d/2026-11-18T1936Z-edge-dev-claude-interview-conversation-rebuild.md).
+Written 2026-11-18 (EST) by the diagnosing session. Its handoffs were retired 2026-12-24; lessons in
+[docs/history/retired-handoffs-2026-12-24.md](docs/history/retired-handoffs-2026-12-24.md).
 
 ## STATUS
 
@@ -27,6 +34,18 @@ commit, test path or run id — never a bare number.
 | 9 | Retire the canned replies and the separate volunteered-thread path | ✅ live 2026-11-18 | deployed `cd269a67`; tests `apps/brain/tests/test_interview*.py` |
 | 10 | Clean up live state (stranded asked questions) | ✅ live 2026-11-18 | deployed `cd269a67`; tests `apps/brain/tests/test_interview*.py` |
 | 11 | Live proof with Albert's own chat, then Ilona, Jen, Carlos, Jessica | 🟡 partial; on hold (see above) | Two sittings ran: the owner's (`dcb04ba8-f347-4e81-97c6-e0c184527f82`, 2026-11-18, 6 exchanges) and the first staff sitting (2026-11-19, 3 exchanges, closed `nothing_left`). Remaining: three staff sittings and one live hand-over to a named colleague. Checked 2026-12-24 |
+
+### What Step 11 still needs (carried from the retired handoffs, 2026-12-24)
+
+Last recorded state, 2026-11-26 ([#518](https://github.com/u2giants/theoracle/issues/518), [#604](https://github.com/u2giants/theoracle/issues/604)); check it live first. The bot is off (`BRAIN_INTERVIEW_ENABLED=false`), the weekly cap is 3, and only Albert is unpaused. The sittings were planned for 2026-11-30 at 10:30 AM EST; nothing records that they happened. Turning the bot on needs the owner.
+
+1. Run the four staff sittings one at a time, in the order in L10: unpause one person, queue an `interview_tick` job on lane `main`, and watch to a natural close. Nothing sends 8 PM to 8 AM or at weekends. Never message staff yourself.
+2. Prove a referral live: the question's `target_employee_id` is the named colleague, `skipped_by` holds the person who referred, `why` contains `[referred by`, and that person was told who will be asked. Include a "not sure, ask X or Y" reply to a follow-up, which the bot missed on 2026-11-18 (fixed in #640, not yet proven live).
+3. Check the reply handling with real replies: an answer closes the question and adds a source, "I don't know" returns it to `open`, and an unrelated message leaves it `asked`.
+4. Restore normal settings: pause flags from `cmap.zz_pause_backup_20261110` with the exclusions listed in the 2026-11-26 comment, and `BRAIN_INTERVIEW_WEEKLY_CAP=2`. Clear `target_employee_id` on still-`open` questions aimed at Albert unless `why` contains `[referred by`.
+5. After the first broad tick, expect at most one new `cmap.interview_send` row per employee, and each recipient to be the suggested person or in the question's department. Otherwise switch the bot off at once.
+6. Re-file the two mis-filed answers in §6.3. No record shows this was done.
+7. Drop the `zz_` backup tables only after 1 to 5 pass, then close #518 and #604. The third backup table is on [#2016](https://github.com/u2giants/theoracle/issues/2016).
 
 Natural context cut points: after Step 3 (plumbing done), after Step 6 (conversation
 works locally), after Step 9 (ready to deploy). Re-read the downstream steps before
@@ -771,8 +790,8 @@ on localhost:6380); web typecheck, lint and unit tests.
 - The Supabase, Vercel and Trigger MCP servers were not connecting on 2026-11-18; psql
   through the 1Password run-with-secret tool worked.
 - Local: `cd apps/brain && uv run pytest -q tests/`; web with `pnpm --filter web dev`.
-- More operational detail and the history of the bot's switch-on:
-  `HANDOFF.d/2026-11-11T1229Z-edge-dev3-claude-interview-bot-switch-on.md` (issue #518).
+- History of the bot's switch-on: issue #518 and
+  [the retired-handoff lessons](docs/history/retired-handoffs-2026-12-24.md).
 
 ## Part 4 — Landing it
 

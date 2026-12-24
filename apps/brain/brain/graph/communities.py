@@ -74,6 +74,7 @@ from brain.graph.project import (
     _load_entities,
     bulk_read,
 )
+from brain.intake.retract import SHARED_SOURCE_SQL
 from brain.lang import detect_language, looks_english
 from brain.questions import pause_job_thread
 from brain.resolve.resolve import FrontierCapReached, _Frontier
@@ -141,9 +142,15 @@ DECISION_NOTE = (
 )
 
 
-def _l0_chunk_size(calls_left: int) -> int:
+def _top_level_reserve(job_cap: int) -> int:
+    """Calls held back for the upper levels: never more than half a small cap,
+    or no topic report would ever be written (#1890)."""
+    return min(TOP_LEVEL_RESERVE, job_cap // 2)
+
+
+def _l0_chunk_size(calls_left: int, reserve: int = TOP_LEVEL_RESERVE) -> int:
     """Number of reports affordable after reserving the upper-level budget."""
-    return min(L0_ASK_CHUNK, max(0, calls_left - TOP_LEVEL_RESERVE) // L0_CALLS_PER_REPORT)
+    return min(L0_ASK_CHUNK, max(0, calls_left - reserve) // L0_CALLS_PER_REPORT)
 
 
 # Repair C3: a level-0 cluster continues the previous build's cluster with the
@@ -156,6 +163,9 @@ CLUSTER_MATCH_MIN_JACCARD = 0.5
 # it repeats, it cannot crowd a once-stated sequence out of a capped list.
 CLUSTER_EDGE_EXCLUDED = frozenset({"MENTIONS", "CONTRADICTS"})
 EDGE_KIND_WEIGHTS = {"PRECEDES": 2.0, "HANDS_OFF_TO": 2.0, "MENTIONS": 0.1}
+
+# One step of a process flow: flow id, ordinal, performer, the flow's sources.
+FlowStep = tuple[str, int, str | None, list[str]]
 
 SCOPE_L0 = "one area of how a company operates"
 SCOPE_L1 = "one part of the company"
@@ -445,7 +455,7 @@ def _content_hash(
     conn: psycopg.Connection,
     entity_ids: list[str],
     *,
-    flows: bool = False,
+    flows: Sequence[FlowStep] = (),
     index: _ContentHashIndex | None = None,
 ) -> str:
     """Hash of a report's inputs: sorted entity and relation ids, stamped.
@@ -456,9 +466,8 @@ def _content_hash(
     its boundary relations under "Hand-offs in / out" with the outside ends'
     function labels, so relations crossing the member set and the entity-function
     pairs of members and their neighbours join the hash as well. ``flows`` (the
-    company report only) adds the ``cmap.flow_step`` performer transitions its
-    hand-off matrix is computed from — flow rows carry no updated_at, so their
-    identity is hashed as content.
+    company report only) adds the flow steps its hand-off matrix is computed
+    from — flow rows carry no updated_at, so their identity is hashed as content.
     """
     if not entity_ids:
         return hashlib.sha256(b"").hexdigest()
@@ -515,12 +524,8 @@ def _content_hash(
         ).fetchall()
         parts = sorted(f"{kind}:{row_id}:{stamp}" for kind, row_id, stamp in rows)
     if flows:
-        for flow_id, ordinal, performer in conn.execute(
-            "SELECT fs.flow_id::text, fs.ordinal, "
-            "COALESCE(fs.performer_entity_id::text, '') "
-            "FROM cmap.flow_step fs ORDER BY fs.flow_id, fs.ordinal"
-        ).fetchall():
-            parts.append(f"f:{flow_id}:{ordinal}:{performer}")
+        for flow_id, ordinal, performer, _sources in flows:
+            parts.append(f"f:{flow_id}:{ordinal}:{performer or ''}")
         parts.sort()
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
 
@@ -601,7 +606,30 @@ def _handoff_lines(
     return lines
 
 
-def _flow_performer_pairs(conn: psycopg.Connection) -> list[tuple[str, str]]:
+def _load_flow_steps(conn: psycopg.Connection) -> list[FlowStep]:
+    """Every step of the flows a report may be written from.
+
+    One read gives the hand-off matrix, the content hash and the lineage, so a
+    withdrawal in between cannot separate them (#1894). A flow counts only when
+    every source it was built from may be shared; one with no recorded source
+    could never be withdrawn, so it does not count either.
+    """
+    return [
+        (str(flow_id), int(ordinal), performer, list(sources))
+        for flow_id, ordinal, performer, sources in conn.execute(
+            "SELECT fs.flow_id::text, fs.ordinal, fs.performer_entity_id::text, "
+            "pf.sources::text[] "
+            "FROM cmap.flow_step fs JOIN cmap.process_flow pf ON pf.id = fs.flow_id "
+            "WHERE cardinality(pf.sources) > 0 AND NOT EXISTS ("
+            "  SELECT 1 FROM unnest(pf.sources) AS src(source_id) "
+            f"  LEFT JOIN cmap.source s ON s.id = src.source_id AND {SHARED_SOURCE_SQL} "
+            "  WHERE s.id IS NULL) "
+            "ORDER BY fs.flow_id, fs.ordinal"
+        ).fetchall()
+    ]
+
+
+def _flow_performer_pairs(flows: Sequence[FlowStep]) -> list[tuple[str, str]]:
     """(from performer, to performer) for consecutive steps of each flow.
 
     E2's ``cmap.flow_step`` rows order the steps of a process by ``ordinal``;
@@ -609,12 +637,9 @@ def _flow_performer_pairs(conn: psycopg.Connection) -> list[tuple[str, str]]:
     — the flow half of the company's hand-off matrix (repair E4).
     """
     by_flow: dict[str, list[tuple[int, str]]] = {}
-    for flow_id, ordinal, performer in conn.execute(
-        "SELECT fs.flow_id::text, fs.ordinal, fs.performer_entity_id::text "
-        "FROM cmap.flow_step fs WHERE fs.performer_entity_id IS NOT NULL "
-        "ORDER BY fs.flow_id, fs.ordinal"
-    ).fetchall():
-        by_flow.setdefault(str(flow_id), []).append((int(ordinal), str(performer)))
+    for flow_id, ordinal, performer, _sources in flows:
+        if performer is not None:
+            by_flow.setdefault(flow_id, []).append((ordinal, performer))
     pairs: list[tuple[str, str]] = []
     for steps in by_flow.values():
         steps.sort()
@@ -978,7 +1003,7 @@ def _fold_leftovers(
     has_vectors = vec_dim > 0
     vec_arrays = (
         [
-            np.asarray(v, dtype=np.float64) if v is not None else None
+            np.asarray(v) if v is not None else None
             for v in entity_vectors
         ]
         if has_vectors
@@ -997,7 +1022,7 @@ def _fold_leftovers(
                 if community in sums:
                     sums[community] += vector
                 else:
-                    sums[community] = vector.copy()
+                    sums[community] = vector.astype(np.float64)
 
     small_comms: set[int] = {
         c for c, members in groups.items() if len(members) < MIN_COMMUNITY
@@ -1063,7 +1088,7 @@ def _fold_leftovers(
                 if target in sums:
                     sums[target] += vector
                 else:
-                    sums[target] = vector.copy()
+                    sums[target] = vector.astype(np.float64)
                 if source in sums:
                     sums[source] -= vector
         if counts[source] == 0:
@@ -1228,7 +1253,7 @@ def _entity_vectors(
 ) -> dict[str, Any]:
     """Entity id -> embedding, for folding entities no edge or source can reach.
 
-    Arrays, not lists: a quarter of the memory for the same values.
+    float32, as the database stores them: all departments share these (#1890).
     """
     out: dict[str, Any] = {}
     if entity_ids is not None:
@@ -1241,7 +1266,7 @@ def _entity_vectors(
                 (ids[offset : offset + ENTITY_VECTOR_BATCH_SIZE],),
             ).fetchall()
             for entity_id, raw in rows:
-                out[str(entity_id)] = np.asarray(json.loads(str(raw)), dtype=np.float64)
+                out[str(entity_id)] = np.asarray(json.loads(str(raw)), dtype=np.float32)
     else:
         last_id: str | None = None
         while True:
@@ -1261,7 +1286,7 @@ def _entity_vectors(
             if not rows:
                 break
             for entity_id, raw in rows:
-                out[str(entity_id)] = np.asarray(json.loads(str(raw)), dtype=np.float64)
+                out[str(entity_id)] = np.asarray(json.loads(str(raw)), dtype=np.float32)
             last_id = str(rows[-1][0])
     return out
 
@@ -1438,6 +1463,14 @@ def _quote_rows(
     )
 
 
+# Both sides of a disagreement must be sources a report may be written from: its
+# summary draws on both, and withdrawing either has to reach the report (#1894).
+_DISAGREEMENT_SHARED_SQL = (
+    "AND NOT EXISTS (SELECT 1 FROM cmap.source s "
+    f"WHERE s.id IN (sa.id, sb.id) AND ({SHARED_SOURCE_SQL}) IS NOT TRUE) "
+)
+
+
 def _load_disagreements_by_entity(conn: psycopg.Connection) -> dict[str, list[str]]:
     """Map entity id -> formatted open disagreement lines in canonical order."""
     rows = conn.execute(
@@ -1452,8 +1485,7 @@ def _load_disagreements_by_entity(conn: psycopg.Connection) -> dict[str, list[st
         "JOIN cmap.relation r ON r.id IN (ct.relation_a, ct.relation_b) "
         "JOIN cmap.mention m ON m.id IN (r.from_mention_id, r.to_mention_id) "
         "WHERE ct.status = 'open' AND ct.kind = ANY(%s) AND m.entity_id IS NOT NULL "
-        "AND sa.retracted_at IS NULL AND sa.visibility_scope = 'workspace' "
-        "AND sb.retracted_at IS NULL AND sb.visibility_scope = 'workspace' "
+        f"{_DISAGREEMENT_SHARED_SQL}"
         "ORDER BY ct.kind, sa.title, ct.id::text",
         (list(CONFLICT_KINDS),),
     ).fetchall()
@@ -1484,14 +1516,10 @@ def _load_disagreement_sources_by_entity(
         "JOIN cmap.source sb ON sb.id = cb.source_id "
         "JOIN cmap.relation r ON r.id IN (ct.relation_a, ct.relation_b) "
         "JOIN cmap.mention m ON m.id IN (r.from_mention_id, r.to_mention_id) "
-        "CROSS JOIN LATERAL ("
-        "  VALUES (sa.id, sa.map_eligible), (sb.id, sb.map_eligible)"
-        ") AS src(source_id, map_eligible) "
+        "CROSS JOIN LATERAL (VALUES (sa.id), (sb.id)) AS src(source_id) "
         "WHERE ct.status = 'open' AND ct.kind = ANY(%s) "
         "AND m.entity_id IS NOT NULL "
-        "AND sa.retracted_at IS NULL AND sa.visibility_scope = 'workspace' "
-        "AND sb.retracted_at IS NULL AND sb.visibility_scope = 'workspace' "
-        "AND src.map_eligible = true",
+        f"{_DISAGREEMENT_SHARED_SQL}",
         (list(CONFLICT_KINDS),),
     ).fetchall()
     out: dict[str, set[str]] = {}
@@ -3034,6 +3062,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
 
     cfg = settings if settings is not None else get_settings()
     frontier = _Frontier(cfg, "reports")
+    reserve = _top_level_reserve(frontier.calls_left())
     stats: dict[str, Any] = {
         "communities_l0": 0,
         "communities_l1": 0,
@@ -3385,7 +3414,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
         loaded_quotes: dict[str, list[tuple[str, str, str, str, str, Any]]] = {}
         loaded_to = 0
         while start < total_ask:
-            size = _l0_chunk_size(frontier.calls_left())
+            size = _l0_chunk_size(frontier.calls_left(), reserve)
             if not size:
                 stats["l0_deferred"] = total_ask - start
                 logger.warning(
@@ -3401,7 +3430,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             )
             if start + len(chunk) > loaded_to:
                 # #1921: one read covers every report the call budget pays for.
-                affordable = max(0, frontier.calls_left() - TOP_LEVEL_RESERVE)
+                affordable = max(0, frontier.calls_left() - reserve)
                 loaded_to = start + max(size, affordable // L0_CALLS_PER_REPORT)
                 loaded_quotes = _quote_rows_bulk(
                     conn,
@@ -3616,6 +3645,9 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 and not existing["incomplete"]
                 and existing["content_hash"] == content_hash
                 and complete
+                # As at level 0: never keep text whose sources are not all here.
+                and existing["source_ids"] is not None
+                and existing["source_ids"].issubset(l1_source_ids)
             ):
                 l1_source_ids = sorted(
                     set(l1_source_ids)
@@ -3784,36 +3816,29 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
             or stats["reports_failed"] > 0
             or any(c.get("awaiting") for c in clusters)
         )
+        flows = _load_flow_steps(conn)
         matrix_lines = _handoff_matrix_lines(
-            edges, function_names, _flow_performer_pairs(conn)
-        )
-        flow_source_ids = sorted(
-            str(row[0])
-            for row in conn.execute(
-                "SELECT DISTINCT s.id::text FROM cmap.process_flow pf "
-                "CROSS JOIN LATERAL unnest(pf.sources) AS src(source_id) "
-                "JOIN cmap.source s ON s.id = src.source_id "
-                "WHERE s.map_eligible = true AND s.retracted_at IS NULL "
-                "AND s.visibility_scope = 'workspace'"
-            ).fetchall()
+            edges, function_names, _flow_performer_pairs(flows)
         )
         company_source_ids = sorted(
             (
                 {sid for cluster in clusters for sid in cluster["source_ids"]}
-                | set(flow_source_ids)
+                - forgotten
             )
-            - forgotten
+            | {sid for _flow, _step, _performer, sources in flows for sid in sources}
             | input_sources
         )
         # The matrix is computed from relations and flows (E4): the hash covers
         # the flow-step hand-offs too, so a flow change regenerates it.
-        company_hash = _content_hash(conn, entity_ids, flows=True, index=hash_index)
+        company_hash = _content_hash(conn, entity_ids, flows=flows, index=hash_index)
         existing_company = _company_row(conn)
         if (
             existing_company
             and not existing_company["incomplete"]
             and existing_company["content_hash"] == company_hash
             and not incomplete_children
+            and existing_company["source_ids"] is not None
+            and existing_company["source_ids"].issubset(company_source_ids)
         ):
             company_source_ids = sorted(
                 set(company_source_ids)
