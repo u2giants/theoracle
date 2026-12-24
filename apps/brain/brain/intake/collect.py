@@ -268,7 +268,7 @@ def _fetch_mail(
 ) -> PartitionResult:
     """``prefetched`` is (baseline, _read_mail result) read ahead by the re-read."""
     from brain.graph_ms import GraphPagingError
-    from brain.intake import graph_mail, mail_copies
+    from brain.intake import graph_mail
     from brain.intake.retract import lock_intake_source_changes
 
     mailbox = str(person.email)
@@ -321,12 +321,7 @@ def _fetch_mail(
         # Thread writes and legacy retractions can also release the lock.
         if _mail_version(conn, tenant, mailbox) != version:
             raise GraphPagingError("mail inventory superseded by a concurrent collector")
-        mail_copies.mark_verified(conn, tenant, mailbox, observed)
-    if stats.skipped.get("catch_up_deferred"):
-        # Mail left for the next run: readers must not be told it is complete (#2056).
-        mail_copies.record_failure(
-            conn, tenant, mailbox, kind="incomplete_page", at=datetime.now(UTC)
-        )
+        _publish_mail_pass(conn, tenant, mailbox, stats, observed)
     return PartitionResult(threads_written=len(threads), retracted=retracted)
 
 
@@ -405,6 +400,21 @@ def _release_if_held(conn: Any, since: float) -> float:
     return time.monotonic()
 
 
+def _publish_mail_pass(
+    conn: Any, tenant: str, mailbox: str, stats: Any, at: datetime
+) -> None:
+    """Record a finished pass: fresh, or incomplete when it left mail unread (#2056).
+
+    An incomplete pass keeps the last verified time and leaves a denied mailbox denied.
+    """
+    from brain.intake import mail_copies
+
+    if stats.skipped.get("catch_up_deferred"):
+        mail_copies.record_failure(conn, tenant, mailbox, kind="incomplete_page", at=at)
+    else:
+        mail_copies.mark_verified(conn, tenant, mailbox, at)
+
+
 def _record_mail_copies(
     conn: Any,
     person: Person,
@@ -442,7 +452,7 @@ def _record_mail_copies(
             (tenant, box, now),
         ).fetchone() == ("denied",)
     else:
-        mail_copies.mark_verified(conn, tenant, box, now)
+        _publish_mail_pass(conn, tenant, box, stats, now)
     version = _mail_version(conn, tenant, box)
     # A re-read compares these timestamps with the mailbox verification time.
     conn.execute(
@@ -490,12 +500,13 @@ def _record_mail_copies(
 
     if denied:
         remove_missing()
-        # record_occurrence can now restore verified copies on renewed access.
-        conn.execute(
-            "UPDATE cmap.mailbox_freshness SET state = 'incomplete', safe_reason = 'removals_pending' "
-            "WHERE tenant_id = %s AND mailbox = %s",
-            (tenant, box),
-        )
+        if not stats.skipped.get("catch_up_deferred"):
+            # record_occurrence can now restore verified copies on renewed access.
+            conn.execute(
+                "UPDATE cmap.mailbox_freshness SET state = 'incomplete', "
+                "safe_reason = 'removals_pending' WHERE tenant_id = %s AND mailbox = %s",
+                (tenant, box),
+            )
     for n, (mailbox, m) in enumerate(stats.copies):
         if n and (n % COPY_BATCH == 0 or time.monotonic() - held >= LOCK_HOLD_SECONDS):
             held = checkpoint()

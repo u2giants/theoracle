@@ -1304,18 +1304,42 @@ def test_withdrawing_a_message_never_brings_back_a_held_thread(
     ).fetchone() == (0,)
 
 
+@pytest.mark.parametrize("start", ["fresh", "denied"])
+@pytest.mark.parametrize("path", ["plain", "removals", "reread"])
 def test_mail_left_for_the_next_run_keeps_the_mailbox_incomplete(
-    db: Any, monkeypatch: pytest.MonkeyPatch
+    db: Any, monkeypatch: pytest.MonkeyPatch, start: str, path: str
 ) -> None:
-    """#2056: unread catch-up mail must not be reported as a complete mailbox."""
+    """#2056: no path reports a mailbox with unread catch-up mail as complete."""
     from brain.intake import collect
     from brain.intake.graph_mail import Stats
 
     monkeypatch.setenv("AZURE_TENANT_ID", TENANT)
+    _copy(db, BOX_A, "pa", EMP_A)
+    mail_copies.mark_verified(db, TENANT, BOX_A, T0)
+    if start == "denied":
+        mail_copies.record_failure(db, TENANT, BOX_A, kind="grant_lost", at=T0)
+    db.commit()
     person = collect.Person(EMP_A, BOX_A, "Synthetic", ["email"], 90, None, T0)
-    for skipped, state in (({"catch_up_deferred": 1}, "incomplete"), ({}, "fresh")):
-        stats = Stats(skipped=skipped)
-        monkeypatch.setattr(collect, "_read_mail", lambda *_, stats=stats: ([], set(), stats))
-        collect._fetch_mail(db, person, T0)
+    removed = [(BOX_A, "pa", "<m1@example.test>")] if path == "removals" else []
+
+    def run(skipped: dict[str, int]) -> dict[str, Any]:
+        result = ([], set(), Stats(skipped=skipped, removed=list(removed)))
+        monkeypatch.setattr(collect, "_read_mail", lambda *_: result)
+        prefetched = (
+            (collect._mail_baseline(db, BOX_A), result) if path == "reread" else None
+        )
+        collect._fetch_mail(db, person, T0, prefetched=prefetched)
         db.commit()
-        assert mail_copies.freshness(db, TENANT, BOX_A)["state"] == state
+        return mail_copies.freshness(db, TENANT, BOX_A)
+
+    unfinished = run({"catch_up_deferred": 1})
+    assert unfinished["last_verified_at"] == T0
+    if start == "denied":
+        assert unfinished["state"] == "denied"
+    else:
+        assert (unfinished["state"], unfinished["safe_reason"]) == (
+            "incomplete",
+            "incomplete_page",
+        )
+    full = run({})
+    assert full["state"] == "fresh" and full["last_verified_at"] > T0
