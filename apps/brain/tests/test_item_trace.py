@@ -70,6 +70,12 @@ def test_licensing_records_become_events_linked_by_item_number(db: Any) -> None:
     assert bad == 0
     # Unchanged rerun writes nothing.
     assert dl.ingest_item(db, _item())["skipped"] == 1
+    # Only another item's number changes, first duplicating ours, then freeing it.
+    dl.ingest_item(db, _item(unique=False))
+    assert not db.execute(
+        "SELECT 1 FROM cmap.process_object_link WHERE retracted_at IS NULL"
+    ).fetchone()
+    assert dl.ingest_item(db, _item())["links"] == 1
 
 
 def test_shared_item_number_is_never_linked(db: Any) -> None:

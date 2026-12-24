@@ -154,11 +154,15 @@ def item_document(item: Item) -> str:
 
 def _store(conn: Any, item: Item, text: str) -> tuple[str, str] | None:
     """Store the item's source and single chunk; None when unchanged."""
+    # Another item can gain or lose this number without changing our text.
     if conn.execute(
         "SELECT 1 FROM cmap.source s JOIN cmap.chunk c ON c.source_id = s.id "
         "WHERE s.origin = %s AND s.external_ref = %s AND s.retracted_at IS NULL "
-        "AND c.ordinal = 0 AND c.text = %s",
-        (ORIGIN, item.key, text),
+        "AND c.ordinal = 0 AND c.text = %s "
+        "AND EXISTS (SELECT 1 FROM cmap.process_object_link l "
+        "WHERE l.source_id = s.id AND l.qualifier = 'submitted_for' "
+        "AND l.to_type = 'sku' AND l.retracted_at IS NULL) = %s",
+        (ORIGIN, item.key, text, bool(item.number) and item.number_unique),
     ).fetchone():
         return None
     old = conn.execute(
