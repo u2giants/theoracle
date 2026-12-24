@@ -2291,7 +2291,6 @@ def test_content_recovery_assign_functions_no_clickup_token(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """assign_functions=True tags unassigned ready ClickUp content sources without ClickUp API calls."""
-    from brain import function_assign as fa_mod
     from brain.config import Settings, get_settings
     from brain.intake import collect
     from brain.migrate import migrate
@@ -2364,7 +2363,6 @@ def test_content_recovery_assign_functions_targets_task_threads(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With task_ids, assign_functions also tags those task threads' untagged chunks only."""
-    from brain import function_assign as fa_mod
     from brain.config import Settings, get_settings
     from brain.intake import collect
     from brain.migrate import migrate

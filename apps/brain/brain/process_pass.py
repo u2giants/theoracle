@@ -41,8 +41,9 @@ from psycopg.types.json import Json
 from brain.config import Settings, get_settings
 from brain.db import get_pool
 from brain.extract.normalize import normalize_name
-from brain.llm import message_content, parse_json_reply, post_chat_json_body
+from brain.llm import message_content, parse_json_reply
 from brain.seats import stage_model
+from brain.stage_chat import stage_chat
 
 logger = logging.getLogger(__name__)
 
@@ -114,19 +115,17 @@ def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
     model = stage_model(settings, "process")
     if model is None:
         raise ProcessPassError("no model on the process seat (BRAIN_FRONTIER_MODEL)")
-    return post_chat_json_body(
-        {
-            "model": model,
-            "messages": messages,
-            "temperature": 0,
-            "max_tokens": MAX_TOKENS,
-            "response_format": {"type": "json_object"},
-        },
-        settings=settings,
+    return stage_chat(
+        "process",
+        messages,
+        settings,
+        model=model,
+        temperature=0,
+        max_tokens=MAX_TOKENS,
+        response_format={"type": "json_object"},
         timeout=180.0,
         error_cls=ProcessPassError,
         label="frontier process pass",
-        stage="process",
         parse=parse_process_json,
     )
 

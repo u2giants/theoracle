@@ -58,7 +58,6 @@ from brain.llm import (
     is_credit_exhausted,
     is_non_retryable_exception,
     mark_non_retryable,
-    post_chat_with_rescue,
 )
 from brain.llm_batch import (
     DEFAULT_POLL_DEADLINE_SECONDS,
@@ -83,6 +82,7 @@ from brain.read.state import (
     with_retries,
 )
 from brain.seats import message_relations_chosen, stage_model
+from brain.stage_chat import stage_chat
 
 logger = logging.getLogger(__name__)
 
@@ -553,19 +553,17 @@ def _post_chat(
         if stage == "relations_messages" and max_tokens == MAX_TOKENS
         else max_tokens
     )
-    return post_chat_with_rescue(
-        {
-            "model": model,
-            "messages": messages,
-            "temperature": 0,
-            "max_tokens": effective_max,
-            "response_format": {"type": "json_object"},
-        },
-        settings=settings,
+    return stage_chat(
+        stage,
+        messages,
+        settings,
+        model=model,
+        temperature=0,
+        max_tokens=effective_max,
+        response_format={"type": "json_object"},
         timeout=180.0,
         error_cls=RelationsError,
         label="frontier relations",
-        stage=stage,
     )
 
 

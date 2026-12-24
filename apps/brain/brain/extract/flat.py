@@ -46,11 +46,11 @@ from brain.llm import (
     is_non_retryable_exception,
     mark_non_retryable,
     parse_json_reply,
-    post_chat_with_rescue,
 )
 from brain.read.cleanup import drop_orphaned
 from brain.read.state import clear_chunk_failure, record_chunk_failure, with_retries
 from brain.seats import stage_model
+from brain.stage_chat import stage_chat
 from brain.text_util import sentence_spans
 
 logger = logging.getLogger(__name__)
@@ -260,20 +260,18 @@ def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
     model = stage_model(settings, "flat")
     if model is None:
         raise FlatError("BRAIN_FRONTIER_MODEL is not set")
-    return post_chat_with_rescue(
-        {
-            "model": model,
-            "messages": messages,
-            "temperature": 0,
-            "max_tokens": 8000,
-            "response_format": {"type": "json_object"},
-            "reasoning": {"effort": "low", "exclude": True},
-        },
-        settings=settings,
+    return stage_chat(
+        "flat",
+        messages,
+        settings,
+        model=model,
+        temperature=0,
+        max_tokens=8000,
+        response_format={"type": "json_object"},
+        reasoning={"effort": "low", "exclude": True},
         timeout=120.0,
         error_cls=FlatError,
         label="frontier flat",
-        stage="flat",
     )
 
 
