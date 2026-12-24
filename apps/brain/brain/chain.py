@@ -133,6 +133,8 @@ def _heal_sources(conn: Any, stats: dict[str, int]) -> None:
     unread = conn.execute(
         "SELECT s.id::text, s.created_at FROM cmap.source s "
         "WHERE s.read_state IN ('queued', 'reading') "
+        # A held source is not read; once released it is healed here (#2056).
+        "AND s.visibility_scope <> 'quarantined' "
         "AND s.created_at < now() - make_interval(secs => %s) "
         "AND NOT EXISTS (SELECT 1 FROM cmap.job j WHERE j.kind = 'read_source' "
         f"  AND j.payload->>'source_id' = s.id::text AND j.{_ACTIVE} ) "

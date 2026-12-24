@@ -1522,8 +1522,12 @@ def project_batch(
     catalog: Catalog,
     *,
     actors_only: bool = False,
+    only: list[str] | None = None,
 ) -> dict:
-    """A restartable application-side pass over one private keyset page."""
+    """A restartable application-side pass over one private keyset page.
+
+    ``only`` replaces the page with exactly those tasks.
+    """
     counts: Counter = Counter()
     with get_pool(settings).connection() as conn:
         lock_intake_source_changes(conn)
@@ -1539,7 +1543,7 @@ def project_batch(
                         if identity[0] not in withdrawn
                     },
                 )
-        candidates = conn.execute(
+        candidates = [(t,) for t in only] if only is not None else conn.execute(
             """
             SELECT task_id FROM (
               (SELECT task_id FROM cmap.clickup_process_capture WHERE task_id > %(after)s
@@ -1755,17 +1759,28 @@ def load_catalog(settings: Any, *, create_people: bool = False) -> Catalog:
         return _catalog_cache[2]
 
 
-def run(settings: Any) -> dict:
-    """Normal worker path. Commits each page so retries can proceed safely."""
+def run(settings: Any, task_ids: list[str] | None = None) -> dict:
+    """Normal worker path. Commits each page so retries can proceed safely.
+
+    With ``task_ids``, only those tasks are projected; snapshots still refresh.
+    """
     catalog = load_catalog(settings)
     counts: Counter = Counter()
     after = None
-    while True:
-        page = project_batch(settings, after, BATCH_SIZE, catalog)
-        counts.update(page["counts"])
-        after = page["next_after"]
-        if not after:
-            break
+    if task_ids is None:
+        while True:
+            page = project_batch(settings, after, BATCH_SIZE, catalog)
+            counts.update(page["counts"])
+            after = page["next_after"]
+            if not after:
+                break
+    else:
+        ids = sorted(set(task_ids))
+        for start in range(0, len(ids), BATCH_SIZE):
+            chunk = ids[start : start + BATCH_SIZE]
+            page = project_batch(settings, None, BATCH_SIZE, catalog, only=chunk)
+            counts.update(page["counts"])
+    after = None
     while True:
         page = refresh_snapshots(settings, after, 5)
         counts.update(page["counts"])

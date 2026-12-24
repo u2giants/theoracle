@@ -831,6 +831,13 @@ def test_unsupported_sentence_omitted(
     assert result["supported_share"] == pytest.approx(1.0)
     assert len(fake.support.check_prompts) == 3  # two checks plus the re-check
     assert len(fake.support.rewrite_prompts) == 1
+    assert result["answered"] is True
+    # #520 H2: one surviving statement out of three is not an answer.
+    fake.override["answer_md"] += " A robot king signs everything [1]."
+    result = answer_question(STALL_QUESTION, "local", [])
+    assert result["answered"] is False
+    assert result["answer_md"].startswith("I couldn't verify a complete answer.")
+    assert "licensor review step" in result["answer_md"]
 
 
 def test_unsupported_sentence_rewrite_adopted(
@@ -2110,7 +2117,10 @@ def test_asker_notified_when_filled(
         return client.get("/conversations/answerable", headers=headers).json()["questions"]
 
     def a_day_passes() -> None:
-        db.execute("UPDATE cmap.gap SET last_seen_at = now() - interval '2 days'")
+        db.execute(
+            "UPDATE cmap.conversation_turn SET created_at = created_at - interval '2 days', "
+            "rechecked_at = rechecked_at - interval '2 days'"
+        )
         db.commit()
 
     fake_embeds(monkeypatch, {})

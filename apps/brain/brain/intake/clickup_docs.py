@@ -123,7 +123,14 @@ class WorkspaceAcl:
     def resolve_task_visibility(
         self, task: dict[str, Any]
     ) -> tuple[str, list[str], str | None]:
-        """Resolve task visibility from its list/folder/space hierarchy."""
+        """Who may use a task and its files, from its list/folder/space hierarchy.
+
+        Tasks of a private space are usable company-wide (owner ruling
+        2026-12-24, #2053); ``brain.mail_privacy`` keeps their raw text and
+        files from everyone. Docs keep their own permission.
+        """
+        if self.in_private_space(task):
+            return "workspace", [], None
         lid = str((task.get("list") or {}).get("id") or "")
         if lid and lid in self.lists:
             return self.lists[lid].to_visibility()
@@ -140,6 +147,51 @@ class WorkspaceAcl:
         if not self.spaces:
             return "quarantined", [], "workspace_acl_unloaded"
         return "quarantined", [], "unknown_task_container_acl"
+
+
+    def in_private_space(self, task: dict[str, Any]) -> bool:
+        """True when only the task's space, nothing narrower, is what limits it."""
+        space = self.spaces.get(str((task.get("space") or {}).get("id") or ""))
+        if space is None or not space.private or space.denied:
+            return False
+        lid = str((task.get("list") or {}).get("id") or "")
+        return self.lists.get(lid) == space if lid else True
+
+
+def remember_spaces(conn: Any, private: dict[str, bool]) -> None:
+    """Store which spaces are private, so replies can withhold their raw tasks.
+
+    A space ClickUp did not return this time keeps what was known about it.
+    Writes nothing while nothing changed.
+    """
+    conn.execute(
+        "UPDATE cmap.connector_state SET cursor = cursor || jsonb_build_object("
+        "'clickup_spaces', COALESCE(cursor->'clickup_spaces', '{}') || %(new)s::jsonb) "
+        "WHERE origin = 'clickup' "
+        "AND NOT COALESCE(cursor->'clickup_spaces', '{}') @> %(new)s::jsonb",
+        {"new": Jsonb(private)},
+    )
+
+
+def refresh_spaces(conn: Any, client: httpx.Client) -> None:
+    """Read and store the privacy of every space; on failure the old answer stays."""
+    private: dict[str, bool] = {}
+    try:
+        teams = get_retry(client, f"{CLICKUP}/team").json().get("teams") or []
+        for team in teams:
+            for archived in ("false", "true"):
+                body = get_retry(
+                    client,
+                    f"{CLICKUP}/team/{team['id']}/space",
+                    params={"archived": archived},
+                ).json()
+                for space in body.get("spaces") or []:
+                    # Unsaid is not open: only an explicit "not private" is.
+                    private[str(space["id"])] = space.get("private") is not False
+    except httpx.HTTPError as exc:
+        logger.warning("clickup spaces not read: %s", type(exc).__name__)
+        return
+    remember_spaces(conn, private)
 
 
 def _extract_member_user_ids(obj: dict[str, Any]) -> tuple[str, ...]:

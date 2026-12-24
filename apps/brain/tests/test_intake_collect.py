@@ -11,7 +11,13 @@ import pytest
 from brain.answer.answer import drop_retracted_refs
 from brain.config import get_settings
 from brain.graph.project import _load_edges, _load_entities
-from brain.intake import clickup_restore, collect, graph_chats, ingest
+from brain.intake import (
+    clickup_projection,
+    clickup_restore,
+    collect,
+    graph_chats,
+    ingest,
+)
 from brain.intake.collect import PartitionResult
 from brain.intake.retract import retract_intake_item, retract_or_delete_source_data
 from brain.read.transcript import parse_turns
@@ -1248,6 +1254,91 @@ def _task(db: Any, key: str) -> str:
     ).fetchone()[0]
 
 
+def _rebuilds(db: Any) -> list[list[str]]:
+    """Task lists of the queued targeted rebuilds; no full pass may exist."""
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE payload->>'mode' = 'clickup_process'"
+    ).fetchone() == (0,)
+    return [
+        r[0]
+        for r in db.execute(
+            "SELECT payload->'task_ids' FROM cmap.job "
+            "WHERE payload->>'mode' = 'clickup_process_tasks' ORDER BY created_at, id"
+        ).fetchall()
+    ]
+
+
+def _withdrawn(db: Any, keys: tuple[str, ...]) -> None:
+    for key in keys:
+        _task(db, key)
+        retract_intake_item(db, "clickup", f"task:{key}:header")
+        db.commit()
+    db.execute("DELETE FROM cmap.job")
+    db.commit()
+
+
+def test_a_stopped_restore_run_keeps_one_rebuild_for_what_it_restored(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(clickup_restore, "PAUSE_SECONDS", 0)
+    _withdrawn(db, ("a", "b", "c", "d"))
+
+    def clickup(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500 if request.url.path.endswith("/d") else 200, json={})
+
+    client = httpx.Client(transport=httpx.MockTransport(clickup))
+    with pytest.raises(httpx.HTTPStatusError):
+        clickup_restore.run(_settings(clickup_api_token="t"), 10, client=client)
+
+    assert _rebuilds(db) == [["a", "b", "c"]]
+    # It waits for the run to go quiet, never longer than the cap.
+    assert db.execute(
+        "SELECT run_after > now(), run_after <= created_at + interval '30 minutes' "
+        "FROM cmap.job WHERE payload->>'mode' = 'clickup_process_tasks'"
+    ).fetchone() == (True, True)
+
+
+def test_a_claimed_rebuild_is_left_alone(db: Any, storage: Any) -> None:
+    _withdrawn(db, ("a", "b"))
+    clickup_restore.restore_task(db, "a")
+    db.execute(
+        "UPDATE cmap.job SET state = 'running' "
+        "WHERE payload->>'mode' = 'clickup_process_tasks'"
+    )
+    clickup_restore.restore_task(db, "b")
+    db.commit()
+    assert sorted(_rebuilds(db)) == [["a"], ["b"]]
+
+
+def test_a_targeted_rebuild_projects_only_its_tasks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pages: list[list[str]] = []
+
+    def page(*_: Any, only: list[str], **__: Any) -> dict:
+        pages.append(only)
+        return {"next_after": None, "counts": {"tasks": len(only)}}
+
+    monkeypatch.setattr(clickup_projection, "BATCH_SIZE", 2)
+    monkeypatch.setattr(clickup_projection, "load_catalog", lambda _: None)
+    monkeypatch.setattr(clickup_projection, "project_batch", page)
+    monkeypatch.setattr(
+        clickup_projection,
+        "refresh_snapshots",
+        lambda *_: {"next_after": None, "counts": {"slices": 1}},
+    )
+    assert clickup_projection.run(None, ["c", "a", "b", "a"]) == {
+        "tasks": 3,
+        "slices": 1,
+    }
+    assert pages == [["a", "b"], ["c"]]
+    pages.clear()
+    collect.handle_intake_collect(
+        {"payload": {"mode": "clickup_process_tasks", "task_ids": ["z"]}}
+    )
+    assert pages == [["z"]]
+
+
 def test_restore_brings_back_an_existing_task_but_not_a_deleted_one(
     db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1290,9 +1381,7 @@ def test_restore_brings_back_an_existing_task_but_not_a_deleted_one(
             "SELECT payload->>'thread_prefix' FROM cmap.job WHERE kind = 'intake_ingest'"
         ).fetchall()
     } == {"kept"}
-    assert db.execute(
-        "SELECT count(*) FROM cmap.job WHERE payload->>'mode' = 'clickup_process'"
-    ).fetchone() == (1,)
+    assert _rebuilds(db) == [["kept"]]
     assert db.execute(
         "SELECT retracted_at IS NULL FROM cmap.source "
         "WHERE origin = 'clickup_activity' AND external_ref = 'kept'"
