@@ -200,7 +200,9 @@ def retract_or_delete_source_data(
             "  UNION SELECT origin, thread_key FROM cmap.intake_thread "
             "  WHERE source_id = ANY(%(ids)s::uuid[])"
             ") UPDATE cmap.intake_item i "
-            "SET retracted_at = COALESCE(i.retracted_at, now()), suppress_recollect = true "
+            "SET retracted_at = COALESCE(i.retracted_at, now()), suppress_recollect = true, "
+            "withdrawal_reason = CASE WHEN i.origin = 'clickup' THEN 'mandatory_erasure' "
+            "ELSE i.withdrawal_reason END "
             "FROM threads t WHERE i.origin = t.origin AND i.thread_key = t.thread_key",
             p,
         )

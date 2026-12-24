@@ -1114,7 +1114,7 @@ def test_restore_brings_back_an_existing_task_but_not_a_deleted_one(
     db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(clickup_restore, "PAUSE_SECONDS", 0)
-    for key in ("kept", "gone"):
+    for key in ("kept", "gone", "active"):
         _item(db, "clickup", f"task:{key}:header", key, f"{key} task header", T0)
         assert ingest.ingest_thread(db, "clickup", key, key, T0)[0] == "created"
         retract_intake_item(db, "clickup", f"task:{key}:header")
@@ -1123,7 +1123,10 @@ def test_restore_brings_back_an_existing_task_but_not_a_deleted_one(
     db.commit()
     client = httpx.Client(
         transport=httpx.MockTransport(
-            lambda r: httpx.Response(404 if r.url.path.endswith("gone") else 200, json={})
+            lambda r: httpx.Response(
+                404 if r.url.path.endswith("gone") else 200,
+                json={"archived": r.url.path.endswith("kept")},
+            )
         )
     )
     report = clickup_restore.run(
@@ -1134,7 +1137,11 @@ def test_restore_brings_back_an_existing_task_but_not_a_deleted_one(
         db.execute(
             "SELECT thread_key, retracted_at IS NULL FROM cmap.intake_item"
         ).fetchall()
-    ) == {"kept": True, "gone": False}
+    ) == {"kept": True, "gone": False, "active": False}
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'intake_collect' "
+        "AND payload->>'mode' = 'clickup_process' AND state = 'queued'"
+    ).fetchone() == (1,)
     assert {
         r[0]
         for r in db.execute(
@@ -1147,3 +1154,21 @@ def test_restore_brings_back_an_existing_task_but_not_a_deleted_one(
         "SELECT count(*) FROM cmap.source WHERE external_ref = 'kept' "
         "AND retracted_at IS NULL"
     ).fetchone() == (1,)
+
+
+def test_restore_skips_admin_deletion_of_older_clickup_version(
+    db: Any, storage: Any,
+) -> None:
+    _item(db, "clickup", "task:t:header", "t", "task header", T0)
+    assert ingest.ingest_thread(db, "clickup", "t", "t", T0)[0] == "created"
+    old = db.execute(
+        "SELECT source_id::text FROM cmap.intake_thread WHERE thread_key = 't'"
+    ).fetchone()[0]
+    _item(db, "clickup", "comment", "t", "a comment", T0 + timedelta(seconds=1))
+    assert ingest.ingest_thread(db, "clickup", "t", "t", T0)[0] == "versioned"
+    retract_or_delete_source_data(db, [old], hard_delete=True)
+    db.commit()
+    assert clickup_restore.restore_task(db, "t") == 0
+    assert db.execute(
+        "SELECT count(*) FROM cmap.intake_item WHERE suppress_recollect"
+    ).fetchone() == (2,)
