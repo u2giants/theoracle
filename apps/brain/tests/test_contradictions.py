@@ -19,12 +19,14 @@ import pytest
 
 from brain import contradictions as cx
 from brain import llm
-from brain.api.onboarding import _open_conflicts
+from brain.api.onboarding import _open_conflicts, _questions
 from brain.config import get_settings
 from brain.glossary import _load_disagreements
 from brain.graph import communities
+from brain.interview import tick
 from brain.interview.tick import queued_for
-from brain.proactive import Budget, daily_stream_anomalies
+from brain.migrate import SQL_DIR, run_sql
+from brain.proactive import Budget, daily_stream_anomalies, feed
 from brain.resolve.resolve import _Frontier
 from brain.visibility import _set_visibility
 
@@ -1135,15 +1137,164 @@ def test_shared_readers_skip_conflicts_with_a_closed_side(db: Any) -> None:
     """The glossary draft, the daily feed and the onboarding count."""
     person, note = _seed_conflict(db)
 
-    def feed() -> list[str]:
+    def found_conflicts() -> list[str]:
         found = daily_stream_anomalies(db, Budget(0.0), get_settings())
         return [f["text"] for f in found["findings"] if f["type"] == "new_contradiction"]
 
     assert len(_load_disagreements(db)) == 1
-    assert feed() == [HIDDEN_SUMMARY]
+    assert found_conflicts() == [HIDDEN_SUMMARY]
     assert _open_conflicts(db, EMPLOYEE_ID, [person]) == 1
     _narrow(db, note, "restricted", [ADMIN_ID])
     assert _load_disagreements(db) == []
-    assert feed() == []
+    assert found_conflicts() == []
     assert _open_conflicts(db, EMPLOYEE_ID, [person]) == 0
     assert _open_conflicts(db, ADMIN_ID, [person]) == 1
+
+
+# ---------------------------------- questions written from a conflict (#2139)
+
+
+def _seed_question(
+    db: Any, monkeypatch: pytest.MonkeyPatch, entity: str, note: str
+) -> str:
+    """The question ``_write_gap`` stores for the seeded conflict, in licensing."""
+    guide = db.execute(
+        "SELECT id::text FROM cmap.source WHERE title = 'Open approval guide'"
+    ).fetchone()[0]
+    name = "Licensing"
+    db.execute(
+        "INSERT INTO cmap.function (key, name) VALUES ('licensing', %s) "
+        "ON CONFLICT (key) DO UPDATE SET name = EXCLUDED.name, active = true",
+        (name,),
+    )
+    monkeypatch.setattr(cx, "gap_target", lambda *_: (name, None, None))
+    question = f"Which statement is correct: \u201cx\u201d or \u201c{HIDDEN_QUOTE}\u201d?"
+    assert cx._write_gap(db, question, HIDDEN_SUMMARY, [entity], [guide, note])
+    db.commit()
+    return question
+
+
+def test_questions_from_a_conflict_follow_both_documents(
+    db: Any,
+    client: Any,
+    user_headers: dict[str, str],
+    admin_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cards, function page, onboarding and the admin list, before and after."""
+    person, note = _seed_conflict(db)
+    question = _seed_question(db, monkeypatch, person, note)
+    pages = ("/map/functions", "/map/functions/licensing")
+    for page in pages:
+        assert HIDDEN_QUOTE in client.get(page, headers=user_headers).text
+    assert [q["question"] for q in _questions(db, EMPLOYEE_ID, [person])] == [question]
+
+    _narrow(db, note, "restricted", [EMPLOYEE_ID])
+    detail = client.get("/map/functions/licensing", headers=user_headers)
+    assert HIDDEN_QUOTE in detail.text, "its audience still sees the question"
+    assert len(_questions(db, EMPLOYEE_ID, [person])) == 1
+    cards = client.get("/map/functions", headers=user_headers)
+    _assert_no_trace(cards)  # shared by everyone
+    card = next(c for c in cards.json()["functions"] if c["key"] == "licensing")
+    assert card["open_gaps"] == 0
+    _assert_no_trace(client.get("/map/functions/licensing", headers=admin_headers))
+    _assert_no_trace(client.get("/interview/overview", headers=admin_headers))
+    assert _questions(db, ADMIN_ID, [person]) == []
+
+
+def test_question_on_a_closed_document_is_never_sent(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    person, note = _seed_conflict(db)
+    question = _seed_question(db, monkeypatch, person, note)
+    db.execute("UPDATE cmap.open_question SET target_employee_id = %s", (EMPLOYEE_ID,))
+    db.commit()
+    target = tick.Target(EMPLOYEE_ID, "Test Employee", {})
+    monkeypatch.setattr(tick, "reachable_employees", lambda *_: {"test employee": target})
+    monkeypatch.setattr(tick, "select_target", lambda *_: target)
+    assert [text for _, text in queued_for(db, EMPLOYEE_ID)] == [question]
+    _narrow(db, note, "restricted", [EMPLOYEE_ID])
+    assert queued_for(db, EMPLOYEE_ID) == []
+
+
+def test_old_conflict_questions_get_their_documents_or_stay_hidden(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The upgrade links what is still recorded; an unknown origin fails closed."""
+    person, note = _seed_conflict(db)
+    question = _seed_question(db, monkeypatch, person, note)
+    db.execute("UPDATE cmap.open_question SET source_ids = NULL")
+    db.execute(
+        "INSERT INTO cmap.open_question (question, why, entity_ids) VALUES "
+        "('Orphan?', 'Sources disagree: gone', %s::uuid[]), "
+        "('Ordinary?', 'Nobody knows', %s::uuid[])",
+        ([person], [person]),
+    )
+    db.commit()
+    run_sql(SQL_DIR / "106_question_sources.sql")
+    shown = {q["question"] for q in _questions(db, EMPLOYEE_ID, [person])}
+    assert shown == {question, "Ordinary?"}
+    _narrow(db, note, "restricted", [ADMIN_ID])
+    shown = {q["question"] for q in _questions(db, EMPLOYEE_ID, [person])}
+    assert shown == {"Ordinary?"}
+
+
+# ------------------------------------- stored shared text on narrowing (#2148)
+
+
+def test_narrowing_a_middle_step_removes_the_cycle_and_keeps_it_out(
+    db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps = [_seed_entity(db, f"Step {n}") for n in "ABCD"]
+    sources = [_seed_source(db, f"Order note {n}", "2026-03-01") for n in range(4)]
+    for i, source in enumerate(sources):
+        _seed_relation(
+            db, source, steps[i], steps[(i + 1) % 4], "next", f"order {i}",
+            rel_type="PRECEDES",
+        )
+    _fake_classifier(monkeypatch, "same")
+    cx.run_contradictions()
+
+    def cycles() -> list[Any]:
+        db.commit()
+        return db.execute(
+            "SELECT ca.source_id::text, cb.source_id::text FROM cmap.contradiction ct "
+            "JOIN cmap.relation a ON a.id = ct.relation_a JOIN cmap.chunk ca ON ca.id = a.chunk_id "
+            "JOIN cmap.relation b ON b.id = ct.relation_b JOIN cmap.chunk cb ON cb.id = b.chunk_id "
+            "WHERE ct.kind = 'precedes_cycle'"
+        ).fetchall()
+
+    ends = cycles()
+    assert len(ends) == 1
+    middle = next(s for s in sources if s not in ends[0])
+    _narrow(db, middle, "restricted", [ADMIN_ID])
+    assert cycles() == []
+    cx.run_contradictions()
+    assert cycles() == []
+
+
+def test_narrowing_forgets_saved_summaries_and_unreviewed_terms(db: Any) -> None:
+    closed = _seed_source(db, HIDDEN_TITLE, "2026-03-01")
+    other = _seed_source(db, "Open approval guide", "2026-03-01")
+    for source, key in ((closed, "closed"), (other, "open")):
+        db.execute(
+            "INSERT INTO cmap.proactive_run (job_key, status, summary_md, source_ids) "
+            "VALUES ('daily_stream_anomalies', 'done', %s, ARRAY[%s::uuid])",
+            (key, source),
+        )
+        db.execute(
+            "INSERT INTO cmap.business_term (term, normalized_term, definition, "
+            "evidence_source_ids) VALUES (%s, %s, 'd', ARRAY[%s::uuid])",
+            (key, key, source),
+        )
+    db.execute(
+        "INSERT INTO cmap.business_term (term, normalized_term, definition, status, "
+        "updated_by, evidence_source_ids) "
+        "VALUES ('kept', 'kept', 'd', 'canonical', %s, ARRAY[%s::uuid])",
+        (ADMIN_ID, closed),
+    )
+    db.commit()
+    _narrow(db, closed, "restricted", [ADMIN_ID])
+    assert [run["summary_md"] for run in feed(db)] == ["open"]
+    terms = db.execute("SELECT term FROM cmap.business_term ORDER BY term").fetchall()
+    assert [t[0] for t in terms] == ["kept", "open"]

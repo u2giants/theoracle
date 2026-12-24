@@ -19,7 +19,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from brain.api.deps import User, current_user, require_admin
 from brain.api.functions import _resolve as _function_by_ref
 from brain.api.functions import item_assignments
-from brain.contradictions import entity_contradictions, list_rows
+from brain.contradictions import (
+    entity_contradictions,
+    list_rows,
+    question_shown_sql,
+)
 from brain.db import get_pool
 from brain.flow_understanding import load_main_flows
 from brain.gaps import load_coverage
@@ -228,6 +232,7 @@ def _function_counts(conn: Any) -> dict[str, dict[str, int]]:
     are open to every employee (#2081)."""
     vis_a_sql, vis_a_params = source_visible_sql("sa")
     vis_b_sql, vis_b_params = source_visible_sql("sb")
+    shown_sql, shown_params = question_shown_sql("q")
     counts: dict[str, dict[str, int]] = {}
     for row in conn.execute(
         "SELECT ef.function_id::text, count(*), "
@@ -249,7 +254,8 @@ def _function_counts(conn: Any) -> dict[str, dict[str, int]]:
     for row in conn.execute(
         "SELECT f.id::text, count(*) FROM cmap.open_question q "
         "JOIN cmap.function f ON f.name = q.department "
-        "WHERE q.state IN ('open', 'asked') GROUP BY 1"
+        f"WHERE q.state IN ('open', 'asked') AND {shown_sql} GROUP BY 1",
+        shown_params,
     ).fetchall():
         counts.setdefault(str(row[0]), {})["gaps"] = int(row[1])
     for row in conn.execute(
@@ -283,6 +289,7 @@ def _function_issues(
     when both documents are open to every employee (#2081)."""
     vis_a_sql, vis_a_params = source_visible_sql("sa")
     vis_b_sql, vis_b_params = source_visible_sql("sb")
+    shown_sql, shown_params = question_shown_sql("q")
     issues: dict[str, list[dict[str, str]]] = {}
     sql = (
         "SELECT pick.function_id::text, ct.summary FROM cmap.contradiction ct "
@@ -312,9 +319,9 @@ def _function_issues(
     gap_sql = (
         "SELECT f.id::text, q.question FROM cmap.open_question q "
         "JOIN cmap.function f ON f.name = q.department "
-        "WHERE q.state IN ('open', 'asked')"
+        f"WHERE q.state IN ('open', 'asked') AND {shown_sql}"
     )
-    gap_params: list[Any] = []
+    gap_params: list[Any] = [*shown_params]
     if function_id is not None:
         gap_sql += " AND f.id = %s::uuid"
         gap_params.append(function_id)
@@ -426,6 +433,7 @@ def get_function_detail(
     sub-topics, its people, its open gaps and the open conflicts touching it."""
     vis_a_sql, vis_a_params = source_visible_sql("sa", user.employee_id)
     vis_b_sql, vis_b_params = source_visible_sql("sb", user.employee_id)
+    shown_sql, shown_params = question_shown_sql("q", user.employee_id)
     with get_pool().connection() as conn:
         function = _function_by_ref(conn, ref.strip())
         row = conn.execute(
@@ -473,10 +481,10 @@ def get_function_detail(
         )
         gaps = conn.execute(
             "SELECT id::text, question, why, state, suggested_person "
-            "FROM cmap.open_question WHERE department = %s "
-            "AND state IN ('open', 'asked') "
+            "FROM cmap.open_question q WHERE department = %s "
+            f"AND state IN ('open', 'asked') AND {shown_sql} "
             "ORDER BY asked_at NULLS FIRST LIMIT %s",
-            (function["name"], FUNCTION_SECTION_CAP),
+            [function["name"], *shown_params, FUNCTION_SECTION_CAP],
         ).fetchall()
         contradictions = conn.execute(
             "SELECT ct.id::text, ct.kind, ct.status, ct.summary, sa.title, sb.title, "
