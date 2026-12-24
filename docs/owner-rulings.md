@@ -9,6 +9,16 @@ read-when: Checking Oracle system intent, email privacy, or licensing judgment b
 
 Dated decisions by Albert (owner). Newest first. Quote his exact words.
 
+## 2026-12-24 ~1:40 PM EST — private ClickUp space: usable company-wide, never shown (#2053)
+
+Asked whether Brain answers to every employee may use tasks from the private ClickUp space, Albert chose B. His exact words: "Q51: B". Choice B as he saw it: "Company-wide, like email. Answers may use the tasks and their files, but nobody gets access to the private space itself."
+
+Applied:
+
+- Tasks of a private space and the files attached to them may inform every employee's answers.
+- Their raw text, titles and files are withheld from every brain API reply, as for email (`apps/brain/brain/mail_privacy.py`). Users get what the Brain established, with the system and date. When Oracle does not know whether a task's space is private, it withholds.
+- Not covered: ClickUp Docs, which keep their own permission, and anything ClickUp refused us.
+
 ## 2026-12-17 ~11:00 AM EST — what the finished system is for (#768)
 
 Albert's answers to big-picture questions. Quotation marks show his exact words; the rest are options he picked.

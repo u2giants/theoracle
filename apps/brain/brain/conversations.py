@@ -4,9 +4,9 @@ The server keeps each conversation, so a follow-up is understood whatever the
 browser remembers, and every question is on record with whether it was answered.
 
 A question the Oracle could not answer becomes a gap of its own kind. Nobody is
-sent it. The daily pass asks a few of them again; once one can be answered, the
-person who asked is told so on the Ask page and asks it afresh. The new answer
-itself is not stored for them, because what each person may read differs.
+sent it. The daily pass asks a few of them again, each as the person who asked
+and in their conversation; once theirs can be answered, that person is told so
+on the Ask page and asks it afresh. The new answer itself is not stored.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from typing import Any
 from brain.answer import lexical
 from brain.answer.answer import HISTORY_TURNS, answer_question
 from brain.db import get_pool, question_connections
+from brain.visibility import source_visible_sql
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,7 @@ _SOURCES_LIVE = (
     "(SELECT count(*) FROM cmap.source s WHERE s.id = ANY(t.source_ids) "
     "AND s.retracted_at IS NULL) = cardinality(t.source_ids)"
 )
+_WAITING = "t.answerable_at IS NULL AND t.seen_at IS NULL"
 
 
 def _uuid(value: Any) -> str | None:
@@ -72,16 +74,19 @@ def open_conversation(conversation_id: str | None, employee_id: str) -> str:
 
 
 def history_of(
-    conn: Any, conversation_id: str, before_turn: str | None = None
+    conn: Any, conversation_id: str, employee_id: str, before_turn: str | None = None
 ) -> list[dict[str, str]]:
-    """The latest turns, oldest first, without answers whose sources are gone."""
+    """The latest turns, oldest first, without answers this employee may no longer read."""
+    vis_sql, vis_params = source_visible_sql("s", employee_id)
     rows = conn.execute(
-        f"SELECT t.question, CASE WHEN {_SOURCES_LIVE} THEN t.answer_md ELSE '' END "
+        "SELECT t.question, CASE WHEN (SELECT count(*) FROM cmap.source s "
+        f"  WHERE s.id = ANY(t.source_ids) AND {vis_sql}) = cardinality(t.source_ids) "
+        "  THEN t.answer_md ELSE '' END "
         "FROM cmap.conversation_turn t WHERE t.conversation_id = %s "
         "AND (%s::uuid IS NULL OR t.created_at < "
         "  (SELECT created_at FROM cmap.conversation_turn WHERE id = %s::uuid)) "
         "ORDER BY t.created_at DESC, t.id LIMIT %s",
-        (conversation_id, before_turn, before_turn, HISTORY_TURNS // 2),
+        (*vis_params, conversation_id, before_turn, before_turn, HISTORY_TURNS // 2),
     ).fetchall()
     turns: list[dict[str, str]] = []
     for question, answer_md in reversed(rows):
@@ -113,10 +118,14 @@ def record_turn(
 ) -> dict[str, str]:
     """Log one question with its answer; an unanswered one becomes a gap."""
     citations = result.get("citations") or []
+    calculations = result.get("calculations") or []
+    used = [*citations, *(s for c in calculations for s in c.get("input_sources") or [])]
     sources, chunks = (
-        sorted({i for c in citations if (i := _uuid(c.get(key)))})
-        for key in ("source_id", "chunk_id")
+        sorted({i for item in found if (i := _uuid(item.get(key)))})
+        for key, found in (("source_id", used), ("chunk_id", citations))
     )
+    # Without the full list of sources nothing could later withdraw the answer.
+    whole = not any(c.get("input_sources_truncated") for c in calculations)
     found = (_uuid(f.get("id")) for f in result.get("functions_consulted") or [])
     functions = [f for f in found if f]
     with question_connections(), get_pool().connection() as conn:
@@ -127,7 +136,8 @@ def record_turn(
             "INSERT INTO cmap.conversation_turn (conversation_id, question, answer_md, answered, "
             "source_ids, chunk_ids, function_ids, supported_share, trace_id, gap_id) VALUES "
             "(%s, %s, %s, %s, %s::uuid[], %s::uuid[], %s::uuid[], %s, %s, %s) RETURNING id::text",
-            (conversation_id, question, result["answer_md"], bool(result.get("answered", True)),
+            (conversation_id, question, result["answer_md"] if whole else "",
+             bool(result.get("answered", True)),
              sources, chunks, functions, result.get("supported_share"),
              _uuid(result.get("trace_id")), gap_id),
         ).fetchone()
@@ -144,19 +154,20 @@ def refresh_unanswered() -> dict[str, int]:
             f"WHERE t.answer_md <> '' AND NOT {_SOURCES_LIVE}"
         )
         due = conn.execute(
-            "SELECT * FROM (SELECT DISTINCT ON (g.id) g.id::text, g.last_seen_at, t.id::text, "
-            "  t.question, t.conversation_id::text, c.employee_id::text FROM cmap.gap g "
-            "  JOIN cmap.conversation_turn t ON t.gap_id = g.id "
+            "SELECT * FROM (SELECT DISTINCT ON (g.id, c.id) g.id::text, "
+            "  COALESCE(t.rechecked_at, t.created_at) AS waiting_since, t.id::text, "
+            "  t.question, c.id::text, c.employee_id::text FROM cmap.gap g "
+            f"  JOIN cmap.conversation_turn t ON t.gap_id = g.id AND {_WAITING} "
             "  JOIN cmap.conversation c ON c.id = t.conversation_id "
             "  WHERE g.kind = %s AND g.state = 'open' "
-            "  AND g.last_seen_at < now() - interval '20 hours' "
-            "  ORDER BY g.id, t.created_at DESC) q ORDER BY 2 LIMIT %s",
+            "  ORDER BY g.id, c.id, t.created_at DESC) q "
+            "WHERE waiting_since < now() - interval '20 hours' ORDER BY waiting_since LIMIT %s",
             (UNANSWERED, RECHECKS_PER_DAY),
         ).fetchall()
-        asked = [(*row, history_of(conn, row[4], row[2])) for row in due]
+        asked = [(*row, history_of(conn, row[4], row[5], row[2])) for row in due]
         conn.commit()
     filled = 0
-    for gap_id, _, _, question, _, employee_id, history in asked:
+    for gap_id, _, _, question, conversation_id, employee_id, history in asked:
         result = answer_question(
             question, "auto", history, surface="web", employee_id=employee_id
         )
@@ -164,13 +175,21 @@ def refresh_unanswered() -> dict[str, int]:
         filled += known
         with get_pool().connection() as conn:
             conn.execute(
-                "UPDATE cmap.gap SET last_seen_at = now(), "
-                "state = CASE WHEN %s THEN 'filled' ELSE state END, "
-                "closed_at = CASE WHEN %s THEN now() ELSE closed_at END "
-                "WHERE id = %s AND state = 'open'",
-                (known, known, gap_id),
+                "UPDATE cmap.conversation_turn SET rechecked_at = now(), "
+                "answerable_at = CASE WHEN %s THEN now() END "
+                "WHERE gap_id = %s AND conversation_id = %s AND answerable_at IS NULL",
+                (known, gap_id, conversation_id),
             )
             conn.commit()
+    with get_pool().connection() as conn:
+        # Closed only once nobody who asked is still waiting.
+        conn.execute(
+            "UPDATE cmap.gap g SET state = 'filled', closed_at = now() "
+            "WHERE g.kind = %s AND g.state = 'open' AND NOT EXISTS "
+            f"(SELECT 1 FROM cmap.conversation_turn t WHERE t.gap_id = g.id AND {_WAITING})",
+            (UNANSWERED,),
+        )
+        conn.commit()
     return {"asked_again": len(asked), "answered": filled}
 
 
@@ -179,23 +198,23 @@ def load_answerable(conn: Any, employee_id: str) -> list[dict[str, str]]:
     return [
         {"turn_id": r[0], "question": r[1], "conversation_id": r[2]}
         for r in conn.execute(
-            "SELECT * FROM (SELECT DISTINCT ON (g.id) t.id::text, t.question, "
-            "  t.conversation_id::text, g.closed_at FROM cmap.conversation_turn t "
+            "SELECT * FROM (SELECT DISTINCT ON (t.gap_id, c.id) t.id::text, t.question, "
+            "  c.id::text, t.answerable_at, t.seen_at FROM cmap.conversation_turn t "
             "  JOIN cmap.conversation c ON c.id = t.conversation_id AND c.employee_id = %s "
-            "  JOIN cmap.gap g ON g.id = t.gap_id AND g.state = 'filled' "
-            "  WHERE t.seen_at IS NULL ORDER BY g.id, t.created_at DESC) q "
-            "ORDER BY 4 DESC LIMIT 10",
+            "  WHERE t.gap_id IS NOT NULL ORDER BY t.gap_id, c.id, t.created_at DESC) q "
+            "WHERE answerable_at IS NOT NULL AND seen_at IS NULL "
+            "ORDER BY answerable_at DESC LIMIT 10",
             (employee_id,),
         ).fetchall()
     ]
 
 
 def mark_seen(conn: Any, turn_id: str, employee_id: str) -> bool:
-    """The asker saw it: every turn of theirs with that question is settled."""
+    """The asker saw it: that question is settled in that conversation."""
     return conn.execute(
         "UPDATE cmap.conversation_turn t SET seen_at = now() FROM cmap.conversation c "
-        "WHERE c.id = t.conversation_id AND c.employee_id = %s AND t.gap_id = "
-        "(SELECT gap_id FROM cmap.conversation_turn WHERE id = %s)",
+        "WHERE c.id = t.conversation_id AND c.employee_id = %s AND (t.gap_id, c.id) = "
+        "(SELECT gap_id, conversation_id FROM cmap.conversation_turn WHERE id = %s)",
         (employee_id, turn_id),
     ).rowcount > 0
 

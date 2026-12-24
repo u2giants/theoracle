@@ -5,6 +5,7 @@ Archived means done, not wrong (OPS-11, Albert 2026-12-24). Queue
 A task is restored only after ClickUp confirms it still exists, one commit per
 task, so a stopped run resumes by queueing it again. Restored threads are
 re-assembled by ``intake_ingest``, which builds a fresh source and reads it.
+Process events are rebuilt for the restored tasks only, never by a full pass.
 Counts only in the report.
 """
 
@@ -22,6 +23,10 @@ from brain.intake.retract import lock_intake_source_changes, queue_thread_reasse
 
 # Leaves most of ClickUp's 100 requests a minute to the live collector.
 PAUSE_SECONDS = 0.8
+
+# The rebuild waits until the run is quiet, but never past this age.
+REBUILD_QUIET_MINUTES = 5
+REBUILD_MAX_WAIT_MINUTES = 30
 
 # Proof of a task-check withdrawal: the activity evidence and the current thread
 # source were retracted in the same transaction as the task header. An admin
@@ -49,6 +54,35 @@ def task_exists(client: httpx.Client, task_id: str) -> bool:
         return False
     r.raise_for_status()
     return True
+
+
+def queue_process_rebuild(conn: Any, task_id: str) -> None:
+    """Add one task to the waiting process-event rebuild. Caller commits.
+
+    A claimed or retried job is left alone and a new one is queued, so every
+    listed task is read by a run that starts after its restore committed.
+    """
+    added = conn.execute(
+        "UPDATE cmap.job SET "
+        "payload = jsonb_set(payload, '{task_ids}', payload->'task_ids' || to_jsonb(%s::text)), "
+        "run_after = LEAST(now() + make_interval(mins => %s), "
+        "created_at + make_interval(mins => %s)) "
+        "WHERE id = (SELECT id FROM cmap.job WHERE kind = 'intake_collect' "
+        "AND state = 'queued' AND attempts = 0 "
+        "AND payload->>'mode' = 'clickup_process_tasks' "
+        "ORDER BY created_at, id LIMIT 1 FOR UPDATE)",
+        (task_id, REBUILD_QUIET_MINUTES, REBUILD_MAX_WAIT_MINUTES),
+    ).rowcount
+    if not added:
+        conn.execute(
+            "INSERT INTO cmap.job (kind, payload, lane, run_after) "
+            "VALUES ('intake_collect', %s, %s, now() + make_interval(mins => %s))",
+            (
+                Json({"mode": "clickup_process_tasks", "task_ids": [task_id]}),
+                INTAKE_BACKFILL_LANE,
+                REBUILD_QUIET_MINUTES,
+            ),
+        )
 
 
 def restore_task(conn: Any, task_id: str) -> int:
@@ -94,14 +128,8 @@ def restore_task(conn: Any, task_id: str) -> int:
         (task_id, task_id),
     )
     queue_thread_reassembly(conn, "clickup", task_id)
-    # Re-derive process events; same commit, so a stopped run cannot lose it.
-    conn.execute(
-        "INSERT INTO cmap.job (kind, payload, lane) "
-        "SELECT 'intake_collect', %s, %s WHERE NOT EXISTS (SELECT 1 FROM cmap.job "
-        "WHERE kind = 'intake_collect' AND state = 'queued' "
-        "AND payload->>'mode' = 'clickup_process')",
-        (Json({"mode": "clickup_process"}), INTAKE_BACKFILL_LANE),
-    )
+    # Same commit as the restore, so a stopped run cannot lose the rebuild.
+    queue_process_rebuild(conn, task_id)
     return len(times)
 
 

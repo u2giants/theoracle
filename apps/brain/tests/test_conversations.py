@@ -57,16 +57,20 @@ def test_lost_log_never_costs_the_answer(
     assert ask("Who?", user_headers)["answer_md"] == "Because."
 
 
+def _asker(db: Any) -> str:
+    return db.execute("SELECT employee_id::text FROM cmap.conversation LIMIT 1").fetchone()[0]
+
+
 def test_answer_is_dropped_with_its_source(
     db: Any, ask: Any, user_headers: dict[str, str]
 ) -> None:
     src = source(db, "Guide")
     db.commit()
     body = ask("Who?", user_headers, citations=[{"source_id": src}])
-    assert len(conversations.history_of(db, body["conversation_id"])) == 2
+    assert len(conversations.history_of(db, body["conversation_id"], _asker(db))) == 2
     db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (src,))
     db.commit()
-    assert conversations.history_of(db, body["conversation_id"]) == [
+    assert conversations.history_of(db, body["conversation_id"], _asker(db)) == [
         {"role": "user", "content": "Who?"}
     ]
     db.rollback()
@@ -127,3 +131,43 @@ def test_viewing_as_an_employee_leaves_no_question(
     assert seen == [history]
     for table in ("conversation", "conversation_turn", "gap"):
         assert db.execute(f"SELECT count(*) FROM cmap.{table}").fetchone()[0] == 0
+
+
+def test_each_asker_is_told_only_when_theirs_can_be_answered(
+    db: Any, ask: Any, client: TestClient, monkeypatch: pytest.MonkeyPatch,
+    user_headers: dict[str, str], admin_headers: dict[str, str],
+) -> None:
+    ask("Who signs?", user_headers, answered=False)
+    me = _asker(db)
+    ask("Who signs?", admin_headers, answered=False)
+    db.execute("UPDATE cmap.conversation_turn SET created_at = now() - interval '2 days'")
+    db.commit()
+    monkeypatch.setattr(
+        conversations, "answer_question",
+        lambda *_a, employee_id, **_k: {"answered": employee_id == me},
+    )
+    assert conversations.refresh_unanswered() == {"asked_again": 2, "answered": 1}
+
+    def ready(headers: dict[str, str]) -> int:
+        return len(client.get("/conversations/answerable", headers=headers).json()["questions"])
+
+    assert (ready(user_headers), ready(admin_headers)) == (1, 0)
+    assert db.execute("SELECT state FROM cmap.gap").fetchall() == [("open",)]
+
+
+def test_answer_is_withheld_once_its_reader_loses_a_source(
+    db: Any, ask: Any, user_headers: dict[str, str]
+) -> None:
+    src = source(db, "Numbers")
+    db.commit()
+    calculation = {"input_sources": [{"source_id": src}], "input_sources_truncated": False}
+    body = ask("How many?", user_headers, calculations=[calculation])
+    assert len(conversations.history_of(db, body["conversation_id"], _asker(db))) == 2
+    db.execute("UPDATE cmap.source SET visibility_scope = 'restricted' WHERE id = %s", (src,))
+    db.commit()
+    assert len(conversations.history_of(db, body["conversation_id"], _asker(db))) == 1
+    # Too many sources to list: nothing could withdraw it later, so it is not kept.
+    calculation["input_sources_truncated"] = True
+    ask("How many?", user_headers, calculations=[calculation])
+    kept = db.execute("SELECT answer_md FROM cmap.conversation_turn ORDER BY created_at")
+    assert [r[0] for r in kept.fetchall()] == ["Because.", ""]

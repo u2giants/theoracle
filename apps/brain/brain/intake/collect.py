@@ -148,7 +148,7 @@ def _people(person: Person) -> list[tuple[str, str]]:
 
 
 def _fetch_clickup(conn: Any, person: Person, since: datetime) -> PartitionResult:
-    from brain.intake import clickup
+    from brain.intake import clickup, clickup_docs
 
     settings = get_settings()
     if not settings.clickup_api_token:
@@ -157,6 +157,8 @@ def _fetch_clickup(conn: Any, person: Person, since: datetime) -> PartitionResul
     with httpx.Client(
         headers={"Authorization": settings.clickup_api_token}, timeout=60
     ) as c:
+        clickup_docs.refresh_spaces(conn, c)
+        conn.commit()  # hold no lock across the task requests
         for task, items in clickup.collect(
             c, _people(person), since, skip_unmatched=True
         ):
@@ -318,12 +320,10 @@ def _fetch_mail(
             conn.commit()
         retracted += retract_intake_item(conn, "email", ext, True)
     if finishing:
-        from brain.intake import mail_copies
-
         # Thread writes and legacy retractions can also release the lock.
         if _mail_version(conn, tenant, mailbox) != version:
             raise GraphPagingError("mail inventory superseded by a concurrent collector")
-        mail_copies.mark_verified(conn, tenant, mailbox, observed)
+        _publish_mail_pass(conn, tenant, mailbox, stats, observed)
     return PartitionResult(threads_written=len(threads), retracted=retracted)
 
 
@@ -402,6 +402,21 @@ def _release_if_held(conn: Any, since: float) -> float:
     return time.monotonic()
 
 
+def _publish_mail_pass(
+    conn: Any, tenant: str, mailbox: str, stats: Any, at: datetime
+) -> None:
+    """Record a finished pass: fresh, or incomplete when it left mail unread (#2056).
+
+    An incomplete pass keeps the last verified time and leaves a denied mailbox denied.
+    """
+    from brain.intake import mail_copies
+
+    if stats.skipped.get("catch_up_deferred"):
+        mail_copies.record_failure(conn, tenant, mailbox, kind="incomplete_page", at=at)
+    else:
+        mail_copies.mark_verified(conn, tenant, mailbox, at)
+
+
 def _record_mail_copies(
     conn: Any,
     person: Person,
@@ -439,7 +454,7 @@ def _record_mail_copies(
             (tenant, box, now),
         ).fetchone() == ("denied",)
     else:
-        mail_copies.mark_verified(conn, tenant, box, now)
+        _publish_mail_pass(conn, tenant, box, stats, now)
     version = _mail_version(conn, tenant, box)
     # A re-read compares these timestamps with the mailbox verification time.
     conn.execute(
@@ -487,12 +502,13 @@ def _record_mail_copies(
 
     if denied:
         remove_missing()
-        # record_occurrence can now restore verified copies on renewed access.
-        conn.execute(
-            "UPDATE cmap.mailbox_freshness SET state = 'incomplete', safe_reason = 'removals_pending' "
-            "WHERE tenant_id = %s AND mailbox = %s",
-            (tenant, box),
-        )
+        if not stats.skipped.get("catch_up_deferred"):
+            # record_occurrence can now restore verified copies on renewed access.
+            conn.execute(
+                "UPDATE cmap.mailbox_freshness SET state = 'incomplete', "
+                "safe_reason = 'removals_pending' WHERE tenant_id = %s AND mailbox = %s",
+                (tenant, box),
+            )
     for n, (mailbox, m) in enumerate(stats.copies):
         if n and (n % COPY_BATCH == 0 or time.monotonic() - held >= LOCK_HOLD_SECONDS):
             held = checkpoint()
@@ -1309,6 +1325,10 @@ def run_clickup_content(
                         wid = str(teams[0]["id"])
                     report["workspace_id"] = wid
                     acl = clickup_docs.resolve_workspace_acl(cu_cli, conn, wid)
+                    clickup_docs.remember_spaces(
+                        conn, {sid: sp.private for sid, sp in acl.spaces.items()}
+                    )
+                    conn.commit()
 
                 media_links: list[dict[str, Any]] = []
                 if include_docs:
@@ -1843,12 +1863,14 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
                     # A slow mailbox must not hold up another's access denial.
                     future = next(as_completed(ahead))
                     person, since = ahead.pop(future)
-                    _fetch_mail(
-                        conn,
-                        person,
-                        since,
-                        prefetched=future.result(),
-                    )
+                    prefetched = future.result()
+                    _fetch_mail(conn, person, since, prefetched=prefetched)
+                    if prefetched[1][2].skipped.get("catch_up_deferred"):
+                        # Unread mail would look absent below: read this
+                        # mailbox again before anything is withdrawn (#2072).
+                        conn.commit()
+                        report["failed"] += 1
+                        continue
                     conn.execute(
                         "UPDATE cmap.connector_state SET cursor = jsonb_set(cursor, "
                         "'{b1_reread_done}', COALESCE(cursor->'b1_reread_done', '[]'::jsonb) "
@@ -2042,6 +2064,12 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
         from brain.intake.clickup_projection import run as project_clickup
 
         logger.info("intake_collect: %s", project_clickup(get_settings()))
+        return
+    if payload.get("mode") == "clickup_process_tasks":
+        from brain.intake.clickup_projection import run as project_clickup
+
+        ids = payload.get("task_ids") or []
+        logger.info("intake_collect: %s", project_clickup(get_settings(), ids))
         return
     if payload.get("mode") == "message_files":
         logger.info(
