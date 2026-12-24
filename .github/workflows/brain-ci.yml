@@ -43,8 +43,9 @@ jobs:
             exit 0
           fi
           files=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files" --paginate --jq '.[] | .filename, .previous_filename // empty')
+          # Library upgrades and web settings run the map browser test too (#2082).
           brain=false
-          if grep -qE '^(apps/brain/|apps/web/app/map/|apps/web/app/api/brain/|apps/web/tests/map/|apps/web/tests/map\.spec\.ts$|apps/web/playwright\.map\.config\.ts$|\.github/workflows/brain-ci\.yml$)' <<<"$files"; then
+          if grep -qE '^(apps/brain/|apps/web/app/map/|apps/web/app/api/brain/|apps/web/tests/map/|apps/web/tests/map\.spec\.ts$|apps/web/playwright\.map\.config\.ts$|\.github/workflows/brain-ci\.yml$|apps/web/(package\.json|next\.config\.ts)$|pnpm-lock\.yaml$)' <<<"$files"; then
             brain=true
           fi
           echo "brain=$brain" | tee -a "$GITHUB_OUTPUT"
