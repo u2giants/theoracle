@@ -622,6 +622,15 @@ name is read. From the 328 MB entity table that took 6.3 s of the name search's
 a partial index (`sql/097`, `098`); names over 2,000 bytes do not fit an index
 entry. Keep each part's `WHERE` in step with its index.
 
+**A rule-named origin is searched by key, not through the vector index
+(#1920).** The rules name origins with very few searchable passages (20 of 1.25
+million on 2026-12-24), and the index walk passed through its whole budget
+looking for them: over 55 s on live, so those searches never returned.
+`_select_operational` lists the origin's passages first and, up to
+`OPERATIONAL_EXACT_MAX_PASSAGES`, compares each one (about 4 s cold). Other
+passage searches still walk the vector index, which is larger than the database
+server's memory: one walk took 21 s cold and 0.3 s warm.
+
 **General passages can be searched one entry per distinct text (#1920, off by
 default).** 45% of passages are copies, and the vector index stopped among them.
 `brain/passage_index.py` scans every text's signature, re-ranks by vector, then
