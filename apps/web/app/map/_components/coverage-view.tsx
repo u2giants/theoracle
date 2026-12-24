@@ -16,6 +16,13 @@ type Coverage = {
     parts: { key: string; value: number; reason: string }[];
     open_gaps: number;
   }[];
+  processes?: {
+    id: string;
+    title: string;
+    function_id: string | null;
+    score: number;
+    reasons: string;
+  }[];
   gaps: {
     id: string;
     question: string;
@@ -114,6 +121,28 @@ function KeptAsking() {
   );
 }
 
+function ProcessScores({ processes }: { processes: NonNullable<Coverage['processes']> }) {
+  if (processes.length === 0) return null;
+  return (
+    <details className="text-sm">
+      <summary className="cursor-pointer">
+        How well each process is known ({processes.length})
+      </summary>
+      <ul className="mt-2 space-y-1">
+        {processes.map((p) => (
+          <li key={p.id} data-testid="process-score">
+            <Link href={`/map/flow/${p.id}`} className="underline">
+              {p.title}
+            </Link>{' '}
+            <span className="tabular-nums">{p.score} of 100</span>
+            <span className="block text-xs text-muted-foreground">{p.reasons}</span>
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
 export function CoverageView({ isAdmin }: { isAdmin: boolean }) {
   const { data, error } = useBrain<Coverage>('coverage');
   const company = data?.gaps.filter((g) => !g.function_id) ?? [];
@@ -135,6 +164,7 @@ export function CoverageView({ isAdmin }: { isAdmin: boolean }) {
             <section className="space-y-2 rounded border p-4">
               <h2 className="font-semibold">Across the company</h2>
               <GapList gaps={company} isAdmin={isAdmin} />
+              <ProcessScores processes={(data.processes ?? []).filter((p) => !p.function_id)} />
             </section>
           )}
           {data.functions.map((fn) => (
@@ -151,6 +181,9 @@ export function CoverageView({ isAdmin }: { isAdmin: boolean }) {
               <GapList
                 gaps={data.gaps.filter((g) => g.function_id === fn.function_id)}
                 isAdmin={isAdmin}
+              />
+              <ProcessScores
+                processes={(data.processes ?? []).filter((p) => p.function_id === fn.function_id)}
               />
             </section>
           ))}

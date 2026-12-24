@@ -1432,6 +1432,8 @@ test('coverage page shows each score with its reasons and lets an admin drop a g
   const question = 'In “Artwork design”, who does this: 4. Send to licensing?';
   const gap = licensing.getByTestId('gap').filter({ hasText: question });
   await expect(gap).toHaveCount(1);
+  await licensing.getByText('How well each process is known').click();
+  await expect(licensing.getByTestId('process-score').first()).toContainText('of 100');
   await page.screenshot({ path: resolve(SHOTS, '34-coverage.png'), fullPage: true });
   await gap.getByRole('button', { name: `Does not matter: ${question}` }).click();
   await expect(gap).toHaveCount(0);

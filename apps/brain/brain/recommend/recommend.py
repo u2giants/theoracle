@@ -64,29 +64,29 @@ _PERCENT = re.compile(
 _MONEY = re.compile(
     r"[$€£]\s?\d[\d,.]*(?:\s?(?:k|m|bn|million|thousand)\b)?", re.IGNORECASE
 )
-# A measured quantity: a money amount, or a number followed by a unit, a
-# percentage or a time span. Section numbers ("4.2") and node ids ("n1") are
-# not measurements.
-_QUANTITY = re.compile(
-    r"[$€£]\s?\d|\b\d[\d,.]*\s*(?:%|percent\b|per\s+cent\b|"
-    r"(?:business\s+|working\s+|calendar\s+)?(?:days?|hours?|hrs?|weeks?|months?|"
-    r"years?|minutes?|mins?)\b|units?\b|pieces?\b|pcs\b|orders?\b|times\b|x\b|k\b)",
-    re.IGNORECASE,
-)
-
-# The same counts and time spans, whole, for removal: "3-5 business days",
-# "12 of 40 late orders". Up to two describing words may sit before the unit,
-# but not a joining word: "PO 4512 for orders" counts nothing.
-# Nor a year: "In 2026 customer orders fell".
+# A measured count or time span: "3-5 business days", "12 of 40 late orders".
+# Section numbers ("4.2") and node ids ("n1") are not measurements. Up to two
+# describing words may sit before the unit, but not a joining word: "PO 4512
+# for orders" counts nothing.
 _NUMBER = r"\d+(?:[.,]\d+)*"
 _RANGE = rf"(?:{_NUMBER}\s*(?:-|–|to|(?:out\s+)?of)\s*)?"
 _UNIT = (
     r"(?:days?|hours?|hrs?|weeks?|months?|years?|minutes?|mins?|"
     r"units?|pieces?|pcs|orders?)"
 )
-_NOT_YEAR = rf"(?!(?:19|20)\d\d\s+(?!{_UNIT}\b)[a-z])"
+# "2026" is a year when a date word leads to it ("in 2026 customer orders
+# fell"), and a count otherwise ("2026 late orders").
+_DATE_WORDS = (
+    "in since during until year q1 q2 q3 q4 january february march april may june "
+    "july august september october november december"
+).split()
+_NOT_YEAR = (
+    r"(?:(?!(?:19|20)\d\d\b)|"
+    + "".join(rf"(?<!\b{word}\s)" for word in _DATE_WORDS)
+    + ")"
+)
 _COUNT = re.compile(
-    rf"\b{_RANGE}{_NOT_YEAR}{_NUMBER}(?:[\s-]*"
+    rf"\b{_NOT_YEAR}{_RANGE}{_NUMBER}(?:[\s-]*"
     r"(?:(?!(?:a|an|and|are|as|at|by|for|from|had|has|in|is|of|on|or|per|says?|"
     r"the|to|was|were|with)\b)[a-z]+[\s-]+){0,2}"
     rf"{_UNIT}|\s*(?:times|x|k))\b",
@@ -100,7 +100,11 @@ _COUNT_ADJECTIVE = re.compile(
 
 def _has_numbers(texts: list[str]) -> bool:
     """True when any evidence text carries a measured count, time or amount."""
-    return any(_QUANTITY.search(text) or _COUNT.search(text) for text in texts)
+    return any(
+        pattern.search(text)
+        for text in texts
+        for pattern in (_PERCENT, _MONEY, _COUNT)
+    )
 
 
 def _scrub(text: str) -> str:

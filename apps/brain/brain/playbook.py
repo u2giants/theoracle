@@ -150,7 +150,7 @@ def build_playbook(
         ],
         "unknowns": [
             {k: g[k] for k in ("id", "question", "why")}
-            for g in load_gaps(conn, limit=1000)
+            for g in load_gaps(conn, employee_id)
             if g["flow_id"] in parts or g["target_role"] in names
         ],
     }
