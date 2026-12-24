@@ -37,6 +37,21 @@ TASK = {
 }
 
 
+def test_only_the_customer_field_itself_names_a_customer() -> None:
+    fields = [
+        ("Customer / Retailer", "Example Stores"),
+        ("Customer approval required", "true"),
+        ("Customer notes", "Call before shipping"),
+        ("customer", "false"),
+    ]
+    lines = [f"Field [f{n}] {name}: {value}" for n, (name, value) in enumerate(fields)]
+    parsed = parse_clickup_header("\n".join([header_text(TASK), *lines]))
+    assert parsed is not None and len(parsed.custom_fields) == len(fields)
+    assert [m.surface_name for m in parsed.mentions if m.entity_type == "Customer"] == [
+        "Example Stores"
+    ]
+
+
 def _seed_clickup_source(db: Any, extra_turns: list[Turn]) -> tuple[str, list[str]]:
     """A ClickUp thread source chunked exactly as intake does; returns ids."""
     turns = [Turn(speaker="ClickUp", t0=None, text=header_text(TASK)), *extra_turns]
@@ -197,9 +212,11 @@ def test_residual_text_goes_to_flat_and_relations_rerun_keeps_structured(
     assert seen == ["Quinn Sample: Sent the revised artwork today."]
     assert all("Task name:" not in t for t in seen)
 
-    from brain.extract.relations import _clear_relations
+    from brain.extract.relations import _drop_stale, _load_identity_index
 
-    _clear_relations(source_id)
+    index = _load_identity_index(source_id, set(), "new-prompt")
+    assert not index.stale, "a new relations prompt never replaces the mapper's rows"
+    _drop_stale(index)
     _mentions, relations, _text = _rows(db, header_id)
     assert len(relations) == 6
 
@@ -464,18 +481,19 @@ def test_metric_hook_runs_only_when_metric_def_exists(
     structured.register_metric_hook(lambda conn, s, c, m, rows: seen.append(len(rows)))
     _add_mapping(client, admin_headers, MAPPING)
     source_id = _seed_csv(db)
-    assert db.execute("SELECT to_regclass('cmap.metric_def')").fetchone()[0] is None
-    structured.map_tabular_source(db, source_id)
-    assert seen == []
-    db.execute("CREATE TABLE cmap.metric_def (id int)")
-    db.execute("DELETE FROM cmap.extraction")
+    # A database that has not had sql/101_metrics.sql applied yet.
+    db.execute("ALTER TABLE cmap.metric_def RENAME TO metric_def_away")
     db.commit()
     try:
         structured.map_tabular_source(db, source_id)
-        assert seen == [2]
+        assert seen == []
     finally:
-        db.execute("DROP TABLE cmap.metric_def")
+        db.rollback()
+        db.execute("ALTER TABLE cmap.metric_def_away RENAME TO metric_def")
+        db.execute("DELETE FROM cmap.extraction")
         db.commit()
+    structured.map_tabular_source(db, source_id)
+    assert seen == [2]
 
 
 # ------------------------------------------------- review findings #789/#793

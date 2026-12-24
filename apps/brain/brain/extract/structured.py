@@ -41,6 +41,15 @@ HEADER_LABELS = ("Task name", "List", "Status", "Assignee", "Due date", "Depende
 _SPEAKER_PREFIX = re.compile(r"^(?:ClickUp:\s+)?")
 _DEPENDENCY = re.compile(r"^\s*(\S+) depends on (\S+)\s*$")
 _CUSTOM_FIELD_LINE = re.compile(r"^Field \[([^\]]+)\]\s+(.+?):\s*(.*)$")
+_CUSTOMER_FIELD_WORDS = {
+    "customer",
+    "customers",
+    "retailer",
+    "retailers",
+    "name",
+    "and",
+    "or",
+}
 # Relation types this mapper writes; the gap-12 report counts these.
 STRUCTURAL_REL_TYPES = ("PERFORMS", "HANDS_OFF_TO", "PRECEDES", "DEPENDS_ON", "PART_OF")
 
@@ -229,10 +238,16 @@ def _build(parsed: ParsedHeader, task_id: str | None) -> None:
         val_clean = cf_val.strip()
         if not val_clean or val_clean.startswith("unresolved_option("):
             continue
-        norm_name = cf_name.casefold()
+        name_words = set(re.findall(r"\w+", cf_name.casefold()))
         # Customer / Retailer extracts as Customer; Buyer stays a role attribute without
         # inventing an unverified Person entity.
-        if "customer" in norm_name or "retailer" in norm_name:
+        # The field must be the customer itself: "Customer approval required" names
+        # a check about one, and its "true" is nobody's name.
+        if (
+            name_words & {"customer", "customers", "retailer", "retailers"}
+            and name_words <= _CUSTOMER_FIELD_WORDS
+            and val_clean.casefold() not in ("true", "false")
+        ):
             cf_key = val_clean.casefold()
             if cf_key in cust_seen:
                 continue
