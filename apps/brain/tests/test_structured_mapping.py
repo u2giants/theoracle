@@ -197,9 +197,11 @@ def test_residual_text_goes_to_flat_and_relations_rerun_keeps_structured(
     assert seen == ["Quinn Sample: Sent the revised artwork today."]
     assert all("Task name:" not in t for t in seen)
 
-    from brain.extract.relations import _clear_relations
+    from brain.extract.relations import _drop_stale, _load_identity_index
 
-    _clear_relations(source_id)
+    index = _load_identity_index(source_id, set(), "new-prompt")
+    assert not index.stale, "a new relations prompt never replaces the mapper's rows"
+    _drop_stale(index)
     _mentions, relations, _text = _rows(db, header_id)
     assert len(relations) == 6
 

@@ -18,6 +18,7 @@ import logging
 import re
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,7 @@ from brain.llm import (
     post_chat_json_body,
 )
 from brain.llm_batch import (
+    FLEX_UNSUPPORTED_ERROR,
     BatchError,
     BatchItem,
     build_responses_batch_jsonl,
@@ -650,6 +652,7 @@ def gate_pending_threads(
         ) as pool:
             futs = {
                 pool.submit(
+                    copy_context().run,
                     _gate_decision_one,
                     cid,
                     header,
@@ -692,6 +695,7 @@ def gate_pending_threads(
             for cid, _cand, _hdr, _sliced, prompt in prepared
         ]
         credit_failed_cids: set[str] = set()
+        no_flex_cids: set[str] = set()
         if use_flex:
 
             def keep_and_save(res: Any) -> None:
@@ -712,6 +716,8 @@ def gate_pending_threads(
                         res.custom_id,
                         res.error,
                     )
+                elif res.error == FLEX_UNSUPPORTED_ERROR:
+                    no_flex_cids.add(res.custom_id)
                 else:
                     # Left pending: the next hourly run retries it on flex,
                     # never at full price.
@@ -745,6 +751,12 @@ def gate_pending_threads(
                     )
                 else:
                     logger.warning("intake_gate flex failed (%s); left pending", exc)
+        if no_flex_cids and settings.brain_intake_gate_batch_enabled:
+            # Same price by batch, for a seat OpenAI does not serve on flex (#1081).
+            logger.warning("intake_gate %s has no flex tier; using batch", effective_model)
+            use_flex, use_batch = False, True
+            prepared = [item for item in prepared if item[0] in no_flex_cids]
+            batch_items = [item for item in batch_items if item.custom_id in no_flex_cids]
         if use_batch and budget is not None:
             batch_items, left_at_cap = _fit_batch_budget(
                 effective_model, batch_items, reserve
@@ -792,6 +804,7 @@ def gate_pending_threads(
             ) as pool:
                 futs = {
                     pool.submit(
+                        copy_context().run,
                         _gate_sync_one,
                         cid,
                         prompt,
