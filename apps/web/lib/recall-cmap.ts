@@ -1,7 +1,7 @@
 // Company Map capture of finished Recall.ai meeting transcripts (plan step 12).
 // When Recall reports a transcript or bot as done, download the final
-// transcript JSON and hand it to the brain as a `transcript` source. The
-// brain's transcript reader already understands Recall's JSON shape.
+// transcript JSON and hand it to the brain, which lists it on /map/meetings
+// (#593). It is never added to the Company Map from here.
 
 import { recallApiKey, recallBaseUrl } from '@/lib/recall';
 import { brainService } from '@/lib/brain-service';

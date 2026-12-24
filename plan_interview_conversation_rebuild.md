@@ -12,7 +12,11 @@ Written 2026-11-18 (EST) by the diagnosing session. Its handoffs were retired 20
 
 ## STATUS
 
-**A fresh session starts at Step 11.** Steps 1–10 are built and live (deployed merge `cd269a6781aabf2774fa0377ebc6d7a44a0f1cee`, 2026-11-18; superseded live by `b6d7e03855384bab6a5003100e28029bd7a40a9d`). The agent reply step is [plan_interview_agent.md](plan_interview_agent.md). Issue:
+**Checked 2026-12-24 (production, read-only): the bot is OFF, and the switch-on set for Monday, Nov 30, 10:30 AM EST never happened.** Last question sent Nov 19; last hourly tick Nov 22; no conversation since Nov 19; 77 of 78 people paused (all but the owner). The database switch `cmap.interview_setting.enabled` is `true`, so only `BRAIN_INTERVIEW_ENABLED` and the pauses keep it silent.
+
+Two later owner rulings come first. Staff review comes last, after accuracy work is complete (2026-12-13). An AI asks staff only in a shared group chat, never privately ([OPS-10](https://github.com/popcre/shared-db/blob/main/docs/business-rules/company-operations-and-systems-of-record.md#ops-10-ai-asks-staff-only-in-a-shared-group-chat), 2026-12-22). This bot messages people one to one, so it stays off until the owner says whether that rule covers it.
+
+**A fresh session starts at Step 11, and only after that answer.** Steps 1–10 are built and live (deployed merge `cd269a6781aabf2774fa0377ebc6d7a44a0f1cee`, 2026-11-18; superseded live by `b6d7e03855384bab6a5003100e28029bd7a40a9d`). The agent reply step is [plan_interview_agent.md](plan_interview_agent.md). Issue:
 https://github.com/u2giants/theoracle/issues/604. Update a row the moment its step lands, citing a
 commit, test path or run id — never a bare number.
 
@@ -29,7 +33,7 @@ commit, test path or run id — never a bare number.
 | 8 | One question in flight; tick only opens a conversation | ✅ live 2026-11-18 | deployed `cd269a67`; tests `apps/brain/tests/test_interview*.py` |
 | 9 | Retire the canned replies and the separate volunteered-thread path | ✅ live 2026-11-18 | deployed `cd269a67`; tests `apps/brain/tests/test_interview*.py` |
 | 10 | Clean up live state (stranded asked questions) | ✅ live 2026-11-18 | deployed `cd269a67`; tests `apps/brain/tests/test_interview*.py` |
-| 11 | Live proof with Albert's own chat, then Ilona, Jen, Carlos, Jessica | 🟡 partial | Albert's chat `dcb04ba8-f347-4e81-97c6-e0c184527f82` live since 2026-11-18; four staff sittings not run |
+| 11 | Live proof with Albert's own chat, then Ilona, Jen, Carlos, Jessica | 🟡 partial; on hold (see above) | Two sittings ran: the owner's (`dcb04ba8-f347-4e81-97c6-e0c184527f82`, 2026-11-18, 6 exchanges) and the first staff sitting (2026-11-19, 3 exchanges, closed `nothing_left`). Remaining: three staff sittings and one live hand-over to a named colleague. Checked 2026-12-24 |
 
 ### What Step 11 still needs (carried from the retired handoffs, 2026-12-24)
 

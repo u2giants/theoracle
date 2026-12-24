@@ -6,6 +6,7 @@ All IDs, names, emails and URLs here are strictly synthetic.
 from __future__ import annotations
 
 import io
+import json
 from collections.abc import Callable
 from typing import Any
 
@@ -189,6 +190,40 @@ def test_scan_keeps_seen_links_and_refusal_quarantines(db: Any, storage: Any) ->
     assert row is None or row[0] == "quarantined" or row[1] is not None
 
 
+@pytest.mark.parametrize("refused", [None, "http_403_denied"])
+@pytest.mark.parametrize(
+    "carrier,kept", [("upload", True), ("message", True), ("secret_message", False)]
+)
+def test_file_used_elsewhere_survives_its_task(
+    db: Any, storage: Any, refused: str | None, carrier: str, kept: bool
+) -> None:
+    sid = _ingest(db, _candidate("a1"))["source_id"]
+    if carrier == "upload":
+        db.execute("UPDATE cmap.source SET origin = NULL WHERE id = %s", (sid,))
+    else:
+        db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread CASCADE")
+        db.execute(
+            "INSERT INTO cmap.intake_thread (origin, thread_key, title, verdict) "
+            "VALUES ('teams_chat', 'C1', 'Synthetic', 'kept')"
+        )
+        db.execute(
+            "INSERT INTO cmap.intake_item (origin, thread_key, external_id, author_ref, "
+            "body_text, raw, content_hash, drop_reason) VALUES ('teams_chat', 'C1', "
+            "'M1', 'Synthetic', 'Synthetic', '{}', 'h1', %s)",
+            ("secret" if carrier == "secret_message" else None,),
+        )
+        db.execute(
+            "INSERT INTO cmap.source_parent_link (source_id, origin, workspace_id, parent_type, "
+            "parent_id, surface) VALUES (%s, 'teams_chat', 'T', 'message', 'M1', 'message')",
+            (sid,),
+        )
+    clickup_files.reconcile_file_links(
+        db, "W1", seen=set(), task_id="T1", denied_reason=refused
+    )
+    row = _source(db, sid)
+    assert (row == ("workspace", [], True)) is kept
+
+
 def test_legacy_link_without_permission_keeps_the_current_audience(db: Any) -> None:
     """A link stored before permissions were kept per parent still constrains."""
     common: dict[str, Any] = {
@@ -232,6 +267,34 @@ def test_replaced_file_leaves_shared_bytes_with_the_other_attachment(
     assert db.execute(
         "SELECT provider_item_id FROM cmap.source WHERE id = %s::uuid", (sid,)
     ).fetchone() == ("a2",)
+
+
+@pytest.mark.parametrize("body", [PDF + b"%v2\n", (403, b"")])
+@pytest.mark.parametrize("owner_gone", [False, True])
+def test_shared_bytes_are_left_by_their_second_attachment(
+    db: Any, storage: Any, body: Any, owner_gone: bool
+) -> None:
+    """#2054: a2's bytes are stored under a1, so a2's own id finds nothing."""
+    sid = _ingest(db, _candidate("a1", "T1"))["source_id"]
+    private = _candidate(
+        "a2", "T2", visibility_scope="restricted", allowed_employee_ids=[ADMIN]
+    )
+    assert _ingest(db, private)["source_id"] == sid
+    if owner_gone:
+        clickup_files.reconcile_file_links(db, "W1", seen=set(), task_id="T1")
+    _ingest(db, private, body)
+    live = db.execute(
+        "SELECT visibility_scope FROM cmap.source WHERE id = %s::uuid "
+        "AND retracted_at IS NULL AND visibility_scope <> 'quarantined'",
+        (sid,),
+    ).fetchone()
+    # Only the open task still carries the old file, unless it dropped it too.
+    assert live == (None if owner_gone else ("workspace",))
+    assert not db.execute(
+        "SELECT 1 FROM cmap.source_parent_link WHERE source_id = %s::uuid "
+        "AND parent_id = 'T2' AND retracted_at IS NULL",
+        (sid,),
+    ).fetchone()
 
 
 def test_returning_bytes_are_current_again(db: Any, storage: Any) -> None:
@@ -502,6 +565,35 @@ def test_protected_page_restricts_its_children(db: Any, storage: Any) -> None:
     assert _live_pages(db) == {"D1:P1": "workspace", "D1:P2": "workspace"}
 
 
+def test_protection_shown_only_in_the_page_list_counts(db: Any, storage: Any) -> None:
+    """#2054: for the page itself as well as everything below it."""
+    child = {"id": "P2", "name": "Two", "content": "Synthetic child"}
+    tree = [{**PAGE, "pages": [child]}]
+    docs = _Docs(tree)
+    docs.sync(db)
+    assert _live_pages(db) == {"D1:P1": "workspace", "D1:P2": "workspace"}
+    docs.set(tree, listing=[{"id": "P1", "protected": True, "pages": [{"id": "P2"}]}])
+    docs.sync(db)
+    assert _live_pages(db) == {}
+
+
+def test_files_follow_a_page_that_becomes_protected(db: Any, storage: Any) -> None:
+    """#2054: even when the pass that downloads files is switched off."""
+    page = {**PAGE, "content": f"Synthetic ![pic]({CDN}/doc1.pdf)"}
+    docs = _Docs([page])
+    media = docs.sync(db)["media_links"]
+    (cand,) = clickup_files.candidates_from_doc_media("W1", media)
+    with _client({"/doc1.pdf": (200, PDF)}) as cli:
+        sid = clickup_files.ingest_attachment_candidate(
+            db, cli, cand, resolver=_public_dns, enqueue_reads=False
+        )["source_id"]
+    db.commit()
+    assert _source(db, sid) == ("workspace", [], True)
+    docs.set([{**page, "protected": True}])
+    docs.sync(db)
+    assert _source(db, sid)[0] == "quarantined"
+
+
 def test_refused_or_cleared_doc_withdraws_its_pages(db: Any, storage: Any) -> None:
     base = "/api/v3/workspaces/W1/docs/D1"
     docs = _Docs([PAGE])
@@ -603,3 +695,248 @@ def test_blank_task_selection_is_refused(client: Any, admin_headers: Any, db: An
             == 422
         )
     assert db.execute("SELECT count(*) FROM cmap.job").fetchone()[0] == 0
+
+
+# --- The collector ----------------------------------------------------------
+
+
+class _Sweep:
+    """Runs the content pass over staged tasks against scripted ClickUp replies."""
+
+    def __init__(self, db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        def no_wait(cli: httpx.Client, url: str, **kw: Any) -> httpx.Response:
+            resp = cli.get(url, **kw)
+            resp.raise_for_status()
+            return resp
+
+        for module in ("clickup_files", "clickup_docs", "sizing"):
+            monkeypatch.setattr(f"brain.intake.{module}.get_retry", no_wait)
+        db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread CASCADE")
+        db.execute(
+            "INSERT INTO cmap.connector_state (origin, status, cursor) "
+            "VALUES ('clickup', 'healthy', '{}') ON CONFLICT (origin) DO UPDATE "
+            "SET cursor = '{}', status = 'healthy'"
+        )
+        self.db = db
+        self.asked: list[str] = []
+        self.routes = _workspace({"id": "OPEN", "private": False})
+        self.routes["/api/v2/space/OPEN/list"] = {"lists": [{"id": "L1"}]}
+
+    def task(self, task_id: str, *names: str, archived: bool = False) -> None:
+        body = {
+            "id": task_id,
+            "name": task_id,
+            "team_id": "W1",
+            "archived": archived,
+            "list": {"id": "L1"},
+            "attachments": [
+                {"id": n, "title": f"{n}.pdf", "url": f"{CDN}/{n}.pdf"} for n in names
+            ],
+        }
+        self.routes[f"/api/v2/task/{task_id}"] = body
+        self.routes[f"/api/v2/task/{task_id}/comment"] = {"comments": []}
+        for name in names:
+            self.routes[f"/{name}.pdf"] = (200, PDF + name.encode())
+        self.db.execute(
+            "INSERT INTO cmap.intake_thread (origin, thread_key, title, verdict) "
+            "VALUES ('clickup', %s, %s, 'kept') ON CONFLICT DO NOTHING",
+            (task_id, task_id),
+        )
+        self.db.execute(
+            "INSERT INTO cmap.intake_item (origin, thread_key, external_id, author_ref, "
+            "body_text, raw, content_hash) VALUES ('clickup', %s, %s, 'ClickUp', 'h', "
+            "%s::jsonb, %s) ON CONFLICT DO NOTHING",
+            (task_id, f"task:{task_id}:header", json.dumps({"id": task_id}), task_id),
+        )
+        self.db.commit()
+
+    def run(self, **kw: Any) -> dict[str, Any]:
+        from brain.config import Settings
+        from brain.intake import collect
+
+        def record(request: httpx.Request) -> httpx.Response:
+            self.asked.append(request.url.path)
+            with _client(self.routes) as inner:
+                return inner.get(request.url)
+
+        with httpx.Client(transport=httpx.MockTransport(record)) as cli:
+            return collect.run_clickup_content(
+                Settings(clickup_api_token="tok-test"),
+                **{
+                    "workspace_id": "W1",
+                    "include_docs": False,
+                    "include_fields_refresh": False,
+                    "client": cli,
+                    "download_client": cli,
+                    "resolver": _public_dns,
+                    "enqueue_reads": False,
+                    **kw,
+                },
+            )
+
+    def live(self) -> list[str]:
+        """Attachments an employee may still search."""
+        self.db.rollback()
+        return [
+            r[0]
+            for r in self.db.execute(
+                "SELECT provider_item_id FROM cmap.source WHERE retracted_at IS NULL "
+                "AND provider_item_type = 'attachment' "
+                "AND visibility_scope = 'workspace' ORDER BY 1"
+            ).fetchall()
+        ]
+
+    def position(self) -> str | None:
+        self.db.rollback()
+        return self.db.execute(
+            "SELECT cursor->>'clickup_content_files_cursor' FROM cmap.connector_state "
+            "WHERE origin = 'clickup'"
+        ).fetchone()[0]
+
+
+@pytest.fixture()
+def sweep(db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch) -> _Sweep:
+    return _Sweep(db, monkeypatch)
+
+
+def test_sweep_drops_files_a_task_no_longer_has(sweep: _Sweep) -> None:
+    sweep.task("T1", "a1", "a2")
+    sweep.run()
+    assert sweep.live() == ["a1", "a2"]
+    sweep.task("T1", "a2")
+    assert sweep.run()["files_unlinked"] == 1
+    assert sweep.live() == ["a2"]
+
+
+def test_archived_task_keeps_its_files(sweep: _Sweep) -> None:
+    """OPS-11: an archived task is a normal task."""
+    sweep.task("T1", "a1")
+    sweep.run()
+    sweep.task("T1", "a1", archived=True)
+    assert sweep.run()["files_unlinked"] == 0
+    assert sweep.live() == ["a1"]
+
+
+def test_one_refused_task_loses_only_its_own_files(sweep: _Sweep) -> None:
+    sweep.task("T1", "a1")
+    sweep.task("T2", "a2")
+    sweep.run()
+    sweep.routes["/api/v2/task/T1"] = (403, {})
+    report = sweep.run()
+    assert (report["status"], report["files_unlinked"]) == ("healthy", 1)
+    assert sweep.live() == ["a2"]
+
+
+@pytest.mark.parametrize("status", [401, 429, 500, 503])
+def test_an_outage_withdraws_nothing(sweep: _Sweep, status: int) -> None:
+    sweep.task("T1", "a1")
+    sweep.run()
+    sweep.routes["/api/v2/task/T1"] = (status, {})
+    report = sweep.run()
+    assert report["interrupted"] is True and report["status"] != "healthy"
+    assert sweep.live() == ["a1"]
+
+
+@pytest.mark.parametrize("spaces", [(401, {}), (403, {}), (429, {}), {"spaces": []}])
+def test_a_refusal_during_a_wider_failure_withdraws_nothing(
+    sweep: _Sweep, spaces: Any
+) -> None:
+    """The task is refused because the sign-in stopped working part-way through."""
+    sweep.task("T1", "a1")
+    sweep.run()
+
+    def refuse(_request: httpx.Request) -> Any:
+        sweep.routes["/api/v2/team/W1/space"] = spaces
+        return 403, {}
+
+    sweep.routes["/api/v2/task/T1"] = refuse
+    assert sweep.run()["interrupted"] is True
+    assert sweep.live() == ["a1"]
+
+
+def test_limited_sweep_finishes_each_task_and_starts_over(sweep: _Sweep) -> None:
+    """#1092 pt 13: no file is skipped and earlier tasks are visited again."""
+    sweep.task("T1", "a1", "a2")
+    sweep.task("T2", "a3")
+    sweep.run(max_attachments=1)
+    assert (sweep.live(), sweep.position()) == (["a1", "a2"], "T1")
+    sweep.run(max_attachments=5)
+    assert (sweep.live(), sweep.position()) == (["a1", "a2", "a3"], None)
+    sweep.run(max_tasks=1)
+    assert sweep.position() == "T1"
+    sweep.run(max_tasks=5)
+    assert sweep.position() is None
+
+
+def test_withdrawn_task_is_not_fetched_when_targeted(sweep: _Sweep) -> None:
+    """#1104 pt 1."""
+    sweep.task("T1", "a1")
+    sweep.db.execute(
+        "UPDATE cmap.intake_item SET retracted_at = now(), suppress_recollect = true"
+    )
+    sweep.db.commit()
+    sweep.run(task_ids=["T1"])
+    assert not [p for p in sweep.asked if p.startswith("/api/v2/task/")]
+    assert sweep.live() == []
+
+
+def test_expired_link_is_refreshed_in_the_sweep(sweep: _Sweep) -> None:
+    sweep.task("T1", "a1")
+    stale = sweep.routes["/api/v2/task/T1"]
+    fresh = {**stale, "attachments": [{"id": "a1", "url": f"{CDN}/fresh.pdf"}]}
+    sweep.routes["/a1.pdf"] = (403, {})
+    sweep.routes["/fresh.pdf"] = (200, PDF)
+    replies = iter([stale, fresh])
+    sweep.routes["/api/v2/task/T1"] = lambda _r: next(replies)
+    assert sweep.run()["files_created"] == 1
+    assert sweep.live() == ["a1"]
+
+
+def test_interrupted_pass_fails_its_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    from brain.intake import collect
+
+    job = {"id": "00000000-0000-4000-8000-000000000001", "payload": {"mode": "clickup_content"}}
+    report: dict[str, Any] = {"status": "rate_limited", "error": "http_429"}
+    monkeypatch.setattr(collect, "run_clickup_content", lambda *_a, **_k: report)
+    collect.handle_intake_collect(job)
+    report["interrupted"] = True
+    with pytest.raises(RuntimeError, match="http_429"):
+        collect.handle_intake_collect(job)
+
+
+@pytest.mark.parametrize("scope", ["restricted", "quarantined"])
+def test_hourly_intake_never_widens_a_task(db: Any, storage: Any, scope: str) -> None:
+    """#1092 pt 1."""
+    from datetime import UTC, datetime
+
+    from brain.intake.ingest import ingest_thread
+
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread CASCADE")
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, title, verdict) "
+        "VALUES ('clickup', 'T1', 'Synthetic', 'kept')"
+    )
+    db.execute(
+        "INSERT INTO cmap.intake_item (origin, thread_key, external_id, author_ref, "
+        "body_text, raw, content_hash, sent_at) VALUES ('clickup', 'T1', "
+        "'task:T1:header', 'ClickUp', 'Synthetic first wording', '{}', 'h1', now())"
+    )
+
+    def ingest() -> tuple[str, tuple[Any, ...]]:
+        outcome, _ = ingest_thread(db, "clickup", "T1", "Synthetic", datetime.now(UTC))
+        row = db.execute(
+            "SELECT s.visibility_scope, s.allowed_employee_ids::text[], s.map_eligible "
+            "FROM cmap.intake_thread t JOIN cmap.source s ON s.id = t.source_id"
+        ).fetchone()
+        return outcome, row
+
+    assert ingest() == ("created", ("workspace", [], True))
+    allowed = [ADMIN] if scope == "restricted" else []
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = %s, map_eligible = false, "
+        "allowed_employee_ids = %s::uuid[]",
+        (scope, allowed),
+    )
+    assert ingest() == ("unchanged", (scope, allowed, False))
+    db.execute("UPDATE cmap.intake_item SET body_text = 'Synthetic second wording'")
+    assert ingest() == ("versioned", (scope, allowed, False))
