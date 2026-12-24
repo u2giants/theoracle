@@ -1077,19 +1077,6 @@ def _record_process_notes(conn: Any, source_id: str, marker: dict[str, Any]) -> 
     )
 
 
-def _record_usage(job_id: Any, usage: dict[str, int]) -> None:
-    """Log the job's model usage into ``cmap.job.payload.usage`` (plan §11)."""
-    if job_id is None or not usage:
-        return
-    with get_pool().connection() as conn:
-        conn.execute(
-            "UPDATE cmap.job SET payload = jsonb_set(payload, '{usage}', %s::jsonb) "
-            "WHERE id = %s",
-            (Json(usage), job_id),
-        )
-        conn.commit()
-
-
 # --------------------------------------------------------------------- runs
 
 

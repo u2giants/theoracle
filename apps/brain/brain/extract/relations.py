@@ -51,6 +51,7 @@ from brain.extract.structured import deterministic_relation_ids_sql
 from brain.extract.tables import plan_table
 from brain.intake import email_files
 from brain.interview.conversation import awaits_reply, source_chain_ended
+from brain.job_usage import record_job_usage
 from brain.llm import (
     OPENAI_BASE_URL,
     credit_breaker_open,
@@ -1176,19 +1177,6 @@ def _embed_new_mentions(result: ChunkResult, counters: _Counters) -> None:
     vectors = embed_texts(texts, counters.settings, counters.usage)
     for mention, vector in zip(result.new_mentions, vectors, strict=True):
         mention.vector = vector
-
-
-def _record_usage(job_id: Any, usage: dict[str, int]) -> None:
-    """Log the job's model usage into ``cmap.job.payload.usage`` (plan §11)."""
-    if job_id is None or not usage:
-        return
-    with get_pool().connection() as conn:
-        conn.execute(
-            "UPDATE cmap.job SET payload = jsonb_set(payload, '{usage}', %s::jsonb) "
-            "WHERE id = %s",
-            (Json(usage), job_id),
-        )
-        conn.commit()
 
 
 def _record_drop_reasons(
@@ -2330,7 +2318,7 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
                     unsettled_siblings.pop(str(sib_jid), None)
             except Exception:
                 # Tokens already spent are recorded even when a refusal ends the job.
-                _record_usage(job.get("id"), counters.usage)
+                record_job_usage(job.get("id"), counters.usage)
                 raise
             finally:
                 for sib_jid in unsettled_siblings.values():
@@ -2416,7 +2404,7 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
                     continue
                 written += 1
                 relation_count += len(result.relations)
-    _record_usage(job.get("id"), counters.usage)
+    record_job_usage(job.get("id"), counters.usage)
     if superseded:
         return
     _record_drop_reasons(
