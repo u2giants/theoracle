@@ -145,19 +145,24 @@ def test_a_line_about_other_items_proves_nothing_here() -> None:
     assert checked(both, "2026-03-04", "3.4.2026 Kim: files for") == d(4)
 
 
-def test_unlisted_product_type_reason_and_factory_are_dropped() -> None:
+def test_designflows_own_files_date_wins_over_the_mail() -> None:
+    recorded = sample(d(24), files_sent=d(20))
+    assert ls.judge(recorded, read(d(4)), DAYS).step == "files_sent"
+    assert ls.judge(recorded, read(None), DAYS).step == "files_sent"
+
+
+def test_unlisted_product_type_and_reason_are_dropped() -> None:
     passage = line("3.4.2026 Kim: Acme says the printer is busy", d(4))
     reply = {
         "product_type": "Spaceship",
-        "factory": {"name": "Zenith", "passage": "p1", "quote": "Acme says"},
         "reason": {"kind": "bad_luck", "passage": "p1", "quote": "printer is busy"},
     }
     got = ls.check_reading(reply, [passage], sample(d(24)), set(DAYS[ls.SAMPLING]))
-    assert (got.product_type, got.factory, got.reason) == (None, None, "not_stated")
+    assert (got.product_type, got.reason) == (None, "not_stated")
     reply["product_type"] = "Plain Canvas"
-    reply["factory"]["name"], reply["reason"]["kind"] = "Acme", "factory_busy"
+    reply["reason"]["kind"] = "factory_busy"
     got = ls.check_reading(reply, [passage], sample(d(24)), set(DAYS[ls.SAMPLING]))
-    assert (got.product_type, got.factory, got.reason) == ("Plain Canvas", "Acme", "factory_busy")
+    assert (got.product_type, got.reason) == ("Plain Canvas", "factory_busy")
 
 
 # --------------------------------------------------- the daily run, stored
@@ -193,7 +198,7 @@ def model(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         prompts.append(messages[0]["content"])
         on = today - timedelta(days=27)
         reply = {
-            "product_type": "Plain Canvas", "factory": None,
+            "product_type": "Plain Canvas",
             "files_sent": {"date": on.isoformat(), "passage": "p1", "quote": "here are the files"},
             "reason": None,
         }
@@ -237,9 +242,9 @@ def store(db: Any, n: int, factory_days: int, batch: int | None = None) -> None:
     approved = d(1) + timedelta(days=n if batch is None else batch)
     item = sample(
         approved + timedelta(days=1 + factory_days), item_id=n,
-        submitted=approved - timedelta(days=2), approved=approved,
+        submitted=approved - timedelta(days=2), approved=approved, factory="Acme",
     )
-    reading = read(approved + timedelta(days=1), factory="Acme", reason="factory_busy")
+    reading = read(approved + timedelta(days=1), reason="factory_busy")
     ls._save(db, item, reading, ls.judge(item, reading, DAYS), "h")
 
 
@@ -266,3 +271,15 @@ def test_a_step_that_keeps_its_time_is_no_pattern(db: Any) -> None:
     store(db, 6, 30)  # one slow batch is reported, but changes no stage time
     (pattern, *_) = [p for p in ls.load_patterns(db, d(1, 6)) if p["by"] == "product_type"]
     assert (pattern["over"], pattern["suggestion"]) == (1, "")
+
+
+def test_record_gap_counts_what_the_missing_date_hid(db: Any) -> None:
+    def add(n: int, reading: ls.Reading, **over: Any) -> None:
+        item = sample(d(24), item_id=n, approved=d(3) + timedelta(days=n), **over)
+        ls._save(db, item, reading, ls.judge(item, reading, DAYS), "h")
+
+    assert ls.load_record_gap(db, d(1, 6)) == {"late": 0, "not_recorded": 0, "cause_hidden": 0}
+    add(1, read(None))  # no date anywhere
+    add(2, read(d(6)))  # only mail had it
+    add(3, read(None), files_sent=d(7))  # DesignFlow had it
+    assert ls.load_record_gap(db, d(1, 6)) == {"late": 3, "not_recorded": 2, "cause_hidden": 1}

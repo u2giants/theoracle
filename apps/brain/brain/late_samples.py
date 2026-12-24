@@ -98,9 +98,21 @@ WHERE l.itemheader_id_fk IS NOT NULL AND l.status = ANY(%s)
 ORDER BY l.itemheader_id_fk, l.id
 """
 ITEMS_SQL = """
-SELECT item_id_pk, upper(btrim(item_num_id)), btrim(coalesce(item_descr_name, ''))
-FROM dflow_prod."itemHeader"
-WHERE item_id_pk = ANY(%s) AND nullif(btrim(item_num_id), '') IS NOT NULL
+SELECT i.item_id_pk, upper(btrim(i.item_num_id)), btrim(coalesce(i.item_descr_name, '')),
+  concat_ws(' | ', type."mgCategory", type.mg_desc, sub.mg_desc), i.lic_vendor_sent_date
+FROM dflow_prod."itemHeader" i
+LEFT JOIN dflow_prod."merchGroup" type ON type.mg_id = i.udf_merchgroup01_id
+LEFT JOIN dflow_prod."merchGroup" sub ON sub.mg_id = i.udf_merchgroup02_id
+WHERE i.item_id_pk = ANY(%s) AND nullif(btrim(i.item_num_id), '') IS NOT NULL
+"""
+# The factory on the item's production POs, when they all name the same one.
+FACTORIES_SQL = """
+SELECT upper(btrim(d."itemNo")), min(btrim(v."vendorDesc"))
+FROM dflow_prod."ProdOrderDetail" d
+JOIN dflow_prod."ProdOrderHeader" h ON h."prodOrderNo"::text = d."prodOrderNo"::text
+JOIN dflow_prod."externalVendor" v ON btrim(v."vendorCode") = btrim(h."vendorCode")
+WHERE upper(btrim(d."itemNo")) = ANY(%s) AND nullif(btrim(v."vendorDesc"), '') IS NOT NULL
+GROUP BY 1 HAVING count(DISTINCT btrim(v."vendorDesc")) = 1
 """
 # The customer's order, or our production order when that came first.
 ORDERS_SQL = """
@@ -158,6 +170,9 @@ class Sample:
     revision_days: int
     submissions: int
     ordered: date | None = None
+    merch: str = ""  # category | MG01 | MG02
+    factory: str | None = None
+    files_sent: date | None = None  # DesignFlow's own "sent to vendor" date
 
 
 @dataclass
@@ -165,7 +180,6 @@ class Reading:
     """What the mail shows about one sample; every date has its words."""
 
     product_type: str | None = None
-    factory: str | None = None
     files_sent: date | None = None
     reason: str = "not_stated"
     proof: dict[str, Any] = field(default_factory=dict)
@@ -240,16 +254,21 @@ def read_designflow(settings: Settings, since: date) -> tuple[list[Sample], Stag
             i for i, records in by_item.items()
             if any(s == PHOTOS and on >= since for s, on, _ in records)
         ]
-        samples = [
-            s for item_id, sku, description in src.execute(ITEMS_SQL, (recent,)).fetchall()
-            if (s := build_sample(item_id, sku, description, by_item[item_id]))
-            and s.photos >= since
-        ]
-        ordered = dict(
-            src.execute(ORDERS_SQL, {"skus": [s.sku for s in samples]}).fetchall()
-        )
+        samples: list[Sample] = []
+        for item_id, sku, description, merch, sent in src.execute(ITEMS_SQL, (recent,)).fetchall():
+            sample = build_sample(item_id, sku, description, by_item[item_id])
+            if sample is None or sample.photos < since:
+                continue
+            sample.merch = merch
+            sent_at = parse_event_date(sent) if sent else None
+            sample.files_sent = sent_at.date() if sent_at else None
+            samples.append(sample)
+        skus = [s.sku for s in samples]
+        ordered: dict[str, date] = dict(src.execute(ORDERS_SQL, {"skus": skus}).fetchall())
+        factories: dict[str, str] = dict(src.execute(FACTORIES_SQL, (skus,)).fetchall())
     for sample in samples:
         sample.ordered = ordered.get(sample.sku)
+        sample.factory = factories.get(sample.sku)
     return samples, dict(days)
 
 
@@ -367,20 +386,14 @@ def check_reading(
         out.product_type = str(reply["product_type"])
     entry = reply.get("files_sent")
     out.files_sent = _shown_date(entry, by_key, sample)
-    if out.files_sent:
+    if out.files_sent and isinstance(entry, dict):
         source_id = by_key[str(entry["passage"])]["source_id"]
         out.proof["files_sent"] = {**entry, "source_id": source_id}
-    for name, key in (("factory", "name"), ("reason", "kind")):
-        entry = reply.get(name)
-        passage = _quoted(entry, by_key, sample.sku)
-        value = str(entry.get(key) or "").strip() if passage else ""
-        if name == "factory" and value and _flat(value) in _flat(passage["text"]):
-            out.factory = value[:80]
-        elif name == "reason" and value in REASONS:
-            out.reason = value
-        else:
-            continue
-        out.proof[name] = {**entry, "source_id": passage["source_id"]}
+    entry = reply.get("reason")
+    passage = _quoted(entry, by_key, sample.sku)
+    if passage and isinstance(entry, dict) and str(entry.get("kind")) in REASONS:
+        out.reason = str(entry["kind"])
+        out.proof["reason"] = {**entry, "source_id": passage["source_id"]}
     return out
 
 
@@ -420,6 +433,7 @@ def _prompt(sample: Sample, passages: list[dict[str, Any]], product_types: set[s
     text = PROMPT_PATH.read_text(encoding="utf-8")
     for name, value in (
         ("sku", sample.sku), ("description", sample.description[:300]),
+        ("merch", sample.merch or "not recorded"),
         ("approved", str(sample.approved)), ("photos", str(sample.photos)),
         ("product_types", json.dumps(sorted(product_types), ensure_ascii=False)),
         ("passages", mail or "(no mail names this item)"),
@@ -441,7 +455,7 @@ def judge(sample: Sample, reading: Reading, days: StageDays) -> Verdict:
         return Verdict("not_judged")
     review_allowed = int(review + (again or 0) * (sample.submissions - 1))
     making_allowed = int(sampling)
-    files = reading.files_sent
+    files = sample.files_sent or reading.files_sent
     # Only a customer's order excuses a wait, and only when our files came after it.
     # Asking the factory late is our own delay.
     ready, order = sample.approved, sample.ordered
@@ -486,7 +500,7 @@ def _stored(conn: Any) -> dict[int, tuple[str, Reading]]:
     ).fetchall():
         files_sent = date.fromisoformat(raw["files_sent"]) if raw.get("files_sent") else None
         out[item_id] = (read_hash, Reading(
-            raw.get("product_type"), raw.get("factory"), files_sent,
+            raw.get("product_type"), files_sent,
             raw.get("reason") or "not_stated", raw.get("proof") or {},
         ))
     return out
@@ -494,7 +508,8 @@ def _stored(conn: Any) -> dict[int, tuple[str, Reading]]:
 
 def _save(conn: Any, sample: Sample, reading: Reading, verdict: Verdict, read_hash: str) -> None:
     raw = {
-        "product_type": reading.product_type, "factory": reading.factory,
+        "product_type": reading.product_type,
+        "files_recorded": sample.files_sent is not None,
         "files_sent": reading.files_sent and reading.files_sent.isoformat(),
         "reason": reading.reason, "proof": reading.proof,
     }
@@ -509,7 +524,7 @@ def _save(conn: Any, sample: Sample, reading: Reading, verdict: Verdict, read_ha
         "spans = EXCLUDED.spans, reading = EXCLUDED.reading, read_hash = EXCLUDED.read_hash, "
         "source_ids = EXCLUDED.source_ids, judged_at = now()",
         (
-            sample.item_id, sample.sku, sample.licensor, reading.product_type, reading.factory,
+            sample.item_id, sample.sku, sample.licensor, reading.product_type, sample.factory,
             sample.approved, sample.photos, verdict.step, verdict.late_days, reading.reason,
             Json(verdict.spans), Json(raw), read_hash,
             sorted({p["source_id"] for p in reading.proof.values()}),
@@ -650,3 +665,23 @@ def load_patterns(conn: Any, today: date | None = None) -> list[dict[str, Any]]:
             "suggestion": _suggestion(step, by, name, [s for _, _, s in rows]),
         })
     return sorted(out, key=lambda p: (-p["main_cause"], -p["over"], p["step"], p["by"], p["name"]))
+
+
+def load_record_gap(conn: Any, today: date | None = None) -> dict[str, int]:
+    """How often DesignFlow did not say when the factory got our files, and what that hid.
+
+    Counted in late batches: how many there were, how many had no date in
+    DesignFlow, and how many stayed without a cause because mail gave none either.
+    """
+    since = (today or date.today()) - timedelta(days=WINDOW_DAYS)
+    late, unrecorded, hidden = conn.execute(
+        "SELECT count(*), count(*) FILTER (WHERE NOT recorded), "
+        "count(*) FILTER (WHERE NOT recorded AND NOT dated AND unknown) FROM ("
+        "  SELECT bool_or(coalesce((reading->>'files_recorded')::boolean, false)) AS recorded, "
+        "    bool_or(spans ? 'files_sent') AS dated, bool_and(step = 'cause_not_known') AS unknown "
+        "  FROM cmap.sample_delay WHERE photos_on >= %s "
+        "    AND step NOT IN ('on_time', 'waiting_for_order', 'not_judged') "
+        "  GROUP BY licensor, approved_on, photos_on) batch",
+        (since,),
+    ).fetchone()
+    return {"late": late, "not_recorded": unrecorded, "cause_hidden": hidden}
