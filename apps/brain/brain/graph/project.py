@@ -259,15 +259,19 @@ def _load_edges(
                 "s.effective_date, s.origin, s.kind FROM cmap.chunk ch "
                 "JOIN cmap.source s ON s.id = ch.source_id "
                 "WHERE s.map_eligible = true AND s.retracted_at IS NULL "
-                "AND s.visibility_scope = 'workspace') "
+                "AND s.visibility_scope = 'workspace'), "
+                # #1920: mention is the largest table; read it once, not once
+                # for each end of a relation.
+                "resolved AS MATERIALIZED (SELECT id, entity_id FROM cmap.mention "
+                "WHERE entity_id IS NOT NULL) "
                 "SELECT fm.entity_id AS from_id, tm.entity_id AS to_id, r.rel_type, "
                 "lc.source_id, r.description, r.stance, r.confidence, r.quote, r.chunk_id, "
                 "lc.source_role, lc.authority_tier, lc.effective_date, lc.origin, lc.kind "
                 "FROM live_chunks lc JOIN cmap.relation r ON r.chunk_id = lc.id "
-                "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
-                "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
-                "WHERE fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
-                "AND r.status = 'current' AND r.valid_to IS NULL AND r.retracted_at IS NULL"
+                "JOIN resolved fm ON fm.id = r.from_mention_id "
+                "JOIN resolved tm ON tm.id = r.to_mention_id "
+                "WHERE r.status = 'current' AND r.valid_to IS NULL "
+                "AND r.retracted_at IS NULL"
             ).fetchall()
     groups: dict[tuple[str, str, str], dict[str, Any]] = {}
     # #768 Step 3.2: concept-level authority rules boost the designated
