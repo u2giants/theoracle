@@ -915,7 +915,7 @@ def _is_payload_too_large_error(exc: BaseException) -> bool:
     )
 
 
-def post_chat_with_rescue(
+def post_chat_with_rescue(  # noqa: C901 - over the limit before the check existed
     payload: dict[str, Any],
     *,
     settings: Settings,
@@ -1389,7 +1389,7 @@ def _post_subq(
         _SUBQ_SLOTS.release()
 
 
-def _post_chat_to(
+def _post_chat_to(  # noqa: C901 - over the limit before the check existed
     payload: dict[str, Any],
     *,
     base_url: str,

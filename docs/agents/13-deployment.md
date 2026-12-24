@@ -43,3 +43,6 @@ Runtime env vars live in Vercel project settings, the Coolify service environmen
 - **Repo is authoritative; the platform owns runtime.** Env vars, secrets and domains live in Vercel / Coolify / Supabase — never in CI shell commands, images, or committed `.env*` (except `.env.example`).
 - **Schema changes only through the approved migration path** (`pnpm db:migrate` for generated `0NNN_*.sql`; Supabase MCP `apply_migration` for hand-written `sql/*.sql`).
 - **Drift check is advisory** and runs only in `pr-check.yml`.
+- **Brain code quality is advisory** (#2107): the `brain code quality (advisory)` job in `brain-ci.yml` checks types and function size in `apps/brain/brain`. It never blocks a merge; do not add it to the "Require brain tests" ruleset. Files and functions that failed before the check existed are exempt, and both lists may only shrink: a new exemption needs a reason in the pull request.
+  - Take a file off the type list: delete its line under `[[tool.mypy.overrides]]` in `apps/brain/pyproject.toml`, run `uv run mypy` in `apps/brain`, and fix what it reports without changing behaviour.
+  - Take a function off the size list: split it to 25 decision paths or fewer, delete its `# noqa: C901`, and run `uv run ruff check brain --select C901 --config "lint.mccabe.max-complexity=25"`.

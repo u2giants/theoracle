@@ -1131,7 +1131,7 @@ def _mail_refs(conn: Any, client: httpx.Client, item_id: str) -> list[FileRef]:
     return []
 
 
-def capture_message(
+def capture_message(  # noqa: C901 - over the limit before the check existed
     conn: Any, client: httpx.Client, row: tuple, *, judge: Any = None
 ) -> dict[str, int]:
     """Capture every file on one message, committing after each file.

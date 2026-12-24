@@ -855,7 +855,7 @@ def _match_previous(
     return out
 
 
-def _level0_membership(
+def _level0_membership(  # noqa: C901 - over the limit before the check existed
     edges: list[dict[str, Any]],
     entity_ids: list[str],
     entity_sources: dict[str, set[str]] | None = None,
@@ -984,7 +984,7 @@ def _level0_membership(
     }
 
 
-def _fold_leftovers(
+def _fold_leftovers(  # noqa: C901 - over the limit before the check existed
     membership: list[int],
     adjacency: dict[tuple[int, int], float],
     entity_sources: list[set[str]],
@@ -2226,7 +2226,7 @@ def _area_people_bulk(conn: psycopg.Connection, entity_ids: list[str]) -> dict[s
     return out
 
 
-def _vet_question_groups(
+def _vet_question_groups(  # noqa: C901 - over the limit before the check existed
     conn: psycopg.Connection,
     groups: list[tuple[list[str], list[str]]],
     frontier: _Frontier,
@@ -3030,7 +3030,7 @@ def _repair_reports(conn: psycopg.Connection) -> None:
     compose_fallbacks(conn)
 
 
-def run_communities(settings: Settings | None = None) -> dict[str, Any]:
+def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa: C901 - over the limit before the check existed
     """Detect communities and write their reports at levels 0, 1 and 2.
 
     Level 0 is Leiden per function bucket, level 1 is one report per function

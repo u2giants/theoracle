@@ -236,7 +236,7 @@ def _ev_ref(e: dict[str, Any]) -> dict[str, str]:
     return {"event_id": e["id"], "quote": e["quote"]}
 
 
-def evaluate_rule(
+def evaluate_rule(  # noqa: C901 - over the limit before the check existed
     rule: dict[str, Any], evs: list[dict[str, Any]], kind: str | None, open_case: bool
 ) -> tuple[str, list[dict[str, str]]]:
     """``(status, evidence)`` with status passing|violated|unknown|pending."""
