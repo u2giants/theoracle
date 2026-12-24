@@ -9,12 +9,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import Depends
 from fastapi.testclient import TestClient
 from psycopg_pool import PoolTimeout
 
 from brain import questions, worker
 from brain.config import get_settings
-from brain.db import get_pool
+from brain.db import get_pool, page_connections
 
 
 def test_jobs_wait_only_while_a_question_is_answered(
@@ -108,6 +109,27 @@ def test_a_page_answers_while_jobs_hold_every_shared_connection(
         with pytest.raises(PoolTimeout), get_pool().connection(timeout=0.1):
             pass
         response = client.get("/map/company", headers=user_headers)
+    assert response.status_code == 200
+
+
+def test_privacy_checks_pass_while_slow_pages_hold_every_page_connection(
+    db: Any, client: TestClient, user_headers: dict[str, str]
+) -> None:
+    """Questions go through the same checks, so a full page pool must not stop them."""
+    del db
+    from brain.api.deps import current_user
+    from brain.main import app
+
+    path = "/test-only-no-database"
+    app.add_api_route(path, lambda: {}, dependencies=[Depends(current_user)])
+    try:
+        with ExitStack() as held:
+            with page_connections():
+                for _ in range(get_settings().brain_db_page_pool_size):
+                    held.enter_context(get_pool().connection(timeout=10))
+            response = client.get(path, headers=user_headers)
+    finally:
+        app.router.routes.pop()
     assert response.status_code == 200
 
 
