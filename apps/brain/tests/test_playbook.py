@@ -1,0 +1,107 @@
+"""#520 I6: a job's page is built from cited facts only, and is always current."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from flow_seed import entity, make_flow, mention, relation, source
+
+from brain import gaps
+
+
+@pytest.fixture()
+def seeded(db: Any) -> dict[str, str]:
+    flow = make_flow(
+        db,
+        "Get approval",
+        [
+            {"name": "Draw", "performer": "Designer", "output": "Artwork"},
+            {"name": "Submit", "performer": "Coordinator", "system": "Portal"},
+            {"name": "Record answer", "performer": "Coordinator"},
+            {"name": "Release", "performer": "Buyer", "ends_process": True},
+            {"name": "File", "ends_process": True},
+        ],
+    )
+    make_flow(db, "Pay bills", [{"name": "Pay", "performer": "Clerk"}])
+    src = source(db, "Licensor guide")
+    process = mention(db, src, flow["process"], "Get approval", "Process", "Get approval")
+    for name, kind, rel in (
+        ("Two rounds only", "Rule", "APPLIES_TO"),
+        ("Licensor is slow", "Issue", "CAUSES"),
+    ):
+        thing = mention(db, src, entity(db, name, kind), name, kind, f"{name}.")
+        relation(db, thing, process, rel)
+    rush = mention(db, src, entity(db, "Rush", "Exception"), "Rush", "Exception", "Rush.")
+    relation(db, process, rush, "EXCEPT_WHEN")
+    db.commit()
+    gaps.refresh_gaps()
+    return {
+        "role": entity(db, "Coordinator", "Role"), "process": flow["process"], "guide": src,
+    }
+
+
+def _page(client: TestClient, headers: dict[str, str], entity_id: str) -> dict[str, Any]:
+    response = client.get(f"/playbook/{entity_id}", headers=headers)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_role_page_contents_cited(
+    db: Any, client: TestClient, user_headers: dict[str, str], seeded: dict[str, str]
+) -> None:
+    page = _page(client, user_headers, seeded["role"])
+    (process,) = page["processes"]
+    assert process["title"] == "Get approval"
+    submit, record = process["steps"]
+    assert (submit["name"], submit["from"], submit["to"]) == ("Submit", "Designer", "")
+    assert submit["system"] == "Portal"
+    assert (record["from"], record["to"]) == ("", "Buyer")
+    assert [r["name"] for r in page["rules"]] == ["Two rounds only"]
+    assert [e["name"] for e in page["exceptions"]] == ["Rush"]
+    assert [p["name"] for p in page["problems"]] == ["Licensor is slow"]
+    assert any("who does this: 5. File?" in u["question"] for u in page["unknowns"])
+    # Every stated fact carries a source.
+    stated = [*process["steps"], *page["rules"], *page["exceptions"], *page["problems"]]
+    assert stated and all(item["sources"] for item in stated)
+    # Another job's work never appears.
+    assert "Pay bills" not in str(page)
+
+
+def test_page_follows_its_sources(
+    db: Any, client: TestClient, user_headers: dict[str, str], seeded: dict[str, str]
+) -> None:
+    db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (seeded["guide"],))
+    db.commit()
+    page = _page(client, user_headers, seeded["role"])
+    assert page["rules"] == page["exceptions"] == page["problems"] == []
+    assert page["processes"]
+
+
+def test_person_page_covers_their_role(
+    db: Any, client: TestClient, user_headers: dict[str, str], seeded: dict[str, str]
+) -> None:
+    person = entity(db, "Ann Example", "Person")
+    db.execute(
+        "INSERT INTO cmap.person_role_map (person_entity_id, role_entity_id, origin) "
+        "VALUES (%s, %s, 'admin')",
+        (person, seeded["role"]),
+    )
+    db.commit()
+    page = _page(client, user_headers, person)
+    assert page["job"]["linked"] == [{"id": seeded["role"], "name": "Coordinator"}]
+    assert [p["title"] for p in page["processes"]] == ["Get approval"]
+    assert [p["name"] for p in _page(client, user_headers, seeded["role"])["job"]["linked"]] == [
+        "Ann Example"
+    ]
+
+
+def test_jobs_listed_and_other_things_have_no_page(
+    client: TestClient, user_headers: dict[str, str], seeded: dict[str, str]
+) -> None:
+    jobs = client.get("/playbook", headers=user_headers).json()["jobs"]
+    assert [j["name"] for j in jobs] == ["Buyer", "Clerk", "Coordinator", "Designer"]
+    missing = client.get(f"/playbook/{seeded['process']}", headers=user_headers)
+    assert missing.status_code == 404
+    assert client.get("/playbook").status_code == 401

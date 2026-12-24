@@ -35,8 +35,6 @@ MAX_FLOWS = 5
 MAX_DECISIONS = 3
 MAX_QUESTIONS = 3
 ACCOUNT_TYPES = ("Customer", "Licensor", "Vendor")
-# Optional #520 I6 role playbooks; used only when the table exists and has rows.
-PLAYBOOK_TABLE = "cmap.role_playbook"
 
 
 def _exists(conn: Any, regclass: str) -> bool:
@@ -203,12 +201,6 @@ def _open_conflicts(conn: Any, entity_ids: list[str]) -> int:
     )
 
 
-def _playbook_available(conn: Any) -> bool:
-    if not _exists(conn, PLAYBOOK_TABLE):
-        return False
-    return conn.execute(f"SELECT EXISTS (SELECT 1 FROM {PLAYBOOK_TABLE})").fetchone()[0]
-
-
 def starter_prompts(slice_: dict[str, Any]) -> list[dict[str, str]]:
     """Exactly three prompts, by fixed rules: synthesis, gap, correction."""
     role = (slice_.get("role") or {}).get("name") or slice_["employee"].get("role")
@@ -273,7 +265,6 @@ def build_slice(conn: Any, employee_id: str) -> dict[str, Any] | None:
         "decisions": _decisions(conn, function_id, employee_id),
         "open_questions": _questions(conn, employee["id"], entity_ids),
         "open_conflicts": _open_conflicts(conn, entity_ids),
-        "playbook_available": _playbook_available(conn),
     }
     slice_["starter_prompts"] = starter_prompts(slice_)
     return slice_

@@ -70,6 +70,7 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
   const headers = new Headers();
   headers.set('x-brain-token', config.token);
   headers.set('x-user-id', authUserId);
+  if (ctx.impersonating) headers.set('x-viewing-as', '1');
   const contentType = req.headers.get('content-type');
   if (contentType) {
     headers.set('content-type', contentType);
