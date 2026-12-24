@@ -35,3 +35,12 @@ def test_continuation_requires_progress(monkeypatch, completed, remaining, prior
     else:
         queue.assert_not_called()
     recommend.assert_called_once_with()
+
+
+def test_a_small_cap_still_pays_for_topic_reports() -> None:
+    """#1890: a fixed reserve left a cap of 1,000 or less no topic report at all."""
+    assert communities._top_level_reserve(5_000) == communities.TOP_LEVEL_RESERVE
+    for cap in (408, 1_000):
+        reserve = communities._top_level_reserve(cap)
+        assert reserve >= 200
+        assert communities._l0_chunk_size(cap, reserve) > 0

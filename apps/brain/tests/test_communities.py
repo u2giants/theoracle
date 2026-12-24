@@ -982,14 +982,20 @@ def _report_prompt(fake: FakeReport, scope: str, needle: str | None = None) -> s
     return matches[-1]
 
 
-def _seed_flow(db: Any, function_id: str, steps: list[tuple[str, str]]) -> str:
+def _seed_flow(
+    db: Any,
+    function_id: str,
+    steps: list[tuple[str, str]],
+    sources: list[str] | None = None,
+) -> str:
     """One E2 process flow over the given (step entity, performer) steps."""
     process = _entity(db, "Process", "package approval process", mentions=1, sources=1)
     flow_id = str(
         db.execute(
-            "INSERT INTO cmap.process_flow (process_entity_id, function_id, title) "
-            "VALUES (%s, %s, 'Package approval flow') RETURNING id",
-            (process, function_id),
+            "INSERT INTO cmap.process_flow "
+            "(process_entity_id, function_id, title, sources) "
+            "VALUES (%s, %s, 'Package approval flow', %s::uuid[]) RETURNING id",
+            (process, function_id, sources or [_first_source(db)]),
         ).fetchone()[0]
     )
     for ordinal, (step_entity_id, performer_id) in enumerate(steps, start=1):
@@ -1908,3 +1914,130 @@ def test_a_report_uses_the_description_as_it_is_when_written(
     prompts = " ".join(fake.prompts)
     assert "NEW-REWRITTEN" in prompts
     assert "OLD-WITHDRAWN" not in prompts
+
+
+# --- #1894, #1890: what a report is written from, and what it costs ----------
+
+
+def test_a_disagreement_needs_both_sources_shareable(db: Any) -> None:
+    entities = _seed_approval_map(db)
+    db.execute(
+        "INSERT INTO cmap.contradiction (relation_a, relation_b, kind, summary) "
+        "SELECT a.id, b.id, 'true_contradiction', 'They differ on the review' "
+        "FROM cmap.relation a CROSS JOIN cmap.relation b "
+        "WHERE a.description = 'Jessica reviews the package' "
+        "AND b.description = 'Jessica records the sign-off'"
+    )
+    jessica = entities["jessica"]
+    both = {
+        str(row[0])
+        for row in db.execute(
+            "SELECT DISTINCT c.source_id FROM cmap.relation r "
+            "JOIN cmap.chunk c ON c.id = r.chunk_id WHERE r.description IN "
+            "('Jessica reviews the package', 'Jessica records the sign-off')"
+        ).fetchall()
+    }
+    assert len(both) == 2
+    assert len(communities_mod._load_disagreements_by_entity(db)[jessica]) == 1
+    assert communities_mod._load_disagreement_sources_by_entity(db)[jessica] == both
+
+    # Either side out of the map: neither the summary nor half its lineage.
+    db.execute(
+        "UPDATE cmap.source SET map_eligible = false WHERE id = %s", (min(both),)
+    )
+    assert communities_mod._load_disagreements_by_entity(db) == {}
+    assert communities_mod._load_disagreement_sources_by_entity(db) == {}
+
+
+def test_company_report_uses_only_flows_it_can_trace(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """The matrix, the hash and the lineage come from the same flows."""
+    entities = _seed_approval_map(db)
+    licensing = _seed_function(db, "licensing", "Licensing")
+    operations = _seed_function(db, "operations", "Operations")
+    for entity_id in entities.values():
+        _assign_function(db, entity_id, licensing)
+    _seed_second_cluster(db)
+    for name in ("Acme Factory", "Big Box", "Line 7"):
+        _assign_function(db, _entity_id(db, name), operations)
+    shared = _seed_text(db, "Only the flow was read from this.", "flow-a")
+    other = _seed_text(db, "And from this.", "flow-b")
+    factory_step = _entity(db, "Step", "factory run", mentions=1, sources=1)
+    flow_id = _seed_flow(
+        db,
+        licensing,
+        [
+            (entities["step"], entities["jessica"]),
+            (factory_step, _entity_id(db, "Acme Factory")),
+        ],
+        sources=[shared, other],
+    )
+    run_project()
+    _fake(monkeypatch)
+
+    def company() -> tuple[str, set[str]]:
+        run_communities()
+        md, sources = db.execute(
+            "SELECT report_md, source_ids::text[] FROM cmap.community WHERE level = 2"
+        ).fetchone()
+        db.commit()
+        return md, set(sources)
+
+    md, sources = company()
+    assert "flow steps x1" in md
+    assert {shared, other} <= sources
+
+    db.execute("UPDATE cmap.source SET map_eligible = false WHERE id = %s", (other,))
+    db.commit()
+    md, sources = company()
+    assert "flow steps" not in md
+    assert not {shared, other} & sources
+
+    # A flow with no recorded source could never be withdrawn.
+    db.execute("UPDATE cmap.process_flow SET sources = '{}' WHERE id = %s", (flow_id,))
+    db.commit()
+    assert communities_mod._load_flow_steps(db) == []
+
+
+@pytest.mark.parametrize("level", [1, 2])
+def test_upper_report_is_rewritten_when_its_lineage_is_not_covered(
+    monkeypatch: pytest.MonkeyPatch, db: Any, level: int
+) -> None:
+    """Text written from a source today's inputs lack is not carried forward."""
+    entities = _seed_approval_map(db)
+    licensing = _seed_function(db, "licensing", "Licensing")
+    for entity_id in entities.values():
+        _assign_function(db, entity_id, licensing)
+    run_project()
+    fake = _fake(monkeypatch)
+    run_communities()
+    written = fake.report_calls
+    run_communities()
+    assert fake.report_calls == written  # nothing changed: everything is reused
+
+    extra = _seed_text(db, "An older report was written from this.", "older")
+    db.execute(
+        "UPDATE cmap.community SET source_ids = source_ids || %s::uuid "
+        "WHERE level = %s",
+        (extra, level),
+    )
+    db.commit()
+    run_communities()
+    assert fake.report_calls > written
+    assert (
+        db.execute(
+            "SELECT count(*) FROM cmap.community WHERE %s::uuid = ANY(source_ids)",
+            (extra,),
+        ).fetchone()[0]
+        == 0
+    )
+
+
+def test_entity_vectors_are_held_as_stored() -> None:
+    """Four bytes a number, as in the database: departments share them all."""
+    rows = [("e1", "[0.25,0.5]")]
+    conn = SimpleNamespace(execute=lambda *_: SimpleNamespace(fetchall=lambda: rows))
+    vector = communities_mod._entity_vectors(conn, ["e1"])["e1"]
+    assert vector.itemsize == 4
+    assert vector.tolist() == [0.25, 0.5]
