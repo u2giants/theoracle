@@ -1,3 +1,10 @@
+---
+summary: "Plan for the interview bot to understand replies and act on them (#604): agent reply step, live proof remaining."
+kind: plan
+status: open
+read-when: "working on how the Teams interview bot handles a reply; read STATUS first"
+---
+
 # Plan: the interview bot understands replies and acts on them (agent reply step)
 
 Written 2026-11-18 (EST) by the #604 delivery session (Claude, edge-dev). Issue:

@@ -1,3 +1,10 @@
+---
+summary: "Plan for the serial Teams interview conversation (#604): built and live; staff proof in Step 11 remains."
+kind: plan
+status: open
+read-when: "working on the Teams interview conversation; read STATUS first"
+---
+
 # Plan — rebuild the Teams interview bot as a real, serial conversation
 
 Written 2026-11-18 (EST) by the diagnosing session. Handoff that registers this plan:
