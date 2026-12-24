@@ -13,6 +13,7 @@ import json
 from typing import Annotated, Any
 from uuid import UUID
 
+import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from brain.api.deps import User, current_user, require_admin
@@ -32,6 +33,9 @@ router = APIRouter()
 
 MAX_GRAPH_NODES = 2000
 MAX_GRAPH_EDGES = 5000
+# #1243: the links of a very large area can outlast any wait a person accepts.
+GRAPH_LINKS_TIMEOUT = "60s"
+LINKS_TIMED_OUT = "the links took too long to load, so only the entities are shown"
 MAX_QUOTES_PER_NEIGHBOUR = 5
 COMPANY_ISSUES = 10
 # Repair C5: the map page is organised by function. The card "top issues"
@@ -164,6 +168,19 @@ def _community_graph(conn: Any, entity_ids: list[str]) -> dict[str, Any]:
         }
         for row in rows
     ]
+    try:
+        # A savepoint, so a cancelled read leaves the rest of the page readable.
+        with conn.transaction():
+            conn.execute(
+                "SELECT set_config('statement_timeout', %s, true)",
+                (GRAPH_LINKS_TIMEOUT,),
+            )
+            loaded = _load_edges(conn, entity_ids)
+    except psycopg.errors.QueryCanceled:
+        payload = graph_payload(nodes, [])
+        payload["truncated"] = True
+        payload["notice"] = LINKS_TIMED_OUT
+        return payload
     edges = [
         {
             "source": edge["from"],
@@ -171,7 +188,7 @@ def _community_graph(conn: Any, entity_ids: list[str]) -> dict[str, Any]:
             "rel_type": edge["rel_type"],
             "weight": edge["weight"],
         }
-        for edge in _load_edges(conn, entity_ids)
+        for edge in loaded
     ]
     return graph_payload(nodes, edges)
 
