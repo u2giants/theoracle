@@ -519,6 +519,8 @@ def test_provider_tag_for_name_maps_display_names(monkeypatch):
     assert tag("z-ai/test-names", "Pareto Inference") == "pareto-inference/nvfp4"
     assert tag("z-ai/test-names", "Wafer") == "wafer/*"
     assert tag("z-ai/test-names", "Reka") == "reka"
+    assert tag("z-ai/test-names", "relace") == "relace/fp4"
+    assert tag("z-ai/test-names", "unlisted-host") == "unlisted-host"
     assert tag("z-ai/test-names", "deepinfra/fp4") == "deepinfra/fp4"
     assert tag("z-ai/test-names", "Nobody") is None
     assert tag("z-ai/test-names", None) is None
@@ -527,10 +529,46 @@ def test_provider_tag_for_name_maps_display_names(monkeypatch):
 def test_empty_answer_observation_carries_serving_host(monkeypatch):
     seen = []
     monkeypatch.setattr(llm, "report_observation", lambda **kwargs: seen.append(kwargs))
-    monkeypatch.setattr(llm, "provider_tag_for_name", lambda model, name: {"Relace": "relace/fp4"}.get(name))
     llm.log_openrouter_call(
         model="z-ai/test", caller="t", started=0.0,
         data={"provider": "Relace", "choices": [{"message": {"content": ""}}]},
         error_class="empty", base_url=llm.OPENROUTER_BASE_URL,
     )
-    assert seen and seen[0]["provider_slug"] == "relace/fp4"
+    assert seen and seen[0]["provider"] == "Relace"
+
+
+def test_provider_lookup_never_runs_on_the_calling_thread(monkeypatch):
+    """#1212: a cache miss reads OpenRouter, so only the observation worker may do it."""
+    import threading
+
+    done = threading.Event()
+    seen = []
+
+    def lookup(_model, _name):
+        seen.append(threading.current_thread() is threading.main_thread())
+        return "relace/fp4"
+
+    def send(_model, slug, scope, *_args):
+        seen.append((slug, scope))
+        if scope == "b":
+            done.set()
+
+    monkeypatch.setattr(provider_registry, "get_settings", Settings)
+    monkeypatch.setattr(provider_registry, "provider_tag_for_name", lookup)
+    monkeypatch.setattr(provider_registry, "_send_observation", send)
+    provider_registry.report_observation("z-ai/test", "Relace", ("a", "b"), "other", "empty")
+    assert done.wait(5)
+    assert seen == [False, ("relace/fp4", "a"), ("relace/fp4", "b")]
+
+
+def test_unknown_provider_falls_back_to_header_then_error_metadata(monkeypatch):
+    seen = []
+    monkeypatch.setattr(llm, "report_observation", lambda **kwargs: seen.append(kwargs["provider"]))
+    body = {"error": {"metadata": {"provider_slug": "unknown", "provider_name": "Wafer"}}}
+    for header in ("Relace", "unknown"):
+        llm.log_openrouter_call(
+            model="z-ai/test", caller="t", started=0.0, data={"provider": "unknown"},
+            response=llm.httpx.Response(502, headers={"x-openrouter-provider": header}, json=body),
+            error_class="http_5xx", base_url=llm.OPENROUTER_BASE_URL,
+        )
+    assert seen == ["Relace", "Wafer"]

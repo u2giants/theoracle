@@ -289,11 +289,12 @@ def provider_tag_for_name(model: str, provider: Any) -> str | None:
     if not isinstance(provider, str) or not provider.strip():
         return None
     provider = provider.strip()
-    if _valid_slug(provider):
-        return provider
+    if "/" in provider:
+        return provider if _valid_slug(provider) else None
     endpoint_tags(model)
     with _ENDPOINT_LOCK:
-        return _PROVIDER_NAME_CACHE.get(_model_key(model), {}).get(provider.lower())
+        tag = _PROVIDER_NAME_CACHE.get(_model_key(model), {}).get(provider.lower())
+    return tag or (provider if _valid_slug(provider) else None)
 
 
 def _apply_tips(payload: dict[str, Any], tips: dict[str, Any]) -> dict[str, Any]:
@@ -450,16 +451,24 @@ def _send_observation(
         logger.debug("OpenRouter provider observation failed: %s", type(exc).__name__)
 
 
+def _resolve_and_send(
+    model: str, provider: str | None, scopes: list[str], outcome: str,
+    detail: str | None, settings: Settings,
+) -> None:
+    """Worker thread: name lookup may read OpenRouter, so it never runs on the caller."""
+    slug = provider_tag_for_name(model, provider) or "unknown"
+    for scope in scopes:
+        _send_observation(model, slug, scope, outcome, detail, settings)
+
+
 def report_observation(
     model: str,
-    provider_slug: str,
+    provider: str | None,
     task_scopes: Iterable[str],
     outcome: str,
     detail: str | None = None,
 ) -> None:
     """Report sanitized outcomes asynchronously; inference never waits for it."""
-    if not _valid_slug(provider_slug):
-        provider_slug = "unknown"
     allowed_outcomes = {"ok", "schema_invalid", "no_image_support", "http_error", "timeout", "other"}
     if outcome not in allowed_outcomes:
         outcome = "other"
@@ -469,11 +478,10 @@ def report_observation(
     except Exception:  # noqa: BLE001 - this is a best-effort side channel
         return
     scopes = (task_scopes,) if isinstance(task_scopes, str) else task_scopes
-    for scope in dict.fromkeys(s for s in scopes if isinstance(s, str)):
-        thread = threading.Thread(
-            target=_send_observation,
-            args=(model, provider_slug, scope, outcome, safe_detail, settings),
-            name="oracle-provider-observation",
-            daemon=True,
-        )
-        thread.start()
+    names = list(dict.fromkeys(s for s in scopes if isinstance(s, str)))
+    threading.Thread(
+        target=_resolve_and_send,
+        args=(model, provider, names, outcome, safe_detail, settings),
+        name="oracle-provider-observation",
+        daemon=True,
+    ).start()

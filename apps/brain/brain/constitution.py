@@ -17,6 +17,7 @@ import logging
 import re
 import threading
 import unicodedata
+from contextvars import ContextVar
 from typing import Any
 
 import tiktoken
@@ -24,6 +25,9 @@ import tiktoken
 from brain.graph.version import current_graph_version
 
 logger = logging.getLogger(__name__)
+
+# Versions placed in this answer's prompts; answer_question starts the list.
+framing_used: ContextVar[list[int] | None] = ContextVar("framing_used", default=None)
 
 MAX_TOKENS = 1000
 MAX_CONSTITUTION_CHARS = 20000
@@ -279,7 +283,11 @@ def framing_block(text: str = "") -> str:
             constitution = active_constitution(conn)
             terms = matching_terms(canonical_terms(conn), text) if text else []
             conn.commit()
-        return render_framing(constitution, terms)
+        block = render_framing(constitution, terms)
+        used = framing_used.get()
+        if used is not None and constitution is not None:
+            used.append(constitution["version"])
+        return block
     except Exception:  # framing is optional context; never block an answer
         logger.debug("Could not load company framing", exc_info=True)
         return ""

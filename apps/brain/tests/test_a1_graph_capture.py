@@ -9,8 +9,14 @@ from brain.eval import a1_graph_capture as cap
 class _Conn:
     def __init__(self, replay, roster, oracle):
         self.replay, self.roster, self.oracle = replay, roster, oracle
+        self.in_transaction = False
+
+    def commit(self):
+        self.in_transaction = False
 
     def execute(self, sql, params=None):
+        self.in_transaction = True
+
         class R:
             def __init__(self, rows):
                 self.rows = rows
@@ -30,7 +36,8 @@ class _Conn:
         if sql.startswith("SET LOCAL"):
             return R([])
         if sql is cap.WINDOW_SQL:
-            return R(getattr(self, "windows", []))
+            # (mailbox, start, watermark[, start recorded by the collector])
+            return R([(*w, True)[:4] for w in getattr(self, "windows", [])])
         return R([(c, m, r) for c in params[0] for m, r in self.oracle.get(c, [])])
 
 
@@ -377,3 +384,61 @@ def test_message_id_variants_count_once_on_both_sides():
     assert result["source_unique"] == result["oracle_active_unique"] == 1
     assert result["matched"] == 1
     assert result["in_oracle_not_at_source"] == result["missing_in_oracle"] == 0
+
+
+def test_read_transaction_is_closed_before_each_graph_lookup():
+    """#1698: a slow lookup must never hold a database snapshot open."""
+    conn = _Conn([("1", _raw("c1", "a@pop.com", "b@pop.com"))], ["a@pop.com", "b@pop.com"], {})
+    states = []
+
+    def lookup(_box, _cid):
+        states.append(conn.in_transaction)
+        return []
+
+    cap.capture(conn, lookup)
+    assert states == [False, False]
+
+
+@pytest.mark.parametrize(
+    "when, start, mark, recorded, expected",
+    [
+        ("2026-08-01", "2026-09-01", "2026-12-01", True, "before"),
+        # An estimated start is only the latest it can have been.
+        ("2026-08-01", "2026-09-01", "2026-12-01", False, "unknown"),
+        ("2026-10-01", "2026-09-01", "2026-12-01", False, "in_window"),
+        ("2026-12-05", None, "2026-12-01", False, "after"),
+        ("2026-10-01", "2026-09-01", None, True, "unknown"),
+        (None, "2026-09-01", "2026-12-01", True, "unknown"),
+    ],
+)
+def test_window_position_never_claims_more_than_the_dates_show(
+    when, start, mark, recorded, expected
+):
+    dates = [cap._parse_ts(f"{d}T00:00:00Z" if d else None) for d in (when, start, mark)]
+    assert cap._window_position(*dates, recorded=recorded) == expected
+
+
+def test_window_start_is_the_recorded_one_after_the_window_shrinks(db):
+    """#1437: cutting 90 days to 30 later must not move the start already covered."""
+    employee = "00000000-0000-4000-8000-0000000000a1"
+    db.execute("DELETE FROM cmap.intake_roster WHERE employee_id = %s", (employee,))
+    db.execute(
+        "INSERT INTO cmap.intake_roster (employee_id, email, display_name, origins, active, "
+        "backfill_days, backfill_done_at) VALUES (%s, 'Win@test.invalid', 'W', '{email}', true, "
+        "30, '2026-12-01T06:00:00Z')",
+        (employee,),
+    )
+
+    def window():
+        rows = db.execute(cap.WINDOW_SQL).fetchall()
+        return next(r for r in rows if r[0] == "win@test.invalid")
+
+    assert window()[1] == cap._parse_ts("2026-11-01T06:00:00Z") and window()[3] is False
+    changed = db.execute(
+        "UPDATE cmap.connector_state SET cursor = cursor || jsonb_build_object("
+        "%s::text, '2026-09-02T00:00:00+00:00') WHERE origin = 'email'",
+        (f"mail_floor:{employee}:90",),
+    )
+    assert changed.rowcount == 1
+    assert window()[1] == cap._parse_ts("2026-09-02T00:00:00Z") and window()[3] is True
+    db.rollback()
