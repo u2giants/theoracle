@@ -139,6 +139,15 @@ test('a sign-in link keeps the page and section it names (#1838)', async ({ page
   await expect(page).toHaveURL('/map');
 });
 
+test('an employee can sign out from the map (#981)', async ({ page, context }) => {
+  await signIn(context);
+  await page.goto('/map');
+  await page.getByRole('button', { name: 'Sign out' }).click();
+  await expect(page.getByRole('button', { name: 'Email me a magic link' })).toBeVisible();
+  await page.goto('/map');
+  await expect(page.getByRole('button', { name: 'Email me a magic link' })).toBeVisible();
+});
+
 test('map → licensing community → Jessica → quote → highlighted transcript chunk', async ({
   page,
   context,

@@ -2,6 +2,7 @@
 
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
+import { LogoutButton } from '@/app/_components/logout-button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { brainGet, type Finding } from './brain';
 import { LoadState, Markdown, SourceChip, StanceBadge } from './bits';
@@ -76,7 +77,7 @@ export function MapHome({ isAdmin }: { isAdmin: boolean }) {
     <main className="mx-auto max-w-7xl space-y-4 p-6">
       <header className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="text-2xl font-semibold">Company Map</h1>
-        <nav className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
+        <nav className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
           <Link className="underline" href="/map/ask">
             Ask the map
           </Link>
@@ -132,6 +133,7 @@ export function MapHome({ isAdmin }: { isAdmin: boolean }) {
               Review flags
             </Link>
           )}
+          <LogoutButton variant="outline" />
         </nav>
       </header>
       <LoadState error={error} loading={loading} />
