@@ -814,6 +814,15 @@ def seed_flow(db: Any, function_id: str) -> dict[str, Any]:
         trigger="Concept is chosen",
         outcome="Submission to the licensor",
     )
+    # #520 I1: a second decision by the same role makes it an approval chokepoint.
+    make_flow(
+        db,
+        "Package design",
+        [{"name": "Review the package", "performer": "Art Director", "decision": "Good?"}],
+    )
+    from brain.insights import refresh_insights
+
+    refresh_insights()
     return {"flow_id": flow["id"]}
 
 

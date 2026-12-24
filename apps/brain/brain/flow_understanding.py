@@ -375,7 +375,7 @@ def load_main_flows(
                 k: raw[k]
                 for k in (
                     "n", "name", "input", "output", "decision",
-                    "branch_of", "branch_label", "ends_process",
+                    "branch_of", "branch_label", "ends_process", "evidence_ids",
                 )
             }
             step["performer"] = entities.get(raw["performer_id"])

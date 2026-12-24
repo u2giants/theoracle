@@ -1392,3 +1392,21 @@ test('admin loads monthly numbers; a bad file is refused with every row named', 
   await expect(page.getByTestId('metric')).toContainText('12.5');
   await page.screenshot({ path: resolve(SHOTS, '32-metrics.png'), fullPage: true });
 });
+
+test('weak points name the processes and steps they were counted from', async ({
+  page,
+  context,
+}) => {
+  const ids = seed();
+  await signIn(context);
+  await page.goto('/map/insights');
+  const card = page.getByTestId('insight').filter({ hasText: 'Art Director' });
+  await expect(card).toContainText('2 processes wait for a decision by Art Director', {
+    timeout: 60_000,
+  });
+  await expect(card.getByRole('link', { name: 'Artwork design' })).toHaveAttribute(
+    'href',
+    `/map/flow/${ids.flow_id}`,
+  );
+  await page.screenshot({ path: resolve(SHOTS, '33-insights.png'), fullPage: true });
+});

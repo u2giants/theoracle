@@ -44,6 +44,17 @@ def mention(db: Any, source_id: str, entity_id: str, name: str, entity_type: str
     ).fetchone()[0]
 
 
+def relation(db: Any, from_mention: str, to_mention: str, rel_type: str) -> str:
+    """Relate two mentions, quoted from the first one's passage."""
+    return db.execute(
+        "INSERT INTO cmap.relation (chunk_id, from_mention_id, to_mention_id, rel_type, "
+        "description, stance, confidence, quote) "
+        "SELECT chunk_id, id, %s, %s, '', 'practice', 0.9, quote FROM cmap.mention "
+        "WHERE id = %s RETURNING id::text",
+        (to_mention, rel_type, from_mention),
+    ).fetchone()[0]
+
+
 def make_flow(
     db: Any,
     title: str,
@@ -59,7 +70,7 @@ def make_flow(
 
     ``understood=False`` leaves the flow as the process pass writes it.
     """
-    src = source_id or source(db, f"{title} notes")
+    src = source_id or source(db, f"{title} notes", kind="transcript")
     process = entity(db, title, "Process")
     flow_id = db.execute(
         "INSERT INTO cmap.process_flow (process_entity_id, function_id, title, trigger, outcome, "
