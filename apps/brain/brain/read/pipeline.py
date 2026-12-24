@@ -64,6 +64,7 @@ from brain.read.detect import (
 from brain.read.image import read_image
 from brain.read.office import read_delimited, read_docx, read_pptx, read_xlsx
 from brain.read.pdf import read_pdf
+from brain.read.picture_secrets import PictureSecretError, screen_pictures
 from brain.read.state import NO_CONTENT_ERROR, set_read_state
 from brain.read.transcript import read_message_thread, read_transcript
 from brain.read.vision import note_unreadable, parse_visual_json, start_read_notes
@@ -287,6 +288,8 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
                     return
     set_read_state(source_id, "reading", None)
     notes = start_read_notes()
+    # Mail and Teams files are withheld for a credential, wherever it is found.
+    is_message_file = origin in ("email", "teams_chat") and is_attachment
     try:
         slot = (
             _clickup_attachment_slots
@@ -305,7 +308,10 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
                 page_vision = (
                     origin != "clickup" or get_settings().brain_clickup_image_reading_enabled
                 )
-                with use_batch(batch) if batch is not None else nullcontext():
+                with (
+                    use_batch(batch) if batch is not None else nullcontext(),
+                    screen_pictures(is_message_file),
+                ):
                     chunks = read_chunks(
                         reader, data, usage, page_vision=page_vision
                     )
@@ -313,17 +319,10 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
                     _record_read_notes(source_id, notes)
                     set_read_state(source_id, "skipped", CLICKUP_IMAGE_DISABLED_REASON)
                     return
-            if (
-                origin in ("email", "teams_chat")
-                and provider_item_type == "attachment"
-                and secret_in_chunks([c.text for c in chunks])
-            ):
-                # B2/B3: a credential seen only after reading (e.g. in an
-                # image) removes the file; nothing reaches chunks or models.
-                with pool.connection() as conn:
-                    withhold_secret_file(conn, source_id)
-                    conn.commit()
-                return
+            if is_message_file and secret_in_chunks([c.text for c in chunks]):
+                # B2/B3: a credential seen only after reading removes the file;
+                # nothing reaches chunks or models.
+                raise PictureSecretError("the file shows a credential")
             _record_read_notes(source_id, notes)
             pairs = _store_chunks(source_id, chunks)
             with pool.connection() as conn:
@@ -375,6 +374,11 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
             return
         # "read" is set only when extraction has finished (relations job).
         set_read_state(source_id, "extracting", None)
+    except PictureSecretError:
+        with pool.connection() as conn:
+            withhold_secret_file(conn, source_id)
+            conn.commit()
+        return
     except Exception as exc:
         set_read_state(source_id, "failed", str(exc)[:MAX_READ_ERROR_CHARS])
         raise
