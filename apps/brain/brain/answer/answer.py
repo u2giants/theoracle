@@ -61,6 +61,7 @@ import httpx
 from psycopg import Error as PostgresError
 from psycopg.errors import QueryCanceled
 
+from brain import passage_index
 from brain.answer import calc, lexical
 from brain.answer.impact import scenario_subject, trace_impact
 from brain.answer.lenses import apply_prior, default_lens_trace, lens_block, lens_keys
@@ -2705,8 +2706,34 @@ def _select_chunks(
     distances: dict[str, float] = {}
     with get_pool().connection() as conn:
         _configure_hnsw_scan(conn)
+        by_text = (
+            get_settings().brain_passage_signature_search_enabled
+            and bool(question)
+            and passage_index.ready(conn)
+        )
+        also_in: dict[str, list[dict[str, str]]] = {}
         for name, sql, params in queries:
-            if name == "passages_linked":
+            if name == "passages_open" and by_text:
+                rows, also_in = passage_index.search(
+                    lambda sql, params: _bounded_rows(
+                        conn,
+                        "passages_open",
+                        sql,
+                        params,
+                        deadline=deadline,
+                        strategies=strategies,
+                        setup=("SET LOCAL work_mem = '64MB'",),
+                    ),
+                    vector,
+                    vec=vec,
+                    columns=columns,
+                    where=where,
+                    where_params=function_params,
+                    scoped=function_ids is not None,
+                    floor=SIMILARITY_FLOOR,
+                    limit=CHUNKS_UNRESTRICTED,
+                )
+            elif name == "passages_linked":
                 rows = _linked_rows(
                     conn, sql, params, deadline=deadline, strategies=strategies
                 )
@@ -2721,6 +2748,10 @@ def _select_chunks(
                 seen.add(item["id"])
                 distances[item["id"]] = float(row[13])
                 vector_hits.append(item)
+        # After every arm: an earlier one may have taken the passage first.
+        for item in vector_hits:
+            if item["id"] in also_in:
+                item["also_in"] = also_in[item["id"]]
         # #768 Q4: the arms decide membership only; the vector rank fed to RRF
         # is pure similarity. Arm order used to rank every authoritative and
         # edge-source hit above a closer open-corpus chunk, double-counting
@@ -3035,7 +3066,22 @@ def _passage_text(chunk: dict[str, Any]) -> str:
         f"{format_source_tag(chunk.get('source_role'), chunk.get('authority_tier'), chunk.get('effective_date'))} "
         f"{_HISTORY_PREFIX if chunk.get('superseded') else ''}"
         f"{chunk['text']}"
+        f"{_also_in_line(chunk)}"
     )
+
+
+# Titles named in the prompt for a passage held by several sources.
+ALSO_IN_SHOWN = 8
+
+
+def _also_in_line(chunk: dict[str, Any]) -> str:
+    """Which other sources hold the same passage (the ids stay on the item)."""
+    others = chunk.get("also_in") or []
+    if not others:
+        return ""
+    titles = "; ".join(other["title"] for other in others[:ALSO_IN_SHOWN])
+    more = len(others) - ALSO_IN_SHOWN
+    return f"\n(The same passage also appears in: {titles}{f' and {more} more' if more > 0 else ''})"
 
 
 def order_by_authority_rules(
@@ -4646,6 +4692,9 @@ _trace_futures: list[Any] = []
 def _trace_source_ids(rows: list[dict[str, Any]], evidence: list[Any]) -> list[str]:
     """Canonical source IDs across retrieved rows and findings, including dropped items."""
     ids = [row.get("source_id") for row in rows]
+    for row in rows:
+        # Named under a passage (#1920): withdrawing one must reach the record.
+        ids.extend(other["source_id"] for other in row.get("also_in") or [])
     for item in evidence:
         if item:
             ids.extend(item.get("source_ids") or [])
@@ -4661,6 +4710,8 @@ def _trace_item(chunk: dict[str, Any]) -> dict[str, Any]:
         "title": chunk["title"],
         "arms": list(chunk.get("arms") or []),
     }
+    if chunk.get("also_in"):
+        item["also_in"] = [other["source_id"] for other in chunk["also_in"]]
     if chunk.get("rag_only"):
         item["rag_only"] = True
     if chunk.get("neighbor_of"):

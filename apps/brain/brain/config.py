@@ -102,6 +102,9 @@ class Settings(BaseSettings):
     # precision sample (docs/verification/context-layer-decisions-precision.md)
     # shows >= 90% correct. Off: /decisions and /map/decisions still work.
     brain_decisions_in_answers_enabled: bool = False
+    # #1920: search general passages by one entry per distinct text
+    # (brain/passage_index.py). Takes effect once its one-time fill is done.
+    brain_passage_signature_search_enabled: bool = False
     # #768 Step 8.1: proactive jobs (anomalies, role changes, doctor,
     # offboarding). Off by default; each job also has its own enabled row.
     brain_proactive_jobs_enabled: bool = False
