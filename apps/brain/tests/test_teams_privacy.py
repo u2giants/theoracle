@@ -1,0 +1,162 @@
+"""Teams files and chats: used in every answer, read by nobody (#2080, Q65)."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from map_seed import _contradiction_source, seed_contradictions
+
+from brain import contradictions as cx
+from brain.mail_privacy import redact_mail
+from brain.visibility import source_visible_sql
+
+FILE = "Zebra pricing plan.xlsx"
+FILE_TITLE = f"Teams attachment: {FILE}"
+CHAT_TITLE = "Zebra planning chat"
+FILE_TEXT = "Jordan Lee owns the sample sign-off."
+OPEN_TEXT = "Ilona owns the sample sign-off, not Jordan."
+OPEN_TITLE = "Zebra handbook"
+
+
+@pytest.fixture()
+def teams(db: Any) -> dict[str, str]:
+    """A Teams file and an ordinary document that disagree, plus a Teams chat."""
+    ids = {"entity": seed_contradictions(db)["contradiction_entity_id"]}
+    ids["file"] = db.execute(
+        "UPDATE cmap.source SET origin = 'teams_chat', provider_item_type = 'attachment', "
+        "title = %s, original_filename = %s WHERE title = 'Ownership memo' RETURNING id::text",
+        (FILE_TITLE, FILE),
+    ).fetchone()[0]
+    ids["open"] = db.execute(
+        "UPDATE cmap.source SET title = %s, original_filename = %s "
+        "WHERE title = 'Team standup notes' RETURNING id::text",
+        (OPEN_TITLE, FILE),
+    ).fetchone()[0]
+    ids["chat"] = _contradiction_source(db, CHAT_TITLE, "2026-01-11")
+    db.execute(
+        "UPDATE cmap.source SET origin = 'teams_chat', sha256 = 'sha-chat', "
+        "storage_path = 'x/chat' WHERE id = %s",
+        (ids["chat"],),
+    )
+    # The Brain's own wording of a statement is shown; only the quote is raw.
+    db.execute(
+        "UPDATE cmap.relation r SET description = 'Jordan is the owner' "
+        "FROM cmap.chunk c WHERE c.id = r.chunk_id AND c.source_id = %s",
+        (ids["file"],),
+    )
+    ids["chunk"] = db.execute(
+        "SELECT id::text FROM cmap.chunk WHERE source_id = %s", (ids["file"],)
+    ).fetchone()[0]
+    db.commit()
+    return ids
+
+
+@pytest.mark.parametrize("who", ["user_headers", "admin_headers"])
+def test_no_page_shows_a_teams_file_or_chat(
+    who: str,
+    teams: dict[str, str],
+    client: TestClient,
+    request: pytest.FixtureRequest,
+) -> None:
+    headers = request.getfixturevalue(who)
+
+    def get(path: str) -> Any:
+        response = client.get(path, headers=headers)
+        assert response.status_code == 200, (path, response.text)
+        return response.json()
+
+    page = get(f"/sources/{teams['file']}/chunks")
+    assert page["source"]["raw_withheld"] is True
+    assert page["chunks"] and all("text" not in c and "locator" not in c for c in page["chunks"])
+
+    listed = {s["id"]: s for s in get("/sources")["sources"]}
+    entity = get(f"/entities/{teams['entity']}")
+    conflicts = get("/contradictions")
+    found = get("/search?q=zebra")
+    for body in (page, listed[teams["file"]], listed[teams["chat"]], entity, conflicts, found):
+        text = json.dumps(body)
+        assert FILE_TITLE not in text and CHAT_TITLE not in text and FILE_TEXT not in text
+    assert "original_filename" not in listed[teams["file"]]
+
+    # The ordinary document stays readable, even under the same file name.
+    assert [s["title"] for s in found["sources"]] == [OPEN_TITLE]
+    assert listed[teams["open"]]["title"] == OPEN_TITLE
+    assert listed[teams["open"]]["original_filename"] == FILE
+    assert get(f"/sources/{teams['open']}/chunks")["chunks"][0]["text"] == OPEN_TEXT
+    assert OPEN_TEXT in json.dumps(conflicts)
+    (conflict,) = [c for c in entity["contradictions"] if c["status"] == "open"]
+    assert {conflict[f"source_{s}_title"] for s in "ab"} == {
+        "Teams file or chat",
+        OPEN_TITLE,
+    }
+
+
+def test_answers_use_a_teams_file_without_quoting_or_naming_it(
+    teams: dict[str, str], db: Any
+) -> None:
+    sql, params = source_visible_sql("s", None)
+    usable = db.execute(
+        f"SELECT count(*) FROM cmap.source s WHERE s.id = ANY(%s::uuid[]) AND {sql}",
+        [[teams["file"], teams["chat"]], *params],
+    ).fetchone()[0]
+    assert usable == 2
+    out = redact_mail(
+        db,
+        {
+            "answer_md": f"Jordan signs off, per {FILE.upper()} [1].",
+            "citations": [
+                {"source_id": teams["file"], "chunk_id": teams["chunk"], "quote": FILE_TEXT,
+                 "title": FILE_TITLE, "locator": {"sheet": "Zebra"}},
+                {"source_id": teams["open"], "quote": f"see {FILE}", "title": OPEN_TITLE},
+            ],
+        },
+    )
+    assert out["answer_md"] == "Jordan signs off, per a file [1]."
+    assert out["citations"][0] == {
+        "source_id": teams["file"],
+        "chunk_id": teams["chunk"],
+        "reference": {"system": "teams_chat"},
+        "raw_withheld": True,
+    }
+    assert out["citations"][1]["quote"] == f"see {FILE}"
+
+
+def test_disagreement_lines_name_only_the_system(teams: dict[str, str], db: Any) -> None:
+    (line,) = cx.disagreement_lines(db, [teams["entity"]])
+    assert line.endswith(f"(Teams file or chat vs {OPEN_TITLE})")
+
+
+def test_policy_title_of_a_decision_is_withheld(teams: dict[str, str], db: Any) -> None:
+    out = redact_mail(
+        db,
+        {"id": "d", "source_id": teams["open"], "quote": "q",
+         "policy_source_id": teams["file"], "policy_title": FILE_TITLE},
+    )
+    assert (out["quote"], out["policy_title"]) == ("q", "Teams file or chat")
+
+
+def test_eval_question_hides_teams_titles_and_an_edit_keeps_them(
+    teams: dict[str, str], db: Any, client: TestClient, admin_headers: dict[str, str]
+) -> None:
+    body = {
+        "question": "Synthetic zebra question?",
+        "expected_points": ["a", "b", "c"],
+        "expected_source_titles": [OPEN_TITLE, FILE_TITLE],
+    }
+    key = client.post("/eval/questions", json=body, headers=admin_headers).json()["id"]
+    listed = client.get("/eval/questions", headers=admin_headers).json()["questions"]
+    shown = next(q for q in listed if q["id"] == key)
+    assert shown["expected_source_titles"] == [OPEN_TITLE]
+    saved = client.put(
+        f"/eval/questions/{key}",
+        json={**body, "expected_source_titles": [OPEN_TITLE]},
+        headers=admin_headers,
+    )
+    assert saved.status_code == 200
+    stored = db.execute(
+        "SELECT expected_source_titles FROM cmap.eval_question WHERE id = %s", (key,)
+    ).fetchone()[0]
+    assert stored == [OPEN_TITLE, FILE_TITLE]

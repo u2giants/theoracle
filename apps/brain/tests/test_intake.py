@@ -319,6 +319,9 @@ def test_delete_keeps_entities_backed_by_other_sources(
 
     response = client.delete(f"/sources/{first}", headers=admin_headers)
     assert response.status_code == 200, response.text
+    from brain.resolve.resolve import refresh_marked_counts
+
+    refresh_marked_counts()  # counted after the clean-up, not inside it (#1920)
     rows = db.execute(
         "SELECT canonical_name, mention_count, source_count FROM cmap.entity"
     ).fetchall()

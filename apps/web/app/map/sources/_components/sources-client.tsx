@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
+import { labelWithheld } from '../../_components/withheld';
 import { ProactiveFeed } from './proactive-feed';
 
 type VersionLink = {
@@ -87,7 +88,7 @@ export function SourcesClient({ isAdmin }: { isAdmin: boolean }) {
         const body = await response.json().catch(() => ({}));
         throw new Error(body.error ?? `load failed (${response.status})`);
       }
-      const body = await response.json();
+      const body = labelWithheld(await response.json());
       return { rows: body.sources ?? [], error: null };
     } catch (err) {
       return {

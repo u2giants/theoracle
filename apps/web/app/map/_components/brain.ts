@@ -1,3 +1,5 @@
+import { labelWithheld } from './withheld';
+
 // Client-side reads of the brain through the /api/brain proxy (plan step 10).
 // The proxy adds the shared token and the logged-in user; pages never see it.
 
@@ -19,7 +21,7 @@ export function pickText(
   return fallback;
 }
 
-export type SourceRef = { id: string; title: string };
+export type SourceRef = { id: string; title: string; raw_withheld?: boolean };
 
 export type FunctionAssignment = {
   function_id: string;
@@ -237,6 +239,7 @@ export type EntityDetail = {
 
 export type SourceChunks = {
   source: {
+    raw_withheld?: boolean;
     id: string;
     kind: string;
     title: string;
@@ -269,7 +272,7 @@ export async function brainGet<T>(path: string): Promise<T> {
     const body = await response.json().catch(() => ({}));
     throw new Error(body.detail ?? body.error ?? `request failed (${response.status})`);
   }
-  return (await response.json()) as T;
+  return labelWithheld((await response.json()) as T);
 }
 
 export async function brainPost<T>(path: string, payload: unknown): Promise<T> {
@@ -282,7 +285,7 @@ export async function brainPost<T>(path: string, payload: unknown): Promise<T> {
     const body = await response.json().catch(() => ({}));
     throw new Error(body.detail ?? body.error ?? `request failed (${response.status})`);
   }
-  return (await response.json()) as T;
+  return labelWithheld((await response.json()) as T);
 }
 
 export async function brainPut<T>(path: string, payload: unknown): Promise<T> {
@@ -295,7 +298,7 @@ export async function brainPut<T>(path: string, payload: unknown): Promise<T> {
     const body = await response.json().catch(() => ({}));
     throw new Error(body.detail ?? body.error ?? `request failed (${response.status})`);
   }
-  return (await response.json()) as T;
+  return labelWithheld((await response.json()) as T);
 }
 
 export function sourceHref(sourceId: string, chunkId?: string | null): string {
@@ -323,5 +326,5 @@ export async function brainDelete<T>(path: string): Promise<T> {
     const body = await response.json().catch(() => ({}));
     throw new Error(body.detail ?? body.error ?? `request failed (${response.status})`);
   }
-  return (await response.json()) as T;
+  return labelWithheld((await response.json()) as T);
 }

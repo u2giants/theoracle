@@ -5,6 +5,7 @@ import { RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { cn } from '@/lib/utils';
+import { labelWithheld } from '../../_components/withheld';
 
 // Admin-only pipeline health panel (repair plan B4). One endpoint,
 // /api/brain/sources/health, backs every section: sources by read state,
@@ -342,7 +343,7 @@ export function HealthPanel() {
       if (!response.ok) {
         throw new Error(body.detail ?? body.error ?? `load failed (${response.status})`);
       }
-      return { body: body as Health, error: null };
+      return { body: labelWithheld(body as Health), error: null };
     } catch (err) {
       return {
         body: null,

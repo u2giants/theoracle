@@ -250,6 +250,7 @@ def test_only_uploaded_documents_with_both_seats_use_pairs(
     monkeypatch.setattr(pairs, "stage_model", lambda _s, stage: seats.get(stage))
     monkeypatch.setattr(rel, "message_relations_chosen", lambda _s: False)
     monkeypatch.setattr(rel, "_source_origin", lambda _: origin)
+    monkeypatch.setattr(rel.email_files, "may_read", lambda source_id: True)
     monkeypatch.setattr(rel, "_load_chunks", lambda _: ("docx", [("c2", ANCHOR, None)]))
     monkeypatch.setattr(rel, "_load_mentions", lambda _: {})
     monkeypatch.setattr(rel, "_load_done", lambda _s, prompt_hash: used.append(("hash", prompt_hash)) or {"earlier"})
