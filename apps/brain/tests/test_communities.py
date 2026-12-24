@@ -1383,6 +1383,24 @@ def test_a_parent_report_is_not_fed_a_childs_cut_note() -> None:
     assert comm._summary_of(stored)["summary"] == "body"
 
 
+def test_many_children_that_fit_are_read_whole() -> None:
+    """#1921: grouping condenses findings, so it happens only when needed."""
+    from brain.graph import communities as comm
+
+    rows = [
+        {
+            "title": f"Area {i:02d}",
+            "summary": "handles one step.",
+            "findings": [{"kind": "rule", "text": f"Rule {i}.", "source_ids": []}],
+            "source_ids": [],
+        }
+        for i in range(comm.MAX_L1_CHILDREN + 1)
+    ]
+    ctx, incomplete = comm._context_reports(rows, frontier=None)
+    assert incomplete is False and "## Group" not in ctx
+    assert all(f"Rule {i}." in ctx for i in range(len(rows)))
+
+
 def test_hard_fallback_fits_at_sentence_boundaries() -> None:
     """#586: the hard fallback keeps whole sentences, CJK included, in order.
 
@@ -1448,7 +1466,9 @@ def test_company_report_builds_from_level1_functions(
     assert all(ok for _level, ok in lineage)
 
 
-def test_source_aliases_collision_free_and_6x_rollup_never_overflows() -> None:
+def test_source_aliases_collision_free_and_6x_rollup_never_overflows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """#607 phase 1: s<uuid8> aliasing survives prefix collisions and 240 clusters fit cleanly."""
     from brain.graph import communities as comm
 
@@ -1488,6 +1508,7 @@ def test_source_aliases_collision_free_and_6x_rollup_never_overflows() -> None:
         }
         for i in range(240)
     ]
+    monkeypatch.setattr(comm, "MAX_CONTEXT_TOKENS", 12_000)
     frontier = _FakeSummaryFrontier()
     aliases: dict[str, str] = {}
     ctx, incomplete = comm._context_reports(

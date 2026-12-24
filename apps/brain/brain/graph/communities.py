@@ -97,7 +97,10 @@ MIN_COMMUNITY = 3
 MAX_MERGED_COMMUNITY = 60
 MAX_COMMUNITY = 150
 ENTITY_VECTOR_BATCH_SIZE = 2_500
-MAX_CONTEXT_TOKENS = 12000
+# #1921: measured inputs reach 48,000 tokens (topics) and about 45,000
+# (departments); under this they are read whole, which also costs less than
+# summarising them first. The report model accepts far more.
+MAX_CONTEXT_TOKENS = 60_000
 MAX_SUMMARY_ROUNDS = 4
 MAX_EDGES_IN_CONTEXT = 40
 MAX_QUOTES_IN_CONTEXT = 25
@@ -1745,8 +1748,8 @@ def _context_reports(
     """Level-1/2 context: child reports with compact aliases and K=40 tree rollup.
 
     Uses collision-free ``s<uuid8>`` aliases so citation validation survives
-    without burning 36-char UUID tokens. When ``len(rows) > MAX_L1_CHILDREN``,
-    partitions deterministically into groups of ``ROLLUP_GROUP_SIZE`` and
+    without burning 36-char UUID tokens. When ``len(rows) > MAX_L1_CHILDREN``
+    and they cannot be read whole, partitions deterministically into groups of ``ROLLUP_GROUP_SIZE`` and
     summarizes each group once before ``_fit``, eliminating context overflow at
     6x+ scale (#607 phase 1).
     """
@@ -1785,7 +1788,18 @@ def _context_reports(
         lines.extend(handoffs)
     lines.append(reports_heading)
 
-    if len(rows) > MAX_L1_CHILDREN:
+    # Condense children in groups only when they cannot be read whole.
+    if (
+        len(rows) > MAX_L1_CHILDREN
+        and _tokens(
+            "\n".join(
+                _render_report_block(
+                    rows, uuid_to_alias, max_findings_per_row=max_findings_per_row
+                )
+            )
+        )
+        > MAX_CONTEXT_TOKENS
+    ):
         ordered = sorted(
             rows,
             key=lambda r: (str(r.get("title") or ""), str(r.get("summary") or "")[:80]),
