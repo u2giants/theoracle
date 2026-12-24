@@ -316,3 +316,12 @@ export function describeLocator(locator: Record<string, unknown> | null | undefi
   if (locator.image) parts.push('image');
   return parts.join(' · ');
 }
+
+export async function brainDelete<T>(path: string): Promise<T> {
+  const response = await fetch(`/api/brain/${path.replace(/^\/+/, '')}`, { method: 'DELETE' });
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    throw new Error(body.detail ?? body.error ?? `request failed (${response.status})`);
+  }
+  return (await response.json()) as T;
+}
