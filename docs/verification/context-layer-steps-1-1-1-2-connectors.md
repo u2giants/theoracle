@@ -26,3 +26,12 @@ Issue #768, plan `plan_context_layer_and_messy_stream_brain.md` Steps 1.1 and 1.
 
 ## Phase 1 clean window
 Started 2026-12-01 11:59 PM EST, when collection was enabled. Delta partitions report `awaiting_backfill` until each member's 90-day backfill finishes; the window is judged at 2026-12-02 11:59 PM EST against zero silent stalls and zero lost per-partition watermarks.
+
+## Phase 1 live proof, 2026-12-24 12:40 PM EST
+Both halves of the Phase 1 gate are met. Counts only.
+
+- **24-hour collection:** 45 delta runs in 24 hours, 0 failed, 0 stuck; 119 of 119 partitions hold a watermark, 0 lagging, 0 silent stalls. First clean window: [December 10](https://github.com/u2giants/theoracle/issues/768#issuecomment-7601849951).
+- **Item withdrawal before a rebuild:** all 21 sources withdrawn after graph version 705 was projected (48 chunks, 33 relations): 0 chunks searchable, 0 relations live.
+- **Item withdrawal after a rebuild:** a sample of 80 sources withdrawn in the five hours before graph version 705 (131 chunks, 60 relations): 0 chunks searchable, 0 relations live.
+- **Answer records:** 0 of 65 traces from the last 14 days cite a withdrawn source.
+- **Admin delete:** four sources removed through `DELETE /sources/{id}` on [December 10](https://github.com/u2giants/theoracle/issues/768#issuecomment-7595962182), 0 left at once; after the graph and report rebuild (version 106) [0 references remained](https://github.com/u2giants/theoracle/issues/768#issuecomment-7603667301).

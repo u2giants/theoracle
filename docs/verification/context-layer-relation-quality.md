@@ -70,6 +70,33 @@ ID yet, so there is nothing Splink may compare. The corrected alias count has no
 reported because there are no eligible pairs or labels. Nothing was merged;
 the report is proposal-only and expires on retraction or graph-version change.
 
+### Rerun on real companies, 2026-12-24
+
+`cmap.party` now holds companies with email domains, so the comparison could run
+for the first time. Internal records and free-mail domains were left out. The
+first run failed because an all-empty address column was read as a number;
+`run_splink.py` now keeps every column as text.
+
+| Measure | Count |
+|---|---|
+| Distinct company + domain records compared | 1,085 |
+| Same type, same domain pairs (eligible) | 503 |
+| Settled by the deterministic name + domain rule | 52 |
+| Splink candidates at the 0.9 threshold | **0** |
+| Other pairs at Splink's highest score (0.779) | 37 |
+| Of those 37, judged the same company by the AI reader | 22 |
+| Of those 37, a different or combined company | 15 |
+| Same name, different domain (refused, never matched on name alone) | 217 |
+
+Rejected false matches include a national retailer paired with its Canadian
+company, and two separate legal entities of one buying office, all at the top
+score. Nine of the deterministic pairs scored lower than those false matches.
+
+**Decision:** Splink is not adopted. It adds nothing at 0.9, and lowering the
+bar to 0.779 would merge about 4 wrong pairs in 10. The deterministic rule
+stays. The labels come from one AI reader, not staff. Nothing was merged; the
+pair list stays private.
+
 ## Tests
 
 `tests/test_relation_quality.py::test_relation_mix_counts_catch_all_and_who_does_what`,

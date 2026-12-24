@@ -285,13 +285,17 @@ def retract_or_delete_source_data(
 
 
 def thread_source_ids(conn: Any, origin: str, thread_key: str) -> list[str]:
-    """Every stored version of one thread's source (current plus superseded)."""
+    """Every stored version of one thread's source (current plus superseded).
+
+    Only the thread's own versions: a look-alike guess (``auto_similarity``) joins
+    other threads, and withdrawing one mail hid 1,176 of them (#2030).
+    """
     rows = conn.execute(
         "WITH RECURSIVE v(id) AS ("
         "  SELECT source_id FROM cmap.intake_thread "
         "  WHERE origin = %s AND thread_key = %s AND source_id IS NOT NULL "
         "  UNION SELECT sv.supersedes_source_id FROM cmap.source_version sv "
-        "  JOIN v ON sv.source_id = v.id"
+        "  JOIN v ON sv.source_id = v.id AND sv.origin = 'intake_update'"
         ") SELECT id::text FROM v WHERE id IS NOT NULL",
         (origin, thread_key),
     ).fetchall()
@@ -359,19 +363,25 @@ def retract_intake_item(
         "WHERE origin = %s AND thread_key = %s",
         (live, origin, thread_key),
     )
+    if origin in ("email", "teams_chat"):
+        # #1529: a verdict still being judged on the withdrawn message is stale.
+        from brain.intake.reopen import reopen_on_change  # noqa: PLC0415
+
+        reopen_on_change(conn, origin, thread_key)
     if live:
         queue_thread_reassembly(conn, origin, thread_key)
     return True
 
 
-def queue_thread_reassembly(conn: Any, origin: str, thread_key: str) -> None:
-    conn.execute(
+def queue_thread_reassembly(conn: Any, origin: str, thread_key: str) -> bool:
+    """Queue one thread's rebuild; False when the same rebuild already waits."""
+    return conn.execute(
         "INSERT INTO cmap.job (kind, payload) SELECT 'intake_ingest', %s "
         "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'intake_ingest' "
         "AND state = 'queued' AND payload->>'thread_prefix' = %s "
         "AND payload->>'origin' = %s)",
         (Json({"origin": origin, "thread_prefix": thread_key}), thread_key, origin),
-    )
+    ).rowcount == 1
 
 
 def quarantine_or_revoke_source(conn: Any, source_id: str, reason: str) -> list[str]:
@@ -391,8 +401,10 @@ def quarantine_or_revoke_source(conn: Any, source_id: str, reason: str) -> list[
             "WHERE source_id = %s::uuid",
             (reason, reason, source_id),
         )
-    # B1: a quarantined message thread takes its files with it, unless another
-    # live, unquarantined message still carries the same file.
+    # B1: a quarantined message thread takes its files with it, unless something
+    # else usable still carries the same file (#1661).
+    from brain.intake.message_files import has_usable_carrier  # noqa: PLC0415
+
     files = conn.execute(
         "SELECT DISTINCT l.source_id::text FROM cmap.intake_thread t "
         "JOIN cmap.intake_item i ON i.origin = t.origin AND i.thread_key = t.thread_key "
@@ -401,19 +413,12 @@ def quarantine_or_revoke_source(conn: Any, source_id: str, reason: str) -> list[
         "  AND l.retracted_at IS NULL "
         "JOIN cmap.source f ON f.id = l.source_id AND f.retracted_at IS NULL "
         "  AND f.visibility_scope <> 'quarantined' "
-        "WHERE t.source_id = %s::uuid "
-        "AND NOT EXISTS (SELECT 1 FROM cmap.source_parent_link o "
-        "  JOIN cmap.intake_item oi ON oi.origin = o.origin AND oi.external_id = o.parent_id "
-        "  AND oi.retracted_at IS NULL "
-        "  JOIN cmap.intake_thread ot ON ot.origin = oi.origin AND ot.thread_key = oi.thread_key "
-        "  JOIN cmap.source os ON os.id = ot.source_id AND os.retracted_at IS NULL "
-        "  AND os.visibility_scope <> 'quarantined' "
-        "  WHERE o.source_id = l.source_id AND o.parent_type = 'message' "
-        "  AND o.retracted_at IS NULL AND os.id <> %s::uuid)",
-        (source_id, source_id),
+        "WHERE t.source_id = %s::uuid",
+        (source_id,),
     ).fetchall()
     for (file_id,) in files:
-        paths += quarantine_or_revoke_source(conn, file_id, reason)
+        if not has_usable_carrier(conn, file_id):
+            paths += quarantine_or_revoke_source(conn, file_id, reason)
     return paths
 
 

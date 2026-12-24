@@ -544,10 +544,14 @@ def test_edge_load_raises_statement_timeout_only_for_its_query(db: Any) -> None:
     edges = project_mod._load_edges(_Spy())
     assert [e["descriptions"] for e in edges] == [["timeout edge"]]
     assert seen and set(seen) == {project_mod.EDGE_LOAD_TIMEOUT}
-    # Restored afterwards: later statements keep the role's own limit.
-    assert db.execute("SHOW statement_timeout").fetchone()[0] != (
-        project_mod.EDGE_LOAD_TIMEOUT
-    )
+    # Restored afterwards: later statements keep the caller's own limit.
+    assert db.execute("SHOW statement_timeout").fetchone()[0] == "2min"
+
+    # #1243: the map page's scoped read never outlives the caller's limit.
+    seen.clear()
+    edges = project_mod._load_edges(_Spy(), [entity_a, entity_b])
+    assert [e["descriptions"] for e in edges] == [["timeout edge"]]
+    assert seen == ["2min"]
 
 
 def test_cypher_control_chars_and_injection_sanitized(db: Any) -> None:

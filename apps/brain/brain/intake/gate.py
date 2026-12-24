@@ -18,6 +18,7 @@ import logging
 import re
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,7 @@ from brain.llm import (
     post_chat_json_body,
 )
 from brain.llm_batch import (
+    FLEX_UNSUPPORTED_ERROR,
     BatchError,
     BatchItem,
     build_responses_batch_jsonl,
@@ -449,6 +451,15 @@ def _gate_sync_one(
     return cid, parse_gate_response(message_content(body))
 
 
+# Names of the files captured on one message (alias ``i``). Pictures pasted in a
+# body carry no useful name.
+_FILE_NAMES_SQL = (
+    "SELECT f.name_key FROM cmap.message_file f WHERE f.origin = i.origin "
+    "AND f.message_ref = i.external_id AND f.status = 'ready' "
+    "AND f.surface IN ('attachment', 'reference', 'link') AND f.name_key IS NOT NULL"
+)
+
+
 def _load_gate_candidates(
     conn: Any,
     *,
@@ -472,7 +483,8 @@ def _load_gate_candidates(
     where.append(
         "EXISTS (SELECT 1 FROM cmap.intake_item i WHERE i.origin = "
         "intake_thread.origin AND i.thread_key = intake_thread.thread_key "
-        "AND i.drop_reason IS NULL AND (i.body_text <> '' OR (i.origin = 'email' AND i.raw ? 'body')) "
+        "AND i.drop_reason IS NULL AND (i.body_text <> '' OR (i.origin = 'email' AND i.raw ? 'body') "
+        f"OR EXISTS ({_FILE_NAMES_SQL})) "
         "AND i.retracted_at IS NULL AND NOT i.restricted_review)"
     )
     if origin:
@@ -503,15 +515,19 @@ def _load_gate_candidates(
     out: list[dict[str, Any]] = []
     for th_origin, th_key, th_title, th_digest in rows:
         item_rows = conn.execute(
-            "SELECT author_ref, body_text, raw FROM cmap.intake_item "
-            "WHERE origin = %s AND thread_key = %s "
-            "AND drop_reason IS NULL AND (body_text <> '' OR (origin = 'email' AND raw ? 'body')) "
-            "AND retracted_at IS NULL AND NOT restricted_review "
-            "ORDER BY sent_at NULLS LAST, id",
+            f"SELECT i.author_ref, i.body_text, i.raw, ARRAY({_FILE_NAMES_SQL} "
+            "ORDER BY f.name_key) FROM cmap.intake_item i "
+            "WHERE i.origin = %s AND i.thread_key = %s "
+            "AND i.drop_reason IS NULL AND (i.body_text <> '' "
+            "OR (i.origin = 'email' AND i.raw ? 'body') "
+            f"OR EXISTS ({_FILE_NAMES_SQL})) "
+            "AND i.retracted_at IS NULL AND NOT i.restricted_review "
+            "ORDER BY i.sent_at NULLS LAST, i.id",
             (th_origin, th_key),
         ).fetchall()
         items = []
-        for author, body, raw in item_rows:
+        file_names = [names for *_, names in item_rows]
+        for author, body, raw, _names in item_rows:
             if contains_secret(body, raw) or contains_secret(author, None):
                 items.append(
                     {"author_ref": None, "body_text": REMOVED_MARKER, "raw": {}}
@@ -523,6 +539,12 @@ def _load_gate_candidates(
         if th_origin == "email":
             for item, (text, _) in zip(items, thread_evidence(items), strict=True):
                 item["body_text"] = text
+        for item, names in zip(items, file_names, strict=True):
+            if names and item["body_text"] != REMOVED_MARKER:
+                # #1545: "see attached" alone says nothing about the business.
+                item["body_text"] = (
+                    f"{item['body_text'] or ''}\n[Attached files: {', '.join(names)}]"
+                ).strip()
         if not items:
             continue
         out.append(
@@ -650,6 +672,7 @@ def gate_pending_threads(
         ) as pool:
             futs = {
                 pool.submit(
+                    copy_context().run,
                     _gate_decision_one,
                     cid,
                     header,
@@ -692,6 +715,7 @@ def gate_pending_threads(
             for cid, _cand, _hdr, _sliced, prompt in prepared
         ]
         credit_failed_cids: set[str] = set()
+        no_flex_cids: set[str] = set()
         if use_flex:
 
             def keep_and_save(res: Any) -> None:
@@ -712,6 +736,8 @@ def gate_pending_threads(
                         res.custom_id,
                         res.error,
                     )
+                elif res.error == FLEX_UNSUPPORTED_ERROR:
+                    no_flex_cids.add(res.custom_id)
                 else:
                     # Left pending: the next hourly run retries it on flex,
                     # never at full price.
@@ -745,7 +771,14 @@ def gate_pending_threads(
                     )
                 else:
                     logger.warning("intake_gate flex failed (%s); left pending", exc)
-        if use_batch and budget is not None:
+        if no_flex_cids and settings.brain_intake_gate_batch_enabled:
+            # Same price by batch, for a seat OpenAI does not serve on flex (#1081).
+            logger.warning("intake_gate %s has no flex tier; using batch", effective_model)
+            # The refused flex calls already reserved this budget, and with
+            # use_flex kept on, a failed batch stays pending, never full price.
+            use_batch = True
+            batch_items = [item for item in batch_items if item.custom_id in no_flex_cids]
+        elif use_batch and budget is not None:
             batch_items, left_at_cap = _fit_batch_budget(
                 effective_model, batch_items, reserve
             )
@@ -792,6 +825,7 @@ def gate_pending_threads(
             ) as pool:
                 futs = {
                     pool.submit(
+                        copy_context().run,
                         _gate_sync_one,
                         cid,
                         prompt,

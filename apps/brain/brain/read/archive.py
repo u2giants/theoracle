@@ -21,7 +21,9 @@ from PIL import Image
 
 from brain.read.chunk import Chunk, window_chunks
 from brain.read.detect import (
+    KIND_IMAGE,
     KIND_PDF,
+    KIND_PSD,
     MAX_ARCHIVE_MEMBERS,
     MAX_ARCHIVE_RATIO,
     MAX_ARCHIVE_UNCOMPRESSED_BYTES,
@@ -107,7 +109,7 @@ def read_zip_archive(
     infos = _validate_zip_container(data, allow_nested_extensions=False)
     chunks: list[Chunk] = []
     actual_total = 0
-    skipped_pdf = False
+    skipped_visual = False
 
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         for info in infos:
@@ -142,9 +144,13 @@ def read_zip_archive(
             effective_kind = read_kind(base_kind, basename)
             if effective_kind == "zip":
                 raise ArchiveReadError(f"nested zip member rejected: {member_name!r}")
+            if not page_vision and effective_kind in (KIND_IMAGE, KIND_PSD):
+                # Image reading is off for this source; its pictures wait too.
+                skipped_visual = True
+                continue
             inner = read_chunks(effective_kind, member_bytes, usage=usage, page_vision=page_vision)
             if effective_kind == KIND_PDF and not page_vision and not inner:
-                skipped_pdf = True
+                skipped_visual = True
             for chunk in inner:
                 loc = ensure_visual_anchor({"archive_member": member_name, **chunk.locator})
                 chunks.append(
@@ -155,7 +161,7 @@ def read_zip_archive(
                     )
                 )
 
-    if not chunks and not skipped_pdf:
+    if not chunks and not skipped_visual:
         note_unreadable(
             {"archive": True},
             "ZIP archive contained no supported readable documents.",

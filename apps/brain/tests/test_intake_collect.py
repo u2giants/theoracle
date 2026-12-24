@@ -198,7 +198,10 @@ def test_retraction_lock_timeout_defers_one_partition_not_the_job(
         return PartitionResult(threads_written=1, deleted=gone)
 
     def retract(conn: Any, origin: str, ext: str) -> bool:
-        raise RuntimeError("canceling statement due to statement timeout")
+        # A real database error: the transaction is broken until rolled back.
+        conn.execute("SET LOCAL statement_timeout = 50")
+        conn.execute("SELECT pg_sleep(5)")
+        raise AssertionError("the statement timeout did not fire")
 
     _fetchers(monkeypatch, teams_chat=fetch)
     monkeypatch.setattr(collect, "retract_intake_item", retract)
@@ -257,6 +260,71 @@ def test_delta_skips_a_mailbox_under_history_reread(
     db.commit()
     collect.run_collect(_settings())
     assert calls["email"] == 1
+
+
+def _start_history_read(db: Any, emp: str) -> None:
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane, state) VALUES ('intake_collect', "
+        "%s::jsonb, 'intake_backfill', 'running')",
+        (f'{{"mode": "backfill", "employee_id": "{emp}", "history_days": 270}}',),
+    )
+    db.commit()
+
+
+def test_delta_sees_a_history_read_that_starts_during_the_pass(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1811: the check runs before each mailbox, not once before all of them."""
+    _roster(db, EMP_A, ["email"])
+    _roster(db, EMP_B, ["email"])
+    _cursor(db, "email", **{EMP_A: T0, EMP_B: T0})
+    read: list[str] = []
+
+    def fetch(conn: Any, person: Any, since: datetime) -> PartitionResult:
+        read.append(person.employee_id)
+        _start_history_read(db, EMP_B if person.employee_id == EMP_A else EMP_A)
+        return PartitionResult()
+
+    _fetchers(monkeypatch, email=fetch)
+    collect.run_collect(_settings())
+    assert len(read) == 1
+
+
+def test_backfill_skipped_for_a_history_read_is_not_marked_done(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1811: mail that was never collected must stay due for its backfill."""
+    _roster(db, EMP_A, ["email"], backfilled=False)
+    _start_history_read(db, EMP_A)
+    calls = _fetchers(monkeypatch)
+    done = "SELECT backfill_done_at IS NOT NULL FROM cmap.intake_roster"
+    collect.run_collect(_settings(), mode="backfill", employee_id=EMP_A)
+    assert calls["email"] == 0 and db.execute(done).fetchone() == (False,)
+    db.execute("UPDATE cmap.job SET state = 'done' WHERE kind = 'intake_collect'")
+    db.commit()
+    collect.run_collect(_settings(), mode="backfill", employee_id=EMP_A)
+    assert calls["email"] == 1 and db.execute(done).fetchone() == (True,)
+    db.commit()
+
+
+@pytest.mark.parametrize("codes", [(404, 500), (500, 404)])
+def test_missing_mailbox_cannot_clear_email_failure(
+    db: Any, monkeypatch: pytest.MonkeyPatch, codes: tuple[int, int]
+) -> None:
+    """#1777: every mailbox that exists failed, so email is not healthy."""
+    _roster(db, EMP_A, ["email"])
+    _roster(db, EMP_B, ["email"])
+    _cursor(db, "email", **{EMP_A: T0, EMP_B: T0})
+    responses = iter(codes)
+
+    def fetch(*_args: Any) -> PartitionResult:
+        raise _http_error(next(responses))
+
+    _fetchers(monkeypatch, email=fetch)
+    report = collect.run_collect(_settings())
+    assert report["partitions_no_account"] == report["partitions_failed"] == 1
+    state = _state(db, "email")
+    assert state["status"] == "degraded" and state["backoff_until"] is not None
 
 
 def test_one_auth_expired_origin_does_not_block_healthy_origins(
@@ -338,6 +406,29 @@ def test_clickup_deleted_task_tombstoned(
         "kept:header": False,
         "quiet:header": False,
     }
+
+
+def test_clickup_tombstone_count_excludes_rolled_back_items(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1131: the report counts only retractions that were committed."""
+    _item(db, "clickup", "gone:header", "gone", "task header", T0)
+    _item(db, "clickup", "gone:c1", "gone", "a comment", T0)
+    monkeypatch.setattr(collect, "PROBES", {"clickup": lambda task_id: True})
+    done: list[str] = []
+
+    def retract(conn: Any, origin: str, ext: str) -> bool:
+        if done:
+            raise RuntimeError("second item failed")
+        done.append(ext)
+        return True
+
+    monkeypatch.setattr(collect, "retract_intake_item", retract)
+    report = {"retracted": 0}
+    with pytest.raises(RuntimeError, match="second item failed"):
+        collect._clickup_tombstones(db, set(), report)
+    db.rollback()
+    assert done and report["retracted"] == 0
 
 
 def test_single_message_retraction_preserves_siblings_and_suppresses_recollect(
@@ -721,6 +812,33 @@ def test_body_backfill_requeues_on_the_backfill_lane(
     db.commit()
     collect.run_mail_body_backfill(_settings())
     assert db.execute("SELECT lane FROM cmap.job").fetchall() == [("intake_backfill",)]
+
+
+@pytest.mark.parametrize("outage", [True, False])
+def test_body_backfill_stops_on_an_outage_only(
+    db: Any, monkeypatch: pytest.MonkeyPatch, outage: bool
+) -> None:
+    """#1831: a sign-in outage never counts mail as unreadable and moves past it."""
+    from brain import graph_ms
+
+    def token() -> str:
+        if outage:
+            raise httpx.ConnectError("offline")
+        return "t"
+
+    monkeypatch.setattr(graph_ms, "graph_token", token)
+    monkeypatch.setattr(
+        httpx.HTTPTransport, "handle_request", lambda self, req: httpx.Response(404)
+    )
+    monkeypatch.setattr(
+        "brain.intake.mail_copies.backfill_bodies",
+        lambda conn, fetch: {"done": 1, "read": fetch("a@test.invalid", "p1")},
+    )
+    if outage:
+        with pytest.raises(httpx.ConnectError):
+            collect.run_mail_body_backfill(_settings())
+    else:
+        assert collect.run_mail_body_backfill(_settings())["read"] is None
 
 
 def test_departed_employee_is_not_collected(db: Any) -> None:

@@ -252,7 +252,7 @@ def test_only_uploaded_documents_with_both_seats_use_pairs(
     monkeypatch.setattr(rel, "_load_chunks", lambda _: ("docx", [("c2", ANCHOR, None)]))
     monkeypatch.setattr(rel, "_load_mentions", lambda _: {})
     monkeypatch.setattr(rel, "_load_done", lambda _s, prompt_hash: used.append(("hash", prompt_hash)) or {"earlier"})
-    monkeypatch.setattr(rel, "_load_identity_index", lambda _: rel._IdentityIndex(set()))
+    monkeypatch.setattr(rel, "_load_identity_index", lambda *_: rel._IdentityIndex(set()))
     monkeypatch.setattr(pairs, "extract_window", lambda *_: used.append(("method", "pairs")) or result)
     monkeypatch.setattr(rel, "_process_window", lambda *_a, **_k: used.append(("method", "single")) or result)
     for name in ("_write_result", "_embed_new_mentions", "_record_usage", "_record_drop_reasons"):
@@ -267,11 +267,11 @@ def test_only_uploaded_documents_with_both_seats_use_pairs(
     ("models_up", "reread_since", "expected"),
     [
         (False, False, []),
-        (True, False, ["clear", "index", "write", "write"]),
-        (True, True, ["clear"]),
+        (True, False, ["check", "index", "write", "write"]),
+        (True, True, ["check"]),
     ],
 )
-def test_old_connections_go_only_once_a_new_result_is_in_hand(
+def test_nothing_is_written_until_a_new_result_is_in_hand(
     monkeypatch: pytest.MonkeyPatch, models_up: bool, reread_since: bool, expected: list[str]
 ) -> None:
     """An outage leaves an already read document with the connections it had."""
@@ -293,8 +293,8 @@ def test_old_connections_go_only_once_a_new_result_is_in_hand(
     monkeypatch.setattr(rel, "_load_chunks", lambda _: ("docx", [("c1", CONTEXT, None), ("c2", ANCHOR, None)]))
     monkeypatch.setattr(rel, "_load_mentions", lambda _: {})
     monkeypatch.setattr(rel, "_load_done", lambda *_: set())
-    monkeypatch.setattr(rel, "_clear_relations", lambda *_a, **_k: events.append("clear") or not reread_since)
-    monkeypatch.setattr(rel, "_load_identity_index", lambda _: events.append("index") or rel._IdentityIndex(set()))
+    monkeypatch.setattr(rel, "_still_current", lambda *_a: events.append("check") or not reread_since)
+    monkeypatch.setattr(rel, "_load_identity_index", lambda *_: events.append("index") or rel._IdentityIndex(set()))
     monkeypatch.setattr(rel, "_write_result", lambda *_a, **_k: events.append("write"))
     monkeypatch.setattr(pairs, "extract_window", extract)
     for name in ("_embed_new_mentions", "_record_usage", "_record_drop_reasons", "record_chunk_failure"):

@@ -401,12 +401,12 @@ def test_muse_ember_sub_seats_fallback_and_override(
             seats_mod,
             "_db_seats",
             lambda: {
-                "answer": "anthropic/claude-haiku-5.5",
+                "answer": "anthropic/claude-opus-5.5",
                 "converse": "anthropic/claude-sonnet-5.5",
             },
         )
-        assert stage_model(settings, "answer_global") == "anthropic/claude-haiku-5.5"
-        assert stage_model(settings, "interview_helper") == "anthropic/claude-haiku-5.5"
+        assert stage_model(settings, "answer_global") == "anthropic/claude-opus-5.5"
+        assert stage_model(settings, "interview_helper") == "anthropic/claude-opus-5.5"
         assert stage_model(settings, "interview_clarify") == "anthropic/claude-sonnet-5.5"
 
         # 2. When no DB seat exists at all, env chat model backs all five chat stages.
