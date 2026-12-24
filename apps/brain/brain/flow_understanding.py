@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -48,6 +49,8 @@ MAX_INPUT_STEPS = 160
 # more than once a week, so a busy mailbox cannot turn this into bulk spend.
 DEFAULT_LIMIT = 40
 REFRESH_DAYS = 7
+# Linking, reports and mail wait for the worker this runs on.
+RUN_SECONDS = 480.0
 # #520 D4: how people work changes; what nothing has shown for 18 months may be over.
 STALE_DAYS = 548
 
@@ -236,11 +239,15 @@ def _keep_reading(
 
 
 def understand_flows(
-    settings: Settings | None = None, limit: int = DEFAULT_LIMIT
+    settings: Settings | None = None, limit: int = DEFAULT_LIMIT, seconds: float = RUN_SECONDS
 ) -> dict[str, int]:
-    """Read up to ``limit`` new or changed flows, best-attested first."""
+    """Read new or changed flows, best-attested first, until ``limit`` or the time is up.
+
+    Each flow is saved on its own; ``waiting`` is how many this run did not reach.
+    """
+    deadline = time.monotonic() + seconds
     cfg = settings or get_settings()
-    stats = {"read": 0, "process": 0, "case": 0, "dropped_steps": 0, "failed": 0}
+    stats = {"read": 0, "process": 0, "case": 0, "dropped_steps": 0, "failed": 0, "waiting": 0}
     if stage_model(cfg, "process") is None:
         raise FlowUnderstandingError("no model on the process seat (BRAIN_FRONTIER_MODEL)")
     with get_pool().connection() as conn:
@@ -255,9 +262,11 @@ def understand_flows(
             (REFRESH_DAYS,),
         ).fetchall()
     last_error: Exception | None = None
-    for flow_id, title, trigger, outcome, version, old_hash, stored, recent in flows:
-        if stats["read"] + stats["failed"] >= limit:
+    for at, flow in enumerate(flows):
+        if stats["read"] + stats["failed"] >= limit or time.monotonic() >= deadline:
+            stats["waiting"] = len(flows) - at
             break
+        flow_id, title, trigger, outcome, version, old_hash, stored, recent = flow
         with get_pool().connection() as conn:
             collected = _collected(conn, flow_id)
             prompt = _prompt(title, trigger, outcome, collected)

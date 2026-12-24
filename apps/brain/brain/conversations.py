@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import time
 import uuid
 from typing import Any
 
@@ -26,6 +27,7 @@ logger = logging.getLogger(__name__)
 UNANSWERED = "unanswered_question"
 # Each costs one full answer, so a day's pass is small and goes round in turn.
 RECHECKS_PER_DAY = 5
+RECHECK_SECONDS = 180.0
 QUESTION_WEIGHT = 40
 NOTED = (
     "Oracle has kept your question and will show here when it can answer it. "
@@ -160,21 +162,38 @@ def refresh_unanswered() -> dict[str, int]:
             "  JOIN cmap.conversation c ON c.id = t.conversation_id "
             "  WHERE g.kind = %s AND g.state = 'open' "
             "  ORDER BY g.id, c.id, t.created_at DESC) q "
-            "WHERE waiting_since < now() - interval '20 hours' ORDER BY waiting_since LIMIT %s",
+            "WHERE waiting_since < now() - interval '20 hours' ORDER BY waiting_since "
+            # A retry of a failed pass gets only what is left of the day's few.
+            "LIMIT GREATEST(0, %s - (SELECT count(DISTINCT (gap_id, conversation_id)) "
+            "FROM cmap.conversation_turn WHERE rechecked_at > now() - interval '20 hours'))",
             (UNANSWERED, RECHECKS_PER_DAY),
         ).fetchall()
         asked = [(*row, history_of(conn, row[4], row[5], row[2])) for row in due]
         conn.commit()
     filled = 0
+    done = 0
+    deadline = time.monotonic() + RECHECK_SECONDS
     for gap_id, _, _, question, conversation_id, employee_id, history in asked:
+        if time.monotonic() >= deadline:
+            break  # the longest-waiting go first again tomorrow
+        done += 1
+        with get_pool().connection() as conn:
+            # Marked before asking, so a question that fails also waits its turn.
+            conn.execute(
+                "UPDATE cmap.conversation_turn SET rechecked_at = now() "
+                "WHERE gap_id = %s AND conversation_id = %s AND answerable_at IS NULL",
+                (gap_id, conversation_id),
+            )
+            conn.commit()
+        # Not "web": nobody is waiting, so other jobs and live questions go on.
         result = answer_question(
-            question, "auto", history, surface="web", employee_id=employee_id
+            question, "auto", history, surface="recheck", employee_id=employee_id
         )
         known = bool(result.get("answered", True))
         filled += known
         with get_pool().connection() as conn:
             conn.execute(
-                "UPDATE cmap.conversation_turn SET rechecked_at = now(), "
+                "UPDATE cmap.conversation_turn SET "
                 "answerable_at = CASE WHEN %s THEN now() END "
                 "WHERE gap_id = %s AND conversation_id = %s AND answerable_at IS NULL",
                 (known, gap_id, conversation_id),
@@ -189,7 +208,7 @@ def refresh_unanswered() -> dict[str, int]:
             (UNANSWERED,),
         )
         conn.commit()
-    return {"asked_again": len(asked), "answered": filled}
+    return {"asked_again": done, "answered": filled}
 
 
 def load_answerable(conn: Any, employee_id: str) -> list[dict[str, str]]:
