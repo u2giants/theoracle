@@ -37,7 +37,15 @@ def teams(db: Any) -> dict[str, str]:
     ).fetchone()[0]
     ids["chat"] = _contradiction_source(db, CHAT_TITLE, "2026-01-11")
     db.execute(
-        "UPDATE cmap.source SET origin = 'teams_chat' WHERE id = %s", (ids["chat"],)
+        "UPDATE cmap.source SET origin = 'teams_chat', sha256 = 'sha-chat', "
+        "storage_path = 'x/chat' WHERE id = %s",
+        (ids["chat"],),
+    )
+    # The Brain's own wording of a statement is shown; only the quote is raw.
+    db.execute(
+        "UPDATE cmap.relation r SET description = 'Jordan is the owner' "
+        "FROM cmap.chunk c WHERE c.id = r.chunk_id AND c.source_id = %s",
+        (ids["file"],),
     )
     ids["chunk"] = db.execute(
         "SELECT id::text FROM cmap.chunk WHERE source_id = %s", (ids["file"],)
@@ -79,7 +87,8 @@ def test_no_page_shows_a_teams_file_or_chat(
     assert listed[teams["open"]]["original_filename"] == FILE
     assert get(f"/sources/{teams['open']}/chunks")["chunks"][0]["text"] == OPEN_TEXT
     assert OPEN_TEXT in json.dumps(conflicts)
-    assert {entity["contradictions"][0][f"source_{s}_title"] for s in "ab"} == {
+    (conflict,) = [c for c in entity["contradictions"] if c["status"] == "open"]
+    assert {conflict[f"source_{s}_title"] for s in "ab"} == {
         "Teams file or chat",
         OPEN_TITLE,
     }
