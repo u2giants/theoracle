@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any
+
+from psycopg.types.json import Json
+from psycopg_pool import PoolTimeout
 
 from brain import worker
 from brain.worker import boot_time, requeue_orphans
@@ -156,3 +160,61 @@ def test_result_write_is_retried(db: Any, monkeypatch: Any) -> None:
         db.execute("SELECT state FROM cmap.job WHERE id = %s", (job_id,)).fetchone()[0]
         == "done"
     )
+
+
+def test_waiting_for_a_connection_never_uses_up_a_try(db: Any) -> None:
+    """#1922: a restart's rush for connections failed good jobs for ever."""
+    db.execute("DELETE FROM cmap.job")
+    checkpoint = {"ordinal": 40, "frontier_calls": 7}
+    job_id = db.execute(
+        "INSERT INTO cmap.job (kind, payload, attempts) "
+        "VALUES ('classify_extract', %s, 2) RETURNING id",
+        (Json({"flat_checkpoint": checkpoint}),),
+    ).fetchone()[0]
+    db.commit()
+    error = "couldn't get a connection after 30.00 sec"
+
+    def once() -> tuple[Any, ...]:
+        db.execute("UPDATE cmap.job SET run_after = now()")
+        db.commit()
+        assert worker.claim_next_job()["attempts"] == 3
+        worker.record_result(job_id, error, pool_wait=True)
+        row = db.execute(
+            "SELECT state, attempts, payload->'flat_checkpoint', "
+            "extract(epoch FROM run_after - now()) FROM cmap.job"
+        ).fetchone()
+        db.commit()
+        return row
+
+    for _ in range(4):
+        state, attempts, kept, wait = once()
+        assert (state, attempts, kept) == ("queued", 2, checkpoint)
+        assert 50 <= wait <= 60
+    db.execute(
+        "UPDATE cmap.job SET payload = jsonb_set(payload, '{pool_wait_since}', "
+        "to_jsonb(extract(epoch FROM now()) - 1801))"
+    )
+    db.commit()
+    assert once()[:2] == ("failed", 3), "after 30 minutes it counts like any failure"
+
+
+def test_worker_loop_recognises_a_connection_wait(monkeypatch: Any) -> None:
+    stop = threading.Event()
+    job = {"id": "j", "kind": "relations", "payload": {}, "started_at": None}
+    seen: dict[str, Any] = {}
+
+    def no_connection(_job: Any) -> None:
+        raise PoolTimeout("couldn't get a connection after 30.00 sec")
+
+    def record(*_args: Any, **kwargs: Any) -> str:
+        seen.update(kwargs)
+        stop.set()
+        return "queued"
+
+    monkeypatch.setattr(worker, "is_draining", lambda: False)
+    monkeypatch.setattr(worker, "jobs_should_wait", lambda: False)
+    monkeypatch.setattr(worker, "claim_next_job", lambda *_a, **_k: job)
+    monkeypatch.setattr(worker, "run_handler", no_connection)
+    monkeypatch.setattr(worker, "record_result", record)
+    worker.run_worker(stop, kinds=("relations",))
+    assert seen["pool_wait"] is True

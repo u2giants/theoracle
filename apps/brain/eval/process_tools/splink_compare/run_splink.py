@@ -121,7 +121,8 @@ def main() -> int:
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     with psycopg.connect(os.environ["DB"]) as conn:
-        conn.execute("SET default_transaction_read_only = on")
+        # Per transaction: a session setting outlives us on a shared pooler connection.
+        conn.read_only = True
         parties, version, withdrawn = load(conn)
     parties = drop_withdrawn(parties, withdrawn)
     report = build_report(
