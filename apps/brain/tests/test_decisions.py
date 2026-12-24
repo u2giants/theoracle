@@ -872,3 +872,39 @@ def test_exception_rollup_filters_before_counting(db) -> None:
     assert total(allowed) - total(outsider) == 1 and total(outsider) >= 1
     assert all(c["population"] >= c["exceptions"] for c in allowed["cells"])
     assert outsider["undated_exceptions"] >= 1
+
+
+def test_exception_rollup_counts_a_quoted_copy_once(db) -> None:
+    """#768: replies repeat the mail above them; one decision counts once."""
+    from datetime import UTC, timedelta
+
+    from brain.api.decisions import exception_rollup
+
+    now = datetime.now(UTC)
+    recent = (now - timedelta(days=3)).isoformat()
+    old = (now - timedelta(days=800)).isoformat()
+    reader = str(uuid.uuid4())
+
+    def total() -> int:
+        cells = exception_rollup(db, reader)["cells"]
+        assert all(c["population"] >= c["exceptions"] for c in cells)
+        return sum(c["exceptions"] for c in cells)
+
+    before = total()
+    thread = _source(db, "doc-copies", origin="email", external_ref="thread-copies")
+    for ordinal in range(3):
+        cid = _chunk(db, thread, EXCEPTION_TEXT, ordinal=ordinal)
+        _record(db, thread, cid, decided_at=recent)
+    assert total() == before + 1
+
+    # The same words in another thread are another decision.
+    other = _source(db, "doc-copies-2", origin="email", external_ref="thread-other")
+    _record(db, other, _chunk(db, other, EXCEPTION_TEXT), decided_at=recent)
+    assert total() == before + 2
+
+    # A copy of a decision older than the period is not a new one.
+    aged = _source(db, "doc-copies-3", origin="email", external_ref="thread-aged")
+    _record(db, aged, _chunk(db, aged, EXCEPTION_TEXT), decided_at=old)
+    copy = _chunk(db, aged, EXCEPTION_TEXT, ordinal=1)
+    _record(db, aged, copy, decided_at=recent)
+    assert total() == before + 2

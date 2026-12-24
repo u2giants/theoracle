@@ -131,7 +131,7 @@ def _colab_deferral_active(conn: Any, source_id: str) -> bool:
 
 def _heal_sources(conn: Any, stats: dict[str, int]) -> None:
     unread = conn.execute(
-        "SELECT s.id::text FROM cmap.source s "
+        "SELECT s.id::text, s.created_at FROM cmap.source s "
         "WHERE s.read_state IN ('queued', 'reading') "
         "AND s.created_at < now() - make_interval(secs => %s) "
         "AND NOT EXISTS (SELECT 1 FROM cmap.job j WHERE j.kind = 'read_source' "
@@ -141,14 +141,15 @@ def _heal_sources(conn: Any, stats: dict[str, int]) -> None:
         "  AND j.finished_at > now() - make_interval(secs => %s))",
         (STALE_READ_SECONDS, FAILED_COOLDOWN_SECONDS),
     ).fetchall()
-    for (source_id,) in unread:
+    for source_id, created_at in unread:
         conn.execute(
             # Dated like its source, so a healed read is not put behind
             # newer backlogs (3,432 email threads from 12-08 waited, #768).
+            # Spend is counted by started_at, so this date does not hide it.
             "INSERT INTO cmap.job (kind, payload, created_at) "
-            "SELECT 'read_source', jsonb_build_object('source_id', %s::text), "
-            "LEAST(now(), s.created_at) FROM cmap.source s WHERE s.id::text = %s",
-            (source_id, source_id),
+            "VALUES ('read_source', jsonb_build_object('source_id', %s::text), "
+            "LEAST(now(), %s))",
+            (source_id, created_at),
         )
         stats["read_source"] += 1
     stalled = conn.execute(

@@ -16,11 +16,27 @@ from typing import Any
 
 import httpx
 
-GRAPH = "https://graph.microsoft.com/v1.0"
+GRAPH_HOST = "graph.microsoft.com"
+GRAPH = f"https://{GRAPH_HOST}/v1.0"
 
 
 class GraphPagingError(RuntimeError):
     """Paging repeated a link or an item. The caller stops; it must not retry."""
+
+
+def item_unreadable(exc: Exception) -> bool:
+    """True when Graph refused this one item, so skipping past it is safe.
+
+    A sign-in outage, throttling or an unavailable service says nothing about
+    the item: the caller must stop and try again later (#1831).
+    """
+    if isinstance(exc, GraphPagingError):
+        return True
+    return (
+        isinstance(exc, httpx.HTTPStatusError)
+        and exc.request.url.host == GRAPH_HOST
+        and exc.response.status_code not in (401, 429, 502, 503, 504)
+    )
 
 
 def graph_token() -> str:
@@ -45,12 +61,18 @@ class GraphAuth(httpx.Auth):
     Graph intermittently rejects a freshly minted app-only token (seen three
     times on #768, Dec 15-16, 4-16 min into ordinary delta passes); one fresh
     token clears it instead of marking the whole email origin auth_expired.
+
+    The token goes to Graph only. File downloads lead to pre-signed links on
+    other hosts, which must never receive it (#1831).
     """
 
     def __init__(self) -> None:
         self._token: str | None = None
 
     def auth_flow(self, request: httpx.Request):  # type: ignore[override]
+        if request.url.host != GRAPH_HOST:
+            yield request
+            return
         if self._token is None:
             self._token = graph_token()
         request.headers["Authorization"] = f"Bearer {self._token}"

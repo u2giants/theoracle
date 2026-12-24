@@ -103,7 +103,7 @@ def test_collectors_blank_secret_thread_titles() -> None:
     cursor.reset_mock()
     chat_item = graph_chats.Item("title-test", KEY, None, T0, "clean", {}, "h")
     graph_chats.store(conn, [graph_chats.Thread(KEY, FAKE_PW, [chat_item])])
-    assert cursor.execute.call_args_list[-2].args[1]["title"] is None
+    assert cursor.execute.call_args_list[-1].args[1]["title"] is None
 
     conn.execute.return_value.fetchone.return_value = (None,)
     clickup.store_task(conn, {"id": KEY, "name": FAKE_PW}, [])

@@ -652,6 +652,8 @@ def test_apply_changed_threads_in_bounded_pages(db: Any) -> None:
         ).fetchall()
     )
     assert "> quoted" not in bodies["a"] and "> quoted" in bodies["c"]
+    # A page of zero still cleans every thread, one at a time (#1491).
+    assert clean.apply(db, "email", thread_keys=["a", "b"], page=0)["kept"] == 2
 
 
 def test_inline_decisions_and_utf8_byte_ranges() -> None:

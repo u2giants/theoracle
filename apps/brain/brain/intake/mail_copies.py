@@ -163,7 +163,7 @@ def _recover_history(conn: Any, item_id: str, extra: dict[str, Any]) -> bool:
         (Json(extra), item_id),
     ).fetchone()
     if captured:
-        reopen_on_change(conn, ORIGIN, captured[0], recovered_body=True)
+        reopen_on_change(conn, ORIGIN, captured[0])
     return bool(captured)
 
 
@@ -289,6 +289,7 @@ def record_occurrence(
             extra["capture_gap"] = raw["capture_gap"]
         _recover_history(conn, item_id, extra)
     if restored:
+        reopen_on_change(conn, ORIGIN, restored[0])
         queue_thread_reassembly(conn, ORIGIN, restored[0])
     return item_id
 
