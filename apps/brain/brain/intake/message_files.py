@@ -34,8 +34,10 @@ import json
 import logging
 import posixpath
 import re
+import time
 import zipfile
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -522,7 +524,12 @@ def _grant_live(grant: dict[str, Any]) -> bool:
 
 
 def file_audience(
-    client: httpx.Client, meta: dict[str, Any], sender: str | None
+    client: httpx.Client,
+    meta: dict[str, Any],
+    sender: str | None,
+    *,
+    raise_refusal: bool = False,
+    remaining: Callable[[], float] | None = None,
 ) -> str | None:
     """Who Microsoft shows may open the item in ``meta`` (#2080).
 
@@ -530,7 +537,8 @@ def file_audience(
     ``"sender"``: ``sender`` (a Microsoft user id) owns the drive or is named on
     the item. ``None``: neither is shown, which includes access through a group,
     because Graph does not say who is in it. Oracle's own right to read a file
-    never counts. Raises httpx or paging errors when Graph gave no answer.
+    never counts. Raises httpx or paging errors when Graph gave no answer, and
+    with ``raise_refusal`` also when it would not list the permissions.
     """
     drive = str((meta.get("parentReference") or {}).get("driveId") or "")
     item = str(meta.get("id") or "")
@@ -541,7 +549,10 @@ def file_audience(
     named = False
     try:
         for grant in graph_pages(
-            client, f"{base}/items/{quote(item, safe='')}/permissions", require_value=True
+            client,
+            f"{base}/items/{quote(item, safe='')}/permissions",
+            require_value=True,
+            remaining=remaining,
         ):
             if not _grant_live(grant):
                 continue
@@ -559,7 +570,7 @@ def file_audience(
         if named:
             return "sender"
     except httpx.HTTPStatusError as exc:
-        if exc.response.status_code not in (403, 404, 410):
+        if raise_refusal or exc.response.status_code not in (403, 404, 410):
             raise
     except (AttributeError, TypeError, ValueError):
         return None  # an answer that cannot be read proves nothing
@@ -1373,48 +1384,82 @@ def sweep(conn: Any, client: httpx.Client, *, limit: int = 200) -> dict[str, Any
     return report
 
 
+MAX_ACCESS_SAMPLE = 500
+ACCESS_COUNT_SECONDS = 600
+
+
 def count_file_access(
-    conn: Any, client: httpx.Client, *, limit: int = 200
+    pool: Any, client: httpx.Client, *, limit: int = 200
 ) -> dict[str, int]:
     """Count who may open a sample of the Teams files already stored (#2080).
 
-    Changes no file: only the counts are saved, on the Teams connector's cursor
-    as ``file_access_counts``. The sample is the same on every run. The caller
-    commits.
+    Changes no file: only counts are saved, on the Teams connector's cursor as
+    ``file_access_counts``. Bounded in files and time, takes the same sample on
+    every run, and holds no database connection while Graph answers. A file
+    Graph will not answer for is ``unknown``, never open.
     """
-    rows = conn.execute(
-        "SELECT f.file_ref, f.surface, i.author_ref, i.raw FROM cmap.message_file f "
-        "JOIN cmap.intake_item i ON i.origin = f.origin AND i.external_id = f.message_ref "
-        "WHERE f.origin = 'teams_chat' AND f.surface IN ('link', 'reference') "
-        "AND f.status = 'ready' AND i.retracted_at IS NULL "
-        "ORDER BY md5(f.message_ref || f.file_ref) LIMIT %s",
-        (limit,),
-    ).fetchall()
-    conn.commit()  # no open transaction while Graph answers
-    counts: dict[str, int] = {"checked": 0}
+    deadline = time.monotonic() + ACCESS_COUNT_SECONDS
+
+    def remaining() -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("file access count reached its time limit")
+        return left
+
+    with pool.connection() as conn:
+        rows = conn.execute(
+            "SELECT f.file_ref, f.surface, i.author_ref, i.raw FROM cmap.message_file f "
+            "JOIN cmap.intake_item i ON i.origin = f.origin "
+            "AND i.external_id = f.message_ref "
+            "WHERE f.origin = 'teams_chat' AND f.surface IN ('link', 'reference') "
+            "AND f.status = 'ready' AND i.retracted_at IS NULL "
+            "ORDER BY md5(f.message_ref || f.file_ref) LIMIT %s",
+            (max(1, min(limit, MAX_ACCESS_SAMPLE)),),
+        ).fetchall()
+    counts: dict[str, int] = {"sample": len(rows), "checked": 0}
     for file_ref, surface, sender, raw in rows:
+        found = "unknown"
         ref = next((r for r in teams_files(raw or {}) if r.file_ref == file_ref), None)
-        if ref is None or ref.gap:
-            found = "not_on_message"
-        else:
-            try:
+        try:
+            remaining()
+            if ref is not None and not ref.gap:
                 found = (
-                    file_audience(client, shared_meta(client, str(ref.url)), sender)
+                    file_audience(
+                        client,
+                        shared_meta(client, str(ref.url)),
+                        sender,
+                        raise_refusal=True,
+                        remaining=remaining,
+                    )
                     or "not_proven"
                 )
-            except (NotAFileError, OverflowError):
-                found = "unreadable"
-            except (PermissionError, httpx.HTTPError, GraphPagingError) as exc:
+        except TimeoutError:
+            counts["stopped_early"] = 1
+            break
+        except (
+            NotAFileError,
+            OverflowError,
+            PermissionError,
+            httpx.HTTPError,
+            GraphPagingError,
+            ValueError,
+        ) as exc:
+            try:
                 _stop_if_graph_down(client, exc)
-                found = "unreadable"
+            except GraphUnavailableError:
+                counts["stopped_early"] = 1
+                break
         counts["checked"] += 1
         key = f"{surface}_{found}"
         counts[key] = counts.get(key, 0) + 1
-    conn.execute(
-        "UPDATE cmap.connector_state SET cursor = COALESCE(cursor, '{}'::jsonb) || "
-        "jsonb_build_object('file_access_counts', %s::jsonb) WHERE origin = 'teams_chat'",
-        (json.dumps(counts),),
-    )
+    with pool.connection() as conn:
+        conn.execute(
+            "UPDATE cmap.connector_state SET cursor = cursor || "
+            "jsonb_build_object('file_access_counts', %s::jsonb) "
+            "WHERE origin = 'teams_chat'",
+            (json.dumps(counts),),
+        )
+        conn.commit()
     return counts
 
 

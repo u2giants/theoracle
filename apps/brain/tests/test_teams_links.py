@@ -683,23 +683,55 @@ def test_file_audience_cases() -> None:
         assert message_files.file_audience(client, {"id": "i1"}, "emp-1") is None
 
 
-def test_access_count_changes_no_file(db: Any, storage: Any) -> None:
+def _saved_counts(db: Any) -> dict[str, int]:
+    counts = db.execute(
+        "SELECT cursor->'file_access_counts' FROM cmap.connector_state "
+        "WHERE origin = 'teams_chat'"
+    ).fetchone()[0]
+    db.commit()
+    return counts
+
+
+def test_access_check_job_counts_and_changes_no_file(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Files read before #2080: counted by who may open them, never altered."""
+    from brain.intake import collect
+
     _capture(db, "c1", FakeShares())
     before = (_files(db), storage.list())
+    db.commit()
+    refused = FakeShares()  # the sender's own drive, but Graph will not list it
+    refused.permission_status = 403
+    real = httpx.Client
     for shares, wanted in (
         (FakeShares(), "link_sender"),
         (FakeShares(grants=[ORG_LINK]), "link_company"),
         (FakeShares(owner="emp-3"), "link_not_proven"),
-        (FakeShares(folder=True), "link_unreadable"),
+        (FakeShares(folder=True), "link_unknown"),
+        (refused, "link_unknown"),
     ):
-        with shares.client() as client:
-            counts = message_files.count_file_access(db, client)
-        db.commit()
-        assert counts == {"checked": 1, wanted: 1}
+        transport = httpx.MockTransport(shares.handler)
+        monkeypatch.setattr(
+            collect.httpx, "Client", lambda _t=transport, **kw: real(transport=_t)
+        )
+        collect.handle_intake_collect(
+            {"payload": {"mode": "file_access_check", "limit": 99999}}
+        )
+        assert _saved_counts(db) == {"sample": 1, "checked": 1, wanted: 1}
         assert shares.downloads == 0
-        assert db.execute(
-            "SELECT cursor->'file_access_counts' FROM cmap.connector_state "
-            "WHERE origin = 'teams_chat'"
-        ).fetchone()[0] == counts
     assert (_files(db), storage.list()) == before
+
+
+def test_access_count_stops_at_its_time_limit(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from brain.db import get_pool
+
+    _capture(db, "c2", FakeShares())
+    monkeypatch.setattr(message_files, "ACCESS_COUNT_SECONDS", -1)
+    shares = FakeShares()
+    with shares.client() as client:
+        counts = message_files.count_file_access(get_pool(), client)
+    assert counts == {"sample": 1, "checked": 0, "stopped_early": 1}
+    assert shares.requests == []
