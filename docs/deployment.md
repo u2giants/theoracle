@@ -144,6 +144,8 @@ None of these deploys:
 
 - `pr-check.yml` — Vercel contract guard, production `@oracle/web` build, DB guards, fresh-database
   migration gate, and the advisory Drizzle journal drift check (`PROD_DIRECT_URL`; skips if absent).
+  Its separate "web tests" job runs every web unit test (`*.test.ts` under `apps/web/lib` and
+  `apps/web/tests`) and the web lint. It is advisory: never add it to the required checks.
 - `task-gates.yml` — task-classification policy gate.
 - `brain-ci.yml` — brain service tests. **"brain tests" is a required check on `main`** (ruleset
   "Require brain tests", no bypass, since 2026-12-13; auto-merge enabled). The review fixer had merged
