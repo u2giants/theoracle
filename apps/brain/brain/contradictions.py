@@ -496,10 +496,14 @@ def _write_gap(
         (question.strip().lower(),),
     )
     existing = conn.execute(
-        "UPDATE cmap.open_question SET source_ids = COALESCE(source_ids, %s::uuid[]) "
+        # A waiting question of unknown origin takes this conflict's reason with its
+        # documents: the old reason may come from others.
+        "UPDATE cmap.open_question SET "
+        "why = CASE WHEN source_ids IS NULL THEN %s ELSE why END, "
+        "source_ids = COALESCE(source_ids, %s::uuid[]) "
         "WHERE state IN ('open', 'asked') "
         "AND lower(btrim(question)) = lower(btrim(%s)) RETURNING 1",
-        (source_ids, question),
+        (f"{GAP_WHY_PREFIX}{summary}", source_ids, question),
     ).fetchone()
     if existing is not None:
         return False

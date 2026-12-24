@@ -172,9 +172,9 @@ def _decisions(
 
 
 def _questions(
-    conn: Any, employee_id: str, entity_ids: list[str]
+    conn: Any, employee_id: str, entity_ids: list[str], reader_id: str | None = None
 ) -> list[dict[str, Any]]:
-    shown_sql, shown_params = question_shown_sql("q", employee_id)
+    shown_sql, shown_params = question_shown_sql("q", reader_id or employee_id)
     rows = conn.execute(
         "SELECT id::text, question FROM cmap.open_question q "
         "WHERE state IN ('open', 'asked') AND (target_employee_id = %s "
@@ -252,7 +252,11 @@ def starter_prompts(slice_: dict[str, Any]) -> list[dict[str, str]]:
     ]
 
 
-def build_slice(conn: Any, employee_id: str) -> dict[str, Any] | None:
+def build_slice(
+    conn: Any, employee_id: str, reader_id: str | None = None
+) -> dict[str, Any] | None:
+    """The employee's slice, holding only what ``reader_id`` (default: they) may read."""
+    reader_id = reader_id or employee_id
     employee = _employee(conn, employee_id)
     if employee is None:
         return None
@@ -261,7 +265,7 @@ def build_slice(conn: Any, employee_id: str) -> dict[str, Any] | None:
         "department"
     ] else None
     function_id = function["id"] if function else None
-    threads = _threads(conn, employee["email"], employee_id)
+    threads = _threads(conn, employee["email"], reader_id)
     entity_ids = [x for x in (person_id, role and role["id"]) if x]
     slice_: dict[str, Any] = {
         "employee": {
@@ -275,12 +279,12 @@ def build_slice(conn: Any, employee_id: str) -> dict[str, Any] | None:
         if function
         else None,
         "threads": threads,
-        "accounts": _accounts(conn, [t["source_id"] for t in threads], employee_id),
+        "accounts": _accounts(conn, [t["source_id"] for t in threads], reader_id),
         "flows": _flows(conn, function_id, role["id"] if role else None),
         "function_summary": _function_summary(conn, function_id),
-        "decisions": _decisions(conn, function_id, employee_id),
-        "open_questions": _questions(conn, employee["id"], entity_ids),
-        "open_conflicts": _open_conflicts(conn, employee_id, entity_ids),
+        "decisions": _decisions(conn, function_id, reader_id),
+        "open_questions": _questions(conn, employee["id"], entity_ids, reader_id),
+        "open_conflicts": _open_conflicts(conn, reader_id, entity_ids),
         "playbook_available": _playbook_available(conn),
     }
     slice_["starter_prompts"] = starter_prompts(slice_)
@@ -300,9 +304,8 @@ def my_slice(user: Annotated[User, Depends(current_user)]) -> dict[str, Any]:
 def employee_slice(
     employee_id: UUID, admin: Annotated[User, Depends(require_admin)]
 ) -> dict[str, Any]:
-    del admin
     with get_pool().connection() as conn:
-        body = build_slice(conn, str(employee_id))
+        body = build_slice(conn, str(employee_id), admin.employee_id)
     if body is None:
         raise HTTPException(status_code=404, detail="employee not found")
     return body
