@@ -1559,10 +1559,13 @@ def _select_entities(
                 "SELECT unnest(%s::uuid[]) AS id",
                 "SELECT id FROM cmap.entity WHERE embedding IS NULL",
                 "SELECT entity_id FROM cmap.entity_alias WHERE source = %s",
-                "SELECT id FROM cmap.entity WHERE canonical_name <> '' "
-                "AND strpos(lower(%s), lower(canonical_name)) > 0",
+                *lexical.NAMED_IN_QUESTION_SQL,
             ]
-            candidate_params: list[Any] = [pool_ids, _RENAME_ALIAS_SOURCE, question]
+            candidate_params: list[Any] = [
+                pool_ids,
+                _RENAME_ALIAS_SOURCE,
+                *[question] * len(lexical.NAMED_IN_QUESTION_SQL),
+            ]
             for query_sql, query_params in lexical.simple_queries(question):
                 candidate_sql.append(
                     "SELECT id FROM cmap.entity WHERE fts_simple @@ " + query_sql
