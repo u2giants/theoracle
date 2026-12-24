@@ -12,6 +12,8 @@ Rules:
 - Links are never followed except tenant SharePoint/OneDrive files, which are
   read through Graph under the collector's existing authorization, and only
   when Microsoft shows the sender (or the whole company) may open them (#2080).
+- An email's files are read only when the email's own text passes the check in
+  ``email_files`` (#2047, owner ruling Q66).
 - Identical bytes are stored once; every message carrying them is a separate
   parent link. A file stays usable only while at least one parent message is
   live, so withdrawing the original never hides a forwarded copy and
@@ -424,6 +426,10 @@ def _stop_if_graph_down(client: httpx.Client, exc: Exception) -> None:
         raise GraphUnavailableError(type(probe).__name__) from exc
     if status in (401, 429) or status >= 500:
         raise GraphUnavailableError(f"status {status}") from exc
+
+
+class JudgeUnavailableError(RuntimeError):
+    """The cheap model gave no answer about an email's text."""
 
 
 class ShortLinkError(PermissionError):
@@ -1139,6 +1145,8 @@ def capture_message(
     Links pasted into a Teams message are read only when ``judge`` (default:
     the cheap relevance gate in ``teams_links``) says the chat makes the file
     look like company business; otherwise the skip and its reason are recorded.
+    Files on an email wait for the same kind of answer about the email's text;
+    files already read stay read.
     ``passages`` estimates the paid reading queued.
     """
     item_id, origin, message_ref, thread_key, raw = row
@@ -1183,8 +1191,12 @@ def capture_message(
         if not note_gap(whole, GAP_FETCH) or counts["retry"]:
             return counts
     new_named = False
+    unread = origin == "email" and any(ref.gap is None for ref in refs or [])
+    held, mail_gap = _mail_gate(conn, item_id, message_ref, raw) if unread else (set(), None)
     for ref in refs or []:
         gap = ref.gap
+        if gap is None and ref.file_ref not in held:
+            gap = mail_gap
         name, data = "", b""
         if gap is None:
             try:
@@ -1224,6 +1236,9 @@ def capture_message(
         counts["ready"] += 1
         counts["passages"] += out["passages"]
         new_named |= out["new"] and ref.surface in ("attachment", "reference", "link")
+    if mail_gap == GAP_UNJUDGED and counts["retry"]:
+        # Stop the sweep: an outage then costs one email one attempt, not all of them.
+        raise JudgeUnavailableError("email attachment check")
     thread = _lock_message(conn, origin, message_ref)
     if thread is None:
         conn.commit()
@@ -1262,6 +1277,32 @@ def capture_message(
         )
     conn.commit()
     return counts
+
+
+def _mail_gate(
+    conn: Any, item_id: str, message_ref: str, raw: dict[str, Any] | None
+) -> tuple[set[str], str | None]:
+    """Files already read from this email, and the gap for the rest (``None``: read them)."""
+    from brain.intake import email_files  # noqa: PLC0415
+
+    held = {
+        r[0]
+        for r in conn.execute(
+            "SELECT file_ref FROM cmap.message_file WHERE origin = 'email' "
+            "AND message_ref = %s AND status IN ('ready', 'withdrawn') "
+            "AND sha256 IS NOT NULL",
+            (message_ref,),
+        ).fetchall()
+    }
+    body = conn.execute(
+        "SELECT body_text FROM cmap.intake_item WHERE id = %s::uuid", (item_id,)
+    ).fetchone()
+    conn.commit()  # no open transaction while the model answers
+    verdict = email_files.judge(email_files.email_text(body[0] if body else None, raw))
+    if verdict is None:
+        return held, GAP_UNJUDGED
+    read, reason = verdict
+    return held, None if read else f"{GAP_NOT_RELEVANT}:{reason}"[:80]
 
 
 def _judge_link(
@@ -1368,9 +1409,9 @@ def sweep(conn: Any, client: httpx.Client, *, limit: int = 200) -> dict[str, Any
             break
         try:
             counts = capture_message(conn, client, row)
-        except GraphUnavailableError as exc:
+        except (GraphUnavailableError, JudgeUnavailableError) as exc:
             conn.rollback()
-            logger.warning("message_files: Graph is unavailable (%s)", exc)
+            logger.warning("message_files: sweep stopped, %s (%s)", type(exc).__name__, exc)
             report["deferred"] = type(exc).__name__
             break
         except Exception as exc:  # noqa: BLE001 - one message never stops the rest

@@ -297,3 +297,17 @@ Code: `apps/brain/brain/intake/message_files.py`, `file_audience`, `sender_acces
 - Oracle's Graph app can open every company file, so opening one proves nothing about the person who shared it. `file_audience` in `apps/brain/brain/intake/message_files.py` asks Graph first: a live company-wide link or all-staff grant, or the sender named on the item or owning its drive. Otherwise nothing is read and the gap is `sender_access_not_proven`.
 - Access through a group counts as unproven, because the permission list does not say who is in the group. A refused file is a recorded gap, not a fault.
 - The item is checked, judged and downloaded by the ids of one metadata reply. Do not resolve the pasted address again in between.
+
+## Most email attachments are deliberately not read (#2047, 2026-12-24)
+
+Owner ruling Q66: an email's file is read only when the email's own text indicates that it helps
+explain the company's operations or a business process. The rule is OPS-14 in the `popcre/shared-db`
+business rules. `brain/intake/email_files.py` asks the cheap decision model once per email, before any
+download. The file name is not evidence, and an empty text is a no. Pasted pictures and linked files
+on an email follow the same answer. Teams and ClickUp files do not.
+
+- An unread file stays on `cmap.message_file` as `not_relevant:<reason>`. To judge an email again,
+  clear `files_scanned_at` on its `cmap.intake_item` row.
+- With no answer from the model, nothing is read. The sweep stops and the emails wait.
+- Files read before this check stay as they are.
+- On 560 emails the wording was not tuned on, about 5% passed. A very low pass rate is expected.
