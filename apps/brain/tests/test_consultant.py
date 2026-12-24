@@ -29,6 +29,28 @@ def test_failed_step_does_not_stop_the_others_and_fails_the_job(
     assert consultant.maybe_queue_consultant_refresh() is True
 
 
+def test_retry_runs_only_the_steps_that_failed(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ran: list[str] = []
+
+    def broken() -> None:
+        ran.append("broken")
+        raise ValueError("no model")
+
+    monkeypatch.setattr(consultant, "STEPS", (
+        ("paid", lambda: ran.append("paid")), ("broken", broken),
+        ("last", lambda: ran.append("last")),
+    ))
+    consultant.maybe_queue_consultant_refresh()
+    for _ in range(2):
+        db.rollback()
+        job_id, payload = db.execute("SELECT id, payload FROM cmap.job").fetchone()
+        with pytest.raises(RuntimeError, match="broken"):
+            consultant.handle_consultant_refresh({"id": job_id, "payload": payload})
+    assert ran == ["paid", "broken", "last", "broken"]
+
+
 def test_worker_schedules_and_handles_the_daily_pass(db: Any) -> None:
     from brain import worker
 
@@ -58,3 +80,9 @@ def test_unread_processes_come_first_and_the_next_run_follows_soon(
         "SELECT count(*) FROM cmap.job WHERE kind = 'consultant_refresh' "
         "AND run_after BETWEEN now() + interval '4 minutes' AND now() + interval '6 minutes'"
     ).fetchone() == (queued,)
+
+
+def test_a_long_reading_run_continues_even_with_nothing_counted_as_waiting(db: Any) -> None:
+    done = {"read": 5, "waiting": 0}
+    assert consultant._reading_continues(done, consultant.RUN_SECONDS / 2 - 1) is False
+    assert consultant._reading_continues(done, consultant.RUN_SECONDS / 2 + 1) is True

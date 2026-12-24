@@ -18,7 +18,12 @@ from brain.config import get_settings
 from brain.interview import intake
 from brain.interview import tick as tick_mod
 from brain.interview.converse import run_interview_reply
-from brain.interview.inbound import REPLY_ANSWERED, REPLY_STOPPED, handle_inbound
+from brain.interview.inbound import (
+    REPLY_ANSWERED,
+    REPLY_STOPPED,
+    handle_inbound,
+    store_conversation_ref,
+)
 from brain.interview.strings import strings
 from brain.interview.tick import (
     MESSAGE_TEMPLATE,
@@ -1232,6 +1237,59 @@ def test_personal_sender_is_not_auto_registered(db: Any) -> None:
         ("someone@gmail.com",),
     ).fetchone()[0]
     assert stored == 0
+
+
+def _assert_inbound_refused(db: Any, client: Any, headers: dict[str, str]) -> None:
+    """A signed-in caller cannot act through the bot's address (#2079)."""
+    for email in (EMPLOYEE_EMAIL, "not.registered@popcre.com"):
+        response = client.post(
+            "/interview/teams/inbound",
+            json={"email": email, "conversation_ref": CONVERSATION_REF, "text": "hi"},
+            headers=headers,
+        )
+        assert response.status_code == 403
+        assert response.json()["detail"] == "service-only endpoint"
+    assert db.execute("SELECT count(*) FROM cmap.teams_conversation").fetchone()[0] == 0
+    created = db.execute(
+        "SELECT count(*) FROM public.employees WHERE email = 'not.registered@popcre.com'"
+    ).fetchone()[0]
+    assert created == 0
+
+
+def test_service_route_refuses_signed_in_user(
+    db: Any, client: Any, user_headers: dict[str, str]
+) -> None:
+    _assert_inbound_refused(db, client, user_headers)
+
+
+def test_service_route_refuses_signed_in_admin(
+    db: Any, client: Any, admin_headers: dict[str, str]
+) -> None:
+    _assert_inbound_refused(db, client, admin_headers)
+
+
+@pytest.mark.parametrize(
+    "service_url",
+    [
+        "https://example.test/amer/",
+        "http://smba.trafficmanager.net/amer/",
+        "https://other.trafficmanager.net/amer/",
+        "https://smba.trafficmanager.net.example.test/",
+        "https://user@smba.trafficmanager.net/",
+        "https://smba.trafficmanager.net@example.test/",
+        "https://smba.trafficmanager.net:8443/",
+        "https://smba.trafficmanager.net/amer/\n",
+        {"href": "https://smba.trafficmanager.net/"},
+    ],
+)
+def test_untrusted_service_url_is_not_stored(db: Any, service_url: Any) -> None:
+    """The bot's token goes to this address, so only Microsoft's counts (#2079)."""
+    store_conversation_ref(
+        db, EMPLOYEE_ID, {**CONVERSATION_REF, "serviceUrl": service_url}
+    )
+    assert db.execute("SELECT count(*) FROM cmap.teams_conversation").fetchone()[0] == 0
+    store_conversation_ref(db, EMPLOYEE_ID, CONVERSATION_REF)
+    assert db.execute("SELECT count(*) FROM cmap.teams_conversation").fetchone()[0] == 1
 
 
 def test_conversation_lookup_admin_works_while_interviews_off(
