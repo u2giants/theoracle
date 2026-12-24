@@ -72,13 +72,16 @@ _QUANTITY = re.compile(
 # The same counts and time spans, whole, for removal: "3-5 business days",
 # "12 of 40 late orders". Up to two describing words may sit before the unit,
 # but not a joining word: "PO 4512 for orders" counts nothing.
-_NUMBER = r"\d[\d,.]*"
+# Nor a year: "In 2026 customer orders fell".
+_NUMBER = r"\d+(?:[.,]\d+)*"
+_RANGE = rf"(?:{_NUMBER}\s*(?:-|–|to|(?:out\s+)?of)\s*)?"
 _UNIT = (
     r"(?:days?|hours?|hrs?|weeks?|months?|years?|minutes?|mins?|"
     r"units?|pieces?|pcs|orders?)"
 )
+_NOT_YEAR = rf"(?!(?:19|20)\d\d\s+(?!{_UNIT}\b)[a-z])"
 _COUNT = re.compile(
-    rf"\b(?:{_NUMBER}\s*(?:-|–|to|(?:out\s+)?of)\s*)?{_NUMBER}(?:[\s-]*"
+    rf"\b{_RANGE}{_NOT_YEAR}{_NUMBER}(?:[\s-]*"
     r"(?:(?!(?:a|an|and|are|as|at|by|for|from|had|has|in|is|of|on|or|per|says?|"
     r"the|to|was|were|with)\b)[a-z]+[\s-]+){0,2}"
     rf"{_UNIT}|\s*(?:times|x|k))\b",
@@ -86,7 +89,7 @@ _COUNT = re.compile(
 )
 # "a 21-day delay": the count describes the next word.
 _COUNT_ADJECTIVE = re.compile(
-    rf"\b(an?\s+)?{_NUMBER}-(?:[a-z]+-)?{_UNIT}(?=\s+[a-z])", re.IGNORECASE
+    rf"\b(an?\s+)?{_RANGE}{_NUMBER}-(?:[a-z]+-)?{_UNIT}(?=\s+[a-z])", re.IGNORECASE
 )
 
 

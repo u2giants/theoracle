@@ -589,6 +589,17 @@ def boot_time() -> Any:
         return conn.execute("SELECT now()").fetchone()[0]
 
 
+def wait_for_boot_time(stop: threading.Event) -> Any:
+    """``boot_time``, retried until the database answers; None once stopped."""
+    while not stop.is_set():
+        try:
+            return boot_time()
+        except Exception as exc:
+            logger.warning("start-up time check failed: %s", exc)
+            stop.wait(POLL_SECONDS)
+    return None
+
+
 # A read that was in flight when the process died this many times is treated
 # as the cause: on 2026-12-09 a few 7-30 MB ClickUp files crashed the brain on
 # every restart, each crash took all relations work down with it, and the
@@ -603,29 +614,26 @@ ORPHAN_FAILED_ERROR = "stopped: the brain restarted during this read 3 times"
 _orphans_swept = threading.Event()
 
 
-def _sweep_orphans_after_grace(stop: threading.Event) -> None:
+def _sweep_orphans_after_grace(stop: threading.Event, booted_at: Any) -> None:
     """Requeue a dead process's jobs once the grace has passed.
+
+    ``booted_at`` predates every claim of this process: read later, it could
+    fall after a live job's start and put that job back on the queue (#1226).
 
     Runs on its own thread: in the main loop the sweep waited behind whatever
     long job the main worker claimed first, so a crash's relations jobs stayed
     'running' for over 20 minutes (2026-12-10 12:25 AM EST, #768).
     """
-    while True:
-        try:
-            booted_at = boot_time()
-            break
-        except Exception as exc:
-            logger.warning("orphaned job sweep failed: %s", exc)
-            if stop.wait(POLL_SECONDS):
-                return
     if stop.wait(ORPHAN_GRACE_SECONDS):
         return
-    try:
-        requeue_orphans(booted_at)
-    except Exception as exc:
-        logger.warning("orphaned job sweep failed: %s", exc)
-    finally:
-        _orphans_swept.set()
+    while not stop.is_set():
+        try:
+            requeue_orphans(booted_at)
+            _orphans_swept.set()
+            return
+        except Exception as exc:
+            logger.warning("orphaned job sweep failed: %s", exc)
+        stop.wait(POLL_SECONDS)
 
 
 def requeue_orphans(started_before: Any) -> int:
@@ -633,12 +641,15 @@ def requeue_orphans(started_before: Any) -> int:
 
     A read killed by restarts ``MAX_ATTEMPTS`` times fails instead, and its
     source is marked failed, so one file cannot crash the brain forever.
+    Restarts are counted in the payload: ``attempts`` also counts ordinary
+    errors, so two failed downloads and one deploy failed a good file (#1215).
     """
     with get_pool().connection() as conn:
         failed = conn.execute(
             "UPDATE cmap.job SET state = 'failed', finished_at = now(), error = %s "
             "WHERE state = 'running' AND started_at < %s AND kind = ANY(%s) "
-            "AND attempts >= %s RETURNING payload->>'source_id'",
+            "AND COALESCE((payload->>'restarts')::int, 0) + 1 >= %s "
+            "RETURNING payload->>'source_id'",
             (
                 ORPHAN_FAILED_ERROR,
                 started_before,
@@ -654,11 +665,21 @@ def requeue_orphans(started_before: Any) -> int:
                 (ORPHAN_FAILED_ERROR, source_ids),
             )
         rows = conn.execute(
-            "UPDATE cmap.job SET state = 'queued', started_at = NULL "
+            "UPDATE cmap.job SET state = 'queued', started_at = NULL, "
+            "payload = CASE WHEN kind = ANY(%s) THEN jsonb_set(payload, '{restarts}', "
+            "to_jsonb(COALESCE((payload->>'restarts')::int, 0) + 1)) ELSE payload END, "
+            # Counted above, so it does not also use up one of the ordinary tries.
+            "attempts = CASE WHEN kind = ANY(%s) THEN GREATEST(attempts - 1, 0) "
+            "ELSE attempts END "
             "WHERE state = 'running' AND started_at < %s RETURNING id",
-            (started_before,),
+            (list(ORPHAN_FAIL_KINDS), list(ORPHAN_FAIL_KINDS), started_before),
         ).fetchall()
         conn.commit()
+    for source_id in source_ids:
+        # An employee may be waiting on this read (#1215).
+        after_job_failed(
+            {"kind": "read_source", "payload": {"source_id": source_id}}, "failed"
+        )
     if failed:
         logger.warning("failed %d read(s) orphaned by restarts too often", len(failed))
     if rows:
@@ -795,6 +816,7 @@ def run_worker(
     stop: threading.Event,
     lane: str = MAIN_LANE,
     kinds: tuple[str, ...] | None = None,
+    booted_at: Any = None,
 ) -> None:
     """Claim, run and record jobs until ``stop`` is set; sleep 2 s when idle.
 
@@ -827,9 +849,11 @@ def run_worker(
         )
     scheduler_thread: threading.Thread | None = None
     if main:
+        if booted_at is None:
+            booted_at = wait_for_boot_time(stop)
         threading.Thread(
             target=_sweep_orphans_after_grace,
-            args=(stop,),
+            args=(stop, booted_at),
             name="brain-orphan-sweep",
             daemon=True,
         ).start()

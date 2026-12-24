@@ -154,11 +154,13 @@ Magic-link delivery uses Brevo as the SMTP provider:
 |---|---|
 | Host | `smtp-relay.brevo.com` |
 | Port | `587` (STARTTLS) |
-| Username | Brevo-issued `XXXXXX@smtp-brevo.com` |
+| Username | The SMTP login shown in Brevo under Settings → SMTP & API (this account uses its account email, not an `@smtp-brevo.com` login) |
 | Password | Brevo SMTP key (NOT the API key — separate field on the same page) |
-| Sender email | A Brevo-verified sender (e.g. `noreply@popcre.com`) |
+| Sender email | `noreply@designflow.app` (verified in Brevo) |
 
 Brevo's free tier (300 emails/day) is plenty for development.
+
+**Brevo turns off an SMTP key after 90 days without a successful send,** whatever its expiry date. Staff mostly use Microsoft or Google sign-in, so this key can go quiet. The sign: email sign-in returns HTTP 500 `unexpected_failure`, and the Supabase auth log shows `535 "5.7.8 Authentication failed"` (#981). Check the key's status in Brevo. If a reactivated key is still refused, create a new one and set it as the Supabase Auth SMTP password. The current key expires December 24, 2027; it is in 1Password as **Brevo SMTP key - The Oracle sign-in email (production, Supabase Auth)**.
 
 ## Brain service settings added by the repair plan
 
