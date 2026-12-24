@@ -11,7 +11,6 @@ from brain.config import get_settings
 from brain.db import INTAKE_BACKFILL_LANE, INTAKE_LANE, INTERVIEW_LANE, MAIN_LANE
 from brain.main import app
 from brain.migrate import build_concurrent_indexes, migrate
-from brain.passage_index import run_backfill
 from brain.worker import (
     CLASSIFY_READER_KINDS,
     FRESH_READER_KINDS,
@@ -19,7 +18,6 @@ from brain.worker import (
     READER_KINDS,
     RELATIONS_KINDS,
     WHOLE_MAP_KINDS,
-    is_draining,
     run_worker,
     scheduled_worker_kinds,
 )
@@ -122,15 +120,6 @@ def main() -> None:
             target=run_worker,
             args=(stop, MAIN_LANE, WHOLE_MAP_KINDS),
             name="brain-rebuild",
-            daemon=True,
-        )
-    )
-    # The one-time fill of the passage search tables (#1920).
-    workers.append(
-        threading.Thread(
-            target=run_backfill,
-            args=(stop, is_draining),
-            name="brain-passage-index",
             daemon=True,
         )
     )

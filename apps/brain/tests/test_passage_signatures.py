@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import threading
 from collections.abc import Iterator
 from typing import Any
 
-import psycopg
 import pytest
 from test_answer import _direction, _seed_functions, _seed_text
 
@@ -14,6 +12,7 @@ from brain import passage_index, worker
 from brain.answer import answer as A
 from brain.config import get_settings
 from brain.embed import vector_literal
+from brain.migrate import migrate
 
 ALICE = "11111111-1111-4111-8111-111111111111"
 SHARED = "The warehouse releases a shipment only after the deposit clears."
@@ -219,7 +218,7 @@ def _versions(db: Any) -> list[tuple[str, str]]:
     return found
 
 
-def test_copies_the_fill_and_reembedding_noise_never_rewrite_a_signature(db: Any) -> None:
+def test_copies_and_reembedding_noise_never_rewrite_a_signature(db: Any) -> None:
     """Rewrites are what a long transaction would turn into growth."""
     first = _passage(db, SHARED, "first")
     before = _versions(db)
@@ -231,81 +230,21 @@ def test_copies_the_fill_and_reembedding_noise_never_rewrite_a_signature(db: Any
             (vector_literal(_direction(theta)), first),
         )
         db.commit()
-    db.execute(
-        "UPDATE cmap.passage_backfill SET done_at = NULL, "
-        "last_chunk = '00000000-0000-0000-0000-000000000000'"
-    )
-    db.commit()
-    while not passage_index.backfill_batch(db, size=1):
-        pass
-
     assert _versions(db) == before
 
 
-def test_backfill_resumes_and_search_waits_for_it(db: Any) -> None:
-    db.execute("ALTER TABLE cmap.chunk DISABLE TRIGGER chunk_passage_sync")
-    try:
-        sources = {_passage(db, f"{SHARED} {n % 3}", f"early-{n}") for n in range(5)}
-    finally:
-        db.rollback()
-        db.execute("ALTER TABLE cmap.chunk ENABLE TRIGGER chunk_passage_sync")
-        db.commit()
-    db.execute(
-        "UPDATE cmap.passage_backfill SET done_at = NULL, "
-        "last_chunk = '00000000-0000-0000-0000-000000000000'"
-    )
-    db.commit()
-
-    assert passage_index.backfill_batch(db, size=2) is False
-    assert passage_index.ready(db) is False
-    db.rollback()
-    assert _count(db, "chunk_passage") == 2
-
-    stop = threading.Event()
-
-    def draining() -> bool:
-        stop.set()
-        return True
-
-    passage_index.run_backfill(stop, draining)
-    assert _count(db, "chunk_passage") == 2
-    passage_index.run_backfill(threading.Event(), lambda: False)
+def test_search_waits_until_the_tables_are_full(db: Any) -> None:
     assert passage_index.ready(db) is True
-    db.rollback()
-    assert _count(db, "chunk_passage") == 5
-    assert _count(db, "passage_vector") == 3
-    assert _seen(_search(db)) == sources
-    passage_index.run_backfill(threading.Event(), lambda: False)  # nothing left: ends
+    db.execute("UPDATE cmap.passage_backfill SET done_at = NULL")
+    assert passage_index.ready(db) is False
 
 
-def test_only_one_fill_runs_at_a_time(db: Any) -> None:
-    db.execute("ALTER TABLE cmap.chunk DISABLE TRIGGER chunk_passage_sync")
-    try:
-        _passage(db, SHARED, "early")
-    finally:
-        db.rollback()
-        db.execute("ALTER TABLE cmap.chunk ENABLE TRIGGER chunk_passage_sync")
-        db.commit()
-    db.execute(
-        "UPDATE cmap.passage_backfill SET done_at = NULL, "
-        "last_chunk = '00000000-0000-0000-0000-000000000000'"
-    )
+def test_a_new_database_has_nothing_to_fill(db: Any) -> None:
+    db.execute("DELETE FROM cmap.passage_backfill")
+    db.execute("DELETE FROM cmap.chunk")
     db.commit()
-
-    with psycopg.connect(get_settings().database_url) as other:
-        db.execute("SELECT 1 FROM cmap.passage_backfill FOR UPDATE")  # a fill mid-batch
-        second = threading.Thread(target=passage_index.backfill_batch, args=(other,))
-        second.start()
-        second.join(1.0)
-        assert second.is_alive()  # it waits its turn
-        db.commit()
-        second.join(30)
-        assert not second.is_alive()
-    assert _count(db, "chunk_passage") == 1
-
-
-def test_a_job_queued_before_the_thread_is_finished_with_nothing_to_do() -> None:
-    assert worker.run_handler({"id": "old", "kind": "passage_index", "payload": {}}) is None
+    migrate()
+    assert passage_index.ready(db) is True
 
 
 def test_signatures_are_kept_in_memory_only_while_the_search_is_on(
