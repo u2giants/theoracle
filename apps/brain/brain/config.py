@@ -139,6 +139,9 @@ class Settings(BaseSettings):
     brain_db_pool_size: int = 13
     # Connections only questions and the health check use (#1920).
     brain_db_question_pool_size: int = Field(default=10, ge=1, le=16)
+    # Connections only the other API requests use (#1920). The three pools come
+    # to 29 of the 40, leaving 11 for jobs' direct connections and the web app.
+    brain_db_page_pool_size: int = Field(default=6, ge=1, le=16)
     # Extra main-lane workers that read sources in parallel (#768). 0 = off.
     brain_main_readers: int = Field(default=3, ge=0, le=16)
     # Workers that only run per-source relations; a relations batch can wait
