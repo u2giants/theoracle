@@ -115,6 +115,8 @@ def _live(monkeypatch: pytest.MonkeyPatch, polls: list[Any], queued: Any = None)
     request = httpx.Request("GET", "https://brain.example/eval/runs")
 
     def reply(item: Any) -> httpx.Response:
+        if isinstance(item, Exception):
+            raise item
         if isinstance(item, int):
             return httpx.Response(item, request=request)
         return httpx.Response(200, json=item, request=request)
@@ -138,6 +140,8 @@ def test_live_gate_names_each_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _live(monkeypatch, [EMPTY, EMPTY], nothing).outcome == gate.NO_QUESTIONS
 
     assert _live(monkeypatch, [502, EMPTY]).outcome == gate.UNMEASURED
+    slow = httpx.ReadTimeout("The read operation timed out")
+    assert _live(monkeypatch, [slow]).outcome == gate.UNMEASURED
     late = _live(monkeypatch, [EMPTY, EMPTY, EMPTY])
     assert late.outcome == gate.UNMEASURED and "eval job queued" in late.reason
     crashed = {"runs": [], "latest_job": {"state": "failed", "error": "db timeout"}}

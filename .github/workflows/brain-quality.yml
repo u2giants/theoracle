@@ -4,8 +4,11 @@
 # deployed brain (`POST /eval/run`, shared token like the web proxy), waits
 # for the run to land (`GET /eval/runs`) and applies the gate rule
 # (apps/brain/brain/eval/gate.py): FAIL when the mean drops more than 0.05
-# from the last accepted run or any question errors. A failure exits non-zero
-# and is reported by kind (#546), one open issue per label:
+# from the last accepted run or any question errors. The first job measures and
+# reports; "live eval gate" is the verdict: green when the run passed, red on a
+# quality drop, an outage or a timeout, and SKIPPED when no question is approved
+# yet, because an always-red check hides real failures. It starts scoring by
+# itself once a question is approved. One open issue per label (#546):
 #   quality-regression  answers got worse or failed; stays open for a person
 #   quality-unmeasured  an outage: nothing was scored; closes itself when the
 #                       brain answers the gate again
@@ -35,10 +38,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  gate:
-    name: live eval gate
+  measure:
+    name: ask the brain
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      status: ${{ steps.gate.outputs.status }}
+      verdict: ${{ steps.gate.outputs.verdict }}
     # workflow_run fires on failed deploys too; gate only after a successful
     # deploy proof on main (PR check runs are not deploys).
     if: >-
@@ -58,6 +64,7 @@ jobs:
         run: uv sync
 
       - name: Live quality gate (reports each kind of failure on its own issue)
+        id: gate
         env:
           BRAIN_BASE_URL: https://oracle-brain.designflow.app
           BRAIN_SHARED_TOKEN: ${{ secrets.BRAIN_SHARED_TOKEN }}
@@ -68,6 +75,15 @@ jobs:
             > "$RUNNER_TEMP/gate-output.txt" 2>&1
           status=$?
           cat "$RUNNER_TEMP/gate-output.txt"
+          verdict=$(tail -n 1 "$RUNNER_TEMP/gate-output.txt")
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
+          echo "$verdict" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -eq 12 ]; then
+            skipped="Quality gate skipped: no evaluation question is approved yet, so nothing was scored. This is not a pass."
+            echo "::notice title=Quality gate skipped::$skipped"
+            echo "$skipped" >> "$GITHUB_STEP_SUMMARY"
+          fi
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
           open_issue() {
@@ -120,4 +136,21 @@ jobs:
           elif [ "$label" != quality-no-questions ]; then
             gh issue comment "$number" --body-file "$body_file"
           fi
-          exit "$status"
+          exit 0
+
+  gate:
+    name: live eval gate
+    needs: measure
+    # Only "no approved questions" (12) is skipped. A crash in the job above
+    # leaves this one skipped too, but that job is then red itself.
+    if: needs.measure.outputs.status != '12'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Verdict
+        env:
+          STATUS: ${{ needs.measure.outputs.status }}
+          VERDICT: ${{ needs.measure.outputs.verdict }}
+        run: |
+          echo "$VERDICT"
+          exit "${STATUS:-1}"
