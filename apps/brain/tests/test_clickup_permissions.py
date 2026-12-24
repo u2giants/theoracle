@@ -190,6 +190,40 @@ def test_scan_keeps_seen_links_and_refusal_quarantines(db: Any, storage: Any) ->
     assert row is None or row[0] == "quarantined" or row[1] is not None
 
 
+@pytest.mark.parametrize("refused", [None, "http_403_denied"])
+@pytest.mark.parametrize(
+    "carrier,kept", [("upload", True), ("message", True), ("secret_message", False)]
+)
+def test_file_used_elsewhere_survives_its_task(
+    db: Any, storage: Any, refused: str | None, carrier: str, kept: bool
+) -> None:
+    sid = _ingest(db, _candidate("a1"))["source_id"]
+    if carrier == "upload":
+        db.execute("UPDATE cmap.source SET origin = NULL WHERE id = %s", (sid,))
+    else:
+        db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread CASCADE")
+        db.execute(
+            "INSERT INTO cmap.intake_thread (origin, thread_key, title, verdict) "
+            "VALUES ('teams_chat', 'C1', 'Synthetic', 'kept')"
+        )
+        db.execute(
+            "INSERT INTO cmap.intake_item (origin, thread_key, external_id, author_ref, "
+            "body_text, raw, content_hash, drop_reason) VALUES ('teams_chat', 'C1', "
+            "'M1', 'Synthetic', 'Synthetic', '{}', 'h1', %s)",
+            ("secret" if carrier == "secret_message" else None,),
+        )
+        db.execute(
+            "INSERT INTO cmap.source_parent_link (source_id, origin, workspace_id, parent_type, "
+            "parent_id, surface) VALUES (%s, 'teams_chat', 'T', 'message', 'M1', 'message')",
+            (sid,),
+        )
+    clickup_files.reconcile_file_links(
+        db, "W1", seen=set(), task_id="T1", denied_reason=refused
+    )
+    row = _source(db, sid)
+    assert (row == ("workspace", [], True)) is kept
+
+
 def test_legacy_link_without_permission_keeps_the_current_audience(db: Any) -> None:
     """A link stored before permissions were kept per parent still constrains."""
     common: dict[str, Any] = {

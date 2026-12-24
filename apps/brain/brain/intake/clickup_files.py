@@ -736,8 +736,11 @@ def reconcile_file_links(
     ``seen`` holds ``(surface, parent_id, provider_id)`` of an authoritative
     scan. With ``denied_reason`` the parent itself was refused, so all its links
     go and a file nothing else carries is quarantined instead of retracted.
-    A file another live parent carries stays, under that parent's permission.
+    A file something else usable carries stays: another ClickUp parent, under
+    that parent's permission, a live message or an upload by hand.
     """
+    from brain.intake.message_files import has_usable_carrier  # noqa: PLC0415
+
     if task_id is not None:
         parent_sql, param = "l.locator->>'task_id' = %s", task_id
     else:
@@ -765,12 +768,7 @@ def reconcile_file_links(
             (link_id,),
         )
         dropped += 1
-        still_linked = conn.execute(
-            "SELECT 1 FROM cmap.source_parent_link "
-            "WHERE source_id = %s::uuid AND retracted_at IS NULL LIMIT 1",
-            (source_id,),
-        ).fetchone()
-        if still_linked:
+        if has_usable_carrier(conn, source_id):
             refresh_linked_visibility(conn, source_id)
         elif denied_reason is not None:
             quarantine_or_revoke_source(conn, source_id, denied_reason)
