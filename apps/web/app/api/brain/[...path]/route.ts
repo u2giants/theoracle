@@ -4,6 +4,7 @@
 
 import { NextResponse, type NextRequest } from 'next/server';
 import { auditImpersonation, getViewContext } from '@/lib/auth-guard';
+import { brainPathAllowed } from '@/lib/brain-proxy-policy';
 import { brainCallAllowedWhileImpersonating } from '@/lib/impersonation-core';
 
 export const dynamic = 'force-dynamic';
@@ -30,6 +31,10 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
   }
   if (!ctx) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
+  if (!brainPathAllowed(path)) {
+    return NextResponse.json({ error: 'Not found' }, { status: 404 });
   }
 
   // "View as": the brain sees the target's own login, so it applies exactly
