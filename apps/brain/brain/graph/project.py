@@ -587,6 +587,10 @@ def run_project(settings: Settings | None = None) -> dict[str, int]:
     types and aliases even before the next resolve run.
     """
     cfg = settings if settings is not None else get_settings()
+    # Local import: resolve imports the graph modules at load time.
+    from brain.resolve.resolve import refresh_marked_counts  # noqa: PLC0415
+
+    refresh_marked_counts()  # the graph copies the counts
     with get_pool().connection() as conn:
         _maybe_recompute_relation_status(conn)
         corrections = load_corrections(conn)

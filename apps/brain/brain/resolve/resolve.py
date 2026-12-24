@@ -973,9 +973,10 @@ def resolve_mention(
     return "new", _create_entity(conn, mention)
 
 
-# Names recounted per lock hold. One statement over every touched name held the
-# entity-write lock for up to two minutes (#1920).
+# Names recounted per transaction, so a stopped run loses little work (#1920).
 REFRESH_COUNTS_BATCH = 50
+# One recount at a time: two could write an older count over a newer one.
+RECOUNT_LOCK = 1920_0001
 
 
 def _count_batches(entity_ids: set[str]) -> list[set[str]]:
@@ -996,6 +997,46 @@ def _refresh_counts(conn: psycopg.Connection, entity_ids: set[str]) -> None:
         ") c WHERE e.id = c.entity_id",
         (list(entity_ids),),
     )
+
+
+def mark_for_recount(conn: psycopg.Connection, entity_ids: set[str]) -> None:
+    """Note, in the caller's transaction, that these entities' mentions changed.
+
+    The mark commits with the change, so whatever a recount running meanwhile
+    writes, a later one reads the change: a count is never wrong for good.
+    """
+    conn.execute(
+        "INSERT INTO cmap.entity_recount (entity_id) SELECT unnest(%s::uuid[])",
+        (sorted(entity_ids),),
+    )
+
+
+def refresh_marked_counts() -> None:
+    """Recount every marked entity, without the entity-write lock (#1920)."""
+    with get_pool().connection() as conn:
+        marked = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT DISTINCT entity_id FROM cmap.entity_recount"
+            ).fetchall()
+        }
+    for batch in _count_batches(marked):
+        with get_pool().connection() as conn:
+            if not conn.execute(
+                "SELECT pg_try_advisory_xact_lock(%s)", (RECOUNT_LOCK,)
+            ).fetchone()[0]:
+                return  # another run is counting; it or the next one takes these
+            conn.execute("SET LOCAL statement_timeout = '10min'")
+            # The marks go first: one made after this statement stays for later.
+            conn.execute(
+                "DELETE FROM cmap.entity_recount WHERE entity_id = ANY(%s::uuid[])",
+                (list(batch),),
+            )
+            try:
+                _refresh_counts(conn, batch)
+            except psycopg.errors.QueryCanceled:
+                conn.rollback()  # the marks are back, so the next run tries again
+                logger.warning("recount of %d entities timed out", len(batch))
 
 
 def describe_fields(result: dict[str, Any]) -> tuple[str, str, str]:
@@ -1553,6 +1594,7 @@ def _commit_wave(
                         "ON CONFLICT (entity_type, normalized_name) DO NOTHING",
                         (a_eids, a_types, a_norms, a_langs),
                     )
+                mark_for_recount(conn, {eid for _, _, eid in kept_assignments})
             conn.commit()
         finally:
             release_entity_write_lock(conn)
@@ -2109,15 +2151,7 @@ def _resolve_batch(
             if cap_exc is not None:
                 raise cap_exc
     finally:
-        if touched:
-            with get_pool().connection() as conn:
-                for batch in _count_batches(touched):
-                    try_entity_write_lock(conn, wait_seconds=float("inf"))
-                    try:
-                        _refresh_counts(conn, batch)
-                        conn.commit()
-                    finally:
-                        release_entity_write_lock(conn)
+        refresh_marked_counts()
     return loaded
 
 
@@ -2155,11 +2189,11 @@ def _resolve_loop(
             conn.commit()
             stats[rule] = stats.get(rule, 0) + 1
     finally:
-        # Counts stay right for whatever was assigned, even if the cap hit.
+        # Counts come right for whatever was assigned, even if the cap hit; the
+        # caller holds the entity lock, so the counting itself waits.
         conn.rollback()
-        for batch in _count_batches(touched):
-            _refresh_counts(conn, batch)
-            conn.commit()
+        mark_for_recount(conn, touched)
+        conn.commit()
     return loaded
 
 

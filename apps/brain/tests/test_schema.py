@@ -11,6 +11,7 @@ import psycopg
 from brain.config import get_settings
 
 EXPECTED_TABLES = {
+    "entity_recount",  # added by #1920 (sql/112_entity_recount.sql)
     "passage_signature",  # added by #1920 (sql/095_passage_signatures.sql)
     "passage_vector",  # added by #1920 (sql/095_passage_signatures.sql)
     "chunk_passage",  # added by #1920 (sql/095_passage_signatures.sql)
