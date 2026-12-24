@@ -33,7 +33,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -53,6 +53,7 @@ from brain.llm import (
     OPENAI_BASE_URL,
     credit_breaker_open,
     has_credit_fallback,
+    is_billing_refusal,
     is_credit_exhausted,
     is_non_retryable_exception,
     mark_non_retryable,
@@ -159,14 +160,12 @@ class FrontierCapReached(RelationsError):
     """Raised when ``BRAIN_MAX_FRONTIER_CALLS_PER_JOB`` is used up."""
 
 
+# On top of the credit wording ``is_billing_refusal`` already knows.
 _BILLING_MARKERS = (
-    "insufficient_quota",
-    "credit_balance_exhausted",
     "insufficient credits",
-    "no credits remaining",
     "requires more credits",
     "key limit exceeded",
-    "billing",
+    "http 402",
 )
 
 
@@ -180,7 +179,7 @@ def _is_billing_error(exc: BaseException) -> bool:
     while seen is not None:
         response = getattr(seen, "response", None)
         status = getattr(response, "status_code", None)
-        if status == 402:
+        if status == 402 or is_billing_refusal(seen):
             return True
         text = str(seen)
         if response is not None:
@@ -188,7 +187,7 @@ def _is_billing_error(exc: BaseException) -> bool:
                 text += " " + response.text
             except Exception:  # noqa: BLE001 - best effort
                 pass
-        if any(marker in text.lower() for marker in _BILLING_MARKERS):
+        if is_credit_exhausted(text) or any(m in text.lower() for m in _BILLING_MARKERS):
             return True
         seen = seen.__cause__ or seen.__context__
     return False
@@ -209,7 +208,7 @@ def _raise_if_batch_billing_error(
     settings: Settings | None = None,
 ) -> None:
     """Abort before fallback on billing errors unless a credit fallback provider exists (#992, #1365)."""
-    if not res.error:
+    if res.status != "error" or not res.error:
         return
     if (
         model is not None
@@ -740,9 +739,14 @@ class _IdentityIndex:
     an earlier run stored) and then claimed under a lock per write.
     """
 
-    def __init__(self, seen: set[tuple]) -> None:
+    def __init__(
+        self, seen: set[tuple], stale: dict[str, list[str]] | None = None
+    ) -> None:
         self._lock = threading.Lock()
         self._seen = seen
+        # Relation ids an earlier prompt left on each chunk. They stay until
+        # the chunk's replacement is saved (#1962).
+        self.stale = stale or {}
 
     def claim(self, identity: tuple) -> bool:
         with self._lock:
@@ -976,21 +980,65 @@ def _mention_identity(mention: NewMention) -> tuple:
     )
 
 
-def _load_identity_index(source_id: str) -> _IdentityIndex:
-    """Seed the dedupe index with what this source already holds."""
+def _load_identity_index(
+    source_id: str, done: set[str], prompt_hash: str
+) -> _IdentityIndex:
+    """Seed the dedupe index with what this source holds under the current prompt.
+
+    Relations an earlier prompt left on chunks still to be read are listed as
+    stale instead, so the fresh finding is stored even when it is identical.
+    """
     seen: set[tuple] = set()
+    stale: dict[str, list[str]] = {}
     with get_pool().connection() as conn:
+        # A finished window can keep its finding on a neighbouring chunk that is
+        # not finished itself; the window's row names it by id, or in rows from
+        # before ids were kept, by the type and quote in the stored answer.
+        current_ids = {
+            row[0]
+            for row in conn.execute(
+                "SELECT jsonb_array_elements_text(e.payload->'relation_ids') "
+                "FROM cmap.extraction e JOIN cmap.chunk c ON c.id = e.chunk_id "
+                "WHERE c.source_id = %s AND e.stage = 'relations' AND e.prompt_hash = %s",
+                (source_id, prompt_hash),
+            ).fetchall()
+        }
+        current = {
+            (str(row[0]), str(row[1]))
+            for row in conn.execute(
+                "SELECT item->>'type', item->>'quote' FROM cmap.extraction e "
+                "JOIN cmap.chunk c ON c.id = e.chunk_id "
+                "CROSS JOIN LATERAL jsonb_array_elements("
+                " CASE WHEN jsonb_typeof(e.payload->'relations') = 'array' "
+                " THEN e.payload->'relations' ELSE '[]'::jsonb END) item "
+                "WHERE c.source_id = %s AND e.stage = 'relations' AND e.prompt_hash = %s "
+                "AND NOT e.payload ? 'relation_ids'",
+                (source_id, prompt_hash),
+            ).fetchall()
+        }
         rows = conn.execute(
             "SELECT fm.entity_type, fm.normalized_name, tm.entity_type, tm.normalized_name, "
-            "r.rel_type, r.quote "
-            "FROM cmap.relation r JOIN cmap.chunk c ON c.id = r.chunk_id "
-            "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
-            "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
+            "cmap.relation.rel_type, cmap.relation.quote, "
+            "cmap.relation.id::text, cmap.relation.chunk_id::text, "
+            # Step 2.1: deterministic structured relations are not model output;
+            # their own mapper replaces them, a new relations prompt never does.
+            f"{deterministic_relation_ids_sql()} "
+            "FROM cmap.relation JOIN cmap.chunk c ON c.id = cmap.relation.chunk_id "
+            "JOIN cmap.mention fm ON fm.id = cmap.relation.from_mention_id "
+            "JOIN cmap.mention tm ON tm.id = cmap.relation.to_mention_id "
             "WHERE c.source_id = %s",
             (source_id,),
         ).fetchall()
-        for row in rows:
-            seen.add(tuple(str(value) for value in row))
+        for *identity, relation_id, chunk_id, from_model in rows:
+            if (
+                from_model
+                and chunk_id not in done
+                and relation_id not in current_ids
+                and tuple(identity[4:]) not in current
+            ):
+                stale.setdefault(chunk_id, []).append(relation_id)
+            else:
+                seen.add(tuple(str(value) for value in identity))
         rows = conn.execute(
             "SELECT m.chunk_id, m.entity_type, m.normalized_name, m.quote "
             "FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
@@ -999,33 +1047,23 @@ def _load_identity_index(source_id: str) -> _IdentityIndex:
         ).fetchall()
         for row in rows:
             seen.add(tuple(str(value) for value in row))
-    return _IdentityIndex(seen)
+    return _IdentityIndex(seen, stale)
 
 
-def _clear_relations(
-    source_id: str, *, generation: tuple[str | None] | None = None
-) -> bool:
-    """Drop every relation of a source before a fresh extraction (plan A8).
-
-    A window is extracted again only when the prompt changed (or the source is
-    new): its old relations are replaced, never added to. Replacing is done
-    once per source because one window's relations now live on several chunks.
-    """
+def _still_current(source_id: str, generation: tuple[str | None]) -> bool:
+    """False once a reread or retraction has replaced the chunks this job loaded."""
     with get_pool().connection() as conn:
-        if generation is not None and not lock_source_generation(
-            conn, source_id, generation[0]
-        ):
-            return False
-        conn.execute(
-            "DELETE FROM cmap.relation WHERE chunk_id IN "
-            "(SELECT id FROM cmap.chunk WHERE source_id = %s) "
-            # Step 2.1: deterministic structured relations are not model output;
-            # their own mapper replaces them, a new relations prompt never does.
-            f"AND {deterministic_relation_ids_sql()}",
-            (source_id,),
-        )
+        return lock_source_generation(conn, source_id, generation[0])
+
+
+def _drop_stale(claimed: _IdentityIndex | None) -> None:
+    """Drop what an earlier prompt left once every chunk has its replacement (#1962)."""
+    ids = [rid for left in claimed.stale.values() for rid in left] if claimed else []
+    if not ids:
+        return
+    with get_pool().connection() as conn:
+        conn.execute("DELETE FROM cmap.relation WHERE id = ANY(%s::uuid[])", (ids,))
         conn.commit()
-    return True
 
 
 def _write_result(
@@ -1035,7 +1073,8 @@ def _write_result(
 
     Every relation row carries the quote's true chunk id. Identities already
     claimed (this job or a previous run) are skipped, so overlapping windows
-    store one finding once.
+    store one finding once. The covered chunks' relations from an earlier
+    prompt go in the same transaction, never before (#1962).
     """
     ids = {key: item.mention_id for key, item in result.known.items()}
     by_key: dict[str, Any] = dict(result.known)
@@ -1046,6 +1085,11 @@ def _write_result(
                 "DELETE FROM cmap.extraction WHERE chunk_id = %s AND stage = 'relations' "
                 "AND prompt_hash <> %s",
                 (cid, prompt_hash),
+            )
+        old_ids = [rid for cid in covered for rid in claimed.stale.get(cid, ())]
+        if old_ids:
+            conn.execute(
+                "DELETE FROM cmap.relation WHERE id = ANY(%s::uuid[])", (old_ids,)
             )
         for mention in result.new_mentions:
             by_key[mention.key] = mention
@@ -1078,6 +1122,7 @@ def _write_result(
                     ),
                 ).fetchone()
                 ids[mention.key] = str(existing[0]) if existing else None
+        relation_ids: list[str] = []
         for relation in result.relations:
             from_id = ids.get(relation.from_key)
             to_id = ids.get(relation.to_key)
@@ -1085,11 +1130,11 @@ def _write_result(
                 continue
             if not claimed.claim(_relation_identity(by_key, relation)):
                 continue
-            conn.execute(
+            stored = conn.execute(
                 "INSERT INTO cmap.relation "
                 "(chunk_id, from_mention_id, to_mention_id, rel_type, description, "
                 "stance, confidence, quote) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id::text",
                 (
                     relation.quote_chunk_id,
                     from_id,
@@ -1100,11 +1145,12 @@ def _write_result(
                     relation.confidence,
                     relation.quote,
                 ),
-            )
+            ).fetchone()
+            relation_ids.append(stored[0])
         for cid in covered:
             clear_chunk_failure(conn, cid, "relations")
             marker_payload = (
-                result.payload
+                {**result.payload, "relation_ids": relation_ids}
                 if cid == result.chunk_id
                 else {"grouped_into": result.chunk_id}
             )
@@ -1115,6 +1161,8 @@ def _write_result(
                 (cid, prompt_hash, model, Json(marker_payload)),
             )
         conn.commit()
+    for cid in covered:
+        claimed.stale.pop(cid, None)
 
 
 def _embed_new_mentions(result: ChunkResult, counters: _Counters) -> None:
@@ -1461,6 +1509,12 @@ def _bump_batch_usage(usage: dict[str, int], counters: _Counters) -> None:
         counters.bump("frontier_tokens", int(usage["total_tokens"]))
 
 
+def _bump_round_usage(results: dict[str, BatchResult], counters: _Counters) -> None:
+    """Count a whole round's tokens: a refusal on one item aborts the rest (#1302)."""
+    for res in results.values():
+        _bump_batch_usage(res.usage, counters)
+
+
 def _skip_slow_window(
     res: BatchResult, cid: str, failed_ids: set[str], round_no: int
 ) -> bool:
@@ -1553,6 +1607,7 @@ def _run_message_batch(
                 settings=settings,
             )
             counters.bump("batch_rounds")
+            _bump_round_usage(p1_out, counters)
         except BatchError as exc:
             logger.warning(
                 "message relations Pass 1 batch failed (%s); falling back to sync",
@@ -1564,7 +1619,6 @@ def _run_message_batch(
         p1_payloads: dict[str, dict[str, Any]] = {}
         for cid in active_ids:
             res = p1_out[cid]
-            _bump_batch_usage(res.usage, counters)
             if res.status == "ok" and res.payload is not None:
                 p1_payloads[cid] = res.payload
                 continue
@@ -1630,12 +1684,12 @@ def _run_message_batch(
                 )
                 if p2_out is not None:
                     counters.bump("batch_rounds")
+                    _bump_round_usage(p2_out, counters)
                 else:
                     counters.bump("frontier_calls", -len(p2_ids))
                 for cid in p2_ids:
                     if p2_out is not None:
                         res = p2_out[cid]
-                        _bump_batch_usage(res.usage, counters)
                         if res.status == "ok" and res.payload is not None:
                             p2_payloads[cid] = res.payload
                             continue
@@ -1741,6 +1795,7 @@ def _run_message_batch(
                 )
                 if p3_out is not None:
                     counters.bump("batch_rounds")
+                    _bump_round_usage(p3_out, counters)
                 else:
                     counters.bump("frontier_calls", -len(p3_items))
                 for item in p3_items:
@@ -1748,7 +1803,6 @@ def _run_message_batch(
                     parent_cid = scid.split("__s", 1)[0]
                     if p3_out is not None:
                         res = p3_out[scid]
-                        _bump_batch_usage(res.usage, counters)
                         if res.status == "ok" and res.payload is not None:
                             p3_out_map[scid] = res.payload
                             continue
@@ -1974,12 +2028,36 @@ def _finish_sibling_job(job_id: Any, *, requeue: bool = False) -> None:
         conn.commit()
 
 
+def _failed_last(
+    pending: list[tuple[str, list[WindowEntry]]],
+) -> list[tuple[str, list[WindowEntry]]]:
+    """Order windows so ones that failed before never hold up unread ones (#1223)."""
+    with get_pool().connection() as conn:
+        failed = {
+            row[0]
+            for row in conn.execute(
+                "SELECT chunk_id::text FROM cmap.extraction WHERE chunk_id = ANY(%s::uuid[]) "
+                "AND stage = 'relations' AND error IS NOT NULL",
+                ([cid for cid, _window in pending],),
+            ).fetchall()
+        }
+    return sorted(pending, key=lambda item: item[0] in failed)
+
+
 def _queue_next_slice(job_id: Any) -> None:
-    """Queue this relations job again for the thread's next slice, keeping its place."""
+    """Queue the thread's next slice in this job's place, and end this job with it.
+
+    One transaction, so a restart in between cannot run the thread twice (#1223).
+    """
     with get_pool().connection() as conn:
         conn.execute(
             "INSERT INTO cmap.job (kind, payload, lane, created_at) "
             "SELECT kind, payload, lane, created_at FROM cmap.job WHERE id = %s",
+            (job_id,),
+        )
+        conn.execute(
+            "UPDATE cmap.job SET state = 'done', error = NULL, finished_at = now() "
+            "WHERE id = %s",
             (job_id,),
         )
         conn.commit()
@@ -2057,9 +2135,9 @@ def handle_relations(job: dict[str, Any]) -> None:
             source_chain_ended(source_id, failed=True, generation=generation)
         return
     if not done and not pair_mode:
-        # A fresh extraction (first run, or a new prompt hash): replace the
-        # source's old relations rather than adding to them (repair plan A8).
-        if not _clear_relations(source_id, generation=generation):
+        # A fresh extraction (first run, or a new prompt hash) replaces the
+        # source's old relations (repair plan A8), each as its new one is saved.
+        if not _still_current(source_id, generation):
             return
     if defer_to_colab and pending:
         logger.info(
@@ -2068,9 +2146,12 @@ def handle_relations(job: dict[str, Any]) -> None:
             len(pending),
         )
         return
-    # Uploads clear when their first new result is in hand, so an outage of the
-    # models leaves an already read document with the connections it had.
-    claimed = None if pair_mode and not done else _load_identity_index(source_id)
+    # A fresh upload checks for a reread again when its first result is in hand.
+    claimed = (
+        None
+        if pair_mode and not done
+        else _load_identity_index(source_id, done, prompt_hash)
+    )
     claim_lock = threading.Lock()
     superseded = False
 
@@ -2084,6 +2165,12 @@ def handle_relations(job: dict[str, Any]) -> None:
 
     sync_pending = pending
     more_left = False
+    # Without a job row there is nowhere to queue the rest, so run it whole.
+    too_long = (
+        settings.brain_relations_flex
+        and job.get("id") is not None
+        and len(pending) > FLEX_BUNDLE_MAX_WINDOWS
+    )
     if (
         message_mode
         and pending
@@ -2099,19 +2186,19 @@ def handle_relations(job: dict[str, Any]) -> None:
             )
         elif credit_breaker_open(OPENAI_BASE_URL) and has_credit_fallback(model, settings):
             # Keep the primary slice on sync fallback without touching siblings.
-            if settings.brain_relations_flex and len(pending) > FLEX_BUNDLE_MAX_WINDOWS:
-                sync_pending = pending[:FLEX_BUNDLE_MAX_WINDOWS]
+            if too_long:
+                sync_pending = _failed_last(pending)[:FLEX_BUNDLE_MAX_WINDOWS]
                 more_left = True
         else:
             assert model is not None
             window_cap = (
                 FLEX_BUNDLE_MAX_WINDOWS if settings.brain_relations_flex else None
             )
-            if window_cap is not None and len(pending) > window_cap:
+            if too_long:
                 # A long thread runs one bundle-sized slice per job and queues
                 # the rest, so its finished windows are saved every few minutes
                 # and a restart loses one slice, not hours (#768).
-                pending = pending[:window_cap]
+                pending = _failed_last(pending)[:window_cap]
                 more_left = True
             sibling_limit = _sibling_claim_limit(settings)
             if window_cap is not None and len(pending) >= window_cap:
@@ -2131,7 +2218,9 @@ def handle_relations(job: dict[str, Any]) -> None:
                     cid: primary_drops for cid, _w in pending
                 }
                 sibling_meta: list[
-                    tuple[Any, str, bool, list[str], dict[str, int], tuple[str | None]]
+                    tuple[
+                        Any, str, bool, list[str], dict[str, int], tuple[str | None], _IdentityIndex
+                    ]
                 ] = []
                 for sib_jid, sib_sid, first_chunk in sibling_jobs:
                     _sk, sib_chunks = _load_chunks(sib_sid)
@@ -2149,14 +2238,11 @@ def handle_relations(job: dict[str, Any]) -> None:
                         _finish_sibling_job(sib_jid, requeue=True)
                         unsettled_siblings.pop(str(sib_jid), None)
                         continue
-                    if not sib_done and not _clear_relations(
-                        sib_sid,
-                        generation=sib_generation,
-                    ):
+                    if not sib_done and not _still_current(sib_sid, sib_generation):
                         _finish_sibling_job(sib_jid, requeue=False)
                         unsettled_siblings.pop(str(sib_jid), None)
                         continue
-                    sib_claimed = _load_identity_index(sib_sid)
+                    sib_claimed = _load_identity_index(sib_sid, sib_done, prompt_hash)
                     sib_drops = dict.fromkeys(DROP_REASONS, 0)
                     sib_cids: list[str] = []
                     for scid, swin in sib_pending:
@@ -2172,6 +2258,7 @@ def handle_relations(job: dict[str, Any]) -> None:
                             sib_cids,
                             sib_drops,
                             sib_generation,
+                            sib_claimed,
                         )
                     )
 
@@ -2205,6 +2292,7 @@ def handle_relations(job: dict[str, Any]) -> None:
                     sib_cids,
                     sib_drops,
                     sib_generation,
+                    sib_claimed,
                 ) in sibling_meta:
                     if any(scid in rem_ids for scid in sib_cids):
                         _finish_sibling_job(sib_jid, requeue=True)
@@ -2221,6 +2309,8 @@ def handle_relations(job: dict[str, Any]) -> None:
                         _finish_sibling_job(sib_jid, requeue=False)
                         unsettled_siblings.pop(str(sib_jid), None)
                         continue
+                    if sib_state == "read":
+                        _drop_stale(sib_claimed)
                     source_chain_ended(
                         sib_sid,
                         failed=(sib_state == "failed"),
@@ -2233,6 +2323,10 @@ def handle_relations(job: dict[str, Any]) -> None:
                         _after_decisions(sib_sid)
                     _finish_sibling_job(sib_jid, requeue=False)
                     unsettled_siblings.pop(str(sib_jid), None)
+            except Exception:
+                # Tokens already spent are recorded even when a refusal ends the job.
+                _record_usage(job.get("id"), counters.usage)
+                raise
             finally:
                 for sib_jid in unsettled_siblings.values():
                     try:
@@ -2251,12 +2345,12 @@ def handle_relations(job: dict[str, Any]) -> None:
     )
 
     def _claimed() -> _IdentityIndex | None:
-        """The dedupe index, once old relations are gone; None if re-read since."""
+        """The dedupe index; None if the source was re-read since."""
         nonlocal claimed, superseded
         with claim_lock:
             if claimed is None and not superseded:
-                if _clear_relations(source_id, generation=generation):
-                    claimed = _load_identity_index(source_id)
+                if _still_current(source_id, generation):
+                    claimed = _load_identity_index(source_id, done, prompt_hash)
                 else:
                     superseded = True
             return claimed
@@ -2288,7 +2382,11 @@ def handle_relations(job: dict[str, Any]) -> None:
 
     if sync_pending:
         with ThreadPoolExecutor(thread_name_prefix="brain-job", max_workers=CONCURRENCY) as pool:
-            futures = {pool.submit(_one, item): item[0] for item in sync_pending}
+            futures = {
+                # Helper threads keep the job's pricing tier and people context (#891).
+                pool.submit(copy_context().run, _one, item): item[0]
+                for item in sync_pending
+            }
             for future in as_completed(futures):
                 try:
                     result = future.result()
@@ -2348,6 +2446,8 @@ def handle_relations(job: dict[str, Any]) -> None:
     state = finish_source(source_id, generation=generation)
     if state is None:
         return
+    if state == "read":
+        _drop_stale(claimed)
     logger.info(
         "relations source=%s finished as %s (failed chunks=%d)",
         source_id,

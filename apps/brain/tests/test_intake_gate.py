@@ -6,6 +6,7 @@ from typing import Any
 from unittest.mock import Mock
 
 import httpx
+import psycopg
 import pytest
 
 from brain import decisions, seats
@@ -687,12 +688,13 @@ def test_gate_runs_on_flex_and_leaves_failures_pending(
             )
             out[it.custom_id] = res
             on_result(res)
-            saved_before_next.append(
-                db.execute(
-                    "SELECT count(*) FROM cmap.intake_thread WHERE verdict = 'kept'"
-                ).fetchone()[0]
-            )
-            db.commit()
+            # A second connection sees only what production committed itself.
+            with psycopg.connect(get_settings().database_url) as other:
+                saved_before_next.append(
+                    other.execute(
+                        "SELECT count(*) FROM cmap.intake_thread WHERE verdict = 'kept'"
+                    ).fetchone()[0]
+                )
         return out
 
     def _no_batch(*_a: Any, **_k: Any) -> Any:
@@ -926,3 +928,52 @@ def test_reopen_and_reject_stale(
     db.commit()
     assert rows == {"late": "kept", "busy": "pending"}, (stats, caplog.text[-2000:])
     assert stats["stale"] == 1 and stats["judged"] == 1
+
+
+@pytest.mark.parametrize("batch_ok", [True, False])
+def test_gate_uses_batch_when_the_seat_has_no_flex_tier(
+    db: Any, monkeypatch: pytest.MonkeyPatch, batch_ok: bool
+) -> None:
+    """#1081: a seat without flex was refused every hour and never sorted a thread."""
+    from brain.config import get_settings
+    from brain.llm_batch import FLEX_UNSUPPORTED_ERROR
+    from brain.migrate import migrate
+
+    migrate()
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread")
+    db.execute("INSERT INTO cmap.intake_thread (origin, thread_key, title) VALUES ('email', 'nf', 'S')")
+    db.execute(
+        "INSERT INTO cmap.intake_item (origin, external_id, thread_key, author_ref, sent_at, "
+        "body_text, raw, content_hash) VALUES ('email', 'nf-1', 'nf', 'a@popcre.com', now(), "
+        "'Licensor approved the concept today.', '{}'::jsonb, 'h')"
+    )
+    db.commit()
+    payload = {
+        "category": "knowledge", "has_process_rule_or_role": True,
+        "has_operational_problem_or_decision": True, "is_automated_or_bulk_template": False,
+        "employee_substantively_engaged": True, "confidence": 0.9, "reason": "knowledge",
+    }
+
+    def no_flex(_model: str, items: Any, *, on_result: Any, **_kw: Any) -> None:
+        for item in items:
+            on_result(BatchResult(item.custom_id, "error", None, error=FLEX_UNSUPPORTED_ERROR))
+
+    monkeypatch.setattr(gate, "run_flex", no_flex)
+    def batch(_model: str, items: Any, **_kw: Any) -> dict[str, BatchResult]:
+        if not batch_ok:
+            raise gate.BatchError("batch create failed")
+        return {i.custom_id: BatchResult(i.custom_id, "ok", payload) for i in items}
+
+    def full_price(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("sorting never retries at full price")
+
+    monkeypatch.setattr(gate, "submit_and_wait_batch", batch)
+    monkeypatch.setattr(gate, "_gate_sync_one", full_price)
+    monkeypatch.setenv("BRAIN_INTAKE_GATE_MODEL", "openai/gpt-5.2")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    get_settings.cache_clear()
+    try:
+        stats = gate.gate_pending_threads(db, get_settings())
+    finally:
+        get_settings.cache_clear()
+    assert (stats["judged"], stats["errors"]) == (int(batch_ok), 0)
