@@ -743,10 +743,9 @@ def _clickup_tombstones(conn: Any, seen: set[str], report: dict[str, Any]) -> No
             "AND thread_key = %s AND retracted_at IS NULL",
             (task_id,),
         ).fetchall()
-        for (ext,) in items:
-            if retract_intake_item(conn, "clickup", ext):
-                report["retracted"] += 1
+        retracted = sum(retract_intake_item(conn, "clickup", ext) for (ext,) in items)
         conn.commit()
+        report["retracted"] += retracted
 
 
 def run_collect(
@@ -828,14 +827,15 @@ def run_collect(
             # A long history re-read compares the mailbox's inventory before and
             # after paging; a delta pass on the same mailbox meanwhile superseded
             # it every time (#768 C3, 2026-12-15). The delta waits for it instead.
-            history_running = (
-                _history_reads_running(conn)
-                if origin == "email" and history_days is None
-                else set()
-            )
+            # Checked per mailbox: the history read may start during this pass (#1811).
             for person in people:
-                if person.employee_id in history_running:
+                if (
+                    origin == "email"
+                    and history_days is None
+                    and person.employee_id in _history_reads_running(conn)
+                ):
                     full_pass = False
+                    backfill_complete = False
                     continue
                 floor = now - timedelta(days=person.backfill_days)
                 wm_raw = state["cursor"].get(person.employee_id)
@@ -965,12 +965,13 @@ def run_collect(
                 if (
                     mailbox_failure is not None
                     and mode == "delta"
-                    and failed == len(people)
+                    and failed + no_acct == len(people)
                     and not origin_failed
                 ):
-                    # Only a delta pass can establish that every mailbox failed.
+                    # Only a delta pass can establish that every existing mailbox failed.
                     _record_failure(conn, origin, *mailbox_failure)
-            if (ok or no_acct) and not origin_failed:
+            # A missing mailbox proves nothing about the others (#1777).
+            if (ok or (no_acct and origin != "email")) and not origin_failed:
                 _record_success(conn, origin)
                 if origin == "clickup" and mode == "delta" and full_pass:
                     try:
@@ -1031,7 +1032,7 @@ def run_message_files(
     ``recover_days`` first flags messages stored before B3 that Graph says carry
     files, for every enabled mailbox, so the sweep recovers them.
     """
-    from brain.graph_ms import GraphAuth
+    from brain.graph_ms import GraphAuth, item_unreadable
     from brain.intake import message_files
 
     settings = settings or get_settings()
@@ -1058,7 +1059,10 @@ def run_message_files(
                             conn, client, str(person.email), since
                         )
                         conn.commit()
-                    except Exception as exc:  # noqa: BLE001 - one mailbox never stops the rest
+                    except Exception as exc:
+                        # One mailbox never stops the rest; an outage does (#1831).
+                        if not item_unreadable(exc):
+                            raise
                         conn.rollback()
                         logger.warning("message_files recover: %s", type(exc).__name__)
                 report["flagged"] = flagged
@@ -1246,7 +1250,9 @@ def run_clickup_content(
     def record_interruption(conn: Any, exc: Exception) -> None:
         status, err = classify_error(exc)
         logger.warning("clickup_content interrupted: %s", err)
-        _record_failure(conn, "clickup", status, err)
+        if needs_clickup_api:
+            # Work that never contacted ClickUp says nothing about its health (#1117).
+            _record_failure(conn, "clickup", status, err)
         report["status"] = status
         report["error"] = err
 
@@ -1473,26 +1479,34 @@ def run_clickup_content(
                         conn.execute(
                             "UPDATE cmap.intake_thread SET verdict = 'pending', updated_at = now() "
                             "WHERE origin = 'clickup' AND thread_key = %s "
-                            "AND (verdict = 'kept' OR (verdict = 'dropped' AND gate_scores->>'rule' = 'too_short'))",
-                            (str(tkey),),
+                            # A targeted refresh versions kept threads below.
+                            "AND ((verdict = 'kept' AND NOT %s) "
+                            "OR (verdict = 'dropped' AND gate_scores->>'rule' = 'too_short'))",
+                            (str(tkey), bool(target_task_ids)),
                         )
                         report["fields_refreshed"] += 1
-                    conn.execute(
-                        "UPDATE cmap.connector_state SET cursor = cursor || "
-                        "jsonb_build_object('clickup_content_fields_version', 'v2'), "
-                        "updated_at = now() WHERE origin = 'clickup'"
-                    )
+                    if not target_task_ids:
+                        conn.execute(
+                            "UPDATE cmap.connector_state SET cursor = cursor || "
+                            "jsonb_build_object('clickup_content_fields_version', 'v2'), "
+                            "updated_at = now() WHERE origin = 'clickup'"
+                        )
                     conn.commit()
-                    if target_task_ids:
+                    intake_on = (
+                        settings.brain_intake_enabled and settings.brain_intake_max_usd
+                    )
+                    if target_task_ids and intake_on:
+                        # Only a kept thread with a source: its verdict and its
+                        # audience are known. Ordinary intake judges the rest (#1117).
+                        budget = ingest.RunBudget(ingest.intake_spend_cap(settings))
                         thread_rows = conn.execute(
                             "SELECT t.thread_key, t.title, t.tier, "
-                            "COALESCE(s.visibility_scope, 'workspace'), "
-                            "COALESCE(s.allowed_employee_ids, '{}'::uuid[]), "
+                            "s.visibility_scope, s.allowed_employee_ids, "
                             "s.quarantine_reason "
                             "FROM cmap.intake_thread t "
-                            "LEFT JOIN cmap.source s ON s.id = t.source_id "
+                            "JOIN cmap.source s ON s.id = t.source_id "
                             "WHERE t.origin = 'clickup' AND t.thread_key = ANY(%s) "
-                            "ORDER BY t.thread_key",
+                            "AND t.verdict = 'kept' ORDER BY t.thread_key",
                             (target_task_ids,),
                         ).fetchall()
                         now_utc = datetime.now(UTC)
@@ -1504,11 +1518,7 @@ def run_clickup_content(
                             allowed_ids,
                             q_reason,
                         ) in thread_rows:
-                            conn.execute(
-                                "UPDATE cmap.intake_thread SET verdict = 'kept', updated_at = now() "
-                                "WHERE origin = 'clickup' AND thread_key = %s AND verdict = 'pending'",
-                                (tkey,),
-                            )
+                            rate = ingest.estimated_usd_per_thread_passage(settings, ttier)
                             outcome, _passages = ingest.ingest_thread(
                                 conn,
                                 "clickup",
@@ -1516,12 +1526,16 @@ def run_clickup_content(
                                 ttitle,
                                 now_utc,
                                 tier=ttier,
-                                visibility_scope=str(vis_scope or "workspace"),
+                                can_afford=lambda p, rate=rate: budget.try_charge(p * rate),
+                                visibility_scope=str(vis_scope),
                                 allowed_employee_ids=[
                                     str(u) for u in (allowed_ids or [])
                                 ],
                                 quarantine_reason=q_reason,
                             )
+                            if outcome == "capped":
+                                report["stopped_at_cap"] = True
+                                break
                             if outcome in ("created", "versioned"):
                                 sid_row = conn.execute(
                                     "SELECT source_id::text FROM cmap.intake_thread "
@@ -1529,7 +1543,7 @@ def run_clickup_content(
                                     (tkey,),
                                 ).fetchone()
                                 if sid_row and sid_row[0]:
-                                    if enqueue_reads:
+                                    if enqueue_reads and vis_scope != "quarantined":
                                         insert_job(
                                             conn,
                                             "read_source",
@@ -1538,11 +1552,7 @@ def run_clickup_content(
                                         )
                                     report["fields_reingested"] += 1
                             conn.commit()
-                    elif (
-                        report["fields_refreshed"] > 0
-                        and settings.brain_intake_enabled
-                        and settings.brain_intake_max_usd
-                    ):
+                    elif report["fields_refreshed"] > 0 and intake_on:
                         _queue_unscoped_ingest(conn)
                         conn.commit()
 
@@ -1552,9 +1562,13 @@ def run_clickup_content(
                         "FROM cmap.clickup_content_item ci "
                         "JOIN cmap.chunk c ON c.source_id = ci.source_id "
                         "WHERE ci.status = 'ready' AND ci.source_id IS NOT NULL "
+                        "AND (%(wid)s::text IS NULL OR ci.workspace_id = %(wid)s) "
+                        "AND (%(tasks)s::text[] IS NULL OR "
+                        "  ci.locator_meta->>'task_id' = ANY(%(tasks)s)) "
                         "AND NOT EXISTS ("
                         "  SELECT 1 FROM cmap.chunk_function cf WHERE cf.chunk_id = c.id"
-                        ") ORDER BY 1"
+                        ") ORDER BY 1",
+                        {"wid": workspace_id, "tasks": target_task_ids or None},
                     ).fetchall()
                     unassigned_ids = [str(r[0]) for r in unassigned_rows if r and r[0]]
                     if target_task_ids:
@@ -1578,7 +1592,7 @@ def run_clickup_content(
                     if not unassigned_ids:
                         report["functions_assigned"] = {"classified": 0, "sources": 0}
 
-                if not unassigned_ids:
+                if needs_clickup_api:
                     _record_success(conn, "clickup")
             except Exception as exc:  # noqa: BLE001 - preserve committed progress and cursor
                 conn.rollback()
@@ -1593,12 +1607,9 @@ def run_clickup_content(
             report["functions_assigned"] = function_assign.assign_sources_functions(
                 unassigned_ids, settings=settings
             )
-        except Exception as exc:  # noqa: BLE001
-            with pool.connection() as conn:
-                record_interruption(conn, exc)
-        else:
-            with pool.connection() as conn:
-                _record_success(conn, "clickup")
+        except Exception as exc:  # noqa: BLE001 - the model's failure, not ClickUp's
+            report["status"], report["error"] = classify_error(exc)
+            logger.warning("clickup_content tagging failed: %s", report["error"])
     return report
 
 
@@ -1611,37 +1622,41 @@ _IMPORTED_MAIL_SQL = (
 )
 
 
-def requeue_wrongly_quarantined(conn: Any) -> int:
-    """Rebuild email sources hidden as b1_no_mailbox_copy that still have a live copy
-    or hold imported mail (never read from a mailbox, so absence proves nothing).
+def requeue_wrongly_quarantined(conn: Any, floor: datetime) -> int:
+    """Rebuild email sources hidden as b1_no_mailbox_copy that still have a usable
+    copy, or hold mail whose missing copy proves nothing: imported mail (never read
+    from a mailbox) and mail from before ``floor``, where the reread began.
 
     The hidden version stays quarantined; its content hash is set aside so
     re-assembly builds a fresh version from the still-present mail instead of
-    matching the hidden one. Returns the threads queued.
+    matching the hidden one. Returns the threads newly queued.
     """
-    keys = conn.execute(
+    sources = conn.execute(
         "WITH wrong AS (SELECT DISTINCT s.id FROM cmap.source s "
         "JOIN cmap.intake_thread t ON t.source_id = s.id AND t.origin = 'email' "
         "JOIN cmap.intake_item i ON i.origin = 'email' AND i.thread_key = t.thread_key "
         "WHERE s.quarantine_reason = 'b1_no_mailbox_copy' AND i.retracted_at IS NULL "
         "AND (EXISTS (SELECT 1 FROM cmap.mail_occurrence o "
-        "  WHERE o.intake_item_id = i.id AND o.removed_at IS NULL) "
+        "  LEFT JOIN cmap.mailbox_freshness f USING (tenant_id, mailbox) "
+        "  WHERE o.intake_item_id = i.id AND o.removed_at IS NULL "
+        "  AND COALESCE(f.state, 'fresh') <> 'denied') "
         # Imported mail (not read from a mailbox) never has a copy to check.
-        f"  OR ({_IMPORTED_MAIL_SQL}))) "
+        f"  OR ({_IMPORTED_MAIL_SQL}) "
+        "  OR (i.sent_at < %s AND NOT EXISTS (SELECT 1 FROM cmap.mail_occurrence o "
+        "    WHERE o.intake_item_id = i.id)))) "
         "UPDATE cmap.source s SET sha256 = s.sha256 || ':b1-set-aside', "
         "quarantine_reason = 'b1_no_mailbox_copy_superseded' FROM wrong "
-        "WHERE s.id = wrong.id RETURNING s.id"
+        "WHERE s.id = wrong.id RETURNING s.id",
+        (floor,),
     ).fetchall()
     keys = conn.execute(
         "SELECT DISTINCT t.thread_key FROM cmap.source s "
         "JOIN cmap.intake_thread t ON t.source_id = s.id AND t.origin = 'email' "
         "JOIN cmap.intake_item i ON i.origin = 'email' AND i.thread_key = t.thread_key "
         "WHERE s.id = ANY(%s::uuid[]) AND i.retracted_at IS NULL",
-        ([r[0] for r in keys],),
+        ([r[0] for r in sources],),
     ).fetchall()
-    for (key,) in keys:
-        queue_thread_reassembly(conn, "email", key)
-    return len(keys)
+    return sum(queue_thread_reassembly(conn, "email", key) for (key,) in keys)
 
 
 def restore_false_withdrawals(conn: Any) -> int:
@@ -1813,7 +1828,9 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
         # quarantined only when it has in-window mail and no row anywhere keeps
         # a live copy or pre-window history. Per-row judging hid sources whose
         # other thread rows still had live copies.
-        report["requeued_wrongly_quarantined"] = requeue_wrongly_quarantined(conn)
+        report["requeued_wrongly_quarantined"] = requeue_wrongly_quarantined(
+            conn, floor
+        )
         # Legacy mail has no mailbox attribution. An unread departed mailbox
         # could have held the only copy, so absence cannot justify quarantine.
         if conn.execute(
@@ -1882,7 +1899,7 @@ def run_mail_reread(settings: Settings | None = None) -> dict[str, Any]:
 
 def run_mail_body_backfill(settings: Settings | None = None) -> dict[str, Any]:
     """B2 (#768): one bounded, checkpointed pass adding full bodies to old mail."""
-    from brain.graph_ms import GRAPH, GraphAuth
+    from brain.graph_ms import GRAPH, GraphAuth, item_unreadable
     from brain.intake import graph_mail, mail_copies
 
     with (
@@ -1899,7 +1916,11 @@ def run_mail_body_backfill(settings: Settings | None = None) -> dict[str, Any]:
                 return graph_mail._fetch_one(
                     client, f"{GRAPH}/users/{mailbox}/messages", provider_id
                 )
-            except Exception:  # noqa: BLE001 - an unreadable copy is counted, never fatal
+            except Exception as exc:
+                # An unreadable copy is counted. An outage stops the pass, so
+                # its checkpoint never moves past mail nobody read (#1831).
+                if not item_unreadable(exc):
+                    raise
                 return None
 
         report = mail_copies.backfill_bodies(conn, fetch)

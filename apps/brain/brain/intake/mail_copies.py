@@ -490,7 +490,8 @@ def _item_sources(conn: Any, item_ids: Sequence[str]) -> list[tuple[str, bool, b
             "SELECT source_id FROM linked UNION "
             "SELECT sv.supersedes_source_id FROM cmap.source_version sv "
             "JOIN related r ON sv.source_id = r.source_id "
-            "WHERE sv.supersedes_source_id IS NOT NULL "
+            # Own versions only, never look-alike guesses (#2030).
+            "WHERE sv.origin = 'intake_update' "
             ") SELECT DISTINCT s.id::text, "
             "(s.map_eligible AND s.visibility_scope = 'workspace') AS is_map_eligible, "
             "(s.retracted_at IS NULL) AS is_live "
