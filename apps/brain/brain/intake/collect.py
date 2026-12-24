@@ -18,8 +18,9 @@ time, with its own watermark in ``cmap.connector_state.cursor``:
   run separately, so onboarding never blocks the delta cadence.
 * Deletions: Teams ``deletedDateTime`` and mail moved to Deleted Items/Junk
   retract that one item; ClickUp tasks missing after a clean full pass are
-  probed and retracted only on 404 or ``archived``. Older stream history
-  below a watermark is never tombstoned.
+  probed and retracted only on 404. An archived task is finished work and
+  stays (OPS-11, Albert 2026-12-24). Older stream history below a watermark is
+  never tombstoned.
 
 Logs and job results carry counts only: no names, addresses or message text.
 """
@@ -540,7 +541,10 @@ def _record_mail_copies(
 
 
 def _probe_clickup_task(task_id: str) -> bool:
-    """True only when ClickUp says the task is gone (404) or archived."""
+    """True only when ClickUp says the task is deleted (404).
+
+    Archived means done, not wrong: an archived task stays (OPS-11).
+    """
     from brain.intake.sizing import CLICKUP
 
     settings = get_settings()
@@ -551,7 +555,7 @@ def _probe_clickup_task(task_id: str) -> bool:
     if r.status_code == 404:
         return True
     r.raise_for_status()
-    return bool(r.json().get("archived"))
+    return False
 
 
 FETCHERS: dict[str, Fetcher] = {
@@ -1936,6 +1940,12 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
         return
     if payload.get("mode") == "mail_reread":
         logger.info("intake_collect: %s", run_mail_reread(get_settings()))
+        return
+    if payload.get("mode") == "clickup_restore_archived":
+        from brain.intake.clickup_restore import run as restore_archived
+
+        report = restore_archived(get_settings(), int(payload.get("limit") or 200))
+        logger.info("intake_collect: %s", report)
         return
     if payload.get("mode") == "clickup_process":
         from brain.intake.clickup_projection import run as project_clickup
