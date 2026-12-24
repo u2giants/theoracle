@@ -31,7 +31,12 @@ class FakeShares:
         name: str = "PO 4471 costing.pdf",
         folder: bool = False,
         shares_ok: bool = False,
+        grants: list[dict[str, Any]] | None = None,
+        owner: str | None = "emp-1",
     ) -> None:
+        self.pages = [grants or []]  # one list of permissions per page
+        self.owner = owner
+        self.permission_status = 200
         self.name, self.folder, self.shares_ok = name, folder, shares_ok
         self.requests: list[str] = []
 
@@ -47,6 +52,21 @@ class FakeShares:
                         "location": "https://contoso.sharepoint.com/_layouts/download?x=1"
                     },
                 )
+            if path.endswith("/drives/d1/items/i1/permissions"):
+                if self.permission_status != 200:
+                    return httpx.Response(self.permission_status, json={})
+                page = int(request.url.params.get("page") or 0)
+                listed: dict[str, Any] = {"value": self.pages[page]}
+                if page + 1 < len(self.pages):
+                    listed["@odata.nextLink"] = (
+                        f"{message_files.GRAPH}/drives/d1/items/i1/permissions?page={page + 1}"
+                    )
+                return httpx.Response(200, json=listed)
+            if path.endswith("/drives/d1"):
+                who = {"user": {"id": self.owner}} if self.owner else {"group": {"id": "g"}}
+                return httpx.Response(200, json={"id": "d1", "owner": who})
+            if path.endswith("/sites/root"):
+                return httpx.Response(200, json={"id": "root"})
             if "/shares/" in path and not self.shares_ok:
                 return httpx.Response(403, json={"error": {"code": "accessDenied"}})
             if path.endswith("/drives"):
@@ -492,3 +512,171 @@ def test_edited_message_is_read_again_and_loses_removed_files(db: Any, storage: 
     assert db.execute(
         "SELECT retracted_at IS NOT NULL FROM cmap.source WHERE id = %s::uuid", (source_id,)
     ).fetchone()[0]
+
+
+# ---------------------------------------------------------------- who may open it (#2080)
+
+ORG_LINK = {"id": "p-org", "roles": ["read"], "link": {"scope": "organization"}}
+
+
+def _named(user: str, pid: str = "p-user", **extra: Any) -> dict[str, Any]:
+    return {"id": pid, "roles": ["read"], "grantedToV2": {"user": {"id": user}}, **extra}
+
+
+def _capture(
+    db: Any, ext: str, shares: FakeShares, *, reference: bool = False
+) -> dict[str, int]:
+    row = _chat(db, ext, "<p>file</p>" if reference else f"<p>{NAMED}</p>", "PO file", T0)
+    if reference:
+        attached = {
+            "id": "a1",
+            "contentType": "reference",
+            "name": "PO.pdf",
+            "contentUrl": NAMED,
+        }
+        raw = {**row[4], "attachments": [attached]}
+        db.execute(
+            "UPDATE cmap.intake_item SET raw = %s WHERE external_id = %s", (Json(raw), ext)
+        )
+        db.commit()
+        row = (*row[:4], raw)
+    with shares.client() as client:
+        return message_files.capture_message(
+            db, client, row, judge=lambda c, n: (True, "company_operations")
+        )
+
+
+def _refused(db: Any, storage: Any, shares: FakeShares) -> None:
+    assert _files(db)[0][1:] == ("gap", message_files.GAP_NOT_SHARED, None)
+    assert shares.downloads == 0
+    assert not any(r.endswith("/content") for r in shares.requests)
+    assert storage.list() == []
+
+
+def test_link_to_restricted_file_is_not_stored(db: Any, storage: Any) -> None:
+    """Open only to other named people; the relevance check said yes."""
+    shares = FakeShares(grants=[_named("emp-2")], owner="emp-3")
+    assert _capture(db, "r1", shares)["gap"] == 1
+    _refused(db, storage, shares)
+
+
+def test_link_to_private_file_is_not_stored(db: Any, storage: Any) -> None:
+    shares = FakeShares(owner="emp-3")
+    assert _capture(db, "r2", shares)["gap"] == 1
+    _refused(db, storage, shares)
+
+
+def test_relevance_cannot_override_permission(db: Any, storage: Any) -> None:
+    asked: list[str] = []
+
+    def judge(context: str, name: str) -> tuple[bool, str]:
+        asked.append(name)
+        return True, "company_operations"
+
+    row = _chat(db, "r3", f"<p>company business, please read {NAMED}</p>", "business", T0)
+    shares = FakeShares(owner="emp-3")
+    with shares.client() as client:
+        message_files.capture_message(db, client, row, judge=judge)
+    _refused(db, storage, shares)
+    assert asked == []  # a refused file's name never reaches the model
+
+
+def test_reference_attachment_checks_permission(db: Any, storage: Any) -> None:
+    shares = FakeShares(owner="emp-3")
+    assert _capture(db, "r4", shares, reference=True)["gap"] == 1
+    _refused(db, storage, shares)
+    named = FakeShares(grants=[_named("EMP-1")], owner="emp-3")
+    assert _capture(db, "r5", named, reference=True)["ready"] == 1
+
+
+def test_company_wide_link_is_stored(db: Any, storage: Any) -> None:
+    shares = FakeShares(grants=[ORG_LINK], owner="emp-3")
+    assert _capture(db, "r6", shares)["ready"] == 1
+    assert _files(db)[0][:3] == ("link", "ready", None)
+
+
+def test_permission_error_retries_then_gap(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("brain.graph_ms.time.sleep", lambda s: None)
+    shares = FakeShares()  # the sender owns it, but Graph is not answering
+    shares.permission_status = 503
+    row = _chat(db, "r7", f"<p>{NAMED}</p>", "PO file", T0)
+    seen = []
+    with shares.client() as client:
+        for _ in range(message_files.MAX_ATTEMPTS):
+            counts = message_files.capture_message(
+                db, client, row, judge=lambda c, n: (True, "company_operations")
+            )
+            seen.append((counts["retry"], counts["gap"]))
+    assert seen == [(1, 0)] * (message_files.MAX_ATTEMPTS - 1) + [(0, 1)]
+    assert _files(db)[0][1:3] == ("gap", message_files.GAP_FETCH)
+    assert shares.downloads == 0 and storage.list() == []
+
+
+def _audience(shares: FakeShares, sender: str | None = "emp-1") -> str | None:
+    meta = {"id": "i1", "parentReference": {"driveId": "d1"}}
+    with shares.client() as client:
+        return message_files.file_audience(client, meta, sender)
+
+
+def test_permission_pages_are_all_read() -> None:
+    shares = FakeShares(owner="emp-3")
+    shares.pages = [[_named("emp-2", "p1")], [_named("emp-1", "p2")]]
+    assert _audience(shares) == "sender"
+    shares.pages = [[_named("emp-2", "p1")], [_named("emp-4", "p2")]]
+    assert _audience(shares) is None
+
+
+@pytest.mark.parametrize(
+    "grant",
+    [
+        {},
+        {"id": "p", "link": {"scope": "organization"}},  # no roles
+        {"id": "p", "roles": ["read"], "link": {"scope": "users"}},
+        {"id": "p", "roles": ["read"], "link": {"scope": "existingAccess"}},
+        {"id": "p", "roles": ["read"], "link": {"scope": "something-new"}},
+        {"id": "p", "roles": ["read"], "link": "organization"},
+        {"id": "p", "roles": ["read"], "grantedToV2": {"group": {"id": "emp-1"}}},
+        {
+            "id": "p",
+            "roles": ["read"],
+            "grantedToV2": {"siteGroup": {"displayName": "Everyone"}},
+        },
+        {**ORG_LINK, "expirationDateTime": "2020-01-01T00:00:00Z"},
+        {**ORG_LINK, "expirationDateTime": "soon"},
+        {**ORG_LINK, "hasPassword": True},
+        _named("emp-1", expirationDateTime="2020-01-01T00:00:00Z"),
+    ],
+)
+def test_unclear_permission_fails_closed(grant: dict[str, Any]) -> None:
+    assert _audience(FakeShares(grants=[grant], owner="emp-3")) is None
+    assert _audience(FakeShares(grants=[grant], owner=None)) is None
+
+
+def test_file_audience_cases() -> None:
+    staff = {
+        "roles": ["read"],
+        "grantedToV2": {
+            "siteUser": {"loginName": "c:0-.f|rolemanager|spo-grid-all-users/tenant"}
+        },
+    }
+    assert _audience(FakeShares(grants=[staff], owner=None)) == "company"
+    live = {**ORG_LINK, "expirationDateTime": "0001-01-01T00:00:00Z"}
+    assert _audience(FakeShares(grants=[live], owner=None)) == "company"
+    link = {
+        "id": "p",
+        "roles": ["read"],
+        "link": {"scope": "users"},
+        "grantedToIdentitiesV2": [{"user": {"id": "emp-2"}}, {"user": {"id": "emp-1"}}],
+    }
+    assert _audience(FakeShares(grants=[link], owner="emp-3")) == "sender"
+    assert _audience(FakeShares()) == "sender"  # the sender's own OneDrive
+    # An unknown sender proves nothing, even against an unnamed owner.
+    assert _audience(FakeShares(owner=None), None) is None
+    assert _audience(FakeShares(owner=""), "") is None
+    denied = FakeShares(owner="emp-3")
+    denied.permission_status = 403
+    assert _audience(denied) is None
+    with FakeShares().client() as client:
+        assert message_files.file_audience(client, {"id": "i1"}, "emp-1") is None
