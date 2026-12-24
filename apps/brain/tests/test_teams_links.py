@@ -485,10 +485,10 @@ def test_edited_message_is_read_again_and_loses_removed_files(db: Any, storage: 
         assert status == "ready"
         store(f"<p>{NAMED}</p>", ["like"])
         assert pending() == []  # a reaction changes no file
-        store("<p>https://contoso.sharepoint.com/sites/x removed</p>", ["like"])
-        (row,) = pending()
-        message_files.capture_message(db, client, row, judge=lambda c, n: (False, "unclear"))
-    assert all(f[3] != source_id for f in _files(db))
+        store("<p>never mind</p>", ["like"])  # the only file is gone
+        assert message_files.sweep(db, client)["messages"] == 1
+        assert message_files.sweep(db, client)["messages"] == 0
+    assert _files(db) == []
     assert db.execute(
         "SELECT retracted_at IS NOT NULL FROM cmap.source WHERE id = %s::uuid", (source_id,)
     ).fetchone()[0]

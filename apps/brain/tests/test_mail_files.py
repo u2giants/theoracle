@@ -576,6 +576,30 @@ def test_withdrawal_during_a_download_wins(db: Any, storage: Any) -> None:
     assert counts["ready"] == 0
     assert db.execute("SELECT count(*) FROM cmap.message_file").fetchone()[0] == 0
     assert db.execute("SELECT count(*) FROM cmap.source").fetchone()[0] == 0
+    assert storage.list() == []
+
+
+def test_replaced_file_is_read_and_a_shared_old_version_stays(db: Any, storage: Any) -> None:
+    """#2052: new bytes under one file id are a new source, not an overwrite."""
+    graph = FakeGraph()
+    a_id, a = _message(db, "v-a", "conv-va", T0)
+    _, b = _message(db, "v-b", "conv-vb", T0)
+    graph.files["v-a"] = [("same-id", "plan.xlsx", _sheet(61))]
+    graph.files["v-b"] = [("other-id", "plan.xlsx", _sheet(61))]
+    _capture(db, graph, a, b)
+    old = _file_source(db, a[2])
+    graph.files["v-a"] = [("same-id", "plan.xlsx", _sheet(62))]
+    _capture(db, graph, a)
+    new = _file_source(db, a[2])
+    assert new != old and _source_live(db, new)
+    assert _source_live(db, old) and _file_source(db, b[2]) == old
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'read_source' AND payload->>'source_id' = %s",
+        (new,),
+    ).fetchone()[0] == 1
+    retract_intake_item(db, "email", b[2])
+    db.commit()
+    assert not _source_live(db, old) and _source_live(db, new)
 
 
 def test_restored_message_gets_its_files_back(db: Any, storage: Any) -> None:
@@ -758,8 +782,11 @@ def test_captured_file_reopens_a_dropped_thread_with_its_name(db: Any, storage: 
     _capture(db, graph, row)
     (cand,) = _load_gate_candidates(db, origin="email")
     assert "[Attached files: po 4471 costing.xlsx]" in cand["items"][0]["body_text"]
-    # Reading the same file again is not news.
-    db.execute("UPDATE cmap.intake_thread SET verdict = 'dropped'")
-    db.commit()
-    _capture(db, graph, row)
+    # A verdict already being decided without the file can no longer publish.
+    assert cand["input_digest"] is None
+    # Reading the same file again is not news once the new verdict's input is recorded.
+    for _ in range(2):
+        db.execute("UPDATE cmap.intake_thread SET verdict = 'dropped'")
+        db.commit()
+        _capture(db, graph, row)
     assert _load_gate_candidates(db, origin="email") == []

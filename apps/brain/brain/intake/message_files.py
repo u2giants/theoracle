@@ -813,10 +813,16 @@ def store_file(
     ).fetchone()
     if held is not None:
         storage_path = held[1]
-    if held is None or not held[2]:
+    uploaded = held is None or not held[2]
+    if uploaded:
         storage_mod.get_storage().upload(storage_path, data, "application/octet-stream")
     thread_key = _lock_message(conn, origin, message_ref)
     if thread_key is None:
+        # Withdrawn during the download: leave no stored copy nothing tracks.
+        if uploaded and not conn.execute(
+            "SELECT 1 FROM cmap.source WHERE sha256 = %s AND retracted_at IS NULL", (sha,)
+        ).fetchone():
+            storage_mod.get_storage().delete(storage_path)
         return {"status": "withdrawn"}
     had = conn.execute(
         "SELECT sha256 FROM cmap.message_file WHERE origin = %s AND message_ref = %s "
@@ -841,7 +847,9 @@ def store_file(
         origin=origin,
         workspace_id=WORKSPACE,
         item_type=ITEM_TYPE,
-        provider_id=f"{message_ref}:{ref.file_ref}",
+        # One source per version: a replaced file is a new source to read, and the
+        # old one stays while another message carries it (see withdraw_message_files).
+        provider_id=f"{message_ref}:{ref.file_ref}:{sha[:16]}",
         provider_version=sha[:16],
         kind=str(insp.kind),
         title=f"{label} attachment: {title_name}"[:240],
@@ -978,6 +986,20 @@ WHERE i.origin IN ('email', 'teams_chat') AND i.retracted_at IS NULL
           OR COALESCE(i.raw->'body'->>'content', '') LIKE '%%/hostedContents/%%'
           OR COALESCE(i.raw->'body'->>'content', '') LIKE '%%.sharepoint.com/%%')))
 ORDER BY i.sent_at DESC NULLS LAST
+LIMIT %s
+"""
+
+# A Teams edit that took off the last file leaves nothing for the query above to
+# match, so find the message by the file Oracle still holds for it (#2052).
+_PENDING_EMPTIED_SQL = """
+WITH held AS MATERIALIZED (
+  SELECT DISTINCT message_ref FROM cmap.message_file
+  WHERE origin = 'teams_chat' AND status = 'ready')
+SELECT i.id::text, i.origin, i.external_id, i.thread_key, i.raw
+FROM held JOIN cmap.intake_item i
+  ON i.origin = 'teams_chat' AND i.external_id = held.message_ref
+WHERE i.retracted_at IS NULL AND i.files_scanned_at IS NULL
+  AND i.drop_reason IS DISTINCT FROM 'secret'
 LIMIT %s
 """
 
@@ -1130,8 +1152,10 @@ def capture_message(
     if new_named:
         # The gate judged this conversation without the file; let it look again.
         conn.execute(
-            "UPDATE cmap.intake_thread SET verdict = 'pending', updated_at = now() "
-            "WHERE origin = %s AND thread_key = %s AND verdict = 'dropped'",
+            # Clearing the digest also refuses a verdict already being decided.
+            "UPDATE cmap.intake_thread SET verdict = 'pending', input_digest = NULL, "
+            "updated_at = now() WHERE origin = %s AND thread_key = %s "
+            "AND verdict IN ('dropped', 'pending')",
             (origin, thread),
         )
     conn.commit()
@@ -1228,7 +1252,13 @@ def sweep(conn: Any, client: httpx.Client, *, limit: int = 200) -> dict[str, Any
         conn, "teams_path_link_recovery", ["link", "reference"], GAP_SHORT_LINK
     )
     _requeue_restored(conn)
-    rows = conn.execute(_PENDING_SQL, (limit,)).fetchall()
+    emptied = conn.execute(_PENDING_EMPTIED_SQL, (limit,)).fetchall()
+    first = {row[0] for row in emptied}
+    rows = emptied + [
+        row
+        for row in conn.execute(_PENDING_SQL, (limit - len(emptied),)).fetchall()
+        if row[0] not in first
+    ]
     if len(rows) < limit:
         rows += conn.execute(_PENDING_INLINE_SQL, (limit - len(rows),)).fetchall()
     conn.commit()
