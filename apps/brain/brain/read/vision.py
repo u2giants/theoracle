@@ -29,6 +29,7 @@ from brain.llm import (
     resolve_provider,
 )
 from brain.read.attachment_batch import active_batch
+from brain.read.picture_secrets import PictureScreenError, check_picture
 from brain.seats import stage_model
 
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "read_visual.md"
@@ -182,6 +183,10 @@ def visual_read(
     """
     cfg = settings if settings is not None else get_settings()
     image_bytes, media_type = flatten_alpha(image_bytes, media_type)
+    try:
+        check_picture(image_bytes)  # before any provider sees it (#2047)
+    except PictureScreenError as exc:
+        raise VisionError(str(exc)) from exc
     encoded = base64.b64encode(image_bytes).decode("ascii")
     messages: list[dict[str, Any]] = [
         {

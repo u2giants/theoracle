@@ -93,6 +93,9 @@ jobs:
         working-directory: apps/brain
         run: uv sync
 
+      - name: Install the local picture reader
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends tesseract-ocr
+
       - name: Ruff
         working-directory: apps/brain
         run: uv run ruff check .

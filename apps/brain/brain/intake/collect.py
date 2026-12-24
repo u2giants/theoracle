@@ -1236,6 +1236,7 @@ def run_clickup_content(
         "files_unchanged": 0,
         "files_quarantined": 0,
         "files_skipped": 0,
+        "files_unlinked": 0,
         "fields_refreshed": 0,
         "fields_unchanged": 0,
         "fields_reingested": 0,
@@ -1255,6 +1256,18 @@ def run_clickup_content(
             _record_failure(conn, "clickup", status, err)
         report["status"] = status
         report["error"] = err
+        report["interrupted"] = True
+
+    def count_file(res: dict[str, Any]) -> None:
+        report["files_processed"] += 1
+        outcome = {
+            "created": "files_created",
+            "versioned": "files_created",
+            "linked_existing": "files_linked_existing",
+            "unchanged": "files_unchanged",
+            "quarantined": "files_quarantined",
+        }.get(str(res.get("status")), "files_skipped")
+        report[outcome] += 1
 
     with pool.connection() as conn:
         state_row = conn.execute(
@@ -1288,9 +1301,11 @@ def run_clickup_content(
                 if needs_clickup_api:
                     assert cu_cli is not None
                     if not wid:
-                        teams = cu_cli.get(f"{CLICKUP}/team").json().get("teams") or []
+                        teams_resp = cu_cli.get(f"{CLICKUP}/team")
+                        teams_resp.raise_for_status()
+                        teams = teams_resp.json().get("teams") or []
                         if not teams:
-                            return {**report, "error": "no_clickup_workspace"}
+                            raise RuntimeError("no_clickup_workspace")
                         wid = str(teams[0]["id"])
                     report["workspace_id"] = wid
                     acl = clickup_docs.resolve_workspace_acl(cu_cli, conn, wid)
@@ -1343,7 +1358,19 @@ def run_clickup_content(
                         params.append(max_tasks)
                     task_rows = conn.execute(sql, tuple(params)).fetchall()
                     if target_task_ids:
-                        present = {str(tk) for tk, _ in task_rows}
+                        # A withdrawn task is not a missing one: never fetch it.
+                        withdrawn = {
+                            str(r[0])
+                            for r in conn.execute(
+                                "SELECT thread_key FROM cmap.intake_item "
+                                "WHERE origin = 'clickup' AND thread_key = ANY(%s) "
+                                "AND external_id LIKE 'task:%%:header' "
+                                "AND (retracted_at IS NOT NULL OR suppress_recollect)",
+                                (target_task_ids,),
+                            ).fetchall()
+                        }
+                        task_rows = [r for r in task_rows if str(r[0]) not in withdrawn]
+                        present = {str(tk) for tk, _ in task_rows} | withdrawn
                         for tid in target_task_ids:
                             if max_tasks and len(task_rows) >= max_tasks:
                                 break
@@ -1351,16 +1378,12 @@ def run_clickup_content(
                                 task_rows.append((tid, {"id": tid}))
                                 present.add(tid)
 
-                    seen_doc_media = False
+                    # Doc pictures are few and have no cursor of their own, so they
+                    # never use up the limit that tasks advance through.
                     if not target_task_ids and not files_cursor and media_links:
                         for cand in clickup_files.candidates_from_doc_media(
                             wid, media_links
                         ):
-                            if (
-                                max_attachments is not None
-                                and report["files_processed"] >= max_attachments
-                            ):
-                                break
                             res = clickup_files.ingest_attachment_candidate(
                                 conn,
                                 dl_cli,
@@ -1369,29 +1392,20 @@ def run_clickup_content(
                                 enqueue_reads=enqueue_reads,
                             )
                             conn.commit()
-                            report["files_processed"] += 1
-                            st = res.get("status")
-                            if st in ("created", "versioned"):
-                                report["files_created"] += 1
-                            elif st == "linked_existing":
-                                report["files_linked_existing"] += 1
-                            elif st == "unchanged":
-                                report["files_unchanged"] += 1
-                            elif st == "quarantined":
-                                report["files_quarantined"] += 1
-                            else:
-                                report["files_skipped"] += 1
-                        seen_doc_media = True
+                            count_file(res)
 
+                    task_files = 0
+                    reached_end = max_tasks is None or len(task_rows) < max_tasks
                     for tkey, raw in task_rows:
-                        if (
-                            max_attachments is not None
-                            and report["files_processed"] >= max_attachments
-                        ):
+                        # Stop only between tasks: the saved position says every
+                        # file of the task before it was handled.
+                        if max_attachments is not None and task_files >= max_attachments:
+                            reached_end = False
                             break
                         task_obj = dict(raw or {})
                         if "id" not in task_obj:
                             task_obj["id"] = tkey
+                        scan: dict[str, Any] = {}
                         cands = clickup_files.discover_task_attachments(
                             cu_cli,
                             wid,
@@ -1399,37 +1413,50 @@ def run_clickup_content(
                             acl=acl,
                             include_comments=include_comments,
                             include_replies=include_replies,
-                            fetch_task_detail=(
-                                fetch_task_detail
-                                and not bool(task_obj.get("attachments"))
-                            ),
+                            fetch_task_detail=fetch_task_detail,
+                            scan=scan,
                         )
+                        if scan["denied"]:
+                            if not clickup_files.workspace_readable(cu_cli, wid):
+                                raise RuntimeError(
+                                    "ClickUp refused the workspace, not one task"
+                                )
+                            report["files_unlinked"] += (
+                                clickup_files.reconcile_file_links(
+                                    conn,
+                                    wid,
+                                    seen=set(),
+                                    task_id=str(tkey),
+                                    denied_reason=f"http_{scan['denied']}_denied",
+                                )
+                            )
                         for cand in cands:
-                            if (
-                                max_attachments is not None
-                                and report["files_processed"] >= max_attachments
-                            ):
-                                break
                             res = clickup_files.ingest_attachment_candidate(
                                 conn,
                                 dl_cli,
                                 cand,
+                                refresh_url=lambda _url, cand=cand: (
+                                    clickup_files.refresh_attachment_url(cu_cli, cand)
+                                ),
                                 resolver=resolver,
                                 enqueue_reads=enqueue_reads,
                             )
                             conn.commit()
-                            report["files_processed"] += 1
-                            st = res.get("status")
-                            if st in ("created", "versioned"):
-                                report["files_created"] += 1
-                            elif st == "linked_existing":
-                                report["files_linked_existing"] += 1
-                            elif st == "unchanged":
-                                report["files_unchanged"] += 1
-                            elif st == "quarantined":
-                                report["files_quarantined"] += 1
-                            else:
-                                report["files_skipped"] += 1
+                            task_files += 1
+                            count_file(res)
+                        if scan["complete"]:
+                            report["files_unlinked"] += (
+                                clickup_files.reconcile_file_links(
+                                    conn,
+                                    wid,
+                                    seen={
+                                        (c.surface, c.parent_id, c.provider_id)
+                                        for c in cands
+                                    },
+                                    task_id=str(tkey),
+                                )
+                            )
+                        conn.commit()
                         if not target_task_ids:
                             conn.execute(
                                 "UPDATE cmap.connector_state SET cursor = cursor || "
@@ -1439,18 +1466,14 @@ def run_clickup_content(
                             )
                             conn.commit()
 
-                    # Sweep completed cleanly: clear in-progress file cursor so next run checks new items.
-                    if (
-                        not target_task_ids
-                        and max_tasks is None
-                        and max_attachments is None
-                    ):
+                    # The sweep reached the last task: the next run starts over, so
+                    # changes to earlier tasks are seen again.
+                    if not target_task_ids and reached_end:
                         conn.execute(
                             "UPDATE cmap.connector_state SET cursor = cursor - 'clickup_content_files_cursor', "
                             "updated_at = now() WHERE origin = 'clickup'"
                         )
                         conn.commit()
-                    del seen_doc_media
 
                 if include_fields_refresh:
                     field_sql = (
@@ -2058,7 +2081,11 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
         ):
             if k in payload:
                 kw[k] = payload[k]
-        logger.info("intake_collect: %s", run_clickup_content(get_settings(), **kw))
+        report = run_clickup_content(get_settings(), **kw)
+        logger.info("intake_collect: %s", report)
+        if report.get("interrupted"):
+            # Fail the job so the worker retries it from the saved position.
+            raise RuntimeError(f"clickup_content interrupted: {report['error']}")
         return
     history = payload.get("history_days")
     mode = payload.get("mode") or "delta"

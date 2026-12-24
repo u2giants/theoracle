@@ -53,10 +53,12 @@ from brain.read.attachment_relevance import (
 from brain.read.detect import KIND_IMAGE, DetectError, detect_kind
 from brain.read.pdfium_lock import pdfium_lock
 from brain.visibility import (
+    leave_shared_source,
     normalize_visibility,
     refresh_linked_visibility,
     release_provider,
     restrict_skipped_provider,
+    shared_source,
     upsert_provider_source,
 )
 
@@ -707,6 +709,21 @@ def refresh_attachment_url(
     return None
 
 
+def workspace_readable(client: httpx.Client, workspace_id: str) -> bool:
+    """Whether this sign-in still reads the workspace when one task is refused.
+
+    An expired sign-in, a rate limit or an outage raises, so a refusal is only
+    ever blamed on the task while everything else still answers.
+    """
+    try:
+        body = get_retry(client, f"{CLICKUP}/team/{workspace_id}/space").json()
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code not in (403, 404):
+            raise
+        return False
+    return bool(body.get("spaces"))
+
+
 def reconcile_file_links(
     conn: Any,
     workspace_id: str,
@@ -721,8 +738,11 @@ def reconcile_file_links(
     ``seen`` holds ``(surface, parent_id, provider_id)`` of an authoritative
     scan. With ``denied_reason`` the parent itself was refused, so all its links
     go and a file nothing else carries is quarantined instead of retracted.
-    A file another live parent carries stays, under that parent's permission.
+    A file something else usable carries stays: another ClickUp parent, under
+    that parent's permission, a live message or an upload by hand.
     """
+    from brain.intake.message_files import has_usable_carrier  # noqa: PLC0415
+
     if task_id is not None:
         parent_sql, param = "l.locator->>'task_id' = %s", task_id
     else:
@@ -750,12 +770,16 @@ def reconcile_file_links(
             (link_id,),
         )
         dropped += 1
-        still_linked = conn.execute(
-            "SELECT 1 FROM cmap.source_parent_link "
-            "WHERE source_id = %s::uuid AND retracted_at IS NULL LIMIT 1",
-            (source_id,),
-        ).fetchone()
-        if still_linked:
+        if has_usable_carrier(conn, source_id):
+            if provider_id not in {p for _, _, p in seen}:
+                # It no longer counts as another holder of these bytes.
+                conn.execute(
+                    "UPDATE cmap.clickup_content_item SET source_id = NULL, "
+                    "status = 'retracted', updated_at = now() WHERE workspace_id = %s "
+                    "AND item_type = 'attachment' AND provider_id = %s "
+                    "AND source_id = %s::uuid",
+                    (workspace_id, provider_id, source_id),
+                )
             refresh_linked_visibility(conn, source_id)
         elif denied_reason is not None:
             quarantine_or_revoke_source(conn, source_id, denied_reason)
@@ -996,6 +1020,15 @@ def ingest_attachment_candidate(
             provider_id=cand.provider_id,
         ):
             quarantine_or_revoke_source(conn, existing[0], reason)
+        shared = shared_source(conn, cand.workspace_id, "attachment", cand.provider_id)
+        if shared and not leave_shared_source(
+            conn,
+            shared[0],
+            workspace_id=cand.workspace_id,
+            item_type="attachment",
+            provider_id=cand.provider_id,
+        ):
+            quarantine_or_revoke_source(conn, shared[0], reason)
         _record_content_item(
             conn,
             cand,

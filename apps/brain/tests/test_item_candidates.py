@@ -2,10 +2,20 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
+from typing import Any
 
-from brain.item_candidates import EMIT, classify_talk, product_key, score, window
-from brain.item_trace import stage_proof
+import pytest
+
+from brain.item_candidates import (
+    EMIT,
+    classify_talk,
+    find_candidates,
+    product_key,
+    score,
+    window,
+)
+from brain.item_trace import _events, stage_proof
 
 TITLE = 'MTC6XSWMD01 Star Wars die-cut MDF block Grogu cute vector art Precious Cargo 6x5.3"'
 
@@ -46,13 +56,13 @@ def test_talk_candidates_carry_no_text_and_split_by_wording() -> None:
             "email",
             "Grogu die-cut block",
             date(2024, 1, 5),
-            "buyer selected the 6x5.3 block",
+            ["buyer selected the 6x5.3 block"],
         ),
         (
             "teams_chat",
             "chat",
             date(2024, 3, 1),
-            "Grogu MDF block failed AQL inspection",
+            ["Grogu MDF block failed AQL inspection"],
         ),
     ]
     out = classify_talk(key, rows)
@@ -96,5 +106,97 @@ def test_candidates_never_evidence_a_stage() -> None:
     assert rows["idea"]["status"] == "unknown"
     assert rows["idea"]["evidence_ids"] == []
     assert rows["idea"]["candidate_links"] == [cand]
-    assert rows["idea"]["link_to_next"] == "candidate_by_description"
     assert "candidate_links" not in rows["design"]
+    # Nothing supports the design stage, so the candidate bridges nothing.
+    assert rows["idea"]["link_to_next"] == "missing"
+    created = {"object": "task:1", "activity": "Task created", "event_id": "e1"}
+    rows = {
+        r["stage"]: r
+        for r in stage_proof({"events": [created], "candidates": {"idea": [cand]}})
+    }
+    assert rows["idea"]["link_to_next"] == "candidate_by_description"
+
+
+@pytest.mark.parametrize(
+    ("passages", "stages"),
+    [
+        # The reply sits in its own passage and never repeats the name.
+        (["Seller: Grogu MDF block", "Customer: We selected it."], {"customer_selection"}),
+        # Another product's inspection in the same message or passage.
+        (["Grogu MDF block attached. Spider-Man MDF block failed inspection."], set()),
+        (["Grogu MDF block attached, but Elsa failed inspection."], set()),
+        (["Grogu MDF block attached.", "The canvas failed inspection."], set()),
+        (["Spider-Man MDF block attached.", "It passed inspection."], set()),
+        (["Grogu MDF block, 6x5.3, passed AQL"], {"qc"}),
+        (["Final inspection: Grogu MDF block failed"], {"qc"}),
+        # A product named before a colon is not a speaker.
+        (["Grogu MDF block: passed inspection"], {"qc"}),
+        (["Grogu MDF block attached.", "Elsa canvas: passed inspection"], set()),
+        # The talk turns to another product, or stays on this one.
+        (["Grogu MDF block attached. Now Elsa. It failed inspection."], set()),
+        (["Grogu MDF block attached. Thanks Karen. It failed inspection."], {"qc"}),
+        (["Grogu MDF block attached. Now it passed inspection."], {"qc"}),
+    ],
+)
+def test_wording_counts_only_for_the_product_it_is_about(
+    passages: list[str], stages: set[str]
+) -> None:
+    key = product_key(TITLE, "MTC6XSWMD01")
+    rows = [("email", "Weekly update", date(2024, 1, 5), passages)]
+    assert set(classify_talk(key, rows)) == stages
+
+
+def test_find_candidates_visibility_and_inspections_after_the_order(db: Any) -> None:
+    def source(origin: str, ref: str, title: str, on: date, scope: str, *texts: str) -> str:
+        sid = db.execute(
+            "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, "
+            "external_ref, read_state, effective_date, visibility_scope) "
+            "VALUES ('transcript', %s, %s, %s, 1, %s, %s, 'read', %s, %s) RETURNING id",
+            (title, ref, ref, origin, ref, on, scope),
+        ).fetchone()[0]
+        for n, text in enumerate(texts):
+            db.execute(
+                "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+                "VALUES (%s, %s, '{}', %s, 1)",
+                (sid, n, text),
+            )
+        return str(sid)
+
+    def idea(task: str, sid: str) -> None:
+        event = db.execute(
+            "INSERT INTO cmap.process_event (origin, scope_key, external_event_key, activity, "
+            "occurred_at, source_id, chunk_id, quote) SELECT "
+            "'clickup', 's', %s, 'design: idea', '2024-02-01', source_id, id, 'q' "
+            "FROM cmap.chunk WHERE source_id = %s RETURNING id",
+            (task, sid),
+        ).fetchone()[0]
+        db.execute(
+            "INSERT INTO cmap.process_object (scope_key, object_type, object_key) "
+            "VALUES ('s', 'task', %s)",
+            (task,),
+        )
+        db.execute(
+            "INSERT INTO cmap.process_event_object (event_id, scope_key, object_type, "
+            "object_key, qualifier) VALUES (%s, 's', 'task', %s, 'subject')",
+            (event, task),
+        )
+
+    source("clickup", "own", TITLE, date(2024, 2, 1), "workspace")
+    for scope in ("workspace", "restricted", "quarantined"):
+        idea(scope, source("clickup", scope, "Grogu die-cut block", date(2024, 2, 1), scope, "x"))
+        source("email", f"m-{scope}", "Update", date(2024, 7, 1), scope,
+               "Grogu MDF block attached", "It passed inspection. The buyer selected it")
+    data = {
+        "tasks": ["own"],
+        "events": [
+            {"at": datetime(2024, 2, 20, tzinfo=UTC), "activity": "Task created"},
+            {"at": datetime(2024, 6, 1, tzinfo=UTC), "activity": "Sales order line entered"},
+        ],
+    }
+    shown = _events(db, "task", ["workspace", "restricted", "quarantined"])
+    assert [e["object"] for e in shown] == ["task:workspace"]
+    found = find_candidates(db, "MTC6XSWMD01", data)
+    assert len(found["idea"]) == 1
+    # Inspected a month after the order; a selection that late is not one.
+    assert [c["date"] for c in found["qc"]] == ["2024-07-01"]
+    assert "customer_selection" not in found
