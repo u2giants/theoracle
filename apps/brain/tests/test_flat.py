@@ -624,6 +624,7 @@ def test_flat_frontier_cap_survives_a_yield_until_the_real_retry(db, monkeypatch
     calls = []
 
     def process(chunk_id, passage, counters, _classification):
+        counters.frontier_allowed()
         calls.append(passage)
         return flat.ChunkOutcome(
             chunk_id,
