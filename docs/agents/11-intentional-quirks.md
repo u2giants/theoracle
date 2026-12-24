@@ -588,6 +588,12 @@ This is the safety policy's generic SQL heuristic, and a repo-local declaration 
 2. **Persistent rejection guard + owner Teams alert (`brain.route_guard`, SQL `081_model_route_guard.sql`)**: On the first content/policy refusal (stage-scoped) or provider key/model disable (provider-wide `stage='*'`), Oracle immediately latches the stage onto its 2nd-best model in both memory and `cmap.model_route_guard` so subsequent calls never barrel through the rejecting provider across restarts, and sends one deduplicated 1:1 Teams alert to the owner via `/api/teams/bot/proactive` (`x-brain-token` + admin `x-user-id` from `public.employee_identities`). Inspect via `GET /models/route-guards` and clear via admin-only `POST /models/route-guards/{id}/clear`.
 3. **Seat baseline after Dec 14–16 Straitly incident (#1751)**: `grade` and `contradictions` remain on `meta-direct/muse-ember-1.1` (where Ember beat Luna on both judges in the Dec 9 bake-off, whose [limits](../../evals/bakeoffs/muse-ember-1.1-2026-12.md) apply); `relations_messages`, `resolve`, `process`, `reports`, `recommend`, `intake_gate`, and `vision` are seated on `openai-direct/gpt-6-luna` in POP Admin, with `relations_messages` auto-guarded to Ember whenever Straitly refuses raw messages until cleared.
 
+### Provider outcomes go through one worker and one connection (popcre/shared-db#8153, 2026-12-24)
+
+- `report_observation` only adds to a queue (`brain/provider_reporter.py`): 1,000 reports, batches of 50, one thread, one held connection. Never open a connection per report. The shared login allows five; about 16 reports in one second once made the pooler retry refused connections 80 times a second for two minutes, 20,000 refusals a day.
+- A lost connection keeps its batch and retries (1 to 60 seconds). A full queue drops its oldest. `GET /health` → `provider_reports` counts `queued`, `sent`, `failed` and `dropped` since start-up.
+- The shutdown flush (5 seconds) runs in the FastAPI lifespan, because uvicorn raises SIGTERM again before code after `uvicorn.run` executes.
+
 ### Reports after a withdrawal are assembled, not rewritten; only the top 50 topics per area are reported (#1921, 2026-12-22)
 
 Looks like:
@@ -665,9 +671,8 @@ The other search arms still use the vector index.
 - `apps/web/lib/brain-proxy-policy.ts` is the second layer: it refuses `interview/teams/*`, dot segments and slashes inside a segment. A new service-only brain route must be added there too.
 - Teams service addresses are matched to one exact Microsoft host, in `interview/inbound.py` on store and `apps/web/lib/teams-service-url.ts` on send, because the Bot Framework library sends the bot's token to any address it is given.
 
+## Teams files: Oracle's own read right never counts (#2080, 2026-12-24)
 
-## Provider outcomes go through one worker and one connection (popcre/shared-db#8153, 2026-12-24)
-
-- `report_observation` only adds to a queue (`brain/provider_reporter.py`): 1,000 reports, batches of 50, one thread, one held connection. Never open a connection per report. The shared login allows five; about 16 reports in one second once made the pooler retry refused connections 80 times a second for two minutes, 20,000 refusals a day.
-- A lost connection keeps its batch and retries (1 to 60 seconds). A full queue drops its oldest. `GET /health` → `provider_reports` counts `queued`, `sent`, `failed` and `dropped` since start-up.
-- The shutdown flush (5 seconds) runs in the FastAPI lifespan, because uvicorn raises SIGTERM again before code after `uvicorn.run` executes.
+- Oracle's Graph app can open every company file, so opening one proves nothing about the person who shared it. `file_audience` in `apps/brain/brain/intake/message_files.py` asks Graph first: a live company-wide link or all-staff grant, or the sender named on the item or owning its drive. Otherwise nothing is read and the gap is `sender_access_not_proven`.
+- Access through a group counts as unproven, because the permission list does not say who is in the group. A refused file is a recorded gap, not a fault.
+- The item is checked, judged and downloaded by the ids of one metadata reply. Do not resolve the pasted address again in between.
