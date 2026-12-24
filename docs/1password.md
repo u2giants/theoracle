@@ -100,7 +100,9 @@ op://vibe_coding/<item>/<field>
 op://vibe_coding/<item>/<section>/<field>
 ```
 
-## 2a. Trigger.dev deploy credential
+## 2a. Trigger.dev deploy credential (retired)
+
+Oracle stopped using Trigger.dev in #398 (2026-11-04). Nothing in this repo needs this credential.
 
 | Item title | What it is for | Important caution |
 |---|---|---|
@@ -123,7 +125,7 @@ production use. Do not copy values into docs or commits.
 | `Supabase DB Direct URL - The Oracle (oracle.old, PRIVATE_REFERENCE_SHA256_653f9df957f0c83b86b981047af863c26ed0d6834d758d4d335113fdba99c74b)` | Previous Ohio Supabase project DB URL. | Historical / old project. Do not use for current prod migrations. |
 | `Supabase Runtime Keys - The Oracle (oracle.old local .env.local)` | Supabase URL, anon/publishable key, and service-role key currently present in local `.env.local`. | These point at `oracle.old`, not current prod. Useful for reconstructing local env or understanding why local commands target the old project. |
 | `OpenRouter API Key - The Oracle (local .env.local)` (item `62ieeyycs4ierflalbbbt5pq5i`) | Existing funded Oracle OpenRouter key, matching Vercel; catalog enrichment and explicitly admitted isolated original reading / holistic processing. | Inject `op://vibe_coding/62ieeyycs4ierflalbbbt5pq5i/OPENROUTER_API_KEY` directly. Stored quotation marks were corrected 2026-10-11; no trimming needed. OpenRouter credit is separate from direct OpenAI. See the current provider-processing registration before company calls. |
-| `Trigger.dev Secret Key - The Oracle (local .env.local)` | Local Trigger.dev project/secret values for Oracle worker debugging. | Worker deploys normally use authenticated Trigger tooling; verify dashboard state before assuming this local value is the prod runtime secret. |
+| `Trigger.dev Secret Key - The Oracle (local .env.local)` | Local Trigger.dev project/secret values for Oracle worker debugging. | Retired: the workers were removed in #398 (2026-11-04). |
 | `Vercel OIDC Token - The Oracle (local .env.local)` | Vercel token found in local `.env.local`, useful for debugging local Vercel auth/status checks. | May be ephemeral. Prefer Git/Vercel integration for normal web deploys. |
 
 Future sessions should use MCP or `op` to read these items by title and should

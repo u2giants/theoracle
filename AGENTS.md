@@ -88,7 +88,7 @@ to "AGENTS.md §N" means the file below. Read only the file(s) your task needs.
 | §11 Intentional quirks and non-obvious decisions | [`docs/agents/11-intentional-quirks.md`](docs/agents/11-intentional-quirks.md) | **Before changing any behavior** that looks odd — model routing, providers, answer search, reports, uploaded documents, employee access, migrations, MCP, Teams, Chinese |
 | §12 Credentials and environment | [`docs/agents/12-credentials-and-environment.md`](docs/agents/12-credentials-and-environment.md) | Env vars, secrets, 1Password, local `.env.local`, production database access |
 | §13 Deployment, incl. **Release & CI/CD policy** | [`docs/agents/13-deployment.md`](docs/agents/13-deployment.md) | **Before any commit, push, branch/PR decision, deploy, worker deploy, or migration** — it holds the binding branch model, release path, and migration-path rules |
-| §14 Critical incidents | [`docs/agents/14-critical-incidents.md`](docs/agents/14-critical-incidents.md) | Investigating a bug/incident; touching providers, migrations, Drizzle journal, batch, webhooks, Trigger.dev environments, or Entra secrets |
+| §14 Critical incidents | [`docs/agents/14-critical-incidents.md`](docs/agents/14-critical-incidents.md) | Investigating a bug/incident; touching providers, migrations, Drizzle journal, batch, webhooks, or Entra secrets |
 | §15 Pending work | [`docs/agents/15-pending-work.md`](docs/agents/15-pending-work.md) | Continuing unfinished work, choosing what to do next, or updating status |
 
 Always-read rules that stay in this file: §0, §1, §2, the five-minute orientation, task

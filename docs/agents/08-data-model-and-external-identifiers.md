@@ -1,5 +1,5 @@
 ---
-summary: "AGENTS.md section 8: main entities and the external identifiers for Vercel, Supabase, Trigger.dev, storage buckets and related systems."
+summary: "AGENTS.md section 8: main entities and the external identifiers for Vercel, Supabase, storage buckets and related systems."
 kind: living
 status: current
 read-when: needing a project id, bucket name, table identity or other external identifier
@@ -15,8 +15,6 @@ Oracle 2 and the old workers were removed in #398 (2026-11-04); rows that pointe
 | Entity/System | Identifier | Where defined | Notes |
 |---|---|---|---|
 | Vercel project | `prj_rP6Jlima7iK1paffEPhLqxlswGsC` | `AGENTS.md`, deployment/config docs | Web app target |
-| Trigger.dev org POP | `cmpdjy8yg0107n50hqma87hjk` | Trigger dashboard | Owns legacy and Oracle 2 preview projects |
-| Oracle 2 preview projects | `proj_PRIVATE_REFERENCE_SHA256_5ac719234cae50874f21f058a58195aea057b037473342b561250e996f9cbf9d` (extractor), `proj_PRIVATE_REFERENCE_SHA256_1be33553a1432811f3b085bbf640ff84aa12c5a94d7f7a822296cdc5d78f8285` (projector) | `docs/verification/oracle2/S02-dependencies.md` | Synthetic-only staging; delete when #26 closes |
 | Current Supabase project | `PRIVATE_REFERENCE_SHA256_9190ea2866aa7bf92e2806946d58e5728957851544cade4e900fa8436872652d` (`theoracle`, N. Virginia / `us-east-1`) | Supabase dashboard + runtime env | Primary DB/Auth/Storage/Realtime after 2026-06-20 cutover. Previous Ohio project `PRIVATE_REFERENCE_SHA256_653f9df957f0c83b86b981047af863c26ed0d6834d758d4d335113fdba99c74b` is `oracle.old`. |
 | Supabase Storage bucket | `company_documents` | `packages/shared/src/domains.ts`, `apps/brain` | Private document bucket |
 | Employee identity table | `employee_identities` | `packages/db/src/schema.ts` | Canonical auth-link table |
