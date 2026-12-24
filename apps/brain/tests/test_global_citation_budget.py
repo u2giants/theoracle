@@ -79,3 +79,42 @@ def test_global_citations_follow_trimmed_findings_points_and_disagreements(monke
     for item in result["citations"]:
         assert item["source_id"] in prompt
         assert item["quote"] in prompt
+
+
+def test_rollup_lines_do_not_shift_the_company_findings_evidence(monkeypatch):
+    """#1731: with only some report lines shown, exactly those stay citable."""
+    shown, hidden = str(UUID(int=1)), str(UUID(int=2))
+    long_text = "hidden " * 100
+    company = {
+        "id": "company", "title": "Company", "level": 2, "summary": "Summary",
+        "findings": [
+            {"text": long_text, "source_ids": [hidden]},
+            {"text": "Shown finding", "source_ids": [shown]},
+        ],
+    }
+    conn = Mock()
+    conn.execute.return_value.fetchone.return_value = ("Source title",)
+    monkeypatch.setattr(
+        answer, "get_pool", lambda: SimpleNamespace(connection=lambda: nullcontext(conn))
+    )
+    monkeypatch.setattr(answer, "_load_reports", lambda *_: [company])
+    monkeypatch.setattr(answer, "disagreement_evidence", lambda *_: [])
+    monkeypatch.setattr(answer, "_global_passages", lambda *_: ([], [], []))
+    monkeypatch.setattr(answer, "_tokens", lambda text: len(text.split()))
+    monkeypatch.setattr(
+        answer, "_exception_rollup_lines", lambda *_: ["Roll-up:", "Count one", "Count two"]
+    )
+    monkeypatch.setattr(
+        answer,
+        "_ask",
+        lambda *_: {
+            "answer_md": "Seen [1]. Not seen [2].",
+            "citations": [
+                {"source_id": shown, "finding": "Shown finding"},
+                {"source_id": hidden, "finding": long_text},
+            ],
+        },
+    )
+    settings = SimpleNamespace(brain_answer_context_tokens=60)
+    result = answer._global_answer("Where are most exceptions?", [], settings, {})
+    assert [item["source_id"] for item in result["citations"]] == [shown]

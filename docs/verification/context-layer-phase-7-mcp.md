@@ -1,5 +1,5 @@
 ---
-summary: "Steps 7.1 and 7.2 proof: read-only Company Map MCP endpoint, 5-tool lazy registry, nine capabilities with provenance and untrusted-text wrapping, daily ceiling, tests and live state."
+summary: "Steps 7.1 and 7.2 proof: read-only Company Map MCP endpoint, 5-tool registry, nine capabilities, provenance, daily ceiling, tests and live state."
 kind: proof
 status: done
 read-when: continuing plan_context_layer_and_messy_stream_brain.md Step 9.2 (MCP capability #10), connecting an outside assistant to the Company Map, or changing the MCP surface

@@ -1,3 +1,10 @@
+---
+summary: "Owner-approved widening of mailbox and chat reading to staff who move an item from idea to customer (#768). Counts only."
+kind: proof
+status: done
+read-when: "checking which departments mail and chat intake covers, and on whose approval"
+---
+
 # Idea-to-customer mailbox widening (#768)
 
 Owner approval: Albert, 2026-12-02 ~2:21 PM EST — "yes, go ahead" to reading the

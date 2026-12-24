@@ -263,15 +263,21 @@ def _candidates(conn: psycopg.Connection) -> list[dict[str, Any]]:
 def _quotes(
     conn: psycopg.Connection, candidate: dict[str, Any]
 ) -> list[dict[str, str]]:
-    """Quotes behind one finding: its sources' mentions of the area's entities."""
+    """Quotes behind one finding: its sources' mentions of the area's entities.
+
+    Starts from the finding's few sources. Starting from the entities read every
+    mention of the company report's 13,000+ and always timed out (#1297).
+    """
     rows = conn.execute(
-        "SELECT DISTINCT ON (m.quote) m.quote, ch.source_id::text, s.title "
-        "FROM cmap.mention m "
-        "JOIN cmap.chunk ch ON ch.id = m.chunk_id "
-        "JOIN cmap.source s ON s.id = ch.source_id "
-        "WHERE ch.source_id = ANY(%s::uuid[]) AND m.entity_id = ANY(%s::uuid[]) "
-        f"AND s.map_eligible AND {LIVE_SOURCE_SQL} "
-        "ORDER BY m.quote",
+        "WITH passages AS MATERIALIZED ("
+        " SELECT ch.id, s.id::text AS source_id, s.title FROM cmap.chunk ch "
+        " JOIN cmap.source s ON s.id = ch.source_id "
+        f" WHERE ch.source_id = ANY(%s::uuid[]) AND s.map_eligible AND {LIVE_SOURCE_SQL}"
+        "), said AS MATERIALIZED ("
+        " SELECT m.quote, m.entity_id, p.source_id, p.title FROM passages p "
+        " JOIN cmap.mention m ON m.chunk_id = p.id WHERE m.entity_id IS NOT NULL"
+        ") SELECT DISTINCT ON (quote) quote, source_id, title FROM said "
+        "WHERE entity_id = ANY(%s::uuid[]) ORDER BY quote",
         (candidate["source_ids"], candidate["entity_ids"]),
     ).fetchall()
     picked: list[dict[str, str]] = []
@@ -376,58 +382,61 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
         "failed": 0,
         "capped": False,
     }
-    with get_pool(cfg).connection() as conn:
+    # No connection is held across a model call: a run asks about 100+ findings
+    # and the pool has few slots.
+    pool = get_pool(cfg)
+    with pool.connection() as conn:
         candidates = _candidates(conn)
-        stats["candidates"] = len(candidates)
         existing_problems = [
             str(row[0])
             for row in conn.execute(
                 "SELECT problem FROM cmap.recommendation"
             ).fetchall()
         ]
-        existing_vectors = (
-            embed_texts(existing_problems, cfg) if existing_problems else []
-        )
-        for candidate in candidates:
+    stats["candidates"] = len(candidates)
+    existing_vectors = embed_texts(existing_problems, cfg) if existing_problems else []
+    for candidate in candidates:
+        with pool.connection() as conn:
             titles = _titles(conn, candidate["source_ids"])
             if len(titles) != len(candidate["source_ids"]):
                 continue
             quotes = _quotes(conn, candidate)
-            evidence = [str(candidate["finding"].get("text") or "")]
-            evidence.extend(item["quote"] for item in quotes)
-            try:
-                prompt = template.replace(
+        evidence = [str(candidate["finding"].get("text") or "")]
+        evidence.extend(item["quote"] for item in quotes)
+        try:
+            prompt = (
+                template.replace(
                     "{{framing}}",
                     framing_block(str(candidate["finding"].get("text") or "")),
-                ).replace(
-                    "{{context}}", _context(candidate, quotes, titles, frontier)
-                ).replace("{{existing_problems}}", _existing_block(existing_problems))
-                result = frontier.ask(prompt)
-            except FrontierCapReached:
-                stats["capped"] = True
-                break
-            except Exception as exc:
-                logger.warning("recommendation failed: %s", exc)
-                stats["failed"] += 1
-                continue
-            if _duplicate_index(result.get("duplicate_of"), len(existing_problems)):
-                stats["duplicates"] += 1
-                continue
-            rec = _normalise(result, set(titles), _has_numbers(evidence))
-            if rec is None:
-                stats["failed"] += 1
-                continue
-            vector = embed_texts([rec["problem"]], cfg)[0]
-            if any(
-                _cosine(vector, other) >= DEDUPE_COSINE for other in existing_vectors
-            ):
-                stats["duplicates"] += 1
-                continue
+                )
+                .replace("{{context}}", _context(candidate, quotes, titles, frontier))
+                .replace("{{existing_problems}}", _existing_block(existing_problems))
+            )
+            result = frontier.ask(prompt)
+        except FrontierCapReached:
+            stats["capped"] = True
+            break
+        except Exception as exc:
+            logger.warning("recommendation failed: %s", exc)
+            stats["failed"] += 1
+            continue
+        if _duplicate_index(result.get("duplicate_of"), len(existing_problems)):
+            stats["duplicates"] += 1
+            continue
+        rec = _normalise(result, set(titles), _has_numbers(evidence))
+        if rec is None:
+            stats["failed"] += 1
+            continue
+        vector = embed_texts([rec["problem"]], cfg)[0]
+        if any(_cosine(vector, other) >= DEDUPE_COSINE for other in existing_vectors):
+            stats["duplicates"] += 1
+            continue
+        with pool.connection() as conn:
             _store(conn, candidate["community_id"], rec)
             conn.commit()
-            existing_problems.append(rec["problem"])
-            existing_vectors.append(vector)
-            stats["recommendations"] += 1
+        existing_problems.append(rec["problem"])
+        existing_vectors.append(vector)
+        stats["recommendations"] += 1
     stats.update(frontier.usage)
     return stats
 

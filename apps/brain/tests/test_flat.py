@@ -742,3 +742,53 @@ def test_flat_changed_prompt_replays_checkpointed_passage(
         "SELECT count(*) FROM cmap.job WHERE kind = 'relations' AND payload->>'source_id' = %s",
         (source_id,),
     ).fetchone() == (1,)
+
+
+@pytest.mark.parametrize("sliced", [True, False])
+def test_job_is_never_done_with_no_passage_read(db, monkeypatch, sliced):
+    """#1922: every passage refused, yet the reading job finished done."""
+    from brain import worker
+    from brain.extract import flat
+
+    source = _seed_text(db, "First passage", f"refused-{sliced}")
+    db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 1, '{}'::jsonb, 'Second passage', 4)",
+        (source,),
+    )
+    job_id = worker.insert_job(db, "classify_extract", {"source_id": source})
+    db.commit()
+
+    def refused(*_args):
+        raise RuntimeError("HTTP 402: billing_not_configured")
+
+    monkeypatch.setattr(flat, "CLAIM_CHUNKS", 1)
+    monkeypatch.setattr(flat, "_process_chunk", refused)
+    monkeypatch.setattr(flat, "with_retries", lambda call, *_args, **_kwargs: call())
+    if not sliced:
+        with pytest.raises(flat.FlatError, match="billing_not_configured"):
+            flat.handle_classify_extract({"id": job_id, "payload": {"source_id": source}})
+    else:
+        first = worker.claim_next_job(kinds=("classify_extract",))
+        assert worker.record_result(job_id, None, worker.run_handler(first)) == "queued"
+        second = worker.claim_next_job(kinds=("classify_extract",))
+        with pytest.raises(flat.FlatError, match="billing_not_configured") as caught:
+            worker.run_handler(second)
+        assert worker.record_result(job_id, str(caught.value)) == "queued", "it is tried again"
+    assert db.execute("SELECT count(*) FROM cmap.job WHERE kind = 'relations'").fetchone() == (0,)
+
+
+def test_reading_threads_keep_the_background_price(db, monkeypatch):
+    """#891: the pricing flag was lost in the helper threads that make the calls."""
+    from brain.extract import flat
+    from brain.llm import background_pricing, is_background
+
+    source = _seed_text(db, "One passage", "tier")
+    seen = []
+    monkeypatch.setattr(
+        flat, "_process_chunk",
+        lambda chunk_id, *_a: seen.append(is_background()) or flat.ChunkOutcome(chunk_id),
+    )
+    with background_pricing():
+        flat.handle_classify_extract({"payload": {"source_id": source}})
+    assert seen == [True]

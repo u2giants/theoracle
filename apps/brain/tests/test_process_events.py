@@ -529,3 +529,55 @@ def test_headers_mapped_before_step_2_3_get_events_once(db: Any):
     assert stats == {"chunks": 1, "mapped": 0, "relations": {}, "events_only": 1}
     assert db.execute("SELECT count(*) FROM cmap.process_event").fetchone()[0] == 2
     assert structured.backfill_clickup_headers()["chunks"] == 0
+
+
+def test_coverage_cleanup_runs_once_and_survives_a_failure(
+    db: Any, client: Any, admin_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1653: a failed cleanup is retried although every chunk is already saved."""
+    from brain.extract import events
+
+    _add(client, admin_headers, EVENT_MAPPING)
+    source_id = _seed_csv(db)
+    db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "SELECT source_id, 99, locator, text, token_count FROM cmap.chunk "
+        "WHERE source_id = %s",
+        (source_id,),
+    )
+    db.commit()
+    map_tabular_source(db, source_id)
+
+    def covered() -> int:
+        n = db.execute("SELECT count(*) FROM cmap.process_coverage").fetchone()[0]
+        db.commit()
+        return n
+
+    assert covered() > 0
+
+    # The new mapping writes no events, so every case loses its evidence.
+    db.execute("UPDATE cmap.structured_mapping SET event_col_map = '{}'::jsonb")
+    db.commit()
+    prune = events.prune_coverage
+    calls: list[str] = []
+
+    def failing(conn: Any) -> None:
+        calls.append("failed")
+        raise psycopg.errors.QueryCanceled("statement timeout")
+
+    monkeypatch.setattr(events, "prune_coverage", failing)
+    with pytest.raises(psycopg.errors.QueryCanceled):
+        map_tabular_source(db, source_id)
+    db.rollback()
+    assert calls == ["failed"]  # once for both chunks
+    assert covered() > 0
+
+    def working(conn: Any) -> None:
+        calls.append("done")
+        prune(conn)
+
+    monkeypatch.setattr(events, "prune_coverage", working)
+    assert map_tabular_source(db, source_id)["chunks"] == 0  # both already saved
+    assert covered() == 0
+    map_tabular_source(db, source_id)
+    assert calls == ["failed", "done"]

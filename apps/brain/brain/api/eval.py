@@ -374,9 +374,23 @@ def delete_question(
 def queue_eval(
     user: Annotated[User | None, Depends(admin_or_service)],
 ) -> dict[str, Any]:
-    """Queue one ``evaluate`` job unless one is already queued or running."""
+    """Queue one ``evaluate`` job unless one is already queued or running.
+
+    With no approved question nothing is queued: the job could only fail, after
+    waiting its turn (#546).
+    """
     del user
     with get_pool().connection() as conn:
+        ready = conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM cmap.eval_question "
+            "WHERE approved_at IS NOT NULL AND retired_at IS NULL)"
+        ).fetchone()[0]
+        if not ready:
+            return {
+                "queued": False,
+                "reason": "no_questions",
+                "detail": "no eval questions are approved yet",
+            }
         row = conn.execute(
             "INSERT INTO cmap.job (kind, payload) SELECT 'evaluate', '{}'::jsonb "
             "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'evaluate' "

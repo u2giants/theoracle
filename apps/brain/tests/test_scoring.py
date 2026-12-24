@@ -283,6 +283,7 @@ def test_configure_hnsw_scan_is_safe(db: Any) -> None:
 
     _configure_hnsw_scan(db)
     assert db.execute("SHOW hnsw.ef_search").fetchone()[0] == "400"
+    assert db.execute("SHOW hnsw.iterative_scan").fetchone()[0] == "relaxed_order"
 
 
 def test_fuse_top_lexical_older_sop_beats_low_rank_recent() -> None:

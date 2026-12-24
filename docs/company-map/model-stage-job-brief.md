@@ -765,8 +765,7 @@ DeepSeek v4 tiers, Qwen 3.x, GLM 5.x, Kimi/MiniMax/StepFun current flags —
 plus `anthropic/claude-haiku-5.5` for the conversation seat.
 
 **Known candidate failures already measured (2026-10-30, edge-dev3 session;
-detail in `HANDOFF.d/2026-10-30T1442Z-edge-dev3-claude-step14-model-split.md`
-§4):** `deepseek/deepseek-v4.1-flash` and `qwen/qwen3.8-flash` crash the
+step 14 model split):** `deepseek/deepseek-v4.1-flash` and `qwen/qwen3.8-flash` crash the
 relations stage with "frontier relations message content is not text" —
 reasoning-flagged models burn `max_tokens` on thinking and return empty
 content in JSON mode; treat empty content as a stage failure and prefer
