@@ -37,9 +37,9 @@ def _answer(problem: str, **experiment):
             {
                 "option": "Try a backup approver for 4 weeks",
                 "risk": "Costs 12 hours.",
-                "support": ["a"],
+                "support": ["s"],
             },
-            {"option": "Batch submissions", "support": ["a"]},
+            {"option": "Batch submissions", "support": ["s"]},
         ],
         "experiment": {"change": "Run it for 4 weeks", **experiment},
     }
@@ -48,7 +48,7 @@ def _answer(problem: str, **experiment):
 def test_invented_counts_are_removed_from_claims_but_not_from_plans():
     """#2015: with no numbers in the evidence, a stated count is invented."""
     rec = recommend._normalise(
-        _answer("Sampling takes 21 days and 40 units are late."), {"a"}, False
+        _answer("Sampling takes 21 days and 40 units are late."), {"s"}, False
     )
     assert rec["problem"] == (
         "Sampling takes an unmeasured amount and an unmeasured amount are late."
@@ -58,7 +58,7 @@ def test_invented_counts_are_removed_from_claims_but_not_from_plans():
     assert "12" not in rec["options"][0]["risk"]
     assert "4 weeks" in rec["options"][0]["option"]
     assert "4 weeks" in rec["experiment"]["change"]
-    measured = recommend._normalise(_answer("Sampling takes 21 days."), {"a"}, True)
+    measured = recommend._normalise(_answer("Sampling takes 21 days."), {"s"}, True)
     assert measured["problem"] == "Sampling takes 21 days."
 
 
