@@ -9,6 +9,7 @@ real model.
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
@@ -25,6 +26,7 @@ from brain.extract.relations import handle_relations
 from brain.graph import communities as communities_mod
 from brain.graph.communities import edge_rank, run_communities
 from brain.graph.project import run_project
+from brain.llm import background_pricing, is_background
 from brain.resolve import resolve as resolve_mod
 from brain.resolve.resolve import run_resolve
 
@@ -2079,3 +2081,25 @@ def test_entity_vectors_are_held_as_stored() -> None:
     vector = communities_mod._entity_vectors(conn, ["e1"])["e1"]
     assert vector.itemsize == 4
     assert vector.tolist() == [0.25, 0.5]
+
+
+def test_report_calls_keep_the_background_price(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#891: a pool thread starts without the job's flag unless it is handed over."""
+    _seed_approval_map(db)
+    _seed_second_cluster(db)
+    run_project()
+    fake = FakeReport(open_questions=["Who signs the package?", "谁批准包装？"])
+    flags: list[tuple[bool, bool]] = []
+
+    def post(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        in_pool = threading.current_thread() is not threading.main_thread()
+        flags.append((in_pool, is_background()))
+        return fake(*args, **kwargs)
+
+    monkeypatch.setattr(resolve_mod, "_post_chat", post)
+    with background_pricing():
+        run_communities()
+    assert any(in_pool for in_pool, _ in flags)
+    assert all(background for _, background in flags)

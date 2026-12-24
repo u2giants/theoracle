@@ -47,6 +47,7 @@ import unicodedata
 import uuid
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -239,7 +240,7 @@ def _fit(lines: list[str], frontier: _Frontier, _round: int = 0) -> tuple[str, b
         summaries = [""] * len(batches)
         with ThreadPoolExecutor(max_workers=min(REPORT_WORKERS, len(batches))) as pool:
             futures = {
-                pool.submit(_ask_summary, frontier, "\n".join(batch)): index
+                pool.submit(copy_context().run, _ask_summary, frontier, "\n".join(batch)): index
                 for index, batch in enumerate(batches)
             }
             for future in as_completed(futures):
@@ -1851,7 +1852,7 @@ def _context_reports(
         summaries = [""] * len(groups)
         with ThreadPoolExecutor(max_workers=min(REPORT_WORKERS, len(groups))) as pool:
             futures = {
-                pool.submit(_ask_summary, frontier, text): idx
+                pool.submit(copy_context().run, _ask_summary, frontier, text): idx
                 for idx, text in enumerate(group_texts)
             }
             for future in as_completed(futures):
@@ -2327,7 +2328,7 @@ def _vet_question_groups(
     else:
         with ThreadPoolExecutor(max_workers=min(REPORT_WORKERS, len(tasks))) as pool:
             futures = {
-                pool.submit(frontier.ask, prompt): idx
+                pool.submit(copy_context().run, frontier.ask, prompt): idx
                 for idx, (_pk, _items, prompt) in enumerate(tasks)
             }
             for future in as_completed(futures):
@@ -2494,7 +2495,7 @@ def _prepare_open_questions(
                 max_workers=min(REPORT_WORKERS, len(to_translate))
             ) as pool:
                 futures = {
-                    pool.submit(ensure_english_question, q_text, frontier.ask): (
+                    pool.submit(copy_context().run, ensure_english_question, q_text, frontier.ask): (
                         e_idx,
                         q_idx,
                     )
@@ -2794,7 +2795,7 @@ def _ask_many(
     results: list[dict[str, Any] | None] = [None] * len(tasks)
     with ThreadPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
         futures = {
-            pool.submit(_ask_with_retry, frontier, scope, extra, context): index
+            pool.submit(copy_context().run, _ask_with_retry, frontier, scope, extra, context): index
             for index, (scope, extra, context) in enumerate(tasks)
         }
         for future in as_completed(futures):
@@ -3482,7 +3483,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     max_workers=min(REPORT_WORKERS, len(chunk))
                 ) as pool:
                     futures = {
-                        pool.submit(_fit, lines, frontier): idx
+                        pool.submit(copy_context().run, _fit, lines, frontier): idx
                         for idx, lines in enumerate(raw_lines_list)
                     }
                     for future in as_completed(futures):
