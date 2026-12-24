@@ -578,6 +578,19 @@ def test_a_boost_never_moves_ordinary_evidence_ahead_of_authoritative() -> None:
     ]
 
 
+def test_a_boost_never_moves_a_routine_record_ahead_of_a_rule_backed_one() -> None:
+    """#2033: a business rule lifts its records out of the routine tier."""
+    from brain.learnings import rerank
+
+    def hit(chunk_id: str, score: float, **extra: object) -> dict:
+        return {"id": chunk_id, "source_id": chunk_id, "score": score, "rag_only": True, **extra}
+
+    ranked = [hit("erp", 0.9, rule_backed=True), hit("chat1", 0.85), hit("chat2", 0.84)]
+    boosted = rerank(ranked, {"chat2": 0.15})
+    assert [item["id"] for item in boosted] == ["erp", "chat2", "chat1"]
+    assert answer._diversify_groups(boosted) == boosted
+
+
 def test_diversify_by_source_interleaves_round_robin() -> None:
     """#768: distinct sources lead round-robin before any source claims extra slots."""
     items = [

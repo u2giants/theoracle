@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from datetime import UTC, datetime
 from typing import Any
@@ -435,3 +436,86 @@ def test_maybe_queue_meeting_sweep_single_enqueue_and_hourly_dedup(
         "SELECT count(*) FROM cmap.job WHERE kind = 'meeting_sweep'"
     ).fetchone()[0]
     assert total == 2
+
+
+def _token(roles: list[str]) -> str:
+    body = base64.urlsafe_b64encode(json.dumps({"roles": roles}).encode()).decode()
+    return f"h.{body.rstrip('=')}.s"
+
+
+def test_run_sweep_fails_loudly_without_transcript_permission(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#593: a lost permission reported success from 2026-12-14 on."""
+    _clear_candidates(db)
+    assert sweep.missing_roles("tok") == []
+    assert sweep.missing_roles(_token(list(sweep.REQUIRED_ROLES))) == []
+
+    users = [{"id": "u-1", "displayName": "Alice", "accountEnabled": True}]
+
+    def fake_pages(_client: httpx.Client, url: str, params: dict | None = None) -> list[dict]:
+        del params
+        if url.endswith("/users"):
+            return users
+        raise _http_status_error(403, url)
+
+    monkeypatch.setattr(sweep, "graph_pages", fake_pages)
+    monkeypatch.setattr(sweep, "graph_token", lambda: _token(["Mail.Read"]))
+    monkeypatch.setattr(
+        sweep, "summarize_pending", lambda _cfg: {"summarized": 0, "summary_failed": 0}
+    )
+    with pytest.raises(RuntimeError, match="OnlineMeetingTranscript.Read.All"):
+        sweep.run_sweep(get_settings())
+
+
+def test_recall_transcript_is_listed_not_ingested(
+    client: Any, db: Any, admin_headers: dict[str, str]
+) -> None:
+    """A service call (Recall) lands on the meetings list once and adds no source."""
+    _clear_candidates(db)
+    service = {"x-brain-token": admin_headers["x-brain-token"]}
+    text = json.dumps(
+        [
+            {
+                "participant": {"name": "Jessica Cortazar"},
+                "words": [
+                    {
+                        "text": "Maria",
+                        "start_timestamp": {
+                            "relative": 4.2,
+                            "absolute": "2026-12-01T15:00:04.200Z",
+                        },
+                    },
+                    {"text": "meets the buyer."},
+                ],
+            }
+        ]
+    )
+    body = {"text": text, "title": "Teams meeting transcript"}
+    before = db.execute("SELECT count(*) FROM cmap.source").fetchone()[0]
+    first = client.post("/sources/transcript", headers=service, json=body)
+    second = client.post("/sources/transcript", headers=service, json=body)
+    assert first.status_code == 200, first.text
+    assert first.json()["duplicate"] is False
+    assert second.json()["duplicate"] is True
+    rows = db.execute(
+        "SELECT source_kind, state, participants, raw_text FROM cmap.transcript_candidate"
+    ).fetchall()
+    assert rows == [
+        ("recall", "new", [{"name": "Jessica Cortazar"}], "Jessica Cortazar: Maria meets the buyer.")
+    ]
+    assert db.execute("SELECT count(*) FROM cmap.source").fetchone()[0] == before
+
+    # The real start time orders the list; without one, the arrival time does.
+    db.execute(
+        "INSERT INTO cmap.transcript_candidate (external_ref, source_kind, title, raw_text, "
+        "meeting_at) VALUES ('older', 'graph', 'Older', 'x', '2026-11-30T15:00:00Z')"
+    )
+    db.commit()
+    undated = {"text": "Albert Hazan: Okay.", "title": "No time given"}
+    assert client.post("/sources/transcript", headers=service, json=undated).status_code == 200
+    listed = client.get("/meetings", headers=admin_headers).json()
+    assert [r["title"] for r in listed] == ["No time given", "Teams meeting transcript", "Older"]
+    assert datetime.fromisoformat(listed[1]["meeting_at"]) == datetime(
+        2026, 12, 1, 15, 0, 4, 200000, tzinfo=UTC
+    )

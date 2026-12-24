@@ -138,9 +138,14 @@ DECISION_DAY_SQL = (
 )
 _NOT_FUTURE_SQL = f"{DECISION_DAY_SQL} <= (now() AT TIME ZONE 'America/New_York')"
 
-_STATEMENT_KEY = (
+_QUOTE_IN_THREAD = (
     "md5(lower(regexp_replace(btrim(d.quote), '\\s+', ' ', 'g'))), "
-    "coalesce(d.subject_entity_id::text, s.external_ref, s.id::text)"
+    "coalesce(s.external_ref, s.id::text)"
+)
+# A copy whose subject was not recognised belongs with the copy whose was.
+_STATEMENT_KEY = (
+    f"{_QUOTE_IN_THREAD}, coalesce(d.subject_entity_id::text, "
+    f"min(d.subject_entity_id::text) OVER (PARTITION BY {_QUOTE_IN_THREAD}))"
 )
 
 
@@ -149,8 +154,8 @@ def distinct_decisions_sql(vis_sql: str) -> str:
 
     A reply quotes the mail above it, so one decision is stored again in every
     later message. The earliest copy this reader may see stands for all of
-    them. The same words about another subject, or in another thread when no
-    subject is known, stay a separate decision. Callers filter by date outside
+    them. The same words in another thread, or about another known subject,
+    stay a separate decision. Callers filter by date outside
     this, so a late copy never moves an old decision into a new period.
     """
     return (

@@ -16,6 +16,8 @@ CREATE TABLE IF NOT EXISTS cmap.gap (
   signature text NOT NULL,
   flow_id uuid,
   entity_ids uuid[] NOT NULL DEFAULT '{}',
+  -- What the question was written from. Whoever may not read all of it is not shown it.
+  source_ids uuid[] NOT NULL DEFAULT '{}',
   state text NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'dismissed', 'filled')),
   dismissed_by uuid,
   first_seen_at timestamptz NOT NULL DEFAULT now(),

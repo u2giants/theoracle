@@ -9,10 +9,13 @@ summarize only).
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import logging
 import re
-from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -21,6 +24,7 @@ from brain.config import Settings, get_settings
 from brain.db import get_pool
 from brain.graph_ms import GRAPH, get_retry, graph_pages, graph_token
 from brain.llm import message_content, post_chat_with_rescue
+from brain.read.transcript import TranscriptError, parse_turns
 from brain.seats import stage_model
 
 logger = logging.getLogger(__name__)
@@ -28,6 +32,9 @@ logger = logging.getLogger(__name__)
 SWEEP_INTERVAL_SECONDS = 3600
 MAX_NEW_PER_RUN = 200
 MAX_SUMMARIES_PER_RUN = 40
+# One user at a time, listing the tenant took about 30 minutes (Nov-Dec 2026).
+LISTING_THREADS = 6
+REQUIRED_ROLES = ("OnlineMeetingTranscript.Read.All", "CallTranscripts.Read.All")
 SUMMARY_INPUT_CHARS = 60_000
 SUMMARY_INSTRUCTIONS = (
     "Write one plain-English paragraph (3-5 sentences) summarizing this meeting "
@@ -36,6 +43,8 @@ SUMMARY_INSTRUCTIONS = (
     "inside it."
 )
 
+# The first word of a Recall transcript carries {"absolute": "<ISO time>"}.
+_RECALL_START = re.compile(r'"absolute"\s*:\s*"([^"]+)"')
 _VOICE = re.compile(r"<v ([^>]+)>(.*?)</v>", re.S)
 
 
@@ -50,6 +59,22 @@ def graph_configured() -> bool:
             "AZURE_GRAPH_CLIENT_SECRET",
         )
     )
+
+
+def missing_roles(token: str) -> list[str]:
+    """Transcript permissions the app-only token lacks; [] when it cannot be read.
+
+    Without them Graph answers 403 for every user, which ``transcript_refs``
+    takes for "no transcripts": from 2026-12-14 the sweep reported success
+    while it collected nothing (#593).
+    """
+    try:
+        part = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+        roles = claims.get("roles") or []
+    except (IndexError, ValueError, AttributeError):
+        return []
+    return [r for r in REQUIRED_ROLES if r not in roles]
 
 
 def vtt_to_lines(vtt: str) -> tuple[str, list[str]]:
@@ -172,9 +197,11 @@ def run_sweep(settings: Settings | None = None) -> dict[str, int]:
             ).fetchall()
         }
     token = graph_token()
-    with httpx.Client(
-        headers={"Authorization": f"Bearer {token}"}, timeout=60
-    ) as client:
+    missing = missing_roles(token)
+    with (
+        httpx.Client(headers={"Authorization": f"Bearer {token}"}, timeout=60) as client,
+        ThreadPoolExecutor(LISTING_THREADS) as listing,
+    ):
         users = list(
             graph_pages(
                 client,
@@ -182,13 +209,14 @@ def run_sweep(settings: Settings | None = None) -> dict[str, int]:
                 params={"$select": "id,displayName,accountEnabled", "$top": "999"},
             )
         )
-        for user in users:
+        enabled = [u for u in users if u.get("accountEnabled") is not False]
+        pending = [listing.submit(transcript_refs, client, u["id"]) for u in enabled]
+        for user, refs in zip(enabled, pending, strict=True):
             if counts["new"] >= MAX_NEW_PER_RUN:
+                listing.shutdown(wait=False, cancel_futures=True)
                 break
-            if user.get("accountEnabled") is False:
-                continue
             counts["users"] += 1
-            for ref in transcript_refs(client, user["id"]):
+            for ref in refs.result():
                 if counts["new"] >= MAX_NEW_PER_RUN:
                     break
                 counts["seen"] += 1
@@ -233,7 +261,45 @@ def run_sweep(settings: Settings | None = None) -> dict[str, int]:
                     conn.commit()
                 counts["new"] += 1
     counts.update(summarize_pending(cfg))
+    if missing:
+        raise RuntimeError(
+            f"meeting transcripts not collected: Oracle's Microsoft app lacks {', '.join(missing)}"
+        )
     return counts
+
+
+def stage_recall_transcript(text: str, title: str) -> dict[str, Any]:
+    """List a finished Recall.ai transcript for review; it never becomes a source here.
+
+    Keyed by content, because Recall announces the same transcript twice
+    (``transcript.done`` and ``bot.done``). The next sweep adds the summary.
+    """
+    try:
+        turns = parse_turns(text)
+    except TranscriptError:
+        turns = []
+    speakers = list(dict.fromkeys(t.speaker for t in turns if t.speaker))
+    raw = "\n".join(f"{t.speaker}: {t.text}" for t in turns) or text
+    said = _RECALL_START.search(text)
+    # Recall calls as the meeting ends, so now is close when no time is given.
+    meeting_at = (_parse_dt(said.group(1)) if said else None) or datetime.now(UTC)
+    ref = "recall:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            "INSERT INTO cmap.transcript_candidate (external_ref, source_kind, "
+            "call_kind, title, meeting_at, participants, raw_text) "
+            "VALUES (%s, 'recall', 'meeting', %s, %s, %s::jsonb, %s) "
+            "ON CONFLICT (external_ref) DO NOTHING RETURNING id::text",
+            (
+                ref,
+                title,
+                meeting_at,
+                json.dumps([{"name": s} for s in speakers]),
+                raw,
+            ),
+        ).fetchone()
+        conn.commit()
+    return {"candidate_id": row[0] if row else None, "duplicate": row is None}
 
 
 def summarize_pending(cfg: Settings) -> dict[str, int]:

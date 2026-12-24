@@ -67,6 +67,8 @@ SELECT DISTINCT ON (company_code, sales_order_no, sales_order_line_no)
   customer_code, po_number, created_time, line_qty, prod_reference_no
 FROM coldlion.order_history_line
 WHERE created_time > now() - make_interval(days => %(days)s)
+  AND (%(only)s::text[] IS NULL
+       OR company_code::text || '-' || sales_order_no::text = ANY(%(only)s::text[]))
 ORDER BY company_code, sales_order_no, sales_order_line_no, fetched_at DESC
 """
 PICKS_SQL = (
@@ -131,10 +133,11 @@ class Order:
 
 
 def fetch_orders(
-    src: psycopg.Connection, days: int = WINDOW_DAYS
+    src: psycopg.Connection, days: int = WINDOW_DAYS, only: set[str] | None = None
 ) -> tuple[list[Order], dict[str, dict[str, Any]]]:
-    """Read the granted tables and group them by sales order."""
-    rows = src.execute(LINES_SQL, {"days": days}).fetchall()
+    """Read the granted tables and group them by sales order (``only`` these keys)."""
+    keys = None if only is None else sorted(only)
+    rows = src.execute(LINES_SQL, {"days": days, "only": keys}).fetchall()
     orders: dict[str, Order] = {}
     by_id: dict[str, tuple[Order, dict[str, Any]]] = {}
     nums: set[str] = set()
@@ -540,22 +543,25 @@ def run_order_history_sync(
         logger.info("order_history_sync skipped: not enabled or no database URL")
         return result
     result["enabled"] = True
+    if only is not None and not only:
+        return result
     with psycopg.connect(url, connect_timeout=10) as src:
         src.read_only = True
-        orders, production = fetch_orders(src)
+        orders, production = fetch_orders(src, only=only)
+    if only is not None and not orders:
+        return result
     with get_pool(cfg).connection() as conn:
-        # Also correct older coverage for unchanged and aged-out orders.
-        conn.execute(
-            "UPDATE cmap.process_coverage SET completeness_kind = 'partial_snapshot' "
-            "WHERE origin = %s AND scope_key = %s AND activity_family = %s "
-            "AND completeness_kind = 'full_export'",
-            (ORIGIN, SCOPE, FAMILY),
-        )
-        conn.commit()
+        if only is None:
+            # Full syncs also correct older coverage for unchanged and aged-out orders.
+            conn.execute(
+                "UPDATE cmap.process_coverage SET completeness_kind = 'partial_snapshot' "
+                "WHERE origin = %s AND scope_key = %s AND activity_family = %s "
+                "AND completeness_kind = 'full_export'",
+                (ORIGIN, SCOPE, FAMILY),
+            )
+            conn.commit()
         fn = _function_id(conn)
         for order in orders:
-            if only is not None and order.key not in only:
-                continue
             counts = ingest_order(conn, order, production, fn, force=force)
             result["orders"] += 1
             result["events"] += counts["events"]
@@ -571,7 +577,14 @@ def handle_order_history_sync(job: dict[str, Any]) -> None:
     # payload {"orders": [...]} limits the run to those order keys.
     payload = job.get("payload") or {}
     force = bool(payload.get("force"))
-    only = set(payload["orders"]) if payload.get("orders") else None
+    only = None
+    if "orders" in payload:
+        orders = payload["orders"]
+        if not isinstance(orders, list) or any(
+            not isinstance(key, str) or not key.strip() for key in orders
+        ):
+            raise ValueError("order_history_sync orders must be a list of nonblank strings")
+        only = set(orders)
     logger.info(
         "order_history_sync %s: %s",
         job.get("id"),
@@ -580,7 +593,7 @@ def handle_order_history_sync(job: dict[str, Any]) -> None:
 
 
 def maybe_queue_order_history_sync(settings: Settings | None = None) -> bool:
-    """Queue one sync when the last finished over six hours ago."""
+    """Queue a full sync when none is active or finished in the last six hours."""
     cfg = settings if settings is not None else get_settings()
     if not cfg.order_history_sync_enabled or not (
         cfg.order_history_database_url or cfg.dflow_directory_database_url
@@ -590,6 +603,7 @@ def maybe_queue_order_history_sync(settings: Settings | None = None) -> bool:
         row = conn.execute(
             "INSERT INTO cmap.job (kind, payload) SELECT 'order_history_sync', '{}'::jsonb "
             "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'order_history_sync' "
+            "AND NOT (payload ? 'orders') "
             "AND (state IN ('queued', 'running') "
             "OR finished_at > now() - make_interval(secs => %s))) RETURNING id",
             (SYNC_INTERVAL_SECONDS,),

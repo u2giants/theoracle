@@ -158,7 +158,7 @@ def test_employee_in_no_source(db: Any) -> None:
         assert _gaps(db, "person_unknown") == []
     finally:
         db.rollback()
-        db.execute("UPDATE public.employees SET department = NULL")
+        db.execute("UPDATE public.employees SET department = NULL WHERE name = 'Test Employee'")
         db.commit()
 
 
@@ -183,6 +183,21 @@ def test_dismissed_gap_not_resurrected(
     db.commit()
     (again,) = _gaps(db, "step_performer")
     assert again["id"] == gap["id"]
+
+
+def test_dismissed_gaps_take_no_place_and_hidden_sources_hide_the_question(
+    db: Any, monkeypatch: pytest.MonkeyPatch, client: TestClient, admin_headers: dict[str, str]
+) -> None:
+    monkeypatch.setattr(gaps, "MAX_PER_KIND", 1)
+    for title in ("One", "Two"):
+        make_flow(db, title, COMPLETE)
+    (first,) = _gaps(db, "flow_start")
+    client.post(f"/gaps/{first['id']}/dismiss", headers=admin_headers)
+    (second,) = _gaps(db, "flow_start")
+    assert second["question"] != first["question"]
+    db.execute("UPDATE cmap.source SET visibility_scope = 'quarantined'")
+    db.commit()
+    assert [g for g in gaps.load_gaps(db) if g["flow_id"]] == []
 
 
 def test_gap_closes_only_when_filled(db: Any) -> None:
@@ -241,4 +256,8 @@ def test_coverage_score_components(
     assert parts["ends"]["value"] == 1
     assert parts["processes"]["value"] == 0.2
     assert mine["score"] == round(100 * sum(p["value"] for p in mine["parts"]) / 6)
+    (process,) = body["processes"]
+    assert (process["title"], process["function_id"]) == ("Get approval", function_id)
+    assert process["reasons"].startswith("1 sources · 1 of 2 steps say who does them")
+    assert 0 < process["score"] < 100
     assert mine["open_gaps"] == len([g for g in body["gaps"] if g["function_id"] == function_id])
