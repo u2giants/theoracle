@@ -113,6 +113,19 @@ def test_withdrawal_refills_department_and_company_at_once(db: Any, path: str) -
     _assert_refilled(db, ids)
 
 
+def test_withdrawing_a_read_but_uncited_source_still_refills(db: Any) -> None:
+    """A report records every source it was written from, cited or not."""
+    ids = _board(db)
+    db.execute(
+        "UPDATE cmap.community SET findings = jsonb_set(findings, '{0,source_ids}', "
+        "to_jsonb(ARRAY[%s])) WHERE level > 0",
+        (ids["good"],),
+    )
+    mail_copies.invalidate_reports(db, source_ids=[ids["bad"]])
+    db.commit()
+    _assert_refilled(db, ids)
+
+
 def test_nothing_is_composed_from_a_dead_source(db: Any) -> None:
     ids = _board(db)
     db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (ids["good"],))

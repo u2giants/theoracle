@@ -81,6 +81,23 @@ def test_community_detail_has_findings_and_graph(
     assert body["graph"]["truncated"] is False
 
 
+def test_community_detail_hides_children_with_no_text(
+    seeded: dict[str, Any], db: Any, client: TestClient, user_headers: dict[str, str]
+) -> None:
+    parent = seeded["licensing_community_id"]
+    for title, text in (("kept", "# kept\n\nbody"), ("blank", None)):
+        db.execute(
+            "INSERT INTO cmap.community (level, parent_id, title, report_md, "
+            "findings, entity_ids, graph_version) "
+            "VALUES (0, %s, %s, %s, '[]', '{}', 1)",
+            (parent, title, text),
+        )
+    db.commit()
+    body = client.get(f"/communities/{parent}", headers=user_headers).json()
+    titles = {child["title"] for child in body["children"]}
+    assert "kept" in titles and "blank" not in titles
+
+
 def test_entity_neighbours_quote_the_transcript(
     seeded: dict[str, Any], client: TestClient, user_headers: dict[str, str]
 ) -> None:

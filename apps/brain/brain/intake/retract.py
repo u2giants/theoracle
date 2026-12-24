@@ -417,8 +417,23 @@ def quarantine_or_revoke_source(conn: Any, source_id: str, reason: str) -> list[
     return paths
 
 
+# What a shared description or report may be written from (the same filter as
+# ``brain.graph.project._load_entities``); ``s`` is cmap.source.
+SHARED_SOURCE_SQL = (
+    "s.map_eligible AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace' "
+    "AND NOT EXISTS (SELECT 1 FROM cmap.source_version sv "
+    "WHERE sv.supersedes_source_id = s.id AND sv.decided_at IS NOT NULL)"
+)
+
+
 def _clear_orphan_entities(conn: Any, ids: list[str]) -> None:
-    """Entities named only by retracted sources lose generated text and translations."""
+    """Every entity a retracted source mentions loses its description.
+
+    A description blends quotes without recording which, so one live mention
+    elsewhere proves nothing about it (#1921). ``described_at_count = 0`` marks
+    an entity with a shared source left as waiting for a new one; an entity
+    with none also loses its name translations.
+    """
     # One timed statement. Probe for a live mention once per affected entity,
     # stopping at the first match instead of scanning all live mentions.
     conn.execute(
@@ -427,22 +442,27 @@ def _clear_orphan_entities(conn: Any, ids: list[str]) -> None:
             SELECT DISTINCT m.entity_id
             FROM cmap.chunk c JOIN cmap.mention m ON m.chunk_id = c.id
             WHERE c.source_id = ANY(%(ids)s::uuid[]) AND m.entity_id IS NOT NULL
-        ), orphans AS MATERIALIZED (
-            SELECT a.entity_id FROM affected a
+        ), state AS MATERIALIZED (
+            SELECT a.entity_id, live.found IS NOT NULL AS has_live FROM affected a
             LEFT JOIN LATERAL (
                 SELECT true AS found FROM cmap.mention m
                 JOIN cmap.chunk c ON c.id = m.chunk_id
                 JOIN cmap.source s ON s.id = c.source_id
-                WHERE m.entity_id = a.entity_id AND s.retracted_at IS NULL
+                WHERE m.entity_id = a.entity_id AND """
+        + SHARED_SOURCE_SQL
+        + """
                 LIMIT 1
             ) live ON true
-            WHERE live.found IS NULL
         ), cleared AS (
-            UPDATE cmap.entity SET description = NULL
-            WHERE id IN (SELECT entity_id FROM orphans)
+            UPDATE cmap.entity e SET description = NULL,
+                described_at_count = CASE WHEN state.has_live THEN 0 END
+            FROM state
+            WHERE e.id = state.entity_id
+            AND (e.description IS NOT NULL OR e.described_at_count IS NOT NULL)
         )
-        DELETE FROM cmap.translation WHERE kind = 'entity'
-        AND ref_id IN (SELECT entity_id FROM orphans)
+        DELETE FROM cmap.translation t USING state
+        WHERE t.kind = 'entity' AND t.ref_id = state.entity_id
+        AND (t.field = 'description' OR NOT state.has_live)
         """,
         {"ids": ids},
     )
