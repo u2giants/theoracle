@@ -105,11 +105,11 @@ def test_health_reports_states_failed_extractions_build_and_spend(
         '(\'project\', \'{"usage": {"frontier_tokens": 100, "frontier_calls": 2, '
         "\"nodes\": 4}}'::jsonb, 'done', 1)"
     )
-    # #1201: a healed read is dated like its old source; it still ran today.
+    # #1201: a healed read is dated like its old source; it was queued today.
     db.execute(
-        "INSERT INTO cmap.job (kind, payload, state, attempts, created_at, started_at) VALUES "
-        '(\'read_source\', \'{"usage": {"embed_tokens": 5}}\'::jsonb, \'done\', 1, '
-        "now() - interval '9 days', now())"
+        "INSERT INTO cmap.job (kind, payload, state, attempts, created_at) VALUES "
+        '(\'read_source\', \'{"usage": {"embed_tokens": 5}}\'::jsonb '
+        "|| jsonb_build_object('queued_at', now()), 'done', 1, now() - interval '9 days')"
     )
     db.commit()
 

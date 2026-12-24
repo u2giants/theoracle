@@ -240,7 +240,8 @@ def test_healed_read_keeps_its_source_date(db: Any) -> None:
 
     db.commit()
     age = db.execute(
-        "SELECT now() - created_at > interval '23 hours' FROM cmap.job "
+        "SELECT now() - created_at > interval '23 hours' "
+        "AND (payload->>'queued_at')::timestamptz > now() - interval '1 hour' FROM cmap.job "
         "WHERE kind = 'read_source' AND payload->>'source_id' = %s",
         (source_id,),
     ).fetchone()[0]
