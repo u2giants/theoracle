@@ -33,7 +33,7 @@ from brain import storage as storage_mod
 from brain.config import Settings, get_settings
 from brain.db import get_pool
 from brain.decisions import decisions_available, post_decision
-from brain.llm import message_content, post_chat_with_rescue
+from brain.llm import message_content
 from brain.read.detect import (
     KIND_DOCX,
     KIND_PDF,
@@ -44,7 +44,7 @@ from brain.read.detect import (
 )
 from brain.read.pdfium_lock import pdfium_lock
 from brain.read.transcript import meeting_start_date
-from brain.seats import stage_model
+from brain.stage_chat import stage_chat
 
 logger = logging.getLogger(__name__)
 
@@ -189,19 +189,15 @@ def load_date_prompt() -> str:
 
 def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, Any]:
     """POST one flat-seat chat request and return the response body."""
-    model = stage_model(settings, "flat")
-    if model is None:
-        raise DateError("no flat model seat is configured")
-    return post_chat_with_rescue(
-        {
-            "model": model,
-            "messages": messages,
-            "temperature": 0,
-        },
-        settings=settings,
+    return stage_chat(
+        "flat",
+        messages,
+        settings,
+        temperature=0,
         timeout=60.0,
         error_cls=DateError,
         label="source date",
+        missing_model="no flat model seat is configured",
     )
 
 

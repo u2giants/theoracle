@@ -250,7 +250,7 @@ def test_vision_json_request_uses_both_policy_scopes(monkeypatch):
         return {}
 
     monkeypatch.setattr(vision, "stage_model", lambda *_: "anthropic/test")
-    monkeypatch.setattr(vision, "post_chat_with_rescue", post)
+    monkeypatch.setattr(llm, "post_chat_with_rescue", post)
     vision._post_chat([], Settings())
 
 

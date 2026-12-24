@@ -102,7 +102,7 @@ from brain.item_journey import (
     journey_items,
 )
 from brain.learnings import apply_learning_tiebreaker, authority_group
-from brain.llm import post_chat_with_rescue, resolve_provider
+from brain.llm import resolve_provider
 from brain.questions import answering
 from brain.scoring import (
     effective_authority_multiplier,
@@ -111,6 +111,7 @@ from brain.scoring import (
     rule_matches_source,
 )
 from brain.seats import stage_model
+from brain.stage_chat import stage_chat
 from brain.text_util import count_units, fold_key, sentence_slices
 from brain.versions import superseded_source_ids
 from brain.visibility import source_visible_sql
@@ -335,15 +336,14 @@ def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
     if model is None:
         raise AnswerError("BRAIN_CHAT_MODEL or BRAIN_FRONTIER_MODEL is not set")
     _check_deadline()
-    return post_chat_with_rescue(
-        {
-            "model": model,
-            "messages": messages,
-            "temperature": 0,
-            "max_tokens": MAX_TOKENS,
-            "response_format": {"type": "json_object"},
-        },
-        settings=settings,
+    return stage_chat(
+        _ANSWER_STAGE.get(),
+        messages,
+        settings,
+        model=model,
+        temperature=0,
+        max_tokens=MAX_TOKENS,
+        response_format={"type": "json_object"},
         timeout=min(120.0, _time_left()),
         before_send=_check_deadline,
         error_cls=AnswerError,
@@ -556,15 +556,14 @@ def _post_flat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
     if model is None:
         raise AnswerError("BRAIN_FLAT_MODEL or BRAIN_FRONTIER_MODEL is not set")
     _check_deadline()
-    return post_chat_with_rescue(
-        {
-            "model": model,
-            "messages": messages,
-            "temperature": 0,
-            "max_tokens": SUPPORT_MAX_TOKENS,
-            "response_format": {"type": "json_object"},
-        },
-        settings=settings,
+    return stage_chat(
+        "flat",
+        messages,
+        settings,
+        model=model,
+        temperature=0,
+        max_tokens=SUPPORT_MAX_TOKENS,
+        response_format={"type": "json_object"},
         timeout=min(60.0, _time_left()),
         before_send=_check_deadline,
         error_cls=AnswerError,
