@@ -51,6 +51,7 @@ from brain import storage as storage_mod
 from brain.config import get_settings
 from brain.db import MAIN_LANE, insert_job
 from brain.graph_ms import GRAPH, GraphPagingError, get_retry, graph_pages
+from brain.intake import email_files
 from brain.intake.screen import contains_secret
 from brain.read.detect import (
     KIND_DOCX,
@@ -426,10 +427,6 @@ def _stop_if_graph_down(client: httpx.Client, exc: Exception) -> None:
         raise GraphUnavailableError(type(probe).__name__) from exc
     if status in (401, 429) or status >= 500:
         raise GraphUnavailableError(f"status {status}") from exc
-
-
-class JudgeUnavailableError(RuntimeError):
-    """The cheap model gave no answer about an email's text."""
 
 
 class ShortLinkError(PermissionError):
@@ -876,8 +873,13 @@ def store_file(
     ref: FileRef,
     name: str,
     data: bytes,
+    *,
+    mail_text: str | None = None,
 ) -> dict[str, Any]:
-    """Inspect, screen and store one file. The caller commits, ending the intake lock."""
+    """Inspect, screen and store one file. The caller commits, ending the intake lock.
+
+    ``mail_text`` is the check's answer about the email; the reader looks for it.
+    """
     insp = inspect_untrusted(name, data)
     if insp.gap:
         thread_key = _lock_message(conn, origin, message_ref)
@@ -936,6 +938,8 @@ def store_file(
         "thread_key": thread_key,
         **insp.flags,
     }
+    if mail_text is not None:
+        locator[email_files.VERDICT] = mail_text
     label = "Mail" if origin == "email" else "Teams"
     title_name = posixpath.basename(name.replace("\\", "/")) or "file"
     outcome, source_id = upsert_provider_source(
@@ -976,6 +980,16 @@ def store_file(
             (source_id, ITEM_TYPE),
         ).fetchone()
         unquarantined = bool(row and row[0] == "queued")
+    if origin != "email" or mail_text == email_files.READ:
+        # Left unread for the emails that carried it so far; this message allows it.
+        unquarantined |= bool(
+            conn.execute(
+                "UPDATE cmap.source SET read_state = 'queued', read_error = NULL "
+                "WHERE id = %s::uuid AND read_state = 'skipped' AND read_error = %s "
+                "RETURNING id",
+                (source_id, email_files.SKIPPED),
+            ).fetchone()
+        )
     _record(
         conn,
         origin,
@@ -1192,7 +1206,12 @@ def capture_message(
             return counts
     new_named = False
     unread = origin == "email" and any(ref.gap is None for ref in refs or [])
-    held, mail_gap = _mail_gate(conn, item_id, message_ref, raw) if unread else (set(), None)
+    held, mail_text = _mail_gate(conn, item_id, message_ref, raw) if unread else (set(), None)
+    mail_gap = None
+    if unread and mail_text is None:
+        mail_gap = GAP_UNJUDGED
+    elif unread and mail_text != email_files.READ:
+        mail_gap = f"{GAP_NOT_RELEVANT}:{mail_text}"[:80]
     for ref in refs or []:
         gap = ref.gap
         if gap is None and ref.file_ref not in held:
@@ -1226,7 +1245,7 @@ def capture_message(
             if not note_gap(ref, gap):
                 return counts
             continue
-        out = store_file(conn, origin, message_ref, ref, name, data)
+        out = store_file(conn, origin, message_ref, ref, name, data, mail_text=mail_text)
         conn.commit()
         if out["status"] == "withdrawn":
             return counts
@@ -1238,7 +1257,7 @@ def capture_message(
         new_named |= out["new"] and ref.surface in ("attachment", "reference", "link")
     if mail_gap == GAP_UNJUDGED and counts["retry"]:
         # Stop the sweep: an outage then costs one email one attempt, not all of them.
-        raise JudgeUnavailableError("email attachment check")
+        raise email_files.JudgeUnavailableError("email attachment check")
     thread = _lock_message(conn, origin, message_ref)
     if thread is None:
         conn.commit()
@@ -1282,15 +1301,12 @@ def capture_message(
 def _mail_gate(
     conn: Any, item_id: str, message_ref: str, raw: dict[str, Any] | None
 ) -> tuple[set[str], str | None]:
-    """Files already read from this email, and the gap for the rest (``None``: read them)."""
-    from brain.intake import email_files  # noqa: PLC0415
-
+    """Files already read from this email, and the check's answer about its text."""
     held = {
         r[0]
         for r in conn.execute(
             "SELECT file_ref FROM cmap.message_file WHERE origin = 'email' "
-            "AND message_ref = %s AND status IN ('ready', 'withdrawn') "
-            "AND sha256 IS NOT NULL",
+            "AND message_ref = %s AND status = 'ready'",
             (message_ref,),
         ).fetchall()
     }
@@ -1299,10 +1315,7 @@ def _mail_gate(
     ).fetchone()
     conn.commit()  # no open transaction while the model answers
     verdict = email_files.judge(email_files.email_text(body[0] if body else None, raw))
-    if verdict is None:
-        return held, GAP_UNJUDGED
-    read, reason = verdict
-    return held, None if read else f"{GAP_NOT_RELEVANT}:{reason}"[:80]
+    return held, verdict[1] if verdict else None
 
 
 def _judge_link(
@@ -1409,7 +1422,7 @@ def sweep(conn: Any, client: httpx.Client, *, limit: int = 200) -> dict[str, Any
             break
         try:
             counts = capture_message(conn, client, row)
-        except (GraphUnavailableError, JudgeUnavailableError) as exc:
+        except (GraphUnavailableError, email_files.JudgeUnavailableError) as exc:
             conn.rollback()
             logger.warning("message_files: sweep stopped, %s (%s)", type(exc).__name__, exc)
             report["deferred"] = type(exc).__name__

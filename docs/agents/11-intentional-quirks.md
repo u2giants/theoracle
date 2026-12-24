@@ -300,6 +300,8 @@ Code: `apps/brain/brain/intake/message_files.py`, `file_audience`, `sender_acces
 
 ## Most email attachments are deliberately not read (#2047, 2026-12-24)
 
+Code: `apps/brain/brain/intake/email_files.py`, `may_read`, `skip_unless_allowed`, `files_scanned_at`
+
 Owner ruling Q66: an email's file is read only when the email's own text indicates that it helps
 explain the company's operations or a business process. The rule is OPS-14 in the `popcre/shared-db`
 business rules. `brain/intake/email_files.py` asks the cheap decision model once per email, before any
@@ -309,5 +311,9 @@ on an email follow the same answer. Teams and ClickUp files do not.
 - An unread file stays on `cmap.message_file` as `not_relevant:<reason>`. To judge an email again,
   clear `files_scanned_at` on its `cmap.intake_item` row.
 - With no answer from the model, nothing is read. The sweep stops and the emails wait.
+- `may_read` repeats the check in front of `read_source`, `classify_extract`, `relations` and decision
+  extraction, for files stored before the check existed. The answer is kept per email as `email_text`
+  on `cmap.source_parent_link.locator`. A refused file becomes `skipped` with `skipped:email_text`
+  and keeps any passages it already has. A later email or Teams message that allows it queues it again.
 - Files read before this check stay as they are.
 - On 560 emails the wording was not tuned on, about 5% passed. A very low pass rate is expected.

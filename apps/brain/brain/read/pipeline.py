@@ -21,6 +21,7 @@ from brain import versions as versions_mod
 from brain.config import get_settings
 from brain.db import enqueue_job, get_pool, lock_entity_writes
 from brain.embed import embed_and_store
+from brain.intake import email_files
 from brain.intake.message_files import secret_in_chunks, withhold_secret_file
 from brain.interview.conversation import source_chain_ended
 from brain.read.archive import (
@@ -244,6 +245,8 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
             return None
         batch = AttachmentBatch(job, get_settings())
         return None if batch.abandon() else AttachmentReadDeferred()
+    if payload.get(CHECKPOINT) is None and email_files.skip_unless_allowed(source_id):
+        return None
     batch = AttachmentBatch(job, get_settings(), collect_only=True) if is_attachment else None
     # Finish collecting already-authorized work before reevaluating design context.
     if batch is not None and payload.get(CHECKPOINT) is not None:

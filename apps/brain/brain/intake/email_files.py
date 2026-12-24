@@ -6,7 +6,8 @@ help The Brain understand something about the company's operations or business
 process."
 
 It covers every file on an email: attachments, linked files and pasted pictures.
-The cheap Decisions seat judges the text before any bytes are fetched. File names
+The cheap Decisions seat judges the text before any bytes are fetched, and
+``may_read`` stands before every later step that reads a stored file. File names
 are not evidence, and an empty or uninformative text is a no. ClickUp and Teams
 files are not covered.
 """
@@ -26,6 +27,21 @@ logger = logging.getLogger(__name__)
 MAX_TEXT_CHARS = 4000
 READ = "explains_operations"
 NO_TEXT = "no_text"
+VERDICT = "email_text"  # key on cmap.source_parent_link.locator: one answer per email
+SKIPPED = "skipped:email_text"  # cmap.source.read_error of a stored file left unread
+
+# Not an email file, or an email file with a carrier that passed or is not judged yet.
+NOT_REFUSED_SQL = (
+    "(s.origin IS DISTINCT FROM 'email' OR s.provider_item_type IS DISTINCT FROM 'attachment' "
+    "OR EXISTS (SELECT 1 FROM cmap.source_parent_link pl WHERE pl.source_id = s.id "
+    "AND pl.retracted_at IS NULL AND (pl.origin <> 'email' "
+    f"OR COALESCE(pl.locator->>'{VERDICT}', '{READ}') = '{READ}')))"
+)
+
+
+class JudgeUnavailableError(RuntimeError):
+    """The cheap model gave no answer about an email's text."""
+
 
 _FORWARD = re.compile(r"^\s*((re|aw)\s*:\s*)*(fw|fwd|转发|轉寄)\s*[:：]", re.IGNORECASE)
 _LINK = re.compile(
@@ -128,4 +144,73 @@ def judge(text: str) -> tuple[bool, str] | None:
     return (choice == READ, choice) if choice in CRITERIA else None
 
 
-__all__ = ["CRITERIA", "QUESTION", "READ", "email_text", "judge"]
+def may_read(source_id: str) -> bool:
+    """Whether a stored file may be read (text, pictures, map, decisions).
+
+    True for anything but an email file, and for a file that something other
+    than an email also carries. Otherwise one of the emails carrying it must
+    pass. Raises ``JudgeUnavailableError`` when that cannot be told yet, so the
+    job is tried again.
+    """
+    from brain.db import get_pool  # noqa: PLC0415
+
+    with get_pool().connection() as conn:
+        links = conn.execute(
+            "SELECT l.id, l.origin, l.locator->>%s, i.body_text, i.raw "
+            "FROM cmap.source s LEFT JOIN cmap.source_parent_link l "
+            "ON l.source_id = s.id AND l.retracted_at IS NULL "
+            "LEFT JOIN cmap.intake_item i ON l.origin = 'email' AND i.origin = 'email' "
+            "AND i.external_id = l.parent_id AND i.retracted_at IS NULL "
+            "WHERE s.id = %s AND s.origin = 'email' AND s.provider_item_type = 'attachment'",
+            (VERDICT, source_id),
+        ).fetchall()
+    if not links or any(
+        origin not in (None, "email") or known == READ
+        for _, origin, known, _, _ in links
+    ):
+        return True
+    unavailable = False
+    for link_id, _, known, body, raw in links:
+        if known is not None or link_id is None:
+            continue
+        verdict = judge(email_text(body, raw))
+        if verdict is None:
+            unavailable = True
+            continue
+        with get_pool().connection() as conn:
+            conn.execute(
+                "UPDATE cmap.source_parent_link SET "
+                "locator = locator || jsonb_build_object(%s::text, %s::text) WHERE id = %s",
+                (VERDICT, verdict[1], link_id),
+            )
+            conn.commit()
+        if verdict[0]:
+            return True
+    if unavailable:
+        raise JudgeUnavailableError("no answer from the email attachment check yet")
+    return False
+
+
+def skip_unless_allowed(source_id: str) -> bool:
+    """End a file's reading, keeping what it already has, unless it ``may_read``."""
+    if may_read(source_id):
+        return False
+    from brain.read.state import set_read_state  # noqa: PLC0415
+
+    set_read_state(source_id, "skipped", SKIPPED)
+    return True
+
+
+__all__ = [
+    "CRITERIA",
+    "NOT_REFUSED_SQL",
+    "QUESTION",
+    "READ",
+    "SKIPPED",
+    "VERDICT",
+    "JudgeUnavailableError",
+    "email_text",
+    "judge",
+    "may_read",
+    "skip_unless_allowed",
+]

@@ -87,6 +87,7 @@ def test_attachment_uses_configured_models_for_uncached_passes(monkeypatch, tmp_
         None, "full", "attachment", None,
     )
     monkeypatch.setattr(pipeline, "get_pool", lambda: pool)
+    monkeypatch.setattr(pipeline.email_files, "may_read", lambda source_id: True)
     monkeypatch.setattr(pipeline, "get_settings", lambda: cfg)
     monkeypatch.setattr(pipeline.storage_mod, "get_storage", lambda: MagicMock(download=lambda _: data))
     monkeypatch.setattr(pipeline, "set_read_state", MagicMock())
