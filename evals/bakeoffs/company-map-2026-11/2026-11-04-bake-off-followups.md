@@ -103,8 +103,8 @@ judged by `anthropic/claude-sonnet-5.5` (five criteria 0–5, quality =
 sum ÷ 25, hard fail = 0). Raw grades:
 [2026-11-04-stage-7-global-mode.json](2026-11-04-stage-7-global-mode.json).
 
-**The questions are still the drafts** in Appendix A of
-`HANDOFF.d/2026-11-02T2057Z-edge-dev-mimo-model-overhaul-bakeoff-round2.md`:
+**The questions are still the drafts** in
+[the stage 7 question list](2026-11-03-stage-7-questions.md):
 the production `cmap.eval_question` table still holds only the five seed
 questions, so the owner-final set does not exist yet. The rerun on final
 questions stays open on #367.

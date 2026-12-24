@@ -23,6 +23,7 @@ from brain.llm import (
     log_openrouter_call,
 )
 from brain.provider_registry import ProviderRegistryUnavailable, apply_to_payload
+from brain.route_guard import report_billing_refusal
 from brain.seats import stage_model
 
 logger = logging.getLogger(__name__)
@@ -141,6 +142,8 @@ def post_decision(
                 f"{label} call failed: OpenRouter decisions returned "
                 f"HTTP {response.status_code}: {response.text[:200]}"
             )
+            if response.status_code == 402:
+                report_billing_refusal("openrouter", error_cls(msg), settings)
             if response.status_code in _RETRYABLE_STATUSES and attempt == 0:
                 last_exc = error_cls(msg)
                 time.sleep(_RETRY_BACKOFF_SECONDS)

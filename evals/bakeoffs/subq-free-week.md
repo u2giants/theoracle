@@ -1,7 +1,7 @@
 ---
 summary: "Archived SubQ Savant free-week guide. The owner rule expired on 2026-12-13. Includes usage notes and the feedback log."
 kind: archive
-status: archived
+status: done
 read-when: reviewing the December 2026 SubQ Savant evaluation or its feedback log
 ---
 

@@ -1,7 +1,8 @@
 ---
 summary: "#768 proof: causes of failed email/Teams reads, fix (PR 890), release 51964d0e, before/after counts (counts only)."
-kind: verification
-status: current
+kind: proof
+status: done
+read-when: "investigating failed email or Teams reads, or checking what PR 890 fixed"
 ---
 
 # Failed email and Teams reads — #768

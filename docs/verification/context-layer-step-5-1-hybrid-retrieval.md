@@ -1,5 +1,5 @@
 ---
-summary: "Steps 5.1 and 5.2 proof: hybrid word + meaning search, neighbouring-message expansion, capped operational-record lookup, migration 050 lock timing, tests, deploy and production checks (counts only)."
+summary: "Steps 5.1 and 5.2 proof: hybrid word and meaning search, neighbour messages, operational-record lookup, migration 050, tests and live checks."
 kind: proof
 status: done
 read-when: continuing plan_context_layer_and_messy_stream_brain.md Steps 5.2, 5.3, 5.4, 7.1 or 8.2, or checking how answer retrieval ranks passages

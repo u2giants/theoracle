@@ -8,7 +8,7 @@ read-when: working on meeting-transcript intake or triage; read STATUS first
 # Meeting-transcript triage pipeline — implementation plan
 
 Written 2026-11-08, 1:10 PM EST, by MiMo (ah-desktop session `ses_ffe5e4443fa74ffeHY8R68xzp4`) for Albert Hazan.
-Registered handoff: [HANDOFF.d/2026-11-08T1806Z-ah-desktop-mimo-meeting-triage-plan.md](HANDOFF.d/2026-11-08T1806Z-ah-desktop-mimo-meeting-triage-plan.md).
+Registering handoff retired 2026-12-24; lessons kept in [docs/history/retired-handoffs-2026-12-24.md](docs/history/retired-handoffs-2026-12-24.md).
 Companion plan (different scope, do not fold in): [plan_chinese_integration.md](plan_chinese_integration.md).
 
 **Who this is written for:** an implementing model of GLM 5.1 / Sol 6.1 class or equivalent, working in a fresh session with no memory of this conversation. Every step names files, exact behaviour, and an exact verification gate. If a step forces you to invent a design, stop and record the gap in STATUS instead of guessing.

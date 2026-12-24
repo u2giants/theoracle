@@ -332,3 +332,46 @@ def test_deadline_bounds_provider_and_retries(monkeypatch: pytest.MonkeyPatch, s
         release.set()
         answer_mod._DEADLINE.reset(token)
     assert blocked.wait(2)
+
+
+def test_no_arm_starts_once_only_the_final_answer_time_is_left() -> None:
+    """#1675: a lookup whose result cannot be used is never sent."""
+    ran: list[int] = []
+    strategies: list[str] = []
+    token = answer_mod._DEADLINE.set(time.monotonic() + answer_mod.FINAL_CALL_RESERVE_S - 1)
+    try:
+        prefetched = answer_mod._prefetch(lambda: ran.append(1))
+        assert prefetched is None
+        out = answer_mod._optional(
+            "flow", lambda: ran.append(1), [], strategies, time.monotonic(), prefetched
+        )
+    finally:
+        answer_mod._DEADLINE.reset(token)
+    assert out == [] and ran == []
+    assert strategies == ["skipped_flow_budget"]
+
+
+def test_overdue_arms_are_dropped_at_once_and_queued_ones_never_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1675: no extra second per late lookup, and none runs after it is given up."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    release = threading.Event()
+    ran: list[str] = []
+    pool = ThreadPoolExecutor(max_workers=1)
+    monkeypatch.setattr(answer_mod, "_ARM_POOL", pool)
+    monkeypatch.setattr(answer_mod, "ARM_TIMEOUT_S", 0.0)
+    strategies: list[str] = []
+    try:
+        running = answer_mod._prefetch(lambda: release.wait(5))
+        queued = answer_mod._prefetch(lambda: ran.append("queued"))
+        started = time.monotonic()
+        for name, prefetched in (("flow", running), ("decisions", queued)):
+            assert answer_mod._optional(name, None, [], strategies, started, prefetched) == []
+        assert time.monotonic() - started < 0.9
+    finally:
+        release.set()
+        pool.shutdown(wait=True)
+    assert strategies == ["skipped_flow_timeout", "skipped_decisions_timeout"]
+    assert ran == []

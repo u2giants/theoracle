@@ -1,5 +1,5 @@
 ---
-summary: "Independent auditor's A2 registration for #768: measured source coverage, sample design, quotas, draw algorithm, seed commitments and live-window feasibility. Counts only."
+summary: "Independent A2 registration for #768: source coverage, sample design, quotas, draw algorithm, seed commitments and live-window feasibility."
 kind: plan
 status: open
 read-when: "Building the Oracle acceptance evaluation, its selection mode or gate, or checking what evidence sources actually cover."

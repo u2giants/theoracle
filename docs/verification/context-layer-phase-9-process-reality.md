@@ -50,7 +50,7 @@ Production numbers: section 6.
 
 - Migration `053`, `brain/process_mining.py`, worker job `process_mining`
   (default off), answer-path lines for qualified current snapshots only.
-- Replay (offline, `apps/brain/eval/process_tools/replay`): PM4Py 2.7.23.16
+- Replay (offline, [`apps/brain/eval/process_tools/replay`](../../apps/brain/eval/process_tools/replay/README.md)): PM4Py 2.7.23.16
   (AGPL-3.0, diagnostic only, never in the image) and OCPA 1.3.4 (MIT).
   Synthetic fixture (split deliveries, shared customer and SKU, rework, tied
   dates, one incomplete order): 0 directly-follows differences over 8 edges;
