@@ -28,6 +28,7 @@ WINDOW_BEFORE = timedelta(days=120)
 MAX_PER_STAGE = 10
 # Candidates are hints: a search slower than this is dropped, never waited for.
 TALK_TIMEOUT = "6s"
+TALK_RECORDS = 100
 
 WORD = re.compile(r"[A-Za-z][A-Za-z'-]*")
 SIZE = re.compile(r"\d+(?:\.\d+)?\s*x\s*\d+(?:\.\d+)?", re.I)
@@ -180,8 +181,8 @@ WHERE e.retracted_at IS NULL AND e.activity ~* %(idea)s
   AND s.title ~* %(props)s
 ORDER BY eo.object_key, e.occurred_at
 """
-# The 100 best records: those naming every word of the product's kind, or one in
-# the title, first; then the latest. Of each, the passages naming the product and the one after
+# The best records: those naming every word of the product's kind first, then
+# the latest. Of each, the passages naming the product and the one after
 # (a reply may not repeat the name). Ranking by ts_rank would read every stored
 # match in full, which took a minute for a popular character.
 TALK_SQL = f"""
@@ -200,14 +201,15 @@ WITH hits AS (
   LEFT JOIN exact e ON e.source_id = s.id
   WHERE s.origin IN ('email', 'teams_chat') AND {VISIBLE}
     AND s.effective_date BETWEEN %(lo)s AND %(hi)s
-  ORDER BY (e.source_id IS NULL AND s.title !~* %(titled)s), s.effective_date DESC, s.id
-  LIMIT 100
+  ORDER BY (e.source_id IS NULL), s.effective_date DESC, s.id
+  LIMIT {TALK_RECORDS}
 ), picked AS (
   SELECT DISTINCT m.id, n + step AS ordinal
   FROM matched m, unnest(m.ordinals[1:20]) n, generate_series(0, 1) step
 )
 SELECT m.origin, m.title, m.effective_date,
-       array_agg(c.text ORDER BY c.ordinal), array_agg(c.ordinal ORDER BY c.ordinal)
+       array_agg(c.text ORDER BY c.ordinal), array_agg(c.ordinal ORDER BY c.ordinal),
+       m.id
 FROM matched m
 JOIN picked p ON p.id = m.id
 JOIN cmap.chunk c ON c.source_id = p.id AND c.ordinal = p.ordinal
@@ -297,7 +299,7 @@ def classify_talk(
         "qc": (QC_WORDS, "qc_wording"),
     }
     out: dict[str, list[dict[str, Any]]] = {stage: [] for stage in stages}
-    for origin, title, on, passages in rows:
+    for origin, title, on, passages, *_ in rows:
         context = score(key, title or "")
         best = {
             stage: context if words.search(title or "") else NO_MATCH
@@ -349,13 +351,12 @@ def _talk(conn: Any, params: dict[str, Any]) -> list[tuple[Any, ...]] | None:
             on,
             [
                 part
-                for i, text in enumerate(texts)
-                for part in (
-                    [None, text] if i and ordinals[i] - ordinals[i - 1] > 1 else [text]
-                )
+                for before, at, text in zip([-1, *ordinals], ordinals, texts)
+                for part in ([None, text] if at - before > 1 else [text])
             ],
+            source,
         )
-        for origin, title, on, texts, ordinals in rows
+        for origin, title, on, texts, ordinals, source in rows
     ]
 
 
@@ -404,14 +405,15 @@ def find_candidates(
     params = {
         "lo": lo,
         "hi": max(hi, date.today()),
-        "q": named,
+        "q": f"{named} & ({' | '.join(kinds)})" if kinds else named,
         "exact": " & ".join([named, *kinds]),
-        "titled": rf"\m({'|'.join(re.escape(k) for k in sorted(key.types)) or props})\M",
     }
-    # A reply may name the character alone, the subject naming the product. A
-    # popular character has too many of those: then the kind must be beside it.
     talk = _talk(conn, params)
-    if talk is None and kinds:
-        talk = _talk(conn, {**params, "q": f"{named} & ({' | '.join(kinds)})"})
+    # A reply may name the character alone, its subject the product. A popular
+    # character has too many of those to search, and enough records without.
+    if kinds and talk is not None and len(talk) < TALK_RECORDS:
+        known = {row[4] for row in talk}
+        wider = _talk(conn, {**params, "q": named}) or []
+        talk += [row for row in wider if row[4] not in known]
     found.update(classify_talk(key, talk or [], selection_through=hi))
     return found

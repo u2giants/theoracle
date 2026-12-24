@@ -233,16 +233,13 @@ def test_find_candidates_visibility_and_inspections_after_the_order(
            "Grogu passed inspection")
     both = ["2024-07-01", "2024-07-03"]
     assert sorted(c["date"] for c in find_candidates(db, "MTC6XSWMD01", data)["qc"]) == both
-    # Too many to search by character alone: the kind must stand beside it.
-    real, asked = item_candidates._talk, []
-
-    def slow_first(conn: Any, params: dict[str, Any]) -> Any:
-        asked.append(params["q"])
-        return real(conn, params) if len(asked) > 1 else None
-
-    monkeypatch.setattr(item_candidates, "_talk", slow_first)
+    # Unread opening passages may have turned to another product.
+    source("email", "late", "Grogu MDF block", date(2024, 7, 4), "workspace",
+           "Hello", "Elsa next", "It passed inspection. Grogu too")
+    assert sorted(c["date"] for c in find_candidates(db, "MTC6XSWMD01", data)["qc"]) == both
+    # Enough records name the product: no second, wider search.
+    monkeypatch.setattr(item_candidates, "TALK_RECORDS", 1)
     assert find_candidates(db, "MTC6XSWMD01", data) == found
-    assert len(asked) == 2
 
 
 def test_slow_talk_search_is_dropped_and_the_trace_goes_on(
