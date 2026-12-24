@@ -489,7 +489,8 @@ def _disputes(db: Any, chunk: str) -> tuple[bool, list[str]]:
 
     db.rollback()
     gaps.refresh_gaps()
-    found = [g["question"] for g in gaps.load_gaps(db) if g["kind"] == "disputed_answer"]
+    found = [g["question"] for g in gaps.load_gaps(db, asked=True) if g["kind"] == "disputed_answer"]
+    assert not any(g["kind"] == "disputed_answer" for g in gaps.load_gaps(db))
     return disputed_chunks(db, [chunk]) == {chunk}, found
 
 
