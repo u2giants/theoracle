@@ -163,10 +163,17 @@ def bulk_read(conn: psycopg.Connection) -> Iterator[None]:
 def _load_entities(conn: psycopg.Connection) -> list[dict[str, Any]]:
     """Every entity as one node row."""
     with bulk_read(conn):
+        # #1920: the mention table is 6.5 GB and its (entity, chunk) index 0.2 GB,
+        # so index-only scans are allowed back for this read. token_count is in no
+        # index: naming it keeps the 2.5 GB chunk table read in one pass.
+        # Measured 85 s and 3.1 GB, against 112 s and 9.4 GB.
+        for name in ("enable_indexscan", "enable_indexonlyscan"):
+            conn.execute("SELECT set_config(%s, 'on', true)", (name,))
         rows = conn.execute(
             "WITH live_chunks AS MATERIALIZED ("
             "SELECT ch.id FROM cmap.chunk ch JOIN cmap.source s ON s.id = ch.source_id "
-            "WHERE s.map_eligible = true AND s.retracted_at IS NULL "
+            "WHERE ch.token_count IS DISTINCT FROM -1 "
+            "AND s.map_eligible = true AND s.retracted_at IS NULL "
             "AND s.visibility_scope = 'workspace' AND NOT EXISTS ("
             "SELECT 1 FROM cmap.source_version sv "
             "WHERE sv.supersedes_source_id = ch.source_id AND sv.decided_at IS NOT NULL)) "
