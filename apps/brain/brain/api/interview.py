@@ -212,7 +212,8 @@ def overview(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]:
         questions = []
         for row in conn.execute(
             "SELECT id::text, question, why, entity_ids, target_employee_id::text, state, "
-            "asked_at, answer, answered_at, answer_source_id::text, skipped_by, created_at "
+            "asked_at, answer, answered_at, answer_source_id::text, skipped_by, created_at, "
+            "suggested_person, department, priority "
             "FROM cmap.open_question ORDER BY "
             "CASE state WHEN 'open' THEN 0 WHEN 'asked' THEN 1 ELSE 2 END, "
             "COALESCE(answered_at, asked_at, created_at) DESC LIMIT 500"
@@ -230,9 +231,14 @@ def overview(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]:
                 source_id,
                 skipped,
                 created_at,
+                person,
+                department,
+                priority,
             ) = row
             next_target = None
-            if state == "open":
+            # Same inputs and the same gate as the real send (interview/tick.py):
+            # a never-vetted question goes out only when routed by hand.
+            if state == "open" and (priority is not None or target):
                 picked = select_target(
                     conn,
                     {
@@ -240,6 +246,8 @@ def overview(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]:
                         "entity_ids": entity_ids,
                         "target_employee_id": target,
                         "skipped_by": skipped,
+                        "suggested_person": person,
+                        "department": department,
                     },
                     reachable,
                 )

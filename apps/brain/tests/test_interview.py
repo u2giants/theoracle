@@ -985,6 +985,45 @@ def test_admin_overview_pause_and_route(
     ).json() == {"switch_enabled": False}
 
 
+def test_overview_preview_matches_the_real_send(
+    db: Any,
+    client: Any,
+    admin_headers: dict[str, str],
+    enabled: None,
+    sent: list[tuple[str, str]],
+) -> None:
+    """#2015: the preview ignored the department, suggested person and vetting."""
+    bystander = _person(db, "Test Admin")
+    topic = _thing(db, "Licensing approval")
+    _relate(db, bystander, topic, sources=5)
+    _evidence(db, ADMIN_ID, "Test Admin", {topic: "Licensing approval"})
+    db.execute(
+        "INSERT INTO cmap.employee_flags (employee_id, department) VALUES (%s, 'Licensing') "
+        "ON CONFLICT (employee_id) DO UPDATE SET department = 'Licensing'",
+        (EMPLOYEE_ID,),
+    )
+    db.commit()
+    ids = [bystander, topic]
+    by_department = _question(db, "Who signs approvals?", ids, department="Licensing")
+    by_person = _question(
+        db, "Who files approvals?", ids, priority=2, department="", person=EMPLOYEE_NAME
+    )
+    nobody = _question(db, "Who stamps approvals?", ids, priority=1, department="")
+    unvetted = _question(db, "Who likes approvals?", ids, priority=None)
+
+    body = client.get("/interview/overview", headers=admin_headers).json()
+    shown = {q["id"]: (q["next_target"] or {}).get("employee_id") for q in body["questions"]}
+    assert shown == {
+        by_department: EMPLOYEE_ID,
+        by_person: EMPLOYEE_ID,
+        nobody: None,
+        unvetted: None,
+    }
+
+    run_interview_tick()
+    assert [employee for employee, _ in sent] == [shown[by_department]]
+
+
 def test_skipped_questions_still_count_toward_cap(
     db: Any, enabled: None, sent: list[tuple[str, str]]
 ) -> None:
