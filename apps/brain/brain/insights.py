@@ -348,11 +348,12 @@ def _undocumented(conn: Any, flows: list[dict[str, Any]]) -> Iterable[Insight]:
         yield insight
 
 
-def _policy_gaps(conn: Any) -> Iterable[Insight]:
+def open_contradictions(conn: Any, kinds: tuple[str, ...]) -> list[tuple[Any, ...]]:
+    """(id, kind, summary, source a, source b, function ids) both sides readable by all."""
     vis_a, params_a = source_visible_sql("sa")
     vis_b, params_b = source_visible_sql("sb")
-    rows = conn.execute(
-        "SELECT k.id::text, k.summary, sa.id::text, sb.id::text, "
+    return conn.execute(
+        "SELECT k.id::text, k.kind, k.summary, sa.id::text, sb.id::text, "
         "  ARRAY(SELECT DISTINCT ef.function_id::text FROM cmap.mention m "
         "        JOIN cmap.entity_function ef ON ef.entity_id = m.entity_id "
         "        WHERE m.id IN (a.from_mention_id, a.to_mention_id) AND ef.weight >= 0.5) "
@@ -363,10 +364,14 @@ def _policy_gaps(conn: Any) -> Iterable[Insight]:
         f"JOIN cmap.source sa ON sa.id = ca.source_id AND {vis_a} "
         "JOIN cmap.chunk cb ON cb.id = b.chunk_id "
         f"JOIN cmap.source sb ON sb.id = cb.source_id AND {vis_b} "
-        "WHERE k.kind = 'policy_vs_practice' AND k.status = 'open'",
-        [*params_a, *params_b],
+        "WHERE k.kind = ANY(%s) AND k.status = 'open' ORDER BY k.id",
+        [*params_a, *params_b, list(kinds)],
     ).fetchall()
-    for contradiction_id, summary, source_a, source_b, function_ids in rows:
+
+
+def _policy_gaps(conn: Any) -> Iterable[Insight]:
+    rows = open_contradictions(conn, ("policy_vs_practice",))
+    for contradiction_id, _, summary, source_a, source_b, function_ids in rows:
         yield Insight(
             "policy_practice_gap", contradiction_id,
             "People do not follow the written rule", str(summary or ""),

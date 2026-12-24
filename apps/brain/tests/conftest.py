@@ -123,6 +123,7 @@ def _clean_cmap() -> None:
             "TRUNCATE cmap.answer_trace, cmap.source, cmap.job, cmap.entity, cmap.community, "
             "cmap.graph_version, cmap.eval_question, cmap.eval_run, cmap.model_seat, "
             "cmap.teams_intake, cmap.review_flag, cmap.correction, cmap.function, "
+            "cmap.insight, cmap.gap, cmap.function_coverage, "
             "cmap.process_flow, cmap.contradiction, cmap.employee_flags, "
             "cmap.correction_note, cmap.interview_conversation, cmap.colab_lease, "
             "cmap.authority_rule, cmap.company_constitution, cmap.business_term, "

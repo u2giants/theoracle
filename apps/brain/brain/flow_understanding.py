@@ -24,6 +24,7 @@ import hashlib
 import json
 import logging
 from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +48,8 @@ MAX_INPUT_STEPS = 160
 # more than once a week, so a busy mailbox cannot turn this into bulk spend.
 DEFAULT_LIMIT = 40
 REFRESH_DAYS = 7
+# #520 D4: how people work changes; what nothing has shown for 18 months may be over.
+STALE_DAYS = 548
 
 CURRENT_FLOW_SQL = "f.lifecycle_state NOT IN ('deprecated', 'superseded')"
 
@@ -309,13 +312,13 @@ def understand_flows(
 def evidence_sources(
     conn: Any, evidence_ids: set[str], employee_id: str | None = None
 ) -> dict[str, dict[str, dict[str, str]]]:
-    """Evidence id → {source id: {id, title, kind}}, live and visible only."""
+    """Evidence id → {source id: {id, title, kind, date}}, live and visible only."""
     if not evidence_ids:
         return {}
     vis_sql, vis_params = source_visible_sql("src", employee_id)
     ids = sorted(evidence_ids)
     rows = conn.execute(
-        "SELECT x.id::text, src.id::text, src.title, src.kind FROM ("
+        "SELECT x.id::text, src.id::text, src.title, src.kind, src.effective_date FROM ("
         "  SELECT r.id, r.chunk_id FROM cmap.relation r "
         "   WHERE r.id = ANY(%s::uuid[]) AND r.retracted_at IS NULL "
         "  UNION ALL SELECT m.id, m.chunk_id FROM cmap.mention m WHERE m.id = ANY(%s::uuid[])"
@@ -324,11 +327,12 @@ def evidence_sources(
         [ids, ids, *vis_params],
     ).fetchall()
     out: dict[str, dict[str, dict[str, str]]] = {}
-    for evidence_id, source_id, title, kind in rows:
+    for evidence_id, source_id, title, kind, dated in rows:
         out.setdefault(evidence_id, {})[source_id] = {
             "id": source_id,
             "title": str(title),
             "kind": str(kind),
+            "date": dated.isoformat() if dated else "",
         }
     return out
 
@@ -381,6 +385,8 @@ def load_main_flows(
             step["performer"] = entities.get(raw["performer_id"])
             step["system"] = entities.get(raw["system_id"])
             step["sources"] = sorted(found.values(), key=lambda s: (s["title"], s["id"]))
+            # #520 D4: the newest source that shows the step.
+            step["last_confirmed"] = max(s["date"] for s in found.values())
             steps.append(step)
         if not steps:
             continue
@@ -403,12 +409,23 @@ def load_main_flows(
     return flows
 
 
+def is_stale(last_confirmed: str | None, today: date | None = None) -> bool:
+    """True when the newest source is older than how long a way of working lasts."""
+    if not last_confirmed:
+        return False
+    limit = (today or datetime.now(UTC).date()) - timedelta(days=STALE_DAYS)
+    return date.fromisoformat(last_confirmed[:10]) < limit
+
+
 def main_flow_lines(flow: dict[str, Any]) -> list[str]:
     """One process as answer context: its steps in order, unknowns said plainly."""
     lines = [
         f"PROCESS {flow['title']} (starts when: {flow['trigger'] or 'not known'} → "
         f"ends with: {flow['outcome'] or 'not known'})"
     ]
+    seen = max((s["last_confirmed"] for s in flow["steps"]), default="")
+    if is_stale(seen):
+        lines[0] += f" [MAY BE OUT OF DATE: newest source is from {seen[:7]}]"
     for s in flow["steps"]:
         who = s["performer"]["name"] if s["performer"] else "not known who"
         line = f"  {s['n']}. {s['name']} (done by: {who}"

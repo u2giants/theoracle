@@ -717,7 +717,7 @@ def _reset(db: Any) -> None:
     db.execute(
         "TRUNCATE cmap.source, cmap.job, cmap.entity, cmap.community, "
         "cmap.graph_version, cmap.eval_question, cmap.eval_run, cmap.translation, "
-        "cmap.review_flag, cmap.proactive_run CASCADE"
+        "cmap.review_flag, cmap.proactive_run, cmap.insight, cmap.gap CASCADE"
     )
     db.commit()
 
@@ -820,9 +820,12 @@ def seed_flow(db: Any, function_id: str) -> dict[str, Any]:
         "Package design",
         [{"name": "Review the package", "performer": "Art Director", "decision": "Good?"}],
     )
+    from brain.gaps import refresh_coverage_scores, refresh_gaps
     from brain.insights import refresh_insights
 
     refresh_insights()
+    refresh_gaps()
+    refresh_coverage_scores()
     return {"flow_id": flow["id"]}
 
 
