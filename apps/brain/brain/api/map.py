@@ -224,7 +224,10 @@ def get_company(user: Annotated[User, Depends(current_user)]) -> dict[str, Any]:
 def _function_counts(conn: Any) -> dict[str, dict[str, int]]:
     """Per function: assigned entities (split into processes and people),
     assigned sources, open conflicts (D3) and open gaps (D3's ``department``
-    column carries the function name)."""
+    column carries the function name). Conflicts count only when both documents
+    are open to every employee (#2081)."""
+    vis_a_sql, vis_a_params = source_visible_sql("sa")
+    vis_b_sql, vis_b_params = source_visible_sql("sb")
     counts: dict[str, dict[str, int]] = {}
     for row in conn.execute(
         "SELECT ef.function_id::text, count(*), "
@@ -251,6 +254,12 @@ def _function_counts(conn: Any) -> dict[str, dict[str, int]]:
         counts.setdefault(str(row[0]), {})["gaps"] = int(row[1])
     for row in conn.execute(
         "SELECT pick.function_id::text, count(*) FROM cmap.contradiction ct "
+        "JOIN cmap.relation ra ON ra.id = ct.relation_a "
+        "JOIN cmap.relation rb ON rb.id = ct.relation_b "
+        "JOIN cmap.chunk ca ON ca.id = ra.chunk_id "
+        "JOIN cmap.chunk cb ON cb.id = rb.chunk_id "
+        f"JOIN cmap.source sa ON sa.id = ca.source_id AND {vis_a_sql} "
+        f"JOIN cmap.source sb ON sb.id = cb.source_id AND {vis_b_sql} "
         "JOIN LATERAL ("
         "  SELECT ef.function_id FROM cmap.relation r "
         "  JOIN cmap.mention m ON m.id IN (r.from_mention_id, r.to_mention_id) "
@@ -259,7 +268,7 @@ def _function_counts(conn: Any) -> dict[str, dict[str, int]]:
         "  GROUP BY ef.function_id ORDER BY sum(ef.weight) DESC LIMIT 1"
         ") pick ON TRUE "
         "WHERE ct.status = 'open' AND ct.kind = ANY(%s) GROUP BY 1",
-        (list(CONFLICT_KINDS),),
+        [*vis_a_params, *vis_b_params, list(CONFLICT_KINDS)],
     ).fetchall():
         counts.setdefault(str(row[0]), {})["contradictions"] = int(row[1])
     return counts
@@ -270,10 +279,19 @@ def _function_issues(
 ) -> dict[str, list[dict[str, str]]]:
     """Per function, the card's top issue lines: open D3 conflict summaries
     first (each conflict belongs to its entities' heaviest function, the same
-    rule D3's gap targeting uses), then open gap questions."""
+    rule D3's gap targeting uses), then open gap questions. A conflict shows only
+    when both documents are open to every employee (#2081)."""
+    vis_a_sql, vis_a_params = source_visible_sql("sa")
+    vis_b_sql, vis_b_params = source_visible_sql("sb")
     issues: dict[str, list[dict[str, str]]] = {}
     sql = (
         "SELECT pick.function_id::text, ct.summary FROM cmap.contradiction ct "
+        "JOIN cmap.relation ra ON ra.id = ct.relation_a "
+        "JOIN cmap.relation rb ON rb.id = ct.relation_b "
+        "JOIN cmap.chunk ca ON ca.id = ra.chunk_id "
+        "JOIN cmap.chunk cb ON cb.id = rb.chunk_id "
+        f"JOIN cmap.source sa ON sa.id = ca.source_id AND {vis_a_sql} "
+        f"JOIN cmap.source sb ON sb.id = cb.source_id AND {vis_b_sql} "
         "JOIN LATERAL ("
         "  SELECT ef.function_id FROM cmap.relation r "
         "  JOIN cmap.mention m ON m.id IN (r.from_mention_id, r.to_mention_id) "
@@ -283,7 +301,7 @@ def _function_issues(
         ") pick ON TRUE "
         "WHERE ct.status = 'open' AND ct.kind = ANY(%s)"
     )
-    params: list[Any] = [list(CONFLICT_KINDS)]
+    params: list[Any] = [*vis_a_params, *vis_b_params, list(CONFLICT_KINDS)]
     if function_id is not None:
         sql += " AND pick.function_id = %s::uuid"
         params.append(function_id)
@@ -599,10 +617,9 @@ def get_community(
 def list_contradictions(
     user: Annotated[User, Depends(current_user)],
 ) -> dict[str, Any]:
-    """Every contradiction row with both quoted statements and their sources."""
-    del user
+    """Contradictions between documents the reader may open, with both quotes."""
     with get_pool().connection() as conn:
-        return {"contradictions": list_rows(conn)}
+        return {"contradictions": list_rows(conn, employee_id=user.employee_id)}
 
 
 @router.get("/entities/{entity_id}")
@@ -680,7 +697,9 @@ def get_entity(
             ).fetchall()
         }
         functions = item_assignments(conn, "entity_function", "entity_id", key)
-        contradictions = entity_contradictions(conn, key)
+        contradictions = entity_contradictions(
+            conn, key, employee_id=user.employee_id
+        )
     grouped: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
     for (
         rel_type,

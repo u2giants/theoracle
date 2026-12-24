@@ -24,6 +24,7 @@ from brain.constitution import clear_cache, sanitize
 from brain.db import get_pool
 from brain.llm import message_content, parse_json_reply, post_chat_json_body
 from brain.seats import frontier_model, stage_model
+from brain.visibility import source_visible_sql
 
 logger = logging.getLogger(__name__)
 
@@ -70,14 +71,17 @@ def _load_passages(conn: Any) -> list[dict[str, str]]:
 
 
 def _load_disagreements(conn: Any) -> list[dict[str, Any]]:
+    # The glossary is shared, so both documents must be open to everyone (#2081).
+    visible, params = source_visible_sql("s")
     rows = conn.execute(
         "SELECT c.summary, array_agg(DISTINCT ch.source_id::text) "
         "FROM cmap.contradiction c "
         "JOIN cmap.relation r ON r.id IN (c.relation_a, c.relation_b) "
         "JOIN cmap.chunk ch ON ch.id = r.chunk_id "
-        "JOIN cmap.source s ON s.id = ch.source_id AND s.retracted_at IS NULL "
-        "WHERE c.status = 'open' GROUP BY c.id, c.summary LIMIT %s",
-        (MAX_DISAGREEMENTS,),
+        "JOIN cmap.source s ON s.id = ch.source_id "
+        "WHERE c.status = 'open' GROUP BY c.id, c.summary "
+        f"HAVING bool_and({visible}) LIMIT %s",
+        [*params, MAX_DISAGREEMENTS],
     ).fetchall()
     return [{"summary": sanitize(r[0], 500), "source_ids": list(r[1])} for r in rows]
 
