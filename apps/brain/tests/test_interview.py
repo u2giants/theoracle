@@ -955,6 +955,75 @@ def test_service_routes_need_token(client: Any) -> None:
     assert client.get(f"/interview/teams/conversation/{EMPLOYEE_ID}").status_code == 401
 
 
+def _is_employee(client: Any, email: str) -> bool:
+    from conftest import TEST_TOKEN
+
+    response = client.post(
+        "/interview/teams/is-employee",
+        json={"email": email},
+        headers={"x-brain-token": TEST_TOKEN},
+    )
+    assert response.status_code == 200
+    assert set(response.json()) == {"active"}
+    return bool(response.json()["active"])
+
+
+def test_is_employee_matches_linked_email(db: Any, client: Any) -> None:
+    linked = "linked.address@test.invalid"
+    assert _is_employee(client, EMPLOYEE_EMAIL.upper()) is True
+    assert _is_employee(client, linked) is False
+    db.execute(
+        "INSERT INTO public.employee_identities (id, employee_id, auth_user_id, email) "
+        "VALUES (gen_random_uuid(), %s, gen_random_uuid(), %s)",
+        (EMPLOYEE_ID, linked),
+    )
+    db.commit()
+    try:
+        assert _is_employee(client, linked) is True
+    finally:
+        db.execute("DELETE FROM public.employee_identities WHERE email = %s", (linked,))
+        db.commit()
+
+
+def test_is_employee_false_for_disabled(db: Any, client: Any) -> None:
+    db.execute(
+        "UPDATE public.employees SET disabled_at = now() WHERE id = %s", (EMPLOYEE_ID,)
+    )
+    db.commit()
+    try:
+        assert _is_employee(client, EMPLOYEE_EMAIL) is False
+    finally:
+        db.execute(
+            "UPDATE public.employees SET disabled_at = NULL WHERE id = %s",
+            (EMPLOYEE_ID,),
+        )
+        db.commit()
+
+
+def test_is_employee_is_service_only(
+    client: Any, user_headers: dict[str, str], admin_headers: dict[str, str]
+) -> None:
+    body = {"email": EMPLOYEE_EMAIL}
+    path = "/interview/teams/is-employee"
+    assert client.post(path, json=body).status_code == 401
+    assert client.post(path, json=body, headers=user_headers).status_code == 403
+    assert client.post(path, json=body, headers=admin_headers).status_code == 403
+
+
+def test_is_employee_writes_nothing(db: Any, client: Any) -> None:
+    """An unknown company address is not registered by being checked."""
+    counts = (
+        "SELECT (SELECT count(*) FROM public.employees), "
+        "(SELECT count(*) FROM cmap.teams_conversation), "
+        "(SELECT count(*) FROM cmap.teams_intake)"
+    )
+    before = db.execute(counts).fetchone()
+    db.commit()
+    assert _is_employee(client, "never.registered@popcre.com") is False
+    assert db.execute(counts).fetchone() == before
+    db.commit()
+
+
 def test_admin_overview_pause_and_route(
     db: Any, client: Any, admin_headers: dict[str, str], user_headers: dict[str, str]
 ) -> None:
