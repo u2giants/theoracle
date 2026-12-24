@@ -20,6 +20,7 @@ from brain.api.functions import _resolve as _function_by_ref
 from brain.api.functions import item_assignments
 from brain.contradictions import entity_contradictions, list_rows
 from brain.db import get_pool
+from brain.flow_understanding import load_main_flows
 from brain.graph.communities import _split_report_md
 from brain.graph.project import _load_edges
 from brain.graph.version import current_graph_version
@@ -425,6 +426,11 @@ def get_function_detail(
         processes = _function_entities(
             conn, function["id"], ("Process",), True, user.employee_id
         )
+        flow_ids = {
+            f["process_entity_id"]: f["id"] for f in load_main_flows(conn, user.employee_id)
+        }
+        for process in processes:
+            process["flow_id"] = flow_ids.get(process["id"])
         people = _function_entities(
             conn, function["id"], FUNCTION_PEOPLE_TYPES, False, user.employee_id
         )
