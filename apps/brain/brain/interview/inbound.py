@@ -11,6 +11,7 @@ to the bot's existing join-meeting command.
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -52,6 +53,13 @@ _EN = strings("en")
 REPLY_STOPPED = _EN.reply_stopped
 REPLY_SKIPPED = _EN.reply_skipped
 REPLY_ANSWERED = _EN.reply_answered
+
+# The bot sends its access token to this address, so only Microsoft's own
+# commercial-cloud Teams host counts (#2079). Exact host over HTTPS: anyone can
+# register another *.trafficmanager.net name. Web twin: lib/teams-service-url.ts.
+_TRUSTED_SERVICE_URL = re.compile(
+    r"https://smba\.trafficmanager\.net(?:/[A-Za-z0-9._~/-]*)?", re.IGNORECASE
+)
 
 _STOP_COMMANDS = {"stop", "停止", "暂停"}
 _RESUME_COMMANDS = {"resume", "continue", "继续", "恢复"}
@@ -319,6 +327,11 @@ def _ensure_employee(
     return str(row[0]), display, None
 
 
+def is_trusted_service_url(value: Any) -> bool:
+    """Whether the bot may talk to this Teams service address."""
+    return isinstance(value, str) and bool(_TRUSTED_SERVICE_URL.fullmatch(value))
+
+
 def store_conversation_ref(
     conn: Any, employee_id: str, conversation_ref: dict[str, Any]
 ) -> None:
@@ -326,9 +339,14 @@ def store_conversation_ref(
 
     F4 chat safety: only a personal (1:1) chat may become the write-back
     target — a group or meeting reference would send later interview
-    questions into that chat. Non-personal references are ignored.
+    questions into that chat. Non-personal references are ignored, and so is
+    one naming a service address that is not Microsoft's (#2079).
     """
     if not intake.is_personal(conversation_ref):
+        return
+    service_url = conversation_ref.get("serviceUrl")
+    if service_url and not is_trusted_service_url(service_url):
+        logger.warning("ignored a Teams conversation reference: untrusted service host")
         return
     conn.execute(
         "INSERT INTO cmap.teams_conversation (employee_id, conversation_ref, updated_at) "
