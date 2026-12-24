@@ -42,11 +42,16 @@ def stage_chat(
     ``model`` overrides the stage's own model; the backup still comes from the
     stage. ``missing_model`` is the caller's text for "no model is set".
     Options left as ``None`` are not sent. ``extra`` holds any other request
-    field, such as ``provider``. With ``parse``, a reply that is not the wanted
-    JSON gets one repair re-ask (``llm.post_chat_json_body``).
+    field, such as ``provider``; it cannot replace the model or messages.
+
+    With ``parse``, a reply that is not the wanted JSON gets one repair re-ask
+    (``llm.post_chat_json_body``). ``parse`` must raise ``error_cls`` for a bad
+    reply: any other error is treated as a fault and is not re-asked.
     """
     if stage not in seats.STAGES:
         raise ValueError(f"unknown model stage {stage!r}")
+    if extra and extra.keys() & {"model", "messages"}:
+        raise ValueError("extra must not set the model or messages")
     model = model or seats.stage_model(settings, stage)
     if not model:
         raise error_cls(
