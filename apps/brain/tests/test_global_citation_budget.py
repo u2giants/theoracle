@@ -98,7 +98,7 @@ def test_rollup_lines_do_not_shift_the_company_findings_evidence(monkeypatch):
         answer, "get_pool", lambda: SimpleNamespace(connection=lambda: nullcontext(conn))
     )
     monkeypatch.setattr(answer, "_load_reports", lambda *_: [company])
-    monkeypatch.setattr(answer, "disagreement_evidence", lambda *_: [])
+    monkeypatch.setattr(answer, "disagreement_evidence", lambda *_, **__: [])
     monkeypatch.setattr(answer, "_global_passages", lambda *_: ([], [], []))
     monkeypatch.setattr(answer, "_tokens", lambda text: len(text.split()))
     monkeypatch.setattr(

@@ -27,3 +27,34 @@ def test_failed_step_does_not_stop_the_others_and_fails_the_job(
     db.execute("UPDATE cmap.job SET state = 'done', created_at = now() - interval '25 hours'")
     db.commit()
     assert consultant.maybe_queue_consultant_refresh() is True
+
+
+def test_worker_schedules_and_handles_the_daily_pass(db: Any) -> None:
+    from brain import worker
+
+    assert worker.HANDLERS["consultant_refresh"] is consultant.handle_consultant_refresh
+    assert "consultant_refresh" in worker.scheduled_worker_kinds(4)
+    worker._run_main_schedules()
+    db.rollback()
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'consultant_refresh' AND state = 'queued'"
+    ).fetchone() == (1,)
+
+
+@pytest.mark.parametrize(
+    ("read", "waiting", "others_run", "queued"),
+    [(5, 3, False, 1), (5, 0, True, 0), (0, 3, True, 0)],
+)
+def test_unread_processes_come_first_and_the_next_run_follows_soon(
+    db: Any, monkeypatch: pytest.MonkeyPatch, read: int, waiting: int, others_run: bool, queued: int
+) -> None:
+    ran: list[str] = []
+    monkeypatch.setattr(consultant, "STEPS", (
+        ("flows", lambda: {"read": read, "waiting": waiting}), ("gaps", lambda: ran.append("gaps")),
+    ))
+    consultant.handle_consultant_refresh({})
+    assert bool(ran) is others_run
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'consultant_refresh' "
+        "AND run_after BETWEEN now() + interval '4 minutes' AND now() + interval '6 minutes'"
+    ).fetchone() == (queued,)

@@ -22,6 +22,9 @@ export function recallApiKey(): string {
   return key;
 }
 
+// Same allowance as the Svix libraries: five minutes either way.
+const MAX_MESSAGE_AGE_SECONDS = 300;
+
 export function verifyRecallRequest(args: {
   secret: string;
   headers: Headers;
@@ -42,6 +45,12 @@ export function verifyRecallRequest(args: {
   }
   if (!msgId || !msgTimestamp || !msgSignature) {
     throw new Error('Missing Recall verification headers');
+  }
+  // Every retry carries the time of that attempt, so a genuine late retry is
+  // still fresh; only a replayed copy is old (#2085).
+  const ageSeconds = Math.abs(Date.now() / 1000 - Number(msgTimestamp));
+  if (!/^\d{1,12}$/.test(msgTimestamp) || ageSeconds > MAX_MESSAGE_AGE_SECONDS) {
+    throw new Error('Recall message is too old or has a bad timestamp');
   }
 
   const key = Buffer.from(secret.slice('whsec_'.length), 'base64');

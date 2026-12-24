@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import time
 import uuid
 from typing import Any
 
@@ -26,6 +27,7 @@ logger = logging.getLogger(__name__)
 UNANSWERED = "unanswered_question"
 # Each costs one full answer, so a day's pass is small and goes round in turn.
 RECHECKS_PER_DAY = 5
+RECHECK_SECONDS = 180.0
 QUESTION_WEIGHT = 40
 NOTED = (
     "Oracle has kept your question and will show here when it can answer it. "
@@ -167,7 +169,12 @@ def refresh_unanswered() -> dict[str, int]:
         asked = [(*row, history_of(conn, row[4], row[5], row[2])) for row in due]
         conn.commit()
     filled = 0
+    done = 0
+    deadline = time.monotonic() + RECHECK_SECONDS
     for gap_id, _, _, question, conversation_id, employee_id, history in asked:
+        if time.monotonic() >= deadline:
+            break  # the longest-waiting go first again tomorrow
+        done += 1
         result = answer_question(
             question, "auto", history, surface="web", employee_id=employee_id
         )
@@ -190,7 +197,7 @@ def refresh_unanswered() -> dict[str, int]:
             (UNANSWERED,),
         )
         conn.commit()
-    return {"asked_again": len(asked), "answered": filled}
+    return {"asked_again": done, "answered": filled}
 
 
 def load_answerable(conn: Any, employee_id: str) -> list[dict[str, str]]:
