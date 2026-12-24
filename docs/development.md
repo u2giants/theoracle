@@ -60,6 +60,8 @@ Run these before pushing changes that affect runtime code:
 ```bash
 pnpm typecheck
 pnpm --filter @oracle/web build
+pnpm --filter @oracle/web test
+pnpm --filter @oracle/web lint
 ```
 
 `pnpm verify:vercel-contract` checks that `vercel.json` delegates to `build:vercel`.

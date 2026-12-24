@@ -6,7 +6,7 @@ import logging
 import re
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -21,17 +21,29 @@ _pool: ConnectionPool | None = None
 # #1920: worker threads fill the shared pool, so a question (and the health
 # check) waited for a connection until its searches ran out of time.
 _question_pool: ConnectionPool | None = None
-_FOR_QUESTION: ContextVar[bool] = ContextVar("for_question", default=False)
+# Every other API request waited the same way behind the jobs. They get a pool of
+# their own too, so a slow page cannot use up the questions' connections.
+_page_pool: ConnectionPool | None = None
+_USED_BY: ContextVar[str] = ContextVar("connections_used_by", default="jobs")
 
 
 @contextmanager
-def question_connections() -> Iterator[None]:
-    """Take connections from the questions' own pool inside this block."""
-    token = _FOR_QUESTION.set(True)
+def _connections_for(user: str) -> Iterator[None]:
+    token = _USED_BY.set(user)
     try:
         yield
     finally:
-        _FOR_QUESTION.reset(token)
+        _USED_BY.reset(token)
+
+
+def question_connections() -> AbstractContextManager[None]:
+    """Take connections from the questions' own pool inside this block."""
+    return _connections_for("questions")
+
+
+def page_connections() -> AbstractContextManager[None]:
+    """Take connections from the API requests' own pool inside this block."""
+    return _connections_for("pages")
 
 
 def uuid_ranges(buckets: int = 32) -> list[tuple[str, str]]:
@@ -101,27 +113,29 @@ class _SharedPool(ConnectionPool):
 
 
 def get_pool(settings: Settings | None = None) -> ConnectionPool:
-    """Return the process-wide connection pool, creating it on first use."""
-    global _pool, _question_pool
-    for_question = _FOR_QUESTION.get()
-    pool = _question_pool if for_question else _pool
+    """Return the caller's process-wide connection pool, creating it on first use."""
+    global _pool, _question_pool, _page_pool
+    used_by = _USED_BY.get()
+    pool = {"questions": _question_pool, "pages": _page_pool, "jobs": _pool}[used_by]
     if pool is None:
         cfg = settings if settings is not None else get_settings()
         if cfg.database_url is None:
             raise RuntimeError("DATABASE_URL is not set")
-        pool = (ConnectionPool if for_question else _SharedPool)(
+        pool = (_SharedPool if used_by == "jobs" else ConnectionPool)(
             conninfo=cfg.database_url,
             min_size=1,
-            max_size=(
-                cfg.brain_db_question_pool_size
-                if for_question
-                else cfg.brain_db_pool_size
-            ),
+            max_size={
+                "questions": cfg.brain_db_question_pool_size,
+                "pages": cfg.brain_db_page_pool_size,
+                "jobs": cfg.brain_db_pool_size,
+            }[used_by],
             configure=_configure_connection,
             open=True,
         )
-        if for_question:
+        if used_by == "questions":
             _question_pool = pool
+        elif used_by == "pages":
+            _page_pool = pool
         else:
             _pool = pool
     return pool
@@ -221,9 +235,17 @@ def lane_for(kind: str, lane: str | None = None) -> str:
 ENTITY_WRITE_LOCK = 604_0001
 
 
-def lock_entity_writes(conn: psycopg.Connection) -> None:
-    """Hold the entity-write lock until this transaction ends."""
+def lock_entity_writes(conn: psycopg.Connection, max_wait: str = "20min") -> None:
+    """Hold the entity-write lock until this transaction ends.
+
+    Only the wait gets ``max_wait``: the line alone outlived the 2-minute
+    statement limit and failed the job that stood in it (#768, #1920). The
+    caller's own limit is back before its next statement.
+    """
+    previous = conn.execute("SELECT current_setting('statement_timeout')").fetchone()[0]
+    conn.execute("SELECT set_config('statement_timeout', %s, true)", (max_wait,))
     conn.execute("SELECT pg_advisory_xact_lock(%s)", (ENTITY_WRITE_LOCK,))
+    conn.execute("SELECT set_config('statement_timeout', %s, true)", (previous,))
 
 
 def try_entity_write_lock(conn: psycopg.Connection, wait_seconds: float) -> bool:

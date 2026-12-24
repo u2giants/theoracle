@@ -31,7 +31,7 @@ class WorksheetCompactionError(ValueError):
     """The worksheet cannot be safely compacted under the current limits."""
 
 
-def compact_worksheet(
+def compact_worksheet(  # noqa: C901 - over the limit before the check existed
     source: BinaryIO,
     destination: BinaryIO,
     *,

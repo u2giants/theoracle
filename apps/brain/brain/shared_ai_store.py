@@ -19,6 +19,10 @@ _SUPABASE_ROOT_CA = Path(__file__).with_name("supabase-root-2021.crt")
 _TIMEOUT_SECONDS = 5
 _Result = TypeVar("_Result")
 
+# Model, provider, task scope, outcome, detail; and the longest text kept of each.
+ObservationRow = tuple[str, str, str, str, str | None]
+_OBSERVATION_LIMITS = (200, 200, 100, 100, 500)
+
 
 class _SharedConnection(psycopg.Connection):
     deadline: float
@@ -39,15 +43,19 @@ class _SharedConnection(psycopg.Connection):
             raise
 
 
-@contextmanager
-def _connect(database_url: str, *, read_only: bool = False) -> Iterator[_SharedConnection]:
-    conn = _SharedConnection.connect(
+def _open(database_url: str) -> _SharedConnection:
+    return _SharedConnection.connect(
         database_url,
         connect_timeout=_TIMEOUT_SECONDS,
         sslmode="verify-full",
         sslrootcert=str(_SUPABASE_ROOT_CA),
         prepare_threshold=None,
     )
+
+
+@contextmanager
+def _connect(database_url: str, *, read_only: bool = False) -> Iterator[_SharedConnection]:
+    conn = _open(database_url)
     conn.deadline = monotonic() + _TIMEOUT_SECONDS
     with closing(conn), conn:
         conn.read_only = read_only
@@ -89,12 +97,41 @@ def read_runtime_config(database_url: str) -> dict[str, Any]:
         return config
 
 
-def append_provider_observation(
-    database_url: str, model: str, provider: str, scope: str,
-    outcome: str, detail: str | None,
-) -> None:
-    with _connect(database_url) as conn:
-        conn.execute(
-            "SELECT core.report_oracle_ai_provider_observation(%s, %s, %s, %s, %s)",
-            (model, provider, scope, outcome, detail),
-        )
+def _observation_text(value: str | None, limit: int) -> str | None:
+    # Postgres text cannot hold a NUL character.
+    return None if value is None else value[:limit].replace("\x00", "")
+
+
+class ObservationStore:
+    """One reused connection for provider observations; used by one thread only."""
+
+    def __init__(self) -> None:
+        self._conn: _SharedConnection | None = None
+
+    def append(self, database_url: str, rows: list[ObservationRow]) -> None:
+        """Save every row in one committed statement, or none of them."""
+        columns = [
+            [_observation_text(value, limit) for value in column]
+            for column, limit in zip(
+                zip(*rows, strict=True), _OBSERVATION_LIMITS, strict=True,
+            )
+        ]
+        if self._conn is None or self._conn.closed:
+            self._conn = _open(database_url)
+        conn = self._conn
+        conn.deadline = monotonic() + _TIMEOUT_SECONDS
+        try:
+            with conn.transaction():
+                conn.execute("SET LOCAL statement_timeout = '5s'")
+                conn.execute(
+                    "SELECT count(core.report_oracle_ai_provider_observation("
+                    "r.model, r.provider, r.scope, r.outcome, r.detail)) "
+                    "FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::text[]) "
+                    "AS r(model, provider, scope, outcome, detail)",
+                    columns,
+                )
+        except BaseException:
+            # Never reuse a connection whose state is unknown.
+            self._conn = None
+            conn.close()
+            raise

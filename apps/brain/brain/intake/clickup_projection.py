@@ -843,7 +843,7 @@ def prune_direct_actor_evidence(conn: Any, source_ids: list[str]) -> None:
         )
 
 
-def _load_identities(
+def _load_identities(  # noqa: C901 - over the limit before the check existed
     conn: Any,
     teams: list[dict],
     catalog: Catalog,

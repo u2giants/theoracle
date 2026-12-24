@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import re
 import threading
+from contextlib import ExitStack
 from pathlib import Path
+from typing import Any
 
 import pytest
+from fastapi import Depends
+from fastapi.testclient import TestClient
+from psycopg_pool import PoolTimeout
 
 from brain import questions, worker
-from brain.db import get_pool
+from brain.config import get_settings
+from brain.db import get_pool, page_connections
 
 
 def test_jobs_wait_only_while_a_question_is_answered(
@@ -73,17 +79,58 @@ def test_a_question_has_its_own_connections(monkeypatch: pytest.MonkeyPatch) -> 
         database_url = "postgresql://unused"
         brain_db_pool_size = 13
         brain_db_question_pool_size = 10
+        brain_db_page_pool_size = 6
 
     monkeypatch.setattr(db_mod, "ConnectionPool", Pool)
     monkeypatch.setattr(db_mod, "_SharedPool", Pool)
     monkeypatch.setattr(db_mod, "_pool", None)
     monkeypatch.setattr(db_mod, "_question_pool", None)
+    monkeypatch.setattr(db_mod, "_page_pool", None)
     shared = get_pool(Cfg())  # type: ignore[arg-type]
     with questions.answering():
         mine = get_pool(Cfg())  # type: ignore[arg-type]
-    assert mine is not shared
+    with db_mod.page_connections():
+        page = get_pool(Cfg())  # type: ignore[arg-type]
+        with questions.answering():
+            assert get_pool(Cfg()) is mine  # type: ignore[arg-type]
+        assert get_pool(Cfg()) is page  # type: ignore[arg-type]
+    assert len({id(shared), id(mine), id(page)}) == 3
     assert get_pool(Cfg()) is shared  # type: ignore[arg-type]
-    assert made == [13, 10]
+    assert made == [13, 10, 6]
+
+
+def test_a_page_answers_while_jobs_hold_every_shared_connection(
+    db: Any, client: TestClient, user_headers: dict[str, str]
+) -> None:
+    del db
+    with ExitStack() as held:
+        for _ in range(get_settings().brain_db_pool_size):
+            held.enter_context(get_pool().connection(timeout=10))
+        with pytest.raises(PoolTimeout), get_pool().connection(timeout=0.1):
+            pass
+        response = client.get("/map/company", headers=user_headers)
+    assert response.status_code == 200
+
+
+def test_privacy_checks_pass_while_slow_pages_hold_every_page_connection(
+    db: Any, client: TestClient, user_headers: dict[str, str]
+) -> None:
+    """Questions go through the same checks, so a full page pool must not stop them."""
+    del db
+    from brain.api.deps import current_user
+    from brain.main import app
+
+    path = "/test-only-no-database"
+    app.add_api_route(path, lambda: {}, dependencies=[Depends(current_user)])
+    try:
+        with ExitStack() as held:
+            with page_connections():
+                for _ in range(get_settings().brain_db_page_pool_size):
+                    held.enter_context(get_pool().connection(timeout=10))
+            response = client.get(path, headers=user_headers)
+    finally:
+        app.router.routes.pop()
+    assert response.status_code == 200
 
 
 def test_a_running_job_pauses_at_its_next_connection(

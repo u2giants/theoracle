@@ -24,6 +24,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+  "mypy==2.5.0",
   "pytest>=8",
   "ruff>=0.8",
 ]
@@ -44,3 +45,95 @@ target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I", "UP", "B"]
+
+[tool.mypy]
+# The service runs on Linux; same result on every computer.
+python_version = "3.12"
+platform = "linux"
+packages = ["brain"]
+ignore_missing_imports = true
+check_untyped_defs = true
+warn_unused_ignores = true
+
+# Files that had mismatches before the check existed (#2107); this list may only shrink.
+[[tool.mypy.overrides]]
+module = [
+  "brain.answer.answer",
+  "brain.api.authority",
+  "brain.api.colab",
+  "brain.api.correction_notes",
+  "brain.api.decisions",
+  "brain.api.entities",
+  "brain.api.eval",
+  "brain.api.flags",
+  "brain.api.flows",
+  "brain.api.functions",
+  "brain.api.intake",
+  "brain.api.map",
+  "brain.api.mcp",
+  "brain.api.process_reality",
+  "brain.api.sources",
+  "brain.api.structured",
+  "brain.colab_packet",
+  "brain.constitution",
+  "brain.contradictions",
+  "brain.conversations",
+  "brain.db",
+  "brain.directory_sync",
+  "brain.eval.a1_graph_capture",
+  "brain.eval.audit_questions",
+  "brain.eval.gate",
+  "brain.eval.run",
+  "brain.eval.source_coverage",
+  "brain.extract.decisions",
+  "brain.extract.events",
+  "brain.extract.flat",
+  "brain.extract.order_history",
+  "brain.extract.relations",
+  "brain.extract.structured",
+  "brain.extract.tables",
+  "brain.function_assign",
+  "brain.graph.communities",
+  "brain.graph.project",
+  "brain.graph_ms",
+  "brain.intake.bakeoff",
+  "brain.intake.clean",
+  "brain.intake.clickup",
+  "brain.intake.clickup_docs",
+  "brain.intake.clickup_fields",
+  "brain.intake.clickup_files",
+  "brain.intake.clickup_history_recovery",
+  "brain.intake.clickup_inventory",
+  "brain.intake.clickup_projection",
+  "brain.intake.collect",
+  "brain.intake.gate",
+  "brain.intake.graph_chats",
+  "brain.intake.graph_mail",
+  "brain.intake.ingest",
+  "brain.intake.sizing",
+  "brain.interview.converse",
+  "brain.interview.inbound",
+  "brain.llm",
+  "brain.llm_batch",
+  "brain.passage_index",
+  "brain.proactive",
+  "brain.process_mining",
+  "brain.process_pass",
+  "brain.provider_registry",
+  "brain.read.attachment_batch",
+  "brain.read.office",
+  "brain.read.pipeline",
+  "brain.read.xlsx_compaction",
+  "brain.recommend.recommend",
+  "brain.resolve.bitemporal",
+  "brain.resolve.exchanges",
+  "brain.resolve.parties",
+  "brain.resolve.resolve",
+  "brain.resolve.roles",
+  "brain.route_guard",
+  "brain.smoke",
+  "brain.storage",
+  "brain.visibility",
+  "brain.worker",
+]
+ignore_errors = true

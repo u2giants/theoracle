@@ -2,6 +2,7 @@
 
 import json
 import os
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +15,7 @@ from psycopg.waiting import Wait
 
 from brain import llm, provider_registry, seats, shared_ai_store
 from brain.config import Settings
+from brain.provider_reporter import ProviderReporter
 
 _VECTORS = json.loads(
     (Path(__file__).parent / "fixtures/ai-provider-registry-test-vectors.json").read_text()
@@ -269,8 +271,8 @@ def test_uses_shared_settings_connection_for_rules_and_observations(monkeypatch)
     monkeypatch.setattr(seats, "_fetch_shared_ai_payload", unexpected_http)
     monkeypatch.setattr(provider_registry, "urlopen", unexpected_http)
     monkeypatch.setattr(
-        provider_registry, "append_provider_observation",
-        lambda *args: observation.append(args),
+        provider_registry, "_observation_store",
+        SimpleNamespace(append=lambda *args: observation.append(args)),
     )
     config = Settings(
         shared_ai_database_url="shared-db-test",
@@ -278,12 +280,10 @@ def test_uses_shared_settings_connection_for_rules_and_observations(monkeypatch)
         supabase_service_role_key="oracle-storage-test",
     )
     assert seats.shared_provider_rules(config) == [rule]
-    provider_registry._send_observation(
-        "anthropic/test", "example/fp4", "text", "timeout", None, config,
-    )
-    assert observation == [
-        ("shared-db-test", "anthropic/test", "example/fp4", "text", "timeout", None),
-    ]
+    monkeypatch.setattr(provider_registry, "get_settings", lambda: config)
+    row = ("anthropic/test", "example/fp4", "text", "timeout", None)
+    assert provider_registry._send_observations([row]) == 1
+    assert observation == [("shared-db-test", [row])]
 
 
 def test_shared_settings_failure_does_not_retry_document_database(monkeypatch, caplog):
@@ -297,9 +297,10 @@ def test_shared_settings_failure_does_not_retry_document_database(monkeypatch, c
 
     monkeypatch.setattr(seats, "read_runtime_config", unavailable)
     monkeypatch.setattr(seats, "_fetch_shared_ai_payload", unexpected_http)
-    monkeypatch.setattr(provider_registry, "append_provider_observation", unavailable)
+    monkeypatch.setattr(
+        provider_registry, "_observation_store", SimpleNamespace(append=unavailable)
+    )
     monkeypatch.setattr(provider_registry, "urlopen", unexpected_http)
-    monkeypatch.setattr(provider_registry, "_observation_next_warning", 0.0)
     config = Settings(
         shared_ai_database_url="shared-db-test",
         supabase_url="https://oracle-storage.test",
@@ -310,14 +311,21 @@ def test_shared_settings_failure_does_not_retry_document_database(monkeypatch, c
     monkeypatch.setattr(provider_registry, "shared_provider_rules", seats.shared_provider_rules)
     with pytest.raises(provider_registry.ProviderRegistryUnavailable, match="temporarily unavailable"):
         provider_registry.apply_to_payload({"model": "anthropic/test"}, ["text"])
-    for _ in range(2):
-        provider_registry._send_observation(
-            "anthropic/test", "example/fp4", "text", "timeout", None, config,
-        )
-    warnings = [rec for rec in caplog.records if rec.name == "brain.provider_registry"]
-    assert [(rec.levelname, rec.message) for rec in warnings] == [
-        ("WARNING", "Shared OpenRouter provider observation failed: ConnectionError"),
-    ]
+    retried = threading.Event()
+    waits = []
+
+    def sleep(seconds):
+        waits.append(seconds)
+        if len(waits) == 2:
+            retried.set()
+            threading.Event().wait()  # park this daemon worker
+
+    reporter = ProviderReporter(provider_registry._send_observations, sleep=sleep)
+    reporter.submit(("anthropic/test", "example/fp4", "text", "timeout", None))
+    assert retried.wait(5)
+    warnings = [rec for rec in caplog.records if rec.name == "brain.provider_reporter"]
+    assert [rec.levelname for rec in warnings] == ["WARNING"]
+    assert "observation failed: ConnectionError" in warnings[0].message
 
 
 def test_shared_database_wait_closes_stalled_socket():
@@ -539,8 +547,6 @@ def test_empty_answer_observation_carries_serving_host(monkeypatch):
 
 def test_provider_lookup_never_runs_on_the_calling_thread(monkeypatch):
     """#1212: a cache miss reads OpenRouter, so only the observation worker may do it."""
-    import threading
-
     done = threading.Event()
     seen = []
 
@@ -548,17 +554,20 @@ def test_provider_lookup_never_runs_on_the_calling_thread(monkeypatch):
         seen.append(threading.current_thread() is threading.main_thread())
         return "relace/fp4"
 
-    def send(_model, slug, scope, *_args):
-        seen.append((slug, scope))
-        if scope == "b":
+    def append(_url, rows):
+        seen.extend((slug, scope) for _model, slug, scope, *_rest in rows)
+        if rows[-1][2] == "b":
             done.set()
 
-    monkeypatch.setattr(provider_registry, "get_settings", Settings)
+    config = Settings(shared_ai_database_url="shared-db-test")
+    monkeypatch.setattr(provider_registry, "get_settings", lambda: config)
     monkeypatch.setattr(provider_registry, "provider_tag_for_name", lookup)
-    monkeypatch.setattr(provider_registry, "_send_observation", send)
+    monkeypatch.setattr(provider_registry, "_observation_store", SimpleNamespace(append=append))
     provider_registry.report_observation("z-ai/test", "Relace", ("a", "b"), "other", "empty")
     assert done.wait(5)
-    assert seen == [False, ("relace/fp4", "a"), ("relace/fp4", "b")]
+    assert provider_registry.flush_observations()
+    assert True not in seen
+    assert [item for item in seen if item is not False] == [("relace/fp4", "a"), ("relace/fp4", "b")]
 
 
 def test_unknown_provider_falls_back_to_header_then_error_metadata(monkeypatch):

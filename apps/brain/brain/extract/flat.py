@@ -730,7 +730,7 @@ def _no_passage_read(source_id: str) -> bool:
         ).fetchone()[0] is True
 
 
-def handle_classify_extract(
+def handle_classify_extract(  # noqa: C901 - over the limit before the check existed
     job: dict[str, Any], *, should_pause: Callable[[], bool] | None = None
 ) -> FlatProgress | None:
     """Classify every chunk of one source and extract its flat mentions."""

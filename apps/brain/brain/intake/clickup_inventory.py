@@ -784,7 +784,7 @@ def _select_sample_tasks(
     return prioritized
 
 
-def collect_inventory(
+def collect_inventory(  # noqa: C901 - over the limit before the check existed
     client: httpx.Client,
     *,
     sample_details: int = 60,

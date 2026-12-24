@@ -1539,7 +1539,7 @@ def _skip_slow_window(
     return True
 
 
-def _run_message_batch(
+def _run_message_batch(  # noqa: C901 - over the limit before the check existed
     pending: list[tuple[str, list[WindowEntry]]],
     model: str,
     prompt_hash: str,
@@ -2077,7 +2077,7 @@ def _is_colab_offload(source_id: str) -> bool:
     return bool(row and row[0])
 
 
-def handle_relations(job: dict[str, Any]) -> None:
+def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limit before the check existed
     """Extract relations for every non-chatter chunk of one source."""
     payload = job.get("payload") or {}
     source_id = str(payload.get("source_id") or "")
