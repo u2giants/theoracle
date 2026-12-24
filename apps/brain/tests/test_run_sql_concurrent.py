@@ -2,6 +2,7 @@
 
 import pytest
 
+from brain.config import get_settings
 from brain.db import get_pool, run_sql
 
 _VALID = (
@@ -39,14 +40,16 @@ def test_start_up_defers_concurrent_index_files(db, monkeypatch):
     from brain import migrate as migrate_mod
 
     ran: list[str] = []
-    monkeypatch.setattr(migrate_mod, "run_sql", lambda path: ran.append(path.name))
+    monkeypatch.setattr(
+        migrate_mod, "run_sql", lambda path, **kw: ran.append(path.name)
+    )
     names = [p.name for p in sorted(migrate_mod.SQL_DIR.glob("*.sql"))]
     concurrent = [
         n for n in names if migrate_mod.is_concurrent_index(migrate_mod.SQL_DIR / n)
     ]
     assert "071_process_event_activity_index.sql" in concurrent
 
-    migrate_mod.migrate()
+    migrate_mod.migrate(replay_all=True)
     assert ran == [n for n in names if n not in concurrent]
 
     ran.clear()
@@ -55,6 +58,8 @@ def test_start_up_defers_concurrent_index_files(db, monkeypatch):
 
     # The standalone command has no background step, so it builds everything.
     ran.clear()
+    monkeypatch.setenv("BRAIN_MIGRATE_REPLAY_ALL", "true")
+    get_settings.cache_clear()
     migrate_mod.main()
     assert sorted(ran) == names
 

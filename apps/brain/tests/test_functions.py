@@ -18,12 +18,12 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from conftest import reseed
 from psycopg.errors import ForeignKeyViolation
 from psycopg.types.json import Json
 
 from brain.config import get_settings
 from brain.function_assign import backfill_eval_functions, handle_function_assign
-from brain.migrate import migrate
 
 SEEDED = [
     ("sales-customer-accounts", "Sales & Customer Accounts"),
@@ -52,8 +52,8 @@ def _by_key(rows: list[dict[str, Any]], key: str) -> dict[str, Any]:
 
 @pytest.fixture()
 def seeded(client: Any, admin_headers: dict[str, str]) -> list[dict[str, Any]]:
-    """Land the C1 seed (the migration re-runs it) after the per-test truncate."""
-    migrate()
+    """Land the C1 seed after the per-test truncate."""
+    reseed()
     return _list(client, admin_headers)
 
 
@@ -127,9 +127,9 @@ def test_seed_and_edit_roundtrip(
     assert _by_key(rows, "purchasing-quotes")["active"] is False
     assert "Purchasing Quotes" in _by_key(rows, "sourcing-vendor-management")["aliases"]
 
-    # Idempotent re-migration: no duplicate keys, and the owner's edits survive.
-    migrate()
-    migrate()
+    # Idempotent re-seed: no duplicate keys, and the owner's edits survive.
+    reseed()
+    reseed()
     rows = _list(client, admin_headers)
     assert len(rows) == len(SEEDED) + 1
     assert _by_key(rows, "sampling")["name"] == "Sampling & Fit"
@@ -138,10 +138,10 @@ def test_seed_and_edit_roundtrip(
 
 
 def test_reseed_is_idempotent(seeded: list[dict[str, Any]], db: Any) -> None:
-    """Re-running the migration twice keeps exactly the seeded 13 rows."""
+    """Re-running the seed twice keeps exactly the seeded 13 rows."""
     del seeded
-    migrate()
-    migrate()
+    reseed()
+    reseed()
     rows = db.execute("SELECT key FROM cmap.function ORDER BY sort").fetchall()
     assert [row[0] for row in rows] == [key for key, _ in SEEDED]
 
@@ -151,7 +151,6 @@ def test_functions_require_token_and_admin(
 ) -> None:
     """The vocabulary is readable by any employee; every mutation is
     login + admin (401 without the token, 403 for non-admins)."""
-    migrate()
     assert client.get("/functions").status_code == 401
     assert (
         client.get("/functions", headers={"x-brain-token": "wrong"}).status_code == 401
@@ -472,7 +471,7 @@ def test_handoff_entity_in_two_functions(
 
     del assign_env
     monkeypatch.setattr(fa_mod, "ENTITY_FUNCTION_BATCH_SIZE", 1)
-    migrate()
+    reseed()
     source = _seed_source(db)
     chunk_a = _seed_chunk(db, source, "The licensing team signs off the package.", 0)
     chunk_b = _seed_chunk(db, source, "The sample room reviews the physical sample.", 1)
@@ -507,7 +506,7 @@ def test_admin_assignment_survives_rerun(
     """origin='admin' rows set on the source and entity pages are never
     overwritten by a re-run; only the auto rows are recomputed."""
     del assign_env
-    migrate()
+    reseed()
     source = _seed_source(db, "Spec")
     chunk_a = _seed_chunk(db, source, "Design rework on the specification.", 0)
     entity = _seed_entity(db, "Spec rework")
@@ -558,7 +557,7 @@ def test_hint_is_prior_not_override(
     """department_hint and the speaker's profile department are strong priors:
     they add and lift, but never remove or cap the passage's own evidence."""
     del assign_env
-    migrate()
+    reseed()
     db.execute(
         "INSERT INTO public.employees (id, email, name, role) "
         "VALUES ('00000000-0000-4000-8000-0000000000c1', 'ada@test.invalid', 'Ada', '') "
@@ -604,7 +603,7 @@ def test_hint_is_prior_not_override(
 def test_eval_question_functions_backfilled(db: Any) -> None:
     """eval_question.function is pre-filled from the B1 question metadata,
     idempotently, and an admin's later edit is never clobbered."""
-    migrate()
+    reseed()
     data = json.loads(
         (Path(__file__).resolve().parents[1] / "eval" / "questions.b1.json").read_text(
             encoding="utf-8"
@@ -747,7 +746,7 @@ def test_decision_scores_become_weights_top_three(
     """Decisions scores above threshold become weights, capped to the strongest three."""
     from brain import function_assign as fa_mod
 
-    migrate()
+    reseed()
     monkeypatch.setenv("BRAIN_DECISION_MODEL", "liquid/d1.3-ultra")
     monkeypatch.setenv("BRAIN_DECISION_FUNCTION_THRESHOLD", "0.25")
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-test")
@@ -799,7 +798,7 @@ def test_decision_failure_falls_back_to_model(
     (and never a frontier model when relations_messages is seated, rule L9)."""
     from brain import function_assign as fa_mod
 
-    migrate()
+    reseed()
     monkeypatch.setenv("BRAIN_DECISION_MODEL", "liquid/d1.3-ultra")
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-test")
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "frontier/forbidden-model")
@@ -853,7 +852,7 @@ def test_priors_still_apply_on_decision_path(
     the OpenRouter Decisions path."""
     from brain import function_assign as fa_mod
 
-    migrate()
+    reseed()
     db.execute(
         "INSERT INTO public.employees (id, email, name, role) "
         "VALUES ('00000000-0000-4000-8000-0000000000d2', 'carlos@test.invalid', 'Carlos', '') "
@@ -929,7 +928,7 @@ def test_assign_sources_functions_scoped_and_preserves_admin(
     from brain import function_assign as fa_mod
 
     del assign_env
-    migrate()
+    reseed()
     _fake_classifier(
         monkeypatch,
         {

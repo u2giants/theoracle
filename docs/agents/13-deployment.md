@@ -26,7 +26,18 @@ How deployment works today:
 2. `pr-check.yml` installs dependencies, runs `verify:vercel-contract`, builds `@oracle/web`, runs the remaining DB guards, then runs `pnpm db:check-drift` against production (requires `PROD_DIRECT_URL`; skips gracefully if absent).
 3. Vercel auto-deploys the web app from GitHub using `vercel.json` (`pnpm run build:vercel`).
 4. The brain image is built and published by `brain-image.yml`; Coolify runs it.
-5. The brain applies its own `cmap` schema (`apps/brain/brain/sql/*.sql`, idempotent) at every start-up (`brain/__main__.py`); a failure stops the new container. The web app's database migrations are applied manually with `pnpm db:migrate` before shipping code that depends on them. Hand-written `migrations/sql/*.sql` files MAY be applied via Supabase MCP `apply_migration`; generated `0NNN_*.sql` files MUST go through `pnpm db:migrate` (otherwise the journal drifts — see incident 2026-05-28).
+5. The brain applies its own `cmap` schema (`apps/brain/brain/sql/*.sql`) at start-up (`brain/__main__.py`), running only new or changed files; a failure stops the new container. See "Brain setup files" below. The web app's database migrations are applied manually with `pnpm db:migrate` before shipping code that depends on them. Hand-written `migrations/sql/*.sql` files MAY be applied via Supabase MCP `apply_migration`; generated `0NNN_*.sql` files MUST go through `pnpm db:migrate` (otherwise the journal drifts — see incident 2026-05-28).
+
+### Brain setup files
+
+At start-up `brain/migrate.py` compares each file in `apps/brain/brain/sql/` with the table `cmap.schema_file` (name, content fingerprint, time applied, seconds). It runs a file when its name is new or its content changed, and records it in the same transaction. A failed file is not recorded and runs again at the next start. One container applies files at a time; a second waits up to 15 minutes. The log line `migrate files: N applied, N skipped` sums up each start.
+
+- **Add a change:** add a new file with the next unused number (a test refuses a repeated one). Never rename a file: the name is its identity.
+- **Prefer a new file to editing an old one.** An edited file runs again alone, and later files do not, so an edit must not undo what a later file set.
+- **Keep every file safe to repeat:** an edit, a forced replay or an older image can run it again.
+- **Do not repair rows here that live code still creates.** The file runs once. Fix the code that creates them, or use a scheduled job.
+- **Force a full replay:** set `BRAIN_MIGRATE_REPLAY_ALL=true` in Coolify, restart, then set it back to `false`. Do this when moving forward again after a rollback to an image from before this record (#2104): that image replays its own older files without recording them.
+- `CREATE INDEX CONCURRENTLY` files are not recorded; they are built beside the running service at every start.
 
 Rollback:
 

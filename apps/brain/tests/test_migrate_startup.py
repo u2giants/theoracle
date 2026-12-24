@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -50,8 +51,9 @@ def test_status_recompute_timeout_does_not_stop_start_up(
             "canceling statement due to statement timeout"
         )
 
-    monkeypatch.setattr(migrate_mod, "run_sql", lambda path: None)
+    monkeypatch.setattr(migrate_mod, "run_sql", lambda path, **kw: None)
     monkeypatch.setattr(migrate_mod, "get_pool", lambda: _Pool(conn))
+    monkeypatch.setattr(migrate_mod, "_only_one_start_up", lambda: nullcontext({}))
     monkeypatch.setattr(migrate_mod, "recompute_relation_status", timed_out)
 
     migrate_mod.migrate()
@@ -76,8 +78,11 @@ def test_migrate_logs_each_file_time_and_total(
     ran: list[str] = []
 
     monkeypatch.setattr(migrate_mod, "SQL_DIR", tmp_path)
-    monkeypatch.setattr(migrate_mod, "run_sql", lambda path: ran.append(path.name))
+    monkeypatch.setattr(
+        migrate_mod, "run_sql", lambda path, **kw: ran.append(path.name)
+    )
     monkeypatch.setattr(migrate_mod, "get_pool", lambda: _Pool(_Conn()))
+    monkeypatch.setattr(migrate_mod, "_only_one_start_up", lambda: nullcontext({}))
     monkeypatch.setattr(migrate_mod, "recompute_relation_status", lambda c: {})
     caplog.set_level(logging.INFO, logger="brain.migrate")
 
@@ -92,5 +97,5 @@ def test_migrate_logs_each_file_time_and_total(
     ]
     total_lines = [m for m in messages if m.startswith("migrate files:")]
     assert len(total_lines) == 1
-    assert total_lines[0].startswith("migrate files: 2 applied in ")
+    assert total_lines[0].startswith("migrate files: 2 applied, 0 skipped in ")
     assert "002_index.sql" not in total_lines[0]

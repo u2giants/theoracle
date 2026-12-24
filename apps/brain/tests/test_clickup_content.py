@@ -11,6 +11,7 @@ from typing import Any
 
 import httpx
 import pytest
+from conftest import reseed
 
 from brain.intake import clickup_inventory
 
@@ -2293,9 +2294,8 @@ def test_content_recovery_assign_functions_no_clickup_token(
     from brain import function_assign as fa_mod
     from brain.config import Settings, get_settings
     from brain.intake import collect
-    from brain.migrate import migrate
 
-    migrate()
+    reseed()
     db.execute(
         "INSERT INTO cmap.connector_state (origin, status, cursor) "
         "VALUES ('clickup', 'healthy', '{}'::jsonb) "
@@ -2366,9 +2366,8 @@ def test_content_recovery_assign_functions_targets_task_threads(
     from brain import function_assign as fa_mod
     from brain.config import Settings, get_settings
     from brain.intake import collect
-    from brain.migrate import migrate
 
-    migrate()
+    reseed()
     db.execute(
         "INSERT INTO cmap.connector_state (origin, status, cursor) "
         "VALUES ('clickup', 'healthy', '{}'::jsonb) "

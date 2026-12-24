@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import psycopg
 
+from brain.config import get_settings
 from brain.db import _CONCURRENT_INDEX, get_pool, run_sql
 from brain.versions import recompute_relation_status
 
@@ -45,31 +49,98 @@ def build_concurrent_indexes() -> list[str]:
     return failed
 
 
-def migrate() -> None:
-    """Apply every SQL file in ``brain/sql`` in filename order, then data steps.
+_RECORD_SQL = """
+CREATE SCHEMA IF NOT EXISTS cmap;
+CREATE TABLE IF NOT EXISTS cmap.schema_file (
+  name text PRIMARY KEY,
+  sha256 text NOT NULL,
+  applied_at timestamptz NOT NULL DEFAULT now(),
+  seconds double precision NOT NULL
+);
+ALTER TABLE cmap.schema_file ENABLE ROW LEVEL SECURITY;
+"""
 
-    Each file is idempotent, so running this repeatedly is safe. The
-    relation-status recompute (D2) runs after the SQL. Optional concurrent
-    indexes are left to ``build_concurrent_indexes``.
+
+def fingerprint(path: Path) -> str:
+    """SHA-256 of a setup file; Windows and Linux copies give the same one."""
+    text = path.read_text(encoding="utf-8")  # reads every line ending as \n
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+@contextmanager
+def _only_one_start_up() -> Iterator[dict[str, str]]:
+    """Hold the start-up lock; give the recorded fingerprint of each file.
+
+    The lock belongs to one connection, held (outside any transaction) until
+    the run ends. A second container waits for it, at most 15 minutes; past
+    that it fails, and the container already serving stays.
     """
+    with get_pool().connection() as conn:
+        conn.autocommit = True
+        try:
+            conn.execute("SET statement_timeout = '16min'")
+            conn.execute("SET lock_timeout = '15min'")
+            conn.execute("SELECT pg_advisory_lock(hashtext('cmap.migrate'))")
+            try:
+                conn.execute(_RECORD_SQL)
+                rows = conn.execute("SELECT name, sha256 FROM cmap.schema_file")
+                yield {str(name): str(sha) for name, sha in rows.fetchall()}
+            finally:
+                conn.execute("SELECT pg_advisory_unlock(hashtext('cmap.migrate'))")
+        finally:
+            conn.execute("RESET statement_timeout")
+            conn.execute("RESET lock_timeout")
+            conn.autocommit = False
+
+
+def _apply(path: Path, sha256: str) -> float:
+    """Run one file and record it in the same transaction; return its seconds."""
+    started = time.monotonic()
+
+    def record(conn: psycopg.Connection) -> None:
+        conn.execute(
+            "INSERT INTO cmap.schema_file (name, sha256, seconds) VALUES (%s, %s, %s) "
+            "ON CONFLICT (name) DO UPDATE SET sha256 = EXCLUDED.sha256, "
+            "applied_at = now(), seconds = EXCLUDED.seconds",
+            (path.name, sha256, time.monotonic() - started),
+        )
+
+    run_sql(path, on_applied=record)
+    return time.monotonic() - started
+
+
+def migrate(replay_all: bool = False) -> None:
+    """Apply each new or changed SQL file in ``brain/sql``, in filename order.
+
+    ``cmap.schema_file`` remembers what was applied (#2104). ``replay_all``, or
+    the setting ``BRAIN_MIGRATE_REPLAY_ALL``, runs every file again. Optional
+    concurrent indexes are left to ``build_concurrent_indexes``. The
+    relation-status recompute (D2) runs after the SQL.
+    """
+    replay_all = replay_all or get_settings().brain_migrate_replay_all
     timings: list[tuple[str, float]] = []
-    for path in sorted(SQL_DIR.glob("*.sql")):
-        if is_concurrent_index(path):
-            continue  # built after start-up by build_concurrent_indexes
-        started = time.monotonic()
-        run_sql(path)
-        seconds = time.monotonic() - started
-        timings.append((path.name, seconds))
-        logger.info("migrate file: %s %.2fs", path.name, seconds)
+    skipped = 0
+    with _only_one_start_up() as recorded:
+        for path in sorted(SQL_DIR.glob("*.sql")):
+            if is_concurrent_index(path):
+                continue  # built after start-up by build_concurrent_indexes
+            sha256 = fingerprint(path)
+            if not replay_all and recorded.get(path.name) == sha256:
+                skipped += 1
+                continue
+            seconds = _apply(path, sha256)
+            timings.append((path.name, seconds))
+            logger.info("migrate file: %s %.2fs", path.name, seconds)
     slowest = ", ".join(
         f"{name} {seconds:.2f}s"
         for name, seconds in sorted(timings, key=lambda t: t[1], reverse=True)[:5]
     )
     logger.info(
-        "migrate files: %d applied in %.1fs; slowest: %s",
+        "migrate files: %d applied, %d skipped in %.1fs; slowest: %s",
         len(timings),
+        skipped,
         sum(seconds for _, seconds in timings),
-        slowest,
+        slowest or "none",
     )
     with get_pool().connection() as conn:
         # The whole-table status recompute outgrew the role's statement
