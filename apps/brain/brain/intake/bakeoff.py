@@ -190,7 +190,7 @@ def _pareto_prune(candidates: Sequence[tuple[float, ...]]) -> list[tuple[float, 
     return kept
 
 
-def conditional_truncation_upper_bound(
+def conditional_truncation_upper_bound(  # noqa: C901 - over the limit before the check existed
     observed_initial_failures: int,
     observed_additional_failures: int,
     target_frame_total: int,

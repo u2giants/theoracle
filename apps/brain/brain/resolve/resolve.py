@@ -1039,7 +1039,7 @@ def _describe_conn(
             yield pooled
 
 
-def _describe(
+def _describe(  # noqa: C901 - over the limit before the check existed
     conn: psycopg.Connection | None,
     frontier: _Frontier,
     vec_cache: EntityVectorCache | None = None,
@@ -1624,7 +1624,7 @@ def _score_wave_candidates(
     return out
 
 
-def _resolve_batch(
+def _resolve_batch(  # noqa: C901 - over the limit before the check existed
     cfg: Settings,
     frontier: _Frontier,
     stats: dict[str, int],
