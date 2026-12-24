@@ -24,6 +24,7 @@ from typing import Any
 
 from brain.db import get_pool
 from brain.item_candidates import find_candidates
+from brain.visibility import source_visible_sql
 
 ITEM_NUMBER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,40}$")
 STAGES = ("Design", "Licensing approval", "Sampling", "Production", "Shipping", "Customer")
@@ -42,24 +43,33 @@ ERP_STAGES = {
 }
 SAMPLE_STATUS = re.compile(r"pre-?pro (submitted|resubmitted|photos)|request pre-?pro", re.I)
 
+# The trace answers any employee, so it reads only what every employee may see.
+VISIBLE, _ = source_visible_sql("s")
 # Title names the item number as a whole word.
-TASKS_SQL = """
+TASKS_SQL = f"""
 WITH t AS (
   -- A ClickUp task's source keeps the task id as its external_ref and the
   -- task name as its title.
-  SELECT external_ref AS task_id, title AS name FROM cmap.source
-  WHERE origin = 'clickup' AND retracted_at IS NULL AND external_ref IS NOT NULL
+  SELECT s.external_ref AS task_id, s.title AS name FROM cmap.source s
+  WHERE s.origin = 'clickup' AND s.external_ref IS NOT NULL AND {VISIBLE}
   UNION
   SELECT task_id, context->>'name' FROM cmap.clickup_process_capture
   WHERE context IS NOT NULL AND NOT suppressed
 )
-SELECT DISTINCT task_id FROM t WHERE name ~* %(re)s ORDER BY task_id
+SELECT DISTINCT task_id FROM t WHERE name ~* %(re)s
+  -- A capture carries no permission of its own; the task's source does.
+  AND NOT EXISTS (
+    SELECT 1 FROM cmap.source s WHERE s.origin = 'clickup'
+      AND s.external_ref = t.task_id AND s.retracted_at IS NULL AND NOT ({VISIBLE})
+  )
+ORDER BY task_id
 """
-EVENTS_SQL = """
+EVENTS_SQL = f"""
 SELECT e.id::text, e.activity, e.occurred_at, e.origin, e.source_id::text, e.quote,
        e.attributes, eo.object_type, eo.object_key, p.canonical_name, r.canonical_name
 FROM cmap.process_event_object eo
 JOIN cmap.process_event e ON e.id = eo.event_id AND e.retracted_at IS NULL
+JOIN cmap.source s ON s.id = e.source_id AND {VISIBLE}
 LEFT JOIN cmap.entity p ON p.id = e.actor_person_entity_id
 LEFT JOIN cmap.entity r ON r.id = e.actor_role_entity_id
 WHERE eo.qualifier = 'subject' AND eo.object_type = %(type)s AND eo.object_key = ANY(%(keys)s)
@@ -616,10 +626,14 @@ def stage_proof(
                 row["candidate_links"] = candidates
         out.append(row)
     for row, nxt in zip(out, out[1:], strict=False):
-        if row.get("candidate_links") or nxt.get("candidate_links"):
-            row["link_to_next"] = "candidate_by_description"
-        elif row["status"] != "evidenced" or nxt["status"] != "evidenced":
+        if any(
+            r["status"] != "evidenced" and not r.get("candidate_links")
+            for r in (row, nxt)
+        ):
+            # A candidate on one side bridges nothing when the other side is empty.
             row["link_to_next"] = "missing"
+        elif row.get("candidate_links") or nxt.get("candidate_links"):
+            row["link_to_next"] = "candidate_by_description"
         elif row["stage"] == "purchase_order" and nxt["stage"] == "production":
             # Same order line, but the ERP allocates whole orders to factory POs.
             row["link_to_next"] = "order_level_unproven_for_line"

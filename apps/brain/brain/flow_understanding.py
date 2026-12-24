@@ -426,12 +426,15 @@ def main_flow_lines(flow: dict[str, Any]) -> list[str]:
     seen = max((s["last_confirmed"] for s in flow["steps"]), default="")
     if is_stale(seen):
         lines[0] += f" [MAY BE OUT OF DATE: newest source is from {seen[:7]}]"
+    whole = is_stale(seen)
     for s in flow["steps"]:
         who = s["performer"]["name"] if s["performer"] else "not known who"
         line = f"  {s['n']}. {s['name']} (done by: {who}"
         if s["system"]:
             line += f"; in: {s['system']['name']}"
         line += ")"
+        if not whole and is_stale(s["last_confirmed"]):
+            line += f" [MAY BE OUT OF DATE: last seen {s['last_confirmed'][:7]}]"
         if s["branch_of"]:
             line += f" [only after step {s['branch_of']}: {s['branch_label'] or 'a branch'}]"
         for label, value in (

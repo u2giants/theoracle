@@ -249,6 +249,80 @@ def restrict_skipped_provider(
         refresh_linked_visibility(conn, row[0])
 
 
+def restrict_parent_files(
+    conn: Any,
+    workspace_id: str,
+    parent_type: str,
+    parent_id: str,
+    visibility: tuple[str, list[str], str | None],
+) -> None:
+    """Apply a parent's narrowed permission to its stored files without reading them."""
+    rows = conn.execute(
+        "UPDATE cmap.source_parent_link l SET "
+        "locator = l.locator || jsonb_build_object('acl', %s::jsonb) "
+        "FROM cmap.source s WHERE s.id = l.source_id "
+        "AND s.provider_item_type = 'attachment' AND l.origin = 'clickup' "
+        "AND l.workspace_id = %s AND l.parent_type = %s AND l.parent_id = %s "
+        "AND l.retracted_at IS NULL RETURNING l.source_id::text",
+        (Jsonb(_acl_record(*visibility)), workspace_id, parent_type, parent_id),
+    ).fetchall()
+    for source_id in {r[0] for r in rows}:
+        refresh_linked_visibility(conn, source_id)
+
+
+def shared_source(
+    conn: Any, workspace_id: str, item_type: str, provider_id: str
+) -> tuple[str, str] | None:
+    """``(id, sha256)`` of the live source an item uses under another item's id."""
+    return conn.execute(
+        "SELECT s.id::text, s.sha256 FROM cmap.clickup_content_item i "
+        "JOIN cmap.source s ON s.id = i.source_id AND s.retracted_at IS NULL "
+        "WHERE i.workspace_id = %s AND i.item_type = %s AND i.provider_id = %s "
+        "AND s.provider_item_id IS DISTINCT FROM i.provider_id",
+        (workspace_id, item_type, provider_id),
+    ).fetchone()
+
+
+def leave_shared_source(
+    conn: Any, source_id: str, *, workspace_id: str, item_type: str, provider_id: str
+) -> bool:
+    """Detach an item from bytes stored under another item's id.
+
+    Returns False when nothing usable carries them any more.
+    """
+    from brain.intake.message_files import has_usable_carrier  # noqa: PLC0415
+
+    if release_provider(
+        conn,
+        source_id,
+        workspace_id=workspace_id,
+        item_type=item_type,
+        provider_id=provider_id,
+    ):
+        return True
+    _drop_provider_links(conn, source_id, workspace_id, item_type, provider_id)
+    if not has_usable_carrier(conn, source_id):
+        return False
+    refresh_linked_visibility(conn, source_id)
+    return True
+
+
+def _drop_provider_links(
+    conn: Any, source_id: str, workspace_id: str, item_type: str, provider_id: str
+) -> None:
+    conn.execute(
+        "UPDATE cmap.source_parent_link SET retracted_at = now() "
+        "WHERE source_id = %s::uuid AND origin = 'clickup' AND retracted_at IS NULL "
+        "AND COALESCE(locator->>'provider_id', locator->>'attachment_id') = %s",
+        (source_id, provider_id),
+    )
+    conn.execute(
+        "UPDATE cmap.clickup_content_item SET source_id = NULL, updated_at = now() "
+        "WHERE workspace_id = %s AND item_type = %s AND provider_id = %s",
+        (workspace_id, item_type, provider_id),
+    )
+
+
 def release_provider(
     conn: Any, source_id: str, *, workspace_id: str, item_type: str, provider_id: str
 ) -> bool:
@@ -271,17 +345,7 @@ def release_provider(
         "WHERE id = %s::uuid AND origin = 'clickup' AND provider_item_id = %s",
         (heir[0], heir[0], source_id, provider_id),
     )
-    conn.execute(
-        "UPDATE cmap.source_parent_link SET retracted_at = now() "
-        "WHERE source_id = %s::uuid AND origin = 'clickup' AND retracted_at IS NULL "
-        "AND COALESCE(locator->>'provider_id', locator->>'attachment_id') = %s",
-        (source_id, provider_id),
-    )
-    conn.execute(
-        "UPDATE cmap.clickup_content_item SET source_id = NULL, updated_at = now() "
-        "WHERE workspace_id = %s AND item_type = %s AND provider_id = %s",
-        (workspace_id, item_type, provider_id),
-    )
+    _drop_provider_links(conn, source_id, workspace_id, item_type, provider_id)
     refresh_linked_visibility(conn, source_id)
     return True
 
@@ -398,6 +462,21 @@ def upsert_provider_source(
             active = None
         else:
             retract_or_delete_source_data(conn, [active_id])
+    elif per_parent:
+        # Its old bytes may be stored under another attachment's id.
+        shared = shared_source(conn, workspace_id, item_type, provider_id)
+        if (
+            shared is not None
+            and shared[1] != sha256
+            and not leave_shared_source(
+                conn,
+                shared[0],
+                workspace_id=workspace_id,
+                item_type=item_type,
+                provider_id=provider_id,
+            )
+        ):
+            retract_or_delete_source_data(conn, [shared[0]])
 
     by_sha = conn.execute(
         "SELECT id::text, visibility_scope, allowed_employee_ids::text[], "
