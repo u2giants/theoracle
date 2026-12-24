@@ -143,16 +143,18 @@ def parse_visual_json(content: str) -> dict[str, Any]:
 def flatten_alpha(image_bytes: bytes, media_type: str) -> tuple[bytes, str]:
     """Composite any transparency onto white and return PNG bytes.
 
+    An animated picture becomes its first frame, the only one that is checked
+    for credentials (#2112).
     Several vision models read a transparent background as black, so a
     black-on-transparent diagram arrives as an all-black image (#418).
-    Images without an alpha channel are returned unchanged.
+    Still images without an alpha channel are returned unchanged.
     """
     try:
         with Image.open(io.BytesIO(image_bytes)) as image:
             has_alpha = image.mode in ("RGBA", "LA") or (
                 image.mode == "P" and "transparency" in image.info
             )
-            if not has_alpha:
+            if not has_alpha and getattr(image, "n_frames", 1) == 1:
                 return image_bytes, media_type
             rgba = image.convert("RGBA")
     except (OSError, ValueError):

@@ -10,17 +10,24 @@ mailboxes or individual emails).
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any
 
+from psycopg.errors import QueryCanceled
+
 from brain.visibility import source_visible_sql
+
+logger = logging.getLogger(__name__)
 
 EMIT = 0.5
 STRONG = 0.75
 WINDOW_BEFORE = timedelta(days=120)
 MAX_PER_STAGE = 10
+# Candidates are hints: a search slower than this is dropped, never waited for.
+TALK_TIMEOUT = "8s"
 
 WORD = re.compile(r"[A-Za-z][A-Za-z'-]*")
 SIZE = re.compile(r"\d+(?:\.\d+)?\s*x\s*\d+(?:\.\d+)?", re.I)
@@ -173,25 +180,38 @@ WHERE e.retracted_at IS NULL AND e.activity ~* %(idea)s
   AND s.title ~* %(props)s
 ORDER BY eo.object_key, e.occurred_at
 """
-# The best 300 records by how many of the product's words they hold, then every
-# passage of each, in order: a reply may not repeat the product's name.
+# The 100 best records: those naming every word of the product's kind first,
+# then the latest. Of each, the passages naming the product and the one after
+# (a reply may not repeat the name). Ranking by ts_rank would read every stored
+# match in full, which took a minute for a popular character.
 TALK_SQL = f"""
-WITH matched AS (
-  SELECT s.id, max(ts_rank(c.fts_simple, to_tsquery('simple', %(rank)s))) AS strength
-  FROM cmap.source s
-  JOIN cmap.chunk c ON c.source_id = s.id
+WITH hits AS (
+  SELECT c.source_id, array_agg(c.ordinal ORDER BY c.ordinal) AS ordinals
+  FROM cmap.chunk c
+  WHERE c.fts_simple @@ to_tsquery('simple', %(q)s)
+  GROUP BY c.source_id
+), exact AS (
+  SELECT DISTINCT c.source_id FROM cmap.chunk c
+  WHERE c.fts_simple @@ to_tsquery('simple', %(exact)s)
+), matched AS (
+  SELECT s.id, s.origin, s.title, s.effective_date, h.ordinals
+  FROM hits h
+  JOIN cmap.source s ON s.id = h.source_id
+  LEFT JOIN exact e ON e.source_id = s.id
   WHERE s.origin IN ('email', 'teams_chat') AND {VISIBLE}
     AND s.effective_date BETWEEN %(lo)s AND %(hi)s
-    AND c.fts_simple @@ to_tsquery('simple', %(q)s)
-  GROUP BY s.id
-  ORDER BY strength DESC, s.id
-  LIMIT 300
+  ORDER BY (e.source_id IS NULL), s.effective_date DESC, s.id
+  LIMIT 100
+), picked AS (
+  SELECT DISTINCT m.id, n + step AS ordinal
+  FROM matched m, unnest(m.ordinals[1:20]) n, generate_series(0, 1) step
 )
-SELECT s.origin, s.title, s.effective_date, array_agg(c.text ORDER BY c.ordinal)
+SELECT m.origin, m.title, m.effective_date,
+       array_agg(c.text ORDER BY c.ordinal), array_agg(c.ordinal ORDER BY c.ordinal)
 FROM matched m
-JOIN cmap.source s ON s.id = m.id
-JOIN cmap.chunk c ON c.source_id = s.id
-GROUP BY s.id, s.origin, s.title, s.effective_date
+JOIN picked p ON p.id = m.id
+JOIN cmap.chunk c ON c.source_id = p.id AND c.ordinal = p.ordinal
+GROUP BY m.id, m.origin, m.title, m.effective_date
 """
 
 
@@ -210,9 +230,13 @@ def window(data: dict[str, Any]) -> tuple[date, date] | None:
     return lo, hi
 
 
-def _clauses(key: ProductKey, passages: list[str]) -> list[str]:
-    out: list[str] = []
+def _clauses(key: ProductKey, passages: list[str | None]) -> list[str | None]:
+    """Clauses in order; None marks passages left out between two others."""
+    out: list[str | None] = []
     for passage in passages:
+        if passage is None:
+            out.append(None)
+            continue
         for line in (passage or "").splitlines():
             speaker = SPEAKER.match(line)
             if speaker and not (
@@ -274,12 +298,15 @@ def classify_talk(
     }
     out: dict[str, list[dict[str, Any]]] = {stage: [] for stage in stages}
     for origin, title, on, passages in rows:
-        context = score(key, title or "")
+        about = context = score(key, title or "")
         best = {
             stage: context if words.search(title or "") else NO_MATCH
             for stage, (words, _) in stages.items()
         }
         for clause in _clauses(key, passages):
+            if clause is None:
+                context = about
+                continue
             match, context = _follow(key, clause, context)
             for stage, (words, _) in stages.items():
                 if match[0] > best[stage][0] and words.search(clause):
@@ -304,6 +331,33 @@ def _best_key(titles: list[str], number: str) -> ProductKey | None:
     )
 
 
+def _talk(conn: Any, params: dict[str, Any]) -> list[tuple[Any, ...]]:
+    """Mail and Teams rows, or none when the search runs past its limit."""
+    try:
+        with conn.transaction():
+            conn.execute(f"SET LOCAL statement_timeout = '{TALK_TIMEOUT}'")
+            rows = conn.execute(TALK_SQL, params).fetchall()
+            conn.execute("SET LOCAL statement_timeout TO DEFAULT")
+    except QueryCanceled:
+        logger.warning("item candidate search timed out; tracing without it")
+        return []
+    return [
+        (
+            origin,
+            title,
+            on,
+            [
+                part
+                for i, text in enumerate(texts)
+                for part in (
+                    [None, text] if i and ordinals[i] - ordinals[i - 1] > 1 else [text]
+                )
+            ],
+        )
+        for origin, title, on, texts, ordinals in rows
+    ]
+
+
 def find_candidates(
     conn: Any, number: str, data: dict[str, Any]
 ) -> dict[str, list[dict]]:
@@ -312,7 +366,9 @@ def find_candidates(
         r[0]
         for r in conn.execute(
             f"SELECT s.title FROM cmap.source s WHERE s.origin = 'clickup' AND {VISIBLE} "
-            "AND s.external_ref = ANY(%(t)s) AND s.title IS NOT NULL",
+            "AND s.external_ref = ANY(%(t)s) AND s.title IS NOT NULL "
+            # The task itself: a file name ("Before & After.pdf") describes nothing.
+            "AND s.kind = 'transcript'",
             {"t": data.get("tasks") or []},
         ).fetchall()
     ]
@@ -339,12 +395,15 @@ def find_candidates(
             ideas.append(_candidate("clickup", on, conf, basis))
     if ideas:
         found["idea"] = rank(ideas)
-    query, words = (
-        " | ".join("&".join(re.findall(r"[a-z0-9]+", w)) for w in sorted(group))
-        for group in (key.properties, key.properties | key.types)
+    names, kinds = (
+        ["&".join(re.findall(r"[a-z0-9]+", w)) for w in sorted(group)]
+        for group in (key.properties, key.types)
     )
-    talk = conn.execute(
-        TALK_SQL, {"lo": lo, "hi": max(hi, date.today()), "q": query, "rank": words}
-    ).fetchall()
+    # A popular character alone matches tens of thousands of passages.
+    query = exact = f"({' | '.join(names)})"
+    if kinds:
+        query += f" & ({' | '.join(kinds)})"
+        exact += f" & {' & '.join(kinds)}"
+    talk = _talk(conn, {"lo": lo, "hi": max(hi, date.today()), "q": query, "exact": exact})
     found.update(classify_talk(key, talk, selection_through=hi))
     return found
