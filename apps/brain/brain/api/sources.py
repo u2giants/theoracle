@@ -678,7 +678,7 @@ def delete_source(
         # artifacts, deletes the row and queues the rebuild in ONE transaction.
         retract_or_delete_source_data(conn, [str(source_id)], hard_delete=True)
         # Scoped to this source's entities on purpose: mention-less orphans from
-        # earlier deletions stay until the owner's keep-vs-hide decision (#255).
+        # earlier deletions are kept, by owner decision (#255).
         drop_orphaned(conn, touched)
         conn.commit()
     # Storage objects go only after the commit that invalidated everything.
