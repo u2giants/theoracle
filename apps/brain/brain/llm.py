@@ -73,7 +73,6 @@ from brain.provider_registry import (
     apply_to_payload,
     provider_ignore_tags,
     provider_sort,
-    provider_tag_for_name,
     report_observation,
 )
 
@@ -144,7 +143,10 @@ def bare_model_id(model: str) -> str:
 def _route_value(table: dict[str, str], model: str) -> str | None:
     """POP Admin value for ``model``; Claude ids match with dots or dashes (5.5 / 5-5)."""
     model_id = bare_model_id(model)
-    return table.get(model_id) or table.get(_CLAUDE_VERSION_DOT.sub("-", model_id))
+    dashed = _CLAUDE_VERSION_DOT.sub("-", model_id)
+    return table.get(model_id) or next(
+        (value for key, value in table.items() if _CLAUDE_VERSION_DOT.sub("-", key) == dashed), None
+    )
 
 
 def model_endpoint(model: str | None, settings: Settings) -> str | None:
@@ -187,6 +189,8 @@ _META_ALLOWED_PARAMS = frozenset(
     }
 )
 _META_EMBER_MIN_TOKENS = 16000
+# Families whose batch work never leaves Anthropic direct (owner ruling 2026-12-11).
+_BATCH_DIRECT_ONLY_FAMILIES = ("claude-haiku-",)
 _OPENAI_ALLOWED_PARAMS = frozenset(
     {
         *(_META_ALLOWED_PARAMS - {"max_tokens"}),
@@ -338,10 +342,10 @@ def provider_chain(
     chain = [first]
     if (
         first[0] == ANTHROPIC_BASE_URL
+        and bare_model_id(model or "").startswith(_BATCH_DIRECT_ONLY_FAMILIES)
         and is_background()
         and getattr(settings, "brain_anthropic_batch_enabled", True)
     ):
-        # Owner ruling 2026-12-11: Haiku batch work stays on Anthropic direct, never Straitly.
         return chain
     from brain.seats import shared_model_fallbacks, shared_model_routes  # noqa: PLC0415
 
@@ -388,7 +392,10 @@ def strip_provider_prefix(model: str, base_url: str | None = None) -> str:
         if model.lower().startswith("claude-"):
             model = _CLAUDE_VERSION_DOT.sub("-", model)
     elif base_url == OPENROUTER_BASE_URL:
-        model = _strip_model_prefixes(model.strip(), _ENDPOINT_PREFIXES)
+        stripped = _strip_model_prefixes(model.strip(), _ENDPOINT_PREFIXES)
+        # ``openrouter/auto`` is OpenRouter's own id, not our gateway prefix.
+        own_id = "/" not in stripped and model.strip().lower() == f"openrouter/{stripped}".lower()
+        model = model.strip() if own_id else stripped
     else:
         model = _strip_model_prefixes(model, (*_META_PROVIDER_PREFIXES, *_OPENAI_PROVIDER_PREFIXES))
     return model
@@ -670,6 +677,12 @@ def _resolve_call_host(
     return "unknown"
 
 
+def _known_provider(value: Any) -> str | None:
+    """A reported provider name; ``unknown`` counts as not reported."""
+    name = value.strip() if isinstance(value, str) else ""
+    return name if name and name.lower() != "unknown" else None
+
+
 def log_openrouter_call(
     *,
     model: str,
@@ -733,32 +746,25 @@ def log_openrouter_call(
         elif http_status is not None and http_status >= 400:
             outcome = "http_error"
         provider_name_seen: str | None = None
-        if isinstance(data, dict) and isinstance(data.get("provider"), str):
-            provider_name_seen = data["provider"].strip() or None
+        if isinstance(data, dict):
+            provider_name_seen = _known_provider(data.get("provider"))
         if provider_name_seen is None and response is not None:
-            provider_name_seen = _extract_response_header(
-                response, "x-openrouter-provider"
-            ) or _extract_response_header(response, "openrouter-provider")
+            provider_name_seen = _known_provider(
+                _extract_response_header(response, "x-openrouter-provider")
+            ) or _known_provider(_extract_response_header(response, "openrouter-provider"))
         if provider_name_seen is None and response is not None:
             try:
                 err_body = response.json()
                 error = err_body.get("error", {}) if isinstance(err_body, dict) else {}
                 metadata = error.get("metadata", {}) if isinstance(error, dict) else {}
-                candidate = metadata.get("provider_slug") or metadata.get(
-                    "provider_name"
-                )
-                if isinstance(candidate, str) and candidate.strip():
-                    provider_name_seen = candidate.strip()
+                provider_name_seen = _known_provider(
+                    metadata.get("provider_slug")
+                ) or _known_provider(metadata.get("provider_name"))
             except Exception:  # noqa: BLE001 - reporting is best effort
                 pass
-        provider_slug = "unknown"
-        try:
-            provider_slug = provider_tag_for_name(model, provider_name_seen) or "unknown"
-        except Exception:  # noqa: BLE001 - reporting is best effort
-            pass
         report_observation(
             model=model,
-            provider_slug=provider_slug,
+            provider=provider_name_seen,
             task_scopes=task_scopes,
             outcome=outcome,
             detail=error_class,
@@ -872,11 +878,18 @@ def _is_route_disabled_error(exc: BaseException) -> bool:
     return False
 
 
+_CONTENT_REFUSAL_RE = re.compile(
+    r"content[ _-](?:refused|filter|policy)|policy_violation|moderation|declined to respond"
+)
+
+
 def is_account_or_route_error(exc: BaseException) -> bool:
     """True when a non-retryable error is a key/route failure rather than a prompt/content failure."""
     status = getattr(exc, "http_status", None)
     code = str(getattr(exc, "error_code", None) or "").lower()
     text = str(exc).lower()
+    if _CONTENT_REFUSAL_RE.search(f"{code} {text}"):
+        return False  # some providers send a policy refusal as a 403
     if status in (401, 403, 404):
         return True
     if code in ("invalid_api_key", "key_revoked", "model_not_allowed_for_key", "model_not_found"):
@@ -1419,8 +1432,12 @@ def _post_chat_to(
         if before_send is not None:
             before_send(json)
         if base_url == STRAITLY_BASE_URL:
-            with _STRAITLY_SLOTS:
+            if not _STRAITLY_SLOTS.acquire(timeout=max(0.0, timeout)):
+                raise httpx.PoolTimeout("Timed out waiting for a Straitly slot")
+            try:
                 return httpx.post(url, headers=headers, json=json, timeout=timeout)
+            finally:
+                _STRAITLY_SLOTS.release()
         return httpx.post(url, headers=headers, json=json, timeout=timeout)
 
     if (
@@ -1697,9 +1714,10 @@ def post_chat_json_body(
         {"role": "assistant", "content": content[:2000]},
         {"role": "user", "content": _JSON_ONLY_INSTRUCTION},
     ]
-    budget = (
-        int(payload.get("max_completion_tokens") or payload.get("max_tokens") or 0) * 2
-    )
+    # Double what the provider was really sent: the gate can raise a small budget.
+    limits = {k: payload[k] for k in ("model", "max_tokens", "max_completion_tokens") if k in payload}
+    sent = {**limits, **gate_payload_for_provider(limits, base_url)}
+    budget = int(sent.get("max_completion_tokens") or sent.get("max_tokens") or 0) * 2
     if budget:
         repair.pop("max_completion_tokens", None)
         repair["max_tokens"] = budget

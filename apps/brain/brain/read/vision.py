@@ -233,7 +233,7 @@ def visual_read(
                     payload["provider"] = {"require_parameters": True}
                 workflow = _decode_visual(_send_vision(payload, cfg, stage="workflow_vision"), usage)
             updated = workflow.get("diagram")
-            if not isinstance(updated, dict) or updated.get("kind") != "flowchart" or not updated.get("edges"):
+            if not _usable_flowchart(updated):
                 raise VisionError("workflow reader did not return flowchart arrows")
             visual["diagram"] = updated
             visual["unreadable_regions"] = (
@@ -246,6 +246,24 @@ def visual_read(
     for note in unreadable_notes(visual.get("unreadable_regions")):
         note_unreadable(locator, note)
     return visual
+
+
+def _usable_flowchart(diagram: Any) -> bool:
+    """True when ``render_diagram`` can draw every node and arrow."""
+    if not isinstance(diagram, dict) or diagram.get("kind") != "flowchart":
+        return False
+    edges, nodes = diagram.get("edges"), diagram.get("nodes") or []
+    return (
+        isinstance(edges, list)
+        and bool(edges)
+        and all(
+            isinstance(e, dict) and all(str(e.get(end) or "").strip() for end in ("from", "to"))
+            for e in edges
+        )
+        and isinstance(nodes, list)
+        and all(isinstance(n, dict) and str(n.get("id") or "").strip() for n in nodes)
+        and isinstance(diagram.get("swimlanes") or [], list)
+    )
 
 
 def _decode_batch_visual(result: dict[str, Any], usage: dict[str, int] | None) -> dict[str, Any]:

@@ -40,6 +40,7 @@ MIN_OPTIONS = 3
 MAX_OPTIONS = 5
 EFFORTS = ("low", "med", "high")
 DEFAULT_REVIEW_DAYS = 30
+MAX_REVIEW_DAYS = 365
 
 INCOMPLETE_DEFAULT = (
     "The data is incomplete: the sources may not show every case, so the "
@@ -68,16 +69,50 @@ _QUANTITY = re.compile(
     re.IGNORECASE,
 )
 
+# The same counts and time spans, whole, for removal: "3-5 business days",
+# "12 of 40 late orders". Up to two describing words may sit before the unit,
+# but not a joining word: "PO 4512 for orders" counts nothing.
+# Nor a year: "In 2026 customer orders fell".
+_NUMBER = r"\d+(?:[.,]\d+)*"
+_RANGE = rf"(?:{_NUMBER}\s*(?:-|–|to|(?:out\s+)?of)\s*)?"
+_UNIT = (
+    r"(?:days?|hours?|hrs?|weeks?|months?|years?|minutes?|mins?|"
+    r"units?|pieces?|pcs|orders?)"
+)
+_NOT_YEAR = rf"(?!(?:19|20)\d\d\s+(?!{_UNIT}\b)[a-z])"
+_COUNT = re.compile(
+    rf"\b{_RANGE}{_NOT_YEAR}{_NUMBER}(?:[\s-]*"
+    r"(?:(?!(?:a|an|and|are|as|at|by|for|from|had|has|in|is|of|on|or|per|says?|"
+    r"the|to|was|were|with)\b)[a-z]+[\s-]+){0,2}"
+    rf"{_UNIT}|\s*(?:times|x|k))\b",
+    re.IGNORECASE,
+)
+# "a 21-day delay": the count describes the next word.
+_COUNT_ADJECTIVE = re.compile(
+    rf"\b(an?\s+)?{_RANGE}{_NUMBER}-(?:[a-z]+-)?{_UNIT}(?=\s+[a-z])", re.IGNORECASE
+)
+
 
 def _has_numbers(texts: list[str]) -> bool:
     """True when any evidence text carries a measured count, time or amount."""
-    return any(_QUANTITY.search(text) for text in texts)
+    return any(_QUANTITY.search(text) or _COUNT.search(text) for text in texts)
 
 
 def _scrub(text: str) -> str:
     """Remove invented percentages and money amounts from one text."""
     text = _PERCENT.sub(UNMEASURED, text)
     return _MONEY.sub(UNMEASURED, text)
+
+
+def _scrub_claim(text: str) -> str:
+    """Also remove invented counts and time spans from a statement of fact.
+
+    Not used on what we propose to do: "try it for 4 weeks" is a plan, not a
+    measurement."""
+    text = _COUNT_ADJECTIVE.sub(
+        lambda match: "an unmeasured" if match.group(1) else "unmeasured", _scrub(text)
+    )
+    return _COUNT.sub(UNMEASURED, text)
 
 
 def _source_ids(raw: Any, valid: set[str]) -> list[str]:
@@ -152,7 +187,9 @@ def _experiment(raw: Any, numbers_in_data: bool) -> dict[str, Any]:
     experiment = raw if isinstance(raw, dict) else {}
     try:
         review_days = int(experiment.get("review_after_days") or DEFAULT_REVIEW_DAYS)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        review_days = DEFAULT_REVIEW_DAYS
+    if not 1 <= review_days <= MAX_REVIEW_DAYS:
         review_days = DEFAULT_REVIEW_DAYS
     metric = str(experiment.get("metric") or "").strip()
     baseline_needed = bool(experiment.get("baseline_needed", True))
@@ -190,12 +227,12 @@ def _normalise(
         return None
     experiment = _experiment(result.get("experiment"), numbers_in_data)
     if not numbers_in_data:
-        problem = _scrub(problem)
+        problem = _scrub_claim(problem)
         for item in explanations:
-            item["hypothesis"] = _scrub(item["hypothesis"])
+            item["hypothesis"] = _scrub_claim(item["hypothesis"])
         for item in options:
             item["option"] = _scrub(item["option"])
-            item["risk"] = _scrub(item["risk"])
+            item["risk"] = _scrub_claim(item["risk"])
         experiment["change"] = _scrub(experiment["change"])
         experiment["metric"] = _scrub(experiment["metric"])
     return {
@@ -427,7 +464,14 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
         if rec is None:
             stats["failed"] += 1
             continue
-        vector = embed_texts([rec["problem"]], cfg)[0]
+        try:
+            vector = embed_texts([rec["problem"]], cfg)[0]
+        except Exception as exc:
+            # Unchecked, it could repeat a stored or rejected card: skip this
+            # one and keep the rest of the run.
+            logger.warning("recommendation duplicate check failed: %s", exc)
+            stats["failed"] += 1
+            continue
         if any(_cosine(vector, other) >= DEDUPE_COSINE for other in existing_vectors):
             stats["duplicates"] += 1
             continue

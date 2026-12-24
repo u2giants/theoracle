@@ -9,6 +9,7 @@ real model.
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
@@ -25,6 +26,7 @@ from brain.extract.relations import handle_relations
 from brain.graph import communities as communities_mod
 from brain.graph.communities import edge_rank, run_communities
 from brain.graph.project import run_project
+from brain.llm import background_pricing, is_background
 from brain.resolve import resolve as resolve_mod
 from brain.resolve.resolve import run_resolve
 
@@ -982,14 +984,20 @@ def _report_prompt(fake: FakeReport, scope: str, needle: str | None = None) -> s
     return matches[-1]
 
 
-def _seed_flow(db: Any, function_id: str, steps: list[tuple[str, str]]) -> str:
+def _seed_flow(
+    db: Any,
+    function_id: str,
+    steps: list[tuple[str, str]],
+    sources: list[str] | None = None,
+) -> str:
     """One E2 process flow over the given (step entity, performer) steps."""
     process = _entity(db, "Process", "package approval process", mentions=1, sources=1)
     flow_id = str(
         db.execute(
-            "INSERT INTO cmap.process_flow (process_entity_id, function_id, title) "
-            "VALUES (%s, %s, 'Package approval flow') RETURNING id",
-            (process, function_id),
+            "INSERT INTO cmap.process_flow "
+            "(process_entity_id, function_id, title, sources) "
+            "VALUES (%s, %s, 'Package approval flow', %s::uuid[]) RETURNING id",
+            (process, function_id, sources or [_first_source(db)]),
         ).fetchone()[0]
     )
     for ordinal, (step_entity_id, performer_id) in enumerate(steps, start=1):
@@ -1908,3 +1916,225 @@ def test_a_report_uses_the_description_as_it_is_when_written(
     prompts = " ".join(fake.prompts)
     assert "NEW-REWRITTEN" in prompts
     assert "OLD-WITHDRAWN" not in prompts
+
+
+# --- #1894, #1890: what a report is written from, and what it costs ----------
+
+
+def _disagree(db: Any) -> None:
+    db.execute(
+        "INSERT INTO cmap.contradiction (relation_a, relation_b, kind, summary) "
+        "SELECT a.id, b.id, 'true_contradiction', 'They differ on the review' "
+        "FROM cmap.relation a CROSS JOIN cmap.relation b "
+        "WHERE a.description = 'Jessica reviews the package' "
+        "AND b.description = 'Jessica records the sign-off'"
+    )
+
+
+def _supersede(db: Any, older: str) -> None:
+    newer = _seed_text(db, "The newer version of that conversation.", "newer")
+    db.execute(
+        "INSERT INTO cmap.source_version "
+        "(source_id, supersedes_source_id, origin, decided_at) "
+        "VALUES (%s, %s, 'intake_update', now())",
+        (newer, older),
+    )
+
+
+def _behind(found: dict[str, dict[str, set[str]]], entity_id: str) -> set[str]:
+    return {source for ids in found[entity_id].values() for source in ids}
+
+
+WITHDRAWN = {
+    "withdrawn": "UPDATE cmap.source SET retracted_at = now() WHERE id = %s",
+    "private": "UPDATE cmap.source SET visibility_scope = 'restricted', "
+    "map_eligible = false WHERE id = %s",
+}
+
+
+@pytest.mark.parametrize("change", sorted(WITHDRAWN))
+def test_a_disagreement_keeps_routine_sources_and_drops_withdrawn_ones(
+    db: Any, change: str
+) -> None:
+    entities = _seed_approval_map(db)
+    _disagree(db)
+    jessica = entities["jessica"]
+    both = {
+        str(row[0])
+        for row in db.execute(
+            "SELECT DISTINCT c.source_id FROM cmap.relation r "
+            "JOIN cmap.chunk c ON c.id = r.chunk_id WHERE r.description IN "
+            "('Jessica reviews the package', 'Jessica records the sign-off')"
+        ).fetchall()
+    }
+    assert len(both) == 2
+    assert len(communities_mod._load_disagreements_by_entity(db)[jessica]) == 1
+    assert _behind(communities_mod._load_disagreements_by_entity(db), jessica) == both
+
+    # Routine mail and an older version stay, with both sides recorded.
+    db.execute(
+        "UPDATE cmap.source SET map_eligible = false WHERE id = %s", (min(both),)
+    )
+    _supersede(db, max(both))
+    assert len(communities_mod._load_disagreements_by_entity(db)[jessica]) == 1
+    assert _behind(communities_mod._load_disagreements_by_entity(db), jessica) == both
+
+    db.execute(WITHDRAWN[change], (min(both),))
+    assert communities_mod._load_disagreements_by_entity(db) == {}
+
+
+@pytest.mark.parametrize("change", sorted(WITHDRAWN))
+def test_company_report_tracks_the_flows_it_uses(
+    monkeypatch: pytest.MonkeyPatch, db: Any, change: str
+) -> None:
+    """The matrix, the hash and the lineage come from the same flows."""
+    entities = _seed_approval_map(db)
+    licensing = _seed_function(db, "licensing", "Licensing")
+    operations = _seed_function(db, "operations", "Operations")
+    for entity_id in entities.values():
+        _assign_function(db, entity_id, licensing)
+    _seed_second_cluster(db)
+    for name in ("Acme Factory", "Big Box", "Line 7"):
+        _assign_function(db, _entity_id(db, name), operations)
+    shared = _seed_text(db, "Only the flow was read from this.", "flow-a")
+    other = _seed_text(db, "And from this.", "flow-b")
+    factory_step = _entity(db, "Step", "factory run", mentions=1, sources=1)
+    flow_id = _seed_flow(
+        db,
+        licensing,
+        [
+            (entities["step"], entities["jessica"]),
+            (factory_step, _entity_id(db, "Acme Factory")),
+        ],
+        sources=[shared, other],
+    )
+    run_project()
+    _fake(monkeypatch)
+
+    def company() -> tuple[str, set[str]]:
+        run_communities()
+        md, sources = db.execute(
+            "SELECT report_md, source_ids::text[] FROM cmap.community WHERE level = 2"
+        ).fetchone()
+        db.commit()
+        return md, set(sources)
+
+    md, sources = company()
+    assert "flow steps x1" in md
+    assert {shared, other} <= sources
+
+    # Routine mail and an older version still count, and stay recorded.
+    db.execute("UPDATE cmap.source SET map_eligible = false WHERE id = %s", (other,))
+    _supersede(db, shared)
+    db.commit()
+    md, sources = company()
+    assert "flow steps x1" in md
+    assert {shared, other} <= sources
+    cited = db.execute(
+        "SELECT findings::text FROM cmap.community WHERE level = 2"
+    ).fetchone()[0]
+    assert other not in (cited or "")
+    db.commit()
+
+    db.execute(WITHDRAWN[change], (other,))
+    db.commit()
+    md, sources = company()
+    assert "flow steps" not in md
+    assert not {shared, other} & sources
+
+    db.execute("UPDATE cmap.process_flow SET sources = '{}' WHERE id = %s", (flow_id,))
+    db.commit()
+    assert "flow steps x1" in company()[0]  # no recorded source: as before
+
+
+@pytest.mark.parametrize("level", [1, 2])
+def test_upper_report_is_rewritten_when_its_lineage_is_not_covered(
+    monkeypatch: pytest.MonkeyPatch, db: Any, level: int
+) -> None:
+    """Text written from a source today's inputs lack is not carried forward."""
+    entities = _seed_approval_map(db)
+    licensing = _seed_function(db, "licensing", "Licensing")
+    for entity_id in entities.values():
+        _assign_function(db, entity_id, licensing)
+    run_project()
+    fake = _fake(monkeypatch)
+    run_communities()
+    written = fake.report_calls
+    run_communities()
+    assert fake.report_calls == written  # nothing changed: everything is reused
+
+    extra = _seed_text(db, "An older report was written from this.", "older")
+    db.execute(
+        "UPDATE cmap.community SET source_ids = source_ids || %s::uuid "
+        "WHERE level = %s",
+        (extra, level),
+    )
+    db.commit()
+    run_communities()
+    assert fake.report_calls > written
+    assert (
+        db.execute(
+            "SELECT count(*) FROM cmap.community WHERE %s::uuid = ANY(source_ids)",
+            (extra,),
+        ).fetchone()[0]
+        == 0
+    )
+
+
+def test_reports_are_rewritten_when_only_a_disagreement_changes(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#2049: older reports recorded one side of a disagreement, or none."""
+    entities = _seed_approval_map(db)
+    licensing = _seed_function(db, "licensing", "Licensing")
+    for entity_id in entities.values():
+        _assign_function(db, entity_id, licensing)
+    run_project()
+    fake = _fake(monkeypatch)
+    levels = ("one area of how a company operates", "one part of the company", "the whole company")
+
+    def written() -> list[int]:
+        fake.prompts.clear()
+        run_communities()
+        return [sum(level in prompt for prompt in fake.prompts) for level in levels]
+
+    assert all(written())
+    assert not any(written())  # nothing changed: every report is kept
+    _disagree(db)
+    db.commit()
+    assert all(written())
+    assert not any(written())
+    db.execute("UPDATE cmap.contradiction SET status = 'explained'")
+    db.commit()
+    assert all(written())
+
+
+def test_entity_vectors_are_held_as_stored() -> None:
+    """Four bytes a number, as in the database: departments share them all."""
+    rows = [("e1", "[0.25,0.5]")]
+    conn = SimpleNamespace(execute=lambda *_: SimpleNamespace(fetchall=lambda: rows))
+    vector = communities_mod._entity_vectors(conn, ["e1"])["e1"]
+    assert vector.itemsize == 4
+    assert vector.tolist() == [0.25, 0.5]
+
+
+def test_report_calls_keep_the_background_price(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#891: a pool thread starts without the job's flag unless it is handed over."""
+    _seed_approval_map(db)
+    _seed_second_cluster(db)
+    run_project()
+    fake = FakeReport(open_questions=["Who signs the package?", "谁批准包装？"])
+    flags: list[tuple[bool, bool]] = []
+
+    def post(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        in_pool = threading.current_thread() is not threading.main_thread()
+        flags.append((in_pool, is_background()))
+        return fake(*args, **kwargs)
+
+    monkeypatch.setattr(resolve_mod, "_post_chat", post)
+    with background_pricing():
+        run_communities()
+    assert any(in_pool for in_pool, _ in flags)
+    assert all(background for _, background in flags)

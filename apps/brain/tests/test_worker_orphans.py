@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from brain import worker
 from brain.worker import boot_time, requeue_orphans
 
 
@@ -27,7 +28,7 @@ def test_jobs_running_before_boot_are_requeued(db: Any) -> None:
     assert states[mine] == "running"
 
 
-def test_read_killed_by_restarts_too_often_fails(db: Any) -> None:
+def test_read_killed_by_restarts_too_often_fails(db: Any, monkeypatch: Any) -> None:
     """#768: a file that crashes the brain is not requeued forever."""
     db.execute("DELETE FROM cmap.job")
     sid = db.execute(
@@ -37,17 +38,28 @@ def test_read_killed_by_restarts_too_often_fails(db: Any) -> None:
     ).fetchone()[0]
     poison = db.execute(
         "INSERT INTO cmap.job (kind, payload, state, started_at, attempts) "
-        "VALUES ('read_source', jsonb_build_object('source_id', %s::text), 'running', "
-        "now() - interval '1 hour', 3) RETURNING id",
+        "VALUES ('read_source', jsonb_build_object('source_id', %s::text, 'restarts', 2), "
+        "'running', now() - interval '1 hour', 3) RETURNING id",
         (sid,),
     ).fetchone()[0]
+    # Two ordinary failures, then its first restart (#1215).
     first = db.execute(
         "INSERT INTO cmap.job (kind, payload, state, started_at, attempts) "
-        "VALUES ('read_source', '{}', 'running', now() - interval '1 hour', 1) RETURNING id"
+        "VALUES ('read_source', '{}', 'running', now() - interval '1 hour', 3) RETURNING id"
     ).fetchone()[0]
     db.commit()
 
+    ended: list[tuple[str, bool]] = []
+    monkeypatch.setattr(
+        worker.conversation_mod,
+        "source_chain_ended",
+        lambda source_id, *, failed: ended.append((source_id, failed)),
+    )
     assert requeue_orphans(boot_time()) == 1
+    assert ended == [(sid, True)], "a waiting interview hears about the failed read"
+    assert db.execute(
+        "SELECT payload, attempts FROM cmap.job WHERE id = %s", (first,)
+    ).fetchone() == ({"restarts": 1}, 2), "a restart uses up no ordinary try"
     states = dict(db.execute("SELECT id, state FROM cmap.job").fetchall())
     assert states[poison] == "failed"
     assert states[first] == "queued"
@@ -120,8 +132,6 @@ def test_successful_retry_clears_the_error(db: Any) -> None:
 
 def test_result_write_is_retried(db: Any, monkeypatch: Any) -> None:
     """Repair A7: a failed result write is tried again, not dropped."""
-    from brain import worker
-
     db.execute("DELETE FROM cmap.job")
     job_id = db.execute(
         "INSERT INTO cmap.job (kind, payload, state, attempts) "

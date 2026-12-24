@@ -13,6 +13,8 @@ from __future__ import annotations
 import time
 from collections import Counter
 
+import numpy as np
+
 from brain.graph.communities import (
     MAX_COMMUNITY,
     MIN_COMMUNITY,
@@ -235,3 +237,14 @@ def test_context_l0_uses_preloaded_disagreements_with_dedup_and_cap(
     lines = [ln for ln in ctx.splitlines() if ln.startswith("- sources disagree:")]
     assert len(lines) == MAX_DISAGREEMENTS
     assert len(set(lines)) == MAX_DISAGREEMENTS
+
+
+def test_vectors_held_in_half_the_memory_group_the_same() -> None:
+    """#1890: sums are still taken in full precision, so no entity moves."""
+    edges, ids, _sources = _shape()
+    rng = np.random.default_rng(7)
+    small = {eid: rng.normal(size=32).astype(np.float32) for eid in ids}
+    wide = {eid: vector.astype(np.float64) for eid, vector in small.items()}
+    assert _level0_membership(edges, ids, {}, small) == _level0_membership(
+        edges, ids, {}, wide
+    )

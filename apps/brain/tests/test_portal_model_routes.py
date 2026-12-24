@@ -142,3 +142,35 @@ def test_background_anthropic_never_falls_back_to_straitly(
     monkeypatch.setattr(llm, "is_background", lambda: True)
     assert llm.provider_chain("anthropic/claude-haiku-5.5", _settings()) == [
         (ANTHROPIC_BASE_URL, "anthropic-test")]
+
+
+def test_background_opus_keeps_its_backup(
+    routes: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1372: the direct-only batch ruling covers Haiku, not every Claude model."""
+    monkeypatch.setattr(llm, "is_background", lambda: True)
+    assert llm.provider_chain("anthropic/claude-opus-5.5", _settings()) == [
+        (ANTHROPIC_BASE_URL, "anthropic-test"), (STRAITLY_BASE_URL, "straitly-test")]
+
+
+@pytest.mark.parametrize("fallback", ["", "openrouter"])
+def test_portal_decides_glm_fallback_once(
+    routes: dict[str, str], monkeypatch: pytest.MonkeyPatch, fallback: str,
+) -> None:
+    """#1370, #1372: no OpenRouter hop unless chosen, and never two."""
+    monkeypatch.setattr(seats, "shared_model_fallbacks", lambda _s: {"glm-5.3": fallback})
+    routes["glm-5.3"] = "zai-coding"
+    settings = Settings(_env_file=None, brain_glm_api_key="glm", openrouter_api_key="router")
+    chain = [base for base, _key in llm.provider_chain("z-ai/glm-5.3", settings)]
+    assert chain == [llm.GLM_BASE_URL] + ([llm.OPENROUTER_BASE_URL] if fallback else [])
+
+
+def test_dashed_request_matches_dotted_route(routes: dict[str, str]) -> None:
+    routes["claude-opus-5.5"] = "straitly-direct"
+    assert resolve_provider("anthropic/claude-opus-5-5", _settings())[0] == STRAITLY_BASE_URL
+
+
+def test_openrouter_own_ids_keep_their_prefix() -> None:
+    strip = strip_provider_prefix
+    assert strip("openrouter/auto", llm.OPENROUTER_BASE_URL) == "openrouter/auto"
+    assert strip("openrouter/z-ai/glm-5.3", llm.OPENROUTER_BASE_URL) == "z-ai/glm-5.3"

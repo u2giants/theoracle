@@ -138,11 +138,13 @@ def require_current_map_report_inputs(
     # #1921: liveness is checked even when no mail moved (a ClickUp or file
     # retraction does not advance the map version). FOR SHARE makes a
     # concurrent retraction wait for this commit, then clear what it wrote.
+    # A source outside the map can be behind a disagreement or a flow (#1894).
+    # Its changes do not advance the map version, so its own is always compared.
     valid = conn.execute(
         "SELECT s.id FROM cmap.source s "
         "WHERE s.id = ANY(%s::uuid[]) AND s.retracted_at IS NULL "
-        "AND s.visibility_scope = 'workspace' AND s.map_eligible = true "
-        "AND (%s OR s.rights_version <= %s) FOR SHARE",
+        "AND s.visibility_scope = 'workspace' "
+        "AND ((s.map_eligible AND %s) OR s.rights_version <= %s) FOR SHARE",
         (unique_ids, unchanged, built_version),
     ).fetchall()
     if len(valid) != len(unique_ids):
@@ -163,7 +165,7 @@ def _recover_history(conn: Any, item_id: str, extra: dict[str, Any]) -> bool:
         (Json(extra), item_id),
     ).fetchone()
     if captured:
-        reopen_on_change(conn, ORIGIN, captured[0], recovered_body=True)
+        reopen_on_change(conn, ORIGIN, captured[0])
     return bool(captured)
 
 
@@ -289,6 +291,7 @@ def record_occurrence(
             extra["capture_gap"] = raw["capture_gap"]
         _recover_history(conn, item_id, extra)
     if restored:
+        reopen_on_change(conn, ORIGIN, restored[0])
         queue_thread_reassembly(conn, ORIGIN, restored[0])
     return item_id
 
@@ -450,8 +453,16 @@ def invalidate_reports(
                 (scoped_ids,),
             )
         )
-    elif clear_legacy_communities:
-        cleared_communities = bool(_clear_reports(conn, " AND source_ids IS NULL"))
+    else:
+        # Outside the map, but a disagreement or flow in a report may rest on it.
+        if scoped_ids:
+            cleared_communities = bool(
+                _clear_reports(conn, " AND source_ids && %s::uuid[]", (scoped_ids,))
+            )
+        if clear_legacy_communities:
+            cleared_communities |= bool(
+                _clear_reports(conn, " AND source_ids IS NULL")
+            )
     if cleared_communities:
         _refill_reports(conn, scoped_ids)
 
@@ -489,7 +500,8 @@ def _item_sources(conn: Any, item_ids: Sequence[str]) -> list[tuple[str, bool, b
             "SELECT source_id FROM linked UNION "
             "SELECT sv.supersedes_source_id FROM cmap.source_version sv "
             "JOIN related r ON sv.source_id = r.source_id "
-            "WHERE sv.supersedes_source_id IS NOT NULL "
+            # Own versions only, never look-alike guesses (#2030).
+            "WHERE sv.origin = 'intake_update' "
             ") SELECT DISTINCT s.id::text, "
             "(s.map_eligible AND s.visibility_scope = 'workspace') AS is_map_eligible, "
             "(s.retracted_at IS NULL) AS is_live "

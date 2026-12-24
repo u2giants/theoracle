@@ -68,7 +68,7 @@ from brain.answer.lenses import apply_prior, default_lens_trace, lens_block, len
 from brain.authority import load_active_rules, rules_for
 from brain.clickup_durations import clickup_duration_items
 from brain.config import Settings, get_settings
-from brain.constitution import framing_block
+from brain.constitution import framing_block, framing_used
 from brain.contradictions import disagreement_evidence, disagreement_lines
 from brain.corrections import (
     _RENAME_ALIAS_SOURCE,
@@ -101,7 +101,7 @@ from brain.item_journey import (
     item_trace_items,
     journey_items,
 )
-from brain.learnings import apply_learning_tiebreaker
+from brain.learnings import apply_learning_tiebreaker, authority_group
 from brain.llm import post_chat_with_rescue, resolve_provider
 from brain.questions import answering
 from brain.scoring import (
@@ -1559,10 +1559,13 @@ def _select_entities(
                 "SELECT unnest(%s::uuid[]) AS id",
                 "SELECT id FROM cmap.entity WHERE embedding IS NULL",
                 "SELECT entity_id FROM cmap.entity_alias WHERE source = %s",
-                "SELECT id FROM cmap.entity WHERE canonical_name <> '' "
-                "AND strpos(lower(%s), lower(canonical_name)) > 0",
+                *lexical.NAMED_IN_QUESTION_SQL,
             ]
-            candidate_params: list[Any] = [pool_ids, _RENAME_ALIAS_SOURCE, question]
+            candidate_params: list[Any] = [
+                pool_ids,
+                _RENAME_ALIAS_SOURCE,
+                *[question] * len(lexical.NAMED_IN_QUESTION_SQL),
+            ]
             for query_sql, query_params in lexical.simple_queries(question):
                 candidate_sql.append(
                     "SELECT id FROM cmap.entity WHERE fts_simple @@ " + query_sql
@@ -1755,7 +1758,7 @@ def _exception_rollup_lines(
     """
     if not _ROLLUP_QUESTION.search(question):
         return []
-    from brain.api.decisions import ROLLUP_KINDS
+    from brain.api.decisions import ROLLUP_KINDS, distinct_decisions_sql
     from brain.visibility import source_visible_sql
 
     period = "in the last 12 months"
@@ -1804,11 +1807,9 @@ def _exception_rollup_lines(
         rollup_sql = (
             "SELECT d.id::text, d.source_id::text, coalesce(f.name, 'unassigned'), d.kind, "
             "d.decided_at IS NULL "
-            "FROM cmap.decision_record d JOIN cmap.source s ON s.id = d.source_id "
+            f"FROM {distinct_decisions_sql(vis_sql)} "
             "LEFT JOIN cmap.function f ON f.id = d.function_id "
-            f"WHERE d.retracted_at IS NULL AND s.retracted_at IS NULL AND {vis_sql} "
-            "AND d.lifecycle_state <> 'reverted' "
-            f"AND ((d.decided_at >= {start} AND d.decided_at < {end}) "
+            f"WHERE ((d.decided_at >= {start} AND d.decided_at < {end}) "
             f"OR (d.decided_at IS NULL AND d.kind = ANY(%s))){function_sql}"
         )
         rollup_params = (*vis_params, list(ROLLUP_KINDS), *([scope] if scope else []))
@@ -2591,6 +2592,19 @@ def _diversify_tiers(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return _diversify_by_source(process_hits) + _diversify_by_source(rag_hits)
 
 
+def _diversify_groups(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Interleave sources within each authority group, which keeps its positions.
+
+    As the usage boost itself does, so ordinary evidence never moves ahead of
+    authoritative evidence, nor superseded ahead of current (#2033).
+    """
+    groups: dict[Any, list[dict[str, Any]]] = {}
+    for item in items:
+        groups.setdefault(authority_group(item), []).append(item)
+    spread = {key: iter(_diversify_by_source(found)) for key, found in groups.items()}
+    return [next(spread[authority_group(item)]) for item in items]
+
+
 # Linked documents searched per statement. 270 documents held 18,000 passages
 # and one statement over all of them could not finish under load (#1920).
 LINKED_BATCH_SOURCES = 40
@@ -2878,9 +2892,10 @@ def _select_chunks(
         vector_hits.sort(key=lambda item: (distances[item["id"]], item["id"]))
         fused = _fuse(vector_hits, lexical_hits, matching_rules, named_hits)
         # #768 Step 8.2: bounded usage-learning tie-breaker (no-op while off).
-        # A boost re-sorts each authority group by score, so sources are
-        # interleaved again after it (#1121).
-        ranked = _diversify_tiers(apply_learning_tiebreaker(question, fused, conn=conn))
+        ranked = apply_learning_tiebreaker(question, fused, conn=conn)
+        if ranked is not fused:
+            # The boost re-sorted each group by score (#1121).
+            ranked = _diversify_groups(ranked)
         # Give the closest rules that cleared the vector floor first use of
         # the passage budget, while preserving exact-code record priority.
         policy_ids = [
@@ -4778,9 +4793,10 @@ def _write_trace(row: dict[str, Any]) -> None:
                 "INSERT INTO cmap.answer_trace (id, surface, employee_id, question_hash, "
                 "mode_used, lens, functions_consulted, strategies_fired, "
                 "candidates_retrieved, items_kept_in_budget, items_dropped_by_budget, "
-                "context_tokens, supported_share, latency_ms, source_ids) VALUES "
+                "context_tokens, supported_share, latency_ms, source_ids, "
+                "constitution_version) VALUES "
                 "(%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s::jsonb, %s::jsonb, %s::jsonb, "
-                "%s, %s, %s, %s::uuid[])",
+                "%s, %s, %s, %s::uuid[], %s)",
                 (
                     row["id"],
                     row["surface"],
@@ -4797,6 +4813,7 @@ def _write_trace(row: dict[str, Any]) -> None:
                     row["supported_share"],
                     row["latency_ms"],
                     ids,
+                    row["constitution_version"],
                 ),
             )
             conn.commit()
@@ -4849,6 +4866,7 @@ def _record_trace(
         "context_tokens": int(result.get("context_tokens") or 0),
         "supported_share": result.get("supported_share"),
         "latency_ms": int((time.monotonic() - started) * 1000),
+        "constitution_version": (framing_used.get() or [None])[-1],
     }
     try:
         _trace_futures.append(_TRACE_POOL.submit(_write_trace, row))
@@ -4884,6 +4902,7 @@ def answer_question(
     ``cmap.answer_trace`` row is written best-effort in the background.
     """
     started = time.monotonic()
+    framing_used.set([])
     deadline_token = _DEADLINE.set(started + ANSWER_BUDGET_S)
     stops: list[str] = []
     stops_token = _BUDGET_STOPS.set(stops)

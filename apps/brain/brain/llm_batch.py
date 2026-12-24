@@ -316,7 +316,7 @@ def reconcile_batch_results(
             err_msg = (
                 str(row_error.get("message") or row_error)
                 if isinstance(row_error, dict)
-                else f"HTTP {status_code}"
+                else f"HTTP {status_code}: {json.dumps(body.get('error') or body)[:200]}"
             )
             results[cid] = BatchResult(
                 custom_id=cid,
@@ -394,7 +394,7 @@ def reconcile_batch_results(
         err_msg = (
             str(row_error.get("message") or row_error)
             if isinstance(row_error, dict)
-            else f"HTTP {resp.get('status_code', 'error')}"
+            else f"HTTP {resp.get('status_code', 'error')}: {json.dumps(resp.get('body'))[:200]}"
         )
         results[cid] = BatchResult(
             custom_id=cid,
@@ -469,6 +469,9 @@ def _flex_deadline_result(item: BatchItem) -> BatchResult:
     return BatchResult(
         custom_id=item.custom_id, status="error", payload=None, error=FLEX_DEADLINE_ERROR
     )
+
+
+FLEX_UNSUPPORTED_ERROR = "flex tier is not offered for this model"
 
 
 def _post_flex_response(
@@ -562,12 +565,15 @@ def _post_flex_response(
             error=f"flex transport error: {last_exc}",
         )
     if resp.status_code != 200:
+        unsupported = resp.status_code == 400 and "service_tier" in resp.text
         return BatchResult(
             custom_id=item.custom_id,
             status="error",
             payload=None,
             usage={},
-            error=f"flex HTTP {resp.status_code}: {resp.text[:200]}",
+            error=FLEX_UNSUPPORTED_ERROR
+            if unsupported
+            else f"flex HTTP {resp.status_code}: {resp.text[:200]}",
         )
     try:
         data = resp.json()
@@ -806,6 +812,14 @@ def run_flex(
             _store_flex_cache(hashes[res.custom_id], res.payload, res.usage)
         return res
 
+    def _result(fut: Any, item: BatchItem) -> BatchResult:
+        try:
+            return fut.result()
+        except Exception as exc:  # noqa: BLE001 - one item never costs the others (#1081)
+            return BatchResult(
+                custom_id=item.custom_id, status="error", payload=None, error=f"flex failed: {exc}"
+            )
+
     def _finish(res: BatchResult) -> None:
         results[res.custom_id] = res
         if on_result is not None:
@@ -826,8 +840,7 @@ def run_flex(
             if done:
                 queue_deadline = time.monotonic() + queue_budget
             for fut in done:
-                pending.pop(fut)
-                _finish(fut.result())
+                _finish(_result(fut, pending.pop(fut)))
             now = time.monotonic()
             for fut, item in list(pending.items()):
                 deadline = deadlines.get(item.custom_id)
@@ -836,7 +849,7 @@ def run_flex(
                     _finish(_flex_deadline_result(item))
                 elif cache and deadline is not None and now >= deadline:
                     pending.pop(fut)
-                    _finish(fut.result() if fut.done() else _flex_deadline_result(item))
+                    _finish(_result(fut, item) if fut.done() else _flex_deadline_result(item))
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
     return results
@@ -920,6 +933,12 @@ def _store_flex_cache(
         logger.warning("flex result cache write failed", exc_info=True)
 
 
+def _check_poll_deadline(seconds: float, long_wait: bool) -> None:
+    cap = LONG_WAIT_POLL_DEADLINE_SECONDS if long_wait else MAX_POLL_DEADLINE_SECONDS
+    if seconds <= 0 or seconds > cap:
+        raise ValueError(f"poll_deadline_seconds must be in (0, {cap}]")
+
+
 def submit_and_wait_batch(
     model: str,
     items: Sequence[BatchItem],
@@ -944,6 +963,9 @@ def submit_and_wait_batch(
     Requests a previous (restarted) worker already sent are collected from
     that batch; only the rest go out as a new batch (#993).
     """
+    _check_poll_deadline(poll_deadline_seconds, long_wait)
+    if len({item.custom_id for item in items}) != len(items):
+        raise BatchError("batch items contain duplicate custom_id")
     kwargs: dict[str, Any] = {
         "settings": settings,
         "parse": parse,
@@ -1011,9 +1033,7 @@ def _submit_and_wait_one(
     ``on_partial`` receives the batch-completed results of a salvaged batch
     before its flex tail runs, so a caller can save them first (#768).
     """
-    cap = LONG_WAIT_POLL_DEADLINE_SECONDS if long_wait else MAX_POLL_DEADLINE_SECONDS
-    if poll_deadline_seconds <= 0 or poll_deadline_seconds > cap:
-        raise ValueError(f"poll_deadline_seconds must be in (0, {cap}]")
+    _check_poll_deadline(poll_deadline_seconds, long_wait)
     api_key = openai_batch_key(settings)
     if not api_key:
         raise BatchError("OPENAI_API_KEY is not set for OpenAI batch submission")
@@ -1028,6 +1048,7 @@ def _submit_and_wait_one(
     error_file_id: str | None = None
     batch_id: str | None = None
     expected_set = set(expected_ids)
+    uncollected = False
     try:
         if resume is not None:
             batch_data = resume
@@ -1254,7 +1275,8 @@ def _submit_and_wait_one(
             except ValueError as exc:
                 raise BatchError("OpenAI batch poll returned non-JSON") from exc
 
-        output_rows: list[dict[str, Any]] = []
+        uncollected = True
+        output_bytes = error_bytes = b""
         if output_file_id is not None:
             out_resp = httpx.get(
                 f"{base_url}/files/{output_file_id}/content",
@@ -1265,9 +1287,8 @@ def _submit_and_wait_one(
                 raise BatchError(
                     f"OpenAI batch output download failed: HTTP {out_resp.status_code}"
                 )
-            output_rows = _parse_jsonl_bytes(out_resp.content, "output")
+            output_bytes = out_resp.content
 
-        error_rows: list[dict[str, Any]] = []
         if error_file_id is not None:
             err_resp = httpx.get(
                 f"{base_url}/files/{error_file_id}/content",
@@ -1278,7 +1299,10 @@ def _submit_and_wait_one(
                 raise BatchError(
                     f"OpenAI batch error download failed: HTTP {err_resp.status_code}"
                 )
-            error_rows = _parse_jsonl_bytes(err_resp.content, "error")
+            error_bytes = err_resp.content
+        uncollected = False
+        output_rows = _parse_jsonl_bytes(output_bytes, "output")
+        error_rows = _parse_jsonl_bytes(error_bytes, "error")
 
         if resume is not None:
             # A resumed batch may also hold other callers' requests.
@@ -1331,8 +1355,11 @@ def _submit_and_wait_one(
                     partial[res.custom_id] = res
         return {cid: partial[cid] for cid in expected_ids}
     finally:
-        # Keep the files while another caller still waits on this batch.
-        if batch_id is not None and _forget_batch(batch_id, model, items) > 0:
+        # Keep the files while another caller still waits on this batch, or when
+        # the download failed: the retry collects these paid answers (#1066).
+        if uncollected or (
+            batch_id is not None and _forget_batch(batch_id, model, items) > 0
+        ):
             input_file_id = output_file_id = error_file_id = None
         for fid in (input_file_id, output_file_id, error_file_id):
             _delete_remote_file(
