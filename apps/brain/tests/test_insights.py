@@ -54,6 +54,35 @@ def test_key_person_needs_repeated_sole_evidence(db: Any) -> None:
     assert found["title"] == "Work depends on one person: Kim"
     assert found["detail"].startswith("3 steps in 1 process were only ever seen done by Kim.")
     assert found["flows"] == [{"id": flow["id"], "title": "Close the books", "steps": [1, 2, 3]}]
+    # A stand-in seen in a source outside the stored process ends the claim.
+    src = source(db, "Holiday cover", kind="transcript")
+    lee = mention(db, src, entity(db, "Lee", "Person"), "Lee", "Person", "Lee does it")
+    relation(db, lee, mention(db, src, entity(db, "Do 1", "Step"), "Do 1", "Step", "x"), "PERFORMS")
+    db.commit()
+    assert _found(db, "key_person") == []
+
+
+def test_one_withdrawn_source_hides_the_whole_insight(db: Any) -> None:
+    only = [{"name": f"Do {n}", "performer": "Kim", "performer_type": "Person"} for n in range(3)]
+    flow = make_flow(db, "Close the books", only)
+    second = _second_source(db, flow, "More notes")
+    assert len(_found(db, "key_person")) == 1
+    db.execute("UPDATE cmap.source SET visibility_scope = 'quarantined' WHERE id = %s", (second,))
+    db.commit()
+    assert insights.load_insights(db) == []
+
+
+def test_steps_on_different_branches_hand_nothing_over(db: Any) -> None:
+    make_flow(db, "Check sample", [
+        {"name": "Judge", "performer": "Manager", "decision": "Good?"},
+        {"name": "Ship", "performer": "Clerk", "branch_of": 1, "branch_label": "yes"},
+        {"name": "Redo", "performer": "Factory", "branch_of": 1, "branch_label": "no"},
+    ])
+    _blocked(db, "Ship", 2)
+    _blocked(db, "Redo", 2)
+    assert {f["title"].split(": ")[1] for f in _found(db, "handoff_hot_spot")} == {
+        "Manager to Clerk", "Manager to Factory",
+    }
 
 
 def test_approval_chokepoint_counts_processes_and_trouble(db: Any) -> None:
@@ -103,7 +132,11 @@ def test_undocumented_practice_clears_when_written_down(db: Any) -> None:
     (found,) = _found(db, "undocumented_practice")
     assert found["title"] == "Written down nowhere: Rush order"
     first_seen = found["first_seen_at"]
-    document = _second_source(db, flow, "Procedure", kind="docx")
+    feed = _second_source(db, flow, "Order lines", kind="text")
+    db.execute("UPDATE cmap.source SET origin = 'order_history' WHERE id = %s", (feed,))
+    db.commit()
+    assert len(_found(db, "undocumented_practice")) == 1
+    document = _second_source(db, flow, "ClickUp Doc page", kind="text")
     assert _found(db, "undocumented_practice") == []
     db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (document,))
     db.commit()
