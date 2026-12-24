@@ -446,6 +446,49 @@ def test_routine_approval_sender_and_system_authors_are_not_deciders(
     assert dec.decider_allowed(cand, speaker="Manager Alpha", portal_template=False)
 
 
+def test_names_without_an_entity_are_kept_and_old_records_filled(
+    models, db, client, admin_headers, monkeypatch
+) -> None:
+    """#768 Step 4.2: a subject the map has no entity for is not lost."""
+    sid = _source(db, "doc-names")
+    _chunk(db, sid, EXCEPTION_TEXT)
+    header = _source(db, "doc-names-system")
+    _chunk(db, header, f"ClickUp: {EXCEPTION_QUOTE}", {"speaker": "ClickUp"})
+    monkeypatch.setattr(dec, "_post_chat", FakeModel([_item()]))
+    dec.extract_source(sid)
+    dec.extract_source(header)
+    names = (
+        "SELECT source_id::text, subject_text, decider_text, routine "
+        "FROM cmap.decision_record"
+    )
+    assert set(db.execute(names).fetchall()) == {
+        (header, "Widget Lamp", "", False),
+        (sid, "Widget Lamp", "Manager Alpha", False),
+    }
+    shown = client.get("/decisions", headers=admin_headers).json()["decisions"]
+    assert {d["subject_name"] for d in shown} == {"Widget Lamp"}
+    assert {d["decider_name"] for d in shown} == {"Manager Alpha", None}
+
+    # Records saved before the columns existed are filled from the stored reply.
+    db.execute(
+        "UPDATE cmap.decision_record SET subject_text = NULL, decider_text = NULL"
+    )
+    db.execute(
+        "UPDATE cmap.extraction SET payload = jsonb_set(payload, "
+        "'{decisions,0,routine}', 'true') WHERE stage = 'decision'"
+    )
+    db.commit()
+    assert dec.fill_names(db, limit=1) == 1
+    assert dec.fill_names(db) == 1
+    assert dec.fill_names(db) == 0
+    # A routine item never names a decider.
+    assert set(db.execute(names).fetchall()) == {
+        (header, "Widget Lamp", "", True),
+        (sid, "Widget Lamp", "", True),
+    }
+    db.commit()
+
+
 @pytest.mark.parametrize("confirmed_at", [None, "2026-06-01T00:00:00+00:00"])
 def test_snapshot_excludes_post_decision_state_and_marks_unknown(
     models, db, monkeypatch, confirmed_at
@@ -776,6 +819,21 @@ def test_policy_stale_flag_when_policy_source_superseded(
     assert body["stale_precedents"] == int(stale) == stale_precedent_count(db)
 
 
+def test_hidden_policy_is_not_named(models, db, client, user_headers) -> None:
+    policy = _source(db, "pol-hidden", source_role="ideal_policy")
+    sid = _source(db, "doc-open")
+    _record(db, sid, _chunk(db, sid, EXCEPTION_TEXT), policy_source_id=policy)
+    shown = client.get("/decisions", headers=user_headers).json()["decisions"][0]
+    assert shown["policy_source_id"] == policy and shown["policy_title"]
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'quarantined' WHERE id = %s",
+        (policy,),
+    )
+    db.commit()
+    hidden = client.get("/decisions", headers=user_headers).json()["decisions"][0]
+    assert (hidden["policy_source_id"], hidden["policy_title"]) == (None, None)
+
+
 def test_decision_lifecycle_patch_supersedes(models, db, client, admin_headers) -> None:
     sid = _source(db, "doc-patch")
     cid = _chunk(db, sid, EXCEPTION_TEXT)
@@ -829,3 +887,39 @@ def test_exception_rollup_filters_before_counting(db) -> None:
     assert total(allowed) - total(outsider) == 1 and total(outsider) >= 1
     assert all(c["population"] >= c["exceptions"] for c in allowed["cells"])
     assert outsider["undated_exceptions"] >= 1
+
+
+def test_exception_rollup_counts_a_quoted_copy_once(db) -> None:
+    """#768: replies repeat the mail above them; one decision counts once."""
+    from datetime import UTC, timedelta
+
+    from brain.api.decisions import exception_rollup
+
+    now = datetime.now(UTC)
+    recent = (now - timedelta(days=3)).isoformat()
+    old = (now - timedelta(days=800)).isoformat()
+    reader = str(uuid.uuid4())
+
+    def total() -> int:
+        cells = exception_rollup(db, reader)["cells"]
+        assert all(c["population"] >= c["exceptions"] for c in cells)
+        return sum(c["exceptions"] for c in cells)
+
+    before = total()
+    thread = _source(db, "doc-copies", origin="email", external_ref="thread-copies")
+    for ordinal in range(3):
+        cid = _chunk(db, thread, EXCEPTION_TEXT, ordinal=ordinal)
+        _record(db, thread, cid, decided_at=recent)
+    assert total() == before + 1
+
+    # The same words in another thread are another decision.
+    other = _source(db, "doc-copies-2", origin="email", external_ref="thread-other")
+    _record(db, other, _chunk(db, other, EXCEPTION_TEXT), decided_at=recent)
+    assert total() == before + 2
+
+    # A copy of a decision older than the period is not a new one.
+    aged = _source(db, "doc-copies-3", origin="email", external_ref="thread-aged")
+    _record(db, aged, _chunk(db, aged, EXCEPTION_TEXT), decided_at=old)
+    copy = _chunk(db, aged, EXCEPTION_TEXT, ordinal=1)
+    _record(db, aged, copy, decided_at=recent)
+    assert total() == before + 2

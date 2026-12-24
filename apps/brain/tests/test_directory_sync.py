@@ -8,11 +8,14 @@ the stand-in ``public.employees`` / ``public.employee_directory_roles`` tables.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Any
 
 import pytest
 
+from brain import directory_sync
 from brain.config import Settings, get_settings
+from brain.db import ENTITY_WRITE_LOCK
 from brain.directory_sync import (
     apply_directory,
     maybe_queue_directory_sync,
@@ -323,6 +326,42 @@ def test_sync_is_a_noop_without_the_flag_or_url() -> None:
         Settings(dflow_directory_sync_enabled=True, dflow_directory_database_url=None)
     )
     assert no_url["enabled"] is False
+
+
+def test_sync_takes_the_entity_lock_before_employee_rows(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1134: a wait for the lock never holds employee rows."""
+    held: list[bool] = []
+
+    def _apply(conn: Any, rows: Any) -> dict[str, int]:
+        (free,) = db.execute(
+            "SELECT pg_try_advisory_xact_lock(%s)", (ENTITY_WRITE_LOCK,)
+        ).fetchone()
+        db.rollback()
+        held.append(not free)
+        return apply_directory(conn, rows)
+
+    monkeypatch.setattr(directory_sync.psycopg, "connect", lambda *_a, **_k: nullcontext())
+    monkeypatch.setattr(
+        directory_sync, "fetch_directory_rows", lambda _c: [_row("lock@example.invalid")]
+    )
+    monkeypatch.setattr(directory_sync, "apply_directory", _apply)
+    cfg = get_settings().model_copy(
+        update={
+            "dflow_directory_sync_enabled": True,
+            "dflow_directory_database_url": "postgresql://unused.invalid/db",
+        }
+    )
+    assert run_directory_sync(cfg)["created"] == 1
+    assert held == [True]
+
+
+def test_lock_wait_restores_the_callers_timeout(db: Any) -> None:
+    db.execute("SET LOCAL statement_timeout = '7s'")
+    directory_sync._wait_for_entity_lock(db)
+    assert db.execute("SHOW statement_timeout").fetchone() == ("7s",)
+    db.rollback()
 
 
 def test_maybe_queue_dedupes_on_the_last_finished_job(db: Any) -> None:

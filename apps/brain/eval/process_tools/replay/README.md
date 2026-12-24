@@ -1,3 +1,10 @@
+---
+summary: "Offline replay of Oracle process mining with PM4Py and OCPA: tool versions, licences and steps (#768 Step 9.1)."
+kind: ops
+status: current
+read-when: "running or changing the independent process replay checks"
+---
+
 # Independent process replay (#768 Step 9.1)
 
 Offline cross-checks of Oracle's process miner. Never part of the serving image.

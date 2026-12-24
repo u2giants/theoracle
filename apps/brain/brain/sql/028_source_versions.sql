@@ -27,9 +27,11 @@ ALTER TABLE cmap.relation DROP CONSTRAINT IF EXISTS relation_status_check;
 ALTER TABLE cmap.relation ADD CONSTRAINT relation_status_check
   CHECK (status IN ('current', 'superseded')) NOT VALID;
 
-CREATE OR REPLACE FUNCTION cmap.relation_status_guard() RETURNS trigger AS $$
+-- Pinned here too: every start-up replays this file before 065 (#1091).
+CREATE OR REPLACE FUNCTION cmap.relation_status_guard() RETURNS trigger
+SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
-  IF current_setting('cmap.status_recompute', true) IS DISTINCT FROM 'on' THEN
+  IF pg_catalog.current_setting('cmap.status_recompute', true) IS DISTINCT FROM 'on' THEN
     RAISE EXCEPTION
       'cmap.relation.status is computed by brain.versions.recompute_relation_status and cannot be hand-set';
   END IF;

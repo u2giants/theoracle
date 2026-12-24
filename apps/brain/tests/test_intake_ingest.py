@@ -308,6 +308,29 @@ def test_thread_becomes_one_dated_source_and_reingest_versions(
     assert (str(eff2), origin2) == ("2026-11-10", "message_record") and not called
 
 
+def test_interrupted_run_keeps_the_finished_thread_and_its_read_job(
+    db: Any, storage: Any, capped: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1201: each thread commits its source together with its read job."""
+    _seed(db, "syn-one", ["The art proof goes to the licensor first."])
+    _seed(db, "syn-two", ["The factory creates the final proof."])
+    real, seen = ingest.ingest_thread, []
+
+    def second_fails(*args: Any, **kwargs: Any) -> Any:
+        seen.append(1)
+        if len(seen) == 2:
+            raise RuntimeError("interrupted")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ingest, "ingest_thread", second_fails)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        ingest.run(capped)
+    assert db.execute(
+        "SELECT count(*), count(j.id) FROM cmap.source s LEFT JOIN cmap.job j "
+        "ON j.kind = 'read_source' AND j.payload->>'source_id' = s.id::text"
+    ).fetchone() == (1, 1)
+
+
 def test_cli_scope_ignores_threads_outside_literal_prefix(
     db: Any, storage: Any, capped: Any
 ) -> None:
@@ -416,6 +439,30 @@ def test_hourly_sweep_reuses_pending_unscoped_collection(db: Any) -> None:
         "SELECT count(*) FROM cmap.job WHERE payload = jsonb_build_object('origin', 'email')"
     ).fetchone()[0] == 1
     db.commit()
+
+
+def test_pending_scoped_job_does_not_suppress_hourly_sweep(db: Any) -> None:
+    """#1294: a queued single-thread job is no reason to skip the hourly check."""
+    settings = get_settings().model_copy(
+        update={"brain_intake_enabled": True, "brain_intake_max_usd": 5.0}
+    )
+    scoped_payload = {"origin": "teams_chat", "thread_prefix": "thread-123"}
+    scoped_id = db.execute(
+        "INSERT INTO cmap.job (kind, payload) VALUES ('intake_ingest', %s::jsonb) RETURNING id",
+        (json.dumps(scoped_payload),),
+    ).fetchone()[0]
+    db.commit()
+
+    assert ingest.maybe_queue_intake(settings) is True
+    assert ingest.maybe_queue_intake(settings) is False
+    assert db.execute(
+        "SELECT state, payload FROM cmap.job WHERE id = %s", (scoped_id,)
+    ).fetchone() == ("queued", scoped_payload)
+    assert db.execute(
+        "SELECT payload FROM cmap.job WHERE kind = 'intake_ingest' AND state = 'queued' "
+        "AND id <> %s",
+        (scoped_id,),
+    ).fetchall() == [({"hourly_sweep": True},)]
 
 
 def test_recent_collector_completion_does_not_suppress_hourly_sweep(db: Any) -> None:

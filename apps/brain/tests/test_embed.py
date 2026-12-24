@@ -203,7 +203,7 @@ def test_embed_429_respects_retry_after_and_parallel_preserves_order(
             200,
             json={
                 "data": [
-                    {"index": i, "embedding": [float(len(t))] * 4}
+                    {"index": i, "embedding": [float(t[-3:])] * 4}
                     for i, t in enumerate(payload["input"])
                 ],
                 "usage": {"total_tokens": len(payload["input"])},
@@ -221,6 +221,6 @@ def test_embed_429_respects_retry_after_and_parallel_preserves_order(
     texts = [f"item-{i:03d}" for i in range(135)]
     vecs = embed_texts(texts, settings=s, usage=usage, max_workers=4)
     assert len(vecs) == 135
-    assert all(v == [float(len(t))] * 4 for t, v in zip(texts, vecs, strict=True))
+    assert vecs == [[float(i)] * 4 for i in range(135)]
     assert delays == [4.0]
     assert usage == {"embedding_batches": 3, "embedding_tokens": 135}

@@ -502,3 +502,58 @@ def test_candidates_exclude_findings_with_ineligible_sources(
     db.commit()
 
     assert all(source_id not in item["source_ids"] for item in rec_mod._candidates(db))
+
+
+def test_quotes_come_from_the_findings_sources_and_the_areas_entities(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#1297: the source-first lookup keeps both limits."""
+    _seed(db, monkeypatch)
+    candidate = rec_mod._candidates(db)[0]
+    quotes = rec_mod._quotes(db, candidate)
+    assert quotes
+    allowed = {
+        (str(quote), source_id)
+        for quote, source_id in db.execute(
+            "SELECT m.quote, ch.source_id::text FROM cmap.mention m "
+            "JOIN cmap.chunk ch ON ch.id = m.chunk_id "
+            "WHERE ch.source_id = ANY(%s::uuid[]) AND m.entity_id = ANY(%s::uuid[])",
+            (candidate["source_ids"], candidate["entity_ids"]),
+        ).fetchall()
+    }
+    assert {(item["quote"], item["source_id"]) for item in quotes} <= allowed
+    assert rec_mod._quotes(db, {**candidate, "entity_ids": []}) == []
+
+
+def test_no_connection_held_during_a_model_call(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """A run asks about 100+ findings; holding a slot throughout starves the pool."""
+    from contextlib import contextmanager
+
+    _seed(db, monkeypatch)
+    pool = rec_mod.get_pool()
+    held: list[int] = []
+    during: list[int] = []
+
+    class _Counting:
+        @contextmanager
+        def connection(self):
+            with pool.connection() as conn:
+                held.append(1)
+                try:
+                    yield conn
+                finally:
+                    held.pop()
+
+    answer = FakeRecommend()
+
+    def ask(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        during.append(len(held))
+        return answer(*args, **kwargs)
+
+    monkeypatch.setattr(rec_mod, "get_pool", lambda *a, **k: _Counting())
+    monkeypatch.setattr(resolve_mod, "_post_chat", ask)
+    stats = run_recommend()
+    assert stats["recommendations"] >= 1
+    assert during and set(during) == {0}

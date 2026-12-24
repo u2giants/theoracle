@@ -1,11 +1,31 @@
 ---
-summary: "38-function, 1,140-pair blind bake-off of Meta Muse Ember 1.1 vs Oracle incumbents (GPT-6 Luna, Haiku 5.5, GLM-5.3-Flash), judged by Opus 5.5 and Gemini 4."
+summary: "Muse Ember 1.1 vs GPT-6 Luna, Haiku 5.5 and GLM-5.3-Flash on 38 functions. Corrected 2026-12-24: several tasks did not test production inputs."
 kind: archive
 status: done
 read-when: evaluating Muse Ember 1.1 for any Oracle model seat or reviewing December 2026 model bake-off evidence
 ---
 
 # Muse Ember 1.1 Comprehensive Bake-off (2026-12-09)
+
+## Correction (2026-12-24, #1146)
+
+A code review found faults in how this comparison was built and scored. The votes and scores below are the ones recorded on 2026-12-09. The raw prompts, outputs and judgments were kept only in one machine's scratch folder and were not archived, so nothing here can be recalculated. Read the results with these limits:
+
+| Results | What was wrong | Use them as |
+|---|---|---|
+| `answer_local`, `answer_global` | Passages were labelled with source IDs, not the passage IDs production cites. When few passages matched the question, random ones replaced them. | Not evidence for choosing an answer model |
+| `relations_messages_audit`, `relations_messages_gate` | Both were given stored connections in a different format from the one production passes between its steps. | Not evidence |
+| `process_pass`, `community_report` | The evidence lacked quotes (`process_pass`) or source IDs (`community_report`) that production supplies, which can inflate invented-fact counts. | Not evidence |
+| `interview_followup`, `interview_converse`, `interview_clarify` | Speaker names and extracted facts were picked independently of the conversation, and some replies were paired with a question they did not answer. | Not evidence |
+| `support_check`, `support_rewrite` | The evidence was matched by source title and may not contain the quote the sentence cites. | Constructed examples only |
+| `flat_extract` exact spans | The check looked for each quote anywhere in the passage, ignoring capitals and the positions returned, and skipped entries with no text. | "Quote text found in the passage", never "exact span" |
+| `intake_gate` match with production | Both drop categories counted as dropped, while production can keep either. | Not evidence (the judges' votes are unaffected) |
+| Every task with long inputs | Judges saw long prompts and outputs with the middle removed, so correct statements could count as invented. | Weak on invented facts |
+| Every task | Withdrawn messages were not excluded. Token limits were each provider's maximum, not production's. | Speed and reliability apply only to those limits |
+
+The recommendations and verdicts below are therefore historical, not a reason to seat a model. Any seat whose choice rests on a "not evidence" row needs its own test on production inputs before that choice is cited as proven.
+
+The five scripts that built and scored this comparison were removed on 2026-12-24. They could not reproduce it, carried the faults above, and read production through a connection now reserved for the brain. They remain [in the repository history](https://github.com/u2giants/theoracle/tree/9894e902bc091deb0610f51a653eab78313fe1ef/evals/bakeoffs/muse_ember) as the record of the settings used. Start a new comparison from [the bake-off specification](MODEL_BAKEOFF_SPEC.md).
 
 ## Scope & Live Seat Coverage
 - **Challenger**: `muse-ember-1.1` via Meta direct API (`reasoning_effort="low"`, `max_tokens=16000`, 14 concurrent).
@@ -24,10 +44,10 @@ read-when: evaluating Muse Ember 1.1 for any Oracle model seat or reviewing Dece
 - **Opus 5.5 medium overall**: Ember 441W / 335L / 364T | mean 7.72 vs 7.53 | invented facts 210 vs 230
 - **Gemini 4 Neon overall**: Ember 460W / 315L / 365T | mean 8.52 vs 8.17 | invented facts 75 vs 104
 
-## Seat-Level Recommendations (Quality-Before-Price)
+## Seat-Level Recommendations as recorded on 2026-12-09 (see Correction)
 
-- **Switch `flat` (GLM-5.3-Flash → Muse Ember 1.1)**: Clear win across both judges (Opus 66W/28L/86T, +0.62; Neon 66W/25L/89T, +0.72; `flat_extract` 28-2 / 30-0, 607/607 exact verbatim spans vs 559/563, half the invented facts). Requires allowlisting `reasoning_effort` for Meta in `apps/brain/brain/llm.py` and updating `BRAIN_META_API_KEY` on Coolify.
-- **Candidate Luna seats to switch (`grade`, `contradictions`)**: Ember beats or matches Luna on both judges (`grade` 12-5-133 both judges; `contradictions` 16-7-7 Opus / 13-11-6 Neon) with equal or lower invented facts.
+- **Switch `flat` (GLM-5.3-Flash → Muse Ember 1.1)**: Clear win across both judges (Opus 66W/28L/86T, +0.62; Neon 66W/25L/89T, +0.72; `flat_extract` 28-2 / 30-0, quote text found in the passage 607/607 vs 559/563, half the invented facts). Requires allowlisting `reasoning_effort` for Meta in `apps/brain/brain/llm.py` and updating `BRAIN_META_API_KEY` on Coolify.
+- **Candidate Luna seats to switch (`grade`, `contradictions`)**: Ember beats or matches Luna on both judges (`grade` 12-5-133 both judges; `contradictions` 16-7-7 Opus / 13-11-6 Neon) with equal or lower invented facts, except `eval_grade`, where Opus counted 2 for Ember and 0 for Luna.
 - **Keep Haiku on `answer` and `converse` as whole seats (or split per-function)**: Ember wins overall vs Haiku (Opus 125-91-54, Neon 142-74-54) and dominates `answer_global`, `interview_followup` (0 vs 5 invented names), `translate_question`, `profile_split`, and `interview_converse`, **but** Haiku still leads on flagship `answer_local` (13-17 Opus, 12-18 Neon) and `interview_clarify` (invented facts 22 vs 14).
 - **Keep Luna on `relations_messages`, `intake_gate`, `resolve`, `process`, `reports`, `recommend`**: Statistical tie overall vs Luna (Opus 250-216-224, Neon 252-216-222), with Ember inventing more facts on long synthesis (`process_pass` 32 vs 5, `community_report` 45 vs 16, `recommend` 10 vs 1) and losing core extraction/vetting (`relations_messages`, `relations_messages_audit`, `function_assign_msg`, `eval_draft`, `knowledge_check`, `resolve_judge`).
 
@@ -101,6 +121,6 @@ read-when: evaluating Muse Ember 1.1 for any Oracle model seat or reviewing Dece
 ## Engineering & Production Notes
 
 1. **Reasoning-effort requirement on Meta direct API**: `muse-ember-1.1` defaults to `reasoning_effort="max"` (timing out >30 s on short prompts) when omitted. In `apps/brain/brain/llm.py`, `_META_ALLOWED_PARAMS` currently drops `reasoning_effort`, so `reasoning_effort` must be allowlisted for Meta before adopting any `meta-model-api/muse-ember-1.1` seat.
-2. **Meta API key & reliability**: Production `BRAIN_META_API_KEY` (`kl3h4e4bhhb6vo5ccesahzuv6u`) returned HTTP 401; the active POP Creations Meta key (`6e6ojstxgxu3ol4z2mgxphnjb4`, `hello@popcre.com`) completed **1,140/1,140 calls with 0 errors and 100.0% valid JSON** at 14 concurrent (150 RPM / 3M TPM quota).
+2. **Meta API key & reliability**: The production Meta key returned HTTP 401 that day; POP's active Meta key completed **1,140/1,140 calls with 0 errors and 100.0% valid JSON** at 14 concurrent (150 RPM / 3M TPM quota).
 3. **OpenRouter**: `meta/muse-ember-1.1:free` is currently excluded by workspace guardrails (HTTP 404).
 4. **Latency & token profile**: At `reasoning_effort="low"`, Muse Ember 1.1 is **2–3× faster** than Luna on heavy stages (`relations_messages` 10.1 s vs 29.0 s, `community_report` 6.7 s vs 14.0 s, `process_pass` 4.7 s vs 9.4 s) and **2–3× faster** than Haiku on answer stages (`answer_local` 5.2 s vs 16.7 s, `answer_global` 6.1 s vs 13.0 s). Against GLM-5.3-Flash on `flat_extract`, Ember is slower (13.5 s vs 6.8 s median) because it spends ~3.4k hidden reasoning tokens, while delivering massive quality and reliability gains.

@@ -1,3 +1,10 @@
+---
+summary: "Phase A baseline of the Oracle repair plan (#520), 2026-11-11: what was released and the first self-test scores."
+kind: proof
+status: done
+read-when: "comparing a later evaluation with the Phase A baseline"
+---
+
 # A8 baseline — Phase A of the Oracle repair plan (issue #520)
 
 Recorded 2026-11-11 by Claude (Fable 5.2) on edge-dev3. Plan:

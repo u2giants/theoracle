@@ -8,6 +8,7 @@ approval: a source either becomes chunks or fails with its error recorded.
 from __future__ import annotations
 
 import logging
+import re
 from contextlib import nullcontext
 from threading import BoundedSemaphore
 from typing import Any
@@ -37,6 +38,7 @@ from brain.read.attachment_batch import (
 from brain.read.attachment_relevance import (
     CLICKUP_IMAGE_DISABLED_REASON,
     DESIGN_SKIP_REASON,
+    EXTRACTED_PDF_SUFFIX,
     TASK_CONTEXT_SQL,
     is_routine_design_attachment,
 )
@@ -64,7 +66,7 @@ from brain.read.office import read_delimited, read_docx, read_pptx, read_xlsx
 from brain.read.pdf import read_pdf
 from brain.read.state import NO_CONTENT_ERROR, set_read_state
 from brain.read.transcript import read_message_thread, read_transcript
-from brain.read.vision import parse_visual_json, start_read_notes
+from brain.read.vision import note_unreadable, parse_visual_json, start_read_notes
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +86,27 @@ def _decode_text(data: bytes) -> str:
         return data.decode("gb18030")
     except UnicodeDecodeError:
         return data.decode("utf-8-sig", errors="replace")
+
+
+_EXTRACTED_PAGE = re.compile(r"^## Page (\d+)$", re.MULTILINE)
+_PAGES_INSPECTED = re.compile(r"^Pages inspected: (\d+) of (\d+)$", re.MULTILINE)
+
+
+def read_extracted_pdf(text: str) -> list[Chunk]:
+    """Read text taken from an oversized PDF, each passage keeping its page."""
+    head, *pages = _EXTRACTED_PAGE.split(text)
+    if not pages:
+        return window_chunks(text, {})
+    covered = _PAGES_INSPECTED.search(head)
+    if covered and int(covered[1]) < int(covered[2]):
+        note_unreadable(
+            {"page": int(covered[1]) + 1},
+            f"Only the first {covered[1]} of {covered[2]} pages were read.",
+        )
+    chunks: list[Chunk] = []
+    for number, body in zip(pages[::2], pages[1::2], strict=True):
+        chunks.extend(window_chunks(body.strip(), {"page": int(number)}))
+    return chunks
 
 
 def read_chunks(
@@ -236,10 +259,13 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
     if origin == "clickup" and provider_item_type == "attachment":
         if kind == KIND_IMAGE and not get_settings().brain_clickup_image_reading_enabled:
             with pool.connection() as conn:
+                # An image read earlier keeps its passages and is simply done.
                 conn.execute(
-                    "UPDATE cmap.source SET read_state = 'skipped', read_error = %s "
-                    "WHERE id = %s AND NOT EXISTS "
-                    "(SELECT 1 FROM cmap.chunk WHERE source_id = %s)",
+                    "UPDATE cmap.source s SET "
+                    "read_state = CASE WHEN c.found THEN 'read' ELSE 'skipped' END, "
+                    "read_error = CASE WHEN c.found THEN NULL ELSE %s END "
+                    "FROM (SELECT EXISTS (SELECT 1 FROM cmap.chunk "
+                    "WHERE source_id = %s) AS found) c WHERE s.id = %s",
                     (CLICKUP_IMAGE_DISABLED_REASON, source_id, source_id),
                 )
                 conn.commit()
@@ -272,6 +298,8 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
             if is_message_source and kind == KIND_TRANSCRIPT:
                 # Message threads are packed into full passages (intake plan 1.6).
                 chunks = read_message_thread(_decode_text(data))
+            elif origin == "clickup" and storage_path.endswith(EXTRACTED_PDF_SUFFIX):
+                chunks = read_extracted_pdf(_decode_text(data))
             else:
                 reader = read_kind(kind, storage_path)
                 page_vision = (

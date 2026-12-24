@@ -40,6 +40,7 @@ MIN_OPTIONS = 3
 MAX_OPTIONS = 5
 EFFORTS = ("low", "med", "high")
 DEFAULT_REVIEW_DAYS = 30
+MAX_REVIEW_DAYS = 365
 
 INCOMPLETE_DEFAULT = (
     "The data is incomplete: the sources may not show every case, so the "
@@ -68,6 +69,14 @@ _QUANTITY = re.compile(
     re.IGNORECASE,
 )
 
+# The same counts and time spans, whole ("3-5 business days"), for removal.
+_COUNT = re.compile(
+    r"\b(?:\d[\d,.]*\s*(?:-|–|to)\s*)?\d[\d,.]*\s*"
+    r"(?:(?:business\s+|working\s+|calendar\s+)?(?:days?|hours?|hrs?|weeks?|months?|"
+    r"years?|minutes?|mins?)|units?|pieces?|pcs|orders?|times|x|k)\b",
+    re.IGNORECASE,
+)
+
 
 def _has_numbers(texts: list[str]) -> bool:
     """True when any evidence text carries a measured count, time or amount."""
@@ -78,6 +87,14 @@ def _scrub(text: str) -> str:
     """Remove invented percentages and money amounts from one text."""
     text = _PERCENT.sub(UNMEASURED, text)
     return _MONEY.sub(UNMEASURED, text)
+
+
+def _scrub_claim(text: str) -> str:
+    """Also remove invented counts and time spans from a statement of fact.
+
+    Not used on what we propose to do: "try it for 4 weeks" is a plan, not a
+    measurement."""
+    return _COUNT.sub(UNMEASURED, _scrub(text))
 
 
 def _source_ids(raw: Any, valid: set[str]) -> list[str]:
@@ -152,7 +169,9 @@ def _experiment(raw: Any, numbers_in_data: bool) -> dict[str, Any]:
     experiment = raw if isinstance(raw, dict) else {}
     try:
         review_days = int(experiment.get("review_after_days") or DEFAULT_REVIEW_DAYS)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        review_days = DEFAULT_REVIEW_DAYS
+    if not 1 <= review_days <= MAX_REVIEW_DAYS:
         review_days = DEFAULT_REVIEW_DAYS
     metric = str(experiment.get("metric") or "").strip()
     baseline_needed = bool(experiment.get("baseline_needed", True))
@@ -190,12 +209,12 @@ def _normalise(
         return None
     experiment = _experiment(result.get("experiment"), numbers_in_data)
     if not numbers_in_data:
-        problem = _scrub(problem)
+        problem = _scrub_claim(problem)
         for item in explanations:
-            item["hypothesis"] = _scrub(item["hypothesis"])
+            item["hypothesis"] = _scrub_claim(item["hypothesis"])
         for item in options:
             item["option"] = _scrub(item["option"])
-            item["risk"] = _scrub(item["risk"])
+            item["risk"] = _scrub_claim(item["risk"])
         experiment["change"] = _scrub(experiment["change"])
         experiment["metric"] = _scrub(experiment["metric"])
     return {
@@ -263,15 +282,21 @@ def _candidates(conn: psycopg.Connection) -> list[dict[str, Any]]:
 def _quotes(
     conn: psycopg.Connection, candidate: dict[str, Any]
 ) -> list[dict[str, str]]:
-    """Quotes behind one finding: its sources' mentions of the area's entities."""
+    """Quotes behind one finding: its sources' mentions of the area's entities.
+
+    Starts from the finding's few sources. Starting from the entities read every
+    mention of the company report's 13,000+ and always timed out (#1297).
+    """
     rows = conn.execute(
-        "SELECT DISTINCT ON (m.quote) m.quote, ch.source_id::text, s.title "
-        "FROM cmap.mention m "
-        "JOIN cmap.chunk ch ON ch.id = m.chunk_id "
-        "JOIN cmap.source s ON s.id = ch.source_id "
-        "WHERE ch.source_id = ANY(%s::uuid[]) AND m.entity_id = ANY(%s::uuid[]) "
-        f"AND s.map_eligible AND {LIVE_SOURCE_SQL} "
-        "ORDER BY m.quote",
+        "WITH passages AS MATERIALIZED ("
+        " SELECT ch.id, s.id::text AS source_id, s.title FROM cmap.chunk ch "
+        " JOIN cmap.source s ON s.id = ch.source_id "
+        f" WHERE ch.source_id = ANY(%s::uuid[]) AND s.map_eligible AND {LIVE_SOURCE_SQL}"
+        "), said AS MATERIALIZED ("
+        " SELECT m.quote, m.entity_id, p.source_id, p.title FROM passages p "
+        " JOIN cmap.mention m ON m.chunk_id = p.id WHERE m.entity_id IS NOT NULL"
+        ") SELECT DISTINCT ON (quote) quote, source_id, title FROM said "
+        "WHERE entity_id = ANY(%s::uuid[]) ORDER BY quote",
         (candidate["source_ids"], candidate["entity_ids"]),
     ).fetchall()
     picked: list[dict[str, str]] = []
@@ -376,58 +401,68 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
         "failed": 0,
         "capped": False,
     }
-    with get_pool(cfg).connection() as conn:
+    # No connection is held across a model call: a run asks about 100+ findings
+    # and the pool has few slots.
+    pool = get_pool(cfg)
+    with pool.connection() as conn:
         candidates = _candidates(conn)
-        stats["candidates"] = len(candidates)
         existing_problems = [
             str(row[0])
             for row in conn.execute(
                 "SELECT problem FROM cmap.recommendation"
             ).fetchall()
         ]
-        existing_vectors = (
-            embed_texts(existing_problems, cfg) if existing_problems else []
-        )
-        for candidate in candidates:
+    stats["candidates"] = len(candidates)
+    existing_vectors = embed_texts(existing_problems, cfg) if existing_problems else []
+    for candidate in candidates:
+        with pool.connection() as conn:
             titles = _titles(conn, candidate["source_ids"])
             if len(titles) != len(candidate["source_ids"]):
                 continue
             quotes = _quotes(conn, candidate)
-            evidence = [str(candidate["finding"].get("text") or "")]
-            evidence.extend(item["quote"] for item in quotes)
-            try:
-                prompt = template.replace(
+        evidence = [str(candidate["finding"].get("text") or "")]
+        evidence.extend(item["quote"] for item in quotes)
+        try:
+            prompt = (
+                template.replace(
                     "{{framing}}",
                     framing_block(str(candidate["finding"].get("text") or "")),
-                ).replace(
-                    "{{context}}", _context(candidate, quotes, titles, frontier)
-                ).replace("{{existing_problems}}", _existing_block(existing_problems))
-                result = frontier.ask(prompt)
-            except FrontierCapReached:
-                stats["capped"] = True
-                break
-            except Exception as exc:
-                logger.warning("recommendation failed: %s", exc)
-                stats["failed"] += 1
-                continue
-            if _duplicate_index(result.get("duplicate_of"), len(existing_problems)):
-                stats["duplicates"] += 1
-                continue
-            rec = _normalise(result, set(titles), _has_numbers(evidence))
-            if rec is None:
-                stats["failed"] += 1
-                continue
+                )
+                .replace("{{context}}", _context(candidate, quotes, titles, frontier))
+                .replace("{{existing_problems}}", _existing_block(existing_problems))
+            )
+            result = frontier.ask(prompt)
+        except FrontierCapReached:
+            stats["capped"] = True
+            break
+        except Exception as exc:
+            logger.warning("recommendation failed: %s", exc)
+            stats["failed"] += 1
+            continue
+        if _duplicate_index(result.get("duplicate_of"), len(existing_problems)):
+            stats["duplicates"] += 1
+            continue
+        rec = _normalise(result, set(titles), _has_numbers(evidence))
+        if rec is None:
+            stats["failed"] += 1
+            continue
+        try:
             vector = embed_texts([rec["problem"]], cfg)[0]
-            if any(
-                _cosine(vector, other) >= DEDUPE_COSINE for other in existing_vectors
-            ):
-                stats["duplicates"] += 1
-                continue
+        except Exception as exc:
+            # Unchecked, it could repeat a stored or rejected card: skip this
+            # one and keep the rest of the run.
+            logger.warning("recommendation duplicate check failed: %s", exc)
+            stats["failed"] += 1
+            continue
+        if any(_cosine(vector, other) >= DEDUPE_COSINE for other in existing_vectors):
+            stats["duplicates"] += 1
+            continue
+        with pool.connection() as conn:
             _store(conn, candidate["community_id"], rec)
             conn.commit()
-            existing_problems.append(rec["problem"])
-            existing_vectors.append(vector)
-            stats["recommendations"] += 1
+        existing_problems.append(rec["problem"])
+        existing_vectors.append(vector)
+        stats["recommendations"] += 1
     stats.update(frontier.usage)
     return stats
 

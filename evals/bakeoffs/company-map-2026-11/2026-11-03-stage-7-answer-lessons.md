@@ -41,7 +41,7 @@ This file explains how the run actually went and what a future re-run should do 
 
 ## 4. Limits of this result (read before quoting the scores)
 
-- **The questions are drafts.** Appendix A of `HANDOFF.d/2026-11-02T2057Z-edge-dev-mimo-model-overhaul-bakeoff-round2.md` has not been edited by Albert and Ilona yet. Scores compare models with each other; they are not an absolute quality number.
+- **The questions are drafts.** [The stage 7 question list](2026-11-03-stage-7-questions.md) has not been edited by Albert and Ilona yet. Scores compare models with each other; they are not an absolute quality number.
 - **Only local mode was tested.** `cmap_bake_5` has no community reports, so global and auto mode, the map-reduce path and source-id citations are untested. Production `auto` routing sends broad questions to global mode, and many of the 20 questions are broad.
 - **There is one judge and no human calibration.** Differences under about 0.03 are noise at n=20.
 - **Each model was run once, at temperature 0.** Run-to-run variance was not measured.
@@ -58,7 +58,7 @@ This file explains how the run actually went and what a future re-run should do 
    - the OpenRouter and ScaleDown keys
 4. Project the graph once with `run_project()`. The expected graph is 969 nodes and 752 edges.
 5. Run the harness, one detached process per model. The harness:
-   - parses the 20 Appendix A questions;
+   - parses the 20 questions in that list;
    - wraps `brain.llm`'s `httpx.post` to record usage, empty content and rescue per call;
    - calls `answer_question(q, mode="local")`;
    - writes one JSONL line per question and skips questions already answered.
