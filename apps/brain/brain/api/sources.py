@@ -26,6 +26,7 @@ from typing import Annotated, Any
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from psycopg import Connection
 from psycopg.types.json import Json
@@ -572,19 +573,24 @@ def import_bucket(user: Annotated[User, Depends(require_admin)]) -> dict[str, An
             kind = detect_kind(name, data[:8192])
             if kind in _ZIP_KINDS:
                 verify_office_zip(io.BytesIO(data), kind)
-        except (DetectError, storage_mod.StorageError) as exc:
-            errors.append({"key": key, "error": str(exc)})
+        except (DetectError, storage_mod.StorageError, httpx.HTTPError) as exc:
+            errors.append({"key": key, "error": str(exc) or type(exc).__name__})
             continue
-        result = ingest_bytes(
-            kind=kind,
-            title=name,
-            original_filename=name,
-            data=data,
-            department_hint=None,
-            effective_date=None,
-            date_origin=ORIGIN_UPLOAD,
-            uploaded_by=user.auth_user_id,
-        )
+        try:
+            result = ingest_bytes(
+                kind=kind,
+                title=name,
+                original_filename=name,
+                data=data,
+                department_hint=None,
+                effective_date=None,
+                date_origin=ORIGIN_UPLOAD,
+                uploaded_by=user.auth_user_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - one file never stops the import (#2015)
+            logger.exception("import failed for %s", key)
+            errors.append({"key": key, "error": f"not imported: {type(exc).__name__}"})
+            continue
         if result.get("duplicate"):
             duplicates += 1
         else:
@@ -639,16 +645,21 @@ def import_folder(
             continue
         # The file's own mtime is the upload-payload metadata date (D1).
         modified = datetime.fromtimestamp(stat.st_mtime, EASTERN).date()
-        result = ingest_bytes(
-            kind=kind,
-            title=file_path.name,
-            original_filename=file_path.name,
-            data=data,
-            department_hint=department_hint,
-            effective_date=modified,
-            date_origin=ORIGIN_FILE_META,
-            uploaded_by=user.auth_user_id,
-        )
+        try:
+            result = ingest_bytes(
+                kind=kind,
+                title=file_path.name,
+                original_filename=file_path.name,
+                data=data,
+                department_hint=department_hint,
+                effective_date=modified,
+                date_origin=ORIGIN_FILE_META,
+                uploaded_by=user.auth_user_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - one file never stops the import (#2015)
+            logger.exception("import failed for %s", str(relative))
+            errors.append({"key": str(relative), "error": f"not imported: {type(exc).__name__}"})
+            continue
         if result.get("duplicate"):
             duplicates += 1
         else:
