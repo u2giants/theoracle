@@ -126,6 +126,12 @@ FALLBACK_NOTE = (
     "Assembled from topic reports that did not use a withdrawn source; a "
     "rewritten report follows at the next build."
 )
+# A report whose input had to be cut is as complete as it can be: it says so
+# to its reader and is not rebuilt for it (#1921).
+CUT_NOTE = (
+    "Note: there was too much material for this report, so part of it was left out."
+)
+CUT_NOTE_ZH = "注：本报告的资料过多，部分内容未纳入。"
 DECISION_NOTE = (
     "Assembled from recorded decisions that did not use a withdrawn source; a "
     "rewritten report follows at the next build."
@@ -229,12 +235,12 @@ def _fit(lines: list[str], frontier: _Frontier, _round: int = 0) -> tuple[str, b
 
 
 # Repair #586: the marker every hard-fitted context ends with. The cut is
-# visible to the model AND the stored report carries incomplete=true, so a
-# sentence-boundary cut is never a silent truncation (audit C2's rule stands).
+# visible to the model AND the saved report says so to its reader (CUT_NOTE), so
+# a sentence-boundary cut is never a silent truncation (audit C2's rule stands).
 CONTEXT_CUT_MARKER = (
     "[CONTEXT INCOMPLETE: bounded map-reduce rounds could not fit every "
     "summary under the token budget; the rest was cut at a sentence boundary "
-    "and this report is stored incomplete (#586).]"
+    "and the saved report says so (#586).]"
 )
 
 _SENTENCE_END = re.compile(r"(?<=[.!?。！？…])\s+")
@@ -1911,6 +1917,7 @@ def _store(
     incomplete: bool = False,
     title_override: str | None = None,
     source_ids: Sequence[str] | None = None,
+    cut: bool = False,
 ) -> tuple[str, int]:
     """Write one report, updating its stable row in place when there is one.
 
@@ -1943,6 +1950,8 @@ def _store(
         "open_questions": report["open_questions"],
         "handoffs": report.get("handoffs") or [],
     }
+    if cut:
+        canonical["summary"] = f"{canonical['summary']}\n\n{CUT_NOTE}"
     community_id = row_id or str(uuid.uuid4())
     row = conn.execute(
         "INSERT INTO cmap.community (id, level, parent_id, title, report_md, "
@@ -1980,7 +1989,8 @@ def _store(
         or detect_language(str(report["title"])) == "zh"
     ):
         translations.append(("title", "zh-CN", report["title"]))
-        translations.append(("summary", "zh-CN", report["summary"]))
+        summary_zh = report["summary"] + (f"\n\n{CUT_NOTE_ZH}" if cut else "")
+        translations.append(("summary", "zh-CN", summary_zh))
     for field, lang, text in translations:
         upsert_translation("community", community_id, field, lang, text, conn=conn)
     return community_id, dropped
@@ -2687,7 +2697,8 @@ def _summary_of(stored: dict[str, Any]) -> dict[str, Any]:
     """The parent-facing summary block of one report."""
     return {
         "title": stored["title"],
-        "summary": stored["summary"],
+        # The cut note is for readers; a parent report is not told to repeat it.
+        "summary": stored["summary"].replace(f"\n\n{CUT_NOTE}", ""),
         "findings": stored["findings"],
         "source_ids": sorted(
             {
@@ -3458,7 +3469,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     row_id=cluster["row_id"],
                     function_id=cluster["function_id"],
                     content_hash=cluster["content_hash"],
-                    incomplete=cluster["context_incomplete"],
+                    cut=cluster["context_incomplete"],
                     title_override=cluster["title_override"],
                     source_ids=cluster["source_ids"],
                 )
@@ -3480,8 +3491,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     continue
                 stats["open_questions"] += open_questions
                 stats["findings_dropped"] += dropped
-                if not cluster["context_incomplete"]:
-                    stats["l0_completed"] += 1
+                stats["l0_completed"] += 1
                 cluster["row_id"] = row_id
                 cluster["summary"] = _summary_of(report)
                 cluster["kept"] = True
@@ -3630,7 +3640,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     )
                     commit_report([])
                 continue
-            partial_function |= not complete or context_incomplete
+            partial_function |= not complete
             _resolve_source_aliases(report, l1_aliases)
             report["handoffs"] = function_handoffs
             if not hold_inputs(l1_source_ids):
@@ -3649,7 +3659,8 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                 row_id=function_id,
                 function_id=function_id,
                 content_hash=content_hash,
-                incomplete=not complete or context_incomplete,
+                incomplete=not complete,
+                cut=context_incomplete,
                 title_override=function_name,
                 source_ids=l1_source_ids,
             )
@@ -3825,7 +3836,8 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:
                     valid_sources,
                     row_id=existing_company["row_id"] if existing_company else None,
                     content_hash=company_hash,
-                    incomplete=incomplete_children or context_incomplete,
+                    incomplete=incomplete_children,
+                cut=context_incomplete,
                     source_ids=company_source_ids,
                 )
                 company_source_ids = sorted(

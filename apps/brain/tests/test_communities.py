@@ -1296,7 +1296,7 @@ def test_edge_cap_keeps_once_stated_sequence(
 NEVER_SHRINKS = ("unshrinkable batch digest. " * 18).strip()
 
 
-def test_map_reduce_converges_and_marks_incomplete(
+def test_map_reduce_converges_and_says_what_was_cut(
     monkeypatch: pytest.MonkeyPatch, db: Any
 ) -> None:
     """#586: a never-shrinking summariser still yields a finished job.
@@ -1351,29 +1351,36 @@ def test_map_reduce_converges_and_marks_incomplete(
     assert comm.CONTEXT_CUT_MARKER in context
     assert context.startswith("COMBINED SUMMARIES") or "unshrinkable" in context
 
-    # The stored company report row carries incomplete=true, and the model saw
-    # the visible cut marker — the cut is never silent.
-    assert any(
-        flag is True
-        for _level, flag in db.execute(
-            "SELECT level, incomplete FROM cmap.community"
-        ).fetchall()
-    )
-    assert (
-        db.execute("SELECT incomplete FROM cmap.community WHERE level = 2").fetchone()[
-            0
-        ]
-        is True
-    )
+    # #1921: a cut report is as complete as it can be. It is not marked
+    # unfinished; the model saw the marker and its reader sees a plain line.
+    text, incomplete = db.execute(
+        "SELECT report_md, incomplete FROM cmap.community WHERE level = 2"
+    ).fetchone()
+    assert incomplete is False and comm.CUT_NOTE in text
+    assert comm.CUT_NOTE in comm._split_report_md(text)[1]
     assert any(comm.CONTEXT_CUT_MARKER in prompt for prompt in fake.prompts)
     assert all("context truncated" not in prompt for prompt in fake.prompts)
 
-    # An incomplete report never caches: the next run regenerates it (and
-    # finishes again instead of raising).
-    before = len(fake.prompts)
-    second = run_communities()
-    assert second["reports_reused"] < second["reports"]
-    assert any(comm.CONTEXT_CUT_MARKER in prompt for prompt in fake.prompts[before:])
+    # So the next run keeps it instead of writing it again.
+    before = db.execute(
+        "SELECT report_md FROM cmap.community WHERE level = 2"
+    ).fetchone()[0]
+    run_communities()
+    db.commit()
+    assert db.execute(
+        "SELECT report_md FROM cmap.community WHERE level = 2"
+    ).fetchone()[0] == before
+
+
+def test_a_parent_report_is_not_fed_a_childs_cut_note() -> None:
+    from brain.graph import communities as comm
+
+    stored = {
+        "title": "t",
+        "summary": f"body\n\n{comm.CUT_NOTE}",
+        "findings": [],
+    }
+    assert comm._summary_of(stored)["summary"] == "body"
 
 
 def test_hard_fallback_fits_at_sentence_boundaries() -> None:
