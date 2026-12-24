@@ -185,6 +185,13 @@ class MailPrivacyMiddleware(BaseHTTPMiddleware):
     """Apply ``redact_mail`` to every JSON response. Fail closed on error."""
 
     async def dispatch(self, request: Request, call_next: Any) -> Response:
+        from brain.db import page_connections
+
+        # Endpoint threads copy this context, so the whole request is covered.
+        with page_connections():
+            return await self._screened(request, call_next)
+
+    async def _screened(self, request: Request, call_next: Any) -> Response:
         from brain.db import get_pool
         from brain.intake.mail_copies import current_rights_version, result_publishable
 
