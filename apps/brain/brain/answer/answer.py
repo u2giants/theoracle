@@ -127,7 +127,6 @@ SUPPORT_CHECK_PROMPT_PATH = PROMPTS_DIR / "support_check.md"
 SUPPORT_REWRITE_PROMPT_PATH = PROMPTS_DIR / "support_rewrite.md"
 
 TOP_ENTITIES = 8
-# Nearest entities read off the vector index before the live check (#768).
 # #1920: entities the compact (binary) vector index hands to the exact ranking and
 # the word match. 1000 keeps about 98% of the exact nearest eight.
 ENTITY_CANDIDATE_POOL = 1000
@@ -135,7 +134,6 @@ ENTITY_CANDIDATE_POOL = 1000
 # once instead of testing each candidate (an index read apiece, about 1 ms cold).
 # Smaller scopes keep the per-row test so Postgres can read the scope first.
 LARGE_ENTITY_SCOPE = 30_000
-NEAREST_ENTITY_POOL = 200
 GRAPH_NODE_CAP = 60
 GRAPH_EDGE_CAP = 150
 CHUNKS_RESTRICTED = 20
@@ -1520,16 +1518,22 @@ def _select_entities(
                 "WITH near AS MATERIALIZED ("
                 "SELECT e.id, e.embedding <=> %s::vector AS distance "
                 "FROM cmap.entity e WHERE e.id = ANY(%s::uuid[]) "
-                "ORDER BY distance LIMIT %s"
+                "ORDER BY distance"
                 ") SELECT e.id::text, e.entity_type, e.canonical_name, e.description, "
                 "e.mention_count, e.source_count "
-                "FROM near JOIN cmap.entity e ON e.id = near.id "
-                "WHERE 1 - near.distance >= %s" + live + " "
-                "ORDER BY near.distance, e.id LIMIT %s",
+                "FROM (SELECT c.*, near.distance FROM near "
+                "JOIN cmap.entity c ON c.id = near.id "
+                "WHERE 1 - near.distance >= %s "
+                # OFFSET 0 keeps the sort inside, so the evidence check walks
+                # every candidate nearest first and stops at the eighth it
+                # accepts. About a quarter of entities have no live source
+                # (2026-12-24), so a smaller cut could drop a valid one (#1063).
+                "ORDER BY near.distance, c.id OFFSET 0) e WHERE true"
+                + live
+                + " ORDER BY e.distance, e.id LIMIT %s",
                 [
                     vec,
                     pool_ids,
-                    NEAREST_ENTITY_POOL,
                     SIMILARITY_FLOOR,
                     *vis_params,
                     TOP_ENTITIES,
@@ -1929,8 +1933,14 @@ def _exception_rollup_lines(
     return lines
 
 
-def _prefetch(fn: Any) -> tuple[Any, float]:
-    """Start an independent arm now so it runs alongside the others (#768)."""
+def _prefetch(fn: Any) -> tuple[Any, float] | None:
+    """Start an independent arm now so it runs alongside the others (#768).
+
+    Not started once only the final answer's time is left: its result could not
+    be used, and the query would slow other questions (#1675).
+    """
+    if _time_left() < FINAL_CALL_RESERVE_S:
+        return None
     return _ARM_POOL.submit(contextvars.copy_context().run, fn), time.monotonic()
 
 
@@ -1977,8 +1987,9 @@ def _optional(
     already = time.monotonic() - arm_started
     cap = min(ARM_TIMEOUT_S - already, _time_left() - FINAL_CALL_RESERVE_S)
     try:
-        result = future.result(timeout=max(cap, 1.0))
+        result = future.result(timeout=max(cap, 0.0))
     except FuturesTimeout:
+        future.cancel()  # still queued: never run it for a result nobody reads
         logger.warning(
             "answer arm %s timed out after %.1fs; answering without it", name, cap
         )
@@ -2557,16 +2568,25 @@ def _fuse(
     return _rank_fused_chunks(list(merged.values()))
 
 
-def _rank_fused_chunks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    def operational_tier(item: dict[str, Any]) -> bool:
-        return bool(item.get("rag_only")) and not item["rule_backed"]
+def _operational_tier(item: dict[str, Any]) -> bool:
+    return bool(item.get("rag_only")) and not item.get("rule_backed")
 
+
+def _rank_fused_chunks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ranked = sorted(
         items,
-        key=lambda item: (operational_tier(item), -item["score"], item["id"]),
+        key=lambda item: (_operational_tier(item), -item["score"], item["id"]),
     )
-    process_hits = [item for item in ranked if not operational_tier(item)]
-    rag_hits = [item for item in ranked if operational_tier(item)]
+    return _diversify_tiers(ranked)
+
+
+def _diversify_tiers(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Interleave sources within the process tier, then within the operational one.
+
+    Applying it again to its own result changes nothing.
+    """
+    process_hits = [item for item in items if not _operational_tier(item)]
+    rag_hits = [item for item in items if _operational_tier(item)]
     return _diversify_by_source(process_hits) + _diversify_by_source(rag_hits)
 
 
@@ -2857,7 +2877,9 @@ def _select_chunks(
         vector_hits.sort(key=lambda item: (distances[item["id"]], item["id"]))
         fused = _fuse(vector_hits, lexical_hits, matching_rules, named_hits)
         # #768 Step 8.2: bounded usage-learning tie-breaker (no-op while off).
-        ranked = apply_learning_tiebreaker(question, fused, conn=conn)
+        # A boost re-sorts each authority group by score, so sources are
+        # interleaved again after it (#1121).
+        ranked = _diversify_tiers(apply_learning_tiebreaker(question, fused, conn=conn))
         # Give the closest rules that cleared the vector floor first use of
         # the passage budget, while preserving exact-code record priority.
         policy_ids = [

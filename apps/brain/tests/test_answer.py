@@ -1994,3 +1994,29 @@ def test_nearest_search_keeps_the_department_scope_at_any_size(
     )
     assert [item["id"] for item in selected] == [inside]
     assert outside not in [item["id"] for item in selected]
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_live_entity_behind_many_without_a_live_source_is_found(
+    answer_env: None, db: Any, scoped: bool
+) -> None:
+    """#1063, #1069: entities with no live source never crowd out a valid one."""
+    licensing = _seed_functions(db)["licensing"]
+    chunk = _seed_function_chunk(db, licensing, "A shared note.", "crowded")
+    live = _seed_search_entity(db, chunk, "Farther step", 0.4)
+    db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name, embedding, "
+        "mention_count, source_count) "
+        "SELECT 'Step', 'Gone ' || n, %s::vector, 1, 1 FROM generate_series(1, 250) n",
+        (vector_literal(_direction(0.0)),),
+    )
+    db.execute(
+        "INSERT INTO cmap.entity_function (entity_id, function_id, weight) "
+        "SELECT id, %s, 1.0 FROM cmap.entity",
+        (licensing,),
+    )
+    db.commit()
+    selected = answer_mod._select_entities(
+        "Zebra?", _direction(0.0), function_ids=[licensing] if scoped else None
+    )
+    assert [item["id"] for item in selected] == [live]
