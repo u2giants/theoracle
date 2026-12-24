@@ -535,6 +535,7 @@ def _assign(
             "ON CONFLICT (entity_type, normalized_name) DO NOTHING",
             (entity_id, mention.entity_type, mention.normalized_name, lang),
         )
+    mark_for_recount(conn, {entity_id})
     touched.add(entity_id)
 
 
@@ -1022,18 +1023,21 @@ def refresh_marked_counts() -> None:
         }
     for batch in _count_batches(marked):
         with get_pool().connection() as conn:
-            if not conn.execute(
-                "SELECT pg_try_advisory_xact_lock(%s)", (RECOUNT_LOCK,)
-            ).fetchone()[0]:
-                return  # another run is counting; it or the next one takes these
             conn.execute("SET LOCAL statement_timeout = '10min'")
-            # The marks go first: one made after this statement stays for later.
-            conn.execute(
-                "DELETE FROM cmap.entity_recount WHERE entity_id = ANY(%s::uuid[])",
-                (list(batch),),
-            )
             try:
-                _refresh_counts(conn, batch)
+                conn.execute("SELECT pg_advisory_xact_lock(%s)", (RECOUNT_LOCK,))
+                # The marks go first: one made after this statement stays for
+                # later. A run that counted while this one waited took its own.
+                left = {
+                    str(row[0])
+                    for row in conn.execute(
+                        "DELETE FROM cmap.entity_recount "
+                        "WHERE entity_id = ANY(%s::uuid[]) RETURNING entity_id",
+                        (list(batch),),
+                    ).fetchall()
+                }
+                if left:
+                    _refresh_counts(conn, left)
             except (
                 psycopg.errors.QueryCanceled,
                 # A merge or clean-up may update the same rows in another order.
@@ -2193,11 +2197,9 @@ def _resolve_loop(
             conn.commit()
             stats[rule] = stats.get(rule, 0) + 1
     finally:
-        # Counts come right for whatever was assigned, even if the cap hit; the
-        # caller holds the entity lock, so the counting itself waits.
+        # Each assignment left its mark; the caller holds the entity lock, so
+        # the counting itself waits for the next recount.
         conn.rollback()
-        mark_for_recount(conn, touched)
-        conn.commit()
     return loaded
 
 

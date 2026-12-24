@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import Any
 from uuid import uuid4
@@ -145,4 +146,16 @@ def test_cleanup_counts_later_and_a_change_during_a_count_is_not_lost(
     assert counts() == (2, 2)
     resolve.refresh_marked_counts()
     assert counts() == (3, 3)
+
+    # Another recount is running: this one waits its turn, then counts.
+    resolve.mark_for_recount(db, {entity})
+    db.commit()
+    with psycopg.connect(get_settings().database_url) as other:
+        other.execute("SELECT pg_advisory_xact_lock(%s)", (resolve.RECOUNT_LOCK,))
+        waiting = threading.Thread(target=resolve.refresh_marked_counts)
+        waiting.start()
+        waiting.join(0.8)
+        assert waiting.is_alive()
+    waiting.join(10)
+    assert not waiting.is_alive()
     assert db.execute("SELECT count(*) FROM cmap.entity_recount").fetchone()[0] == 0
