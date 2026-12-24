@@ -38,7 +38,11 @@ from brain.intake.retract import (
 )
 from brain.intake.sizing import CLICKUP
 from brain.read.attachment_relevance import queue_unread
-from brain.visibility import normalize_visibility, upsert_provider_source
+from brain.visibility import (
+    normalize_visibility,
+    restrict_parent_files,
+    upsert_provider_source,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -551,6 +555,7 @@ def collect_doc_tree(
         **{pid: parent for pid, parent in listing_parents.items() if parent},
     }
     for page in records:
+        page.protected = page.protected or page.page_id in restricted_ids
         walked: set[str] = set()
         above = parents.get(page.page_id)
         while above and above not in walked and not page.protected:
@@ -869,6 +874,9 @@ def sync_workspace_docs(
                 status_reason=reason,
             )
             _quarantine_doc_sources(conn, workspace_id, [pkey], reason)
+            restrict_parent_files(
+                conn, workspace_id, "doc_page", pkey, ("quarantined", [], reason)
+            )
 
         page_files: set[tuple[str, str, str]] = set()
         for page in tree.pages:
@@ -878,6 +886,15 @@ def sync_workspace_docs(
                 if page.protected
                 else (vis, list(allowed), qreason)
             )
+            if page_vis != "workspace":
+                # Files are read in a later step that may be off or fail.
+                restrict_parent_files(
+                    conn,
+                    workspace_id,
+                    "doc_page",
+                    pkey,
+                    (page_vis, page_allowed, page_reason),
+                )
             for media in page.referenced_media:
                 m_copy = dict(media)
                 m_copy["visibility_scope"] = page_vis

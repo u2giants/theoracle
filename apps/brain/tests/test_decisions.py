@@ -836,6 +836,44 @@ def test_hidden_policy_is_not_named(models, db, client, user_headers) -> None:
     assert (hidden["policy_source_id"], hidden["policy_title"]) == (None, None)
 
 
+@pytest.mark.parametrize("function_filter", [False, True])
+def test_answers_name_a_policy_only_to_its_audience(
+    models, flag_on, db, function_filter
+) -> None:
+    """Both the matched record and its related precedent follow the policy's audience."""
+    from brain.answer.answer import _select_decisions
+
+    allowed = "00000000-0000-4000-8000-0000000000a1"
+    other = "00000000-0000-4000-8000-0000000000b1"
+    fid = db.execute(
+        "INSERT INTO cmap.function (key, name) VALUES ('test-fn', 'Test') RETURNING id::text"
+    ).fetchone()[0]
+    sid = _source(db, "doc-policy")
+    cid = _chunk(db, sid, EXCEPTION_TEXT)
+    policy = _source(db, "pol-restricted", source_role="ideal_policy")
+    title = db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', "
+        "allowed_employee_ids = %s::uuid[] WHERE id = %s RETURNING title",
+        ([allowed], policy),
+    ).fetchone()[0]
+    common = {"function_id": fid, "policy_source_id": policy}
+    _record(db, sid, cid, title="Matched", **common)
+    related = _record(
+        db, sid, cid, title="Earlier", decided_at="2026-02-10T10:00:00+00:00", **common
+    )
+    # Reachable only as a related precedent of the first.
+    db.execute(
+        "UPDATE cmap.decision_record SET embedding = NULL WHERE id = %s", (related,)
+    )
+    db.commit()
+    wanted = [fid] if function_filter else None
+    for employee, shown in ((allowed, title), (other, None)):
+        lines, rows = _select_decisions(_vec(), wanted, False, employee_id=employee)
+        assert [r["title"] for r in rows] == ["Matched", "Earlier"]
+        assert [r["policy_title"] for r in rows] == [shown, shown]
+        assert any(title in line for line in lines) is (shown is not None)
+
+
 def test_decision_lifecycle_patch_supersedes(models, db, client, admin_headers) -> None:
     sid = _source(db, "doc-patch")
     cid = _chunk(db, sid, EXCEPTION_TEXT)

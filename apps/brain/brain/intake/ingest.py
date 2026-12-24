@@ -410,6 +410,17 @@ def ingest_thread(
         visibility_scope, allowed_employee_ids, quarantine_reason = email_visibility(
             conn, key, visibility_scope, allowed_employee_ids, quarantine_reason
         )
+    elif origin == "clickup" and visibility_scope == "workspace" and old_source:
+        # The hourly run does not know a task's permission, so an audience that
+        # was already narrowed stays as it is.
+        held = conn.execute(
+            "SELECT visibility_scope, allowed_employee_ids::text[], quarantine_reason "
+            "FROM cmap.source WHERE id = %s AND (visibility_scope = 'restricted' "
+            "OR (visibility_scope = 'quarantined' AND retracted_at IS NULL))",
+            (old_source,),
+        ).fetchone()
+        if held is not None:
+            visibility_scope, allowed_employee_ids, quarantine_reason = held
     scope, allowed, qreason = normalize_visibility(
         visibility_scope, allowed_employee_ids, quarantine_reason
     )
