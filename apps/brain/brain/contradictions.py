@@ -453,10 +453,10 @@ def gap_target(
         if function is not None and function["key"] == function_key and name:
             members[str(emp_id)] = str(name)
     if members:
-        from brain.interview.tick import _own_evidence_rows
+        from brain.interview.tick import RoutingFacts, _own_evidence_rows
 
         for employee_id, _sources, _entities in _own_evidence_rows(
-            conn, {"entity_ids": entity_ids, "question": ""}
+            RoutingFacts(conn), {"entity_ids": entity_ids, "question": ""}
         ):
             if employee_id in members:
                 return function_name, members[employee_id], employee_id
