@@ -267,6 +267,9 @@ PRIORITY_KINDS: tuple[str, ...] = (
     # Recommendations follow each report build; behind the decisions backlog
     # they starved while duplicate refreshes piled up (#1297).
     "recommend",
+    # The hourly Teams transcript collection (about 6 minutes) sat queued from
+    # 2026-12-22 behind about 29,000 mail reads and decisions (#593).
+    "meeting_sweep",
 )
 
 
