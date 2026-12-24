@@ -2336,7 +2336,7 @@ def test_content_recovery_assign_functions_no_clickup_token(
             "usage": {"total_tokens": 10},
         }
 
-    monkeypatch.setattr(fa_mod, "post_chat_with_rescue", fake_post_rescue)
+    monkeypatch.setattr("brain.llm.post_chat_with_rescue", fake_post_rescue)
     settings = Settings(
         database_url=str(db.info.dsn),
         clickup_api_token=None,
@@ -2410,7 +2410,7 @@ def test_content_recovery_assign_functions_targets_task_threads(
             "usage": {"total_tokens": 10},
         }
 
-    monkeypatch.setattr(fa_mod, "post_chat_with_rescue", fake_post_rescue)
+    monkeypatch.setattr("brain.llm.post_chat_with_rescue", fake_post_rescue)
     settings = Settings(
         database_url=str(db.info.dsn),
         clickup_api_token=None,

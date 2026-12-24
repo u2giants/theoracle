@@ -833,7 +833,7 @@ def test_decision_failure_falls_back_to_model(
         }
 
     monkeypatch.setattr(fa_mod, "post_decision", failing_decision)
-    monkeypatch.setattr(fa_mod, "post_chat_with_rescue", fake_post_rescue)
+    monkeypatch.setattr("brain.llm.post_chat_with_rescue", fake_post_rescue)
 
     source = _seed_message_source(db, "Fallback thread")
     chunk = _seed_chunk(db, source, "Factory quote came back from vendor.", 0)
@@ -1027,3 +1027,44 @@ def test_a_passage_removed_after_listing_is_skipped(
             db, kept, {"x": 1.0}, {"x": str(uuid4())}, "h", "m", {}
         )
     db.rollback()
+
+
+def test_sorting_sends_the_stage_that_supplied_the_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refused sorting call must use the backup of the seat it ran on (#2101)."""
+    from brain import function_assign as fa_mod
+    from brain.config import Settings
+
+    seats: dict[str, str] = {"flat": "test/flat"}
+    sent: list[tuple[str, str]] = []
+
+    def record(payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        sent.append((payload["model"], kwargs["stage"]))
+        content = json.dumps({"functions": [{"key": "k", "weight": 0.9}]})
+        return {"choices": [{"message": {"content": content}}]}
+
+    monkeypatch.setattr(fa_mod, "stage_model", lambda _s, stage: seats.get(stage))
+    monkeypatch.setattr(fa_mod, "message_relations_chosen", lambda _s: "relations_messages" in seats)
+    monkeypatch.setattr(fa_mod, "screen_only", lambda _s: False)
+    monkeypatch.setattr(fa_mod, "_call_decision_classify", lambda *_: None)
+    monkeypatch.setattr("brain.llm.post_chat_with_rescue", record)
+
+    def classify(origin: str | None) -> None:
+        functions = [{"key": "k", "id": "1", "name": "K", "description": "d"}]
+        fa_mod.classify_chunk("text", functions, {}, Settings(), origin=origin)
+
+    classify(None)
+    classify("teams")
+    seats["relations_messages"] = "test/relations"
+    classify("teams")
+    seats["message_function"] = "test/message"
+    classify("teams")
+    classify(None)
+    assert sent == [
+        ("test/flat", "flat"),
+        ("test/flat", "flat"),
+        ("test/relations", "relations_messages"),
+        ("test/message", "message_function"),
+        ("test/flat", "flat"),
+    ]
