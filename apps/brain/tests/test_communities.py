@@ -1919,7 +1919,27 @@ def test_a_report_uses_the_description_as_it_is_when_written(
 # --- #1894, #1890: what a report is written from, and what it costs ----------
 
 
-def test_a_disagreement_needs_both_sources_shareable(db: Any) -> None:
+def _supersede(db: Any, older: str) -> None:
+    newer = _seed_text(db, "The newer version of that conversation.", "newer")
+    db.execute(
+        "INSERT INTO cmap.source_version "
+        "(source_id, supersedes_source_id, origin, decided_at) "
+        "VALUES (%s, %s, 'intake_update', now())",
+        (newer, older),
+    )
+
+
+WITHDRAWN = {
+    "withdrawn": "UPDATE cmap.source SET retracted_at = now() WHERE id = %s",
+    "private": "UPDATE cmap.source SET visibility_scope = 'restricted', "
+    "map_eligible = false WHERE id = %s",
+}
+
+
+@pytest.mark.parametrize("change", sorted(WITHDRAWN))
+def test_a_disagreement_keeps_routine_sources_and_drops_withdrawn_ones(
+    db: Any, change: str
+) -> None:
     entities = _seed_approval_map(db)
     db.execute(
         "INSERT INTO cmap.contradiction (relation_a, relation_b, kind, summary) "
@@ -1941,16 +1961,22 @@ def test_a_disagreement_needs_both_sources_shareable(db: Any) -> None:
     assert len(communities_mod._load_disagreements_by_entity(db)[jessica]) == 1
     assert communities_mod._load_disagreement_sources_by_entity(db)[jessica] == both
 
-    # Either side out of the map: neither the summary nor half its lineage.
+    # Routine mail and an older version stay, with both sides recorded.
     db.execute(
         "UPDATE cmap.source SET map_eligible = false WHERE id = %s", (min(both),)
     )
+    _supersede(db, max(both))
+    assert len(communities_mod._load_disagreements_by_entity(db)[jessica]) == 1
+    assert communities_mod._load_disagreement_sources_by_entity(db)[jessica] == both
+
+    db.execute(WITHDRAWN[change], (min(both),))
     assert communities_mod._load_disagreements_by_entity(db) == {}
     assert communities_mod._load_disagreement_sources_by_entity(db) == {}
 
 
-def test_company_report_uses_only_flows_it_can_trace(
-    monkeypatch: pytest.MonkeyPatch, db: Any
+@pytest.mark.parametrize("change", sorted(WITHDRAWN))
+def test_company_report_tracks_the_flows_it_uses(
+    monkeypatch: pytest.MonkeyPatch, db: Any, change: str
 ) -> None:
     """The matrix, the hash and the lineage come from the same flows."""
     entities = _seed_approval_map(db)
@@ -1988,16 +2014,28 @@ def test_company_report_uses_only_flows_it_can_trace(
     assert "flow steps x1" in md
     assert {shared, other} <= sources
 
+    # Routine mail and an older version still count, and stay recorded.
     db.execute("UPDATE cmap.source SET map_eligible = false WHERE id = %s", (other,))
+    _supersede(db, shared)
+    db.commit()
+    md, sources = company()
+    assert "flow steps x1" in md
+    assert {shared, other} <= sources
+    cited = db.execute(
+        "SELECT findings::text FROM cmap.community WHERE level = 2"
+    ).fetchone()[0]
+    assert other not in (cited or "")
+    db.commit()
+
+    db.execute(WITHDRAWN[change], (other,))
     db.commit()
     md, sources = company()
     assert "flow steps" not in md
     assert not {shared, other} & sources
 
-    # A flow with no recorded source could never be withdrawn.
     db.execute("UPDATE cmap.process_flow SET sources = '{}' WHERE id = %s", (flow_id,))
     db.commit()
-    assert communities_mod._load_flow_steps(db) == []
+    assert "flow steps x1" in company()[0]  # no recorded source: as before
 
 
 @pytest.mark.parametrize("level", [1, 2])

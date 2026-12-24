@@ -998,6 +998,51 @@ def test_require_current_map_report_inputs_allows_unrelated_but_rejects_affected
         mail_copies.require_current_map_report_inputs(db, start, source_ids=[source_b])
 
 
+def test_withdrawing_routine_mail_clears_the_reports_that_rest_on_it(db: Any) -> None:
+    """#1894: a report may show a disagreement between two routine emails."""
+    older = _source(db, "routine, first version", map_eligible=False)
+    newer = _source(db, "routine, second version", map_eligible=False)
+    other = _source(db, "unrelated")
+    db.execute(
+        "INSERT INTO cmap.source_version "
+        "(source_id, supersedes_source_id, origin, decided_at) "
+        "VALUES (%s, %s, 'intake_update', now())",
+        (newer, older),
+    )
+    resting = _community(db, "Resting", [older, other])
+    unrelated = _community(db, "Unrelated", [other])
+    _mail_item(db, provider_id="routine-a", thread_key="routine")
+    _link_thread_source(db, "routine", newer)
+    start = mail_copies.current_map_rights_versions(db)
+    mail_copies.require_current_map_report_inputs(db, start, source_ids=[older, other])
+
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "routine-a", reason="folder_removal", evidence={}
+    )
+
+    # A build that read it before the withdrawal cannot publish it either.
+    with pytest.raises(mail_copies.ReportInputsWithdrawn):
+        mail_copies.require_current_map_report_inputs(db, start, source_ids=[older])
+    mail_copies.require_current_map_report_inputs(db, start, source_ids=[other])
+    texts = dict(
+        db.execute(
+            "SELECT id::text, report_md FROM cmap.community WHERE id = ANY(%s::uuid[])",
+            ([resting, unrelated],),
+        ).fetchall()
+    )
+    assert texts == {str(resting): None, str(unrelated): "# Unrelated report"}
+
+
+@pytest.mark.parametrize("change", ["retracted_at = now()", "visibility_scope = 'restricted'"])
+def test_a_routine_source_must_still_be_live_and_visible(db: Any, change: str) -> None:
+    source = _source(db, "routine", map_eligible=False)
+    start = mail_copies.current_map_rights_versions(db)
+    mail_copies.require_current_map_report_inputs(db, start, source_ids=[source])
+    db.execute(f"UPDATE cmap.source SET {change} WHERE id = %s", (source,))
+    with pytest.raises(mail_copies.ReportInputsWithdrawn):
+        mail_copies.require_current_map_report_inputs(db, start, source_ids=[source])
+
+
 def test_reread_unheld_without_sources_does_not_wipe_communities(db: Any) -> None:
     source = _source(db, "unrelated")
     community = _community(db, "Company", [source])
