@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import random
 import re
 import time
 from collections.abc import Iterator
@@ -339,47 +340,62 @@ CATCH_UP_BUDGET_SECONDS = 120.0
 
 
 def _catch_up_singly(
-    client: httpx.Client, mailbox: str, items: list[tuple[str, str, str]], stats: Stats
+    client: httpx.Client, mailbox: str, items: list[tuple[str, str, str]], stats: Stats,
+    deadline: float,
 ) -> Iterator[tuple[str, str, dict[str, Any]]]:
-    """Read catch-up copies one at a time: two tries each, within a time budget.
+    """Read catch-up copies one at a time: two tries each, until ``deadline``.
 
     A mailbox full of messages Graph cannot serve once retried each one eight
     times with waits up to a minute, holding the whole pass on one mailbox for
     15+ minutes (#768 B1, 2026-12-14 3:22 PM EST). What is left over is skipped
-    and read again next run.
+    and read again next run. Only a plain 500 can mean one bad message; a
+    throttled or unavailable service stops the mailbox (#1781).
     """
     url = f"{GRAPH}/users/{mailbox}/messages"
-    deadline = time.monotonic() + CATCH_UP_BUDGET_SECONDS
     consecutive_failures = 0
     for pid, folder, _ in items:
-        if time.monotonic() > deadline:
-            stats.skip("catch_up_deferred")
-            continue
         message = None
+        skipped = "catch_up_deferred"
         for attempt in range(2):
-            r = client.get(f"{url}/{quote(pid, safe='')}", params={"$select": SELECT})
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                r = client.get(
+                    f"{url}/{quote(pid, safe='')}", params={"$select": SELECT},
+                    timeout=min(60.0, remaining),
+                )
+            except httpx.TimeoutException:
+                if time.monotonic() < deadline:
+                    raise
+                break
             if r.status_code == 403:
                 raise GraphPagingError("mail catch-up item unavailable")
             if r.status_code == 404:
                 consecutive_failures = 0
+                skipped = "catch_up_unreadable"
                 break
             if r.status_code == 429 or r.status_code >= 500:
-                if attempt == 0:
-                    time.sleep(1)
+                wait = max(float(r.headers.get("Retry-After") or 1), 1.0)
+                if attempt == 0 and wait < deadline - time.monotonic():
+                    time.sleep(wait)
                     continue
-                if r.status_code == 429:
-                    r.raise_for_status()  # throttling still stops the mailbox
+                if r.status_code != 500:
+                    r.raise_for_status()
+                if attempt == 0:
+                    break  # no time left to try again: the next run reads it
                 # Surface a sustained outage instead of marking the mailbox current.
                 consecutive_failures += 1
-                if consecutive_failures >= 3 or time.monotonic() >= deadline:
+                if consecutive_failures >= 3:
                     r.raise_for_status()
+                skipped = "catch_up_unreadable"
                 break
             r.raise_for_status()
             consecutive_failures = 0
             message = r.json()
             break
         if message is None:
-            stats.skip("catch_up_unreadable")
+            stats.skip(skipped)
             continue
         yield pid, folder, message
 
@@ -387,14 +403,20 @@ def _catch_up_singly(
 def _catch_up_messages(
     client: httpx.Client, mailbox: str, missed: list[tuple[str, str, str]], stats: Stats
 ) -> Iterator[tuple[str, str, dict[str, Any]]]:
-    """Read all missed copies in batches, stopping at the first provider failure."""
+    """Read all missed copies in batches, stopping at the first provider failure.
+
+    Copies a batch could not serve are read singly afterwards, so they never
+    delay readable mail. All of them share one time budget, in random batch
+    order, so the same bad messages cannot starve the rest run after run (#1781).
+    """
+    singles: list[list[tuple[str, str, str]]] = []
     for i in range(0, len(missed), BATCH):
         items = missed[i : i + BATCH]
         response = _message_batch(client, mailbox, items)
         if response.status_code in (403, 404):
             raise GraphPagingError("mail catch-up batch unavailable")
         if response.status_code == 500:
-            yield from _catch_up_singly(client, mailbox, items, stats)
+            singles.append(items)
             continue
         response.raise_for_status()
         try:
@@ -402,7 +424,7 @@ def _catch_up_messages(
         except (ValueError, KeyError, TypeError):
             # An unreadable batch reply stopped every mailbox (#768 B1,
             # 2026-12-14 11:44 AM EST); read this batch one message at a time.
-            yield from _catch_up_singly(client, mailbox, items, stats)
+            singles.append(items)
             continue
         by_id = {r["id"]: r for r in subresponses}
         if len(subresponses) != len(items) or by_id.keys() != {
@@ -425,7 +447,11 @@ def _catch_up_messages(
                 httpx.Response(status, request=response.request).raise_for_status()
                 raise GraphPagingError("unexpected mail catch-up item status")
             yield pid, folder, result["body"]
-        yield from _catch_up_singly(client, mailbox, retry, stats)
+        singles.append(retry)
+    random.shuffle(singles)
+    deadline = time.monotonic() + CATCH_UP_BUDGET_SECONDS
+    for items in singles:
+        yield from _catch_up_singly(client, mailbox, items, stats, deadline)
 
 
 def reconcile_mailbox(
@@ -765,7 +791,7 @@ def merge_split_email_conversations(
             )
 
         with conn.cursor() as cur:
-            if reopen_on_change(cur, "email", winner, recovered_body=bool(moved_items)):
+            if reopen_on_change(cur, "email", winner):
                 report["reopened"] += 1
         w_verdict = conn.execute(
             "SELECT verdict FROM cmap.intake_thread WHERE origin = 'email' AND thread_key = %s",

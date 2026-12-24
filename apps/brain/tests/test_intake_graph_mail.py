@@ -651,7 +651,6 @@ def test_catch_up_item_500_is_read_singly_then_skipped(monkeypatch) -> None:
 def test_catch_up_singles_stop_at_the_time_budget(monkeypatch) -> None:
     """#768 B1: unreadable catch-up mail never holds a pass on one mailbox."""
     monkeypatch.setattr(graph_mail.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(graph_mail, "CATCH_UP_BUDGET_SECONDS", -1.0)
     calls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -661,8 +660,80 @@ def test_catch_up_singles_stop_at_the_time_budget(monkeypatch) -> None:
     client = httpx.Client(transport=httpx.MockTransport(handler))
     stats = graph_mail.Stats()
     items = [(f"m{i}", "inbox", f"<m{i}>") for i in range(5)]
-    assert list(graph_mail._catch_up_singly(client, BOX_A, items, stats)) == []
+    past = graph_mail.time.monotonic() - 1
+    assert list(graph_mail._catch_up_singly(client, BOX_A, items, stats, past)) == []
     assert calls == [] and stats.skipped == {"catch_up_deferred": 5}
+
+
+def _failing_mailbox(
+    monkeypatch: pytest.MonkeyPatch, status: int, headers: dict[str, str] | None = None
+) -> tuple[httpx.Client, list[float], list[str]]:
+    """Every catch-up batch answers 500 and every single read answers ``status``."""
+    clock = [0.0]
+    sleeps: list[float] = []
+    calls: list[str] = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(graph_mail.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(graph_mail.time, "sleep", sleep)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("$batch"):
+            return httpx.Response(500, json={})
+        clock[0] += 20
+        calls.append(request.url.path.rsplit("/", 1)[1])
+        # Every third message reads, so the failures never look like an outage.
+        if int(calls[-1][1:]) % 3 == 0:
+            return httpx.Response(200, json={"id": calls[-1]})
+        return httpx.Response(status, json={}, headers=headers)
+
+    return httpx.Client(transport=httpx.MockTransport(handler)), sleeps, calls
+
+
+def test_catch_up_singles_share_one_budget_and_rotate(monkeypatch) -> None:
+    """#1781: ten failing batches hold a mailbox for two minutes, not twenty,
+    and the next run does not start with the same messages."""
+    monkeypatch.setattr(graph_mail.random, "shuffle", lambda groups: groups.reverse())
+    client, _, calls = _failing_mailbox(monkeypatch, 500)
+    stats = graph_mail.Stats()
+    items = [(f"m{i}", "inbox", f"<m{i}>") for i in range(200)]
+    read = list(graph_mail._catch_up_messages(client, BOX_A, items, stats))
+    assert graph_mail.time.monotonic() <= graph_mail.CATCH_UP_BUDGET_SECONDS + 20
+    assert calls[0] == "m180"
+    assert len(read) + sum(stats.skipped.values()) == 200
+    assert stats.skipped["catch_up_deferred"] > 190
+
+
+def test_catch_up_single_waits_as_long_as_graph_asks(monkeypatch) -> None:
+    client, sleeps, _ = _failing_mailbox(monkeypatch, 429, {"Retry-After": "7"})
+    items = [("m1", "inbox", "<m1>")]
+    with pytest.raises(httpx.HTTPStatusError):
+        list(graph_mail._catch_up_messages(client, BOX_A, items, graph_mail.Stats()))
+    assert sleeps == [7.0]
+    # A wait past the budget is not cut short: throttling stops the mailbox,
+    # a plain 500 leaves the message for the next run.
+    for status in (429, 500):
+        client, sleeps, calls = _failing_mailbox(monkeypatch, status, {"Retry-After": "600"})
+        stats = graph_mail.Stats()
+        run = graph_mail._catch_up_messages(client, BOX_A, items, stats)
+        if status == 429:
+            with pytest.raises(httpx.HTTPStatusError):
+                list(run)
+        else:
+            assert list(run) == [] and stats.skipped == {"catch_up_deferred": 1}
+        assert sleeps == [] and calls == ["m1"]
+
+
+@pytest.mark.parametrize("status", [502, 503, 504])
+def test_catch_up_service_outage_fails_the_mailbox(monkeypatch, status: int) -> None:
+    client, _, calls = _failing_mailbox(monkeypatch, status)
+    stats = graph_mail.Stats()
+    with pytest.raises(httpx.HTTPStatusError):
+        list(graph_mail._catch_up_messages(client, BOX_A, [("m1", "inbox", "<m1>")], stats))
+    assert calls == ["m1", "m1"] and not stats.skipped
 
 
 @pytest.mark.parametrize("fail", [False, True])

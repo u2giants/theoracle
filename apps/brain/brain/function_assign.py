@@ -473,7 +473,7 @@ def _pending_chunks_for_sources(
 ) -> list[dict[str, Any]]:
     """Unclassified chunks belonging only to ``source_ids``."""
     rows = conn.execute(
-        "SELECT c.id::text, c.text, c.locator, s.department_hint, s.origin "
+        "SELECT c.id::text, c.text, c.locator, s.department_hint, s.origin, s.id::text "
         "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
         "WHERE c.source_id = ANY(%s::uuid[]) "
         "AND NOT EXISTS (SELECT 1 FROM cmap.extraction e "
@@ -488,6 +488,7 @@ def _pending_chunks_for_sources(
             "speaker": (row[2] or {}).get("speaker"),
             "department_hint": row[3],
             "origin": row[4],
+            "source_id": row[5],
         }
         for row in rows
     ]
@@ -914,12 +915,19 @@ def assign_sources_functions(
         conn.commit()
 
     classified = 0
-    for item in pending:
-        _classify_and_write(item, functions, known, prompt_hash, cfg)
-        classified += 1
-    with pool.connection() as conn:
-        sources = _aggregate_sources_subset(conn, cleaned_ids, known)
-        conn.commit()
+    sources = 0
+    try:
+        for item in pending:
+            _classify_and_write(item, functions, known, prompt_hash, cfg)
+            classified += 1
+    finally:
+        # A failure part way must not leave finished sources without their
+        # roll-up: a retry sees no unclassified chunk and skips them (#1117).
+        unfinished = {item["source_id"] for item in pending[classified:]}
+        finished = [sid for sid in cleaned_ids if sid not in unfinished]
+        with pool.connection() as conn:
+            sources = _aggregate_sources_subset(conn, finished, known)
+            conn.commit()
     stats = {"classified": classified, "sources": sources}
     logger.info("assign_sources_functions %s", stats)
     return stats

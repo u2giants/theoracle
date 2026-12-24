@@ -1761,7 +1761,7 @@ def _exception_rollup_lines(
     """
     if not _ROLLUP_QUESTION.search(question):
         return []
-    from brain.api.decisions import ROLLUP_KINDS
+    from brain.api.decisions import ROLLUP_KINDS, distinct_decisions_sql
     from brain.visibility import source_visible_sql
 
     period = "in the last 12 months"
@@ -1810,11 +1810,9 @@ def _exception_rollup_lines(
         rollup_sql = (
             "SELECT d.id::text, d.source_id::text, coalesce(f.name, 'unassigned'), d.kind, "
             "d.decided_at IS NULL "
-            "FROM cmap.decision_record d JOIN cmap.source s ON s.id = d.source_id "
+            f"FROM {distinct_decisions_sql(vis_sql)} "
             "LEFT JOIN cmap.function f ON f.id = d.function_id "
-            f"WHERE d.retracted_at IS NULL AND s.retracted_at IS NULL AND {vis_sql} "
-            "AND d.lifecycle_state <> 'reverted' "
-            f"AND ((d.decided_at >= {start} AND d.decided_at < {end}) "
+            f"WHERE ((d.decided_at >= {start} AND d.decided_at < {end}) "
             f"OR (d.decided_at IS NULL AND d.kind = ANY(%s))){function_sql}"
         )
         rollup_params = (*vis_params, list(ROLLUP_KINDS), *([scope] if scope else []))
