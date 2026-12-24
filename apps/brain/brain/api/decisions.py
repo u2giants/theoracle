@@ -130,6 +130,13 @@ def list_decisions(
 
 ROLLUP_KINDS = ("exception", "override")
 
+# Local decision time. Date-only decisions are stored at midnight UTC
+# (extract/decisions.py), so they keep their written date.
+DECISION_DAY_SQL = (
+    "(d.decided_at AT TIME ZONE CASE WHEN d.decided_at_precision = 'date_only' "
+    "THEN 'UTC' ELSE 'America/New_York' END)"
+)
+
 _STATEMENT_KEY = (
     "md5(lower(regexp_replace(btrim(d.quote), '\\s+', ' ', 'g'))), "
     "coalesce(d.subject_entity_id::text, s.external_ref, s.id::text)"
@@ -147,7 +154,7 @@ def distinct_decisions_sql(vis_sql: str) -> str:
     """
     return (
         f"(SELECT DISTINCT ON ({_STATEMENT_KEY}) "
-        "d.id, d.source_id, d.function_id, d.kind, d.decided_at "
+        "d.id, d.source_id, d.function_id, d.kind, d.decided_at, d.decided_at_precision "
         "FROM cmap.decision_record d JOIN cmap.source s ON s.id = d.source_id "
         f"WHERE d.retracted_at IS NULL AND s.retracted_at IS NULL AND {vis_sql} "
         "AND d.lifecycle_state <> 'reverted' "
@@ -165,7 +172,9 @@ def exception_rollup(
     count once. Each cell carries its population (all
     visible records for that function and month) as the denominator. Records
     with no decision date are counted apart as missing, never placed in a month.
-    Counts describe frequency only: repetition never implies a policy.
+    Counts are of records, not orders: records carry no order link.
+    Date-only decisions keep their written date; future ones are left out.
+    Repetition never implies a policy.
     """
     vis_sql, vis_params = source_visible_sql("s", employee_id)
     base = (
@@ -174,10 +183,10 @@ def exception_rollup(
     )
     rows = conn.execute(
         "SELECT d.function_id::text, f.name, "
-        "to_char(date_trunc('month', d.decided_at AT TIME ZONE 'America/New_York'), 'YYYY-MM'), "
+        f"to_char({DECISION_DAY_SQL}, 'YYYY-MM'), "
         "count(*) FILTER (WHERE d.kind = ANY(%s)), count(*) "
         + base
-        + "AND d.decided_at >= now() - make_interval(months => %s) "
+        + "AND d.decided_at >= now() - make_interval(months => %s) AND d.decided_at <= now() "
         "GROUP BY 1, 2, 3 ORDER BY 3 DESC, 2 NULLS LAST",
         (list(ROLLUP_KINDS), *vis_params, months),
     ).fetchall()

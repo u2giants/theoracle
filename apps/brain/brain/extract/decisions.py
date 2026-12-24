@@ -745,19 +745,19 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
             # One bad call never stops the source; the chunk stays not-done
             # and the next run (or chain heal) asks again.
             failed += 1
-            if is_non_retryable_exception(exc):
+            # An account or route outage passes, so it never counts as permanent.
+            if is_non_retryable_exception(exc) and not is_account_or_route_error(exc):
                 non_retryable_failed += 1
-                if not is_account_or_route_error(exc):
-                    with pool.connection() as conn:
-                        conn.execute(
-                            "INSERT INTO cmap.extraction AS existing (chunk_id, stage, prompt_hash, model, payload, error) "
-                            "VALUES (%s, 'decision', %s, '-', '{}'::jsonb, %s) "
-                            "ON CONFLICT (chunk_id, stage, prompt_hash) DO UPDATE SET "
-                            "model = EXCLUDED.model, payload = EXCLUDED.payload, error = EXCLUDED.error, created_at = now() "
-                            "WHERE existing.error IS NOT NULL",
-                            (chunk.chunk_id, p_hash, str(exc)[:1000]),
-                        )
-                        conn.commit()
+                with pool.connection() as conn:
+                    conn.execute(
+                        "INSERT INTO cmap.extraction AS existing (chunk_id, stage, prompt_hash, model, payload, error) "
+                        "VALUES (%s, 'decision', %s, '-', '{}'::jsonb, %s) "
+                        "ON CONFLICT (chunk_id, stage, prompt_hash) DO UPDATE SET "
+                        "model = EXCLUDED.model, payload = EXCLUDED.payload, error = EXCLUDED.error, created_at = now() "
+                        "WHERE existing.error IS NOT NULL",
+                        (chunk.chunk_id, p_hash, str(exc)[:1000]),
+                    )
+                    conn.commit()
             logger.warning("decisions chunk %s failed: %s", chunk.chunk_id, exc)
             continue
         asked += 1
@@ -836,8 +836,15 @@ def handle_decisions(job: dict[str, Any]) -> None:
         limit = int(payload.get("limit") or 200)
         with get_pool().connection() as conn:
             ids = function_sources(conn, function_id, limit)
+        failures: list[DecisionsError] = []
         for sid in ids:
-            extract_source(sid)
+            try:
+                extract_source(sid)
+            except DecisionsError as exc:
+                failures.append(exc)  # one source never stops the rest
+        if failures:
+            # Retry while any failure can pass; finished passages are skipped.
+            raise next((e for e in failures if not is_non_retryable_exception(e)), failures[0])
         return
     raise ValueError("decisions job has no source_id or function_id")
 
