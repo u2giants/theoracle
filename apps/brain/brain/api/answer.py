@@ -66,7 +66,7 @@ def post_answer(
     ]
     conversation_id = open_conversation(body.conversation_id, user.employee_id)
     with question_connections(), get_pool().connection() as conn:
-        history = history_of(conn, conversation_id) or history
+        history = history_of(conn, conversation_id, user.employee_id) or history
     with answering():
         try:
             result = answer_question(

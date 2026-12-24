@@ -869,6 +869,7 @@ def _verify_support_inner(
                 if recheck_verdicts.get(index) == "supported":
                     adopted[index] = rewritten
     pieces: list[str] = []
+    dropped = 0
     kept_calc_ids: list[str] = []
     unknowns = list(result.get("unknowns") or [])
     if calc_failed:
@@ -886,6 +887,8 @@ def _verify_support_inner(
                 or _MARKER.search(sentence)
             )
         ):
+            # One the check never reached says nothing about what is known.
+            dropped += index not in sentence_by_index or verdicts.get(index) is not None
             if not calc_failed and _has_factual_content(
                 sentence.removesuffix(UNCITED_TAG)
             ):
@@ -902,7 +905,8 @@ def _verify_support_inner(
     verified_md, result["citations"] = _keep_referenced_citations(
         verified_md, citations
     )
-    # #520 H2: whether the question itself was answered, for the question log.
+    # #520 H2: a draft that lost most of its statements did not answer the question.
+    abstained = abstained or dropped > sum(1 for p in pieces if _has_factual_content(p))
     result["answered"] = (
         result.get("answered", True) and not abstained and _has_factual_content(verified_md)
     )

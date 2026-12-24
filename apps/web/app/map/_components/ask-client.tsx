@@ -358,7 +358,13 @@ function AnswerView({ answer, isAdmin }: { answer: Answer; isAdmin: boolean }) {
 type Answerable = { turn_id: string; question: string; conversation_id: string };
 
 // #520 H2: questions this person asked that Oracle could not answer then and can now.
-function NowAnswerable({ onAsk }: { onAsk: (item: Answerable) => void }) {
+function NowAnswerable({
+  busy,
+  onAsk,
+}: {
+  busy: boolean;
+  onAsk: (item: Answerable) => void;
+}) {
   const [items, setItems] = useState<Answerable[]>([]);
   useEffect(() => {
     let cancelled = false;
@@ -381,6 +387,7 @@ function NowAnswerable({ onAsk }: { onAsk: (item: Answerable) => void }) {
             <button
               type="button"
               className="text-left underline"
+              disabled={busy}
               onClick={() => {
                 setItems((all) => all.filter((other) => other !== item));
                 onAsk(item);
@@ -462,6 +469,7 @@ export function AskClient({ isAdmin = false }: { isAdmin?: boolean }) {
       </Link>
       <h1 className="text-2xl font-semibold">Ask the Company Map</h1>
       <NowAnswerable
+        busy={busy}
         onAsk={(item) => {
           void brainPost(`conversations/turns/${item.turn_id}/seen`, {}).catch(() => undefined);
           void submit(item.question, item.conversation_id);
