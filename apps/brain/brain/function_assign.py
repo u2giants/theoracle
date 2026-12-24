@@ -502,12 +502,19 @@ def _write_chunk_functions(
     prompt_hash: str,
     model: str,
     payload: dict[str, Any],
-) -> None:
+) -> bool:
     """Store one chunk's auto rows and its classifier marker.
+
+    False when the passage was removed since it was listed (its source was
+    rebuilt); the new passages are picked up by the next run.
 
     Only ``origin='auto'`` rows are replaced; a pair the admin has set keeps
     its admin row untouched (``test_admin_assignment_survives_rerun``).
     """
+    if not conn.execute(
+        "SELECT 1 FROM cmap.chunk WHERE id = %s FOR KEY SHARE", (chunk_id,)
+    ).fetchone():
+        return False
     conn.execute(
         "DELETE FROM cmap.chunk_function WHERE chunk_id = %s AND origin = 'auto'",
         (chunk_id,),
@@ -530,6 +537,7 @@ def _write_chunk_functions(
         "ON CONFLICT (chunk_id, stage, prompt_hash) DO NOTHING",
         (chunk_id, prompt_hash, model, Json(payload)),
     )
+    return True
 
 
 def _aggregate_sources(conn: Any, known: dict[str, str]) -> int:
@@ -637,6 +645,7 @@ def _aggregate_sources(conn: Any, known: dict[str, str]) -> int:
             "SELECT v.source_id, v.function_id, v.weight, 'auto' "
             "FROM unnest(%s::uuid[], %s::uuid[], %s::real[]) AS v(source_id, function_id, weight) "
             "JOIN cmap.source s ON s.id = v.source_id "
+            "FOR KEY SHARE OF s "
             "ON CONFLICT (source_id, function_id) DO UPDATE "
             "SET weight = EXCLUDED.weight WHERE cmap.source_function.origin = 'auto'",
             (list(source_ids), list(function_ids), list(weights)),
@@ -701,6 +710,7 @@ def _aggregate_entities(conn: Any) -> int:
             "SELECT v.entity_id, v.function_id, v.weight, 'auto' "
             "FROM unnest(%s::uuid[], %s::uuid[], %s::real[]) AS v(entity_id, function_id, weight) "
             "JOIN cmap.entity e ON e.id = v.entity_id "
+            "FOR KEY SHARE OF e "
             "ON CONFLICT (entity_id, function_id) DO UPDATE "
             "SET weight = EXCLUDED.weight WHERE cmap.entity_function.origin = 'auto'",
             (list(entity_ids), list(function_ids), list(weights)),
@@ -754,7 +764,7 @@ def _classify_and_write(
     known: dict[str, str],
     prompt_hash: str,
     cfg: Settings,
-) -> None:
+) -> bool:
     """Classify one chunk without holding a database connection over the model call.
 
     Holding a pooled connection (idle in transaction) while waiting on the
@@ -774,7 +784,7 @@ def _classify_and_write(
     )
     payload = {"functions": [{"key": key, "weight": w} for key, w in weights.items()]}
     with pool.connection() as conn:
-        _write_chunk_functions(
+        written = _write_chunk_functions(
             conn,
             item["chunk_id"],
             weights,
@@ -784,6 +794,7 @@ def _classify_and_write(
             payload,
         )
         conn.commit()
+    return written
 
 
 def run_function_assign(settings: Settings | None = None) -> dict[str, int]:
@@ -805,10 +816,12 @@ def run_function_assign(settings: Settings | None = None) -> dict[str, int]:
         raise FunctionAssignError(
             "no model on the flat seat or decision model (BRAIN_DECISION_MODEL / BRAIN_FLAT_MODEL / BRAIN_FRONTIER_MODEL)"
         )
-    classified = 0
+    classified = skipped = 0
     for item in pending:
-        _classify_and_write(item, functions, known, prompt_hash, cfg)
-        classified += 1
+        if _classify_and_write(item, functions, known, prompt_hash, cfg):
+            classified += 1
+        else:
+            skipped += 1
 
     more = len(pending) >= PENDING_BATCH
     with get_pool().connection() as conn:
@@ -830,6 +843,7 @@ def run_function_assign(settings: Settings | None = None) -> dict[str, int]:
         conn.commit()
     stats = {
         "classified": classified,
+        "skipped": skipped,
         "sources": sources,
         "entities": entities,
         "eval_filled": eval_filled,
@@ -843,6 +857,16 @@ def _aggregate_sources_subset(
     conn: Any, source_ids: list[str], known: dict[str, str]
 ) -> int:
     """Recompute auto ``cmap.source_function`` rows for ``source_ids`` only."""
+    # Row locks before the table lock: a deleted source drops out here and the
+    # rest cannot be deleted until commit.
+    source_ids = [
+        row[0]
+        for row in conn.execute(
+            "SELECT id::text FROM cmap.source WHERE id = ANY(%s::uuid[]) "
+            "ORDER BY id FOR KEY SHARE",
+            (source_ids,),
+        ).fetchall()
+    ]
     if not source_ids:
         return 0
     conn.execute("LOCK TABLE cmap.source_function IN SHARE ROW EXCLUSIVE MODE")
@@ -921,21 +945,23 @@ def assign_sources_functions(
         pending = _pending_chunks_for_sources(conn, prompt_hash, cleaned_ids)
         conn.commit()
 
-    classified = 0
+    done = classified = 0
     sources = 0
     try:
         for item in pending:
-            _classify_and_write(item, functions, known, prompt_hash, cfg)
-            classified += 1
+            classified += _classify_and_write(item, functions, known, prompt_hash, cfg)
+            done += 1
     finally:
         # A failure part way must not leave finished sources without their
         # roll-up: a retry sees no unclassified chunk and skips them (#1117).
-        unfinished = {item["source_id"] for item in pending[classified:]}
+        unfinished = {item["source_id"] for item in pending[done:]}
         finished = [sid for sid in cleaned_ids if sid not in unfinished]
         with pool.connection() as conn:
             sources = _aggregate_sources_subset(conn, finished, known)
             conn.commit()
     stats = {"classified": classified, "sources": sources}
+    if done > classified:
+        stats["skipped"] = done - classified
     logger.info("assign_sources_functions %s", stats)
     return stats
 
