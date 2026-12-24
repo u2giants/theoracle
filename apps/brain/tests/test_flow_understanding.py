@@ -72,8 +72,10 @@ APPROVAL_REPLY = {
 def test_process_steps_are_joined_grounded_and_ordered(db: Any, model: Any) -> None:
     flow = _approval(db)
     fake = model(APPROVAL_REPLY)
+    # Out of time before the first one: nothing is sent and it stays waiting.
+    assert fu.understand_flows(seconds=0)["waiting"] == 1
     stats = fu.understand_flows()
-    assert stats == {"read": 1, "process": 1, "case": 0, "dropped_steps": 1, "failed": 0}
+    assert stats == {"read": 1, "process": 1, "case": 0, "dropped_steps": 1, "failed": 0, "waiting": 0}
     assert '"by": "a1: Designer"' in fake.prompts[0]
     [main] = fu.load_main_flows(db)
     assert [s["name"] for s in main["steps"]] == [

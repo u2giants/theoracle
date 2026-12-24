@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from brain import item_candidates
 from brain.item_candidates import (
     EMIT,
     classify_talk,
@@ -136,10 +137,12 @@ def test_candidates_never_evidence_a_stage() -> None:
         (["Grogu MDF block attached. Now Elsa. It failed inspection."], set()),
         (["Grogu MDF block attached. Thanks Karen. It failed inspection."], {"qc"}),
         (["Grogu MDF block attached. Now it passed inspection."], {"qc"}),
+        # None: passages in between that were not read.
+        (["Grogu MDF block attached.", None, "It passed inspection."], set()),
     ],
 )
 def test_wording_counts_only_for_the_product_it_is_about(
-    passages: list[str], stages: set[str]
+    passages: list[str | None], stages: set[str]
 ) -> None:
     key = product_key(TITLE, "MTC6XSWMD01")
     rows = [("email", "Weekly update", date(2024, 1, 5), passages)]
@@ -200,3 +203,25 @@ def test_find_candidates_visibility_and_inspections_after_the_order(db: Any) -> 
     # Inspected a month after the order; a selection that late is not one.
     assert [c["date"] for c in found["qc"]] == ["2024-07-01"]
     assert "customer_selection" not in found
+    # A long message is read around the product's name: words after a gap that
+    # was not read are not about it.
+    source("email", "long", "Weekly", date(2024, 7, 2), "workspace",
+           "Grogu MDF block attached", "Thanks", "Elsa canvas next", "It passed inspection",
+           "More on the Grogu MDF block")
+    # The item's own files describe nothing, whatever their names say.
+    db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, "
+        "external_ref) VALUES ('pdf', 'ClickUp attachment: MTC6XSWMD01 Before mdf block "
+        "sign canvas 6x5.pdf', 'f', 'f', 1, 'clickup', 'file')"
+    )
+    data["tasks"].append("file")
+    assert find_candidates(db, "MTC6XSWMD01", data) == found
+
+
+def test_slow_talk_search_is_dropped_and_the_trace_goes_on(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(item_candidates, "TALK_SQL", "SELECT pg_sleep(5)")
+    monkeypatch.setattr(item_candidates, "TALK_TIMEOUT", "50ms")
+    assert item_candidates._talk(db, {}) == []
+    assert db.execute("SELECT 1").fetchone() == (1,)

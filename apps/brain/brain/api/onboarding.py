@@ -181,14 +181,20 @@ def _questions(
     return [{"id": r[0], "question": r[1]} for r in rows]
 
 
-def _open_conflicts(conn: Any, entity_ids: list[str]) -> int:
+def _open_conflicts(conn: Any, employee_id: str, entity_ids: list[str]) -> int:
     if not entity_ids:
         return 0
+    vis_a, params_a = source_visible_sql("sa", employee_id)
+    vis_b, params_b = source_visible_sql("sb", employee_id)
     return int(
         conn.execute(
             "SELECT count(*) FROM cmap.contradiction c "
             "JOIN cmap.relation ra ON ra.id = c.relation_a "
             "JOIN cmap.relation rb ON rb.id = c.relation_b "
+            "JOIN cmap.chunk ca ON ca.id = ra.chunk_id "
+            "JOIN cmap.chunk cb ON cb.id = rb.chunk_id "
+            f"JOIN cmap.source sa ON sa.id = ca.source_id AND {vis_a} "
+            f"JOIN cmap.source sb ON sb.id = cb.source_id AND {vis_b} "
             "WHERE c.status = 'open' AND c.kind = ANY(%s) "
             "AND ra.status = 'current' AND ra.valid_to IS NULL AND ra.retracted_at IS NULL "
             "AND rb.status = 'current' AND rb.valid_to IS NULL AND rb.retracted_at IS NULL "
@@ -196,7 +202,7 @@ def _open_conflicts(conn: Any, entity_ids: list[str]) -> int:
             "  WHERE m.id IN (ra.from_mention_id, ra.to_mention_id, "
             "                 rb.from_mention_id, rb.to_mention_id) "
             "  AND m.entity_id = ANY(%s::uuid[]))",
-            (list(CONFLICT_KINDS), entity_ids),
+            [*params_a, *params_b, list(CONFLICT_KINDS), entity_ids],
         ).fetchone()[0]
     )
 
@@ -264,7 +270,7 @@ def build_slice(conn: Any, employee_id: str) -> dict[str, Any] | None:
         "function_summary": _function_summary(conn, function_id),
         "decisions": _decisions(conn, function_id, employee_id),
         "open_questions": _questions(conn, employee["id"], entity_ids),
-        "open_conflicts": _open_conflicts(conn, entity_ids),
+        "open_conflicts": _open_conflicts(conn, employee_id, entity_ids),
     }
     slice_["starter_prompts"] = starter_prompts(slice_)
     return slice_
