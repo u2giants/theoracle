@@ -33,6 +33,7 @@ from starlette.concurrency import run_in_threadpool
 
 from brain.config import get_settings
 from brain.db import get_pool
+from brain.mail_privacy import redact_mail
 
 logger = logging.getLogger(__name__)
 
@@ -327,6 +328,10 @@ def _call_tool(params: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(args, dict):
         raise RpcError(INVALID_PARAMS, "arguments must be an object")
     payload = handler(args)
+    if name == "invoke_tool":
+        # The text copy below is a string, which the response screen cannot read.
+        with get_pool().connection() as conn:
+            payload = redact_mail(conn, payload)
     if name != "invoke_tool":
         _record_usage(_today(), 1, 0.0)
     return {

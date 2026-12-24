@@ -30,6 +30,7 @@ from brain.gaps import load_coverage
 from brain.graph.communities import _split_report_md
 from brain.graph.project import _load_edges
 from brain.graph.version import current_graph_version
+from brain.mail_privacy import TITLE_SHOWN_SQL
 from brain.translate import translations_for
 from brain.visibility import source_visible_sql
 
@@ -858,7 +859,7 @@ def search(
         ).fetchall()
         sources = conn.execute(
             f"SELECT s.id, s.kind, s.title FROM cmap.source s "
-            f"WHERE s.title ILIKE %s AND {vis_sql} "
+            f"WHERE s.title ILIKE %s AND {vis_sql} AND {TITLE_SHOWN_SQL} "
             "ORDER BY s.title LIMIT 20",
             [contains, *vis_params],
         ).fetchall()

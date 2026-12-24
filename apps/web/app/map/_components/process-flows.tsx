@@ -9,8 +9,8 @@ import { brainGet } from './brain';
 // describes one job is counted, never shown as "how we work".
 
 type Named = { id: string; name: string; type: string };
-// An email source arrives without a title: nobody reads single emails.
-export type FoundSource = { id: string; title?: string };
+// Nobody reads single emails, Teams messages or their files: those are only counted.
+export type FoundSource = { id: string; title?: string; raw_withheld?: boolean };
 type FlowStep = {
   n: number;
   name: string;
@@ -68,8 +68,8 @@ export function useBrain<T>(path: string): { data: T | null; error: string | nul
 }
 
 export function FoundIn({ sources }: { sources: FoundSource[] }) {
-  const titled = sources.filter((s): s is { id: string; title: string } => Boolean(s.title));
-  const emails = sources.length - titled.length;
+  const titled = sources.filter((s): s is { id: string; title: string } => Boolean(s.title) && !s.raw_withheld);
+  const hidden = sources.length - titled.length;
   return (
     <details className="text-xs">
       <summary className="cursor-pointer underline" data-testid="found-in">
@@ -79,9 +79,9 @@ export function FoundIn({ sources }: { sources: FoundSource[] }) {
         {titled.map((s) => (
           <SourceChip key={s.id} source={s} />
         ))}
-        {emails > 0 && (
+        {hidden > 0 && (
           <span className="text-muted-foreground">
-            {emails} email conversation{emails === 1 ? '' : 's'}
+            {hidden} private message{hidden === 1 ? '' : 's'} or file{hidden === 1 ? '' : 's'}
           </span>
         )}
       </div>
