@@ -293,6 +293,11 @@ def _find_employee(conn: Any, email: str | None) -> tuple[str, str, str | None] 
     return str(row[0]), str(row[1]), str(row[2]) if row[2] else None
 
 
+def is_active_employee(conn: Any, email: str) -> bool:
+    """Whether this address belongs to an active employee; registers nobody."""
+    return _find_employee(conn, email) is not None
+
+
 def _ensure_employee(
     conn: Any, email: str | None, name: str | None
 ) -> tuple[str, str, str | None] | None:
