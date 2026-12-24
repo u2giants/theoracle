@@ -783,8 +783,9 @@ on localhost:6380); web typecheck, lint and unit tests.
 - Production database (read-only checks): pooler host
   `aws-1-us-east-1.pooler.supabase.com`, user `postgres.eqccjfbyrywsqkxxpjvg`; password
   in 1Password vault `vibe_coding`, item id `qcuyabwseaptvuzvtjejffi2ou`, field
-  `password`. Open sessions with `default_transaction_read_only=on` unless applying
-  Steps 10–11.
+  `password`. Use `SET TRANSACTION READ ONLY` inside each transaction (never a
+  session setting; see [§12](docs/agents/12-credentials-and-environment.md)) unless
+  applying Steps 10–11.
 - Coolify: API token in `vibe_coding` item `u3aqw63jqnkmnziip3gp5hwb5m`; app uuid
   `uge6pfm4qapktivto4981mtg`.
 - The Supabase, Vercel and Trigger MCP servers were not connecting on 2026-11-18; psql

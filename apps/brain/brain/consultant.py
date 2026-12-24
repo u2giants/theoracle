@@ -4,11 +4,16 @@ One job, ``consultant_refresh``, runs the steps that turn the stored map into
 what a consultant would say about the company, in the order they need each
 other. A step that fails does not stop the others; the job still fails at the
 end, so a broken step is never reported as a finished pass.
+
+It shares one worker with the syncs, so a run lasts about ten minutes. While
+processes are still unread, a run reads only those and queues the next one; the
+other steps count over all of them, so they wait until the reading is done.
 """
 
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -16,7 +21,7 @@ from psycopg.types.json import Json
 
 from brain.conversations import refresh_unanswered
 from brain.db import get_pool
-from brain.flow_understanding import understand_flows
+from brain.flow_understanding import RUN_SECONDS, understand_flows
 from brain.gaps import refresh_coverage_scores, refresh_gaps
 from brain.insights import refresh_insights, refresh_patterns
 from brain.metrics import refresh_order_to_invoice
@@ -25,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 KIND = "consultant_refresh"
 INTERVAL_SECONDS = 24 * 3600
+NEXT_RUN_SECONDS = 300
 
 STEPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("flows", understand_flows),
@@ -51,13 +57,35 @@ def maybe_queue_consultant_refresh() -> bool:
     return row is not None
 
 
+def _reading_continues(result: dict[str, int], took: float) -> bool:
+    """Queue the next run soon when this one spent its time reading processes.
+
+    Only after progress, so processes that cannot be read never cause a loop.
+    """
+    if not result["read"] or not (result["waiting"] or took > RUN_SECONDS / 2):
+        return False
+    with get_pool().connection() as conn:
+        conn.execute(
+            "INSERT INTO cmap.job (kind, payload, run_after) "
+            "VALUES (%s, '{}'::jsonb, now() + make_interval(secs => %s))",
+            (KIND, NEXT_RUN_SECONDS),
+        )
+        conn.commit()
+    return True
+
+
 def handle_consultant_refresh(job: dict[str, Any]) -> None:
     """Run every step; record each result; fail when any step failed."""
     results: dict[str, Any] = {}
     failed: list[str] = []
     for name, step in STEPS:
+        started = time.monotonic()
         try:
             results[name] = step()
+            if name == "flows" and _reading_continues(
+                results[name], time.monotonic() - started
+            ):
+                break
         except Exception as exc:  # noqa: BLE001 - one step never hides the others
             logger.exception("consultant step %s failed", name)
             results[name] = {"error": str(exc)[:300]}
