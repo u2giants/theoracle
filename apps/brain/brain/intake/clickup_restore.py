@@ -23,13 +23,19 @@ from brain.intake.retract import lock_intake_source_changes, queue_thread_reasse
 # Leaves most of ClickUp's 100 requests a minute to the live collector.
 PAUSE_SECONDS = 0.8
 
-# Only the task check withdraws ClickUp items. A kept thread with no source
-# had it hard-deleted by an admin: that one stays forgotten.
+# Proof of a task-check withdrawal: the activity evidence and the current thread
+# source were retracted in the same transaction as the task header. An admin
+# delete removes the evidence, or leaves the current source unretracted.
 _CANDIDATES = (
-    "SELECT DISTINCT i.thread_key FROM cmap.intake_item i "
+    "SELECT i.thread_key FROM cmap.intake_item i "
     "JOIN cmap.intake_thread t ON t.origin = i.origin AND t.thread_key = i.thread_key "
-    "WHERE i.origin = 'clickup' AND i.retracted_at IS NOT NULL AND i.suppress_recollect "
-    "AND (t.verdict IS DISTINCT FROM 'kept' OR t.source_id IS NOT NULL) "
+    "LEFT JOIN cmap.source s ON s.id = t.source_id "
+    "JOIN cmap.clickup_process_capture c ON c.task_id = i.thread_key "
+    "JOIN cmap.source a ON a.id = c.source_id AND a.origin = 'clickup_activity' "
+    "AND a.external_ref = c.task_id AND a.retracted_at = i.retracted_at "
+    "WHERE i.origin = 'clickup' AND i.external_id = 'task:' || i.thread_key || ':header' "
+    "AND i.suppress_recollect "
+    "AND (t.verdict IS DISTINCT FROM 'kept' OR s.retracted_at = i.retracted_at) "
     "ORDER BY i.thread_key"
 )
 
@@ -88,6 +94,14 @@ def restore_task(conn: Any, task_id: str) -> int:
         (task_id, task_id),
     )
     queue_thread_reassembly(conn, "clickup", task_id)
+    # Re-derive process events; same commit, so a stopped run cannot lose it.
+    conn.execute(
+        "INSERT INTO cmap.job (kind, payload, lane) "
+        "SELECT 'intake_collect', %s, %s WHERE NOT EXISTS (SELECT 1 FROM cmap.job "
+        "WHERE kind = 'intake_collect' AND state = 'queued' "
+        "AND payload->>'mode' = 'clickup_process')",
+        (Json({"mode": "clickup_process"}), INTAKE_BACKFILL_LANE),
+    )
     return len(times)
 
 
@@ -119,17 +133,6 @@ def run(
                 report["tasks"] += 1
                 conn.commit()
             report["left"] = len(keys) - checked
-            if report["tasks"]:
-                # Re-derive process events for the restored tasks.
-                conn.execute(
-                    "INSERT INTO cmap.job (kind, payload, lane) "
-                    "SELECT 'intake_collect', %s, %s "
-                    "WHERE NOT EXISTS (SELECT 1 FROM cmap.job "
-                    "WHERE kind = 'intake_collect' AND state = 'queued' "
-                    "AND payload->>'mode' = 'clickup_process')",
-                    (Json({"mode": "clickup_process"}), INTAKE_BACKFILL_LANE),
-                )
-                conn.commit()
     finally:
         if own:
             client.close()

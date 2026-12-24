@@ -1110,13 +1110,44 @@ def test_only_a_deleted_clickup_task_is_gone(
     assert collect._probe_clickup_task("t1") is deleted
 
 
+def _task(db: Any, key: str) -> str:
+    """One ingested task with its activity evidence; returns the thread source."""
+    _item(db, "clickup", f"task:{key}:header", key, f"{key} task header", T0)
+    assert ingest.ingest_thread(db, "clickup", key, key, T0)[0] == "created"
+    evidence = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, "
+        "external_ref) VALUES ('text', 'a', '', md5(%s), 1, 'clickup_activity', %s) "
+        "RETURNING id",
+        (f"activity {key}", key),
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.clickup_process_capture (task_id, source_id) VALUES (%s, %s)",
+        (key, evidence),
+    )
+    db.commit()
+    return db.execute(
+        "SELECT source_id::text FROM cmap.intake_thread WHERE thread_key = %s", (key,)
+    ).fetchone()[0]
+
+
 def test_restore_brings_back_an_existing_task_but_not_a_deleted_one(
     db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(clickup_restore, "PAUSE_SECONDS", 0)
-    for key in ("kept", "gone"):
-        _item(db, "clickup", f"task:{key}:header", key, f"{key} task header", T0)
-        assert ingest.ingest_thread(db, "clickup", key, key, T0)[0] == "created"
+    # "erased": an admin hard-deleted an older version; the current one stays.
+    for key in ("kept", "gone", "erased"):
+        current = _task(db, key)
+        if key == "erased":
+            older = db.execute(
+                "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, "
+                "origin, external_ref) VALUES ('text', 'o', '', md5('old'), 1, "
+                "'clickup', %s) RETURNING id::text",
+                (key,),
+            ).fetchone()[0]
+            retract_or_delete_source_data(db, [older], hard_delete=True)
+            db.commit()
+            assert current
+            continue
         retract_intake_item(db, "clickup", f"task:{key}:header")
         db.commit()
     db.execute("DELETE FROM cmap.job")
@@ -1134,16 +1165,23 @@ def test_restore_brings_back_an_existing_task_but_not_a_deleted_one(
         db.execute(
             "SELECT thread_key, retracted_at IS NULL FROM cmap.intake_item"
         ).fetchall()
-    ) == {"kept": True, "gone": False}
+    ) == {"kept": True, "gone": False, "erased": False}
     assert {
         r[0]
         for r in db.execute(
             "SELECT payload->>'thread_prefix' FROM cmap.job WHERE kind = 'intake_ingest'"
         ).fetchall()
     } == {"kept"}
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE payload->>'mode' = 'clickup_process'"
+    ).fetchone() == (1,)
+    assert db.execute(
+        "SELECT retracted_at IS NULL FROM cmap.source "
+        "WHERE origin = 'clickup_activity' AND external_ref = 'kept'"
+    ).fetchone() == (True,)
     # Re-assembly builds a fresh source over the retracted one.
     assert ingest.ingest_thread(db, "clickup", "kept", "kept", T0)[0] == "versioned"
     assert db.execute(
-        "SELECT count(*) FROM cmap.source WHERE external_ref = 'kept' "
+        "SELECT count(*) FROM cmap.source WHERE external_ref = 'kept' AND origin = 'clickup' "
         "AND retracted_at IS NULL"
     ).fetchone() == (1,)
