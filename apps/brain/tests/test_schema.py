@@ -98,6 +98,8 @@ EXPECTED_TABLES = {
     "relation_cardinality",  # added by #768 Step 3.3 (sql/048_role_lifting_and_authority_rules.sql)
     "answer_trace",  # added by #768 Step 5.1/5.2 (sql/050_hybrid_lexical_and_trace.sql)
     "eval_approver",  # added by #768 Step 5.5 (sql/050_hybrid_lexical_and_trace.sql)
+    "metric_def",  # added by #520 J1 (sql/101_metrics.sql)
+    "metric_value",  # added by #520 J1 (sql/101_metrics.sql)
 }
 
 

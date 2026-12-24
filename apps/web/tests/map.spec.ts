@@ -1337,3 +1337,32 @@ test('process flow renders in order with lanes, branch and unknown links', async
   );
   expect(overflow).toBeLessThanOrEqual(1);
 });
+
+test('admin loads monthly numbers; a bad file is refused with every row named', async ({
+  page,
+  context,
+}) => {
+  seed();
+  await signIn(context);
+  await page.goto('/map/metrics');
+  await page.getByText('Load numbers from a file').click({ timeout: 60_000 });
+  const form = page.getByTestId('metric-form');
+  await form.getByLabel('What the number is called').fill('Licensor approval time');
+  await form.getByLabel('Unit').fill('days');
+  await form.getByLabel('What it counts').fill('Median days from submission to approval.');
+  await form.getByLabel('Where the file came from').fill('PLM export');
+  await form.getByLabel('Column with the month').fill('Month');
+  await form.getByLabel('Column with the number').fill('Days');
+  const load = async (csv: string) => {
+    await form
+      .getByLabel('CSV file')
+      .setInputFiles({ name: 'n.csv', mimeType: 'text/csv', buffer: Buffer.from(csv) });
+    await form.getByRole('button', { name: 'Load' }).click();
+  };
+  await load('Month,Days\n2026-10,soon\n2026-10-,4\n');
+  await expect(page.getByTestId('metric-problems').getByRole('listitem')).toHaveCount(2);
+  await load('Month,Days\n2026-10,12.5\n2026-11,14\n');
+  await expect(page.getByTestId('metric')).toContainText('Licensor approval time (days)');
+  await expect(page.getByTestId('metric')).toContainText('12.5');
+  await page.screenshot({ path: resolve(SHOTS, '32-metrics.png'), fullPage: true });
+});
