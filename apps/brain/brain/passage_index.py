@@ -21,6 +21,7 @@ from typing import Any
 
 import psycopg
 
+from brain.config import get_settings
 from brain.db import get_pool
 
 logger = logging.getLogger(__name__)
@@ -31,9 +32,10 @@ BACKFILL_BATCH = 500
 BACKFILL_REST_S = 0.2
 BACKFILL_WAIT_S = 30.0  # after a failed batch, and while draining
 
-# Texts re-ranked by vector. Measured 2026-12-23 on 597,000 texts: 99.8% of
-# the closest found on average and never less than 91%.
-CANDIDATES = 2000
+# Texts re-ranked by vector. Measured 2026-12-24 on 609,000 production texts,
+# 44 questions company-wide: 98.5% of the closest found on average and never
+# less than 84% (500 fell to 52%). 2,000 found 99.6% but read twice as much.
+CANDIDATES = 1000
 # Company-wide, the most signatures looked through for that many permitted texts.
 # Looking stops as soon as there are enough.
 SCANNED = 40_000
@@ -116,6 +118,22 @@ def run_backfill(stop: threading.Event, should_pause: Callable[[], bool]) -> Non
             stop.wait(BACKFILL_WAIT_S)
             continue
         stop.wait(BACKFILL_REST_S)
+
+
+def keep_signatures_cached() -> None:
+    """Read the signature table so it stays in the database's memory (#1920).
+
+    Every company-wide question ranks all of it, and background reading pushes
+    it out: from disk that step took about 2 s, from memory about 0.5 s. It
+    runs with the periodic schedules, so it also reloads after a restart. The
+    filter makes it read the table itself rather than its key index.
+    """
+    if not get_settings().brain_passage_signature_search_enabled:
+        return
+    with get_pool().connection() as conn:
+        conn.execute(
+            "SELECT count(*) FROM cmap.passage_signature WHERE bit_count(bits) >= 0"
+        ).fetchone()
 
 
 def ready(conn: Any) -> bool:

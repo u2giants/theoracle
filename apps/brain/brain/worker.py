@@ -60,6 +60,7 @@ from brain.interview.tick import handle_interview_tick, maybe_queue_interview_ti
 from brain.learnings import handle_curate_learnings, maybe_queue_curate_learnings
 from brain.llm import background_pricing, is_non_retryable_exception
 from brain.meetings.sweep import handle_meeting_sweep, maybe_queue_meeting_sweep
+from brain.passage_index import keep_signatures_cached
 from brain.proactive import handle_proactive_tick, maybe_queue_proactive_tick
 from brain.process_mining import handle_process_mining, maybe_queue_process_mining
 from brain.process_pass import handle_process_pass
@@ -754,6 +755,7 @@ def _run_main_schedules(stop: threading.Event | None = None) -> None:
         ("usage learning scheduling", maybe_queue_curate_learnings),
         ("teams intake sweep", close_stale_threads),
         ("interview conversation sweep", conversation_mod.sweep_conversations),
+        ("passage signature caching", keep_signatures_cached),
     )
     for label, fn in steps:
         if stop is not None and stop.is_set():
