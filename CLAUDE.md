@@ -17,7 +17,6 @@ This file contains Claude Code-specific notes only. If guidance applies to all d
 
 - Supabase MCP may be used for reads and for applying hand-written idempotent SQL migrations. Do not use it for generated Drizzle `packages/db/migrations/0*.sql`.
 - Vercel MCP is read-only in this environment; use the Vercel dashboard or REST API for env-var writes.
-- Trigger.dev MCP can inspect/trigger/deploy workers for project `proj_PRIVATE_REFERENCE_SHA256_9f596b7f49dd981243eda05436fe11207bc7a91b39b7806c41a831504c04bb01`.
 - `gh` is available for GitHub operations.
 
 ## Operations

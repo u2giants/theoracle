@@ -664,3 +664,9 @@ The other search arms still use the vector index.
 - The web proxy attaches `x-brain-token` to every signed-in employee's request. "Service call" therefore means token present AND no `x-user-id`: `require_service` refuses anyone signed in, administrators included. Inside `api/deps.py` call `_check_token`, never `require_service`, as a plain function: its `x_user_id` default is a FastAPI `Header` object, which is truthy.
 - `apps/web/lib/brain-proxy-policy.ts` is the second layer: it refuses `interview/teams/*`, dot segments and slashes inside a segment. A new service-only brain route must be added there too.
 - Teams service addresses are matched to one exact Microsoft host, in `interview/inbound.py` on store and `apps/web/lib/teams-service-url.ts` on send, because the Bot Framework library sends the bot's token to any address it is given.
+
+## Teams files: Oracle's own read right never counts (#2080, 2026-12-24)
+
+- Oracle's Graph app can open every company file, so opening one proves nothing about the person who shared it. `file_audience` in `apps/brain/brain/intake/message_files.py` asks Graph first: a live company-wide link or all-staff grant, or the sender named on the item or owning its drive. Otherwise nothing is read and the gap is `sender_access_not_proven`.
+- Access through a group counts as unproven, because the permission list does not say who is in the group. A refused file is a recorded gap, not a fault.
+- The item is checked, judged and downloaded by the ids of one metadata reply. Do not resolve the pasted address again in between.

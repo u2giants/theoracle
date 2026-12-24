@@ -75,7 +75,7 @@ jobs:
       - name: Install dependencies
         # Match the Vercel install command so CI catches the same problems
         # Vercel would. See vercel.json at the repo root.
-        run: pnpm install --frozen-lockfile=false
+        run: pnpm install --frozen-lockfile
 
       - name: Vercel build contract guard
         # Vercel rejects buildCommand values longer than 256 characters.
