@@ -707,3 +707,17 @@ def test_similarity_and_title_queries_exclude_message_sources() -> None:
     assert len(queries) == 2
     assert "s.origin IS NULL" in queries[0]
     assert "origin IS NULL" in queries[1]
+
+
+def test_recomputes_run_one_at_a_time(db: Any) -> None:
+    """#1920: the background recompute runs beside projections; they queue."""
+    recompute_relation_status(db)  # holds its place until this commits
+    with psycopg.connect(get_settings().database_url) as other:
+        other.execute("SET LOCAL lock_timeout = '1s'")
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            recompute_relation_status(other)
+        other.rollback()
+    db.commit()
+    with psycopg.connect(get_settings().database_url) as other:
+        other.execute("SET LOCAL lock_timeout = '1s'")
+        recompute_relation_status(other)

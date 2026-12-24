@@ -156,6 +156,8 @@ def recompute_relation_status(conn: Any) -> dict[str, int]:
     lives in a live source stays ``current`` everywhere (D2 gate). This is
     the only writer of the column (guarded by the SQL trigger).
     """
+    # One recompute at a time: two concurrent whole-table updates can deadlock.
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext('cmap.status_recompute'))")
     conn.execute("SELECT set_config('cmap.status_recompute', 'on', true)")
     rows = conn.execute(
         "WITH superseded AS ("
