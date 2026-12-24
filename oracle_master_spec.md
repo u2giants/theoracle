@@ -247,16 +247,17 @@ The Oracle must support these login providers:
 
 1. **Microsoft 365 / Microsoft Entra ID**
 2. **Google OAuth**
-3. **Authentik OIDC** for internal accounts
+
+Microsoft 365 is the company single sign-on. Authentik is mothballed until further notice (Albert, 2026-12-24) and is not an Oracle login provider.
 
 ## 4.2 Supabase Auth Is the Application Session Layer
 
-Do not build three separate login systems.
+Do not build separate login systems.
 
 Use this identity flow:
 
 ```text
-Microsoft 365 / Google / Authentik
+Microsoft 365 / Google
         ↓
 Supabase Auth
         ↓
@@ -281,19 +282,19 @@ Required fields:
 
 - `authUserId`: maps to `auth.users.id`
 - `email`: unique email address used for initial linking
-- `authProvider`: `microsoft`, `google`, or `authentik`
+- `authProvider`: `microsoft` or `google` (the schema also keeps an unused `authentik` value)
 - `authProviderSubject`: stable provider-side user ID
 - `isAdmin`: controls Oracle admin privileges
 - `disabledAt`: disables access without deleting history
 
 ## 4.4 First Login / Account Linking
 
-Do not let arbitrary Microsoft, Google, or Authentik users create Oracle employee accounts.
+Do not let arbitrary Microsoft or Google users create Oracle employee accounts.
 
 First-login rule:
 
 1. Admin creates an `employees` row with approved email address.
-2. Employee signs in with Microsoft, Google, or Authentik.
+2. Employee signs in with Microsoft or Google.
 3. Supabase Auth completes login and returns `auth.users.id`.
 4. Server-side callback checks the verified provider email.
 5. If the verified email matches an existing `employees.email` row and `disabledAt` is null:
@@ -323,23 +324,13 @@ Use Google OAuth through Supabase Auth.
 
 Do not assume any Google account is allowed. Access is still controlled by the `employees` table allowlist.
 
-### Authentik OIDC
-
-Use Authentik as an OIDC provider for internal accounts.
-
-Authentik is for:
-
-- Internal accounts not covered by Microsoft or Google
-- Contractors if needed
-- Service-like human accounts if needed
-
 ## 4.6 Employee Invites
 
 Magic-link tokens are not the primary authentication system.
 
 If invitation links are needed, use `employee_invites`. These are onboarding/bootstrap tokens only.
 
-They should direct the user to sign in with Microsoft, Google, or Authentik.
+They should direct the user to sign in with Microsoft or Google.
 
 ---
 
@@ -1471,7 +1462,6 @@ Tasks:
 4. Configure Supabase Auth providers:
    - Microsoft 365 / Entra ID
    - Google OAuth
-   - Authentik OIDC
 5. Create Supabase Storage bucket:
    - `company_documents`
 6. Implement Drizzle schema.

@@ -24,7 +24,8 @@ import { DEPARTMENTS } from '@oracle/shared';
 export const departmentEnum = pgEnum('department', DEPARTMENTS);
 
 // auth_provider includes the dev-only `magic_link_dev` stub (see DECISIONS.md).
-// Production providers per spec 4.1 are microsoft / google / authentik.
+// Production providers per spec 4.1 are microsoft / google. `authentik` is an
+// unused value: Authentik is mothballed (owner ruling 2026-12-24).
 export const authProviderEnum = pgEnum('auth_provider', [
   'microsoft',
   'google',
@@ -69,7 +70,7 @@ export const employees = pgTable('employees', {
 });
 
 // One employee can have many identities — a Google account, a Microsoft 365
-// account, future Authentik, etc. The linker looks up by
+// account, etc. The linker looks up by
 // (auth_provider, auth_user_id) here; if no identity matches, it falls back to
 // matching the verified provider email against employees.email and creates a
 // new identity row attached to that employee.

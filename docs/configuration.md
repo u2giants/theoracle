@@ -139,7 +139,7 @@ Configured in **Supabase Dashboard → Authentication → Providers**:
 
 - **Google** — enabled. Client ID + secret from Google Cloud Console → APIs & Services → Credentials → OAuth Client ID (Web application).
 - **Azure / Microsoft 365** — enabled. App registration in Entra ID for the popcre tenant only. Required Microsoft Graph delegated permissions: `openid`, `profile`, `email`, `User.Read`. Admin consent must be granted. Provider URL must be `https://login.microsoftonline.com/1caeb1c0-a087-4cb9-b046-a5e22404f971` with **no** trailing `/v2.0`; Supabase appends `/oauth2/v2.0/authorize` itself.
-- **Authentik OIDC** — TODO (not yet wired).
+- **Authentik** — not used, and not planned. Albert ruled on 2026-12-24 that Microsoft 365 is the company single sign-on and Authentik is mothballed until further notice (`popcre/ai-devops` `docs/owner-rulings.md`). It was never connected to Oracle; do not wire it.
 - **Email magic-link** — enabled as a fallback path. Delivery via Brevo SMTP.
 
 The login UI (`apps/web/app/_components/login-form.tsx`) requests the `email` scope explicitly for both OAuth providers. **Do not remove that scope** — Microsoft Entra returns an empty `mail` field for accounts without an Exchange mailbox, which makes Supabase deny with "Error getting user email from external provider".

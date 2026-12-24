@@ -21,7 +21,7 @@ Repository: `C:\repos\oracle`, GitHub `u2giants/theoracle`, branch `main`
 | -------------------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | GAP-1 Finish the existing taxonomy reclassification path | 🟨 released; natural production apply proof remains | Released through `4efdbdf`. Grok approved; CI run `30430493360` passed the five-type fresh-DB mutation/idempotency gate; Vercel and Trigger worker `20260729.4` deployed. The SELECT-only production audit found 59 pending `create_sub_topic` proposals and no approved/actionable work. Do not invent or approve business taxonomy data solely for a release test; capture the first natural approved apply as the final production proof. |
 | GAP-2 Entity-aware retrieval planning                    | 🟨 live gate released; default stays off                | Released through `1f0c0ce`; Grok approved; CI run `30432098788` passed and Vercel deployed the exact commit. Pinned-production Qwen `qwen3.7-max` proof achieved 100% recall, 0% wrong entities, 0 invented IDs, and $0.000379 average cost, but p95 added latency was 2,963 ms against the 2,500 ms limit. Production setting remains off. |
-| GAP-3 Authentik disposition                              | ⬜ open                                                 | Owner must confirm whether Authentik is still a wanted login method                                                                                                                                                                                                                                                                                    |
+| GAP-3 Authentik disposition                              | ✅ closed: not wanted                                   | Albert ruled on 2026-12-24 that Microsoft 365 is the company single sign-on and Authentik is mothballed until further notice. Login screen, configuration guide and product spec corrected; the unused `authentik` schema value stays, and no login flow was ever built. |
 | GAP-4 China translation review and search hardening      | 🟨 trustworthy live gate released; sample blocked | Released through `4245f2d`; Grok approved; CI run `30433191204` passed and Vercel deployed the exact commit. The pinned read-only audit found one exact-current eligible zh-CN translation but zero of five required independently labeled positive queries and no negative control, so it fails closed as `insufficient_production_sample`; extension need remains unproven. |
 | GAP-5 Multi-attachment and cross-provider cache safety   | ✅ complete and released                                | Released in `3dee535`. Canonical messages retain every attachment; Vertex removes only its cached PDF; all offline fixtures pass. The live gate proved Anthropic read both generated PDFs after forced Vertex failure. GitHub Actions run `30420138187` passed every guard, including the new chat attachment guard.                                  |
 | GAP-6 Vertex cache and batch storage                     | ⬜ open                                                 | Production cloud mutation requires exact owner approval                                                                                                                                                                                                                                                                                                |
@@ -66,7 +66,7 @@ the current task list. Each line records its present disposition:
   only the first natural approved production apply proof remains.
 - No production planner populated `RetrievalPlan.requiredEntities`. GAP-2 is released through
   `1f0c0ce`, but remains default-off because its 2,963 ms p95 missed the 2,500 ms latency gate.
-- Docs mention Authentik, but no Authentik login flow exists.
+- Docs mentioned Authentik, but no Authentik login flow existed. GAP-3 is closed: Authentik is not wanted.
 - China translation lacked side-by-side review and measured search evidence. GAP-4's gate is
   released; the independent production sample remains unavailable.
 - Vertex cache could couple one PDF to one provider. GAP-5 is complete and released in `3dee535`.
@@ -108,7 +108,7 @@ Not in this plan:
   approved production apply proof remains.
 - GAP-2's model-backed entity recognition and registry resolution are released through `1f0c0ce`.
   The default remains off because live p95 added latency was 2,963 ms against the 2,500 ms gate.
-- Supabase email and Microsoft login are live. Authentik is only a documented TODO.
+- Supabase email and Microsoft login are live. Authentik is mothballed and not planned.
 - GAP-4's side-by-side review and trustworthy live retrieval gate are released. The measured
   production sample is blocked until five independently labeled positive queries and one negative
   control exist.
@@ -142,7 +142,7 @@ Not in this plan:
   admin approval and keeps mutation plus terminal audit transactional and idempotent.
 - Entity-aware retrieval needed named-entity recognition plus registry resolution, not a change to
   the settled any-of filter. GAP-2 added that path behind a default-off latency gate.
-- Authentik is documentation residue unless the business still wants a third login path.
+- Authentik was documentation residue; Albert ruled on 2026-12-24 that it stays mothballed.
 - Chinese vector retrieval works, but Postgres `simple` text search is not true Chinese word
   segmentation. GAP-4 now refuses to recommend an extension without an independent measured sample.
 - Vertex cache optimization coupled attachment availability to one provider-specific cached copy.
@@ -167,7 +167,7 @@ Not in this plan:
 - Do not auto-apply taxonomy changes from a model proposal.
 - Do not change `requiredEntities` from any-of to all-of.
 - Do not add an AI planner call to every query without a latency, cost, and fallback gate.
-- Do not build Authentik solely because old docs mention it.
+- Do not build Authentik without a new ruling from Albert.
 - Do not install unsupported Supabase extensions without confirming hosted availability and
   rollback.
 - Do not silently drop attachments on provider fallback.
@@ -193,8 +193,7 @@ Locked:
 
 Recommended decisions, with a defined default:
 
-- Authentik: if the owner does not confirm a current business need before GAP-3 starts, remove the
-  TODO and Authentik-facing claims instead of building a third login system.
+- Authentik: settled on 2026-12-24. It is mothballed, so no third login system is built.
 - Chinese search: keep vector plus `simple` search unless a measured China query set fails the
   acceptance target and hosted extension support is proven.
 - Eval UI: store and show only signed/immutable gate summaries, not raw confidential prompts.
@@ -297,6 +296,8 @@ Release-gate evidence (2026-07-29):
   commit `1f0c0ce286488dbdc73dbe31ee36dd1f2620157a`.
 
 ### GAP-3: Authentik disposition
+
+Closed on 2026-12-24 by Albert's ruling (step 2 applied). The steps below are history.
 
 1. Confirm whether POP Creations needs Authentik in addition to Supabase email and Microsoft.
 2. If no, remove Authentik claims from schema comments, architecture diagrams, and configuration
@@ -711,7 +712,6 @@ session. Do not carry downstream drift only in chat.
 
 - Taxonomy transaction, idempotency, stale-base, audit, and rollback tests for every proposal type.
 - Entity resolution fixtures for exact, alias, ambiguous, unknown, and multi-entity queries.
-- Auth callback and identity-link security tests only if Authentik is approved.
 - Translation history, stale-state, authorization, and Chinese retrieval fixtures.
 - Multi-attachment provider-shape and forced-fallback tests.
 - Vertex oversized-cache and batch lifecycle tests after approved infrastructure exists.
@@ -770,7 +770,6 @@ Risks:
 
 Open decisions:
 
-- Authentik business need belongs to Albert.
 - Production cloud resource creation belongs to Albert's explicit authorization.
 - Secret rotation timing belongs to Albert.
 - Chinese extension adoption is decided by measured fixture failure, not preference.
