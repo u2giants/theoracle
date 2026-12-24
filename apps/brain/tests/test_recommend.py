@@ -760,3 +760,67 @@ def test_recommendation_sized_when_metric_exists(
         "values": [{"period": f"2026-1{n}", "value": v, "dims": {}} for n, v in ((0, 9), (1, 3))],
     }
     assert _worth(40, 1, 1, [{"effort": "low"}], better) == 40
+
+
+def test_before_after_recorded(
+    db: Any, client: Any, user_headers: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime
+
+    from test_answer import _stored_metric
+
+    from brain.config import get_settings as settings_now
+    from brain.proactive import Budget, daily_stream_anomalies
+    from brain.recommend.follow_up import record_status, run_due_checks
+
+    # The month of the change, September, belongs to neither side.
+    _stored_metric(
+        db, ("2026-06-01", 30), ("2026-07-01", 20), ("2026-08-01", 22), ("2026-09-01", 99),
+        ("2026-10-01", 12), ("2026-11-01", 10),
+    )
+    metric_id = db.execute("SELECT id::text FROM cmap.metric_def").fetchone()[0]
+    rec_id = rec_mod._store(
+        db, None, {"problem": "Approval waits.", "explanations": [], "options": [], "experiment": {}}
+    )
+    rec_mod._link(db, rec_id, None, [], metric_id)
+    record_status(db, rec_id, "implemented")
+    changed = datetime(2026, 9, 10, tzinfo=UTC)
+    db.execute("UPDATE cmap.recommendation SET implemented_at = %s", (changed,))
+    db.execute(
+        "UPDATE cmap.recommendation_check SET due_at = %s + make_interval(days => after_days)",
+        (changed,),
+    )
+    db.commit()
+    assert run_due_checks(datetime(2026, 12, 24, tzinfo=UTC)) == {"checks": 3}
+    (card,) = client.get("/recommendations", headers=user_headers).json()["recommendations"]
+    assert [c["verdict"] for c in card["checks"]] == ["better"] * 3
+    assert card["checks"][0]["summary"] == (
+        "Licensor approval time averaged 22 days in Aug 2026 and 12 in Oct 2026, "
+        "according to DesignFlow PLM."
+    )
+    assert "24 days in Jun 2026 to Aug 2026 and 11 in Oct 2026 to Nov 2026" in (
+        card["checks"][2]["summary"]
+    )
+    assert card["status"] == "measured"
+    # The daily summary carries the result, with no model call needed.
+    db.execute("UPDATE cmap.recommendation_check SET checked_at = now()")
+    db.commit()
+    findings = daily_stream_anomalies(db, Budget(0.0), settings_now())["findings"]
+    results = [f for f in findings if f["type"] == "recommendation_result"]
+    assert len(results) == 3 and "Approval waits. After 30 days: better." in results[0]["text"]
+
+
+def test_number_without_a_month_after_falls_back_to_the_evidence() -> None:
+    from datetime import UTC, datetime
+
+    from brain.recommend.follow_up import _number
+
+    metric = {
+        "key": "k", "name": "Approval time", "unit": "days", "better": "higher",
+        "source_system": "X",
+        "values": [{"period": p, "value": v, "dims": {}} for p, v in (("2026-08", 10), ("2026-10", 5))],
+    }
+    assert _number(metric, datetime(2026, 11, 2, tzinfo=UTC), 30)[2] == {}
+    assert _number(metric, datetime(2026, 9, 2, tzinfo=UTC), 30)[0] == "worse"
+    metric["better"] = None
+    assert _number(metric, datetime(2026, 9, 2, tzinfo=UTC), 30)[0] == "unknown"

@@ -30,6 +30,7 @@ from brain.config import Settings, get_settings
 from brain.constitution import sanitize
 from brain.db import get_pool
 from brain.llm import message_content, parse_json_reply, post_chat_with_rescue
+from brain.recommend.follow_up import recent_results
 from brain.seats import stage_model
 
 logger = logging.getLogger(__name__)
@@ -178,6 +179,9 @@ def daily_stream_anomalies(
                 "text": (error or "")[:200],
             }
         )
+
+    # #520 J3: whether a carried-out recommendation worked.
+    findings += recent_results(conn)
 
     # Gauges from other steps, each only when that step's data exists.
     row = conn.execute(
