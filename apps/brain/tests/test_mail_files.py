@@ -476,6 +476,7 @@ def test_quarantine_ends_with_the_last_usable_carrier(db: Any, storage: Any) -> 
         ("unassembled", False),
         ("rebuilding", False),
         ("clickup", False),
+        ("clickup_quarantined", True),
         ("quarantined", True),
         ("private", True),
         ("secret", True),
@@ -492,7 +493,7 @@ def test_quarantined_file_stays_hidden_without_a_usable_carrier(
     graph = FakeGraph()
     _, a = _message(db, "q-a", "conv-qa", T0)
     rows = [(a, "q-a")]
-    if other not in (None, "clickup"):
+    if other not in (None, "clickup", "clickup_quarantined"):
         b_id, b = _message(db, "q-b", "conv-qb", T0)
         rows.append((b, "q-b"))
     for row, pid in rows:
@@ -506,10 +507,11 @@ def test_quarantined_file_stays_hidden_without_a_usable_carrier(
         elif other == "quarantined":
             quarantine_or_revoke_source(db, thread_b, "b1_no_mailbox_copy")
             assert not _quarantined(db, sid)  # the first conversation still carries it
-    elif other == "clickup":
+    elif other in ("clickup", "clickup_quarantined"):
+        scope = "quarantined" if other == "clickup_quarantined" else "workspace"
         upsert_parent_link(
             db, source_id=sid, origin="clickup", workspace_id="w", parent_type="task",
-            parent_id="t1", surface="task",
+            parent_id="t1", surface="task", locator={"acl": {"scope": scope}},
         )
     elif other == "private":
         db.execute("UPDATE cmap.intake_item SET restricted_review = true WHERE id = %s", (b_id,))

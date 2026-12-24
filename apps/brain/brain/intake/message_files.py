@@ -714,7 +714,7 @@ def has_usable_carrier(conn: Any, source_id: str) -> bool:
     """True while something other than a withdrawn or quarantined message holds the file.
 
     Counts a file uploaded by hand, any live link that is not a message (a
-    ClickUp task or document), and a live message whose conversation is not
+    ClickUp task or document) and is not itself quarantined, and a live message whose conversation is not
     quarantined and, for mail, whose copy is still usable. A message held as
     private or secret never counts. A conversation not assembled yet has no
     source, or a retracted one while it is rebuilt, and still counts (#1661).
@@ -725,6 +725,7 @@ def has_usable_carrier(conn: Any, source_id: str) -> bool:
             "UNION ALL "
             "SELECT 1 FROM cmap.source_parent_link l WHERE l.source_id = %(id)s::uuid "
             "  AND l.retracted_at IS NULL AND l.parent_type <> 'message' "
+            "  AND l.locator->'acl'->>'scope' IS DISTINCT FROM 'quarantined' "
             "UNION ALL "
             "SELECT 1 FROM cmap.source_parent_link l "
             "JOIN cmap.intake_item i ON i.origin = l.origin "
