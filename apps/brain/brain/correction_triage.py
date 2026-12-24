@@ -13,12 +13,12 @@ from brain.db import get_pool
 from brain.llm import (
     message_content,
     parse_json_reply,
-    post_chat_json_body,
     resolve_provider,
     strip_provider_prefix,
 )
 from brain.provider_registry import ProviderRegistryUnavailable
 from brain.seats import stage_model
+from brain.stage_chat import stage_chat
 
 logger = logging.getLogger(__name__)
 
@@ -52,15 +52,15 @@ _FALLBACK_EXCEPTIONS = (
 )
 
 
-def _candidate_models(cfg: Settings) -> list[str]:
-    """Return ordered, deduplicated candidate models across fallback stages.
+def _candidate_models(cfg: Settings) -> list[tuple[str, str]]:
+    """Return ordered, deduplicated (stage, model) candidates across fallback stages.
 
     Each stage resolves through ``stage_model`` (admin-inspectable page /
     shared / env seats). Candidates that resolve to the exact same
     ``(provider_base_url, stripped_model)`` target are skipped so stages
     pointing at the same upstream endpoint and model are only attempted once.
     """
-    models: list[str] = []
+    models: list[tuple[str, str]] = []
     seen_targets: set[tuple[str, str]] = set()
     for stage in TRIAGE_FALLBACK_STAGES:
         raw = stage_model(cfg, stage)
@@ -71,7 +71,7 @@ def _candidate_models(cfg: Settings) -> list[str]:
         target = (base_url, strip_provider_prefix(model, base_url))
         if target not in seen_targets:
             seen_targets.add(target)
-            models.append(model)
+            models.append((stage, model))
     if not models:
         raise CorrectionTriageError("no model configured for correction triage")
     return models
@@ -192,17 +192,15 @@ def triage_correction_note(
     triage: dict[str, str] | None = None
     last_exc: Exception | None = None
     failures: list[str] = []
-    for model in models:
-        payload = {
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.1,
-            "max_tokens": 800,
-        }
+    for stage, model in models:
         try:
-            body = post_chat_json_body(
-                payload,
-                settings=cfg,
+            body = stage_chat(
+                stage,
+                [{"role": "user", "content": prompt}],
+                cfg,
+                model=model,
+                temperature=0.1,
+                max_tokens=800,
                 timeout=45.0,
                 error_cls=CorrectionTriageError,
                 label="correction_triage",

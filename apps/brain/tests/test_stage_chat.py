@@ -112,7 +112,7 @@ def test_request_matches_previous_shape(
         before_send=check,
         _allow_model_fallback=False,
     )
-    _send(parse=json.loads)
+    _send(parse=_strict_parse)
 
     sender, payload, options = sent[0]
     assert sender == "plain"
@@ -143,7 +143,7 @@ def test_request_matches_previous_shape(
 
     sender, _payload, options = sent[2]
     assert sender == "json"
-    assert options["parse"] is json.loads
+    assert options["parse"] is _strict_parse
     assert options["stage"] == "process"
 
 
@@ -159,9 +159,43 @@ def test_grading_has_no_stage_backup(
     monkeypatch: pytest.MonkeyPatch, refused_primary: list[str]
 ) -> None:
     monkeypatch.setattr(eval_run, "stage_model", lambda _s, _stage: PRIMARY)
-    try:
+    with pytest.raises(eval_run.EvalError):
         eval_run._post_chat(MESSAGES, _settings())
-    except eval_run.EvalError:
-        pass
+    # No other model at all, neither the configured nor the built-in runner-up.
     assert refused_primary
-    assert not any(model.endswith("glm-5.3") for model in refused_primary)
+    assert all(model.endswith(PRIMARY) for model in refused_primary)
+
+
+def test_extra_cannot_replace_the_model_or_messages(sent: list[Any]) -> None:
+    for field in ("model", "messages"):
+        with pytest.raises(ValueError, match="extra must not"):
+            _send(extra={field: "other"})
+    assert sent == []
+
+
+def _strict_parse(content: str) -> Any:
+    try:
+        return json.loads(content)
+    except ValueError as exc:
+        raise CallerError("reply is not JSON") from exc
+
+
+def test_malformed_reply_gets_one_repair_re_ask(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Goes through the real JSON sender: only the provider is faked."""
+    replies = ["not json", '{"ok": true}']
+    requests: list[dict[str, Any]] = []
+
+    def post(_url: str, **kwargs: Any) -> httpx.Response:
+        requests.append(kwargs["json"])
+        content = replies[len(requests) - 1]
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _s: [])
+    monkeypatch.setattr(llm, "report_observation", lambda **_kw: None)
+    monkeypatch.setattr(llm.httpx, "post", post)
+    route_guard.clear_cache()
+    body = _send(model=PRIMARY, max_tokens=100, parse=_strict_parse)
+    assert llm.message_content(body) == '{"ok": true}'
+    assert len(requests) == 2
+    assert requests[1]["messages"][:1] == MESSAGES
+    assert requests[1]["messages"][1]["content"] == "not json"

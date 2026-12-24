@@ -10,6 +10,7 @@ import psycopg
 import pytest
 from conftest import fake_embeddings
 
+from brain import llm
 from brain import proactive as pro
 from brain.config import get_settings
 from brain.extract.normalize import normalize_name
@@ -182,7 +183,7 @@ def test_proactive_respects_kill_switch_and_spend_cap(db, monkeypatch) -> None:
 
 def test_daily_stream_anomalies_records_feed_without_teams(on, db, monkeypatch) -> None:
     fake = FakeSummary()
-    monkeypatch.setattr(pro, "post_chat_with_rescue", fake)
+    monkeypatch.setattr(llm, "post_chat_with_rescue", fake)
     sent: list[Any] = []
     from brain.interview import tick
 
