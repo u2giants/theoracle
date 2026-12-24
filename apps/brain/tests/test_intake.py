@@ -9,10 +9,12 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import pytest
 from conftest import FIXTURES_DIR
 from fastapi.testclient import TestClient
 from test_flat import _seed_text
 
+from brain import storage as storage_mod
 from brain.config import get_settings
 
 FIXTURE_FILES = [
@@ -374,3 +376,33 @@ def test_delete_answer_source(
         "SELECT answer, answer_source_id FROM cmap.open_question WHERE id = %s",
         (question_id,),
     ).fetchone() == ("Jessica does", None)
+
+
+@pytest.mark.parametrize("route", ["bucket", "folder"])
+def test_one_failed_file_does_not_stop_a_bulk_import(
+    client: TestClient,
+    admin_headers: dict[str, str],
+    storage,
+    monkeypatch,
+    tmp_path: Path,
+    route: str,
+) -> None:
+    """#2015: a storage error on one file lands in errors; the rest import."""
+    for name in ("a-bad.txt", "b-good.txt"):
+        storage.objects[f"admin/{name}"] = name.encode()
+        (tmp_path / name).write_bytes(name.encode())
+    monkeypatch.setattr(get_settings(), "brain_import_dir", str(tmp_path), raising=False)
+    upload = storage.upload
+
+    def flaky(key: str, data: bytes, content_type: str) -> None:
+        if key.endswith("a-bad.txt"):
+            raise storage_mod.StorageError("storage down")
+        upload(key, data, content_type)
+
+    monkeypatch.setattr(storage, "upload", flaky)
+    body = {"json": {"path": str(tmp_path)}} if route == "folder" else {}
+    response = client.post(f"/sources/import-{route}", headers=admin_headers, **body)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert (result["imported"], result["duplicates"]) == (1, 0)
+    assert [e["key"].rsplit("/", 1)[-1] for e in result["errors"]] == ["a-bad.txt"]
