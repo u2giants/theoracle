@@ -1302,3 +1302,20 @@ def test_withdrawing_a_message_never_brings_back_a_held_thread(
         "SELECT count(*) FROM cmap.source WHERE retracted_at IS NULL "
         "AND visibility_scope <> 'quarantined'"
     ).fetchone() == (0,)
+
+
+def test_mail_left_for_the_next_run_keeps_the_mailbox_incomplete(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2056: unread catch-up mail must not be reported as a complete mailbox."""
+    from brain.intake import collect
+    from brain.intake.graph_mail import Stats
+
+    monkeypatch.setenv("AZURE_TENANT_ID", TENANT)
+    person = collect.Person(EMP_A, BOX_A, "Synthetic", ["email"], 90, None, T0)
+    for skipped, state in (({"catch_up_deferred": 1}, "incomplete"), ({}, "fresh")):
+        stats = Stats(skipped=skipped)
+        monkeypatch.setattr(collect, "_read_mail", lambda *_, stats=stats: ([], set(), stats))
+        collect._fetch_mail(db, person, T0)
+        db.commit()
+        assert mail_copies.freshness(db, TENANT, BOX_A)["state"] == state

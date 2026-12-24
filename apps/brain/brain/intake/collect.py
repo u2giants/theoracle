@@ -268,7 +268,7 @@ def _fetch_mail(
 ) -> PartitionResult:
     """``prefetched`` is (baseline, _read_mail result) read ahead by the re-read."""
     from brain.graph_ms import GraphPagingError
-    from brain.intake import graph_mail
+    from brain.intake import graph_mail, mail_copies
     from brain.intake.retract import lock_intake_source_changes
 
     mailbox = str(person.email)
@@ -318,12 +318,15 @@ def _fetch_mail(
             conn.commit()
         retracted += retract_intake_item(conn, "email", ext, True)
     if finishing:
-        from brain.intake import mail_copies
-
         # Thread writes and legacy retractions can also release the lock.
         if _mail_version(conn, tenant, mailbox) != version:
             raise GraphPagingError("mail inventory superseded by a concurrent collector")
         mail_copies.mark_verified(conn, tenant, mailbox, observed)
+    if stats.skipped.get("catch_up_deferred"):
+        # Mail left for the next run: readers must not be told it is complete (#2056).
+        mail_copies.record_failure(
+            conn, tenant, mailbox, kind="incomplete_page", at=datetime.now(UTC)
+        )
     return PartitionResult(threads_written=len(threads), retracted=retracted)
 
 
