@@ -27,7 +27,7 @@ STRONG = 0.75
 WINDOW_BEFORE = timedelta(days=120)
 MAX_PER_STAGE = 10
 # Candidates are hints: a search slower than this is dropped, never waited for.
-TALK_TIMEOUT = "8s"
+TALK_TIMEOUT = "6s"
 
 WORD = re.compile(r"[A-Za-z][A-Za-z'-]*")
 SIZE = re.compile(r"\d+(?:\.\d+)?\s*x\s*\d+(?:\.\d+)?", re.I)
@@ -180,8 +180,8 @@ WHERE e.retracted_at IS NULL AND e.activity ~* %(idea)s
   AND s.title ~* %(props)s
 ORDER BY eo.object_key, e.occurred_at
 """
-# The 100 best records: those naming every word of the product's kind first,
-# then the latest. Of each, the passages naming the product and the one after
+# The 100 best records: those naming every word of the product's kind, or one in
+# the title, first; then the latest. Of each, the passages naming the product and the one after
 # (a reply may not repeat the name). Ranking by ts_rank would read every stored
 # match in full, which took a minute for a popular character.
 TALK_SQL = f"""
@@ -200,7 +200,7 @@ WITH hits AS (
   LEFT JOIN exact e ON e.source_id = s.id
   WHERE s.origin IN ('email', 'teams_chat') AND {VISIBLE}
     AND s.effective_date BETWEEN %(lo)s AND %(hi)s
-  ORDER BY (e.source_id IS NULL), s.effective_date DESC, s.id
+  ORDER BY (e.source_id IS NULL AND s.title !~* %(titled)s), s.effective_date DESC, s.id
   LIMIT 100
 ), picked AS (
   SELECT DISTINCT m.id, n + step AS ordinal
@@ -298,14 +298,14 @@ def classify_talk(
     }
     out: dict[str, list[dict[str, Any]]] = {stage: [] for stage in stages}
     for origin, title, on, passages in rows:
-        about = context = score(key, title or "")
+        context = score(key, title or "")
         best = {
             stage: context if words.search(title or "") else NO_MATCH
             for stage, (words, _) in stages.items()
         }
         for clause in _clauses(key, passages):
             if clause is None:
-                context = about
+                context = NO_MATCH
                 continue
             match, context = _follow(key, clause, context)
             for stage, (words, _) in stages.items():
@@ -331,16 +331,17 @@ def _best_key(titles: list[str], number: str) -> ProductKey | None:
     )
 
 
-def _talk(conn: Any, params: dict[str, Any]) -> list[tuple[Any, ...]]:
-    """Mail and Teams rows, or none when the search runs past its limit."""
+def _talk(conn: Any, params: dict[str, Any]) -> list[tuple[Any, ...]] | None:
+    """Mail and Teams rows; None when the search runs past its limit."""
     try:
         with conn.transaction():
+            limit = conn.execute("SELECT current_setting('statement_timeout')").fetchone()
             conn.execute(f"SET LOCAL statement_timeout = '{TALK_TIMEOUT}'")
             rows = conn.execute(TALK_SQL, params).fetchall()
-            conn.execute("SET LOCAL statement_timeout TO DEFAULT")
+            conn.execute("SELECT set_config('statement_timeout', %s, true)", limit)
     except QueryCanceled:
-        logger.warning("item candidate search timed out; tracing without it")
-        return []
+        logger.warning("item candidate search timed out")
+        return None
     return [
         (
             origin,
@@ -399,11 +400,18 @@ def find_candidates(
         ["&".join(re.findall(r"[a-z0-9]+", w)) for w in sorted(group)]
         for group in (key.properties, key.types)
     )
-    # A popular character alone matches tens of thousands of passages.
-    query = exact = f"({' | '.join(names)})"
-    if kinds:
-        query += f" & ({' | '.join(kinds)})"
-        exact += f" & {' & '.join(kinds)}"
-    talk = _talk(conn, {"lo": lo, "hi": max(hi, date.today()), "q": query, "exact": exact})
-    found.update(classify_talk(key, talk, selection_through=hi))
+    named = f"({' | '.join(names)})"
+    params = {
+        "lo": lo,
+        "hi": max(hi, date.today()),
+        "q": named,
+        "exact": " & ".join([named, *kinds]),
+        "titled": rf"\m({'|'.join(re.escape(k) for k in sorted(key.types)) or props})\M",
+    }
+    # A reply may name the character alone, the subject naming the product. A
+    # popular character has too many of those: then the kind must be beside it.
+    talk = _talk(conn, params)
+    if talk is None and kinds:
+        talk = _talk(conn, {**params, "q": f"{named} & ({' | '.join(kinds)})"})
+    found.update(classify_talk(key, talk or [], selection_through=hi))
     return found

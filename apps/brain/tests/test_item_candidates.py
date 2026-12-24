@@ -149,7 +149,19 @@ def test_wording_counts_only_for_the_product_it_is_about(
     assert set(classify_talk(key, rows)) == stages
 
 
-def test_find_candidates_visibility_and_inspections_after_the_order(db: Any) -> None:
+def test_a_gap_ends_what_the_title_names_until_it_is_named_again() -> None:
+    key = product_key(TITLE, "MTC6XSWMD01")
+    for passages, stages in (
+        (["Hello", None, "It passed inspection"], set()),
+        (["Hello", "It passed inspection"], {"qc"}),
+    ):
+        rows = [("email", "Grogu MDF block", date(2024, 1, 5), passages)]
+        assert set(classify_talk(key, rows)) == stages
+
+
+def test_find_candidates_visibility_and_inspections_after_the_order(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     def source(origin: str, ref: str, title: str, on: date, scope: str, *texts: str) -> str:
         sid = db.execute(
             "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, "
@@ -216,6 +228,21 @@ def test_find_candidates_visibility_and_inspections_after_the_order(db: Any) -> 
     )
     data["tasks"].append("file")
     assert find_candidates(db, "MTC6XSWMD01", data) == found
+    # Only the subject names the kind of product; the reply names the character.
+    source("email", "reply", "Grogu MDF block", date(2024, 7, 3), "workspace",
+           "Grogu passed inspection")
+    both = ["2024-07-01", "2024-07-03"]
+    assert sorted(c["date"] for c in find_candidates(db, "MTC6XSWMD01", data)["qc"]) == both
+    # Too many to search by character alone: the kind must stand beside it.
+    real, asked = item_candidates._talk, []
+
+    def slow_first(conn: Any, params: dict[str, Any]) -> Any:
+        asked.append(params["q"])
+        return real(conn, params) if len(asked) > 1 else None
+
+    monkeypatch.setattr(item_candidates, "_talk", slow_first)
+    assert find_candidates(db, "MTC6XSWMD01", data) == found
+    assert len(asked) == 2
 
 
 def test_slow_talk_search_is_dropped_and_the_trace_goes_on(
@@ -223,5 +250,6 @@ def test_slow_talk_search_is_dropped_and_the_trace_goes_on(
 ) -> None:
     monkeypatch.setattr(item_candidates, "TALK_SQL", "SELECT pg_sleep(5)")
     monkeypatch.setattr(item_candidates, "TALK_TIMEOUT", "50ms")
-    assert item_candidates._talk(db, {}) == []
-    assert db.execute("SELECT 1").fetchone() == (1,)
+    db.execute("SET LOCAL statement_timeout = '7min'")
+    assert item_candidates._talk(db, {}) is None
+    assert db.execute("SHOW statement_timeout").fetchone() == ("7min",)
