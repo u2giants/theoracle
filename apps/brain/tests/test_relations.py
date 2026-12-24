@@ -1332,7 +1332,7 @@ def test_rerun_replaces_connections_only_as_each_replacement_is_saved(
         found = [(chunk_id, "new")] + ([(first, "new, seen from the second")] if chunk_id == second else [])
         relations = [
             rel.Relation(
-                from_key="m1", to_key="m2", rel_type="RELATED_TO" if text == "new" else "CAUSES",
+                from_key="m1", to_key="m2", rel_type="RELATED_TO",
                 description=text, stance="practice", confidence=0.9,
                 quote=f"Sales briefs Design {0 if at == first else 1}.", quote_chunk_id=at,
             )
@@ -1359,5 +1359,5 @@ def test_rerun_replaces_connections_only_as_each_replacement_is_saved(
     up.add(first)
     handle_relations(job)
     assert _connections(db, source_id) == [
-        (0, "new"), (0, "new, seen from the second"), (1, "new"),
-    ]
+        (0, "new, seen from the second"), (1, "new"),
+    ], "the old one is gone and the same finding is stored once"

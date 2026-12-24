@@ -992,7 +992,17 @@ def _load_identity_index(
     stale: dict[str, list[str]] = {}
     with get_pool().connection() as conn:
         # A finished window can keep its finding on a neighbouring chunk that is
-        # not finished itself; the window's stored answer names it.
+        # not finished itself; the window's row names it by id, or in rows from
+        # before ids were kept, by the type and quote in the stored answer.
+        current_ids = {
+            row[0]
+            for row in conn.execute(
+                "SELECT jsonb_array_elements_text(e.payload->'relation_ids') "
+                "FROM cmap.extraction e JOIN cmap.chunk c ON c.id = e.chunk_id "
+                "WHERE c.source_id = %s AND e.stage = 'relations' AND e.prompt_hash = %s",
+                (source_id, prompt_hash),
+            ).fetchall()
+        }
         current = {
             (str(row[0]), str(row[1]))
             for row in conn.execute(
@@ -1001,7 +1011,8 @@ def _load_identity_index(
                 "CROSS JOIN LATERAL jsonb_array_elements("
                 " CASE WHEN jsonb_typeof(e.payload->'relations') = 'array' "
                 " THEN e.payload->'relations' ELSE '[]'::jsonb END) item "
-                "WHERE c.source_id = %s AND e.stage = 'relations' AND e.prompt_hash = %s",
+                "WHERE c.source_id = %s AND e.stage = 'relations' AND e.prompt_hash = %s "
+                "AND NOT e.payload ? 'relation_ids'",
                 (source_id, prompt_hash),
             ).fetchall()
         }
@@ -1019,7 +1030,12 @@ def _load_identity_index(
             (source_id,),
         ).fetchall()
         for *identity, relation_id, chunk_id, from_model in rows:
-            if from_model and chunk_id not in done and tuple(identity[4:]) not in current:
+            if (
+                from_model
+                and chunk_id not in done
+                and relation_id not in current_ids
+                and tuple(identity[4:]) not in current
+            ):
                 stale.setdefault(chunk_id, []).append(relation_id)
             else:
                 seen.add(tuple(str(value) for value in identity))
@@ -1106,6 +1122,7 @@ def _write_result(
                     ),
                 ).fetchone()
                 ids[mention.key] = str(existing[0]) if existing else None
+        relation_ids: list[str] = []
         for relation in result.relations:
             from_id = ids.get(relation.from_key)
             to_id = ids.get(relation.to_key)
@@ -1113,11 +1130,11 @@ def _write_result(
                 continue
             if not claimed.claim(_relation_identity(by_key, relation)):
                 continue
-            conn.execute(
+            stored = conn.execute(
                 "INSERT INTO cmap.relation "
                 "(chunk_id, from_mention_id, to_mention_id, rel_type, description, "
                 "stance, confidence, quote) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id::text",
                 (
                     relation.quote_chunk_id,
                     from_id,
@@ -1128,11 +1145,12 @@ def _write_result(
                     relation.confidence,
                     relation.quote,
                 ),
-            )
+            ).fetchone()
+            relation_ids.append(stored[0])
         for cid in covered:
             clear_chunk_failure(conn, cid, "relations")
             marker_payload = (
-                result.payload
+                {**result.payload, "relation_ids": relation_ids}
                 if cid == result.chunk_id
                 else {"grouped_into": result.chunk_id}
             )

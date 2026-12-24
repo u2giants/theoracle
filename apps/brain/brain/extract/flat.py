@@ -874,7 +874,9 @@ def handle_classify_extract(
         _record_usage(job.get("id"), counters.usage, add=sliced)
         error = FlatError(f"no passage could be read: {last_error}")
         error.non_retryable = False
-        if last_error is not None and not retryable:
+        # An earlier slice may have failed for a reason that passes, so only a
+        # job that ran in one piece can be given up on at once.
+        if last_error is not None and not retryable and not checkpoint:
             mark_non_retryable(error)
         raise error from last_error
     if sliced:

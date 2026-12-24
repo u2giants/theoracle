@@ -394,7 +394,7 @@ def reconcile_batch_results(
         err_msg = (
             str(row_error.get("message") or row_error)
             if isinstance(row_error, dict)
-            else f"HTTP {resp.get('status_code', 'error')}"
+            else f"HTTP {resp.get('status_code', 'error')}: {json.dumps(resp.get('body'))[:200]}"
         )
         results[cid] = BatchResult(
             custom_id=cid,

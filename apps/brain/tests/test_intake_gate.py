@@ -930,8 +930,9 @@ def test_reopen_and_reject_stale(
     assert stats["stale"] == 1 and stats["judged"] == 1
 
 
+@pytest.mark.parametrize("batch_ok", [True, False])
 def test_gate_uses_batch_when_the_seat_has_no_flex_tier(
-    db: Any, monkeypatch: pytest.MonkeyPatch
+    db: Any, monkeypatch: pytest.MonkeyPatch, batch_ok: bool
 ) -> None:
     """#1081: a seat without flex was refused every hour and never sorted a thread."""
     from brain.config import get_settings
@@ -958,10 +959,16 @@ def test_gate_uses_batch_when_the_seat_has_no_flex_tier(
             on_result(BatchResult(item.custom_id, "error", None, error=FLEX_UNSUPPORTED_ERROR))
 
     monkeypatch.setattr(gate, "run_flex", no_flex)
-    monkeypatch.setattr(
-        gate, "submit_and_wait_batch",
-        lambda _model, items, **_kw: {i.custom_id: BatchResult(i.custom_id, "ok", payload) for i in items},
-    )
+    def batch(_model: str, items: Any, **_kw: Any) -> dict[str, BatchResult]:
+        if not batch_ok:
+            raise gate.BatchError("batch create failed")
+        return {i.custom_id: BatchResult(i.custom_id, "ok", payload) for i in items}
+
+    def full_price(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("sorting never retries at full price")
+
+    monkeypatch.setattr(gate, "submit_and_wait_batch", batch)
+    monkeypatch.setattr(gate, "_gate_sync_one", full_price)
     monkeypatch.setenv("BRAIN_INTAKE_GATE_MODEL", "openai/gpt-5.2")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     get_settings.cache_clear()
@@ -969,4 +976,4 @@ def test_gate_uses_batch_when_the_seat_has_no_flex_tier(
         stats = gate.gate_pending_threads(db, get_settings())
     finally:
         get_settings.cache_clear()
-    assert (stats["judged"], stats["errors"]) == (1, 0)
+    assert (stats["judged"], stats["errors"]) == (int(batch_ok), 0)

@@ -23,7 +23,7 @@ from brain.llm import (
     log_openrouter_call,
 )
 from brain.provider_registry import ProviderRegistryUnavailable, apply_to_payload
-from brain.route_guard import report_billing_refusal
+from brain.route_guard import billing_recovered, report_billing_refusal
 from brain.seats import stage_model
 
 logger = logging.getLogger(__name__)
@@ -166,6 +166,7 @@ def post_decision(
             )
             raise error_cls(f"{label}: decision response is not JSON") from exc
 
+        billing_recovered("openrouter")
         answers = data.get("answers") if isinstance(data, dict) else None
         if not isinstance(data, dict) or not isinstance(answers, dict):
             log_openrouter_call(

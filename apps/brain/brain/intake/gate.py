@@ -754,10 +754,11 @@ def gate_pending_threads(
         if no_flex_cids and settings.brain_intake_gate_batch_enabled:
             # Same price by batch, for a seat OpenAI does not serve on flex (#1081).
             logger.warning("intake_gate %s has no flex tier; using batch", effective_model)
-            use_flex, use_batch = False, True
-            prepared = [item for item in prepared if item[0] in no_flex_cids]
+            # The refused flex calls already reserved this budget, and with
+            # use_flex kept on, a failed batch stays pending, never full price.
+            use_batch = True
             batch_items = [item for item in batch_items if item.custom_id in no_flex_cids]
-        if use_batch and budget is not None:
+        elif use_batch and budget is not None:
             batch_items, left_at_cap = _fit_batch_budget(
                 effective_model, batch_items, reserve
             )

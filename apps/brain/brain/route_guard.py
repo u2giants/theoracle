@@ -277,7 +277,9 @@ def notify_owner_of_guard(guard: dict[str, Any], exc: BaseException, settings: A
                 "AND notified_at > now() - make_interval(hours => %s) LIMIT 1",
                 (BILLING_REFUSAL, guard["provider"], BILLING_REALERT_HOURS),
             ).fetchone():
-                return True  # an account that flaps does not alert every time
+                # A flapping account does not alert every time. Recorded as an
+                # error, so a lasting outage alerts once the window has passed.
+                raise RuntimeError("the owner was alerted about this account recently")
             owner = conn.execute(
                 "SELECT e.id::text, ei.auth_user_id::text, e.email "
                 "FROM public.employees e JOIN public.employee_identities ei ON ei.employee_id=e.id "
