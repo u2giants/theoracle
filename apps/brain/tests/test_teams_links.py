@@ -83,6 +83,14 @@ class FakeShares:
 
 
 @pytest.fixture(autouse=True)
+def _spend_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    from brain.config import get_settings
+
+    monkeypatch.setenv("BRAIN_INTAKE_MAX_USD", "5")
+    get_settings.cache_clear()
+
+
+@pytest.fixture(autouse=True)
 def _reset(db: Any) -> None:
     db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread, cmap.message_file")
     db.commit()
@@ -388,3 +396,99 @@ def test_sweep_requeues_denied_references_once(
         assert message_files.sweep(db, client)["messages"] == 0
     expected = ("gap", message_files.GAP_DENIED) if still_denied else ("ready", None)
     assert _files(db)[0][1:3] == expected
+
+
+@pytest.mark.parametrize(
+    "link, library, wanted",
+    [
+        # Office's "open in app" form still names the site and the file.
+        (
+            "https://contoso.sharepoint.com/:x:/r/sites/Sales/Shared%20Documents/PO.xlsx?web=1",
+            "https://contoso.sharepoint.com/sites/Sales/Shared%20Documents",
+            "PO.xlsx",
+        ),
+        # A name holding a literal "%20" is decoded once, not twice.
+        (
+            "https://contoso.sharepoint.com/sites/Sales/Shared%20Documents/PO%2520Final.pdf",
+            "https://contoso.sharepoint.com/sites/Sales/Shared%20Documents",
+            "PO%2520Final.pdf",
+        ),
+        # SharePoint addresses ignore case.
+        (
+            "https://contoso.sharepoint.com/sites/sales/shared%20documents/New/PO.xlsx",
+            "https://contoso.sharepoint.com/sites/Sales/Shared%20Documents",
+            "New/PO.xlsx",
+        ),
+    ],
+)
+def test_path_links_find_their_file(link: str, library: str, wanted: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/drives"):
+            if request.url.params.get("page") != "2":
+                other = "https://contoso.sharepoint.com/sites/Sales/Other"
+                return httpx.Response(
+                    200,
+                    json={
+                        "value": [{"id": "d0", "webUrl": other}],
+                        "@odata.nextLink": f"{message_files.GRAPH}/sites/s1/drives?page=2",
+                    },
+                )
+            return httpx.Response(200, json={"value": [{"id": "d1", "webUrl": library}]})
+        return httpx.Response(200, json={"id": "s1"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        found = message_files._path_item_url(client, link)
+    assert found == f"{message_files.GRAPH}/drives/d1/root:/{wanted}"
+
+
+def test_link_to_another_library_is_not_matched() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/drives"):
+            web = "https://contoso.sharepoint.com/sites/Sales/Shared"
+            return httpx.Response(200, json={"value": [{"id": "d1", "webUrl": web}]})
+        return httpx.Response(200, json={"id": "s1"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        assert message_files._path_item_url(client, NAMED) is None
+
+
+def test_edited_message_is_read_again_and_loses_removed_files(db: Any, storage: Any) -> None:
+    from brain.intake import graph_chats
+
+    def store(content: str, reactions: list[str]) -> None:
+        item = graph_chats.Item(
+            external_id="edit-1",
+            thread_key="chat-e:edit-1",
+            author_ref="emp-1",
+            sent_at=T0,
+            body_text="see file",
+            raw={"body": {"content": content}, "attachments": [], "reactions": reactions},
+            content_hash="h",
+        )
+        thread = graph_chats.Thread(
+            thread_key="chat-e:edit-1", title="t", items=[item]
+        )
+        graph_chats.store(db, [thread])
+        db.commit()
+
+    def pending() -> list[tuple]:
+        rows = db.execute(message_files._PENDING_SQL, (10,)).fetchall()
+        db.commit()
+        return rows
+
+    store(f"<p>{NAMED}</p>", [])
+    with FakeShares().client() as client:
+        message_files.capture_message(
+            db, client, pending()[0], judge=lambda c, n: (True, "company_operations")
+        )
+        ((_, status, _, source_id),) = _files(db)
+        assert status == "ready"
+        store(f"<p>{NAMED}</p>", ["like"])
+        assert pending() == []  # a reaction changes no file
+        store("<p>https://contoso.sharepoint.com/sites/x removed</p>", ["like"])
+        (row,) = pending()
+        message_files.capture_message(db, client, row, judge=lambda c, n: (False, "unclear"))
+    assert all(f[3] != source_id for f in _files(db))
+    assert db.execute(
+        "SELECT retracted_at IS NOT NULL FROM cmap.source WHERE id = %s::uuid", (source_id,)
+    ).fetchone()[0]

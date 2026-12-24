@@ -688,7 +688,7 @@ def test_forwarded_approval_survives_cleaning_and_gate() -> None:
     assert thread.messages[0].text == "FYI"
     conn = Mock()
     conn.execute.return_value.fetchall.side_effect = [
-        [("email", "t1", None, "digest")], [("author", "FYI", raw)]
+        [("email", "t1", None, "digest")], [("author", "FYI", raw, [])]
     ]
     candidate, = _load_gate_candidates(conn)
     assert "Approved" in candidate["items"][0]["body_text"]

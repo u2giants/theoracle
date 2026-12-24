@@ -209,6 +209,11 @@ ON CONFLICT (origin, external_id) DO UPDATE SET
   author_ref = EXCLUDED.author_ref,
   sent_at = EXCLUDED.sent_at,
   body_text = EXCLUDED.body_text,
+  -- An edit can add or remove files (#1545); a reaction cannot.
+  files_scanned_at = CASE
+    WHEN cmap.intake_item.raw->'body' IS DISTINCT FROM EXCLUDED.raw->'body'
+      OR cmap.intake_item.raw->'attachments' IS DISTINCT FROM EXCLUDED.raw->'attachments'
+    THEN NULL ELSE cmap.intake_item.files_scanned_at END,
   raw = EXCLUDED.raw,
   content_hash = EXCLUDED.content_hash,
   drop_reason = COALESCE(EXCLUDED.drop_reason, cmap.intake_item.drop_reason),
