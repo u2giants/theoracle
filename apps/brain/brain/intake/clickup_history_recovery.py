@@ -296,6 +296,8 @@ def writeback_incomplete_page(
     Idempotent (``ON CONFLICT (event_key) DO NOTHING``). Writes only
     ``cmap.clickup_task_event`` rows of kind ``history``, each carrying its
     uncertainty assessment; never sets ``clickup_process_capture.complete``.
+    A failed ClickUp request stops the page: ``failed`` is true and
+    ``next_after`` resumes at the batch that was not read.
     """
     from brain.intake.clickup_path import insert_events
 
@@ -305,7 +307,7 @@ def writeback_incomplete_page(
         "WHERE cap.complete IS NOT TRUE AND NOT COALESCE(cap.suppressed, false) "
         "AND cap.task_id > %(after)s "
     )
-    if task_ids:
+    if task_ids is not None:
         sql += "AND cap.task_id = ANY(%(ids)s::text[]) "
         params["ids"] = list(task_ids)
     sql += "ORDER BY cap.task_id LIMIT %(limit)s"
@@ -314,6 +316,8 @@ def writeback_incomplete_page(
     counts: Counter[str] = Counter()
     gap_reasons: Counter[str] = Counter()
     api_errors: Counter[str] = Counter()
+    next_after = ids[-1] if ids and len(ids) == limit else None
+    done = len(ids)
     for i in range(0, len(ids), 100):
         batch = ids[i : i + 100]
         try:
@@ -325,8 +329,23 @@ def writeback_incomplete_page(
             body = resp.json() or {}
         except httpx.HTTPStatusError as exc:
             api_errors[f"http_{exc.response.status_code}"] += 1
-            continue
+            next_after = ids[i - 1] if i else (after or "")
+            done = i
+            break
+        # A task may be withdrawn while ClickUp answers; hold the rest until commit.
+        eligible = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT task_id FROM cmap.clickup_process_capture "
+                "WHERE task_id = ANY(%s) AND complete IS NOT TRUE "
+                "AND NOT COALESCE(suppressed, false) FOR SHARE",
+                (batch,),
+            ).fetchall()
+        }
         for tid in batch:
+            if tid not in eligible:
+                counts["withdrawn_during_read"] += 1
+                continue
             evs = list(history_events(tid, body.get(tid) or {}))
             merged = merge_task_history(tid, evs, [], existing_complete=False)
             gap = merged["gap_reason"]
@@ -352,14 +371,16 @@ def writeback_incomplete_page(
             counts["official_events"] += len(to_write)
             written = insert_events(conn, to_write)
             counts["events_written"] += written
+            counts["duplicates_skipped"] += len(to_write) - written
             if written:
                 counts["tasks_with_new_events"] += 1
             if merged["boundary_complete"]:
                 counts["boundary_complete_claimed"] += 1
         conn.commit()
-    counts["tasks"] = len(ids)
+    counts["tasks"] = done
     return {
-        "next_after": ids[-1] if len(ids) == limit else None,
+        "next_after": next_after,
+        "failed": bool(api_errors),
         "counts": dict(counts),
         "gap_reasons": dict(gap_reasons),
         "history_api_errors": dict(api_errors),

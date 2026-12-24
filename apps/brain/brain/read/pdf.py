@@ -39,6 +39,7 @@ GRAPHIC_OBJECT_TYPES = (
 RENDER_DPI = 150
 MAX_PDF_PAGES = 200
 MAX_RENDER_DIM = 12_000
+MAX_RENDER_PIXELS = 50_000_000
 # Keep whitespace controls used for line and paragraph breaks.
 _NATIVE_CONTROL_CHARS = dict.fromkeys(
     code
@@ -63,8 +64,17 @@ def _clean_native_text(raw: str) -> str:
 
 
 def _render_page_png(page: pdfium.PdfPage) -> bytes:
-    """Render one PDF page to PNG bytes at 150 dpi."""
-    scale = RENDER_DPI / 72.0
+    """Render one PDF page to PNG bytes at 150 dpi, less for a giant page.
+
+    Large-format artwork is drawn smaller so its bitmap stays within the same
+    size and pixel limits as an uploaded image.
+    """
+    width, height = page.get_size()
+    scale = min(
+        RENDER_DPI / 72.0,
+        MAX_RENDER_DIM / max(width, height, 1.0),
+        (MAX_RENDER_PIXELS / max(width * height, 1.0)) ** 0.5,
+    )
     bitmap = page.render(scale=scale)
     try:
         image: Image.Image = bitmap.to_pil()

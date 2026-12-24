@@ -223,6 +223,7 @@ class WorkerCoverageTest(unittest.TestCase):
     def test_intake_ingest_leaves_the_scheduled_worker_free(self):
         self.assertNotIn("intake_ingest", worker.scheduled_worker_kinds(1))
         self.assertIn("ensure_chain", worker.scheduled_worker_kinds(1))
+        self.assertIn("meeting_sweep", worker.scheduled_worker_kinds(1))
         self.assertIn("intake_ingest", worker.scheduled_worker_kinds(0))
 
     def test_main_worker_leaves_reading_to_enough_readers(self):
