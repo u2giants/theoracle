@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from psycopg.types.json import Json
+from psycopg_pool import PoolTimeout
 
 from brain.config import Settings, get_settings
 from brain.db import enqueue_job, get_pool, lock_entity_writes
@@ -781,6 +782,7 @@ def handle_classify_extract(
     last_error: Exception | None = None
     retryable = False
     cap_error: FlatCapReached | None = None
+    pool_error: PoolTimeout | None = None
 
     def _one(
         chunk_id: str, text: str, classify_done: dict[str, Any] | None
@@ -817,6 +819,10 @@ def handle_classify_extract(
                 except FlatCapReached as exc:
                     # Cap-deferred work remains eligible on a retry.
                     cap_error = exc
+                except PoolTimeout as exc:
+                    # Nothing is wrong with the passage: the job goes back and
+                    # reads it again, never recorded as unreadable (#1922).
+                    pool_error = exc
                 except Exception as exc:
                     # One bad chunk never costs the source its other chunks.
                     failed += 1
@@ -826,13 +832,17 @@ def handle_classify_extract(
                         "flat chunk %s failed for good: %s", futures[future], exc
                     )
                     record_chunk_failure(futures[future], "flat", str(exc))
-            if cap_error is not None:
+            if cap_error is not None or pool_error is not None:
                 break
             last_ordinal = wave[-1][2]
 
     if cap_error is not None:
         _record_usage(job.get("id"), counters.usage, add=sliced)
         raise cap_error
+    if pool_error is not None:
+        if not (sliced and outcomes):
+            raise pool_error
+        paused = True  # keep what was read, and count what it cost
     if paused or has_more:
         if not paused:
             last_ordinal = chunks[-1][2]
