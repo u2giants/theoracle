@@ -2216,7 +2216,7 @@ def test_oversized_pdf_extracts_compact_markdown_and_skips_oversized_binary(
     monkeypatch.setattr(
         clickup_files,
         "_extract_oversized_pdf_markdown",
-        lambda name, _raw: (f"# {name}\n\n## Page 1\nTrim Width: 2.5 cm\n".encode(), 4),
+        lambda name, _raw: (f"# {name}\n\n## Page 1\nTrim Width: 2.5 cm\n".encode(), 4, 4),
     )
 
     psd_bytes = (

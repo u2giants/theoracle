@@ -86,6 +86,7 @@ def list_decisions(
 ) -> dict[str, Any]:
     """Decision records, newest first, with source and stale-policy flag."""
     vis_sql, vis_params = source_visible_sql("s", user.employee_id)
+    policy_sql, policy_params = source_visible_sql("ps", user.employee_id)
     sql = (
         "SELECT d.id::text, d.kind, d.title, d.summary, d.condition_text, d.rationale_text, "
         "d.outcome_text, d.lifecycle_state, d.superseded_by::text, d.decided_at, "
@@ -95,7 +96,7 @@ def list_decisions(
         "d.subject_entity_id::text, coalesce(se.canonical_name, nullif(d.subject_text, '')) AS subject_name, "
         "d.decider_person_entity_id::text, coalesce(pe.canonical_name, nullif(d.decider_text, '')) AS decider_name, "
         "d.decider_role_entity_id::text, re.canonical_name AS decider_role_name, "
-        "d.policy_source_id::text, ps.title AS policy_title, "
+        "ps.id::text AS policy_source_id, ps.title AS policy_title, "
         f"{POLICY_STALE_SQL} AS policy_stale "
         "FROM cmap.decision_record d "
         "JOIN cmap.source s ON s.id = d.source_id "
@@ -103,10 +104,11 @@ def list_decisions(
         "LEFT JOIN cmap.entity se ON se.id = d.subject_entity_id "
         "LEFT JOIN cmap.entity pe ON pe.id = d.decider_person_entity_id "
         "LEFT JOIN cmap.entity re ON re.id = d.decider_role_entity_id "
-        "LEFT JOIN cmap.source ps ON ps.id = d.policy_source_id "
+        # The policy has its own audience; a hidden one is not named here.
+        f"LEFT JOIN cmap.source ps ON ps.id = d.policy_source_id AND {policy_sql} "
         f"WHERE d.retracted_at IS NULL AND {vis_sql}"
     )
-    params: list[Any] = list(vis_params)
+    params: list[Any] = [*policy_params, *vis_params]
     if function_id is not None:
         sql += " AND d.function_id = %s"
         params.append(str(function_id))
