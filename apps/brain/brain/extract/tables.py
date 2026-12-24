@@ -49,7 +49,7 @@ _ITEM_NAME = re.compile(
 )
 _ORDER = re.compile(r"(?:(?:import|sales) )?(?:po|order)(?: (?:no|nos|number|numbers))|po")
 _CUSTOMER = re.compile(r"customer(?: ?desc| name)?|retailer")
-_LICENSOR = re.compile(r"licensor|property|brand")
+_LICENSOR = re.compile(r"licensor")  # a property is not the company that licenses it
 _AMOUNT = re.compile(r"\b(?:qty|lineqty|quantity|units?|price|amount|amt|totalamt|sales|cost)\b")
 _COLUMN_TYPES = (
     (_ITEM, "Product"),
@@ -147,7 +147,7 @@ def _key_values(
                 continue
             for index, entity_type in columns.items():
                 name = cells[index]
-                if len(name) < 3 or _CELL_ERROR.search(name) or _DATE.match(name):
+                if len(name) < (3 if name.isdigit() else 2) or _CELL_ERROR.search(name) or _DATE.match(name):
                     continue
                 identity = (entity_type, normalize_name(name, entity_type))
                 if not identity[1] or identity in seen:
@@ -176,13 +176,13 @@ def plan_table(passages: Sequence[tuple[str, str, dict[str, Any] | None]]) -> Ta
                 plan.wordless += 1
             else:
                 worded.append(passage)
-        if len(worded) <= SHORT_SHEET:
-            continue
         labels, columns = _header(worded)
-        if not columns and len(worded) < LOOKUP_SHEET:
-            continue
+        sampled = len(worded) > (SHORT_SHEET if columns else LOOKUP_SHEET - 1)
         # A wordless row can still hold a numeric order or item number.
-        plan.keys += _key_values(sheet, labels, columns) if columns else []
+        if columns and (sampled or len(worded) < len(sheet)):
+            plan.keys += _key_values(sheet, labels, columns)
+        if not sampled:
+            continue
         kept = _spread(len(worded))
         plan.skip.update(cid for at, (cid, _t) in enumerate(worded) if at not in kept)
         plan.sampled_sheets.append(

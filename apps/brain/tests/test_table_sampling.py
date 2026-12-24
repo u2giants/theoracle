@@ -42,6 +42,17 @@ def test_sales_sheet_is_sampled_and_every_item_is_kept() -> None:
     assert len(plan.keys) == 200 + 200 + 20 + 1, "each name is stored once"
 
 
+def test_numeric_rows_and_two_letter_names_keep_their_keys() -> None:
+    header = ["Customer", "Item No", "Property", "Qty"]
+    texts = [_table(header, ["", f"84357{n:04d}", "", "12"]) for n in range(30)]
+    texts += [_table(header, ["\u6c83\u5c14", "843579999", "Snoopy", "1"])]
+    plan = tables.plan_table(_grid("POS", texts))
+    assert plan.wordless == 29
+    assert {k.name for k in plan.keys} == {
+        *(f"84357{n:04d}" for n in range(30)), "843579999", "\u6c83\u5c14"
+    }, "every item and the two-character customer; a property is not a licensor"
+
+
 def test_labels_under_a_title_row_are_found() -> None:
     blank = ["Weekly sales"] + [""] * 5
     texts = [_table(blank, SALES, _sale(0))] + [_table(blank, _sale(n)) for n in range(1, 30)]

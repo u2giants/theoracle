@@ -459,7 +459,7 @@ def _frontier_flat(text: str, counters: _CallCounters) -> dict[str, Any]:
     try:
         body = _post_chat(messages, counters.settings)
     except Exception as exc:
-        if is_billing_refusal(exc):
+        if is_billing_refusal(exc) and counters.usage.get("frontier_calls"):
             counters.bump("frontier_calls", -1)  # it read nothing and cost nothing (#1922)
         raise
     try:
