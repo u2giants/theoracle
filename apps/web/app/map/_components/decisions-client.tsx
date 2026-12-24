@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import { useCallback, useEffect, useState } from 'react';
 import { LoadState } from './bits';
-import { brainGet, sourceHref } from './brain';
+import { brainGet, brainPatch, sourceHref } from './brain';
 
 // #768 Step 4.2: the decision precedent ledger. Each record shows its
 // verbatim quote and a clickable source chip; admins can mark it superseded
@@ -37,18 +37,6 @@ export type DecisionRow = {
 
 const KINDS = ['decision', 'approval', 'exception', 'override'] as const;
 const STATES = ['active', 'superseded', 'reverted'] as const;
-
-async function patchDecision(id: string, payload: unknown): Promise<void> {
-  const response = await fetch(`/api/brain/decisions/${id}`, {
-    method: 'PATCH',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    throw new Error(body.detail ?? body.error ?? `request failed (${response.status})`);
-  }
-}
 
 function day(row: DecisionRow): string {
   if (!row.decided_at) return 'date unknown';
@@ -92,7 +80,7 @@ export function DecisionsClient({ isAdmin }: { isAdmin: boolean }) {
     }
     setBusy(row.id);
     try {
-      await patchDecision(row.id, {
+      await brainPatch(`decisions/${encodeURIComponent(row.id)}`, {
         lifecycle_state: next,
         ...(supersededBy ? { superseded_by: supersededBy } : {}),
       });
