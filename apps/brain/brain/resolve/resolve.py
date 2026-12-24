@@ -1034,9 +1034,13 @@ def refresh_marked_counts() -> None:
             )
             try:
                 _refresh_counts(conn, batch)
-            except psycopg.errors.QueryCanceled:
+            except (
+                psycopg.errors.QueryCanceled,
+                # A merge or clean-up may update the same rows in another order.
+                psycopg.errors.DeadlockDetected,
+            ) as exc:
                 conn.rollback()  # the marks are back, so the next run tries again
-                logger.warning("recount of %d entities timed out", len(batch))
+                logger.warning("recount of %d entities stopped: %s", len(batch), exc)
 
 
 def describe_fields(result: dict[str, Any]) -> tuple[str, str, str]:

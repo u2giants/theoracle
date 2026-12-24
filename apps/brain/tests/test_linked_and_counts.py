@@ -131,6 +131,14 @@ def test_cleanup_counts_later_and_a_change_during_a_count_is_not_lost(
             _mention(other, entity)
             resolve.mark_for_recount(other, {entity})
 
+    def deadlock(*_: Any) -> None:
+        raise psycopg.errors.DeadlockDetected
+
+    with monkeypatch.context() as patch:
+        patch.setattr(resolve, "_refresh_counts", deadlock)
+        resolve.refresh_marked_counts()  # does not fail the job; the mark stays
+    assert counts() == (0, 0)
+
     with monkeypatch.context() as patch:
         patch.setattr(resolve, "_refresh_counts", change_meanwhile)
         resolve.refresh_marked_counts()
