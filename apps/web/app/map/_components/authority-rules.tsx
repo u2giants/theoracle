@@ -6,7 +6,7 @@
 
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Button } from '@/components/ui/button';
-import { brainGet, brainPost } from './brain';
+import { brainDelete, brainGet, brainPost } from './brain';
 
 type AuthorityRule = {
   id: string;
@@ -76,10 +76,11 @@ export function AuthorityRules() {
 
   async function remove(id: string) {
     setMessage(null);
-    const response = await fetch(`/api/brain/authority-rules/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    });
-    if (!response.ok) setMessage(`delete failed (${response.status})`);
+    try {
+      await brainDelete(`authority-rules/${encodeURIComponent(id)}`);
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : 'delete failed');
+    }
     load();
   }
 
