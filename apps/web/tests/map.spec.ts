@@ -1446,3 +1446,35 @@ test('Ask keeps an unanswered question and later offers it, in the same conversa
   ]);
   await page.screenshot({ path: resolve(SHOTS, '35-ask-kept.png'), fullPage: true });
 });
+
+test('an employee says what is wrong with an answer', async ({ page, context }) => {
+  await signIn(context);
+  await page.route('**/api/brain/answer', (route) =>
+    route.fulfill({
+      json: {
+        answer_md: 'The clerk owns the log.',
+        citations: [],
+        mode_used: 'local',
+        entities: [],
+        communities: [],
+        conversation_id: 'c1',
+        turn_id: 't9',
+      },
+    }),
+  );
+  let sent: unknown;
+  await page.route('**/api/brain/answer/turns/t9/feedback', (route) => {
+    sent = route.request().postDataJSON();
+    return route.fulfill({ json: { note_id: 'n1' } });
+  });
+  await page.goto('/map/ask');
+  await page.getByLabel('Question').fill('Who owns the log?');
+  await page.getByRole('button', { name: 'Ask', exact: true }).click();
+  const feedback = page.getByTestId('answer-feedback');
+  await feedback.getByRole('button', { name: 'Out of date' }).click({ timeout: 60_000 });
+  await feedback.getByLabel('What is right?').fill('Ann owns it since May.');
+  await page.screenshot({ path: resolve(SHOTS, '36-answer-feedback.png'), fullPage: true });
+  await feedback.getByRole('button', { name: 'Send' }).click();
+  await expect(feedback).toHaveText('Thank you. An admin reviews it, then Oracle learns it.');
+  expect(sent).toEqual({ kind: 'out_of_date', note: 'Ann owns it since May.' });
+});

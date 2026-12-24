@@ -58,6 +58,7 @@ from threading import Lock
 from typing import Any
 
 import httpx
+import psycopg
 from psycopg import Error as PostgresError
 from psycopg.errors import QueryCanceled
 
@@ -80,6 +81,7 @@ from brain.corrections import (
 from brain.db import get_pool
 from brain.embed import embed_texts, vector_literal
 from brain.extract.relations import DEFAULT_MAX_FRONTIER_CALLS, _complete_items
+from brain.feedback import disputed_chunks
 from brain.flow_understanding import load_main_flows, main_flow_lines
 from brain.function_assign import (
     _call_decision_classify,
@@ -3079,9 +3081,27 @@ def _expand_parent_threads(
     return out
 
 
+# #520 G4: employees said an answer resting on this passage is wrong.
+DISPUTED_TAG = "[DISPUTED — employees say this is no longer right; say so when you use it]"
+
+
+def _mark_disputed(chunks: list[dict[str, Any]]) -> None:
+    try:
+        with get_pool().connection() as conn:
+            disputed = disputed_chunks(conn, [c["id"] for c in chunks if c.get("id")])
+    except psycopg.Error as exc:  # a missing label never costs the answer
+        logger.warning("disputed passages not checked: %s", type(exc).__name__)
+        return
+    for chunk in chunks:
+        if chunk.get("id") in disputed:
+            chunk["disputed"] = True
+
+
 def _passage_text(chunk: dict[str, Any]) -> str:
     """One passage as shown to the model: chunk_id, source tag, labels, verbatim text."""
     chunk_tag = f"[chunk_id: {chunk['id']}] " if chunk.get("id") else ""
+    if chunk.get("disputed"):
+        chunk_tag += f"{DISPUTED_TAG} "
     policy = rule_tag(chunk.get("locator"))
     if policy:
         # #768 C1-BR: a library rule carries its own status, never the
@@ -3825,6 +3845,7 @@ def _local_answer(
         strategies.append("parent_thread_expansion")
         chunks = chunks + neighbours
     quotes = _quotes_for(chunks, include_history)
+    _mark_disputed(chunks)
     texts = [_passage_text(chunk) for chunk in chunks]
     graph_block = _render_graph(nodes, edges)
 
@@ -4587,6 +4608,7 @@ def _global_answer(
         question, include_history, settings, usage, retrieval
     )
     quote_items = [_serialize_quote(quote) for quote in quotes]
+    _mark_disputed(chunks)
     texts = [_passage_text(chunk) for chunk in chunks]
     ceiling = settings.brain_answer_context_tokens
     report_cap = int(ceiling * 0.60)

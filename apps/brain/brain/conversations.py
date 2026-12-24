@@ -112,7 +112,11 @@ def record_turn(
     conversation_id: str, question: str, result: dict[str, Any]
 ) -> dict[str, str]:
     """Log one question with its answer; an unanswered one becomes a gap."""
-    sources = {_uuid(c.get("source_id")) for c in result.get("citations") or []}
+    citations = result.get("citations") or []
+    sources, chunks = (
+        sorted({i for c in citations if (i := _uuid(c.get(key)))})
+        for key in ("source_id", "chunk_id")
+    )
     found = (_uuid(f.get("id")) for f in result.get("functions_consulted") or [])
     functions = [f for f in found if f]
     with question_connections(), get_pool().connection() as conn:
@@ -121,10 +125,10 @@ def record_turn(
             gap_id = _note_gap(conn, question, functions[0] if len(functions) == 1 else None)
         row = conn.execute(
             "INSERT INTO cmap.conversation_turn (conversation_id, question, answer_md, answered, "
-            "source_ids, function_ids, supported_share, trace_id, gap_id) "
-            "VALUES (%s, %s, %s, %s, %s::uuid[], %s::uuid[], %s, %s, %s) RETURNING id::text",
+            "source_ids, chunk_ids, function_ids, supported_share, trace_id, gap_id) VALUES "
+            "(%s, %s, %s, %s, %s::uuid[], %s::uuid[], %s::uuid[], %s, %s, %s) RETURNING id::text",
             (conversation_id, question, result["answer_md"], bool(result.get("answered", True)),
-             sorted(s for s in sources if s), functions, result.get("supported_share"),
+             sources, chunks, functions, result.get("supported_share"),
              _uuid(result.get("trace_id")), gap_id),
         ).fetchone()
         conn.commit()

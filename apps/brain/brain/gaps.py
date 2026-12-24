@@ -31,6 +31,7 @@ from psycopg.types.json import Json
 from brain.api.flows import company_chain
 from brain.db import get_pool
 from brain.extract.normalize import normalize_name
+from brain.feedback import disputed_questions
 from brain.flow_understanding import is_stale, load_main_flows
 from brain.insights import open_contradictions
 
@@ -203,6 +204,16 @@ def _contradiction_gaps(conn: Any) -> Iterable[Gap]:
         )
 
 
+def _disputed_gaps(conn: Any) -> Iterable[Gap]:
+    for note_id, question, people in disputed_questions(conn):
+        yield Gap(
+            "disputed_answer", note_id, f"What is right today: {question}",
+            "Whoever does this work says Oracle's answer is wrong." if people == 1
+            else f"{people} people say Oracle's answer is wrong.",
+            "none", 60,
+        )
+
+
 def _exception_gaps(conn: Any) -> Iterable[Gap]:
     for entity_id, name, sources in conn.execute(
         "SELECT e.id::text, e.canonical_name, e.source_count FROM cmap.entity e "
@@ -265,6 +276,7 @@ def find_gaps(conn: Any) -> list[Gap]:
         *_function_gaps(conn, flows),
         *_insight_gaps(conn),
         *_contradiction_gaps(conn),
+        *_disputed_gaps(conn),
         *_exception_gaps(conn),
         *_single_source_gaps(conn),
         *_people_gaps(conn),

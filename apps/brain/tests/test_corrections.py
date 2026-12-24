@@ -436,3 +436,126 @@ def test_rejected_entity_never_reaches_answers(
     # the confirmed fact ranks first in the ENTITIES block
     entities_block = graph_block.split("EDGES:", 1)[0]
     assert entities_block.strip().startswith("- [Step] approval step")
+
+
+# ------------------------------------------- #520 G4: feedback on an answer
+
+
+@pytest.fixture()
+def complain(db: Any, client: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Answer from one passage saying the Clerk owns the log; return the pieces."""
+    from flow_seed import entity, mention, relation, source
+
+    from brain.api import answer as api_answer
+
+    src = source(db, "Approval guide")
+    clerk = mention(db, src, entity(db, "Clerk", "Role"), "Clerk", "Role", "Clerk owns the log")
+    log = mention(
+        db, src, entity(db, "Approval log", "Document"), "Approval log", "Document",
+        "Clerk owns the log",
+    )
+    relation(db, clerk, log, "OWNS")
+    db.execute(
+        "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name) "
+        "SELECT entity_id, 'Role', 'clerk' FROM cmap.mention WHERE id = %s", (clerk,),
+    )
+    chunk = db.execute(
+        "SELECT chunk_id::text FROM cmap.mention WHERE id = %s", (clerk,)
+    ).fetchone()[0]
+    db.commit()
+    citation = {"source_id": src, "chunk_id": chunk, "quote": "Clerk owns the log"}
+    monkeypatch.setattr(
+        api_answer, "answer_question",
+        lambda *_a, **_k: {"answer_md": "The clerk [1].", "citations": [dict(citation)],
+                           "answered": True},
+    )
+
+    def _complain(headers: dict[str, str], kind: str = "wrong", note: str = "Ann does") -> Any:
+        turn = client.post(
+            "/answer", json={"question": "Who owns the log?"}, headers=headers
+        ).json()["turn_id"]
+        response = client.post(
+            f"/answer/turns/{turn}/feedback", json={"kind": kind, "note": note}, headers=headers
+        )
+        return turn, response
+
+    _complain.chunk = chunk  # type: ignore[attr-defined]
+    return _complain
+
+
+def _disputes(db: Any, chunk: str) -> tuple[bool, list[str]]:
+    from brain import gaps
+    from brain.feedback import disputed_chunks
+
+    db.rollback()
+    gaps.refresh_gaps()
+    found = [g["question"] for g in gaps.load_gaps(db) if g["kind"] == "disputed_answer"]
+    return disputed_chunks(db, [chunk]) == {chunk}, found
+
+
+def test_feedback_creates_review_item(
+    db: Any, client: Any, complain: Any, user_headers: dict[str, str],
+    admin_headers: dict[str, str],
+) -> None:
+    turn, response = complain(user_headers, "out_of_date", "It moved to Ann in May.")
+    assert response.status_code == 200
+    (note,) = client.get("/corrections/notes", headers=admin_headers).json()["notes"]
+    assert note["id"] == response.json()["note_id"]
+    assert note["what_is_wrong"] == "This is out of date: the answer to “Who owns the log?”"
+    assert note["correction_text"] == "It moved to Ann in May."
+    kinds = [r[0] for r in db.execute("SELECT kind FROM cmap.job").fetchall()]
+    assert "triage_correction_note" in kinds
+    # Said again: replaced, not doubled. Somebody else's answer: refused.
+    url = f"/answer/turns/{turn}/feedback"
+    again = client.post(url, json={"kind": "wrong", "note": "Bob"}, headers=user_headers)
+    assert again.status_code == 200
+    notes = client.get("/corrections/notes", headers=admin_headers).json()["notes"]
+    assert [n["correction_text"] for n in notes] == ["Bob"]
+    assert client.post(
+        url, json={"kind": "wrong", "note": "x"}, headers=admin_headers
+    ).status_code == 404
+    assert client.post(
+        url, json={"kind": "wrong", "note": " "}, headers=user_headers
+    ).status_code == 400
+    # One report from somebody whose work it is not disputes nothing yet.
+    assert _disputes(db, complain.chunk) == (False, [])
+
+
+def test_owner_feedback_creates_contradiction(
+    db: Any, client: Any, complain: Any, user_headers: dict[str, str],
+    admin_headers: dict[str, str],
+) -> None:
+    from brain.answer import answer as answer_mod
+
+    db.execute("UPDATE public.employees SET role = 'Clerk' WHERE name = 'Test Employee'")
+    db.commit()
+    try:
+        _, response = complain(user_headers)
+        assert _disputes(db, complain.chunk) == (True, ["What is right today: Who owns the log?"])
+        passage = {"id": complain.chunk, "text": "Clerk owns the log"}
+        answer_mod._mark_disputed([passage])
+        assert "[DISPUTED" in answer_mod._passage_text(passage)
+        # Reviewed: the dispute is over by itself.
+        note = response.json()["note_id"]
+        client.post(f"/corrections/notes/{note}/dismiss", headers=admin_headers)
+        assert _disputes(db, complain.chunk) == (False, [])
+    finally:
+        db.rollback()
+        db.execute("UPDATE public.employees SET role = NULL WHERE name = 'Test Employee'")
+        db.commit()
+
+
+def test_feedback_needs_three_independent_or_owner(
+    db: Any, complain: Any, user_headers: dict[str, str]
+) -> None:
+    for _ in range(3):
+        complain(user_headers)
+    assert _disputes(db, complain.chunk) == (False, [])  # one person, three times
+    for n in range(2):
+        db.execute(
+            "INSERT INTO cmap.answer_feedback (turn_id, employee_id, kind, question, note_id, "
+            "chunk_ids) SELECT gen_random_uuid(), gen_random_uuid(), 'wrong', question, note_id, "
+            "chunk_ids FROM cmap.answer_feedback ORDER BY created_at LIMIT 1"
+        )
+        db.commit()
+        assert _disputes(db, complain.chunk)[0] is (n == 1)

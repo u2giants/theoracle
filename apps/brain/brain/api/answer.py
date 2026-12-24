@@ -10,16 +10,17 @@ from __future__ import annotations
 
 import logging
 import uuid
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from brain.answer.answer import HISTORY_TURNS, AnswerError, answer_question
 from brain.answer.lenses import lens_keys
 from brain.api.deps import User, current_user, require_admin
 from brain.conversations import history_of, open_conversation, record_turn
-from brain.db import get_pool, question_connections
+from brain.db import enqueue_job, get_pool, question_connections
+from brain.feedback import record_feedback
 from brain.intake.mail_copies import safe_mail_freshness
 from brain.questions import answering
 
@@ -93,6 +94,32 @@ def post_answer(
     except Exception:  # noqa: BLE001 — a lost log line never costs the answer
         logger.exception("question log failed")
     return result
+
+
+class FeedbackBody(BaseModel):
+    """What is wrong with an answer, in the employee's own words."""
+
+    kind: Literal["wrong", "out_of_date", "incomplete"]
+    note: str = Field(max_length=4000)
+
+
+@router.post("/answer/turns/{turn_id}/feedback")
+def post_feedback(
+    turn_id: uuid.UUID,
+    body: FeedbackBody,
+    user: Annotated[User, Depends(current_user)],
+) -> dict[str, str]:
+    """#520 G4: any employee may say their answer is wrong; an admin reviews it."""
+    note = body.note.strip()
+    if not note:
+        raise HTTPException(status_code=400, detail="say what is right")
+    with get_pool().connection() as conn:
+        note_id = record_feedback(conn, str(turn_id), user.employee_id, body.kind, note)
+        conn.commit()
+    if note_id is None:
+        raise HTTPException(status_code=404, detail="no such answer of yours")
+    enqueue_job("triage_correction_note", {"note_id": note_id})
+    return {"note_id": note_id}
 
 
 _TRACE_COLUMNS = (

@@ -12,8 +12,8 @@ reorder passages retrieval already found:
 - ``rejected`` and ``superseded`` learnings never boost.
 
 ``curate_learnings()`` (job ``curate_learnings``, weekly or on demand) mines
-applied correction notes, eval runs whose expected sources were dropped, and
-the #520 feedback table only when it exists. Both functions are no-ops until
+applied correction notes (#520 G4 complaints about answers are such notes) and
+eval runs whose expected sources were dropped. Both functions are no-ops until
 ``BRAIN_USAGE_LEARNING_ENABLED=true``.
 """
 
@@ -36,8 +36,6 @@ CURATE_INTERVAL_SECONDS = 7 * 24 * 3600
 FUNCTION_WEIGHT_FLOOR = 0.2
 MAX_TRIGGER_WORDS = 8
 MAX_MATCHES = 64
-# #520 G4/H4 feedback rows: read only when the table exists.
-FEEDBACK_TABLE = "cmap.answer_feedback"
 
 _NON_WORD = re.compile(r"[^\w]+")
 
@@ -316,16 +314,6 @@ def _mine_eval_misses(conn: Any, terms: dict[str, list[tuple[str, str]]]) -> int
     return len(found)
 
 
-def _mine_feedback(conn: Any) -> int:
-    """#520 G4/H4 feedback, only when that table exists (zero dependency)."""
-    row = conn.execute("SELECT to_regclass(%s)", (FEEDBACK_TABLE,)).fetchone()
-    if row is None or row[0] is None:
-        return 0
-    # The #520 feedback shape is not built yet; nothing to mine until it is.
-    logger.info("usage learning: %s present but not mined yet", FEEDBACK_TABLE)
-    return 0
-
-
 def _prune(conn: Any) -> int:
     """Supersede learnings backed only by retracted sources, and the weaker
     side of competing targets of the same kind."""
@@ -355,7 +343,6 @@ def curate_learnings(settings: Settings | None = None) -> dict[str, int] | None:
         summary = {
             "correction_note": _mine_corrections(conn, terms),
             "eval_miss": _mine_eval_misses(conn, terms),
-            "feedback": _mine_feedback(conn),
         }
         summary["superseded"] = _prune(conn)
         conn.commit()
