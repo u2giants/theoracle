@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from psycopg.types.json import Json
 from pydantic import BaseModel
 
-from brain.api.deps import User, require_admin, require_service
+from brain.api.deps import User, admin_or_service, require_admin
 from brain.config import get_settings
 from brain.db import get_pool
 from brain.route_guard import clear_guard, list_guards
@@ -23,7 +23,7 @@ from brain.seats import STAGES, clear_cache, seat_report, set_seat, stage_model
 router = APIRouter()
 
 
-@router.get("/models", dependencies=[Depends(require_service)])
+@router.get("/models", dependencies=[Depends(admin_or_service)])
 def get_models() -> dict[str, Any]:
     """Report the live model for each pipeline stage."""
     settings = get_settings()
@@ -51,7 +51,7 @@ def get_models() -> dict[str, Any]:
     }
 
 
-@router.get("/models/route-guards", dependencies=[Depends(require_service)])
+@router.get("/models/route-guards", dependencies=[Depends(admin_or_service)])
 def get_route_guards(include_cleared: bool = False) -> dict[str, Any]:
     with get_pool().connection() as conn:
         return {"guards": list_guards(conn, include_cleared=include_cleared)}
