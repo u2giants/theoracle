@@ -62,3 +62,16 @@ def test_old_fixed_string_fails() -> None:
         "answer",
     )
     assert bad
+
+
+def test_no_script_sets_read_only_for_the_whole_session() -> None:
+    """The pooler shares connections: a session setting blocked Oracle's writes."""
+    root = Path(__file__).resolve().parents[1]
+    banned = ("default_transaction_read_only", "SESSION CHARACTERISTICS")
+    files = [p for d in ("brain", "scripts", "eval") for p in (root / d).rglob("*.py")]
+    assert len(files) > 50
+    assert [
+        str(p.relative_to(root))
+        for p in files
+        if any(word in p.read_text(encoding="utf-8") for word in banned)
+    ] == []
