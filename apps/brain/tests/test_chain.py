@@ -246,3 +246,22 @@ def test_healed_read_keeps_its_source_date(db: Any) -> None:
         (source_id,),
     ).fetchone()[0]
     assert age is True
+
+
+def test_quarantined_source_is_read_only_after_release(db: Any) -> None:
+    """#2056: the healer must not queue a read the collector withheld."""
+    source_id = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, "
+        "read_state, created_at, visibility_scope, quarantine_reason, map_eligible) VALUES "
+        "('transcript', 'Held', 'cmap/heal/2', 'sha-heal-2', 30, 'clickup', 'queued', "
+        "now() - interval '1 day', 'quarantined', 'held', false) RETURNING id::text"
+    ).fetchone()[0]
+    db.commit()
+    assert run_ensure_chain()["read_source"] == 0
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'workspace', quarantine_reason = NULL "
+        "WHERE id = %s",
+        (source_id,),
+    )
+    db.commit()
+    assert run_ensure_chain()["read_source"] == 1

@@ -43,7 +43,11 @@ from brain.intake.spend import RunBudget
 from brain.llm_batch import is_openai_batch_model
 from brain.read.chunk import WINDOW_TOKENS, count_tokens
 from brain.seats import message_relations_chosen, stage_model
-from brain.visibility import enforce_map_eligibility, normalize_visibility
+from brain.visibility import (
+    _set_visibility,
+    enforce_map_eligibility,
+    normalize_visibility,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -455,6 +459,17 @@ def ingest_thread(
             indent=0,
         ).encode("utf-8")
         sha = hashlib.sha256(data).hexdigest()
+    if existing is not None and origin == "clickup":
+        # Earlier wording may return to a version stored under another audience.
+        own = conn.execute(
+            "SELECT visibility_scope, allowed_employee_ids::text[], quarantine_reason "
+            "FROM cmap.source WHERE id = %s",
+            (existing[0],),
+        ).fetchone()
+        if scope == "workspace" and own[0] != "workspace":
+            map_eligible = False
+        elif (scope, allowed) != (own[0], own[1]):
+            _set_visibility(conn, existing[0], scope, allowed, qreason, map_eligible)
     if existing is not None:
         existing_id, existing_tier, existing_map, existing_read_state, _ = existing
         promoting_to_full = (

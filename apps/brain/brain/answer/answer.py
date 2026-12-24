@@ -871,6 +871,7 @@ def _verify_support_inner(
                 if recheck_verdicts.get(index) == "supported":
                     adopted[index] = rewritten
     pieces: list[str] = []
+    dropped = 0
     kept_calc_ids: list[str] = []
     unknowns = list(result.get("unknowns") or [])
     if calc_failed:
@@ -888,6 +889,8 @@ def _verify_support_inner(
                 or _MARKER.search(sentence)
             )
         ):
+            # One the check never reached says nothing about what is known.
+            dropped += index not in sentence_by_index or verdicts.get(index) is not None
             if not calc_failed and _has_factual_content(
                 sentence.removesuffix(UNCITED_TAG)
             ):
@@ -904,7 +907,8 @@ def _verify_support_inner(
     verified_md, result["citations"] = _keep_referenced_citations(
         verified_md, citations
     )
-    # #520 H2: whether the question itself was answered, for the question log.
+    # #520 H2: a draft that lost most of its statements did not answer the question.
+    abstained = abstained or dropped > sum(1 for p in pieces if _has_factual_content(p))
     result["answered"] = (
         result.get("answered", True) and not abstained and _has_factual_content(verified_md)
     )
@@ -2221,6 +2225,12 @@ def drop_retracted_refs(
 
 OPERATIONAL_PREFIX = "[OPERATIONAL RECORD — NOT PROCESS RULE]"
 OPERATIONAL_CAP = 5
+# #1920: a rule can name an origin with a handful of searchable passages among a
+# million. The vector index walk then spends its whole budget looking for them
+# and is cancelled (55 s on live for 20 passages). Up to this many, the origin's
+# passages are read by key and each one is compared. It equals pgvector's default
+# hnsw.max_scan_tuples, so this never reads more than the walk could.
+OPERATIONAL_EXACT_MAX_PASSAGES = 20_000
 THREAD_ORIGINS = frozenset({"clickup", "teams_chat", "email"})
 EXPAND_TOP_HITS = 5
 EVIDENCE_RESERVE_SHARE = 0.50
@@ -2336,6 +2346,7 @@ def _lexical_arms(
     vec: str,
     deadline: float | None = None,
     strategies: list[str] | None = None,
+    by_key: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Ranked lexical hits: OR-query on ``fts_en`` and codes/CJK on ``fts_simple``.
 
@@ -2346,7 +2357,9 @@ def _lexical_arms(
     #1920: at most ``LEXICAL_CANDIDATE_POOL`` matching passages per search are
     ranked, the ones nearest to the question (``vec``). With fewer matches, all
     are. Each code is searched on its own, so a common one (a date) cannot
-    crowd an exact order or item number out of the pool.
+    crowd an exact order or item number out of the pool. With ``by_key``,
+    ``extra_where`` names the passages by id and every match among them is
+    compared, never walked to through the vector index.
     """
     columns = _CHUNK_COLUMNS.format(superseded=superseded_sql)
     select_rest = columns.removeprefix("SELECT ")
@@ -2362,14 +2375,30 @@ def _lexical_arms(
     tier_where = extra_where or " AND s.ingest_tier != 'rag_only'"
     for name, column, query_sql, query_params in arms:
         rank_sql = f"ts_rank_cd({column}, q.query, 1)"
-        sql = (
-            "WITH near AS MATERIALIZED (SELECT c.id AS near_id FROM cmap.chunk c "
+        matched = (
+            "FROM cmap.chunk c "
             "JOIN cmap.source s ON s.id = c.source_id "
             f"CROSS JOIN (SELECT {query_sql} AS query) q "
-            f"WHERE {column} @@ q.query"
-            + where
-            + tier_where
-            + " ORDER BY c.embedding <=> %s::vector LIMIT %s) "
+            f"WHERE {column} @@ q.query" + where + tier_where
+        )
+        near = (
+            # OFFSET 0 keeps the distance sort outside, away from the index.
+            "SELECT m.near_id FROM (SELECT c.id AS near_id, "
+            "c.embedding <=> %s::vector AS distance "
+            + matched
+            + " OFFSET 0) m ORDER BY m.distance LIMIT %s"
+            if by_key
+            else "SELECT c.id AS near_id "
+            + matched
+            + " ORDER BY c.embedding <=> %s::vector LIMIT %s"
+        )
+        near_params = (
+            [vec, *query_params, *params]
+            if by_key
+            else [*query_params, *params, vec]
+        )
+        sql = (
+            "WITH near AS MATERIALIZED (" + near + ") "
             f"SELECT {rank_sql} AS lex_rank, {select_rest}"
             "JOIN near ON near.near_id = c.id "
             f"CROSS JOIN (SELECT {query_sql} AS query) q "
@@ -2377,9 +2406,7 @@ def _lexical_arms(
             " ORDER BY lex_rank DESC, c.id LIMIT %s"
         )
         sql_params = [
-            *query_params,
-            *params,
-            vec,
+            *near_params,
             LEXICAL_CANDIDATE_POOL,
             *query_params,
             limit,
@@ -2979,6 +3006,29 @@ def _is_operational_lookup(question: str, full_chunks: int) -> bool:
     return lexical.has_code_or_date(question) or full_chunks < 2
 
 
+def _origin_passage_ids(
+    conn: Any,
+    origin: str,
+    *,
+    deadline: float | None,
+    strategies: list[str] | None,
+) -> list[str] | None:
+    """Every search-only passage of ``origin``; ``None`` when there are too many."""
+    rows = _bounded_rows(
+        conn,
+        "passages_operational",
+        "SELECT c.id::text FROM cmap.source s "
+        "JOIN cmap.chunk c ON c.source_id = s.id "
+        "WHERE s.ingest_tier = 'rag_only' AND lower(btrim(s.origin)) = %s LIMIT %s",
+        (origin, OPERATIONAL_EXACT_MAX_PASSAGES + 1),
+        deadline=deadline,
+        strategies=strategies,
+    )
+    if len(rows) > OPERATIONAL_EXACT_MAX_PASSAGES:
+        return None
+    return [str(row[0]) for row in rows]
+
+
 def _select_operational(
     question: str,
     vec: str,
@@ -3009,17 +3059,45 @@ def _select_operational(
         # Each designated origin gets its own candidate budget.
         origin_filter = " AND lower(btrim(s.origin)) = %s" if origin else ""
         params = [*function_params, *([origin] if origin else [])]
+        own = (
+            _origin_passage_ids(
+                conn, origin, deadline=deadline, strategies=strategies
+            )
+            if origin
+            else None
+        )
+        if own is None:
+            sql = (
+                columns
+                + "WHERE c.embedding IS NOT NULL"
+                + where
+                + tier
+                + origin_filter
+                + " AND 1 - (c.embedding <=> %s::vector) >= %s"
+                + " ORDER BY c.embedding <=> %s::vector LIMIT %s"
+            )
+            sql_params = [vec, *params, vec, SIMILARITY_FLOOR, vec, OPERATIONAL_CAP]
+        elif own:
+            origin_filter += " AND c.id = ANY(%s::uuid[])"
+            params.append(own)
+            sql = (
+                "WITH mine AS MATERIALIZED ("
+                + columns
+                + "WHERE c.embedding IS NOT NULL"
+                + where
+                + tier
+                + origin_filter
+                + ") SELECT * FROM mine WHERE 1 - distance >= %s"
+                + " ORDER BY distance LIMIT %s"
+            )
+            sql_params = [vec, *params, SIMILARITY_FLOOR, OPERATIONAL_CAP]
+        else:
+            continue
         rows = _bounded_rows(
             conn,
             "passages_operational",
-            columns
-            + "WHERE c.embedding IS NOT NULL"
-            + where
-            + tier
-            + origin_filter
-            + " AND 1 - (c.embedding <=> %s::vector) >= %s"
-            + " ORDER BY c.embedding <=> %s::vector LIMIT %s",
-            [vec, *params, vec, SIMILARITY_FLOOR, vec, OPERATIONAL_CAP],
+            sql,
+            sql_params,
             deadline=deadline,
             strategies=strategies,
         )
@@ -3038,6 +3116,7 @@ def _select_operational(
             vec=vec,
             deadline=deadline,
             strategies=strategies,
+            by_key=own is not None,
         )
         for item in hits:
             item["operational"] = True
