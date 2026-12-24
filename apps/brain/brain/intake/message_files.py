@@ -983,7 +983,7 @@ LIMIT %s
 
 # Graph says "no attachments" for mail whose only files are pictures pasted in
 # the body. Read from this date on (#1545); older mail would be a bulk paid run.
-# Keep the predicate aligned with sql/097.
+# Keep the predicate aligned with sql/098.
 _PENDING_INLINE_SQL = """
 SELECT i.id::text, i.origin, i.external_id, i.thread_key, i.raw
 FROM cmap.intake_item i
