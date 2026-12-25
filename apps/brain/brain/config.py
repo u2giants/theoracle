@@ -24,7 +24,6 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_ignore_empty=True, extra="ignore")
 
     database_url: str | None = None
-    direct_url: str | None = None
     supabase_url: str | None = None
     supabase_service_role_key: str | None = None
     shared_ai_database_url: str | None = None
@@ -173,6 +172,8 @@ class Settings(BaseSettings):
     brain_resolve_wave_size: int = Field(default=192, ge=1, le=256)
     brain_web_base_url: str | None = None
     brain_import_dir: str = "/data/import"
+    # Where the cleaned log copy is kept (#2601). Unset keeps none.
+    brain_log_dir: str | None = None
     # Project-manager message intake (plan_pm_message_intake.md). Intake
     # refuses to start without a spend cap (step 0.1 gate).
     brain_intake_enabled: bool = False

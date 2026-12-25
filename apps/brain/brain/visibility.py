@@ -159,7 +159,12 @@ def upsert_parent_link(
         "(source_id, origin, workspace_id, parent_type, parent_id, surface, locator) "
         "VALUES (%s::uuid, %s, %s, %s, %s, %s, %s) "
         "ON CONFLICT (source_id, origin, workspace_id, parent_type, parent_id, surface) "
-        "DO UPDATE SET locator = EXCLUDED.locator, last_seen_at = now(), retracted_at = NULL",
+        # A person's "allowed by hand" outlives every later look at the same email (#2047).
+        "DO UPDATE SET locator = EXCLUDED.locator || CASE "
+        "WHEN source_parent_link.locator ? 'email_file_by_hand' THEN jsonb_build_object("
+        "'email_file_by_hand', true, 'email_file_text', "
+        "source_parent_link.locator->'email_file_text') ELSE '{}'::jsonb END, "
+        "last_seen_at = now(), retracted_at = NULL",
         (
             source_id,
             origin,

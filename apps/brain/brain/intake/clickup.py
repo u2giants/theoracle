@@ -17,8 +17,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import logging
+from collections import Counter
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -33,6 +34,7 @@ from brain.intake.screen import safe_title, screen
 from brain.intake.sizing import (
     CLICKUP,
     clickup_member,
+    comment_replies,
     involves,
     resolve_people,
     task_comments,
@@ -136,6 +138,63 @@ def task_items(task: dict, comments: list[dict]) -> list[dict]:
     return items
 
 
+def with_replies(
+    c: httpx.Client, comments: list[dict], counts: Counts | None = None
+) -> list[dict]:
+    """The comments plus the replies inside them, which ClickUp lists apart (#2596).
+
+    A reply carries ``parent_comment_id``. A comment whose replies ClickUp
+    refuses is counted in ``comment_errors``; any other failure raises.
+    """
+    out = list(comments)
+    for cm in comments:
+        if not int(cm.get("reply_count") or 0):
+            continue
+        cid = str(cm["id"])
+        try:
+            replies = comment_replies(c, cid)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in (403, 404):
+                raise
+            if counts is not None:
+                counts.comment_errors += 1
+            continue
+        out.extend({**reply, "parent_comment_id": cid} for reply in replies)
+    return out
+
+
+def gone_comments(
+    conn: psycopg.Connection, task_id: str, items: list[dict], counts: Counts
+) -> list[str]:
+    """Stored comments and replies that ClickUp no longer lists on a task just read.
+
+    Only a complete, successful read may say so (#2624): not when ClickUp refused
+    the task's comments, and not for the replies of a comment whose replies read
+    do not match its own ``reply_count``. One stored in the last minutes stays,
+    since a run beside this one may have read it after our list was made.
+    """
+    if task_id in counts.unread:
+        return []
+    comments = [it for it in items if it["external_id"].startswith("comment:")]
+    listed = {it["external_id"] for it in comments}
+    replies = Counter(it["raw"].get("parent_comment_id") for it in comments)
+    unsure = {
+        cid
+        for it in comments
+        if not it["raw"].get("parent_comment_id")
+        and int(it["raw"].get("reply_count") or 0)
+        != replies[cid := it["external_id"].removeprefix("comment:")]
+    }
+    rows = conn.execute(
+        "SELECT external_id, raw->>'parent_comment_id' FROM cmap.intake_item "
+        "WHERE origin = 'clickup' AND thread_key = %s AND external_id LIKE 'comment:%%' "
+        "AND retracted_at IS NULL AND drop_reason IS NULL "
+        "AND collected_at < now() - interval '15 minutes'",
+        (task_id,),
+    ).fetchall()
+    return [ext for ext, parent in rows if ext not in listed and parent not in unsure]
+
+
 def collect(
     c: httpx.Client,
     people: list[tuple[str, str]],
@@ -190,11 +249,12 @@ def collect(
                 )
                 if counts is not None:
                     counts.comment_errors += 1
+                    counts.unread.add(tid)
                 comments = []
             if not involves(task, wanted, comments):
                 continue
             seen.add(tid)
-            yield task, task_items(task, comments)
+            yield task, task_items(task, with_replies(c, comments, counts))
 
 
 _UPSERT_ITEM = """
@@ -308,8 +368,9 @@ def collect_workspace(
                     raise
                 if counts is not None:
                     counts.comment_errors += 1
+                    counts.unread.add(tid)
                 comments = []
-            yield task, task_items(task, comments)
+            yield task, task_items(task, with_replies(c, comments, counts))
 
 
 @dataclass
@@ -318,6 +379,8 @@ class Counts:
     items: int = 0
     tokens: int = 0
     comment_errors: int = 0
+    # Tasks whose comments ClickUp refused, so their list proves nothing.
+    unread: set[str] = field(default_factory=set)
 
 
 def run(

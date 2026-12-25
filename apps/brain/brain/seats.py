@@ -602,11 +602,6 @@ def message_relations_chosen(settings: Settings) -> bool:
     )
 
 
-def flat_model_chosen(settings: Settings) -> bool:
-    """Whether a POP Admin / page seat or ``BRAIN_FLAT_MODEL`` configures the flat model."""
-    return "flat" in _effective_seats(settings) or _model_view(settings).brain_flat_model is not None
-
-
 def seat_report(settings: Settings) -> dict[str, dict[str, Any]]:
     """Every stage's live model and whether the page or the env set it."""
     seats = _effective_seats(settings)

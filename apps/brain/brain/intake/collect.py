@@ -159,10 +159,12 @@ def _fetch_clickup(conn: Any, person: Person, since: datetime) -> PartitionResul
     ) as c:
         clickup_docs.refresh_spaces(conn, c)
         conn.commit()  # hold no lock across the task requests
+        counts = clickup.Counts()
         for task, items in clickup.collect(
-            c, _people(person), since, skip_unmatched=True
+            c, _people(person), since, counts, skip_unmatched=True
         ):
             clickup.store_task(conn, task, items)
+            out.deleted += clickup.gone_comments(conn, str(task["id"]), items, counts)
             out.seen.add(str(task["id"]))
             out.threads_written += 1
     return out
@@ -1159,6 +1161,11 @@ def run_clickup_workspace(
             for task, items in clickup.collect_workspace(c, known, counts):
                 clickup.store_task(conn, task, items)
                 conn.commit()
+                for ext in clickup.gone_comments(
+                    conn, str(task["id"]), items, counts
+                ):
+                    retract_intake_item(conn, "clickup", ext)
+                conn.commit()
                 written += 1
                 new += str(task["id"]) not in known
                 if limit is not None and new >= limit:
@@ -2070,6 +2077,14 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
         from brain.intake.clickup_restore import run as restore_archived
 
         report = restore_archived(get_settings(), int(payload.get("limit") or 200))
+        logger.info("intake_collect: %s", report)
+        return
+    if payload.get("mode") == "clickup_replies":
+        from brain.intake.clickup_replies import run as read_replies
+
+        report = read_replies(
+            get_settings(), task_ids=payload.get("task_ids"), limit=payload.get("limit")
+        )
         logger.info("intake_collect: %s", report)
         return
     if payload.get("mode") == "clickup_process":

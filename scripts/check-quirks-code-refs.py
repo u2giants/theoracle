@@ -15,6 +15,9 @@ GUIDE = os.path.join("docs", "agents", "11-intentional-quirks.md")
 SELF_FILES = {"scripts/check-quirks-code-refs.py", "scripts/test-check-quirks-code-refs.sh"}
 WORD = re.compile(r"[A-Za-z0-9_]+")
 TICKED = re.compile(r"`([^`]+)`")
+# What may stand between references; anything else is a reference someone forgot to backtick.
+JOINERS = re.compile(r"\b(?:and|in|or)\b|[\s,;.]")
+TEST_PATH = re.compile(r"(^|/)(tests?|e2e)/|(^|/)test[_-]|\.(test|spec)\.")
 
 
 def sections(text):
@@ -32,6 +35,8 @@ def sections(text):
 
 def check(repo, text):
     secs, faults, refs = sections(text), [], []
+    if not secs:
+        faults.append("the guide has no sections")
     for heading, body in secs:
         codes = [line[len("Code: "):].strip() for line in body if line.startswith("Code: ")]
         if not codes:
@@ -45,6 +50,8 @@ def check(repo, text):
             items = TICKED.findall(rest)
             if not items:
                 faults.append(f"{heading}: Code: line has no `backticked` reference")
+            elif stray := JOINERS.sub("", TICKED.sub("", rest)):
+                faults.append(f"{heading}: Code: line has text outside backticks: {stray}")
             refs += [(heading, item) for item in items]
 
     # One git call; a file or directory "exists" if it is tracked or holds a tracked file.
@@ -56,7 +63,8 @@ def check(repo, text):
     found = set()
     for path in files:
         searchable = not (path.endswith((".md", ".lock", "pnpm-lock.yaml")) or path in SELF_FILES
-                          or path.startswith((".cache/", "docs/", "packages/db/migrations/")))
+                          or path.startswith((".cache/", "docs/", "packages/db/migrations/"))
+                          or TEST_PATH.search(path))  # a test alone does not keep a warning alive
         if found == names:
             break
         if not searchable:

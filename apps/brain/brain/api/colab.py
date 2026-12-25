@@ -148,6 +148,9 @@ def claim_lease_batch(
     ttl_seconds: int,
 ) -> tuple[str | None, datetime | None, list[tuple[str, str]]]:
     """Atomically sweep expired leases and lock up to ``limit`` pending chunks."""
+    # One claim at a time. A claim that read just before another committed got the
+    # row locks right after it, still saw the chunks as free, and failed on the index.
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext('cmap.colab_lease'))")
     sweep_expired_leases(conn)
     rows = conn.execute(_SELECT_CANDIDATE_CHUNKS_SQL, (prompt_hash, limit)).fetchall()
     if not rows:

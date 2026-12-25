@@ -15,7 +15,6 @@ import hashlib
 import json
 from collections import Counter
 from collections.abc import Sequence
-from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -170,100 +169,6 @@ def merge_task_history(
         "duplicates_skipped": duplicates_skipped,
         "boundary_complete": boundary_complete,
         "gap_reason": gap_reason,
-    }
-
-
-def audit_incomplete_cohort_readonly(
-    ro_conn: Any,
-    client: httpx.Client,
-    *,
-    sample_limit: int | None = None,
-) -> dict[str, Any]:
-    """Read-only reconciliation of the incomplete ClickUp process capture cohort.
-
-    Checks official ``/task/bulk_time_in_status/task_ids`` across the incomplete
-    cohort without modifying ClickUp or production database tables.
-    """
-    rows = ro_conn.execute(
-        "SELECT cap.task_id, COALESCE(cap.suppressed, false), "
-        "COALESCE(i.raw->'status'->>'status', '(none)') "
-        "FROM cmap.clickup_process_capture cap "
-        "LEFT JOIN cmap.intake_item i "
-        "  ON i.origin = 'clickup' AND i.external_id = 'task:' || cap.task_id || ':header' "
-        "WHERE cap.complete IS NOT TRUE "
-        "ORDER BY cap.task_id"
-    ).fetchall()
-
-    cohort_total = len(rows)
-    suppressed_count = sum(1 for _tid, supp, _st in rows if supp)
-    target_rows = rows[:sample_limit] if sample_limit is not None else rows
-    task_ids = [str(r[0]) for r in target_rows]
-    status_by_tid = {str(r[0]): str(r[2]) for r in target_rows}
-
-    existing_keys_by_tid: dict[str, set[str]] = {tid: set() for tid in task_ids}
-    if task_ids:
-        for tid, ekey in ro_conn.execute(
-            "SELECT task_id, event_key FROM cmap.clickup_task_event "
-            "WHERE task_id = ANY(%s)",
-            (task_ids,),
-        ).fetchall():
-            existing_keys_by_tid.setdefault(str(tid), set()).add(str(ekey))
-
-    new_history_events = 0
-    tasks_with_new_history = 0
-    history_api_errors: Counter[str] = Counter()
-    per_task_private: list[dict[str, Any]] = []
-
-    for i in range(0, len(task_ids), 100):
-        batch = task_ids[i : i + 100]
-        try:
-            resp = get_retry(
-                client,
-                f"{CLICKUP}/task/bulk_time_in_status/task_ids",
-                params=[("task_ids", t) for t in batch],
-            )
-            body = resp.json() or {}
-        except httpx.HTTPStatusError as exc:
-            history_api_errors[f"http_{exc.response.status_code}"] += 1
-            continue
-
-        for tid in batch:
-            tbody = body.get(tid) or {}
-            evs = list(history_events(tid, tbody))
-            new_evs = [
-                ev
-                for ev in evs
-                if ev["event_key"] not in existing_keys_by_tid.get(tid, set())
-            ]
-            if new_evs:
-                tasks_with_new_history += 1
-                new_history_events += len(new_evs)
-            per_task_private.append(
-                {
-                    "task_id": tid,
-                    "status": status_by_tid.get(tid),
-                    "existing_events": len(existing_keys_by_tid.get(tid, set())),
-                    "official_history_total": len(evs),
-                    "new_official_history": len(new_evs),
-                }
-            )
-
-    residual_buckets = Counter(status_by_tid.values())
-    return {
-        "summary": {
-            "checked_at": datetime.now(UTC).isoformat(),
-            "cohort_total": cohort_total,
-            "suppressed_in_cohort": suppressed_count,
-            "probed_tasks": len(task_ids),
-            "tasks_with_new_official_history": tasks_with_new_history,
-            "new_official_history_events": new_history_events,
-            # bulk_time_in_status alone lacks the creation minute so boundary remains incomplete.
-            "newly_complete_verified": 0,
-            "unchanged_incomplete": len(task_ids),
-            "history_api_errors": dict(history_api_errors),
-            "residual_top_statuses": residual_buckets.most_common(10),
-        },
-        "private_tasks": per_task_private,
     }
 
 

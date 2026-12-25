@@ -187,6 +187,28 @@ def test_webhook_route_rejects_bad_json(body):
     assert response.status_code == 400
 
 
+def test_only_a_reply_queues_its_task_and_once_while_waiting(db: psycopg.Connection):
+    """#2596: a reply never changes the task's own date, so its event queues it."""
+    from brain.intake.clickup_replies import queue_task
+
+    def posted(parent: str) -> dict:
+        return {
+            "event": "taskCommentPosted",
+            "task_id": "t1",
+            "history_items": [{"id": "h", "comment": {"id": "9", "parent": parent}}],
+        }
+
+    assert clickup_path.is_reply(posted("c7"))
+    assert not clickup_path.is_reply(posted("t1"))
+    assert not clickup_path.is_reply(HOOK)
+    queue_task(db, "t1")
+    queue_task(db, "t1")
+    rows = db.execute(
+        "SELECT payload FROM cmap.job WHERE payload->>'mode' = 'clickup_replies'"
+    ).fetchall()
+    assert [r[0]["task_ids"] for r in rows] == [["t1"]]
+
+
 def test_webhook_route_checks_signature_before_recording(monkeypatch):
     pool = MagicMock()
     conn = pool.connection.return_value.__enter__.return_value

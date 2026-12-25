@@ -8,7 +8,6 @@
   "exports": {
     ".": "./src/index.ts",
     "./domains": "./src/domains.ts",
-    "./business-model-shapes": "./src/business-model-shapes.ts",
     "./recall-webhook-verifier": "./src/recall-webhook-verifier.ts"
   },
   "scripts": {

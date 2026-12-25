@@ -7,10 +7,12 @@ from typing import Any
 
 import httpx
 import pytest
+from fixtures.build_office_fixtures import build_xlsx
 from test_mail_files import T0, FakeGraph, _message, _reset, _sheet, _spend_cap  # noqa: F401
 
 from brain import decisions
 from brain.intake import email_files, message_files
+from brain.visibility import upsert_parent_link
 
 
 def _answer(monkeypatch: pytest.MonkeyPatch, choice: str | Exception) -> list[str]:
@@ -21,7 +23,7 @@ def _answer(monkeypatch: pytest.MonkeyPatch, choice: str | Exception) -> list[st
         criteria = questions["attachment"]["criteria"]
         if criteria is email_files.TARGET_CRITERIA:
             return {"answers": {"attachment": {"choice": "covered"}}}
-        if criteria is email_files.REPORT_CRITERIA:
+        if criteria in (email_files.REPORT_CRITERIA, email_files.GUIDE_CRITERIA):
             return {"answers": {"attachment": {"choice": "other"}}}
         seen.append(state)
         assert set(criteria) == set(email_files.CRITERIA)
@@ -75,17 +77,18 @@ def test_a_text_that_explains_the_work_lets_the_file_be_read(
     graph.files["g-yes"] = [("a1", "guide.xlsx", _sheet(1)), ("a2", "tax.xlsx", _sheet(2))]
 
     def ask(state: str, question: str, criteria: dict[str, str]) -> str:
-        assert "booking guide" in state
+        assert "booking guide" in state or criteria is email_files.GUIDE_CRITERIA
         if criteria is email_files.CRITERIA:
             assert ".xlsx" not in state  # Q66: the text alone lets a file in
             return email_files.READ
-        if criteria is email_files.REPORT_CRITERIA:
+        if criteria in (email_files.REPORT_CRITERIA, email_files.GUIDE_CRITERIA):
             return "other"
         return "covered" if "guide.xlsx" in state else email_files.OTHER_FILE
 
     monkeypatch.setattr(email_files, "_ask", ask)
     assert _capture(db, graph, row)["ready"] == 1
-    assert _downloads(graph) == 1
+    assert _downloads(graph) == 2  # the start of the other one was looked at (Q155)
+    assert len(storage.objects) == 1
     assert _rows(db) == [
         ("a1", "ready", None),
         ("a2", "gap", "not_relevant:other_file"),
@@ -101,7 +104,8 @@ def test_any_other_answer_leaves_the_file_unread_with_its_reason(
     item, row = _message(db, "g-no", "conv-no", T0)
     graph.files["g-no"] = [("a1", "booking guide.xlsx", _sheet(1))]
     counts = _capture(db, graph, row)
-    assert (counts["ready"], counts["skipped"], _downloads(graph)) == (0, 1, 0)
+    looked = int(reason != "not_operations")  # at its start, for Q155
+    assert (counts["ready"], counts["skipped"], _downloads(graph)) == (0, 1, looked)
     assert _rows(db) == [("a1", "gap", f"not_relevant:{reason}")]
     assert not storage.objects
 
@@ -125,7 +129,7 @@ def test_an_empty_text_is_a_no_for_anything_but_a_report(
     _body(db, item, text)
     graph.files["g-empty"] = [("a1", "x.xlsx", _sheet(1))]
     assert _capture(db, graph, row)["skipped"] == 1
-    assert seen == [] and _downloads(graph) == 0
+    assert seen == [] and not storage.objects
     assert _rows(db) == [("a1", "gap", "not_relevant:no_text")]
 
 
@@ -165,7 +169,7 @@ def test_a_file_already_read_stays_read(
     _answer(monkeypatch, "routine_item")
     graph.files["g-old"].append(("a2", "y.xlsx", _sheet(2)))
     _capture(db, graph, row)
-    assert _downloads(graph) == 1
+    assert _downloads(graph) == 2  # only the new file's start
     assert _rows(db) == [
         ("a1", "ready", None),
         ("a2", "gap", "not_relevant:routine_item"),
@@ -372,9 +376,13 @@ def test_other_files_still_need_a_sign(other: str) -> None:
 
 
 def _asked(
-    monkeypatch: pytest.MonkeyPatch, q66: str, target: str = "covered", report: str = "other"
+    monkeypatch: pytest.MonkeyPatch,
+    q66: str,
+    target: str = "covered",
+    report: str = "other",
+    guide: str = "other",
 ) -> list[tuple[str, str]]:
-    """Fixed answers to the three questions; returns what each was shown."""
+    """Fixed answers to the four questions; returns what each was shown."""
     seen: list[tuple[str, str]] = []
 
     def ask(state: str, question: str, criteria: dict[str, str]) -> str:
@@ -382,6 +390,7 @@ def _asked(
             id(email_files.CRITERIA): ("q66", q66),
             id(email_files.TARGET_CRITERIA): ("target", target),
             id(email_files.REPORT_CRITERIA): ("report", report),
+            id(email_files.GUIDE_CRITERIA): ("guide", guide),
         }[id(criteria)]
         seen.append((kind, state))
         return choice
@@ -400,6 +409,96 @@ def test_a_report_is_known_by_its_subject_and_name(
     assert verdict == (True, email_files.READ)
     assert seen[-1][0] == "report"
     assert "SCORECARD.xlsx" in seen[-1][1] and "WALMART SALES - WK13" in seen[-1][1]
+
+
+def test_a_partners_guide_is_known_by_its_first_page(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Q155 (#2047): the email says nothing and the name is a scanner's number."""
+    seen = _asked(monkeypatch, "no_indication", guide=email_files.GUIDE)
+    graph = FakeGraph()
+    _, row = _message(db, "g-guide", "conv-guide", T0)
+    sheet = build_xlsx([["Vendor manual for imports"], ["Mark every carton on two sides"]])
+    graph.files["g-guide"] = [("a1", "2989_001.xlsx", sheet)]
+    assert _capture(db, graph, row)["ready"] == 1
+    assert "Mark every carton on two sides" in seen[-1][1]
+
+
+@pytest.mark.parametrize("kind", ["contract", "other"])
+def test_a_contract_still_needs_a_sign(monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    seen = _asked(monkeypatch, "no_indication", guide=kind)
+    verdict = email_files.judge_file("", "a.pdf", "VRA", lambda: "Vendor Rebate Agreement")
+    assert verdict == (False, email_files.NO_TEXT)
+    assert seen[-1][0] == "guide" and "Vendor Rebate Agreement" in seen[-1][1]
+
+
+def test_a_password_in_the_file_reaches_no_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _asked(monkeypatch, "no_indication", guide=email_files.GUIDE)
+    monkeypatch.setattr(email_files, "contains_secret", lambda text, _: "pw-made-up" in text)
+    verdict = email_files.judge_file("see attached", "guide.pdf", "", lambda: "pw-made-up")
+    assert verdict == (False, "no_indication")
+    assert "guide" not in [kind for kind, _ in seen]
+
+
+def test_a_stored_file_is_known_by_its_passages(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes) "
+        "VALUES ('pdf', 't', 'p', 'sha-start', 1) RETURNING id::text"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 0, '{}'::jsonb, 'Routing guide', 5)",
+        (source,),
+    )
+    db.commit()
+    assert email_files._stored_start(source) == "Routing guide"
+
+
+@pytest.mark.parametrize("by_hand", [False, True])
+def test_a_refused_file_is_judged_again_and_a_yes_lasts(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch, by_hand: bool
+) -> None:
+    def state() -> tuple:
+        db.commit()
+        return db.execute(
+            "SELECT s.read_state, s.read_error, l.locator->>'email_file_text', "
+            "l.locator->>'email_file_by_hand' FROM cmap.source s "
+            "JOIN cmap.source_parent_link l ON l.source_id = s.id WHERE s.id = %s",
+            (source_id,),
+        ).fetchone()
+
+    source_id = _stored(db, monkeypatch, "h-1")
+    _asked(monkeypatch, "no_indication")
+    assert email_files.skip_unless_allowed(source_id)
+    refused = ("skipped", email_files.SKIPPED, "no_indication", None)
+    assert email_files.judge_again(source_id, write=True) == "no_indication"
+    assert state() == refused
+    if not by_hand:
+        _asked(monkeypatch, "no_indication", guide=email_files.GUIDE)
+    assert email_files.judge_again(source_id, by_hand=by_hand) == email_files.READ
+    assert state() == refused  # counted only
+    db.execute("DELETE FROM cmap.job")
+    db.commit()
+    email_files.judge_again(source_id, by_hand=by_hand, write=True)
+    allowed = ("queued", None, email_files.READ, "true" if by_hand else None)
+    assert state() == allowed
+    assert db.execute("SELECT kind FROM cmap.job").fetchall() == [("read_source",)]
+    # Later looks at the same file and the same email do not take it away.
+    _asked(monkeypatch, "no_indication")
+    email_files.judge_again(source_id, write=True)
+    assert email_files.may_read(source_id) and state() == allowed
+    parent = db.execute(
+        "SELECT source_id::text, origin, workspace_id, parent_type, parent_id, surface "
+        "FROM cmap.source_parent_link"
+    ).fetchone()
+    keys = ("source_id", "origin", "workspace_id", "parent_type", "parent_id", "surface")
+    upsert_parent_link(
+        db, **dict(zip(keys, parent, strict=True)), locator={"email_file_text": "no_indication"}
+    )
+    assert state() == (allowed if by_hand else (*allowed[:2], "no_indication", None))
+    assert email_files.may_read(source_id) is by_hand
 
 
 def test_subject_and_name_count_for_nothing_else(monkeypatch: pytest.MonkeyPatch) -> None:

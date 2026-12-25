@@ -424,6 +424,29 @@ def test_inventory_collects_moved_in_window_mail_the_date_read_missed() -> None:
     assert stats.caught_up == 0 and threads == []
 
 
+@pytest.mark.parametrize(("removed", "read"), [(False, 0), (True, 1)])
+def test_a_long_message_id_is_not_collected_again_every_pass(removed: bool, read: int) -> None:
+    """#2271: the mailbox list shortens a message id of over 255 characters."""
+    whole = f"<{'x' * 260}@example.test>"
+    message = mail("long", "conv", "2026-10-01T00:00:00Z", parentFolderId="inbox")
+    message["internetMessageId"] = whole
+    root = f"/v1.0/users/{BOX_A}"
+    client = make_client({
+        f"{root}/messages": [{"value": [{**message, "internetMessageId": whole[:255]}]}],
+        "/v1.0/$batch": [{"responses": [{"id": "0", "status": 200, "body": message}]}],
+        f"{root}/mailFolders/junkemail": [{"id": "junk"}],
+        f"{root}/mailFolders/deleteditems": [{"id": "deleted"}],
+    })
+    stats = graph_mail.Stats()
+    _, present = graph_mail.reconcile_mailbox(
+        client, BOX_A, SINCE, stats,
+        [("long", whole, removed, "last_copy" if removed else None, 1)],
+        datetime(2026, 9, 1, tzinfo=UTC),
+    )
+    # A copy that was removed and is back is still read.
+    assert (present, stats.caught_up, stats.removed) == ({"long"}, read, [])
+
+
 @pytest.mark.parametrize("failure_status", [None, 401, 429, 503])
 def test_catch_up_drains_all_batches_or_stops_on_provider_failure(
     failure_status: int | None,

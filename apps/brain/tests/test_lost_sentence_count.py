@@ -46,12 +46,17 @@ def test_headings_are_never_lost(monkeypatch: pytest.MonkeyPatch) -> None:
     result = _check(monkeypatch, draft)
     assert result["answered"] is True
     assert result["answer_md"] == FACT
-    # A bold claim can look like a heading, so all but the bare number stay listed.
-    assert result["unknowns"] == [
-        "Could not verify: **Intended rule**",
-        "Could not verify: ## Practice",
-        "Could not verify: What the sources state:",
-    ]
+    assert result["unknowns"] == []
+
+
+@pytest.mark.parametrize(
+    "claim",
+    ["**Invoices go out on Monday**", "**Invoices go out on Monday.**", "**Total: $300**", "**Payment is due**"],
+)
+def test_unsupported_bold_claim_is_listed(monkeypatch: pytest.MonkeyPatch, claim: str) -> None:
+    result = _check(monkeypatch, f"**Intended rule**\n\n{claim}\n\n{FACT}")
+    assert result["answer_md"] == FACT
+    assert result["unknowns"] == [f"Could not verify: {claim}"]
 
 
 def test_a_few_remarks_and_one_real_no_leave_the_answer_standing(

@@ -44,7 +44,6 @@ DENIAL = {
     "quarantine",
     "erasure",
 }
-AMBIGUOUS = {"incomplete_page", "ambiguous"}
 # Tombstones that never auto-restore from a later copy.
 STICKY = {"mandatory_erasure", "unknown_legacy"}
 

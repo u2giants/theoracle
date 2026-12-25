@@ -297,8 +297,6 @@ def _normalise(
     if len(explanations) < MIN_EXPLANATIONS or len(options) < MIN_OPTIONS:
         return None
     numbers_in_data = _has_numbers(evidence)
-    # Without a source of its own the experiment shows none; it never borrows the
-    # options' sources, and the card is kept (#2349).
     experiment = _experiment(result.get("experiment"), numbers_in_data, valid_sources)
     problem = _scrub_claim(problem, evidence)
     for item in explanations:
@@ -314,7 +312,8 @@ def _normalise(
         "problem": problem,
         "explanations": explanations,
         "options": options,
-        "experiment": experiment,
+        # Keep the card (#2349), but only suggest a trial with its own evidence.
+        "experiment": experiment if experiment["support"] else {},
     }
 
 

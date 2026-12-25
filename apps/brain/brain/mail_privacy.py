@@ -21,13 +21,30 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
+import time
+from collections.abc import Callable
+from contextvars import ContextVar
 from typing import Any
 from uuid import UUID
 
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
+
+logger = logging.getLogger(__name__)
+
+# The rights version the response in hand is checked against. One dict per
+# request, set by the middleware and shared with the thread that answers.
+_REQUEST: ContextVar[dict[str, int] | None] = ContextVar("rights", default=None)
+# A second try takes as long as the first, and the web app gives up at 300 s.
+ASK_AGAIN_WITHIN_S = 120.0
+NOT_SHOWN = (
+    "Some company records changed while this was being prepared, so it was not "
+    "shown. Please try again."
+)
+NOT_CHECKED = "This could not be checked, so it was not shown. Please try again."
 
 RAW_KEYS = frozenset(
     {
@@ -233,6 +250,37 @@ def _system(
     return None
 
 
+def again_if_rights_moved[T](produce: Callable[[], T]) -> T:
+    """``produce``, and once more if rights moved while it ran.
+
+    The first result could not be published. The second one reads everything
+    afresh and is checked against the version read just before it, so the
+    check itself is the same one.
+    """
+    from brain.db import get_pool, question_connections
+    from brain.intake.mail_copies import current_rights_version
+
+    started = time.monotonic()
+    result = produce()
+    request = _REQUEST.get()
+    if request is None or time.monotonic() - started > ASK_AGAIN_WITHIN_S:
+        return result
+    try:
+        with question_connections(), get_pool().connection() as conn:
+            now = current_rights_version(conn)
+    except Exception:  # noqa: BLE001 - the middleware checks and withholds
+        return result
+    if now == request["built_at"]:
+        return result
+    logger.warning(
+        "rights moved from version %s to %s while the answer was built; asking again",
+        request["built_at"],
+        now,
+    )
+    request["built_at"] = now
+    return produce()
+
+
 def redact_mail(conn: Any, payload: Any) -> Any:
     sources: set[str] = set()
     chunks: set[str] = set()
@@ -296,15 +344,21 @@ class MailPrivacyMiddleware(BaseHTTPMiddleware):
         from brain.db import get_pool, question_connections
         from brain.intake.mail_copies import current_rights_version, result_publishable
 
-        def unavailable() -> Response:
+        path = getattr(getattr(request, "url", None), "path", "?")
+
+        def unavailable(why: str, *details: Any, say: str = NOT_CHECKED) -> Response:
+            # Why, never what: no response body and no error text, which can
+            # quote the evidence.
+            logger.warning("evidence withheld on %s: " + why, path, *details)
             return Response(
-                json.dumps({"detail": "evidence temporarily unavailable"}),
+                json.dumps({"detail": say}),
                 status_code=503,
                 media_type="application/json",
             )
 
-        if request is not None and request.url.path == "/health":
-            # Liveness carries no evidence; it must not wait on the rights check.
+        if request is not None and request.url.path in ("/health", "/logs"):
+            # Neither carries evidence (the kept log holds no free text, #2601), and
+            # both must work while the database does not.
             return await call_next(request)
 
         # Questions pass here too, so these short checks use their connections: slow
@@ -313,16 +367,21 @@ class MailPrivacyMiddleware(BaseHTTPMiddleware):
             with question_connections(), get_pool().connection() as conn:
                 return current_rights_version(conn)
 
-        def screen(payload: Any) -> Any:
+        def screen(payload: Any) -> tuple[Any, int | None]:
+            """The redacted payload, and the version that made it unpublishable."""
             with question_connections(), get_pool().connection() as conn:
                 payload = redact_mail(conn, payload)
-                return payload if result_publishable(conn, built_at) else None
+                if result_publishable(conn, rights["built_at"]):
+                    return payload, None
+                return None, current_rights_version(conn)
 
         try:
             # Keep rights waits off the AnyIO workers used by the sync health route.
             built_at = await asyncio.to_thread(rights_version)
-        except Exception:  # noqa: BLE001 - never publish evidence with unknown rights
-            return unavailable()
+        except Exception as exc:  # noqa: BLE001 - never publish with unknown rights
+            return unavailable("rights version unreadable (%s)", type(exc).__name__)
+        rights = {"built_at": built_at}
+        _REQUEST.set(rights)
         response = await call_next(request)
         if "application/json" not in response.headers.get("content-type", ""):
             return response
@@ -331,12 +390,20 @@ class MailPrivacyMiddleware(BaseHTTPMiddleware):
             k: v for k, v in response.headers.items() if k.lower() != "content-length"
         }
         try:
-            payload = await asyncio.to_thread(screen, json.loads(body))
-            if payload is None:
-                return unavailable()
-            body = json.dumps(payload).encode("utf-8")
+            parsed = json.loads(body)
         except ValueError:
-            pass  # not JSON after all: no source references to redact
-        except Exception:  # noqa: BLE001 - never leak raw mail when the check fails
-            return unavailable()
+            # Not JSON after all: no source references to redact.
+            return Response(body, status_code=response.status_code, headers=headers)
+        try:
+            payload, moved_to = await asyncio.to_thread(screen, parsed)
+            if moved_to is not None:
+                return unavailable(
+                    "rights moved from version %s to %s while the answer was built",
+                    rights["built_at"],
+                    moved_to,
+                    say=NOT_SHOWN,
+                )
+            body = json.dumps(payload).encode("utf-8")
+        except Exception as exc:  # noqa: BLE001 - never leak raw mail on a failed check
+            return unavailable("the privacy check failed (%s)", type(exc).__name__)
         return Response(body, status_code=response.status_code, headers=headers)

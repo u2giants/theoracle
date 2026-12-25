@@ -25,6 +25,7 @@ from uuid import UUID
 import httpx
 from psycopg.types.json import Json
 
+from brain.db import INTAKE_BACKFILL_LANE
 from brain.graph_ms import GRAPH, GraphPagingError, get_retry, graph_pages
 from brain.intake.clean import capture_body
 from brain.intake.graph_mail import TEXT_BODY, _excluded_folder_ids
@@ -398,8 +399,18 @@ def _release(pool: Any, item_id: str, proved: list[tuple[Any, ...]], copies_sql:
         ).fetchone()[0]
         reopen_on_change(conn, "email", key)
         queue_thread_reassembly(conn, "email", key)
+        _rebuild_soon(conn, key)
         conn.commit()
     return True
+
+
+def _rebuild_soon(conn: Any, key: str) -> None:
+    """Move the conversation's waiting rebuild out of the main line, where thousands wait."""
+    conn.execute(
+        "UPDATE cmap.job SET lane = %s WHERE kind = 'intake_ingest' AND state = 'queued' "
+        "AND payload->>'thread_prefix' = %s AND payload->>'origin' = 'email'",
+        (INTAKE_BACKFILL_LANE, key),
+    )
 
 
 def undo_release(
@@ -429,13 +440,14 @@ def undo_release(
                 "UPDATE cmap.intake_item i SET restricted_review = true, withdrawal_evidence = "
                 "COALESCE(i.withdrawal_evidence, '{}'::jsonb) - 'held_copy_released' "
                 "|| jsonb_build_object('restore_undone', now()) "
-                f"WHERE i.id = %s::uuid AND {where} RETURNING i.external_id",
+                f"WHERE i.id = %s::uuid AND {where} RETURNING i.external_id, i.thread_key",
                 (item_id,),
             ).fetchone()
             if row is None:
                 return False
             _invalidate_item_sources(conn, item_id)
             retract_intake_item(conn, "email", row[0])
+            _rebuild_soon(conn, row[1])
             conn.commit()
         return True
 

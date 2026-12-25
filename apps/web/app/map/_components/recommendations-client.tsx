@@ -188,16 +188,18 @@ function Card({
           ))}
         </ul>
       </section>
-      <section className="text-sm">
-        <h3 className="font-medium">Try first</h3>
-        <p>{exp.change}</p>
-        <p className="text-xs text-muted-foreground">
-          Measure: {exp.metric}
-          {exp.baseline_needed ? ' · no baseline in the data yet' : ''} · review after{' '}
-          {exp.review_after_days} days · owner: {exp.owner_role || 'not named'}
-        </p>
-        <Sources sources={exp.support} />
-      </section>
+      {!!exp.support?.length && (
+        <section className="text-sm">
+          <h3 className="font-medium">Try first</h3>
+          <p>{exp.change}</p>
+          <p className="text-xs text-muted-foreground">
+            Measure: {exp.metric}
+            {exp.baseline_needed ? ' · no baseline in the data yet' : ''} · review after{' '}
+            {exp.review_after_days} days · owner: {exp.owner_role || 'not named'}
+          </p>
+          <Sources sources={exp.support} />
+        </section>
+      )}
       {(rec.owner || rec.target_date || rec.decision_note) && (
         <p className="text-sm" data-testid="recommendation-decision">
           {[

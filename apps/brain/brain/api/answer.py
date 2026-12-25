@@ -27,6 +27,7 @@ from brain.conversations import (
 from brain.db import enqueue_job, get_pool, question_connections
 from brain.feedback import record_feedback
 from brain.intake.mail_copies import safe_mail_freshness
+from brain.mail_privacy import again_if_rights_moved
 from brain.questions import answering
 
 logger = logging.getLogger(__name__)
@@ -78,15 +79,18 @@ def post_answer(
     conversation_id = None
     if not x_viewing_as:
         conversation_id = open_conversation(body.conversation_id, user.employee_id)
-        with question_connections(), get_pool().connection() as conn:
-            history = history_of(conn, conversation_id, user.employee_id) or history
-    with answering():
-        asked = full_question(question, history)
+
+    def ask() -> tuple[str, dict[str, Any]]:
+        turns = history
+        if conversation_id is not None:
+            with question_connections(), get_pool().connection() as conn:
+                turns = history_of(conn, conversation_id, user.employee_id) or history
+        asked = full_question(question, turns)
         try:
             result = answer_question(
                 asked,
                 body.mode,
-                history,
+                turns,
                 lens=body.lens,
                 surface="web",
                 employee_id=user.employee_id,
@@ -101,6 +105,10 @@ def post_answer(
             ) from exc
         # C2/B1: every answer states how current the mail is (#768).
         result["records_freshness"] = safe_mail_freshness()
+        return asked, result
+
+    with answering():
+        asked, result = again_if_rights_moved(ask)
     if conversation_id is None:
         return result
     result["conversation_id"] = conversation_id

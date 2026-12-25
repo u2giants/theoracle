@@ -42,6 +42,7 @@ import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 from urllib.parse import quote, unquote, urlparse
 
@@ -226,6 +227,32 @@ def _zip_gap(data: bytes, *, outer_is_archive: bool) -> tuple[str | None, str]:
             parts.append(joined.decode("utf-8", "ignore"))
         parts.append(name)
     return None, "\n".join(parts)
+
+
+# Where an Office file keeps its text, in the order it is read.
+_OFFICE_TEXT = re.compile(
+    r"word/document\.xml|xl/sharedStrings\.xml|xl/worksheets/sheet1\.xml|ppt/slides/slide[1-3]\.xml"
+)
+
+
+def _start_of(client: httpx.Client, ref: FileRef) -> str:
+    """The first text of an attached document, for Q155; empty when it has none."""
+    if ref.surface != "attachment" or _ext(ref.name) not in (".pdf", ".docx", ".xlsx", ".pptx"):
+        return ""
+    try:
+        name, data = fetch_bytes(client, ref)
+    except (httpx.HTTPError, GraphPagingError, PermissionError, OverflowError) as exc:
+        _stop_if_graph_down(client, exc)
+        return ""
+    kind = inspect_untrusted(name, data).kind
+    if kind == KIND_PDF:
+        return _pdf_probe(data)[1][: email_files.START_CHARS]
+    if kind not in (KIND_DOCX, KIND_XLSX, KIND_PPTX):
+        return ""
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:  # already inspected
+        parts = [zf.read(n) for n in sorted(zf.namelist()) if _OFFICE_TEXT.fullmatch(n)]
+    text = b"\n".join(_XML_TAG.sub(b" ", part) for part in parts).decode("utf-8", "ignore")
+    return " ".join(html.unescape(text).split())[: email_files.START_CHARS]
 
 
 def _pdf_probe(data: bytes) -> tuple[str | None, str]:
@@ -1279,7 +1306,10 @@ def capture_message(  # noqa: C901 - over the limit before the check existed
             if ref.gap is not None:
                 continue
             verdict = email_files.judge_file(
-                text, ref.name or "unnamed attachment", (raw or {}).get("subject")
+                text,
+                ref.name or "unnamed attachment",
+                (raw or {}).get("subject"),
+                str if ref.file_ref in held else partial(_start_of, client, ref),
             )
             if verdict is None:
                 if ref.file_ref not in held:

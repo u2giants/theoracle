@@ -86,6 +86,50 @@ def test_picture_showing_a_credential_never_reaches_the_provider(
     assert sent == []
 
 
+def _large(lines: list[str], size: int) -> bytes:
+    """A textured picture over the provider's limits, with print near one corner."""
+    image = Image.effect_noise((900, 500), 60).resize((9000, 5000)).convert("RGB")
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size)
+    draw.rectangle((2300, 2900, 2400 + 24 * size, 3000 + 2 * size * len(lines)), "white")
+    for n, line in enumerate(lines):
+        draw.text((2350, 2950 + 2 * size * n), line, fill="black", font=font)
+    out = io.BytesIO()
+    image.save(out, format="JPEG", quality=90)
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("size", [40, 160])
+def test_a_very_large_picture_is_checked_at_the_size_it_is_sent(
+    sent: list[Any], monkeypatch: pytest.MonkeyPatch, size: int
+) -> None:
+    """The check ran past its time limit on the full size, so such files failed (#2047)."""
+    checked: list[tuple[int, int]] = []
+    real = picture_secrets._prepare
+
+    def prepare(data: bytes) -> Any:
+        with Image.open(io.BytesIO(data)) as image:
+            checked.append(image.size)
+        return real(data)
+
+    monkeypatch.setattr(picture_secrets, "_prepare", prepare)
+    with picture_secrets.screen_pictures():
+        with pytest.raises(picture_secrets.PictureSecretError):
+            read_chunks("image", _large(SECRET_LINES, size))
+        assert sent == []
+        read_chunks("image", _large(PLAIN_LINES, size))
+    url = sent[0][0]["content"][1]["image_url"]["url"]
+    with Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1]))) as image:
+        assert checked[-1] == image.size and max(image.size) <= vision.MAX_SENT_PIXELS
+
+
+def test_tiles_cover_a_large_picture_and_overlap() -> None:
+    starts = picture_secrets._starts(8000)
+    assert starts[0] == 0 and starts[-1] + picture_secrets.TILE == 8000
+    assert all(b - a <= picture_secrets.TILE - 600 for a, b in zip(starts, starts[1:], strict=False))
+    assert picture_secrets._starts(1500) == [0]
+
+
 def test_dark_screenshot_is_held_back_too(sent: list[Any]) -> None:
     out = io.BytesIO()
     _image(SECRET_LINES, "#dddddd", "#1e1e1e").save(out, format="PNG")

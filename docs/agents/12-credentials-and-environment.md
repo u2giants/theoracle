@@ -9,6 +9,8 @@ read-when: adding, renaming or debugging an environment variable or credential
 
 ## 12. Credentials and environment
 
+Settings no code reads any more are listed under "Retired settings" in [`docs/configuration.md`](../configuration.md).
+
 | Variable | Purpose | Stored where | Required in dev | Required in prod |
 |---|---|---|---|---|
 | `DATABASE_URL` | app DB access via Supabase transaction pooler | `.env.local`, Vercel | yes | yes |
@@ -19,23 +21,6 @@ read-when: adding, renaming or debugging an environment variable or credential
 | `SUPABASE_SERVICE_ROLE_KEY` | server-side privileged Supabase access | `.env.local`, Vercel | yes | yes |
 | `ANTHROPIC_API_KEY` | Anthropic adapter | `.env.local`, Vercel | yes | yes |
 | `OPENAI_API_KEY` | OpenAI adapter + embeddings | `.env.local`, Vercel | yes | yes |
-| `OPENAI_ORG_ID` | Optional OpenAI organization passed to the OpenAI SDK | `.env.local`, Vercel | optional | optional |
-| `GOOGLE_CLOUD_PROJECT` | Vertex adapter project | `.env.local`, Vercel | yes | yes |
-| `GOOGLE_CLOUD_LOCATION` | Vertex region | `.env.local`, Vercel | yes | yes |
-| `GOOGLE_APPLICATION_CREDENTIALS_JSON` | service-account JSON content for Vertex ADC bootstrapping | Vercel secret, optional local | no | yes |
-| `GOOGLE_GEMINI_REQUEST_TIMEOUT_MS` | Optional timeout override for the direct Google Gemini adapter | `.env.local`, Vercel | optional | optional |
-| `GEMINI_API_KEY` | Optional direct Gemini API key for `google/*` routes; `GoogleGeminiAdapter` falls back to `GOOGLE_APPLICATION_CREDENTIALS_JSON` OAuth when unset | `.env.local`, Vercel secret if used | no | no |
-| `GOOGLE_VERTEX_CONTEXT_CACHE_GCS_BUCKET` | temp GCS bucket for oversized file-backed Vertex caches | env/secret | optional | recommended |
-| `GOOGLE_VERTEX_CONTEXT_CACHE_GCS_PREFIX` | temp GCS prefix for those uploads | env/secret | optional | optional |
-| `GOOGLE_VERTEX_BATCH_GCS_BUCKET` | GCS bucket for Vertex Batch Prediction JSONL I/O (D14) | env/secret | optional | required if batch mode + Vertex |
-| `GOOGLE_VERTEX_BATCH_GCS_PREFIX` | Object prefix inside the batch bucket | env/secret | optional | optional |
-| `DEEPSEEK_API_KEY` | DeepSeek adapter | `.env.local`, Vercel | optional | optional |
-| `META_MUSE_API_KEY` | Meta Muse adapter | `.env.local`, Vercel Production (sensitive) (set 2026-09-28, #49) | optional | optional |
-| `STEPFUN_API_KEY` | StepFun adapter (account limited to 10 requests/minute) | `.env.local`, Vercel Production (sensitive) (set 2026-09-28, #49) | optional | optional |
-| `ZAI_API_KEY` | Z.ai GLM adapter (on hold by owner decision 2026-09-28; stored key lacks general-endpoint balance) | `.env.local` only; not in Vercel | optional | not set |
-| `META_MUSE_BASE_URL` / `ZAI_BASE_URL` / `STEPFUN_BASE_URL` | Optional base-URL overrides for the three OpenAI-compatible adapters (defaults in `docs/configuration.md`) | `.env.local` only unless a region override is needed | optional | not set in prod |
-| `DASHSCOPE_API_KEY` | Qwen adapter | `.env.local`, Vercel | optional | optional (set in prod 2026-06-25 for the Qwen vision model) |
-| `DASHSCOPE_BASE_URL` | Qwen adapter region override (default `dashscope-us`; set to the `dashscope-intl` compat endpoint in prod) | `.env.local` | optional | recommended when using `qwen/*` models served only on intl |
 | `OPENROUTER_API_KEY` | model catalog enrichment; explicitly admitted isolated original reading / holistic processing | 1Password canonical item below; existing Vercel settings | optional | optional |
 | `STRAITLY_API_KEY` / `BRAIN_STRAITLY_API_KEY` | Straitly AI gateway (`https://api.straitly.ai/v1`) for non-OpenAI, non-Anthropic, non-decision models in `apps/brain`, plus any model routed to Straitly in POP Admin AI Settings > Model Endpoints (popcre/shared-db#7623; Straitly has no batch tier, so those models run synchronously) (DeepSeek, Qwen, Gemini, etc.; GLM moved to `GLM_API_KEY` in #801) | 1Password vault `vibe_coding` item `pwgjqcigt4mzv7lzmom2ocvrki` (`straitly ai api endpoint API key`), `.env.local`, Coolify (`oracle-brain`) | optional | yes when non-OpenAI/Anthropic models are seated |
 | `ANTHROPIC_API_KEY` / `BRAIN_ANTHROPIC_API_KEY` | Anthropic direct API for `anthropic/*` and `claude-*` models in `apps/brain` (owner ruling 2026-12-02, #801) | 1Password `vibe_coding` item `3onekcbg3dxnazpnt36d4yzfcq` ("ai provider api keys openai deepseek claude"), field `claude anthropic Oracle API Key haiku-only` (Oracle-scoped key, rotated 2026-12-09. Claude Haiku 5.5 is the only Claude model approved for The Oracle and was verified in production. Anthropic's Haiku-only workspace has a zero request limit for every other Claude model group shown in its rate limits); Coolify (`oracle-brain`) as `ANTHROPIC_API_KEY` in both production and preview | optional (falls back to OpenRouter) | yes when Claude models are seated |
@@ -52,8 +37,6 @@ The brain owns the Supabase **session pooler** (port 5432): it allows 15 clients
 - Never hold a connection while you wait; reconnect per check.
 
 | `ORACLE_MCP_TOKEN` | Static bearer token for the remote MCP knowledge endpoint (`/api/mcp/mcp`). External AI agents present it to query approved business knowledge. If unset, the endpoint rejects all requests. | `.env.local`, Vercel | optional | yes for MCP access |
-| `ORACLE_MCP_ENABLED_TOOLS` | Optional CSV allowlist for remote MCP capabilities | Vercel/local env if used | optional | optional |
-| `ORACLE_MCP_DISABLED_TOOLS` | Optional CSV denylist for remote MCP capabilities; overrides enabled list | Vercel/local env if used | optional | optional |
 | `PROD_DIRECT_URL` | Used by the CI drift-check step to reach production Postgres | GitHub Actions repo secret (`gh secret list`) | no | yes (CI) |
 | `ORACLE_RUN_VECTOR_INDEXES` | Opt-in switch for expensive `99_vector_indexes.sql` migration step | shell/env when intentionally running vector index creation | optional | optional |
 | `NEXT_PUBLIC_GIT_SHA` | Build metadata injected by `apps/web/next.config.ts` for admin display | generated at build time | no | no |
@@ -62,13 +45,8 @@ The brain owns the Supabase **session pooler** (port 5432): it allows 15 clients
 | `AZURE_TENANT_ID` | Entra ID tenant GUID for the Graph backend tenant directory pull | `.env.local`, Vercel | optional | optional |
 | `AZURE_GRAPH_CLIENT_ID` | Entra app (Application) ID — same `TheOracle` app as SSO | `.env.local`, Vercel | optional | optional |
 | `AZURE_GRAPH_CLIENT_SECRET` | Client secret for app-only Graph client_credentials calls. Distinct from the SSO secret (which lives in Supabase). | `.env.local`, Vercel | optional | optional |
-| `TEAMS_NOTIFICATION_PRIVATE_KEY` | PEM key the webhook uses to decrypt Graph transcript notifications | Vercel (webhook) | optional | yes for Teams ingestion |
-| `TEAMS_WEBHOOK_CLIENT_STATE` | Shared secret on every notification (webhook verifies, worker sets) | Vercel | optional | yes for Teams ingestion |
-| `TEAMS_NOTIFICATION_URL` | Public webhook URL the worker registers as the subscription target | none: only the workers removed in #398 read it | no | no |
 | `ORACLE2_SEAL_PUBLIC_KEY` | Hex-encoded 32-byte Ed25519 public key for seal verification (oracle_brain.seal). **UNKNOWN until host wiring** — not yet set in any environment. | TBD (host) | optional | TBD |
 | `ORACLE2_SEAL_SIGNER_KEY_FILE` | Path string to a file holding the hex-encoded 32-byte Ed25519 private key for the isolated signer child. The parent process holds only this path and never reads the file into Python objects. The signer child is spawned with a scrubbed environment that carries the path; key material is loaded only inside the child (`python -m oracle_brain.seal_signer`). There is no `ORACLE2_SEAL_PRIVATE_KEY*` variable in the parent environment. **UNKNOWN until host wiring.** | TBD (host) | optional | TBD |
-| `TEAMS_NOTIFICATION_PUBLIC_CERT` | Base64 DER public cert Graph encrypts notifications with | none: only the workers removed in #398 read it | no | no |
-| `TEAMS_NOTIFICATION_CERT_ID` | Identifier for the cert above (`oracle-teams-adhoc-1`) | none: only the workers removed in #398 read it | no | no |
 | `RECALL_API_KEY` | Recall.ai API key — creates Teams meeting bots and sends bot chat messages | Vercel | optional | yes for live Teams participation |
 | `RECALL_WEBHOOK_SECRET` | `whsec_…` signature secret — verifies real-time `transcript.data` webhooks from Recall | Vercel | optional | yes for live Teams participation |
 | `RECALL_BASE_URL` | Recall.ai region endpoint. POP Creations workspace is `https://us-east-1.recall.ai` | Vercel | optional | yes for live Teams participation |

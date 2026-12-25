@@ -591,7 +591,7 @@ def import_bucket(user: Annotated[User, Depends(require_admin)]) -> dict[str, An
                 uploaded_by=user.auth_user_id,
             )
         except Exception as exc:  # noqa: BLE001 - one file never stops the import (#2015)
-            logger.exception("import failed for %s", key)
+            logger.exception("import failed for one file")
             errors.append({"key": key, "error": f"not imported: {type(exc).__name__}"})
             continue
         if result.get("duplicate"):
@@ -660,7 +660,7 @@ def import_folder(
                 uploaded_by=user.auth_user_id,
             )
         except Exception as exc:  # noqa: BLE001 - one file never stops the import (#2015)
-            logger.exception("import failed for %s", str(relative))
+            logger.exception("import failed for one file")
             errors.append({"key": str(relative), "error": f"not imported: {type(exc).__name__}"})
             continue
         if result.get("duplicate"):

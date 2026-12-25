@@ -6,10 +6,7 @@ message text.
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
-import re
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -18,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from psycopg.types.json import Json
 from pydantic import AwareDatetime, BaseModel, Field, JsonValue, StringConstraints
 
-from brain.api.deps import User, require_admin
+from brain.api.deps import User, require_admin, require_log_reader
 from brain.config import get_settings
 from brain.db import INTAKE_BACKFILL_LANE, get_pool
 from brain.intake.collect import ORIGINS
@@ -29,22 +26,11 @@ router = APIRouter()
 VERDICTS = frozenset({"pending", "kept", "dropped"})
 
 
-@router.get("/intake/cost-logs", include_in_schema=False)
-def hourly_intake_cost_logs(
-    request: Request, response: Response
-) -> dict[str, list[dict[str, str | float]]]:
+@router.get(
+    "/intake/cost-logs", include_in_schema=False, dependencies=[Depends(require_log_reader)]
+)
+def hourly_intake_cost_logs(response: Response) -> dict[str, list[dict[str, str | float]]]:
     """A dedicated credential can read only the cost fields from hourly intake logs."""
-    verifier = get_settings().brain_intake_log_reader_sha256
-    scheme, _, token = request.headers.get("authorization", "").partition(" ")
-    if (
-        not re.fullmatch(r"[a-f0-9]{64}", verifier or "")
-        or scheme != "Bearer"
-        or not re.fullmatch(r"[a-zA-Z0-9]{48}", token)
-        or not hmac.compare_digest(hashlib.sha256(token.encode("ascii")).hexdigest(), verifier)
-    ):
-        raise HTTPException(
-            status_code=401, detail="Unauthorized", headers={"Cache-Control": "no-store"}
-        )
     response.headers["Cache-Control"] = "no-store"
     return {"runs": recent_intake_cost_logs()}
 
@@ -492,6 +478,7 @@ def clickup_product_links(
 async def clickup_webhook(request: Request) -> dict[str, Any]:
     """ClickUp calls this on every task change; signed with the webhook's secret."""
     from brain.intake import clickup_path
+    from brain.intake.clickup_replies import queue_task
 
     body = await request.body()
     try:
@@ -510,6 +497,8 @@ async def clickup_webhook(request: Request) -> dict[str, Any]:
         ):
             raise HTTPException(status_code=401, detail="bad signature")
         n = clickup_path.insert_events(conn, clickup_path.webhook_events(payload))
+        if n and clickup_path.is_reply(payload):
+            queue_task(conn, str(payload["task_id"]))
         conn.commit()
     return {"recorded": n}
 

@@ -17,15 +17,9 @@ from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import httpx
-
-from brain.graph_ms import get_retry
-from brain.intake.sizing import CLICKUP
-
 logger = logging.getLogger(__name__)
 
 _WS_RE = re.compile(r"\s+")
-UNRESOLVED_PREFIX = "unresolved_option("
 
 
 def _one_line(value: Any) -> str:
@@ -66,38 +60,6 @@ class DecodedCustomField:
 
     def to_header_line(self) -> str:
         return f"Field [{self.field_id}] {_one_line(self.name)}: {_one_line(self.display_value)}"
-
-
-def fetch_list_fields(
-    client: httpx.Client,
-    list_id: str,
-    *,
-    cache: dict[str, dict[str, dict[str, Any]]] | None = None,
-) -> dict[str, dict[str, Any]]:
-    """Fetch and index custom field definitions for one ClickUp list by field ID."""
-    lid = str(list_id or "")
-    if not lid:
-        return {}
-    if cache is not None and lid in cache:
-        return cache[lid]
-    try:
-        resp = get_retry(client, f"{CLICKUP}/list/{lid}/field").json()
-    except httpx.HTTPStatusError as exc:
-        if exc.response.status_code in (403, 404):
-            mapping: dict[str, dict[str, Any]] = {}
-            if cache is not None:
-                cache[lid] = mapping
-            return mapping
-        raise
-    fields = resp.get("fields") or []
-    mapping = {
-        str(f["id"]): f
-        for f in fields
-        if isinstance(f, dict) and f.get("id") is not None
-    }
-    if cache is not None:
-        cache[lid] = mapping
-    return mapping
 
 
 def _semantic_role(field_name: str) -> str | None:

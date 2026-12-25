@@ -503,14 +503,13 @@ def reconcile_mailbox(
         if folder in excluded or m.get("isDraft"):
             continue
         present.add(pid)
-        if pid in recent or ext in withdrawn:
+        # By mailbox id first: the list shortens an internet id of over 255 characters.
+        if pid in recent or ext in withdrawn or tracked_ids.get(pid) is False:
             continue
         if ext not in tracked_external:
             when = m.get("receivedDateTime")
             if floor is not None and when and _parse(when) >= floor:
                 missed.append((pid, folder, ext, _parse(when)))
-            continue
-        if tracked_ids.get(pid) is False:
             continue
         pending.append((pid, folder, ext))
     for i in range(0, len(pending), BATCH):

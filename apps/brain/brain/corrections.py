@@ -389,9 +389,6 @@ def apply_renames(conn: Any, corrections: Corrections) -> int:
     return renamed
 
 
-ENTITY_EDIT_FIELDS = ("entity_type", "alias_add", "alias_remove")
-
-
 def apply_entity_edits(conn: Any, corrections: Corrections) -> int:
     """Force entity-level ``edit`` payload fields onto the entity rows (G2).
 

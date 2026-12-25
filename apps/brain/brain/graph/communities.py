@@ -2548,32 +2548,6 @@ def _vet_question_groups(  # noqa: C901 - over the limit before the check existe
     return out
 
 
-def vet_questions(
-    conn: psycopg.Connection,
-    questions: list[str],
-    people: list[str],
-    frontier: _Frontier,
-    settings: Settings,
-    *,
-    departments: list[str] | None = None,
-) -> dict[str, dict[str, Any]]:
-    """Vet candidate questions against everything the brain knows.
-
-    Returns ``{question: {answered, importance, person, department}}`` for the
-    questions the check actually judged. A question missing from the result
-    was not checked (model or embedding failure) and must not be stored.
-    """
-    if not questions:
-        return {}
-    return _vet_question_groups(
-        conn,
-        [(questions, people)],
-        frontier,
-        settings,
-        departments=departments,
-    )[0]
-
-
 def _worth_asking(verdicts: dict[str, dict[str, Any]], limit: int) -> list[str]:
     """Unanswered, important questions — the most important ``limit`` of them."""
     good = [

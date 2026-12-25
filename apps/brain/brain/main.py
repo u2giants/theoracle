@@ -28,6 +28,7 @@ from brain.api.insights import router as insights_router
 from brain.api.intake import router as intake_router
 from brain.api.interview import router as interview_router
 from brain.api.learnings import router as learnings_router
+from brain.api.logs import router as logs_router
 from brain.api.map import router as map_router
 from brain.api.mcp import router as mcp_router
 from brain.api.meetings import router as meetings_router
@@ -92,6 +93,7 @@ app.include_router(decisions_router)
 app.include_router(proactive_router)
 app.include_router(learnings_router)
 app.include_router(intake_router)
+app.include_router(logs_router)
 app.include_router(interview_router)
 app.include_router(models_router)
 app.include_router(recommend_router)

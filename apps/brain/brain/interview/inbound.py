@@ -52,7 +52,6 @@ TENANT_EMAIL_DOMAIN = "popcre.com"
 # replies are chosen through strings(lang) at the call sites (plan step 2.1).
 _EN = strings("en")
 REPLY_STOPPED = _EN.reply_stopped
-REPLY_SKIPPED = _EN.reply_skipped
 REPLY_ANSWERED = _EN.reply_answered
 
 # The bot sends its access token to this address, so only Microsoft's own

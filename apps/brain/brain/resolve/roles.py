@@ -261,12 +261,3 @@ def lift_person_roles(conn: Any) -> dict[str, int]:
     stats["steps_relifted"] = relift_flow_steps(conn)
     logger.info("lift_person_roles %s", stats)
     return stats
-
-
-def role_for_person(conn: Any, person_entity_id: str) -> str | None:
-    """The lifted Role entity for one Person entity, if any."""
-    row = conn.execute(
-        "SELECT role_entity_id::text FROM cmap.person_role_map WHERE person_entity_id = %s",
-        (person_entity_id,),
-    ).fetchone()
-    return str(row[0]) if row else None
