@@ -1793,6 +1793,12 @@ def test_erased_text_does_not_return_in_a_quote(db: Any, storage: Any, key: str)
     ingest.ingest_thread(db, "email", key, "t", T0)
     texts = _usable_texts(db, storage, key)
     assert texts == ["own reply"]
+    # Nor may the model that sorts new mail read it.
+    from brain.intake.gate import _load_gate_candidates
+
+    db.execute("UPDATE cmap.intake_thread SET verdict = 'pending'")
+    (waiting,) = _load_gate_candidates(db, origin="email", thread_prefix=key)
+    assert "withheld" not in str([i["body_text"] for i in waiting["items"]])
 
 
 def test_a_large_group_of_identical_mail_is_erased(db: Any, storage: Any) -> None:

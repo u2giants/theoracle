@@ -690,6 +690,7 @@ def test_forwarded_approval_survives_cleaning_and_gate() -> None:
     conn.execute.return_value.fetchall.side_effect = [
         [("email", "t1", None, "digest")], [("author", "FYI", raw, [])]
     ]
+    conn.execute.return_value.fetchone.return_value = (False,)  # no erased email
     candidate, = _load_gate_candidates(conn)
     assert "Approved" in candidate["items"][0]["body_text"]
 
