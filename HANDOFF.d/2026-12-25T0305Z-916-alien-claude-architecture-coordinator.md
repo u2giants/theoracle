@@ -46,7 +46,7 @@ The review and seven plans are filed. **No fix is started: no branch, pull reque
 | 1 | [#2269](https://github.com/u2giants/theoracle/issues/2269) | The web database toolkit remembers 94 old tables | `packages/db`, `pr-check.yml`, the quirks guide | now |
 | 2 | [#2268](https://github.com/u2giants/theoracle/issues/2268), steps 1 to 3 | Nothing checks that website and brain agree on data | `api/decisions.py`, `apps/web`, `pr-check.yml` | #2269 merged |
 | 2 | [#2264](https://github.com/u2giants/theoracle/issues/2264), steps 5 and 6 | Create the second service and switch over | Coolify, `docs/deployment.md` | its steps 1 to 4 live, and the release slot is ours |
-| 3 | [#2266](https://github.com/u2giants/theoracle/issues/2266) | Job rules are spread over many lists | `worker.py`, `db.py`, `chain.py`, 38 callers | #2264 steps 1 to 4 merged, and #2101 and #2108 closed |
+| 3 | [#2266](https://github.com/u2giants/theoracle/issues/2266) | Job rules are spread over many lists | `worker.py`, `db.py`, `chain.py`, 38 callers | #2264 steps 1 to 4 merged, and #2101, #2108, #2280 and #2295 closed |
 | 4 | [#2267](https://github.com/u2giants/theoracle/issues/2267) | 54 modules depend on each other in one loop | many files | #2266 and #2268 steps 1 to 3 merged, and #2102, #2103 and #2110 closed. Its step 1 (the advisory check) may merge earlier |
 | 5 | [#2268](https://github.com/u2giants/theoracle/issues/2268), steps 4 and 5 | The remaining web areas | `apps/web`, `api/` | #2267 step 2 merged, and only if the first area proved worthwhile |
 
@@ -83,14 +83,24 @@ Findings and line numbers were taken at commit [a7765d90](https://github.com/u2g
 | [#2257](https://github.com/u2giants/theoracle/pull/2257) | `contradictions.py`, `api/map.py` | #2267 |
 | [#2250](https://github.com/u2giants/theoracle/pull/2250), [#2251](https://github.com/u2giants/theoracle/pull/2251) | `extract/relations.py` | #2266 |
 | [#2042](https://github.com/u2giants/theoracle/pull/2042) (draft, conflicts) | `__main__.py`, `worker.py` | #2264, #2266 |
-| Chat "4. Performance & Efficiency Audit ORacle" on 916-alien | may file new issues on the same files | all |
+| Performance review, chat "4. Performance & Efficiency Audit ORacle" on 916-alien, issues [#2278](https://github.com/u2giants/theoracle/issues/2278) to [#2307](https://github.com/u2giants/theoracle/issues/2307), filed 9:59 PM EST | see the next table | #2263 to #2266 |
 
-Check this list again before starting each session. Do not edit, merge or close those pull requests.
+**Performance issues that change the same code.** Found by searching those 30 plans for our file names. The order is a recommendation; agree it with whoever runs them.
+
+| Performance issue | Same code as | Recommended order |
+|---|---|---|
+| [#2297](https://github.com/u2giants/theoracle/issues/2297), paying again for suggestions already judged | #2263, `run_recommend` | #2263 first, because it is about privacy |
+| [#2291](https://github.com/u2giants/theoracle/issues/2291), department questions copy the whole department | #2265, `_graph_context` | one after the other, never together |
+| [#2290](https://github.com/u2giants/theoracle/issues/2290), [#2296](https://github.com/u2giants/theoracle/issues/2296), [#2300](https://github.com/u2giants/theoracle/issues/2300) | #2265, `graph/project.py` | one after the other |
+| [#2295](https://github.com/u2giants/theoracle/issues/2295), one worker for all decision jobs | #2264, worker start-up in `__main__.py` | #2295 first if already started, otherwise #2264 step 2 first |
+| [#2280](https://github.com/u2giants/theoracle/issues/2280), workers sort the whole waiting list | #2266, `worker.py` and the "already queued" checks | #2280 and #2295 before #2266, which must keep whatever they change |
+
+Check these lists again before starting each session. Do not edit, merge or close those pull requests.
 
 ## 6. Exact next steps
 
 1. **Check the ground.** Read [AGENTS.md](https://github.com/u2giants/theoracle/blob/main/AGENTS.md), this file, [#2270](https://github.com/u2giants/theoracle/issues/2270), the seven issues, the open pull requests and the newest comments on [#768](https://github.com/u2giants/theoracle/issues/768). *You'll know it worked when* you can say who holds the Brain release slot, who is next, and which files other sessions have open.
-2. **Tell the maintainability coordinator** which files you will touch and when, and agree on two points: #2265 merges its small `answer.py` change before #2103 starts splitting that file, or after it finishes; and #2266 and #2267 wait as in section 3. *You'll know it worked when* it has answered. If its chat is closed, read its handoff and issue states and carry on.
+2. **Tell the maintainability coordinator, and the performance coordinator if there is one,** which files you will touch and when. Agree on the performance order in section 5, and on two points: #2265 merges its small `answer.py` change before #2103 starts splitting that file, or after it finishes; and #2266 and #2267 wait as in section 3. *You'll know it worked when* each has answered. If a chat is closed, read its handoff and issue states and carry on. If #2280 or #2295 has no owner once everything else #2266 needs is done, start #2266 without it and say so on that issue.
 3. **Start the four order-1 sessions,** #2263 first. One nested session per issue, each in its own worktree cut from current `main`, with the brief below. *You'll know it worked when* each start returned a session id and four are running.
 4. **Start each later session as soon as its "Start when" is met.** Verify the merge on GitHub first. Do not wait for a whole group. Resume #2264 and #2268 in their original sessions. *You'll know it worked when* the new session is running and no two running sessions edit the same file.
 5. **Arrange releases.** One Brain release at a time, following "Release steps" in [docs/deployment.md](https://github.com/u2giants/theoracle/blob/main/docs/deployment.md). Ask for the slot on #768, where other sessions already queue. Release #2263 steps 1 to 3 as early as you can. Give #2264 step 5 a release of its own. *You'll know it worked when* health is good, the live version matches the released commit, and `GET /worker/drain` shows `"draining": false`.
@@ -129,6 +139,6 @@ Give each session this text with the issue number filled in, plus its "Start whe
 - **How many recommendations are affected is unknown.** #2263 step 6 measures it. Some old ones will disappear because their sources cannot be proven. That is intended.
 - **Whether two graphs fit in memory is unknown.** #2265 step 1 measures it before anything is built.
 - **Coolify's present settings for the brain are unknown.** #2264 step 1 records them. Its section 13 has the fallback.
-- **Two coordinators work in one repository.** This is the largest risk. Section 3 puts the overlapping issues last for that reason.
-- **Order decision, December 24, 2026:** privacy first, then faults that people can meet, then structure. #2266 and #2267 come after the maintainability work, because they touch most of the same files.
+- **Two or three coordinators work in one repository.** This is the largest risk. Section 3 puts the overlapping issues last for that reason.
+- **Order decision, December 24, 2026:** privacy first, then faults that people can meet, then structure. #2266 and #2267 come after the maintainability work and the queue fixes, because they touch most of the same files.
 - **#2268 may stop after its first area.** Its plan says when. Stopping there with the reason recorded on the issue counts as finished.
