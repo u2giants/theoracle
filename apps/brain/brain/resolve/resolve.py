@@ -86,6 +86,7 @@ from brain.resolve.index import (
 from brain.resolve.waiting import (
     MENTION_DUE,
     MENTION_WAITS,
+    SOURCE_OPEN,
     rare_names_may_wait,
     set_rare_aside,
     waiting_count,
@@ -460,7 +461,7 @@ _MENTION_COLUMNS = (
     "m.quote, s.title, m.embedding IS NOT NULL, s.created_at, c.ordinal "
     "FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
     "JOIN cmap.source s ON s.id = c.source_id "
-    f"WHERE {MENTION_DUE} "
+    f"WHERE {MENTION_DUE} AND {SOURCE_OPEN} "
 )
 
 
@@ -476,10 +477,10 @@ _known_after: list[tuple[int, str]] = []
 
 
 def _ranked_sources(conn: psycopg.Connection) -> list[tuple[int, str]]:
-    """Every source as (kind, id), documents first."""
+    """Every source whose names may be linked as (kind, id), documents first."""
     rank = " ".join(f"WHEN {group} THEN {n}" for n, group in enumerate(_ORIGIN_GROUPS))
     rows = conn.execute(
-        f"SELECT CASE {rank} END, s.id::text FROM cmap.source s"
+        f"SELECT CASE {rank} END, s.id::text FROM cmap.source s WHERE {SOURCE_OPEN}"
     ).fetchall()
     return sorted((int(kind), str(sid)) for kind, sid in rows)
 
@@ -520,7 +521,9 @@ def _link_waiting_names(
             "SELECT m.id::text, m.entity_type, m.surface_name, m.normalized_name, "
             "a.entity_id::text FROM cmap.mention m JOIN cmap.entity_alias a "
             "ON a.entity_type = m.entity_type AND a.normalized_name = m.normalized_name "
-            f"WHERE {MENTION_WAITS}"
+            "JOIN cmap.chunk c ON c.id = m.chunk_id "
+            "JOIN cmap.source s ON s.id = c.source_id "
+            f"WHERE {MENTION_WAITS} AND {SOURCE_OPEN}"
         ).fetchall()
     try:
         _commit_known(rows, corrections, vec_cache, found)
@@ -591,7 +594,8 @@ def _load_unresolved(
         return _ordered(rows)
     rank = " ".join(f"WHEN {group} THEN {n}" for n, group in enumerate(_ORIGIN_GROUPS))
     sources = conn.execute(
-        f"SELECT s.id::text, CASE {rank} END FROM cmap.source s ORDER BY s.id"
+        f"SELECT s.id::text, CASE {rank} END FROM cmap.source s "
+        f"WHERE {SOURCE_OPEN} ORDER BY s.id"
     ).fetchall()
     mentions: list[Mention] = []
     for number, group in enumerate(_ORIGIN_GROUPS):
@@ -1234,7 +1238,7 @@ def _drop_unrewritable(conn: psycopg.Connection, entity_ids: list[str]) -> None:
             f"WHERE m.entity_id = e.id AND {SHARED_SOURCE_SQL}) "
             # The new copy may still be on its way to naming this entity.
             "AND NOT EXISTS (SELECT 1 FROM cmap.source s "
-            "WHERE s.id = ANY(e.rewrite_sources) AND s.retracted_at IS NULL "
+            f"WHERE s.id = ANY(e.rewrite_sources) AND {SOURCE_OPEN} "
             "AND (s.read_state IN ('queued', 'reading', 'extracting') OR EXISTS ("
             "SELECT 1 FROM cmap.job j "
             "WHERE j.kind IN ('read_source', 'classify_extract', 'relations') "
@@ -1644,9 +1648,14 @@ def _commit_wave(
             alive = {
                 str(r[0])
                 for r in conn.execute(
-                    "SELECT id::text FROM cmap.mention WHERE id = ANY(%s::uuid[]) "
+                    "SELECT m.id::text FROM cmap.mention m "
+                    "JOIN cmap.chunk c ON c.id = m.chunk_id "
+                    "JOIN cmap.source s ON s.id = c.source_id "
+                    "WHERE m.id = ANY(%s::uuid[]) "
                     # One interview answer's resolve may have linked it first.
-                    "AND entity_id IS NULL FOR KEY SHARE",
+                    "AND m.entity_id IS NULL "
+                    # A paper can be closed while the batch runs.
+                    f"AND {SOURCE_OPEN} FOR KEY SHARE OF m",
                     (mention_ids,),
                 ).fetchall()
             }
