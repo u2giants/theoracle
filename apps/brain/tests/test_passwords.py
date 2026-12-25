@@ -376,3 +376,8 @@ def test_an_older_copy_loses_the_same_secrets(asked: list[str]) -> None:
         "text": f"Kim: {PASSWORD_REMOVED}\nKim: {PASSWORD_REMOVED}\nKim: Ship the sunflower",
         "n": [1, PASSWORD_REMOVED],
     }
+
+
+def test_other_words_do_not_pass_for_a_removed_password() -> None:
+    assert same_text(f"use {PASSWORD_REMOVED} today", f"use {PW} today")
+    assert not same_text(f"use {PASSWORD_REMOVED} today", "use the old door today")
