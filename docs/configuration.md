@@ -63,7 +63,7 @@ Oracle 2 and the old workers were removed in #398 (2026-11-04); variables used o
 | `RECALL_REALTIME_WEBHOOK_URL` | Public URL Recall should call for `transcript.data` events. | `https://oracle.designflow.app/api/teams/live/recall` | optional | required for live Teams participation | Used by `/api/teams/live/start` when creating a bot. |
 | `MICROSOFT_BOT_APP_ID` | Azure Bot / Teams app bot App ID. | Azure Bot registration | optional | required to add Oracle from Teams | Set in **Vercel**. The Azure Bot messaging endpoint is `/api/teams/bot/messages`. |
 | `MICROSOFT_BOT_APP_PASSWORD` | Bot client secret/password used by Bot Framework auth. | Azure Bot registration / app registration secret | optional | required to add Oracle from Teams | Set in **Vercel** only. Never expose to the browser. |
-| `MICROSOFT_BOT_TENANT_ID` | Tenant ID for single-tenant Bot Framework auth. | Entra tenant ID | optional | optional | If unset, the bot auth is configured as multi-tenant. |
+| `MICROSOFT_BOT_TENANT_ID` | Tenant ID for single-tenant Bot Framework auth. | Entra tenant ID | optional | required | Production refuses to start the bot without it (#2083). Elsewhere, if unset, the bot auth is configured as multi-tenant. |
 
 `.env.local` lives at the **monorepo root**. Next.js, the migration runner, the smoke runners, and the wet-test runner all load it explicitly via `dotenv` from there. Next.js's default behavior of reading `.env.local` only from the app directory is overridden in `apps/web/next.config.ts`.
 
@@ -170,6 +170,7 @@ Read by `apps/brain/brain/config.py`, passed through `apps/brain/deploy/compose.
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `BRAIN_MIGRATE_REPLAY_ALL` | `false` | `#2104`. `true` runs every brain setup file at start-up, not only new or changed ones. When to use it: `docs/agents/13-deployment.md`, "Brain setup files". Set it back to `false` afterwards. |
 | `BRAIN_COMMUNITY_PRUNE_ENABLED` | `true` | Step A1. After each successful summary build, delete stored summaries older than the newest two map versions unless a recommendation or review flag points at them. `false` keeps every old summary (answers still read only the current version). |
 | `BRAIN_ANSWER_CONTEXT_TOKENS` | `12000` | Step C4. Hard token ceiling for one answer's assembled context (function report → ordered flow → relations → quotes → passages). The answer never exceeds it; ScaleDown compression is an optimisation, never a correctness dependency. |
 | `BRAIN_INTAKE_ENABLED` | `false` | Message intake (`plan_pm_message_intake.md` step 1.6, `#607`). Master switch for the hourly `intake_ingest` sweep (`maybe_queue_intake`). The scheduler can use an already queued unscoped collector sweep for its hourly run. Ordinary collector completions do not reset the hourly clock. Off during Step 3.1 (use explicit CLI `--days 14` / `--thread-prefix` triggers); requires `BRAIN_INTAKE_MAX_USD`. |
