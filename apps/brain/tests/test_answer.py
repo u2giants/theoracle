@@ -2300,13 +2300,13 @@ def test_map_lines_show_how_old_their_evidence_is() -> None:
         "from": "a", "to": "b", "rel_type": "PRECEDES", "weight": 1, "score": 1.0,
         "descriptions": ["A comes first"], "stances": "{}",
     }
-    recent = datetime.now(UTC).date() - timedelta(days=answer_mod.OLD_EVIDENCE_DAYS)
+    recent = datetime.now(UTC).date() - timedelta(days=answer_mod.STALE_DAYS)
     text = answer_mod._render_graph(
         nodes,
         [{**edge, "evidence_date": date(2023, 2, 13)}, {**edge, "evidence_date": recent}, edge],
     )
     old_line, recent_line, undated = text.split("EDGES:\n")[1].split("\n")
-    assert "[latest evidence 2023-02-13, more than two years old" in old_line
+    assert "[latest evidence 2023-02-13, more than 18 months old" in old_line
     assert f"[latest evidence {recent.isoformat()}] A comes first" in recent_line
     assert "evidence" not in undated
 

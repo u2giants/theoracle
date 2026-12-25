@@ -84,7 +84,7 @@ from brain.db import get_pool
 from brain.embed import embed_texts, vector_literal
 from brain.extract.relations import DEFAULT_MAX_FRONTIER_CALLS, _complete_items
 from brain.feedback import disputed_statements, same_statement
-from brain.flow_understanding import load_main_flows, main_flow_lines
+from brain.flow_understanding import STALE_DAYS, load_main_flows, main_flow_lines
 from brain.function_assign import (
     _call_decision_classify,
     load_functions,
@@ -2042,9 +2042,11 @@ def _apply_fact_corrections(
         edit = corrections.relation_edit_for(from_keys, to_keys, rel_type)
         if edit is not None:
             apply_edge_edit(edge, edit.payload)
-        if edit is not None or verdict is not None:
-            # A person vouched for this line, so its old papers do not date it.
-            edge.pop("evidence_date", None)
+        # A person vouching for a line is evidence of that day, and ages like it.
+        vouched = [item.at.date() for item in (verdict, edit) if item is not None]
+        if vouched:
+            seen = edge.get("evidence_date")
+            edge["evidence_date"] = max([*vouched, seen] if seen else vouched)
         if verdict is not None and verdict.action == "confirm":
             confirmed_edges.append(edge)
         else:
@@ -4390,15 +4392,12 @@ def _stance_words(stances: str) -> str:
     return f"[{'; '.join(known)}]" if known else ""
 
 
-OLD_EVIDENCE_DAYS = 730
-
-
 def _evidence_words(latest: date | None) -> str:
     """Date a map line, so an old practice does not read as today's."""
     if latest is None:
         return ""
-    old = (datetime.now(UTC).date() - latest).days > OLD_EVIDENCE_DAYS
-    note = ", more than two years old, may no longer be true" if old else ""
+    old = (datetime.now(UTC).date() - latest).days > STALE_DAYS
+    note = ", more than 18 months old, may be out of date" if old else ""
     return f" [latest evidence {latest.isoformat()}{note}]"
 
 

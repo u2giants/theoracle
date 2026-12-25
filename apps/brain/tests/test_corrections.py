@@ -388,7 +388,7 @@ def test_rejected_entity_never_reaches_answers(
     assert entities_block.strip().startswith("- [Step] approval step")
 
 
-def test_a_line_a_person_confirmed_is_not_called_old(
+def test_a_confirmed_line_is_dated_by_the_confirmation_and_ages(
     monkeypatch: pytest.MonkeyPatch, db: Any
 ) -> None:
     _seed_map(db, "olditem")
@@ -402,8 +402,16 @@ def test_a_line_a_person_confirmed_is_not_called_old(
     lines = fake.prompts[0].split("EDGES:", 1)[1].split("\n")
     (confirmed,) = [line for line in lines if "-[PERFORMS]->" in line]
     (other,) = [line for line in lines if "-[CAUSES]->" in line]
-    assert "latest evidence" not in confirmed
-    assert "[latest evidence 2022-05-20, more than two years old" in other
+    today = db.execute("SELECT max(at)::date FROM cmap.correction").fetchone()[0]
+    assert f"[latest evidence {today.isoformat()}]" in confirmed
+    assert "[latest evidence 2022-05-20, more than 18 months old" in other
+
+    db.execute("UPDATE cmap.correction SET at = '2023-01-10'")
+    db.commit()
+    answer_question("What is the approval step?", mode="local")
+    lines = fake.prompts[-1].split("EDGES:", 1)[1].split("\n")
+    (aged,) = [line for line in lines if "-[PERFORMS]->" in line]
+    assert "[latest evidence 2023-01-10, more than 18 months old" in aged
 
 
 # ------------------------------------------- #520 G4: feedback on an answer
