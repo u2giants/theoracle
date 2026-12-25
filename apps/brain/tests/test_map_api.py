@@ -272,6 +272,14 @@ def test_a_department_card_keeps_its_newest_text_after_a_newer_build(
     db.commit()
     assert cards() == {}
 
+    # Unless the text was asked about that source and kept.
+    db.execute(
+        "UPDATE cmap.community SET cleared_ids = ARRAY[%s::uuid] WHERE level = 1",
+        (seeded["transcript_id"],),
+    )
+    db.commit()
+    assert cards() == before
+
 
 def test_function_cards_read_the_stored_name_counts(
     seeded_with_issues: dict[str, Any],

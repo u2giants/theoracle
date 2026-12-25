@@ -362,6 +362,57 @@ def test_a_source_closed_during_a_build_does_not_block_its_department(
     _written_departments(db, source)
 
 
+def test_a_department_reads_a_topic_cleared_for_a_closed_source(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#1921: asked and found clean, the topic is read and keeps the source listed."""
+    source = _locked_source_map(monkeypatch, db)
+    ask = communities_mod._ask_with_retry
+    other = _seed_text(db, "The line feeds Acme, which ships to Big Box.", "still-open")
+    acme, box, line = (
+        _mention(db, other, kind, name, _entity_id(db, name))
+        for kind, name in (
+            ("Vendor", "Acme Factory"),
+            ("Customer", "Big Box"),
+            ("System", "Line 7"),
+        )
+    )
+    _relation(db, other, acme, box, "PRODUCES", "the factory ships", confidence=0.9)
+    _relation(db, other, line, acme, "DEPENDS_ON", "the line feeds", confidence=0.9)
+    db.commit()
+    run_project()
+    run_communities()
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', map_eligible = false "
+        "WHERE id = %s",
+        (source,),
+    )
+    db.execute(
+        "UPDATE cmap.community SET cleared_ids = ARRAY[%s::uuid] "
+        "WHERE level = 0 AND %s = ANY(source_ids::text[])",
+        (source, source),
+    )
+    db.execute(
+        "UPDATE cmap.community SET incomplete = true, content_hash = 'old' "
+        "WHERE level IN (0, 1, 2)"
+    )
+    db.commit()
+
+    def no_topics(*args: Any) -> Any:
+        return None if args[1] == communities_mod.SCOPE_L0 else ask(*args)
+
+    monkeypatch.setattr(communities_mod, "_ask_with_retry", no_topics)
+    assert run_communities()["topics_left_closed"] == 0
+
+    for level in (1, 2):
+        assert db.execute(
+            "SELECT content_hash IS NOT NULL, %s = ANY(source_ids::text[]), "
+            "%s = ANY(cleared_ids::text[]) FROM cmap.community WHERE level = %s "
+            "ORDER BY graph_version DESC LIMIT 1",
+            (source, source, level),
+        ).fetchone() == (True, True, True), level
+
+
 def _locked_source_map(monkeypatch: pytest.MonkeyPatch, db: Any) -> str:
     """Two topics, their department and the company, all due for a rewrite.
 

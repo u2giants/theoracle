@@ -323,7 +323,8 @@ def get_function_cards(user: Annotated[User, Depends(current_user)]) -> dict[str
             " WHERE r.function_id = f.id AND r.level = 1 AND r.report_md IS NOT NULL "
             " AND NOT EXISTS (SELECT 1 FROM unnest(r.source_ids) x "
             "  JOIN cmap.source s ON s.id = x WHERE s.retracted_at IS NOT NULL "
-            "  OR s.visibility_scope <> 'workspace') "
+            "  OR (s.visibility_scope <> 'workspace' "
+            "   AND s.id <> ALL(COALESCE(r.cleared_ids, '{}')))) "
             " ORDER BY r.graph_version DESC LIMIT 1) c ON TRUE "
             "WHERE f.active ORDER BY f.sort, f.name"
         ).fetchall()
