@@ -9,6 +9,21 @@ read-when: Checking Oracle system intent, email privacy, or licensing judgment b
 
 Dated decisions by Albert (owner). Newest first. Quote his exact words.
 
+## 2026-12-25 ~11:00 AM EST — delivery date by shipping term, and the sample factory (Q143, Q144, Q145)
+
+Albert's exact words, typed in chat:
+
+"Q143: A, but only if you have a secure way of getting these passwords to the applications and services that legitimately need them and don't break anything. and /secrets-to-1password"
+"Q144: It depends on the shipping terms of the order. If the order is FOB, the delivery date is the handover in china. If the order is mDDP, the delivery date is the handover in china. if the order is POE, the delivery date is when the container is cleared, the invoices are paid, and the carriers have issued a Delivery ORder (D.O.). If the order terms are LDP/Warehouse, the delivery date is when the goods are available for pickup from our domestic warehouse (document this in /pop-business-rules and the repo knowledge base, and everywhere else relevant)"
+"Q145: 'Sample Vendor' = Factory from albert. I (albert) choose this."
+
+What each answer means for Oracle:
+
+- **Q144.** The company rule is owned by [What counts as the delivery date](https://github.com/popcre/shared-db/blob/main/docs/business-rules/shipping-terms-and-delivery-responsibility.md#what-counts-as-the-delivery-date-by-sales-order-term). Oracle finds the sales-order term first, then compares that term's event with the cancel date. It never calls an order late, or on time, from the sailing date. Where the event has no recorded date, Oracle says the delivery date is not known.
+- **Q144, not answered.** Which cancel date is right when ColdLion and the Order List disagree. Until answered, Oracle uses ColdLion's and says so.
+- **Q145.** Albert chooses the factory in Sample Vendor. Oracle may show him what it read in the emails, marked as such; it never fills in the choice, and the person who types the sample request date is not asked. Company rule: [The factory for a sample](https://github.com/popcre/shared-db/blob/main/docs/business-rules/product-development-workflow.md#the-factory-for-a-sample).
+- **Q143.** Allowed only with a secure delivery route and nothing broken. The subject is private and is described only on the questions page.
+
 ## 2026-12-25 ~8:49 AM EST — private text, AI refusals, sample dates and milestones (Q126, Q127, Q133, Q135)
 
 Albert's exact words, typed in chat:
