@@ -142,10 +142,15 @@ def test_without_a_model_nothing_passes(db: Any, monkeypatch: pytest.MonkeyPatch
 def chat(db: Any, monkeypatch: pytest.MonkeyPatch) -> tuple[str, list[bytes]]:
     key = f"synthetic-{uuid4()}"
     saved: list[bytes] = []
+    files: dict[str, bytes] = {}
 
     class Store:
-        def upload(self, _path: str, data: bytes, _type: str) -> None:
+        def upload(self, path: str, data: bytes, _type: str) -> None:
             saved.append(data)
+            files[path] = data
+
+        def download(self, path: str) -> bytes:
+            return files[path]
 
     monkeypatch.setattr(ingest.storage_mod, "get_storage", Store)
     db.execute(

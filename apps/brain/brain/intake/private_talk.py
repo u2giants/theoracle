@@ -256,7 +256,8 @@ def drop_private(conn: Any, turns: list[Turn], origin: str) -> Cut | None:
         return cut(turns, asked, answers)
     spent = conn.execute(
         "SELECT COALESCE(sum(usd), 0) FROM cmap.private_check "
-        "WHERE NOT stored AND rule = 'private' AND checked_at >= date_trunc('month', now())"
+        "WHERE NOT stored AND rule IN ('private', 'report') "
+        "AND checked_at >= date_trunc('month', now())"
     ).fetchone()[0]
     global _stopped_at
     if spent >= MONTHLY_USD:

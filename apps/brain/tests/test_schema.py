@@ -31,6 +31,7 @@ EXPECTED_TABLES = {
     "clickup_content_item",  # added by #768 (sql/064_clickup_content_recovery.sql)
     "openai_batch_item",  # added by #993 (sql/063_openai_batch_item.sql)
     "private_check",  # added by #520 (sql/153_private_check.sql)
+    "held_report",  # added by #1921 (sql/160_held_reports.sql)
     "flex_result_cache",  # added by #768 (sql/077_flex_result_cache.sql)
     "clickup_process_capture",
     "clickup_task_event",  # added by #768 (sql/055_clickup_task_path.sql)

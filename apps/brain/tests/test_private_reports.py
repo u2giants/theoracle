@@ -1,0 +1,300 @@
+"""A report that used a conversation now cut waits and is asked about the cut lines (#1921).
+
+Every line here is invented.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+from uuid import uuid4
+
+import pytest
+
+from brain.intake import ingest, private_reports
+from brain.intake.private_talk import PrivateTalkError
+from brain.intake.retract import retract_or_delete_source_data
+from tests.conftest import reseed
+from tests.test_intake_screen import T0
+from tests.test_private_talk import PRIVATE, _since, asked, chat  # noqa: F401  (fixtures)
+
+ORDINARY = "PO 4471 ships Friday."
+# The same fact as PRIVATE, without the word that made it private.
+RETOLD = "Pat is away for some weeks."
+
+
+@pytest.fixture()
+def judge(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """A model that knows the retold fact; the questions it was sent."""
+    prompts: list[str] = []
+
+    def chat_(_stage: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
+        prompt = messages[0]["content"]
+        prompts.append(prompt)
+        report = prompt.split("\nREPORT:\n")[1]
+        content = json.dumps({"says_or_implies": "Pat is away" in report})
+        return {"choices": [{"message": {"content": content}}]}
+
+    monkeypatch.setattr(private_reports, "stage_chat", chat_)
+    return prompts
+
+
+def _report(db: Any, source_id: str, text: str, level: int) -> str:
+    title = f"Report {uuid4()}"
+    findings = [{"text": "Orders ship.", "source_ids": [source_id]}]
+    function_id = None
+    if level == 1:
+        active = "SELECT id::text FROM cmap.function WHERE active ORDER BY name LIMIT 1"
+        if db.execute(active).fetchone() is None:
+            db.commit()
+            reseed()
+        function_id = db.execute(active).fetchone()[0]
+    row_id = function_id or str(uuid4())
+    db.execute("DELETE FROM cmap.community WHERE id = %s", (row_id,))
+    entity = str(uuid4())
+    db.execute(
+        "INSERT INTO cmap.community (id, level, title, report_md, findings, entity_ids, "
+        "graph_version, content_hash, function_id, source_ids) "
+        "VALUES (%s, %s, %s, %s, %s, %s::uuid[], 1, 'h', %s, %s::uuid[])",
+        (row_id, level, title, text, json.dumps(findings), [entity], function_id, [source_id]),
+    )
+    db.execute(
+        "INSERT INTO cmap.translation (kind, ref_id, field, lang, text) "
+        "VALUES ('community', %s, 'report_md', 'zh-CN', 'translated')",
+        (row_id,),
+    )
+    db.execute(
+        "INSERT INTO cmap.open_question (question, why, entity_ids, state, source_ids) "
+        "VALUES ('Who ships?', %s, %s::uuid[], 'open', %s::uuid[])",
+        (title, [entity], [source_id]),
+    )
+    return row_id
+
+
+def _current(db: Any, key: str) -> str:
+    return db.execute(
+        "SELECT source_id::text FROM cmap.intake_thread WHERE thread_key = %s", (key,)
+    ).fetchone()[0]
+
+
+def _stored_then_cut(db: Any, key: str, text: str, level: int) -> tuple[str, str, str]:
+    """Store the chat whole, write a report on it, then store it again cut."""
+    _since(db, "infinity")
+    ingest.ingest_thread(db, "teams_chat", key, "t", T0)
+    old = _current(db, key)
+    report = _report(db, old, text, level)
+    _since(db, "-infinity")
+    ingest.ingest_thread(db, "teams_chat", key, "t", T0)
+    db.commit()
+    return report, old, _current(db, key)
+
+
+def _shown(db: Any, report: str) -> tuple[Any, ...]:
+    return db.execute(
+        "SELECT report_md, source_ids::text[], rewrite_sources IS NOT NULL, "
+        "(SELECT count(*) FROM cmap.translation WHERE ref_id = c.id AND text = 'translated') "
+        "FROM cmap.community c WHERE id = %s",
+        (report,),
+    ).fetchone()
+
+
+def _question_cites(db: Any) -> set[str]:
+    rows = db.execute(
+        "SELECT unnest(source_ids)::text FROM cmap.open_question WHERE question = 'Who ships?'"
+    ).fetchall()
+    return {r[0] for r in rows}
+
+
+def _run(db: Any) -> None:
+    job = db.execute(
+        "SELECT id::text FROM cmap.job WHERE kind = 'check_held_reports' AND state = 'queued'"
+    ).fetchone()[0]
+    db.commit()
+    private_reports.handle_check_held_reports({"id": job})
+    db.commit()
+
+
+def _waiting(db: Any) -> int:
+    return db.execute("SELECT count(*) FROM cmap.held_report").fetchone()[0]
+
+
+@pytest.mark.parametrize("level", [0, 1, 2])
+def test_an_ordinary_report_waits_hidden_and_then_stays(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str], level: int  # noqa: F811
+) -> None:
+    key, _ = chat
+    report, old, new = _stored_then_cut(db, key, ORDINARY, level)
+    assert old != new
+    held = _shown(db, report)
+    assert held[0] != ORDINARY and held[3] == 0 and _waiting(db) == 1
+    assert old in _question_cites(db)  # withdrawn, so hidden
+
+    _run(db)
+    assert _shown(db, report) == (ORDINARY, [new], True, 1)
+    assert _question_cites(db) == {new} and _waiting(db) == 0
+    assert len(judge) == 1 and PRIVATE in judge[0].split("\nREPORT:\n")[0]
+    # The removed line is kept nowhere by the check.
+    jobs = db.execute("SELECT payload::text FROM cmap.job WHERE kind = 'check_held_reports'")
+    assert PRIVATE not in str(jobs.fetchall())
+
+
+@pytest.mark.parametrize("level", [0, 1, 2])
+def test_a_retold_fact_blanks_the_report(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str], level: int  # noqa: F811
+) -> None:
+    key, _ = chat
+    report, old, _new = _stored_then_cut(db, key, RETOLD, level)
+    _run(db)
+    held = _shown(db, report)
+    assert held[0] != RETOLD and held[3] == 0 and _waiting(db) == 0
+    assert old in _question_cites(db)
+
+
+@pytest.mark.parametrize("answer", ["down", "not json", '{"says_or_implies": "no"}'])
+def test_a_failed_or_unsure_check_blanks(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], monkeypatch: pytest.MonkeyPatch, answer: str  # noqa: F811,E501
+) -> None:
+    def reply(*_a: Any, **_k: Any) -> dict[str, Any]:
+        if answer == "down":
+            raise PrivateTalkError("no answer")
+        return {"choices": [{"message": {"content": answer}}]}
+
+    monkeypatch.setattr(private_reports, "stage_chat", reply)
+    key, _ = chat
+    report, _old, _new = _stored_then_cut(db, key, ORDINARY, 0)
+    _run(db)
+    assert _shown(db, report)[0] is None and _waiting(db) == 0
+
+
+def test_a_source_withdrawn_while_the_report_waits_keeps_it_blank(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str]  # noqa: F811
+) -> None:
+    key, _ = chat
+    report, _old, new = _stored_then_cut(db, key, ORDINARY, 0)
+    retract_or_delete_source_data(db, [new])
+    db.commit()
+    _run(db)
+    assert _shown(db, report)[0] is None and _waiting(db) == 0
+
+
+def test_a_source_withdrawn_for_another_reason_is_not_held(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]]  # noqa: F811
+) -> None:
+    key, _ = chat
+    _since(db, "infinity")
+    ingest.ingest_thread(db, "teams_chat", key, "t", T0)
+    report = _report(db, _current(db, key), ORDINARY, 0)
+    retract_or_delete_source_data(db, [_current(db, key)])
+    db.commit()
+    assert _shown(db, report)[0] is None and _waiting(db) == 0
+
+
+def test_a_conversation_cut_twice_is_followed_to_the_last_version(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str]  # noqa: F811
+) -> None:
+    key, _ = chat
+    report, _old, middle = _stored_then_cut(db, key, ORDINARY, 0)
+    last = str(uuid4())
+    db.execute(
+        "INSERT INTO cmap.source SELECT (jsonb_populate_record(s, "
+        "jsonb_build_object('id', %s::text, 'sha256', %s::text))).* "
+        "FROM cmap.source s WHERE s.id = %s",
+        (last, uuid4().hex, middle),
+    )
+    db.execute(
+        "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin) "
+        "VALUES (%s, %s, 'intake_update')",
+        (last, middle),
+    )
+    db.execute(
+        "UPDATE cmap.intake_thread SET source_id = %s WHERE thread_key = %s", (last, key)
+    )
+    retract_or_delete_source_data(db, [middle], cut_by={middle: last})
+    db.commit()
+    _run(db)
+    assert _shown(db, report)[:2] == (ORDINARY, [last]) and _waiting(db) == 0
+
+
+def _cut_again(db: Any, key: str, old: str, report_text: str) -> None:
+    """The cut again path for a version already stored: it is live and uncut once more."""
+    db.execute("UPDATE cmap.source SET retracted_at = NULL WHERE id = %s", (old,))
+    db.commit()
+    assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "unchanged"
+    db.commit()
+
+
+def test_an_unchanged_cut_version_holds_reports_too_and_asks_again(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str]  # noqa: F811
+) -> None:
+    key, _ = chat
+    report, old, new = _stored_then_cut(db, key, ORDINARY, 0)
+    _run(db)
+    assert _shown(db, report)[0] == ORDINARY and len(judge) == 1
+    second = _report(db, old, RETOLD, 0)
+    _cut_again(db, key, old, RETOLD)
+    # The first report still marks the old version for rewriting, so it waits again too.
+    assert _current(db, key) == new and _waiting(db) == 2
+    _run(db)
+    assert _shown(db, second)[0] is None and len(judge) == 2
+    assert _shown(db, report)[0] == ORDINARY
+
+
+def test_a_line_repeated_word_for_word_needs_no_model(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str]  # noqa: F811
+) -> None:
+    key, _ = chat
+    report, _old, _new = _stored_then_cut(db, key, f"{ORDINARY} {PRIVATE.upper()}", 0)
+    _run(db)
+    assert _shown(db, report)[0] is None and judge == []
+
+
+def test_a_long_report_is_asked_in_pieces_and_one_is_enough(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str]  # noqa: F811
+) -> None:
+    key, _ = chat
+    long = "\n".join([ORDINARY] * 300 + [RETOLD])
+    report, _old, _new = _stored_then_cut(db, key, long, 0)
+    _run(db)
+    assert _shown(db, report)[0] is None
+    assert len(judge) > 1 and max(len(q) for q in judge) < len(long)
+
+
+def test_no_money_left_blanks(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str],  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key, _ = chat
+    report, _old, _new = _stored_then_cut(db, key, ORDINARY, 0)
+    monkeypatch.setattr(private_reports, "MONTHLY_USD", 0.0)
+    _run(db)
+    assert _shown(db, report)[0] is None and judge == [] and _waiting(db) == 0
+
+
+def test_only_yes_or_no_is_kept(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str]  # noqa: F811
+) -> None:
+    key, _ = chat
+    _stored_then_cut(db, key, ORDINARY, 0)
+    _run(db)
+    kept = "SELECT DISTINCT jsonb_object_keys(marks) FROM cmap.private_check WHERE rule = 'report'"
+    assert db.execute(kept).fetchall() == [("says",)]
+
+
+def test_a_text_written_while_the_model_answers_is_not_put_back(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]],  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key, _ = chat
+    report, _old, _new = _stored_then_cut(db, key, ORDINARY, 0)
+
+    def slow(*_a: Any, **_k: Any) -> dict[str, Any]:
+        db.execute(
+            "UPDATE cmap.held_report SET report_md = %s WHERE community_id = %s",
+            (RETOLD, report),
+        )
+        db.commit()
+        return {"choices": [{"message": {"content": '{"says_or_implies": false}'}}]}
+
+    monkeypatch.setattr(private_reports, "stage_chat", slow)
+    _run(db)
+    assert _shown(db, report)[0] is None and _waiting(db) == 1
