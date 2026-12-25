@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from brain.corrections import record_correction
 from brain.resolve import repair
 from brain.resolve.resolve import handle_resolve
@@ -28,32 +30,66 @@ def _alias(db: Any, entity_id: str, name: str, source: str = "test") -> None:
 
 
 def test_existing_duplicates_counted(db: Any) -> None:
-    for name in ("Emma Li", "Emma  Li", "Bill", "Bill", "[withheld: private]", "[withheld: private]"):
-        _person(db, name)
+    for name, written in (
+        ("Nora Li", "nora li"), ("Nora  Li (Buyer)", "nora"), ("Nora Li", "pedro"),
+        ("Bill", "bill"), ("Bill (Buyer)", "bill buyer"),
+        ("[withheld: private]", "x"), ("[withheld: private]", "y"),
+    ):
+        _alias(db, _person(db, name), written)
     for name in ("Approval", "Approval"):
         _admin_entity(db, "Step", name, _unit(name))
-    groups, skipped = repair.same_name_groups(db)
+    groups, skipped, doubtful = repair.same_name_groups(db)
     # One word may be two people, and an equal step name is no proof.
     assert [(g["type"], len(g["entries"])) for g in groups] == [("Person", 2)]
     assert not skipped
+    assert [d["written"] for d in doubtful] == [["pedro"]]
+
+
+@pytest.mark.parametrize(
+    ("kind", "shown", "written", "fits"),
+    [
+        ("Person", "Nora Li", ["nora"], True),
+        ("Person", "Olivia Stone", ["ollivia"], True),
+        ("Person", "Claire Stone", ["cstonestorecom"], True),
+        ("Person", "Laura Perez (Coordinator)", ["laura pérez"], True),
+        ("Person", "Nora Li", ["norapedro", "pedro"], False),
+        ("Person", "Jennifer Stone", ["js"], False),
+        ("Person", "Michael Smith", ["michael", "michael jones"], False),
+        ("Customer", "Walmart Stores, Inc.", ["wal999"], True),
+        ("Customer", "Walmart Stores, Inc.", ["walmart us"], True),
+        ("Customer", "HOBBY LOBBY LLC", ["craft store"], False),
+        ("Customer", "Alpha Retail Group LLC", ["xyz107"], False),
+        ("Licensor", "Peanuts Worldwide LLC", ["peanut snoopy"], True),
+        ("Licensor", "SEGA", ["se"], False),
+        ("Vendor", "Qingdao Alpha Arts & Crafts Co., Ltd", ["qingdao china"], False),
+        ("Vendor", "Qingdao Alpha Arts & Crafts Co., Ltd", ["qingdao alpha"], True),
+        ("Vendor", "ALPHA BETA TRADING COMPANY", ["trading company"], False),
+    ],
+)
+def test_a_shown_name_needs_the_written_names(
+    kind: str, shown: str, written: list[str], fits: bool
+) -> None:
+    assert repair.borne_out(kind, shown, written) is fits
 
 
 def test_names_kept_apart_are_not_counted(db: Any) -> None:
     first, second = _person(db, "Maria Lopez"), _person(db, "Maria Lopez")
-    _alias(db, first, "staff one", repair.EMPLOYEE_ALIAS_SOURCE)
-    _alias(db, second, "staff two", repair.EMPLOYEE_ALIAS_SOURCE)
-    assert repair.same_name_groups(db) == ([], {"two_staff_records": 1})
-
-    db.execute("DELETE FROM cmap.entity_alias")
     _alias(db, first, "maria l")
     _alias(db, second, "m lopez")
     assert len(repair.same_name_groups(db)[0]) == 1
+    _alias(db, first, "staff one", repair.EMPLOYEE_ALIAS_SOURCE)
+    _alias(db, second, "staff two", repair.EMPLOYEE_ALIAS_SOURCE)
+    assert repair.same_name_groups(db)[:2] == ([], {"two_staff_records": 1})
+
+    db.execute(
+        "DELETE FROM cmap.entity_alias WHERE source = %s", (repair.EMPLOYEE_ALIAS_SOURCE,)
+    )
     record_correction(
         db, target_kind="entity", target_key="maria l|Person", action="reject",
         payload={"pair": "m lopez|Person"}, reason=None, by=None,
     )
     db.commit()
-    assert repair.same_name_groups(db) == ([], {"kept_apart_by_an_admin": 1})
+    assert repair.same_name_groups(db)[:2] == ([], {"kept_apart_by_an_admin": 1})
 
 
 def test_second_first_name_is_found_by_its_document(db: Any) -> None:
@@ -78,6 +114,7 @@ def test_second_first_name_is_found_by_its_document(db: Any) -> None:
     document(("Amy Frank", holder), ("Amy Chen", chen))  # the holder is named too
     document(("Amy Frank Jr", twin))
     document(("Amy Chen", chen), ("Amy Yan", yan))  # no telling which
+    document(("Amy and Bob", yan))  # two people, not one of that name
 
     report = repair.count_repairs()
     assert report["same_name"]["groups"] == 1
@@ -93,7 +130,8 @@ def test_second_first_name_is_found_by_its_document(db: Any) -> None:
 
 
 def test_counting_changes_no_name_and_queues_nothing(db: Any) -> None:
-    _person(db, "Emma Li"), _person(db, "Emma Li")
+    for written in ("nora li", "nora"):
+        _alias(db, _person(db, "Nora Li"), written)
     db.execute("DELETE FROM cmap.job")
     job_id = db.execute(
         "INSERT INTO cmap.job (kind, payload, state) "
@@ -105,3 +143,13 @@ def test_counting_changes_no_name_and_queues_nothing(db: Any) -> None:
     assert db.execute("SELECT count(*) FROM cmap.entity").fetchone()[0] == 2
     rows = db.execute("SELECT payload->'report'->'same_name'->>'groups' FROM cmap.job").fetchall()
     assert rows == [("1",)]
+
+
+def test_a_next_run_goes_on_where_the_last_one_stopped(db: Any) -> None:
+    for first in ("amy", "bill"):
+        _alias(db, _person(db, f"{first} One"), first)
+        _alias(db, _person(db, f"{first} Two"), f"{first} two")
+    _moves, stats = repair.first_name_moves(db, {}, 0.0)
+    assert (stats["names_left"], stats["last_name"]) == (2, "")
+    _moves, stats = repair.first_name_moves(db, {}, float("inf"), "amy")
+    assert (stats["names_checked"], stats["last_name"]) == (1, "bill")
