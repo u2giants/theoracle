@@ -494,6 +494,74 @@ def test_workspace_reads_everyone_open_and_archived_and_skips_unchanged():
     ] == [("false", "0"), ("false", "1"), ("true", "0")]
 
 
+def test_window_continues_past_a_short_page_in_the_middle():
+    """#2555: a page of 99 is not the end of the listing."""
+    pages = [
+        ([{"id": f"p{p}-{i}"} for i in range(n)], p == 2)
+        for p, n in enumerate((100, 99, 5))
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "date_updated_gt" in request.url.params
+        tasks, last_page = pages[int(request.url.params["page"])]
+        return httpx.Response(200, json={"tasks": tasks, "last_page": last_page})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        got = list(sizing.window_tasks(client, TEAM["id"], SINCE))
+    assert len(got) == 204
+
+
+def test_workspace_limit_stops_and_the_next_run_goes_on(
+    db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2555: ``limit`` counts stored tasks; a stored task is not read again."""
+    from brain.config import Settings
+    from brain.intake import collect
+
+    listed = [make_task(f"w{i}", date_updated=str(i + 1)) for i in range(5)]
+    comments_read: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/v2/team":
+            return httpx.Response(200, json={"teams": [TEAM]})
+        if path.endswith("/comment"):
+            comments_read.append(path.split("/")[-2])
+            return httpx.Response(200, json={"comments": []})
+        page = int(request.url.params["page"])
+        if request.url.params["archived"] == "true":
+            return httpx.Response(200, json={"tasks": [], "last_page": True})
+        # A short page in the middle, as ClickUp sends.
+        tasks = listed[:3] if page == 0 else listed[3:]
+        return httpx.Response(200, json={"tasks": tasks, "last_page": page == 1})
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        collect.httpx,
+        "Client",
+        lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw),
+    )
+    settings = Settings(clickup_api_token="synthetic", brain_intake_enabled=False)
+
+    def stored() -> list[str]:
+        rows = db.execute(
+            "SELECT thread_key FROM cmap.intake_thread "
+            "WHERE origin = 'clickup' ORDER BY thread_key"
+        ).fetchall()
+        db.rollback()
+        return [r[0] for r in rows]
+
+    first = collect.run_clickup_workspace(settings, limit=2)
+    assert (first["threads_written"], first["stopped_at_limit"]) == (2, True)
+    assert stored() == ["w0", "w1"]
+    second = collect.run_clickup_workspace(settings, limit=2)
+    assert (second["threads_written"], second["stopped_at_limit"]) == (2, True)
+    third = collect.run_clickup_workspace(settings, limit=2)
+    assert (third["threads_written"], third["stopped_at_limit"]) == (1, False)
+    assert stored() == ["w0", "w1", "w2", "w3", "w4"]
+    assert comments_read == ["w0", "w1", "w2", "w3", "w4"]
+
+
 # --- a person who left ClickUp (#768) ---------------------------------------
 
 GONE = [("gone@example.test", "Zed Nobody")]

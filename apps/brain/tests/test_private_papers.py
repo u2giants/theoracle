@@ -521,10 +521,46 @@ def test_one_persons_pay_inside_a_business_account_closes_it(
     assert private_papers.verdict([sheet]) == private_papers.PASSED
     assert private_papers.verdict([sheet], "Jane_Commission_May.xlsx") == private_papers.PAY
     # Or the name of the sheet, when it holds only names, dates and amounts.
-    rows = "| | Jane Sample |\n| 3/1 - 3/14 | 2,398.58 |"
+    rows = "| | Jane Sample | John Example |\n| 3/1 - 3/14 | 2,398.58 | 1,100.00 |"
     for name, found in (("Employees", private_papers.PAY), ("Sales", private_papers.PASSED)):
         papers = private_papers.split_papers([(company, {"sheet": "Bank"}), (rows, {"sheet": name})])
         assert private_papers.verdict_on(papers) == found
+    # Or the name of one file inside a ZIP.
+    for name, found in (("Jane_Commission.xlsx", private_papers.PAY), ("a.xlsx", "passed")):
+        papers = private_papers.split_papers([(company, {}), (sheet, {"archive_member": name})])
+        assert private_papers.verdict_on(papers, "May.zip") == found
+
+
+def test_a_refused_file_stays_out_until_an_email_allows_it(db: Any) -> None:
+    """Owner ruling Q66: old passages of a refused file are not used for answers."""
+    from brain.db import LIVE_SOURCE_SQL
+
+    refused = {"read_state": "skipped", "read_error": email_files.SKIPPED}
+    passed = {"file_check": "passed"}
+    ids = [
+        _stored(db, REPORTS["sales"], 1, title="refused", **refused, **passed),
+        _stored(db, REPORTS["audit"], 2, title="allowed", **passed),
+        _stored(db, None, 3, title="failed", read_state="failed", read_error="x", **passed),
+    ]
+    everything = {"refused", "allowed", "failed"}
+    report_sql, report_params = written_from_visible_sql("r")
+    report = f"SELECT {report_sql} FROM (SELECT %s::uuid[] AS source_ids) r"
+
+    def shown() -> set[str]:
+        assert _shown(db, LIVE_SOURCE_SQL, []) == _shown(db, *source_visible_sql("s"))
+        return _shown(db, LIVE_SOURCE_SQL, [])
+
+    assert shown() == everything  # off until it is switched on
+    db.execute("UPDATE cmap.worker_setting SET hide_refused_files = true")  # rolled back
+    assert shown() == everything - {"refused"}
+    # Code that builds or keeps stored text does not change with the switch.
+    assert _shown(db, *source_visible_sql("s", unchecked_files=True)) == everything
+    assert db.execute(report, [*report_params, ids]).fetchone() == (True,)
+    db.execute(
+        "UPDATE cmap.source SET read_state = 'read', read_error = NULL WHERE id = %s::uuid",
+        (ids[0],),
+    )
+    assert shown() == everything
 
 
 # Functions that read documents without the shared rule, and why that is right.

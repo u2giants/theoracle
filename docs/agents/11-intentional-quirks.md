@@ -384,8 +384,12 @@ Code: `apps/brain/brain/intake/private_papers.py`, `closed_as_private`, `checked
   line with a named person's pay closes the whole file (Q126). A total for a company or department does not. The
   staff expense form with a salary filled in (`PAY_LINE`) is closed without asking, because the model passes it.
 - Each paper inside a ZIP is judged by itself, and one private paper refuses the whole ZIP.
-- Email and chat conversations themselves are not covered. ClickUp files are checked, but the switch above
-  does not hide them.
+- Email and chat conversations themselves are not covered. Of the ClickUp files,
+  the switch above hides only `unreadable` ones that nobody looked at (`file_check_version = 'hand'`).
+- `cmap.worker_setting.hide_refused_files` is off by default. On, a file whose email did not allow it (owner
+  ruling Q66, `read_error = 'skipped:email_text'`) is not shown and not used for answers either, although its
+  older passages stay stored. It works in the same places as the switch above, and an email that allows the
+  file brings it back.
 
 ## AI cost totals are estimates and never stop a call (#520 H5, 2026-12-25)
 
@@ -413,7 +417,20 @@ Code: `strip_passwords`, `contains_secret`, `apps/brain/brain/intake/passwords.p
 - It runs where Teams and Outlook messages are fetched, before the intake lock, and again when a conversation is turned into a source, because older stored messages were never checked. A cleaned message is also saved clean: the model can answer differently next time, and an unchanged conversation must not get a new version.
 - Everything read from ClickUp (tasks, pages, files, pictures) is cleaned in `read_source`, just before its passages are stored (`clean_passages`). The stored file keeps the value, so a passage must never be made from it another way.
 - A private key is cut as a whole, without a model.
+- The answers for stored conversations are kept in `cmap.private_check` (rule `password`) as places in the text, never as the value. When a stored message loses a value, the earlier versions of its conversation lose it too: passages, model answers and thread file.
 - A cheap word check picks the lines to ask about, so most messages cost nothing.
 - When the model cannot be reached, or no model is set, the read fails and is tried again. When it answers but the answer is unusable, `_suspects` removes what the word check itself points at: one message must not stop a mailbox. That can cost a real number, so it must stay rare, and a re-read never saves such a guess over the stored message.
 - Its errors never quote the reply, because the reply holds the password.
 - The map rebuild copies the chunk and mention heaps block range by block range into temporary tables inside one repeatable-read transaction, then joins them (`brain/graph/project.py`). Do not fold it back into one statement (it held the disk while questions waited) or batch by id range (random reads: about 35 minutes live). A caller that holds its own transaction copies each table in one piece, because ranges are only safe on one snapshot. The last join runs over hash partitions of those temporary tables, the load stops above `LOAD_MAX_TEMP_BYTES` so it cannot fill the database disk, and the pauses for questions are capped per load, so the snapshot does not hold up vacuum for long (#1920).
+
+## Private talk is cut from a conversation, not from the stored message (Q126, 2026-12-25)
+
+Code: `drop_private`, `check_stored`, `apps/brain/brain/intake/private_talk.py`, `_withdraw_uncut`, `_must_check`, `handle_cut_private_messages`, `apps/brain/brain/sql/153_private_check.sql`
+
+- The cut happens when a conversation becomes a source, for email, Teams chats and ClickUp notes. `cmap.intake_item` keeps the full message, so a wrong cut can be undone. Nobody can open these messages (`mail_privacy`).
+- `cmap.private_check` keeps each answer by the hash of its question: line numbers and kinds, never text. This saves money, and it keeps an unchanged conversation at the same version. A change to the prompt asks everything again, at the full price.
+- The versions from before the check (`cmap.source.private_checked` is false) still hold the private lines, so they are withdrawn without `replaced_by`. Facts, descriptions and reports built on them go too, until the clean version has been read.
+- `cmap.worker_setting.private_talk_since` decides which conversations are checked: those with a message collected after it. A conversation with an earlier version that was cut, or closed as private, is always checked, so no new version of it goes in unchecked. So is one that holds an email given back by `held_copies`, which keeps its old collection date.
+- The stored ones take two jobs. `check_private_messages` asks the questions with a money limit, changes no source, and reports how many conversations would change and what reading them again costs. `cut_private_messages` with that job's id then cuts them, 300 at a time, because each new version sets off linking, map and report work.
+- A ClickUp page is checked in `read_source`, where it becomes passages. ClickUp files and pictures have the private-paper check instead.
+- A stretch the model gives no usable answer for is removed whole and asked about again next time. When $30 of a month is spent, a conversation with a new question waits and `/health` says so; the others go on. Unchecked messages are never stored as sources.

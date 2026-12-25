@@ -192,7 +192,7 @@ REGISTER: dict[str, Rule] = {
                 "graph_version", "intake_roster", "interview_conversation", "interview_send",
                 "interview_setting", "mail_folder_cursor", "mail_occurrence",
                 "mailbox_freshness", "mcp_usage", "model_route_guard", "model_seat",
-                "openai_batch_item", "proactive_job", "rights_version", "schema_file",
+                "openai_batch_item", "private_check", "proactive_job", "rights_version", "schema_file",
                 "teams_conversation", "worker_process", "worker_setting",
             ),
         }.items()

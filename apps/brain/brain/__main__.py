@@ -17,9 +17,9 @@ from brain.worker import (
     FRESH_READER_KINDS,
     LINKER_KINDS,
     READER_KINDS,
-    RELATIONS_KINDS,
     WHOLE_MAP_KINDS,
     is_draining,
+    relations_worker_kinds,
     run_worker,
     scheduled_worker_kinds,
     wait_for_boot_time,
@@ -93,7 +93,7 @@ def main() -> None:
     workers += [
         threading.Thread(
             target=run_worker,
-            args=(stop, MAIN_LANE, RELATIONS_KINDS),
+            args=(stop, MAIN_LANE, relations_worker_kinds(n, settings.brain_decisions_helpers)),
             name=f"brain-relations-{n}",
             daemon=True,
         )

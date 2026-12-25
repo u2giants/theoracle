@@ -10,13 +10,16 @@ instead of being stored unchecked. Nothing here logs or raises message text.
 
 from __future__ import annotations
 
+import hashlib
 import html
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, NamedTuple
+
+from psycopg.types.json import Json
 
 from brain.config import get_settings
 from brain.intake.clean import html_to_text
@@ -30,6 +33,7 @@ PASSWORD_REMOVED = "[password removed]"
 CONTEXT_LINES = 6
 LINES_PER_QUESTION = 60
 MIN_CHARS, MAX_CHARS = 4, 200
+COMMON_CHARS = 6  # a shorter value may be ordinary text elsewhere
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "passwords.md"
 
 _WORD = re.compile(
@@ -58,6 +62,8 @@ _KEY_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
 class Removed(NamedTuple):
     values: int
     guessed: bool  # some were only suspects: the model gave no usable answer
+    secrets: tuple[str, ...] = ()
+    plain_words: tuple[tuple[str, str], ...] = ()  # a secret word, with the line it stood on
 
 
 class PasswordCheckError(RuntimeError):
@@ -118,11 +124,37 @@ def _placed(lines: tuple[str, ...], n: int, value: str) -> tuple[int, str]:
     return n, value
 
 
+def _prompt(lines: tuple[str, ...]) -> str:
+    data = "\n".join(f"[{n}] {line}" for n, line in enumerate(lines))
+    return PROMPT_PATH.read_text(encoding="utf-8").replace("{{lines}}", data)
+
+
+def _kept(conn: Any, lines: tuple[str, ...]) -> tuple[tuple[tuple[int, str], ...], bool]:
+    """The answer for ``lines``, asked once per wording of the rule.
+
+    Kept as places in the text, never as the value itself.
+    """
+    sha = hashlib.sha256(_prompt(lines).encode("utf-8")).hexdigest()
+    row = conn.execute(
+        "SELECT marks FROM cmap.private_check WHERE question_sha256 = %s", (sha,)
+    ).fetchone()
+    if row is not None:
+        return tuple((n, lines[n][at : at + size]) for n, at, size in row[0]), False
+    found, guessed = _ask(lines)
+    if not guessed:
+        marks = [[n, lines[n].index(value), len(value)] for n, value in found]
+        conn.execute(
+            "INSERT INTO cmap.private_check (question_sha256, rule, marks) "
+            "VALUES (%s, 'password', %s) ON CONFLICT DO NOTHING",
+            (sha, Json(marks)),
+        )
+    return found, guessed
+
+
 @lru_cache(maxsize=4096)  # A chat is collected again on every run.
 def _ask(lines: tuple[str, ...]) -> tuple[tuple[tuple[int, str], ...], bool]:
     """The line and exact text of each secret in ``lines``, and whether it was a guess."""
-    data = "\n".join(f"[{n}] {line}" for n, line in enumerate(lines))
-    prompt = PROMPT_PATH.read_text(encoding="utf-8").replace("{{lines}}", data)
+    prompt = _prompt(lines)
     marks: list[tuple[int, str]] | None = None
     for max_tokens in (6000, 12000):
         # No ``parse``: its error would quote the reply, and so the password.
@@ -177,10 +209,33 @@ def _without(value: Any, secrets: list[str]) -> Any:
     return value
 
 
-def strip_passwords(records: Iterable[dict[str, Any]]) -> Removed:
+def older_copy(removed: Removed) -> Callable[[Any], Any]:
+    """What takes the same secrets out of an older copy of the conversation."""
+    secrets = sorted(removed.secrets, key=len, reverse=True)
+
+    def clean(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {k: clean(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [clean(v) for v in value]
+        if not isinstance(value, str):
+            return value
+        value = _without(value, secrets)
+        for word, line in removed.plain_words:
+            # Only on its own line: the word may be ordinary elsewhere.
+            whole = re.compile(rf"(^|: ){re.escape(line.strip())}[ \t]*$", re.MULTILINE)
+            for match in reversed(list(whole.finditer(value))):
+                value = value[: match.start()] + _without(match.group(), [word]) + value[match.end() :]
+        return value
+
+    return clean
+
+
+def strip_passwords(records: Iterable[dict[str, Any]], conn: Any = None) -> Removed:
     """Delete secrets from one conversation's messages, in place.
 
     ``records`` are provider messages, or stored rows with ``body_text`` and ``raw``.
+    With ``conn`` the answers are kept, so the same text is never asked about twice.
     """
     records = list(records)
     lines: list[str] = []
@@ -197,13 +252,17 @@ def strip_passwords(records: Iterable[dict[str, Any]]) -> Removed:
     guess = False
     everywhere: set[str] = set()
     only_in: dict[int, set[str]] = {}
+    plain_words: list[tuple[str, str]] = []
     for start in range(0, len(ask), LINES_PER_QUESTION):
         block = ask[start : start + LINES_PER_QUESTION]
-        found, guessed = _ask(tuple(lines[i] for i in block))
+        text = tuple(lines[i] for i in block)
+        found, guessed = _ask(text) if conn is None else _kept(conn, text)
         guess |= guessed and bool(found)
         for n, secret in found:
-            if secret.isalpha():  # A plain word may be used elsewhere in the chat.
+            # A plain word, a number or a short value may be ordinary elsewhere in the chat.
+            if secret.isalpha() or secret.isdigit() or len(secret) < COMMON_CHARS:
                 only_in.setdefault(owner[block[n]], set()).add(secret)
+                plain_words.append((secret, text[n]))
             else:
                 everywhere.add(secret)
     for n, record in enumerate(records):
@@ -219,7 +278,8 @@ def strip_passwords(records: Iterable[dict[str, Any]]) -> Removed:
                 if raw.get(key):
                     text = _without(html_to_text(str(raw[key].get("content") or "")), secrets)
                     raw[key] = {"contentType": "text", "content": text}
-    return Removed(len(everywhere) + sum(map(len, only_in.values())), guess)
+    count = len(everywhere) + sum(map(len, only_in.values()))
+    return Removed(count, guess, tuple(sorted(everywhere)), tuple(plain_words))
 
 
 def _without_private_keys(texts: list[str]) -> list[str]:

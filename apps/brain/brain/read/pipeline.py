@@ -36,6 +36,7 @@ from brain.intake.private_papers import (
     record_check,
     split_papers,
 )
+from brain.intake.private_talk import PrivateTalkError, business_of_page
 from brain.interview.conversation import source_chain_ended
 from brain.job_usage import record_job_usage
 from brain.read.archive import (
@@ -335,6 +336,19 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
                     c if c.text == text else Chunk(c.locator, text, count_tokens(text))
                     for c, text in zip(chunks, texts, strict=True)
                 ]
+            all_private = False
+            if origin == "clickup" and provider_item_type == "doc_page" and chunks:
+                with pool.connection() as conn:
+                    kept = business_of_page(conn, [c.text for c in chunks])
+                    conn.commit()
+                if kept is None:
+                    raise PrivateTalkError("the money for the private-talk check is spent")
+                chunks = [
+                    c if c.text == kept[n] else Chunk(c.locator, kept[n], count_tokens(kept[n]))
+                    for n, c in enumerate(chunks)
+                    if n in kept
+                ]
+                all_private = not chunks
             checked = None
             if is_checked_file and chunks:
                 checked = check_new_text(
@@ -353,6 +367,10 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
                 )
                 conn.commit()
             del data
+        if all_private:
+            set_read_state(source_id, "skipped", "only private talk")
+            record_job_usage(job.get("id"), usage)
+            return
         if not pairs:
             # Nothing to extract: never show an empty source as read.
             set_read_state(source_id, "failed", NO_CONTENT_ERROR)

@@ -386,9 +386,12 @@ def insert_job(
 def checked_file_sql(alias: str) -> str:
     """While the switch is on, hide an email file, or a chat's PDF or picture, that has
     not passed the private-paper check, and any chat or ClickUp file it could not read
-    (#2047). An unreadable file someone looked at (version ``hand``) is shown. The
-    setting is read once per query."""
+    (#2047). An unreadable file someone looked at (version ``hand``) is shown. A second
+    switch hides a file its email did not allow (Q66), until a later email allows it.
+    Each setting is read once per query."""
     return (
+        f"({alias}.read_error IS DISTINCT FROM 'skipped:email_text' OR NOT COALESCE("
+        "(SELECT hide_refused_files FROM cmap.worker_setting WHERE id), false)) AND "
         f"({alias}.file_check IS NOT DISTINCT FROM 'passed' "
         f"OR ({alias}.file_check IS NOT DISTINCT FROM 'unreadable' "
         f"AND {alias}.file_check_version IS NOT DISTINCT FROM 'hand') "

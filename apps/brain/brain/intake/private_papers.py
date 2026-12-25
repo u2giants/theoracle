@@ -285,7 +285,11 @@ def split_papers(passages: Iterable[tuple[str, dict[str, Any]]]) -> list[list[st
         sheet = str(locator.get("sheet") or "")
         if _PAY_SHEET.search(sheet):
             text = f"SHEET NAME: {sheet}\n{text}"
-        papers.setdefault(locator.get("archive_member"), []).append(text)
+        member = locator.get("archive_member")
+        title = str(member or "").replace("_", " ")
+        if PAY_CUE.search(title):
+            text = f"FILE NAME: {title}\n{text}"
+        papers.setdefault(member, []).append(text)
     return list(papers.values())
 
 

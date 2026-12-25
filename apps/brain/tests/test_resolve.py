@@ -1464,6 +1464,55 @@ def test_an_unfinished_walk_goes_on_before_the_batch(
     assert seen == ["None", smith]
 
 
+def test_awaited_descriptions_are_written_before_an_open_walk(
+    db: Any, frontier_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Topic reports wait for them, and a restart can come before a run ends (#1921)."""
+    fake = _fake(monkeypatch)
+    fake_embeddings(monkeypatch)
+    monkeypatch.setattr(resolve_mod, "_known_after", [])
+    source = _seed_text(db, "artwork log, sample log, press log", "describe-first")
+    entities: list[str] = []
+    for name in ("artwork log", "sample log", "press log"):
+        entity = _admin_entity(db, "System", name, _unit(name))
+        entities.append(entity)
+        mention = _mention(db, source, "System", name, None)
+        db.execute(
+            "UPDATE cmap.mention SET entity_id = %s WHERE id = %s", (entity, mention)
+        )
+    db.execute("UPDATE cmap.entity SET described_at_count = 0")
+    db.execute(
+        "INSERT INTO cmap.community (level, entity_ids, graph_version, incomplete) "
+        "VALUES (0, %s::uuid[], 1, true)",
+        (entities[:2],),
+    )
+    db.commit()
+    walks: list[int] = []
+
+    def cut_off(*_args: Any, **_kwargs: Any) -> None:
+        walks.append(len(fake.describe_prompts))
+        raise KeyboardInterrupt
+
+    def refused(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise resolve_mod.ResolveError("call not sent: today's stop is reached")
+
+    def run(limit: int) -> None:
+        monkeypatch.setattr(resolve_mod, "DESCRIBE_BEFORE_WALK", limit)
+        resolve_mod._known_after[:] = [(3, "")]
+        with pytest.raises(KeyboardInterrupt):
+            run_resolve()
+
+    monkeypatch.setattr(resolve_mod, "_link_known_names", cut_off)
+    run(1)
+    # A refusal does not keep the walk from going on.
+    monkeypatch.setattr(resolve_mod, "_post_chat", refused)
+    run(5)
+    # The one no report waits for is left to the end of a run.
+    monkeypatch.setattr(resolve_mod, "_post_chat", fake)
+    run(5)
+    assert walks == [1, 1, 2]
+
+
 def test_new_names_get_in_when_restarts_keep_cutting_the_walk(
     db: Any, frontier_env, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -44,6 +44,7 @@ from brain.api.structured import router as structured_router
 from brain.api.worker import router as worker_router
 from brain.config import Settings, get_settings
 from brain.db import check_database
+from brain.intake.private_talk import money_stop
 from brain.mail_privacy import MailPrivacyMiddleware
 from brain.provider_registry import flush_observations, observation_stats
 
@@ -121,6 +122,7 @@ def health() -> dict[str, Any]:
     ``ok`` and ``db`` track the required Postgres store; ``graph`` is
     advisory because FalkorDB is rebuildable from Postgres.
     ``provider_reports`` counts AI provider outcomes since start-up.
+    ``private_talk`` appears when the month's money for that check is spent.
     """
     settings = get_settings()
     db_ok = check_database(settings)
@@ -131,4 +133,6 @@ def health() -> dict[str, Any]:
         "graph": graph_ok,
         "provider_reports": observation_stats(),
     }
+    if stopped := money_stop():
+        body["private_talk"] = stopped
     return body
