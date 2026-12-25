@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import uuid
 from typing import Any
 from unittest.mock import Mock
 
@@ -2432,17 +2433,30 @@ def test_a_number_in_other_words_is_given_as_stored(
         lines, _none = answer_mod.stored_number_items(text)
         exact = lines[3].split(": ", 1)[1]
         marker = exact.rsplit(" ", 1)[1].removesuffix(".")
-        said = draft.format(exact=exact, bare=exact.replace(f" {marker}", ""), marker=marker)
+        shortest = lines[4].split(": ", 1)[1]
+        said = draft.format(
+            exact=exact, bare=exact.replace(f" {marker}", ""), marker=marker, shortest=shortest
+        )
         if draft == "{exact} ":
             db.execute("UPDATE cmap.metric_value SET value = 20 WHERE value = 11")
             db.commit()
-        said, cited = answer_mod._finalize_local(said, [], [], [])
+        cited = [
+            {"source_id": str(uuid.uuid4()), "title": t, "chunk_id": None, "quote": t, "locator": None}
+            for t in ("Not used.", "Licensing sends each design.")
+        ] if "[2]" in said else []
+        if not cited:
+            said, cited = answer_mod._finalize_local(said, [], [], [])
         return answer_mod._verify_support(
-            {"answer_md": said, "citations": cited, "unknowns": ["Why it was slow."]},
+            {
+                "answer_md": said, "citations": cited, "unknowns": ["Why it was slow."],
+                "_abstained": "[2]" in said,
+            },
             *__["_rest"],
         )
 
     def flat(prompt: str, _settings: Any, field: str) -> tuple[str | None, int]:
+        if field == "support":
+            return "supported", 1
         assert field == "numbers" and question in prompt
         asked.append(prompt)
         return pick, 1
@@ -2476,6 +2490,17 @@ def test_a_number_in_other_words_is_given_as_stored(
         )
         assert not any("Could not verify" in item for item in result["unknowns"])
         assert result["supported_share"] == 1
+    # Live, the right numbers came under "I couldn't verify a complete answer". What else
+    # passed the check stays behind them, once, with its citation.
+    partly = "Licensing sends each design. [2]\n\n- {shortest}\n\n{exact}"
+    whole = ask(partly, "4")
+    first, *rest = whole["answer_md"].split("\n\n")
+    assert first.startswith("Longest Licensor approval time was 12.5 days") and len(rest) == 2
+    assert rest[0] == "Licensing sends each design. [1]" and "Shortest Licensor" in rest[1]
+    assert [c["quote"] for c in whole["citations"]] == ["Licensing sends each design."]
+    assert whole["answered"] and len(whole["calculations"]) == 2
+    kept = ask(partly, "none")
+    assert not kept["answered"] and kept["answer_md"].startswith(answer_mod.PARTLY_VERIFIED)
     for picked in ("none", "99", None):
         assert ask("It was Oct 2026.", picked)["answer_md"] == answer_mod.NOT_VERIFIED
     # The store changed after the numbers were offered: still nothing is stated.

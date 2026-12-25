@@ -211,6 +211,8 @@ Code: `credit_calls_blocked`, `probe_refusing_accounts`, `_requeue_billing_wait`
 
 - Once a provider refuses over billing, chat calls to it stop before they are sent, also when the stage has no backup left. After 5 minutes one call tests it: a real one, or a tiny one from the main scheduler. Any answer other than a billing refusal lets all calls through.
 - The job goes back to the queue for 25 minutes with its tries unchanged, for as long as the refusal lasts. The first success closes the billing guard and queues those jobs at once. Every other error still fails after three tries.
+- Muse Ember 1.1 (owner, 2026-12-25, Q135): Meta, then the same model through OpenRouter, only on hosts that keep no text, then the backup. The order is the POP Admin model route and stage backup, not code. A stage that a safety block already moved to Ember gets only the backup POP Admin names for it (`backup_for_moved_stage`), never the blocked model; with none named its jobs wait.
+- The alert names each stage with no model left (`stopped_stages`).
 - The embedding and decision-model senders on OpenRouter do not stop early; their jobs do keep their tries.
 
 ### Provider outcomes go through one worker and one connection (popcre/shared-db#8153, 2026-12-24)
@@ -333,7 +335,9 @@ pictures stay in: many are screenshots of rules or tables. Teams and ClickUp fil
 Owner ruling Q111 (same day): business reports attached to emails are read, all of them: forecasts and
 budgets, sales sheets, retailer scorecards, performance, royalty and audit reports. Do not tighten the
 wording so that they fail. For a report only, the subject and the file name count too, also when the
-text is empty or says "see attached": a separate question asked after a no. Test reports, expense
+text is empty or says "see attached": a separate question asked after a no. A review finding that
+asks for proof in the email's text for a report is wrong (#2470, undone by #2492 and restored). A new
+name for the stored answer asks every file again, so do not rename it. Test reports, expense
 reports, price quotes and other files still follow Q66.
 
 - An unread file stays on `cmap.message_file` as `not_relevant:<reason>`. To judge an email again,
@@ -348,6 +352,7 @@ reports, price quotes and other files still follow Q66.
 - `cmap.relation_fact` holds each relation's fact key and source so the status recompute does not read the mention and passage tables. Only the recompute writes it. Writers just note changes in `cmap.relation_fact_dirty` (`sql/113`). Do not make a trigger lock or update existing rows: a relation writer and resolve could deadlock that way (#1920).
 - The full relation status recompute reads about 5 GB, so start-up leaves it to a waiting or running projection job, which recomputes before it rebuilds. Do not add a minimum gap between recomputes: re-read rows from a replaced source are `current` until the next one, and a rebuild would put them in the map (#1920, #2466).
 - The business-rules passage search reads the rule sources by key and compares each passage (`passages_rules` in `brain/answer/answer.py`). Do not return it to an `ORDER BY embedding` over the whole index: rules are a few thousand passages in over a million, and the walk read 144,000 pages to return four (#1920).
+- `_origin_passage_ids` (`brain/answer/answer.py`) lists an origin's passages with `source_id = ANY(ARRAY(...))`, not a join: the planner expects far fewer sources than there are and walked the index of all 1.4 million passages. It needs `chunk_source_id_id_idx` (`sql/154`); without that index this form is the slower one (#1920).
 
 ## Private papers in email, chat and ClickUp files are refused or closed (#2047, 2026-12-25)
 

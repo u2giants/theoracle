@@ -429,6 +429,9 @@ def strip_provider_prefix(model: str, base_url: str | None = None) -> str:
         # ``openrouter/auto`` is OpenRouter's own id, not our gateway prefix.
         own_id = "/" not in stripped and model.strip().lower() == f"openrouter/{stripped}".lower()
         model = model.strip() if own_id else stripped
+        if model.lower().startswith("muse-"):
+            # Meta's own API uses the bare name; OpenRouter lists it by publisher.
+            model = f"meta/{model}"
     else:
         model = _strip_model_prefixes(model, (*_META_PROVIDER_PREFIXES, *_OPENAI_PROVIDER_PREFIXES))
     return model
@@ -453,6 +456,19 @@ def gate_payload_for_provider(payload: dict[str, Any], base_url: str) -> dict[st
     direct Meta and OpenAI payloads translate compatible parameters and filter
     against their allowlists.
     """
+    if base_url == OPENROUTER_BASE_URL and "muse-ember" in str(payload.get("model") or "").lower():
+        # The same model needs the same settings as on Meta direct (below).
+        normalized = dict(payload)
+        if "reasoning_effort" not in normalized and not normalized.get("reasoning"):
+            normalized["reasoning"] = {"effort": "low"}
+        max_tokens = normalized.get("max_tokens")
+        if (
+            isinstance(max_tokens, int)
+            and not isinstance(max_tokens, bool)
+            and max_tokens < _META_EMBER_MIN_TOKENS
+        ):
+            normalized["max_tokens"] = _META_EMBER_MIN_TOKENS
+        return normalized
     if base_url == GLM_BASE_URL:
         allowed = _META_ALLOWED_PARAMS
         normalized = dict(payload)
@@ -1041,6 +1057,9 @@ def _is_payload_too_large_error(exc: BaseException) -> bool:
     )
 
 
+_GUARD_REASON = "rejection guard active"
+
+
 def post_chat_with_rescue(  # noqa: C901 - over the limit before the check existed
     payload: dict[str, Any],
     *,
@@ -1112,7 +1131,7 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                 and _CLAUDE_VERSION_DOT.sub("-", bare_model_id(fb))
                 != _CLAUDE_VERSION_DOT.sub("-", bare_model_id(model))
             ):
-                fallback_target = (fb, f"rejection guard active ({guard['reason']})", provider_name(base_url))
+                fallback_target = (fb, f"{_GUARD_REASON} ({guard['reason']})", provider_name(base_url))
                 break
             if not last_for_rate_limits:
                 continue
@@ -1221,6 +1240,12 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                     raise
                 fallback_target = (fb, "billing refusal", provider_name(base_url))
                 break
+            if refused:
+                # The owner hears of it although the next account takes the work.
+                route_guard.report_billing_refusal(
+                    provider_name(base_url), exc, settings,
+                    fallback_model=f"the same model through {provider_name(chain[index + 1][0])}",
+                )
             if credit_only_backup and not refused:
                 raise  # Straitly backs up direct accounts only when credit runs out
             logger.warning(
@@ -1246,13 +1271,33 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
     if stage == "workflow_vision":
         fb_payload.pop("reasoning", None)
         fb_payload.pop("provider", None)
-    body = post_chat_with_rescue(
-        fb_payload, settings=settings, timeout=timeout,
-        error_cls=error_cls, label=label, task_scopes=task_scopes,
-        before_send=before_send, stage=stage, fallback_model=None,
-        _allow_model_fallback=False,
-    )
-    return dict(body, model=fb)
+
+    def dispatch(backup: str) -> dict[str, Any]:
+        body = post_chat_with_rescue(
+            dict(fb_payload, model=backup), settings=settings, timeout=timeout,
+            error_cls=error_cls, label=label, task_scopes=task_scopes,
+            before_send=before_send, stage=stage, fallback_model=None,
+            _allow_model_fallback=False,
+        )
+        return dict(body, model=backup)
+
+    last_backup: str | None = None
+    try:
+        return dispatch(fb)
+    except error_cls as exc:
+        if reason.startswith(_GUARD_REASON) and (
+            is_billing_refusal(exc) or is_account_or_route_error(exc)
+        ):
+            from brain.seats import backup_for_moved_stage  # noqa: PLC0415
+
+            last_backup = backup_for_moved_stage(settings, stage, model, fb)
+        if last_backup is None:
+            raise
+        logger.warning(
+            "%s: backup %s has no account left; using the backup POP Admin names, %s: %s",
+            label, fb, last_backup, str(exc)[:200],
+        )
+    return dispatch(last_backup)
 
 
 _CREDIT_EXHAUSTED_MARKERS = (
