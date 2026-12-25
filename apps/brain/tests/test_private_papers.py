@@ -184,6 +184,7 @@ def test_other_sources_are_not_asked(
         ("Social security number 123 45 6789", True),
         ("Card XXXX XXXX XXXX 6789", False),
         ("Phone 212-555-0100, item 123-45-678", False),
+        ("SPRUCE P - 646-55-0100 F - 646-55-0101", False),
         ("Order 9123-45-67890, EIN 12-3456789", False),
     ],
 )

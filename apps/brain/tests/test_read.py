@@ -96,6 +96,14 @@ PRESENTATION_RELS = """<?xml version="1.0"?>
 """
 
 
+@pytest.fixture(autouse=True)
+def _no_private_papers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No file here is private; ``test_private_papers`` covers that check."""
+    monkeypatch.setattr(
+        "brain.read.pipeline.check_new_text", lambda source_id, texts: "passed"
+    )
+
+
 def _slide_xml(paragraphs: list[str]) -> str:
     runs = "".join(f"<a:p><a:r><a:t>{text}</a:t></a:r></a:p>" for text in paragraphs)
     return (
