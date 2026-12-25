@@ -7,14 +7,17 @@ import struct
 import threading
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import psycopg
 
-from brain.config import Settings, get_settings
+from brain.config import ENTITY_VECTOR_DIR, Settings, get_settings
 from brain.extract.normalize import normalize_name
 from brain.questions import pause_job_thread
+from brain.resolve.vector_files import MAX_PARTS, PART_ROWS, VectorFiles
+from brain.seats import stage_model
 from brain.text_util import simplified_fold
 
 logger = logging.getLogger(__name__)
@@ -327,16 +330,51 @@ def fetch_mention_vectors(
 class EntityVectorCache:
     """Process-wide normalized float16 matrix of entity embeddings per ``entity_type``."""
 
-    def __init__(self) -> None:
+    def __init__(self, files: VectorFiles | None = None) -> None:
+        self.files = files
+        self._files_read = False
         self._lock = threading.Lock()
         self._by_id: dict[str, tuple[str, Any, np.ndarray | None]] = {}
         self._type_dirty: set[str] = set()
         self._type_matrices: dict[str, tuple[list[str], np.ndarray]] = {}
 
+    def _read_files(self, live_entities: dict[str, tuple[str, Any]]) -> None:
+        """Once per process: take what an earlier process saved."""
+        files = self.files
+        if files is None or self._files_read:
+            return
+        self._files_read = True
+        with self._lock:
+            newer = set(self._by_id)  # added by this process already
+        rows = 0
+        for entries in files.load():
+            pause_job_thread()
+            rows += len(entries)
+            with self._lock:
+                for eid, etype, version, vec in entries:
+                    if eid in live_entities and eid not in newer:
+                        self._by_id[eid] = (etype, version, vec)
+                        self._type_dirty.add(etype)
+        with self._lock:
+            kept = [(e, t, v, vec) for e, (t, v, vec) in self._by_id.items() if vec is not None]
+        logger.info("entity vectors: %d kept of %d saved", len(kept), rows)
+        if rows > 2 * len(kept) or files.part_count() > MAX_PARTS:
+            files.rewrite(kept)
+
+    def _save(self, entries: list[tuple[str, str, Any, np.ndarray]]) -> None:
+        files = self.files
+        if files is not None:
+            files.save(entries)
+
     def sync(
         self, conn: psycopg.Connection, live_entities: dict[str, tuple[str, Any]]
     ) -> None:
-        """Incrementally drop deleted entities and fetch new or re-described embeddings."""
+        """Incrementally drop deleted entities and fetch new or re-described embeddings.
+
+        Every batch is kept as it arrives, in memory and on disk, so a stopped
+        or failed load goes on from there.
+        """
+        self._read_files(live_entities)
         with self._lock:
             stale = [eid for eid in self._by_id if eid not in live_entities]
             for eid in stale:
@@ -354,13 +392,12 @@ class EntityVectorCache:
         if not to_fetch:
             return
 
-        fetched: dict[str, np.ndarray] = {}
-        chunk_size = 5000
         use_halfvec = True
-        for start in range(0, len(to_fetch), chunk_size):
+        for start in range(0, len(to_fetch), PART_ROWS):
             # A full load is 75 chunks; let a question in flight go first.
             pause_job_thread()
-            batch = to_fetch[start : start + chunk_size]
+            batch = to_fetch[start : start + PART_ROWS]
+            fetched: dict[str, np.ndarray] = {}
             if use_halfvec:
                 try:
                     with conn.cursor(binary=True) as cur:
@@ -373,40 +410,41 @@ class EntityVectorCache:
                             vec = parse_halfvec_binary(buf)
                             if vec is not None:
                                 fetched[str(eid)] = vec.astype(np.float16)
-                    continue
                 except psycopg.Error:
                     conn.rollback()
                     use_halfvec = False
-            rows = conn.execute(
-                "SELECT id::text, embedding::text FROM cmap.entity "
-                "WHERE id = ANY(%s::uuid[]) AND embedding IS NOT NULL",
-                (batch,),
-            ).fetchall()
-            for eid, raw in rows:
-                vec = _parse_text_vector(str(raw))
-                if vec is not None:
-                    fetched[str(eid)] = vec.astype(np.float16)
+            if not use_halfvec:
+                rows = conn.execute(
+                    "SELECT id::text, embedding::text FROM cmap.entity "
+                    "WHERE id = ANY(%s::uuid[]) AND embedding IS NOT NULL",
+                    (batch,),
+                ).fetchall()
+                for eid, raw in rows:
+                    vec = _parse_text_vector(str(raw))
+                    if vec is not None:
+                        fetched[str(eid)] = vec.astype(np.float16)
 
-        with self._lock:
-            for eid in to_fetch:
-                meta = live_entities.get(eid)
-                if meta is None:
-                    continue
-                etype, version = meta
-                vec_f16 = fetched.get(eid)
-                old = self._by_id.get(eid)
-                if old is not None and old[0] != etype:
-                    self._type_dirty.add(old[0])
-                self._by_id[eid] = (etype, version, vec_f16)
-                self._type_dirty.add(etype)
+            with self._lock:
+                for eid in batch:
+                    etype, version = live_entities[eid]
+                    old = self._by_id.get(eid)
+                    if old is not None and old[0] != etype:
+                        self._type_dirty.add(old[0])
+                    self._by_id[eid] = (etype, version, fetched.get(eid))
+                    self._type_dirty.add(etype)
+            # A name without a vector is not saved: it may get one later
+            # without a new version.
+            self._save([(eid, *live_entities[eid], vec) for eid, vec in fetched.items()])
 
     def add_vectors(
         self, entries: Iterable[tuple[str, str, Any, np.ndarray]]
     ) -> None:
+        added = [(eid, etype, version, vec.astype(np.float16)) for eid, etype, version, vec in entries]
         with self._lock:
-            for eid, etype, version, vec in entries:
-                self._by_id[eid] = (etype, version, vec.astype(np.float16))
+            for eid, etype, version, vec in added:
+                self._by_id[eid] = (etype, version, vec)
                 self._type_dirty.add(etype)
+        self._save(added)
 
     def _matrix_for(self, entity_type: str) -> tuple[list[str], np.ndarray] | None:
         with self._lock:
@@ -457,10 +495,23 @@ _VECTOR_CACHES: dict[str, EntityVectorCache] = {}
 _VECTOR_CACHE_LOCK = threading.Lock()
 
 
+def _vector_files(cfg: Settings) -> VectorFiles | None:
+    root = Path(cfg.brain_import_dir)
+    if not root.is_dir():
+        return None
+    model = stage_model(cfg, "embed") or ""
+    return VectorFiles(root / ENTITY_VECTOR_DIR, model, cfg.brain_embed_dims)
+
+
 def drop_entity_vector_caches() -> None:
     """A re-embed rewrites vectors without changing their version."""
     with _VECTOR_CACHE_LOCK:
+        for cache in _VECTOR_CACHES.values():
+            cache.files = None  # a run still using it must not save old vectors
         _VECTOR_CACHES.clear()
+    files = _vector_files(get_settings())
+    if files is not None:
+        files.clear()
 
 
 def get_entity_vector_cache(settings: Settings | None = None) -> EntityVectorCache:
@@ -470,6 +521,6 @@ def get_entity_vector_cache(settings: Settings | None = None) -> EntityVectorCac
     with _VECTOR_CACHE_LOCK:
         cache = _VECTOR_CACHES.get(key)
         if cache is None:
-            cache = EntityVectorCache()
+            cache = EntityVectorCache(_vector_files(cfg))
             _VECTOR_CACHES[key] = cache
         return cache

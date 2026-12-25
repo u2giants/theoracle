@@ -37,7 +37,7 @@ from starlette.datastructures import UploadFile
 from brain import storage as storage_mod
 from brain import versions as versions_mod
 from brain.api.deps import User, admin_or_service, current_user, require_admin
-from brain.config import get_settings
+from brain.config import ENTITY_VECTOR_DIR, get_settings
 from brain.db import MAIN_LANE, enqueue_job, get_pool, insert_job, lock_entity_writes
 from brain.intake.retract import retract_or_delete_source_data
 from brain.meetings.sweep import stage_recall_transcript
@@ -626,7 +626,7 @@ def import_folder(
     duplicates = 0
     errors: list[dict[str, str]] = []
     for file_path in sorted(target.rglob("*")):
-        if not file_path.is_file():
+        if not file_path.is_file() or ENTITY_VECTOR_DIR in file_path.parts:
             continue
         relative = file_path.relative_to(target)
         department_hint = relative.parts[0] if len(relative.parts) > 1 else None
