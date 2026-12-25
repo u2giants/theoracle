@@ -440,8 +440,9 @@ def name_part_matches(surface: str, normalized: str, canonical: str) -> bool:
 # Known names are linked apart (``_link_known_names``), so nearly all of a batch
 # needs a model call: with 5,000 a run would end on its limit of 3,000 calls.
 RESOLVE_BATCH_MENTIONS = 2000
-# How long one run links names it already knows before it goes on.
-KNOWN_NAMES_SECONDS = 20 * 60.0
+# How long one run links names it already knows before it goes on. On email that is
+# about 9,000 links a minute, against about 100 in the rest of a run (2026-12-25).
+KNOWN_NAMES_SECONDS = 30 * 60.0
 # Consecutive timed-out lookups before a batch gives up (database is down).
 RESOLVE_MAX_SLOW_IN_A_ROW = 10
 
