@@ -16,7 +16,7 @@ one-paragraph summary, so the Ingest and Skip artifacts of plan step 3.1 are not
 | 2. The list shows it with a summary | ✅ | The new row has a summary. The page itself was opened on the live site earlier the same day: 26 transcripts, newest first |
 | 3. Ingest | ➖ not needed | Owner scope, 2026-11-24 |
 | 4. Skip | ➖ not needed | Owner scope, 2026-11-24 |
-| 5. A Recall.ai recording is listed, not ingested | 🟥 cannot be shown yet | See "Recorder" below. The brain side is covered by `test_recall_transcript_is_listed_not_ingested` |
+| 5. A Recall.ai recording is listed, not ingested | ➖ closed (owner, Q113, 2026-12-24) | See "Recorder" below. The brain side is covered by `test_recall_transcript_is_listed_not_ingested` |
 
 ## Recorder
 
