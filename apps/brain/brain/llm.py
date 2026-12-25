@@ -689,12 +689,18 @@ _CALL_STAGE: ContextVar[str | None] = ContextVar("call_stage", default=None)
 
 def _empty_reply_facts(data: Any) -> dict[str, Any]:
     """Why a reply may be empty (#2324): how it stopped and what its tokens went on."""
-    usage = data.get("usage") or {}
-    details = usage.get("completion_tokens_details") or {}
+
+    def _dict(value: Any) -> dict[str, Any]:
+        return value if isinstance(value, dict) else {}
+
+    choices = _dict(data).get("choices")
+    usage = _dict(_dict(data).get("usage"))
     return {
-        "finish_reason": (data.get("choices") or [{}])[0].get("finish_reason"),
+        "finish_reason": _dict(choices[0] if isinstance(choices, list) and choices else None).get(
+            "finish_reason"
+        ),
         "completion_tokens": usage.get("completion_tokens"),
-        "reasoning_tokens": details.get("reasoning_tokens"),
+        "reasoning_tokens": _dict(usage.get("completion_tokens_details")).get("reasoning_tokens"),
     }
 
 
