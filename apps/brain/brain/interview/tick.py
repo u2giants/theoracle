@@ -823,6 +823,11 @@ def _drop_conversation(conn: psycopg.Connection, conversation_id: str) -> None:
 
 def handle_interview_tick(job: dict[str, Any]) -> None:
     """Worker handler for ``interview_tick`` jobs."""
+    if (job.get("payload") or {}).get("mode") == "refile":
+        from brain.interview.refile import handle_refile
+
+        handle_refile(job)
+        return
     result = run_interview_tick()
     logger.info("interview_tick %s: %s", job.get("id"), result)
 
