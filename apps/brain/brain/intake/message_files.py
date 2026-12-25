@@ -540,8 +540,11 @@ def file_audience(
     ``"sender"``: ``sender`` (a Microsoft user id) owns the drive or is named on
     the item. ``None``: neither is shown, which includes access through a group,
     because Graph does not say who is in it. Oracle's own right to read a file
-    never counts. Raises httpx or paging errors when Graph gave no answer, and
-    with ``raise_refusal`` also when it would not list the permissions.
+    never counts. A file only its ``"sender"`` may open is still read, by owner
+    decision Q65 (2026-12-24): answers use it, and ``mail_privacy`` hides its text
+    and name from everybody. Do not require ``"company"``. Raises httpx or paging
+    errors when Graph gave no answer, and with ``raise_refusal`` also when it would
+    not list the permissions.
     """
     drive = str((meta.get("parentReference") or {}).get("driveId") or "")
     item = str(meta.get("id") or "")

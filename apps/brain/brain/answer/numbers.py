@@ -9,6 +9,7 @@ again after the answer is written and removed when the number differs.
 from __future__ import annotations
 
 import re
+from functools import partial
 from typing import Any
 
 from brain.answer import lexical
@@ -58,7 +59,7 @@ def stored_number_items(question: str) -> tuple[list[str], list[None]]:
                 Calculation(
                     "metric", metric["unit"], scope, [Input(f"{metric['key']}:{period}", value, ())],
                     label=metric["name"],
-                    inputs_current=lambda m=metric["id"], p=period, v=value: _still(m, p, v),
+                    inputs_current=partial(_still, metric["id"], period, value),
                 )
             )
             lines.append(

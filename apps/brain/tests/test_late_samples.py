@@ -41,28 +41,21 @@ def read(files: date | None = None, **over: Any) -> ls.Reading:
 
 def test_factory_over_its_days_is_named() -> None:
     verdict = ls.judge(sample(d(24)), read(d(4)), DAYS)
-    assert (verdict.step, verdict.late_days) == ("factory", 10)
+    assert (verdict.step, verdict.late_days) == ("factory", 14)
     assert verdict.spans["factory"] == {"actual": 20, "allowed": 6}
 
 
-def test_files_sent_late_is_named_even_when_the_factory_was_fast() -> None:
-    assert ls.judge(sample(d(28)), read(d(23)), DAYS).step == "files_sent"
-
-
-def test_a_short_wait_for_files_is_shown_but_not_called_late() -> None:
-    allowed = ls.FILES_ALLOWED_DAYS
-    in_time = ls.judge(sample(d(3 + allowed + 6)), read(d(3 + allowed)), DAYS)
-    assert (in_time.step, in_time.spans["files_sent"]["actual"]) == ("on_time", allowed)
-    over = ls.judge(sample(d(3 + allowed + 12)), read(d(3 + allowed + 6)), DAYS)
-    assert over.step == "files_sent"
-
-
-def test_licensor_and_our_revision_are_named() -> None:
+def test_unbudgeted_file_and_revision_days_are_shown_without_blame() -> None:
+    verdict = ls.judge(sample(d(28)), read(d(23)), DAYS)
+    assert verdict.step == "cause_not_known"
+    assert verdict.spans["files_sent"] == {"actual": 20}
     slow = sample(d(24), approved=d(18))
     assert ls.judge(slow, read(d(18)), DAYS).step == "licensor_approval"
     ours = sample(d(24), approved=d(18), submissions=2,
                   reviews=[(d(1), d(3)), (d(17), d(18))], revisions=[(d(3), d(17))])
-    assert ls.judge(ours, read(d(18)), DAYS).step == "our_revision"
+    verdict = ls.judge(ours, read(d(18)), DAYS)
+    assert verdict.step == "cause_not_known"
+    assert verdict.spans["our_revision"] == {"actual": 14}
 
 
 def test_on_time_is_not_late() -> None:
@@ -74,16 +67,16 @@ def test_waiting_for_an_order_is_not_lateness() -> None:
     assert ls.judge(waited, read(d(2, 5)), DAYS).step == "waiting_for_order"
     # An order placed after our files excuses nothing.
     after = sample(d(8, 5), ordered=d(6, 5))
-    assert ls.judge(after, read(d(2, 5)), DAYS).step == "files_sent"
+    assert ls.judge(after, read(d(2, 5)), DAYS).step == "cause_not_known"
     # Without a files date nothing shows that the order held us up.
     assert ls.judge(waited, read(None), DAYS).step == "cause_not_known"
 
 
-def test_files_sent_before_the_approval_start_the_factorys_time() -> None:
+def test_early_files_do_not_prove_the_factory_started_before_approval() -> None:
     beside = sample(d(24), approved=d(18))
     verdict = ls.judge(beside, read(d(2)), DAYS)
-    assert verdict.step == "factory"
-    assert verdict.spans["factory"] == {"actual": 22, "allowed": 6}
+    assert verdict.step == "cause_not_known"
+    assert verdict.spans["factory"] == {"actual": 6, "allowed": 6}
     assert verdict.spans["licensor_approval"]["actual"] == 1  # only until our files went out
     # The same slow approval is the cause when our files waited for it.
     assert ls.judge(beside, read(d(18)), DAYS).step == "licensor_approval"
@@ -93,8 +86,8 @@ def test_our_changes_after_the_files_are_not_the_factorys_days() -> None:
     changed = sample(d(24), approved=d(20), submissions=2,
                      reviews=[(d(1), d(4)), (d(19), d(20))], revisions=[(d(4), d(19))])
     verdict = ls.judge(changed, read(d(2)), DAYS)
-    assert verdict.step == "our_revision"
-    assert verdict.spans["factory"]["actual"] == 7
+    assert verdict.step == "cause_not_known"
+    assert verdict.spans["factory"]["actual"] == 4
 
 
 def test_photos_before_the_approval_never_blame_the_licensor() -> None:
@@ -103,7 +96,7 @@ def test_photos_before_the_approval_never_blame_the_licensor() -> None:
         ("Concept Approved", d(30), "Marvel"),
     ])
     assert built is not None and (built.approved, built.licensor) == (d(30), "MARVEL")
-    assert ls.judge(built, read(d(3)), DAYS).step == "factory"
+    assert ls.judge(built, read(d(3)), DAYS).step == "cause_not_known"
     assert ls.judge(built, read(None), DAYS).step == "cause_not_known"
 
 
@@ -189,10 +182,16 @@ def test_a_line_about_other_items_proves_nothing_here() -> None:
     assert checked(both, "2026-03-04", "3.4.2026 Kim: files for") == d(4)
 
 
+def test_short_quote_cannot_hide_pending_item_in_full_mail() -> None:
+    passage = line(f"Here are the files. Only {SKU} is still pending.", d(4))
+    passage["title"] = "Artwork"
+    assert checked(passage, "2026-03-04", "Here are the files") is None
+
+
 def test_designflows_own_files_date_wins_over_the_mail() -> None:
     recorded = sample(d(24), files_sent=d(20))
-    assert ls.judge(recorded, read(d(4)), DAYS).step == "files_sent"
-    assert ls.judge(recorded, read(None), DAYS).step == "files_sent"
+    assert ls.judge(recorded, read(d(4)), DAYS).step == "cause_not_known"
+    assert ls.judge(recorded, read(None), DAYS).step == "cause_not_known"
 
 
 def test_unlisted_product_type_and_reason_are_dropped() -> None:
@@ -327,3 +326,28 @@ def test_record_gap_counts_what_the_missing_date_hid(db: Any) -> None:
     add(2, read(d(6)))  # only mail had it
     add(3, read(None), files_sent=d(7))  # DesignFlow had it
     assert ls.load_record_gap(db, d(1, 6)) == {"late": 3, "not_recorded": 2, "cause_hidden": 1}
+
+
+def test_daily_review_reaches_the_admin_feed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import MagicMock
+
+    from brain import consultant
+    from brain.api import proactive
+
+    assert dict(consultant.STEPS)["late_samples"] is ls.refresh_late_samples
+    pool = MagicMock()
+    conn = pool.connection.return_value.__enter__.return_value
+    monkeypatch.setattr(proactive, "get_pool", lambda: pool)
+    monkeypatch.setattr(proactive, "get_settings", MagicMock())
+    monkeypatch.setattr(proactive, "feed", lambda conn, limit: [])
+    conn.execute.return_value.fetchone.return_value = (5, 0, 0)
+    conn.execute.return_value.fetchall.side_effect = [
+        [("factory", 5, d(25))],
+        [("MARVEL", d(n), d(24), "Plain Canvas", "Acme", "factory", "factory_busy",
+          {"factory": {"actual": 12, "allowed": 6}}) for n in range(1, 6)],
+        [],
+    ]
+    report, = proactive.list_runs(MagicMock(), limit=10)["runs"]
+    assert "5 late batches" in report["summary_md"]
+    assert "5 of 5 batches" in report["summary_md"]
+    assert "Plan 12 days" in report["summary_md"]
