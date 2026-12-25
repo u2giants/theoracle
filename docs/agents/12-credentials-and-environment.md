@@ -78,7 +78,7 @@ The brain owns the Supabase **session pooler** (port 5432): it allows 15 clients
 | `RECALL_REALTIME_WEBHOOK_URL` | Public URL Recall calls for `transcript.data` events (set per-bot at create time) | Vercel | optional | yes for live Teams participation |
 | `MICROSOFT_BOT_APP_ID` | Azure Bot Framework app ID — enables `@The Oracle join` command from inside Teams | Vercel | optional | required for Teams-native bot |
 | `MICROSOFT_BOT_APP_PASSWORD` | Bot Framework client secret | Vercel | optional | required for Teams-native bot |
-| `MICROSOFT_BOT_TENANT_ID` | Tenant ID for single-tenant Bot Framework auth; omit for multi-tenant | Vercel | optional | optional |
+| `MICROSOFT_BOT_TENANT_ID` | Tenant ID for single-tenant Bot Framework auth; required in production, omit elsewhere for multi-tenant | Vercel | optional | required |
 | `DFLOW_DIRECTORY_SYNC_ENABLED` | Feature flag for the brain DesignFlow people/roles directory sync job (default off) | `.env.local`, Coolify (brain) | optional | optional |
 | `DFLOW_DIRECTORY_DATABASE_URL` | Read-only connection to the shared company Supabase holding `api.oracle_user_directory` (a different database from Oracle's own); unset makes the sync a no-op | `.env.local`, Coolify (brain) | optional | optional |
 | `BRAIN_COLAB_WORKER_TOKEN` | Dedicated bearer token for Colab worker `/colab/*` pull-lease endpoints (never reuse `BRAIN_SHARED_TOKEN`; `503` on `/colab/*` when disabled or unset) | `1Password vibe_coding`, `.env.local`, Coolify (brain) | optional | optional |

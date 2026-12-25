@@ -18,6 +18,10 @@ export function getTeamsBotAdapter(): CloudAdapter {
   if (!appId || !appPassword) {
     throw new Error('MICROSOFT_BOT_APP_ID / MICROSOFT_BOT_APP_PASSWORD are not configured');
   }
+  // Without it the bot would accept messages from every company (#2083).
+  if (!appTenantId && process.env.VERCEL_ENV === 'production') {
+    throw new Error('MICROSOFT_BOT_TENANT_ID is required in production');
+  }
   if (!adapterSingleton) {
     adapterSingleton = new CloudAdapter(
       new ConfigurationBotFrameworkAuthentication({

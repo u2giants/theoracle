@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -171,8 +171,17 @@ PASSAGE_KIND_SQL = (
 )
 
 
-def run_sql(path: str | Path, settings: Settings | None = None) -> None:
-    """Execute one SQL file against the database (used by migrations)."""
+def run_sql(
+    path: str | Path,
+    settings: Settings | None = None,
+    on_applied: Callable[[psycopg.Connection], None] | None = None,
+) -> None:
+    """Execute one SQL file against the database (used by migrations).
+
+    ``on_applied`` runs in the file's own transaction, so what it writes is
+    kept only if the file is. (A concurrent index build has no transaction:
+    there it runs once the build has succeeded.)
+    """
     cfg = settings if settings is not None else get_settings()
     sql = Path(path).read_text(encoding="utf-8")
     pool = get_pool(cfg)
@@ -200,6 +209,8 @@ def run_sql(path: str | Path, settings: Settings | None = None) -> None:
                     )
                     conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {qualified}")
                 conn.execute(sql)
+                if on_applied is not None:
+                    on_applied(conn)
             finally:
                 conn.execute("RESET statement_timeout")
                 conn.autocommit = False
@@ -210,6 +221,8 @@ def run_sql(path: str | Path, settings: Settings | None = None) -> None:
             # 2-minute limit and crash-loop start-up (#768, 2026-12-08).
             cur.execute("SET LOCAL statement_timeout = '15min'")
             cur.execute(sql)
+        if on_applied is not None:
+            on_applied(conn)
         conn.commit()
 
 
