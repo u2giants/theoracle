@@ -101,27 +101,6 @@ def replaced_visible_sql(
     )
 
 
-def replaced_visible_sql(
-    id_sql: str, employee_id: str | None = None
-) -> tuple[str, list[Any]]:
-    """SQL predicate and params: the source ``id_sql`` only gave way to a newer
-    copy that ``employee_id`` may open (#1921).
-
-    For text that lists a withdrawn source: true while that source was open to
-    everyone and was replaced. False for a live source, and after deletion,
-    refusal, restriction or erasure of the source or of its newest copy.
-    """
-    newest_sql, params = source_visible_sql("newest_copy", employee_id)
-    return (
-        "EXISTS (SELECT 1 FROM cmap.source replaced_copy "
-        "JOIN cmap.source newest_copy ON newest_copy.id = replaced_copy.replaced_by "
-        f"WHERE replaced_copy.id = {id_sql} "
-        "AND replaced_copy.retracted_at IS NOT NULL "
-        f"AND replaced_copy.visibility_scope = 'workspace' AND {newest_sql})",
-        params,
-    )
-
-
 def enforce_map_eligibility(
     visibility_scope: str, requested_map_eligible: bool
 ) -> bool:
