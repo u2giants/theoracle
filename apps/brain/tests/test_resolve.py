@@ -485,6 +485,42 @@ def test_cap_hit_then_rerun_describes_remaining(
     assert rows == [("Artwork Log", 3), ("Sample Room", 3)]
 
 
+def test_a_description_an_incomplete_report_waits_on_is_written_first(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+) -> None:
+    """#1921: otherwise names are taken by id, and reports wait for many runs."""
+    _fake(monkeypatch, names={"System": "Artwork Log", "Process": "Sample Room"})
+    fake_embeddings(monkeypatch)
+    source = _seed_text(db, "artwork log and sample room", "awaited")
+    for index in range(3):
+        _mention(db, source, "System", "artwork log", _unit("x"), quote=f"a {index}")
+        _mention(db, source, "Process", "sample room", _unit("y"), quote=f"b {index}")
+    monkeypatch.setenv("BRAIN_MAX_FRONTIER_CALLS_PER_JOB", "10")
+    get_settings.cache_clear()
+    run_resolve()
+    first, last = [
+        row[0] for row in db.execute("SELECT id FROM cmap.entity ORDER BY id").fetchall()
+    ]
+    db.execute("UPDATE cmap.entity SET description = NULL, described_at_count = 0")
+    # An older version's report no longer counts.
+    for version, entity_id in ((1, first), (2, last)):
+        db.execute(
+            "INSERT INTO cmap.community (level, entity_ids, graph_version, incomplete) "
+            "VALUES (0, %s, %s, true)",
+            ([entity_id], version),
+        )
+    db.commit()
+    monkeypatch.setenv("BRAIN_MAX_FRONTIER_CALLS_PER_JOB", "1")
+    get_settings.cache_clear()
+
+    run_resolve()
+
+    described = db.execute(
+        "SELECT id FROM cmap.entity WHERE described_at_count > 0"
+    ).fetchall()
+    assert [row[0] for row in described] == [last]
+
+
 @pytest.mark.parametrize("answer", ["not json", '{"canonical_name": "", "description": ""}'])
 def test_a_run_that_describes_nothing_does_not_queue_itself(
     monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env, answer: str
