@@ -420,6 +420,31 @@ def _withdraw_uncut(conn: Any, origin: str, key: str, keep: str | None) -> None:
         retract_or_delete_source_data(conn, [row[0] for row in live])
 
 
+def _ask_ahead(conn: Any, origin: str, key: str, now: datetime) -> bool | None:
+    """Ask what both checks need before the lock is taken; the answers are kept.
+
+    Returns whether the conversation gets the private-talk check, or None when
+    this month's money for it is gone.
+    """
+    rows = _items(conn, origin, key)
+    if origin in ("email", "teams_chat"):
+        strip_passwords(rows)
+    if not applies(conn, origin, [r["collected_at"] for r in rows]):
+        return False
+    turns = _turns(without_erased_quotes(conn, origin, key, rows), origin, now)
+    return None if drop_private(conn, turns, origin) is None else True
+
+
+def _settle_versions(conn: Any, origin: str, key: str, source_id: str, cut_lines: int) -> None:
+    """Record that this version was checked, and withdraw the ones that were not."""
+    conn.execute(
+        "UPDATE cmap.source SET private_checked = true WHERE id = %s AND NOT private_checked",
+        (source_id,),
+    )
+    if cut_lines:
+        _withdraw_uncut(conn, origin, key, source_id)
+
+
 def _source_routing_for_tier(tier: str | None) -> tuple[str, bool]:
     if tier == "transactional_routine":
         return "rag_only", False
@@ -506,15 +531,9 @@ def ingest_thread(
     outcome: 'created', 'versioned', 'unchanged', 'empty', 'retracted' or 'capped'.
     """
     messages = origin in ("email", "teams_chat")
-    # Both checks ask their questions before the lock; below they find the answers kept.
-    rows = _items(conn, origin, key)
-    if messages:
-        strip_passwords(rows)
-    check_private = applies(conn, origin, [r["collected_at"] for r in rows])
-    if check_private:
-        turns = _turns(without_erased_quotes(conn, origin, key, rows), origin, now)
-        if drop_private(conn, turns, origin) is None:
-            return "capped", 0
+    check_private = _ask_ahead(conn, origin, key, now)
+    if check_private is None:
+        return "capped", 0
     lock_intake_source_changes(conn)
     thread = conn.execute(
         "SELECT verdict, source_id FROM cmap.intake_thread "
@@ -658,13 +677,7 @@ def ingest_thread(
             (existing_id, origin, key),
         )
         if check_private:
-            conn.execute(
-                "UPDATE cmap.source SET private_checked = true "
-                "WHERE id = %s AND NOT private_checked",
-                (existing_id,),
-            )
-        if cut_lines:
-            _withdraw_uncut(conn, origin, key, existing_id)
+            _settle_versions(conn, origin, key, existing_id, cut_lines)
         return "unchanged", passages
     text_tokens = sum(count_tokens(turn["text"] or "") for turn in turns)
     passages = estimate_passages(text_tokens)
@@ -677,9 +690,9 @@ def ingest_thread(
     conn.execute(
         "INSERT INTO cmap.source (id, kind, title, original_filename, storage_path, sha256, "
         "bytes, effective_date, date_origin, origin, external_ref, read_state, ingest_tier, map_eligible, "
-        "visibility_scope, allowed_employee_ids, quarantine_reason, private_checked) "
+        "visibility_scope, allowed_employee_ids, quarantine_reason) "
         "VALUES (%s, 'transcript', %s, 'thread.json', %s, %s, %s, %s, 'message_record', "
-        "%s, %s, 'queued', %s, %s, %s, %s::uuid[], %s, %s)",
+        "%s, %s, 'queued', %s, %s, %s, %s::uuid[], %s)",
         (
             source_id,
             (safe_title(title) or f"{origin} thread")[:300],
@@ -694,7 +707,6 @@ def ingest_thread(
             scope,
             allowed,
             qreason,
-            check_private,
         ),
     )
     outcome = "created"
@@ -710,8 +722,8 @@ def ingest_thread(
         "WHERE origin = %s AND thread_key = %s",
         (source_id, origin, key),
     )
-    if cut_lines:
-        _withdraw_uncut(conn, origin, key, source_id)
+    if check_private:
+        _settle_versions(conn, origin, key, source_id, cut_lines)
     return outcome, passages
 
 

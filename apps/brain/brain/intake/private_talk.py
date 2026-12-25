@@ -195,8 +195,11 @@ def applies(conn: Any, origin: str, collected: list[datetime]) -> bool:
     """Whether this conversation is new enough to be checked now."""
     if origin not in ORIGINS or not collected:
         return False
-    row = conn.execute("SELECT private_talk_since FROM cmap.worker_setting WHERE id").fetchone()
-    return row is None or max(collected) >= row[0]
+    # Compared in the database: Python cannot hold '-infinity', which reaches them all.
+    row = conn.execute(
+        "SELECT private_talk_since <= %s FROM cmap.worker_setting WHERE id", (max(collected),)
+    ).fetchone()
+    return row is None or bool(row[0])
 
 
 def drop_private(conn: Any, turns: list[Turn], origin: str) -> Cut | None:
