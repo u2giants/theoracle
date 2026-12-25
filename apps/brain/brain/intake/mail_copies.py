@@ -30,7 +30,6 @@ from brain.intake.retract import (
     lock_intake_source_changes,
     queue_thread_reassembly,
     retract_intake_item,
-    retract_or_delete_source_data,
     thread_source_ids,
 )
 from brain.intake.screen import contains_secret, safe_title, screen
@@ -396,36 +395,36 @@ def _withdraw(
         )
     retract_intake_item(conn, ORIGIN, row[0])
     if reason == "mandatory_erasure":
-        _erase_rebuilt_twins(conn, item_id)
+        _erase_identical(conn, item_id, origin, evidence)
 
 
-def _erase_rebuilt_twins(conn: Any, item_id: str) -> None:
-    """Withdraw what identical conversations rebuilt from a source this one used.
+def _erase_identical(conn: Any, item_id: str, origin: str, evidence: dict[str, Any]) -> None:
+    """Erase the same message in conversations that ever shared a source with this one.
 
-    They shared that source, so each rebuild repeats the erased text (#2330).
+    Their own copy repeats the erased text, so it must not stay, come back or
+    return beside a later reply. Their other messages are kept (#2330, #2371).
     """
     thread_key = conn.execute(
         "SELECT thread_key FROM cmap.intake_item WHERE id = %s", (item_id,)
     ).fetchone()[0]
-    rebuilt = conn.execute(
-        "WITH RECURSIVE v(id) AS (SELECT unnest(%s::uuid[]) "
-        "UNION SELECT n.source_id FROM cmap.source_version n "
-        "JOIN v ON n.supersedes_source_id = v.id AND n.origin = 'intake_update') "
-        "SELECT s.id::text FROM v JOIN cmap.source s ON s.id = v.id "
-        "WHERE s.retracted_at IS NULL",
-        (thread_source_ids(conn, ORIGIN, thread_key),),
+    twins = conn.execute(
+        "SELECT i.id::text FROM cmap.intake_item e JOIN cmap.intake_item i "
+        "ON i.origin = e.origin AND i.thread_key <> e.thread_key "
+        "AND i.author_ref IS NOT DISTINCT FROM e.author_ref AND (i.body_text = e.body_text "
+        "OR i.raw->'uniqueBody'->>'content' = e.raw->'uniqueBody'->>'content') "
+        "WHERE e.id = %(e)s AND e.body_text <> '' "
+        "AND i.withdrawal_reason IS DISTINCT FROM 'mandatory_erasure' AND i.thread_key IN ("
+        "SELECT external_ref FROM cmap.source WHERE id = ANY(%(s)s::uuid[]) "
+        "UNION SELECT thread_key FROM cmap.intake_thread "
+        "WHERE origin = %(o)s AND source_id = ANY(%(s)s::uuid[]) "
+        "UNION SELECT n.external_ref FROM cmap.source_version v "
+        "JOIN cmap.source n ON n.id = v.source_id "
+        "WHERE v.supersedes_source_id = ANY(%(s)s::uuid[]) AND v.origin = 'intake_update')",
+        {"e": item_id, "o": ORIGIN, "s": thread_source_ids(conn, ORIGIN, thread_key)},
     ).fetchall()
-    if not rebuilt:
-        return
-    ids = [r[0] for r in rebuilt]
-    invalidate_reports(
-        conn,
-        source_ids=ids,
-        map_eligible=True,
-        force_global=False,
-        clear_legacy_communities=True,
-    )
-    retract_or_delete_source_data(conn, ids)
+    for (twin,) in twins:
+        _invalidate_item_sources(conn, twin, explicit_revocation=True)
+        _withdraw(conn, twin, "mandatory_erasure", origin, evidence)
 
 
 def _clear_reports(conn: Any, where: str, params: tuple[Any, ...] = ()) -> int:
