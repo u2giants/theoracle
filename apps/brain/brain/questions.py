@@ -24,18 +24,23 @@ _since = 0.0
 _ended = float("-inf")
 
 
-def pause_job_thread() -> None:
+def pause_job_thread(max_s: float | None = None) -> float:
     """Hold a job thread while a question is answered (bounded, as above).
 
     Job threads are the ones named ``brain-*`` (``brain/__main__.py``). Every
     other thread, including all that a question starts, passes at once. The
-    interview lane talks to a person, so it passes too.
+    interview lane talks to a person, so it passes too. ``max_s`` shortens the
+    wait further; the seconds waited are returned.
     """
     name = threading.current_thread().name
     if not name.startswith("brain-") or name.startswith("brain-worker-interview"):
-        return
+        return 0.0
+    started = time.monotonic()
     while jobs_should_wait():
+        if max_s is not None and time.monotonic() - started >= max_s:
+            break
         time.sleep(PAUSE_STEP_S)
+    return time.monotonic() - started
 
 
 @contextmanager

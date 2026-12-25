@@ -14,6 +14,9 @@ import json
 import logging
 import re
 import time
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import psycopg
@@ -125,28 +128,123 @@ def _drop(graph_client: FalkorDB) -> Graph:
     return graph_client.select_graph(GRAPH_NAME)
 
 
+# #1920: one statement over the whole corpus held the disk for over a minute
+# while a question waited. The big tables are first copied into temporary tables
+# a range at a time, pausing for questions between ranges; one snapshot covers
+# the copies and the join, so the rows are those of a single statement.
+# Ranges are table blocks: a range of ids reads a heap at random.
+LOAD_BLOCKS = 16_384  # 128 MB of heap per statement
+LOAD_ID_RANGES = 16  # index ranges for the mention read of the node load
+LOAD_MAX_PAUSE_S = 60.0  # per load: an open snapshot holds up vacuum
+
+
+class _Copier:
+    """Fill temporary tables range by range inside one snapshot."""
+
+    def __init__(self, conn: psycopg.Connection, step: int) -> None:
+        self.conn = conn
+        self.step = step
+        self.paused = 0.0
+        self.tables: list[str] = []
+
+    def create(self, name: str, select: str) -> None:
+        self.conn.execute(
+            f"CREATE TEMPORARY TABLE {name} ON COMMIT DROP AS {select} LIMIT 0"
+        )
+        self.tables.append(name)
+
+    def pause(self) -> None:
+        self.paused += pause_job_thread(LOAD_MAX_PAUSE_S - self.paused)
+
+    def blocks(self, table: str, insert: str) -> None:
+        """Run ``insert`` once per block range of ``table``. It ends in WHERE
+        or AND, and names that table ``t``."""
+        count = self.conn.execute(
+            "SELECT pg_relation_size(%s::regclass) "
+            "/ current_setting('block_size')::int",
+            (table,),
+        ).fetchone()[0]
+        for first in range(0, int(count), self.step):
+            self.pause()
+            self.conn.execute(
+                f"{insert} t.ctid >= %s::tid AND t.ctid < %s::tid",
+                (f"({first},0)", f"({first + self.step},0)"),
+            )
+
+    def analyze(self, name: str) -> None:
+        self.conn.execute(f"ANALYZE {name}")
+
+    def live_sources(self) -> None:
+        columns = (
+            "SELECT s.id, s.source_role, s.authority_tier, s.effective_date, "
+            "s.origin, s.kind FROM cmap.source s"
+        )
+        self.create("load_source", columns)
+        self.conn.execute(
+            f"INSERT INTO load_source {columns} WHERE s.map_eligible = true "
+            "AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace'"
+        )
+        self.analyze("load_source")
+
+
+@contextmanager
+def _one_snapshot(conn: psycopg.Connection) -> Iterator[_Copier]:
+    """Copies and join see one moment, in a repeatable-read transaction.
+
+    A caller that already holds a transaction cannot get one, so each table is
+    then copied in one piece: under read committed a row an update moves between
+    two block ranges would be missed.
+    """
+    own = conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+    with conn.transaction():
+        if own:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        with bulk_read(conn):
+            copier = _Copier(conn, LOAD_BLOCKS if own else 2**31)
+            yield copier
+            for name in copier.tables:
+                conn.execute(f"DROP TABLE {name}")
+
+
 def _load_entities(conn: psycopg.Connection) -> list[dict[str, Any]]:
     """Every entity as one node row."""
-    with bulk_read(conn):
-        # #1920: the mention table is 6.5 GB and its (entity, chunk) index 0.2 GB,
+    with _one_snapshot(conn) as copier:
+        # #1920: the mention table is 6.5 GB and its (chunk, entity) index 0.3 GB,
         # so index-only scans are allowed back for this read. token_count is in no
-        # index: naming it keeps the 2.5 GB chunk table read in one pass.
-        # Measured 85 s and 3.1 GB, against 112 s and 9.4 GB.
+        # index: naming it keeps the 2.5 GB chunk table read block by block.
         for name in ("enable_indexscan", "enable_indexonlyscan"):
             conn.execute("SELECT set_config(%s, 'on', true)", (name,))
-        rows = conn.execute(
-            "WITH live_chunks AS MATERIALIZED ("
-            "SELECT ch.id FROM cmap.chunk ch JOIN cmap.source s ON s.id = ch.source_id "
-            "WHERE ch.token_count IS DISTINCT FROM -1 "
-            "AND s.map_eligible = true AND s.retracted_at IS NULL "
-            "AND s.visibility_scope = 'workspace' AND NOT EXISTS ("
+        copier.live_sources()
+        copier.create("load_chunk", "SELECT ch.id FROM cmap.chunk ch")
+        copier.blocks(
+            "cmap.chunk",
+            "INSERT INTO load_chunk SELECT t.id FROM cmap.chunk t "
+            "JOIN load_source s ON s.id = t.source_id "
+            "WHERE t.token_count IS DISTINCT FROM -1 AND NOT EXISTS ("
             "SELECT 1 FROM cmap.source_version sv "
-            "WHERE sv.supersedes_source_id = ch.source_id AND sv.decided_at IS NOT NULL)) "
+            "WHERE sv.supersedes_source_id = t.source_id "
+            "AND sv.decided_at IS NOT NULL) AND",
+        )
+        copier.analyze("load_chunk")
+        copier.create("load_entity", "SELECT m.entity_id AS id FROM cmap.mention m")
+        step = 2**128 // LOAD_ID_RANGES
+        for part in range(LOAD_ID_RANGES):
+            copier.pause()
+            conn.execute(
+                "INSERT INTO load_entity SELECT DISTINCT m.entity_id "
+                "FROM cmap.mention m JOIN load_chunk lc ON lc.id = m.chunk_id "
+                "WHERE m.entity_id IS NOT NULL AND m.chunk_id BETWEEN %s AND %s",
+                (
+                    uuid.UUID(int=part * step),
+                    uuid.UUID(int=(part + 1) * step - 1),
+                ),
+            )
+        copier.analyze("load_entity")
+        copier.pause()
+        rows = conn.execute(
             "SELECT e.id, e.entity_type, e.canonical_name, e.description, "
-            "e.mention_count, e.source_count FROM cmap.entity e WHERE e.id IN ("
-            "SELECT m.entity_id FROM live_chunks lc "
-            "JOIN cmap.mention m ON m.chunk_id = lc.id "
-            "WHERE m.entity_id IS NOT NULL) ORDER BY e.id"
+            "e.mention_count, e.source_count FROM cmap.entity e "
+            "WHERE e.id IN (SELECT id FROM load_entity) ORDER BY e.id"
         ).fetchall()
     nodes: list[dict[str, Any]] = []
     for entity_id, entity_type, name, description, mentions, sources in rows:
@@ -196,6 +294,45 @@ def _rule_boost(
     ) / authority_multiplier(authority_tier)
 
 
+def _all_relation_rows(conn: psycopg.Connection) -> list[tuple[Any, ...]]:
+    """Every current relation of the live corpus, with what grouping needs."""
+    with _one_snapshot(conn) as copier:
+        copier.live_sources()
+        copier.create(
+            "load_chunk",
+            "SELECT ch.id, ch.source_id, s.source_role, s.authority_tier, "
+            "s.effective_date, s.origin, s.kind FROM cmap.chunk ch "
+            "JOIN cmap.source s ON s.id = ch.source_id",
+        )
+        copier.blocks(
+            "cmap.chunk",
+            "INSERT INTO load_chunk SELECT t.id, t.source_id, s.source_role, "
+            "s.authority_tier, s.effective_date, s.origin, s.kind "
+            "FROM cmap.chunk t JOIN load_source s ON s.id = t.source_id WHERE",
+        )
+        copier.analyze("load_chunk")
+        # #1920: mention is the largest table; read it once, not once for each
+        # end of a relation.
+        copier.create("load_mention", "SELECT m.id, m.entity_id FROM cmap.mention m")
+        copier.blocks(
+            "cmap.mention",
+            "INSERT INTO load_mention SELECT t.id, t.entity_id "
+            "FROM cmap.mention t WHERE t.entity_id IS NOT NULL AND",
+        )
+        copier.analyze("load_mention")
+        copier.pause()
+        return conn.execute(
+            "SELECT fm.entity_id AS from_id, tm.entity_id AS to_id, r.rel_type, "
+            "lc.source_id, r.description, r.stance, r.confidence, r.quote, r.chunk_id, "
+            "lc.source_role, lc.authority_tier, lc.effective_date, lc.origin, lc.kind "
+            "FROM load_chunk lc JOIN cmap.relation r ON r.chunk_id = lc.id "
+            "JOIN load_mention fm ON fm.id = r.from_mention_id "
+            "JOIN load_mention tm ON tm.id = r.to_mention_id "
+            "WHERE r.status = 'current' AND r.valid_to IS NULL "
+            "AND r.retracted_at IS NULL"
+        ).fetchall()
+
+
 def _load_edges(
     conn: psycopg.Connection, entity_ids: list[str] | None = None
 ) -> list[dict[str, Any]]:
@@ -223,27 +360,7 @@ def _load_edges(
             (entity_ids, entity_ids),
         ).fetchall()
     else:
-        with bulk_read(conn):
-            rows = conn.execute(
-                "WITH live_chunks AS MATERIALIZED ("
-                "SELECT ch.id, ch.source_id, s.source_role, s.authority_tier, "
-                "s.effective_date, s.origin, s.kind FROM cmap.chunk ch "
-                "JOIN cmap.source s ON s.id = ch.source_id "
-                "WHERE s.map_eligible = true AND s.retracted_at IS NULL "
-                "AND s.visibility_scope = 'workspace'), "
-                # #1920: mention is the largest table; read it once, not once
-                # for each end of a relation.
-                "resolved AS MATERIALIZED (SELECT id, entity_id FROM cmap.mention "
-                "WHERE entity_id IS NOT NULL) "
-                "SELECT fm.entity_id AS from_id, tm.entity_id AS to_id, r.rel_type, "
-                "lc.source_id, r.description, r.stance, r.confidence, r.quote, r.chunk_id, "
-                "lc.source_role, lc.authority_tier, lc.effective_date, lc.origin, lc.kind "
-                "FROM live_chunks lc JOIN cmap.relation r ON r.chunk_id = lc.id "
-                "JOIN resolved fm ON fm.id = r.from_mention_id "
-                "JOIN resolved tm ON tm.id = r.to_mention_id "
-                "WHERE r.status = 'current' AND r.valid_to IS NULL "
-                "AND r.retracted_at IS NULL"
-            ).fetchall()
+        rows = _all_relation_rows(conn)
     groups: dict[tuple[str, str, str], dict[str, Any]] = {}
     # #768 Step 3.2: concept-level authority rules boost the designated
     # system of record for the edge's functions, entity types and concepts.
@@ -343,21 +460,18 @@ def _load_edges(
         if verdict is not None and verdict.action == "reject":
             continue
         # Sort highest authority + newest date first cleanly.
+        # Whole-tuple order, so equal ranks do not follow row order.
         sorted_descs = [
             item[2]
-            for item in sorted(
-                group["desc_ranks"].values(),
-                key=lambda item: (item[0], item[1]),
-                reverse=True,
-            )[:MAX_DESCRIPTIONS]
+            for item in sorted(group["desc_ranks"].values(), reverse=True)[
+                :MAX_DESCRIPTIONS
+            ]
         ]
         sorted_refs = [
             {"source_id": item[2][0], "chunk_id": item[2][1], "quote": item[2][2]}
-            for item in sorted(
-                group["ref_ranks"].values(),
-                key=lambda item: (item[0], item[1]),
-                reverse=True,
-            )[:MAX_SOURCE_REFS]
+            for item in sorted(group["ref_ranks"].values(), reverse=True)[
+                :MAX_SOURCE_REFS
+            ]
         ]
         edge = {
             "from": from_id,
