@@ -303,8 +303,9 @@ def test_other_sources_never_ask(db: Any, monkeypatch: pytest.MonkeyPatch) -> No
     assert seen == []
 
 
-def test_reports_of_figures_are_routine_not_explanations():
-    """A forecast or scorecard shows numbers, not how the company works (#2047)."""
-    for word in ("forecast", "performance", "security report"):
-        assert word in email_files.CRITERIA["routine_item"]
+def test_reports_of_figures_are_refused_under_their_own_reason():
+    """Refused until Q111 is answered; the reason is the list to judge again (#2047)."""
+    for word in ("forecast", "scorecard", "performance"):
+        assert word in email_files.CRITERIA[email_files.REPORT]
         assert word not in email_files.CRITERIA[email_files.READ]
+    assert email_files.REPORT != email_files.READ

@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 MAX_TEXT_CHARS = 4000
 READ = "explains_operations"
+REPORT = "report_of_figures"
 NO_TEXT = "no_text"
 VERDICT = "email_text"  # key on cmap.source_parent_link.locator: one answer per email
 SKIPPED = "skipped:email_text"  # cmap.source.read_error of a stored file left unread
@@ -69,13 +70,18 @@ CRITERIA: dict[str, str] = {
     "routine_item": (
         "The attachment is one ordinary business document, picture or design for one "
         "order, shipment, payment, product or sample, or a catalog, brand deck or sales deck, "
-        "or a report of figures (a forecast, sales, order history, scorecard, "
-        "performance or security report), and the text does not say it "
-        "explains how anything works. Asking for figures to be filled in or updated is "
-        "routine. Examples: 'the updated forecast is attached'; 'here is this week's "
-        "performance report'; 'attached is the packing list'; 'please "
+        "and the text does not say it "
+        "explains how anything works. Examples: 'attached is the packing list'; 'please "
         "see the revised invoice'; 'here is our current deck'; 'here are the sample photos'; "
         "'please approve the attached artwork'; 'new PO attached, please confirm the delivery date'."
+    ),
+    # Refused until the owner answers Q111; its own name keeps the list to judge again.
+    REPORT: (
+        "The attachment is a report of figures: a forecast, budget, sales, order "
+        "history, royalty, scorecard, performance or audit report, or a sheet of such "
+        "figures to fill in or update, and the text does not say it explains how "
+        "anything works. Examples: 'the updated forecast is attached'; 'here is this "
+        "week's performance report'."
     ),
     "no_indication": (
         "The text does not say what the attachment is or what it is for. Examples: "
@@ -209,6 +215,7 @@ __all__ = [
     "NOT_REFUSED_SQL",
     "QUESTION",
     "READ",
+    "REPORT",
     "SKIPPED",
     "VERDICT",
     "JudgeUnavailableError",
