@@ -46,7 +46,7 @@ from brain.intake.passwords import (
 )
 from brain.intake.private_talk import KIND as PRIVATE_CHECK_KIND
 from brain.intake.private_talk import ORIGINS as PRIVATE_TALK_ORIGINS
-from brain.intake.private_talk import applies, drop_private, split_title, with_title
+from brain.intake.private_talk import Cut, applies, drop_private, split_title, with_title
 from brain.intake.retract import (
     lock_intake_source_changes,
     retract_or_delete_source_data,
@@ -477,11 +477,11 @@ def _must_check(conn: Any, origin: str, key: str) -> bool:
 
 def _ask_ahead(
     conn: Any, origin: str, key: str, title: str | None, now: datetime, force: bool
-) -> bool | None:
+) -> tuple[bool, list[dict[str, Any]], Cut | None]:
     """Ask what both checks need before the lock is taken; the answers are kept.
 
-    Returns whether the conversation gets the private-talk check, or None when
-    this month's money for it is gone.
+    Returns whether the conversation gets the private-talk check, the text that
+    was checked, and what is left of it: None when this month's money is gone.
     """
     rows = _items(conn, origin, key)
     if origin in ("email", "teams_chat"):
@@ -491,9 +491,9 @@ def _ask_ahead(
         or applies(conn, origin, [r["collected_at"] for r in rows])
         or _must_check(conn, origin, key)
     ):
-        return False
-    turns = _turns(without_erased_quotes(conn, origin, key, rows), origin, now)
-    return None if drop_private(conn, with_title(turns, title), origin) is None else True
+        return False, [], None
+    turns = with_title(_turns(without_erased_quotes(conn, origin, key, rows), origin, now), title)
+    return True, turns, drop_private(conn, turns, origin)
 
 
 def _settle_versions(conn: Any, origin: str, key: str, source_id: str, cut_lines: int) -> None:
@@ -594,8 +594,10 @@ def ingest_thread(
     'waiting' when this month's money for the private-talk check is gone.
     """
     messages = origin in ("email", "teams_chat")
-    check_private = _ask_ahead(conn, origin, key, title, now, force_private_check)
-    if check_private is None:
+    check_private, checked, private = _ask_ahead(
+        conn, origin, key, title, now, force_private_check
+    )
+    if check_private and private is None:
         return "waiting", 0
     lock_intake_source_changes(conn)
     thread = conn.execute(
@@ -614,7 +616,9 @@ def ingest_thread(
     turns = _turns(without_erased_quotes(conn, origin, key, rows), origin, now)
     cut_lines = 0
     if check_private:
-        private = drop_private(conn, with_title(turns, title), origin)
+        turns = with_title(turns, title)
+        if turns != checked:  # it changed before the lock was taken
+            private = drop_private(conn, turns, origin)
         if private is None:
             return "waiting", 0
         cut_lines = private.lines

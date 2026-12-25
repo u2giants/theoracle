@@ -397,3 +397,97 @@ def test_the_stored_run_cuts_what_the_check_found(
         db.execute("DELETE FROM cmap.intake_item WHERE thread_key = %s", (key,))
         db.execute("DELETE FROM cmap.intake_thread WHERE thread_key = %s", (key,))
         db.commit()
+
+
+@pytest.mark.parametrize("answered", [True, False])
+def test_a_closed_old_chat_changed_only_by_the_password_step(
+    db: Any,
+    asked: list[str],
+    chat: tuple[str, list[bytes]],
+    monkeypatch: pytest.MonkeyPatch,
+    answered: bool,
+) -> None:
+    from brain.intake.passwords import Removed
+
+    key, saved = chat
+    _since(db, "infinity")
+    ingest.ingest_thread(db, "teams_chat", key, "t", T0)
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', allowed_employee_ids = '{}', "
+        "quarantine_reason = 'private_paper' WHERE external_ref = %s",
+        (key,),
+    )
+
+    def cut(rows: list[dict[str, Any]], _conn: Any = None) -> Removed:
+        for row in rows:
+            row["body_text"] = row["body_text"].replace("Friday", "[password removed]")
+        return Removed(1, True)
+
+    monkeypatch.setattr(ingest, "strip_passwords", cut)
+    if answered:
+        assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "versioned"
+        assert PRIVATE.encode() not in saved[-1]
+        assert _open_versions(db, key) == 1
+    else:
+
+        def down(*_a: Any, **_k: Any) -> dict[str, Any]:
+            raise PrivateTalkError("no route")
+
+        monkeypatch.setattr(private_talk, "stage_chat", down)
+        with pytest.raises(PrivateTalkError):
+            ingest.ingest_thread(db, "teams_chat", key, "t", T0)
+        assert _open_versions(db, key) == 0
+    db.rollback()
+
+
+def test_an_unusable_answer_is_not_asked_for_again_under_the_lock(
+    db: Any, chat: tuple[str, list[bytes]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[int] = []
+
+    def nothing(*_a: Any, **_k: Any) -> dict[str, Any]:
+        calls.append(1)
+        return {"choices": [{"message": {"content": "no"}}]}
+
+    monkeypatch.setattr(private_talk, "stage_model", lambda *_a: "test-model")
+    monkeypatch.setattr(private_talk, "stage_chat", nothing)
+    _since(db, "-infinity")
+    assert ingest.ingest_thread(db, "teams_chat", chat[0], "t", T0) == ("empty", 0)
+    assert len(calls) == 2  # one question, tried twice
+    db.rollback()
+
+
+def test_one_waiting_chat_does_not_hold_up_the_others(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prefix = f"synthetic-{uuid4()}"
+    for name in ("a", "b"):
+        db.execute(
+            "INSERT INTO cmap.intake_thread (origin, thread_key, title, verdict, ingested_at) "
+            "VALUES ('teams_chat', %s, 't', 'kept', '2000-01-01')",
+            (f"{prefix}-{name}",),
+        )
+    db.commit()
+    seen: list[str] = []
+
+    def one(_conn: Any, _origin: str, key: str, *_a: Any, **_k: Any) -> tuple[str, int]:
+        seen.append(key)
+        return ("waiting" if len(seen) == 1 else "unchanged"), 0
+
+    monkeypatch.setattr(ingest, "ingest_thread", one)
+    try:
+        counts = ingest.run(
+            ingest.get_settings(), "teams_chat", thread_prefix=prefix, run_gate=False
+        )
+        assert (counts["waiting"], counts["unchanged"]) == (1, 1)
+        assert "stopped_at_cap" not in counts
+        unmarked = db.execute(
+            "SELECT thread_key FROM cmap.intake_thread WHERE starts_with(thread_key, %s) "
+            "AND ingested_at = '2000-01-01'",
+            (prefix,),
+        ).fetchall()
+        assert unmarked == [(seen[0],)]
+    finally:
+        db.rollback()
+        db.execute("DELETE FROM cmap.intake_thread WHERE starts_with(thread_key, %s)", (prefix,))
+        db.commit()
