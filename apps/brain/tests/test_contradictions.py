@@ -1441,3 +1441,43 @@ def test_a_returning_question_takes_the_reason_of_its_own_documents(
     assert not cx._write_gap(db, question, "later reason", [person], [note])
     rows = db.execute("SELECT why, source_ids::text[] FROM cmap.open_question").fetchall()
     assert rows == [("Sources disagree: new reason", [note])]
+
+
+def test_a_file_replaced_by_a_newer_copy_does_not_hide_a_question(db: Any) -> None:
+    """#2342: only a real withdrawal or a closed copy hides the text."""
+    person, _ = _seed_conflict(db)
+
+    def copy(title: str, *, gone: bool) -> str:
+        sid = _seed_source(db, title, "2026-03-01")
+        db.execute(
+            "UPDATE cmap.source SET origin = 'clickup', provider_workspace_id = 'w', "
+            "provider_item_type = 'attachment', provider_item_id = 'att', "
+            "retracted_at = CASE WHEN %s THEN now() END WHERE id = %s",
+            (gone, sid),
+        )
+        return sid
+
+    old = copy("Price list v1", gone=True)
+    db.execute(
+        "INSERT INTO cmap.open_question (question, why, entity_ids, source_ids) "
+        "VALUES ('Who sets the price?', 'Pricing', ARRAY[%s::uuid], ARRAY[%s::uuid])",
+        (person, old),
+    )
+    db.commit()
+
+    def shown() -> bool:
+        sql, params = cx.question_shown_sql("q", EMPLOYEE_ID)
+        return db.execute(
+            f"SELECT {sql} FROM cmap.open_question q WHERE q.why = 'Pricing'", params
+        ).fetchone()[0]
+
+    assert not shown()  # withdrawn, with no newer copy
+    new = copy("Price list v2", gone=False)
+    db.commit()
+    assert shown()
+    _narrow(db, new, "restricted", [ADMIN_ID])
+    assert not shown()
+    _narrow(db, new, "workspace", [])
+    db.execute("UPDATE cmap.source SET visibility_scope = 'quarantined' WHERE id = %s", (old,))
+    db.commit()
+    assert not shown()
