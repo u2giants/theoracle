@@ -56,8 +56,8 @@ jobs:
     # A failed scope job runs the tests rather than passing by being skipped.
     if: ${{ !cancelled() && needs.scope.outputs.brain != 'false' }}
     runs-on: ubuntu-latest
-    # The suite takes 7 to 15 minutes depending on the machine it lands on.
-    timeout-minutes: 25
+    # The suite takes 11 to over 25 minutes depending on the machine it lands on.
+    timeout-minutes: 30
     services:
       postgres:
         image: pgvector/pgvector:pg16
