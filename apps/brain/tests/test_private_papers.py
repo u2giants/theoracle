@@ -585,6 +585,32 @@ def test_an_expense_form_with_a_salary_is_closed_without_asking(monkeypatch: Any
     assert len(asked) == 2
 
 
+def test_a_record_list_with_a_persons_commission_is_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A system export has no table, and its field names join the pay word to another."""
+    asked: list[str] = []
+
+    def ask(text: str, criteria: dict[str, str], instructions: str = "") -> str:
+        asked.append(instructions)
+        return private_papers.BUSINESS
+
+    monkeypatch.setattr(private_papers, "_ask", ask)
+    record = '{{\r\n "salesPersonCode": "001",\r\n "commissionPerc": {},\r\n "firstName": "Jane"\r\n}}'
+    xml = "<employeeId>7</employeeId><BaseSalary>90,000</BaseSalary>"
+    for text in (record.format("1.5"), record.format('".5"'), record.format("0.50"), xml):
+        assert private_papers.verdict([text]) == private_papers.PAY
+    assert not asked
+    # Nobody's pay: no amount, or a customer's terms in ordinary words.
+    for text in (record.format("0"), record.format('""'), record.format("0.00"),
+                 "Sales person name: J. Sample. Broker commission: 5"):
+        assert private_papers.verdict([text]) == private_papers.PASSED
+    # In a table the field name makes the check ask about pay.
+    asked.clear()
+    private_papers.verdict(["customerDesc, commissionPerc1\nSample Stores, 3.25"])
+    assert private_papers.PAY_QUESTION in asked
+
+
 def test_one_persons_pay_inside_a_business_account_closes_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
