@@ -1314,8 +1314,10 @@ def test_withdrawing_one_of_two_identical_conversations_keeps_the_other(
     assert retract_intake_item(db, "email", first)
     payloads = db.execute("SELECT payload FROM cmap.job WHERE kind = 'intake_ingest'").fetchall()
     db.commit()
-    assert [p["thread_prefix"] for (p,) in payloads] == ["twin"]
-    for (payload,) in payloads:
+    assert [p["thread_prefix"] for (p,) in payloads] == (
+        [] if case in ("erased", "twin_held") else ["twin"]
+    )
+    for payload in [p for (p,) in payloads] or [{"origin": "email", "thread_prefix": "twin"}]:
         ingest.handle_intake_ingest({"payload": payload})
     get_settings.cache_clear()
     live = db.execute(
@@ -1326,6 +1328,28 @@ def test_withdrawing_one_of_two_identical_conversations_keeps_the_other(
     assert db.execute(
         "SELECT retracted_at IS NOT NULL FROM cmap.source WHERE id = %s", shared[0]
     ).fetchone() == (True,)
+    if case != "withdrawn":
+        return
+
+    # The rebuild has its own source, is stable, and goes when its own mail does.
+    rebuilt = "SELECT source_id::text FROM cmap.intake_thread WHERE thread_key = 'twin'"
+    new_source = db.execute(rebuilt).fetchone()
+    assert new_source != shared[0]
+    assert ingest.ingest_thread(db, "email", "twin", "t", T0) == ("unchanged", 0)
+    assert db.execute(rebuilt).fetchone() == new_source
+    db.execute("DELETE FROM cmap.job")
+    twin = db.execute(
+        "SELECT external_id FROM cmap.intake_item WHERE thread_key = 'twin'"
+    ).fetchone()[0]
+    assert retract_intake_item(db, "email", twin)
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'intake_ingest'"
+    ).fetchone() == (0,)
+    for key in ("first", "twin"):
+        assert ingest.ingest_thread(db, "email", key, "t", T0) == ("empty", 0)
+    assert db.execute(
+        "SELECT count(*) FROM cmap.source WHERE retracted_at IS NULL"
+    ).fetchone() == (0,)
 
 
 @pytest.mark.parametrize("held", ["denied", "quarantined", "admin_deleted"])
