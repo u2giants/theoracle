@@ -19,7 +19,7 @@ Live proof for [plan_oracle_repair_and_consultant_upgrade.md](../../../plan_orac
 | G4 | "Wrong", "Out of date" and "Something is missing" stand under every answer. No employee has used them yet. |
 | H2 | On December 25, 5:15 AM EST a question about the slowest licensor was not fully answered and opened a gap. |
 | H4 | Two questions in one conversation are stored together, with whether each was answered. "Which of those months was the slowest?" named the right month in two conversations (December 25, 9:20 AM EST). |
-| H5 | Every running job names its process. At the restart of December 25, 1:16 PM EST the three jobs of the old process went back on the queue about 3 minutes later, and no job of the new process was touched. |
+| H5 | Every running job names its process. At the restart of December 25, 1:16 PM EST the three jobs of the old process went back on the queue about 3 minutes later. |
 | I1, I2 | `/map/insights` shows 60 weak points and recurring problems from company sources. |
 | I7 | To-dos from the calls stand on `/map/meetings` with owner and date; one was closed by a later call. A call stored again in a new copy was read again. |
 | I3 | `/map/recommendations` shows options, what to try first, the measure, owner, finish date and status. |
