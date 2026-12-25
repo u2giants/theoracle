@@ -18,8 +18,13 @@ def _answer(monkeypatch: pytest.MonkeyPatch, choice: str | Exception) -> list[st
     seen: list[str] = []
 
     def post(state: str, questions: dict[str, Any], **_: Any) -> dict[str, Any]:
+        criteria = questions["attachment"]["criteria"]
+        if criteria is email_files.TARGET_CRITERIA:
+            return {"answers": {"attachment": {"choice": "covered"}}}
+        if criteria is email_files.REPORT_CRITERIA:
+            return {"answers": {"attachment": {"choice": "other"}}}
         seen.append(state)
-        assert set(questions["attachment"]["criteria"]) == set(email_files.CRITERIA)
+        assert set(criteria) == set(email_files.CRITERIA)
         if isinstance(choice, Exception):
             raise choice
         return {"answers": {"attachment": {"choice": choice}}}
@@ -69,19 +74,21 @@ def test_a_text_that_explains_the_work_lets_the_file_be_read(
     _body(db, item, "Attached is the new booking guide, please follow pages 4 to 6.")
     graph.files["g-yes"] = [("a1", "guide.xlsx", _sheet(1)), ("a2", "tax.xlsx", _sheet(2))]
 
-    def check(text: str) -> tuple[bool, str]:
-        assert "booking guide" in text
-        if "guide.xlsx" in text:
-            return True, email_files.READ
-        assert "tax.xlsx" in text
-        return False, "not_operations"
+    def ask(state: str, question: str, criteria: dict[str, str]) -> str:
+        assert "booking guide" in state
+        if criteria is email_files.CRITERIA:
+            assert ".xlsx" not in state  # Q66: the text alone lets a file in
+            return email_files.READ
+        if criteria is email_files.REPORT_CRITERIA:
+            return "other"
+        return "covered" if "guide.xlsx" in state else email_files.OTHER_FILE
 
-    monkeypatch.setattr(email_files, "judge", check)
+    monkeypatch.setattr(email_files, "_ask", ask)
     assert _capture(db, graph, row)["ready"] == 1
     assert _downloads(graph) == 1
     assert _rows(db) == [
         ("a1", "ready", None),
-        ("a2", "gap", "not_relevant:not_operations"),
+        ("a2", "gap", "not_relevant:other_file"),
     ]
 
 
@@ -109,7 +116,7 @@ def test_any_other_answer_leaves_the_file_unread_with_its_reason(
 
 
 @pytest.mark.parametrize("text", ["", "  \n ", "[cid:image001.png@01D]", "-----"])
-def test_an_empty_text_is_a_no_without_asking_the_model(
+def test_an_empty_text_is_a_no_for_anything_but_a_report(
     db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch, text: str
 ) -> None:
     seen = _answer(monkeypatch, email_files.READ)
@@ -241,7 +248,7 @@ def test_resumed_read_rechecks_an_old_email_wide_approval(
     monkeypatch.setattr(pipeline.AttachmentBatch, "collect", lambda *a: pytest.fail("collected"))
     payload = {"source_id": source_id, pipeline.CHECKPOINT: {"results": {}}}
     assert pipeline.handle_read_source({"payload": payload}) is None
-    assert len(seen) == 1 and "x.xlsx" in seen[0]
+    assert len(seen) == 1
 
 
 def test_a_waiting_file_is_not_read_while_the_model_is_down(
@@ -362,3 +369,73 @@ def test_other_files_still_need_a_sign(other: str) -> None:
     """Q111 covers business reports only; Q66 still decides the rest."""
     assert other in email_files.CRITERIA["routine_item"]
     assert other not in email_files.CRITERIA[email_files.READ]
+
+
+def _asked(
+    monkeypatch: pytest.MonkeyPatch, q66: str, target: str = "covered", report: str = "other"
+) -> list[tuple[str, str]]:
+    """Fixed answers to the three questions; returns what each was shown."""
+    seen: list[tuple[str, str]] = []
+
+    def ask(state: str, question: str, criteria: dict[str, str]) -> str:
+        kind, choice = {
+            id(email_files.CRITERIA): ("q66", q66),
+            id(email_files.TARGET_CRITERIA): ("target", target),
+            id(email_files.REPORT_CRITERIA): ("report", report),
+        }[id(criteria)]
+        seen.append((kind, state))
+        return choice
+
+    monkeypatch.setattr(email_files, "_ask", ask)
+    return seen
+
+
+@pytest.mark.parametrize("text", ["", "see attached"])
+def test_a_report_is_known_by_its_subject_and_name(
+    monkeypatch: pytest.MonkeyPatch, text: str
+) -> None:
+    """Q111 (#2047): "SALES - WK13" often stands only in the subject or the name."""
+    seen = _asked(monkeypatch, "no_indication", report=email_files.REPORT)
+    verdict = email_files.judge_file(text, "SCORECARD.xlsx", "WALMART SALES - WK13")
+    assert verdict == (True, email_files.READ)
+    assert seen[-1][0] == "report"
+    assert "SCORECARD.xlsx" in seen[-1][1] and "WALMART SALES - WK13" in seen[-1][1]
+
+
+def test_subject_and_name_count_for_nothing_else(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Q66 stays as it is for every other file: the email's own text decides."""
+    seen = _asked(monkeypatch, "no_indication")
+    verdict = email_files.judge_file("see attached", "booking guide.pdf", "Booking guide")
+    assert verdict == (False, "no_indication")
+    assert "guide" not in seen[0][1].lower()
+
+
+def test_an_order_paper_beside_a_guide_is_not_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One qualifying file must not open every file on the email (#2200)."""
+    _asked(monkeypatch, email_files.READ, target=email_files.OTHER_FILE)
+    assert email_files.judge_file("Follow the attached guide.", "PO 1.pdf") == (
+        False,
+        email_files.OTHER_FILE,
+    )
+    _asked(monkeypatch, email_files.READ, email_files.OTHER_FILE, email_files.REPORT)
+    verdict = email_files.judge_file("Follow the attached guide.", "ROYALTY Q1.xlsx")
+    assert verdict == (True, email_files.READ)
+
+
+@pytest.mark.parametrize(
+    ("q66", "name"),
+    [("no_indication", "image001.png"), ("no_indication", "ATT00001.png"), ("not_operations", "a.xlsx")],
+)
+def test_no_report_question_for_logos_and_personal_matters(
+    monkeypatch: pytest.MonkeyPatch, q66: str, name: str
+) -> None:
+    seen = _asked(monkeypatch, q66, report=email_files.REPORT)
+    assert email_files.judge_file("Thanks!", name, "Forecast") == (False, q66)
+    assert [kind for kind, _ in seen] == ["q66"]
+
+
+def test_a_password_in_the_subject_reaches_no_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _asked(monkeypatch, email_files.READ)
+    monkeypatch.setattr(email_files, "contains_secret", lambda text, _: "pw-made-up" in text)
+    verdict = email_files.judge_file("The guide is attached.", "a.xlsx", "pw-made-up")
+    assert verdict == (False, "secret_in_text") and seen == []

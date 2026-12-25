@@ -133,7 +133,7 @@ def _text_passes(monkeypatch: pytest.MonkeyPatch) -> None:
     """These tests are about the files; tests/test_email_files.py covers the check."""
     from brain.intake import email_files
 
-    monkeypatch.setattr(email_files, "judge", lambda text: (True, email_files.READ))
+    monkeypatch.setattr(email_files, "judge_file", lambda *a: (True, email_files.READ))
 
 
 @pytest.fixture(autouse=True)

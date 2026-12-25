@@ -1278,7 +1278,9 @@ def capture_message(  # noqa: C901 - over the limit before the check existed
         for ref in refs:
             if ref.gap is not None:
                 continue
-            verdict = email_files.judge_file(text, ref.name if len(refs) > 1 else None)
+            verdict = email_files.judge_file(
+                text, ref.name or "unnamed attachment", (raw or {}).get("subject")
+            )
             if verdict is None:
                 if ref.file_ref not in held:
                     note_gap(ref, GAP_UNJUDGED)

@@ -316,19 +316,22 @@ Code: `apps/brain/brain/intake/email_files.py`, `may_read`, `skip_unless_allowed
 
 Owner ruling Q66: an email's file is read only when the email's own text indicates that it helps
 explain the company's operations or a business process. The rule is OPS-14 in the `popcre/shared-db`
-business rules. `brain/intake/email_files.py` asks the cheap decision model once per email, before any
-download. The file name is not evidence, and an empty text is a no. Pasted pictures and linked files
-on an email follow the same answer. Teams and ClickUp files do not.
+business rules. `brain/intake/email_files.py` asks the cheap decision model before any download, about
+the email's text alone: the subject and the file name are not evidence. After a yes, a second question
+only takes out a file that is clearly something else, such as an invoice or one person's paper. Pasted
+pictures stay in: many are screenshots of rules or tables. Teams and ClickUp files are not covered.
 
 Owner ruling Q111 (same day): business reports attached to emails are read, all of them: forecasts and
 budgets, sales sheets, retailer scorecards, performance, royalty and audit reports. Do not tighten the
-wording so that they fail. Test reports, expense reports, price quotes and other files still follow Q66.
+wording so that they fail. For a report only, the subject and the file name count too, also when the
+text is empty or says "see attached": a separate question asked after a no. Test reports, expense
+reports, price quotes and other files still follow Q66.
 
 - An unread file stays on `cmap.message_file` as `not_relevant:<reason>`. To judge an email again,
   clear `files_scanned_at` on its `cmap.intake_item` row.
 - With no answer from the model, nothing is read. The sweep stops and the emails wait.
 - `may_read` repeats the check in front of `read_source`, `classify_extract`, `relations` and decision
-  extraction, for files stored before the check existed. The answer is kept per email as `email_text`
+  extraction, for files stored before the check existed. The answer is kept per file and email as `email_file_text`
   on `cmap.source_parent_link.locator`. A refused file becomes `skipped` with `skipped:email_text`
   and keeps any passages it already has. A later email or Teams message that allows it queues it again.
 - Files read before this check stay as they are.
