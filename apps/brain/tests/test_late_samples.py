@@ -40,12 +40,20 @@ def read(files: date | None = None, **over: Any) -> ls.Reading:
 
 def test_factory_over_its_days_is_named() -> None:
     verdict = ls.judge(sample(d(24)), read(d(4)), DAYS)
-    assert (verdict.step, verdict.late_days) == ("factory", 14)
+    assert (verdict.step, verdict.late_days) == ("factory", 10)
     assert verdict.spans["factory"] == {"actual": 20, "allowed": 6}
 
 
 def test_files_sent_late_is_named_even_when_the_factory_was_fast() -> None:
     assert ls.judge(sample(d(28)), read(d(23)), DAYS).step == "files_sent"
+
+
+def test_a_short_wait_for_files_is_shown_but_not_called_late() -> None:
+    allowed = ls.FILES_ALLOWED_DAYS
+    in_time = ls.judge(sample(d(3 + allowed + 6)), read(d(3 + allowed)), DAYS)
+    assert (in_time.step, in_time.spans["files_sent"]["actual"]) == ("on_time", allowed)
+    over = ls.judge(sample(d(3 + allowed + 12)), read(d(3 + allowed + 6)), DAYS)
+    assert over.step == "files_sent"
 
 
 def test_licensor_and_our_revision_are_named() -> None:

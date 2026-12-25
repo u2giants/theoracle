@@ -52,8 +52,10 @@ MAX_LINES = 150
 MAX_LINE_CHARS = 600
 MAX_PASSAGES = 6
 MAX_PASSAGE_CHARS = 1500
-# DesignFlow's stage lists plan no days for sending our files, so every day counts.
-FILES_ALLOWED_DAYS = 0
+# The one setting for how long sending our files may take after the approval.
+# DesignFlow plans no days for it. Until the owner names a number, 1 to 4 days
+# are shown and not called late.
+FILES_ALLOWED_DAYS = 4
 MIN_BATCHES = 5  # fewer says nothing about how a step usually runs
 
 SUBMITTED = ("Concept Submitted", "Concept Resubmitted")
@@ -624,7 +626,7 @@ def _suggestion(step: str, by: str, name: str, spans: list[dict[str, int]]) -> s
     if middle <= allowed:
         return ""
     if step in ("files_sent", "our_revision"):
-        return f"Shorten this step: it usually takes {middle:g} days and no time is planned for it."
+        return f"Shorten this step: it usually takes {middle:g} days, against {allowed}."
     if (step, by) not in (("factory", "product_type"), ("licensor_approval", "licensor")):
         return ""
     needed = actual[math.ceil(0.75 * len(actual)) - 1]
