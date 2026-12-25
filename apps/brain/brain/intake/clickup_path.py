@@ -121,6 +121,17 @@ def webhook_events(payload: dict) -> Iterator[dict]:
         }
 
 
+def is_reply(payload: dict) -> bool:
+    """A comment written inside another comment, not on the task itself."""
+    if payload.get("event") != "taskCommentPosted":
+        return False
+    parents = [
+        (it.get("comment") or {}).get("parent")
+        for it in payload.get("history_items") or []
+    ]
+    return any(p and str(p) != str(payload.get("task_id")) for p in parents)
+
+
 def register_webhooks(
     c: httpx.Client, conn: psycopg.Connection, endpoint: str
 ) -> dict[str, Any]:
