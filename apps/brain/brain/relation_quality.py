@@ -11,9 +11,9 @@ Process, Step or Decision on the other. Step 3.1's ``cmap.person_role_map``
 links are not relations; they are reported separately as
 ``person_role_links``.
 
-What a relation joins comes from ``cmap.relation_fact`` (sql/113), as of the last
-status recompute: a relation written since then is counted after the next one.
-Reading ``cmap.mention`` instead ran past the statement timeout (#1920).
+Use ``cmap.relation_fact`` (sql/113) where available. Only relations awaiting
+their first status recompute need mention lookups, since joining the full
+mention table ran past the statement timeout (#1920).
 """
 
 from __future__ import annotations
@@ -41,10 +41,14 @@ WITH functions AS (
 ), keyed AS (
   -- A key is the entity's id, or "name|type" for a mention not linked to one.
   SELECT r.chunk_id, r.rel_type,
-    CASE WHEN position('|' IN f.from_key) = 0 THEN f.from_key::uuid END AS from_id,
-    CASE WHEN position('|' IN f.to_key) = 0 THEN f.to_key::uuid END AS to_id
+    CASE WHEN f.relation_id IS NULL THEN
+      (SELECT m.entity_id FROM cmap.mention m WHERE m.id = r.from_mention_id)
+      WHEN position('|' IN f.from_key) = 0 THEN f.from_key::uuid END AS from_id,
+    CASE WHEN f.relation_id IS NULL THEN
+      (SELECT m.entity_id FROM cmap.mention m WHERE m.id = r.to_mention_id)
+      WHEN position('|' IN f.to_key) = 0 THEN f.to_key::uuid END AS to_id
   FROM cmap.relation r
-  JOIN cmap.relation_fact f ON f.relation_id = r.id
+  LEFT JOIN cmap.relation_fact f ON f.relation_id = r.id
   WHERE {_ACTIVE}
     AND (%(fid)s::uuid IS NULL OR EXISTS (
       SELECT 1 FROM cmap.chunk_function cf

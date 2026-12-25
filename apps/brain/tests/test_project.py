@@ -537,7 +537,7 @@ def test_edge_load_raises_statement_timeout_only_for_its_query(db: Any) -> None:
 
     class _Spy:
         def execute(self, query: Any, *args: Any, **kwargs: Any) -> Any:
-            if "cmap.relation r" in str(query):
+            if "cmap.relation " in str(query):
                 seen.append(db.execute("SHOW statement_timeout").fetchone()[0])
             return db.execute(query, *args, **kwargs)
 

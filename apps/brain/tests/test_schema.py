@@ -85,6 +85,7 @@ EXPECTED_TABLES = {
     "transcript_candidate",  # sql/042_meeting_transcript.sql
     "colab_lease",  # added by #664 (sql/039_colab_leases.sql)
     "colab_lease_item",  # added by #664 (sql/039_colab_leases.sql)
+    "worker_process",
     "worker_setting",  # added by #734 (sql/045_worker_drain.sql)
     "connector_state",  # added by #768 step 1.1 (sql/046_continuous_intake_connectors.sql)
     "intake_roster",  # added by #768 step 1.1 (sql/046_continuous_intake_connectors.sql)

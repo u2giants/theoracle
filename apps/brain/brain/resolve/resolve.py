@@ -508,13 +508,18 @@ def _ranked_sources(conn: psycopg.Connection) -> list[tuple[int, str]]:
     return sorted((int(kind), str(sid)) for kind, sid in rows)
 
 
+# A running commit ends in seconds, then a question goes first (#1920).
+KNOWN_LINK_BATCH = 500
+
+
 def _commit_known(
     rows: list[Any],
     corrections: Corrections,
     vec_cache: EntityVectorCache,
     found: dict[str, int],
 ) -> None:
-    """Link (mention id, type, surface, name, entity) rows, 1,000 per commit.
+    """Link (mention id, type, surface, name, entity) rows, ``KNOWN_LINK_BATCH``
+    per commit.
 
     Names a correction speaks about are left to the batch.
     """
@@ -526,10 +531,10 @@ def _commit_known(
         and not corrections.has_blocking_pair(key)
     ]
     index = ResolveIndex()  # only collects what is linked here
-    for first in range(0, len(known), 1000):
+    for first in range(0, len(known), KNOWN_LINK_BATCH):
         pause_job_thread()  # nothing is locked between commits
         _commit_wave(
-            known[first : first + 1000], [], [], {},
+            known[first : first + KNOWN_LINK_BATCH], [], [], {},
             index, vec_cache, corrections, set(), found,
         )
 
@@ -2532,6 +2537,11 @@ def resolve_source(
 
 def handle_resolve(job: dict[str, Any]) -> None:
     """Job ``resolve``: incremental whole-corpus entity resolution."""
+    if (job.get("payload") or {}).get("mode") == "count_repairs":
+        from brain.resolve.repair import handle_count_repairs
+
+        handle_count_repairs(job)
+        return
     stats = run_resolve()
     job_id = job.get("id")
     if job_id is not None:

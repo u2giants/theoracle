@@ -113,6 +113,7 @@ class FakeRecommend:
                 "baseline_needed": False,
                 "review_after_days": 28,
                 "owner_role": "Licensing Manager",
+                "support": sources[-1:],
             },
         }
         return {
@@ -252,7 +253,7 @@ def test_numbers_in_data_are_kept() -> None:
             {"option": "Cut it by 50%", "effort": "low", "support": ["a"]},
             {"option": "Add a second approver", "effort": "med", "support": ["a"]},
         ],
-        "experiment": {"metric": "days", "baseline_needed": False},
+        "experiment": {"metric": "days", "baseline_needed": False, "support": ["a"]},
     }
     rec = rec_mod._normalise(raw, {"a"}, ["It took 9 days."])
     assert rec is not None
@@ -671,6 +672,7 @@ def test_followup_check_scheduled_and_recorded(
 ) -> None:
     from datetime import UTC, datetime, timedelta
 
+    from brain.insights import Insight, _store
     from brain.recommend.follow_up import run_due_checks
 
     _seed(db, monkeypatch)
@@ -689,7 +691,7 @@ def test_followup_check_scheduled_and_recorded(
         )
         for day in (-20, -15, -10, -5, -2, 12)
     ]
-    insight = _insight(db, "One approver", sources, key="key_person:z")
+    insight = _insight(db, "One approver", sources[:-1], key="key_person:z")
     rec_id = rec_mod._store(
         db,
         None,
@@ -712,6 +714,10 @@ def test_followup_check_scheduled_and_recorded(
     post(status="accepted", owner="Art Director", target_date="2027-01-31", note="Worth trying")
     assert card()["checks"] == []
     post(status="implemented")
+    # Two daily refreshes replace both the baseline and an intervening sighting.
+    for seen in ({sources[-1]}, {sources[0]}):
+        _store(db, [Insight("key_person", "z", "One approver", "", 1, seen)], ("key_person",))
+    db.commit()
     post(status="implemented")  # pressing it twice must not move the dates
     assert [c["after_days"] for c in card()["checks"]] == [30, 60, 90]
     assert run_due_checks(now + timedelta(days=5)) == {"checks": 0}

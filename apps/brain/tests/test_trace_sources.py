@@ -25,7 +25,7 @@ def test_delayed_trace_skips_erased_source(monkeypatch) -> None:
     monkeypatch.setattr(answer_mod, "get_pool", lambda: pool)
     conn = pool.connection.return_value.__enter__.return_value
     ids = [str(UUID(int=1)), str(UUID(int=2))]
-    conn.execute.return_value.fetchall.return_value = [(ids[0],)]
+    conn.execute.return_value.fetchall.return_value = [(ids[0], True), (ids[1], False)]
     conn.execute.return_value.fetchone.return_value = (True,)
 
     answer_mod._write_trace({"source_ids": ids})

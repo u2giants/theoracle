@@ -84,27 +84,32 @@ def record_status(
     elif status == "implemented":
         for days in CHECK_DAYS:
             conn.execute(
-                "INSERT INTO cmap.recommendation_check (recommendation_id, after_days, due_at) "
-                "VALUES (%s, %s, %s) ON CONFLICT (recommendation_id, after_days) DO NOTHING",
-                (rec_id, days, row[0] + timedelta(days=days)),
+                "INSERT INTO cmap.recommendation_check (recommendation_id, after_days, due_at, measured) "
+                "SELECT r.id, %s, %s, to_jsonb(i.source_ids) FROM cmap.recommendation r "
+                "LEFT JOIN cmap.insight i ON i.id = r.insight_id WHERE r.id = %s "
+                "ON CONFLICT (recommendation_id, after_days) DO NOTHING",
+                (days, row[0] + timedelta(days=days), rec_id),
             )
     return True
 
 
 def _evidence(
-    conn: Any, insight_id: str | None, implemented_at: datetime, days: int
+    conn: Any, insight_id: str | None, implemented_at: datetime, days: int,
+    source_ids: list[str] | None,
 ) -> tuple[str, str, dict[str, Any]]:
     """Verdict, sentence and counts from the linked weak point's own sources."""
     if insight_id is None:
         return "unknown", "This recommendation is not linked to a weak point Oracle follows.", {}
+    if source_ids is None:
+        return "unknown", "No evidence history was saved when the change was made.", {}
     before, after = conn.execute(
         "SELECT count(*) FILTER (WHERE s.effective_date < %(day)s::date), "
         "count(*) FILTER (WHERE s.effective_date > %(day)s::date) "
-        "FROM cmap.insight i JOIN cmap.source s ON s.id = ANY(i.source_ids) "
-        f"WHERE i.id = %(insight)s AND {LIVE_SOURCE_SQL} "
+        "FROM cmap.source s "
+        f"WHERE s.id = ANY(%(sources)s::uuid[]) AND {LIVE_SOURCE_SQL} "
         "AND s.effective_date BETWEEN %(day)s::date - %(days)s::int "
         "AND %(day)s::date + %(days)s::int",
-        {"insight": insight_id, "day": implemented_at, "days": days},
+        {"sources": source_ids, "day": implemented_at, "days": days},
     ).fetchone()
     counts = {"evidence": {"before": before, "after": after}}
     said = (
@@ -180,15 +185,15 @@ def run_due_checks(now: datetime | None = None) -> dict[str, int]:
     with get_pool().connection() as conn:
         due = conn.execute(
             "SELECT c.id::text, c.after_days, r.id::text, r.status, r.insight_id::text, "
-            "r.implemented_at, r.metric_id::text FROM cmap.recommendation_check c "
+            "r.implemented_at, r.metric_id::text, c.measured FROM cmap.recommendation_check c "
             "JOIN cmap.recommendation r ON r.id = c.recommendation_id "
             "WHERE c.checked_at IS NULL AND c.due_at <= %s AND r.implemented_at IS NOT NULL "
             "ORDER BY c.due_at, c.after_days",
             (now,),
         ).fetchall()
         metrics = {m["id"]: m for m in load_metrics(conn)} if due else {}
-        for check_id, days, rec_id, status, insight_id, implemented_at, metric_id in due:
-            verdict, summary, measured = _evidence(conn, insight_id, implemented_at, days)
+        for check_id, days, rec_id, status, insight_id, implemented_at, metric_id, sources in due:
+            verdict, summary, measured = _evidence(conn, insight_id, implemented_at, days, sources)
             if metric_id in metrics:
                 told, number_said, values = _number(metrics[metric_id], implemented_at, days)
                 verdict = told if values else verdict

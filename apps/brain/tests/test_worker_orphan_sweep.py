@@ -47,6 +47,7 @@ def test_failed_sweep_is_retried_with_the_same_cutoff(monkeypatch: Any) -> None:
         cutoffs.append(cutoff)
         if len(cutoffs) == 1:
             raise RuntimeError("database unavailable")
+        stop.set()
         return 1
 
     monkeypatch.setattr(worker, "ORPHAN_GRACE_SECONDS", 0.0)

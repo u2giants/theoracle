@@ -88,6 +88,11 @@ def permanently_gone(conn: Any, source_ids: Sequence[str]) -> bool:
             "OR EXISTS (SELECT 1 FROM cmap.message_file f JOIN cmap.intake_item i "
             "ON i.origin = f.origin AND i.external_id = f.message_ref "
             "WHERE f.source_id = ANY(%(ids)s::uuid[]) "
+            "AND i.withdrawal_reason = 'mandatory_erasure') "
+            # A file replaced or taken off the message is known only by its old link.
+            "OR EXISTS (SELECT 1 FROM cmap.source_parent_link l JOIN cmap.intake_item i "
+            "ON i.origin = l.origin AND i.external_id = l.parent_id "
+            "WHERE l.source_id = ANY(%(ids)s::uuid[]) AND l.parent_type = 'message' "
             "AND i.withdrawal_reason = 'mandatory_erasure')",
             {"ids": ids, "n": len(ids)},
         ).fetchone()[0]
@@ -97,7 +102,8 @@ def permanently_gone(conn: Any, source_ids: Sequence[str]) -> bool:
 def _forget_erased_answers(conn: Any, origin: str, external_id: str) -> None:
     """Delete the answer records of a permanently erased message (#2428).
 
-    An earlier withdrawal of the same message only cleared their titles.
+    An earlier withdrawal of the same message only cleared their titles. The lock
+    makes an answer that is being recorded finish first, or see the erasure.
     """
     row = conn.execute(
         "SELECT thread_key FROM cmap.intake_item WHERE origin = %s AND external_id = %s "
@@ -111,8 +117,14 @@ def _forget_erased_answers(conn: Any, origin: str, external_id: str) -> None:
         for found in conn.execute(
             "SELECT id FROM cmap.source WHERE retracted_at IS NOT NULL AND (id = ANY(%s::uuid[]) "
             "OR id IN (SELECT source_id FROM cmap.message_file "
-            "WHERE origin = %s AND message_ref = %s))",
-            (thread_source_ids(conn, origin, row[0]), origin, external_id),
+            "WHERE origin = %s AND message_ref = %s) "
+            "OR id IN (SELECT source_id FROM cmap.source_parent_link "
+            "WHERE origin = %s AND parent_type = 'message' AND parent_id = %s)) "
+            "ORDER BY id FOR UPDATE",
+            (
+                thread_source_ids(conn, origin, row[0]),
+                origin, external_id, origin, external_id,
+            ),
         ).fetchall()
     ]
     conn.execute(DELETE_TRACE_SQL, {"ids": ids})

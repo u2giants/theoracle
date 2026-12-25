@@ -297,12 +297,9 @@ def _normalise(
     if len(explanations) < MIN_EXPLANATIONS or len(options) < MIN_OPTIONS:
         return None
     numbers_in_data = _has_numbers(evidence)
+    # Without a source of its own the experiment shows none; it never borrows the
+    # options' sources, and the card is kept (#2349).
     experiment = _experiment(result.get("experiment"), numbers_in_data, valid_sources)
-    if not experiment["support"]:
-        # It tries out the options, so it rests on what they rest on.
-        experiment["support"] = sorted(
-            {s for o in options if not o["includes_no_change"] for s in o["support"]}
-        )
     problem = _scrub_claim(problem, evidence)
     for item in explanations:
         item["hypothesis"] = _scrub_claim(item["hypothesis"], evidence)
@@ -479,12 +476,18 @@ def _link(
     point. A card somebody has decided on is never merged away, and none is
     merged into a hidden card, where nobody would see it.
     """
-    conn.execute(
+    updated = conn.execute(
         "UPDATE cmap.recommendation SET source_ids = ARRAY("
         "SELECT DISTINCT s FROM unnest(source_ids || %s::uuid[]) s ORDER BY s), "
-        "metric_id = COALESCE(metric_id, %s) WHERE id = %s",
+        "metric_id = COALESCE(metric_id, %s) WHERE id = %s RETURNING merged_into::text",
         (source_ids, metric_id, rec_id),
-    )
+    ).fetchone()
+    if updated is None:
+        return False
+    if updated[0]:
+        # A duplicate can match the old wording even after a merge.
+        _link(conn, updated[0], None, source_ids, metric_id)
+        return False
     if insight_id is None:
         return False
     shown_sql, _ = card_shown_sql("r")

@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from brain import llm, llm_batch, route_guard
+from brain.config import Settings
 
 
 class _Err(RuntimeError):
@@ -139,7 +140,7 @@ def _refusing_meta(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     def call() -> Any:
         return llm.post_chat_with_rescue(
-            {"model": "meta-direct/muse-ember-1.1", "messages": []}, stage=None, settings=None,  # type: ignore[arg-type]
+            {"model": "meta-direct/muse-ember-1.1", "messages": []}, stage=None, settings=Settings(brain_meta_api_key="k"),
             timeout=1.0, error_cls=_Err, label="t", _allow_model_fallback=False,
         )
 
@@ -171,18 +172,18 @@ def test_probe_reopens_the_account_without_a_restart(monkeypatch: pytest.MonkeyP
     meta = _refusing_meta(monkeypatch)
     with pytest.raises(_Err):
         meta["call"]()
-    llm.probe_refusing_accounts(None)  # type: ignore[arg-type]
+    llm.probe_refusing_accounts(Settings(brain_meta_api_key="k"))
     assert meta["sent"] == 1, "not before the window has passed"
     meta["clock"] += llm.CREDIT_BREAKER_SECONDS + 1
-    llm.probe_refusing_accounts(None)  # type: ignore[arg-type]
-    llm.probe_refusing_accounts(None)  # type: ignore[arg-type]
+    llm.probe_refusing_accounts(Settings(brain_meta_api_key="k"))
+    llm.probe_refusing_accounts(Settings(brain_meta_api_key="k"))
     assert meta["sent"] == 2 and meta["recovered"] == [], "still refused: one call, still closed"
     with pytest.raises(_Err):
         meta["call"]()
     assert meta["sent"] == 2
     meta["ok"] = True
     meta["clock"] += llm.CREDIT_BREAKER_SECONDS + 1
-    llm.probe_refusing_accounts(None)  # type: ignore[arg-type]
+    llm.probe_refusing_accounts(Settings(brain_meta_api_key="k"))
     assert meta["recovered"] == ["meta"]
     for _ in range(3):
         assert llm.message_content(meta["call"]()) == "OK"

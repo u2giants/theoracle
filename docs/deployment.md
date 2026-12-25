@@ -77,8 +77,8 @@ Release steps (updated 2026-12-01 with the durable worker drain switch in `cmap.
    (`x-brain-token`) until `running == 0` (no `cmap.job` rows are actively executing in the live container).
    **Do not gate on `queued == 0` / `active_total == 0`**: new uploads, Teams/interview messages, manual
    rebuilds, and retries can keep `queued` > 0 even when workers are idle. If a previous crash left a stale
-   `running` row, `requeue_orphans` clears rows from before container boot after `ORPHAN_GRACE_SECONDS`
-   (180 s, which still runs while drained), or verify directly in `cmap.job` that no live worker has an
+   `running` row, `requeue_orphans` puts back jobs whose process gave no sign of life for 2 minutes
+   (`cmap.worker_process`), first `ORPHAN_GRACE_SECONDS` (180 s) after boot, also while drained, or verify directly in `cmap.job` that no live worker has an
    in-flight job before proceeding. Never redeploy while a live worker still has a `running` job in flight.
 3. **Pin `BRAIN_IMAGE_TAG`:** `PATCH /applications/<uuid>/envs` on the private Coolify control plane
    (`http://100.66.37.58:8000/api/v1`) with `is_preview: false` and the bare full commit SHA.

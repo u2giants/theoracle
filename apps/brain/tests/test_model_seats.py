@@ -329,11 +329,57 @@ def test_shared_ai_seats_keep_last_good_on_transient_failure(
         seats_mod.clear_cache()
 
 
+def test_a_change_in_pop_admin_arrives_within_five_minutes(
+    env_seats: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new route waited up to an hour for a restart on 2026-12-25 (#1922)."""
+    from brain import seats as seats_mod
+
+    seats_mod.clear_cache()
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "test-service-role-key")
+    get_settings.cache_clear()
+    clock = [1000.0]
+    monkeypatch.setattr(seats_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(seats_mod, "_db_seats", lambda: {})
+    page: dict[str, Any] = {
+        "assignments": [{"feature_key": "reports", "primary_model": "shared/v1"}],
+        "provider_rules": [],
+        "model_routes": [],
+    }
+    down = [False]
+
+    def read(_url: str, _key: str) -> dict[str, Any]:
+        if down[0]:
+            raise OSError("no connection")
+        return page
+
+    monkeypatch.setattr(seats_mod, "_fetch_shared_ai_payload", read)
+    settings = get_settings()
+    try:
+        assert stage_model(settings, "reports") == "shared/v1"
+        page["assignments"] = [{"feature_key": "reports", "primary_model": "shared/v2"}]
+        page["model_routes"] = [
+            {"model_id": "muse-ember-1.1", "provider_endpoint": "meta-direct", "fallback_endpoint": "openrouter"}
+        ]
+        clock[0] += 301.0
+        assert stage_model(settings, "reports") == "shared/v2"
+        assert seats_mod.shared_model_fallbacks(settings)["muse-ember-1.1"] == "openrouter"
+        # A failed read keeps the last good copy, routes included.
+        down[0] = True
+        clock[0] += 301.0
+        assert stage_model(settings, "reports") == "shared/v2"
+        assert seats_mod.shared_model_fallbacks(settings)["muse-ember-1.1"] == "openrouter"
+    finally:
+        seats_mod.clear_cache()
+
+
 def test_shared_ai_partial_snapshot_uses_retry_ttl(
     env_seats: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Partial shared snapshots retry in 60s rather than freezing stale state for 3600s."""
+    """Partial shared snapshots retry in 60s rather than freezing stale state for the full time."""
     from brain import seats as seats_mod
 
     seats_mod.clear_cache()
@@ -374,7 +420,7 @@ def test_shared_ai_partial_snapshot_uses_retry_ttl(
         assert stage_model(settings, "reports") == "shared/v2"
         assert seats_mod._shared_next_attempt_at == pytest.approx(clock[0] + seats_mod._SHARED_ERROR_RETRY_SECONDS)
 
-        # After another 61s it retries and picks up the complete snapshot with rule_v2 for 3600s.
+        # After another 61s it retries and picks up the complete snapshot with rule_v2 for the full time.
         clock[0] += 61.0
         assert seats_mod.shared_provider_rules(settings) == [rule_v2]
         assert seats_mod._shared_next_attempt_at == pytest.approx(clock[0] + seats_mod._SHARED_CACHE_SECONDS)
