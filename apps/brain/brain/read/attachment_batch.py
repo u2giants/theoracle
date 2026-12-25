@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 from psycopg.types.json import Jsonb
 
+from brain import ai_cost
 from brain.config import Settings
 from brain.db import get_pool
 from brain.llm_batch import (
@@ -280,6 +281,10 @@ class AttachmentBatch:
                     unsuccessful.append(key)
             # Commit page results before deleting files, so retries never repay for these pages.
             active = self._save({"results": results})
+            if active:
+                ai_cost.record_batch_rows(
+                    rows, model=attachment_model(self.settings), stage="vision"
+                )
             for file_id in (pending["file"], *files):
                 if file_id:
                     try:

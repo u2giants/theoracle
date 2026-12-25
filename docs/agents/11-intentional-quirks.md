@@ -329,3 +329,11 @@ on an email follow the same answer. Teams and ClickUp files do not.
 - Files read before this check stay as they are.
 - On 560 emails the wording was not tuned on, about 5% passed. A very low pass rate is expected.
 - `cmap.relation_fact` holds each relation's fact key and source so the status recompute does not read the mention and passage tables. Only the recompute writes it. Writers just note changes in `cmap.relation_fact_dirty` (`sql/113`). Do not make a trigger lock or update existing rows: a relation writer and resolve could deadlock that way (#1920).
+
+## AI cost totals are estimates and never stop a call (#520 H5, 2026-12-25)
+
+- `brain/ai_cost.py` counts every answered AI call in memory; one thread per process saves the totals to `cmap.ai_cost_daily` every 30 seconds. `record` must stay free of network and database work and must never raise.
+- `log_openrouter_call` records chat, embedding and decision calls. `llm_batch.py` and `read/attachment_batch.py` read OpenAI batch files themselves, so they record there. A new route that skips the shared log must call `ai_cost.record`, or its money is missing from the health panel.
+- The provider's own figure wins; otherwise the live OpenRouter list price of the vendor's standard endpoint, halved for batch and flex. `intake/spend.py` still uses the highest listed price, because a cap must trip early while a total must be close.
+- A call with no figure and no listed price is counted as "not priced", never as zero.
+- There is no spending limit. The owner decides the amount and what happens at it (#520).

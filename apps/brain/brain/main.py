@@ -10,6 +10,7 @@ from typing import Any
 from falkordb import FalkorDB
 from fastapi import FastAPI
 
+from brain import ai_cost
 from brain.api.answer import router as answer_router
 from brain.api.authority import router as authority_router
 from brain.api.colab import router as colab_router
@@ -52,6 +53,7 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     yield
     # Not after uvicorn.run: uvicorn raises the stop signal again as it returns.
     await asyncio.to_thread(flush_observations)
+    await asyncio.to_thread(ai_cost.flush)
 
 
 _docs = get_settings().brain_api_docs

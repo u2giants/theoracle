@@ -41,6 +41,8 @@ def test_sources_health_reports_zeroes_when_empty(
     assert body["backlog"] == []
     assert body["spend_today"]["tokens"] == 0
     assert body["spend_today"]["calls"] == 0
+    assert body["spend_today"]["usd"] == 0
+    assert body["spend_today"]["not_priced_calls"] == 0
 
 
 def test_health_surfaces_failed_and_retrying_job_errors(
@@ -111,6 +113,11 @@ def test_health_reports_states_failed_extractions_build_and_spend(
         '(\'read_source\', \'{"usage": {"embed_tokens": 5}}\'::jsonb '
         "|| jsonb_build_object('queued_at', now()), 'done', 1, now() - interval '9 days')"
     )
+    db.execute(
+        "INSERT INTO cmap.ai_cost_daily (day, stage, model, provider, calls, usd, unpriced_calls) "
+        "SELECT (now() AT TIME ZONE 'America/New_York')::date - d, 'flat', 'm', 'p', 3, 1.5, 1 "
+        "FROM generate_series(0, 1) AS d"
+    )
     db.commit()
 
     body = client.get("/sources/health", headers=admin_headers).json()
@@ -141,6 +148,7 @@ def test_health_reports_states_failed_extractions_build_and_spend(
     assert spend["timezone"] == "America/New_York"
     assert spend["tokens"] == 105
     assert spend["calls"] == 2
+    assert (spend["usd"], spend["ai_calls"], spend["not_priced_calls"]) == (1.5, 3, 1)
     assert spend["usage"]["frontier_tokens"] == 100
     assert spend["usage"]["nodes"] == 4
 

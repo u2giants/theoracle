@@ -1,0 +1,173 @@
+"""Estimated dollars per AI call (#520 H5): recorded, priced, and never in the way."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import httpx
+import pytest
+
+from brain import ai_cost, llm, llm_batch
+from brain.config import Settings
+
+LUNA = [
+    {"tag": "openai/flex", "pricing": {"prompt": "0.00000005", "completion": "0.00000025"}},
+    {"tag": "openai", "pricing": {
+        "prompt": "0.0000001", "completion": "0.0000005", "input_cache_read": "0.00000001"}},
+    {"tag": "openai/fast", "pricing": {"prompt": "0.0000002", "completion": "0.000001"}},
+]
+
+
+@pytest.fixture(autouse=True)
+def _fresh(monkeypatch: pytest.MonkeyPatch) -> None:
+    ai_cost._totals.clear()
+    ai_cost._prices.clear()
+    monkeypatch.setattr(ai_cost, "_start_flusher", lambda: None)
+    monkeypatch.setattr(ai_cost, "list_endpoints", lambda _key: LUNA)
+
+
+def _reply(sent: int = 1000, received: int = 100, **usage: Any) -> dict[str, Any]:
+    return {"usage": {"prompt_tokens": sent, "completion_tokens": received, **usage}}
+
+
+def _record(data: Any, provider: str = "openai", **kwargs: Any) -> None:
+    ai_cost.record(
+        stage="flat", model="openai-direct/gpt-6-luna", provider=provider, data=data, **kwargs
+    )
+
+
+def _rows() -> list[tuple[Any, ...]]:
+    return [ai_cost._settle(key, total) for key, total in ai_cost._totals.items()]
+
+
+def test_provider_figure_wins_over_the_list_price() -> None:
+    _record(_reply(cost=0.25), provider="openrouter")
+    ((*_, usd, unpriced),) = _rows()
+    assert (usd, unpriced) == (0.25, 0)
+
+
+def test_openrouter_own_key_adds_the_model_cost_to_its_fee() -> None:
+    _record(
+        _reply(cost=0.01, is_byok=True, cost_details={"upstream_inference_cost": 0.2}),
+        provider="openrouter",
+    )
+    assert _rows()[0][8] == pytest.approx(0.21)
+
+
+def test_list_price_is_the_standard_rate_with_cached_input_cheaper() -> None:
+    _record(_reply(prompt_tokens_details={"cached_tokens": 400}))
+    assert _rows()[0][8] == pytest.approx(600 * 1e-7 + 400 * 1e-8 + 100 * 5e-7)
+
+
+@pytest.mark.parametrize("flex", [{"batch": True}, {}])
+def test_batch_and_flex_cost_the_lower_rate(flex: dict[str, bool]) -> None:
+    data = _reply() if flex else {**_reply(), "service_tier": "flex"}
+    _record(data, **flex)
+    assert _rows()[0][8] == pytest.approx(1000 * 5e-8 + 100 * 2.5e-7)
+
+
+def test_batch_without_a_listed_batch_rate_is_half_price() -> None:
+    price = ai_cost._pick_price(LUNA[1:], "openai", True)
+    assert price == ai_cost._Price(5e-8, 5e-9, 2.5e-7)
+
+
+def test_a_call_with_no_known_price_is_counted_apart_never_as_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def offline(_key: str) -> list[Any]:
+        raise httpx.ConnectError("offline")
+
+    monkeypatch.setattr(ai_cost, "list_endpoints", offline)
+    _record(_reply())
+    _record({"id": "no usage at all"})
+    ((*_, calls, _sent, _cached, _received, usd, unpriced),) = _rows()
+    assert (calls, usd, unpriced) == (2, 0.0, 2)
+
+
+@pytest.mark.parametrize(
+    ("model", "provider", "expected"),
+    [
+        ("anthropic-direct/claude-haiku-5-5", "anthropic", "anthropic/claude-haiku-5.5"),
+        ("claude-haiku-5.5", "straitly", "anthropic/claude-haiku-5.5"),
+        ("meta-model-api/muse-ember-1.1", "meta", "meta/muse-ember-1.1"),
+        ("straitly-direct/openai/gpt-5-nano", "straitly", "openai/gpt-5-nano"),
+        ("openrouter/deepseek/deepseek-v4.1-flash-1214", "openrouter",
+         "deepseek/deepseek-v4.1-flash-1214"),
+        ("voyageai/voyage-4-lite", "openrouter", "voyageai/voyage-4-lite"),
+    ],
+)
+def test_one_model_has_one_name_on_every_route(model: str, provider: str, expected: str) -> None:
+    assert ai_cost.catalog_id(model, provider) == expected
+
+
+@pytest.mark.parametrize(
+    "data", [None, [], {"usage": "none"}, {"usage": {"prompt_tokens": "x", "cost": "free"}},
+             {"usage": {"prompt_tokens": 5, "prompt_tokens_details": ["bad"]}}],
+)
+def test_recording_never_raises(data: Any) -> None:
+    _record(data)
+
+
+def test_a_broken_recorder_does_not_fail_the_ai_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(*_args: Any) -> str:
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(ai_cost, "catalog_id", broken)
+    reply = {**_reply(), "choices": [{"message": {"content": "ok"}}]}
+    monkeypatch.setattr(
+        llm.httpx, "post",
+        lambda url, **_kw: httpx.Response(200, json=reply, request=httpx.Request("POST", url)),
+    )
+    body = llm._post_chat_to(
+        {"model": "meta-direct/muse-ember-1.1", "messages": []}, base_url=llm.META_BASE_URL,
+        api_key="k", settings=Settings(), timeout=5, error_cls=RuntimeError, label="t",
+        task_scopes=("text",),
+    )
+    assert llm.message_content(body) == "ok"
+
+
+def test_the_shared_call_log_records_answered_calls_only() -> None:
+    llm.log_openrouter_call(
+        model="openai/gpt-6-luna", caller="embed", started=0.0, data=_reply(),
+        base_url=llm.OPENAI_BASE_URL,
+    )
+    llm.log_openrouter_call(
+        model="openai/gpt-6-luna", caller="embed", started=0.0, error_class="timeout",
+        base_url=llm.OPENAI_BASE_URL,
+    )
+    ((key, total),) = ai_cost._totals.items()
+    assert (key.stage, key.provider, total.calls) == ("embed", "openai", 1)
+
+
+def test_batch_file_lines_are_counted_under_their_job() -> None:
+    row = {"custom_id": "a", "response": {"body": {"usage": {"input_tokens": 10, "output_tokens": 2}}}}
+    ai_cost.record_batch_rows(
+        [row, {"custom_id": "b", "error": {"code": "x"}}], model="gpt-6-luna", stage="intake_gate"
+    )
+    ((key, total),) = ai_cost._totals.items()
+    assert (key.stage, key.half_price, total.calls, total.input_tokens) == ("intake_gate", True, 1, 10)
+
+
+def test_the_job_name_is_not_part_of_the_request_sent() -> None:
+    one = llm_batch.BatchItem("a", "p json")
+    two = llm_batch.BatchItem("a", "p json", stage="intake_gate")
+    assert llm_batch._request_hash("gpt-6-luna", one) == llm_batch._request_hash("gpt-6-luna", two)
+
+
+def test_failed_save_is_kept_and_saved_once_later(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    _record(_reply())
+
+    def down() -> Any:
+        raise RuntimeError("database away")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ai_cost, "get_pool", down)
+        assert ai_cost.flush() is False
+    _record(_reply())
+    assert ai_cost.flush() is True
+    assert ai_cost.flush() is True
+    _record(_reply(cost=0.5), provider="openrouter")
+    assert ai_cost.flush() is True
+    today = ai_cost.day_total(db)
+    assert today["usd"] == pytest.approx(0.5 + 2 * (1000 * 1e-7 + 100 * 5e-7))
+    assert (today["ai_calls"], today["not_priced_calls"]) == (3, 0)

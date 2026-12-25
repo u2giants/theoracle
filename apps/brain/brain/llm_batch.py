@@ -31,6 +31,7 @@ from typing import Any
 
 import httpx
 
+from brain import ai_cost
 from brain.config import Settings, openai_api_key
 
 logger = logging.getLogger(__name__)
@@ -134,6 +135,7 @@ class BatchItem:
     max_output_tokens: int = 16000
     reasoning_effort: str | None = "medium"
     image_url: str | None = None
+    stage: str = "batch"  # the job it is for, in the cost totals; never sent
 
 
 @dataclass(frozen=True)
@@ -594,6 +596,9 @@ def _post_flex_response(
             error="flex response is not a JSON object",
         )
     usage = _extract_usage(data)
+    ai_cost.record(
+        stage=item.stage, model=bare_model, provider="openai", data=data, batch=True
+    )
     if data.get("status") == "incomplete":
         return BatchResult(
             custom_id=item.custom_id,
@@ -1309,6 +1314,7 @@ def _submit_and_wait_one(  # noqa: C901 - over the limit before the check existe
             output_rows = [r for r in output_rows if r.get("custom_id") in expected_set]
             error_rows = [r for r in error_rows if r.get("custom_id") in expected_set]
 
+        ai_cost.record_batch_rows(output_rows, model=model, stage=items[0].stage)
         if not salvaged_incomplete:
             return reconcile_batch_results(
                 expected_ids, output_rows, error_rows, parse=parse
