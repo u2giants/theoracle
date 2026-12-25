@@ -1154,7 +1154,7 @@ def test_hourly_intake_never_widens_a_task(db: Any, storage: Any, scope: str) ->
     db.execute(
         "INSERT INTO cmap.intake_item (origin, thread_key, external_id, author_ref, "
         "body_text, raw, content_hash, sent_at) VALUES ('clickup', 'T1', "
-        "'task:T1:header', 'ClickUp', 'Synthetic first wording', '{}', 'h1', now())"
+        "'task:T1:header', 'ClickUp', 'Synthetic first wording', '{}', 'h1', now() - interval '1 minute')"
     )
 
     def ingest() -> tuple[str, tuple[Any, ...]]:
