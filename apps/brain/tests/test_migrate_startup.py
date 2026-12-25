@@ -23,8 +23,12 @@ class _Conn:
     def __exit__(self, *args: Any) -> None:
         return None
 
-    def execute(self, sql: str, *args: Any) -> None:
+    def execute(self, sql: str, *args: Any) -> _Conn:
         self.calls.append(sql)
+        return self
+
+    def fetchone(self) -> None:
+        return None  # no projection job is waiting
 
     def commit(self) -> None:
         self.calls.append("commit")

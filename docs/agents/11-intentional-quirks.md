@@ -334,7 +334,7 @@ wording so that they fail. Test reports, expense reports, price quotes and other
 - Files read before this check stay as they are.
 - On 560 emails the wording was not tuned on, about 5% passed. A very low pass rate is expected.
 - `cmap.relation_fact` holds each relation's fact key and source so the status recompute does not read the mention and passage tables. Only the recompute writes it. Writers just note changes in `cmap.relation_fact_dirty` (`sql/113`). Do not make a trigger lock or update existing rows: a relation writer and resolve could deadlock that way (#1920).
-- The full relation status recompute reads about 5 GB, so a projection job does not repeat one less than 30 minutes old, even when a replaced source has new `current` rows (there almost always are some). Those rows are judged by the next recompute. A supersession decision still recomputes at once (#1920).
+- The full relation status recompute reads about 5 GB, so start-up leaves it to a waiting or running projection job, which recomputes before it rebuilds. Do not add a minimum gap between recomputes: re-read rows from a replaced source are `current` until the next one, and a rebuild would put them in the map (#1920, #2466).
 
 ## Private papers in email, chat and ClickUp files are refused or closed (#2047, 2026-12-25)
 

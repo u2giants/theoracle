@@ -151,8 +151,19 @@ def refresh_relation_status() -> None:
     #1920: at start-up this held the API down for 12 minutes, planned as
     millions of one-row index probes. ``bulk_read`` reads sequentially and
     bounds the statement; a failure is logged and the next projection
-    recomputes. Skipped when a project job has already done it (#1920).
+    recomputes. Left to a waiting or running project job, which recomputes
+    before it rebuilds the map, and skipped when one already has: each pass
+    reads about 5 GB (#1920).
     """
+
+    def due(last: float | None) -> bool:
+        if last is not None:
+            return False
+        with get_pool().connection() as conn:
+            return conn.execute(
+                "SELECT 1 FROM cmap.job "
+                "WHERE kind = 'project' AND state IN ('queued', 'running') LIMIT 1"
+            ).fetchone() is None
 
     def run() -> None:
         with get_pool().connection() as conn:
@@ -162,7 +173,7 @@ def refresh_relation_status() -> None:
         logger.info("relation status after start-up: %s", counts)
 
     try:
-        recompute_if_due(lambda last: last is None, run)
+        recompute_if_due(due, run)
     except psycopg.Error:
         logger.exception("relation status recompute after start-up failed")
 
