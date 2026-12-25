@@ -336,6 +336,7 @@ def test_a_clickup_source_is_read_without_the_password(
     from brain.read import pipeline
 
     monkeypatch.setattr(pipeline, "embed_and_store", lambda *_a, **_k: None)
+    monkeypatch.setattr(pipeline, "business_of_page", lambda _c, texts: dict(enumerate(texts)))
     monkeypatch.setattr(pipeline.function_assign_mod, "assign_sources_functions", lambda *_a, **_k: None)
     path = f"test/{uuid4()}.txt"
     storage.upload(path, f"Setup\nDB_PASSWORD={PW}\nDB_NAME=postgres".encode(), "text/plain")
