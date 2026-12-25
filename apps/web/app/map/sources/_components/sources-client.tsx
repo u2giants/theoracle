@@ -6,7 +6,13 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
-import { labelWithheld } from '../../_components/withheld';
+import {
+  brainDelete,
+  brainGet,
+  brainPatch,
+  brainPost,
+  brainUpload,
+} from '../../_components/brain';
 import { ProactiveFeed } from './proactive-feed';
 
 type VersionLink = {
@@ -60,6 +66,11 @@ function formatBytes(value: number): string {
   return `${value} B`;
 }
 
+/** The reason a person sees for a failed request. */
+function reasonOf(err: unknown): string {
+  return err instanceof Error && err.message ? err.message : 'unknown error';
+}
+
 export function SourcesClient({ isAdmin }: { isAdmin: boolean }) {
   const [sources, setSources] = useState<SourceRow[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -83,12 +94,7 @@ export function SourcesClient({ isAdmin }: { isAdmin: boolean }) {
     error: string | null;
   }> => {
     try {
-      const response = await fetch('/api/brain/sources');
-      if (!response.ok) {
-        const body = await response.json().catch(() => ({}));
-        throw new Error(body.error ?? `load failed (${response.status})`);
-      }
-      const body = labelWithheld(await response.json());
+      const body = await brainGet<{ sources?: SourceRow[] }>('sources');
       return { rows: body.sources ?? [], error: null };
     } catch (err) {
       return {
@@ -140,26 +146,15 @@ export function SourcesClient({ isAdmin }: { isAdmin: boolean }) {
       form.append('source_role', uploadRole);
       form.append('authority_tier', uploadTier);
       try {
-        const response = await fetch('/api/brain/sources', {
-          method: 'POST',
-          body: form,
-        });
-        const body = await response.json().catch(() => ({}));
-        if (!response.ok) {
-          appendLog(
-            `${file.name}: ${body.detail ?? body.error ?? `upload failed (${response.status})`}`,
-            false,
-          );
-          continue;
-        }
+        const body = await brainUpload<{ duplicate?: boolean }>('sources', form);
         appendLog(
           body.duplicate
             ? `${file.name}: duplicate of an existing source`
             : `${file.name}: queued for reading`,
           true,
         );
-      } catch {
-        appendLog(`${file.name}: upload failed`, false);
+      } catch (err) {
+        appendLog(`${file.name}: ${reasonOf(err)}`, false);
       }
     }
     setFiles([]);
@@ -172,95 +167,68 @@ export function SourcesClient({ isAdmin }: { isAdmin: boolean }) {
     setBusy('transcript');
     setLog([]);
     try {
-      const response = await fetch('/api/brain/sources/transcript', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          text: transcriptText,
-          title: transcriptTitle.trim() || undefined,
-          source_role: transcriptRole,
-          authority_tier: transcriptTier,
-        }),
+      const body = await brainPost<{ duplicate?: boolean }>('sources/transcript', {
+        text: transcriptText,
+        title: transcriptTitle.trim() || undefined,
+        source_role: transcriptRole,
+        authority_tier: transcriptTier,
       });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        appendLog(
-          body.detail ?? body.error ?? `transcript failed (${response.status})`,
-          false,
-        );
-      } else {
-        appendLog(
-          body.duplicate
-            ? 'Transcript duplicate of an existing source'
-            : 'Transcript queued for reading',
-          true,
-        );
-        setTranscriptText('');
-        setTranscriptTitle('');
-      }
-    } catch {
-      appendLog('Transcript failed to send', false);
+      appendLog(
+        body.duplicate
+          ? 'Transcript duplicate of an existing source'
+          : 'Transcript queued for reading',
+        true,
+      );
+      setTranscriptText('');
+      setTranscriptTitle('');
+    } catch (err) {
+      appendLog(`Transcript failed: ${reasonOf(err)}`, false);
+    }
+    setBusy('idle');
+    await refresh();
+  }
+
+  // One place for the four one-request actions: busy state, the log line, refresh.
+  async function runAction(
+    busyLabel: 'delete' | 'version' | 'authority',
+    request: () => Promise<unknown>,
+    successText: string,
+    failureText: string,
+  ) {
+    setBusy(busyLabel);
+    try {
+      await request();
+      appendLog(successText, true);
+    } catch (err) {
+      appendLog(`${failureText}: ${reasonOf(err)}`, false);
     }
     setBusy('idle');
     await refresh();
   }
 
   async function removeSource(id: string, title: string) {
-    setBusy('delete');
-    try {
-      const response = await fetch(`/api/brain/sources/${id}`, { method: 'DELETE' });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        appendLog(body.detail ?? body.error ?? `delete failed (${response.status})`, false);
-      } else {
-        appendLog(`${title}: deleted`, true);
-      }
-    } catch {
-      appendLog(`${title}: delete failed`, false);
-    }
-    setBusy('idle');
-    await refresh();
+    await runAction(
+      'delete',
+      () => brainDelete(`sources/${encodeURIComponent(id)}`),
+      `${title}: deleted`,
+      `${title}: delete failed`,
+    );
   }
 
   async function postAction(path: string, label: string) {
-    setBusy('delete');
-    try {
-      const response = await fetch(path, { method: 'POST' });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        appendLog(body.detail ?? body.error ?? `${label} failed (${response.status})`, false);
-      } else {
-        appendLog(`${label}: queued`, true);
-      }
-    } catch {
-      appendLog(`${label} failed`, false);
-    }
-    setBusy('idle');
-    await refresh();
+    await runAction('delete', () => brainPost(path, {}), `${label}: queued`, `${label} failed`);
   }
 
   async function confirmSupersession(newerId: string, newerTitle: string, olderId: string) {
-    setBusy('version');
-    try {
-      const response = await fetch(`/api/brain/sources/${newerId}/supersession/confirm`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ supersedes_source_id: olderId }),
-      });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        appendLog(
-          body.detail ?? body.error ?? `version confirm failed (${response.status})`,
-          false,
-        );
-      } else {
-        appendLog(`${newerTitle}: confirmed as the newer version`, true);
-      }
-    } catch {
-      appendLog('Version confirm failed', false);
-    }
-    setBusy('idle');
-    await refresh();
+    await runAction(
+      'version',
+      () =>
+        brainPost(`sources/${encodeURIComponent(newerId)}/supersession/confirm`, {
+          supersedes_source_id: olderId,
+        }),
+      `${newerTitle}: confirmed as the newer version`,
+      'Version confirm failed',
+    );
   }
 
   async function updateAuthority(
@@ -268,24 +236,12 @@ export function SourcesClient({ isAdmin }: { isAdmin: boolean }) {
     title: string,
     patch: { source_role?: SourceRole; authority_tier?: AuthorityTier },
   ) {
-    setBusy('authority');
-    try {
-      const response = await fetch(`/api/brain/sources/${id}/authority`, {
-        method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(patch),
-      });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        appendLog(body.detail ?? body.error ?? `${title}: authority update failed`, false);
-      } else {
-        appendLog(`${title}: source scoring updated`, true);
-      }
-    } catch {
-      appendLog(`${title}: authority update failed`, false);
-    }
-    setBusy('idle');
-    await refresh();
+    await runAction(
+      'authority',
+      () => brainPatch(`sources/${encodeURIComponent(id)}/authority`, patch),
+      `${title}: source scoring updated`,
+      `${title}: authority update failed`,
+    );
   }
 
   return (
@@ -450,7 +406,7 @@ export function SourcesClient({ isAdmin }: { isAdmin: boolean }) {
                   variant="outline"
                   size="sm"
                   disabled={busy !== 'idle'}
-                  onClick={() => postAction('/api/brain/jobs/retry-failed', 'Retry failed jobs')}
+                  onClick={() => postAction('jobs/retry-failed', 'Retry failed jobs')}
                 >
                   Retry failed jobs
                 </Button>
@@ -460,7 +416,7 @@ export function SourcesClient({ isAdmin }: { isAdmin: boolean }) {
                   disabled={busy !== 'idle'}
                   onClick={() => {
                     if (window.confirm('Read every source again? This takes a while.')) {
-                      void postAction('/api/brain/sources/reread-all', 'Re-read everything');
+                      void postAction('sources/reread-all', 'Re-read everything');
                     }
                   }}
                 >
@@ -625,7 +581,7 @@ export function SourcesClient({ isAdmin }: { isAdmin: boolean }) {
                               disabled={busy !== 'idle'}
                               onClick={() =>
                                 postAction(
-                                  `/api/brain/sources/${source.id}/reread`,
+                                  `sources/${encodeURIComponent(source.id)}/reread`,
                                   `${source.title}: retry`,
                                 )
                               }

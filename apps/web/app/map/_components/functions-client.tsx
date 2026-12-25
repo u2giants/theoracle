@@ -5,7 +5,7 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Button } from '@/components/ui/button';
 import { AuthorityRules } from './authority-rules';
 import { LoadState } from './bits';
-import { brainGet, brainPost } from './brain';
+import { brainGet, brainPost, brainPut } from './brain';
 
 // Curated business functions (repair plan C1): the vocabulary the owner
 // curates on this page — rename, merge, add and retire. C2's assignment
@@ -52,20 +52,12 @@ function FunctionEditForm({
     event.preventDefault();
     setMessage(null);
     try {
-      const response = await fetch(`/api/brain/functions/${encodeURIComponent(item.id)}`, {
-        method: 'PUT',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          name,
-          description,
-          aliases: lines(aliases),
-          sort: Number(sort),
-        }),
+      await brainPut(`functions/${encodeURIComponent(item.id)}`, {
+        name,
+        description,
+        aliases: lines(aliases),
+        sort: Number(sort),
       });
-      if (!response.ok) {
-        const body = (await response.json().catch(() => ({}))) as { detail?: string };
-        throw new Error(body.detail ?? `edit failed (${response.status})`);
-      }
       onSaved();
     } catch (err) {
       setMessage(err instanceof Error ? err.message : 'edit failed');
