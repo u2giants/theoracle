@@ -508,3 +508,44 @@ def test_triage_unexpected_error_persists_in_db_and_propagates(
     ).fetchone()
     assert row is not None
     assert row[0] == "openai/gpt-6-luna: RuntimeError: unexpected serializer failure"
+
+
+def test_triage_does_not_retry_a_model_that_failed_as_a_backup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2209: goes through the real sender; only the provider is faked."""
+    from brain import provider_registry, route_guard
+
+    note_id = str(uuid4())
+    _install_fake_pool(monkeypatch, note_id)
+    monkeypatch.setattr(
+        seats_mod,
+        "_db_seats",
+        lambda: {
+            "intake_gate": "openai/gpt-6-luna",
+            "flat": "z-ai/glm-5.3-flash",
+            "relations": "anthropic/claude-haiku-5-5",
+        },
+    )
+    monkeypatch.setattr(seats_mod, "_shared_ai_seats", lambda _s: {})
+    monkeypatch.setattr(
+        seats_mod, "_shared_stage_fallbacks", {"intake_gate": "z-ai/glm-5.3-flash"}
+    )
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _s: [])
+    monkeypatch.setattr(route_guard, "trip_rejection_guard", lambda **_kw: {})
+    monkeypatch.setattr(llm, "report_observation", lambda **_kw: None)
+    route_guard.clear_cache()
+    sent: list[str] = []
+
+    def refuse(_url: str, **kwargs: Any) -> httpx.Response:
+        sent.append(kwargs["json"]["model"])
+        return httpx.Response(400, json={"error": {"code": "content_refused"}})
+
+    monkeypatch.setattr(llm.httpx, "post", refuse)
+    with pytest.raises(CorrectionTriageError):
+        triage_correction_note(note_id, settings=Settings(openrouter_api_key="or-key"))
+    assert [model.split("/")[-1] for model in sent] == [
+        "gpt-6-luna",
+        "glm-5.3-flash",
+        "claude-haiku-5-5",
+    ]
