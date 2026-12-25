@@ -919,8 +919,18 @@ def disagreement_lines(
     ]
 
 
-def list_rows(conn: Any, *, employee_id: str | None = None) -> list[dict[str, Any]]:
-    """Contradiction rows ``employee_id`` may read, with both quoted statements."""
+def list_rows(
+    conn: Any, *, employee_id: str | None = None, timeline: bool | None = None
+) -> list[dict[str, Any]]:
+    """Contradiction rows ``employee_id`` may read, with both quoted statements.
+
+    ``timeline`` picks only the recorded changes over time (True) or only the
+    rest (False). They are most of the rows, and reading them all from a cold
+    disk kept the few real conflicts waiting for half a minute (#1920).
+    """
+    part = ""
+    if timeline is not None:
+        part = f"AND ct.kind {'=' if timeline else '<>'} 'changed_over_time' "
     visible, visible_params = _both_sides_visible(employee_id)
     rows = conn.execute(
         "SELECT ct.id::text, ct.kind, ct.status, ct.summary, ct.resolution, "
@@ -936,7 +946,7 @@ def list_rows(conn: Any, *, employee_id: str | None = None) -> list[dict[str, An
         "JOIN cmap.chunk cb ON cb.id = rb.chunk_id "
         "JOIN cmap.source sa ON sa.id = ca.source_id "
         "JOIN cmap.source sb ON sb.id = cb.source_id "
-        "WHERE ct.kind NOT IN ('same', 'refinement') "
+        f"WHERE ct.kind NOT IN ('same', 'refinement') {part}"
         f"AND (ct.status <> 'open' OR ({_LIVE_CONFLICT_EVIDENCE})) AND {visible} "
         "ORDER BY ct.status, ct.kind, sa.title",
         visible_params,
