@@ -50,7 +50,12 @@ from brain.llm import (
     parse_json_reply,
 )
 from brain.read.cleanup import drop_orphaned
-from brain.read.state import clear_chunk_failure, record_chunk_failure, with_retries
+from brain.read.state import (
+    clear_chunk_failure,
+    record_chunk_failure,
+    reopen_failed_source,
+    with_retries,
+)
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
 from brain.text_util import sentence_spans
@@ -198,6 +203,7 @@ class FlatProgress:
     generation: str | None = None
     claimed_at: datetime | None = None
     did_work: bool = False
+    skipped: bool = False  # the source was replaced: nothing to hand on (#2239)
 
 
 def load_flat_prompt() -> str:
@@ -731,7 +737,9 @@ def handle_classify_extract(  # noqa: C901 - over the limit before the check exi
     ):
         # Retraction ends this claim. Rereads replace chunk IDs and enqueue the
         # new chain, which must not inherit an older chain's ordinal.
-        return FlatProgress({})
+        return FlatProgress({}, skipped=True)
+    if generation is not None:
+        reopen_failed_source(source_id, generation[0])
     prompts = [classify_prompt_hash(), extract_prompt_hash(), frontier_prompt_hash()]
     after = (
         checkpoint.get("ordinal", -1) if checkpoint.get("prompts") == prompts else -1
@@ -855,7 +863,7 @@ def handle_classify_extract(  # noqa: C901 - over the limit before the check exi
         )
 
     if sliced and _source_generation(source_id) != generation:
-        return FlatProgress(counters.usage)
+        return FlatProgress(counters.usage, skipped=True)
 
     if header is not None:
         _map_clickup_header(source_id, header[0], header[2])

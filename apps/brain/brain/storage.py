@@ -17,11 +17,31 @@ BUCKET_COMPANY_DOCUMENTS = "company_documents"
 
 
 class StorageError(RuntimeError):
-    """Raised when the storage service refuses an operation."""
+    """Raised when the storage service refuses an operation.
+
+    ``status`` is 404 only when the object itself is missing.
+    """
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class StoragePayloadTooLargeError(StorageError):
     """Raised when an uploaded object exceeds storage size limits (HTTP 413)."""
+
+
+def _error_status(response: httpx.Response) -> int | None:
+    """The refusal's status; Supabase reports a missing object as 400 with "404" in the body."""
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        return response.status_code
+    if "bucket" in str(body.get("message") or "").lower():
+        return None  # a missing bucket says nothing about the object
+    return 404 if str(body.get("statusCode")) == "404" else response.status_code
 
 
 class StorageClient(Protocol):
@@ -73,7 +93,8 @@ class SupabaseStorage:
             )
             raise err_cls(
                 f"storage upload failed for {key}: "
-                f"{response.status_code} {body_preview}"
+                f"{response.status_code} {body_preview}",
+                _error_status(response),
             )
 
     def download(self, key: str) -> bytes:
@@ -81,7 +102,8 @@ class SupabaseStorage:
         if response.status_code != 200:
             raise StorageError(
                 f"storage download failed for {key}: "
-                f"{response.status_code} {response.text[:200]}"
+                f"{response.status_code} {response.text[:200]}",
+                _error_status(response),
             )
         return response.content
 
@@ -90,7 +112,8 @@ class SupabaseStorage:
         if response.status_code not in (200, 204, 404):
             raise StorageError(
                 f"storage delete failed for {key}: "
-                f"{response.status_code} {response.text[:200]}"
+                f"{response.status_code} {response.text[:200]}",
+                _error_status(response),
             )
 
     def list(self, prefix: str) -> list[str]:
@@ -115,7 +138,8 @@ class SupabaseStorage:
             if response.status_code != 200:
                 raise StorageError(
                     f"storage list failed for {prefix}: "
-                    f"{response.status_code} {response.text[:200]}"
+                    f"{response.status_code} {response.text[:200]}",
+                    _error_status(response),
                 )
             page: list[dict[str, Any]] = response.json()
             for entry in page:

@@ -244,6 +244,26 @@ def test_function_cards_carry_counts_and_top_issues(
     )
 
 
+def test_function_cards_read_the_stored_name_counts(
+    seeded_with_issues: dict[str, Any],
+    db: Any,
+    client: TestClient,
+    user_headers: dict[str, str],
+) -> None:
+    """#1920: counting on each visit read two whole tables."""
+    del seeded_with_issues
+    db.execute(
+        "UPDATE cmap.function SET entity_counts = CASE key WHEN 'licensing' THEN "
+        "'{\"entities\": 70, \"processes\": 8, \"people\": 9}'::jsonb ELSE '{}' END"
+    )
+    db.commit()
+    cards = client.get("/map/functions", headers=user_headers).json()["functions"]
+    card = next(c for c in cards if c["key"] == "licensing")
+    assert (card["entity_count"], card["process_count"], card["person_count"]) == (70, 8, 9)
+    assert (card["source_count"], card["open_contradictions"], card["open_gaps"]) == (3, 1, 1)
+    assert all(c["entity_count"] == 0 for c in cards if c["key"] != "licensing")
+
+
 def test_function_cards_hide_restricted_conflicts(
     seeded_with_issues: dict[str, Any],
     db: Any,
@@ -313,3 +333,52 @@ def test_rebuild_is_admin_only_and_queues_resolve_once(
     assert second["queued"] is False
     kinds = [row[0] for row in db.execute("SELECT kind FROM cmap.job").fetchall()]
     assert kinds == ["resolve"]
+
+
+def test_name_search_matches_names_aliases_and_hides_unseen(db: Any) -> None:
+    """#1920: name, alias and visibility rules hold; best source count first."""
+    from brain.api.map import _entity_search_sql
+
+    def entity(name: str, sources: int) -> str:
+        return str(
+            db.execute(
+                "INSERT INTO cmap.entity (entity_type, canonical_name, source_count) "
+                "VALUES ('Rule', %s, %s) RETURNING id",
+                (name, sources),
+            ).fetchone()[0]
+        )
+
+    def seen_in(entity_id: str, external_ref: str, scope: str) -> None:
+        source = db.execute(
+            "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, visibility_scope) "
+            "VALUES ('text', %s, 'x', %s, 1, %s) RETURNING id",
+            (external_ref, external_ref, scope),
+        ).fetchone()[0]
+        chunk = db.execute(
+            "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+            "VALUES (%s, 1, '{}', 'x', 1) RETURNING id",
+            (source,),
+        ).fetchone()[0]
+        db.execute(
+            "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, "
+            "normalized_name, quote, entity_id) VALUES (%s, 'Rule', 'x', 'x', 'x', %s)",
+            (chunk, entity_id),
+        )
+
+    low = entity("Blue Kettle", 1)
+    high = entity("KETTLE handle", 5)
+    aliased = entity("Pot", 3)
+    long_name = entity("kettle " + "z" * 2100, 2)
+    hidden = entity("Kettle secret", 9)
+    for number, entity_id in enumerate((low, high, aliased, long_name)):
+        seen_in(entity_id, f"open-{number}", "workspace")
+    seen_in(hidden, "closed", "restricted")
+    db.execute(
+        "INSERT INTO cmap.entity_alias (entity_type, normalized_name, entity_id) "
+        "VALUES ('Rule', 'old kettle', %s)",
+        (aliased,),
+    )
+    sql = _entity_search_sql("s.visibility_scope = 'workspace'")
+    rows = db.execute(sql, ["%kettle%"] * 3).fetchall()
+    assert [str(row[0]) for row in rows] == [high, aliased, long_name, low]
+    assert [str(row[0]) for row in db.execute(sql, ["%po%"] * 3).fetchall()] == [aliased]

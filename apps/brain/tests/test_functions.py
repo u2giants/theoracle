@@ -494,6 +494,12 @@ def test_handoff_entity_in_two_functions(
     assert rows["sampling"] == (pytest.approx(0.8), "auto")
     source_rows = _function_rows(db, "source_function", "source_id", source)
     assert set(source_rows) == {"licensing", "sampling"}
+    # The map page reads these instead of counting on each visit (#1920).
+    stored = dict(
+        db.execute("SELECT key, entity_counts FROM cmap.function WHERE active").fetchall()
+    )
+    assert stored["licensing"]["entities"] == stored["sampling"]["entities"] == 1
+    assert None not in stored.values()
 
 
 def test_admin_assignment_survives_rerun(

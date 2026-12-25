@@ -44,7 +44,7 @@ def _answer(problem: str, **experiment):
 def test_invented_counts_are_removed_from_claims_but_not_from_plans():
     """#2015: with no numbers in the evidence, a stated count is invented."""
     rec = recommend._normalise(
-        _answer("Sampling takes 21 days and 40 units are late."), set(), False
+        _answer("Sampling takes 21 days and 40 units are late."), set(), []
     )
     assert rec["problem"] == (
         "Sampling takes an unmeasured amount and an unmeasured amount are late."
@@ -54,8 +54,10 @@ def test_invented_counts_are_removed_from_claims_but_not_from_plans():
     assert "12" not in rec["options"][0]["risk"]
     assert "4 weeks" in rec["options"][0]["option"]
     assert "4 weeks" in rec["experiment"]["change"]
-    measured = recommend._normalise(_answer("Sampling takes 21 days."), set(), True)
-    assert measured["problem"] == "Sampling takes 21 days."
+    measured = recommend._normalise(
+        _answer("Sampling takes 21 days, not 40 days."), set(), ["We wait 21 days"]
+    )
+    assert measured["problem"] == "Sampling takes 21 days, not an unmeasured amount."
 
 
 @pytest.mark.parametrize(
@@ -118,17 +120,50 @@ def test_one_embedding_failure_does_not_abort_the_run(monkeypatch):
         ("2000 units were late.", "an unmeasured amount were late."),
         ("2000 late orders.", "an unmeasured amount."),
         ("12 of 2000 customer orders.", "an unmeasured amount."),
-        # Labels and dates are not measurements.
+        ("By 2026 customer orders declined.", "By an unmeasured amount declined."),
+        ("Errors occurred in 2000 orders.", "Errors occurred in an unmeasured amount."),
+        ("It fell 10-20%.", "It fell an unmeasured amount."),
+        ("It cost $1,200.", "It cost an unmeasured amount"),
+        # Labels are not measurements.
         ("Section 4.2 and PO 4512 for orders.", None),
-        ("Since March 2026 the orders wait.", None),
-        ("In 2026, customer orders declined.", None),
-        ("In 2026 customer orders declined.", None),
         ("In 2026, orders declined.", None),
-        ("Since March 2026 orders declined.", None),
     ],
 )
-def test_counts_are_found_in_common_phrasings(claim, kept):
-    """#2050: hyphens and describing words must not hide an invented count."""
-    assert recommend._scrub_claim(claim) == (kept or claim)
-    # The same phrasing in the evidence is a real number, so nothing is removed.
-    assert recommend._has_numbers([claim]) is (kept is not None)
+def test_a_claimed_figure_must_be_in_the_evidence(claim, kept):
+    """#2050, #2111: compare the figures; the wording around them proves nothing."""
+    assert recommend._scrub_claim(claim, ["Orders are late."]) == (kept or claim)
+    assert recommend._scrub_claim(claim, ["We heard this.", claim]) == claim
+
+
+@pytest.mark.parametrize(
+    "claim, evidence, kept",
+    [
+        ("It takes 3 to 5 days.", "Between 3 and 5 days", True),
+        ("It takes 2 weeks.", "It took two weeks", True),
+        ("1200 late orders.", "1,200 orders", True),
+        ("In 2026 customer orders declined.", "Meeting 2026-03-04", True),
+        # Another real figure in the evidence does not excuse an invented one.
+        ("12 of 40 late orders.", "40 late orders", False),
+        ("It takes 21 days.", "It took 12 days", False),
+        ("40% are late.", "PO 40, 12% late", False),
+        ("It cost $40.", "40 orders", False),
+        ("It cost $5 million.", "It cost $5k", False),
+        ("It cost $5 thousand.", "It cost $5k", True),
+    ],
+)
+def test_figures_are_compared_as_numbers(claim, evidence, kept):
+    assert (recommend._scrub_claim(claim, [evidence]) == claim) is kept
+
+
+@pytest.mark.parametrize(
+    "text, measured",
+    [
+        ("12 of 2000 customer orders", True),
+        ("$40", True),
+        ("below 2,000 units", True),
+        ("By 2026 customer orders declined", False),
+        ("Section 4.2 and PO 4512 for orders", False),
+    ],
+)
+def test_a_lone_year_is_not_a_measurement(text, measured):
+    assert recommend._has_numbers([text]) is measured

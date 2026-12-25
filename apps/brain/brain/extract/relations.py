@@ -78,10 +78,13 @@ from brain.read import pdf as pdf_read
 from brain.read import state as read_state
 from brain.read import transcript as transcript_read
 from brain.read.state import (
+    SKIPPED_SUPERSEDED,
     clear_chunk_failure,
     finish_source,
     lock_source_generation,
+    note_skipped,
     record_chunk_failure,
+    reopen_failed_source,
     with_retries,
 )
 from brain.seats import message_relations_chosen, stage_model
@@ -1985,7 +1988,8 @@ def _claim_sibling_message_jobs(
             conn.execute(
                 "UPDATE cmap.job SET state = 'running', attempts = attempts + 1, "
                 "started_at = now(), "
-                "payload = payload || jsonb_build_object('generation', %s::text) "
+                "payload = (payload - 'skipped') "
+                "|| jsonb_build_object('generation', %s::text) "
                 "WHERE id = %s",
                 (first_chunk, jid),
             )
@@ -2185,6 +2189,7 @@ def _leaves_early(
         # A fresh extraction (first run, or a new prompt hash) replaces the
         # source's old relations (repair plan A8), each as its new one is saved.
         if not _still_current(this.source_id, this.generation):
+            note_skipped(this.job_id, SKIPPED_SUPERSEDED)
             return True
     if this.defer_to_colab and pending:
         logger.info(
@@ -2246,8 +2251,10 @@ def _add_siblings(
         _kind, chunks = _load_chunks(source_id)
         generation = (chunks[0][0] if chunks else None,)
         if generation[0] != first_chunk:
+            note_skipped(job_id, SKIPPED_SUPERSEDED)
             _settle_sibling(unsettled, job_id, requeue=False)
             continue
+        reopen_failed_source(source_id, first_chunk)
         mentions = _load_mentions(source_id)
         done = _load_done(source_id, this.prompt_hash)
         pending = message_windows(chunks, mentions, done)
@@ -2255,6 +2262,7 @@ def _add_siblings(
             _settle_sibling(unsettled, job_id, requeue=True)
             continue
         if not done and not _still_current(source_id, generation):
+            note_skipped(job_id, SKIPPED_SUPERSEDED)
             _settle_sibling(unsettled, job_id, requeue=False)
             continue
         sibling = _SiblingJob(
@@ -2289,6 +2297,7 @@ def _finish_siblings(
         )
         state = finish_source(sib.source_id, generation=sib.generation)
         if state is None:
+            note_skipped(sib.job_id, SKIPPED_SUPERSEDED)
             _settle_sibling(unsettled, sib.job_id, requeue=False)
             continue
         if state == "read":
@@ -2515,6 +2524,7 @@ def _finish_job_source(
     """Mark the source finished and start the steps that follow it."""
     state = finish_source(this.source_id, generation=this.generation)
     if state is None:
+        note_skipped(this.job_id, SKIPPED_SUPERSEDED)
         return
     if state == "read":
         _drop_stale(claimed)
@@ -2548,6 +2558,7 @@ def handle_relations(job: dict[str, Any]) -> None:
     source_kind, chunks = _load_chunks(source_id)
     generation = (chunks[0][0] if chunks else None,)
     if "generation" in payload and payload["generation"] != generation[0]:
+        note_skipped(job.get("id"), SKIPPED_SUPERSEDED)
         return
     defer_to_colab = (
         get_settings().brain_colab_lease_enabled
@@ -2557,6 +2568,9 @@ def handle_relations(job: dict[str, Any]) -> None:
     origin = _source_origin(source_id)
     if origin == "email" and email_files.skip_unless_allowed(source_id):
         return
+    if "skipped" in payload:
+        note_skipped(job.get("id"), None)
+    reopen_failed_source(source_id, generation[0])
     this = _describe_job(
         job, source_id, source_kind, generation, origin, defer_to_colab
     )
@@ -2596,6 +2610,7 @@ def handle_relations(job: dict[str, Any]) -> None:
 
     record_job_usage(this.job_id, counters.usage)
     if index.superseded:
+        note_skipped(this.job_id, SKIPPED_SUPERSEDED)
         return
     _record_drop_reasons(
         source_id, counters.drops, resuming=bool(done), generation=generation

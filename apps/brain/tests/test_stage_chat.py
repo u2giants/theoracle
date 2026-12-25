@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from brain import glossary, llm, provider_registry, route_guard, seats, stage_chat
+from brain.answer import answer as answer_mod
 from brain.config import Settings
 from brain.eval import draft
 from brain.eval import run as eval_run
@@ -162,6 +163,51 @@ def test_refused_primary_uses_the_stage_backup(
     assert len(refused_primary) == 2
     assert refused_primary[0].endswith(PRIMARY)
     assert refused_primary[1].endswith("glm-5.3")
+
+
+def _check_one_sentence(
+    monkeypatch: pytest.MonkeyPatch, surface: str
+) -> str | None:
+    """One support check inside an answer; the backup finds the sentence supported."""
+
+    verdicts: dict[int, str | None] = {}
+
+    def answer(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        verdicts.update(
+            answer_mod._check_wave([(0, "A claim.", ["A quote."])], _settings())[0]
+        )
+        return {}
+
+    def post(url: str, **kwargs: Any) -> httpx.Response:
+        response = refuse(url, **kwargs)
+        if response.status_code != 200:
+            return response
+        content = json.dumps({"support": "supported"})
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    refuse = llm.httpx.post
+    monkeypatch.setattr(llm.httpx, "post", post)
+    monkeypatch.setitem(seats._shared_stage_fallbacks, "flat", STAGE_BACKUP)
+    monkeypatch.setattr(answer_mod, "stage_model", lambda _s, _stage: PRIMARY)
+    monkeypatch.setattr(answer_mod, "_record_trace", lambda *_a: None)
+    monkeypatch.setattr(answer_mod, "_answer_question_inner", answer)
+    answer_mod.answer_question("q", surface=surface)
+    return verdicts[0]
+
+
+def test_scoring_support_check_never_switches_model(
+    monkeypatch: pytest.MonkeyPatch, refused_primary: list[str]
+) -> None:
+    """A different checking model would change scores without the answers changing (#2209)."""
+    assert _check_one_sentence(monkeypatch, "eval") is None
+    assert refused_primary and all(model.endswith(PRIMARY) for model in refused_primary)
+
+
+def test_employee_support_check_still_uses_the_backup(
+    monkeypatch: pytest.MonkeyPatch, refused_primary: list[str]
+) -> None:
+    assert _check_one_sentence(monkeypatch, "web") == "supported"
+    assert refused_primary[-1].endswith("glm-5.3")
 
 
 def test_a_banned_model_is_not_used_as_the_backup(

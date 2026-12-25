@@ -221,6 +221,8 @@ def screen_legacy_rows(conn: Any, page: int = 5000, storage: Any = None) -> int:
     2. chunk text and extraction payloads have each credential replaced;
     3. the intake row becomes ``drop_reason='secret'`` with text and raw blanked.
     Reads in pages and blanks at most one page of intake rows per run.
+    A thread file that cannot be read or cleaned stops the run before step 2:
+    the rows are the only pointer to it. Only a file that is gone is skipped.
     Returns blanked intake rows.
     """
     hits = []
@@ -262,16 +264,23 @@ def screen_legacy_rows(conn: Any, page: int = 5000, storage: Any = None) -> int:
     for _, origin, key, _, _ in hits:
         sources.update(thread_source_ids(conn, origin, key))
     paths = conn.execute(
-        "SELECT storage_path FROM cmap.source WHERE id = ANY(%s::uuid[]) "
+        "SELECT id::text, storage_path FROM cmap.source WHERE id = ANY(%s::uuid[]) "
         "AND storage_path LIKE 'cmap/%%/thread.json'",
         (sorted(sources),),
     ).fetchall()
     store = storage or storage_mod.get_storage()
-    for (path,) in paths:
+    for source_id, path in paths:
         try:
-            turns = json.loads(store.download(path))
-        except Exception:  # noqa: BLE001 - a missing file holds nothing to redact
-            continue
+            stored = store.download(path)
+        except storage_mod.StorageError as exc:
+            if exc.status == 404:
+                continue  # a missing file holds nothing to redact
+            raise
+        try:
+            turns = json.loads(stored)
+        except ValueError:
+            # The decode error holds the file's text; name the source only.
+            raise ValueError(f"stored thread file of source {source_id} is not valid JSON") from None
         clean = _redact(turns)
         if clean != turns:
             store.upload(
@@ -395,15 +404,18 @@ def _hidden_by_shared_text(
     """True when another conversation's withdrawal retracted a source both used.
 
     Conversations with identical text share one source (#2030). This one may be
-    rebuilt from its own mail, except after a mandatory erasure, while the other
-    is held for review, or when no mailbox copy of this one was ever recorded.
+    rebuilt from its own mail, except after a mandatory erasure of any of them, while
+    one is held for review, or when no mailbox copy of this one was ever recorded.
     ClickUp stays out: its withdrawals also carry task permissions.
     """
     if origin not in ("email", "teams_chat"):
         return False
     return conn.execute(
         "SELECT COALESCE(bool_and(i.withdrawal_reason IS DISTINCT FROM 'mandatory_erasure' "
-        "AND NOT i.restricted_review), false) AND (%(o)s <> 'email' OR EXISTS ("
+        "AND NOT i.restricted_review) AND bool_or("
+        "(i.suppress_recollect AND i.retracted_at = %(at)s) OR "
+        "i.withdrawal_evidence->'restored_retractions' "
+        "@> jsonb_build_array(%(at)s::timestamptz)), false) AND (%(o)s <> 'email' OR EXISTS ("
         "SELECT 1 FROM cmap.mail_occurrence o JOIN cmap.intake_item own "
         "ON own.id = o.intake_item_id "
         "WHERE own.origin = 'email' AND own.thread_key = %(k)s)) "
@@ -414,10 +426,7 @@ def _hidden_by_shared_text(
         "WHERE origin = %(o)s AND source_id = %(s)s "
         "UNION SELECT n.external_ref FROM cmap.source_version v "
         "JOIN cmap.source n ON n.id = v.source_id "
-        "WHERE v.supersedes_source_id = %(s)s AND v.origin = 'intake_update') "
-        "AND ((i.suppress_recollect AND i.retracted_at = %(at)s) OR "
-        "i.withdrawal_evidence->'restored_retractions' "
-        "@> jsonb_build_array(%(at)s::timestamptz))",
+        "WHERE v.supersedes_source_id = %(s)s AND v.origin = 'intake_update')",
         {"o": origin, "k": key, "s": source_id, "at": retracted_at},
     ).fetchone()[0]
 
@@ -492,17 +501,23 @@ def ingest_thread(
             "(suppress_recollect AND retracted_at = %s) OR "
             "withdrawal_evidence->'restored_retractions' @> jsonb_build_array(%s::timestamptz)))",
             (origin, key, existing[4], existing[4]),
-        ).fetchone()[0] or _hidden_by_shared_text(
+        ).fetchone()[0]
+        shared = not item_retraction and _hidden_by_shared_text(
             conn, origin, key, existing[0], existing[4]
         )
-        if not item_retraction or existing[0] not in thread_source_ids(
+        if not (item_retraction or shared) or existing[0] not in thread_source_ids(
             conn, origin, key
         ):
             return "retracted", 0
         # Distinguish the new payload without erasing the previous version or
         # changing any turn. A retry derives the same hash and reuses it.
         data = json.dumps(
-            {"reassembled_from": existing[0], "turns": json.loads(rendered)},
+            {
+                "reassembled_from": existing[0],
+                # Its own source: a twin may have another audience (#2232).
+                **({"conversation": key} if shared else {}),
+                "turns": json.loads(rendered),
+            },
             ensure_ascii=False,
             indent=0,
         ).encode("utf-8")
