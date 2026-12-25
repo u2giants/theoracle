@@ -31,6 +31,7 @@ from collections.abc import Callable
 from typing import Any
 
 from brain.intake.clean import _NOISE_LINE, _is_header
+from brain.intake.private_papers import SSN
 from brain.intake.screen import contains_secret
 
 logger = logging.getLogger(__name__)
@@ -252,7 +253,7 @@ def judge_file(
         return True, READ
     # The name alone calls many order papers a guide, so the start is shown when there is one.
     first = start()[:START_CHARS]
-    if contains_secret(first, None):
+    if contains_secret(first, None) or SSN.search(first):
         return verdict
     kind = _ask(
         f"SUBJECT: {subject or ''}\nFILE NAME: {name}"

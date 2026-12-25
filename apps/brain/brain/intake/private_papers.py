@@ -72,7 +72,9 @@ _PAY_SHEET = re.compile(
     r"employee|staff|payroll|salar|wage|commission|bonus|timesheet", re.IGNORECASE
 )
 _AMOUNT = re.compile(r"\d[.,]\d|[$¥€]\s?\d|\d{3}")
-_MONEY = re.compile(r"[-($¥€ ]*\d[\d,]{2,}(?:\.\d+)?\)?|[-($¥€ ]*\d+\.\d+\)?")
+_MONEY = re.compile(
+    r"[-($¥€ ]*\d[\d,]{2,}(?:\.\d+)?\)?|[-($¥€ ]*\d+\.\d+\)?|[-(]*[$¥€] *\d+\)?"
+)
 PAY_WINDOW = 300
 PAY_BLOCK = 3500
 MAX_PAY_BLOCKS = 40  # a raw export can repeat such a word thousands of times
