@@ -30,12 +30,12 @@ def test_global_citations_follow_trimmed_findings_points_and_disagreements(monke
         "id", "conflict", "disputed ownership",
         "quote", "description", "owns", "practice", "Policy", None,
         "quote", "description", "owns", "practice", "Notes", None,
-        sources[4], sources[5],
+        sources[4], sources[5], False,
     )
     conn = Mock()
     conn.execute.return_value.fetchall.return_value = [
         conflict_row,
-        (*conflict_row[:2], long_text, *conflict_row[3:15], sources[6], sources[5]),
+        (*conflict_row[:2], long_text, *conflict_row[3:15], sources[6], sources[5], False),
     ]
     conn.execute.return_value.fetchone.return_value = ("Source title",)
     pool = SimpleNamespace(connection=lambda: nullcontext(conn))
