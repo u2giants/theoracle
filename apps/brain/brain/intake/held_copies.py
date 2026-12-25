@@ -79,12 +79,17 @@ _HELD = {
     True: "i.restricted_review AND i.retracted_at IS NOT NULL "
     f"AND i.withdrawal_reason = 'unknown_legacy' AND {_NOT_UNDONE}",
 }
-# No source of the conversation was live when email x was withdrawn.
+# No version of the conversation's source was live when email x was withdrawn. Only
+# versions linked to the present one count: a deletion breaks that chain, but leaves
+# older versions behind.
 _NO_SOURCE_THEN = (
     "x.retracted_at IS NOT NULL AND x.withdrawal_reason = 'unknown_legacy' AND NOT EXISTS ("
-    "SELECT 1 FROM cmap.source s WHERE s.created_at <= x.retracted_at "
-    "AND COALESCE(s.retracted_at, 'infinity') >= x.retracted_at "
-    "AND (s.id = t.source_id OR (s.origin = 'email' AND s.external_ref = t.thread_key)))"
+    "WITH RECURSIVE version(id) AS (SELECT t.source_id UNION "
+    "SELECT o.supersedes_source_id FROM version v JOIN cmap.source_version o "
+    "ON o.source_id = v.id AND o.origin = 'intake_update') "
+    "SELECT 1 FROM version v JOIN cmap.source s ON s.id = v.id "
+    "WHERE s.created_at <= x.retracted_at "
+    "AND COALESCE(s.retracted_at, 'infinity') >= x.retracted_at)"
 )
 # An admin's deletion of a kept conversation removes its live source and withdraws
 # its emails with the same reason as a hold. What may be one stays closed.
