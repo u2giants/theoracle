@@ -165,8 +165,8 @@ class Sample:
     submitted: date
     approved: date
     photos: date
-    review_days: int
-    revision_days: int
+    reviews: list[tuple[date, date]]  # each time the licensor had it
+    revisions: list[tuple[date, date]]  # each time we had it back for changes
     submissions: int
     ordered: date | None = None
     merch: str = ""  # category | MG01 | MG02
@@ -197,21 +197,26 @@ class Verdict:
 def build_sample(
     item_id: int, sku: str, description: str, records: list[tuple[str, date, str]]
 ) -> Sample | None:
-    """Follow one item's licensing records; None without submission, approval and photos."""
+    """Follow one item's licensing records; None without submission, approval and photos.
+
+    Sampling may run beside the approval, so the approval can follow the photos.
+    """
     records = sorted(records, key=lambda r: r[1])
     photos = next((on for status, on, _ in records if status == PHOTOS), None)
     submitted = next((on for status, on, _ in records if status == "Concept Submitted"), None)
     if photos is None or submitted is None or submitted > photos:
         return None
     waiting = refused = approved = None
-    review = revision = submissions = 0
+    reviews: list[tuple[date, date]] = []
+    revisions: list[tuple[date, date]] = []
+    submissions = 0
     licensor = ""
     for status, on, by in records:
-        if not submitted <= on <= photos:
+        if on < submitted or (on > photos and approved):
             continue
         if status in SUBMITTED:
             if refused:
-                revision += (on - refused).days
+                revisions.append((refused, on))
                 refused = None
             waiting = on
             submissions += 1
@@ -219,14 +224,14 @@ def build_sample(
             if by.upper() != "POP":
                 licensor = by.upper() or licensor
             if waiting:
-                review += (on - waiting).days
+                reviews.append((waiting, on))
                 waiting = None
             approved, refused = (on, None) if status in APPROVED else (None, on)
     if approved is None:
         return None
     return Sample(
         item_id, sku, description, licensor, submitted, approved, photos,
-        review, revision, submissions,
+        reviews, revisions, submissions,
     )
 
 
@@ -440,7 +445,8 @@ def _prompt(sample: Sample, passages: list[dict[str, Any]], product_types: set[s
     for name, value in (
         ("sku", sample.sku), ("description", sample.description[:300]),
         ("merch", sample.merch or "not recorded"),
-        ("approved", str(sample.approved)), ("photos", str(sample.photos)),
+        ("submitted", str(sample.submitted)), ("approved", str(sample.approved)),
+        ("photos", str(sample.photos)),
         ("product_types", json.dumps(sorted(product_types), ensure_ascii=False)),
         ("passages", mail or "(no mail names this item)"),
     ):
@@ -449,6 +455,10 @@ def _prompt(sample: Sample, passages: list[dict[str, Any]], product_types: set[s
 
 
 # ----------------------------------------------------------- naming the step
+
+
+def _days(spells: list[tuple[date, date]], start: date, end: date) -> int:
+    return sum(max(0, (min(b, end) - max(a, start)).days) for a, b in spells)
 
 
 def judge(sample: Sample, reading: Reading, days: StageDays) -> Verdict:
@@ -468,21 +478,30 @@ def judge(sample: Sample, reading: Reading, days: StageDays) -> Verdict:
     if order and files and ready < order <= files:
         ready = order
     wait = (ready - sample.approved).days
+    # Files sent, or photos taken, before the approval: sampling ran beside it, so the
+    # licensor's days held up nothing after our files went out.
+    beside = sample.approved > min(files or sample.photos, sample.photos)
+    held = (files or sample.submitted) if beside else sample.approved
     spans = {
-        "licensor_approval": {"actual": sample.review_days, "allowed": review_allowed},
-        "our_revision": {"actual": sample.revision_days, "allowed": 0},
+        "licensor_approval": {
+            "actual": _days(sample.reviews, sample.submitted, held), "allowed": review_allowed,
+        },
+        "our_revision": {
+            "actual": _days(sample.revisions, sample.submitted, sample.photos), "allowed": 0,
+        },
     }
     if files:
         spans["files_sent"] = {
             "actual": max(0, (files - ready).days), "allowed": FILES_ALLOWED_DAYS,
         }
-        # Files sent before the approval: the wait for the approval is not the factory's.
+        # Days we spent changing the design after the files went out are not the factory's.
+        changing = _days(sample.revisions, files, sample.photos)
         spans["factory"] = {
-            "actual": (sample.photos - max(files, sample.approved)).days, "allowed": making_allowed,
+            "actual": (sample.photos - files).days - changing, "allowed": making_allowed,
         }
     else:
         spans["cause_not_known"] = {
-            "actual": (sample.photos - ready).days,
+            "actual": (sample.photos - (sample.submitted if beside else ready)).days,
             "allowed": FILES_ALLOWED_DAYS + making_allowed,
         }
     allowed = review_allowed + FILES_ALLOWED_DAYS + making_allowed

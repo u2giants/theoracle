@@ -26,9 +26,10 @@ def sample(photos: date, **over: Any) -> ls.Sample:
     fields = {
         "item_id": 1, "sku": SKU, "description": "Canvas", "licensor": "MARVEL",
         "submitted": d(1), "approved": d(3), "photos": photos,
-        "review_days": 2, "revision_days": 0, "submissions": 1,
+        "revisions": [], "submissions": 1, **over,
     }
-    return ls.Sample(**{**fields, **over})
+    fields.setdefault("reviews", [(fields["submitted"], fields["approved"])])
+    return ls.Sample(**fields)
 
 
 def read(files: date | None = None, **over: Any) -> ls.Reading:
@@ -57,9 +58,10 @@ def test_a_short_wait_for_files_is_shown_but_not_called_late() -> None:
 
 
 def test_licensor_and_our_revision_are_named() -> None:
-    slow = sample(d(24), approved=d(18), review_days=17)
+    slow = sample(d(24), approved=d(18))
     assert ls.judge(slow, read(d(18)), DAYS).step == "licensor_approval"
-    ours = sample(d(24), approved=d(18), review_days=3, revision_days=14, submissions=2)
+    ours = sample(d(24), approved=d(18), submissions=2,
+                  reviews=[(d(1), d(3)), (d(17), d(18))], revisions=[(d(3), d(17))])
     assert ls.judge(ours, read(d(18)), DAYS).step == "our_revision"
 
 
@@ -77,11 +79,32 @@ def test_waiting_for_an_order_is_not_lateness() -> None:
     assert ls.judge(waited, read(None), DAYS).step == "cause_not_known"
 
 
-def test_files_sent_before_the_approval_do_not_charge_the_factory() -> None:
-    early = sample(d(24), approved=d(18), review_days=17)
-    verdict = ls.judge(early, read(d(2)), DAYS)
-    assert verdict.step == "licensor_approval"
-    assert verdict.spans["factory"] == {"actual": 6, "allowed": 6}
+def test_files_sent_before_the_approval_start_the_factorys_time() -> None:
+    beside = sample(d(24), approved=d(18))
+    verdict = ls.judge(beside, read(d(2)), DAYS)
+    assert verdict.step == "factory"
+    assert verdict.spans["factory"] == {"actual": 22, "allowed": 6}
+    assert verdict.spans["licensor_approval"]["actual"] == 1  # only until our files went out
+    # The same slow approval is the cause when our files waited for it.
+    assert ls.judge(beside, read(d(18)), DAYS).step == "licensor_approval"
+
+
+def test_our_changes_after_the_files_are_not_the_factorys_days() -> None:
+    changed = sample(d(24), approved=d(20), submissions=2,
+                     reviews=[(d(1), d(4)), (d(19), d(20))], revisions=[(d(4), d(19))])
+    verdict = ls.judge(changed, read(d(2)), DAYS)
+    assert verdict.step == "our_revision"
+    assert verdict.spans["factory"]["actual"] == 7
+
+
+def test_photos_before_the_approval_never_blame_the_licensor() -> None:
+    built = ls.build_sample(7, SKU, "Canvas", [
+        ("Concept Submitted", d(1), "POP"), (ls.PHOTOS, d(24), ""),
+        ("Concept Approved", d(30), "Marvel"),
+    ])
+    assert built is not None and (built.approved, built.licensor) == (d(30), "MARVEL")
+    assert ls.judge(built, read(d(3)), DAYS).step == "factory"
+    assert ls.judge(built, read(None), DAYS).step == "cause_not_known"
 
 
 def test_cause_is_not_known_without_a_files_date() -> None:
@@ -89,7 +112,8 @@ def test_cause_is_not_known_without_a_files_date() -> None:
 
 
 def test_time_no_step_covers_is_not_blamed_on_a_step() -> None:
-    reopened = sample(d(3, 5), approved=d(28, 4))  # 58 days to approval, 2 of them review
+    # 58 days to the approval, 2 of them review.
+    reopened = sample(d(3, 5), approved=d(28, 4), reviews=[(d(1), d(3))])
     assert ls.judge(reopened, read(d(28, 4)), DAYS).step == "cause_not_known"
 
 
@@ -111,11 +135,12 @@ def test_build_sample_counts_review_and_revision_days() -> None:
         ("Concept Approved", d(11), "Marvel"),
     ])
     assert built is not None
-    assert (built.review_days, built.revision_days, built.submissions) == (5, 5, 2)
+    assert built.reviews == [(d(1), d(4)), (d(9), d(11))]
+    assert (built.revisions, built.submissions) == ([(d(4), d(9))], 2)
     assert (built.licensor, built.approved) == ("MARVEL", d(11))
 
 
-def test_build_sample_needs_an_approval_before_the_photos() -> None:
+def test_build_sample_needs_an_approval_and_photos() -> None:
     records = [("Concept Submitted", d(1), "POP"), (ls.PHOTOS, d(9), "")]
     assert ls.build_sample(7, SKU, "Canvas", records) is None
     assert ls.build_sample(7, SKU, "Canvas", records[:1]) is None
