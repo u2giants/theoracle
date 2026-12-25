@@ -38,7 +38,7 @@ from brain.intake.retract import (
     quarantine_or_revoke_source,
     retract_or_delete_source_data,
 )
-from brain.resolve.resolve import run_resolve
+from brain.resolve.resolve import _drop_unrewritable, run_resolve
 from brain.visibility import _set_visibility, replaced_visible_sql
 
 TEXT = "KEPT-SENTENCE"
@@ -476,3 +476,22 @@ def test_a_file_that_comes_back_is_not_marked_replaced(db: Any, storage: Any) ->
     assert _replaced(db, first)
     assert _ingest(db, _candidate("a1"))["source_id"] == first
     assert _replaced(db, second) and not _replaced(db, first)
+
+
+def test_a_kept_description_waits_for_the_new_copys_names_to_be_linked(
+    monkeypatch: pytest.MonkeyPatch,
+    db: Any,
+    frontier_env,  # noqa: F811
+) -> None:
+    old, ids = _described_pair(db, monkeypatch)
+    new = _seed_text(db, "artwork log and swatch book, revised", "new-1921")
+    db.execute("UPDATE cmap.source SET read_state = 'read' WHERE id = %s", (new,))
+    _replace(db, old, new)
+    _mention(db, new, "System", "swatch book", _unit("y"))
+    _drop_unrewritable(db, ids)
+    db.commit()
+    assert _texts(db) == ["old", "old"]
+    db.execute("DELETE FROM cmap.mention WHERE entity_id IS NULL")
+    _drop_unrewritable(db, ids)
+    db.commit()
+    assert _texts(db) == [None, None]
