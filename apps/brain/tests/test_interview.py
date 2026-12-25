@@ -1010,7 +1010,15 @@ def test_misfiled_answer_moves_to_the_question_it_quotes(
         return qid, source
 
     wrong, source = answered("Who checks the mailbox?", "2026-11-10 23:48:41.2+00")
-    _unknown, unknown_source = answered("Who files the samples?", "2026-11-04 15:52:41+00")
+    unknown, unknown_source = answered("Who files the samples?", "2026-11-04 15:52:41+00")
+    resent, resent_source = answered("Who checks the tech pack?", "2026-11-05 13:01:02.7+00")
+    # Put back since, so only the send log still knows when it went out.
+    put_back = _question(db, "Is packaging submitted separately?", [])
+    db.execute(
+        "INSERT INTO cmap.interview_send (employee_id, question_id, sent_at) "
+        "VALUES (%s, %s, '2026-11-05 13:01:02.2+00')",
+        (EMPLOYEE_ID, put_back),
+    )
     batch = {}
     for question, at in (
         ("What format are the files?", "39.2"),
@@ -1027,18 +1035,23 @@ def test_misfiled_answer_moves_to_the_question_it_quotes(
     before = _states(db)
     listed = run()
     assert _states(db) == before
-    assert (listed["misfiled"], listed["with_match"], listed["refiled"]) == (2, 1, [])
+    assert (listed["misfiled"], listed["with_match"], listed["refiled"]) == (3, 2, [])
     caplog.set_level("INFO")
     applied = run(apply=True)
-    assert [r["wrong_id"] for r in applied["refiled"]] == [wrong]
-    assert applied["rows_before"][0]["answer"].endswith("Yes, the item library.")
-    assert "1 refiled" in caplog.text and "item library" not in caplog.text
+    moved = {r["wrong_id"]: r["source_id"] for r in applied["refiled"]}
+    assert set(moved) == {wrong, unknown, resent}
+    assert all(r["answer"].endswith("Yes, the item library.") for r in applied["rows_before"])
+    assert "3 refiled" in caplog.text and "item library" not in caplog.text
     right = batch["Is there a design library?"]
-    assert _states(db) == {**before, wrong: "open", right: "answered"}
-    # Nobody knows which documents it came from, so it is hidden (#2342).
+    assert _states(db) == {
+        **before, wrong: "open", unknown: "open", resent: "open",
+        right: "answered", put_back: "answered",
+    }
+    # Nobody knows which documents these came from, with or without a known right
+    # question, so they are hidden (#2342).
     assert db.execute(
-        "SELECT source_ids FROM cmap.open_question WHERE id = %s", (wrong,)
-    ).fetchone() == ([],)
+        "SELECT id::text, source_ids FROM cmap.open_question WHERE state = 'open' ORDER BY id"
+    ).fetchall() == [(qid, []) for qid in sorted((wrong, unknown, resent))]
     answer, new_source = db.execute(
         "SELECT answer, answer_source_id::text FROM cmap.open_question WHERE id = %s", (right,)
     ).fetchone()
@@ -1046,13 +1059,17 @@ def test_misfiled_answer_moves_to_the_question_it_quotes(
     withdrawn = dict(
         db.execute("SELECT id::text, retracted_at IS NOT NULL FROM cmap.source").fetchall()
     )
-    assert withdrawn == {source: True, unknown_source: False, new_source: False}
+    old = (source, unknown_source, resent_source)
+    assert withdrawn == dict.fromkeys(old, True) | dict.fromkeys(moved.values(), False)
+    assert moved[wrong] == new_source
+    kept = b"".join(storage.objects.values()).decode()
+    assert "question this answers was not kept" in kept and "Who files the samples?" not in kept
     assert db.execute(
         "SELECT count(*) FROM cmap.job WHERE payload->>'source_id' = %s", (new_source,)
     ).fetchone()[0]
     db.commit()
     again = run(apply=True)
-    assert (again["misfiled"], again["refiled"]) == (1, [])
+    assert (again["misfiled"], again["refiled"]) == (0, [])
     assert sent == []
 
 
