@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import { useCallback, useEffect, useState } from 'react';
 import { brainGet, pickText, type CommunityDetail } from './brain';
-import { LoadState, Markdown, SourceChip, StanceBadge } from './bits';
+import { LoadState, Markdown, RewritingNotice, SourceChip, StanceBadge } from './bits';
 import { CommunityGraph, type GraphRelation } from './community-graph';
 import { EntityDrawer } from './entity-panel';
 import { MarkWrongButton, relationItemId } from './mark-wrong';
@@ -50,6 +50,7 @@ export function CommunityView({
             <h1 className="text-2xl font-semibold" data-testid="community-title">
               {pickText(community.translations, lang, 'title', community.title)}
             </h1>
+            <RewritingNotice show={community.rewriting} />
             <MarkWrongButton
               isAdmin={isAdmin}
               itemType="community"
