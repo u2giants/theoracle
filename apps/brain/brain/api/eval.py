@@ -89,6 +89,23 @@ def _screened(conn: Any, rows: list[tuple]) -> list[dict[str, Any]]:
     return questions
 
 
+_TITLE_LISTS = ("expected_sources", "cited_sources", "expected_sources_cited")
+
+
+def _without_document_text(conn: Any, rows: list[tuple]) -> list[tuple]:
+    """Runs without their answers; a hidden title keeps its place in the count."""
+    runs = [row[4] if isinstance(row[4], list) else json.loads(row[4]) for row in rows]
+    titles = {t for run in runs for item in run for k in _TITLE_LISTS for t in item.get(k) or []}
+    hidden = hidden_title_texts(conn, titles)
+    for run in runs:
+        for item in run:
+            item["answer_md"] = ""
+            for key in _TITLE_LISTS:
+                if key in item:
+                    item[key] = ["Withheld" if t in hidden else t for t in item[key] or []]
+    return [(*row[:4], run, *row[5:]) for row, run in zip(rows, runs, strict=True)]
+
+
 def _question_dict(row: tuple) -> dict[str, Any]:
     return {
         "id": row[0],
@@ -493,8 +510,11 @@ def list_runs(
     user: Annotated[User | None, Depends(employee_or_service)],
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> dict[str, Any]:
-    """Runs newest first, each with results and the diff against its predecessor."""
-    del user
+    """Runs newest first, each with results and the diff against its predecessor.
+
+    Employees get no stored answer and no title nobody may read: a run keeps no
+    list of its documents, so nothing could withdraw its text later (#2263).
+    """
     with get_pool().connection() as conn:
         rows = conn.execute(
             "SELECT id::text, created_at, graph_version, prompt_hashes, results, "
@@ -502,6 +522,8 @@ def list_runs(
             "FROM cmap.eval_run ORDER BY created_at DESC, id DESC LIMIT %s",
             (limit + 1,),
         ).fetchall()
+        if user is not None:
+            rows = _without_document_text(conn, rows)
         job = conn.execute(
             "SELECT state, error, created_at FROM cmap.job WHERE kind = 'evaluate' "
             "ORDER BY created_at DESC LIMIT 1"

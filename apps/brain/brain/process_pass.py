@@ -41,9 +41,11 @@ from psycopg.types.json import Json
 from brain.config import Settings, get_settings
 from brain.db import PASSAGE_KIND_SQL, get_pool
 from brain.extract.normalize import normalize_name
+from brain.flow_words import follow_rebuilt_conversations, still_shared
 from brain.llm import message_content, parse_json_reply
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
+from brain.visibility import source_visible_sql
 
 logger = logging.getLogger(__name__)
 
@@ -213,6 +215,16 @@ class FlowStepDraft:
     performer_role_entity_id: str | None = None
     observed_person_entity_ids: list[str] = field(default_factory=list)
 
+
+# What one source says of a step. ``brain.flow_words`` clears the same ones.
+STEP_WORDS = (
+    "input",
+    "output",
+    "decision",
+    "typical_duration",
+    "performer_entity_id",
+    "system_entity_id",
+)
 
 DIAGRAM_HEAD = re.compile(r"^(FLOWCHART|ORG_CHART|TABLE|FORM|OTHER)\b")
 
@@ -766,9 +778,13 @@ def _merge_steps(  # noqa: C901 - over the limit before the check existed
             None,
         )
         if target is not None:
-            target.evidence_ids = list(
-                dict.fromkeys([*target.evidence_ids, *draft.evidence_ids])
-            )
+            # The first evidence is always from the source of the step's words.
+            evidence = [*target.evidence_ids, *draft.evidence_ids]
+            if not any(getattr(target, name) for name in STEP_WORDS):
+                for name in STEP_WORDS:
+                    setattr(target, name, getattr(draft, name))
+                evidence = [*draft.evidence_ids, *target.evidence_ids]
+            target.evidence_ids = list(dict.fromkeys(evidence))
             target.observed_person_entity_ids = list(
                 dict.fromkeys(
                     [
@@ -993,10 +1009,13 @@ def _write_flow(
     sources = [str(value) for value in row[5] or []]
     if source_id not in sources:
         sources.append(source_id)
+    if (trigger or outcome) and not (row[2] or row[3]):
+        # Title, trigger and outcome are one source's words, and it stands first.
+        sources = [source_id, *(value for value in sources if value != source_id)]
+    else:
+        title, trigger, outcome = row[1], row[2], row[3]
     conn.execute(
-        "UPDATE cmap.process_flow SET title = COALESCE(NULLIF(title, ''), %s), "
-        "trigger = COALESCE(NULLIF(trigger, ''), %s), "
-        "outcome = COALESCE(NULLIF(outcome, ''), %s), "
+        "UPDATE cmap.process_flow SET title = %s, trigger = %s, outcome = %s, "
         "version = version + 1, sources = %s::uuid[] WHERE id = %s",
         (title, trigger, outcome, sources, flow_id),
     )
@@ -1086,8 +1105,9 @@ def _record_process_notes(conn: Any, source_id: str, marker: dict[str, Any]) -> 
 def _pending_source_ids(
     conn: Any, prompt_hash: str, source_id: str | None
 ) -> list[str]:
-    """Flow-bearing sources whose marker is missing or from another prompt."""
-    filter_sql = "AND s.id = %s" if source_id else ""
+    """Flow-bearing sources everyone may read, not yet read with this prompt."""
+    vis_sql, _ = source_visible_sql("s")
+    filter_sql = f"AND {vis_sql}" + (" AND s.id = %s" if source_id else "")
     params: tuple[Any, ...] = (prompt_hash, source_id) if source_id else (prompt_hash,)
     rows = conn.execute(
         "SELECT s.id::text FROM cmap.source s "
@@ -1132,6 +1152,9 @@ def run_process_pass(
             payload, context.entity_by_key, context.evidence_by_key
         )
         with get_pool().connection() as conn:
+            if not still_shared(conn, target):
+                stats["skipped"] += 1  # withdrawn or closed during the model call
+                continue
             process_entity_id = _attribute_process(payload, context, conn)
             if process_entity_id is None:
                 _record_process_notes(
@@ -1190,7 +1213,8 @@ def handle_process_pass(job: dict[str, Any]) -> None:
     """Job ``process_pass``: one source (``source_id``) or the whole sweep."""
     payload = job.get("payload") or {}
     source_id = str(payload.get("source_id") or "") or None
-    stats = run_process_pass(source_id=source_id)
+    repointed = 0 if source_id else follow_rebuilt_conversations()
+    stats = {**run_process_pass(source_id=source_id), "steps_repointed": repointed}
     job_id = job.get("id")
     if job_id is not None:
         with get_pool().connection() as conn:

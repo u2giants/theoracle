@@ -231,8 +231,9 @@ def _keep_reading(
         for s in stored or []
     ]
     conn.execute(
-        "UPDATE cmap.process_flow SET main_steps = %s, understood_version = %s WHERE id = %s",
-        (Json(steps), version, flow_id),
+        "UPDATE cmap.process_flow SET main_steps = %s, understood_version = %s "
+        "WHERE id = %s AND version = %s",
+        (Json(steps), version, flow_id, version),
     )
     conn.commit()
 
@@ -291,7 +292,9 @@ def understand_flows(
             conn.execute(
                 "UPDATE cmap.process_flow SET scope = %s, scope_reason = %s, main_steps = %s, "
                 "main_trigger = %s, main_outcome = %s, understood_hash = %s, "
-                "understood_version = %s, understood_at = now() WHERE id = %s",
+                "understood_version = %s, understood_at = now() "
+                # A flow that changed during the model call is read again.
+                "WHERE id = %s AND version = %s",
                 (
                     scope,
                     _text(reply.get("reason"))[:500],
@@ -301,6 +304,7 @@ def understand_flows(
                     input_hash,
                     version,
                     flow_id,
+                    version,
                 ),
             )
             conn.commit()
