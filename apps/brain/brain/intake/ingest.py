@@ -38,7 +38,7 @@ from brain.config import Settings, get_settings, intake_spend_cap, openai_api_ke
 from brain.db import get_pool, insert_job
 from brain.intake.clean import _SECRET, thread_evidence
 from brain.intake.gate import gate_pending_threads
-from brain.intake.passwords import strip_passwords
+from brain.intake.passwords import PASSWORD_REMOVED, strip_passwords
 from brain.intake.retract import lock_intake_source_changes, thread_source_ids
 from brain.intake.screen import REMOVED_MARKER, contains_secret, safe_title
 from brain.intake.spend import RunBudget
@@ -370,10 +370,13 @@ def _strip_stored(conn: Any, rows: list[dict[str, Any]]) -> None:
     """Take passwords out of messages stored before collection did it.
 
     The stored message changes too: the model may answer differently next time,
-    and the conversation must not get a new version each time it does.
+    and the conversation must not get a new version each time it does. A guess
+    is never saved: it can hold a real number. The log says which messages were
+    cut, so one can be fetched again from Teams or Outlook.
     """
     before = [(r["body_text"], r["raw"]) for r in rows]
-    if not strip_passwords(rows):
+    removed = strip_passwords(rows)
+    if not removed.values or removed.guessed:
         return
     for r, old in zip(rows, before, strict=True):
         if (r["body_text"], r["raw"]) != old:
@@ -382,6 +385,9 @@ def _strip_stored(conn: Any, rows: list[dict[str, Any]]) -> None:
                 "WHERE id = %s",
                 (r["body_text"], Json(r["raw"]), _sha256(r["body_text"] or ""), r["id"]),
             )
+            cuts = str((r["body_text"], r["raw"])).count(PASSWORD_REMOVED)
+            cuts -= str(old).count(PASSWORD_REMOVED)
+            logger.info("password check: stored message %s saved with %d cut(s)", r["id"], cuts)
 
 
 def _sha256(text: str) -> str:

@@ -16,7 +16,7 @@ import re
 from collections.abc import Iterable
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from brain.config import get_settings
 from brain.intake.clean import html_to_text
@@ -41,12 +41,18 @@ _WORD = re.compile(
 )
 _CODE_WORD = re.compile(r"\bcodes?\b", re.IGNORECASE)
 _CODE_ALONE = re.compile(r"\W*\d{4,8}\W*")
+_SHORT_WITH_CODE = re.compile(r"(?=.{4,40}$).*(?<!\S)\d{4,8}(?!\S)")  # "448210 thanks"
 # Letters, digits and a symbol run together: a password with no word near it.
 _SHAPE = re.compile(
     r"(?<!\S)(?![$#+(])(?!\S*(://|www\.|\.com|\.net))(?=\S*[A-Za-z])(?=\S*\d)"
     r"(?=\S*[!@$%^&*])\S{8,40}(?!\S)"
 )
 _HAS_DIGIT = re.compile(r"\S*\d\S*")
+
+
+class Removed(NamedTuple):
+    values: int
+    guessed: bool  # some were only suspects: the model gave no usable answer
 
 
 class PasswordCheckError(RuntimeError):
@@ -72,7 +78,7 @@ def _worth_asking(lines: list[str]) -> list[int]:
         if (
             _WORD.search(line)
             or _SHAPE.search(line)
-            or (i in code_near and _CODE_ALONE.fullmatch(line))
+            or (i in code_near and (_CODE_ALONE.fullmatch(line) or _SHORT_WITH_CODE.match(line)))
         ):
             shown.update(range(max(0, i - CONTEXT_LINES), min(len(lines), i + CONTEXT_LINES + 1)))
     return sorted(shown)
@@ -96,8 +102,8 @@ def _suspects(lines: tuple[str, ...]) -> list[tuple[int, str]]:
 
 
 @lru_cache(maxsize=4096)  # A chat is collected again on every run.
-def _ask(lines: tuple[str, ...]) -> tuple[tuple[int, str], ...]:
-    """The line and exact text of each secret in ``lines``."""
+def _ask(lines: tuple[str, ...]) -> tuple[tuple[tuple[int, str], ...], bool]:
+    """The line and exact text of each secret in ``lines``, and whether it was a guess."""
     data = "\n".join(f"[{n}] {line}" for n, line in enumerate(lines))
     prompt = PROMPT_PATH.read_text(encoding="utf-8").replace("{{lines}}", data)
     marks: list[tuple[int, str]] | None = None
@@ -122,17 +128,19 @@ def _ask(lines: tuple[str, ...]) -> tuple[tuple[int, str], ...]:
             break
         except (ValueError, KeyError, TypeError, AttributeError):
             continue
+    guessed = marks is None
     if marks is None:
         # One message the model cannot answer for must not stop the mailbox.
         logger.warning("password check: no usable reply; removed every suspect value")
         marks = _suspects(lines)
     else:
         logger.info("password check: answered, %d value(s) found", len(marks))
-    return tuple(
+    found = tuple(
         (n, value)
         for n, value in marks
         if 0 <= n < len(lines) and MIN_CHARS <= len(value) <= MAX_CHARS and value in lines[n]
     )
+    return found, guessed
 
 
 def _without(value: Any, secrets: list[str]) -> Any:
@@ -149,8 +157,8 @@ def _without(value: Any, secrets: list[str]) -> Any:
     return value
 
 
-def strip_passwords(records: Iterable[dict[str, Any]]) -> int:
-    """Delete secrets from one conversation's messages, in place; how many were found.
+def strip_passwords(records: Iterable[dict[str, Any]]) -> Removed:
+    """Delete secrets from one conversation's messages, in place.
 
     ``records`` are provider messages, or stored rows with ``body_text`` and ``raw``.
     """
@@ -163,15 +171,18 @@ def strip_passwords(records: Iterable[dict[str, Any]]) -> int:
         owner += [n] * len(own)
     ask = _worth_asking(lines)
     if not ask:
-        return 0
+        return Removed(0, False)
     if not stage_model(get_settings(), "flat"):
         logger.warning("password check skipped: no model is set for stage flat")
-        return 0
+        return Removed(0, False)
+    guess = False
     everywhere: set[str] = set()
     only_in: dict[int, set[str]] = {}
     for start in range(0, len(ask), LINES_PER_QUESTION):
         block = ask[start : start + LINES_PER_QUESTION]
-        for n, secret in _ask(tuple(lines[i] for i in block)):
+        found, guessed = _ask(tuple(lines[i] for i in block))
+        guess |= guessed and bool(found)
+        for n, secret in found:
             if secret.isalpha():  # A plain word may be used elsewhere in the chat.
                 only_in.setdefault(owner[block[n]], set()).add(secret)
             else:
@@ -189,4 +200,4 @@ def strip_passwords(records: Iterable[dict[str, Any]]) -> int:
                 if raw.get(key):
                     text = _without(html_to_text(str(raw[key].get("content") or "")), secrets)
                     raw[key] = {"contentType": "text", "content": text}
-    return len(everywhere) + sum(map(len, only_in.values()))
+    return Removed(len(everywhere) + sum(map(len, only_in.values())), guess)

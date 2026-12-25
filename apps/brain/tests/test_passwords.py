@@ -47,7 +47,7 @@ def _rows(*texts: str) -> list[dict[str, Any]]:
 
 def test_a_value_sent_alone_goes_and_the_rest_stays(asked: list[str]) -> None:
     rows = _rows("What is the password for the NAS?", PW, "Thanks, PO 4471 ships", f"({PW})")
-    assert strip_passwords(rows) == 1
+    assert strip_passwords(rows) == (1, False)
     assert [r["body_text"] for r in rows] == [
         "What is the password for the NAS?",
         PASSWORD_REMOVED,
@@ -60,6 +60,7 @@ def test_a_value_sent_alone_goes_and_the_rest_stays(asked: list[str]) -> None:
     "texts",
     [
         ("Did you get the code?", CODE),
+        ("Did you get the code?", f"{CODE} thanks"),
         ("验证码", CODE),
         ("La contraseña nueva", PW),
         (f"art / pass {PW}",),
@@ -68,13 +69,13 @@ def test_a_value_sent_alone_goes_and_the_rest_stays(asked: list[str]) -> None:
 )
 def test_the_word_check_sends_it(asked: list[str], texts: tuple[str, ...]) -> None:
     rows = _rows(*texts)
-    assert strip_passwords(rows) == 1
+    assert strip_passwords(rows) == (1, False)
     assert PW not in repr(rows) and CODE not in repr(rows)
 
 
 def test_ordinary_messages_cost_nothing(asked: list[str]) -> None:
-    rows = _rows("Item code ABC48-1234 is $4.50/set", "PO#4471, ETA 11/14", "448210 units?")
-    assert strip_passwords(rows) == 0
+    rows = _rows("Item code ABC48-1234 is $4.50/set", "PO#4471, ETA 11/14", "448210 units shipped to the other warehouse yesterday")
+    assert strip_passwords(rows) == (0, False)
     assert asked == []
 
 
@@ -110,7 +111,7 @@ def test_no_answer_raises_and_an_unusable_one_loses_the_suspects(
         passwords, "stage_chat", lambda *_a, **_k: {"choices": [{"message": {"content": "no"}}]}
     )
     rows = _rows("password", PW, "thanks", "PO 4471 ships 11/14")
-    strip_passwords(rows)
+    assert strip_passwords(rows) == (1, True)
     assert [r["body_text"] for r in rows] == [
         "password", PASSWORD_REMOVED, "thanks", "PO 4471 ships 11/14",
     ]
@@ -135,7 +136,10 @@ def test_chat_collection_hands_on_no_password(asked: list[str]) -> None:
     for _ in range(2):  # the same window is collected again on the next run
         client = make_client(routes, forbidden=set(), record=[])
         (thread,) = graph_chats.collect(client, [(PERSON_A, "A")], SINCE, graph_chats.Stats())
-        assert [i.body_text for i in thread.items] == ["can you send me the code", PASSWORD_REMOVED]
+        assert [i.body_text for i in thread.items] == [
+            "can you send me the code & more",
+            f"{PASSWORD_REMOVED} & more",
+        ]
         assert CODE not in repr(thread)
     assert len(asked) == 1
 
@@ -158,9 +162,9 @@ def test_a_copy_without_the_password_is_still_the_same_mail() -> None:
     assert not same_text(kept, f"login\n{PASSWORD_REMOVED}\nThanks a lot")
 
 
-def test_rereading_an_old_chat_does_not_bring_it_back(
-    db: Any, asked: list[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.fixture()
+def old_chat(db: Any, monkeypatch: pytest.MonkeyPatch) -> tuple[str, list[bytes]]:
+    """A chat stored before the check, and the thread files written from it."""
     key = f"synthetic-{uuid4()}"
     saved: list[bytes] = []
 
@@ -180,9 +184,46 @@ def test_rereading_an_old_chat_does_not_bring_it_back(
             "raw, content_hash) VALUES ('teams_chat', %s, %s, %s, %s, '{}', 'h')",
             (f"{key}-{n}", key, T0, text),
         )
+    return key, saved
+
+
+def _stored(db: Any, key: str) -> list[str]:
+    rows = db.execute(
+        "SELECT body_text FROM cmap.intake_item WHERE thread_key = %s ORDER BY external_id", (key,)
+    ).fetchall()
+    return [row[0] for row in rows]
+
+
+def test_a_guess_is_never_saved_over_the_stored_message(
+    db: Any,
+    asked: list[str],
+    old_chat: tuple[str, list[bytes]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key, saved = old_chat
+    monkeypatch.setattr(
+        passwords, "stage_chat", lambda *_a, **_k: {"choices": [{"message": {"content": "no"}}]}
+    )
+    assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "created"
+    assert PW.encode() not in saved[0]
+    assert _stored(db, key)[1] == PW
+    db.rollback()
+
+
+def test_rereading_an_old_chat_does_not_bring_it_back(
+    db: Any,
+    asked: list[str],
+    old_chat: tuple[str, list[bytes]],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    key, saved = old_chat
+    caplog.set_level("INFO")
     assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "created"
     assert PW.encode() not in saved[0] and b"it works, thanks" in saved[0]
     assert len(asked) == 1  # answered before the lock, reused under it
+    assert _stored(db, key)[1] == PASSWORD_REMOVED
+    assert "saved with 1 cut(s)" in caplog.text and PW not in caplog.text
 
     # The model misses it next time: the same version stands.
     passwords._ask.cache_clear()
