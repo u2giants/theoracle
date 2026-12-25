@@ -800,17 +800,18 @@ def _profile_input(conn: Any, rows: list[tuple]) -> str:
 
 def call_json(prompt: str, *, stage: str = "process", max_tokens: int = 4000) -> tuple[Any, str]:
     from brain.config import get_settings
-    from brain.llm import message_content, parse_json_reply, post_chat_with_rescue
+    from brain.llm import message_content, parse_json_reply
     from brain.seats import stage_model
+    from brain.stage_chat import stage_chat
 
     settings = get_settings()
     # Operator runs off the brain host may name the route (e.g. bare
     # "gpt-6-luna" goes to Straitly when no direct key is present).
     model = __import__("os").environ.get("R1_MODEL") or stage_model(settings, stage)
-    body = post_chat_with_rescue(
-        {"model": model, "messages": [{"role": "user", "content": prompt}],
-         "temperature": 0.1, "max_tokens": max_tokens},
-        settings=settings, timeout=180.0, error_cls=RuntimeError, label=f"r1_{stage}", stage=stage,
+    body = stage_chat(
+        stage, [{"role": "user", "content": prompt}], settings,
+        model=model, temperature=0.1, max_tokens=max_tokens,
+        timeout=180.0, error_cls=RuntimeError, label=f"r1_{stage}",
     )
     return parse_json_reply(message_content(body)), str(model)
 

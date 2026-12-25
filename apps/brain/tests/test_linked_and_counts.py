@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import Any
+from uuid import uuid4
 
+import psycopg
 import pytest
 
 from brain.answer import answer
+from brain.config import get_settings
+from brain.db import ENTITY_WRITE_LOCK
+from brain.read.cleanup import drop_orphaned
 from brain.resolve import resolve
 
 
@@ -64,3 +70,92 @@ def test_recount_batches_cover_every_name_once() -> None:
     assert [len(batch) for batch in batches] == [50, 50, 25]
     assert set().union(*batches) == ids
     assert resolve._count_batches(set()) == []
+
+
+def _mention(db: Any, entity: str) -> str:
+    """One mention of ``entity`` in a source of its own; returns the source."""
+    sid = str(uuid4())
+    db.execute(
+        "INSERT INTO cmap.source (id, kind, title, storage_path, sha256, bytes) "
+        "VALUES (%s, 'text', 'seed', 'x', %s, 1)",
+        (sid, sid),
+    )
+    db.execute(
+        "WITH c AS (INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 0, '{}'::jsonb, 'seed', 1) RETURNING id) "
+        "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, "
+        "quote, entity_id) SELECT id, 'System', 'X', 'x', 'seed', %s FROM c",
+        (sid, entity),
+    )
+    return sid
+
+
+def test_cleanup_counts_later_and_a_change_during_a_count_is_not_lost(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1920: the recount no longer runs under the entity-write lock."""
+    entity = str(
+        db.execute(
+            "INSERT INTO cmap.entity (entity_type, canonical_name) "
+            "VALUES ('System', 'X') RETURNING id"
+        ).fetchone()[0]
+    )
+    gone = _mention(db, entity)
+    for _ in range(2):
+        _mention(db, entity)
+    db.commit()
+
+    def counts() -> tuple[int, int]:
+        row = db.execute(
+            "SELECT mention_count, source_count FROM cmap.entity WHERE id = %s", (entity,)
+        ).fetchone()
+        db.commit()
+        return row
+
+    db.execute("DELETE FROM cmap.source WHERE id = %s", (gone,))
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            resolve, "_refresh_counts", lambda *_: pytest.fail("counted under the lock")
+        )
+        drop_orphaned(db, {entity})
+    db.commit()
+
+    count = resolve._refresh_counts
+
+    def change_meanwhile(conn: Any, batch: set[str]) -> None:
+        count(conn, batch)
+        # Another writer commits after this count was read.
+        with psycopg.connect(get_settings().database_url) as other:
+            assert other.execute(
+                "SELECT pg_try_advisory_xact_lock(%s)", (ENTITY_WRITE_LOCK,)
+            ).fetchone()[0]
+            _mention(other, entity)
+            resolve.mark_for_recount(other, {entity})
+
+    def deadlock(*_: Any) -> None:
+        raise psycopg.errors.DeadlockDetected
+
+    with monkeypatch.context() as patch:
+        patch.setattr(resolve, "_refresh_counts", deadlock)
+        resolve.refresh_marked_counts()  # does not fail the job; the mark stays
+    assert counts() == (0, 0)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(resolve, "_refresh_counts", change_meanwhile)
+        resolve.refresh_marked_counts()
+    assert counts() == (2, 2)
+    resolve.refresh_marked_counts()
+    assert counts() == (3, 3)
+
+    # Another recount is running: this one waits its turn, then counts.
+    resolve.mark_for_recount(db, {entity})
+    db.commit()
+    with psycopg.connect(get_settings().database_url) as other:
+        other.execute("SELECT pg_advisory_xact_lock(%s)", (resolve.RECOUNT_LOCK,))
+        waiting = threading.Thread(target=resolve.refresh_marked_counts)
+        waiting.start()
+        waiting.join(0.8)
+        assert waiting.is_alive()
+    waiting.join(10)
+    assert not waiting.is_alive()
+    assert db.execute("SELECT count(*) FROM cmap.entity_recount").fetchone()[0] == 0

@@ -2,6 +2,7 @@
 
 import { useState } from 'react';
 import { Button } from '@/components/ui/button';
+import { brainPost } from '../../_components/brain';
 
 // Admin-only "Rebuild map" (plan step 10): queues resolve; the worker chains
 // project and communities after it.
@@ -13,9 +14,7 @@ export function RebuildMapButton() {
     setState('busy');
     setMessage(null);
     try {
-      const response = await fetch('/api/brain/map/rebuild', { method: 'POST' });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(body.detail ?? body.error ?? `failed (${response.status})`);
+      const body = await brainPost<{ queued: boolean }>('map/rebuild', {});
       setMessage(
         body.queued
           ? 'Rebuild queued: matching, graph and area reports will refresh in turn.'

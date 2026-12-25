@@ -10,7 +10,7 @@ from uuid import uuid4
 import httpx
 import pytest
 
-from brain import correction_triage
+from brain import correction_triage, llm
 from brain import seats as seats_mod
 from brain.config import Settings, get_settings
 from brain.correction_triage import (
@@ -97,7 +97,7 @@ def test_candidate_models_deduplicates_equivalent_provider_and_model_targets(
     monkeypatch.setattr(seats_mod, "_db_seats", lambda: {})
     monkeypatch.setattr(seats_mod, "_shared_ai_seats", lambda _s: {})
     default_cfg = Settings(brain_frontier_model="anthropic/claude-sonnet-4")
-    assert _candidate_models(default_cfg) == ["anthropic/claude-sonnet-4"]
+    assert _candidate_models(default_cfg) == [("intake_gate", "anthropic/claude-sonnet-4")]
 
     # When openai_api_key IS set (even alongside openrouter_api_key), both
     # openai/<id> and openai-api/<id> resolve to (OPENAI_BASE_URL, <id>).
@@ -115,8 +115,8 @@ def test_candidate_models_deduplicates_equivalent_provider_and_model_targets(
         openai_api_key="sk-direct",
     )
     assert _candidate_models(direct_cfg) == [
-        "openai/gpt-5-mini",
-        "z-ai/glm-5.3-flash",
+        ("intake_gate", "openai/gpt-5-mini"),
+        ("relations", "z-ai/glm-5.3-flash"),
     ]
 
     # When only openrouter_api_key is set (no direct OpenAI key), openai/gpt-5-mini
@@ -126,9 +126,9 @@ def test_candidate_models_deduplicates_equivalent_provider_and_model_targets(
         openai_api_key=None,
     )
     assert _candidate_models(or_fallback_cfg) == [
-        "openai/gpt-5-mini",
-        "openai-api/gpt-5-mini",
-        "z-ai/glm-5.3-flash",
+        ("intake_gate", "openai/gpt-5-mini"),
+        ("flat", "openai-api/gpt-5-mini"),
+        ("relations", "z-ai/glm-5.3-flash"),
     ]
 
 
@@ -164,7 +164,7 @@ def test_triage_same_provider_target_across_stages_attempted_once(
         tried.append(str(payload["model"]))
         raise CorrectionTriageError("HTTP 429 rate limited")
 
-    monkeypatch.setattr(correction_triage, "post_chat_json_body", fail_once)
+    monkeypatch.setattr(llm, "post_chat_json_body", fail_once)
     with pytest.raises(CorrectionTriageError, match="HTTP 429 rate limited"):
         triage_correction_note(note_id, settings=cfg)
 
@@ -200,7 +200,7 @@ def test_triage_all_candidates_fail_records_combined_error(
             raise httpx.ReadTimeout("timed out")
         raise CorrectionTriageError("correction triage reply missing summary")
 
-    monkeypatch.setattr(correction_triage, "post_chat_json_body", fail_every_model)
+    monkeypatch.setattr(llm, "post_chat_json_body", fail_every_model)
     with pytest.raises(CorrectionTriageError) as exc_info:
         triage_correction_note(note_id, settings=cfg)
 
@@ -246,7 +246,7 @@ def test_triage_combined_error_truncates_per_attempt_and_total(
             raise httpx.ReadTimeout("")
         raise CorrectionTriageError("validation-" + ("y" * 300))
 
-    monkeypatch.setattr(correction_triage, "post_chat_json_body", fail_long)
+    monkeypatch.setattr(llm, "post_chat_json_body", fail_long)
     with pytest.raises(CorrectionTriageError):
         triage_correction_note(note_id, settings=cfg)
 
@@ -294,7 +294,7 @@ def test_triage_provider_registry_unavailable_triggers_fallback(
             ]
         }
 
-    monkeypatch.setattr(correction_triage, "post_chat_json_body", fallback_on_registry)
+    monkeypatch.setattr(llm, "post_chat_json_body", fallback_on_registry)
     result = triage_correction_note(note_id, settings=cfg)
     assert tried == ["openai/gpt-6-luna", "z-ai/glm-5.3-flash"]
     assert result["suggested_action"] == "apply_ideal_policy"
@@ -328,7 +328,7 @@ def test_triage_unexpected_exception_does_not_fallback(
             raise CorrectionTriageError("HTTP 403 daily limit exceeded")
         raise TypeError("unexpected payload bug")
 
-    monkeypatch.setattr(correction_triage, "post_chat_json_body", raise_bug_on_second)
+    monkeypatch.setattr(llm, "post_chat_json_body", raise_bug_on_second)
     with pytest.raises(TypeError, match="unexpected payload bug"):
         triage_correction_note(note_id, settings=cfg)
 
@@ -384,7 +384,7 @@ def test_triage_endpoint_returns_502_when_all_fallback_candidates_fail_db(
             raise httpx.ConnectTimeout("connect timed out")
         raise CorrectionTriageError("correction triage reply missing reason")
 
-    monkeypatch.setattr(correction_triage, "post_chat_json_body", fail_all)
+    monkeypatch.setattr(llm, "post_chat_json_body", fail_all)
     resp = client.post(f"/corrections/notes/{note_id}/triage", headers=admin_headers)
     assert resp.status_code == 502
     detail = resp.json()["detail"]
@@ -452,7 +452,7 @@ def test_triage_endpoint_does_not_retry_when_stages_resolve_to_same_target_db(
         tried.append(str(payload["model"]))
         raise CorrectionTriageError("HTTP 429 too many requests")
 
-    monkeypatch.setattr(correction_triage, "post_chat_json_body", fail_single_target)
+    monkeypatch.setattr(llm, "post_chat_json_body", fail_single_target)
     resp = client.post(f"/corrections/notes/{note_id}/triage", headers=admin_headers)
     assert resp.status_code == 502
     assert tried == ["anthropic/claude-sonnet-4"]
@@ -497,7 +497,7 @@ def test_triage_unexpected_error_persists_in_db_and_propagates(
         tried.append(str(payload["model"]))
         raise RuntimeError("unexpected serializer failure")
 
-    monkeypatch.setattr(correction_triage, "post_chat_json_body", raise_runtime_bug)
+    monkeypatch.setattr(llm, "post_chat_json_body", raise_runtime_bug)
     with pytest.raises(RuntimeError, match="unexpected serializer failure"):
         triage_correction_note(note_id)
 

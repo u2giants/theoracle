@@ -420,6 +420,9 @@ def test_reread_and_delete_remove_orphaned_entities_and_aliases(
         ).fetchall()
     }
     assert aliases == {"licensing"}
+    from brain.resolve.resolve import refresh_marked_counts
+
+    refresh_marked_counts()  # counted after the clean-up, not inside it (#1920)
     assert db.execute(
         "SELECT mention_count, source_count FROM cmap.entity WHERE id = %s", (shared,)
     ).fetchone() == (1, 1)

@@ -641,6 +641,31 @@ def test_eval_question_functions_backfilled(db: Any) -> None:
     assert list(row[0]) == ["Edited"]
 
 
+def test_eval_question_is_never_linked_to_an_inactive_department(db: Any) -> None:
+    """#2191: a retired or merged department cannot approve a question."""
+    db.execute(
+        "INSERT INTO cmap.function (key, name, active, parent_id) "
+        "SELECT 'live-2191', 'Live 2191', true, NULL::uuid"
+    )
+    db.execute(
+        "INSERT INTO cmap.function (key, name, active, parent_id) VALUES "
+        "('retired-2191', 'Retired 2191', false, NULL), "
+        "('merged-2191', 'Merged 2191', false, "
+        " (SELECT id FROM cmap.function WHERE key = 'live-2191'))"
+    )
+    for name in ("retired-2191", "Merged 2191", "live-2191"):
+        db.execute(
+            "INSERT INTO cmap.eval_question (question, expected_points, "
+            "expected_source_titles, author, function) "
+            "VALUES (%s, ARRAY['a','b','c'], ARRAY[]::text[], 'seed', %s)",
+            (name, [name]),
+        )
+    backfill_eval_functions(db)
+    assert db.execute(
+        "SELECT question FROM cmap.eval_question WHERE function_id IS NOT NULL"
+    ).fetchall() == [("live-2191",)]
+
+
 def test_eval_question_naming_one_department_is_linked_to_it(db: Any) -> None:
     function_id = str(
         db.execute(

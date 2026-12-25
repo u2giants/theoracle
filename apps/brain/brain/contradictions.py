@@ -43,6 +43,7 @@ from brain.db import get_pool
 from brain.function_assign import function_for_label
 from brain.insights import insight_shown_sql
 from brain.llm import message_content, parse_json_reply, post_chat_json_body
+from brain.mail_privacy import shown_titles
 from brain.seats import stage_model
 from brain.visibility import source_visible_sql
 
@@ -850,7 +851,7 @@ def _disagreement_rows(
         {
             "id": row[0],
             "kind": str(row[1]),
-            "source_ids": [row[15]] if row[17] else [row[15], row[16]],
+            "source_ids": [row[15], row[16]],
             # The same fact on both sides: employees dispute it (#520 G4).
             "disputed": bool(row[17]),
             "summary": str(row[2]),
@@ -878,20 +879,34 @@ def _disagreement_rows(
 def disagreement_evidence(
     conn: Any, entity_ids: Any | None = None, *, employee_id: str | None = None
 ) -> list[dict[str, Any]]:
-    """Open conflict summaries paired with both contributing sources."""
+    """Open conflict summaries paired with both contributing sources.
+
+    Reports and answers repeat these lines, so a withheld source is named by its
+    system only (#2080)."""
+    rows = _disagreement_rows(conn, entity_ids, employee_id=employee_id)[
+        :MAX_DISAGREEMENTS
+    ]
+    titles = shown_titles(
+        conn,
+        {
+            source_id: item[side]["source_title"]
+            for item in rows
+            for source_id, side in zip(
+                item["source_ids"], ("relation_a", "relation_b"), strict=True
+            )
+        },
+    )
     return [
         {
             "text": (
-                f"{item['summary']} ({item['relation_a']['source_title']})"
+                f"{item['summary']} ({titles[item['source_ids'][0]]})"
                 if item["disputed"]
                 else f"sources disagree: {item['summary']} "
-                f"({item['relation_a']['source_title']} vs {item['relation_b']['source_title']})"
+                f"({' vs '.join(titles[sid] for sid in item['source_ids'])})"
             ),
             "source_ids": item["source_ids"],
         }
-        for item in _disagreement_rows(conn, entity_ids, employee_id=employee_id)[
-            :MAX_DISAGREEMENTS
-        ]
+        for item in rows
     ]
 
 

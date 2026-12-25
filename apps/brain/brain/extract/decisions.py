@@ -33,10 +33,11 @@ import httpx
 from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
-from brain.db import get_pool
+from brain.db import PASSAGE_KIND_SQL, get_pool
 from brain.embed import EmbedError, embed_texts, vector_literal
 from brain.extract.normalize import normalize_name
 from brain.extract.relations import find_quote
+from brain.intake import email_files
 from brain.llm import (
     is_account_or_route_error,
     is_non_retryable_exception,
@@ -54,7 +55,7 @@ PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "decision_extrac
 KINDS = ("decision", "approval", "exception", "override")
 ELIGIBLE_PASSAGE_KINDS = ("process", "responsibility", "rule")
 # Use the same PostgreSQL predicate for extraction and chain healing.
-_ELIGIBLE_CHUNK_SQL = "(c.passage_kind = ANY(%s) OR c.text ~* %s)"
+_ELIGIBLE_CHUNK_SQL = f"({PASSAGE_KIND_SQL} = ANY(%s) OR c.text ~* %s)"
 _MENTION_PATTERN = (
     r"\m(decid\w*|decisions?|approv\w*|exceptions?|overrid\w*|waiv(e\w*|ing)|"
     r"sign(ed)?[- ]?off)\M"
@@ -496,7 +497,7 @@ def _load_source(conn: Any, source_id: str) -> SourceInfo | None:
 def eligible_chunks(conn: Any, source_id: str, p_hash: str) -> list[ChunkRow]:
     """Map-eligible chunks worth asking, not yet done under this prompt."""
     rows = conn.execute(
-        "SELECT c.id::text, c.text, c.locator, c.passage_kind FROM cmap.chunk c "
+        f"SELECT c.id::text, c.text, c.locator, {PASSAGE_KIND_SQL} FROM cmap.chunk c "
         f"WHERE c.source_id = %s AND {_ELIGIBLE_CHUNK_SQL} "
         "AND NOT EXISTS (SELECT 1 FROM cmap.extraction e "
         "  WHERE e.chunk_id = c.id AND e.stage = 'decision' AND e.prompt_hash = %s) "
@@ -730,6 +731,9 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
         src = _load_source(conn, source_id)
         if src is None:
             return {"skipped": True}
+    if src.origin == "email" and not email_files.may_read(source_id):
+        return {"skipped": True}
+    with pool.connection() as conn:
         chunks = eligible_chunks(conn, source_id, p_hash)
     stage = seat_for(src.origin)
     drops = dict.fromkeys(DROP_REASONS, 0)
@@ -805,6 +809,7 @@ def function_sources(conn: Any, function_id: str, limit: int) -> list[str]:
         "SELECT s.id::text FROM cmap.source s "
         "JOIN cmap.source_function sf ON sf.source_id = s.id "
         "WHERE sf.function_id = %s AND s.read_state = 'read' AND s.map_eligible "
+        f"AND {email_files.NOT_REFUSED_SQL} "
         "AND s.retracted_at IS NULL ORDER BY sf.weight DESC, s.created_at DESC LIMIT %s",
         (function_id, limit),
     ).fetchall()
@@ -903,6 +908,7 @@ def pending_sources(conn: Any, limit: int = 50) -> list[str]:
             "SELECT s.id::text FROM unnest(%s::uuid[]) WITH ORDINALITY AS p(id, n) "
             "JOIN cmap.source s ON s.id = p.id "
             "WHERE s.read_state = 'read' AND s.map_eligible AND s.retracted_at IS NULL "
+            f"AND {email_files.NOT_REFUSED_SQL} "
             f"AND {_FUNCTIONS_READY_SQL} "
             "AND EXISTS (SELECT 1 FROM cmap.chunk c WHERE c.source_id = s.id "
             f"  AND {_ELIGIBLE_CHUNK_SQL} "

@@ -25,8 +25,9 @@ from typing import Any
 from brain.config import Settings, get_settings, intake_spend_cap
 from brain.constitution import sanitize
 from brain.db import get_pool
-from brain.llm import message_content, parse_json_reply, post_chat_json_body
+from brain.llm import message_content, parse_json_reply
 from brain.seats import frontier_model, stage_model
+from brain.stage_chat import stage_chat
 
 logger = logging.getLogger(__name__)
 
@@ -76,15 +77,14 @@ def parse_draft(content: str) -> dict[str, Any]:
 
 
 def _ask(prompt: str, model: str, settings: Settings) -> dict[str, Any]:
-    body = post_chat_json_body(
-        {
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0,
-            "max_tokens": MAX_TOKENS,
-            "response_format": {"type": "json_object"},
-        },
-        settings=settings,
+    body = stage_chat(
+        "intake_gate",
+        [{"role": "user", "content": prompt}],
+        settings,
+        model=model,
+        temperature=0,
+        max_tokens=MAX_TOKENS,
+        response_format={"type": "json_object"},
         timeout=120.0,
         error_cls=DraftError,
         label="eval draft",

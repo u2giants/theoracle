@@ -276,7 +276,7 @@ def test_answer_compress_passages_passthrough_and_meeting_summary_flat_seat(
             ]
         }
 
-    monkeypatch.setattr(sweep_mod, "post_chat_with_rescue", fake_rescue)
+    monkeypatch.setattr(llm, "post_chat_with_rescue", fake_rescue)
     summary = sweep_mod.summarize("Jessica: QA signs off on pre-production samples.", settings)
     assert summary == "Licensing and QA aligned on sample sign-off rules for Q3."
     assert seen_payloads[0]["model"] == "z-ai/glm-5.3-flash"

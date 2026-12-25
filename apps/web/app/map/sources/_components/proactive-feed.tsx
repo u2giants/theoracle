@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { brainGet } from '../../_components/brain';
 
 // #768 Step 8.1: the admin feed. It is just the latest proactive runs that
 // found something (GET /proactive/runs); runs with nothing to say are hidden.
@@ -22,14 +23,18 @@ export function ProactiveFeed() {
 
   useEffect(() => {
     let cancelled = false;
-    fetch('/api/brain/proactive/runs?limit=10', { cache: 'no-store' })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((body) => {
-        if (cancelled || !body) return;
-        setRuns(body.runs as ProactiveRun[]);
+    (async () => {
+      try {
+        const body = await brainGet<{ runs: ProactiveRun[]; enabled: boolean }>(
+          'proactive/runs?limit=10',
+        );
+        if (cancelled) return;
+        setRuns(body.runs);
         setEnabled(Boolean(body.enabled));
-      })
-      .catch(() => undefined);
+      } catch {
+        // The feed is optional: a failed load shows nothing, as before.
+      }
+    })();
     return () => {
       cancelled = true;
     };

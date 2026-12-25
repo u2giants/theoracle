@@ -32,8 +32,8 @@ def drop_orphaned(conn: Any, touched: set[str]) -> dict[str, int]:
 
     Only aliases the resolver recorded are considered (never a translated or
     imported one). An alias is kept when a remaining mention of the entity still uses that
-    name, or when it is the entity's own canonical name. Counts on the
-    surviving entities are refreshed. Call after the chunks are deleted, in
+    name, or when it is the entity's own canonical name. The surviving
+    entities are marked for a recount. Call after the chunks are deleted, in
     the same transaction.
     """
     if not touched:
@@ -65,7 +65,7 @@ def drop_orphaned(conn: Any, touched: set[str]) -> dict[str, int]:
             (entity_type, name),
         ).rowcount
     # Local import: resolve imports the extraction modules at load time.
-    from brain.resolve.resolve import _refresh_counts
+    from brain.resolve.resolve import mark_for_recount
 
-    _refresh_counts(conn, touched)
+    mark_for_recount(conn, touched)
     return {"entities": int(removed), "aliases": aliases}

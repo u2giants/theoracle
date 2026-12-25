@@ -12,19 +12,18 @@ const KINDS = [
   ['incomplete', 'Something is missing'],
 ] as const;
 
-type Statement = { chunk_id: string | null; quote: string };
+type Citation = { title: string; quote: string };
 
 export function AnswerFeedback({
   turnId,
-  statements,
+  citations,
 }: {
   turnId: string;
-  statements: Statement[];
+  citations: Citation[];
 }) {
   const [kind, setKind] = useState<string | null>(null);
   const [note, setNote] = useState('');
-  // The only cited statement is the one meant; among several the employee may point.
-  const [about, setAbout] = useState(statements.length === 1 ? '0' : '');
+  const [about, setAbout] = useState('');
   const [state, setState] = useState<'open' | 'busy' | 'sent'>('open');
   const [error, setError] = useState('');
 
@@ -32,11 +31,10 @@ export function AnswerFeedback({
     setState('busy');
     setError('');
     try {
-      const statement = about === '' ? undefined : statements[Number(about)];
       await brainPost(`answer/turns/${turnId}/feedback`, {
         kind,
         note,
-        ...(statement && { chunk_id: statement.chunk_id, quote: statement.quote }),
+        ...(about && { citation: Number(about) }),
       });
       setState('sent');
     } catch (err) {
@@ -70,7 +68,7 @@ export function AnswerFeedback({
       </div>
       {kind && (
         <div className="space-y-2">
-          {kind !== 'incomplete' && statements.length > 1 && (
+          {kind !== 'incomplete' && citations.length > 1 && (
             <label className="block space-y-1">
               <span>Which statement? (if you know)</span>
               <select
@@ -79,11 +77,9 @@ export function AnswerFeedback({
                 className="w-full rounded border p-1 text-sm"
               >
                 <option value="">Not sure</option>
-                {statements.map((statement, index) => (
-                  <option key={index} value={index}>
-                    {statement.quote.length > 120
-                      ? `${statement.quote.slice(0, 120)}…`
-                      : statement.quote}
+                {citations.map((citation, index) => (
+                  <option key={index} value={index + 1}>
+                    {`[${index + 1}] ${citation.title}: ${citation.quote}`.slice(0, 120)}
                   </option>
                 ))}
               </select>

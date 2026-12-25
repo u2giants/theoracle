@@ -123,8 +123,7 @@ export function LoginForm({ returnPath }: { returnPath: string | null }) {
 
       {errorMsg ? <p className="text-sm text-destructive">{errorMsg}</p> : null}
       <p className="text-xs text-muted-foreground">
-        Access is restricted to approved employees. Authentik OIDC for internal accounts coming
-        later.
+        Access is restricted to approved employees.
       </p>
     </div>
   );
