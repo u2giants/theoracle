@@ -37,11 +37,11 @@ def _error_status(response: httpx.Response) -> int | None:
         body = response.json()
     except ValueError:
         body = None
-    if not isinstance(body, dict):
+    body = body if isinstance(body, dict) else {}
+    if response.status_code != 404 and str(body.get("statusCode")) != "404":
         return response.status_code
-    if "bucket" in str(body.get("message") or "").lower():
-        return None  # a missing bucket says nothing about the object
-    return 404 if str(body.get("statusCode")) == "404" else response.status_code
+    # Any other 404 (a missing bucket, a wrong address) says nothing about the object.
+    return 404 if str(body.get("message")).lower() == "object not found" else None
 
 
 class StorageClient(Protocol):

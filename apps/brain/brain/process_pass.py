@@ -70,6 +70,11 @@ INVENTORY_TYPES: tuple[str, ...] = (
 )
 PROCESS_TYPE = "Process"
 FLOW_KIND_LABEL = "true_contradiction"
+# Each side of a disagreement must cite a statement that says it: a document that only
+# mentions two steps says nothing about their order.
+ORDER_RELATIONS = ("PRECEDES", "HANDS_OFF_TO")
+PERFORMER_RELATIONS = ("PERFORMS",)
+SYSTEM_RELATIONS = ("USES",)
 
 
 class ProcessPassError(RuntimeError):
@@ -573,24 +578,20 @@ class MergeConflict:
     summary: str
 
 
-def _first_evidence(step: Any, valid_relations: set[str] | None = None) -> str | None:
-    """First relation id (skipping mention-only ids when ``valid_relations`` is known)."""
+def _first_evidence(
+    step: Any, rel_types: dict[str, str], says: tuple[str, ...]
+) -> str | None:
+    """First cited relation of a type in ``says``; mention ids are not in ``rel_types``."""
     ids = getattr(step, "evidence_ids", None)
     if ids is None:
         ids = step.get("evidence_relation_ids") or []
-    if valid_relations is None:
-        return str(ids[0]) if ids else None
-    for value in ids:
-        ref_id = str(value)
-        if ref_id in valid_relations:
-            return ref_id
-    return None
+    return next((str(v) for v in ids if rel_types.get(str(v)) in says), None)
 
 
-def _existing_relation_ids(
+def _relation_types(
     conn: Any, existing: list[dict[str, Any]], new: list[FlowStepDraft]
-) -> set[str]:
-    """Return the subset of step evidence ids that exist in ``cmap.relation``."""
+) -> dict[str, str]:
+    """Type of each step evidence id that exists in ``cmap.relation``."""
     ids = {
         str(value)
         for row in existing
@@ -599,12 +600,12 @@ def _existing_relation_ids(
     }
     ids.update(value for step in new for value in step.evidence_ids if value)
     if not ids:
-        return set()
+        return {}
     rows = conn.execute(
-        "SELECT id::text FROM cmap.relation WHERE id = ANY(%s::uuid[])",
+        "SELECT id::text, rel_type FROM cmap.relation WHERE id = ANY(%s::uuid[])",
         (sorted(ids),),
     ).fetchall()
-    return {str(row[0]) for row in rows}
+    return {str(relation_id): str(rel_type) for relation_id, rel_type in rows}
 
 
 def _entity_names(
@@ -627,18 +628,20 @@ def _merge_steps(  # noqa: C901 - over the limit before the check existed
     existing: list[dict[str, Any]],
     new: list[FlowStepDraft],
     names: dict[str, str] | None = None,
-    valid_relations: set[str] | None = None,
+    rel_types: dict[str, str] | None = None,
 ) -> tuple[list[FlowStepDraft], list[MergeConflict]]:
     """Merge one source's steps into the flow already on disk.
 
     Steps are matched by their Step entity. A different relative order of two
     shared steps, or a different performer/system for one shared step, is a
-    disagreement between sources: it becomes a ``MergeConflict`` (recorded as
-    a D3 contradiction) and the stored side keeps its values. Unmatched steps
+    disagreement between sources when both cite a statement about it: it becomes
+    a ``MergeConflict`` (recorded as a D3 contradiction). The stored side always
+    keeps its values. Unmatched steps
     are placed after the nearest shared predecessor (before the nearest shared
     successor, else at the end), so the merged order honours both sources.
     """
     labels = names or {}
+    types = rel_types or {}
 
     def _label(entity_id: str | None) -> str:
         return labels.get(entity_id or "", entity_id or "")
@@ -664,8 +667,8 @@ def _merge_steps(  # noqa: C901 - over the limit before the check existed
                 continue
             first = (row_a, draft_a) if existing_order else (row_b, draft_b)
             second = (row_b, draft_b) if existing_order else (row_a, draft_a)
-            relation_a = _first_evidence(first[0], valid_relations)
-            relation_b = _first_evidence(second[1], valid_relations)
+            relation_a = _first_evidence(first[0], types, ORDER_RELATIONS)
+            relation_b = _first_evidence(second[1], types, ORDER_RELATIONS)
             if relation_a and relation_b:
                 conflicts.append(
                     MergeConflict(
@@ -688,9 +691,9 @@ def _merge_steps(  # noqa: C901 - over the limit before the check existed
                 )
     # Performer / system disagreements on a shared step.
     for row, draft in matched.values():
-        for field_name, label in (
-            ("performer_entity_id", "performer"),
-            ("system_entity_id", "system"),
+        for field_name, label, says in (
+            ("performer_entity_id", "performer", PERFORMER_RELATIONS),
+            ("system_entity_id", "system", SYSTEM_RELATIONS),
         ):
             stored = str(row.get(field_name) or "")
             incoming = getattr(draft, field_name) or ""
@@ -701,8 +704,8 @@ def _merge_steps(  # noqa: C901 - over the limit before the check existed
                 if stored_role and incoming_role:
                     stored, incoming = stored_role, incoming_role
             if stored and incoming and stored != incoming:
-                relation_a = _first_evidence(row, valid_relations)
-                relation_b = _first_evidence(draft, valid_relations)
+                relation_a = _first_evidence(row, types, says)
+                relation_b = _first_evidence(draft, types, says)
                 if relation_a and relation_b:
                     conflicts.append(
                         MergeConflict(
@@ -981,7 +984,7 @@ def _write_flow(
         existing,
         steps,
         _entity_names(conn, existing, steps),
-        valid_relations=_existing_relation_ids(conn, existing, steps),
+        rel_types=_relation_types(conn, existing, steps),
     )
     written_conflicts = _record_conflicts(conn, conflicts)
     conn.execute("DELETE FROM cmap.flow_step WHERE flow_id = %s", (flow_id,))

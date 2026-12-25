@@ -72,6 +72,7 @@ def test_contradiction_prompt_contract() -> None:
         "true contradiction",
     ):
         assert value in text, value
+    assert "When the practice follows the rule" in text  # agreement is never a gap
 
 
 def test_message_relations_prompt_contracts() -> None:
