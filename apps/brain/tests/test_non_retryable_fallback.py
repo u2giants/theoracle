@@ -514,3 +514,52 @@ def test_fallback_model_that_is_also_empty_still_fails(monkeypatch: pytest.Monke
     with pytest.raises(RuntimeError, match="no message content"):
         _ask_ember()
     assert len(sent) == 4
+
+
+def _efforts(
+    monkeypatch: pytest.MonkeyPatch, model: str, finish_reason: str = "length",
+    second_status: int = 200, **params: Any,
+) -> list[tuple[str, Any]]:
+    """Each call's model and thinking effort when Muse Ember's replies are empty."""
+    sent: list[tuple[str, Any]] = []
+
+    def post(url: str, **kwargs: Any) -> httpx.Response:
+        body = kwargs["json"]
+        effort = body.get("reasoning_effort") or (body.get("reasoning") or {}).get("effort")
+        sent.append((body["model"].rsplit("/", 1)[-1], effort))
+        if len(sent) == 2 and second_status != 200:
+            return httpx.Response(second_status, json={"error": {
+                "message": "`reasoning_effort`: unknown variant", "type": "invalid_request_error",
+            }})
+        content = None if len(sent) <= 2 else "ok"
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": finish_reason, "message": {"content": content}}],
+        })
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    reply = llm.post_chat_with_rescue(
+        {"model": model, "messages": [], **params}, settings=_settings(),
+        timeout=1, error_cls=RuntimeError, label="test", stage="resolve",
+    )
+    assert llm.message_content(reply) == "ok"
+    return sent
+
+
+@pytest.mark.parametrize("model", ["meta-direct/muse-ember-1.1", "meta/muse-ember-1.1"])
+def test_second_try_thinks_less_when_thinking_used_the_whole_budget(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    sent = _efforts(monkeypatch, model, reasoning={"effort": "low"})
+    assert sent[:2] == [("muse-ember-1.1", "low"), ("muse-ember-1.1", "minimal")]
+
+
+def test_second_try_keeps_its_effort_otherwise(monkeypatch: pytest.MonkeyPatch) -> None:
+    ember = "meta-direct/muse-ember-1.1"
+    assert [e for _m, e in _efforts(monkeypatch, ember, "stop")[:2]] == ["low", "low"]
+    high = _efforts(monkeypatch, ember, reasoning_effort="high")
+    assert [e for _m, e in high[:2]] == ["high", "high"]
+
+
+def test_refused_second_try_still_reaches_the_fallback_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent = _efforts(monkeypatch, "meta-direct/muse-ember-1.1", second_status=400)
+    assert [m for m, _e in sent] == ["muse-ember-1.1", "muse-ember-1.1", "gpt-5-nano"]
