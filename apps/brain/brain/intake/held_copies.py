@@ -83,11 +83,12 @@ _COPIES_SQL = (
     "SELECT i.raw->'uniqueBody'->>'content', i.raw->'body'->>'content', "
     "lower(i.author_ref), o.mailbox, o.provider_id, COALESCE(f.state, 'fresh') = 'denied', "
     "o.removed_at IS NOT NULL, "
-    # An admin's deletion of a kept conversation leaves no source and the same reason.
+    # An admin's deletion of a kept conversation removes its source and leaves the
+    # same reason. A source made later, for a new reply, proves nothing about it.
     "i.retracted_at IS NOT NULL AND EXISTS (SELECT 1 FROM cmap.intake_thread t "
     "WHERE t.origin = 'email' AND t.thread_key = i.thread_key AND t.verdict = 'kept' "
-    "AND t.source_id IS NULL) AND NOT EXISTS (SELECT 1 FROM cmap.source s "
-    "WHERE s.origin = 'email' AND s.external_ref = i.thread_key), "
+    "AND NOT EXISTS (SELECT 1 FROM cmap.source s WHERE s.created_at <= i.retracted_at "
+    "AND (s.id = t.source_id OR (s.origin = 'email' AND s.external_ref = i.thread_key)))), "
     # Recording a copy again raises its revision, so a change while reading shows.
     "o.revision "
     "FROM cmap.intake_item i JOIN cmap.mail_occurrence o ON o.intake_item_id = i.id "
@@ -166,7 +167,7 @@ def _differences(
         found.add("no_copy")
     for stored, history, sender, mailbox, provider_id, denied, removed, no_source, _ in copies:
         if no_source:
-            found.add("source_deleted")
+            found.add("no_source_then")
         if removed:
             found.add("deleted_by_someone")
             continue
@@ -183,6 +184,8 @@ def _differences(
             ).json()
             if folders.removed(mailbox, m):
                 found.add("deleted_by_someone")
+            if m.get("isDraft"):
+                found.add("draft")
         except (httpx.HTTPError, GraphPagingError, ValueError):
             found.add("unreadable")
             continue
@@ -370,7 +373,8 @@ def undo_release(
     hold does, so its conversation leaves search, answers and reports at once and
     is rebuilt from its other emails.
     """
-    where = "i.retracted_at IS NULL AND NOT i.restricted_review"
+    # Also one that lost its last copy since: that copy may come back.
+    where = "NOT i.restricted_review"
     if ids is None:
         where += " AND i.withdrawal_evidence ? 'held_copy_released'"
 
@@ -496,7 +500,7 @@ def count_marked_mail(pool: Any, client: httpx.Client) -> dict[str, Any]:
     with pool.connection() as conn:
         owners = _mailboxes(conn)
     staff = {box.rsplit("@", 1)[-1] for box in owners}
-    seen: dict[str, str] = {}
+    seen: dict[str, tuple[str, str]] = {}  # the strictest mark of any copy
     no_answer = 0
 
     def remaining() -> float:
@@ -539,9 +543,9 @@ def count_marked_mail(pool: Any, client: httpx.Client) -> dict[str, Any]:
                         if inside == {True}:
                             all_staff = all(a.rsplit("@", 1)[-1] in staff for a in to)
                             direction = "internal" if all_staff else "outgoing"
-                        seen[str(m.get("internetMessageId") or m["id"])] = (
-                            f"{mark} {direction} {str(m['receivedDateTime'])[:7]}"
-                        )
+                        ref = str(m.get("internetMessageId") or m["id"])
+                        kind = f"{mark} {direction} {str(m['receivedDateTime'])[:7]}"
+                        seen[ref] = max(seen.get(ref, ("", "")), (value, kind))
             except (httpx.HTTPError, GraphPagingError, ValueError, KeyError, TimeoutError):
                 no_answer += 1
     finally:
@@ -550,17 +554,20 @@ def count_marked_mail(pool: Any, client: httpx.Client) -> dict[str, Any]:
         used = {
             r[0]
             for r in conn.execute(
-                "SELECT external_id FROM cmap.intake_item WHERE origin = 'email' "
-                "AND external_id = ANY(%s) AND retracted_at IS NULL AND drop_reason IS NULL "
-                "AND NOT restricted_review",
+                "SELECT i.external_id FROM cmap.intake_item i "
+                "JOIN cmap.intake_thread t ON t.origin = i.origin AND t.thread_key = i.thread_key "
+                "JOIN cmap.source s ON s.id = t.source_id AND s.retracted_at IS NULL "
+                "AND s.visibility_scope <> 'quarantined' WHERE i.origin = 'email' "
+                "AND i.external_id = ANY(%s) AND i.retracted_at IS NULL "
+                "AND i.drop_reason IS NULL AND NOT i.restricted_review",
                 (list(seen),),
             ).fetchall()
         }
     report: dict[str, Any] = {
         "mailboxes": len(owners),
         "no_answer": no_answer,
-        "in_oracle": dict(Counter(kind for ref, kind in seen.items() if ref in used)),
-        "not_in_oracle": dict(Counter(kind for ref, kind in seen.items() if ref not in used)),
+        "in_oracle": dict(Counter(kind for ref, (_, kind) in seen.items() if ref in used)),
+        "not_in_oracle": dict(Counter(kind for ref, (_, kind) in seen.items() if ref not in used)),
     }
     _save_report(pool, "private_mark_count", report)
     return report

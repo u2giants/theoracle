@@ -138,6 +138,7 @@ def boxes(db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, A
             200,
             json={
                 "parentFolderId": "deleteditems" if "trash" in path else "inbox",
+                "isDraft": "draft" in path,
                 "from": {"emailAddress": {"name": "Priya", "address": who}},
                 "uniqueBody": {"content": text},
                 "body": {"content": full},
@@ -210,6 +211,7 @@ def test_only_an_email_whose_every_copy_matches_is_released(
         _held(db, "marked", ["a", "secretly"]): ["marked_private"],
         _held(db, "nomark", ["a", "unmarked"]): ["mark_unknown"],
         _held(db, "histories", ["a", "longer"]): ["full:copies_words_50"],
+        _held(db, "unsent", ["a", "draft"]): ["draft"],
         _held(db, "site", ["a", "othersite"]): ["links_other_site"],
         _held(db, "tails", ["a", "othertail"]): ["links_other_site"],
         _held(db, "tail", ["a", "othertail"], "zebra <https://t1.co/a> history"): [
@@ -332,7 +334,7 @@ def test_an_email_the_hold_withdrew_comes_back_only_when_told_to(
     assert not _usable_thread(db, "w")
     _run(mode=mode)
     assert _saved(db, mode)["would_release"] == [item]
-    assert _saved(db, mode)["held"] == {lost: ["deleted_by_someone", "source_deleted"]}
+    assert _saved(db, mode)["held"] == {lost: ["deleted_by_someone", "no_source_then"]}
     assert _still_held(db) == {item, erased, lost}
     assert db.execute("SELECT count(*) FROM cmap.job").fetchone() == (0,)
     with pytest.raises(ValueError):
@@ -580,6 +582,17 @@ def test_marked_mail_is_counted_without_reading_it(
             (employee, f"{box}@example.test"),
         )
     _copy(db, "known", "a", "zebra")
+    _copy(db, "closed", "a", "zebra")
+    for name, reason in (("known", None), ("closed", "b1_no_mailbox_copy")):
+        db.execute(
+            "WITH s AS (INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, "
+            "origin, external_ref, quarantine_reason, visibility_scope) VALUES ('transcript', "
+            "'t', %(n)s, %(n)s, 1, 'email', %(n)s, %(r)s::text, CASE WHEN %(r)s::text IS NULL "
+            "THEN 'workspace' ELSE 'quarantined' END) RETURNING id) "
+            "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count, source_id) "
+            "SELECT 'email', %(n)s, 'kept', 1, id FROM s",
+            {"n": name, "r": reason},
+        )
     db.commit()
 
     def mail(name: str, mark: str, sender: str, to: str) -> dict[str, Any]:
@@ -596,9 +609,11 @@ def test_marked_mail_is_counted_without_reading_it(
     known = mail("known", "2", "x@out.test", "box-a@example.test")
     new = mail("new", "3", "box-b@example.test", "x@out.test")
     inside = mail("in", "1", "box-b@example.test", "box-a@example.test")
+    closed = mail("closed", "2", "x@out.test", "box-a@example.test")
+    softer = mail("known", "1", "x@out.test", "box-a@example.test")
     boxes["found"] = {
-        "box-a@example.test": [plain, known, inside],
-        "box-b@example.test": [plain, known, new],
+        "box-a@example.test": [plain, known, inside, closed],
+        "box-b@example.test": [plain, softer, new],
     }
     with caplog.at_level(logging.INFO):
         _run(mode="private_mark_count")
@@ -607,7 +622,11 @@ def test_marked_mail_is_counted_without_reading_it(
         "mailboxes": 3,
         "no_answer": 1,  # box-off: not even normal mail, so its zero proves nothing
         "in_oracle": {"private incoming 2026-11": 1},
-        "not_in_oracle": {"confidential outgoing 2026-11": 1, "personal internal 2026-11": 1},
+        "not_in_oracle": {
+            "confidential outgoing 2026-11": 1,
+            "personal internal 2026-11": 1,
+            "private incoming 2026-11": 1,
+        },
     }
     for request in boxes["asked"]:
         assert "ody" not in request.url.params["$select"]
@@ -630,3 +649,47 @@ def test_a_changed_copy_during_the_check_stops_the_release(
     _run(act=True)
     assert _saved(db)["held"] == {item: ["changed_meanwhile"]}
     assert _still_held(db) == {item}
+
+
+def test_undo_reaches_a_restored_email_that_lost_its_last_copy(
+    db: Any, boxes: dict[str, Any]
+) -> None:
+    """#2419: the copy comes back later, and must not restore the email."""
+    item = _held(db, "x", ["a"])
+    _run(act=True)
+    mail_copies.remove_occurrence(
+        db, "tenant-test", "box-a@example.test", "x-a", reason="folder_removal", evidence={}
+    )
+    db.commit()
+    _run(mode="restore_undo", act=True, ids=[item])
+    assert _saved(db, "restore_undo")["undone"] == [item]
+    _copy(db, "x", "a", "zebra <https://t1.co/a>")
+    db.commit()
+    assert _still_held(db) == {item}
+    for mode in ("held_copy_release", "withdrawn_copy_release"):
+        _run(mode=mode, act=True)
+        assert _saved(db, mode)["released"] == []
+
+
+@pytest.mark.parametrize("before", [False, True])
+def test_a_later_source_does_not_prove_the_earlier_one(
+    db: Any, boxes: dict[str, Any], before: bool
+) -> None:
+    """#2434: a new reply gives a deleted conversation a source again."""
+    item = _held(db, "x", ["a"])
+    db.execute(
+        "UPDATE cmap.intake_item SET retracted_at = now(), suppress_recollect = true, "
+        "withdrawal_reason = 'unknown_legacy' WHERE id = %s",
+        (item,),
+    )
+    db.execute(
+        "WITH s AS (INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, "
+        "external_ref, created_at) VALUES ('transcript', 't', 'p', 'p', 1, 'email', 'x', "
+        "now() + %s * interval '1 hour') RETURNING id) "
+        "UPDATE cmap.intake_thread SET source_id = s.id FROM s",
+        (-1 if before else 1,),
+    )
+    db.commit()
+    _run(mode="withdrawn_copy_release")
+    report = _saved(db, "withdrawn_copy_release")
+    assert report["held"] == ({} if before else {item: ["no_source_then"]})

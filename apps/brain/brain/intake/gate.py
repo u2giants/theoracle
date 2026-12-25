@@ -457,6 +457,25 @@ _FILE_NAMES_SQL = (
 )
 
 
+def without_erased_quotes(
+    conn: Any, origin: str, key: str, rows: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """A quote may repeat an erased email (#2408): keep only each reply's own text.
+
+    Returns copies. The stored messages keep their history.
+    """
+    erased = origin == "email" and conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM cmap.intake_item WHERE origin = 'email' "
+        "AND thread_key = %s AND withdrawal_reason = 'mandatory_erasure')",
+        (key,),
+    ).fetchone()[0]
+    if not erased:
+        return rows
+    return [
+        {**r, "raw": {k: v for k, v in (r["raw"] or {}).items() if k != "body"}} for r in rows
+    ]
+
+
 def _load_gate_candidates(
     conn: Any,
     *,
@@ -534,6 +553,7 @@ def _load_gate_candidates(
                     {"author_ref": author, "body_text": body, "raw": raw or {}}
                 )
         if th_origin == "email":
+            items = without_erased_quotes(conn, "email", th_key, items)
             for item, (text, _) in zip(items, thread_evidence(items), strict=True):
                 item["body_text"] = text
         for item, names in zip(items, file_names, strict=True):
