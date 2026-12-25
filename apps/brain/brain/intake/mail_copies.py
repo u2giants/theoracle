@@ -125,7 +125,12 @@ def require_current_map_report_inputs(
     source_ids: Sequence[str] | None = None,
     cleared: Sequence[str] = (),
 ) -> None:
-    """``cleared``: closed sources the text read was asked about (#1921)."""
+    """Refuse a report only when a source it read is now withdrawn or closed.
+
+    A moved version number on a source still open to the company is no reason
+    (#1921). ``cleared``: closed sources the text read was asked about; one of
+    those that changed since is refused, as it may now be closed for more.
+    """
     built_version, built_map_version, built_global_version = built_at_versions
     conn.execute(f"SET LOCAL lock_timeout = '{REPORT_LOCK_TIMEOUT}'")
     version, map_version, global_version = conn.execute(
@@ -134,25 +139,21 @@ def require_current_map_report_inputs(
     ).fetchone()
     if int(global_version) != built_global_version:
         raise RuntimeError("mail permissions changed during report generation")
-    unchanged = int(map_version) == built_map_version
     if source_ids is None:
-        if unchanged:
+        if int(map_version) == built_map_version:
             return
         raise RuntimeError("mail permissions changed during report generation")
     unique_ids = sorted({str(sid) for sid in source_ids if sid})
     if not unique_ids:
         return
-    # #1921: liveness is checked even when no mail moved (a ClickUp or file
-    # retraction does not advance the map version). FOR SHARE makes a
-    # concurrent retraction wait for this commit, then clear what it wrote.
-    # A source outside the map can be behind a disagreement or a flow (#1894).
-    # Its changes do not advance the map version, so its own is always compared.
+    # #1921: what each source is now decides. FOR SHARE makes a concurrent
+    # retraction or closing wait for this commit, then clear what it wrote.
     valid = conn.execute(
         "SELECT s.id FROM cmap.source s "
         "WHERE s.id = ANY(%s::uuid[]) AND s.retracted_at IS NULL "
-        "AND (s.visibility_scope = 'workspace' OR s.id = ANY(%s::uuid[])) "
-        "AND ((s.map_eligible AND %s) OR s.rights_version <= %s) FOR SHARE",
-        (unique_ids, sorted(cleared), unchanged, built_version),
+        "AND (s.visibility_scope = 'workspace' "
+        "OR (s.id = ANY(%s::uuid[]) AND s.rights_version <= %s)) FOR SHARE",
+        (unique_ids, sorted(cleared), built_version),
     ).fetchall()
     if len(valid) != len(unique_ids):
         raise ReportInputsWithdrawn(
