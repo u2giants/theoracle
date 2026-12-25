@@ -811,3 +811,154 @@ def test_merge_conflict_skips_mention_only_and_missing_relation(
         ],
     )
     assert written == 0
+
+
+def test_one_bad_document_does_not_stop_the_process_pass(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#520: a run reads at most ``limit`` documents and goes on after a bad one."""
+    monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier-model")
+    get_settings.cache_clear()
+    for n in range(4):
+        _seed_flow_source(db, f"turn-{n}", f"Process {n}", [f"First {n}", f"Second {n}"])
+        db.execute(
+            "UPDATE cmap.source SET created_at = now() - make_interval(hours => %s) "
+            "WHERE title = %s",
+            (n + 1, f"flows turn-{n}"),  # the newest is read first
+        )
+    db.commit()
+    bad = {"0"}
+
+    def builder(entities: list[dict], evidence: list[dict], prompt: str) -> dict[str, Any]:
+        del prompt
+        process = next(item for item in entities if str(item["name"]).startswith("Process"))
+        n = str(process["name"]).split()[-1]
+        if n in bad:
+            raise process_pass_mod.ProcessPassError("unreadable reply")
+        return {
+            "title": process["name"], "trigger": "", "outcome": "",
+            "process_key": process["key"],
+            "steps": [_grounded_step(_pick(entities, f"First {n}"), evidence, 1)],
+        }
+
+    def status() -> dict[str, str | None]:
+        rows = db.execute(
+            "SELECT title, read_notes->'process_pass'->>'status' FROM cmap.source ORDER BY title"
+        ).fetchall()
+        db.commit()
+        return {str(title)[-1]: state for title, state in rows}
+
+    fake = fake_process_pass(monkeypatch, builder)
+    stats = process_pass_mod.run_process_pass(limit=2)
+    assert (stats["sources"], stats["failed"], stats["left"]) == (1, 1, 2)
+    assert status() == {"0": "failed", "1": "done", "2": None, "3": None}
+    # The bad one goes last.
+    stats = process_pass_mod.run_process_pass(limit=2)
+    assert (stats["sources"], stats["failed"], stats["left"]) == (2, 0, 1)
+    assert status() == {"0": "failed", "1": "done", "2": "done", "3": "done"}
+    # When nothing works, the job fails: it does not count as a success.
+    with pytest.raises(process_pass_mod.ProcessPassError):
+        process_pass_mod.run_process_pass()
+    bad.clear()
+    assert process_pass_mod.run_process_pass()["sources"] == 1
+    assert set(status().values()) == {"done"}
+
+    # A provider that refuses every call is not asked for each document.
+    db.execute("UPDATE cmap.source SET read_notes = '{}'")
+    db.commit()
+    bad.update("0123")
+    asked = len(fake.prompts)
+    with pytest.raises(process_pass_mod.ProcessPassError):
+        process_pass_mod.run_process_pass()
+    assert len(fake.prompts) - asked == process_pass_mod.MAX_FAILURES_IN_A_ROW
+
+
+def test_the_sweep_takes_flowcharts_and_texts_that_name_a_process_and_steps(db: Any) -> None:
+    """#520: every page read as a picture counted as a process, so 36,000 waited."""
+    _seed_flow_source(db, "whole", "Order entry", ["Check order", "Enter order"])
+    _seed_flow_source(db, "one-step", "Art check", ["Look at art"])
+
+    def picture(tag: str, text: str) -> str:
+        source_id = str(
+            db.execute(
+                "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes) "
+                "VALUES ('image', %s, %s, %s, 1) RETURNING id",
+                (f"flows {tag}", f"test/{tag}.png", f"flows-{tag}"),
+            ).fetchone()[0]
+        )
+        db.execute(
+            "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+            "VALUES (%s, 0, %s, %s, 5)",
+            (source_id, Json({"image": True, "visual": True}), text),
+        )
+        return source_id
+
+    table = picture("table", "Sizes\nTABLE.")
+    picture("product", "A blue lamp with a flowchart print")
+    chart = picture("chart", 'Approval\nFLOWCHART (swimlanes: Sales).\na "Ask" -> b "Approve"')
+    db.commit()
+
+    def titles(source_id: str | None = None) -> set[str]:
+        found = process_pass_mod._pending_source_ids(db, "new prompt", source_id)
+        rows = db.execute(
+            "SELECT title FROM cmap.source WHERE id = ANY(%s::uuid[])", (found,)
+        ).fetchall()
+        db.commit()
+        return {str(row[0]) for row in rows}
+
+    assert titles() == {"flows whole", "flows chart"}
+    # A file sent with a message is read only once it passed the private-paper check.
+    for check in (None, "private", "passed"):
+        db.execute(
+            "UPDATE cmap.source SET origin = 'email', provider_item_type = 'attachment', "
+            "file_check = %s WHERE id = %s",
+            (check, chart),
+        )
+        shown = {"flows chart"} if check == "passed" else set()
+        assert titles() == {"flows whole"} | shown and titles(chart) == shown
+    assert titles(chart) == {"flows chart"} and titles(table) == set()
+    context = process_pass_mod._load_context(db, chart)
+    assert context.flow_bearing and '"Ask" -> b "Approve"' in context.outline
+    assert not process_pass_mod._load_context(db, table).flow_bearing
+    db.commit()
+
+
+def test_a_sweep_that_leaves_documents_queues_the_next(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#520: at one run a day a backlog of thousands would take months."""
+    result = {"left": 5, "failed": 0}
+    monkeypatch.setattr(process_pass_mod, "run_process_pass", lambda **_: dict(result))
+    monkeypatch.setattr(process_pass_mod, "follow_rebuilt_conversations", lambda: 0)
+
+    def run(payload: dict[str, Any]) -> int:
+        """Run one job; how many sweeps wait afterwards. They are then done."""
+        job_id = db.execute(
+            "INSERT INTO cmap.job (kind, payload, state) "
+            "VALUES ('process_pass', %s, 'running') RETURNING id",
+            (Json(payload),),
+        ).fetchone()[0]
+        db.commit()
+        handle_process_pass({"id": job_id, "payload": payload})
+        queued = db.execute(
+            "SELECT payload FROM cmap.job WHERE kind = 'process_pass' AND state = 'queued'"
+        ).fetchall()
+        assert all(row[0].get("runs_per_day") == payload.get("runs_per_day") for row in queued)
+        db.execute("DELETE FROM cmap.job WHERE state = 'queued'")
+        db.execute("UPDATE cmap.job SET state = 'done' WHERE state = 'running'")
+        db.commit()
+        return len(queued)
+
+    assert run({"limit": 20}) == 0  # a check of a few stays a check
+    assert run({"source_id": "x"}) == 0
+    result.update(failed=1)
+    assert run({}) == 0
+    result.update(failed=0)
+    assert run({}) == 1
+    result.update(left=0)
+    assert run({}) == 0
+    result.update(left=5)
+    # The fifth sweep of the day queues no other, unless its job allows more.
+    assert run({}) == 0
+    assert run({"runs_per_day": 7}) == 1
+    assert run({"runs_per_day": 7}) == 0

@@ -371,3 +371,45 @@ def test_stalled_chain_is_healed(db: Any) -> None:
     # 4. The worker queues the healing job at most once an hour.
     assert maybe_queue_ensure_chain() is True
     assert maybe_queue_ensure_chain() is False
+
+
+def test_a_step_that_waited_a_day_does_not_wait_for_linking(db: Any) -> None:
+    """#520: linking is hardly ever idle, so the process pass never got a turn."""
+    from brain.chain import run_ensure_chain, steps_without_success
+
+    def add(kind: str, state: str, hours_ago: float, payload: str = "{}") -> None:
+        db.execute(
+            "INSERT INTO cmap.job (kind, payload, state, created_at, started_at, finished_at) "
+            "SELECT %s, %s::jsonb, %s, at, at, CASE WHEN %s IN ('done', 'failed') THEN at END "
+            "FROM (SELECT now() - make_interval(mins => %s) AS at) t",
+            (kind, payload, state, state, int(hours_ago * 60)),
+        )
+        db.commit()
+
+    for kind in ("project", "function_assign", "communities", "recommend"):
+        add(kind, "done", 1)
+    add("process_pass", "done", 70)
+    add("contradictions", "done", 70)
+    add("contradictions", "done", 1, '{"source_id": "x"}')  # one source is not the whole map
+    add("resolve", "done", 20)
+    add("resolve", "running", 0.5)
+    # Linking finished 20 hours ago: not a day yet, so both steps still wait for it.
+    assert not any(run_ensure_chain().values())
+    db.commit()
+    late = steps_without_success(db)
+    db.commit()
+    assert [row["stage"] for row in late] == ["process_pass", "contradictions"]
+    assert all(row["last_success_at"] for row in late)
+
+    add("resolve", "done", 30)
+    add("contradictions", "queued", 1, '{"source_id": "y"}')
+    stats = run_ensure_chain()
+    assert {kind: n for kind, n in stats.items() if n} == {"process_pass": 1, "contradictions": 1}
+    # Not twice, and not again soon after a failure.
+    assert not any(run_ensure_chain().values())
+    db.execute(
+        "UPDATE cmap.job SET state = 'failed', finished_at = now() "
+        "WHERE state = 'queued' AND NOT payload ? 'source_id'"
+    )
+    db.commit()
+    assert not any(run_ensure_chain().values())

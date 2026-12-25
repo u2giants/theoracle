@@ -38,6 +38,7 @@ from brain import ai_cost
 from brain import storage as storage_mod
 from brain import versions as versions_mod
 from brain.api.deps import User, admin_or_service, current_user, require_admin
+from brain.chain import steps_without_success
 from brain.config import ENTITY_VECTOR_DIR, get_settings
 from brain.db import MAIN_LANE, enqueue_job, get_pool, insert_job, lock_entity_writes
 from brain.intake.retract import retract_or_delete_source_data
@@ -1152,6 +1153,8 @@ def sources_health(user: Annotated[User, Depends(require_admin)]) -> dict[str, A
       the map pages read (``brain.graph.version.current_graph_version``).
     - ``backlog`` is queued and running ``cmap.job`` counts per stage (job
       kind) with the oldest queued job's age in minutes (evidence plan C3).
+    - ``steps_without_success`` names the whole-company steps that did not finish
+      once in the last day (``brain.chain.steps_without_success``).
     - ``names_waiting`` is how many rare names from email wait to be linked, as
       the last finished linking run counted them (``brain.resolve.waiting``).
     - ``spend_today`` sums the model usage counters each job records in
@@ -1253,6 +1256,8 @@ def sources_health(user: Annotated[User, Depends(require_admin)]) -> dict[str, A
             ).fetchall()
         ]
 
+        late_steps = steps_without_success(conn)
+
         connector_rows = conn.execute(
             "SELECT origin, status, watermark_at, last_success_at, last_error, "
             "consecutive_failures, backoff_until, "
@@ -1312,6 +1317,7 @@ def sources_health(user: Annotated[User, Depends(require_admin)]) -> dict[str, A
         "last_build": last_build,
         "connectors": connectors,
         "backlog": backlog,
+        "steps_without_success": late_steps,
         "names_waiting": int(waiting_row[0]) if waiting_row is not None else None,
         "spend_today": {
             "day": str(day_row[0]),

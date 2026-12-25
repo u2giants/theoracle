@@ -39,7 +39,7 @@ from typing import Any
 from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
-from brain.db import PASSAGE_KIND_SQL, get_pool
+from brain.db import PASSAGE_KIND_SQL, bulk_read, get_pool, insert_job
 from brain.extract.normalize import normalize_name
 from brain.flow_words import follow_rebuilt_conversations, still_shared
 from brain.llm import message_content, parse_json_reply
@@ -52,6 +52,20 @@ logger = logging.getLogger(__name__)
 PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "process_pass.md"
 
 MAX_TOKENS = 8000
+# One run's documents; the job's payload may set another ``limit``. The rest waits
+# for the next run, so a backlog never becomes one very long or costly job.
+MAX_SOURCES_PER_RUN = 100
+# While documents are left, a run queues the next one, so many times a day. A
+# job's payload may set another ``runs_per_day``; the next one takes it over.
+MAX_RUNS_PER_DAY = 5
+# A process is shown to everyone, so a file sent along with a message is read only
+# once it passed the private-paper check, whatever the switch in ``checked_file_sql``.
+PASSED_FILE_SQL = (
+    "(s.provider_item_type IS DISTINCT FROM 'attachment' "
+    "OR s.file_check IS NOT DISTINCT FROM 'passed')"
+)
+# So many failed calls in a row: the provider refuses, it is not the document.
+MAX_FAILURES_IN_A_ROW = 3
 # Drop reasons counted per source in ``read_notes['process_pass']`` (plan E2,
 # following the plan E1 read_notes drop-reason pattern).
 DROP_REASONS: tuple[str, ...] = (
@@ -226,7 +240,11 @@ STEP_WORDS = (
     "system_entity_id",
 )
 
-DIAGRAM_HEAD = re.compile(r"^(FLOWCHART|ORG_CHART|TABLE|FORM|OTHER)\b")
+# How ``read.vision.render_diagram`` starts a flowchart, after the page's own text.
+# ``locator.visual`` only says that a page was read as a picture: product images,
+# tables and forms have it too, and they are not processes.
+FLOWCHART_HEAD = re.compile(r"^FLOWCHART\b", re.MULTILINE)
+FLOWCHART_SQL = "(c.locator->>'visual' = 'true' AND c.text ~ '(?n)^FLOWCHART\\M')"
 
 
 def _quote_position(text: str, quote: str) -> int:
@@ -256,8 +274,8 @@ def _build_outline(
     """
     lines: list[str] = []
     diagram = False
-    for _chunk_id, ordinal, text, passage_kind, locator in chunks:
-        if locator.get("visual") or DIAGRAM_HEAD.match(text.strip()):
+    for _chunk_id, ordinal, text, passage_kind, _locator in chunks:
+        if FLOWCHART_HEAD.search(text):
             diagram = True
             lines.append(f"[{ordinal}] (diagram)\n{text.strip()}")
             continue
@@ -1105,25 +1123,60 @@ def _record_process_notes(conn: Any, source_id: str, marker: dict[str, Any]) -> 
 def _pending_source_ids(
     conn: Any, prompt_hash: str, source_id: str | None
 ) -> list[str]:
-    """Flow-bearing sources everyone may read, not yet read with this prompt."""
+    """Flow-bearing sources everyone may read, not yet read with this prompt.
+
+    One source needs a passage labelled ``process`` or a flowchart. The sweep asks
+    more of a text: it names a process and two steps. Most emails with such a
+    passage name neither, and a flow without its own process is attached to one
+    with a similar title.
+    """
     vis_sql, _ = source_visible_sql("s")
-    filter_sql = f"AND {vis_sql}" + (" AND s.id = %s" if source_id else "")
-    params: tuple[Any, ...] = (prompt_hash, source_id) if source_id else (prompt_hash,)
-    rows = conn.execute(
-        "SELECT s.id::text FROM cmap.source s "
-        "WHERE (s.read_notes->'process_pass'->>'prompt_hash' IS DISTINCT FROM %s) "
-        "AND (EXISTS (SELECT 1 FROM cmap.chunk c WHERE c.source_id = s.id "
-        f"      AND ({PASSAGE_KIND_SQL} = 'process' OR c.locator->>'visual' = 'true'))) "
-        f"{filter_sql} ORDER BY s.created_at",
-        params,
-    ).fetchall()
+    pending = (
+        "(s.read_notes->'process_pass'->>'prompt_hash' IS DISTINCT FROM %s) "
+        f"AND {vis_sql} AND {PASSED_FILE_SQL}"
+    )
+    if source_id:
+        rows = conn.execute(
+            f"SELECT s.id::text FROM cmap.source s WHERE {pending} AND s.id = %s "
+            "AND EXISTS (SELECT 1 FROM cmap.chunk c WHERE c.source_id = s.id "
+            f"AND ({PASSAGE_KIND_SQL} = 'process' OR {FLOWCHART_SQL}))",
+            (prompt_hash, source_id),
+        ).fetchall()
+        return [str(row[0]) for row in rows]
+    with bulk_read(conn):
+        rows = conn.execute(
+            "WITH passage AS MATERIALIZED ("
+            "  SELECT c.id, c.source_id, "
+            "    COALESCE(k.passage_kind, c.passage_kind) = 'process' AS process, "
+            f"   {FLOWCHART_SQL} AS flowchart "
+            "  FROM cmap.chunk c LEFT JOIN cmap.chunk_kind k ON k.chunk_id = c.id"
+            "), named AS ("
+            "  SELECT p.source_id FROM cmap.mention m JOIN passage p ON p.id = m.chunk_id "
+            "  WHERE m.entity_type IN ('Process', 'Step') AND m.entity_id IS NOT NULL "
+            "  GROUP BY p.source_id "
+            "  HAVING bool_or(m.entity_type = 'Process') "
+            "  AND count(DISTINCT m.entity_id) FILTER (WHERE m.entity_type = 'Step') >= 2"
+            "), bearing AS ("
+            "  SELECT source_id, bool_or(flowchart) AS flowchart FROM passage "
+            "  GROUP BY source_id HAVING bool_or(process) OR bool_or(flowchart)"
+            ") SELECT s.id::text FROM cmap.source s JOIN bearing b ON b.source_id = s.id "
+            "LEFT JOIN named n ON n.source_id = s.id "
+            f"WHERE {pending} AND (b.flowchart OR n.source_id IS NOT NULL) "
+            # Newest first: the first source of a flow gives it its title. One that
+            # failed last time goes last, so it never blocks the others.
+            "ORDER BY s.read_notes->'process_pass'->>'status' IS NOT DISTINCT FROM 'failed', "
+            "COALESCE(s.effective_date::timestamptz, s.created_at) DESC, s.id",
+            (prompt_hash,),
+        ).fetchall()
     return [str(row[0]) for row in rows]
 
 
 def run_process_pass(
-    settings: Settings | None = None, source_id: str | None = None
+    settings: Settings | None = None,
+    source_id: str | None = None,
+    limit: int = MAX_SOURCES_PER_RUN,
 ) -> dict[str, int]:
-    """Run the whole-document pass over every pending flow-bearing source."""
+    """Run the whole-document pass over at most ``limit`` pending flow-bearing sources."""
     cfg = settings if settings is not None else get_settings()
     if stage_model(cfg, "process") is None:
         raise ProcessPassError("no model on the process seat (BRAIN_FRONTIER_MODEL)")
@@ -1135,19 +1188,40 @@ def run_process_pass(
         "dropped": 0,
         "conflicts": 0,
         "skipped": 0,
+        "failed": 0,
+        "left": 0,
     }
     with get_pool().connection() as conn:
         targets = _pending_source_ids(conn, prompt_hash, source_id)
         conn.commit()
-    for target in targets:
+    stats["left"] = max(len(targets) - limit, 0)
+    in_a_row = 0
+    error: ProcessPassError | None = None
+    for target in targets[:limit]:
         # Load, then release the connection before the model call: holding it
         # idle in transaction across the call starved the shared pool (#768).
         with get_pool().connection() as conn:
+            # The list can be many minutes old: ask again before the words go out.
+            if not _pending_source_ids(conn, prompt_hash, target):
+                conn.commit()
+                continue
             context = _load_context(conn, target)
             conn.commit()
         if not context.flow_bearing:
             continue
-        payload = _call_model(context, cfg)
+        try:
+            payload = _call_model(context, cfg)
+        except ProcessPassError as exc:
+            in_a_row, error = in_a_row + 1, exc
+            if source_id or in_a_row == MAX_FAILURES_IN_A_ROW:
+                raise
+            logger.warning("process_pass source=%s failed: %s", target, exc)
+            stats["failed"] += 1
+            with get_pool().connection() as conn:
+                _record_process_notes(conn, target, {"status": "failed"})
+                conn.commit()
+            continue
+        in_a_row = 0
         steps, drops = validate_steps(
             payload, context.entity_by_key, context.evidence_by_key
         )
@@ -1206,15 +1280,22 @@ def run_process_pass(
                 conflicts,
                 drops,
             )
+    if error is not None and not stats["sources"] + stats["skipped"]:
+        raise error  # nothing worked: a failed job, not a success
     return stats
 
 
 def handle_process_pass(job: dict[str, Any]) -> None:
-    """Job ``process_pass``: one source (``source_id``) or the whole sweep."""
+    """Job ``process_pass``: one source (``source_id``) or the whole sweep.
+
+    A sweep that leaves documents queues the next one; not after a failed call,
+    not when its payload sets a ``limit``, and at most ``runs_per_day`` in 24 hours.
+    """
     payload = job.get("payload") or {}
     source_id = str(payload.get("source_id") or "") or None
     repointed = 0 if source_id else follow_rebuilt_conversations()
-    stats = {**run_process_pass(source_id=source_id), "steps_repointed": repointed}
+    limit = int(payload.get("limit") or MAX_SOURCES_PER_RUN)
+    stats = {**run_process_pass(source_id=source_id, limit=limit), "steps_repointed": repointed}
     job_id = job.get("id")
     if job_id is not None:
         with get_pool().connection() as conn:
@@ -1222,5 +1303,20 @@ def handle_process_pass(job: dict[str, Any]) -> None:
                 "UPDATE cmap.job SET payload = jsonb_set(payload, '{stats}', %s::jsonb) WHERE id = %s",
                 (Json(stats), job_id),
             )
+            one_off = source_id or payload.get("limit")
+            if stats["left"] and not stats["failed"] and not one_off:
+                conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext('cmap.process_pass.next'))"
+                )
+                runs, waiting = conn.execute(
+                    "SELECT count(*), count(*) FILTER (WHERE state = 'queued') FROM cmap.job "
+                    "WHERE kind = 'process_pass' AND NOT payload ? 'source_id' "
+                    "AND created_at > now() - interval '1 day'"
+                ).fetchone()
+                per_day = payload.get("runs_per_day")
+                if runs < int(per_day or MAX_RUNS_PER_DAY) and not waiting:
+                    insert_job(
+                        conn, "process_pass", {"runs_per_day": per_day} if per_day else {}
+                    )
             conn.commit()
     logger.info("process_pass job=%s stats=%s", job_id, stats)

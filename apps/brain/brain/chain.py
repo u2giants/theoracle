@@ -41,6 +41,18 @@ FAILED_COOLDOWN_SECONDS = 6 * 3600
 MAX_COLAB_DEFER_SECONDS = 1800
 
 _ACTIVE = "state IN ('queued', 'running')"
+# A job for the whole company, not for one source.
+_WHOLE = "NOT payload ? 'source_id'"
+
+# Whole-company steps, each with the step whose result it needs.
+GRAPH_STEPS: tuple[tuple[str, str], ...] = (
+    ("project", "resolve"),
+    ("function_assign", "resolve"),
+    ("process_pass", "resolve"),
+    ("contradictions", "resolve"),
+    ("communities", "project"),
+)
+OVERDUE_HOURS = 24
 
 
 def maybe_queue_ensure_chain() -> bool:
@@ -90,9 +102,10 @@ def _recently_failed(conn: Any, kind: str) -> bool:
     return row is not None
 
 
-def _active(conn: Any, kind: str) -> bool:
+def _active(conn: Any, kind: str, *, whole: bool = False) -> bool:
+    only = f"AND {_WHOLE} " if whole else ""
     row = conn.execute(
-        f"SELECT 1 FROM cmap.job WHERE kind = %s AND {_ACTIVE} LIMIT 1", (kind,)
+        f"SELECT 1 FROM cmap.job WHERE kind = %s AND {_ACTIVE} {only}LIMIT 1", (kind,)
     ).fetchone()
     return row is not None
 
@@ -212,7 +225,49 @@ def _heal_sources(conn: Any, stats: dict[str, int]) -> None:
     conn.commit()
 
 
+def _overdue(conn: Any, kind: str, before: str) -> bool:
+    """True when finished work of ``before`` has waited a day for ``kind``."""
+    return bool(
+        conn.execute(
+            "SELECT min(b.finished_at) < now() - make_interval(hours => %s) FROM cmap.job b "
+            "WHERE b.kind = %s AND b.state = 'done' AND b.finished_at > COALESCE(("
+            "  SELECT max(started_at) FROM cmap.job "
+            f"  WHERE kind = %s AND state = 'done' AND {_WHOLE}), '-infinity'::timestamptz)",
+            (OVERDUE_HOURS, before, kind),
+        ).fetchone()[0]
+    )
+
+
+def steps_without_success(conn: Any) -> list[dict[str, Any]]:
+    """Whole-company steps with no success in the last day, for the health page."""
+    kinds = ["resolve", *(kind for kind, _ in GRAPH_STEPS), "recommend"]
+    rows = conn.execute(
+        "SELECT k.kind, max(j.finished_at) FROM unnest(%s::text[]) WITH ORDINALITY k(kind, n) "
+        f"LEFT JOIN cmap.job j ON j.kind = k.kind AND j.state = 'done' AND {_WHOLE} "
+        "GROUP BY k.kind, k.n "
+        "HAVING COALESCE(max(j.finished_at), '-infinity') < now() - make_interval(hours => %s) "
+        "ORDER BY k.n",
+        (kinds, OVERDUE_HOURS),
+    ).fetchall()
+    return [
+        {"stage": str(kind), "last_success_at": at.isoformat() if at else None}
+        for kind, at in rows
+    ]
+
+
 def _heal_graph(conn: Any, stats: dict[str, int]) -> None:
+    # A step normally waits until the one before it is idle. Linking hardly ever
+    # is, so no process pass started for three days (#520): after a day a step
+    # goes ahead with what is there.
+    for kind, before in GRAPH_STEPS:
+        if (
+            _overdue(conn, kind, before)
+            and not _active(conn, kind, whole=True)
+            and not _recently_failed(conn, kind)
+        ):
+            _queue(conn, kind)
+            stats[kind] += 1
+    conn.commit()
     if (
         names_are_due(conn)
         and not _active(conn, "resolve")
@@ -222,13 +277,7 @@ def _heal_graph(conn: Any, stats: dict[str, int]) -> None:
         stats["resolve"] += 1
         conn.commit()
         return
-    for kind, before in (
-        ("project", "resolve"),
-        ("function_assign", "resolve"),
-        ("process_pass", "resolve"),
-        ("contradictions", "resolve"),
-        ("communities", "project"),
-    ):
+    for kind, before in GRAPH_STEPS:
         behind = conn.execute(
             "SELECT (SELECT max(finished_at) FROM cmap.job WHERE kind = %s AND state = 'done') "
             "> COALESCE((SELECT max(started_at) FROM cmap.job "
