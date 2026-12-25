@@ -439,3 +439,17 @@ def test_a_password_in_the_subject_reaches_no_model(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(email_files, "contains_secret", lambda text, _: "pw-made-up" in text)
     verdict = email_files.judge_file("The guide is attached.", "a.xlsx", "pw-made-up")
     assert verdict == (False, "secret_in_text") and seen == []
+
+
+def test_an_unclear_match_keeps_the_file() -> None:
+    """After a yes only a clearly different file is refused (#2464). "When unsure,
+    refuse" once lost carton marking sheets and pictures of rules (#2444, #2492)."""
+    question = email_files.TARGET_QUESTION
+    keep, refuse = (
+        email_files.TARGET_CRITERIA["covered"],
+        email_files.TARGET_CRITERIA[email_files.OTHER_FILE],
+    )
+    assert "clearly a different" in question
+    for kept in ("cannot be told", "marking or label sample", "image001.png"):
+        assert kept in keep and kept not in refuse
+    assert "uncertain" not in refuse and "unsure" not in refuse
