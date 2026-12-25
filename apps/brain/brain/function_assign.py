@@ -331,21 +331,6 @@ def _parse_response(body: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def classify_chunk(
-    chunk_text: str,
-    functions: list[dict[str, Any]],
-    priors: dict[str, float],
-    settings: Settings,
-    *,
-    origin: str | None = None,
-) -> dict[str, float]:
-    """One chunk's function weights: Decision or chat model evidence merged with priors."""
-    weights, _used_model = _classify_chunk_with_model(
-        chunk_text, functions, priors, settings, origin=origin
-    )
-    return weights
-
-
 def _classify_chunk_with_model(
     chunk_text: str,
     functions: list[dict[str, Any]],

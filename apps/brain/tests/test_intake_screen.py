@@ -16,7 +16,7 @@ import httpx
 import pytest
 
 from brain.intake import clickup, gate, graph_chats, graph_mail
-from brain.intake.ingest import render_thread
+from brain.intake.ingest import _turns
 from brain.intake.screen import EMPTY_HASH, contains_secret, screen
 
 # Built at runtime so no credential-shaped literal sits in the repository.
@@ -210,7 +210,7 @@ def test_legacy_unscreened_row_is_masked_before_any_source() -> None:
             "raw": {},
         },
     ]
-    out = render_thread(rows, "email", T0)
+    out = str(_turns(rows, "email", T0))
     assert FAKE_KEY not in out and "hunter" not in out and "Approved." in out
     assert contains_secret(None, {"x": [FAKE_KEY]})
 

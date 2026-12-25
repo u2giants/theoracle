@@ -1847,7 +1847,7 @@ def test_area_people_filters_lane_headers_and_resolves_employees(db: Any) -> Non
             _entity(db, "Person", "Selina Liang (Buyer)"),
         ]
         db.commit()
-        assert comm._area_people(db, entity_ids) == [
+        assert sorted(set(comm._area_people_bulk(db, entity_ids).values())) == [
             "Adam Dweck",
             "Ilona Kereki",
             "Laura Arevalo",

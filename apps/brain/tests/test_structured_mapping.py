@@ -16,7 +16,6 @@ from brain.directory_sync import apply_directory, seed_directory_entities
 from brain.extract import flat
 from brain.extract.structured import (
     MODEL,
-    STRUCTURAL_REL_TYPES,
     extract_clickup_header,
     parse_clickup_header,
     parse_markdown_table,
@@ -188,7 +187,7 @@ def test_clickup_header_extracted_without_llm(db: Any, monkeypatch: pytest.Monke
     assert calls == []
     structural = db.execute(
         "SELECT count(*) FROM cmap.relation WHERE chunk_id = %s AND rel_type = ANY(%s)",
-        (header_id, list(STRUCTURAL_REL_TYPES)),
+        (header_id, ["PERFORMS", "HANDS_OFF_TO", "PRECEDES", "DEPENDS_ON", "PART_OF"]),
     ).fetchone()[0]
     assert structural == 5
 

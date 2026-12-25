@@ -1617,33 +1617,6 @@ def _context_l0_lines(
     return lines
 
 
-def _context_l0(
-    conn: psycopg.Connection,
-    members: list[dict[str, Any]],
-    edges: list[dict[str, Any]],
-    frontier: _Frontier,
-    function_name: str | None = None,
-    handoffs: list[str] | None = None,
-    edges_by_entity: dict[str, list[dict[str, Any]]] | None = None,
-    disagreements_by_entity: Mapping[str, Iterable[str]] | None = None,
-) -> tuple[str, bool]:
-    """Entity list, top edges, boundary hand-offs and quotes for one community.
-
-    Returns the context and whether the token-budget hard fallback cut it
-    (#586) — the report is then stored ``incomplete``.
-    """
-    lines = _context_l0_lines(
-        conn,
-        members,
-        edges,
-        function_name=function_name,
-        handoffs=handoffs,
-        edges_by_entity=edges_by_entity,
-        disagreements_by_entity=disagreements_by_entity,
-    )
-    return _fit(lines, frontier)
-
-
 def _build_source_aliases(
     source_ids: Iterable[str],
 ) -> tuple[dict[str, str], dict[str, str]]:
@@ -2381,14 +2354,6 @@ def _active_employee_maps(
         if key:
             by_folded_name.setdefault(key, name)
     return by_email, by_folded_name
-
-
-def _area_people(conn: psycopg.Connection, entity_ids: list[str]) -> list[str]:
-    """Canonical employee names who belong to one area (filtered, #589)."""
-    if not entity_ids:
-        return []
-    mapping = _area_people_bulk(conn, entity_ids)
-    return sorted(set(mapping.values()))[:MAX_PEOPLE_IN_CHECK]
 
 
 def _area_people_bulk(conn: psycopg.Connection, entity_ids: list[str]) -> dict[str, str]:

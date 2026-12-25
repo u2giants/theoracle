@@ -270,21 +270,6 @@ def intake_spend_cap(settings: Settings) -> float:
     return cap
 
 
-def chat_model(settings: Settings) -> str | None:
-    """Model for human-facing conversation: BRAIN_CHAT_MODEL, else the frontier model."""
-    return settings.brain_chat_model or settings.brain_frontier_model
-
-
-def flat_model(settings: Settings) -> str | None:
-    """Model for flat extraction: BRAIN_FLAT_MODEL, else the frontier model."""
-    return settings.brain_flat_model or settings.brain_frontier_model
-
-
-def eval_model(settings: Settings) -> str | None:
-    """Model that grades eval answers: BRAIN_EVAL_MODEL, else the frontier model."""
-    return settings.brain_eval_model or settings.brain_frontier_model
-
-
 def _screen_key(settings: Settings, provider_id: str) -> tuple[bool, str | None]:
     """``(True, key)`` when POP Admin is the only key source (#1363), else ``(False, None)``."""
     if not (settings.shared_ai_database_url or "").strip():

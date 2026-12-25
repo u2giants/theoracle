@@ -906,14 +906,14 @@ def export_ocel(conn: Any, scope: str | None = None) -> dict[str, Any]:
 
 
 def ocel_version(doc: dict[str, Any]) -> str:
-    """Content hash of an OCEL snapshot: changes whenever any event or link does."""
+    """Content hash of an OCEL snapshot (test helper): changes whenever any event or link does."""
     return hashlib.sha256(
         json.dumps(doc, sort_keys=True, default=str).encode()
     ).hexdigest()[:16]
 
 
 def ocel_sets(doc: dict[str, Any]) -> dict[str, set]:
-    """Re-import an OCEL document into comparable sets (event and object links)."""
+    """Re-import an OCEL document into comparable sets (test helper)."""
     return {
         "event_links": {
             (e["type"], e["time"], r["objectId"], r["qualifier"])

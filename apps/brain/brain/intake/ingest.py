@@ -159,10 +159,6 @@ def file_note(files: dict[str, Any] | None) -> str | None:
     return "[" + "; ".join(parts) + "]"
 
 
-def render_thread(rows: list[dict[str, Any]], origin: str, now: datetime) -> str:
-    return json.dumps(_turns(rows, origin, now), ensure_ascii=False, indent=0)
-
-
 def _turns(rows: list[dict[str, Any]], origin: str, now: datetime) -> list[dict[str, Any]]:
     """JSON turn list; a secret-dropped message stays as a marker turn."""
     turns = []

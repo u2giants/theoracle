@@ -517,7 +517,7 @@ def load_questions() -> list[dict[str, Any]]:
 
 
 def load_seed(path: Path = SEED_PATH) -> int:
-    """Insert the seed questions not already present; return how many."""
+    """Insert the seed questions not already present; return how many. Test and hand-run helper."""
     data = json.loads(path.read_text(encoding="utf-8"))
     added = 0
     with get_pool().connection() as conn:
