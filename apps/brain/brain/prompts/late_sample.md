@@ -20,7 +20,7 @@ Return JSON only:
 Rules:
 - Use null for anything the mail does not show. Never guess. An empty answer is a good answer.
 - "files_sent": the day POP first gave the factory the design files or tech pack it needed for THIS item. A later correction, a cost request, artwork for a licensor and photos sent back by the factory are not it.
-- A line that sends an order's files and names no item covers this item. So does one that names only the items still pending. When a line names the items it sends and this one is not among them, it is not about this item: look for a later line that sends it or says when it was sent.
+- A line that sends an order's files and names no item covers this item. If it lists pending items, it covers only the other items. Never use it for an item listed as pending. When a line names the items it sends and this one is not among them, it is not about this item: look for a later line that sends it or says when it was sent.
 - Files may go out before the licensor's approval. Take the first day they did.
 - Files "for the approved items" include this item only if the licensor had approved it by then.
 - Every quote is copied word for word from its passage, in one piece, and includes the written date when the line has one.
