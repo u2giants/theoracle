@@ -43,7 +43,7 @@ from brain.db import get_pool
 from brain.function_assign import function_for_label
 from brain.llm import message_content, parse_json_reply
 from brain.mail_privacy import shown_titles
-from brain.resolve.waiting import MENTION_DUE
+from brain.resolve.waiting import SOURCE_OPEN, names_are_due
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
 from brain.visibility import source_visible_sql, written_from_visible_sql
@@ -91,6 +91,15 @@ STATEMENT_ENTITY_TYPES = frozenset({"Rule", "Metric"})
 MAX_TOKENS = 2000
 MAX_PAIRS_PER_GROUP = 12
 MAX_DISAGREEMENTS = 10
+# Passages whose relations one statement reads. The whole map in one statement
+# no longer finishes within the 2-minute limit (#520).
+CHUNKS_PER_READ = 500
+# Model calls one run may make. The other pairs wait for the next run, which
+# skips what is stored.
+MAX_MODEL_PAIRS_PER_RUN = 300
+# Longest loop of steps looked for. The number of loops grows about fourfold
+# with each step, so an unlimited search never ends on the real map.
+MAX_CYCLE_STEPS = 3
 
 
 class ContradictionError(RuntimeError):
@@ -183,6 +192,11 @@ def _dates_differ(rel_a: dict[str, Any], rel_b: dict[str, Any]) -> bool:
     return a is not None and b is not None and a != b
 
 
+def _changed_over_time(rel_a: dict[str, Any], rel_b: dict[str, Any]) -> bool:
+    """The date rule: decided without a model call."""
+    return not _stance_pair(rel_a, rel_b) and _dates_differ(rel_a, rel_b)
+
+
 def classify_pair(
     rel_a: dict[str, Any], rel_b: dict[str, Any], settings: Settings
 ) -> tuple[str, str]:
@@ -192,7 +206,7 @@ def classify_pair(
     pairs, differing source dates mean the claim changed over time ("dates
     differ -> not a conflict, feed D2").
     """
-    if not _stance_pair(rel_a, rel_b) and _dates_differ(rel_a, rel_b):
+    if _changed_over_time(rel_a, rel_b):
         summary = (
             f"Timeline change: “{rel_a['description']}” "
             f"({rel_a['source_title']}, {rel_a['effective_date']}) then "
@@ -219,42 +233,119 @@ def classify_pair(
 # ---------------------------------------------------------------- candidates
 
 
-def _load_relations(conn: Any) -> list[dict[str, Any]]:
-    """Current, entity-resolved relations with their sources' dates."""
+def _relations(conn: Any, where: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
+    """Current, entity-resolved relations a pair or a loop can be made of, without
+    their words: only pairs that are compared need those (``_with_words``).
+
+    A source closed to everyone (a private paper) is never compared."""
     rows = conn.execute(
-        "SELECT r.id::text, r.rel_type, r.stance, r.description, r.quote, "
-        "r.chunk_id::text, fm.entity_id::text, tm.entity_id::text, "
-        "fm.entity_type, tm.entity_type, "
-        "c.source_id::text, s.title, s.effective_date, s.visibility_scope "
+        "SELECT r.id::text, r.rel_type, r.stance, fm.entity_id::text, tm.entity_id::text, "
+        "fm.entity_type, tm.entity_type, c.source_id::text, s.effective_date, "
+        "s.visibility_scope, s.created_at "
         "FROM cmap.relation r "
         "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
         "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
         "JOIN cmap.chunk c ON c.id = r.chunk_id "
         "JOIN cmap.source s ON s.id = c.source_id "
-        "WHERE r.status = 'current' AND r.valid_to IS NULL "
-        "AND r.retracted_at IS NULL AND s.retracted_at IS NULL "
+        f"WHERE {where} AND r.status = 'current' AND r.valid_to IS NULL "
+        f"AND r.retracted_at IS NULL AND {SOURCE_OPEN} "
         "AND fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
-        "ORDER BY s.created_at, r.id"
+        # What candidate_pairs groups by; the rest of the map is in no pair.
+        "AND (r.rel_type = ANY(%s) OR r.stance IN ('policy', 'practice') "
+        "  OR fm.entity_type = ANY(%s) OR tm.entity_type = ANY(%s))",
+        (
+            *params,
+            list(CONFLICT_REL_TYPES),
+            list(STATEMENT_ENTITY_TYPES),
+            list(STATEMENT_ENTITY_TYPES),
+        ),
     ).fetchall()
+    # End the snapshot between reads, so a long scan holds back no clean-up.
+    conn.commit()
     return [
         {
             "id": row[0],
             "rel_type": str(row[1]),
             "stance": str(row[2]),
-            "description": str(row[3]),
-            "quote": str(row[4]),
-            "chunk_id": row[5],
-            "from_entity": row[6],
-            "to_entity": row[7],
-            "from_type": str(row[8]),
-            "to_type": str(row[9]),
-            "source_id": row[10],
-            "source_title": str(row[11]),
-            "effective_date": row[12],
-            "visibility_scope": str(row[13]),
+            "from_entity": row[3],
+            "to_entity": row[4],
+            "from_type": str(row[5]),
+            "to_type": str(row[6]),
+            "source_id": row[7],
+            "effective_date": row[8],
+            "visibility_scope": str(row[9]),
+            "source_created_at": row[10],
         }
         for row in rows
     ]
+
+
+def _load_relations(conn: Any, source_id: str | None = None) -> list[dict[str, Any]]:
+    """The relations to compare, oldest source first, read in short statements.
+
+    For one source: its own, those on the same names, and every step order.
+    ``candidate_pairs`` finds the same pairs in them as in the whole map.
+    """
+    found: dict[str, dict[str, Any]] = {}
+
+    def read(where: str, *params: Any) -> list[dict[str, Any]]:
+        rows = _relations(conn, where, params)
+        found.update((rel["id"], rel) for rel in rows)
+        return rows
+
+    if source_id is None:
+        last = "00000000-0000-0000-0000-000000000000"
+        while chunks := [
+            str(row[0])
+            for row in conn.execute(
+                "SELECT DISTINCT chunk_id FROM cmap.relation "
+                "WHERE chunk_id > %s::uuid ORDER BY chunk_id LIMIT %s",
+                (last, CHUNKS_PER_READ),
+            ).fetchall()
+        ]:
+            read("r.chunk_id = ANY(%s::uuid[])", chunks)
+            last = chunks[-1]
+    else:
+        statements: set[str] = set()
+        partners: dict[str, set[str]] = {}
+        for rel in read(
+            "r.chunk_id IN (SELECT id FROM cmap.chunk WHERE source_id = %s::uuid)", source_id
+        ):
+            for side in ("from", "to"):
+                if rel[f"{side}_type"] in STATEMENT_ENTITY_TYPES:
+                    statements.add(rel[f"{side}_entity"])
+            if rel["rel_type"] in CONFLICT_REL_TYPES or rel["stance"] in ("policy", "practice"):
+                partners.setdefault(rel["from_entity"], set()).add(rel["to_entity"])
+        for entity_id in sorted(statements):
+            read("fm.entity_id = %s::uuid", entity_id)
+            read("tm.entity_id = %s::uuid", entity_id)
+        for entity_id, targets in sorted(partners.items()):
+            read(
+                "fm.entity_id = %s::uuid AND tm.entity_id = ANY(%s::uuid[])",
+                entity_id,
+                sorted(targets),
+            )
+        read("r.rel_type = 'PRECEDES'")
+    return sorted(found.values(), key=lambda rel: (rel["source_created_at"], rel["id"]))
+
+
+def _with_words(
+    conn: Any, rel_a: dict[str, Any], rel_b: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Both statements with their words, or None when one is no longer current."""
+    words = {
+        row[0]: {"description": str(row[1]), "quote": str(row[2]), "source_title": str(row[3])}
+        for row in conn.execute(
+            "SELECT r.id::text, r.description, r.quote, s.title FROM cmap.relation r "
+            "JOIN cmap.chunk c ON c.id = r.chunk_id JOIN cmap.source s ON s.id = c.source_id "
+            "WHERE r.id = ANY(%s::uuid[]) AND r.status = 'current' AND r.valid_to IS NULL "
+            f"AND r.retracted_at IS NULL AND {SOURCE_OPEN}",
+            ([rel_a["id"], rel_b["id"]],),
+        ).fetchall()
+    }
+    if len(words) < 2:
+        return None
+    return {**rel_a, **words[rel_a["id"]]}, {**rel_b, **words[rel_b["id"]]}
 
 
 def _pair_key(rel_a: dict[str, Any], rel_b: dict[str, Any]) -> tuple[str, str]:
@@ -350,7 +441,8 @@ def _already_seen(conn: Any, rel_a_id: str, rel_b_id: str) -> bool:
 
 
 def precedes_cycles(relations: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Entity-level cycles among current PRECEDES relations (self-loops count).
+    """Entity-level cycles among current PRECEDES relations (self-loops count),
+    of at most ``MAX_CYCLE_STEPS`` steps.
 
     Each cycle is returned once, rotated to start at its lowest entity id:
     ``{'entities': [entity ids in walk order], 'edges': [relation ids]}`` where
@@ -380,7 +472,7 @@ def precedes_cycles(relations: list[dict[str, Any]]) -> list[dict[str, Any]]:
                         "edges": walk_edges[offset:] + walk_edges[:offset],
                     }
                     continue
-                if nxt in path:
+                if nxt in path or len(path) >= MAX_CYCLE_STEPS:
                     continue
                 stack.append((nxt, path + [nxt], walk_edges))
     return list(cycles.values())
@@ -599,31 +691,26 @@ def run_contradictions(
     """Classify pending pairs, flag PRECEDES cycles, write gaps."""
     cfg = settings if settings is not None else get_settings()
     with get_pool().connection() as conn:
-        if source_id is not None:
-            unresolved = conn.execute(
-                "SELECT 1 FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
-                f"WHERE {MENTION_DUE} AND c.source_id = %s::uuid LIMIT 1",
-                (source_id,),
-            ).fetchone()
-        else:
-            unresolved = conn.execute(
-                f"SELECT 1 FROM cmap.mention m WHERE {MENTION_DUE} LIMIT 1"
-            ).fetchone()
+        unresolved = names_are_due(conn, source_id)
     if unresolved:
         # The immediate interview path must not wait for the debounced resolve.
         from brain.resolve.resolve import run_resolve
 
         run_resolve(cfg)
     with get_pool().connection() as conn:
-        relations = _load_relations(conn)
+        relations = _load_relations(conn, source_id)
         seen_pairs = _load_seen_pairs(conn)
         pending = candidate_pairs(
             relations, source_id=source_id, seen_pairs=seen_pairs
         )
         conn.commit()
+    # Statements about one rule are many and seldom clash, so they come last.
+    pending.sort(key=lambda item: item[2] == "statement")
 
+    asked = 0
     stats = {
         "pairs_seen": len(pending),
+        "left_for_next_run": 0,
         "compared": 0,
         "conflicts": 0,
         "changed_over_time": 0,
@@ -632,6 +719,16 @@ def run_contradictions(
         "gaps": 0,
     }
     for rel_a, rel_b, group_kind in pending:
+        if not _changed_over_time(rel_a, rel_b):
+            if asked >= MAX_MODEL_PAIRS_PER_RUN:
+                stats["left_for_next_run"] += 1
+                continue
+            asked += 1
+        with get_pool().connection() as conn:
+            worded = _with_words(conn, rel_a, rel_b)
+        if worded is None:
+            continue
+        rel_a, rel_b = worded
         classification, summary = classify_pair(rel_a, rel_b, cfg)
         kind = _CLASS_TO_KIND[classification]
         with get_pool().connection() as conn:
@@ -656,6 +753,7 @@ def run_contradictions(
             classification,
         )
 
+    cycles = precedes_cycles(relations)
     with get_pool().connection() as conn:
         names = {
             str(row[0]): str(row[1])
@@ -663,18 +761,13 @@ def run_contradictions(
                 "SELECT id::text, canonical_name FROM cmap.entity "
                 "WHERE id = ANY(%s::uuid[])",
                 (
-                    sorted(
-                        {
-                            entity_id
-                            for rel in relations
-                            for entity_id in (rel["from_entity"], rel["to_entity"])
-                        }
-                    ),
+                    sorted({entity_id for cycle in cycles for entity_id in cycle["entities"]}),
                 ),
             ).fetchall()
         }
         rel_by_id = {rel["id"]: rel for rel in relations}
-        for cycle in precedes_cycles(relations):
+        told: set[tuple[str, ...]] = set()
+        for cycle in cycles:
             rel_a_id, rel_b_id, summary, names_label = _cycle_record(cycle, names)
             if rel_a_id not in rel_by_id or rel_b_id not in rel_by_id:
                 continue
@@ -685,6 +778,10 @@ def run_contradictions(
                 for edge in cycle["edges"][1:-1]
             ):
                 continue
+            # Other statements of the same loop add nothing.
+            if tuple(cycle["entities"]) in told:
+                continue
+            told.add(tuple(cycle["entities"]))
             conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtext('precedes_cycle'), hashtext(%s))",
                 (summary,),

@@ -1441,6 +1441,114 @@ def test_a_rare_name_from_email_waits_until_it_matters(
     ).fetchone() == (0,)
 
 
+CLOSED = [
+    "retracted_at = now()",
+    "visibility_scope = 'quarantined'",
+    "visibility_scope = 'restricted', quarantine_reason = 'private_paper'",
+]
+
+
+@pytest.mark.parametrize("closed", CLOSED)
+def test_names_in_a_closed_paper_are_not_linked(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env, rare_wait: None, closed: str
+) -> None:
+    """An entity is shown to all staff, so a private paper must not make one."""
+    fake = _fake(monkeypatch)
+    fake_embeddings(monkeypatch)
+    paper = _seed_text(db, "payroll", "closed-paper")
+    note = _seed_text(db, "note", "open-note")
+    db.execute(f"UPDATE cmap.source SET {closed} WHERE id = %s", (paper,))
+    db.commit()
+    new = [
+        _mention(db, paper, "System", "secret ledger", _unit("s"), quote=f"private {n}")
+        for n in range(3)
+    ]
+    known = _mention(db, paper, "System", "artwork log", _unit("x"))
+    shared = _mention(db, note, "System", "artwork log", _unit("x"))
+
+    run_resolve()
+    resolve_mod._link_known_names(
+        resolve_mod.load_corrections(db), resolve_mod.get_entity_vector_cache(), {}
+    )
+    resolve_mod.resolve_source(paper)
+    assert _entity_of(db, shared) != "None"
+    assert {_entity_of(db, mention) for mention in (*new, known)} == {"None"}
+    assert db.execute("SELECT count(*) FROM cmap.entity").fetchone() == (1,)
+    assert not waiting.names_are_due(db) and not waiting.names_are_due(db, paper)
+    assert not any("private" in prompt for prompt in fake.describe_prompts)
+
+    db.execute(
+        "UPDATE cmap.source SET retracted_at = NULL, visibility_scope = 'workspace', "
+        "quarantine_reason = NULL WHERE id = %s",
+        (paper,),
+    )
+    db.commit()
+    assert waiting.names_are_due(db) and waiting.names_are_due(db, paper)
+    db.commit()
+    run_resolve()
+    assert _entity_of(db, known) == _entity_of(db, shared)
+    assert len({_entity_of(db, mention) for mention in new} - {"None"}) == 1
+
+
+def test_a_paper_closed_during_the_batch_is_not_linked(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+) -> None:
+    _fake(monkeypatch)
+    fake_embeddings(monkeypatch)
+    paper = _seed_text(db, "payroll", "closed-meanwhile")
+    mention = _mention(db, paper, "System", "secret ledger", _unit("s"))
+    load = resolve_mod._load_unresolved
+
+    def _then_close(*args: Any, **kwargs: Any) -> Any:
+        mentions = load(*args, **kwargs)
+        db.execute(
+            "UPDATE cmap.source SET visibility_scope = 'restricted' WHERE id = %s",
+            (paper,),
+        )
+        db.commit()
+        return mentions
+
+    monkeypatch.setattr(resolve_mod, "_load_unresolved", _then_close)
+    run_resolve()
+    assert _entity_of(db, mention) == "None"
+    assert db.execute("SELECT count(*) FROM cmap.entity").fetchone() == (0,)
+
+
+def test_a_closed_paper_does_not_make_a_name_frequent(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env, rare_wait: None
+) -> None:
+    _fake(monkeypatch)
+    fake_embeddings(monkeypatch)
+    paper = _seed_text(db, "payroll", "closed-votes")
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted' WHERE id = %s", (paper,)
+    )
+    db.commit()
+    for _ in range(3):
+        _mention(db, paper, "Metric", "0.18mm paper", _unit("p"))
+    mail = _mail(db, "0.18mm paper", "one-open-mail")
+    rare = _mention(db, mail, "Metric", "0.18mm paper", _unit("p"))
+    assert run_resolve()["names_waiting"] == 1
+    assert _entity_of(db, rare) == "None"
+
+
+def test_a_paper_open_to_named_people_is_still_linked(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+) -> None:
+    _fake(monkeypatch)
+    fake_embeddings(monkeypatch)
+    paper = _seed_text(db, "artwork log", "named-people")
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', "
+        "allowed_employee_ids = ARRAY[gen_random_uuid()] WHERE id = %s",
+        (paper,),
+    )
+    db.commit()
+    mention = _mention(db, paper, "System", "artwork log", _unit("x"))
+    run_resolve()
+    assert _entity_of(db, mention) != "None"
+
+
 def test_nothing_waits_before_its_indexes_are_built(
     monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
 ) -> None:
@@ -1717,8 +1825,11 @@ def test_a_description_never_reads_a_source_reports_may_not(
     fake = _fake(monkeypatch, names={"System": "Artwork Log"})
     fake_embeddings(monkeypatch)
     _kept, gone = _two_sources(db)
+    run_resolve()  # links both; a closed source's names are not linked later
     db.execute(exclude, (gone,))
+    db.execute("UPDATE cmap.entity SET described_at_count = 0")
     db.commit()
+    fake.describe_prompts.clear()
     run_resolve()
     assert len(fake.describe_prompts) == 1
     assert "WITHDRAWN" not in fake.describe_prompts[0]

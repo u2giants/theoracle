@@ -160,9 +160,9 @@ def _set_assignments(
             continue
         seen.add(function["id"])
         posted.append((function["id"], entry.weight))
-    conn.execute(
+    removed = conn.execute(
         f"DELETE FROM cmap.{table} WHERE {column} = %s AND origin = 'admin' "
-        "AND function_id <> ALL(%s::uuid[])",
+        "AND function_id <> ALL(%s::uuid[]) RETURNING function_id",
         (item_id, [function_id for function_id, _ in posted]),
     )
     for function_id, weight in posted:
@@ -173,6 +173,13 @@ def _set_assignments(
             "weight = EXCLUDED.weight, origin = 'admin'",
             (item_id, function_id, weight),
         )
+    if table == "entity_function":
+        affected = [*seen, *(str(row[0]) for row in removed.fetchall())]
+        if affected:
+            conn.execute(
+                "UPDATE cmap.function SET entity_counts = NULL WHERE id = ANY(%s::uuid[])",
+                (affected,),
+            )
     return item_assignments(conn, table, column, item_id)
 
 

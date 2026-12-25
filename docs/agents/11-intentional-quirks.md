@@ -228,7 +228,7 @@ Blanking alone left every department and the company empty for days, and reporti
 
 ### Answer searches: scope is tested per row, and word search ranks a bounded set (#1920)
 
-Code: `_bounded_rows`, `LEXICAL_CANDIDATE_POOL`, `ENTITY_CANDIDATE_POOL`, `entity_embedding_bq_hnsw_idx`, `NAMED_IN_QUESTION_SQL`, `OPERATIONAL_EXACT_MAX_PASSAGES`, `apps/brain/brain/passage_index.py`
+Code: `_bounded_rows`, `LEXICAL_CANDIDATE_POOL`, `ENTITY_CANDIDATE_POOL`, `entity_embedding_bq_hnsw_idx`, `NAME_LOOKUP_SQL`, `NAME_SCAN_SQL`, `OPERATIONAL_EXACT_MAX_PASSAGES`, `apps/brain/brain/passage_index.py`
 
 Never pass a department's entity ids into a search (`id = ANY(...)`): a
 department holds hundreds of thousands and the query runs for minutes. Test
@@ -243,13 +243,14 @@ a cancelled one loses only itself.
 
 **The name word match fetches each candidate by key (#1920).** The `CROSS JOIN LATERAL ... OFFSET 0` in `_select_entities` is deliberate. Written as a plain join, Postgres read every name holding any question word through the word index first: 1.4-21 s, against 0.7-4.4 s by key, for the same eight matches in the same order.
 
-**Names written in the question are read from their own index (#1920).** No
-ordinary index answers "which stored name appears in this question", so every
-name is read. From the 328 MB entity table that took 6.3 s of the name search's
-8 s on a quiet database (2026-12-24) and the whole search timed out.
-`NAMED_IN_QUESTION_SQL` (`brain/answer/lexical.py`) is two parts so each matches
-a partial index (`sql/097`, `098`); names over 2,000 bytes do not fit an index
-entry. Keep each part's `WHERE` in step with its index.
+**Names written in the question are looked up by the question's pieces (#1920).**
+No ordinary index answers "which stored name appears in this question", and
+testing every name is slow. So each piece of the question, up to 200
+characters, is looked up as a name (`NAME_LOOKUP_SQL` in
+`brain/answer/lexical.py`, `sql/143`); the few longer names are tested directly
+(`sql/144`). `NAME_SCAN_SQL` tests every name (`sql/097`, `098`). It is used
+until those indexes are built and for questions over 1,000 characters. Keep each
+part's `WHERE` in step with its index.
 
 **A rule-named origin is searched by key, not through the vector index
 (#1920).** The rules name origins with very few searchable passages (20 of 1.25
@@ -351,3 +352,13 @@ Code: `card_shown_sql`, `written_from_visible_sql`, `_already_decided`, `135_rec
 - A card is shown only while the reader may read every document its finding came from. Its status never changes, so it comes back when the documents can be read again. An administrator gets no exception.
 - An empty `source_ids` on `cmap.recommendation` means "not known", and the card is hidden from everyone. This is so for cards written before December 25, 2026. Do not fill the list from the documents a card cites: other documents may have shaped its words.
 - The words of a hidden card are not compared, embedded or sent to a model. A decided hidden card still blocks a repeat, by its area and documents.
+
+## A password sent without a label is taken out before a message is stored (Q115, 2026-12-25)
+
+Code: `strip_passwords`, `contains_secret`, `apps/brain/brain/intake/passwords.py`
+
+- `screen` still blanks a whole message that labels its credential ("password: x"). `strip_passwords` handles the rest: a value on its own line, in the next message, or a login code. It removes only the value and leaves `[password removed]`.
+- It runs where Teams and Outlook messages are fetched, before the intake lock, and again when a conversation is turned into a source, because older stored messages were never checked. A cleaned message is also saved clean: the model can answer differently next time, and an unchanged conversation must not get a new version. ClickUp is not covered.
+- A cheap word check picks the lines to ask about, so most messages cost nothing.
+- When the model cannot be reached the read fails and is tried again. When it answers but the answer is unusable, `_suspects` removes what the word check itself points at: one message must not stop a mailbox. That can cost a real number, so it must stay rare, and a re-read never saves such a guess over the stored message.
+- Its errors never quote the reply, because the reply holds the password.

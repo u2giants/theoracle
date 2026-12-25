@@ -41,6 +41,7 @@ from psycopg.types.json import Json
 from brain.config import get_settings
 from brain.graph_ms import GRAPH, GraphPagingError, get_retry, graph_pages, graph_token
 from brain.intake.clean import capture_body
+from brain.intake.passwords import strip_passwords
 from brain.intake.reopen import reopen_on_change
 from brain.intake.screen import safe_title, screen
 from brain.intake.sizing import resolve_people
@@ -256,6 +257,7 @@ def collect(
     for mailbox, _ in people:
         stats.people += 1
         for m in mailbox_messages(client, mailbox, since, stats, excluded_folders=excluded_folders):
+            strip_passwords([m])
             stats.copies.append((mailbox, m))
             it = _item(m)
             if it.external_id in seen:
@@ -511,7 +513,10 @@ def reconcile_mailbox(
             continue
         pending.append((pid, folder, ext))
     for i in range(0, len(pending), BATCH):
-        stats.copies.extend(_fetch_tracked(client, mailbox, url, pending[i : i + BATCH]))
+        copies = _fetch_tracked(client, mailbox, url, pending[i : i + BATCH])
+        for _, m in copies:
+            strip_passwords([m])
+        stats.copies.extend(copies)
     missed.sort(key=lambda m: m[3], reverse=True)
     by_key = {
         (exchange_conversation_key(t.thread_key) or t.thread_key): t for t in threads
@@ -526,6 +531,7 @@ def reconcile_mailbox(
         ):
             stats.skip("catch_up_changed")
             continue
+        strip_passwords([message])
         stats.copies.append((mailbox, message))
         item = _item(message)
         group_key = exchange_conversation_key(item.thread_key) or item.thread_key
