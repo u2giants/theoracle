@@ -41,24 +41,42 @@ class _Pool:
         return self.conn
 
 
-def test_status_recompute_timeout_does_not_stop_start_up(
+def _timed_out(_conn: Any) -> dict[str, int]:
+    raise psycopg.errors.QueryCanceled("canceling statement due to statement timeout")
+
+
+def test_start_up_does_not_recompute_statuses(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    conn = _Conn()
-
-    def timed_out(_conn: Any) -> dict[str, int]:
-        raise psycopg.errors.QueryCanceled(
-            "canceling statement due to statement timeout"
-        )
-
+    """#1920: the whole-table recompute never comes before the API."""
+    called: list[str] = []
     monkeypatch.setattr(migrate_mod, "run_sql", lambda path, **kw: None)
-    monkeypatch.setattr(migrate_mod, "get_pool", lambda: _Pool(conn))
+    monkeypatch.setattr(migrate_mod, "get_pool", lambda: _Pool(_Conn()))
     monkeypatch.setattr(migrate_mod, "_only_one_start_up", lambda: nullcontext({}))
-    monkeypatch.setattr(migrate_mod, "recompute_relation_status", timed_out)
+    monkeypatch.setattr(
+        migrate_mod, "recompute_relation_status", lambda c: called.append("recompute")
+    )
 
     migrate_mod.migrate()
 
-    assert conn.calls[-1] == "rollback"
+    assert called == []
+
+
+def test_status_recompute_timeout_does_not_stop_start_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The background step logs a timeout; the index builds still follow."""
+    built: list[str] = []
+    monkeypatch.setattr(migrate_mod, "get_pool", lambda: _Pool(_Conn()))
+    monkeypatch.setattr(migrate_mod, "bulk_read", lambda c: nullcontext())
+    monkeypatch.setattr(migrate_mod, "recompute_relation_status", _timed_out)
+    monkeypatch.setattr(
+        migrate_mod, "build_concurrent_indexes", lambda: built.append("indexes")
+    )
+
+    migrate_mod.after_start_up()
+
+    assert built == ["indexes"]
 
 
 def test_migrate_logs_each_file_time_and_total(

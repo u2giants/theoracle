@@ -42,6 +42,7 @@ def test_out_of_credit_account_is_skipped_then_reprobed(
     def _call() -> Any:
         return llm.post_chat_with_rescue(
             {"model": "openai/gpt-6-luna"},
+            stage=None,
             settings=None,  # type: ignore[arg-type]
             timeout=1.0,
             error_cls=_Err,

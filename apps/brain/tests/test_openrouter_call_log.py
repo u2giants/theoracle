@@ -41,6 +41,7 @@ def test_chat_success_logs_host(monkeypatch, caplog) -> None:
     caplog.set_level(logging.INFO, logger="brain.llm")
     llm.post_chat_with_rescue(
         {"model": "m"},
+        stage=None,
         settings=_settings(),
         timeout=5,
         error_cls=RuntimeError,
@@ -65,6 +66,7 @@ def test_chat_http_errors(monkeypatch, caplog, status, expected) -> None:
     with pytest.raises(RuntimeError):
         llm.post_chat_with_rescue(
             {"model": "m"},
+            stage=None,
             settings=_settings(),
             timeout=5,
             error_cls=RuntimeError,
@@ -83,6 +85,7 @@ def test_chat_timeout_and_empty(monkeypatch, caplog) -> None:
     with pytest.raises(httpx.ReadTimeout):
         llm.post_chat_with_rescue(
             {"model": "m"},
+            stage=None,
             settings=_settings(),
             timeout=5,
             error_cls=RuntimeError,
@@ -97,6 +100,7 @@ def test_chat_timeout_and_empty(monkeypatch, caplog) -> None:
     with pytest.raises(RuntimeError):
         llm.post_chat_with_rescue(
             {"model": "m"},
+            stage=None,
             settings=_settings(),
             timeout=5,
             error_cls=RuntimeError,
@@ -128,6 +132,7 @@ def test_chat_non_object_json_retries_and_logs_empty(
     with pytest.raises(RuntimeError):
         llm.post_chat_with_rescue(
             {"model": "anthropic/claude-test"},
+            stage=None,
             settings=_settings(),
             timeout=5,
             error_cls=RuntimeError,
@@ -152,6 +157,7 @@ def test_chat_invalid_json_logs_host(monkeypatch, caplog) -> None:
     with pytest.raises(RuntimeError):
         llm.post_chat_with_rescue(
             {"model": "anthropic/claude-test"},
+            stage=None,
             settings=_settings(),
             timeout=5,
             error_cls=RuntimeError,
@@ -245,6 +251,7 @@ def test_host_resolution_header_and_url_fallbacks(monkeypatch, caplog) -> None:
     )
     llm.post_chat_with_rescue(
         {"model": "anthropic/claude-test"},
+        stage=None,
         settings=_settings(),
         timeout=5,
         error_cls=RuntimeError,
@@ -264,6 +271,7 @@ def test_host_resolution_header_and_url_fallbacks(monkeypatch, caplog) -> None:
     with pytest.raises(RuntimeError):
         llm.post_chat_with_rescue(
             {"model": "anthropic/claude-test"},
+            stage=None,
             settings=_settings(),
             timeout=5,
             error_cls=RuntimeError,

@@ -41,8 +41,9 @@ from psycopg.types.json import Json
 from brain.config import Settings, get_settings
 from brain.db import PASSAGE_KIND_SQL, get_pool
 from brain.extract.normalize import normalize_name
-from brain.llm import message_content, parse_json_reply, post_chat_json_body
+from brain.llm import message_content, parse_json_reply
 from brain.seats import stage_model
+from brain.stage_chat import stage_chat
 
 logger = logging.getLogger(__name__)
 
@@ -114,19 +115,17 @@ def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
     model = stage_model(settings, "process")
     if model is None:
         raise ProcessPassError("no model on the process seat (BRAIN_FRONTIER_MODEL)")
-    return post_chat_json_body(
-        {
-            "model": model,
-            "messages": messages,
-            "temperature": 0,
-            "max_tokens": MAX_TOKENS,
-            "response_format": {"type": "json_object"},
-        },
-        settings=settings,
+    return stage_chat(
+        "process",
+        messages,
+        settings,
+        model=model,
+        temperature=0,
+        max_tokens=MAX_TOKENS,
+        response_format={"type": "json_object"},
         timeout=180.0,
         error_cls=ProcessPassError,
         label="frontier process pass",
-        stage="process",
         parse=parse_process_json,
     )
 
@@ -1076,19 +1075,6 @@ def _record_process_notes(conn: Any, source_id: str, marker: dict[str, Any]) -> 
         "UPDATE cmap.source SET read_notes = %s WHERE id = %s",
         (Json(notes), source_id),
     )
-
-
-def _record_usage(job_id: Any, usage: dict[str, int]) -> None:
-    """Log the job's model usage into ``cmap.job.payload.usage`` (plan §11)."""
-    if job_id is None or not usage:
-        return
-    with get_pool().connection() as conn:
-        conn.execute(
-            "UPDATE cmap.job SET payload = jsonb_set(payload, '{usage}', %s::jsonb) "
-            "WHERE id = %s",
-            (Json(usage), job_id),
-        )
-        conn.commit()
 
 
 # --------------------------------------------------------------------- runs

@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from brain import llm, seats
+from brain import llm, route_guard, seats
 from brain.config import Settings
 
 
@@ -35,6 +35,7 @@ def stage_chat(
     parse: Callable[[str], Any] | None = None,
     task_scopes: tuple[str, ...] = ("text",),
     before_send: Callable[[dict[str, Any]], None] | None = None,
+    never_model: str | None = None,
     _allow_model_fallback: bool = True,
 ) -> dict[str, Any]:
     """Send ``messages`` for ``stage`` and return the response body.
@@ -43,6 +44,9 @@ def stage_chat(
     stage. ``missing_model`` is the caller's text for "no model is set".
     Options left as ``None`` are not sent. ``extra`` holds any other request
     field, such as ``provider``; it cannot replace the model or messages.
+
+    ``never_model`` is a model this job must not use even as a backup; when the
+    backup is that model, a refused call fails instead.
 
     With ``parse``, a reply that is not the wanted JSON gets one repair re-ask
     (``llm.post_chat_json_body``). ``parse`` must raise ``error_cls`` for a bad
@@ -57,6 +61,12 @@ def stage_chat(
         raise error_cls(
             missing_model or f"no model is set for stage {stage} on POP Admin AI Settings"
         )
+    if never_model:
+        backup = seats.stage_fallback_model(
+            settings, stage, primary_model=model, task_scopes=task_scopes
+        )
+        if backup and route_guard._norm_model(backup) == route_guard._norm_model(never_model):
+            _allow_model_fallback = False
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
@@ -74,11 +84,10 @@ def stage_chat(
         "timeout": timeout,
         "error_cls": error_cls,
         "label": label,
-        "stage": stage,
         "task_scopes": task_scopes,
         "before_send": before_send,
         "_allow_model_fallback": _allow_model_fallback,
     }
     if parse is not None:
-        return llm.post_chat_json_body(payload, parse=parse, **options)
-    return llm.post_chat_with_rescue(payload, **options)
+        return llm.post_chat_json_body(payload, stage=stage, parse=parse, **options)
+    return llm.post_chat_with_rescue(payload, stage=stage, **options)

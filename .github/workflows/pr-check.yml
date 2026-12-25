@@ -97,7 +97,6 @@ jobs:
           DATABASE_URL: postgres://ci:ci@localhost:5432/ci
           DIRECT_URL: postgres://ci:ci@localhost:5432/ci
           OPENROUTER_API_KEY: ci-placeholder-openrouter-key
-          TRIGGER_SECRET_KEY: ci-placeholder-trigger-key
 
       # The Drizzle journal drift check used to run here, which coupled every
       # PR check to a production database read. It now runs in

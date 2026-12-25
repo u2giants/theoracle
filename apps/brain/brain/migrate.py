@@ -13,6 +13,7 @@ import psycopg
 
 from brain.config import get_settings
 from brain.db import _CONCURRENT_INDEX, get_pool, run_sql
+from brain.graph.project import bulk_read
 from brain.versions import recompute_relation_status
 
 logger = logging.getLogger(__name__)
@@ -114,8 +115,8 @@ def migrate(replay_all: bool = False) -> None:
 
     ``cmap.schema_file`` remembers what was applied (#2104). ``replay_all``, or
     the setting ``BRAIN_MIGRATE_REPLAY_ALL``, runs every file again. Optional
-    concurrent indexes are left to ``build_concurrent_indexes``. The
-    relation-status recompute (D2) runs after the SQL.
+    concurrent indexes and the relation-status recompute are left to
+    ``after_start_up``.
     """
     replay_all = replay_all or get_settings().brain_migrate_replay_all
     timings: list[tuple[str, float]] = []
@@ -142,24 +143,36 @@ def migrate(replay_all: bool = False) -> None:
         sum(seconds for _, seconds in timings),
         slowest or "none",
     )
-    with get_pool().connection() as conn:
-        # The whole-table status recompute outgrew the role's statement
-        # timeout and crash-looped start-up (2026-12-07). Bounded at 15 min;
-        # past that start-up goes on, and the next projection recomputes it.
-        conn.execute("SET LOCAL statement_timeout = '15min'")
-        try:
-            status_counts: dict[str, int] | str = recompute_relation_status(conn)
+
+
+def refresh_relation_status() -> None:
+    """Recompute relation statuses (D2) beside a running API.
+
+    #1920: at start-up this held the API down for 12 minutes, planned as
+    millions of one-row index probes. ``bulk_read`` reads sequentially and
+    bounds the statement; a failure is logged and the next projection
+    recomputes.
+    """
+    try:
+        with get_pool().connection() as conn:
+            with bulk_read(conn):
+                counts = recompute_relation_status(conn)
             conn.commit()
-        except psycopg.errors.QueryCanceled:
-            conn.rollback()
-            status_counts = "skipped: timed out, the next projection recomputes it"
-            logger.warning("relation status recompute timed out at start-up; skipped")
-    logger.info("migrate data steps: relation status %s", status_counts)
+        logger.info("relation status after start-up: %s", counts)
+    except psycopg.Error:
+        logger.exception("relation status recompute after start-up failed")
+
+
+def after_start_up() -> None:
+    """The slow, optional work that must not keep the API down."""
+    refresh_relation_status()
+    build_concurrent_indexes()
 
 
 def main() -> None:
     """Apply the whole schema, indexes included, and report success."""
     migrate()
+    refresh_relation_status()
     if failed := build_concurrent_indexes():
         raise SystemExit(f"index builds failed: {', '.join(failed)}")
     print("cmap schema applied")

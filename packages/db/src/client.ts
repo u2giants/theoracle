@@ -1,7 +1,7 @@
 // Postgres clients for The Oracle.
 //
 // Per spec 3.4:
-// - Migrations and Trigger.dev workers use DIRECT_URL (unpooled).
+// - Migrations use DIRECT_URL (unpooled).
 // - Vercel route handlers should use DATABASE_URL (Supavisor pooler) with
 //   prepared statements disabled.
 //

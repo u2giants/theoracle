@@ -8,6 +8,8 @@ read-when: a task cites a GAP id or touches a deferred product or infrastructure
 <!-- Privacy rendering: infrastructure references are non-executable publication placeholders. Original Git blob b92334d000a32b2b160bc3e10d3e16b8b0de4a59 at ab73ef791ad48f187fa5d2998428aec99ce6bd82; exact originals are retained in the #27 private custody archive. No obligations, authority, timing or acceptance are changed. -->
 # Deferred Product and Infrastructure Gaps Plan
 
+> **Trigger.dev is retired.** Oracle stopped using it in #398 (2026-11-04); background work now runs in `apps/brain`. Mentions of Trigger.dev, `apps/workers` or worker deploys below are historical: do not follow them.
+
 Status: **CANONICAL for known open product features, runtime limitations, optional infrastructure,
 and owner-deferred security work outside the macro-first and reliability plans.**
 

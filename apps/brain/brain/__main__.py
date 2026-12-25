@@ -10,7 +10,7 @@ import uvicorn
 from brain.config import get_settings
 from brain.db import INTAKE_BACKFILL_LANE, INTAKE_LANE, INTERVIEW_LANE, MAIN_LANE
 from brain.main import app
-from brain.migrate import build_concurrent_indexes, migrate
+from brain.migrate import after_start_up, migrate
 from brain.passage_index import run_backfill
 from brain.worker import (
     CLASSIFY_READER_KINDS,
@@ -48,9 +48,9 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO)
     migrate()
     logging.getLogger(__name__).info("cmap schema applied")
-    # Optional CONCURRENTLY index builds run beside the API, never before it.
+    # Whole-table work runs beside the API, never before it.
     threading.Thread(
-        target=build_concurrent_indexes, name="concurrent-indexes", daemon=True
+        target=after_start_up, name="after-start-up", daemon=True
     ).start()
     stop = threading.Event()
     # Read before any worker can claim a job (#1226).

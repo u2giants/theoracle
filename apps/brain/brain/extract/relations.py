@@ -51,6 +51,7 @@ from brain.extract.structured import deterministic_relation_ids_sql
 from brain.extract.tables import plan_table
 from brain.intake import email_files
 from brain.interview.conversation import awaits_reply, source_chain_ended
+from brain.job_usage import record_job_usage
 from brain.llm import (
     OPENAI_BASE_URL,
     credit_breaker_open,
@@ -59,7 +60,6 @@ from brain.llm import (
     is_credit_exhausted,
     is_non_retryable_exception,
     mark_non_retryable,
-    post_chat_with_rescue,
 )
 from brain.llm_batch import (
     DEFAULT_POLL_DEADLINE_SECONDS,
@@ -84,6 +84,7 @@ from brain.read.state import (
     with_retries,
 )
 from brain.seats import message_relations_chosen, stage_model
+from brain.stage_chat import stage_chat
 
 logger = logging.getLogger(__name__)
 
@@ -554,19 +555,17 @@ def _post_chat(
         if stage == "relations_messages" and max_tokens == MAX_TOKENS
         else max_tokens
     )
-    return post_chat_with_rescue(
-        {
-            "model": model,
-            "messages": messages,
-            "temperature": 0,
-            "max_tokens": effective_max,
-            "response_format": {"type": "json_object"},
-        },
-        settings=settings,
+    return stage_chat(
+        stage,
+        messages,
+        settings,
+        model=model,
+        temperature=0,
+        max_tokens=effective_max,
+        response_format={"type": "json_object"},
         timeout=180.0,
         error_cls=RelationsError,
         label="frontier relations",
-        stage=stage,
     )
 
 
@@ -1178,19 +1177,6 @@ def _embed_new_mentions(result: ChunkResult, counters: _Counters) -> None:
     vectors = embed_texts(texts, counters.settings, counters.usage)
     for mention, vector in zip(result.new_mentions, vectors, strict=True):
         mention.vector = vector
-
-
-def _record_usage(job_id: Any, usage: dict[str, int]) -> None:
-    """Log the job's model usage into ``cmap.job.payload.usage`` (plan §11)."""
-    if job_id is None or not usage:
-        return
-    with get_pool().connection() as conn:
-        conn.execute(
-            "UPDATE cmap.job SET payload = jsonb_set(payload, '{usage}', %s::jsonb) "
-            "WHERE id = %s",
-            (Json(usage), job_id),
-        )
-        conn.commit()
 
 
 def _record_drop_reasons(
@@ -2332,7 +2318,7 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
                     unsettled_siblings.pop(str(sib_jid), None)
             except Exception:
                 # Tokens already spent are recorded even when a refusal ends the job.
-                _record_usage(job.get("id"), counters.usage)
+                record_job_usage(job.get("id"), counters.usage)
                 raise
             finally:
                 for sib_jid in unsettled_siblings.values():
@@ -2418,7 +2404,7 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
                     continue
                 written += 1
                 relation_count += len(result.relations)
-    _record_usage(job.get("id"), counters.usage)
+    record_job_usage(job.get("id"), counters.usage)
     if superseded:
         return
     _record_drop_reasons(

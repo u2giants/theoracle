@@ -170,7 +170,9 @@ def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
         timeout=120.0,
         error_cls=EvalError,
         label="grade",
-        # A different grader would change scores without the answers changing.
+        # No backup, on purpose: a different grader would change scores without
+        # the answers changing.
+        stage=None,
         _allow_model_fallback=False,
     )
 
