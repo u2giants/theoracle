@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 import pytest
 
+from brain import storage as storage_mod
 from brain.intake import collect, held_copies, ingest, mail_copies
 
 T0 = datetime(2026, 12, 1, tzinfo=UTC)
@@ -112,6 +113,10 @@ def boxes(db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, A
             return httpx.Response(200, json={"id": path.rsplit("/", 1)[1]})
         if path.endswith("/messages"):
             hits = world.get("found", {}).get(path.split("/")[-2], [])
+            wanted = request.url.params.get("$filter", "")
+            if "ep/value eq" in wanted:
+                value = wanted.rsplit("'", 2)[1]
+                hits = [h for h in hits if h["singleValueExtendedProperties"][0]["value"] == value]
             return httpx.Response(200, json={"value": hits})
         if "gone" in path:
             return httpx.Response(404, json={"error": {"message": "box-gone@example.test"}})
@@ -124,6 +129,7 @@ def boxes(db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, A
             text = "zebra changed <https://t9.co/z>"
         full = "zebra other" if "longer" in path else "zebra <https://t9.co/z> history"
         who = "Priya.new@example.test" if "renamed" in path else "PRIYA@example.test"
+        mark = "2" if "secretly" in path else "0"
         return httpx.Response(
             200,
             json={
@@ -131,6 +137,9 @@ def boxes(db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, A
                 "from": {"emailAddress": {"name": "Priya", "address": who}},
                 "uniqueBody": {"content": text},
                 "body": {"content": full},
+                "singleValueExtendedProperties": (
+                    [] if "unmarked" in path else [{"id": "Integer 0x36", "value": mark}]
+                ),
             },
         )
 
@@ -191,7 +200,11 @@ def test_only_an_email_whose_every_copy_matches_is_released(
         _held(db, "broken", ["a", "broken"]): ["unreadable"],
         _held(db, "denied", ["a", "denied"]): ["denied"],
         _held(db, "nocopy", ["a"]): ["no_copy"],
-        _held(db, "trashed", ["trash"]): ["removed_by_owner"],
+        _held(db, "trashed", ["trash"]): ["deleted_by_someone"],
+        _held(db, "half", ["a", "trash"]): ["deleted_by_someone"],
+        _held(db, "half2", ["a", "b"]): ["deleted_by_someone"],
+        _held(db, "marked", ["a", "secretly"]): ["marked_private"],
+        _held(db, "nomark", ["a", "unmarked"]): ["mark_unknown"],
     }
     withdrawn = _held(db, "withdrawn", ["a"])
     db.execute(
@@ -199,11 +212,14 @@ def test_only_an_email_whose_every_copy_matches_is_released(
         "VALUES ('tenant-test', 'box-denied@example.test', 'denied')"
     )
     db.execute("DELETE FROM cmap.mail_occurrence WHERE provider_id = 'nocopy-a'")
+    db.execute(
+        "UPDATE cmap.mail_occurrence SET removed_at = now() WHERE provider_id = 'half2-b'"
+    )
     db.execute("UPDATE cmap.intake_item SET retracted_at = now() WHERE id = %s", (withdrawn,))
     db.execute("DELETE FROM cmap.job")
     db.commit()
     with caplog.at_level(logging.INFO):
-        _run(limit=100)
+        _run(limit=100, act=True)
     saved = _saved(db)
     assert sorted(saved["released"]) == sorted(good)
     assert saved["held"] == bad
@@ -237,7 +253,7 @@ def test_a_released_conversation_is_usable_again(db: Any, boxes: dict[str, Any])
     db.commit()
     assert ingest.ingest_thread(db, "email", "back", "t", T0) == ("empty", 0)
     db.commit()
-    _run()
+    _run(act=True)
     assert ingest.ingest_thread(db, "email", "back", "t", T0)[0] == "versioned"
     assert db.execute(
         "SELECT s.retracted_at IS NULL FROM cmap.intake_thread t "
@@ -260,7 +276,7 @@ def test_a_copy_that_arrives_during_the_check_stops_the_release(
         db.commit()
 
     boxes["hook"] = arrive
-    _run()
+    _run(act=True)
     assert _saved(db)["held"] == {item: ["changed_meanwhile"]}
     assert _still_held(db) == {item}
 
@@ -269,11 +285,11 @@ def test_release_continues_in_batches_and_stops_on_time(
     db: Any, boxes: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ids = sorted(_held(db, f"m{n}", ["a"]) for n in range(5))
-    _run(limit=2)
+    _run(limit=2, act=True)
     first = _saved(db)
     assert (first["released"], first["last_id"]) == (ids[:2], ids[1])
     monkeypatch.setattr(held_copies, "RELEASE_SECONDS", -1.0)
-    _run(after=first["last_id"])
+    _run(after=first["last_id"], act=True)
     stopped = _saved(db)
     assert (stopped["released"], stopped["last_id"]) == ([], ids[1])
     assert stopped["stopped_early"] is True
@@ -306,7 +322,7 @@ def test_an_email_the_hold_withdrew_comes_back_only_when_told_to(
     assert not _usable_thread(db, "w")
     _run(mode=mode)
     assert _saved(db, mode)["would_release"] == [item]
-    assert _saved(db, mode)["held"] == {lost: ["removed_by_owner"]}
+    assert _saved(db, mode)["held"] == {lost: ["deleted_by_someone"]}
     assert _still_held(db) == {item, erased, lost}
     assert db.execute("SELECT count(*) FROM cmap.job").fetchone() == (0,)
     with pytest.raises(ValueError):
@@ -337,7 +353,7 @@ def _usable_thread(db: Any, key: str) -> bool:
     [
         ("inbox", "zebra", "box-a@example.test", []),
         ("inbox", "zebra", "list@elsewhere.test", []),
-        ("deleteditems", "zebra", "box-a@example.test", ["not_found", "removed_by_owner"]),
+        ("deleteditems", "zebra", "box-a@example.test", ["deleted_by_someone", "not_found"]),
         ("inbox", "zebra changed", "box-a@example.test", ["not_found", "text:more_after"]),
         (None, "", "box-a@example.test", ["not_found"]),
         (None, "", "list@elsewhere.test", ["names_no_mailbox", "not_found"]),
@@ -398,20 +414,188 @@ def test_a_closed_email_reopens_only_when_its_copy_is_found(
                     "from": {"emailAddress": {"address": "priya@example.test"}},
                     "uniqueBody": {"content": text},
                     "body": {"content": text},
+                    "singleValueExtendedProperties": [{"id": "Integer 0x36", "value": "0"}],
                 }
             ]
         }
     with caplog.at_level(logging.INFO):
         _run(mode=mode)
     counted = _saved(db, mode)
-    assert (counted["would_release"], counted["held"]) == (
+    assert (counted["found"], counted["held"]) == (
         ([], {item: kinds}) if kinds else ([item], {})
     )
     assert db.execute("SELECT count(*) FROM cmap.mail_occurrence").fetchone() == (0,)
     assert not _usable_thread(db, "m")
     for shown in (json.dumps(counted), caplog.text):
         assert not [word for word in PRIVATE if word.lower() in shown.lower()]
+    _run(mode=mode, act=True)  # this lookup can only count
+    assert _saved(db, mode) == counted
+    assert db.execute("SELECT count(*) FROM cmap.mail_occurrence").fetchone() == (0,)
+    assert db.execute("SELECT count(*) FROM cmap.job").fetchone() == (0,)
+    assert not _usable_thread(db, "m")
+
+
+def test_no_restore_acts_unless_told_to(db: Any, boxes: dict[str, Any]) -> None:
+    item = _held(db, "good", ["a", "b"])
+    db.execute("DELETE FROM cmap.job")
+    db.commit()
+    for payload in ({}, {"act": False}, {"act": "yes"}):
+        _run(**payload)
+        assert _saved(db)["would_release"] == [item]
+        assert _saved(db)["proved_by"] == {"only_links": 1}
+        assert _still_held(db) == {item}
+        assert db.execute("SELECT count(*) FROM cmap.job").fetchone() == (0,)
+        db.commit()
+
+
+@pytest.mark.parametrize("withdrawn", [False, True])
+@pytest.mark.parametrize("sibling", [False, True])
+def test_undo_takes_a_restored_email_out_of_search_answers_and_pages(
+    db: Any, boxes: dict[str, Any], withdrawn: bool, sibling: bool
+) -> None:
+    from test_answer import _direction
+
+    from brain.answer import answer as answer_mod
+    from brain.embed import vector_literal
+
+    item = _held(db, "u", ["a", "b"])
+    if sibling:
+        mail_copies.record_occurrence(
+            db,
+            tenant_id="tenant-test",
+            mailbox="box-a@example.test",
+            provider_id="u-reply",
+            internet_id="<reply@example.test>",
+            thread_key="u",
+            sender="bo@example.test",
+            subject="Subjectline",
+            sent_at=T0,
+            body_text="quokka",
+            folder_id="inbox",
+            allowed_employee_ids=[],
+            observed_at=T0,
+            raw={"id": "u-reply", "uniqueBody": {"content": "quokka"}},
+        )
+    db.commit()
+    mode = "withdrawn_copy_release" if withdrawn else "held_copy_release"
+    if withdrawn:
+        db.execute(
+            "UPDATE cmap.intake_item SET retracted_at = now(), suppress_recollect = true, "
+            "withdrawal_reason = 'unknown_legacy' WHERE id = %s",
+            (item,),
+        )
+        db.commit()
     _run(mode=mode, act=True)
-    ingest.ingest_thread(db, "email", "m", "t", T0)
-    assert _usable_thread(db, "m") is (not kinds)
-    assert _saved(db, mode).get("released") == ([] if kinds else [item])
+    assert _saved(db, mode)["released"] == [item]
+    ingest.ingest_thread(db, "email", "u", "t", T0)
+    source = db.execute("SELECT source_id::text FROM cmap.intake_thread").fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count, embedding) "
+        "VALUES (%s, 0, '{}'::jsonb, 'zebra countersignature', 10, %s::vector)",
+        (source, vector_literal(_direction(0.0))),
+    )
+    db.execute(
+        "INSERT INTO cmap.community (level, title, report_md, findings, entity_ids, "
+        "graph_version, content_hash, source_ids) "
+        "VALUES (2, 'zebra', '# zebra', '[]'::jsonb, '{}', 1, 'h', %s::uuid[])",
+        ([source],),
+    )
+    db.commit()
+
+    def seen() -> tuple[bool, bool, bool]:
+        """What the vector and word search give the answer, and what a page shows."""
+        near = answer_mod._select_chunks(_direction(0.0), [], False, None, "unrelated", [])
+        word = answer_mod._select_chunks(_direction(1.5), [], False, None, "countersignature", [])
+        page = db.execute(
+            "SELECT string_agg(concat_ws(' ', title, report_md, findings::text), ' ') "
+            "FROM cmap.community"
+        ).fetchone()[0]
+        db.commit()
+        return bool(near), bool(word), "zebra" in (page or "")
+
+    assert _usable_thread(db, "u")
+    assert seen() == (True, True, True)
+    _run(mode="restore_undo")
+    assert _saved(db, "restore_undo")["would_undo"] == [item]
+    assert seen() == (True, True, True)
+    _run(mode="restore_undo", act=True)
+    assert _saved(db, "restore_undo")["undone"] == [item]
+    assert seen() == (False, False, False)
+    assert not _usable_thread(db, "u")
+    assert _still_held(db) == {item}
+    # Later rebuilds keep it out, and so does the next restore.
+    outcome = ingest.ingest_thread(db, "email", "u", "t", T0)[0]
+    db.commit()
+    assert (outcome in ("created", "versioned")) is sibling
+    if sibling:
+        path = db.execute(
+            "SELECT s.storage_path FROM cmap.intake_thread t "
+            "JOIN cmap.source s ON s.id = t.source_id"
+        ).fetchone()[0]
+        text = storage_mod.get_storage().download(path).decode()
+        assert "quokka" in text and "zebra" not in text
+    for again in ("held_copy_release", "withdrawn_copy_release"):
+        _run(mode=again, act=True)
+        assert _saved(db, again)["released"] == []
+
+
+def test_undo_by_id_works_after_the_stamp_is_gone(db: Any, boxes: dict[str, Any]) -> None:
+    item, other = _held(db, "x", ["a"]), _held(db, "y", ["a"])
+    _run(act=True)
+    db.execute("UPDATE cmap.intake_item SET withdrawal_evidence = NULL")
+    db.commit()
+    _run(mode="restore_undo", act=True)
+    assert _saved(db, "restore_undo")["undone"] == []
+    _run(mode="restore_undo", act=True, ids=[item])
+    assert _saved(db, "restore_undo")["undone"] == [item]
+    assert _still_held(db) == {item} and other not in _still_held(db)
+
+
+def test_marked_mail_is_counted_without_reading_it(
+    db: Any, boxes: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    db.execute("DELETE FROM cmap.intake_roster")
+    for box in ("box-a", "box-b", "box-off"):
+        employee = db.execute(
+            "INSERT INTO public.employees (id) VALUES (gen_random_uuid()) RETURNING id"
+        ).fetchone()[0]
+        db.execute(
+            "INSERT INTO cmap.intake_roster (employee_id, email, display_name, origins, active) "
+            "VALUES (%s, %s, 'Priya', '{email}', true)",
+            (employee, f"{box}@example.test"),
+        )
+    _copy(db, "known", "a", "zebra")
+    db.commit()
+
+    def mail(name: str, mark: str, sender: str, to: str) -> dict[str, Any]:
+        return {
+            "id": name,
+            "internetMessageId": f"<{name}@example.test>",
+            "receivedDateTime": "2026-11-05T00:00:00Z",
+            "from": {"emailAddress": {"address": sender}},
+            "toRecipients": [{"emailAddress": {"address": to}}],
+            "singleValueExtendedProperties": [{"id": "Integer 0x36", "value": mark}],
+        }
+
+    plain = mail("plain", "0", "x@out.test", "box-a@example.test")
+    known = mail("known", "2", "x@out.test", "box-a@example.test")
+    new = mail("new", "3", "box-b@example.test", "x@out.test")
+    inside = mail("in", "1", "box-b@example.test", "box-a@example.test")
+    boxes["found"] = {
+        "box-a@example.test": [plain, known, inside],
+        "box-b@example.test": [plain, known, new],
+    }
+    with caplog.at_level(logging.INFO):
+        _run(mode="private_mark_count")
+    report = _saved(db, "private_mark_count")
+    assert report == {
+        "mailboxes": 3,
+        "no_answer": 1,  # box-off: not even normal mail, so its zero proves nothing
+        "in_oracle": {"private incoming 2026-11": 1},
+        "not_in_oracle": {"confidential outgoing 2026-11": 1, "personal internal 2026-11": 1},
+    }
+    for request in boxes["asked"]:
+        assert "ody" not in request.url.params["$select"]
+        assert "subject" not in request.url.params["$select"]
+    for shown in (json.dumps(report), caplog.text):
+        assert not [word for word in PRIVATE if word.lower() in shown.lower()]

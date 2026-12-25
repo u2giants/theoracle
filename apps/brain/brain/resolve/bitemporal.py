@@ -14,44 +14,55 @@ _CONFLICT_SUFFIX = (
 _AUTO_RESOLUTION = "No longer an unresolved exclusive-relation conflict."
 
 
-# Relations updated per statement by the whole-table retraction sync.
+# Relations (or sources) per statement of the syncs below.
 RETRACTION_BATCH = 1000
+
+
+_FROM_SOURCE = "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id WHERE c.id = r.chunk_id "
+_RETRACTION_DIFFERS = "r.retracted_at IS DISTINCT FROM s.retracted_at"
+_UNDATED = "(r.valid_from IS NULL AND s.effective_date IS NOT NULL)"
+
+
+def _sync(conn: Any, change: str, needed: str, scope: str, keys: list[str]) -> int:
+    return sum(
+        int(
+            conn.execute(
+                f"UPDATE cmap.relation r SET {change} {_FROM_SOURCE}"
+                f"AND {needed} AND {scope} = ANY(%s::uuid[])",
+                (keys[start : start + RETRACTION_BATCH],),
+            ).rowcount
+        )
+        for start in range(0, len(keys), RETRACTION_BATCH)
+    )
+
+
+def _sync_retraction(conn: Any, scope: str, keys: list[str]) -> int:
+    return _sync(conn, "retracted_at = s.retracted_at", _RETRACTION_DIFFERS, scope, keys)
+
+
+def _out_of_step(conn: Any) -> tuple[list[str], list[str]]:
+    """Relations whose retraction differs from their source's, and undated ones.
+
+    #1921: comparing every relation by index probe passes the 2-minute limit.
+    Find the differing rows in one pass, then update them by key.
+    """
+    from brain.graph.project import bulk_read  # project imports this module
+
+    with bulk_read(conn):
+        rows = conn.execute(
+            f"SELECT r.id::text, {_RETRACTION_DIFFERS}, {_UNDATED} FROM cmap.relation r "
+            "JOIN cmap.chunk c ON c.id = r.chunk_id "
+            "JOIN cmap.source s ON s.id = c.source_id "
+            f"WHERE {_RETRACTION_DIFFERS} OR {_UNDATED}"
+        ).fetchall()
+    return [row[0] for row in rows if row[1]], [row[0] for row in rows if row[2]]
 
 
 def sync_relation_retraction(conn: Any, source_ids: list[str] | None = None) -> int:
     """Mirror source retraction onto relations, optionally for just the affected sources."""
-
-    def update(scope: str, keys: list[str]) -> int:
-        return int(
-            conn.execute(
-                "UPDATE cmap.relation r SET retracted_at = s.retracted_at "
-                "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
-                "WHERE c.id = r.chunk_id AND r.retracted_at IS DISTINCT FROM s.retracted_at "
-                f"AND {scope} = ANY(%s::uuid[])",
-                (keys,),
-            ).rowcount
-        )
-
     if source_ids is not None:
-        return update("s.id", source_ids)
-    from brain.graph.project import bulk_read  # project imports this module
-
-    # #1921: comparing every relation by index probe passes the 2-minute limit.
-    # Find the differing rows in one pass, then update them by key.
-    with bulk_read(conn):
-        stale = [
-            str(row[0])
-            for row in conn.execute(
-                "SELECT r.id FROM cmap.relation r "
-                "JOIN cmap.chunk c ON c.id = r.chunk_id "
-                "JOIN cmap.source s ON s.id = c.source_id "
-                "WHERE r.retracted_at IS DISTINCT FROM s.retracted_at"
-            ).fetchall()
-        ]
-    return sum(
-        update("r.id", stale[start : start + RETRACTION_BATCH])
-        for start in range(0, len(stale), RETRACTION_BATCH)
-    )
+        return _sync_retraction(conn, "s.id", source_ids)
+    return _sync_retraction(conn, "r.id", _out_of_step(conn)[0])
 
 
 def _sync_conflicts(conn: Any, desired: dict[tuple[str, str], str]) -> int:
@@ -99,14 +110,14 @@ def _sync_conflicts(conn: Any, desired: dict[tuple[str, str], str]) -> int:
 
 def expire_exclusive_relations(conn: Any) -> dict[str, int]:
     """Recompute machine-owned expiry and conflicts without rewriting stable rows."""
+    differing, undated = _out_of_step(conn)
     stats = {
-        "retraction_synced": sync_relation_retraction(conn),
-        "valid_from_initialized": conn.execute(
-            "UPDATE cmap.relation r SET valid_from = s.effective_date "
-            "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
-            "WHERE c.id = r.chunk_id AND r.valid_from IS NULL "
-            "AND s.effective_date IS NOT NULL"
-        ).rowcount,
+        "retraction_synced": _sync_retraction(conn, "r.id", differing),
+        # In batches: as one statement it passed the 2-minute limit, which failed
+        # the linking run in its last step (2026-12-25).
+        "valid_from_initialized": _sync(
+            conn, "valid_from = s.effective_date", _UNDATED, "r.id", undated
+        ),
         "expired": 0,
         "corroborated": 0,
         "contradictions": 0,

@@ -177,7 +177,10 @@ def test_expired_evidence_hides_open_conflicts_from_current_views(db: Any) -> No
     assert list_rows(db) == []
 
 
-def test_replacement_chain_keeps_interval_starts_and_curated_end(db: Any) -> None:
+def test_replacement_chain_keeps_interval_starts_and_curated_end(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    monkeypatch.setattr(bitemporal, "RETRACTION_BATCH", 3)  # four relations: two batches
     _exclusive(db)
     budget = _entity(db, "Artifact", "Sample budget")
     alpha = _entity(db, "Role", "Alpha Lead")
