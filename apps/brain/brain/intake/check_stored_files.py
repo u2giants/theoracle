@@ -34,7 +34,9 @@ ORDER BY s.id LIMIT %s
 
 def _check(source_id: str, write: bool) -> str:
     try:
-        checked = papers.verdict(papers.stored_texts(source_id))
+        checked = papers.stored_verdict(source_id)
+        if checked is None:
+            return "no text"
         if write:
             papers.settle(source_id, checked)
     except Exception as exc:  # noqa: BLE001 - one file must not stop the rest; it stays unchecked

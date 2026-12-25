@@ -13,6 +13,7 @@ the file, so it is ``UNREADABLE``: never refused, and never passed either.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from typing import Any
 
 HEAD_CHARS = 3000
@@ -23,6 +24,7 @@ BUSINESS = "business"
 NOTHING_PERSONAL = "nothing_personal"
 KEEP = (BUSINESS, NOTHING_PERSONAL)
 IDENTITY = "person_identity"
+LOGIN = "login_details"
 CHECKED_ORIGINS = ("email", "teams_chat", "clickup")
 PASSED = "passed"
 PRIVATE = "private"
@@ -108,7 +110,7 @@ CRITERIA: dict[str, str] = {
         "A person's own bank or card details: a direct deposit form, a personal check, or "
         "a personal bank or card statement."
     ),
-    "login_details": (
+    LOGIN: (
         "A paper, note or screen that shows an actual password, passcode, access key, "
         "secret code or token, beside or without its user name. Not a login page or guide "
         "that only has empty fields or says a password is needed, and not a bare order, "
@@ -189,7 +191,27 @@ def verdict(texts: list[str]) -> str:
     return PASSED if readable(texts) else UNREADABLE
 
 
-def check_new_text(source_id: str, texts: list[str]) -> str:
+def split_papers(passages: Iterable[tuple[str, str | None]]) -> list[list[str]]:
+    """The passages of each paper: a ZIP holds several, and one can hide among the others."""
+    papers: dict[str | None, list[str]] = {}
+    for text, member in passages:
+        papers.setdefault(member, []).append(text)
+    return list(papers.values())
+
+
+def verdict_on(papers: list[list[str]]) -> str:
+    """One verdict for the file; one private paper in a ZIP refuses all of it."""
+    checked = UNREADABLE
+    for texts in papers:
+        found = verdict(texts)
+        if found not in KEPT:
+            return found
+        if found == PASSED:
+            checked = PASSED
+    return checked
+
+
+def check_new_text(source_id: str, papers: list[list[str]]) -> str:
     """The verdict on text just read; a file a person passed is not judged again."""
     from brain.db import get_pool  # noqa: PLC0415
 
@@ -198,7 +220,7 @@ def check_new_text(source_id: str, texts: list[str]) -> str:
             "SELECT file_check FROM cmap.source WHERE id = %s::uuid AND file_check_version = %s",
             (source_id, BY_HAND),
         ).fetchone()
-    return PASSED if row and row[0] == PASSED else verdict(texts)
+    return PASSED if row and row[0] == PASSED else verdict_on(papers)
 
 
 def record_check(source_id: str, checked: str | None) -> None:
@@ -215,15 +237,22 @@ def record_check(source_id: str, checked: str | None) -> None:
         conn.commit()
 
 
-def stored_texts(source_id: str) -> list[str]:
+def stored_verdict(source_id: str) -> str | None:
+    """The verdict on a file already stored; ``None`` when it has no passages."""
     from brain.db import get_pool  # noqa: PLC0415
+    from brain.intake.screen import contains_secret  # noqa: PLC0415
 
     with get_pool().connection() as conn:
         rows = conn.execute(
-            "SELECT text FROM cmap.chunk WHERE source_id = %s::uuid ORDER BY ordinal",
+            "SELECT text, locator->>'archive_member' FROM cmap.chunk "
+            "WHERE source_id = %s::uuid ORDER BY ordinal",
             (source_id,),
         ).fetchall()
-    return [row[0] for row in rows]
+    if not rows:
+        return None
+    if any(contains_secret(text, None) for text, _ in rows):
+        return LOGIN  # refused without showing the password to a model
+    return verdict_on(split_papers(rows))
 
 
 def settle(source_id: str, checked: str) -> None:
@@ -253,10 +282,9 @@ def closed_as_private(source_id: str) -> bool:
         return False
     if row[0] == PRIVATE or row[1] == "private_paper":
         return True
-    texts = stored_texts(source_id) if row[0] is None else []
-    if not texts:
+    checked = stored_verdict(source_id) if row[0] is None else None
+    if checked is None:
         return False
-    checked = verdict(texts)
     settle(source_id, checked)
     return checked not in KEPT
 
@@ -269,6 +297,7 @@ __all__ = [
     "IDENTITY",
     "KEEP",
     "KEPT",
+    "LOGIN",
     "PASSED",
     "SSN",
     "UNREADABLE",
@@ -281,6 +310,8 @@ __all__ = [
     "readable",
     "record_check",
     "settle",
-    "stored_texts",
+    "split_papers",
+    "stored_verdict",
     "verdict",
+    "verdict_on",
 ]
