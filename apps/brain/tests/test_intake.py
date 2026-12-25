@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from test_flat import _seed_text
 
 from brain import storage as storage_mod
-from brain.config import get_settings
+from brain.config import ENTITY_VECTOR_DIR, get_settings
 
 FIXTURE_FILES = [
     "licensing-approval-procedure.pdf",
@@ -210,6 +210,8 @@ def test_import_folder_sets_department_hint(
     department.mkdir()
     (department / "policy.pdf").write_bytes(b"%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n")
     (tmp_path / "notes.txt").write_bytes(b"plain notes")
+    (tmp_path / ENTITY_VECTOR_DIR).mkdir()  # the brain's own files are not documents
+    (tmp_path / ENTITY_VECTOR_DIR / "part.txt").write_bytes(b"not a document")
     monkeypatch.setattr(
         get_settings(), "brain_import_dir", str(tmp_path), raising=False
     )
