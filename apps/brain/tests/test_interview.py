@@ -1159,6 +1159,15 @@ def test_overview_preview_matches_the_real_send(
     assert next(q for q in body["questions"] if q["id"] == by_person)["next_target"] is None
 
 
+def test_question_name_index_files_new_names_at_once(db: Any) -> None:
+    """#1920: names left in its unsorted part made each of 5,000 lookups take 9 ms."""
+    options = db.execute(
+        "SELECT reloptions FROM pg_class "
+        "WHERE oid = 'cmap.open_question_entity_ids_gin_idx'::regclass"
+    ).fetchone()[0]
+    assert options == ["fastupdate=off"]
+
+
 def test_overview_reads_the_evidence_once_for_all_questions(
     db: Any, client: Any, admin_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
