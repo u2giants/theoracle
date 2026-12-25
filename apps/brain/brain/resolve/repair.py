@@ -49,7 +49,7 @@ SAMPLE = 200
 
 BRACKETS = re.compile(r"\s*[(（][^)）]*[)）]")
 SEVERAL = re.compile(r"[,;/&+]|\b(?:and|or|to)\b", re.IGNORECASE)  # "Ann and Bob" is no person
-CUSTOMER_CODE = re.compile(r"[a-z]{2,4}\d{2,4}")
+CUSTOMER_CODE = re.compile(r"([a-z]{2,4})\d{2,4}")
 # Words that end many company names and tell none apart.
 COMPANY_WORDS = frozenset(
     "ag brand co company corp corporation enterpris entertainment group holding inc ip llc "
@@ -87,17 +87,27 @@ def borne_out(entity_type: str, name: str, written: list[str]) -> bool:
     while len(core) > 1 and core[-1] in COMPANY_WORDS:
         core.pop()
     whole, head = "".join(words), "".join(core[:2])
+    initials = "".join(word[0] for word in words)
     for alias in spelled:
         compact = alias.replace(" ", "")
         if head in compact or _alike(compact, whole, 0.85):
             return True
-        if (
-            entity_type == "Customer"
-            and CUSTOMER_CODE.fullmatch(compact)
-            and compact[0] == whole[0]
-        ):
+        # A customer code starts with the name's first letters or its initials.
+        code = CUSTOMER_CODE.fullmatch(compact) if entity_type == "Customer" else None
+        if code and (whole.startswith(code[1]) or initials.startswith(code[1])):
             return True
     return False
+
+
+def _has_last_name(alias: str, first: str, last: str) -> bool:
+    """Whether a written name holds the last name; "li" is not in "lin"."""
+    words = alias.split()
+    if len(last) < 4:
+        return last in words or alias in (first + last, first[0] + last)
+    # "ann stonemailto…", "astone"
+    return last in alias if len(words) == 1 else any(
+        w == last or w.startswith(last + "mailto") for w in words
+    )
 
 
 def _person_borne_out(first: str, last: str, spelled: list[str]) -> bool:
@@ -105,7 +115,7 @@ def _person_borne_out(first: str, last: str, spelled: list[str]) -> bool:
     own = other = 0
     for alias in spelled:
         words, compact = alias.split(), alias.replace(" ", "")
-        if last in compact:
+        if _has_last_name(alias, first, last):
             own += 1
             # "ann stone", "stone ann", "astone"
             fits = fits or first in compact or compact.startswith(first[0])
