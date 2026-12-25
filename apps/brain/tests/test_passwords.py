@@ -394,3 +394,8 @@ def test_a_code_like_a_year_goes_only_from_its_own_message(
     assert rows[-1]["body_text"] == texts[-1]
     copy = "\n".join(f"Kim: {text}" for text in texts)
     assert clean(copy) == copy.replace("Kim: 2026\n", f"Kim: {PASSWORD_REMOVED}\n")
+
+
+def test_api_keys_in_a_sentence_are_asked_about(asked: list[str]) -> None:
+    text = f"API keys in the code: the system key ({PW} for the ERP) must be changed"
+    assert clean_passages([text]) == [text.replace(PW, PASSWORD_REMOVED)]
