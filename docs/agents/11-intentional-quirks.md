@@ -374,7 +374,9 @@ Code: `apps/brain/brain/intake/private_papers.py`, `closed_as_private`, `checked
   picture, that has not passed is not shown and not used for answers. It changes no file, so off brings all back.
   `source_visible_sql` and `LIVE_SOURCE_SQL` carry it. Code that builds or keeps stored text passes
   `unchecked_files=True` or keeps its own filter, so the switch never clears or rewrites a report.
-- Email and chat conversations themselves, and ClickUp files, are not covered.
+- Each paper inside a ZIP is judged by itself, and one private paper refuses the whole ZIP.
+- Email and chat conversations themselves are not covered. ClickUp files are checked, but the switch above
+  does not hide them.
 
 ## AI cost totals are estimates and never stop a call (#520 H5, 2026-12-25)
 
