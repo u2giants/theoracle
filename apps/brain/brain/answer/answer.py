@@ -4517,57 +4517,57 @@ def _local_answer(
     with _timed("embed"):
         vector = embed_texts([question], settings, usage)[0]
     strategies: list[str] = []
-    with _timed("entities"):
-        # #768: the whole stage, pool wait included, has a hard cap.
-        entity_strategies: list[str] = []
-        entity_future = _ARM_POOL.submit(
-            contextvars.copy_context().run,
-            lambda: _select_entities(
-                question, vector, include_history, function_ids, entity_strategies
-            ),
-        )
-        try:
-            entities = entity_future.result(timeout=ENTITY_STAGE_TIMEOUT_S)
-            strategies.extend(entity_strategies)
-        except FuturesTimeout:
-            logger.warning(
-                "answer stage entities timed out after %.0fs; answering without them",
-                ENTITY_STAGE_TIMEOUT_S,
-            )
-            strategies.append("skipped_entities_timeout")
-            entities = []
-    # #768: arms that need only the question start now and run in parallel
-    # with graph, chunks and each other, instead of one after another.
-    early = {
-        "item_trace": _prefetch(lambda: item_trace_items(question)),
-        "clickup_duration": _prefetch(lambda: _measured_items(question)),
-        "flow": _prefetch(lambda: _flow_items(function_ids, include_history, question)),
-        "decisions": _prefetch(
-            lambda: _select_decisions(vector, function_ids, include_history, settings)
-        ),
-        "function_reports": _prefetch(
-            lambda: _function_report_items(
-                prioritized_report_ids or function_ids,
-                include_history,
-                level=1,
-                prioritize=prioritized_report_ids is not None,
-            )
-        ),
-    }
-    if with_company_report:
-        early["company_report"] = _prefetch(
-            lambda: _function_report_items(None, include_history, level=2)
-        )
-    if is_journey_question(question):
-        early["journey"] = _prefetch(journey_items)
     retrieval = _ChunkRetrieval()
     # #1920: the passage searches that need only the question start now and run
-    # beside the graph step.
+    # beside the entity and graph steps.
     with _SearchBeside(
         lambda graph: _search_beside(
             graph, vector, include_history, function_ids, question, strategies, retrieval
         )
     ) as beside:
+        with _timed("entities"):
+            # #768: the whole stage, pool wait included, has a hard cap.
+            entity_strategies: list[str] = []
+            entity_future = _ARM_POOL.submit(
+                contextvars.copy_context().run,
+                lambda: _select_entities(
+                    question, vector, include_history, function_ids, entity_strategies
+                ),
+            )
+            try:
+                entities = entity_future.result(timeout=ENTITY_STAGE_TIMEOUT_S)
+                strategies.extend(entity_strategies)
+            except FuturesTimeout:
+                logger.warning(
+                    "answer stage entities timed out after %.0fs; answering without them",
+                    ENTITY_STAGE_TIMEOUT_S,
+                )
+                strategies.append("skipped_entities_timeout")
+                entities = []
+        # #768: arms that need only the question start now and run in parallel
+        # with graph, chunks and each other, instead of one after another.
+        early = {
+            "item_trace": _prefetch(lambda: item_trace_items(question)),
+            "clickup_duration": _prefetch(lambda: _measured_items(question)),
+            "flow": _prefetch(lambda: _flow_items(function_ids, include_history, question)),
+            "decisions": _prefetch(
+                lambda: _select_decisions(vector, function_ids, include_history, settings)
+            ),
+            "function_reports": _prefetch(
+                lambda: _function_report_items(
+                    prioritized_report_ids or function_ids,
+                    include_history,
+                    level=1,
+                    prioritize=prioritized_report_ids is not None,
+                )
+            ),
+        }
+        if with_company_report:
+            early["company_report"] = _prefetch(
+                lambda: _function_report_items(None, include_history, level=2)
+            )
+        if is_journey_question(question):
+            early["journey"] = _prefetch(journey_items)
         # C2/#768: a slow or failing graph store degrades the answer instead of failing it.
         nodes, edges = _optional(
             "graph_context",

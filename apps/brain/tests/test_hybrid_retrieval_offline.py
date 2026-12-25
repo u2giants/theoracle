@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import threading
 from contextlib import nullcontext
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -132,6 +134,51 @@ def test_hybrid_budget_caps_shown_records_and_binds_citations(
     assert [cite["quote"] for cite in result["citations"]] == [
         item["text"] for item in records
     ]
+
+
+def test_the_passage_search_starts_before_the_entity_step_ends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1920: the searches that need only the question do not wait for entities."""
+    searching = threading.Event()
+    seen: list[bool] = []
+
+    def beside(graph: Any, *_: Any) -> list[Any]:
+        searching.set()
+        graph.result(timeout=10)
+        return []
+
+    def entities(*_: Any) -> list[Any]:
+        seen.append(searching.wait(timeout=5))
+        return []
+
+    stubs = {
+        "get_pool": lambda: SimpleNamespace(connection=lambda: nullcontext(None)),
+        "embed_texts": lambda *_: [[1.0]],
+        "_second_connection_free": lambda: True,
+        "_search_beside": beside,
+        "_select_entities": entities,
+        "_graph_context": lambda *_: ([], []),
+        "_expand_parent_threads": lambda *_: [],
+        "_quotes_for": lambda *_: [],
+        "disagreement_lines": lambda *_, **__: [],
+        "_function_report_items": lambda *_, **__: ([], [], []),
+        "_flow_items": lambda *_: [],
+        "_select_decisions": lambda *_: ([], []),
+        "_ask": lambda *_, **__: {"answer_md": "", "citations": []},
+        "_mark_disputed": lambda *_: None,
+    }
+    for name, stub in stubs.items():
+        monkeypatch.setattr(answer, name, stub)
+
+    answer._local_answer(
+        "What happened?",
+        [],
+        SimpleNamespace(brain_answer_context_tokens=150),
+        {},
+    )
+
+    assert seen == [True]
 
 
 def test_exact_code_operational_record_leads() -> None:
