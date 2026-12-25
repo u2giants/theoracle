@@ -42,6 +42,7 @@ from typing import Any
 import httpx
 from psycopg.types.json import Json
 
+from brain import heartbeat
 from brain.config import Settings, get_settings
 from brain.contradictions import after_source_relations
 from brain.db import PASSAGE_KIND_SQL, current_lane, get_pool
@@ -1991,11 +1992,11 @@ def _claim_sibling_message_jobs(
                 continue
             conn.execute(
                 "UPDATE cmap.job SET state = 'running', attempts = attempts + 1, "
-                "started_at = now(), "
+                "started_at = now(), worker_id = %s, "
                 "payload = (payload - 'skipped') "
                 "|| jsonb_build_object('generation', %s::text) "
                 "WHERE id = %s",
-                (first_chunk, jid),
+                (heartbeat.claimant(), first_chunk, jid),
             )
             claimed_jobs.append((jid, str(sid), first_chunk))
         conn.commit()
