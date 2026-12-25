@@ -12,6 +12,7 @@ from contextlib import nullcontext
 from typing import Any
 
 import pytest
+from conftest import reseed
 
 from brain import directory_sync
 from brain.config import Settings, get_settings
@@ -22,7 +23,6 @@ from brain.directory_sync import (
     run_directory_sync,
 )
 from brain.function_assign import function_for_label
-from brain.migrate import migrate
 
 
 @pytest.fixture(autouse=True)
@@ -292,7 +292,7 @@ def test_directory_department_title_written_and_map_to_function(db: Any) -> None
     profile fields when present, and map to a function through the C1
     aliases (the mapping the assignment prior uses; not the external
     directory)."""
-    migrate()
+    reseed()
     employee_id = _employee(db, "mapped@example.invalid")
     apply_directory(
         db,

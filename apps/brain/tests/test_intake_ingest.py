@@ -859,9 +859,7 @@ def test_rag_only_upgrade_to_full_on_unchanged_content_queues_classify_extract(
 
 def test_never_ingested_kept_threads_come_first(db: Any) -> None:
     """#768: a whole-corpus run reaches new kept threads before re-walking old ones."""
-    from brain.migrate import migrate
 
-    migrate()
     db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread")
     sid = db.execute(
         "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes) "

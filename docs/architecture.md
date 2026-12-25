@@ -104,6 +104,7 @@ Teams user adds The Oracle app to a meeting/chat
 Azure Bot Service -> /api/teams/bot/messages
   • verifies Bot Framework auth via MICROSOFT_BOT_APP_ID/PASSWORD
   • strips the @mention and parses join/listen/start commands
+  • refuses anyone the brain does not confirm as an active employee
   • uses Teams meeting context for joinUrl when available
   • otherwise asks the user to include the meeting link
   • creates the Recall live bot

@@ -17,7 +17,6 @@ import pytest
 from brain.intake import clickup, gate, graph_chats, graph_mail
 from brain.intake.ingest import render_thread
 from brain.intake.screen import EMPTY_HASH, contains_secret, screen
-from brain.migrate import migrate
 
 # Built at runtime so no credential-shaped literal sits in the repository.
 FAKE_KEY = "AKIA" + "Q" * 16
@@ -139,7 +138,6 @@ def _cleanup(db: Any) -> None:
 
 
 def test_mail_store_never_persists_credential_and_restart_keeps_it_out(db: Any) -> None:
-    migrate()
     _cleanup(db)
     try:
         bad = graph_mail._item(
@@ -172,7 +170,6 @@ def test_mail_store_never_persists_credential_and_restart_keeps_it_out(db: Any) 
 
 
 def test_chat_store_never_persists_credential(db: Any) -> None:
-    migrate()
     _cleanup(db)
     try:
         it = graph_chats.Item(
@@ -225,7 +222,6 @@ def test_ingest_run_reblanks_refilled_secret_row(
 
     monkeypatch.setenv("BRAIN_INTAKE_MAX_USD", "5")
     get_settings.cache_clear()
-    migrate()
     _cleanup(db)
     try:
         db.execute(
@@ -247,9 +243,7 @@ def test_legacy_rows_screened_and_blanked(db: Any) -> None:
     from psycopg.types.json import Json
 
     from brain.intake.ingest import screen_legacy_rows
-    from brain.migrate import migrate
 
-    migrate()
     cred = "pass" + "word: hunter" + "22"
     with db.cursor() as cur:
         cur.execute("DELETE FROM cmap.intake_item WHERE origin = 'email'")
