@@ -301,3 +301,10 @@ def test_other_sources_never_ask(db: Any, monkeypatch: pytest.MonkeyPatch) -> No
         db.commit()
         assert email_files.may_read(source_id)
     assert seen == []
+
+
+def test_reports_of_figures_are_routine_not_explanations():
+    """A forecast or scorecard shows numbers, not how the company works (#2047)."""
+    for word in ("forecast", "performance", "security report"):
+        assert word in email_files.CRITERIA["routine_item"]
+        assert word not in email_files.CRITERIA[email_files.READ]
