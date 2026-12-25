@@ -399,7 +399,9 @@ Code: `card_shown_sql`, `written_from_visible_sql`, `_already_decided`, `135_rec
 Code: `strip_passwords`, `contains_secret`, `apps/brain/brain/intake/passwords.py`
 
 - `screen` still blanks a whole message that labels its credential ("password: x"). `strip_passwords` handles the rest: a value on its own line, in the next message, or a login code. It removes only the value and leaves `[password removed]`.
-- It runs where Teams and Outlook messages are fetched, before the intake lock, and again when a conversation is turned into a source, because older stored messages were never checked. A cleaned message is also saved clean: the model can answer differently next time, and an unchanged conversation must not get a new version. ClickUp is not covered.
+- It runs where Teams and Outlook messages are fetched, before the intake lock, and again when a conversation is turned into a source, because older stored messages were never checked. A cleaned message is also saved clean: the model can answer differently next time, and an unchanged conversation must not get a new version.
+- Everything read from ClickUp (tasks, pages, files, pictures) is cleaned in `read_source`, just before its passages are stored (`clean_passages`). The stored file keeps the value, so a passage must never be made from it another way.
+- A private key is cut as a whole, without a model.
 - A cheap word check picks the lines to ask about, so most messages cost nothing.
-- When the model cannot be reached the read fails and is tried again. When it answers but the answer is unusable, `_suspects` removes what the word check itself points at: one message must not stop a mailbox. That can cost a real number, so it must stay rare, and a re-read never saves such a guess over the stored message.
+- When the model cannot be reached, or no model is set, the read fails and is tried again. When it answers but the answer is unusable, `_suspects` removes what the word check itself points at: one message must not stop a mailbox. That can cost a real number, so it must stay rare, and a re-read never saves such a guess over the stored message.
 - Its errors never quote the reply, because the reply holds the password.

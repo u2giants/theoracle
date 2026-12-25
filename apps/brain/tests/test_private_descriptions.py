@@ -11,6 +11,7 @@ import pytest
 
 from brain import private_descriptions as pd
 from brain.config import get_settings
+from brain.extract.relations import _is_billing_error
 
 
 def _chat(replies: list[str] | None = None) -> Any:
@@ -129,6 +130,27 @@ def test_it_stops_for_good_on_money_or_failures(
     report = _run(db, payload)
     assert (report["stopped"], report["judged"] + report["failed"]) == (stopped, 1)
     assert db.execute("SELECT count(*) FROM cmap.job WHERE state = 'queued'").fetchone()[0] == 0
+
+
+def test_a_billing_refusal_keeps_the_place_and_fails_the_job(
+    db: Any, items: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refused(*_a: Any, **_k: Any) -> dict[str, Any]:
+        raise pd.PrivateCountError("HTTP 402: insufficient credits")
+
+    monkeypatch.setattr(pd, "stage_chat", refused)
+    job = db.execute(
+        "INSERT INTO cmap.job (kind, payload, state) VALUES (%s, %s, 'running') RETURNING id",
+        (pd.KIND, json.dumps({"judged": 5})),
+    ).fetchone()[0]
+    db.commit()
+    with pytest.raises(pd.PrivateCountRefusedError) as refusal:
+        pd.handle_count_private_descriptions({"id": job, "payload": {"judged": 5}})
+    assert _is_billing_error(refusal.value)
+    saved = db.execute("SELECT payload FROM cmap.job WHERE id = %s", (job,)).fetchone()[0]
+    db.commit()
+    assert (saved["after"], saved["judged"], saved["failed"]) == (pd.FIRST, 5, 0)
+    assert "report" not in saved
 
 
 def test_a_reply_without_a_price_is_not_counted(monkeypatch: pytest.MonkeyPatch) -> None:

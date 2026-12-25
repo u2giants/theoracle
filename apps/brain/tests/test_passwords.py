@@ -11,7 +11,12 @@ import pytest
 
 from brain.intake import graph_chats, graph_mail, ingest, passwords
 from brain.intake.mail_copies import same_text
-from brain.intake.passwords import PASSWORD_REMOVED, PasswordCheckError, strip_passwords
+from brain.intake.passwords import (
+    PASSWORD_REMOVED,
+    PasswordCheckError,
+    clean_passages,
+    strip_passwords,
+)
 from tests.test_intake_graph_chats import PERSON_A, SINCE, human, make_client
 from tests.test_intake_screen import T0, mail
 
@@ -257,3 +262,93 @@ def test_an_unchanged_chat_collected_again_does_not_change(db: Any) -> None:
         db.execute("DELETE FROM cmap.intake_item WHERE thread_key = %s", (key,))
         db.execute("DELETE FROM cmap.intake_thread WHERE thread_key = %s", (key,))
         db.commit()
+
+
+@pytest.mark.parametrize("name", ["DB_PASSWORD", "DO_ACCESS_KEY", "MAIL_API_KEY", "JWT_SECRET", "APP_TOKEN"])
+def test_a_settings_page_keeps_its_lines_without_the_value(asked: list[str], name: str) -> None:
+    text = f"# ENV localhost\n{name}={PW}\nDB_NAME=postgres"
+    assert clean_passages([text]) == [f"# ENV localhost\n{name}={PASSWORD_REMOVED}\nDB_NAME=postgres"]
+
+
+def test_a_private_key_goes_as_a_whole_across_passages(asked: list[str]) -> None:
+    start, end = (f"-----{word} RSA PRIVATE KEY-----" for word in ("BEGIN", "END"))
+    assert clean_passages(
+        [f"JWT\n{start}\nAAAA", "BBBB\nCCCC", f"DDDD\n{end}\nnext step", f"DDDD\n{end}\nnext step two"]
+    ) == [
+        f"JWT\n{PASSWORD_REMOVED}",
+        PASSWORD_REMOVED,
+        f"{PASSWORD_REMOVED}\nnext step",
+        f"{PASSWORD_REMOVED}\nnext step two",
+    ]
+    whole = f"a {start} AAAA {end} b {start} BBBB {end} c"
+    assert clean_passages([whole, "d"]) == [f"a {PASSWORD_REMOVED} b {PASSWORD_REMOVED} c", "d"]
+    assert asked == []
+
+
+def _answers(monkeypatch: pytest.MonkeyPatch, *marks: dict[str, Any]) -> None:
+    reply = json.dumps({"secrets": list(marks)})
+    monkeypatch.setattr(
+        passwords, "stage_chat", lambda *_a, **_k: {"choices": [{"message": {"content": reply}}]}
+    )
+
+
+def test_a_code_does_not_break_a_date_or_an_id(
+    asked: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _answers(monkeypatch, {"line": 0, "value": "2026"})
+    message = {
+        "id": "AAA-2026",
+        "receivedDateTime": "2026-11-11T09:05:00Z",
+        "body": {"contentType": "text", "content": "the pin is 2026"},
+    }
+    strip_passwords([message])
+    assert message["id"] == "AAA-2026"
+    assert message["receivedDateTime"] == "2026-11-11T09:05:00Z"
+    assert message["body"]["content"] == f"the pin is {PASSWORD_REMOVED}"  # type: ignore[index]
+
+
+def test_a_mark_on_the_wrong_line_still_counts_and_an_invented_one_does_not(
+    asked: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _answers(monkeypatch, {"line": 0, "value": PW})
+    rows = _rows("password", PW)
+    assert strip_passwords(rows) == (1, False)
+    assert rows[1]["body_text"] == PASSWORD_REMOVED
+    passwords._ask.cache_clear()
+    _answers(monkeypatch, {"line": 0, "value": "not in the text"})
+    rows = _rows("password", PW)
+    assert strip_passwords(rows) == (1, True)
+    assert rows[1]["body_text"] == PASSWORD_REMOVED
+
+
+def test_without_a_model_nothing_is_stored_unchecked(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(passwords, "stage_model", lambda *_a: None)
+    with pytest.raises(PasswordCheckError):
+        clean_passages([f"DB_PASSWORD={PW}"])
+    assert clean_passages(["PO 4471 ships"]) == ["PO 4471 ships"]
+
+
+@pytest.mark.parametrize("item_type", ["doc_page", None])
+def test_a_clickup_source_is_read_without_the_password(
+    db: Any, storage: Any, asked: list[str], monkeypatch: pytest.MonkeyPatch, item_type: str | None
+) -> None:
+    from brain.read import pipeline
+
+    monkeypatch.setattr(pipeline, "embed_and_store", lambda *_a, **_k: None)
+    monkeypatch.setattr(pipeline.function_assign_mod, "assign_sources_functions", lambda *_a, **_k: None)
+    path = f"test/{uuid4()}.txt"
+    storage.upload(path, f"Setup\nDB_PASSWORD={PW}\nDB_NAME=postgres".encode(), "text/plain")
+    source_id = db.execute(
+        "INSERT INTO cmap.source (kind, title, original_filename, storage_path, sha256, bytes, "
+        "origin, provider_item_type) VALUES ('text', 'Setup', 'setup.txt', %s, %s, 40, 'clickup', %s) "
+        "RETURNING id::text",
+        (path, path, item_type),
+    ).fetchone()[0]
+    db.commit()
+    pipeline.handle_read_source({"payload": {"source_id": source_id}})
+    texts = " ".join(
+        r[0]
+        for r in db.execute("SELECT text FROM cmap.chunk WHERE source_id = %s", (source_id,)).fetchall()
+    )
+    assert PW not in texts
+    assert f"DB_PASSWORD={PASSWORD_REMOVED}" in texts and "DB_NAME=postgres" in texts
