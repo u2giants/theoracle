@@ -449,4 +449,3 @@ def test_the_newest_text_of_a_department_and_the_company_is_not_pruned(db: Any) 
     assert db.execute(
         "SELECT report_md FROM cmap.community WHERE id = %s", (department,)
     ).fetchone() in (None, (None,))
-
