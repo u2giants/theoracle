@@ -137,7 +137,19 @@ export function ProcessFlow({ flowId }: { flowId: string }) {
       <LoadState error={error} loading={!flow && !error} />
       {flow && (
         <>
-          <h1 className="text-2xl font-semibold">{flow.title}</h1>
+          <div className="flex items-start justify-between gap-3">
+            <h1 className="text-2xl font-semibold">{flow.title}</h1>
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="rounded border px-3 py-1 text-sm print:hidden"
+            >
+              Print as a draft procedure
+            </button>
+          </div>
+          <p className="hidden text-sm font-medium print:block">
+            Draft procedure. Oracle wrote it from what people do. Nobody has approved it yet.
+          </p>
           {flow.function && (
             <Link className="text-sm underline" href={`/map/function/${flow.function.key}`}>
               {flow.function.name}

@@ -12,7 +12,7 @@ import logging
 import uuid
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from brain.answer.answer import HISTORY_TURNS, AnswerError, answer_question
@@ -49,8 +49,13 @@ class AnswerBody(BaseModel):
 def post_answer(
     body: AnswerBody,
     user: Annotated[User, Depends(current_user)],
+    x_viewing_as: Annotated[str, Header()] = "",
 ) -> dict[str, Any]:
-    """Answer one question with citations back to sources."""
+    """Answer one question with citations back to sources.
+
+    An admin viewing as an employee is not that employee asking, so nothing is
+    added to the employee's conversations or unanswered questions.
+    """
     question = (body.question or "").strip()
     if not question:
         raise HTTPException(status_code=400, detail="question is required")
@@ -65,9 +70,11 @@ def post_answer(
     history = [{"role": turn.role, "content": turn.content} for turn in body.history][
         -HISTORY_TURNS:
     ]
-    conversation_id = open_conversation(body.conversation_id, user.employee_id)
-    with question_connections(), get_pool().connection() as conn:
-        history = history_of(conn, conversation_id, user.employee_id) or history
+    conversation_id = None
+    if not x_viewing_as:
+        conversation_id = open_conversation(body.conversation_id, user.employee_id)
+        with question_connections(), get_pool().connection() as conn:
+            history = history_of(conn, conversation_id, user.employee_id) or history
     with answering():
         try:
             result = answer_question(
@@ -88,6 +95,8 @@ def post_answer(
             ) from exc
         # C2/B1: every answer states how current the mail is (#768).
         result["records_freshness"] = safe_mail_freshness()
+    if conversation_id is None:
+        return result
     result["conversation_id"] = conversation_id
     try:
         result.update(record_turn(conversation_id, question, result))
