@@ -92,7 +92,10 @@ export function ContradictionsClient() {
               </p>
               <div className="mt-2 grid gap-2 sm:grid-cols-2">
                 <Statement row={row} side="relation_a" />
-                <Statement row={row} side="relation_b" />
+                {/* A fact that employees dispute has the same statement on both sides. */}
+                {row.relation_b.id !== row.relation_a.id && (
+                  <Statement row={row} side="relation_b" />
+                )}
               </div>
               <div className="mt-2 flex flex-wrap gap-2">
                 {row.entities.map((entity) => (

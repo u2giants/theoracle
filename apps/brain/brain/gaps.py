@@ -31,7 +31,6 @@ from psycopg.types.json import Json
 from brain.api.flows import company_chain
 from brain.db import get_pool
 from brain.extract.normalize import normalize_name
-from brain.feedback import disputed_questions
 from brain.flow_understanding import is_stale, load_main_flows
 from brain.insights import insight_shown_sql, open_contradictions
 
@@ -40,8 +39,6 @@ logger = logging.getLogger(__name__)
 # Shown and kept per kind; the rest wait their turn. Closing looks at all.
 MAX_PER_KIND = 40
 SINGLE_SOURCE_MENTIONS = 10
-# These repeat what a colleague asked.
-ASKED_KINDS = ("unanswered_question", "disputed_answer")
 
 
 @dataclass
@@ -211,19 +208,9 @@ def _contradiction_gaps(conn: Any) -> Iterable[Gap]:
         yield Gap(
             "contradiction", contradiction_id,
             f"Which is right today? {summary}",
-            "The written rule and the practice differ." if practice else "Two sources disagree.",
+            "The written rule and the practice differ." if practice else "What is on record is disputed.",
             "none", 45, function_ids[0] if len(function_ids) == 1 else None,
             source_ids=[source_a, source_b],
-        )
-
-
-def _disputed_gaps(conn: Any) -> Iterable[Gap]:
-    for note_id, question, people in disputed_questions(conn):
-        yield Gap(
-            "disputed_answer", note_id, f"What is right today: {question}",
-            "Whoever does this work says Oracle's answer is wrong." if people == 1
-            else f"{people} people say Oracle's answer is wrong.",
-            "none", 60,
         )
 
 
@@ -292,7 +279,6 @@ def find_gaps(conn: Any) -> list[Gap]:
         *_function_gaps(conn, flows),
         *_insight_gaps(conn),
         *_contradiction_gaps(conn),
-        *_disputed_gaps(conn),
         *_exception_gaps(conn),
         *_single_source_gaps(conn),
         *_people_gaps(conn),
@@ -369,8 +355,8 @@ def load_gaps(
         for r in conn.execute(
             "SELECT id::text, kind, question, why, function_id::text, target_role, value_score, "
             f"flow_id::text, first_seen_at FROM cmap.gap g WHERE state = 'open' AND {shown_sql} "
-            "AND (%s OR NOT kind = ANY(%s)) ORDER BY value_score DESC, key",
-            [*shown_params, asked, list(ASKED_KINDS)],
+            "AND (%s OR kind <> 'unanswered_question') ORDER BY value_score DESC, key",
+            [*shown_params, asked],
         ).fetchall()
     ]
 

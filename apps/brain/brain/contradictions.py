@@ -828,7 +828,7 @@ def _disagreement_rows(
         "SELECT ct.id::text, ct.kind, ct.summary, "
         "ra.quote, ra.description, ra.rel_type, ra.stance, sa.title, sa.effective_date, "
         "rb.quote, rb.description, rb.rel_type, rb.stance, sb.title, sb.effective_date, "
-        "sa.id::text, sb.id::text "
+        "sa.id::text, sb.id::text, ra.id = rb.id "
         "FROM cmap.contradiction ct "
         "JOIN cmap.relation ra ON ra.id = ct.relation_a "
         "JOIN cmap.relation rb ON rb.id = ct.relation_b "
@@ -850,7 +850,9 @@ def _disagreement_rows(
         {
             "id": row[0],
             "kind": str(row[1]),
-            "source_ids": [row[15], row[16]],
+            "source_ids": [row[15]] if row[17] else [row[15], row[16]],
+            # The same fact on both sides: employees dispute it (#520 G4).
+            "disputed": bool(row[17]),
             "summary": str(row[2]),
             "relation_a": {
                 "quote": str(row[3]),
@@ -880,7 +882,9 @@ def disagreement_evidence(
     return [
         {
             "text": (
-                f"sources disagree: {item['summary']} "
+                f"{item['summary']} ({item['relation_a']['source_title']})"
+                if item["disputed"]
+                else f"sources disagree: {item['summary']} "
                 f"({item['relation_a']['source_title']} vs {item['relation_b']['source_title']})"
             ),
             "source_ids": item["source_ids"],

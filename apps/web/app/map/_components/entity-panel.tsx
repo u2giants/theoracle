@@ -107,7 +107,8 @@ export function EntityPanel({
                 </div>
                 <p data-testid="entity-contradiction-summary">{item.summary}</p>
                 <div className="text-xs text-muted-foreground">
-                  {item.source_a_title} vs {item.source_b_title}
+                  {item.source_a_title}
+                  {item.source_b_title !== item.source_a_title && ` vs ${item.source_b_title}`}
                   {item.resolution ? ` · ${item.resolution}` : ''}
                 </div>
               </li>
