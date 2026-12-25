@@ -961,7 +961,6 @@ def _log_checks(
     verdicts: dict[int, str | None],
     copied: set[int],
     adopted: dict[int, str],
-    calc_ok: set[int],
     rechecked: dict[int, str],
 ) -> None:
     """One line per checked sentence, numbers and outcomes only, never its text."""
@@ -972,7 +971,7 @@ def _log_checks(
             outcome = "reworded"
         elif index in copied:
             outcome = "left_out_private_wording"
-        elif verdicts.get(index) == "supported" or index in calc_ok:
+        elif verdicts.get(index) == "supported":
             outcome = "kept"
         else:
             outcome = "left_out" if verdicts.get(index) else "left_out_unchecked"
@@ -1167,14 +1166,14 @@ def _verify_support_inner(
                 or _MARKER.search(sentence)
             )
         ):
-            heading = UNCITED_TAG in sentence and _is_heading(sentence)
             if UNCITED_TAG in sentence:
-                uncited += not heading
+                uncited += not _is_heading(sentence)
             else:
                 # One the check never reached says nothing about what is known.
                 lost += index not in sentence_by_index or verdicts.get(index) is not None
-            if not calc_failed and not heading and _has_factual_content(
-                sentence.removesuffix(UNCITED_TAG)
+            # Still listed when it looks like a heading: a bold claim can look like one.
+            if not calc_failed and _has_factual_content(
+                sentence.removesuffix(UNCITED_TAG).strip().strip("*_# ")
             ):
                 topic = _MARKER.sub("", sentence.removesuffix(UNCITED_TAG)).strip()
                 unknowns.append(f"Could not verify: {topic}")
@@ -1193,9 +1192,7 @@ def _verify_support_inner(
     # nor did one made mostly of statements without a source. The two are counted
     # apart: a few remarks must not tip an answer that lost little.
     kept = sum(1 for p in pieces if _has_factual_content(p))
-    _log_checks(
-        planned, verdicts, copied, adopted, calc_ok, {i: text for i, text, _ in rechecks}
-    )
+    _log_checks(planned, verdicts, copied, adopted, {i: text for i, text, _ in rechecks})
     logger.info(
         "sentence checks: kept=%d lost=%d uncited=%d calculations_failed=%d writer_abstained=%s",
         kept, lost, uncited, len(calc_failed), abstained,
