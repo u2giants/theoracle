@@ -1125,7 +1125,11 @@ def _drop_unrewritable(conn: psycopg.Connection, entity_ids: list[str]) -> None:
             "SELECT 1 FROM cmap.job j "
             "WHERE j.kind IN ('read_source', 'classify_extract', 'relations') "
             "AND j.state IN ('queued', 'running') "
-            "AND j.payload->>'source_id' = s.id::text))) "
+            "AND j.payload->>'source_id' = s.id::text) "
+            # Read, but its names are not linked yet.
+            "OR EXISTS (SELECT 1 FROM cmap.chunk c "
+            "JOIN cmap.mention m ON m.chunk_id = c.id "
+            "WHERE c.source_id = s.id AND m.entity_id IS NULL))) "
             "RETURNING e.id::text",
             (entity_ids,),
         ).fetchall()
