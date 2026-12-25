@@ -443,7 +443,7 @@ def test_single_message_retraction_preserves_siblings_and_suppresses_recollect(
     _roster(db, EMP_A, ["teams_chat"])
     _cursor(db, "teams_chat", **{EMP_A: T0})
     key = "chat1:m1"
-    _item(db, "teams_chat", "m1", key, "first secret plan", T0)
+    _item(db, "teams_chat", "m1", key, "first launch plan", T0)
     _item(db, "teams_chat", "m2", key, "second sibling note", T0 + timedelta(minutes=1))
     outcome, _ = ingest.ingest_thread(db, "teams_chat", key, "t", T0)
     db.commit()
@@ -475,7 +475,7 @@ def test_single_message_retraction_preserves_siblings_and_suppresses_recollect(
 
     # Re-collection (a retry, or Graph returning the message again) never restores it.
     th = graph_chats.Thread(thread_key=key, title="t")
-    th.items.append(graph_chats.Item("m1", key, None, T0, "first secret plan", {}, "h"))
+    th.items.append(graph_chats.Item("m1", key, None, T0, "first launch plan", {}, "h"))
     graph_chats.store(db, [th])
     still = db.execute(
         "SELECT retracted_at IS NOT NULL AND suppress_recollect FROM cmap.intake_item "
@@ -493,7 +493,7 @@ def test_single_message_retraction_preserves_siblings_and_suppresses_recollect(
         (key,),
     ).fetchone()[0]
     text = storage.download(new_path).decode()
-    assert "second sibling note" in text and "first secret plan" not in text
+    assert "second sibling note" in text and "first launch plan" not in text
 
 
 def _seed_graph(db: Any) -> tuple[str, str]:
