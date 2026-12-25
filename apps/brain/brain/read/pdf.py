@@ -11,6 +11,9 @@ and the chunk locator then carries ``visual: true``.
 from __future__ import annotations
 
 import io
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from typing import Any, NamedTuple
 
 import pypdfium2 as pdfium
 from PIL import Image
@@ -22,6 +25,7 @@ from brain.read.vision import (
     VisionError,
     build_visual_text,
     note_unreadable,
+    start_read_notes,
     visual_read,
 )
 
@@ -39,6 +43,8 @@ GRAPHIC_OBJECT_TYPES = (
 )
 RENDER_DPI = 150
 MAX_PDF_PAGES = 200
+# Each page waits a minute or more for its half-price batch answer (#2047).
+PAGES_TOGETHER = 8
 MAX_RENDER_DIM = 12_000
 MAX_RENDER_PIXELS = 50_000_000
 # Keep whitespace controls used for line and paragraph breaks.
@@ -147,6 +153,71 @@ def _read_mixed_page(
     return build_visual_text(described, native)
 
 
+class _PictureRead(NamedTuple):
+    """One page's text, with what its own thread counted and noted."""
+
+    text: str
+    locator: dict[str, object]
+    usage: dict[str, int]
+    notes: list[dict[str, Any]]
+
+
+class _Page(NamedTuple):
+    number: int
+    native: str
+    png: bytes | None
+    needs_vision: bool
+
+
+def _read_picture_page(page: _Page) -> _PictureRead:
+    """Read one page's picture. Runs in its own thread and context."""
+    assert page.png is not None
+    notes = start_read_notes()
+    usage: dict[str, int] = {}
+    locator: dict[str, object] = {"page": page.number}
+    if page.needs_vision:
+        visual = visual_read(page.png, "image/png", usage=usage, locator=dict(locator))
+        text = build_visual_text(visual, page.native)
+        locator["visual"] = True
+    else:
+        text = _read_mixed_page(page.png, page.native, locator, usage)
+    return _PictureRead(text, locator, usage, notes)
+
+
+def _read_pages(pages: list[_Page], usage: dict[str, int] | None) -> list[Chunk]:
+    """Read these pages' pictures at the same time; chunks stay in page order."""
+    with ThreadPoolExecutor(max_workers=PAGES_TOGETHER, thread_name_prefix="pdf-page") as pool:
+        # A copied context keeps the password check and the job's pricing tier.
+        reads = [
+            pool.submit(copy_context().run, _read_picture_page, page)
+            if page.png is not None
+            else None
+            for page in pages
+        ]
+    chunks: list[Chunk] = []
+    failure: Exception | None = None
+    for page, read in zip(pages, reads, strict=True):
+        if read is None:
+            chunks.extend(window_chunks(page.native, {"page": page.number}))
+            continue
+        try:
+            done = read.result()
+        except PictureSecretError:
+            raise  # withholds the whole file, whatever else went wrong
+        except Exception as exc:  # noqa: BLE001 - raised below, once every page is seen
+            failure = failure or exc
+            continue
+        for note in done.notes:
+            note_unreadable(note["locator"], note["note"])
+        if usage is not None:
+            for key, count in done.usage.items():
+                usage[key] = usage.get(key, 0) + count
+        chunks.extend(window_chunks(done.text, done.locator))
+    if failure is not None:
+        raise failure
+    return chunks
+
+
 def read_pdf(
     data: bytes, usage: dict[str, int] | None = None, *, page_vision: bool = True
 ) -> list[Chunk]:
@@ -166,6 +237,7 @@ def read_pdf(
             raise PdfReadError("encrypted PDF cannot be read") from exc
         raise PdfReadError("PDF could not be opened") from exc
     chunks: list[Chunk] = []
+    waiting: list[_Page] = []
     try:
         with pdfium_lock:
             total_pages = len(document)
@@ -193,23 +265,18 @@ def read_pdf(
                     )
                 finally:
                     page.close()
-            locator: dict[str, object] = {"page": page_number + 1}
             if not page_vision and (needs_vision or has_diagram):
                 # C3: a visible capture gap, never a silent drop.
                 note_unreadable(
-                    locator,
+                    {"page": page_number + 1},
                     "page image not read: ClickUp image reading is off"
                     + (" (scanned or low-text page)" if needs_vision else " (diagram)"),
                 )
-            if png is None:
-                text = native
-            elif needs_vision:
-                visual = visual_read(png, "image/png", usage=usage, locator=dict(locator))
-                text = build_visual_text(visual, native)
-                locator["visual"] = True
-            else:
-                text = _read_mixed_page(png, native, locator, usage)
-            chunks.extend(window_chunks(text, locator))
+            waiting.append(_Page(page_number + 1, native, png, needs_vision))
+            if sum(page.png is not None for page in waiting) == PAGES_TOGETHER:
+                chunks.extend(_read_pages(waiting, usage))
+                waiting = []
+        chunks.extend(_read_pages(waiting, usage))
     except (PdfReadError, VisionError, PictureSecretError):
         raise
     except Exception as exc:

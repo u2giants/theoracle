@@ -285,6 +285,53 @@ def test_pdfium_uses_one_lock_but_releases_it_for_vision(monkeypatch) -> None:
         assert all(chunk.locator["visual"] for chunk in read_pdf(data))
 
 
+def test_pdf_pictures_are_read_together_and_kept_in_page_order(monkeypatch) -> None:
+    """Each page waits over a minute for its answer, so pages wait together (#2047)."""
+    import threading
+
+    from brain.llm import background_pricing, is_background
+    from brain.read import pdf, picture_secrets
+    from brain.read.vision import note_unreadable, start_read_notes
+
+    everyone = threading.Barrier(3)
+
+    def read_picture(png, media_type, *, usage, locator, **kwargs):
+        everyone.wait(timeout=10)  # breaks unless all three pages are out at once
+        assert is_background() and picture_secrets._active.get()
+        usage["vision_calls"] = usage.get("vision_calls", 0) + 1
+        note_unreadable(locator, "smudge")
+        return {"page_text": f"Picture {locator['page']}."}
+
+    monkeypatch.setattr(pdf, "PAGE_VISION_MIN_CHARS", 10_000)
+    monkeypatch.setattr(pdf, "visual_read", read_picture)
+    notes, usage = start_read_notes(), {"vision_calls": 1}
+    with background_pricing(), picture_secrets.screen_pictures():
+        chunks = read_pdf(
+            (FIXTURES_DIR / "licensing-approval-procedure.pdf").read_bytes(), usage
+        )
+
+    assert [chunk.locator["page"] for chunk in chunks] == [1, 2, 3]
+    assert all(f"Picture {n}." in chunk.text for n, chunk in enumerate(chunks, start=1))
+    assert [note["locator"]["page"] for note in notes] == [1, 2, 3]
+    assert usage == {"vision_calls": 4}
+
+
+def test_pdf_password_page_withholds_the_file_even_when_another_page_fails(monkeypatch) -> None:
+    from brain.read import pdf
+    from brain.read.picture_secrets import PictureSecretError
+    from brain.read.vision import VisionError
+
+    def read_picture(png, media_type, *, locator, **kwargs):
+        if locator["page"] == 3:
+            raise PictureSecretError("the picture shows a credential")
+        raise VisionError("no answer")
+
+    monkeypatch.setattr(pdf, "PAGE_VISION_MIN_CHARS", 10_000)
+    monkeypatch.setattr(pdf, "visual_read", read_picture)
+    with pytest.raises(PictureSecretError):
+        read_pdf((FIXTURES_DIR / "licensing-approval-procedure.pdf").read_bytes())
+
+
 MIXED_PAGE_LINES = [
     "Sample hand-off between the design room and the licensing desk.",
     "The designer uploads the artwork and records the style number.",
