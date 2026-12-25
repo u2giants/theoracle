@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 from brain import storage as storage_mod
 from brain.config import Settings
 from brain.db import get_pool, insert_job
+from brain.intake.retract import retract_or_delete_source_data
 from brain.llm import message_content, parse_json_reply
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
@@ -130,8 +131,14 @@ def _asker(cfg: Settings) -> Ask:
     return ask
 
 
-def _read(conn: Any, row_id: Any, text: str, meeting_at: datetime | None) -> bool:
-    """Hand one filtered call to Oracle as a source nobody can open."""
+def _read(
+    conn: Any, row_id: Any, text: str, meeting_at: datetime | None, old_id: str | None
+) -> bool:
+    """Hand one filtered call to Oracle as a source nobody can open.
+
+    ``old_id`` is the unfiltered copy an admin once added by hand. The new source
+    keeps its marks and who added it, and the old one is withdrawn, not deleted.
+    """
     source_id = str(uuid.uuid4())
     path = f"cmap/{source_id}/meeting.txt"
     data = text.encode("utf-8")
@@ -158,6 +165,16 @@ def _read(conn: Any, row_id: Any, text: str, meeting_at: datetime | None) -> boo
         "UPDATE cmap.transcript_candidate SET state = 'ingested', source_id = %s WHERE id = %s",
         (source_id, row_id),
     )
+    if old_id:
+        conn.execute(
+            "UPDATE cmap.source new SET source_role = old.source_role, "
+            "authority_tier = old.authority_tier, department_hint = old.department_hint, "
+            "uploaded_by = old.uploaded_by, effective_date = old.effective_date, "
+            "date_origin = old.date_origin FROM cmap.source old "
+            "WHERE new.id = %s AND old.id = %s",
+            (source_id, old_id),
+        )
+        retract_or_delete_source_data(conn, [old_id], replaced_by={old_id: source_id})
     insert_job(conn, "read_source", {"source_id": source_id})
     return True
 
@@ -170,14 +187,14 @@ def read_pending(cfg: Settings) -> dict[str, int]:
     pool = get_pool(cfg)
     with pool.connection() as conn:
         rows = conn.execute(
-            "SELECT id, cleaned_text, meeting_at FROM cmap.transcript_candidate "
+            "SELECT id, cleaned_text, meeting_at, source_id::text FROM cmap.transcript_candidate "
             "WHERE state = 'new' AND cleaned_text IS NOT NULL "
             # One that failed is tried again at the next sweep, after the untried ones.
             "ORDER BY private_tried_at NULLS FIRST, meeting_at DESC NULLS LAST LIMIT %s",
             (MAX_READ_PER_RUN,),
         ).fetchall()
     ask = _asker(cfg)
-    for row_id, cleaned, meeting_at in rows:
+    for row_id, cleaned, meeting_at, old_id in rows:
         text = ""
         share: float | None = None
         error: str | None = None
@@ -200,7 +217,7 @@ def read_pending(cfg: Settings) -> dict[str, int]:
                 counts["read_failed"] += 1
             else:
                 too_private = share >= MOSTLY_PRIVATE or not text
-                if not too_private and _read(conn, row_id, text, meeting_at):
+                if not too_private and _read(conn, row_id, text, meeting_at, old_id):
                     counts["read"] += 1
                 else:
                     conn.execute(
@@ -208,6 +225,8 @@ def read_pending(cfg: Settings) -> dict[str, int]:
                         "WHERE id = %s",
                         (LEFT_OUT if too_private else SAME_TEXT, row_id),
                     )
+                    if old_id and too_private:
+                        retract_or_delete_source_data(conn, [old_id])
                     counts["left_out"] += 1
             conn.commit()
     return counts

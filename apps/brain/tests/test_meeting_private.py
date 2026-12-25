@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -154,3 +155,57 @@ def test_only_a_checked_call_is_read(db: Any, monkeypatch: pytest.MonkeyPatch) -
     db.execute("DELETE FROM cmap.transcript_candidate")
     db.execute("DELETE FROM cmap.source WHERE id = %s", (source_id,))
     db.commit()
+
+
+def test_a_call_added_by_hand_is_hidden_then_checked_like_the_others(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from flow_seed import source
+
+    db.execute("DELETE FROM cmap.transcript_candidate")
+    old = {ref: source(db, ref, "transcript", "2026-11-24") for ref in ("kept", "private")}
+    owner = str(uuid4())
+    db.execute(
+        "UPDATE cmap.source SET uploaded_by = %s, source_role = 'ideal_policy', "
+        "authority_tier = 'authoritative' WHERE id = ANY(%s::uuid[])",
+        (owner, list(old.values())),
+    )
+    for ref, text in (("kept", MIXED), ("private", PRIVATE)):
+        db.execute(
+            "INSERT INTO cmap.transcript_candidate (external_ref, source_kind, raw_text, "
+            "cleaned_text, state, source_id, summary, summarized_at) "
+            "VALUES (%s, 'graph', %s, %s, 'ingested', %s, 'Bob has a bad knee.', now())",
+            (ref, text, text, old[ref]),
+        )
+    setup = Path(private.__file__).parents[1] / "sql" / "145_calls_before_the_private_check.sql"
+    db.execute(setup.read_text(encoding="utf-8"))
+    db.commit()
+    assert db.execute(
+        "SELECT DISTINCT t.state, t.summary, s.origin FROM cmap.transcript_candidate t "
+        "JOIN cmap.source s ON s.id = t.source_id"
+    ).fetchall() == [("new", None, private.ORIGIN)]
+
+    class Storage:
+        def upload(self, *_a: Any) -> None: ...
+
+    monkeypatch.setattr(private, "stage_model", lambda *_a: "some-model")
+    monkeypatch.setattr(private, "_asker", lambda _cfg: _ask)
+    monkeypatch.setattr(private.storage_mod, "get_storage", Storage)
+    assert private.read_pending(get_settings()) == {"read": 1, "left_out": 1, "read_failed": 0}
+    # Both unfiltered copies are withdrawn, not deleted.
+    assert db.execute(
+        "SELECT count(*) FROM cmap.source WHERE id = ANY(%s::uuid[]) AND retracted_at IS NOT NULL",
+        (list(old.values()),),
+    ).fetchone() == (2,)
+    assert db.execute(
+        "SELECT s.id::text <> %s, s.uploaded_by::text, s.source_role, s.authority_tier, "
+        "s.effective_date::text, s.origin FROM cmap.transcript_candidate t "
+        "JOIN cmap.source s ON s.id = t.source_id WHERE t.external_ref = 'kept'",
+        (old["kept"],),
+    ).fetchone() == (True, owner, "ideal_policy", "authoritative", "2026-11-24", private.ORIGIN)
+    # The setup file runs at every start and leaves a checked call alone.
+    db.execute(setup.read_text(encoding="utf-8"))
+    db.commit()
+    assert db.execute(
+        "SELECT state FROM cmap.transcript_candidate ORDER BY external_ref"
+    ).fetchall() == [("ingested",), ("skipped",)]
