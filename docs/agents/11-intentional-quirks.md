@@ -333,7 +333,9 @@ pictures stay in: many are screenshots of rules or tables. Teams and ClickUp fil
 Owner ruling Q111 (same day): business reports attached to emails are read, all of them: forecasts and
 budgets, sales sheets, retailer scorecards, performance, royalty and audit reports. Do not tighten the
 wording so that they fail. For a report only, the subject and the file name count too, also when the
-text is empty or says "see attached": a separate question asked after a no. Test reports, expense
+text is empty or says "see attached": a separate question asked after a no. A review finding that
+asks for proof in the email's text for a report is wrong (#2470, undone by #2492 and restored). A new
+name for the stored answer asks every file again, so do not rename it. Test reports, expense
 reports, price quotes and other files still follow Q66.
 
 - An unread file stays on `cmap.message_file` as `not_relevant:<reason>`. To judge an email again,
