@@ -14,8 +14,10 @@ import re
 import subprocess
 import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
+from itertools import product
 
 from PIL import Image, ImageOps
 
@@ -25,6 +27,11 @@ OCR_TIMEOUT_SECONDS = 60
 # Pages are read together (pdf.py); more checks at once could each run past the time limit.
 _checks = threading.BoundedSemaphore(4)
 SMALL_EDGE = 2000  # screenshots are ~96 dpi; doubled, their small print is legible
+# The reader can need minutes for one very large picture, so that is read whole at tile
+# size (large print) and in tiles at full size (small print). The overlap holds a line.
+WHOLE_PIXELS = 9_000_000  # a doubled screenshot fits
+TILE = 2600
+TILE_OVERLAP = 600
 # Block layout first, then scattered text (dialogs, sticky notes).
 _LAYOUTS = ("3", "11")
 
@@ -60,13 +67,33 @@ def screen_pictures(enabled: bool = True) -> Iterator[None]:
         _active.reset(token)
 
 
-def _prepare(image_bytes: bytes) -> bytes:
+def _starts(length: int) -> list[int]:
+    """Where the tiles along one side begin; the last one ends at the edge."""
+    if length <= TILE:
+        return [0]
+    return [*range(0, length - TILE, TILE - TILE_OVERLAP), length - TILE]
+
+
+def _prepare(image_bytes: bytes) -> Iterator[bytes]:
+    """The picture for the local reader: whole, and a large one in tiles as well."""
     with Image.open(io.BytesIO(image_bytes)) as image:
         grey = ImageOps.exif_transpose(image).convert("L")
     if max(grey.size) < SMALL_EDGE:
         grey = grey.resize((grey.width * 2, grey.height * 2), Image.Resampling.LANCZOS)
+    if grey.width * grey.height <= WHOLE_PIXELS:
+        yield _png(grey)
+        return
+    for top in _starts(grey.height):
+        for left in _starts(grey.width):
+            right, bottom = min(left + TILE, grey.width), min(top + TILE, grey.height)
+            yield _png(grey.crop((left, top, right, bottom)))
+    grey.thumbnail((TILE, TILE), Image.Resampling.LANCZOS)
+    yield _png(grey)
+
+
+def _png(image: Image.Image) -> bytes:
     out = io.BytesIO()
-    grey.save(out, format="PNG")
+    image.save(out, format="PNG")
     return out.getvalue()
 
 
@@ -106,11 +133,14 @@ def check_picture(image_bytes: bytes) -> None:
     if not _active.get():
         return
     try:
-        png = _prepare(image_bytes)
+        pngs = list(_prepare(image_bytes))
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
         raise PictureScreenError("the picture could not be opened for its check") from exc
-    for layout in _LAYOUTS:
-        if _shows_credential(_local_text(png, layout)):
+    # In parallel, up to the limit of _checks; the first bad answer is raised.
+    with ThreadPoolExecutor(4) as pool:
+        texts = pool.map(lambda job: _local_text(*job), product(pngs, _LAYOUTS))
+        if any(map(_shows_credential, texts)):
+            pool.shutdown(cancel_futures=True)
             raise PictureSecretError("the picture shows a credential")
 
 
