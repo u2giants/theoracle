@@ -116,6 +116,20 @@ def test_edges_do_not_follow_row_order(
         conn.commit()
 
 
+def test_a_load_stops_before_it_fills_the_disk(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_approval_map(db)
+    monkeypatch.setattr(project_mod, "LOAD_MAX_TEMP_BYTES", 1)
+    with get_pool().connection() as conn:
+        with pytest.raises(project_mod.ProjectionError, match="over the limit"):
+            project_mod._all_relation_rows(conn)
+        conn.rollback()
+        # Nothing is left behind, so the next rebuild starts clean.
+        assert conn.execute("SELECT to_regclass('load_mention')").fetchone()[0] is None
+        conn.commit()
+
+
 def test_a_load_stops_waiting_at_its_limit() -> None:
     waited: list[float] = []
 

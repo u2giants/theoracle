@@ -136,6 +136,12 @@ def _drop(graph_client: FalkorDB) -> Graph:
 LOAD_BLOCKS = 16_384  # 128 MB of heap per statement
 LOAD_ID_RANGES = 16  # index ranges for the mention read of the node load
 LOAD_MAX_PAUSE_S = 60.0  # per load: an open snapshot holds up vacuum
+# The last join is split by a hash of the mention key, so it also leaves room
+# for a question; partitions of temporary tables cost no random reads.
+LOAD_PARTITIONS = 8
+# About 1.5 GB is expected on the live corpus. Above this the load stops, so a
+# runaway copy cannot fill the database disk.
+LOAD_MAX_TEMP_BYTES = 4 * 1024**3
 
 
 class _Copier:
@@ -153,8 +159,33 @@ class _Copier:
         )
         self.tables.append(name)
 
+    def create_split(self, name: str, columns: str, key: str) -> None:
+        """A temporary table in LOAD_PARTITIONS hash partitions of ``key``."""
+        self.conn.execute(
+            f"CREATE TEMPORARY TABLE {name} ({columns}) "
+            f"PARTITION BY HASH ({key}) ON COMMIT DROP"
+        )
+        for part in range(LOAD_PARTITIONS):
+            self.conn.execute(
+                f"CREATE TEMPORARY TABLE {name}_{part} PARTITION OF {name} "
+                f"FOR VALUES WITH (MODULUS {LOAD_PARTITIONS}, REMAINDER {part}) "
+                "ON COMMIT DROP"
+            )
+        self.tables.append(name)
+
     def pause(self) -> None:
         self.paused += pause_job_thread(LOAD_MAX_PAUSE_S - self.paused)
+
+    def check_space(self) -> None:
+        used = self.conn.execute(
+            "SELECT coalesce(sum(pg_table_size(oid)), 0)::bigint FROM pg_class "
+            "WHERE relnamespace = pg_my_temp_schema() AND relkind = 'r'"
+        ).fetchone()[0]
+        if used > LOAD_MAX_TEMP_BYTES:
+            raise ProjectionError(
+                f"the map load's temporary tables reached {used} bytes, "
+                f"over the limit of {LOAD_MAX_TEMP_BYTES}"
+            )
 
     def blocks(self, table: str, insert: str) -> None:
         """Run ``insert`` once per block range of ``table``. It ends in WHERE
@@ -170,6 +201,7 @@ class _Copier:
                 f"{insert} t.ctid >= %s::tid AND t.ctid < %s::tid",
                 (f"({first},0)", f"({first + self.step},0)"),
             )
+            self.check_space()
 
     def analyze(self, name: str) -> None:
         self.conn.execute(f"ANALYZE {name}")
@@ -239,6 +271,7 @@ def _load_entities(conn: psycopg.Connection) -> list[dict[str, Any]]:
                     uuid.UUID(int=(part + 1) * step - 1),
                 ),
             )
+            copier.check_space()
         copier.analyze("load_entity")
         copier.pause()
         rows = conn.execute(
@@ -298,39 +331,68 @@ def _all_relation_rows(conn: psycopg.Connection) -> list[tuple[Any, ...]]:
     """Every current relation of the live corpus, with what grouping needs."""
     with _one_snapshot(conn) as copier:
         copier.live_sources()
-        copier.create(
-            "load_chunk",
-            "SELECT ch.id, ch.source_id, s.source_role, s.authority_tier, "
-            "s.effective_date, s.origin, s.kind FROM cmap.chunk ch "
-            "JOIN cmap.source s ON s.id = ch.source_id",
-        )
+        copier.create("load_chunk", "SELECT ch.id, ch.source_id FROM cmap.chunk ch")
         copier.blocks(
             "cmap.chunk",
-            "INSERT INTO load_chunk SELECT t.id, t.source_id, s.source_role, "
-            "s.authority_tier, s.effective_date, s.origin, s.kind "
-            "FROM cmap.chunk t JOIN load_source s ON s.id = t.source_id WHERE",
+            "INSERT INTO load_chunk SELECT t.id, t.source_id FROM cmap.chunk t "
+            "JOIN load_source s ON s.id = t.source_id WHERE",
         )
         copier.analyze("load_chunk")
         # #1920: mention is the largest table; read it once, not once for each
         # end of a relation.
-        copier.create("load_mention", "SELECT m.id, m.entity_id FROM cmap.mention m")
+        copier.create_split("load_mention", "id uuid, entity_id uuid", "id")
         copier.blocks(
             "cmap.mention",
             "INSERT INTO load_mention SELECT t.id, t.entity_id "
             "FROM cmap.mention t WHERE t.entity_id IS NOT NULL AND",
         )
         copier.analyze("load_mention")
-        copier.pause()
-        return conn.execute(
-            "SELECT fm.entity_id AS from_id, tm.entity_id AS to_id, r.rel_type, "
-            "lc.source_id, r.description, r.stance, r.confidence, r.quote, r.chunk_id, "
-            "lc.source_role, lc.authority_tier, lc.effective_date, lc.origin, lc.kind "
-            "FROM load_chunk lc JOIN cmap.relation r ON r.chunk_id = lc.id "
-            "JOIN load_mention fm ON fm.id = r.from_mention_id "
-            "JOIN load_mention tm ON tm.id = r.to_mention_id "
-            "WHERE r.status = 'current' AND r.valid_to IS NULL "
-            "AND r.retracted_at IS NULL"
-        ).fetchall()
+        kept = (
+            "rel_type text, source_id uuid, description text, stance text, "
+            "confidence real, quote text, chunk_id uuid"
+        )
+        copier.create_split(
+            "load_relation",
+            f"from_mention_id uuid, to_mention_id uuid, {kept}",
+            "from_mention_id",
+        )
+        copier.blocks(
+            "cmap.relation",
+            "INSERT INTO load_relation SELECT t.from_mention_id, t.to_mention_id, "
+            "t.rel_type, c.source_id, t.description, t.stance, t.confidence, "
+            "t.quote, t.chunk_id FROM cmap.relation t "
+            "JOIN load_chunk c ON c.id = t.chunk_id "
+            "WHERE t.status = 'current' AND t.valid_to IS NULL "
+            "AND t.retracted_at IS NULL AND",
+        )
+        copier.analyze("load_relation")
+        # The from end, partition by partition, into partitions of the to end.
+        copier.create_split(
+            "load_half", f"from_id uuid, to_mention_id uuid, {kept}", "to_mention_id"
+        )
+        for part in range(LOAD_PARTITIONS):
+            copier.pause()
+            conn.execute(
+                "INSERT INTO load_half SELECT m.entity_id, r.to_mention_id, "
+                "r.rel_type, r.source_id, r.description, r.stance, r.confidence, "
+                f"r.quote, r.chunk_id FROM load_relation_{part} r "
+                f"JOIN load_mention_{part} m ON m.id = r.from_mention_id"
+            )
+            conn.execute(f"TRUNCATE load_relation_{part}")
+            copier.check_space()
+        copier.analyze("load_half")
+        rows: list[tuple[Any, ...]] = []
+        for part in range(LOAD_PARTITIONS):
+            copier.pause()
+            rows += conn.execute(
+                "SELECT h.from_id, m.entity_id AS to_id, h.rel_type, h.source_id, "
+                "h.description, h.stance, h.confidence, h.quote, h.chunk_id, "
+                "s.source_role, s.authority_tier, s.effective_date, s.origin, s.kind "
+                f"FROM load_half_{part} h "
+                f"JOIN load_mention_{part} m ON m.id = h.to_mention_id "
+                "JOIN load_source s ON s.id = h.source_id"
+            ).fetchall()
+        return rows
 
 
 def _load_edges(
