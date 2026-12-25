@@ -80,6 +80,7 @@ def test_contradiction_prompt_contract() -> None:
     ):
         assert value in text, value
     assert "When the practice follows the rule" in text  # agreement is never a gap
+    assert "one and the same act in both statements" in text  # nor are two different acts
 
 
 def test_full_question_prompt_contract() -> None:
