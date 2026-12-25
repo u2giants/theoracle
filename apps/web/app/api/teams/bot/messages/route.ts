@@ -22,6 +22,7 @@ import { createRecallLiveBot, type RecallSttProvider } from '@/lib/recall';
 import { brainService } from '@/lib/brain-service';
 import { getTeamsBotAdapter } from '@/lib/teams-bot-adapter';
 import { readActivityBody } from '@/lib/teams-activity-body';
+import { JOIN_REFUSED, mayStartRecorder, startRecorder } from '@/lib/teams-join';
 import { parseQuote } from '@/lib/teams-quote';
 
 export const dynamic = 'force-dynamic';
@@ -70,7 +71,7 @@ async function meetingJoinUrlFromContext(context: TurnContext): Promise<string |
 
 type InboundResult = { handled?: boolean; reply?: string | null };
 
-type SenderProfile = { email: string; name?: string };
+type SenderProfile = { email: string; name?: string; tenantId?: string };
 
 async function senderProfile(context: TurnContext): Promise<SenderProfile | null> {
   const from = context.activity.from;
@@ -79,7 +80,7 @@ async function senderProfile(context: TurnContext): Promise<SenderProfile | null
     const member = await TeamsInfo.getMember(context, from.id);
     const email = member.email ?? member.userPrincipalName ?? null;
     if (!email) return null;
-    return { email, name: member.name ?? undefined };
+    return { email, name: member.name ?? undefined, tenantId: member.tenantId ?? undefined };
   } catch (err) {
     console.warn('[teams/bot] could not load sender profile', err);
     return null;
@@ -158,6 +159,25 @@ async function handleTurn(context: TurnContext, req: NextRequest): Promise<void>
     return;
   }
 
+  // Checked before anything else, so a refused sender learns nothing more (#2083).
+  const sender = await senderProfile(context);
+  const channelData = context.activity.channelData as { tenant?: { id?: string } } | undefined;
+  const allowed = await mayStartRecorder(
+    sender,
+    [channelData?.tenant?.id, context.activity.conversation?.tenantId, sender?.tenantId],
+    process.env.MICROSOFT_BOT_TENANT_ID,
+    (email) =>
+      brainService<{ active?: unknown }>('interview/teams/is-employee', {
+        method: 'POST',
+        body: { email },
+      }),
+  );
+  console.info('[teams/bot] join command', { senderKnown: sender !== null, allowed });
+  if (!allowed) {
+    await context.sendActivity(JOIN_REFUSED);
+    return;
+  }
+
   const meetingUrl = extractTeamsUrl(commandText) ?? (await meetingJoinUrlFromContext(context));
   if (!meetingUrl) {
     await context.sendActivity('I can join, but I need the Teams meeting link. Type "join" followed by the meeting link.');
@@ -169,26 +189,22 @@ async function handleTurn(context: TurnContext, req: NextRequest): Promise<void>
     process.env.RECALL_REALTIME_WEBHOOK_URL ??
     `${req.nextUrl.origin.replace(/\/+$/, '')}/api/teams/live/recall`;
 
-  try {
-    await createRecallLiveBot({
-      meetingUrl,
-      webhookUrl,
-      provider,
-      botName: 'theoracle',
-      metadata: {
-        source: 'teams_bot_command',
-        teams_conversation_id: context.activity.conversation?.id ?? '',
-        teams_service_url: context.activity.serviceUrl ?? '',
-      },
-    });
-    await context.sendActivity(
-      'Oracle is joining now. If Teams shows a lobby prompt, admit it like any other meeting attendee.',
-    );
-  } catch (err) {
-    await context.sendActivity(
-      `I could not bring Oracle in yet: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
+  const reply = await startRecorder(
+    () =>
+      createRecallLiveBot({
+        meetingUrl,
+        webhookUrl,
+        provider,
+        botName: 'theoracle',
+        metadata: {
+          source: 'teams_bot_command',
+          teams_conversation_id: context.activity.conversation?.id ?? '',
+          teams_service_url: context.activity.serviceUrl ?? '',
+        },
+      }),
+    (err) => console.error('[teams/bot] could not start the recorder', err),
+  );
+  await context.sendActivity(reply);
 }
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
@@ -204,9 +220,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return new NextResponse(null, { status: 200 });
   } catch (err) {
     console.error('[teams/bot] turn failed', err);
-    return NextResponse.json(
-      { error: 'bot_turn_failed', detail: err instanceof Error ? err.message : String(err) },
-      { status: 500 },
-    );
+    // Anyone can post here, so the detail stays in the server log (#2083).
+    return NextResponse.json({ error: 'bot_turn_failed' }, { status: 500 });
   }
 }
