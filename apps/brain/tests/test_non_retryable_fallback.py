@@ -540,12 +540,13 @@ def _efforts(
     reply = llm.post_chat_with_rescue(
         {"model": model, "messages": [], **params}, settings=_settings(),
         timeout=1, error_cls=RuntimeError, label="test", stage="resolve",
+        fallback_model="straitly-direct/openai/gpt-5-nano",
     )
     assert llm.message_content(reply) == "ok"
     return sent
 
 
-@pytest.mark.parametrize("model", ["meta-direct/muse-ember-1.1", "meta/muse-ember-1.1"])
+@pytest.mark.parametrize("model", ["meta-direct/muse-ember-1.1", "openrouter/meta/muse-ember-1.1"])
 def test_second_try_thinks_less_when_thinking_used_the_whole_budget(
     monkeypatch: pytest.MonkeyPatch, model: str
 ) -> None:
@@ -558,6 +559,9 @@ def test_second_try_keeps_its_effort_otherwise(monkeypatch: pytest.MonkeyPatch) 
     assert [e for _m, e in _efforts(monkeypatch, ember, "stop")[:2]] == ["low", "low"]
     high = _efforts(monkeypatch, ember, reasoning_effort="high")
     assert [e for _m, e in high[:2]] == ["high", "high"]
+    # "minimal" is untested on Straitly, which serves the plain vendor name.
+    straitly = _efforts(monkeypatch, "meta/muse-ember-1.1", reasoning={"effort": "low"})
+    assert [e for _m, e in straitly[:2]] == ["low", "low"]
 
 
 def test_refused_second_try_still_reaches_the_fallback_model(monkeypatch: pytest.MonkeyPatch) -> None:
