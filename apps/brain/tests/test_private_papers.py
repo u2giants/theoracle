@@ -397,8 +397,12 @@ def test_a_long_sheet_with_a_staff_name_beside_amounts_is_listed(
         "INSERT INTO cmap.intake_roster (employee_id, email, display_name, origins, active) "
         "VALUES (gen_random_uuid(), 'jane@example.com', 'Jane Sample', '{email}', true)"
     )
+    db.execute(
+        "INSERT INTO cmap.party (identity_key, display_name, side) "
+        "VALUES ('old@example.com', 'Omar Former', 'internal')"
+    )
     filler = "\n".join(f"| Mug {n} | blue |" for n in range(400))
-    long = f"{filler}\n| Sample, Jane | 7/5 | 1,250.00 |\n| Jane Sample | Tuesday |\n{filler}x"
+    long = f"{filler}\n| Sample, Jane | 7/5 | 1,250.00 |\n| Omar Former | $75 |\n| Jane Sample | Tuesday |\n{filler}x"
     ids = [
         _stored(db, text, n, original_filename="a.xlsx", file_check="passed", file_check_version="1")
         for n, text in enumerate(
@@ -410,7 +414,7 @@ def test_a_long_sheet_with_a_staff_name_beside_amounts_is_listed(
     assert check_stored(10, again="tables", look=look) == {"passed": 3, "person_pay": 1}
     assert sorted(found) == sorted(
         [
-            (ids[0], "look at, 1 rows with staff names and amounts"),
+            (ids[0], "look at, 2 rows with staff names and amounts"),
             (ids[3], "would close, person_pay"),
         ]
     )

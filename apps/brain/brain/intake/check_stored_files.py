@@ -46,7 +46,11 @@ WHICH = {None: UNCHECKED, "all": OLDER, "tables": OLDER + TABLES}
 
 
 def _staff(conn: Any) -> set[str]:
-    rows = conn.execute("SELECT display_name FROM cmap.intake_roster").fetchall()
+    # The roster holds the people whose mail is collected; the others are known from mail.
+    rows = conn.execute(
+        "SELECT display_name FROM cmap.intake_roster UNION SELECT display_name "
+        "FROM cmap.party WHERE side = 'internal' OR org_kind = 'internal'"
+    ).fetchall()
     names: set[str] = set()
     for (name,) in rows:
         words = (name or "").casefold().split()
