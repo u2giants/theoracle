@@ -146,3 +146,4 @@ def test_without_a_usable_reply_the_copy_is_left_out(
     assert stats["reports_reused"] < stats["reports"]
     assert stats["texts_reworded"] == 0
     assert 0 < stats["texts_left_out"] < stats["texts_checked"]
+    assert stats["stored_texts_seconds"] >= 0

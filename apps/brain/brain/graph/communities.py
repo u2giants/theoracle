@@ -44,6 +44,7 @@ import json
 import logging
 import math
 import re
+import time
 import unicodedata
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -1979,6 +1980,7 @@ def _reword_stored(
     the model could not reword loses those sentences and is marked incomplete,
     which has this build write it again.
     """
+    started = time.monotonic()
     rows = conn.execute(
         "SELECT id::text, title, report_md, findings FROM cmap.community "
         "WHERE report_md IS NOT NULL AND findings IS NOT NULL"
@@ -2057,11 +2059,13 @@ def _reword_stored(
                     (fixed(text) or "—", row_id, field, lang, text),
                 )
     conn.commit()
+    stats["stored_texts_seconds"] = round(time.monotonic() - started, 1)
     logger.info(
-        "communities: stored texts checked for copies: %d, reworded %d, left out %d",
+        "communities: stored texts checked for copies: %d, reworded %d, left out %d, in %.1fs",
         stats["texts_checked"],
         stats["texts_reworded"],
         stats["texts_left_out"],
+        stats["stored_texts_seconds"],
     )
 
 
