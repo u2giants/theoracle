@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -65,6 +66,33 @@ INSERT INTO public.employee_identities (id, employee_id, auth_user_id) VALUES
   ('00000000-0000-4000-8000-0000000000b3', '00000000-0000-4000-8000-0000000000b1', '00000000-0000-4000-8000-0000000000b2')
 ON CONFLICT (id) DO NOTHING;
 """
+
+
+def files_in_share(counts: dict[str, int], index: int, total: int) -> set[str]:
+    """Deal test files into ``total`` shares of about as many tests each."""
+    if not 0 <= index < total:
+        raise ValueError(f"no share {index} of {total}")
+    shares: list[set[str]] = [set() for _ in range(total)]
+    sizes = [0] * total
+    for name, count in sorted(counts.items(), key=lambda item: (-item[1], item[0])):
+        smallest = sizes.index(min(sizes))
+        shares[smallest].add(name)
+        sizes[smallest] += count
+    return shares[index]
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Keep only this CI job's share (BRAIN_TEST_SHARE, e.g. "0/3") of the tests."""
+    share = os.environ.get("BRAIN_TEST_SHARE")
+    if not share:
+        return
+    index, total = map(int, share.split("/"))
+    files = [item.path.name for item in items]
+    mine = files_in_share(Counter(files), index, total)
+    config.hook.pytest_deselected(
+        items=[item for item, name in zip(items, files, strict=True) if name not in mine]
+    )
+    items[:] = [item for item, name in zip(items, files, strict=True) if name in mine]
 
 
 class FakeStorage:

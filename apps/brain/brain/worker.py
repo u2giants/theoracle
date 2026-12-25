@@ -63,6 +63,7 @@ from brain.learnings import handle_curate_learnings, maybe_queue_curate_learning
 from brain.llm import background_pricing, is_non_retryable_exception
 from brain.meetings.sweep import handle_meeting_sweep, maybe_queue_meeting_sweep
 from brain.passage_index import keep_signatures_cached
+from brain.private_descriptions import handle_count_private_descriptions
 from brain.proactive import handle_proactive_tick, maybe_queue_proactive_tick
 from brain.process_mining import handle_process_mining, maybe_queue_process_mining
 from brain.process_pass import handle_process_pass
@@ -125,6 +126,7 @@ HANDLERS: dict[str, Handler] = {
     "glossary_drift": handle_glossary_drift,
     "consultant_refresh": handle_consultant_refresh,
     "eval_draft": handle_eval_draft,
+    "count_private_descriptions": handle_count_private_descriptions,
 }
 
 # Kinds whose permanent failure must still get the employee a reply (#604).
@@ -276,6 +278,8 @@ PRIORITY_KINDS: tuple[str, ...] = (
     # The daily consultant pass, about 10 minutes a run, would wait behind the
     # same backlog (#520).
     "consultant_refresh",
+    # A count in 10-minute runs; each would wait behind the same backlog (#520).
+    "count_private_descriptions",
 )
 
 

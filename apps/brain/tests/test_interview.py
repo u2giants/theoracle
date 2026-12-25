@@ -1047,6 +1047,11 @@ def test_misfiled_answer_moves_to_the_question_it_quotes(
         **before, wrong: "open", unknown: "open", resent: "open",
         right: "answered", put_back: "answered",
     }
+    # Nobody knows which documents these came from, with or without a known right
+    # question, so they are hidden (#2342).
+    assert db.execute(
+        "SELECT id::text, source_ids FROM cmap.open_question WHERE state = 'open' ORDER BY id"
+    ).fetchall() == [(qid, []) for qid in sorted((wrong, unknown, resent))]
     answer, new_source = db.execute(
         "SELECT answer, answer_source_id::text FROM cmap.open_question WHERE id = %s", (right,)
     ).fetchone()

@@ -2257,6 +2257,9 @@ def _add_siblings(
             note_skipped(job_id, SKIPPED_SUPERSEDED)
             _settle_sibling(unsettled, job_id, requeue=False)
             continue
+        if email_files.skip_unless_allowed(source_id):
+            _settle_sibling(unsettled, job_id, requeue=False)
+            continue
         reopen_failed_source(source_id, first_chunk)
         mentions = _load_mentions(source_id)
         done = _load_done(source_id, this.prompt_hash)
