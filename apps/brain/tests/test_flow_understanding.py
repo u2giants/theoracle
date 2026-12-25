@@ -88,6 +88,9 @@ def test_process_steps_are_joined_grounded_and_ordered(db: Any, model: Any) -> N
     # The invented step 2 was dropped; the branch still points at the decision.
     assert fix["branch_of"] == decide["n"] == 2
     assert [s["id"] for s in first["sources"]] == [flow["source"]]
+    # #1920: a question loads only its own processes, and none when it has none.
+    assert fu.load_main_flows(db, flow_ids=[main["id"]]) == [main]
+    assert fu.load_main_flows(db, flow_ids=[]) == []
 
 
 def test_one_job_is_a_case_and_never_shown_as_a_process(db: Any, model: Any) -> None:

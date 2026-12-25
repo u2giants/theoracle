@@ -523,21 +523,14 @@ def _record_version(conn: psycopg.Connection, nodes: int, edges: int) -> int:
 # Supersession decisions still recompute at once (versions.decide_supersession);
 # throttle routine refreshes only when no replaced source has current rows.
 STATUS_RECOMPUTE_INTERVAL_SECONDS = 3 * 3600
-# #1920: each full recompute reads about 5 GB. Replaced files are re-read all
-# day, so the check below is nearly always true; without a minimum gap the job
-# after a release, and jobs that run back to back, each repeated it.
-STATUS_RECOMPUTE_MIN_GAP_SECONDS = 30 * 60
 
 
 def _maybe_recompute_relation_status(conn: Any) -> bool:
     """Run :func:`recompute_relation_status` unless it ran recently here."""
 
     def due(last: float | None) -> bool:
-        age = None if last is None else time.monotonic() - last
-        if age is None or age >= STATUS_RECOMPUTE_INTERVAL_SECONDS:
+        if last is None or time.monotonic() - last >= STATUS_RECOMPUTE_INTERVAL_SECONDS:
             return True
-        if age < STATUS_RECOMPUTE_MIN_GAP_SECONDS:
-            return False
         # Re-extraction defaults to current even on a replaced source. Only
         # the full recompute can tell whether a live source shares the fact.
         return conn.execute(

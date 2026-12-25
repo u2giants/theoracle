@@ -19,7 +19,7 @@ from conftest import fake_embeddings
 from fastapi.testclient import TestClient
 from psycopg.types.json import Json
 
-from brain import migrate, versions
+from brain import migrate
 from brain.answer import answer as answer_mod
 from brain.answer.answer import answer_question
 from brain.config import get_settings
@@ -359,6 +359,9 @@ def test_fact_also_in_live_source_stays_current(
         "MATCH (a:Entity)-[r]->(b:Entity) RETURN type(r), r.weight"
     ).result_set
     assert len(rows) == 1
+    # The replaced source still has a current row, so a rebuild judges the rows
+    # again even right after a recompute: a re-read one must not enter the map.
+    assert graph_project._maybe_recompute_relation_status(db)
     rel_type, weight = rows[0]
     assert str(rel_type) == "APPLIES_TO"
     assert int(weight) == 2
@@ -725,23 +728,21 @@ def test_recomputes_run_one_at_a_time(db: Any) -> None:
         recompute_relation_status(other)
 
 
-def test_one_full_recompute_serves_start_up_and_the_job_after_it(
+def test_start_up_leaves_the_recompute_to_a_waiting_projection(
     monkeypatch: pytest.MonkeyPatch, db: Any
 ) -> None:
-    """#1920: each full recompute reads gigabytes, so a fresh one is not redone."""
+    """#1920: each full recompute reads gigabytes, so start-up does not add one."""
     runs: list[str] = []
-    for module, name in ((migrate, "start-up"), (graph_project, "job")):
-        monkeypatch.setattr(
-            module,
-            "recompute_relation_status",
-            lambda conn, name=name: runs.append(name) or {},
-        )
+    monkeypatch.setattr(
+        migrate, "recompute_relation_status", lambda conn: runs.append("start-up") or {}
+    )
+    db.execute("INSERT INTO cmap.job (kind) VALUES ('project')")
+    db.commit()
     migrate.refresh_relation_status()
-    graph_project._maybe_recompute_relation_status(db)
-    assert runs == ["start-up"]
+    assert runs == []
 
-    # Past the minimum gap a routine job refreshes again only when it is due.
-    versions._recomputed_at -= graph_project.STATUS_RECOMPUTE_INTERVAL_SECONDS
-    graph_project._maybe_recompute_relation_status(db)
+    db.execute("DELETE FROM cmap.job WHERE kind = 'project'")
+    db.commit()
     migrate.refresh_relation_status()
-    assert runs == ["start-up", "job"]
+    migrate.refresh_relation_status()
+    assert runs == ["start-up"]
