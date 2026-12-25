@@ -150,8 +150,14 @@ def test_request_matches_previous_shape(
     assert options["stage"] == "process"
 
 
-def test_refused_primary_uses_the_stage_backup(refused_primary: list[str]) -> None:
-    body = _send(model=PRIMARY)
+def test_refused_primary_uses_the_stage_backup(
+    refused_primary: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("INFO", logger=llm.logger.name):
+        body = _send(model=PRIMARY)
+    # Both attempts are logged under the job they were for.
+    logged = [r.getMessage() for r in caplog.records if "openrouter-call {" in r.getMessage()]
+    assert len(logged) == 2 and all('"stage": "process"' in line for line in logged)
     assert body["model"] == STAGE_BACKUP
     assert len(refused_primary) == 2
     assert refused_primary[0].endswith(PRIMARY)

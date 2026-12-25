@@ -683,6 +683,10 @@ def _known_provider(value: Any) -> str | None:
     return name if name and name.lower() != "unknown" else None
 
 
+# The job a chat request is for, so its call log line names it (#2101).
+_CALL_STAGE: ContextVar[str | None] = ContextVar("call_stage", default=None)
+
+
 def log_openrouter_call(
     *,
     model: str,
@@ -722,6 +726,8 @@ def log_openrouter_call(
             "error_class": error_class,
             "caller": caller,
         }
+        if (stage := _CALL_STAGE.get()) is not None:
+            record["stage"] = stage
         request_id = _extract_request_id(response, data)
         if request_id is None and response is not None:
             try:
@@ -1009,17 +1015,21 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                 base_url: str = base_url,
                 api_key: str | None = api_key,
             ) -> dict[str, Any]:
-                body = _post_chat_to(
-                    attempt_payload,
-                    base_url=base_url,
-                    api_key=api_key,
-                    settings=settings,
-                    timeout=timeout,
-                    error_cls=error_cls,
-                    label=label,
-                    task_scopes=task_scopes,
-                    before_send=before_send,
-                )
+                token = _CALL_STAGE.set(stage)
+                try:
+                    body = _post_chat_to(
+                        attempt_payload,
+                        base_url=base_url,
+                        api_key=api_key,
+                        settings=settings,
+                        timeout=timeout,
+                        error_cls=error_cls,
+                        label=label,
+                        task_scopes=task_scopes,
+                        before_send=before_send,
+                    )
+                finally:
+                    _CALL_STAGE.reset(token)
                 route_guard.billing_recovered(provider_name(base_url))
                 return body
 
