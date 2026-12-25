@@ -65,7 +65,7 @@ def test_start_up_does_not_recompute_statuses(
 def test_status_recompute_timeout_does_not_stop_start_up(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The background step logs a timeout; the index builds still follow."""
+    """The background step logs a timeout; the indexes are already built."""
     built: list[str] = []
     monkeypatch.setattr(migrate_mod, "get_pool", lambda: _Pool(_Conn()))
     monkeypatch.setattr(migrate_mod, "bulk_read", lambda c: nullcontext())
@@ -77,6 +77,23 @@ def test_status_recompute_timeout_does_not_stop_start_up(
     migrate_mod.after_start_up()
 
     assert built == ["indexes"]
+
+
+def test_indexes_are_built_before_the_recompute(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1920: a slow recompute must not hold back the indexes."""
+    done: list[str] = []
+    monkeypatch.setattr(
+        migrate_mod, "build_concurrent_indexes", lambda: done.append("indexes")
+    )
+    monkeypatch.setattr(
+        migrate_mod, "refresh_relation_status", lambda: done.append("recompute")
+    )
+
+    migrate_mod.after_start_up()
+
+    assert done == ["indexes", "recompute"]
 
 
 def test_migrate_logs_each_file_time_and_total(
