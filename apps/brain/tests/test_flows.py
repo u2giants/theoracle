@@ -921,9 +921,6 @@ def test_the_sweep_takes_flowcharts_and_texts_that_name_a_process_and_steps(db: 
         shown = {"flows chart"} if check == "passed" else set()
         assert titles() == {"flows whole"} | shown and titles(chart) == shown
     assert titles(chart) == {"flows chart"} and titles(table) == set()
-    # A picture sent with a message is a screenshot, whatever arrows it holds.
-    db.execute("UPDATE cmap.source SET kind = 'image' WHERE id = %s", (chart,))
-    assert titles() == {"flows whole"} and titles(chart) == set()
     context = process_pass_mod._load_context(db, chart)
     assert context.flow_bearing and '"Ask" -> b "Approve"' in context.outline
     assert not process_pass_mod._load_context(db, table).flow_bearing

@@ -66,12 +66,9 @@ MAX_SOURCES_PER_RUN = 100
 MAX_RUNS_PER_DAY = 5
 # A process is shown to everyone, so a file sent along with a message is read only
 # once it passed the private-paper check, whatever the switch in ``checked_file_sql``.
-# Pictures sent along are not read at all: they are screenshots of one item's status, a
-# form or a menu. They were 50 of the first 71 documents, and their boxes became steps (#520).
-SENT_PICTURE_SQL = "(s.provider_item_type IS NOT DISTINCT FROM 'attachment' AND s.kind = 'image')"
 PASSED_FILE_SQL = (
     "(s.provider_item_type IS DISTINCT FROM 'attachment' "
-    f"OR s.file_check IS NOT DISTINCT FROM 'passed') AND NOT {SENT_PICTURE_SQL}"
+    "OR s.file_check IS NOT DISTINCT FROM 'passed')"
 )
 # So many failed calls in a row: the provider refuses, it is not the document.
 MAX_FAILURES_IN_A_ROW = 3
