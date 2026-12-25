@@ -19,6 +19,7 @@ from test_interview import (  # noqa: F401 - shared fixtures and helpers
     _person,
     _question,
     _states,
+    _unpause,
     enabled,
 )
 from test_interview_conversation import (  # noqa: F401
@@ -52,6 +53,7 @@ def jens(db: Any) -> None:
         "(%s, 'jen.b@test.invalid', 'Jen Chaffier', NULL)",
         (JEN_A, JEN_B),
     )
+    _unpause(db, JEN_A, JEN_B)
     db.commit()
 
 

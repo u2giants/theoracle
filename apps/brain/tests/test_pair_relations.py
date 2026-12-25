@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 import pytest
 
+from brain import llm
 from brain.config import Settings
 from brain.extract import pair_relations as pairs
 from brain.extract import relations as rel
@@ -59,7 +60,7 @@ def run(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(rel.read_state, "BACKOFF_SECONDS", 0)
 
     def _run(fake: Any, window: Any = None) -> tuple[rel.ChunkResult, rel._Counters]:
-        monkeypatch.setattr(pairs, "post_chat_with_rescue", fake)
+        monkeypatch.setattr(llm, "post_chat_with_rescue", fake)
         counters = rel._Counters(Settings())
         return pairs.extract_window("c2", window or WINDOW, counters), counters
 
@@ -249,6 +250,7 @@ def test_only_uploaded_documents_with_both_seats_use_pairs(
     monkeypatch.setattr(pairs, "stage_model", lambda _s, stage: seats.get(stage))
     monkeypatch.setattr(rel, "message_relations_chosen", lambda _s: False)
     monkeypatch.setattr(rel, "_source_origin", lambda _: origin)
+    monkeypatch.setattr(rel.email_files, "may_read", lambda source_id: True)
     monkeypatch.setattr(rel, "_load_chunks", lambda _: ("docx", [("c2", ANCHOR, None)]))
     monkeypatch.setattr(rel, "_load_mentions", lambda _: {})
     monkeypatch.setattr(rel, "_load_done", lambda _s, prompt_hash: used.append(("hash", prompt_hash)) or {"earlier"})

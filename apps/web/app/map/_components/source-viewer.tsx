@@ -108,8 +108,13 @@ export function SourceViewer({
           </ul>
         </section>
       ) : null}
+      {source.raw_withheld && (
+        <p className="rounded border p-3 text-sm" data-testid="source-withheld">
+          Oracle uses this in its answers, but nobody can read its text or see its name here.
+        </p>
+      )}
       <ol className="space-y-3">
-        {chunks.map((chunk) => {
+        {(source.raw_withheld ? [] : chunks).map((chunk) => {
           const active = chunk.id === chunkId;
           return (
             <li

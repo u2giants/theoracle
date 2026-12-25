@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { brainGet } from '../../_components/brain';
 
 type MeetingRow = {
   id: string;
@@ -33,9 +34,7 @@ export function MeetingsClient() {
     let cancelled = false;
     (async () => {
       try {
-        const response = await fetch('/api/brain/meetings');
-        if (!response.ok) throw new Error(`Could not load meetings (${response.status})`);
-        const body = (await response.json()) as MeetingRow[];
+        const body = await brainGet<MeetingRow[]>('meetings');
         if (!cancelled) setRows(body);
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : 'Could not load meetings');

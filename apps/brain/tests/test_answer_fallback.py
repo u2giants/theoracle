@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 import pytest
 
+from brain import llm
 from brain.answer import answer as answer_mod
 from brain.config import Settings
 
@@ -62,7 +63,7 @@ def _settings() -> Settings:
 def test_outage_falls_back_to_seated_model(
     seated: list[str], monkeypatch: pytest.MonkeyPatch, failure: Exception
 ) -> None:
-    monkeypatch.setattr(answer_mod, "post_chat_with_rescue", _post(seated, failure))
+    monkeypatch.setattr(llm, "post_chat_with_rescue", _post(seated, failure))
     usage: dict[str, int] = {}
     result = answer_mod._ask("q", _settings(), usage)
     assert result["answer_md"] == "ok"
@@ -79,7 +80,7 @@ def test_eval_outage_never_substitutes_another_model(
         seated.append(payload["model"])
         raise httpx.ReadTimeout("timed out")
 
-    monkeypatch.setattr(answer_mod, "post_chat_with_rescue", post)
+    monkeypatch.setattr(llm, "post_chat_with_rescue", post)
     monkeypatch.setattr(answer_mod, "_record_trace", lambda *args: None)
     monkeypatch.setattr(
         answer_mod, "_answer_question_inner", lambda *a, **kw: answer_mod._ask("q", _settings(), {})
@@ -94,7 +95,7 @@ def test_client_error_does_not_switch_model(
     seated: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     failure = answer_mod.AnswerError("provider meta returned HTTP 400: bad request")
-    monkeypatch.setattr(answer_mod, "post_chat_with_rescue", _post(seated, failure))
+    monkeypatch.setattr(llm, "post_chat_with_rescue", _post(seated, failure))
     with pytest.raises(answer_mod.AnswerError):
         answer_mod._ask("q", _settings(), {})
     assert set(seated) == {"meta/primary"}
@@ -105,7 +106,7 @@ def test_no_fallback_on_same_provider(
 ) -> None:
     monkeypatch.setitem(BASES, "openai/reports-model", "https://meta")
     failure = answer_mod.AnswerError("provider meta returned HTTP 503: down")
-    monkeypatch.setattr(answer_mod, "post_chat_with_rescue", _post(seated, failure))
+    monkeypatch.setattr(llm, "post_chat_with_rescue", _post(seated, failure))
     with pytest.raises(answer_mod.AnswerError):
         answer_mod._ask("q", _settings(), {})
     assert set(seated) == {"meta/primary"}
@@ -315,7 +316,7 @@ def test_deadline_bounds_provider_and_retries(monkeypatch: pytest.MonkeyPatch, s
         return GOOD
 
     monkeypatch.setattr(answer_mod, "stage_model", lambda *_: "test")
-    monkeypatch.setattr(answer_mod, "post_chat_with_rescue", post)
+    monkeypatch.setattr(llm, "post_chat_with_rescue", post)
     started = time.monotonic()
     token = answer_mod._DEADLINE.set(started + 0.3)
     try:

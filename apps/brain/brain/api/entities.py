@@ -54,7 +54,7 @@ from brain.corrections import (
 from brain.db import get_pool
 from brain.extract.flat import ENTITY_TYPES
 from brain.extract.normalize import normalize_name
-from brain.resolve.resolve import _refresh_counts
+from brain.resolve.resolve import _refresh_counts, mark_for_recount
 
 logger = logging.getLogger(__name__)
 
@@ -414,6 +414,7 @@ def merge_entity(
         )
         conn.execute("DELETE FROM cmap.entity WHERE id = %s", (key,))
         _refresh_counts(conn, {into})
+        mark_for_recount(conn, {into})  # a recount running now would overwrite it
         conn.commit()
     _enqueue_project()
     return {
@@ -539,6 +540,7 @@ def split_entity(
             by=str(user.auth_user_id),
         )
         _refresh_counts(conn, {key, dest})
+        mark_for_recount(conn, {key, dest})  # a recount running now would overwrite it
         conn.commit()
     _enqueue_project()
     return {

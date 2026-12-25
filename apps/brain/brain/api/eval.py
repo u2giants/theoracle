@@ -31,6 +31,7 @@ from brain.config import get_settings
 from brain.db import get_pool
 from brain.eval.draft import draft_queue_problem
 from brain.eval.metrics import run_mean
+from brain.mail_privacy import hidden_title_texts
 
 router = APIRouter()
 
@@ -75,6 +76,17 @@ class ApproversBody(BaseModel):
 
 def _clean(items: list[str]) -> list[str]:
     return [item.strip() for item in items if item and item.strip()]
+
+
+def _screened(conn: Any, rows: list[tuple]) -> list[dict[str, Any]]:
+    """Questions without the titles nobody may read (#2080); an edit keeps them."""
+    hidden = hidden_title_texts(conn, {t for row in rows for t in row[3]})
+    questions = [_question_dict(row) for row in rows]
+    for item in questions:
+        item["expected_source_titles"] = [
+            t for t in item["expected_source_titles"] if t not in hidden
+        ]
+    return questions
 
 
 def _question_dict(row: tuple) -> dict[str, Any]:
@@ -213,13 +225,14 @@ def list_questions(user: Annotated[User, Depends(current_user)]) -> dict[str, An
         rows = conn.execute(
             f"SELECT {_QUESTION_COLUMNS} FROM cmap.eval_question ORDER BY question"
         ).fetchall()
+        questions = _screened(conn, rows)
         departments = conn.execute(
             "SELECT f.id::text, f.name, EXISTS (SELECT 1 FROM cmap.eval_approver a "
             "WHERE a.function_id = f.id AND a.is_default) "
             "FROM cmap.function f WHERE f.active ORDER BY f.sort, f.name"
         ).fetchall()
     return {
-        "questions": [_question_dict(row) for row in rows],
+        "questions": questions,
         "departments": [
             {"function_id": d[0], "name": d[1], "has_approver": bool(d[2])}
             for d in departments
@@ -282,6 +295,13 @@ def edit_question(
                 status_code=409,
                 detail="an approved question cannot change department or division",
             )
+        stored = conn.execute(
+            "SELECT expected_source_titles FROM cmap.eval_question WHERE id = %s",
+            (key,),
+        ).fetchone()
+        # The page never showed these, so a save must not drop them.
+        hidden = hidden_title_texts(conn, set(stored[0]) if stored else set())
+        titles += sorted(hidden - set(titles))
         row = conn.execute(
             "UPDATE cmap.eval_question SET question = %s, expected_points = %s, "
             "expected_source_titles = %s, abstention = %s, recommendation = %s, "
@@ -327,9 +347,9 @@ def approve_question(
             (user.employee_id, key),
         ).fetchone()
         conn.commit()
-    if row is None:
-        raise HTTPException(status_code=404, detail="no such question")
-    return _question_dict(row)
+        if row is None:
+            raise HTTPException(status_code=404, detail="no such question")
+        return _screened(conn, [row])[0]
 
 
 @router.post("/eval/questions/{question_id}/retire")
@@ -347,9 +367,9 @@ def retire_question(
             (key,),
         ).fetchone()
         conn.commit()
-    if row is None:
-        raise HTTPException(status_code=404, detail="no such question")
-    return _question_dict(row)
+        if row is None:
+            raise HTTPException(status_code=404, detail="no such question")
+        return _screened(conn, [row])[0]
 
 
 @router.delete("/eval/questions/{question_id}")

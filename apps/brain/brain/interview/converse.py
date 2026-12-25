@@ -24,9 +24,10 @@ from brain.db import INTERVIEW_LANE, current_lane, get_pool
 from brain.interview import conversation as conv_mod
 from brain.interview import followup, profile
 from brain.interview.strings import strings
-from brain.llm import has_provider_key, message_content, post_chat_with_rescue
+from brain.llm import has_provider_key, message_content
 from brain.read.dates import ORIGIN_INTERVIEW
 from brain.seats import stage_model
+from brain.stage_chat import stage_chat
 
 logger = logging.getLogger(__name__)
 
@@ -173,14 +174,13 @@ def _call(
     model = stage_model(settings, stage)
     if not has_provider_key(model, settings):
         return {}
-    body = post_chat_with_rescue(
-        {
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": max_tokens,
-            "temperature": 0.3,
-        },
-        settings=settings,
+    body = stage_chat(
+        stage,
+        [{"role": "user", "content": prompt}],
+        settings,
+        model=model,
+        max_tokens=max_tokens,
+        temperature=0.3,
         timeout=CONVERSE_TIMEOUT_SECONDS,
         error_cls=RuntimeError,
         label=label,

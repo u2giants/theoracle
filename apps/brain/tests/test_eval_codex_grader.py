@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from brain import llm
 from brain.eval import run
 from brain.interview import inbound, profile
 
@@ -91,5 +92,5 @@ def test_interview_uses_api_grade_model(monkeypatch, module, check, reply, expec
         assert payload["model"] == "openai/gpt-6-luna"
         return {"choices": [{"message": {"content": reply}}]}
 
-    monkeypatch.setattr(module, "post_chat_with_rescue", api)
+    monkeypatch.setattr(inbound if module is inbound else llm, "post_chat_with_rescue", api)
     assert check() == expected

@@ -1,3 +1,6 @@
+import { brainRequest, type BrainRequest } from '../../../lib/brain-request';
+import { labelWithheld } from './withheld';
+
 // Client-side reads of the brain through the /api/brain proxy (plan step 10).
 // The proxy adds the shared token and the logged-in user; pages never see it.
 
@@ -19,7 +22,7 @@ export function pickText(
   return fallback;
 }
 
-export type SourceRef = { id: string; title: string };
+export type SourceRef = { id: string; title: string; raw_withheld?: boolean };
 
 export type FunctionAssignment = {
   function_id: string;
@@ -237,6 +240,7 @@ export type EntityDetail = {
 
 export type SourceChunks = {
   source: {
+    raw_withheld?: boolean;
     id: string;
     kind: string;
     title: string;
@@ -261,41 +265,29 @@ export type SourceChunks = {
   functions: FunctionAssignment[];
 };
 
+// Every reply passes through labelWithheld: it labels what the brain withheld.
+async function send<T>(path: string, options: BrainRequest): Promise<T> {
+  return labelWithheld(await brainRequest<T>(path, options));
+}
+
 export async function brainGet<T>(path: string): Promise<T> {
-  const response = await fetch(`/api/brain/${path.replace(/^\/+/, '')}`, {
-    cache: 'no-store',
-  });
-  if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    throw new Error(body.detail ?? body.error ?? `request failed (${response.status})`);
-  }
-  return (await response.json()) as T;
+  return send<T>(path, {});
 }
 
 export async function brainPost<T>(path: string, payload: unknown): Promise<T> {
-  const response = await fetch(`/api/brain/${path.replace(/^\/+/, '')}`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(payload ?? {}),
-  });
-  if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    throw new Error(body.detail ?? body.error ?? `request failed (${response.status})`);
-  }
-  return (await response.json()) as T;
+  return send<T>(path, { method: 'POST', json: payload ?? {} });
 }
 
 export async function brainPut<T>(path: string, payload: unknown): Promise<T> {
-  const response = await fetch(`/api/brain/${path.replace(/^\/+/, '')}`, {
-    method: 'PUT',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(payload ?? {}),
-  });
-  if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    throw new Error(body.detail ?? body.error ?? `request failed (${response.status})`);
-  }
-  return (await response.json()) as T;
+  return send<T>(path, { method: 'PUT', json: payload ?? {} });
+}
+
+export async function brainPatch<T>(path: string, payload: unknown): Promise<T> {
+  return send<T>(path, { method: 'PATCH', json: payload ?? {} });
+}
+
+export async function brainUpload<T>(path: string, form: FormData): Promise<T> {
+  return send<T>(path, { method: 'POST', form });
 }
 
 export function sourceHref(sourceId: string, chunkId?: string | null): string {
@@ -318,10 +310,5 @@ export function describeLocator(locator: Record<string, unknown> | null | undefi
 }
 
 export async function brainDelete<T>(path: string): Promise<T> {
-  const response = await fetch(`/api/brain/${path.replace(/^\/+/, '')}`, { method: 'DELETE' });
-  if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    throw new Error(body.detail ?? body.error ?? `request failed (${response.status})`);
-  }
-  return (await response.json()) as T;
+  return send<T>(path, { method: 'DELETE' });
 }

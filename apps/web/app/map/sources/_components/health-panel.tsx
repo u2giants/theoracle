@@ -5,6 +5,7 @@ import { RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { cn } from '@/lib/utils';
+import { brainGet, brainPost, brainPut } from '../../_components/brain';
 
 // Admin-only pipeline health panel (repair plan B4). One endpoint,
 // /api/brain/sources/health, backs every section: sources by read state,
@@ -98,19 +99,6 @@ function formatLag(minutes: number | null): string {
   return `${Math.floor(hours / 24)} days behind`;
 }
 
-async function sendJson(url: string, method: string, body?: unknown): Promise<unknown> {
-  const response = await fetch(url, {
-    method,
-    headers: body === undefined ? undefined : { 'content-type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const parsed = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(parsed.detail ?? parsed.error ?? `request failed (${response.status})`);
-  }
-  return parsed;
-}
-
 // #768 Step 1.3: continuous-intake connectors with pause/resume.
 function ConnectorStrip({
   connectors,
@@ -127,7 +115,7 @@ function ConnectorStrip({
     setError(null);
     try {
       const action = c.status === 'paused' ? 'resume' : 'pause';
-      await sendJson(`/api/brain/intake/connectors/${c.origin}/${action}`, 'POST');
+      await brainPost(`intake/connectors/${c.origin}/${action}`, {});
       onChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'request failed');
@@ -199,7 +187,7 @@ function RosterList() {
 
   const load = useCallback(async () => {
     try {
-      setRoster((await sendJson('/api/brain/intake/roster', 'GET')) as RosterMember[]);
+      setRoster(await brainGet<RosterMember[]>('intake/roster'));
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'load failed');
@@ -209,7 +197,7 @@ function RosterList() {
   async function toggle(member: RosterMember) {
     setBusy(member.employee_id);
     try {
-      await sendJson(`/api/brain/intake/roster/${member.employee_id}`, 'PUT', {
+      await brainPut(`intake/roster/${encodeURIComponent(member.employee_id)}`, {
         active: !member.active,
       });
       await load();
@@ -337,12 +325,7 @@ export function HealthPanel() {
     error: string | null;
   }> => {
     try {
-      const response = await fetch('/api/brain/sources/health', { cache: 'no-store' });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        throw new Error(body.detail ?? body.error ?? `load failed (${response.status})`);
-      }
-      return { body: body as Health, error: null };
+      return { body: await brainGet<Health>('sources/health'), error: null };
     } catch (err) {
       return {
         body: null,
