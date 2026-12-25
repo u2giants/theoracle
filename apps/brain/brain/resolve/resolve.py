@@ -2441,18 +2441,22 @@ def run_resolve(settings: Settings | None = None) -> dict[str, int]:
     stats: dict[str, int] = {}
     with get_pool().connection() as conn:
         corrections = load_corrections(conn)
+    vec_cache = get_entity_vector_cache(cfg)
     walked = dict(_walk_after)
     try:
         loaded = _resolve_batch(
             cfg, frontier, stats, corrections, limit=RESOLVE_BATCH_MENTIONS
         )
-    except BaseException:
+    except BaseException as exc:
         # The retry must take the failed batch again, not walk past it.
         _walk_after.clear()
         _walk_after.update(walked)
+        # Known names need no model: a refused call must not stop them (#768).
+        if isinstance(exc, (ResolveError, httpx.HTTPError)):
+            _link_known_names(corrections, vec_cache, stats)
+            logger.info("resolve: the model failed; stats=%s", stats)
         raise
     stats["more_pending"] = int(loaded >= RESOLVE_BATCH_MENTIONS)
-    vec_cache = get_entity_vector_cache(cfg)
     if stats["more_pending"]:
         _link_known_names(corrections, vec_cache, stats)
     if rare_names_may_wait():

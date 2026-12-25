@@ -1380,6 +1380,26 @@ def test_known_names_are_linked_without_waiting_for_a_batch(
     assert link() == 0
 
 
+def test_known_names_are_linked_when_the_model_refuses(
+    db: Any, frontier_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A provider refused every call on 2026-12-25 and all linking stopped (#768)."""
+    monkeypatch.setattr(resolve_mod, "_known_after", [])
+    source = _seed_text(db, "Audit note.", "model-refuses")
+    smith = _admin_entity(db, "Person", "Jessica Smith", _unit("jessica"))
+    _alias(db, smith, "Person", normalize_name("Jessica Smith", "Person"))
+    known = _mention(db, source, "Person", "Jessica Smith", None)
+
+    def refused(*_args: Any, **_kwargs: Any) -> int:
+        raise resolve_mod.ResolveError("provider returned HTTP 402")
+
+    monkeypatch.setattr(resolve_mod, "_resolve_batch", refused)
+    # The job still fails, so that it is seen and tried again.
+    with pytest.raises(resolve_mod.ResolveError, match="HTTP 402"):
+        run_resolve()
+    assert _entity_of(db, known) == smith
+
+
 @pytest.fixture()
 def rare_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     """As on the live database, where start-up has built the two indexes."""
