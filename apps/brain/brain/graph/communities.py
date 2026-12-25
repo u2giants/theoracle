@@ -3912,10 +3912,15 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         level1_rows: dict[str, str] = {}
         level1_summaries: list[tuple[int, dict[str, Any]]] = []
         partial_function = False
-        for function_id in sorted(
-            function_groups,
-            key=lambda key: (function_groups[key][0]["function_name"], key),
-        ):
+        pending = [
+            (function_id, False)
+            for function_id in sorted(
+                function_groups,
+                key=lambda key: (function_groups[key][0]["function_name"], key),
+            )
+        ]
+        while pending:
+            function_id, retried = pending.pop(0)
             group = function_groups[function_id]
             function_name = group[0]["function_name"]
             member_ids = sorted(
@@ -3949,7 +3954,11 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 c["stale"] or c.get("awaiting") for c in reportable
             )
             existing = _stored_row(conn, function_id)
-            stats["communities_l1"] += 1
+            stats["communities_l1"] += not retried
+            # A withdrawal during the call rejects the report. One more try,
+            # without what was withdrawn; never one a later report needs.
+            again = not retried and frontier.calls_left() > len(pending) + 1
+            asked = set(seen_questions)
             if (
                 existing
                 and not existing["incomplete"]
@@ -3969,7 +3978,6 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                         if str(source_id) in valid_sources
                     }
                 )
-                kept_sets.add(frozenset(member_ids))
                 conn.execute(
                     "UPDATE cmap.community SET graph_version = %s, source_ids = %s::uuid[] "
                     "WHERE id = %s",
@@ -3977,10 +3985,14 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 )
                 level1_rows[function_id] = function_id
                 if not commit_report(l1_source_ids):
+                    if again:
+                        pending.insert(0, (function_id, True))
+                        continue
                     compose_fallbacks(conn)
                     conn.commit()
                     partial_function = True
                     continue
+                kept_sets.add(frozenset(member_ids))
                 reused_summary = _summary_of(existing)
                 reused_summary["title"] = function_name
                 reused_summary["row_id"] = function_id
@@ -3997,6 +4009,9 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                         (function_id,),
                     )
                     commit_report([])
+                if retried:
+                    compose_fallbacks(conn)
+                    conn.commit()
                 continue
             l1_aliases: dict[str, str] = {}
             context, context_incomplete = _context_reports(
@@ -4015,6 +4030,9 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                         (function_id,),
                     )
                     commit_report([])
+                if retried:
+                    compose_fallbacks(conn)
+                    conn.commit()
                 continue
             partial_function |= not complete
             _resolve_source_aliases(report, l1_aliases)
@@ -4023,6 +4041,9 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             )
             report["handoffs"] = function_handoffs
             if not hold_inputs(l1_source_ids):
+                if again:
+                    pending.insert(0, (function_id, True))
+                    continue
                 compose_fallbacks(conn)
                 conn.commit()
                 partial_function = True
@@ -4066,6 +4087,10 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 departments=departments,
             )
             if not commit_report(l1_source_ids):
+                seen_questions.intersection_update(asked)  # rolled back with it
+                if again:
+                    pending.insert(0, (function_id, True))
+                    continue
                 compose_fallbacks(conn)
                 conn.commit()
                 partial_function = True
@@ -4084,178 +4109,192 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         # thousands of raw Level-0 clusters so the company summary never
         # truncates or lets an unassigned/fringe cluster dominate the company
         # view. Fall back to Level-0 summaries only when no functions exist.
-        before_step()
-        # Department inputs are read back now: a withdrawal since they were
-        # written has already rebuilt or blanked the stored row.
-        current_inputs: list[tuple[int, dict[str, Any]]] = []
-        input_sources: set[str] = set()
-        input_rows: list[str] = []
-        for count, summary in level1_summaries:
-            stored = _stored_row(conn, summary["row_id"])
-            if stored is None or not stored["has_text"]:
-                partial_function = True
-                continue
-            input_sources.update(stored["source_ids"] or ())
-            input_rows.append(summary["row_id"])
-            current_inputs.append(
-                (count, {**_summary_of(stored), "title": summary["title"]})
-            )
-        level1_summaries = current_inputs
-        if level1_summaries:
-            missing_inputs = partial_function or len(level1_summaries) < len(function_groups)
-            company_inputs = [
-                summary
-                for _count, summary in sorted(
-                    level1_summaries,
-                    key=lambda item: (-item[0], str(item[1].get("title") or "")),
-                )
-            ]
-        else:
-            missing_inputs = bool(function_groups) or any(
-                cluster["summary"] is None for cluster in clusters
-            )
-            # Topics too may have been blanked while departments were written.
-            topic_ids = [c["row_id"] for c in clusters if c["summary"] is not None]
-            rows = conn.execute(
-                f"SELECT {_ROW_COLUMNS} FROM cmap.community "
-                "WHERE id = ANY(%s::uuid[]) AND report_md IS NOT NULL "
-                "AND source_ids IS NOT NULL",
-                (topic_ids,),
-            ).fetchall()
-            topics = {str(row[0]): _parse_row(row) for row in rows}
-            company_inputs = []
-            for topic_id in topic_ids:
-                topic = topics.get(topic_id)
-                if topic is None or not topic["source_ids"] <= tracked_sources:
-                    missing_inputs = True
+        departments_written = level1_summaries
+        departments_partial = partial_function
+        for retried in (False, True):
+            level1_summaries = departments_written
+            partial_function = departments_partial
+            asked = set(seen_questions)
+            before_step()
+            # Department inputs are read back now: a withdrawal since they were
+            # written has already rebuilt or blanked the stored row.
+            current_inputs: list[tuple[int, dict[str, Any]]] = []
+            input_sources: set[str] = set()
+            input_rows: list[str] = []
+            for count, summary in level1_summaries:
+                stored = _stored_row(conn, summary["row_id"])
+                if stored is None or not stored["has_text"]:
+                    partial_function = True
                     continue
-                input_sources.update(topic["source_ids"])
-                input_rows.append(topic_id)
-                company_inputs.append(_summary_of(topic))
-        incomplete_children = (
-            missing_inputs
-            or stats["reports_failed"] > 0
-            or any(c.get("awaiting") for c in clusters)
-        )
-        flows = _load_flow_steps(conn)
-        matrix_lines = _handoff_matrix_lines(
-            edges, function_names, _flow_performer_pairs(flows)
-        )
-        company_source_ids = sorted(
-            (
-                {sid for cluster in clusters for sid in cluster["source_ids"]}
-                - forgotten
+                input_sources.update(stored["source_ids"] or ())
+                input_rows.append(summary["row_id"])
+                current_inputs.append(
+                    (count, {**_summary_of(stored), "title": summary["title"]})
+                )
+            level1_summaries = current_inputs
+            if level1_summaries:
+                missing_inputs = partial_function or len(level1_summaries) < len(function_groups)
+                company_inputs = [
+                    summary
+                    for _count, summary in sorted(
+                        level1_summaries,
+                        key=lambda item: (-item[0], str(item[1].get("title") or "")),
+                    )
+                ]
+            else:
+                missing_inputs = bool(function_groups) or any(
+                    cluster["summary"] is None for cluster in clusters
+                )
+                # Topics too may have been blanked while departments were written.
+                topic_ids = [c["row_id"] for c in clusters if c["summary"] is not None]
+                rows = conn.execute(
+                    f"SELECT {_ROW_COLUMNS} FROM cmap.community "
+                    "WHERE id = ANY(%s::uuid[]) AND report_md IS NOT NULL "
+                    "AND source_ids IS NOT NULL",
+                    (topic_ids,),
+                ).fetchall()
+                topics = {str(row[0]): _parse_row(row) for row in rows}
+                company_inputs = []
+                for topic_id in topic_ids:
+                    topic = topics.get(topic_id)
+                    if topic is None or not topic["source_ids"] <= tracked_sources:
+                        missing_inputs = True
+                        continue
+                    input_sources.update(topic["source_ids"])
+                    input_rows.append(topic_id)
+                    company_inputs.append(_summary_of(topic))
+            incomplete_children = (
+                missing_inputs
+                or stats["reports_failed"] > 0
+                or any(c.get("awaiting") for c in clusters)
             )
-            | {sid for _flow, _step, _performer, sources in flows for sid in sources}
-            | input_sources
-        )
-        # The matrix is computed from relations and flows (E4): the hash covers
-        # the flow-step hand-offs too, so a flow change regenerates it.
-        company_hash = _content_hash(conn, entity_ids, flows=flows, index=hash_index)
-        existing_company = _company_row(conn)
-        if (
-            existing_company
-            and not existing_company["incomplete"]
-            and not existing_company["rewrite"]
-            and existing_company["content_hash"] == company_hash
-            and not incomplete_children
-            and existing_company["source_ids"] is not None
-            and existing_company["source_ids"].issubset(company_source_ids)
-        ):
+            flows = _load_flow_steps(conn)
+            matrix_lines = _handoff_matrix_lines(
+                edges, function_names, _flow_performer_pairs(flows)
+            )
             company_source_ids = sorted(
-                set(company_source_ids)
-                | {
-                    str(source_id)
-                    for finding in existing_company.get("findings") or []
-                    for source_id in finding.get("source_ids") or []
-                    if str(source_id) in valid_sources
-                }
-            )
-            company_row = existing_company["row_id"]
-            kept_sets.add(frozenset(entity_ids))
-            conn.execute(
-                "UPDATE cmap.community SET graph_version = %s, source_ids = %s::uuid[] "
-                "WHERE id = %s",
-                (graph_version, company_source_ids, company_row),
-            )
-            if commit_report(company_source_ids):
-                stats["reports_reused"] += 1
-            else:
-                compose_fallbacks(conn)
-                conn.commit()
-        else:
-            l2_aliases: dict[str, str] = {}
-            company_context, context_incomplete = _context_reports(
-                company_inputs,
-                frontier,
-                handoffs=matrix_lines,
-                max_findings_per_row=MAX_L2_FINDINGS_PER_FUNCTION,
-                alias_map=l2_aliases,
-            )
-            company = _ask_with_retry(
-                frontier, SCOPE_L2, COMPANY_EXTRA, company_context
-            )
-            if company is None:
-                raise RuntimeError("company community report failed after retries")
-            _resolve_source_aliases(company, l2_aliases)
-            _in_own_words(
-                conn, [(company, ())], source_texts, valid_sources, cfg, stats
-            )
-            company["handoffs"] = matrix_lines
-            def company_fallback(row_id: str | None) -> str | None:
-                compose_fallbacks(conn, company_id=row_id)
-                conn.commit()
-                current = _company_row(conn)
-                return current["row_id"] if current else None
-
-            if not hold_inputs(company_source_ids):
-                company_row = company_fallback(
-                    existing_company["row_id"] if existing_company else None
+                (
+                    {sid for cluster in clusters for sid in cluster["source_ids"]}
+                    - forgotten
                 )
-            else:
-                company_row, dropped = _store(
-                    conn,
-                    2,
-                    None,
-                    company,
-                    entity_ids,
-                    graph_version,
-                    valid_sources,
-                    row_id=existing_company["row_id"] if existing_company else None,
-                    content_hash=company_hash,
-                    incomplete=incomplete_children,
-                    cut=context_incomplete,
-                    source_ids=company_source_ids,
-                    waiting=_waiting_on(conn, input_rows),
-                )
+                | {sid for _flow, _step, _performer, sources in flows for sid in sources}
+                | input_sources
+            )
+            # The matrix is computed from relations and flows (E4): the hash covers
+            # the flow-step hand-offs too, so a flow change regenerates it.
+            company_hash = _content_hash(conn, entity_ids, flows=flows, index=hash_index)
+            existing_company = _company_row(conn)
+            if (
+                existing_company
+                and not existing_company["incomplete"]
+                and not existing_company["rewrite"]
+                and existing_company["content_hash"] == company_hash
+                and not incomplete_children
+                and existing_company["source_ids"] is not None
+                and existing_company["source_ids"].issubset(company_source_ids)
+            ):
                 company_source_ids = sorted(
                     set(company_source_ids)
                     | {
                         str(source_id)
-                        for finding in company.get("findings") or []
+                        for finding in existing_company.get("findings") or []
                         for source_id in finding.get("source_ids") or []
                         if str(source_id) in valid_sources
                     }
                 )
-                open_questions = _store_open_questions(
-                    conn,
-                    company,
-                    entity_ids,
-                    _question_sources(
-                        company,
-                        (sid for c in company_inputs for sid in c["source_ids"]),
-                        valid_sources,
-                    ),
-                    frontier,
-                    cfg,
-                    seen_questions,
-                    departments=departments,
+                company_row = existing_company["row_id"]
+                kept_sets.add(frozenset(entity_ids))
+                conn.execute(
+                    "UPDATE cmap.community SET graph_version = %s, source_ids = %s::uuid[] "
+                    "WHERE id = %s",
+                    (graph_version, company_source_ids, company_row),
                 )
                 if commit_report(company_source_ids):
-                    stats["findings_dropped"] += dropped
-                    stats["open_questions"] += open_questions
+                    stats["reports_reused"] += 1
+                elif not retried and frontier.calls_left() > 0:
+                    continue
                 else:
-                    company_row = company_fallback(company_row)
+                    compose_fallbacks(conn)
+                    conn.commit()
+            else:
+                l2_aliases: dict[str, str] = {}
+                company_context, context_incomplete = _context_reports(
+                    company_inputs,
+                    frontier,
+                    handoffs=matrix_lines,
+                    max_findings_per_row=MAX_L2_FINDINGS_PER_FUNCTION,
+                    alias_map=l2_aliases,
+                )
+                company = _ask_with_retry(
+                    frontier, SCOPE_L2, COMPANY_EXTRA, company_context
+                )
+                if company is None:
+                    raise RuntimeError("company community report failed after retries")
+                _resolve_source_aliases(company, l2_aliases)
+                _in_own_words(
+                    conn, [(company, ())], source_texts, valid_sources, cfg, stats
+                )
+                company["handoffs"] = matrix_lines
+                def company_fallback(row_id: str | None) -> str | None:
+                    compose_fallbacks(conn, company_id=row_id)
+                    conn.commit()
+                    current = _company_row(conn)
+                    return current["row_id"] if current else None
+
+                if not hold_inputs(company_source_ids):
+                    if not retried and frontier.calls_left() > 0:
+                        continue
+                    company_row = company_fallback(
+                        existing_company["row_id"] if existing_company else None
+                    )
+                else:
+                    company_row, dropped = _store(
+                        conn,
+                        2,
+                        None,
+                        company,
+                        entity_ids,
+                        graph_version,
+                        valid_sources,
+                        row_id=existing_company["row_id"] if existing_company else None,
+                        content_hash=company_hash,
+                        incomplete=incomplete_children,
+                        cut=context_incomplete,
+                        source_ids=company_source_ids,
+                        waiting=_waiting_on(conn, input_rows),
+                    )
+                    company_source_ids = sorted(
+                        set(company_source_ids)
+                        | {
+                            str(source_id)
+                            for finding in company.get("findings") or []
+                            for source_id in finding.get("source_ids") or []
+                            if str(source_id) in valid_sources
+                        }
+                    )
+                    open_questions = _store_open_questions(
+                        conn,
+                        company,
+                        entity_ids,
+                        _question_sources(
+                            company,
+                            (sid for c in company_inputs for sid in c["source_ids"]),
+                            valid_sources,
+                        ),
+                        frontier,
+                        cfg,
+                        seen_questions,
+                        departments=departments,
+                    )
+                    if commit_report(company_source_ids):
+                        stats["findings_dropped"] += dropped
+                        stats["open_questions"] += open_questions
+                    else:
+                        seen_questions.intersection_update(asked)  # rolled back
+                        if not retried and frontier.calls_left() > 0:
+                            continue
+                        company_row = company_fallback(company_row)
+            break
         stats["reports"] += 1
 
         # Wire the tree: level 0 under its function report (unassigned
@@ -4286,6 +4325,9 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 "UPDATE cmap.community SET parent_id = %s WHERE id = ANY(%s::uuid[])",
                 (company_row, list(level1_rows.values())),
             )
+        # A stand-in written while this version had no rows yet kept the old
+        # number, and the map shows only the newest.
+        _show_parents(conn, graph_version)
         commit_report([])
         try:
             stats["open_questions_retired"] = _refresh_open_questions(
