@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import random
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
@@ -432,26 +433,35 @@ def _pending_chunks(
 ) -> list[dict[str, Any]]:
     """Up to ``limit`` chunks with no classifier run for this prompt.
 
-    Walk UUID index ranges in order, reading only chunk ids until ``limit``
-    pending rows are found; fetch chunk text only for that bounded set.
+    Walk UUID index ranges from a random one, reading only ids until ``limit``
+    pending rows are found; fetch chunk text only for that bounded set. Always
+    starting at the first range left the last ones waiting for good (#1920).
     """
     conn.execute(f"SET LOCAL statement_timeout = '{PENDING_STATEMENT_TIMEOUT}'")
     pending_ids: list[str] = []
-    for lo, hi in uuid_ranges(PENDING_SLICES):
+    ranges = uuid_ranges(PENDING_SLICES)
+    first = random.randrange(len(ranges))
+    for lo, hi in ranges[first:] + ranges[:first]:
         remaining = limit - len(pending_ids)
         if remaining <= 0:
             break
-        rows = conn.execute(
+        # Two plain index reads, compared here: as one NOT EXISTS, Postgres
+        # re-read the whole range for every chunk (16 million page visits, #1920).
+        chunks = conn.execute(
             "SELECT c.id::text FROM cmap.chunk c "
-            "WHERE c.id >= %s::uuid AND c.id <= %s::uuid "
-            "AND NOT EXISTS (SELECT 1 FROM cmap.extraction e "
-            "  WHERE e.chunk_id = c.id "
-            "  AND e.chunk_id >= %s::uuid AND e.chunk_id <= %s::uuid "
-            "  AND e.stage = 'function' AND e.prompt_hash = %s) "
-            "ORDER BY c.id LIMIT %s",
-            (lo, hi, lo, hi, prompt_hash, remaining),
+            "WHERE c.id >= %s::uuid AND c.id <= %s::uuid ORDER BY c.id",
+            (lo, hi),
         ).fetchall()
-        pending_ids.extend(str(row[0]) for row in rows)
+        done = {
+            row[0]
+            for row in conn.execute(
+                "SELECT e.chunk_id::text FROM cmap.extraction e "
+                "WHERE e.stage = 'function' AND e.prompt_hash = %s "
+                "AND e.chunk_id >= %s::uuid AND e.chunk_id <= %s::uuid",
+                (prompt_hash, lo, hi),
+            ).fetchall()
+        }
+        pending_ids.extend([row[0] for row in chunks if row[0] not in done][:remaining])
     rows = []
     if pending_ids:
         rows = conn.execute(
