@@ -2301,7 +2301,7 @@ def handle_resolve(job: dict[str, Any]) -> None:
             )
             conn.commit()
     logger.info("resolve stats=%s", stats)
-    if stats.get("more_pending"):
+    if stats.get("more_pending") or stats.get("descriptions_left"):
         with get_pool().connection() as conn:
             conn.execute(
                 "INSERT INTO cmap.job (kind, payload) SELECT 'resolve', '{}'::jsonb "

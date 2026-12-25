@@ -461,7 +461,6 @@ def test_cap_hit_then_rerun_describes_remaining(
         _mention(db, source, "Process", "sample room", _unit("y"), quote=f"b {index}")
     monkeypatch.setenv("BRAIN_MAX_FRONTIER_CALLS_PER_JOB", "1")
     get_settings.cache_clear()
-    monkeypatch.setattr(resolve_mod, "RESOLVE_BATCH_MENTIONS", 6)
     db.execute("DELETE FROM cmap.job")
     db.commit()
     # The names are linked, so the job is done: the next batch and the map follow.
