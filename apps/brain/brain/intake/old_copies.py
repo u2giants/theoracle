@@ -211,7 +211,7 @@ def _cut(conn: Any, source_id: str) -> str:
         title=title,
         day=day,
         routing=(tier, map_eligible),
-        audience=("workspace", None, None),
+        audience=("workspace", [], None),
     )
     conn.execute("UPDATE cmap.source SET private_cut = true WHERE id = %s", (new_id,))
     conn.execute(

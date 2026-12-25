@@ -682,7 +682,9 @@ def store_version(
     return source_id
 
 
-def _link_version(conn: Any, source_id: str, old_source: Any) -> None:
+def _link_version(
+    conn: Any, source_id: str, old_source: Any, *, stored_before: bool = False
+) -> None:
     """Record that ``source_id`` took the place of the conversation's version before it.
 
     Also when it was stored earlier: without the link nothing leads to the version
@@ -691,11 +693,12 @@ def _link_version(conn: Any, source_id: str, old_source: Any) -> None:
     """
     if old_source is None or str(old_source) == source_id:
         return
-    conn.execute(
-        "DELETE FROM cmap.source_version "
-        "WHERE supersedes_source_id = %s AND origin = 'intake_update'",
-        (source_id,),
-    )
+    if stored_before:
+        conn.execute(
+            "DELETE FROM cmap.source_version "
+            "WHERE supersedes_source_id = %s AND origin = 'intake_update'",
+            (source_id,),
+        )
     conn.execute(
         "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, decided_at) "
         "VALUES (%s, %s, 'intake_update', now()) ON CONFLICT DO NOTHING",
@@ -864,7 +867,7 @@ def ingest_thread(
             "WHERE origin = %s AND thread_key = %s",
             (existing_id, origin, key),
         )
-        _link_version(conn, existing_id, old_source)
+        _link_version(conn, existing_id, old_source, stored_before=True)
         if check_private:
             _settle_versions(conn, origin, key, existing_id, cut_lines)
         return "unchanged", passages

@@ -730,7 +730,7 @@ def test_old_copies_are_withdrawn_when_covered_and_cut_when_not(
             title="t",
             day=T0.date(),
             routing=("full", True),
-            audience=("workspace", None, None),
+            audience=("workspace", [], None),
         )
         if read:
             passage(source_id)
