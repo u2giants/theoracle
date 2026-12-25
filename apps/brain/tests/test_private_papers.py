@@ -504,7 +504,7 @@ def test_one_persons_pay_inside_a_business_account_closes_it(
         if criteria is not private_papers.PAY_CRITERIA:
             return private_papers.BUSINESS
         asked.append(text)
-        return private_papers.PAY if "Sample" in text else private_papers.BUSINESS
+        return private_papers.PAY if "sample" in text.lower() else private_papers.BUSINESS
 
     monkeypatch.setattr(private_papers, "_ask", ask)
     rent = "\n".join(f"| Rent {n} | {n}000 |" for n in range(200))
