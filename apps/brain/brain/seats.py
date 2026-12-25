@@ -63,6 +63,7 @@ STAGES = (
     "decision",
     "workflow_vision",
     "message_function",
+    "private_talk",
 )
 
 # Stages that may stay empty: the feature is off (or falls back) without a model.
@@ -414,7 +415,7 @@ def env_model(settings: Settings, stage: str) -> str | None:
         return settings.brain_chat_model or settings.brain_frontier_model
     if stage == "grade":
         return settings.brain_eval_model or settings.brain_frontier_model
-    if stage == "flat":
+    if stage in ("flat", "private_talk"):
         return settings.brain_flat_model or settings.brain_frontier_model
     if stage == "relations_messages":
         return settings.brain_message_relations_model or settings.brain_frontier_model

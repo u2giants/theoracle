@@ -125,7 +125,7 @@ Why:
 Native live spoken awareness would require Microsoft media-bot infrastructure. Recall provides the audio and speech-to-text without changing Oracle's infrastructure.
 
 Do not change because:
-Do not confuse the two paths, and do not promise live reactions from either. Both end as a finished transcript in the brain's meeting list. Oracle then removes private talk and reads the rest (`apps/brain/brain/meetings/private.py`, owner Q115, 2026-12-24).
+Do not confuse the two paths, and do not promise live reactions from either. Both end as a finished transcript in the brain's meeting list. Oracle then removes private talk and reads the rest (`apps/brain/brain/meetings/private.py`, owner Q115, 2026-12-24). The model comes from the `private_talk` seat on POP Admin, but each filter names the models that passed its own test (`tested_models` in `stage_chat`): any other choice or backup is refused and the text waits, on purpose.
 
 ### ESLint config imports eslint-config-next natively, not via FlatCompat
 
