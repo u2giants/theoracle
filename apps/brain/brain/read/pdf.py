@@ -11,6 +11,8 @@ and the chunk locator then carries ``visual: true``.
 from __future__ import annotations
 
 import io
+from functools import partial
+from typing import NamedTuple
 
 import pypdfium2 as pdfium
 from PIL import Image
@@ -18,6 +20,7 @@ from PIL import Image
 from brain.read.chunk import Chunk, window_chunks
 from brain.read.pdfium_lock import pdfium_lock
 from brain.read.picture_secrets import PictureSecretError
+from brain.read.together import PICTURES_TOGETHER, Reading, read_together
 from brain.read.vision import (
     VisionError,
     build_visual_text,
@@ -119,32 +122,62 @@ def _new_lines(vision_text: str, native: str) -> str:
     return "\n".join(kept)
 
 
-def _read_mixed_page(
-    png: bytes,
-    native: str,
-    locator: dict[str, object],
-    usage: dict[str, int] | None,
-) -> str:
-    """Read a page that has real text and a diagram: text first, then vision.
+class _Page(NamedTuple):
+    number: int
+    native: str
+    png: bytes | None
+    needs_vision: bool
 
-    The native text is always kept. If the vision reader fails, the page still
-    reads as its text and the gap is recorded as an unreadable region rather
-    than failing a document whose text is fine.
+
+def _page_chunks(page: _Page, read: Reading | Exception | None) -> list[Chunk]:
+    """Chunk one page from its own text and what the vision reader answered.
+
+    A page with real text and a diagram always keeps its text. If the vision
+    reader fails there, the gap is recorded as an unreadable region rather than
+    failing a document whose text is fine.
     """
-    try:
-        visual = visual_read(
-            png, "image/png", usage=usage, locator=dict(locator), optional=True
-        )
-    except VisionError as exc:
+    locator: dict[str, object] = {"page": page.number}
+    if read is None:
+        return window_chunks(page.native, locator)
+    if isinstance(read, Exception):
+        if page.needs_vision or not isinstance(read, VisionError):
+            raise read
         note_unreadable(
-            dict(locator),
-            f"A picture or drawing on this page could not be read ({exc}).",
+            locator, f"A picture or drawing on this page could not be read ({read})."
         )
-        return native
+        return window_chunks(page.native, locator)
     locator["visual"] = True
-    described = dict(visual)
-    described["page_text"] = _new_lines(str(visual.get("page_text") or ""), native)
-    return build_visual_text(described, native)
+    if not page.needs_vision:
+        read = {
+            **read,
+            "page_text": _new_lines(str(read.get("page_text") or ""), page.native),
+        }
+    return window_chunks(build_visual_text(read, page.native), locator)
+
+
+def _read_pages(pages: list[_Page], usage: dict[str, int] | None) -> list[Chunk]:
+    """Read these pages' pictures together; chunks stay in page order."""
+    reads = iter(
+        read_together(
+            [
+                partial(
+                    visual_read,
+                    page.png,
+                    "image/png",
+                    locator={"page": page.number},
+                    optional=not page.needs_vision,
+                )
+                for page in pages
+                if page.png is not None
+            ],
+            usage,
+        )
+    )
+    return [
+        chunk
+        for page in pages
+        for chunk in _page_chunks(page, None if page.png is None else next(reads))
+    ]
 
 
 def read_pdf(
@@ -166,6 +199,7 @@ def read_pdf(
             raise PdfReadError("encrypted PDF cannot be read") from exc
         raise PdfReadError("PDF could not be opened") from exc
     chunks: list[Chunk] = []
+    waiting: list[_Page] = []
     try:
         with pdfium_lock:
             total_pages = len(document)
@@ -193,23 +227,18 @@ def read_pdf(
                     )
                 finally:
                     page.close()
-            locator: dict[str, object] = {"page": page_number + 1}
             if not page_vision and (needs_vision or has_diagram):
                 # C3: a visible capture gap, never a silent drop.
                 note_unreadable(
-                    locator,
+                    {"page": page_number + 1},
                     "page image not read: ClickUp image reading is off"
                     + (" (scanned or low-text page)" if needs_vision else " (diagram)"),
                 )
-            if png is None:
-                text = native
-            elif needs_vision:
-                visual = visual_read(png, "image/png", usage=usage, locator=dict(locator))
-                text = build_visual_text(visual, native)
-                locator["visual"] = True
-            else:
-                text = _read_mixed_page(png, native, locator, usage)
-            chunks.extend(window_chunks(text, locator))
+            waiting.append(_Page(page_number + 1, native, png, needs_vision))
+            if sum(held.png is not None for held in waiting) == PICTURES_TOGETHER:
+                chunks.extend(_read_pages(waiting, usage))
+                waiting = []
+        chunks.extend(_read_pages(waiting, usage))
     except (PdfReadError, VisionError, PictureSecretError):
         raise
     except Exception as exc:

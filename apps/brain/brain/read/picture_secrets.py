@@ -12,6 +12,7 @@ import io
 import os
 import re
 import subprocess
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -21,6 +22,8 @@ from PIL import Image, ImageOps
 from brain.intake.screen import contains_secret
 
 OCR_TIMEOUT_SECONDS = 60
+# Pages are read together (pdf.py); more checks at once could each run past the time limit.
+_checks = threading.BoundedSemaphore(4)
 SMALL_EDGE = 2000  # screenshots are ~96 dpi; doubled, their small print is legible
 # Block layout first, then scattered text (dialogs, sticky notes).
 _LAYOUTS = ("3", "11")
@@ -69,14 +72,15 @@ def _prepare(image_bytes: bytes) -> bytes:
 
 def _local_text(png: bytes, layout: str) -> str:
     try:
-        done = subprocess.run(
-            ["tesseract", "stdin", "stdout", "--psm", layout, "-l", "eng"],
-            input=png,
-            capture_output=True,
-            timeout=OCR_TIMEOUT_SECONDS,
-            env={**os.environ, "OMP_THREAD_LIMIT": "1"},
-            check=True,
-        )
+        with _checks:
+            done = subprocess.run(
+                ["tesseract", "stdin", "stdout", "--psm", layout, "-l", "eng"],
+                input=png,
+                capture_output=True,
+                timeout=OCR_TIMEOUT_SECONDS,
+                env={**os.environ, "OMP_THREAD_LIMIT": "1"},
+                check=True,
+            )
     except FileNotFoundError as exc:
         raise LocalReaderMissingError(
             "the local picture reader (tesseract) is not installed"

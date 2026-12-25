@@ -418,7 +418,8 @@ def test_optional_batch_errors_reach_reader_fallback(monkeypatch, tmp_path, work
     def read():
         if workflow:
             return vision.visual_read(img)
-        return pdf._read_mixed_page(img, "Native text", {"page": 1}, None)
+        (chunk,) = pdf._read_pages([pdf._Page(1, "Native text", img, False)], None)
+        return chunk.text
 
     with attachment_batch.use_batch(batch):
         read()
