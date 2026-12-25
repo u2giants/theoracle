@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from unittest.mock import MagicMock
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 from map_seed import _contradiction_source, seed_contradictions
 
 from brain import contradictions as cx
+from brain import mail_privacy
 from brain.mail_privacy import redact_mail
 from brain.visibility import source_visible_sql
 
@@ -129,6 +132,29 @@ def test_disagreement_lines_name_only_the_system(teams: dict[str, str], db: Any)
     assert line.endswith(f"(Teams file or chat vs {OPEN_TITLE})")
 
 
+def test_a_long_page_is_checked_in_short_lookups(teams: dict[str, str], db: Any) -> None:
+    """Thousands of ids in one lookup made the live conflicts page fail."""
+
+    class Recorder:
+        sizes: list[int] = []
+
+        def execute(self, sql: str, params: Any) -> Any:
+            self.sizes += [len(ids) for ids in params]
+            return db.execute(sql, params)
+
+    rows = [{"id": str(uuid4()), "summary": "x"} for _ in range(1200)]
+    # Its own id is a statement's, so it is not looked up as a source or passage.
+    rows += [{"id": str(uuid4()), "source_id": teams["open"], "quote": "q"}] * 2
+    rows += [{"source_id": teams["file"], "quote": FILE_TEXT}]
+    rows += [{"id": teams["chunk"], "text": FILE_TEXT}, {"id": teams["chat"], "title": "t"}]
+    out = redact_mail(Recorder(), {"rows": rows})["rows"]
+    assert [bool(r.get("raw_withheld")) for r in out] == [False] * 1202 + [True] * 3
+    assert FILE_TEXT not in json.dumps(out)
+    assert max(Recorder.sizes) <= 500
+    # 1200 plain ids, the chat, the passage id and the two named sources; one passage.
+    assert sum(Recorder.sizes) - 2 == 1200 + 4 + 1
+
+
 def test_policy_title_of_a_decision_is_withheld(teams: dict[str, str], db: Any) -> None:
     out = redact_mail(
         db,
@@ -160,3 +186,24 @@ def test_eval_question_hides_teams_titles_and_an_edit_keeps_them(
         "SELECT expected_source_titles FROM cmap.eval_question WHERE id = %s", (key,)
     ).fetchone()[0]
     assert stored == [OPEN_TITLE, FILE_TITLE]
+
+
+def test_a_long_page_is_checked_in_groups(
+    teams: dict[str, str], db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1920: thousands of ids in one read passed the time limit; none may be missed."""
+    monkeypatch.setattr(mail_privacy, "_ID_BATCH", 1)
+    ids = {teams["file"], teams["chat"], teams["open"], str(uuid4()), "not an id"}
+    sources, chunks = mail_privacy.withheld_ids(db, ids, {teams["chunk"], str(uuid4())})
+    assert set(sources) == {teams["file"], teams["chat"]}
+    assert set(chunks) == {teams["chunk"]}
+    assert mail_privacy.withheld_ids(db, set(), set()) == ({}, {})
+
+
+def test_the_disagreements_page_reads_all_names_at_once(
+    teams: dict[str, str], db: Any
+) -> None:
+    conn = MagicMock(wraps=db)
+    rows = cx.list_rows(conn)
+    assert rows and rows[0]["entities"]
+    assert conn.execute.call_count == 2
