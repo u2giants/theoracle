@@ -1,13 +1,16 @@
-"""Admin list of Teams meeting transcripts with their one-paragraph summaries."""
+"""Admin list of Teams meeting transcripts, their summaries and the open to-dos."""
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Annotated, Any
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Query
 
 from brain.api.deps import User, require_admin
 from brain.db import get_pool
+from brain.meetings.commitments import list_commitments
 
 router = APIRouter()
 
@@ -40,3 +43,10 @@ def list_meetings(
             (limit,),
         ).fetchall()
     return [dict(zip(KEYS, r, strict=True)) for r in rows]
+
+
+@router.get("/meetings/commitments")
+def open_commitments(user: Annotated[User, Depends(require_admin)]) -> list[dict[str, Any]]:
+    """To-dos people took on in a call that no later call reported finished."""
+    with get_pool().connection() as conn:
+        return list_commitments(conn, datetime.now(ZoneInfo("America/New_York")).date())

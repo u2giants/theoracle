@@ -47,6 +47,7 @@ type Health = {
   } | null;
   connectors?: Connector[];
   backlog?: { stage: string; queued: number; running: number; oldest_queued_minutes: number | null }[];
+  names_waiting?: number | null;
   spend_today: {
     day: string;
     timezone: string;
@@ -419,6 +420,13 @@ export function HealthPanel() {
                   </ul>
                 )}
               </div>
+            )}
+
+            {health.names_waiting != null && (
+              <p className="text-sm" data-testid="health-names-waiting">
+                {health.names_waiting.toLocaleString()} mentions of rare names, seen only in email,
+                wait to be linked. Their text can still be found.
+              </p>
             )}
 
             <div data-testid="health-last-build">

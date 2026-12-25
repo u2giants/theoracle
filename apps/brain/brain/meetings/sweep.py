@@ -1,11 +1,11 @@
-"""Hourly sweep of every Teams meeting and call transcript in the tenant.
+"""Half-hourly sweep of every Teams meeting and call transcript in the tenant.
 
 Lists each enabled user, asks Graph for the transcripts of meetings and ad-hoc
 calls that user organized, stores each new transcript once (keyed by its Graph
 id), adds a one-paragraph summary via the configured ``flat`` seat and keeps a
 copy with the fluff removed (``clean.py``). Private
 talk is then taken out and Oracle reads the rest (``private.py``; Albert, Q115,
-2026-12-24).
+2026-12-24). ``commitments.py`` keeps the to-dos.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from brain.db import get_pool
 from brain.graph_ms import GRAPH, get_retry, graph_pages, graph_token
 from brain.llm import message_content
 from brain.meetings.clean import clean_pending
+from brain.meetings.commitments import follow_pending
 from brain.meetings.private import read_pending
 from brain.read.transcript import TranscriptError, parse_turns
 from brain.seats import stage_model
@@ -33,7 +34,8 @@ from brain.stage_chat import stage_chat
 
 logger = logging.getLogger(__name__)
 
-SWEEP_INTERVAL_SECONDS = 3600
+# Measured from the end of a run, so a call that failed waits at most 30 minutes.
+SWEEP_INTERVAL_SECONDS = 1500
 MAX_NEW_PER_RUN = 200
 MAX_SUMMARIES_PER_RUN = 40
 # One user at a time, listing the tenant took about 30 minutes (Nov-Dec 2026).
@@ -266,6 +268,7 @@ def run_sweep(settings: Settings | None = None) -> dict[str, int]:
     counts.update(summarize_pending(cfg))
     counts.update(clean_pending(cfg))
     counts.update(read_pending(cfg))
+    counts.update(follow_pending(cfg))
     if missing:
         raise RuntimeError(
             f"meeting transcripts not collected: Oracle's Microsoft app lacks {', '.join(missing)}"
@@ -314,8 +317,8 @@ def summarize_pending(cfg: Settings) -> dict[str, int]:
         rows = conn.execute(
             "SELECT id, raw_text FROM cmap.transcript_candidate WHERE summary IS NULL "
             "AND state <> 'failed' AND length(raw_text) > 0 "
-            "AND (summarized_at IS NULL OR summarized_at < now() - interval '6 hours') "
-            "ORDER BY meeting_at DESC NULLS LAST LIMIT %s",
+            # One that failed is tried again at the next sweep, after the untried ones.
+            "ORDER BY summarized_at NULLS FIRST, meeting_at DESC NULLS LAST LIMIT %s",
             (MAX_SUMMARIES_PER_RUN,),
         ).fetchall()
     for row_id, text in rows:
@@ -340,7 +343,7 @@ def handle_meeting_sweep(job: dict[str, Any]) -> None:
 
 
 def maybe_queue_meeting_sweep(settings: Settings | None = None) -> bool:
-    """Queue one ``meeting_sweep`` when Graph is configured and the last finished an hour ago."""
+    """Queue one ``meeting_sweep`` when Graph is configured and none is running or just done."""
     if not graph_configured():
         return False
     cfg = settings if settings is not None else get_settings()

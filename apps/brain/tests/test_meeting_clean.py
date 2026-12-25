@@ -110,8 +110,8 @@ def test_clean_pending_keeps_raw_text_and_survives_a_bad_row(
         "bad": ("Ann: Boom.", None, "provider down"),
         "lost": ("", None, None),
     }
-    # Neither row is tried again straight away.
-    assert clean.clean_pending(get_settings()) == {"cleaned": 0, "clean_failed": 0}
+    # Only the bad row is tried again, at the next sweep.
+    assert clean.clean_pending(get_settings()) == {"cleaned": 0, "clean_failed": 1}
     db.execute("DELETE FROM cmap.transcript_candidate")
     db.commit()
 

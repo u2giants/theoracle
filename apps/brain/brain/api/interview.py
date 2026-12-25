@@ -245,11 +245,14 @@ def overview(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]:
         facts = RoutingFacts(conn)
         # A question can list 280,000 entities, and routing needs only those somebody
         # has spoken about. Asking the index for them never opens the lists (#1920).
+        # OFFSET 0 keeps it one index lookup per entity: as a plain join, the planner
+        # opened every list for every entity instead and the page took 76 seconds.
         spoken_about: dict[str, list[str]] = dict(
             conn.execute(
                 "SELECT q.id::text, array_agg(e.id::text) FROM unnest(%s::uuid[]) e(id) "
-                "JOIN cmap.open_question q ON q.entity_ids @> ARRAY[e.id] "
-                "AND q.state IN ('open', 'asked') GROUP BY q.id",
+                "CROSS JOIN LATERAL (SELECT oq.id FROM cmap.open_question oq "
+                "WHERE oq.entity_ids @> ARRAY[e.id] "
+                "AND oq.state IN ('open', 'asked') OFFSET 0) q GROUP BY q.id",
                 ([entity_id for entity_id, _, _ in facts.evidence],),
             ).fetchall()
         )

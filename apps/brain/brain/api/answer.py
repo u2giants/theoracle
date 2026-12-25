@@ -18,7 +18,12 @@ from pydantic import BaseModel, Field
 from brain.answer.answer import HISTORY_TURNS, AnswerError, answer_question
 from brain.answer.lenses import lens_keys
 from brain.api.deps import User, current_user, require_admin
-from brain.conversations import history_of, open_conversation, record_turn
+from brain.conversations import (
+    full_question,
+    history_of,
+    open_conversation,
+    record_turn,
+)
 from brain.db import enqueue_job, get_pool, question_connections
 from brain.feedback import record_feedback
 from brain.intake.mail_copies import safe_mail_freshness
@@ -76,9 +81,10 @@ def post_answer(
         with question_connections(), get_pool().connection() as conn:
             history = history_of(conn, conversation_id, user.employee_id) or history
     with answering():
+        asked = full_question(question, history)
         try:
             result = answer_question(
-                question,
+                asked,
                 body.mode,
                 history,
                 lens=body.lens,
@@ -99,7 +105,7 @@ def post_answer(
         return result
     result["conversation_id"] = conversation_id
     try:
-        result.update(record_turn(conversation_id, question, result))
+        result.update(record_turn(conversation_id, question, result, asked))
     except Exception:  # noqa: BLE001 — a lost log line never costs the answer
         logger.exception("question log failed")
     return result

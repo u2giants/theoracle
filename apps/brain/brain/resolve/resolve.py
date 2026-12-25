@@ -83,6 +83,13 @@ from brain.resolve.index import (
     fetch_mention_vectors,
     get_entity_vector_cache,
 )
+from brain.resolve.waiting import (
+    MENTION_DUE,
+    MENTION_WAITS,
+    rare_names_may_wait,
+    set_rare_aside,
+    waiting_count,
+)
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
 from brain.text_util import simplified_fold
@@ -453,7 +460,7 @@ _MENTION_COLUMNS = (
     "m.quote, s.title, m.embedding IS NOT NULL, s.created_at, c.ordinal "
     "FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
     "JOIN cmap.source s ON s.id = c.source_id "
-    "WHERE m.entity_id IS NULL "
+    f"WHERE {MENTION_DUE} "
 )
 
 
@@ -477,6 +484,51 @@ def _ranked_sources(conn: psycopg.Connection) -> list[tuple[int, str]]:
     return sorted((int(kind), str(sid)) for kind, sid in rows)
 
 
+def _commit_known(
+    rows: list[Any],
+    corrections: Corrections,
+    vec_cache: EntityVectorCache,
+    found: dict[str, int],
+) -> None:
+    """Link (mention id, type, surface, name, entity) rows, 1,000 per commit.
+
+    Names a correction speaks about are left to the batch.
+    """
+    known = [
+        (Mention(mid, etype, surface, name, None, "", "", False), "alias", eid)
+        for mid, etype, surface, name, eid in rows
+        if name
+        and corrections.merge_partner(key := mention_key(name, etype)) is None
+        and not corrections.has_blocking_pair(key)
+    ]
+    index = ResolveIndex()  # only collects what is linked here
+    for first in range(0, len(known), 1000):
+        pause_job_thread()  # nothing is locked between commits
+        _commit_wave(
+            known[first : first + 1000], [], [], {},
+            index, vec_cache, corrections, set(), found,
+        )
+
+
+def _link_waiting_names(
+    corrections: Corrections, vec_cache: EntityVectorCache, stats: dict[str, int]
+) -> None:
+    """Link waiting mentions whose name has become known since, however it did."""
+    found: dict[str, int] = {}
+    with get_pool().connection() as conn:
+        rows = conn.execute(
+            "SELECT m.id::text, m.entity_type, m.surface_name, m.normalized_name, "
+            "a.entity_id::text FROM cmap.mention m JOIN cmap.entity_alias a "
+            "ON a.entity_type = m.entity_type AND a.normalized_name = m.normalized_name "
+            f"WHERE {MENTION_WAITS}"
+        ).fetchall()
+    try:
+        _commit_known(rows, corrections, vec_cache, found)
+    finally:
+        stats["waiting_linked"] = found.get("alias", 0)
+        refresh_marked_counts()
+
+
 def _link_known_names(
     corrections: Corrections, vec_cache: EntityVectorCache, stats: dict[str, int]
 ) -> None:
@@ -491,7 +543,6 @@ def _link_known_names(
         sources = _ranked_sources(conn)
     start = bisect_right(sources, _known_after[0]) if _known_after else 0
     deadline = time.monotonic() + KNOWN_NAMES_SECONDS
-    index = ResolveIndex()  # only collects what is linked here
     found: dict[str, int] = {}
     try:
         while start < len(sources) and time.monotonic() < deadline:
@@ -502,25 +553,17 @@ def _link_known_names(
                     "SELECT m.id::text, m.entity_type, m.surface_name, "
                     "m.normalized_name, a.entity_id::text "
                     "FROM cmap.chunk c JOIN cmap.mention m "
-                    "ON m.chunk_id = c.id AND m.entity_id IS NULL "
-                    "JOIN cmap.entity_alias a ON a.entity_type = m.entity_type "
+                    f"ON m.chunk_id = c.id AND {MENTION_DUE} "
+                    "LEFT JOIN cmap.entity_alias a ON a.entity_type = m.entity_type "
                     "AND a.normalized_name = m.normalized_name "
                     "WHERE c.source_id = ANY(%s::uuid[])",
                     ([sid for _, sid in page],),
                 ).fetchall()
-            known = [
-                (Mention(mid, etype, surface, name, None, "", "", False), "alias", eid)
-                for mid, etype, surface, name, eid in rows
-                if name
-                and corrections.merge_partner(key := mention_key(name, etype)) is None
-                and not corrections.has_blocking_pair(key)
-            ]
-            for first in range(0, len(known), 1000):
-                pause_job_thread()
-                _commit_wave(
-                    known[first : first + 1000], [], [], {},
-                    index, vec_cache, corrections, set(), found,
-                )
+            known = [row for row in rows if row[4] is not None]
+            _commit_known(known, corrections, vec_cache, found)
+            unknown = [(row[0], row[1], row[3]) for row in rows if row[4] is None]
+            aside = set_rare_aside(unknown)
+            stats["set_aside"] = stats.get("set_aside", 0) + len(aside)
             start += UNRESOLVED_PAGE_SOURCES
             _known_after[:] = [page[-1]]
         if start >= len(sources):
@@ -605,7 +648,8 @@ def _assign(
 ) -> None:
     """Point the mention at the entity and record its name as an alias."""
     conn.execute(
-        "UPDATE cmap.mention SET entity_id = %s WHERE id = %s", (entity_id, mention.id)
+        "UPDATE cmap.mention SET entity_id = %s, waits_since = NULL WHERE id = %s",
+        (entity_id, mention.id),
     )
     if mention.normalized_name:
         lang = "zh-CN" if detect_language(mention.normalized_name) == "zh" else "en"
@@ -1199,7 +1243,7 @@ def _drop_unrewritable(conn: psycopg.Connection, entity_ids: list[str]) -> None:
             # Read, but its names are not linked yet.
             "OR EXISTS (SELECT 1 FROM cmap.chunk c "
             "JOIN cmap.mention m ON m.chunk_id = c.id "
-            "WHERE c.source_id = s.id AND m.entity_id IS NULL))) "
+            f"WHERE c.source_id = s.id AND {MENTION_DUE}))) "
             "RETURNING e.id::text",
             (entity_ids,),
         ).fetchall()
@@ -1216,6 +1260,7 @@ def _describe(  # noqa: C901 - over the limit before the check existed
     conn: psycopg.Connection | None,
     frontier: _Frontier,
     vec_cache: EntityVectorCache | None = None,
+    only_marked: bool = False,
 ) -> int:
     """Rewrite description and canonical name for entities with ≥3 mentions.
 
@@ -1230,12 +1275,12 @@ def _describe(  # noqa: C901 - over the limit before the check existed
         rows = rconn.execute(
             "SELECT id::text, entity_type, mention_count, canonical_name, description "
             "FROM cmap.entity "
-            "WHERE described_at_count = 0 OR rewrite_sources IS NOT NULL "
+            "WHERE described_at_count = 0 OR (NOT %s AND (rewrite_sources IS NOT NULL "
             "OR (mention_count >= %s "
-            "AND (described_at_count IS NULL OR mention_count >= described_at_count * 2)) "
+            "AND (described_at_count IS NULL OR mention_count >= described_at_count * 2)))) "
             "ORDER BY (described_at_count IS NOT DISTINCT FROM 0) DESC, "
             "(rewrite_sources IS NOT NULL) DESC, id",
-            (DESCRIBE_MIN_MENTIONS,),
+            (only_marked, DESCRIBE_MIN_MENTIONS),
         ).fetchall()
     if not rows:
         return 0
@@ -1708,7 +1753,8 @@ def _commit_wave(
 
             if kept_assignments:
                 conn.execute(
-                    "UPDATE cmap.mention AS m SET entity_id = v.entity_id "
+                    "UPDATE cmap.mention AS m "
+                    "SET entity_id = v.entity_id, waits_since = NULL "
                     "FROM unnest(%s::uuid[], %s::uuid[]) AS v(id, entity_id) "
                     "WHERE m.id = v.id AND m.entity_id IS NULL",
                     (
@@ -1889,6 +1935,11 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
                 stats,
             )
 
+        aside = set_rare_aside(
+            [(m.id, m.entity_type, m.normalized_name) for m in remaining]
+        )
+        stats["set_aside"] = stats.get("set_aside", 0) + len(aside)
+        remaining = [m for m in remaining if m.id not in aside]
         if not remaining:
             return loaded
 
@@ -2367,8 +2418,14 @@ def run_resolve(settings: Settings | None = None) -> dict[str, int]:
     vec_cache = get_entity_vector_cache(cfg)
     if stats["more_pending"]:
         _link_known_names(corrections, vec_cache, stats)
+    if rare_names_may_wait():
+        _link_waiting_names(corrections, vec_cache, stats)
     try:
-        stats["described"] = _describe(None, frontier, vec_cache=vec_cache)
+        # A name is described again whenever its mentions double, so while known
+        # names are still being linked only texts marked for rewriting are due.
+        stats["described"] = _describe(
+            None, frontier, vec_cache=vec_cache, only_marked=bool(_known_after)
+        )
     except FrontierCapReached as exc:
         stats["described"] = exc.described
         # The names are linked and what was described is saved. Failing here also
@@ -2396,6 +2453,7 @@ def run_resolve(settings: Settings | None = None) -> dict[str, int]:
             conn.commit()
         finally:
             release_entity_write_lock(conn)
+    stats["names_waiting"] = waiting_count()
     stats.update(frontier.usage)
     return stats
 

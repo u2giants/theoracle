@@ -172,8 +172,8 @@ def read_pending(cfg: Settings) -> dict[str, int]:
         rows = conn.execute(
             "SELECT id, cleaned_text, meeting_at FROM cmap.transcript_candidate "
             "WHERE state = 'new' AND cleaned_text IS NOT NULL "
-            "AND (private_tried_at IS NULL OR private_tried_at < now() - interval '6 hours') "
-            "ORDER BY meeting_at DESC NULLS LAST LIMIT %s",
+            # One that failed is tried again at the next sweep, after the untried ones.
+            "ORDER BY private_tried_at NULLS FIRST, meeting_at DESC NULLS LAST LIMIT %s",
             (MAX_READ_PER_RUN,),
         ).fetchall()
     ask = _asker(cfg)
