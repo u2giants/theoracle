@@ -247,6 +247,18 @@ class DecisionsHelpersTest(unittest.TestCase):
 
 
 class DecisionsReserveTest(unittest.TestCase):
+    def test_bulk_embedding_jobs_stay_queued_below_backlog_reserve(self):
+        kinds = ("communities", "recommend", "evaluate")
+        stop = threading.Event()
+        with (
+            patch.object(worker, "is_draining", return_value=False),
+            patch.object(worker, "jobs_should_wait", return_value=False),
+            patch("brain.llm.openrouter_key_left", return_value=14.99),
+            patch.object(worker, "claim_next_job", side_effect=lambda *a, **kw: stop.set()) as claim,
+        ):
+            worker.run_worker(stop, kinds=kinds)
+        self.assertTrue(set(kinds) <= set(claim.call_args.kwargs["exclude_kinds"]))
+
     def test_waiting_decisions_are_not_claimed_and_all_else_is(self):
         """#520: the job stays queued untouched; the other kinds go on."""
         for kinds in (None, worker.DECISIONS_HELPER_KINDS, worker.READER_KINDS):

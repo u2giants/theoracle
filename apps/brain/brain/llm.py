@@ -934,11 +934,11 @@ def decisions_wait_for_midnight(settings: Settings) -> bool:
 
 # Jobs that spend on the OpenRouter key in bulk: first the ones that work on what is
 # already read, then the ones that read new messages. Answers and interviews are no
-# jobs of these kinds, and the report build (communities) runs on another account.
+# jobs of these kinds. Even reports built on another account use this key for embeddings.
 OLD_WORK_KINDS = (
     "decisions", "resolve", "reembed", "function_assign", "process_pass", "contradictions",
     "glossary_drift", "structured_backfill", "count_private_descriptions",
-    "check_private_messages",
+    "check_private_messages", "communities", "recommend", "evaluate",
 )
 NEW_MESSAGE_KINDS = (
     "read_source", "classify_extract", "relations", "intake_ingest", "meeting_sweep",
