@@ -102,6 +102,32 @@ def test_the_models_own_unknowns_do_not_copy_either(ask: Any) -> None:
     assert out["unknowns"] == [answer_mod.LEFT_OUT, kept]
 
 
+def test_a_withheld_passage_that_was_read_but_not_cited_counts(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    read = _seed_text(db, RAW, "read")
+    db.execute("UPDATE cmap.source SET origin = 'email' WHERE id = %s", (read,))
+    chunk = db.execute(
+        "SELECT id::text FROM cmap.chunk WHERE source_id = %s", (read,)
+    ).fetchone()[0]
+    db.commit()
+    summary = "QX-4417 is on hold: Northgate has not approved a carton."
+    monkeypatch.setattr(answer_mod, "_support_verdict", lambda *_: ("supported", 0))
+    monkeypatch.setattr(answer_mod, "_rewrite_sentence", lambda *_: (OWN, 0))
+    out = answer_mod._verify_support(
+        {
+            "answer_md": COPY,
+            "citations": [{"source_id": _seed_text(db, summary, "o"), "quote": summary}],
+            "unknowns": [COPY.removesuffix(" [1]")],
+            "_trace": {"items_kept_in_budget": [{"id": chunk}]},
+        },
+        get_settings(),
+        {},
+    )
+    assert out["answer_md"] == OWN
+    assert out["unknowns"] == [answer_mod.LEFT_OUT]
+
+
 def test_names_numbers_and_codes_are_not_a_copy() -> None:
     line = "Order QX-4417 QX-4418 QX-4419 for Northgate Blue Canvas Wall Art Set, 12/03/2026, 4,800 pcs"
     withheld = answer_mod._folded(f"see {line} today")

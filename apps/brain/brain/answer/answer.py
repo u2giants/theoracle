@@ -858,24 +858,30 @@ def _codes(text: str) -> set[str]:
     }
 
 
-def _cited_texts(citations: list[dict[str, Any]]) -> tuple[str, str]:
-    """Folded raw text of the cited withheld sources, and the quotes of open ones.
+def _read_texts(result: dict[str, Any], citations: list[dict[str, Any]]) -> tuple[str, str]:
+    """Folded raw text of the withheld sources, and the quotes of open ones.
 
-    The whole source counts, not only the quote: the model read more than it
-    quoted. Which sources are withheld is ``mail_privacy``'s decision (#2053).
+    A cited source counts whole, not only its quote; of the others, the passages
+    the prompt showed, since the model may copy what it does not cite. Which
+    sources are withheld is ``mail_privacy``'s decision (#2053).
     """
+    passages = {
+        str(item["id"])
+        for item in (result.get("_trace") or {}).get("items_kept_in_budget") or []
+    }
     ids: set[str] = set()
     for cite in citations:
         with contextlib.suppress(ValueError):
             ids.add(str(uuid.UUID(str(cite.get("source_id") or ""))))
-    if not ids:
+    if not ids and not passages:
         return "", ""
     with get_pool().connection() as conn:
-        hidden, _ = withheld_ids(conn, ids, set())
+        hidden, hidden_passages = withheld_ids(conn, ids, passages)
         rows = (
             conn.execute(
-                "SELECT text FROM cmap.chunk WHERE source_id = ANY(%s::uuid[])",
-                (sorted(hidden),),
+                "SELECT text FROM cmap.chunk WHERE source_id = ANY(%s::uuid[]) "
+                "UNION SELECT text FROM cmap.chunk WHERE id = ANY(%s::uuid[])",
+                (sorted(ids & hidden.keys()), sorted(hidden_passages)),
             ).fetchall()
             if hidden
             else []
@@ -904,7 +910,7 @@ def _verify_support_inner(
         item for item in (result.get("citations") or []) if isinstance(item, dict)
     ]
     slices = _support_slices(answer_md)
-    withheld, shown = _cited_texts(citations)
+    withheld, shown = _read_texts(result, citations)
     copied = {
         index
         for index, (sentence, _separator) in enumerate(slices)
