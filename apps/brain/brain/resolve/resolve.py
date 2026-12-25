@@ -135,6 +135,8 @@ class ResolveError(RuntimeError):
 class FrontierCapReached(ResolveError):
     """Raised when ``BRAIN_MAX_FRONTIER_CALLS_PER_JOB`` is used up."""
 
+    described = 0  # descriptions saved before the calls ran out
+
 
 @dataclass
 class Mention:
@@ -1127,7 +1129,9 @@ def _describe(  # noqa: C901 - over the limit before the check existed
     while offset < len(rows):
         chunk_len = _commit_chunk_size(frontier)
         if chunk_len <= 0:
-            raise frontier.cap_reached_error()
+            cap = frontier.cap_reached_error()
+            cap.described = written
+            raise cap
         chunk = rows[offset : offset + chunk_len]
         offset += len(chunk)
         chunk_ids = [str(r[0]) for r in chunk]
@@ -1314,8 +1318,10 @@ def _describe(  # noqa: C901 - over the limit before the check existed
                 if cache_entries:
                     vec_cache.add_vectors(cache_entries)
 
-            written += len(updated_rows)
+            # An empty answer leaves its entity waiting, so it is not progress.
+            written += sum(1 for row in updated_rows if row[2])
         if cap_exc is not None:
+            cap_exc.described = written
             raise cap_exc
     return written
 
@@ -2233,7 +2239,8 @@ def run_resolve(settings: Settings | None = None) -> dict[str, int]:
     vec_cache = get_entity_vector_cache(cfg)
     try:
         stats["described"] = _describe(None, frontier, vec_cache=vec_cache)
-    except FrontierCapReached:
+    except FrontierCapReached as exc:
+        stats["described"] = exc.described
         # The names are linked and what was described is saved. Failing here also
         # stopped the steps below and the next batch (#1920); the next run goes on.
         stats["descriptions_left"] = 1
@@ -2301,7 +2308,10 @@ def handle_resolve(job: dict[str, Any]) -> None:
             )
             conn.commit()
     logger.info("resolve stats=%s", stats)
-    if stats.get("more_pending") or stats.get("descriptions_left"):
+    # A run that described nothing would only spend the same calls again (#2248).
+    if stats.get("more_pending") or (
+        stats.get("descriptions_left") and stats.get("described")
+    ):
         with get_pool().connection() as conn:
             conn.execute(
                 "INSERT INTO cmap.job (kind, payload) SELECT 'resolve', '{}'::jsonb "
