@@ -209,6 +209,21 @@ def _differences(
     return sorted(found), "only_links" if links else "same"
 
 
+def _chosen_sql(where: str) -> str:
+    """The next emails in id order.
+
+    MATERIALIZED: few emails match, so walking the id index until enough are
+    found read about half the table, row by row in random order (#2271).
+    """
+    return (
+        "WITH chosen AS MATERIALIZED (SELECT i.id FROM cmap.intake_item i "
+        f"WHERE i.origin = 'email' AND i.drop_reason IS NULL AND {where} "
+        "AND (%(after)s::uuid IS NULL OR i.id > %(after)s::uuid) "
+        "AND (%(ids)s::uuid[] IS NULL OR i.id = ANY(%(ids)s::uuid[]))) "
+        "SELECT id::text FROM chosen ORDER BY chosen.id LIMIT %(n)s"
+    )
+
+
 def _batch(
     pool: Any,
     name: str,
@@ -244,11 +259,7 @@ def _batch(
         ids = [
             r[0]
             for r in conn.execute(
-                "SELECT i.id::text FROM cmap.intake_item i WHERE i.origin = 'email' "
-                f"AND i.drop_reason IS NULL AND {where} "
-                "AND (%(after)s::uuid IS NULL OR i.id > %(after)s::uuid) "
-                "AND (%(ids)s::uuid[] IS NULL OR i.id = ANY(%(ids)s::uuid[])) "
-                "ORDER BY i.id LIMIT %(n)s",
+                _chosen_sql(where),
                 {"after": after, "ids": named, "n": max(1, min(limit, MAX_ITEMS))},
             ).fetchall()
         ]
