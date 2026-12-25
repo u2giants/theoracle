@@ -88,7 +88,7 @@ function RecordsFreshness({ freshness }: { freshness: NonNullable<Answer['record
 type TraceItem = {
   id: string;
   kind: string;
-  title: string;
+  title?: string;
   source_id?: string;
   arms?: string[];
   rag_only?: boolean;
@@ -169,7 +169,7 @@ function TraceList({ label, items, testId }: { label: string; items: TraceItem[]
         <ul className="list-disc pl-5">
           {items.map((item) => (
             <li key={item.id}>
-              {item.title}
+              {item.title ?? `[title removed] ${item.id}`}
               {item.arms && item.arms.length > 0 && ` (${item.arms.join(' + ')})`}
               {item.rag_only && ' [operational record]'}
               {item.neighbor_of && ' [neighbouring message]'}

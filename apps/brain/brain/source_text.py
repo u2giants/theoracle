@@ -82,7 +82,10 @@ REGISTER: dict[str, Rule] = {
     ),
     "metric_def": Rule("on_withdrawal", "A number read from a file goes with the file.", _RETRACT),
     "answer_trace": Rule(
-        "on_withdrawal", "Administrators only; deleted with any source it lists.", _RETRACT,
+        "on_withdrawal",
+        "Administrators only. Titles go with any source it lists; who asked, when and the ids "
+        "stay. A deletion or permanent erasure takes the whole row.",
+        _RETRACT,
     ),
     "recommendation": Rule(
         "read_time", "Shown only to a reader of all its sources; unknown sources hide it.",

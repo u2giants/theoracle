@@ -97,6 +97,7 @@ from brain.function_assign import (
 from brain.graph.communities import EDGE_KIND_WEIGHTS, _tokens, edge_rank
 from brain.graph.project import connect as connect_graph
 from brain.intake.business_rules import rule_tag
+from brain.intake.retract import CLEAR_TRACE_SQL, permanently_gone
 from brain.item_journey import (
     add_designflow_citations,
     is_journey_question,
@@ -5106,16 +5107,18 @@ def _write_trace(row: dict[str, Any]) -> None:
     """Insert one ``cmap.answer_trace`` row; failures are logged, never raised."""
     try:
         with get_pool().connection() as conn:
-            # A delayed write must not recreate a trace after its source was forgotten.
             ids = row["source_ids"]
-            if ids:
-                live = conn.execute(
+            live = {
+                str(found[0])
+                for found in conn.execute(
                     "SELECT id FROM cmap.source WHERE id = ANY(%s::uuid[]) "
                     "AND retracted_at IS NULL ORDER BY id FOR SHARE",
                     (ids,),
                 ).fetchall()
-                if len(live) != len(ids):
-                    return
+            }
+            gone = [source_id for source_id in ids if source_id not in live]
+            if gone and permanently_gone(conn, gone):
+                return
             conn.execute(
                 "INSERT INTO cmap.answer_trace (id, surface, employee_id, question_hash, "
                 "mode_used, lens, functions_consulted, strategies_fired, "
@@ -5143,6 +5146,9 @@ def _write_trace(row: dict[str, Any]) -> None:
                     row["constitution_version"],
                 ),
             )
+            if gone:
+                # A source went while the answer was written: keep no title (#2428).
+                conn.execute(CLEAR_TRACE_SQL, {"ids": gone})
             conn.commit()
     except Exception as exc:  # noqa: BLE001 — tracing never fails an answer
         logger.warning("answer trace write failed: %s", type(exc).__name__)

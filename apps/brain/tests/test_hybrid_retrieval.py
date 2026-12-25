@@ -8,6 +8,7 @@ far below the 0.25 similarity floor, so only the lexical arm can find it.
 from __future__ import annotations
 
 import hashlib
+import uuid
 from typing import Any
 
 import pytest
@@ -562,6 +563,64 @@ def test_trace_names_no_constitution_when_no_prompt_ran(
         "SELECT constitution_version FROM cmap.answer_trace WHERE id = %s",
         (result["trace_id"],),
     ).fetchone() == (None,)
+
+
+@pytest.mark.parametrize("hard_delete", [False, True])
+def test_a_withdrawal_keeps_who_asked_and_clears_the_titles(
+    client: Any, admin_headers: dict[str, str], db: Any, hard_delete: bool
+) -> None:
+    """#2428: the person, the time and the ids stay, for a late write as well."""
+    from brain.intake.retract import retract_or_delete_source_data
+
+    gone, open_one = _source(db, "Secret title"), _source(db, "Other title")
+    db.commit()
+    person = str(uuid.uuid4())
+
+    def row(sources: list[str]) -> dict[str, Any]:
+        items = [
+            {"id": f"c{i}", "kind": "chunk", "source_id": sid, "title": "Secret title", "note": "x"}
+            for i, sid in enumerate(sources)
+        ]
+        return {
+            "id": str(uuid.uuid4()), "surface": "web", "employee_id": person,
+            "question_hash": "h", "mode_used": "local", "lens": None,
+            "functions_consulted": [], "strategies_fired": ["vector"],
+            "candidates_retrieved": items, "items_kept_in_budget": items[:1],
+            "items_dropped_by_budget": [], "context_tokens": 1, "supported_share": None,
+            "latency_ms": 1, "source_ids": sources, "constitution_version": None,
+        }
+
+    before, late, untouched = row([gone, open_one]), row([gone, open_one]), row([open_one])
+    answer_mod._write_trace(before)
+    answer_mod._write_trace(untouched)
+    asked_at = db.execute(
+        "SELECT created_at FROM cmap.answer_trace WHERE id = %s", (before["id"],)
+    ).fetchone()[0]
+    retract_or_delete_source_data(db, [gone], hard_delete=hard_delete)
+    db.commit()
+    answer_mod._write_trace(late)
+
+    if hard_delete:
+        assert db.execute("SELECT id::text FROM cmap.answer_trace").fetchall() == [
+            (untouched["id"],)
+        ]
+        return
+    for trace in (before, late):
+        shown = client.get(f"/answer/traces/{trace['id']}", headers=admin_headers).json()
+        assert shown["employee_id"] == person and shown["text_cleared_at"]
+        assert shown["candidates_retrieved"] == [
+            {"id": "c0", "kind": "chunk", "source_id": gone},
+            {"id": "c1", "kind": "chunk", "source_id": open_one},
+        ]
+        assert [item["id"] for item in shown["items_kept_in_budget"]] == ["c0"]
+        assert shown["items_dropped_by_budget"] == []
+    assert db.execute(
+        "SELECT created_at, source_ids::text[] FROM cmap.answer_trace WHERE id = %s",
+        (before["id"],),
+    ).fetchone() == (asked_at, [gone, open_one])
+    shown = client.get(f"/answer/traces/{untouched['id']}", headers=admin_headers).json()
+    assert shown["text_cleared_at"] is None
+    assert shown["candidates_retrieved"][0]["title"] == "Secret title"
 
 
 def test_trace_write_failure_never_fails_answer(
