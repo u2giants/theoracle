@@ -37,6 +37,8 @@ _shared_provider_keys: dict[str, str] = {}
 _shared_cache_at = 0.0
 _shared_next_attempt_at = 0.0
 _shared_lock = threading.Lock()
+# Held by the one thread that reads the shared settings (popcre/shared-db#8153).
+_shared_refresh_lock = threading.Lock()
 
 STAGES = (
     "vision",
@@ -196,17 +198,42 @@ def _shared_backend_config(settings: Settings) -> tuple[str | None, str, str] | 
 
 def _shared_ai_seats(settings: Settings) -> dict[str, str]:
     """Read Oracle model assignments from shared `core.get_app_ai_runtime_config('oracle')`."""
-    global _shared_cache_at, _shared_next_attempt_at, _shared_provider_rules_cache
+    global _shared_provider_rules_cache
     backend = _shared_backend_config(settings)
     if backend is None:
         with _shared_lock:
             _shared_provider_rules_cache = []
         return {}
-    shared_url, supa_url, supa_key = backend
+    current, loaded = _current_shared_seats()
+    if current is not None:
+        return current
+    # One reader at a time: every worker reading at once passed the shared
+    # login's limit of five connections. Others keep the last copy meanwhile;
+    # only the first load has nothing to use, so it waits.
+    if not _shared_refresh_lock.acquire(blocking=not loaded):
+        with _shared_lock:
+            return dict(_shared_cache)
+    try:
+        current, _ = _current_shared_seats()
+        return current if current is not None else _refresh_shared_seats(settings, *backend)
+    finally:
+        _shared_refresh_lock.release()
+
+
+def _current_shared_seats() -> tuple[dict[str, str] | None, bool]:
+    """The cached seats, or None when a read is due; and whether one ever succeeded."""
     now = time.monotonic()
     with _shared_lock:
+        loaded = _shared_cache_at > 0
         if now < _shared_next_attempt_at and (now - _shared_cache_at < _SHARED_CACHE_SECONDS or _shared_next_attempt_at > 0):
-            return dict(_shared_cache)
+            return dict(_shared_cache), loaded
+        return None, loaded
+
+
+def _refresh_shared_seats(
+    settings: Settings, shared_url: str | None, supa_url: str, supa_key: str,
+) -> dict[str, str]:
+    global _shared_cache_at, _shared_next_attempt_at, _shared_provider_rules_cache
     try:
         payload = (
             read_runtime_config(shared_url) if shared_url

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -9,9 +10,11 @@ from pathlib import Path
 import psycopg
 
 from brain.config import get_settings
+from brain.migrate import SQL_DIR
 
 EXPECTED_TABLES = {
     "entity_recount",  # added by #1920 (sql/112_entity_recount.sql)
+    "schema_file",  # added by #2104 (brain/migrate.py)
     "passage_signature",  # added by #1920 (sql/095_passage_signatures.sql)
     "passage_vector",  # added by #1920 (sql/095_passage_signatures.sql)
     "chunk_passage",  # added by #1920 (sql/095_passage_signatures.sql)
@@ -107,17 +110,53 @@ EXPECTED_TABLES = {
     "function_coverage",  # added by #520 F6 (sql/103_gaps.sql)
     "conversation",  # added by #520 H4 (sql/104_conversations.sql)
     "conversation_turn",  # added by #520 H4 (sql/104_conversations.sql)
-    "answer_feedback",  # added by #520 G4 (sql/105_answer_feedback.sql)
+    "answer_feedback",  # added by #520 G4 (sql/120_answer_feedback.sql)
 }
 
 
-def run_migrate() -> None:
-    """Run ``python -m brain.migrate`` as its own process and require success."""
+# Setup files that share a number today (the text before the first underscore).
+# Each pair predates the rule; a new setup file takes a number nothing else uses.
+KNOWN_DUPLICATE_NUMBERS: dict[str, frozenset[str]] = {
+    "042": frozenset({"042_employee_corrections.sql", "042_meeting_transcript.sql"}),
+    "063": frozenset({"063_entity_embedding_ivfflat.sql", "063_openai_batch_item.sql"}),
+    "065": frozenset(
+        {"065_clickup_content_recovery.sql", "065_harden_relation_status_guard.sql"}
+    ),
+    "067": frozenset(
+        {"067_mail_copies_and_continuity.sql", "067_worker_drain_owner.sql"}
+    ),
+    "081": frozenset(
+        {"081_model_route_guard.sql", "081_retire_unbounded_mention_index.sql"}
+    ),
+    "085": frozenset(
+        {
+            "085_email_conversation_alias.sql",
+            "085_extraction_function_prompt_chunk_index.sql",
+            "085_party_aliases.sql",
+        }
+    ),
+    "097": frozenset({"097_entity_name_scan_index.sql", "097_eval_draft_evidence.sql"}),
+    "098": frozenset(
+        {"098_entity_long_name_index.sql", "098_message_file_inline_index.sql"}
+    ),
+    "102": frozenset({"102_insights.sql", "102_source_search_only_origin_index.sql"}),
+    "104": frozenset({"104_conversations.sql", "104_mention_vacuum_upkeep.sql"}),
+    "106": frozenset({"106_intake_thread_ingested_at.sql", "106_question_sources.sql"}),
+}
+
+
+def run_migrate(replay_all: bool = False) -> None:
+    """Run ``python -m brain.migrate`` as its own process and require success.
+
+    ``replay_all`` sets BRAIN_MIGRATE_REPLAY_ALL so every setup file runs again.
+    """
+    env = {**os.environ, "BRAIN_MIGRATE_REPLAY_ALL": "true"} if replay_all else None
     result = subprocess.run(
         [sys.executable, "-m", "brain.migrate"],
         capture_output=True,
         text=True,
         check=False,
+        env=env,
     )
     assert result.returncode == 0, result.stderr
 
@@ -125,7 +164,7 @@ def run_migrate() -> None:
 def test_migrate_runs_twice_without_error() -> None:
     """``python -m brain.migrate`` succeeds on a fresh database and again."""
     run_migrate()
-    run_migrate()
+    run_migrate(replay_all=True)
 
 
 def test_correction_roster_seeds_only_when_permission_is_added(db) -> None:
@@ -180,7 +219,7 @@ def test_migrate_replays_cleanly_with_widened_constraint_rows() -> None:
             "ON CONFLICT (stage) DO UPDATE SET model = EXCLUDED.model"
         )
         conn.commit()
-    run_migrate()
+    run_migrate(replay_all=True)
 
 
 def test_all_tables_exist() -> None:
@@ -225,7 +264,7 @@ def test_service_start_applies_schema_before_worker(monkeypatch) -> None:
 def test_046_connectors_seeded_roster_empty_and_retraction_columns() -> None:
     """046 seeds the three connector origins, ships no roster rows, and adds retraction columns."""
     run_migrate()
-    run_migrate()
+    run_migrate(replay_all=True)
     settings = get_settings()
     with psycopg.connect(settings.database_url, connect_timeout=5) as conn:
         origins = {
@@ -271,3 +310,19 @@ def test_046_sql_carries_no_email_literals() -> None:
         / "brain/sql/046_continuous_intake_connectors.sql"
     ).read_text()
     assert not re.search(r"[\w.+-]+@[\w-]+\.[\w.]+", sql)
+
+
+def test_sql_numbers_are_unique() -> None:
+    """Each setup file number is used once, except the pairs listed above."""
+    names_by_number: dict[str, set[str]] = {}
+    for path in SQL_DIR.glob("*.sql"):
+        number = path.name.split("_", 1)[0]
+        names_by_number.setdefault(number, set()).add(path.name)
+    found = {
+        number: frozenset(names)
+        for number, names in names_by_number.items()
+        if len(names) > 1
+    }
+    assert found == KNOWN_DUPLICATE_NUMBERS, (
+        "pick the next unused number for a new setup file"
+    )

@@ -247,7 +247,7 @@ Current production state (2026-06-09):
 If rebuilding from scratch:
 
 1. **Azure Bot registration:** create a single-tenant bot whose Messaging endpoint is `https://oracle.designflow.app/api/teams/bot/messages`, then enable the Microsoft Teams channel.
-2. **Vercel env:** set `MICROSOFT_BOT_APP_ID`, `MICROSOFT_BOT_APP_PASSWORD`, and optionally `MICROSOFT_BOT_TENANT_ID`.
+2. **Vercel env:** set `MICROSOFT_BOT_APP_ID`, `MICROSOFT_BOT_APP_PASSWORD` and `MICROSOFT_BOT_TENANT_ID` (required in production).
 3. **Teams app package:** copy `manifest.template.json`, replace `REPLACE_WITH_MICROSOFT_BOT_APP_ID` and `REPLACE_WITH_TEAMS_APP_ID`, add Teams PNG icons (`outline.png`, `color.png`), zip the three files, then upload/approve it in Teams Admin Center.
 4. **App availability/install:** verify `Get-M365TeamsApp -Id 17ccd7a1-b90b-428c-9966-33e7fb832923` shows `IsBlocked=false` and `AvailableTo.AssignmentType=Everyone`. Install for a user/group with `Update-M365TeamsApp` if it does not appear in the user's Apps view after propagation.
 5. **User flow:** in Teams, add **The Oracle** to the meeting/chat. Type `@The Oracle join <Teams meeting link>`. In meeting scope, plain `@The Oracle join` may work if Teams exposes the join URL through meeting context; otherwise the bot asks for the link.
