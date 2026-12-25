@@ -869,7 +869,8 @@ def test_one_bad_document_does_not_stop_the_process_pass(
     db.commit()
     bad.update("0123")
     asked = len(fake.prompts)
-    monkeypatch.setattr(process_pass_mod, "READ_TOGETHER", 3)
+    monkeypatch.setenv("BRAIN_PROCESS_PASS_PARALLEL", "3")
+    get_settings.cache_clear()
     with pytest.raises(process_pass_mod.ProcessPassError):
         process_pass_mod.run_process_pass()
     assert len(fake.prompts) - asked == process_pass_mod.MAX_FAILURES_IN_A_ROW

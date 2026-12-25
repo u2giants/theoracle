@@ -44,7 +44,7 @@ from brain.config import Settings, get_settings
 from brain.db import PASSAGE_KIND_SQL, bulk_read, get_pool, insert_job
 from brain.extract.normalize import normalize_name
 from brain.flow_words import follow_rebuilt_conversations, still_shared
-from brain.llm import message_content, parse_json_reply
+from brain.llm import is_billing_refusal, message_content, parse_json_reply
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
 from brain.visibility import source_visible_sql
@@ -57,10 +57,6 @@ MAX_TOKENS = 8000
 # One run's documents; the job's payload may set another ``limit``. The rest waits
 # for the next run, so a backlog never becomes one very long or costly job.
 MAX_SOURCES_PER_RUN = 100
-# So many documents wait for the model at the same time: nearly all of a run is that
-# wait, and other rebuild jobs wait for the run. The database is read and written one
-# document at a time, as before.
-READ_TOGETHER = 8
 # While documents are left, a run queues the next one, so many times a day. A
 # job's payload may set another ``runs_per_day``; the next one takes it over.
 MAX_RUNS_PER_DAY = 5
@@ -1166,7 +1162,13 @@ def _pending_source_ids(
 def _read_documents(
     targets: list[str], prompt_hash: str, cfg: Settings
 ) -> list[tuple[str, SourceContext, dict[str, Any] | ProcessPassError]]:
-    """The model's answers for a few documents, in the order given."""
+    """The model's answers for a few documents, which wait for it together.
+
+    Nearly all of a run is that wait, and other rebuild jobs wait for the run. The
+    database is read and written one document at a time. Answers keep the order
+    given, but a refusal over billing comes last: it ends the run, and the answers
+    already paid for are written first.
+    """
     contexts: list[tuple[str, SourceContext]] = []
     for target in targets:
         # Load, then release the connection before the model call: holding it
@@ -1190,10 +1192,15 @@ def _read_documents(
     with ThreadPoolExecutor(thread_name_prefix="brain-job", max_workers=len(contexts)) as pool:
         # Helper threads keep the job's pricing tier (#891).
         waiting = [pool.submit(copy_context().run, _ask, context) for _, context in contexts]
-        return [
+        answers = [
             (target, context, future.result())
             for (target, context), future in zip(contexts, waiting, strict=True)
         ]
+    return sorted(answers, key=lambda answer: _refused_over_billing(answer[2]))
+
+
+def _refused_over_billing(answer: dict[str, Any] | ProcessPassError) -> bool:
+    return isinstance(answer, ProcessPassError) and is_billing_refusal(answer)
 
 
 def run_process_pass(
@@ -1222,15 +1229,18 @@ def run_process_pass(
     stats["left"] = max(len(targets) - limit, 0)
     in_a_row = 0
     error: ProcessPassError | None = None
-    targets = targets[:limit]
+    targets, together = targets[:limit], cfg.brain_process_pass_parallel
     answers = (
         answer
-        for start in range(0, len(targets), READ_TOGETHER)
-        for answer in _read_documents(targets[start : start + READ_TOGETHER], prompt_hash, cfg)
+        for start in range(0, len(targets), together)
+        for answer in _read_documents(targets[start : start + together], prompt_hash, cfg)
     )
     for target, context, payload in answers:
         if isinstance(payload, ProcessPassError):
             in_a_row, error = in_a_row + 1, payload
+            if _refused_over_billing(payload):
+                # Not the document's fault: the worker puts the job back with its tries.
+                raise payload
             if source_id or in_a_row == MAX_FAILURES_IN_A_ROW:
                 raise payload
             logger.warning("process_pass source=%s failed: %s", target, payload)
