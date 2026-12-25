@@ -5,14 +5,23 @@ Every paper here is made up.
 
 from __future__ import annotations
 
+import ast
+import re
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from brain import decisions
 from brain.intake import email_files, private_papers
+from brain.intake.check_stored_files import run as check_stored
 from brain.read import pipeline
 from brain.read.pipeline import handle_read_source
+from brain.visibility import (
+    source_visible_sql,
+    upsert_provider_source,
+    written_from_visible_sql,
+)
 
 PAPERS = {
     "person_pay": "Payroll journal, week 12. Jane Sample: gross pay 1,000.00, net pay 800.00",
@@ -22,6 +31,7 @@ PAPERS = {
     "person_employment": "Performance improvement plan. Employee: Jane Sample. Final warning",
     "person_identity": "Passport of Jane Sample, born 1 January 1980",
     "person_bank": "Direct deposit form for Jane Sample, routing number and account number",
+    "login_details": "Mailbox setup. User: sample@example.com Password: made-up-77",
     "unsure": "Jane Sample 4,120.55 paid from account ending 11",
 }
 REPORTS = {
@@ -73,17 +83,31 @@ def _read(
     return sid
 
 
+def _check_of(db: Any, sid: str) -> tuple[Any, ...]:
+    return db.execute(
+        "SELECT file_check, file_check_version, file_check_at IS NOT NULL "
+        "FROM cmap.source WHERE id = %s::uuid",
+        (sid,),
+    ).fetchone()
+
+
 def _count(db: Any, table: str, column: str, sid: str) -> int:
     return db.execute(
         f"SELECT count(*) FROM cmap.{table} WHERE {column} = %s::uuid", (sid,)
     ).fetchone()[0]
 
 
+@pytest.mark.parametrize("origin", private_papers.CHECKED_ORIGINS)
 @pytest.mark.parametrize("kind", PAPERS)
 def test_a_private_paper_is_not_stored(
-    db: Any, storage: Any, seen: list[str], monkeypatch: pytest.MonkeyPatch, kind: str
+    db: Any,
+    storage: Any,
+    seen: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    origin: str,
 ) -> None:
-    sid = _read(db, storage, monkeypatch, PAPERS[kind])
+    sid = _read(db, storage, monkeypatch, PAPERS[kind], origin=origin)
     assert len(seen) == 1
     assert _count(db, "source", "id", sid) == _count(db, "chunk", "source_id", sid) == 0
     assert storage.list() == []
@@ -98,6 +122,7 @@ def test_business_reports_are_read(
 ) -> None:
     sid = _read(db, storage, monkeypatch, REPORTS[name])
     assert len(seen) == 1 and _count(db, "chunk", "source_id", sid) == 1
+    assert _check_of(db, sid) == ("passed", private_papers.VERSION, True)
 
 
 def test_a_file_read_before_is_closed_and_can_be_opened_again(
@@ -129,7 +154,7 @@ def test_without_an_answer_nothing_is_stored(
 def test_other_sources_are_not_asked(
     db: Any, storage: Any, seen: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    sid = _read(db, storage, monkeypatch, PAPERS["person_pay"], origin="teams_chat")
+    sid = _read(db, storage, monkeypatch, PAPERS["person_pay"], origin="clickup")
     assert seen == [] and _count(db, "chunk", "source_id", sid) == 1
 
 
@@ -149,8 +174,8 @@ def test_other_sources_are_not_asked(
 def test_a_social_security_number_refuses_without_asking(
     seen: list[str], text: str, refused: bool
 ) -> None:
-    kind = private_papers.private_kind(["Royalty report", text])
-    assert kind == (private_papers.IDENTITY if refused else None)
+    said = private_papers.verdict(["Royalty report", text])
+    assert said == (private_papers.IDENTITY if refused else private_papers.PASSED)
     assert len(seen) == (0 if refused else 1)
 
 
@@ -159,7 +184,7 @@ def test_an_unknown_answer_is_not_a_pass(monkeypatch: pytest.MonkeyPatch) -> Non
         decisions, "post_decision", lambda *a, **k: {"answers": {"paper": {"choice": "?"}}}
     )
     with pytest.raises(private_papers.PrivateCheckUnavailableError):
-        private_papers.private_kind(["Sales report"])
+        private_papers.verdict(["Sales report"])
 
 
 def test_private_words_deep_in_a_long_file_are_shown_to_the_model() -> None:
@@ -170,3 +195,215 @@ def test_private_words_deep_in_a_long_file_are_shown_to_the_model() -> None:
 
 def test_the_end_of_a_long_form_is_shown_to_the_model() -> None:
     assert "Jane Sample" in private_papers.excerpt(["form text\n" * 5000 + "Jane Sample"])
+
+
+@pytest.mark.parametrize(
+    "text", ["", "| - |", "S", "Boo!", "! \"#$% &% ' ( #$% )*+,-./ 12 ;-#: )## a b c d e f <"]
+)
+def test_text_nobody_can_read_never_counts_as_passed(seen: list[str], text: str) -> None:
+    assert private_papers.verdict([text]) == private_papers.UNREADABLE
+
+
+# ------------------------------------------------------------- files already stored
+
+
+def _stored(db: Any, text: str | None, n: int = 0, **cols: Any) -> str:
+    """A file read before the check existed."""
+    row = {
+        "kind": "pdf", "title": f"f{n}", "storage_path": f"s/{n}", "sha256": f"sha-{n}",
+        "bytes": 1, "read_state": "read", "origin": "email", "provider_item_type": "attachment",
+        **cols,
+    }
+    sid = db.execute(
+        f"INSERT INTO cmap.source ({', '.join(row)}) "
+        f"VALUES ({', '.join(['%s'] * len(row))}) RETURNING id::text",
+        list(row.values()),
+    ).fetchone()[0]
+    if text is not None:
+        db.execute(
+            "INSERT INTO cmap.chunk (source_id, ordinal, text) VALUES (%s::uuid, 0, %s)",
+            (sid, text),
+        )
+    db.commit()
+    return sid
+
+
+def _scope(db: Any, sid: str) -> tuple[Any, ...]:
+    return db.execute(
+        "SELECT visibility_scope, map_eligible, quarantine_reason, file_check "
+        "FROM cmap.source WHERE id = %s::uuid",
+        (sid,),
+    ).fetchone()
+
+
+CLOSED = ("restricted", False, "private_paper", "private")
+
+
+def test_stored_files_are_counted_first_and_marked_only_when_asked(
+    db: Any, seen: list[str]
+) -> None:
+    pay = _stored(db, PAPERS["person_pay"], 1)
+    sales = _stored(db, REPORTS["sales"], 2, origin="teams_chat")
+    broken = _stored(db, "! # $", 3)
+    empty = _stored(db, None, 4)
+    task_file = _stored(db, PAPERS["person_pay"], 5, origin="clickup")
+    counts = {"person_pay": 1, "passed": 1, "unreadable": 1}
+    assert check_stored(10) == counts
+    assert _scope(db, pay) == ("workspace", True, None, None)
+    db.commit()
+    assert check_stored(10, write=True) == counts
+    assert _scope(db, pay) == CLOSED
+    assert _count(db, "chunk", "source_id", pay) == 1  # so it can be opened again
+    assert _check_of(db, sales) == ("passed", private_papers.VERSION, True)
+    assert _scope(db, broken)[3] == "unreadable"
+    assert _scope(db, empty)[3] is None and _scope(db, task_file)[3] is None
+    db.commit()
+    assert check_stored(10, write=True) == {}
+
+
+@pytest.mark.parametrize("step", ["classify_extract", "relations", "decisions"])
+@pytest.mark.parametrize("origin", private_papers.CHECKED_ORIGINS)
+def test_a_waiting_file_is_checked_before_its_text_is_used(
+    db: Any, seen: list[str], monkeypatch: pytest.MonkeyPatch, step: str, origin: str
+) -> None:
+    from brain.extract.decisions import extract_source
+    from brain.extract.flat import handle_classify_extract
+    from brain.extract.relations import handle_relations
+
+    monkeypatch.setattr(email_files, "may_read", lambda source_id: True)
+    sid = _stored(db, PAPERS["person_medical"], origin=origin)
+    job = {"id": None, "payload": {"source_id": sid}}
+    for _ in range(2):  # the answer is kept, not asked for again
+        if step == "decisions":
+            assert extract_source(sid) == {"skipped": True}
+        else:
+            {"classify_extract": handle_classify_extract, "relations": handle_relations}[step](job)
+    assert len(seen) == 1
+    assert _scope(db, sid) == CLOSED
+    assert db.execute("SELECT count(*) FROM cmap.extraction").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("by_hand", [True, False])
+@pytest.mark.parametrize("retracted", [True, False])
+def test_the_same_file_in_a_new_message_stays_closed(
+    db: Any, seen: list[str], by_hand: bool, retracted: bool
+) -> None:
+    sid = _stored(
+        db, PAPERS["person_pay"], origin="email", provider_workspace_id="w", provider_item_id="old"
+    )
+    if by_hand:  # closed before the check kept its answer
+        db.execute(
+            "UPDATE cmap.source SET visibility_scope = 'restricted', map_eligible = false, "
+            "quarantine_reason = 'private_paper' WHERE id = %s::uuid",
+            (sid,),
+        )
+    else:
+        db.commit()
+        private_papers.settle(sid, "person_pay")
+    if retracted:
+        db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s::uuid", (sid,))
+    for origin, item in (("email", "new"), ("teams_chat", "chat"), ("email", "new")):
+        _, found = upsert_provider_source(
+            db, origin=origin, workspace_id="w", item_type="attachment", provider_id=item,
+            provider_version="1", kind="pdf", title="again", original_filename="a.pdf",
+            storage_path="s/0", sha256="sha-0", size_bytes=1,
+        )
+        assert found == sid
+        assert _scope(db, sid)[:3] == CLOSED[:3]
+
+
+# --------------------------------------------------------------------- the switch
+
+
+def _switch(db: Any, on: bool) -> None:
+    db.execute("UPDATE cmap.worker_setting SET hide_unchecked_files = %s", (on,))
+    db.commit()
+
+
+def _shown(db: Any, rule: str, params: list[Any]) -> set[str]:
+    rows = db.execute(f"SELECT s.title FROM cmap.source s WHERE {rule}", params).fetchall()
+    return {row[0] for row in rows}
+
+
+def test_the_switch_hides_files_that_did_not_pass_and_brings_them_back(db: Any) -> None:
+    from brain.db import LIVE_SOURCE_SQL
+
+    assert db.execute("SELECT hide_unchecked_files FROM cmap.worker_setting").fetchone() == (False,)
+    made = {
+        "mail sheet": {"kind": "xlsx"},
+        "mail unreadable": {"file_check": "unreadable"},
+        "chat picture": {"origin": "teams_chat", "kind": "image"},
+        "chat pdf": {"origin": "teams_chat"},
+        "mail passed": {"file_check": "passed"},
+        "chat passed": {"origin": "teams_chat", "file_check": "passed"},
+        "chat sheet": {"origin": "teams_chat", "kind": "xlsx"},
+        "mail itself": {"kind": "transcript", "provider_item_type": None},
+        "task file": {"origin": "clickup"},
+        "upload": {"origin": None, "provider_item_type": None},
+    }
+    ids = [
+        _stored(db, None, n, **{"title": title, **cols})
+        for n, (title, cols) in enumerate(made.items())
+    ]
+    private = _stored(db, PAPERS["person_pay"], 99, title="private")
+    private_papers.settle(private, "person_pay")
+    hidden = {"mail sheet", "mail unreadable", "chat picture", "chat pdf"}
+    report_sql, report_params = written_from_visible_sql("r")
+    report = f"SELECT {report_sql} FROM (SELECT %s::uuid[] AS source_ids) r"
+    jobs = db.execute("SELECT count(*) FROM cmap.job").fetchone()
+    staff = "00000000-0000-4000-8000-0000000000b1"
+    try:
+        for on, expected in ((False, set(made)), (True, set(made) - hidden), (False, set(made))):
+            _switch(db, on)
+            assert _shown(db, *source_visible_sql("s")) == expected
+            assert _shown(db, *source_visible_sql("s", staff)) == expected
+            assert _shown(db, LIVE_SOURCE_SQL, []) == expected
+            # Stored reports are not blanked, and nothing is queued to be rewritten.
+            assert db.execute(report, [*report_params, ids]).fetchone() == (True,)
+            assert db.execute("SELECT count(*) FROM cmap.job").fetchone() == jobs
+    finally:
+        db.rollback()
+        _switch(db, False)
+
+
+# Functions that read documents without the shared rule, and why that is right.
+# A new one belongs here only if it shows and quotes nothing from a file.
+WITHOUT_RULE = {
+    "answer/answer.py": {
+        "_lexical_arms", "_named_document_hits", "_select_chunks", "_select_operational",
+        "_quotes_for",  # these five take the rule from _retrieval_filters
+        "_origin_passage_ids",  # ids only; the search on them applies the rule
+        "_load_reports",  # which department reports exist; reports stay visible
+        "_write_trace",  # keeps a record of an answer
+    },
+    "api/colab.py": {"colab_status"},  # counts
+    "api/decisions.py": {"distinct_decisions_sql"},  # the caller passes the rule
+    "api/functions.py": {"set_source_functions"},  # an administrator's change
+    "api/map.py": {"_entity_search_sql"},  # the caller passes the rule
+    "api/mcp_capabilities.py": {"get_process_flow"},  # provenance() applies the rule
+    "api/sources.py": {
+        "ingest_source_transaction", "delete_source", "update_source_authority",
+        "reread_all_sources", "reread_source", "backfill_dates", "_outdated_uploads",
+        "retry_partial_extractions",  # an administrator's changes
+        "sources_health",  # counts
+    },
+}
+RULES = {"source_visible_sql", "written_from_visible_sql", "LIVE_SOURCE_SQL"}
+READS_FILES = re.compile(r"\b(?:FROM|JOIN)\s+cmap\.(?:source|chunk)\b", re.IGNORECASE)
+
+
+def test_every_serving_route_uses_the_shared_rule() -> None:
+    root = Path(private_papers.__file__).parents[1]
+    without: dict[str, set[str]] = {}
+    for path in [p for part in ("answer", "api", "recommend") for p in root.glob(f"{part}/*.py")]:
+        for func in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(func, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            nodes = list(ast.walk(func))
+            text = " ".join(
+                n.value for n in nodes if isinstance(n, ast.Constant) and isinstance(n.value, str)
+            )
+            names = {n.id for n in nodes if isinstance(n, ast.Name)}
+            if READS_FILES.search(text) and not names & RULES:
+                without.setdefault(path.relative_to(root).as_posix(), set()).add(func.name)
+    assert without == WITHOUT_RULE

@@ -367,9 +367,22 @@ def insert_job(
     return str(row[0])
 
 
+def checked_file_sql(alias: str) -> str:
+    """While the switch is on: only an email file, or a chat's PDF or picture, that
+    passed the private-paper check (#2047). The setting is read once per query."""
+    return (
+        f"({alias}.file_check IS NOT DISTINCT FROM 'passed' "
+        f"OR {alias}.provider_item_type IS DISTINCT FROM 'attachment' "
+        f"OR {alias}.origin IS NULL OR {alias}.origin NOT IN ('email', 'teams_chat') "
+        f"OR ({alias}.origin = 'teams_chat' AND {alias}.kind NOT IN ('pdf', 'image')) "
+        "OR NOT COALESCE("
+        "(SELECT hide_unchecked_files FROM cmap.worker_setting WHERE id), false))"
+    )
+
+
 # A source counts as live when it is workspace-visible, not retracted and no newer version replaced it.
 LIVE_SOURCE_SQL = (
-    "s.retracted_at IS NULL AND s.visibility_scope = 'workspace' "
+    f"s.retracted_at IS NULL AND s.visibility_scope = 'workspace' AND {checked_file_sql('s')} "
     "AND NOT EXISTS (SELECT 1 FROM cmap.source_version sv "
     "WHERE sv.supersedes_source_id = s.id AND sv.decided_at IS NOT NULL)"
 )

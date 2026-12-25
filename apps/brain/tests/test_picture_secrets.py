@@ -173,7 +173,7 @@ def test_message_picture_with_a_credential_is_withheld(
     from brain.read import pipeline
 
     monkeypatch.setattr(email_files, "may_read", lambda source_id: True)
-    monkeypatch.setattr(pipeline, "private_kind", lambda texts: None)
+    monkeypatch.setattr(pipeline, "verdict", lambda texts: "passed")
     monkeypatch.setattr(pipeline, "embed_and_store", lambda *a, **k: None)
     monkeypatch.setattr(
         pipeline.function_assign_mod, "assign_sources_functions", lambda *a, **k: None

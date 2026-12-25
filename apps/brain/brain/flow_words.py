@@ -34,7 +34,7 @@ def still_shared(conn: Any, source_id: str) -> bool:
     A flow is shown to everyone, so only such a source is written into one. The
     lock makes a withdrawal wait, and then find what was written.
     """
-    vis_sql, params = source_visible_sql("s")
+    vis_sql, params = source_visible_sql("s", unchecked_files=True)
     return (
         conn.execute(
             f"SELECT 1 FROM cmap.source s WHERE s.id = %s AND {vis_sql} "
