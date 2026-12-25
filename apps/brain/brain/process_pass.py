@@ -556,8 +556,9 @@ def _attribute_process(
 
     1. a cited ``process_key`` that resolves to a Process entity;
     2. the source's single Process entity;
-    3. the Process entity with the name closest to the title, where one of the
-       two holds the other.
+    3. the Process entity with the name closest to the title: the same name, or
+       one of the two holds all words of the other, in order and at least two.
+       A single word such as "update" or "request" says too little.
     """
     key = _text(payload.get("process_key"))
     info = context.entity_by_key.get(key)
@@ -573,8 +574,11 @@ def _attribute_process(
     # processes took minutes for one document (#520).
     row = conn.execute(
         "SELECT entity_id::text FROM cmap.entity_alias "
-        "WHERE entity_type = %(type)s AND normalized_name <> '' "
-        "AND (strpos(%(title)s::text, normalized_name) > 0 OR strpos(normalized_name, %(title)s::text) > 0) "
+        "WHERE entity_type = %(type)s AND (normalized_name = %(title)s::text "
+        "OR (strpos(normalized_name, ' ') > 0 AND "
+        "  strpos(' ' || %(title)s::text || ' ', ' ' || normalized_name || ' ') > 0) "
+        "OR (strpos(%(title)s::text, ' ') > 0 AND "
+        "  strpos(' ' || normalized_name || ' ', ' ' || %(title)s::text || ' ') > 0)) "
         "ORDER BY abs(length(normalized_name) - length(%(title)s::text)), entity_id LIMIT 1",
         {"type": PROCESS_TYPE, "title": title},
     ).fetchone()

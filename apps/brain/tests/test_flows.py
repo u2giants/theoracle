@@ -967,7 +967,7 @@ def test_a_sweep_that_leaves_documents_queues_the_next(
 
 def test_a_flow_without_its_own_process_goes_to_the_closest_name(db: Any) -> None:
     ids = {}
-    for name in ("approval", "sample approval", "sample approval by the buyer", "order entry"):
+    for name in ("approval", "dg", "sample approval", "sample approval by the buyer"):
         ids[name] = db.execute(
             "INSERT INTO cmap.entity (entity_type, canonical_name, description) "
             "VALUES ('Process', %s, '') RETURNING id::text",
@@ -986,5 +986,8 @@ def test_a_flow_without_its_own_process_goes_to_the_closest_name(db: Any) -> Non
 
     assert process("Sample approval") == ids["sample approval"]
     assert process("Sample approval by the") == ids["sample approval by the buyer"]
-    assert process("Shipping") is None
+    assert process("Approval") == ids["approval"]
+    # Neither letters inside a word ("edge") nor one shared word is a match.
+    for title in ("Introduction to edge home", "Urgent approval", "Resample approval"):
+        assert process(title) is None, title
     db.commit()
