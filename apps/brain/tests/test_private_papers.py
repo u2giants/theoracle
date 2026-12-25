@@ -469,6 +469,59 @@ def test_the_switch_hides_files_that_did_not_pass_and_brings_them_back(db: Any) 
         _switch(db, False)
 
 
+def test_an_expense_form_with_a_salary_is_closed_without_asking(monkeypatch: Any) -> None:
+    """Owner ruling Q126: the form reads as a business paper, but shows one person's pay."""
+    asked: list[Any] = []
+
+    def ask(text: str, criteria: dict[str, str], instructions: str = "") -> str:
+        if criteria is private_papers.PAY_CRITERIA:
+            return private_papers.BUSINESS
+        asked.append(text)
+        return private_papers.BUSINESS
+
+    monkeypatch.setattr(private_papers, "_ask", ask)
+    form = (
+        "| From: Sampletown |  |  |  |\n|  | Month-Year | G/L Acct | USD amount |\n"
+        "| Salary-Licensed |  | 10000-000-SY00-00 | {} |\n"
+        "| Expenses-Licensed |  | 10000-000-TV00-00 | 120.5 |"
+    )
+    assert private_papers.verdict([form.format("1,234.5")]) == private_papers.PAY
+    assert not asked
+    # The empty form, and a company budget with one line for wages, are business papers.
+    budget = "| Budget | 2026 |\n| --- | --- |\n| Salary and burden | 500000 |\n| Rent | 90000 |"
+    for text in (form.format(""), budget):
+        assert private_papers.verdict([text]) == private_papers.PASSED
+    assert len(asked) == 2
+
+
+def test_one_persons_pay_inside_a_business_account_closes_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Q126: one line for all wages stays; a line with a named person's pay does not."""
+    asked: list[str] = []
+
+    def ask(text: str, criteria: dict[str, str], instructions: str = "") -> str:
+        if criteria is not private_papers.PAY_CRITERIA:
+            return private_papers.BUSINESS
+        asked.append(text)
+        return private_papers.PAY if "Sample" in text else private_papers.BUSINESS
+
+    monkeypatch.setattr(private_papers, "_ask", ask)
+    rent = "\n".join(f"| Rent {n} | {n}000 |" for n in range(200))
+    company = f"{rent}\n| Total salary | 500000 |"
+    person = f"{rent}\n| WIRE TO JANE SAMPLE REF SALARY MAY | 4,120.55 |\n{rent}"
+    assert private_papers.verdict([company]) == private_papers.PASSED
+    assert private_papers.verdict([company, person]) == private_papers.PAY
+    # A word without any amount near it is not asked about, and no question is long.
+    before = len(asked)
+    assert private_papers.verdict(["| Salary | |\n| Rent | |"]) == private_papers.PASSED
+    assert len(asked) == before and max(map(len, asked)) <= private_papers.PAY_BLOCK
+    # Sometimes only the name of the file says what the amounts are.
+    sheet = "| Sample Stores | 40,000.00 | 1,200.00 |"
+    assert private_papers.verdict([sheet]) == private_papers.PASSED
+    assert private_papers.verdict([sheet], "Jane_Commission_May.xlsx") == private_papers.PAY
+
+
 # Functions that read documents without the shared rule, and why that is right.
 # A new one belongs here only if it shows and quotes nothing from a file.
 WITHOUT_RULE = {
