@@ -35,18 +35,6 @@ def _is_hangul(ch: str) -> bool:
     return any(start <= code <= end for start, end in _HANGUL_RANGES)
 
 
-def cjk_ratio(text: str) -> float:
-    """CJK letters as a share of letters (CJK + Latin); 0.0 with no letters."""
-    cjk = latin = 0
-    for ch in text:
-        if is_cjk(ch):
-            cjk += 1
-        elif ("a" <= ch <= "z") or ("A" <= ch <= "Z"):
-            latin += 1
-    total = cjk + latin
-    return cjk / total if total else 0.0
-
-
 def detect_language(text: str) -> str:
     """Classify text as "zh", "en", "mixed", or "other".
 

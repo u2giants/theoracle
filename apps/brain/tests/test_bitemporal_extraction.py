@@ -307,18 +307,15 @@ def test_prior_context_disabled_by_default_and_never_breaks_quotes(
         ),
     ]
     base = rel_mod.build_prompt("chunk", known, "")
-    assert rel_mod.prior_map_context(known) == ""
-    assert (
-        rel_mod.build_prompt("chunk", known, "", rel_mod.prior_map_context(known))
-        == base
-    )
+    assert not rel_mod._prior_map_contexts({"0": known}, get_settings()).get("0")
+    assert rel_mod.build_prompt("chunk", known, "", "") == base
     assert rel_mod.build_message_prompt("chunk", known, "", "") == (
         rel_mod.build_message_prompt("chunk", known, "")
     )
 
     monkeypatch.setenv("BRAIN_RELATIONS_PRIOR_CONTEXT_ENABLED", "true")
     get_settings.cache_clear()
-    block = rel_mod.prior_map_context(known)
+    block = rel_mod._prior_map_contexts({"0": known}, get_settings())["0"]
     assert rel_mod._prior_map_contexts(
         {"both": known, "one": known[:1], "again": known}, get_settings()
     ) == {"both": block, "again": block}

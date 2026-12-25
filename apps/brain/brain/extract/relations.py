@@ -173,7 +173,6 @@ class FrontierCapReached(RelationsError):
 _BILLING_MARKERS = (
     "insufficient credits",
     "requires more credits",
-    "key limit exceeded",
     "http 402",
 )
 
@@ -409,17 +408,6 @@ def _prior_block(prior_context: str) -> str:
     if not prior_context.strip():
         return ""
     return f"\n\n{PRIOR_CONTEXT_HEADER}\n{prior_context.strip()}\n"
-
-
-def prior_map_context(known: list[KnownMention], settings: Any = None) -> str:
-    """Existing current relations among the window's entities (#768 Step 3.3).
-
-    Empty unless ``BRAIN_RELATIONS_PRIOR_CONTEXT_ENABLED`` is on. Reference
-    only: quotes are still validated against the window text alone, so a
-    line copied from this block never becomes a stored relation.
-    """
-    cfg = settings if settings is not None else get_settings()
-    return _prior_map_contexts({"0": known}, cfg).get("0", "")
 
 
 def _prior_map_contexts(

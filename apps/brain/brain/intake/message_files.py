@@ -235,15 +235,22 @@ _OFFICE_TEXT = re.compile(
 )
 
 
+class _StartUnreadError(Exception):
+    """The file could not be downloaded just now, so nothing is known about its start."""
+
+
 def _start_of(client: httpx.Client, ref: FileRef) -> str:
     """The first text of an attached document, for Q155; empty when it has none."""
     if ref.surface != "attachment" or _ext(ref.name) not in (".pdf", ".docx", ".xlsx", ".pptx"):
         return ""
     try:
         name, data = fetch_bytes(client, ref)
-    except (httpx.HTTPError, GraphPagingError, PermissionError, OverflowError) as exc:
+    except (PermissionError, OverflowError) as exc:
         _stop_if_graph_down(client, exc)
         return ""
+    except (httpx.HTTPError, GraphPagingError) as exc:
+        _stop_if_graph_down(client, exc)
+        raise _StartUnreadError from exc
     kind = inspect_untrusted(name, data).kind
     if kind == KIND_PDF:
         return _pdf_probe(data)[1][: email_files.START_CHARS]
@@ -1299,24 +1306,33 @@ def capture_message(  # noqa: C901 - over the limit before the check existed
     new_named = False
     held: set[str] = set()
     answers: dict[str, str] = {}
+    unread: set[str] = set()
     if origin == "email" and refs:
         held, text = _mail_context(conn, item_id, message_ref, raw)
         # Check before storing anything so an outage cannot interrupt a partial capture.
         for ref in refs:
             if ref.gap is not None:
                 continue
-            verdict = email_files.judge_file(
-                text,
-                ref.name or "unnamed attachment",
-                (raw or {}).get("subject"),
-                str if ref.file_ref in held else partial(_start_of, client, ref),
-            )
+            try:
+                verdict = email_files.judge_file(
+                    text,
+                    ref.name or "unnamed attachment",
+                    (raw or {}).get("subject"),
+                    str if ref.file_ref in held else partial(_start_of, client, ref),
+                )
+            except _StartUnreadError:
+                if not note_gap(ref, GAP_FETCH):
+                    return counts
+                unread.add(ref.file_ref)
+                continue
             if verdict is None:
                 if ref.file_ref not in held:
                     note_gap(ref, GAP_UNJUDGED)
                 raise email_files.JudgeUnavailableError("email attachment check")
             answers[ref.file_ref] = verdict[1]
     for ref in refs or []:
+        if ref.file_ref in unread:
+            continue  # tried again later, like any failed download
         gap = ref.gap
         mail_text = answers.get(ref.file_ref)
         if origin == "email" and gap is None and mail_text != email_files.READ:

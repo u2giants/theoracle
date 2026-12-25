@@ -89,7 +89,10 @@ def build_bakeoff_attempts_from_colab(  # noqa: C901 - over the limit before the
     thread_id_by_source: Mapping[str, str] | None = None,
     expected_prompt_hash: str | None = None,
 ) -> ColabBakeoffConversion:
-    """Convert verified Colab JSONL outputs into ``PassageAttempt`` records for ``score_candidate``."""
+    """Convert verified Colab JSONL outputs into ``PassageAttempt`` records for ``score_candidate``.
+
+    Run by hand for a bake-off; the service never calls it.
+    """
     pkt = Path(packet_path)
     res = Path(results_path)
     mpath = manifest_path_for(pkt)

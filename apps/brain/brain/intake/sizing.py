@@ -206,19 +206,21 @@ def _all_comments(c: httpx.Client, url: str) -> list[dict]:
     """All pages of one comment listing.
 
     ClickUp returns the 25 newest; older pages are asked for with the oldest
-    one's ``date`` and ``id`` as ``start`` and ``start_id``.
+    one's ``date`` and ``id`` as ``start`` and ``start_id``. An answer without
+    a list, or a full page that brings nothing new, raises: a short result here
+    would read as deleted comments (#2634).
     """
     out: list[dict] = []
     seen: set[str] = set()
     params: dict[str, Any] = {}
     while True:
-        page = (
-            get_retry(c, url, params=params or None)
-            .json()
-            .get("comments", [])
-        )
+        page = get_retry(c, url, params=params or None).json().get("comments")
+        if page is None:
+            raise RuntimeError("ClickUp answered without a comment list")
         fresh = [cm for cm in page if str(cm.get("id")) not in seen]
         if not fresh:
+            if len(page) >= 25:
+                raise RuntimeError("ClickUp comment pages made no progress")
             break
         seen.update(str(cm.get("id")) for cm in fresh)
         out.extend(fresh)

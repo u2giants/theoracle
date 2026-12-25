@@ -50,8 +50,6 @@ _CUSTOMER_FIELD_WORDS = {
     "and",
     "or",
 }
-# Relation types this mapper writes; the gap-12 report counts these.
-STRUCTURAL_REL_TYPES = ("PERFORMS", "HANDS_OFF_TO", "PRECEDES", "DEPENDS_ON", "PART_OF")
 
 
 def clickup_header_prompt_hash() -> str:

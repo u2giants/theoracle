@@ -226,12 +226,11 @@ def test_context_l0_uses_preloaded_disagreements_with_dedup_and_cap(
         {"id": "m1", "type": "Process", "name": "P1", "description": "d1"},
         {"id": "m2", "type": "Process", "name": "P2", "description": "d2"},
     ]
-    ctx, incomplete = comm._context_l0(
-        MagicMock(),
-        members,
-        [],
+    ctx, incomplete = comm._fit(
+        comm._context_l0_lines(
+            MagicMock(), members, [], disagreements_by_entity=disagreements_by_entity
+        ),
         comm._Frontier(Settings(database_url="postgresql://u:p@localhost/db"), stage="reports"),
-        disagreements_by_entity=disagreements_by_entity,
     )
     assert incomplete is False
     lines = [ln for ln in ctx.splitlines() if ln.startswith("- sources disagree:")]

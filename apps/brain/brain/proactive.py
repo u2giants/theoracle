@@ -36,12 +36,6 @@ from brain.visibility import source_visible_sql
 
 logger = logging.getLogger(__name__)
 
-JOB_KEYS = (
-    "daily_stream_anomalies",
-    "role_change_gap_trigger",
-    "doctor_remediate",
-    "offboarding_handover_check",
-)
 MAX_RUN_SECONDS = 30 * 60
 TICK_INTERVAL_SECONDS = 1800
 # Conservative ceiling for one summary call (small prompt, short reply).

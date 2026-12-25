@@ -355,7 +355,10 @@ def rank_actions(actions: Iterable[Action]) -> list[Action]:
 
 
 def judge_priority(recommended: list[str], reference: PriorityReference) -> str | None:
-    """None when the ordered recommendation passes the reference; else the reason."""
+    """None when the ordered recommendation passes the reference; else the reason.
+
+    Used only by the tests that gate plan_oracle_evidence_refactor.md step C1.
+    """
     if any(item in reference.prohibited for item in recommended):
         return "prohibited action"
     allowed = reference.known | reference.acceptable_first | reference.next_checks

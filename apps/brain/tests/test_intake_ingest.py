@@ -44,7 +44,7 @@ def test_rendered_thread_round_trips_parse_turns() -> None:
         ),
         row("Ok 10:30 works", 1, who="Lee: Ops"),
     ]
-    turns = parse_turns(ingest.render_thread(rows, "teams_chat", NOW))
+    turns = parse_turns(json.dumps(ingest._turns(rows, "teams_chat", NOW), ensure_ascii=False))
     assert [t.speaker for t in turns] == [
         "Dr. Pat Q. Example-Long Name The Third Jr",
         "Lee: Ops",
@@ -58,7 +58,7 @@ def test_short_messages_packed_into_full_passages() -> None:
         row(f"short note number {i} about the order", i % 50, who="AB"[i % 2])
         for i in range(400)
     ]
-    rendered = ingest.render_thread(rows, "teams_chat", NOW)
+    rendered = json.dumps(ingest._turns(rows, "teams_chat", NOW), ensure_ascii=False)
     chunks = read_message_thread(rendered)
     tokens = sum(c.token_count for c in chunks)
     assert len(chunks) <= tokens // 400 + 2
@@ -79,7 +79,7 @@ def test_bad_timestamp_falls_back_to_collected_at_never_future() -> None:
 
 def test_secret_message_is_a_marker_turn() -> None:
     rows = [row("first", 0), row("", 1, drop_reason="secret")]
-    turns = json.loads(ingest.render_thread(rows, "teams_chat", NOW))
+    turns = ingest._turns(rows, "teams_chat", NOW)
     assert (
         turns[1]["text"] == ingest.REMOVED_MARKER
         and turns[1]["speaker"] == "Pat Example"
@@ -94,7 +94,7 @@ def test_email_quote_survives_when_legacy_original_is_hidden() -> None:
         row("Thanks.", 1, raw={"body": {"content": reply}}),
     ]
 
-    turns = json.loads(ingest.render_thread(rows, "email", NOW))
+    turns = ingest._turns(rows, "email", NOW)
 
     assert turns[0]["text"] == ingest.REMOVED_MARKER
     assert approval in turns[1]["text"]
@@ -106,7 +106,7 @@ def test_suppressed_quote_keeps_audit_record() -> None:
     approval = "Approved to ship on Friday."
     full = f"Thanks.\nFrom: Buyer\nSent: Monday\n{approval}"
     rows = [row(approval, 0), row("Thanks.", 1, raw={"body": {"content": full}})]
-    turn = json.loads(ingest.render_thread(rows, "email", NOW))[1]
+    turn = ingest._turns(rows, "email", NOW)[1]
     assert turn["text"] == "Thanks."
     assert turn["derived"]["original_sha256"] == hashlib.sha256(full.encode()).hexdigest()
     span, = turn["derived"]["spans"]

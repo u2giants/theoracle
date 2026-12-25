@@ -52,7 +52,7 @@ from concurrent.futures import TimeoutError as FuturesTimeout
 from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from functools import partial
 from pathlib import Path
 from threading import BoundedSemaphore, Lock
@@ -84,7 +84,7 @@ from brain.db import get_pool
 from brain.embed import embed_texts, vector_literal
 from brain.extract.relations import DEFAULT_MAX_FRONTIER_CALLS, _complete_items
 from brain.feedback import disputed_statements, same_statement
-from brain.flow_understanding import load_main_flows, main_flow_lines
+from brain.flow_understanding import STALE_DAYS, load_main_flows, main_flow_lines
 from brain.function_assign import (
     _call_decision_classify,
     load_functions,
@@ -1720,14 +1720,38 @@ def _bounded_rows(
     return []
 
 
-def _function_entity_ids(conn: Any, function_ids: list[str]) -> list[str]:
-    """Entities assigned to the routed functions at weight ≥ the floor."""
-    rows = conn.execute(
-        "SELECT DISTINCT entity_id::text FROM cmap.entity_function "
-        "WHERE function_id = ANY(%s::uuid[]) AND weight >= %s",
-        (function_ids, FUNCTION_WEIGHT_FLOOR),
-    ).fetchall()
-    return [str(row[0]) for row in rows]
+def _in_functions(graph: Any, entity_ids: list[str], function_ids: list[str]) -> set[str]:
+    """Which of ``entity_ids`` the routed functions' answer may reach.
+
+    Their own entities, plus one hand-off or sequence step across the boundary.
+    Only the ids asked about are looked up (#1920): a function holds about
+    90,000 entities, and sending them all to the graph took longer than the step.
+    """
+    if not entity_ids:
+        return set()
+    boundary = [
+        (str(entity_id), str(other_id))
+        for entity_id, other_id in graph.query(
+            "MATCH (x:Entity)-[r:HANDS_OFF_TO|PRECEDES]-(a:Entity) "
+            "WHERE x.id IN $ids RETURN x.id, a.id",
+            {"ids": entity_ids},
+            timeout=GRAPH_QUERY_TIMEOUT_MS,
+        ).result_set
+    ]
+    asked = sorted({*entity_ids, *(other_id for _, other_id in boundary)})
+    with get_pool().connection() as conn:
+        members = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT entity_id::text FROM cmap.entity_function "
+                "WHERE entity_id = ANY(%s::uuid[]) "
+                "AND function_id = ANY(%s::uuid[]) AND weight >= %s",
+                (asked, function_ids, FUNCTION_WEIGHT_FLOOR),
+            ).fetchall()
+        }
+    return {entity_id for entity_id in entity_ids if entity_id in members} | {
+        entity_id for entity_id, other_id in boundary if other_id in members
+    }
 
 
 def _name_lookup_ready(conn: Any) -> bool:
@@ -2061,6 +2085,11 @@ def _apply_fact_corrections(
         edit = corrections.relation_edit_for(from_keys, to_keys, rel_type)
         if edit is not None:
             apply_edge_edit(edge, edit.payload)
+        # A person vouching for a line is evidence of that day, and ages like it.
+        vouched = [item.at.date() for item in (verdict, edit) if item is not None]
+        if vouched:
+            seen = edge.get("evidence_date")
+            edge["evidence_date"] = max([*vouched, seen] if seen else vouched)
         if verdict is not None and verdict.action == "confirm":
             confirmed_edges.append(edge)
         else:
@@ -2354,31 +2383,19 @@ def _graph_context(
     entities: list[dict[str, Any]],
     settings: Settings,
     vector: list[float],
-    universe_ids: list[str] | None = None,
+    function_ids: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Neighbourhood of the seeds, ranked by similarity × relation-kind weight.
 
     C4: the old depth-2-by-global-popularity expansion is gone. Candidates
     reachable in ≤ 2 hops are scored ``cosine(candidate, question) ×
     relation-kind weight`` (hand-off and sequence kinds weigh double — the C3
-    cluster weights) and the top nodes are kept. When ``universe_ids`` is set
-    (scoped mode) only that universe may enter: the routed functions'
-    entities plus the one-hop hand-off/sequence neighbours across the
-    boundary — never anything else.
+    cluster weights) and the top nodes are kept. When ``function_ids`` is set
+    (scoped mode) only the seeds and what ``_in_functions`` allows may enter —
+    never anything else.
     """
     ids = [entity["id"] for entity in entities]
     graph = connect_graph(settings)
-    allowed: set[str] | None = None
-    if universe_ids is not None:
-        allowed = set(universe_ids)
-        rows = graph.query(
-            "MATCH (a:Entity)-[r]-(x:Entity) WHERE a.id IN $ids "
-            "AND type(r) IN ['HANDS_OFF_TO', 'PRECEDES'] RETURN DISTINCT x.id",
-            {"ids": universe_ids},
-            timeout=GRAPH_QUERY_TIMEOUT_MS,
-        ).result_set
-        allowed |= {str(row[0]) for row in rows}
-        allowed |= set(ids)
     kind_score: dict[str, float] = {entity_id: 1.0 for entity_id in ids}
     frontier = list(ids)
     seen: set[str] = set(ids)
@@ -2391,6 +2408,11 @@ def _graph_context(
             {"ids": frontier},
             timeout=GRAPH_QUERY_TIMEOUT_MS,
         ).result_set
+        allowed: set[str] | None = None
+        if function_ids is not None:
+            # The seeds are always in.
+            reached = sorted({str(row[1]) for row in rows} - set(ids))
+            allowed = set(ids) | _in_functions(graph, reached, function_ids)
         next_frontier: list[str] = []
         for _from_id, to_id, rel_type in rows:
             candidate = str(to_id)
@@ -2522,7 +2544,8 @@ def drop_retracted_refs(
 ) -> list[dict[str, Any]]:
     """#768 1.2 commit-time forgetting & Step 2 visibility: strip every
     projected citation whose source is retracted or invisible to ``employee_id``
-    and drop edges left with none."""
+    and drop edges left with none. ``evidence_date`` is the newest date of the
+    citations that stay."""
     ids = sorted(
         {
             ref["source_id"]
@@ -2539,21 +2562,25 @@ def drop_retracted_refs(
         _configure_hnsw_scan(conn)
         # #1920: compare ids as ids; casting the column read every source.
         rows = conn.execute(
-            f"SELECT s.id::text FROM cmap.source s WHERE s.id = ANY(%s::uuid[]) "
+            "SELECT s.id::text, s.effective_date FROM cmap.source s "
+            "WHERE s.id = ANY(%s::uuid[]) "
             f"AND {vis_sql}",
             [[u for u in map(_parse_uuid, ids) if u], *vis_params],
         ).fetchall()
     # Retracted or hard-deleted (row gone) both count as not live.
-    retracted = set(ids) - {r[0] for r in rows}
-    if not retracted:
-        return edges
+    dates = {r[0]: r[1] for r in rows}
+    retracted = set(ids) - set(dates)
     kept: list[dict[str, Any]] = []
     for edge in edges:
         refs = edge.get("source_refs") or []
         live = [r for r in refs if r.get("source_id") not in retracted]
         if refs and not live:
             continue
-        kept.append({**edge, "source_refs": live})
+        edge = {**edge, "source_refs": live}
+        dated = [day for r in live if (day := dates.get(r.get("source_id")))]
+        if dated:
+            edge["evidence_date"] = max(dated)
+        kept.append(edge)
     return kept
 
 
@@ -4405,6 +4432,15 @@ def _stance_words(stances: str) -> str:
     return f"[{'; '.join(known)}]" if known else ""
 
 
+def _evidence_words(latest: date | None) -> str:
+    """Date a map line, so an old practice does not read as today's."""
+    if latest is None:
+        return ""
+    old = (datetime.now(UTC).date() - latest).days > STALE_DAYS
+    note = ", more than 18 months old, may be out of date" if old else ""
+    return f" [latest evidence {latest.isoformat()}{note}]"
+
+
 def _render_graph(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> str:
     """Render the entity/edge list with stances for the prompt."""
     names = {node["id"]: node["name"] for node in nodes}
@@ -4425,7 +4461,8 @@ def _render_graph(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> s
         lines.append(
             f"- {names.get(edge['from'], edge['from'])} -[{edge['rel_type']}]-> "
             f"{names.get(edge['to'], edge['to'])} weight={edge['weight']}{score_part} "
-            f"{_stance_words(edge['stances'])}{auth_tag} {descriptions}"
+            f"{_stance_words(edge['stances'])}{auth_tag}"
+            f"{_evidence_words(edge.get('evidence_date'))} {descriptions}"
         )
     return "\n".join(lines)
 
@@ -4479,10 +4516,6 @@ def _local_answer(
     include_history = is_history_question(question)
     with _timed("embed"):
         vector = embed_texts([question], settings, usage)[0]
-    with _timed("universe"), get_pool().connection() as conn:
-        universe_ids = (
-            None if function_ids is None else _function_entity_ids(conn, function_ids)
-        )
     strategies: list[str] = []
     with _timed("entities"):
         # #768: the whole stage, pool wait included, has a hard cap.
@@ -4538,7 +4571,7 @@ def _local_answer(
         # C2/#768: a slow or failing graph store degrades the answer instead of failing it.
         nodes, edges = _optional(
             "graph_context",
-            lambda: _graph_context(entities, settings, vector, universe_ids),
+            lambda: _graph_context(entities, settings, vector, function_ids),
             ([], []),
             strategies,
             time.monotonic(),

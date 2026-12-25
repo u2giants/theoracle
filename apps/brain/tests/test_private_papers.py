@@ -397,8 +397,12 @@ def test_a_long_sheet_with_a_staff_name_beside_amounts_is_listed(
         "INSERT INTO cmap.intake_roster (employee_id, email, display_name, origins, active) "
         "VALUES (gen_random_uuid(), 'jane@example.com', 'Jane Sample', '{email}', true)"
     )
+    db.execute(
+        "INSERT INTO cmap.party (identity_key, display_name, side) "
+        "VALUES ('old@example.com', 'Omar Former', 'internal')"
+    )
     filler = "\n".join(f"| Mug {n} | blue |" for n in range(400))
-    long = f"{filler}\n| Sample, Jane | 7/5 | 1,250.00 |\n| Jane Sample | Tuesday |\n{filler}x"
+    long = f"{filler}\n| Sample, Jane | 7/5 | 1,250.00 |\n| Omar Former | $75 |\n| Jane Sample | Tuesday |\n{filler}x"
     ids = [
         _stored(db, text, n, original_filename="a.xlsx", file_check="passed", file_check_version="1")
         for n, text in enumerate(
@@ -410,7 +414,7 @@ def test_a_long_sheet_with_a_staff_name_beside_amounts_is_listed(
     assert check_stored(10, again="tables", look=look) == {"passed": 3, "person_pay": 1}
     assert sorted(found) == sorted(
         [
-            (ids[0], "look at, 1 rows with staff names and amounts"),
+            (ids[0], "look at, 2 rows with staff names and amounts"),
             (ids[3], "would close, person_pay"),
         ]
     )
@@ -581,6 +585,37 @@ def test_an_expense_form_with_a_salary_is_closed_without_asking(monkeypatch: Any
     assert len(asked) == 2
 
 
+def test_a_record_list_with_a_persons_commission_is_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A system export has no table, and its field names join the pay word to another."""
+    asked: list[str] = []
+
+    def ask(text: str, criteria: dict[str, str], instructions: str = "") -> str:
+        asked.append(instructions)
+        return private_papers.BUSINESS
+
+    monkeypatch.setattr(private_papers, "_ask", ask)
+    record = '{{\r\n "salesPersonCode": "001",\r\n "commissionPerc": {},\r\n "firstName": "Jane"\r\n}}'
+    xml = "<employeeId>7</employeeId><BaseSalary>90,000</BaseSalary>"
+    for text in (record.format("1.5"), record.format('".5"'), record.format("0.50"), xml):
+        assert private_papers.verdict([text]) == private_papers.PAY
+    assert not asked
+    # Nobody's pay: no amount, or a customer's terms in ordinary words.
+    for text in (record.format("0"), record.format('""'), record.format("0.00"),
+                 "Sales person name: J. Sample. Broker commission: 5"):
+        assert private_papers.verdict([text]) == private_papers.PASSED
+    # A company's rate, also with a contact's name, and a table: the check asks about pay.
+    agent = '{"agentName": "Sample Trading", "commissionPerc": 5.5, "firstName": "Jane"}'
+    for text in (agent, "customerDesc, commissionPerc1\nSample Stores, 3.25"):
+        asked.clear()
+        assert private_papers.verdict([text]) == private_papers.PASSED
+        assert private_papers.PAY_QUESTION in asked
+    # A customer export with an empty commission column shows nobody's pay.
+    empty = "| customerDesc | salesPersonCode1 | commissionPerc1 |\n| Sample Stores | 001 |  |"
+    assert private_papers.verdict([empty]) == private_papers.PASSED
+
+
 def test_one_persons_pay_inside_a_business_account_closes_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -667,7 +702,10 @@ WITHOUT_RULE = {
     "api/colab.py": {"colab_status"},  # counts
     "api/decisions.py": {"distinct_decisions_sql"},  # the caller passes the rule
     "api/functions.py": {"set_source_functions"},  # an administrator's change
-    "api/map.py": {"_entity_search_sql"},  # the caller passes the rule
+    "api/map.py": {
+        "_entity_search_sql",  # the caller passes the rule
+        "get_function_cards",  # stored report text only; reads sources just to hide it
+    },
     "api/mcp_capabilities.py": {"get_process_flow"},  # provenance() applies the rule
     "api/sources.py": {
         "ingest_source_transaction", "delete_source", "update_source_authority",

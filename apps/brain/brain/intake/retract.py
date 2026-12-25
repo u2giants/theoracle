@@ -252,6 +252,7 @@ def retract_or_delete_source_data(
     hard_delete: bool = False,
     replaced_by: Mapping[str, str] | None = None,
     live_threads: Sequence[tuple[str, str]] = (),
+    cut_by: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Suppress everything derived from ``source_ids`` inside the caller's transaction.
 
@@ -262,6 +263,10 @@ def retract_or_delete_source_data(
     another copy. Where everyone may read the new one, reports and descriptions
     keep their text and are marked to be rewritten. Every other withdrawal
     blanks them.
+
+    ``cut_by`` (old id -> new id) names versions that gave way only to the same
+    conversation with private lines cut. Reports resting on them wait, off view,
+    until they are asked about those lines (``brain.intake.private_reports``).
 
     ``live_threads`` (origin, thread key) are the conversations that keep other
     messages of these sources. A process step stays while one still says it.
@@ -337,8 +342,17 @@ def retract_or_delete_source_data(
     _record_replacements(conn, ids, kept)
     # #1921: no report keeps text built from a retracted source, any origin.
     from brain.intake.mail_copies import drop_reports_for_sources, keep_replaced_reports
+    from brain.intake.private_reports import hold
 
     keep_replaced_reports(conn, kept)  # first: a refill must see the new copy
+    if hard_delete:  # erased text must not wait anywhere
+        conn.execute(
+            "DELETE FROM cmap.held_report "
+            "WHERE source_ids && %s::uuid[] OR rewrite_sources && %s::uuid[]",
+            (ids, ids),
+        )
+    elif cut_by:
+        hold(conn, cut_by)
     drop_reports_for_sources(conn, [i for i in ids if i not in kept])
     # Keep only the remote cleanup receipt for an attachment being read.
     conn.execute(

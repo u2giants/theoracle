@@ -122,6 +122,9 @@ LEXICAL_MIN_LEN = 6
 LEXICAL_RATIO = 0.8
 DESCRIBE_MIN_MENTIONS = 3
 DESCRIBE_MAX_QUOTES = 12
+# Shared mentions read per name to choose those quotes from. A common name has
+# up to 200,000, and reading them all runs into the statement timeout (#1921).
+DESCRIBE_MAX_MENTIONS = 100
 CANDIDATE_SAMPLE_QUOTES = 2
 MAX_TOKENS = 4000
 # Community reports (L0/L1/L2) are the longest frontier outputs; the company
@@ -1351,15 +1354,19 @@ def _describe(  # noqa: C901 - over the limit before the check existed
                 "SELECT c.cid::text, q.surface_name, q.quote, q.source_id, q.id::text "
                 "FROM unnest(%s::uuid[]) AS c(cid) "
                 "CROSS JOIN LATERAL ("
-                "  SELECT DISTINCT ON (m.quote) m.id, m.surface_name, m.quote, "
-                "  ch.source_id::text AS source_id "
-                "  FROM cmap.mention m "
-                "  JOIN cmap.chunk ch ON ch.id = m.chunk_id "
-                "  JOIN cmap.source s ON s.id = ch.source_id "
-                f"  WHERE m.entity_id = c.cid AND {SHARED_SOURCE_SQL} "
-                "  ORDER BY m.quote, m.id"
+                "  SELECT DISTINCT ON (r.quote) r.* FROM ("
+                "    SELECT m.id, m.surface_name, m.quote, "
+                "    ch.source_id::text AS source_id "
+                "    FROM cmap.mention m "
+                "    JOIN cmap.chunk ch ON ch.id = m.chunk_id "
+                "    JOIN cmap.source s ON s.id = ch.source_id "
+                # The limit counts shared mentions only, so a name comes back
+                # empty only when it has none. No order: that would read all.
+                f"    WHERE m.entity_id = c.cid AND {SHARED_SOURCE_SQL} "
+                "    LIMIT %s"
+                "  ) r ORDER BY r.quote, r.id"
                 ") q",
-                (chunk_ids,),
+                (chunk_ids, DESCRIBE_MAX_MENTIONS),
             ).fetchall()
         by_eid: dict[str, list[tuple[str, str]]] = {cid: [] for cid in chunk_ids}
         sources_by_eid: dict[str, set[str]] = {cid: set() for cid in chunk_ids}

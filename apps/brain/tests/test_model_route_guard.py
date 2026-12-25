@@ -193,13 +193,13 @@ def test_guard_reloads_from_database_and_admin_can_clear(
         fallback_model=EMBER, reason="content_refusal", exc=exc, settings=_settings(), notify_async=False,
     )
     route_guard.clear_cache()
-    assert route_guard.active_fallback("resolve", "STRAITLY", LUNA) == EMBER
+    assert route_guard.active_guard("resolve", "STRAITLY", LUNA)["fallback_model"] == EMBER
     assert client.get("/models/route-guards", headers=admin_headers).json()["guards"]
     response = client.post(f"/models/route-guards/{guard['id']}/clear", headers=user_headers)
     assert response.status_code == 403
     response = client.post(f"/models/route-guards/{guard['id']}/clear", headers=admin_headers)
     assert response.status_code == 200
-    assert route_guard.active_fallback("resolve", "straitly", LUNA) is None
+    assert route_guard.active_guard("resolve", "straitly", LUNA) is None
     assert client.post(f"/models/route-guards/{guard['id']}/clear", headers=admin_headers).status_code == 404
 
 

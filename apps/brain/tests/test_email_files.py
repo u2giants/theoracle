@@ -435,9 +435,30 @@ def test_a_contract_still_needs_a_sign(monkeypatch: pytest.MonkeyPatch, kind: st
 def test_a_password_in_the_file_reaches_no_model(monkeypatch: pytest.MonkeyPatch) -> None:
     seen = _asked(monkeypatch, "no_indication", guide=email_files.GUIDE)
     monkeypatch.setattr(email_files, "contains_secret", lambda text, _: "pw-made-up" in text)
-    verdict = email_files.judge_file("see attached", "guide.pdf", "", lambda: "pw-made-up")
-    assert verdict == (False, "no_indication")
+    for start in ("pw-made-up", "Jane Sample, 123-45-6789"):
+        verdict = email_files.judge_file("see attached", "guide.pdf", "", lambda s=start: s)
+        assert verdict == (False, "no_indication")
     assert "guide" not in [kind for kind, _ in seen]
+
+
+def test_a_failed_download_of_the_first_page_is_tried_again(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _asked(monkeypatch, "no_indication", guide=email_files.GUIDE)
+    graph = FakeGraph()
+    _, row = _message(db, "g-again", "conv-again", T0)
+    graph.files["g-again"] = [("a1", "1.xlsx", build_xlsx([["Vendor manual"]]))]
+    real = message_files.fetch_bytes
+
+    def broken(client: Any, ref: Any) -> Any:
+        raise httpx.ReadTimeout("slow")
+
+    monkeypatch.setattr(message_files, "fetch_bytes", broken)
+    monkeypatch.setattr(message_files, "_stop_if_graph_down", lambda *a, **k: None)
+    counts = _capture(db, graph, row)
+    assert (counts["retry"], counts["ready"]) == (1, 0)
+    monkeypatch.setattr(message_files, "fetch_bytes", real)
+    assert _capture(db, graph, row)["ready"] == 1
 
 
 def test_a_stored_file_is_known_by_its_passages(

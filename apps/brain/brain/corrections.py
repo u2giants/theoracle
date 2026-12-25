@@ -76,7 +76,7 @@ def mention_key(normalized_name: str, entity_type: str) -> str:
 def relation_key(
     from_name: str, from_type: str, rel_type: str, to_name: str, to_type: str
 ) -> str:
-    """Content key of one relation: source-entity key + type + target-entity key."""
+    """Content key of one relation: source-entity key + type + target-entity key. Test helper."""
     return (
         f"{entity_key(from_name, from_type)}|{rel_type}|{entity_key(to_name, to_type)}"
     )

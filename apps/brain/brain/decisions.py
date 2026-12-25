@@ -20,6 +20,7 @@ from brain.config import Settings, openrouter_api_key
 from brain.llm import (
     OPENROUTER_BASE_URL,
     classify_call_error,
+    is_billing_refusal,
     log_openrouter_call,
 )
 from brain.provider_registry import ProviderRegistryUnavailable, apply_to_payload
@@ -142,7 +143,7 @@ def post_decision(
                 f"{label} call failed: OpenRouter decisions returned "
                 f"HTTP {response.status_code}: {response.text[:200]}"
             )
-            if response.status_code == 402:
+            if response.status_code == 402 or is_billing_refusal(error_cls(msg)):
                 report_billing_refusal("openrouter", error_cls(msg), settings)
             if response.status_code in _RETRYABLE_STATUSES and attempt == 0:
                 last_exc = error_cls(msg)

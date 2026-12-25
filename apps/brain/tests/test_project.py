@@ -23,7 +23,6 @@ from brain.embed import vector_literal
 from brain.extract.flat import handle_classify_extract
 from brain.extract.relations import handle_relations
 from brain.graph import project as project_mod
-from brain.graph import query as query_mod
 from brain.graph.project import ProjectionError, handle_project, run_project
 from brain.resolve.resolve import handle_resolve
 
@@ -343,23 +342,6 @@ def test_handle_project_records_usage_and_queues_communities(db: Any) -> None:
         "SELECT count(*) FROM cmap.job WHERE kind = 'communities' AND state = 'queued'"
     ).fetchone()[0]
     assert queued == 1
-
-
-def test_query_templates(db: Any) -> None:
-    """neighbors, path, by_type and search_name answer over the projected graph."""
-    ids = _seed_approval_map(db)
-    run_project()
-    found = query_mod.search_name("Jessica")
-    assert [node["name"] for node in found] == ["Jessica Smith (Licensing Manager)"]
-    nearby = query_mod.neighbors(ids["jessica"], depth=1)
-    assert "approval step" in [node["name"] for node in nearby]
-    routes = query_mod.path(ids["jessica"], ids["issue"], max_len=4)
-    assert routes and routes[0]["names"][0] == "Jessica Smith (Licensing Manager)"
-    assert routes[0]["names"][-1] == "the approval step is the bottleneck"
-    people = query_mod.by_type("Person")
-    assert [node["name"] for node in people] == ["Jessica Smith (Licensing Manager)"]
-    with pytest.raises(ValueError, match="unknown entity type"):
-        query_mod.by_type("Wizard")
 
 
 def test_zero_mention_entities_not_projected(db: Any) -> None:

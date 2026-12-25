@@ -117,11 +117,6 @@ def active_guard(stage: str | None, provider: str, primary_model: str) -> dict[s
     return None
 
 
-def active_fallback(stage: str | None, provider: str, primary_model: str) -> str | None:
-    guard = active_guard(stage, provider, primary_model)
-    return guard["fallback_model"] if guard else None
-
-
 def _sanitize(message: str) -> str:
     text = re.sub(r"(?i)(bearer\s+)[^\s,;\"']+", r"\1[redacted]", message)
     text = re.sub(

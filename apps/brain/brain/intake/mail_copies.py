@@ -123,7 +123,9 @@ def require_current_map_report_inputs(
     built_at_versions: tuple[int, int, int],
     *,
     source_ids: Sequence[str] | None = None,
+    cleared: Sequence[str] = (),
 ) -> None:
+    """``cleared``: closed sources the text read was asked about (#1921)."""
     built_version, built_map_version, built_global_version = built_at_versions
     conn.execute(f"SET LOCAL lock_timeout = '{REPORT_LOCK_TIMEOUT}'")
     version, map_version, global_version = conn.execute(
@@ -148,9 +150,9 @@ def require_current_map_report_inputs(
     valid = conn.execute(
         "SELECT s.id FROM cmap.source s "
         "WHERE s.id = ANY(%s::uuid[]) AND s.retracted_at IS NULL "
-        "AND s.visibility_scope = 'workspace' "
+        "AND (s.visibility_scope = 'workspace' OR s.id = ANY(%s::uuid[])) "
         "AND ((s.map_eligible AND %s) OR s.rights_version <= %s) FOR SHARE",
-        (unique_ids, unchanged, built_version),
+        (unique_ids, sorted(cleared), unchanged, built_version),
     ).fetchall()
     if len(valid) != len(unique_ids):
         raise ReportInputsWithdrawn(
@@ -482,11 +484,14 @@ def _refill_reports(conn: Any, withdrawn: Sequence[str] = ()) -> None:
 _RESTS_ON = "source_ids && %s::uuid[] OR rewrite_sources && %s::uuid[]"
 
 
-def keep_replaced_reports(conn: Any, replaced_by: Mapping[str, str]) -> None:
+def keep_replaced_reports(
+    conn: Any, replaced_by: Mapping[str, str], *, only: str | None = None
+) -> None:
     """A replaced source's reports keep their text and wait to be rewritten (#1921).
 
     They cite the new copy, so withdrawing it blanks them, and remember the old
     one, so erasing that still does. A report with unknown lineage is blanked.
+    ``only`` limits this to one report.
     """
     if not replaced_by:
         return
@@ -499,8 +504,9 @@ def keep_replaced_reports(conn: Any, replaced_by: Mapping[str, str]) -> None:
             "COALESCE(rewrite_sources, '{}') || ARRAY[%(old)s, %(new)s]::uuid[]) x), "
             "findings = replace(findings::text, %(old_id)s, %(new_id)s)::jsonb "
             "WHERE source_ids IS NOT NULL AND (%(old)s::uuid = ANY(source_ids) "
-            "OR %(old)s::uuid = ANY(rewrite_sources))",
-            {"old": old, "new": new, "old_id": old, "new_id": new},
+            "OR %(old)s::uuid = ANY(rewrite_sources)) "
+            "AND (%(only)s::uuid IS NULL OR id = %(only)s::uuid)",
+            {"old": old, "new": new, "old_id": old, "new_id": new, "only": only},
         )
     if _clear_reports(conn, " AND source_ids IS NULL"):
         _refill_reports(conn, list(replaced_by))
@@ -535,6 +541,7 @@ def invalidate_reports(
     if source_ids is None or force_global:
         advance_rights_version(conn, map_change=True, global_change=True)
         _clear_reports(conn, "")
+        conn.execute("DELETE FROM cmap.held_report")
         conn.execute(
             "UPDATE cmap.process_reality_snapshot SET invalidated_at = now() "
             "WHERE invalidated_at IS NULL"
@@ -543,6 +550,12 @@ def invalidate_reports(
         return
 
     scoped_ids = sorted({str(sid) for sid in source_ids if sid})
+    # A report waiting on the private-line check does not come back past this.
+    conn.execute(
+        "DELETE FROM cmap.held_report "
+        "WHERE source_ids && %s::uuid[] OR rewrite_sources && %s::uuid[]",
+        (scoped_ids, scoped_ids),
+    )
     advance_rights_version(
         conn, map_change=bool(map_eligible and scoped_ids), global_change=False
     )

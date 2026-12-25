@@ -159,10 +159,6 @@ def file_note(files: dict[str, Any] | None) -> str | None:
     return "[" + "; ".join(parts) + "]"
 
 
-def render_thread(rows: list[dict[str, Any]], origin: str, now: datetime) -> str:
-    return json.dumps(_turns(rows, origin, now), ensure_ascii=False, indent=0)
-
-
 def _turns(rows: list[dict[str, Any]], origin: str, now: datetime) -> list[dict[str, Any]]:
     """JSON turn list; a secret-dropped message stays as a marker turn."""
     turns = []
@@ -473,7 +469,8 @@ def stored_turns(conn: Any, origin: str, key: str, now: datetime) -> list[dict[s
 def _withdraw_uncut(conn: Any, origin: str, key: str, keep: str | None) -> None:
     """Withdraw the versions from before the check: they still hold the private lines.
 
-    No ``replaced_by``: descriptions and reports written from those lines go now.
+    No ``replaced_by``: descriptions written from those lines go now. Reports wait
+    to be asked about them when there is a cut version to go on with (``keep``).
     """
     ids = [i for i in thread_source_ids(conn, origin, key) if i != keep]
     live = conn.execute(
@@ -482,7 +479,10 @@ def _withdraw_uncut(conn: Any, origin: str, key: str, keep: str | None) -> None:
         (ids,),
     ).fetchall()
     if live:
-        retract_or_delete_source_data(conn, [row[0] for row in live])
+        old = [row[0] for row in live]
+        retract_or_delete_source_data(
+            conn, old, cut_by={i: keep for i in old} if keep else None
+        )
 
 
 def _must_check(conn: Any, origin: str, key: str) -> bool:

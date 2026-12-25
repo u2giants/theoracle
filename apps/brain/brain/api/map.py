@@ -313,12 +313,21 @@ def get_function_cards(user: Annotated[User, Depends(current_user)]) -> dict[str
     del user
     with get_pool().connection() as conn:
         version = _current_version(conn)
+        # The newest text each department has: a build that could not write one
+        # must not empty its card. An older text is not shown once a source it
+        # rests on is withdrawn or closed to the company.
         rows = conn.execute(
             "SELECT f.id::text, f.key, f.name, f.description, c.id::text, c.report_md "
-            "FROM cmap.function f LEFT JOIN cmap.community c "
-            "ON c.function_id = f.id AND c.level = 1 AND c.graph_version = %s "
-            "WHERE f.active ORDER BY f.sort, f.name",
-            (version if version is not None else -1,),
+            "FROM cmap.function f LEFT JOIN LATERAL ("
+            " SELECT id, report_md FROM cmap.community r "
+            " WHERE r.function_id = f.id AND r.level = 1 AND r.report_md IS NOT NULL "
+            " AND r.source_ids IS NOT NULL "
+            " AND NOT EXISTS (SELECT 1 FROM unnest(r.source_ids) x "
+            "  JOIN cmap.source s ON s.id = x WHERE s.retracted_at IS NOT NULL "
+            "  OR (s.visibility_scope <> 'workspace' "
+            "   AND s.id <> ALL(COALESCE(r.cleared_ids, '{}')))) "
+            " ORDER BY r.graph_version DESC LIMIT 1) c ON TRUE "
+            "WHERE f.active ORDER BY f.sort, f.name"
         ).fetchall()
         issues = _function_issues(conn)
         counts = _function_counts(conn, issues)

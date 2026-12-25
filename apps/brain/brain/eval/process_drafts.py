@@ -95,10 +95,6 @@ def _cases(conn: Any) -> list[tuple[int, tuple]]:
     return cases
 
 
-def process_examples(conn: Any) -> list[tuple]:
-    return [case for rank, case in _cases(conn) if rank == 1]
-
-
 def _evidence(question: str, points: list | None, sources: list, dept: str | None) -> dict:
     return {"question": question, "points": points, "sources": sources, "function_id": dept}
 

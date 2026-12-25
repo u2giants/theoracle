@@ -36,6 +36,12 @@ class Settings(BaseSettings):
     # The last dollars of that stop, kept for new messages and answers: queued
     # decisions jobs wait once only this much is left (#520).
     brain_muse_openrouter_reserve_usd: float = Field(default=6.0, ge=0)
+    # What the OpenRouter key itself may still spend today, by the provider's own
+    # number: below the first, work on what is already read waits; below the
+    # second, reading new messages does too, so that a question can always be
+    # answered (#1922).
+    brain_openrouter_key_backlog_usd: float = Field(default=15.0, ge=0)
+    brain_openrouter_key_answers_usd: float = Field(default=5.0, ge=0)
     # Straitly AI gateway key for non-OpenAI, non-Anthropic models
     # (GLM, DeepSeek, Qwen, Gemini, etc.). BRAIN_STRAITLY_API_KEY overrides
     # STRAITLY_API_KEY when set.
@@ -268,21 +274,6 @@ def intake_spend_cap(settings: Settings) -> float:
             "BRAIN_INTAKE_MAX_USD must be set to a positive dollar cap before intake runs"
         )
     return cap
-
-
-def chat_model(settings: Settings) -> str | None:
-    """Model for human-facing conversation: BRAIN_CHAT_MODEL, else the frontier model."""
-    return settings.brain_chat_model or settings.brain_frontier_model
-
-
-def flat_model(settings: Settings) -> str | None:
-    """Model for flat extraction: BRAIN_FLAT_MODEL, else the frontier model."""
-    return settings.brain_flat_model or settings.brain_frontier_model
-
-
-def eval_model(settings: Settings) -> str | None:
-    """Model that grades eval answers: BRAIN_EVAL_MODEL, else the frontier model."""
-    return settings.brain_eval_model or settings.brain_frontier_model
 
 
 def _screen_key(settings: Settings, provider_id: str) -> tuple[bool, str | None]:

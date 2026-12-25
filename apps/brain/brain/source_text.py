@@ -143,6 +143,11 @@ REGISTER: dict[str, Rule] = {
     "source_parent_link": Rule("evidence_row", "Where one file is attached, and its access."),
     # ---- held, never returned to staff
     "intake_item": Rule("not_shown", "The collected message, kept to rebuild its conversation."),
+    "held_report": Rule(
+        "not_shown",
+        "A report's text while it is off view and asked about cut lines; erasing or "
+        "changing a source deletes it.",
+    ),
     "intake_thread": Rule("not_shown", "Conversation titles and verdicts for administrators."),
     "clickup_task_event": Rule("not_shown", "Collected task history, used to rebuild events."),
     "clickup_process_capture": Rule(

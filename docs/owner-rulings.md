@@ -150,3 +150,13 @@ Applied in B1:
 - The Brain may still use mail company-wide for analysis. Users get the Brain's answers, citing email as non-raw references: system, date and what the email established.
 - Only the service, for the Brain, and the independent auditor, through its private evidence path, touch originals.
 - Mailbox copies decide only whether the Brain may still use a message: losing a copy, erasure, stale data during an outage, and loss of access.
+
+## 2026-12-11 — POP Admin is the only place for models, endpoints and keys (#1363)
+
+Albert's exact words, recorded on issue #1363:
+
+"remove the hardcoded defaults so the screen is the only place the code looks for models, endpoints, and keys"
+
+- "The screen" is POP Admin, AI Settings.
+- Oracle's code holds no model name, endpoint or key, and no fallback for one. A finding or change that writes a model name into the code, or accepts only one named model, goes against this ruling.
+- The choice of a model is made on that screen, so a check may ask whether a seat is filled, never which model it holds.

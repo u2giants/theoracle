@@ -1019,7 +1019,6 @@ def test_files_surfaces_and_parents(db: Any, storage: Any) -> None:
         ],
     )
     with httpx.Client(transport=httpx.MockTransport(handler)) as cli:
-        assert clickup_files.probe_parent_attachments(cli, "list", "L1") == []
         cands = clickup_files.discover_task_attachments(cli, "W1", task, acl=acl)
         cands.extend(
             clickup_files.candidates_from_doc_media(

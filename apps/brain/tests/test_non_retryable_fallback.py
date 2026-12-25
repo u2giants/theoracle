@@ -304,8 +304,13 @@ def test_decisions_credit_the_runner_up(monkeypatch: pytest.MonkeyPatch) -> None
     )
 
 
+@pytest.mark.parametrize(("message", "status", "code"), [
+    ("HTTP 401: invalid_api_key", 401, "invalid_api_key"),
+    ("decisions: route guard active for openrouter/meta-direct/muse-ember-1.1", None, "route_disabled"),
+    ("decisions: route guard active for openrouter/meta-direct/muse-ember-1.1", None, "content_refusal"),
+])
 def test_decisions_account_error_does_not_permanently_skip_passage(
-    db: Any, monkeypatch: pytest.MonkeyPatch,
+    db: Any, monkeypatch: pytest.MonkeyPatch, message: str, status: int | None, code: str,
 ) -> None:
     source_id = db.execute(
         "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, read_state, map_eligible) "
@@ -323,8 +328,7 @@ def test_decisions_account_error_does_not_permanently_skip_passage(
         decisions, "call_model",
         lambda *_a, **_k: (_ for _ in ()).throw(
             llm.mark_non_retryable(
-                decisions.DecisionsError("HTTP 401: invalid_api_key"),
-                status_code=401, error_code="invalid_api_key",
+                decisions.DecisionsError(message), status_code=status, error_code=code,
             )
         ),
     )
