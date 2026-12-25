@@ -840,16 +840,22 @@ def log_openrouter_call(
 
 # #768: a direct account out of credit fails every call until someone tops it
 # up. Once one call says so, every caller skips that account for this long and
-# goes straight to its fallback; the first call after it re-probes.
-CREDIT_BREAKER_SECONDS = 600.0
+# goes straight to its fallback, or stops unsent without one. After it one call
+# tests the account while the rest keep waiting for the answer.
+CREDIT_BREAKER_SECONDS = 300.0
 _credit_out_until: dict[str, float] = {}
+_credit_probing: set[str] = set()
+_credit_out_model: dict[str, str] = {}  # what the idle probe asks for
 _credit_lock = threading.Lock()
 
 
-def trip_credit_breaker(base_url: str) -> None:
+def trip_credit_breaker(base_url: str, model: str | None = None) -> None:
     """Mark ``base_url`` out of credit for ``CREDIT_BREAKER_SECONDS``."""
     with _credit_lock:
         first = _credit_out_until.get(base_url, 0.0) <= time.monotonic()
+        _credit_probing.discard(base_url)
+        if model:
+            _credit_out_model[base_url] = model
         _credit_out_until[base_url] = time.monotonic() + CREDIT_BREAKER_SECONDS
     if first:
         logger.warning(
@@ -863,6 +869,59 @@ def credit_breaker_open(base_url: str) -> bool:
     """True while ``base_url`` is known to be out of credit."""
     with _credit_lock:
         return _credit_out_until.get(base_url, 0.0) > time.monotonic()
+
+
+def credit_calls_blocked(base_url: str) -> bool:
+    """Like ``credit_breaker_open``, but the first caller after the window may test."""
+    with _credit_lock:
+        until = _credit_out_until.get(base_url)
+        if until is None:
+            return False
+        if until > time.monotonic():
+            return True
+        _credit_out_until[base_url] = time.monotonic() + CREDIT_BREAKER_SECONDS
+        _credit_probing.add(base_url)
+        return False
+
+
+def _credit_probe_answered(base_url: str) -> None:
+    """The testing call was not refused over billing: let every call through again."""
+    with _credit_lock:
+        if base_url in _credit_probing:
+            _credit_probing.discard(base_url)
+            _credit_out_until.pop(base_url, None)
+
+
+def probe_refusing_accounts(settings: Settings) -> None:
+    """Test each refusing account with one tiny call once its window has passed.
+
+    Jobs that wait for the account make no calls, so none of them would test it.
+    """
+    with _credit_lock:
+        due = [
+            (url, _credit_out_model[url]) for url, until in _credit_out_until.items()
+            if until <= time.monotonic() and url in _credit_out_model
+        ]
+    for base_url, model in due:
+        api_key = next((key for url, key in provider_chain(model, settings) if url == base_url), None)
+        if api_key is None or credit_calls_blocked(base_url):
+            continue
+        try:
+            _post_chat_to(
+                {"model": model, "messages": [{"role": "user", "content": "Reply with OK."}], "max_tokens": 200},
+                base_url=base_url, api_key=api_key, settings=settings, timeout=60.0,
+                error_cls=RuntimeError, label="billing probe", task_scopes=("text",),
+            )
+        except (httpx.HTTPError, RuntimeError) as exc:
+            if is_billing_refusal(exc):
+                trip_credit_breaker(base_url)
+            else:
+                _credit_probe_answered(base_url)
+            continue
+        from brain import route_guard  # noqa: PLC0415
+
+        _credit_probe_answered(base_url)
+        route_guard.billing_recovered(provider_name(base_url))
 
 
 MODEL_ROUTE_BREAKER_SECONDS = 600.0
@@ -1023,12 +1082,18 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
         credit_only_backup = not is_last and chain[index + 1][0] == STRAITLY_BASE_URL
         # A credit-only backup cannot take over for a rate-limited route.
         last_for_rate_limits = is_last or credit_only_backup
-        if credit_breaker_open(base_url):
+        if credit_calls_blocked(base_url):
             if not is_last:
                 continue
             if (fb := _resolve_second_best()) is not None:
                 fallback_target = (fb, "billing refusal", provider_name(base_url))
                 break
+            unsent = error_cls(
+                f"{label} call not sent: provider {provider_name(base_url)} refuses calls "
+                "over billing (HTTP 402); it is tested every few minutes"
+            )
+            unsent.http_status = 402  # type: ignore[attr-defined]
+            raise unsent
         from brain import route_guard  # noqa: PLC0415
 
         guard = route_guard.active_guard(stage or label, provider_name(base_url), model)
@@ -1091,6 +1156,7 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                     )
                 finally:
                     _CALL_STAGE.reset(token)
+                _credit_probe_answered(base_url)
                 route_guard.billing_recovered(provider_name(base_url))
                 return body
 
@@ -1101,6 +1167,8 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                 send, label=label, model=model, base_url=base_url
             )
         except (httpx.HTTPError, error_cls) as exc:
+            if not is_billing_refusal(exc):
+                _credit_probe_answered(base_url)
             if last_for_rate_limits and _is_rate_limited_error(exc):
                 # #768 C1: repeated 429s after backoff suspend the route briefly
                 # and move to the stage's 2nd-best seat (#1687 breaker pattern).
@@ -1140,7 +1208,7 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                 break
             refused = is_billing_refusal(exc)
             if refused:
-                trip_credit_breaker(base_url)
+                trip_credit_breaker(base_url, model)
             if is_last:
                 if not refused:
                     raise

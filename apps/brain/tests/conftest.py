@@ -144,6 +144,8 @@ def _clean_cmap() -> None:
     from brain import llm as _llm
 
     _llm._credit_out_until.clear()
+    _llm._credit_probing.clear()
+    _llm._credit_out_model.clear()
     get_settings.cache_clear()
     settings = get_settings()
     with psycopg.connect(settings.database_url, connect_timeout=5) as conn:

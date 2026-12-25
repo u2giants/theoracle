@@ -322,7 +322,7 @@ def test_billing_refusal_uses_the_fallback_and_alerts_once(db: Any, billing: dic
     """#1922: Meta refused every call for four days and nobody was told."""
     for _ in range(3):
         assert billing["call"]()["model"] == LUNA
-    assert billing["meta"] == 1, "a refusing account is not asked again for 10 minutes"
+    assert billing["meta"] == 1, "a refusing account is not asked again for 5 minutes"
     assert _billing_rows(db) == [("meta", True, True)]
     assert len(billing["alerts"]) == 1
     assert "meta is refusing" in billing["alerts"][0] and LUNA in billing["alerts"][0]
@@ -342,7 +342,7 @@ def test_billing_alert_that_failed_is_sent_on_the_next_refusal(
     billing["call"]()
     assert _billing_rows(db) == [("meta", True, False)]
     billing["teams_status"] = 200
-    monkeypatch.setattr(llm, "_credit_out_until", {})  # 10 minutes later
+    monkeypatch.setattr(llm, "_credit_out_until", {})  # 5 minutes later
     billing["call"]()
     assert _billing_rows(db) == [("meta", True, True)]
     assert len(billing["alerts"]) == 2

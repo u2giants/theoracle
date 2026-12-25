@@ -41,6 +41,7 @@ from brain.intake import email_files
 from brain.intake.private_papers import CHECKED_ORIGINS, closed_as_private
 from brain.llm import (
     is_account_or_route_error,
+    is_billing_refusal,
     is_non_retryable_exception,
     mark_non_retryable,
     message_content,
@@ -747,6 +748,9 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
         try:
             items, model = call_model(chunk.text, cfg, stage)
         except (DecisionsError, httpx.HTTPError) as exc:
+            if is_billing_refusal(exc):
+                # Every later call would be refused too; the job is tried again.
+                raise DecisionsError(f"provider refuses calls over billing: {exc}") from exc
             # One bad call never stops the source; the chunk stays not-done
             # and the next run (or chain heal) asks again.
             failed += 1

@@ -113,3 +113,77 @@ def test_straitly_wait_is_bounded_and_needs_a_free_slot(monkeypatch: pytest.Monk
     assert sent.wait(5)
     waiter.join(5)
     assert slots.acquire(blocking=False), "the slot is given back"
+
+
+def _refusing_meta(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Meta refuses over billing until ``ok``; no backup model is set."""
+    state: dict[str, Any] = {"sent": 0, "ok": False, "recovered": [], "clock": 1000.0}
+
+    def post(url: str, **_kwargs: Any) -> httpx.Response:
+        assert url.startswith(llm.META_BASE_URL)
+        state["sent"] += 1
+        if state["ok"]:
+            return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]})
+        return httpx.Response(402, json={"error": {"code": "billing_not_configured", "message": "Billing Issue."}})
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    monkeypatch.setattr(llm, "report_observation", lambda **_kw: None)
+    monkeypatch.setattr(llm.time, "monotonic", lambda: state["clock"])
+    monkeypatch.setattr(llm, "provider_chain", lambda *_a: [(llm.META_BASE_URL, "k")])
+    monkeypatch.setattr(route_guard, "active_guard", lambda *_a: None)
+    monkeypatch.setattr(route_guard, "report_billing_refusal", lambda *_a, **_k: None)
+    monkeypatch.setattr(route_guard, "billing_recovered", state["recovered"].append)
+    for name in ("_credit_out_until", "_credit_out_model"):
+        monkeypatch.setattr(llm, name, {})
+    monkeypatch.setattr(llm, "_credit_probing", set())
+
+    def call() -> Any:
+        return llm.post_chat_with_rescue(
+            {"model": "meta-direct/muse-ember-1.1", "messages": []}, stage=None, settings=None,  # type: ignore[arg-type]
+            timeout=1.0, error_cls=_Err, label="t", _allow_model_fallback=False,
+        )
+
+    state["call"] = call
+    return state
+
+
+def test_refusing_account_without_a_backup_gets_no_more_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """2026-12-25: 5,654 calls went to a refusing account in 23 minutes."""
+    meta = _refusing_meta(monkeypatch)
+    for _ in range(5):
+        with pytest.raises(_Err) as refused:
+            meta["call"]()
+        assert llm.is_billing_refusal(refused.value)
+    assert meta["sent"] == 1
+    assert "not sent" in str(refused.value)
+
+
+def test_one_call_tests_the_account_while_the_rest_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    meta = _refusing_meta(monkeypatch)
+    with pytest.raises(_Err):
+        meta["call"]()
+    meta["clock"] += llm.CREDIT_BREAKER_SECONDS + 1
+    assert not llm.credit_calls_blocked(llm.META_BASE_URL), "the first caller tests it"
+    assert llm.credit_calls_blocked(llm.META_BASE_URL), "the others wait for the answer"
+
+
+def test_probe_reopens_the_account_without_a_restart(monkeypatch: pytest.MonkeyPatch) -> None:
+    meta = _refusing_meta(monkeypatch)
+    with pytest.raises(_Err):
+        meta["call"]()
+    llm.probe_refusing_accounts(None)  # type: ignore[arg-type]
+    assert meta["sent"] == 1, "not before the window has passed"
+    meta["clock"] += llm.CREDIT_BREAKER_SECONDS + 1
+    llm.probe_refusing_accounts(None)  # type: ignore[arg-type]
+    llm.probe_refusing_accounts(None)  # type: ignore[arg-type]
+    assert meta["sent"] == 2 and meta["recovered"] == [], "still refused: one call, still closed"
+    with pytest.raises(_Err):
+        meta["call"]()
+    assert meta["sent"] == 2
+    meta["ok"] = True
+    meta["clock"] += llm.CREDIT_BREAKER_SECONDS + 1
+    llm.probe_refusing_accounts(None)  # type: ignore[arg-type]
+    assert meta["recovered"] == ["meta"]
+    for _ in range(3):
+        assert llm.message_content(meta["call"]()) == "OK"
+    assert meta["sent"] == 6

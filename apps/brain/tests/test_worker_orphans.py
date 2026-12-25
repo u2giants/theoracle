@@ -218,3 +218,78 @@ def test_worker_loop_recognises_a_connection_wait(monkeypatch: Any) -> None:
     monkeypatch.setattr(worker, "record_result", record)
     worker.run_worker(stop, kinds=("relations",))
     assert seen["pool_wait"] is True
+
+
+def _queue_job(db: Any) -> Any:
+    db.execute("DELETE FROM cmap.job")
+    job_id = db.execute("INSERT INTO cmap.job (kind, payload) VALUES ('relations', '{}') RETURNING id").fetchone()[0]
+    db.commit()
+    return job_id
+
+
+def _fail_once(db: Any, job_id: Any, error: str, **kwargs: Any) -> tuple[Any, ...]:
+    db.execute("UPDATE cmap.job SET run_after = now()")
+    db.commit()
+    assert worker.claim_next_job() is not None
+    worker.record_result(job_id, error, **kwargs)
+    row = db.execute(
+        "SELECT state, attempts, extract(epoch FROM run_after - now()) FROM cmap.job"
+    ).fetchone()
+    db.commit()
+    return row
+
+
+def test_billing_refusal_never_uses_up_a_try(db: Any) -> None:
+    job_id = _queue_job(db)
+    for _ in range(4):
+        state, attempts, wait = _fail_once(db, job_id, "HTTP 402", billing_wait=True)
+        assert (state, attempts) == ("queued", 0)
+        assert 1400 <= wait <= 1500
+    assert [_fail_once(db, job_id, "HTTP 500")[0] for _ in range(3)] == ["queued", "queued", "failed"]
+
+
+def test_recovered_account_lets_its_waiting_jobs_go_on(db: Any) -> None:
+    from brain import route_guard
+
+    job_id = _queue_job(db)
+    _fail_once(db, job_id, "HTTP 402", billing_wait=True)
+    db.execute(
+        "INSERT INTO cmap.model_route_guard (stage, provider, primary_model, fallback_model, reason, "
+        "error_message, created_at) VALUES ('billing_refusal', 'meta', '*', 'none', 'billing_refusal', "
+        "'HTTP 402', now() - interval '1 hour')"
+    )
+    db.commit()
+    try:
+        route_guard.clear_cache()
+        route_guard._load_cache()
+        route_guard.billing_recovered("meta")
+        assert db.execute("SELECT active FROM cmap.model_route_guard WHERE provider = 'meta'").fetchone() == (False,)
+        job = worker.claim_next_job()
+        assert job is not None and "billing_wait" not in job["payload"]
+    finally:
+        db.execute("DELETE FROM cmap.model_route_guard")
+        db.commit()
+        route_guard.clear_cache()
+
+
+def test_worker_loop_recognises_a_billing_refusal(monkeypatch: Any) -> None:
+    stop = threading.Event()
+    seen: dict[str, Any] = {}
+
+    def refused(_job: Any) -> None:
+        cause = RuntimeError("provider meta returned HTTP 402: billing_not_configured")
+        raise RuntimeError("every call failed for this source") from cause
+
+    def record(*_args: Any, **kwargs: Any) -> str:
+        seen.update(kwargs)
+        stop.set()
+        return "queued"
+
+    monkeypatch.setattr(worker, "is_draining", lambda: False)
+    monkeypatch.setattr(worker, "jobs_should_wait", lambda: False)
+    monkeypatch.setattr(worker, "claim_next_job", lambda *_a, **_k: {
+        "id": "j", "kind": "relations", "payload": {}, "started_at": None})
+    monkeypatch.setattr(worker, "run_handler", refused)
+    monkeypatch.setattr(worker, "record_result", record)
+    worker.run_worker(stop, kinds=("relations",))
+    assert seen["billing_wait"] is True
