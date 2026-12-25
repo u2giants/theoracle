@@ -86,6 +86,8 @@ def test_person_page_covers_their_role(
     db: Any, client: TestClient, user_headers: dict[str, str], seeded: dict[str, str]
 ) -> None:
     person = entity(db, "Ann Example", "Person")
+    src = source(db, "Staff list")
+    mention(db, src, person, "Ann Example", "Person", "Ann Example is the coordinator.")
     db.execute(
         "INSERT INTO cmap.person_role_map (person_entity_id, role_entity_id, origin) "
         "VALUES (%s, %s, 'admin')",
@@ -98,6 +100,39 @@ def test_person_page_covers_their_role(
     assert [p["name"] for p in _page(client, user_headers, seeded["role"])["job"]["linked"]] == [
         "Ann Example"
     ]
+
+    db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (src,))
+    db.commit()
+    assert client.get(f"/playbook/{person}", headers=user_headers).status_code == 404
+    assert _page(client, user_headers, seeded["role"])["job"]["linked"] == []
+
+
+def test_alternative_handoffs() -> None:
+    steps = [
+        {
+            "n": n, "name": name, "performer": {"id": role, "name": role},
+            "branch_of": 1 if condition else None, "branch_label": condition,
+            "decision": "" if condition else "Good?", "ends_process": False,
+            "input": "", "output": "", "system": None, "sources": [], "last_confirmed": "",
+        }
+        for n, name, role, condition in (
+            (1, "Judge", "Manager", ""),
+            (2, "Ship", "Clerk", "yes"),
+            (3, "Redo", "Factory", "no"),
+        )
+    ]
+    flow = {"id": "1", "title": "Check sample", "trigger": "", "outcome": "", "steps": steps}
+
+    def instruction(role: str) -> dict[str, Any]:
+        part = playbook._part_in(flow, {role})
+        assert part is not None
+        return part["steps"][0]
+
+    assert instruction("Manager")["to"] == "Clerk (if yes); Factory (if no)"
+    for role, condition in (("Clerk", "yes"), ("Factory", "no")):
+        step = instruction(role)
+        assert (step["from"], step["to"]) == ("Manager", "")
+        assert f"Good? If {condition}:" in step["name"]
 
 
 def test_jobs_listed_and_other_things_have_no_page(
