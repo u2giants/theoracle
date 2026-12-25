@@ -1114,6 +1114,7 @@ def _write_result(
                         else None,
                     ),
                 ).fetchone()
+                assert row is not None
                 ids[mention.key] = str(row[0])
             else:
                 existing = conn.execute(
@@ -1151,6 +1152,7 @@ def _write_result(
                     relation.quote,
                 ),
             ).fetchone()
+            assert stored is not None
             relation_ids.append(stored[0])
         for cid in covered:
             clear_chunk_failure(conn, cid, "relations")
@@ -1656,7 +1658,7 @@ def _draft_round(
             out[cid],
             cid,
             1,
-            lambda item=item: _call_with_retries(item.prompt, item.custom_id, counters),
+            partial(_call_with_retries, item.prompt, cid, counters),
         )
         if reply is not None:
             drafts[cid] = reply
@@ -1707,7 +1709,7 @@ def _audit_round(
             out[cid] if out is not None else None,
             cid,
             2,
-            lambda item=item: _call_with_retries(item.prompt, item.custom_id, counters),
+            partial(_call_with_retries, item.prompt, cid, counters),
         )
         if reply is not None:
             audits[cid] = reply
@@ -1784,9 +1786,7 @@ def _gate_round(
             out[scid] if out is not None else None,
             parent_cid,
             3,
-            lambda item=item, parent_cid=parent_cid: _call_with_retries(
-                item.prompt, parent_cid, counters
-            ),
+            partial(_call_with_retries, item.prompt, parent_cid, counters),
         )
         if reply is not None:
             replies[scid] = reply
@@ -2077,7 +2077,469 @@ def _is_colab_offload(source_id: str) -> bool:
     return bool(row and row[0])
 
 
-def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limit before the check existed
+@dataclass(frozen=True)
+class _RelationsJob:
+    """The facts of one relations job that never change while it runs."""
+
+    job_id: Any
+    source_id: str
+    source_kind: str
+    # The first passage's id: a reread replaces it, which ends this job quietly.
+    generation: tuple[str | None]
+    settings: Settings
+    mode: str  # "messages" | "pairs" | "plain"
+    stage: str
+    model: str | None
+    prompt_hash: str
+    defer_to_colab: bool
+
+
+@dataclass
+class _Tally:
+    """What a relations job has achieved so far, and why it must stop."""
+
+    written: int = 0
+    failed: int = 0
+    non_retryable_failed: int = 0
+    relation_count: int = 0
+    any_sibling_succeeded: bool = False
+    cap_error: FrontierCapReached | None = None
+    billing_error: Exception | None = None
+
+
+def _describe_job(
+    job: dict[str, Any],
+    source_id: str,
+    source_kind: str,
+    generation: tuple[str | None],
+    origin: str | None,
+    defer_to_colab: bool,
+) -> _RelationsJob:
+    """Choose how this source is read, and the fingerprint that goes with it."""
+    # Imported late: pair_relations builds on this module.
+    from brain.extract import pair_relations  # noqa: PLC0415
+
+    settings = get_settings()
+    if origin and message_relations_chosen(settings):
+        _PEOPLE_CONTEXT.set(_people_context(source_id))
+        mode, prompt_hash = "messages", message_relations_prompt_hash()
+    elif not origin and not defer_to_colab and pair_relations.enabled(settings):
+        mode, prompt_hash = "pairs", pair_relations.prompt_hash()
+    else:
+        mode, prompt_hash = "plain", relations_prompt_hash()
+    stage = "relations_messages" if mode == "messages" else "relations"
+    return _RelationsJob(
+        job_id=job.get("id"),
+        source_id=source_id,
+        source_kind=source_kind,
+        generation=generation,
+        settings=settings,
+        mode=mode,
+        stage=stage,
+        model=stage_model(settings, stage),
+        prompt_hash=prompt_hash,
+        defer_to_colab=defer_to_colab,
+    )
+
+
+def _pending_windows(
+    this: _RelationsJob,
+    chunks: list[tuple[str, str, str | None]],
+    mentions: dict[str, list[tuple[str, str, str, str]]],
+    done: set[str],
+) -> list[tuple[str, list[WindowEntry]]]:
+    """The windows of this source that still need reading, in reading order."""
+    if this.mode == "messages":
+        return message_windows(chunks, mentions, done)
+    pending: list[tuple[str, list[WindowEntry]]] = []
+    for index, (chunk_id, _text, passage_kind) in enumerate(chunks):
+        chunk_mentions = mentions.get(chunk_id, [])
+        if chunk_id in done or (passage_kind == "chatter" and not chunk_mentions):
+            continue
+        window: list[WindowEntry] = []
+        for at in window_indices(this.source_kind, index):
+            other_id, other_text, _kind = chunks[at]
+            window.append((other_id, other_text, mentions.get(other_id, [])))
+        pending.append((chunk_id, window))
+    return pending
+
+
+def _leaves_early(
+    this: _RelationsJob,
+    pending: list[tuple[str, list[WindowEntry]]],
+    done: set[str],
+) -> bool:
+    """True when nothing may be read here: no model, a reread, or set aside."""
+    if this.model is None and not this.defer_to_colab and pending:
+        # The retry sweep needs both a partial source and a failed passage
+        # whose marker the next successful extraction will clear.
+        reason = f"skipped: no model seat for stage {this.stage}"
+        logger.warning("relations source=%s %s", this.source_id, reason)
+        record_chunk_failure(pending[0][0], "relations", reason)
+        if finish_source(this.source_id, generation=this.generation) is not None:
+            source_chain_ended(
+                this.source_id, failed=True, generation=this.generation
+            )
+        return True
+    if not done and this.mode != "pairs":
+        # A fresh extraction (first run, or a new prompt hash) replaces the
+        # source's old relations (repair plan A8), each as its new one is saved.
+        if not _still_current(this.source_id, this.generation):
+            return True
+    if this.defer_to_colab and pending:
+        logger.info(
+            "relations source=%s deferred %d pending chunks to /colab/lease",
+            this.source_id,
+            len(pending),
+        )
+        return True
+    return False
+
+
+def _bundle_route(
+    this: _RelationsJob, pending: list[tuple[str, list[WindowEntry]]]
+) -> str:
+    """How message windows are read: ``bundle``, ``sync`` (credit is out) or ``""``."""
+    settings = this.settings
+    if not (
+        this.mode == "messages"
+        and pending
+        and settings.brain_relations_batch_enabled
+        and is_openai_batch_model(this.model)
+    ):
+        return ""
+    if openai_batch_key(settings) is None:
+        logger.warning(
+            "OPENAI_API_KEY is not set; falling back to synchronous relations "
+            "path for source %s (model %s)",
+            this.source_id,
+            this.model,
+        )
+        return ""
+    if credit_breaker_open(OPENAI_BASE_URL) and has_credit_fallback(
+        this.model, settings
+    ):
+        # Keep the primary slice on sync fallback without touching siblings.
+        return "sync"
+    return "bundle"
+
+
+@dataclass
+class _Bundle:
+    """The windows read together: this job's own, then its siblings'."""
+
+    windows: list[tuple[str, list[WindowEntry]]]
+    claimed: dict[str, _IdentityIndex]
+    drops: dict[str, dict[str, int]]
+    siblings: list[_SiblingJob] = field(default_factory=list)
+
+
+def _add_siblings(
+    this: _RelationsJob,
+    bundle: _Bundle,
+    sibling_jobs: list[tuple[Any, str, str | None]],
+    unsettled: dict[str, Any],
+    window_cap: int | None,
+) -> None:
+    """Load each borrowed job into the bundle, or settle it when it cannot join."""
+    for job_id, source_id, first_chunk in sibling_jobs:
+        _kind, chunks = _load_chunks(source_id)
+        generation = (chunks[0][0] if chunks else None,)
+        if generation[0] != first_chunk:
+            _settle_sibling(unsettled, job_id, requeue=False)
+            continue
+        mentions = _load_mentions(source_id)
+        done = _load_done(source_id, this.prompt_hash)
+        pending = message_windows(chunks, mentions, done)
+        if window_cap is not None and len(bundle.windows) + len(pending) > window_cap:
+            _settle_sibling(unsettled, job_id, requeue=True)
+            continue
+        if not done and not _still_current(source_id, generation):
+            _settle_sibling(unsettled, job_id, requeue=False)
+            continue
+        sibling = _SiblingJob(
+            job_id=job_id,
+            source_id=source_id,
+            resuming=bool(done),
+            chunk_ids=[cid for cid, _window in pending],
+            drops=dict.fromkeys(DROP_REASONS, 0),
+            generation=generation,
+            claimed=_load_identity_index(source_id, done, this.prompt_hash),
+        )
+        bundle.windows.extend(pending)
+        for cid in sibling.chunk_ids:
+            bundle.claimed[cid] = sibling.claimed
+            bundle.drops[cid] = sibling.drops
+        bundle.siblings.append(sibling)
+
+
+def _finish_siblings(
+    siblings: list[_SiblingJob],
+    unread: set[str],
+    unsettled: dict[str, Any],
+    tally: _Tally,
+) -> None:
+    """Finish the source of every sibling that was read; requeue the others."""
+    for sib in siblings:
+        if any(cid in unread for cid in sib.chunk_ids):
+            _settle_sibling(unsettled, sib.job_id, requeue=True)
+            continue
+        _record_drop_reasons(
+            sib.source_id, sib.drops, resuming=sib.resuming, generation=sib.generation
+        )
+        state = finish_source(sib.source_id, generation=sib.generation)
+        if state is None:
+            _settle_sibling(unsettled, sib.job_id, requeue=False)
+            continue
+        if state == "read":
+            _drop_stale(sib.claimed)
+        source_chain_ended(
+            sib.source_id,
+            failed=(state == "failed"),
+            resolve=_resolve_interview_answer(sib.source_id),
+            generation=sib.generation,
+        )
+        if state != "failed":
+            tally.any_sibling_succeeded = True
+            after_source_relations(sib.source_id)
+            _after_decisions(sib.source_id)
+        _settle_sibling(unsettled, sib.job_id, requeue=False)
+
+
+def _read_bundle(
+    this: _RelationsJob,
+    pending: list[tuple[str, list[WindowEntry]]],
+    claimed: _IdentityIndex,
+    counters: _Counters,
+    tally: _Tally,
+) -> list[tuple[str, list[WindowEntry]]]:
+    """Read this job's windows together with waiting jobs of other sources.
+
+    Returns this job's windows that must still be read one by one. Every
+    borrowed job ends finished or back in the queue, whatever happens.
+    """
+    assert this.model is not None
+    window_cap = FLEX_BUNDLE_MAX_WINDOWS if this.settings.brain_relations_flex else None
+    sibling_limit = _sibling_claim_limit(this.settings)
+    if window_cap is not None and len(pending) >= window_cap:
+        sibling_limit = 0
+    sibling_jobs = _claim_sibling_message_jobs(sibling_limit)
+    unsettled: dict[str, Any] = {
+        str(job_id): job_id for job_id, _source_id, _first_chunk in sibling_jobs
+    }
+    try:
+        own_drops = dict.fromkeys(DROP_REASONS, 0)
+        bundle = _Bundle(
+            windows=list(pending),
+            claimed={cid: claimed for cid, _w in pending},
+            drops={cid: own_drops for cid, _w in pending},
+        )
+        _add_siblings(this, bundle, sibling_jobs, unsettled, window_cap)
+        remaining, written, failed, relation_count, cap_error = _run_message_batch(
+            bundle.windows,
+            this.model,
+            this.prompt_hash,
+            counters,
+            bundle.claimed,
+            drops_by_chunk=bundle.drops,
+        )
+        unread = {cid for cid, _w in remaining}
+        counters.drops = own_drops
+        tally.written += written
+        tally.failed += failed
+        tally.relation_count += relation_count
+        if cap_error is not None:
+            tally.cap_error = cap_error
+        _finish_siblings(bundle.siblings, unread, unsettled, tally)
+    except Exception:
+        # Tokens already spent are recorded even when a refusal ends the job.
+        record_job_usage(this.job_id, counters.usage)
+        raise
+    finally:
+        for sib_jid in unsettled.values():
+            try:
+                _finish_sibling_job(sib_jid, requeue=True)
+            except Exception:
+                logger.exception("failed to requeue unsettled sibling job %s", sib_jid)
+    return [item for item in pending if item[0] in unread]
+
+
+class _LazyIndex:
+    """The dedupe index, loaded with the first result when it is not given.
+
+    A fresh upload checks for a reread again when its first result is in hand.
+    """
+
+    def __init__(
+        self, this: _RelationsJob, done: set[str], index: _IdentityIndex | None
+    ) -> None:
+        self._this = this
+        self._done = done
+        self._lock = threading.Lock()
+        self.index = index
+        self.superseded = False
+
+    def get(self) -> _IdentityIndex | None:
+        """The index; None if the source was re-read since."""
+        this = self._this
+        with self._lock:
+            if self.index is None and not self.superseded:
+                if _still_current(this.source_id, this.generation):
+                    self.index = _load_identity_index(
+                        this.source_id, self._done, this.prompt_hash
+                    )
+                else:
+                    self.superseded = True
+            return self.index
+
+
+def _read_window(
+    this: _RelationsJob,
+    item: tuple[str, list[WindowEntry]],
+    counters: _Counters,
+    index: _LazyIndex,
+    prior_context: str,
+) -> ChunkResult:
+    """Extract, embed and store one window's relations."""
+    from brain.extract import pair_relations  # noqa: PLC0415
+
+    chunk_id, window = item
+    token = _ACTIVE_RELATIONS_STAGE.set(this.stage)
+    try:
+        if this.mode == "pairs":
+            result = pair_relations.extract_window(chunk_id, window, counters)
+        else:
+            result = _process_window(
+                chunk_id,
+                window,
+                counters,
+                message_mode=this.mode == "messages",
+                prior_context=prior_context,
+            )
+    finally:
+        _ACTIVE_RELATIONS_STAGE.reset(token)
+    with_retries(
+        lambda: _embed_new_mentions(result, counters),
+        f"embedding new mentions of chunk {chunk_id}",
+    )
+    claimed = index.get()
+    if claimed is not None:
+        # Without a model every call above has already failed.
+        assert this.model is not None
+        _write_result(result, this.prompt_hash, this.model, claimed)
+    return result
+
+
+def _read_one_by_one(
+    this: _RelationsJob,
+    pending: list[tuple[str, list[WindowEntry]]],
+    counters: _Counters,
+    index: _LazyIndex,
+    tally: _Tally,
+) -> None:
+    """Read windows with one call each, several at a time, and save as they land."""
+    prior = (
+        _prior_map_contexts(
+            {cid: known_mentions(window) for cid, window in pending}, this.settings
+        )
+        if this.settings.brain_relations_prior_context_enabled
+        else {}
+    )
+    if not pending:
+        return
+    with ThreadPoolExecutor(
+        thread_name_prefix="brain-job", max_workers=CONCURRENCY
+    ) as pool:
+        futures = {
+            # Helper threads keep the job's pricing tier and people context (#891).
+            pool.submit(
+                copy_context().run,
+                _read_window,
+                this,
+                item,
+                counters,
+                index,
+                prior.get(item[0], ""),
+            ): item[0]
+            for item in pending
+        }
+        for future in as_completed(futures):
+            try:
+                result = future.result()
+            except FrontierCapReached as exc:
+                # Not the chunk's fault: the job is resumed once the cap allows.
+                tally.cap_error = exc
+                continue
+            except Exception as exc:
+                if _is_billing_error(exc):
+                    # Out of credit: retry the whole job later (#992).
+                    tally.billing_error = exc
+                    continue
+                # Keep every finished chunk; note this one and carry on, so a
+                # single bad call never stops the chain (repair plan A2).
+                tally.failed += 1
+                if is_non_retryable_exception(exc):
+                    tally.non_retryable_failed += 1
+                logger.warning(
+                    "relations chunk %s failed for good: %s", futures[future], exc
+                )
+                record_chunk_failure(futures[future], "relations", str(exc))
+                continue
+            tally.written += 1
+            tally.relation_count += len(result.relations)
+
+
+def _raise_if_unfinished(tally: _Tally) -> None:
+    """Raise the error that sends this job back for another try, if there is one."""
+    if tally.cap_error is not None:
+        raise tally.cap_error
+    if tally.billing_error is not None:
+        raise RelationsError(
+            f"provider credit or key-limit error; job will retry: {tally.billing_error}"
+        ) from tally.billing_error
+    failed = tally.failed
+    if failed and not tally.written and tally.non_retryable_failed == failed:
+        raise mark_non_retryable(
+            RelationsError(
+                f"all {failed} relations chunks failed with non-retryable errors"
+            )
+        )
+    if failed and not tally.written:
+        # Every chunk failed: never finish done with nothing written (#992).
+        raise RelationsError(f"all {failed} relations chunks failed; job will retry")
+
+
+def _finish_job_source(
+    this: _RelationsJob, claimed: _IdentityIndex | None, tally: _Tally
+) -> None:
+    """Mark the source finished and start the steps that follow it."""
+    state = finish_source(this.source_id, generation=this.generation)
+    if state is None:
+        return
+    if state == "read":
+        _drop_stale(claimed)
+    logger.info(
+        "relations source=%s finished as %s (failed chunks=%d)",
+        this.source_id,
+        state,
+        tally.failed,
+    )
+    # An interview answer is now processed: compose the reply (#604) first,
+    # so the employee never waits on the global steps below.
+    source_chain_ended(
+        this.source_id,
+        failed=(state == "failed"),
+        resolve=_resolve_interview_answer(this.source_id),
+        generation=this.generation,
+    )
+    if state != "failed" or tally.any_sibling_succeeded:
+        _enqueue_resolve()
+    if state != "failed":
+        after_source_relations(this.source_id)
+        _after_decisions(this.source_id)
+
+
+def handle_relations(job: dict[str, Any]) -> None:
     """Extract relations for every non-chatter chunk of one source."""
     payload = job.get("payload") or {}
     source_id = str(payload.get("source_id") or "")
@@ -2087,320 +2549,53 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
     generation = (chunks[0][0] if chunks else None,)
     if "generation" in payload and payload["generation"] != generation[0]:
         return
-    settings = get_settings()
     defer_to_colab = (
-        settings.brain_colab_lease_enabled
+        get_settings().brain_colab_lease_enabled
         and _is_colab_offload(source_id)
         and not awaits_reply(source_id)
     )
     origin = _source_origin(source_id)
     if origin == "email" and email_files.skip_unless_allowed(source_id):
         return
-    message_mode = bool(origin) and message_relations_chosen(settings)
-    if message_mode:
-        _PEOPLE_CONTEXT.set(_people_context(source_id))
-    # Imported late: pair_relations builds on this module.
-    from brain.extract import pair_relations  # noqa: PLC0415
-
-    pair_mode = not origin and not defer_to_colab and pair_relations.enabled(settings)
-    active_stage = "relations_messages" if message_mode else "relations"
-    model = stage_model(settings, active_stage)
-    if message_mode:
-        prompt_hash = message_relations_prompt_hash()
-    elif pair_mode:
-        prompt_hash = pair_relations.prompt_hash()
-    else:
-        prompt_hash = relations_prompt_hash()
+    this = _describe_job(
+        job, source_id, source_kind, generation, origin, defer_to_colab
+    )
     mentions = _load_mentions(source_id)
-    done = _load_done(source_id, prompt_hash)
-    counters = _Counters(settings)
+    done = _load_done(source_id, this.prompt_hash)
+    pending = _pending_windows(this, chunks, mentions, done)
+    if _leaves_early(this, pending, done):
+        return
 
-    pending: list[tuple[str, list[WindowEntry]]] = []
-    if message_mode:
-        pending = message_windows(chunks, mentions, done)
-    else:
-        for index, (chunk_id, _text, passage_kind) in enumerate(chunks):
-            chunk_mentions = mentions.get(chunk_id, [])
-            skip = chunk_id in done or (
-                passage_kind == "chatter" and not chunk_mentions
-            )
-            if skip:
-                continue
-            window: list[WindowEntry] = []
-            for at in window_indices(source_kind, index):
-                other_id, other_text, _kind = chunks[at]
-                window.append((other_id, other_text, mentions.get(other_id, [])))
-            pending.append((chunk_id, window))
-    if model is None and not defer_to_colab and pending:
-        # The retry sweep needs both a partial source and a failed passage
-        # whose marker the next successful extraction will clear.
-        reason = f"skipped: no model seat for stage {active_stage}"
-        logger.warning("relations source=%s %s", source_id, reason)
-        record_chunk_failure(pending[0][0], "relations", reason)
-        if finish_source(source_id, generation=generation) is not None:
-            source_chain_ended(source_id, failed=True, generation=generation)
-        return
-    if not done and not pair_mode:
-        # A fresh extraction (first run, or a new prompt hash) replaces the
-        # source's old relations (repair plan A8), each as its new one is saved.
-        if not _still_current(source_id, generation):
-            return
-    if defer_to_colab and pending:
-        logger.info(
-            "relations source=%s deferred %d pending chunks to /colab/lease",
-            source_id,
-            len(pending),
-        )
-        return
-    # A fresh upload checks for a reread again when its first result is in hand.
+    counters = _Counters(this.settings)
+    tally = _Tally()
     claimed = (
         None
-        if pair_mode and not done
-        else _load_identity_index(source_id, done, prompt_hash)
+        if this.mode == "pairs" and not done
+        else _load_identity_index(source_id, done, this.prompt_hash)
     )
-    claim_lock = threading.Lock()
-    superseded = False
-
-    cap_error: FrontierCapReached | None = None
-    written = 0
-    failed = 0
-    relation_count = 0
-    any_sibling_succeeded = False
-    billing_error: Exception | None = None
-    non_retryable_failed = 0
-
-    sync_pending = pending
-    more_left = False
-    # Without a job row there is nowhere to queue the rest, so run it whole.
-    too_long = (
-        settings.brain_relations_flex
-        and job.get("id") is not None
+    index = _LazyIndex(this, done, claimed)
+    route = _bundle_route(this, pending)
+    # A long thread runs one bundle-sized slice per job and queues the rest, so
+    # its finished windows are saved every few minutes and a restart loses one
+    # slice, not hours (#768). Without a job row there is nowhere to queue the
+    # rest, so it runs whole.
+    more_left = (
+        bool(route)
+        and this.settings.brain_relations_flex
+        and this.job_id is not None
         and len(pending) > FLEX_BUNDLE_MAX_WINDOWS
     )
-    if (
-        message_mode
-        and pending
-        and settings.brain_relations_batch_enabled
-        and is_openai_batch_model(model)
-    ):
-        if openai_batch_key(settings) is None:
-            logger.warning(
-                "OPENAI_API_KEY is not set; falling back to synchronous relations "
-                "path for source %s (model %s)",
-                source_id,
-                model,
-            )
-        elif credit_breaker_open(OPENAI_BASE_URL) and has_credit_fallback(model, settings):
-            # Keep the primary slice on sync fallback without touching siblings.
-            if too_long:
-                sync_pending = _failed_last(pending)[:FLEX_BUNDLE_MAX_WINDOWS]
-                more_left = True
-        else:
-            assert model is not None
-            window_cap = (
-                FLEX_BUNDLE_MAX_WINDOWS if settings.brain_relations_flex else None
-            )
-            if too_long:
-                # A long thread runs one bundle-sized slice per job and queues
-                # the rest, so its finished windows are saved every few minutes
-                # and a restart loses one slice, not hours (#768).
-                pending = _failed_last(pending)[:window_cap]
-                more_left = True
-            sibling_limit = _sibling_claim_limit(settings)
-            if window_cap is not None and len(pending) >= window_cap:
-                sibling_limit = 0
-            sibling_jobs = _claim_sibling_message_jobs(sibling_limit)
-            unsettled_siblings: dict[str, Any] = {
-                str(sib_jid): sib_jid
-                for sib_jid, _sib_sid, _first_chunk in sibling_jobs
-            }
-            try:
-                combined_pending = list(pending)
-                claimed_map: dict[str, _IdentityIndex] = {
-                    cid: claimed for cid, _w in pending
-                }
-                primary_drops = dict.fromkeys(DROP_REASONS, 0)
-                drops_by_chunk: dict[str, dict[str, int]] = {
-                    cid: primary_drops for cid, _w in pending
-                }
-                siblings: list[_SiblingJob] = []
-                for sib_jid, sib_sid, first_chunk in sibling_jobs:
-                    _sk, sib_chunks = _load_chunks(sib_sid)
-                    sib_generation = (sib_chunks[0][0] if sib_chunks else None,)
-                    if sib_generation[0] != first_chunk:
-                        _settle_sibling(unsettled_siblings, sib_jid, requeue=False)
-                        continue
-                    sib_mentions = _load_mentions(sib_sid)
-                    sib_done = _load_done(sib_sid, prompt_hash)
-                    sib_pending = message_windows(sib_chunks, sib_mentions, sib_done)
-                    if window_cap is not None and (
-                        len(combined_pending) + len(sib_pending) > window_cap
-                    ):
-                        _settle_sibling(unsettled_siblings, sib_jid, requeue=True)
-                        continue
-                    if not sib_done and not _still_current(sib_sid, sib_generation):
-                        _settle_sibling(unsettled_siblings, sib_jid, requeue=False)
-                        continue
-                    sib_claimed = _load_identity_index(sib_sid, sib_done, prompt_hash)
-                    sib_drops = dict.fromkeys(DROP_REASONS, 0)
-                    sib_cids: list[str] = []
-                    for scid, swin in sib_pending:
-                        combined_pending.append((scid, swin))
-                        claimed_map[scid] = sib_claimed
-                        drops_by_chunk[scid] = sib_drops
-                        sib_cids.append(scid)
-                    siblings.append(
-                        _SiblingJob(
-                            job_id=sib_jid,
-                            source_id=sib_sid,
-                            resuming=bool(sib_done),
-                            chunk_ids=sib_cids,
-                            drops=sib_drops,
-                            generation=sib_generation,
-                            claimed=sib_claimed,
-                        )
-                    )
+    if more_left:
+        pending = _failed_last(pending)[:FLEX_BUNDLE_MAX_WINDOWS]
+    one_by_one = pending
+    if route == "bundle":
+        # Only pair reading starts without an index, and it never bundles.
+        assert claimed is not None
+        one_by_one = _read_bundle(this, pending, claimed, counters, tally)
+    _read_one_by_one(this, one_by_one, counters, index, tally)
 
-                (
-                    rem_pending,
-                    b_written,
-                    b_failed,
-                    b_rels,
-                    b_cap,
-                ) = _run_message_batch(
-                    combined_pending,
-                    model,
-                    prompt_hash,
-                    counters,
-                    claimed_map,
-                    drops_by_chunk=drops_by_chunk,
-                )
-                rem_ids = {cid for cid, _w in rem_pending}
-                sync_pending = [item for item in pending if item[0] in rem_ids]
-                counters.drops = primary_drops
-                written += b_written
-                failed += b_failed
-                relation_count += b_rels
-                if b_cap is not None:
-                    cap_error = b_cap
-
-                for sib in siblings:
-                    if any(scid in rem_ids for scid in sib.chunk_ids):
-                        _settle_sibling(unsettled_siblings, sib.job_id, requeue=True)
-                        continue
-                    _record_drop_reasons(
-                        sib.source_id,
-                        sib.drops,
-                        resuming=sib.resuming,
-                        generation=sib.generation,
-                    )
-                    sib_state = finish_source(sib.source_id, generation=sib.generation)
-                    if sib_state is None:
-                        _settle_sibling(unsettled_siblings, sib.job_id, requeue=False)
-                        continue
-                    if sib_state == "read":
-                        _drop_stale(sib.claimed)
-                    source_chain_ended(
-                        sib.source_id,
-                        failed=(sib_state == "failed"),
-                        resolve=_resolve_interview_answer(sib.source_id),
-                        generation=sib.generation,
-                    )
-                    if sib_state != "failed":
-                        any_sibling_succeeded = True
-                        after_source_relations(sib.source_id)
-                        _after_decisions(sib.source_id)
-                    _settle_sibling(unsettled_siblings, sib.job_id, requeue=False)
-            except Exception:
-                # Tokens already spent are recorded even when a refusal ends the job.
-                record_job_usage(job.get("id"), counters.usage)
-                raise
-            finally:
-                for sib_jid in unsettled_siblings.values():
-                    try:
-                        _finish_sibling_job(sib_jid, requeue=True)
-                    except Exception:
-                        logger.exception(
-                            "failed to requeue unsettled sibling job %s", sib_jid
-                        )
-
-    sync_prior = (
-        _prior_map_contexts(
-            {cid: known_mentions(window) for cid, window in sync_pending}, settings
-        )
-        if settings.brain_relations_prior_context_enabled
-        else {}
-    )
-
-    def _claimed() -> _IdentityIndex | None:
-        """The dedupe index; None if the source was re-read since."""
-        nonlocal claimed, superseded
-        with claim_lock:
-            if claimed is None and not superseded:
-                if _still_current(source_id, generation):
-                    claimed = _load_identity_index(source_id, done, prompt_hash)
-                else:
-                    superseded = True
-            return claimed
-
-    def _one(item: tuple[str, list[WindowEntry]]) -> ChunkResult:
-        """Extract, embed and store one window's relations."""
-        token = _ACTIVE_RELATIONS_STAGE.set(active_stage)
-        try:
-            if pair_mode:
-                result = pair_relations.extract_window(item[0], item[1], counters)
-            else:
-                result = _process_window(
-                    item[0],
-                    item[1],
-                    counters,
-                    message_mode=message_mode,
-                    prior_context=sync_prior.get(item[0], ""),
-                )
-        finally:
-            _ACTIVE_RELATIONS_STAGE.reset(token)
-        with_retries(
-            lambda: _embed_new_mentions(result, counters),
-            f"embedding new mentions of chunk {item[0]}",
-        )
-        index = _claimed()
-        if index is not None:
-            _write_result(result, prompt_hash, model, index)
-        return result
-
-    if sync_pending:
-        with ThreadPoolExecutor(thread_name_prefix="brain-job", max_workers=CONCURRENCY) as pool:
-            futures = {
-                # Helper threads keep the job's pricing tier and people context (#891).
-                pool.submit(copy_context().run, _one, item): item[0]
-                for item in sync_pending
-            }
-            for future in as_completed(futures):
-                try:
-                    result = future.result()
-                except FrontierCapReached as exc:
-                    # Not the chunk's fault: the job is resumed once the cap allows.
-                    cap_error = exc
-                    continue
-                except Exception as exc:
-                    if _is_billing_error(exc):
-                        # Out of credit: retry the whole job later (#992).
-                        billing_error = exc
-                        continue
-                    # Keep every finished chunk; note this one and carry on, so a
-                    # single bad call never stops the chain (repair plan A2).
-                    failed += 1
-                    if is_non_retryable_exception(exc):
-                        non_retryable_failed += 1
-                    logger.warning(
-                        "relations chunk %s failed for good: %s", futures[future], exc
-                    )
-                    record_chunk_failure(futures[future], "relations", str(exc))
-                    continue
-                written += 1
-                relation_count += len(result.relations)
-    record_job_usage(job.get("id"), counters.usage)
-    if superseded:
+    record_job_usage(this.job_id, counters.usage)
+    if index.superseded:
         return
     _record_drop_reasons(
         source_id, counters.drops, resuming=bool(done), generation=generation
@@ -2410,51 +2605,16 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
         source_id,
         len(chunks),
         len(pending),
-        written,
-        relation_count,
+        tally.written,
+        tally.relation_count,
         counters.drops,
         counters.usage,
     )
-    if cap_error is not None:
-        raise cap_error
-    if billing_error is not None:
-        raise RelationsError(
-            f"provider credit or key-limit error; job will retry: {billing_error}"
-        ) from billing_error
-    if failed and not written and non_retryable_failed == failed:
-        raise mark_non_retryable(
-            RelationsError(f"all {failed} relations chunks failed with non-retryable errors")
-        )
-    if failed and not written:
-        # Every chunk failed: never finish done with nothing written (#992).
-        raise RelationsError(f"all {failed} relations chunks failed; job will retry")
+    _raise_if_unfinished(tally)
     if more_left:
-        _queue_next_slice(job.get("id"))
+        _queue_next_slice(this.job_id)
         return
-    state = finish_source(source_id, generation=generation)
-    if state is None:
-        return
-    if state == "read":
-        _drop_stale(claimed)
-    logger.info(
-        "relations source=%s finished as %s (failed chunks=%d)",
-        source_id,
-        state,
-        failed,
-    )
-    # An interview answer is now processed: compose the reply (#604) first,
-    # so the employee never waits on the global steps below.
-    source_chain_ended(
-        source_id,
-        failed=(state == "failed"),
-        resolve=_resolve_interview_answer(source_id),
-        generation=generation,
-    )
-    if state != "failed" or any_sibling_succeeded:
-        _enqueue_resolve()
-    if state != "failed":
-        after_source_relations(source_id)
-        _after_decisions(source_id)
+    _finish_job_source(this, index.index, tally)
 
 
 def _after_decisions(source_id: str) -> None:
