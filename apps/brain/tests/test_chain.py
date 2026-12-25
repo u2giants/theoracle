@@ -32,6 +32,20 @@ def _seed_colab_offload_extracting(
     return source_id
 
 
+def test_a_withdrawn_source_is_not_queued_until_it_is_restored(db: Any) -> None:
+    """#520: 148 withdrawn emails were queued again every hour, for nothing."""
+    source_id = _seed_text(db, "Jessica manages licensing proofs.", "withdrawn-while-extracting")
+    db.execute(
+        "UPDATE cmap.source SET read_state = 'extracting', retracted_at = now() WHERE id = %s",
+        (source_id,),
+    )
+    db.commit()
+    assert run_ensure_chain()["classify_extract"] == 0
+    db.execute("UPDATE cmap.source SET retracted_at = NULL WHERE id = %s", (source_id,))
+    db.commit()
+    assert run_ensure_chain()["classify_extract"] == 1
+
+
 def test_colab_offload_defers_within_30_minutes(
     monkeypatch: pytest.MonkeyPatch, db: Any
 ) -> None:
