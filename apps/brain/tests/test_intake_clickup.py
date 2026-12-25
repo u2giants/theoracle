@@ -581,6 +581,106 @@ def test_workspace_limit_stops_and_the_next_run_goes_on(
     assert held == (True, "0")
 
 
+# --- replies inside comments (#2596) ----------------------------------------
+
+
+def test_replies_are_read_past_the_first_page() -> None:
+    """ClickUp lists 25 replies at a time, newest first."""
+    replies = [_comment(i, 1000 + i) for i in range(30)]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert req.url.path == "/api/v2/comment/9/reply"
+        start = int(req.url.params.get("start", 10**9))
+        page = sorted(
+            (r for r in replies if int(r["date"]) < start), key=lambda r: -int(r["date"])
+        )
+        return httpx.Response(200, json={"comments": page[:25]})
+
+    parent = {**_comment(9, 1), "reply_count": "30"}
+    with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+        got = clickup.with_replies(c, [parent])
+    assert len(got) == 31
+    assert {r["parent_comment_id"] for r in got[1:]} == {"9"}
+
+
+def test_a_reply_added_later_is_stored_and_a_deleted_one_is_withdrawn(
+    db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from brain.config import Settings
+    from brain.intake import clickup_replies
+
+    monkeypatch.setattr(clickup_replies, "PAUSE_SECONDS", 0)
+    replies: list[dict] = []
+    state: dict[str, Any] = {"count": None, "status": 200}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/v2/task/reply1/comment":
+            count = len(replies) if state["count"] is None else state["count"]
+            parent = {**_comment(1, 1790000600000), "reply_count": str(count)}
+            return httpx.Response(200, json={"comments": [parent]})
+        assert req.url.path == "/api/v2/comment/1/reply"
+        return httpx.Response(state["status"], json={"comments": replies})
+
+    clickup.store_task(
+        db,
+        make_task("reply1"),
+        clickup.task_items(make_task("reply1"), [_comment(1, 1790000600000)]),
+    )
+    db.commit()
+
+    def reread(**kw: Any) -> dict[str, int]:
+        with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+            return clickup_replies.run(
+                Settings(clickup_api_token="synthetic", brain_intake_enabled=False),
+                client=c,
+                **kw,
+            )
+
+    def live() -> list[str]:
+        rows = db.execute(
+            "SELECT external_id FROM cmap.intake_item WHERE thread_key = 'reply1' "
+            "AND external_id LIKE 'comment:%' AND retracted_at IS NULL ORDER BY 1"
+        ).fetchall()
+        db.rollback()
+        return [r[0] for r in rows]
+
+    # Added later: the reply is its own dated item with its own author.
+    replies += [_comment(2, 1790000700000), _comment(3, 1790000800000)]
+    assert reread(task_ids=["reply1"])["replies"] == 2
+    assert live() == ["comment:1", "comment:2", "comment:3"]
+    row = db.execute(
+        "SELECT author_ref, body_text, sent_at FROM cmap.intake_item "
+        "WHERE external_id = 'comment:2'"
+    ).fetchone()
+    db.rollback()
+    assert row == ("202", "c2", datetime.fromtimestamp(1790000700, UTC))
+
+    # A refused or partial answer removes nothing.
+    state["status"] = 404
+    assert reread(task_ids=["reply1"])["comment_errors"] == 1
+    state["status"] = 200
+    gone = replies.pop()
+    state["count"] = 2
+    assert reread(task_ids=["reply1"])["removed"] == 0
+    assert live() == ["comment:1", "comment:2", "comment:3"]
+
+    # Deleted: ClickUp's own count agrees with the shorter list.
+    state["count"] = None
+    assert reread(task_ids=["reply1"])["removed"] == 1
+    assert live() == ["comment:1", "comment:2"]
+
+    # Without task ids it takes the tasks whose replies are missing, once.
+    replies.append({**gone, "id": "4"})
+    db.execute(
+        "UPDATE cmap.intake_item SET raw = jsonb_set(raw, '{reply_count}', '\"2\"') "
+        "WHERE external_id = 'comment:1'"
+    )
+    db.commit()
+    assert reread(limit=5)["tasks"] == 1
+    assert live() == ["comment:1", "comment:2", "comment:4"]
+    assert reread(limit=5)["tasks"] == 0
+
+
 # --- a person who left ClickUp (#768) ---------------------------------------
 
 GONE = [("gone@example.test", "Zed Nobody")]
