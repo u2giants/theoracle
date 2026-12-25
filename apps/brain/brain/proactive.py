@@ -128,7 +128,7 @@ def daily_stream_anomalies(
     graph_row = conn.execute("SELECT MAX(graph_version) FROM cmap.community").fetchone()
     graph_version = graph_row[0] if graph_row else None
 
-    # The feed is shared, so both documents must be open to everyone (#2081).
+    # The feed is shared, so every document must be open to everyone (#2081, #2428).
     visible, visible_params = source_visible_sql("s")
     rows = conn.execute(
         "SELECT ct.id::text, ct.kind, ct.summary, array_agg(DISTINCT ch.source_id::text) "
@@ -151,7 +151,8 @@ def daily_stream_anomalies(
             "SELECT d.id::text, d.kind, d.title, d.source_id::text FROM cmap.decision_record d "
             "JOIN cmap.source s ON s.id = d.source_id "
             "WHERE d.created_at > now() - interval '24 hours' AND d.retracted_at IS NULL "
-            "AND s.retracted_at IS NULL ORDER BY d.created_at DESC LIMIT 50"
+            f"AND {visible} ORDER BY d.created_at DESC LIMIT 50",
+            visible_params,
         ).fetchall()
         for did, kind, title, sid in rows:
             findings.append(
@@ -166,9 +167,12 @@ def daily_stream_anomalies(
 
     if _exists(conn, "cmap.business_term"):
         rows = conn.execute(
-            "SELECT id::text, term, evidence_source_ids::text[] FROM cmap.business_term "
-            "WHERE status = 'proposed' "
-            "AND updated_at > now() - interval '24 hours' LIMIT 50"
+            "SELECT t.id::text, t.term, t.evidence_source_ids::text[] FROM cmap.business_term t "
+            "WHERE t.status = 'proposed' AND t.updated_at > now() - interval '24 hours' "
+            "AND NOT EXISTS (SELECT 1 FROM unnest(t.evidence_source_ids) AS used(id) "
+            f"WHERE NOT EXISTS (SELECT 1 FROM cmap.source s WHERE s.id = used.id AND {visible})) "
+            "LIMIT 50",
+            visible_params,
         ).fetchall()
         for tid, term, evidence_ids in rows:
             source_ids.update(evidence_ids)
