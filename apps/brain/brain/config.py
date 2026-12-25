@@ -299,6 +299,11 @@ def meta_api_key(settings: Settings) -> str | None:
     return key if screen else settings.brain_meta_api_key
 
 
+def meta_backup_api_key(settings: Settings) -> str | None:
+    """The second Meta key from POP Admin, tried when Meta refuses the first (Q135)."""
+    return _screen_key(settings, "meta-backup")[1]
+
+
 def openai_api_key(settings: Settings) -> str | None:
     """Direct OpenAI API key: BRAIN_OPENAI_API_KEY, else OPENAI_API_KEY."""
     screen, key = _screen_key(settings, "openai")

@@ -63,6 +63,7 @@ from brain.config import (
     anthropic_api_key,
     glm_api_key,
     meta_api_key,
+    meta_backup_api_key,
     openai_api_key,
     openrouter_api_key,
     straitly_api_key,
@@ -364,7 +365,28 @@ def _endpoint_target(endpoint: str, settings: Settings) -> tuple[str, str | None
 def provider_chain(
     model: str | None, settings: Settings
 ) -> list[tuple[str, str | None]]:
-    """Every ``(base_url, api_key)`` to try for ``model``, in order.
+    """Every ``(base_url, api_key)`` to try, Meta's second key right after its first."""
+    chain = _endpoint_chain(model, settings)
+    for index, (base_url, api_key) in enumerate(chain):
+        if base_url == META_BASE_URL:
+            backup = meta_backup_api_key(settings)
+            if backup and backup != api_key:
+                chain.insert(index + 1, (base_url, backup))
+            break
+    return chain
+
+
+def _account(base_url: str, api_key: str | None, settings: Settings) -> str:
+    """The name the credit breaker keeps an account under: its URL, or one per Meta key."""
+    if base_url == META_BASE_URL and api_key and api_key != meta_api_key(settings):
+        return f"{base_url}#backup"
+    return base_url
+
+
+def _endpoint_chain(
+    model: str | None, settings: Settings
+) -> list[tuple[str, str | None]]:
+    """Every endpoint to try for ``model``, in order.
 
     GLM models try the subscription first when its key is configured and
     can fall back to OpenRouter when its key is available. Without a
@@ -876,7 +898,7 @@ def trip_credit_breaker(base_url: str, model: str | None = None) -> None:
     if first:
         logger.warning(
             "%s is out of credit; using fallbacks for %.0f s",
-            provider_name(base_url),
+            provider_name(base_url.removesuffix("#backup")),
             CREDIT_BREAKER_SECONDS,
         )
 
@@ -918,9 +940,11 @@ def probe_refusing_accounts(settings: Settings) -> None:
             (url, _credit_out_model[url]) for url, until in _credit_out_until.items()
             if until <= time.monotonic() and url in _credit_out_model
         ]
-    for base_url, model in due:
-        api_key = next((key for url, key in provider_chain(model, settings) if url == base_url), None)
-        if api_key is None or credit_calls_blocked(base_url):
+    for account, model in due:
+        base_url, api_key = next(
+            ((url, key) for url, key in provider_chain(model, settings)
+             if _account(url, key, settings) == account), ("", None))
+        if api_key is None or credit_calls_blocked(account):
             continue
         try:
             _post_chat_to(
@@ -930,13 +954,13 @@ def probe_refusing_accounts(settings: Settings) -> None:
             )
         except (httpx.HTTPError, RuntimeError) as exc:
             if is_billing_refusal(exc):
-                trip_credit_breaker(base_url)
+                trip_credit_breaker(account)
             else:
-                _credit_probe_answered(base_url)
+                _credit_probe_answered(account)
             continue
         from brain import route_guard  # noqa: PLC0415
 
-        _credit_probe_answered(base_url)
+        _credit_probe_answered(account)
         route_guard.billing_recovered(provider_name(base_url))
 
 
@@ -1098,6 +1122,8 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
     fallback_target: tuple[str, str, str] | None = None
     for index, (base_url, api_key) in enumerate(chain):
         is_last = index == len(chain) - 1
+        account = _account(base_url, api_key, settings)
+        same_provider_next = not is_last and chain[index + 1][0] == base_url
         credit_only_backup = not is_last and chain[index + 1][0] == STRAITLY_BASE_URL
         # A credit-only backup cannot take over for a rate-limited route.
         last_for_rate_limits = is_last or credit_only_backup
@@ -1124,7 +1150,7 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                 raise stop
             fallback_target = (fb, "daily stop", provider_name(base_url))
             break
-        if credit_calls_blocked(base_url):
+        if credit_calls_blocked(account):
             if not is_last:
                 continue
             if (fb := _resolve_second_best()) is not None:
@@ -1183,6 +1209,7 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                 base_url: str = base_url,
                 api_key: str | None = api_key,
                 muse_stand_in: bool = muse_stand_in,
+                account: str = account,
             ) -> dict[str, Any]:
                 token = _CALL_STAGE.set(stage)
                 try:
@@ -1199,7 +1226,7 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                     )
                 finally:
                     _CALL_STAGE.reset(token)
-                _credit_probe_answered(base_url)
+                _credit_probe_answered(account)
                 route_guard.billing_recovered(provider_name(base_url))
                 if muse_stand_in:
                     route_guard.billing_recovered(route_guard.MUSE_DAILY_STOP)
@@ -1212,8 +1239,13 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                 send, label=label, model=model, base_url=base_url
             )
         except (httpx.HTTPError, error_cls) as exc:
+            if same_provider_next and (is_billing_refusal(exc) or is_account_or_route_error(exc)):
+                # Only this key is refused: the provider's other key goes next.
+                trip_credit_breaker(account, model)
+                logger.warning("%s: %s refuses the first key; trying its second", label, provider_name(base_url))
+                continue
             if not is_billing_refusal(exc):
-                _credit_probe_answered(base_url)
+                _credit_probe_answered(account)
             if last_for_rate_limits and _is_rate_limited_error(exc):
                 # #768 C1: repeated 429s after backoff suspend the route briefly
                 # and move to the stage's 2nd-best seat (#1687 breaker pattern).
@@ -1253,7 +1285,7 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                 break
             refused = is_billing_refusal(exc)
             if refused:
-                trip_credit_breaker(base_url, model)
+                trip_credit_breaker(account, model)
             if is_last:
                 if not refused:
                     raise
