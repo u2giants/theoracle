@@ -1,9 +1,10 @@
-// The brain removes the names and text nobody may read (emails, Teams chats and
-// files, private ClickUp tasks) and marks what is left. Give those a plain label.
+// The brain removes the names and text nobody may read (emails, Teams chats,
+// files and calls, private ClickUp tasks) and marks what is left. Give those a plain label.
 
 const SYSTEMS: Record<string, string> = {
   email: 'Email',
   teams_chat: 'Teams file or chat',
+  teams_meeting: 'Teams meeting',
   clickup: 'ClickUp task',
 };
 

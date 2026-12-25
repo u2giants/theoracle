@@ -9,6 +9,18 @@ read-when: Checking Oracle system intent, email privacy, or licensing judgment b
 
 Dated decisions by Albert (owner). Newest first. Quote his exact words.
 
+## 2026-12-24 ~10:49 PM EST — Oracle may read Teams calls after a private-talk filter (Q115, #520)
+
+Asked whether Oracle may learn from Teams calls. A was: "Yes, but only after a private-talk filter is built and tested. The filter leaves out calls that are mostly private, and private parts of the others, such as pay, health, family or one person's performance. The rest is used the same way as email and Teams chats: Oracle may use it in answers to anyone, but nobody can open or read the transcript. This covers the 20 and all new ones." His exact words:
+
+"Q115: A"
+
+Applied:
+
+- Replaces the 2026-11-24 scope of a list with a summary. The list and summaries stay.
+- He was also told: Oracle reads no call until the filter has caught the private calls already known about.
+- Filter, limit and test: [comparison](../evals/bakeoffs/2026-12-24-meeting-private-talk.md).
+
 ## 2026-12-24 ~10:33 PM EST — meeting recorder unused; remove the fluff from meetings (Q113, #593)
 
 Asked whether he still wants Oracle's own meeting recorder. A was: stop waiting for it, and it stays as it is, unused. His exact words:
@@ -19,7 +31,7 @@ Applied:
 
 - Nothing waits for a recording from the Recall.ai recorder. It is not removed.
 - Meeting transcripts get their fluff removed by a cheap model or a decision model, chosen by a logged comparison.
-- He did not say here that cleaned meetings go into the Map. His 2026-11-24 scope, a list with a summary, stands until he does.
+- He did not say here that cleaned meetings go into the Map. He did later that evening (Q115 above).
 
 ## 2026-12-24 ~6:05 PM EST — late samples: find the step that failed (Q79, #2197)
 

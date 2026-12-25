@@ -1,0 +1,155 @@
+"""Private talk stays out of Oracle (Q115). Synthetic calls, no live model."""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import UTC, datetime
+from typing import Any
+from uuid import uuid4
+
+import pytest
+
+from brain.config import get_settings
+from brain.mail_privacy import redact_mail
+from brain.meetings import private
+
+WORK = "Ann: The line sheet is due Friday. We need twelve canvases for the spring set."
+MIXED = (
+    f"{WORK}\n"
+    "Bob: My knee hurts. I will send the art to the factory and copy the licensing team.\n"
+    "Ann: Please add the item numbers and the case pack to every row before it goes out."
+)
+PRIVATE = "Ann: My knee hurts.\nBob: My knee hurts. Send the art."
+
+
+def _judged(prompt: str) -> tuple[int, int]:
+    match = re.search(r"Judge only lines (\d+) to (\d+)", prompt)
+    assert match is not None
+    return int(match[1]), int(match[2])
+
+
+def _ask(prompt: str) -> str:
+    """Mark every judged line that says the private sentence."""
+    assert "Ann:" not in prompt  # the model never sees who spoke
+    first, last = _judged(prompt)
+    hits = [int(n) for n in re.findall(r"^\[(\d+)\] .*My knee hurts", prompt, re.M)]
+    return json.dumps(
+        {"private": [{"first": n, "last": n} for n in hits if first <= n <= last]}
+    )
+
+
+def test_private_sentences_go_and_the_rest_is_word_for_word() -> None:
+    text, share = private.drop_private(MIXED, _ask)
+    assert text == MIXED.replace("My knee hurts. ", "")
+    assert 0 < share < private.MOSTLY_PRIVATE
+    assert private.drop_private(WORK, _ask) == (WORK, 0.0)
+
+
+def test_every_line_of_a_long_call_is_judged_with_context() -> None:
+    asked: list[tuple[int, int, int]] = []
+
+    def ask(prompt: str) -> str:
+        first, last = _judged(prompt)
+        asked.append((first, last, len(re.findall(r"^\[\d+\]", prompt, re.M))))
+        # A stretch reaching into the context marks only the judged lines.
+        return json.dumps({"private": [{"first": 0, "last": 999}] if first == 40 else []})
+
+    text, _ = private.drop_private("\n".join(f"Ann: Line {n}." for n in range(90)), ask)
+    assert sorted(asked) == [(0, 39, 46), (40, 79, 52), (80, 89, 16)]
+    assert len(text.split("\n")) == 50
+    assert "Line 39." in text and "Line 40." not in text and "Line 80." in text
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "",
+        "nothing private",
+        "{}",
+        '{"private": null}',
+        '{"private": [{"first": 1}]}',
+        '{"private": [{"first": 3, "last": 1}]}',
+    ],
+)
+def test_an_unusable_reply_stops_the_call(reply: str) -> None:
+    with pytest.raises(private.PrivateTalkError):
+        private.drop_private(WORK, lambda _p: reply)
+
+
+def test_only_a_checked_call_is_read(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    db.execute("DELETE FROM cmap.transcript_candidate")
+    when = datetime(2026, 12, 10, 2, 0, tzinfo=UTC)
+    # This run's own wording, so no earlier source has the same text.
+    good = f"{MIXED} Ref {uuid4()}."
+    for ref, cleaned, state in (
+        ("good", good, "new"),
+        ("twin", good, "new"),
+        ("private", PRIVATE, "new"),
+        ("down", "Ann: Boom.", "new"),
+        ("waiting", None, "new"),
+        ("old", WORK, "ingested"),
+    ):
+        db.execute(
+            "INSERT INTO cmap.transcript_candidate "
+            "(external_ref, source_kind, raw_text, cleaned_text, state, meeting_at) "
+            "VALUES (%s, 'graph', %s, %s, %s, %s)",
+            (ref, cleaned or "Ann: Raw.", cleaned, state, when),
+        )
+    db.commit()
+    files: dict[str, bytes] = {}
+
+    class Storage:
+        def upload(self, path: str, data: bytes, _kind: str) -> None:
+            files[path] = data
+
+    def ask(prompt: str) -> str:
+        if "Boom" in prompt:
+            raise private.PrivateTalkError("provider down")
+        return _ask(prompt)
+
+    monkeypatch.setattr(private, "stage_model", lambda *_a: "some-model")
+    monkeypatch.setattr(private, "_asker", lambda _cfg: ask)
+    monkeypatch.setattr(private.storage_mod, "get_storage", Storage)
+    assert private.read_pending(get_settings()) == {"read": 1, "left_out": 2, "read_failed": 1}
+    assert private.read_pending(get_settings()) == {"read": 0, "left_out": 0, "read_failed": 0}
+
+    rows = {
+        r[0]: r[1:]
+        for r in db.execute(
+            "SELECT external_ref, state, error, private_error, source_id::text "
+            "FROM cmap.transcript_candidate"
+        ).fetchall()
+    }
+    assert rows["private"] == ("skipped", private.LEFT_OUT, None, None)
+    assert rows["down"] == ("new", None, "provider down", None)
+    assert rows["waiting"] == ("new", None, None, None)
+    assert rows["old"] == ("ingested", None, None, None)
+    assert {rows["good"][0], rows["twin"][0]} == {"ingested", "skipped"}
+    (source_id,) = {rows["good"][3], rows["twin"][3]} - {None}
+    source = db.execute(
+        "SELECT title, origin, effective_date::text, visibility_scope "
+        "FROM cmap.source WHERE id = %s",
+        (source_id,),
+    ).fetchone()
+    assert source == ("Teams meeting", private.ORIGIN, "2026-12-09", "workspace")
+    (stored,) = files.values()
+    assert "knee" not in stored.decode() and "line sheet" in stored.decode()
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'read_source' AND payload->>'source_id' = %s",
+        (source_id,),
+    ).fetchone() == (1,)
+
+    # Nobody can open it: the text and the title are withheld.
+    shown = redact_mail(
+        db, {"source_id": source_id, "title": "Teams meeting", "quote": "line sheet"}
+    )
+    assert shown == {
+        "source_id": source_id,
+        "reference": {"system": private.ORIGIN},
+        "raw_withheld": True,
+    }
+    db.execute("DELETE FROM cmap.job WHERE payload->>'source_id' = %s", (source_id,))
+    db.execute("DELETE FROM cmap.transcript_candidate")
+    db.execute("DELETE FROM cmap.source WHERE id = %s", (source_id,))
+    db.commit()
