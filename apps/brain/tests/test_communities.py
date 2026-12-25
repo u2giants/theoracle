@@ -12,6 +12,7 @@ import json
 import threading
 import time
 from collections.abc import Callable
+from datetime import date
 from types import SimpleNamespace
 from typing import Any
 
@@ -2287,3 +2288,32 @@ def test_the_pool_takes_the_long_limit_back(db: Any) -> None:
         db_mod._restore_session(conn)
         assert conn.execute("SHOW statement_timeout").fetchone()[0] == usual
 
+
+def test_an_entity_line_names_a_document_that_mentions_it() -> None:
+    """#2448: the entity's document was not among the quotes, so the writer borrowed one."""
+    own = "11111111-0000-0000-0000-000000000000"
+    row = ("q", "t", own, "observed_practice", "standard", date(2026, 1, 1))
+    others = [
+        (f"q{i}", "t", f"22222222-0000-0000-0000-{i:012d}", "observed_practice", "standard",
+         date(2026, 6, 1))
+        for i in range(30)
+    ]  # newer, so they take every quote
+    members = [
+        {"id": "a", "type": "Artifact", "name": "Order 7", "description": "Counted twice."},
+        {"id": "b", "type": "Artifact", "name": "Catalog", "description": "A list."},
+    ]
+    lines = communities_mod._context_l0_lines(
+        None,  # type: ignore[arg-type]
+        members,
+        [],
+        quotes_by_entity={"a": [row], "b": others},
+        disagreements_by_entity={},
+    )
+    line = next(line for line in lines if "Order 7" in line)
+    assert own in line  # the true citation
+    assert "22222222" not in line  # another entity's document would be a wrong one
+    assert sum(own in other for other in lines) == 1  # the quotes never showed it
+    shown = communities_mod._shown_quote_sources(
+        {"member_ids": ["a", "b"]}, {"a": [row], "b": others}
+    )
+    assert own in shown  # so a question written from it is hidden with it (#2342)

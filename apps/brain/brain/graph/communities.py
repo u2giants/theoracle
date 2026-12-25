@@ -1525,9 +1525,11 @@ def _context_l0_lines(
         lines.append(f"FUNCTION: {function_name}")
     lines.append("ENTITIES:")
     for member in members:
+        source_id = _member_source((quotes_by_entity or {}).get(member["id"], ()))
+        cited = f" (source_ids: {source_id})" if source_id else ""
         lines.append(
             f"- [{member['type']}] {member['name']}: "
-            f"{member['description'] or '(no description)'}"
+            f"{member['description'] or '(no description)'}{cited}"
         )
     if edges_by_entity is not None:
         seen_edge_ids: set[int] = set()
@@ -1575,7 +1577,7 @@ def _context_l0_lines(
         quotes = _quote_rows(conn, [member["id"] for member in members])
     from brain.scoring import format_source_tag
 
-    lines.append("SOURCES (findings must cite these ids):")
+    lines.append("SOURCES (cite these ids, or the one beside the entity a finding rests on):")
     seen: dict[str, str] = {}
     for item in quotes:
         tag = format_source_tag(
@@ -2711,9 +2713,20 @@ def _prepare_open_questions(
 def _shown_quote_sources(
     cluster: dict[str, Any], quotes_by_entity: dict[str, list[tuple[Any, ...]]]
 ) -> set[str]:
-    """The documents quoted in a topic's prompt, picked as ``_context_l0_lines`` does."""
+    """The documents a topic's prompt shows, picked as ``_context_l0_lines`` does."""
     rows = [q for eid in cluster["member_ids"] for q in quotes_by_entity.get(eid, ())]
-    return {item["source_id"] for item in _pick_quotes_from_rows(rows)}
+    beside = {_member_source(quotes_by_entity.get(eid, ())) for eid in cluster["member_ids"]}
+    return {item["source_id"] for item in _pick_quotes_from_rows(rows)} | (beside - {None})
+
+
+def _member_source(rows: Sequence[tuple[Any, ...]]) -> str | None:
+    """One document that mentions this entity, for its line in the prompt (#2448).
+
+    A topic's few quotes rarely reach the documents a description was written
+    from, so the writer cited whatever it was shown.
+    """
+    picked = _pick_quotes_from_rows(rows)
+    return picked[0]["source_id"] if picked else None
 
 
 def _question_sources(
