@@ -449,3 +449,39 @@ def test_closest_texts_never_return_a_withdrawn_source(db: Any, hard_delete: boo
     found = passage_index.closest_texts(db, vector, vec=vector_literal(vector), limit=4)
 
     assert found == [SHARED, OTHER]
+
+
+def test_word_search_in_a_small_function_looks_inside_the_function(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1920: nearer texts outside the function must not use up the candidates."""
+    small, large = _seed_functions(db).values()
+    monkeypatch.setattr(passage_index, "CANDIDATES", 2)
+    inside = _passage(db, "Deposit rule of the small function.", "scope-in", 0.9)
+    outside = [
+        _passage(db, f"Deposit note {n} of another function.", f"scope-out-{n}", 0.0)
+        for n in range(3)
+    ]
+    for source_id, function_id in [(inside, small), *((o, large) for o in outside)]:
+        db.execute(
+            "INSERT INTO cmap.chunk_function (chunk_id, function_id, weight) VALUES (%s, %s, 0.9)",
+            (_chunk(db, source_id), function_id),
+        )
+    db.commit()
+    superseded, where, params = A._retrieval_filters(False, [small])
+    vector = _direction(0.0)
+    sql, values = passage_index.matching(
+        vector,
+        vec=vector_literal(vector),
+        word_column="fts_en",
+        word_query="to_tsquery('english', %s)",
+        word_params=["deposit"],
+        where=where,
+        where_params=params,
+        scoped=True,
+        limit=60,
+    )
+
+    found = [row[0] for row in db.execute(sql, values).fetchall()]
+
+    assert found == [_chunk(db, inside)]

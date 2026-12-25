@@ -153,11 +153,13 @@ _COPIES = (
 
 
 # The texts whose signatures are closest, with each one's exact distance.
-_CLOSEST_SQL = (
-    "WITH picked AS MATERIALIZED (SELECT key FROM cmap.passage_signature "
-    "ORDER BY bits <~> %s::bit(1024), key LIMIT %s) "
+_RERANK_SQL = (
     "SELECT v.key, v.embedding <=> %s::halfvec(1024) AS distance "
     "FROM picked JOIN cmap.passage_vector v USING (key) ORDER BY distance, v.key"
+)
+_CLOSEST_SQL = (
+    "WITH picked AS MATERIALIZED (SELECT key FROM cmap.passage_signature "
+    "ORDER BY bits <~> %s::bit(1024), key LIMIT %s) " + _RERANK_SQL
 )
 
 
@@ -193,15 +195,28 @@ def matching(
     word_params: list[Any],
     where: str,
     where_params: list[Any],
+    scoped: bool,
     limit: int,
 ) -> tuple[str, list[Any]]:
     """One permitted passage per distinct text holding the words, nearest first.
 
     Only the ``CANDIDATES`` closest texts are looked at, so fewer than
-    ``limit`` rows means the words must be searched for on their own.
+    ``limit`` rows means the words must be searched for on their own. With
+    ``scoped`` they are the closest among the texts ``where`` permits: a
+    function may hold 1% of the texts, so the closest of all would miss it.
     """
+    closest, params = _CLOSEST_SQL, _closest_params(vector, vec)
+    if scoped:
+        closest = (
+            f"WITH held AS MATERIALIZED (SELECT DISTINCT c.key FROM {_COPIES}{where}), "
+            "picked AS MATERIALIZED (SELECT g.key FROM cmap.passage_signature g "
+            "WHERE (g.key IN (SELECT key FROM held)) IS TRUE "
+            "ORDER BY g.bits <~> %s::bit(1024), g.key LIMIT %s) "
+            + _RERANK_SQL
+        )
+        params = [*where_params, *params]
     sql = (
-        "WITH ranked AS MATERIALIZED (" + _CLOSEST_SQL + ") "
+        "WITH ranked AS MATERIALIZED (" + closest + ") "
         "SELECT hit.id::text FROM ranked r CROSS JOIN LATERAL (SELECT c.id FROM "
         "(SELECT chunk_id AS id, source_id, key FROM cmap.chunk_passage) c "
         "JOIN cmap.source s ON s.id = c.source_id "
@@ -211,7 +226,7 @@ def matching(
         "ORDER BY (s.authority_tier = 'authoritative') DESC NULLS LAST, "
         "s.effective_date DESC NULLS LAST, c.id LIMIT 1) hit LIMIT %s"
     )
-    return sql, [*_closest_params(vector, vec), *where_params, *word_params, limit]
+    return sql, [*params, *where_params, *word_params, limit]
 
 
 def search(

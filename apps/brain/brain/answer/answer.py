@@ -2350,6 +2350,7 @@ def _lexical_arms(
     strategies: list[str] | None = None,
     by_key: bool = False,
     by_text: list[float] | None = None,
+    scoped: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Ranked lexical hits: OR-query on ``fts_en`` and codes/CJK on ``fts_simple``.
 
@@ -2364,7 +2365,8 @@ def _lexical_arms(
     ``extra_where`` names the passages by id and every match among them is
     compared, never walked to through the vector index. With ``by_text``
     (the question's vector), English words are looked for among the closest
-    passage texts instead of by walking the vector index (#1920).
+    passage texts instead of by walking the vector index (#1920); ``scoped``
+    says ``where`` limits them to some functions.
     """
     columns = _CHUNK_COLUMNS.format(superseded=superseded_sql)
     select_rest = columns.removeprefix("SELECT ")
@@ -2431,6 +2433,7 @@ def _lexical_arms(
                 matched=matched,
                 where=where,
                 params=params,
+                scoped=scoped,
                 deadline=deadline,
                 strategies=strategies,
             )
@@ -2485,14 +2488,19 @@ def _ids_by_text(
     matched: str,
     where: str,
     params: list[Any],
+    scoped: bool,
     deadline: float | None,
     strategies: list[str] | None,
 ) -> list[str]:
     """The word matches nearest the question, from the passage signatures.
 
     Words too rare to fill the pool among the closest texts are matched across
-    all passages and compared exactly, which is cheap for a rare word.
+    all passages and compared exactly, which is cheap for a rare word. Both
+    statements share one statement's time, so a search never takes longer
+    than the single one it replaced.
     """
+    end = time.monotonic() + SEARCH_QUERY_TIMEOUT_MS / 1000
+    deadline = end if deadline is None else min(deadline, end)
     sql, sql_params = passage_index.matching(
         vector,
         vec=vec,
@@ -2501,6 +2509,7 @@ def _ids_by_text(
         word_params=query_params,
         where=where,
         where_params=params,
+        scoped=scoped,
         limit=LEXICAL_CANDIDATE_POOL,
     )
     found = _bounded_rows(
@@ -2927,6 +2936,7 @@ def _select_chunks(
                 deadline=deadline,
                 strategies=strategies,
                 by_text=vector if by_text else None,
+                scoped=function_ids is not None,
             )
         matching_rules = _matching_rules(conn, function_ids, nodes or [])
         if strategies is not None:
