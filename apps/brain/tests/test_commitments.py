@@ -112,6 +112,26 @@ def test_action_item_extracted_with_owner(calls: Any, model: list[str], db: Any)
     assert len(model) == 1
 
 
+def test_a_new_copy_of_a_call_is_read_for_to_dos_again(
+    calls: Any, model: list[str], db: Any
+) -> None:
+    day = date(2026, 12, 7)
+    old = calls(day, FIRST)
+    commitments.follow_pending(get_settings())
+    new = calls(day, FIRST)  # the private-talk check stored the call again
+    db.execute("DELETE FROM cmap.transcript_candidate WHERE source_id = %s", (new,))
+    db.execute(
+        "UPDATE cmap.transcript_candidate SET source_id = %s WHERE source_id = %s", (new, old)
+    )
+    db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (old,))
+    db.commit()
+    assert _states(db, day) == {}
+    commitments.follow_pending(get_settings())
+    assert len(_states(db, day)) == 2
+    commitments.follow_pending(get_settings())
+    assert len(model) == 2
+
+
 def test_later_meeting_closes_item(calls: Any, model: list[str], db: Any) -> None:
     calls(date(2026, 12, 14), SECOND)  # stored first, still read second
     calls(date(2026, 12, 7), FIRST)

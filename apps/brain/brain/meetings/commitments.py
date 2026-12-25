@@ -163,7 +163,8 @@ def follow_pending(cfg: Settings) -> dict[str, int]:
             "SELECT t.id, s.id::text, s.effective_date FROM cmap.transcript_candidate t "
             "JOIN cmap.source s ON s.id = t.source_id "
             "WHERE s.origin = %s AND s.retracted_at IS NULL AND s.effective_date IS NOT NULL "
-            "AND t.todos_read_at IS NULL "
+            # A call stored again after the private-talk check is a new copy: read it too.
+            "AND (t.todos_read_at IS NULL OR t.todos_read_at < s.created_at) "
             "AND EXISTS (SELECT 1 FROM cmap.chunk c WHERE c.source_id = s.id) "
             "ORDER BY t.meeting_at LIMIT %s",
             (ORIGIN, MAX_CALLS_PER_RUN),
