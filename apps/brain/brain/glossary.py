@@ -143,6 +143,7 @@ def _ask(
         response_format={"type": "json_object"},
         timeout=180.0,
         error_cls=GlossaryError,
+        never_model=frontier_model(settings),
         label="glossary drift",
         parse=parse_terms,
     )

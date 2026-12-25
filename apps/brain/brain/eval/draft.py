@@ -87,6 +87,7 @@ def _ask(prompt: str, model: str, settings: Settings) -> dict[str, Any]:
         response_format={"type": "json_object"},
         timeout=120.0,
         error_cls=DraftError,
+        never_model=frontier_model(settings),
         label="eval draft",
         parse=parse_draft,
     )

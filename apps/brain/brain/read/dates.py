@@ -17,7 +17,6 @@ rule that won. Precedence, first hit wins:
 from __future__ import annotations
 
 import io
-import json
 import logging
 import re
 import zipfile
@@ -33,7 +32,7 @@ from brain import storage as storage_mod
 from brain.config import Settings, get_settings
 from brain.db import get_pool
 from brain.decisions import decisions_available, post_decision
-from brain.llm import message_content
+from brain.llm import message_content, parse_json_reply
 from brain.read.detect import (
     KIND_DOCX,
     KIND_PDF,
@@ -203,13 +202,9 @@ def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
 
 def _parse_date_payload(content: str) -> date | None:
     """Parse the model's ``{"date": ...}`` answer, tolerating a code fence."""
-    text = content.strip()
-    fenced = re.fullmatch(r"```[a-zA-Z]*\n(.*?)\n?```", text, re.DOTALL)
-    if fenced:
-        text = fenced.group(1).strip()
     try:
-        value = json.loads(text)
-    except json.JSONDecodeError as exc:
+        value = parse_json_reply(content)
+    except ValueError as exc:
         raise DateError("date model response is not valid JSON") from exc
     if not isinstance(value, dict):
         raise DateError("date model response is not a JSON object")

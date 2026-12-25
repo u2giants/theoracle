@@ -28,9 +28,10 @@ from brain.decisions import decisions_available, post_decision
 from brain.interview import conversation as conv_mod
 from brain.interview import converse, followup, intake, profile
 from brain.interview.strings import reply_language, strings
-from brain.llm import has_provider_key, message_content, post_chat_with_rescue
+from brain.llm import has_provider_key, message_content
 from brain.read.dates import ORIGIN_INTERVIEW
 from brain.seats import grade_api_model, stage_model
+from brain.stage_chat import stage_chat
 from brain.text_util import fold_key
 
 logger = logging.getLogger(__name__)
@@ -120,14 +121,13 @@ def classify_reply(question: str, reply: str) -> str:
         .replace("{{reply}}", reply)
     )
     try:
-        body = post_chat_with_rescue(
-            {
-                "model": model,
-                "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": 200,
-                "temperature": 0,
-            },
-            settings=settings,
+        body = stage_chat(
+            "answer",
+            [{"role": "user", "content": prompt}],
+            settings,
+            model=model,
+            max_tokens=200,
+            temperature=0,
             timeout=REPLY_CHECK_TIMEOUT_SECONDS,
             error_cls=RuntimeError,
             label="reply check",
@@ -195,14 +195,13 @@ def _judge_intent(text: str) -> str:
         "{{message}}", text
     )
     try:
-        body = post_chat_with_rescue(
-            {
-                "model": model,
-                "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": 20,
-                "temperature": 0,
-            },
-            settings=settings,
+        body = stage_chat(
+            "grade",
+            [{"role": "user", "content": prompt}],
+            settings,
+            model=model,
+            max_tokens=20,
+            temperature=0,
             timeout=REPLY_CHECK_TIMEOUT_SECONDS,
             error_cls=RuntimeError,
             label="interview intent check",
@@ -251,14 +250,13 @@ def match_reply(questions: list[str], reply: str) -> int | None:
         .replace("{{reply}}", reply)
     )
     try:
-        body = post_chat_with_rescue(
-            {
-                "model": model,
-                "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": 20,
-                "temperature": 0,
-            },
-            settings=settings,
+        body = stage_chat(
+            "grade",
+            [{"role": "user", "content": prompt}],
+            settings,
+            model=model,
+            max_tokens=20,
+            temperature=0,
             timeout=REPLY_CHECK_TIMEOUT_SECONDS,
             error_cls=RuntimeError,
             label="reply match",
