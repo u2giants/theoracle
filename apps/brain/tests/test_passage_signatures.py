@@ -485,3 +485,19 @@ def test_word_search_in_a_small_function_looks_inside_the_function(
     found = [row[0] for row in db.execute(sql, values).fetchall()]
 
     assert found == [_chunk(db, inside)]
+
+
+def test_a_failed_signature_lookup_loses_only_its_own_arm(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A database error there is logged and skipped, as for every word search."""
+    coded = _passage(db, "Item MQZ48-001 ships after the deposit clears.", "fail-code", 0.4)
+    other = _passage(db, OTHER, "fail-other", 0.0)
+    monkeypatch.setattr(get_settings(), "brain_passage_signature_search_enabled", True)
+    monkeypatch.setattr(passage_index, "matching", lambda *a, **k: ("SELECT 1 / 0", []))
+
+    chunks = A._select_chunks(_direction(0.0), [], False, None, "deposit for MQZ48-001")
+
+    found = {c["source_id"]: c["arms"] for c in chunks}
+    assert other in found
+    assert "lexical" in found[coded]

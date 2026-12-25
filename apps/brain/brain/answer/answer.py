@@ -2418,33 +2418,33 @@ def _lexical_arms(
             *query_params,
             limit,
         ]
-        if (
-            by_text is not None
-            and name == "lexical_en"
-            and not (extra_where or by_key)
-        ):
-            ids = _ids_by_text(
-                conn,
-                by_text,
-                vec=vec,
-                column=column,
-                query_sql=query_sql,
-                query_params=query_params,
-                matched=matched,
-                where=where,
-                params=params,
-                scoped=scoped,
-                deadline=deadline,
-                strategies=strategies,
-            )
-            sql = (
-                f"SELECT {rank_sql} AS lex_rank, {select_rest}"
-                f"CROSS JOIN (SELECT {query_sql} AS query) q "
-                f"WHERE c.id = ANY(%s::uuid[]) AND {rank_sql} > 0"
-                " ORDER BY lex_rank DESC, c.id LIMIT %s"
-            )
-            sql_params = [*query_params, ids, limit]
         try:
+            if (
+                by_text is not None
+                and name == "lexical_en"
+                and not (extra_where or by_key)
+            ):
+                ids = _ids_by_text(
+                    conn,
+                    by_text,
+                    vec=vec,
+                    column=column,
+                    query_sql=query_sql,
+                    query_params=query_params,
+                    matched=matched,
+                    where=where,
+                    params=params,
+                    scoped=scoped,
+                    deadline=deadline,
+                    strategies=strategies,
+                )
+                sql = (
+                    f"SELECT {rank_sql} AS lex_rank, {select_rest}"
+                    f"CROSS JOIN (SELECT {query_sql} AS query) q "
+                    f"WHERE c.id = ANY(%s::uuid[]) AND {rank_sql} > 0"
+                    " ORDER BY lex_rank DESC, c.id LIMIT %s"
+                )
+                sql_params = [*query_params, ids, limit]
             found = _bounded_rows(
                 conn,
                 name,
