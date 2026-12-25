@@ -156,3 +156,26 @@ def test_readers_use_the_copy_only_once_complete(db: Any) -> None:
         results.append([(str(key), round(float(d), 3)) for key, d in rows.fetchall()])
     db.commit()
     assert results[0] == results[1]
+
+
+def test_an_entity_without_a_vector_is_treated_the_same_from_either_table(
+    db: Any,
+) -> None:
+    near, none = _entity(db, "near", 0.1), _entity(db, "none", None)
+    before = answer_mod._pool_distances_sql(db)
+    _fill(db)
+    question = vector_literal(_direction(0.0))
+    for sql in (before, answer_mod._pool_distances_sql(db)):
+        rows = db.execute(sql, (question, [near, none])).fetchall()
+        far = {str(key): distance for key, distance in rows}
+        db.commit()
+        # The name search keeps a candidate only above the floor: the old table
+        # gave a NULL distance, the copy gives no row. Either way it is out.
+        assert [
+            key
+            for key, d in far.items()
+            if d is not None and 1 - d >= answer_mod.SIMILARITY_FLOOR
+        ] == [near]
+        # The graph step scores a NULL and a missing row alike: 0.
+        sims = {key: 0.0 if d is None else 1 - d for key, d in far.items()}
+        assert sims.get(none, 0.0) == 0.0
