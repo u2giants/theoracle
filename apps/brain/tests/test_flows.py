@@ -871,3 +871,82 @@ def test_one_bad_document_does_not_stop_the_process_pass(
     with pytest.raises(process_pass_mod.ProcessPassError):
         process_pass_mod.run_process_pass()
     assert len(fake.prompts) - asked == process_pass_mod.MAX_FAILURES_IN_A_ROW
+
+
+def test_the_sweep_takes_flowcharts_and_texts_that_name_a_process_and_steps(db: Any) -> None:
+    """#520: every page read as a picture counted as a process, so 36,000 waited."""
+    _seed_flow_source(db, "whole", "Order entry", ["Check order", "Enter order"])
+    _seed_flow_source(db, "one-step", "Art check", ["Look at art"])
+
+    def picture(tag: str, text: str) -> str:
+        source_id = str(
+            db.execute(
+                "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes) "
+                "VALUES ('image', %s, %s, %s, 1) RETURNING id",
+                (f"flows {tag}", f"test/{tag}.png", f"flows-{tag}"),
+            ).fetchone()[0]
+        )
+        db.execute(
+            "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+            "VALUES (%s, 0, %s, %s, 5)",
+            (source_id, Json({"image": True, "visual": True}), text),
+        )
+        return source_id
+
+    table = picture("table", "Sizes\nTABLE.")
+    picture("product", "A blue lamp with a flowchart print")
+    chart = picture("chart", 'Approval\nFLOWCHART (swimlanes: Sales).\na "Ask" -> b "Approve"')
+    db.commit()
+
+    def titles(source_id: str | None = None) -> set[str]:
+        found = process_pass_mod._pending_source_ids(db, "new prompt", source_id)
+        rows = db.execute(
+            "SELECT title FROM cmap.source WHERE id = ANY(%s::uuid[])", (found,)
+        ).fetchall()
+        db.commit()
+        return {str(row[0]) for row in rows}
+
+    assert titles() == {"flows whole", "flows chart"}
+    assert titles(chart) == {"flows chart"} and titles(table) == set()
+    context = process_pass_mod._load_context(db, chart)
+    assert context.flow_bearing and '"Ask" -> b "Approve"' in context.outline
+    assert not process_pass_mod._load_context(db, table).flow_bearing
+    db.commit()
+
+
+def test_a_sweep_that_leaves_documents_queues_the_next(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#520: at one run a day a backlog of thousands would take months."""
+    result = {"left": 5, "failed": 0}
+    monkeypatch.setattr(process_pass_mod, "run_process_pass", lambda **_: dict(result))
+    monkeypatch.setattr(process_pass_mod, "follow_rebuilt_conversations", lambda: 0)
+
+    def run(payload: dict[str, Any]) -> int:
+        """Run one job; how many sweeps wait afterwards. They are then done."""
+        job_id = db.execute(
+            "INSERT INTO cmap.job (kind, payload, state) "
+            "VALUES ('process_pass', %s, 'running') RETURNING id",
+            (Json(payload),),
+        ).fetchone()[0]
+        db.commit()
+        handle_process_pass({"id": job_id, "payload": payload})
+        waiting = db.execute(
+            "SELECT count(*) FROM cmap.job WHERE kind = 'process_pass' AND state = 'queued'"
+        ).fetchone()[0]
+        db.execute("DELETE FROM cmap.job WHERE state = 'queued'")
+        db.execute("UPDATE cmap.job SET state = 'done' WHERE state = 'running'")
+        db.commit()
+        return int(waiting)
+
+    assert run({"limit": 20}) == 0  # a check of a few stays a check
+    assert run({"source_id": "x"}) == 0
+    result.update(failed=1)
+    assert run({}) == 0
+    result.update(failed=0)
+    assert run({}) == 1
+    result.update(left=0)
+    assert run({}) == 0
+    result.update(left=5)
+    # The fifth sweep of the day queues no other.
+    assert run({}) == 0
