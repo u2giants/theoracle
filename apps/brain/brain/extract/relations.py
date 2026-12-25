@@ -1529,6 +1529,64 @@ def _skip_slow_window(
     return True
 
 
+@dataclass
+class _BundleRun:
+    """What the three rounds of one message bundle share."""
+
+    model: str
+    settings: Settings
+    counters: _Counters
+    failed_ids: set[str] = field(default_factory=set)
+    cap_error: FrontierCapReached | None = None
+    # The direct account refused for credit: later rounds go one by one.
+    credit_out: bool = False
+
+
+def _accept_reply(
+    run: _BundleRun,
+    res: BatchResult | None,
+    cid: str,
+    round_no: int,
+    retry: Callable[[], Any],
+) -> Any | None:
+    """One passage's usable reply in a round, or None when there is none.
+
+    ``res`` is None when the round skipped the batch, so only the single retry
+    is left. Without a reply the passage either joined ``run.failed_ids`` or
+    hit the spending limit (``run.cap_error``) and waits for the next run.
+    A refusal for credit is looked for first: it ends the job, whatever else is
+    wrong with this passage.
+    """
+    if res is not None:
+        if res.status == "ok" and res.payload is not None:
+            return res.payload
+        _raise_if_batch_billing_error(res, model=run.model, settings=run.settings)
+        if (
+            res.error
+            and is_credit_exhausted(res.error)
+            and has_credit_fallback(run.model, run.settings)
+        ):
+            run.credit_out = True
+        # Only round 3 asks about one passage more than once (its slices).
+        if cid in run.failed_ids or _skip_slow_window(
+            res, cid, run.failed_ids, round_no
+        ):
+            return None
+    try:
+        return retry()
+    except FrontierCapReached as exc:
+        run.cap_error = exc
+    except Exception as exc:  # noqa: BLE001
+        _raise_if_billing_error(exc)
+        if cid not in run.failed_ids:
+            run.failed_ids.add(cid)
+            logger.warning(
+                "relations chunk %s failed in Pass %d: %s", cid, round_no, exc
+            )
+            record_chunk_failure(cid, "relations", str(exc))
+    return None
+
+
 def _run_message_batch(  # noqa: C901 - over the limit before the check existed
     pending: list[tuple[str, list[WindowEntry]]],
     model: str,
@@ -1550,18 +1608,18 @@ def _run_message_batch(  # noqa: C901 - over the limit before the check existed
     settings = counters.settings
     window_map = dict(pending)
     active_ids: list[str] = []
-    cap_error: FrontierCapReached | None = None
+    run = _BundleRun(model, settings, counters)
 
     for chunk_id, _win in pending:
         try:
             counters.take_frontier_call()
         except FrontierCapReached as exc:
-            cap_error = exc
+            run.cap_error = exc
             break
         active_ids.append(chunk_id)
 
     if not active_ids:
-        return [], 0, 0, 0, cap_error
+        return [], 0, 0, 0, run.cap_error
 
     prep: dict[
         str,
@@ -1578,11 +1636,8 @@ def _run_message_batch(  # noqa: C901 - over the limit before the check existed
     )
 
     token = _ACTIVE_RELATIONS_STAGE.set("relations_messages")
-    failed_ids: set[str] = set()
-    failed = 0
     written = 0
     relation_count = 0
-    direct_credit_exhausted = False
     try:
         p1_items = [
             BatchItem(
@@ -1612,45 +1667,30 @@ def _run_message_batch(  # noqa: C901 - over the limit before the check existed
 
         p1_payloads: dict[str, dict[str, Any]] = {}
         for cid in active_ids:
-            res = p1_out[cid]
-            if res.status == "ok" and res.payload is not None:
-                p1_payloads[cid] = res.payload
-                continue
-            _raise_if_batch_billing_error(res, model=model, settings=settings)
-            if (
-                res.error
-                and is_credit_exhausted(res.error)
-                and has_credit_fallback(model, settings)
-            ):
-                direct_credit_exhausted = True
-            if _skip_slow_window(res, cid, failed_ids, 1):
-                failed += 1
-                continue
-            try:
-                p1_payloads[cid] = _call_with_retries(
+            reply = _accept_reply(
+                run,
+                p1_out[cid],
+                cid,
+                1,
+                lambda cid=cid: _call_with_retries(
                     build_message_prompt(
                         prep[cid][0], prep[cid][1], "", prep_prior.get(cid, "")
                     ),
                     cid,
                     counters,
-                )
-            except FrontierCapReached as exc:
-                cap_error = exc
-            except Exception as exc:  # noqa: BLE001
-                _raise_if_billing_error(exc)
-                failed += 1
-                failed_ids.add(cid)
-                logger.warning("relations chunk %s failed in Pass 1: %s", cid, exc)
-                record_chunk_failure(cid, "relations", str(exc))
+                ),
+            )
+            if reply is not None:
+                p1_payloads[cid] = reply
 
         p2_ids: list[str] = []
         for cid in active_ids:
-            if cid not in p1_payloads or cid in failed_ids:
+            if cid not in p1_payloads or cid in run.failed_ids:
                 continue
             try:
                 counters.take_frontier_call()
             except FrontierCapReached as exc:
-                cap_error = exc
+                run.cap_error = exc
                 break
             p2_ids.append(cid)
 
@@ -1669,7 +1709,7 @@ def _run_message_batch(  # noqa: C901 - over the limit before the check existed
             try:
                 p2_out = (
                     None
-                    if direct_credit_exhausted
+                    if run.credit_out
                     else _message_model_call(
                         model,
                         p2_items,
@@ -1682,41 +1722,21 @@ def _run_message_batch(  # noqa: C901 - over the limit before the check existed
                 else:
                     counters.bump("frontier_calls", -len(p2_ids))
                 for cid in p2_ids:
-                    if p2_out is not None:
-                        res = p2_out[cid]
-                        if res.status == "ok" and res.payload is not None:
-                            p2_payloads[cid] = res.payload
-                            continue
-                        _raise_if_batch_billing_error(
-                            res, model=model, settings=settings
-                        )
-                        if (
-                            res.error
-                            and is_credit_exhausted(res.error)
-                            and has_credit_fallback(model, settings)
-                        ):
-                            direct_credit_exhausted = True
-                        if _skip_slow_window(res, cid, failed_ids, 2):
-                            failed += 1
-                            continue
-                    try:
-                        p2_payloads[cid] = _call_with_retries(
+                    reply = _accept_reply(
+                        run,
+                        p2_out[cid] if p2_out is not None else None,
+                        cid,
+                        2,
+                        lambda cid=cid: _call_with_retries(
                             build_message_audit_prompt(
                                 prep[cid][0], "", p1_payloads[cid]
                             ),
                             cid,
                             counters,
-                        )
-                    except FrontierCapReached as exc:
-                        cap_error = exc
-                    except Exception as exc:  # noqa: BLE001
-                        _raise_if_billing_error(exc)
-                        failed += 1
-                        failed_ids.add(cid)
-                        logger.warning(
-                            "relations chunk %s failed in Pass 2: %s", cid, exc
-                        )
-                        record_chunk_failure(cid, "relations", str(exc))
+                        ),
+                    )
+                    if reply is not None:
+                        p2_payloads[cid] = reply
             except BatchError as exc:
                 logger.warning(
                     "message relations Pass 2 batch failed (%s); falling back to sync",
@@ -1726,15 +1746,15 @@ def _run_message_batch(  # noqa: C901 - over the limit before the check existed
                 unfinished = [
                     (cid, window_map[cid])
                     for cid, _w in pending
-                    if cid not in failed_ids
+                    if cid not in run.failed_ids
                 ]
-                return unfinished, 0, failed, 0, cap_error
+                return unfinished, 0, len(run.failed_ids), 0, run.cap_error
 
         p3_items: list[BatchItem] = []
         p3_slices: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         p3_ready_ids: list[str] = []
         for cid in p2_ids:
-            if cid not in p2_payloads or cid in failed_ids:
+            if cid not in p2_payloads or cid in run.failed_ids:
                 continue
             aud = p2_payloads[cid]
             aud_rels = list(aud.get("relations") or [])
@@ -1752,7 +1772,7 @@ def _run_message_batch(  # noqa: C901 - over the limit before the check existed
                 try:
                     counters.take_frontier_call()
                 except FrontierCapReached as exc:
-                    cap_error = exc
+                    run.cap_error = exc
                     cap_hit = True
                     break
                 scid = f"{cid}__s{s_idx:02d}"
@@ -1780,7 +1800,7 @@ def _run_message_batch(  # noqa: C901 - over the limit before the check existed
             try:
                 p3_out = (
                     None
-                    if direct_credit_exhausted
+                    if run.credit_out
                     else _message_model_call(
                         model,
                         p3_items,
@@ -1795,42 +1815,17 @@ def _run_message_batch(  # noqa: C901 - over the limit before the check existed
                 for item in p3_items:
                     scid = item.custom_id
                     parent_cid = scid.split("__s", 1)[0]
-                    if p3_out is not None:
-                        res = p3_out[scid]
-                        if res.status == "ok" and res.payload is not None:
-                            p3_out_map[scid] = res.payload
-                            continue
-                        _raise_if_batch_billing_error(
-                            res, model=model, settings=settings
-                        )
-                        if (
-                            res.error
-                            and is_credit_exhausted(res.error)
-                            and has_credit_fallback(model, settings)
-                        ):
-                            direct_credit_exhausted = True
-                        if parent_cid in failed_ids:
-                            continue
-                        if _skip_slow_window(res, parent_cid, failed_ids, 3):
-                            failed += 1
-                            continue
-                    try:
-                        p3_out_map[scid] = _call_with_retries(
+                    reply = _accept_reply(
+                        run,
+                        p3_out[scid] if p3_out is not None else None,
+                        parent_cid,
+                        3,
+                        lambda item=item, parent_cid=parent_cid: _call_with_retries(
                             item.prompt, parent_cid, counters
-                        )
-                    except FrontierCapReached as exc:
-                        cap_error = exc
-                    except Exception as exc:  # noqa: BLE001
-                        _raise_if_billing_error(exc)
-                        if parent_cid not in failed_ids:
-                            failed += 1
-                            failed_ids.add(parent_cid)
-                            logger.warning(
-                                "relations chunk %s failed in Pass 3: %s",
-                                parent_cid,
-                                exc,
-                            )
-                            record_chunk_failure(parent_cid, "relations", str(exc))
+                        ),
+                    )
+                    if reply is not None:
+                        p3_out_map[scid] = reply
             except BatchError as exc:
                 logger.warning(
                     "message relations Pass 3 batch failed (%s); falling back to sync",
@@ -1840,12 +1835,12 @@ def _run_message_batch(  # noqa: C901 - over the limit before the check existed
                 unfinished = [
                     (cid, window_map[cid])
                     for cid, _w in pending
-                    if cid not in failed_ids
+                    if cid not in run.failed_ids
                 ]
-                return unfinished, 0, failed, 0, cap_error
+                return unfinished, 0, len(run.failed_ids), 0, run.cap_error
 
         for cid in p3_ready_ids:
-            if cid in failed_ids:
+            if cid in run.failed_ids:
                 continue
             aud = p2_payloads[cid]
             base_nms = _merge_message_new_mentions(
@@ -1895,8 +1890,7 @@ def _run_message_batch(  # noqa: C901 - over the limit before the check existed
                 _write_result(result, prompt_hash, model, target_claimed)
             except Exception as exc:  # noqa: BLE001
                 _raise_if_billing_error(exc)
-                failed += 1
-                failed_ids.add(cid)
+                run.failed_ids.add(cid)
                 logger.warning("relations chunk %s failed on write: %s", cid, exc)
                 record_chunk_failure(cid, "relations", str(exc))
                 continue
@@ -1905,7 +1899,7 @@ def _run_message_batch(  # noqa: C901 - over the limit before the check existed
     finally:
         _ACTIVE_RELATIONS_STAGE.reset(token)
 
-    return [], written, failed, relation_count, cap_error
+    return [], written, len(run.failed_ids), relation_count, run.cap_error
 
 
 MAX_COALESCED_MESSAGE_JOBS = 400
@@ -2006,6 +2000,19 @@ def _claim_sibling_message_jobs(
     return claimed_jobs
 
 
+@dataclass
+class _SiblingJob:
+    """One borrowed sibling job whose windows ride in the primary batch."""
+
+    job_id: Any
+    source_id: str
+    resuming: bool
+    chunk_ids: list[str]
+    drops: dict[str, int]
+    generation: tuple[str | None]
+    claimed: _IdentityIndex
+
+
 def _finish_sibling_job(job_id: Any, *, requeue: bool = False) -> None:
     with get_pool().connection() as conn:
         if requeue:
@@ -2021,6 +2028,14 @@ def _finish_sibling_job(job_id: Any, *, requeue: bool = False) -> None:
                 (job_id,),
             )
         conn.commit()
+
+
+def _settle_sibling(
+    open_siblings: dict[str, Any], job_id: Any, *, requeue: bool
+) -> None:
+    """Finish or requeue a borrowed job and take it off the open list."""
+    _finish_sibling_job(job_id, requeue=requeue)
+    open_siblings.pop(str(job_id), None)
 
 
 def _failed_last(
@@ -2219,18 +2234,13 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
                 drops_by_chunk: dict[str, dict[str, int]] = {
                     cid: primary_drops for cid, _w in pending
                 }
-                sibling_meta: list[
-                    tuple[
-                        Any, str, bool, list[str], dict[str, int], tuple[str | None], _IdentityIndex
-                    ]
-                ] = []
+                siblings: list[_SiblingJob] = []
                 for sib_jid, sib_sid, first_chunk in sibling_jobs:
                     _sk, sib_chunks = _load_chunks(sib_sid)
                     sib_generation = (sib_chunks[0][0] if sib_chunks else None,)
                     if sib_generation[0] != first_chunk:
                         note_skipped(sib_jid, SKIPPED_SUPERSEDED)
-                        _finish_sibling_job(sib_jid, requeue=False)
-                        unsettled_siblings.pop(str(sib_jid), None)
+                        _settle_sibling(unsettled_siblings, sib_jid, requeue=False)
                         continue
                     reopen_failed_source(sib_sid, first_chunk)
                     sib_mentions = _load_mentions(sib_sid)
@@ -2239,13 +2249,11 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
                     if window_cap is not None and (
                         len(combined_pending) + len(sib_pending) > window_cap
                     ):
-                        _finish_sibling_job(sib_jid, requeue=True)
-                        unsettled_siblings.pop(str(sib_jid), None)
+                        _settle_sibling(unsettled_siblings, sib_jid, requeue=True)
                         continue
                     if not sib_done and not _still_current(sib_sid, sib_generation):
                         note_skipped(sib_jid, SKIPPED_SUPERSEDED)
-                        _finish_sibling_job(sib_jid, requeue=False)
-                        unsettled_siblings.pop(str(sib_jid), None)
+                        _settle_sibling(unsettled_siblings, sib_jid, requeue=False)
                         continue
                     sib_claimed = _load_identity_index(sib_sid, sib_done, prompt_hash)
                     sib_drops = dict.fromkeys(DROP_REASONS, 0)
@@ -2255,15 +2263,15 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
                         claimed_map[scid] = sib_claimed
                         drops_by_chunk[scid] = sib_drops
                         sib_cids.append(scid)
-                    sibling_meta.append(
-                        (
-                            sib_jid,
-                            sib_sid,
-                            bool(sib_done),
-                            sib_cids,
-                            sib_drops,
-                            sib_generation,
-                            sib_claimed,
+                    siblings.append(
+                        _SiblingJob(
+                            job_id=sib_jid,
+                            source_id=sib_sid,
+                            resuming=bool(sib_done),
+                            chunk_ids=sib_cids,
+                            drops=sib_drops,
+                            generation=sib_generation,
+                            claimed=sib_claimed,
                         )
                     )
 
@@ -2290,45 +2298,34 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
                 if b_cap is not None:
                     cap_error = b_cap
 
-                for (
-                    sib_jid,
-                    sib_sid,
-                    sib_resuming,
-                    sib_cids,
-                    sib_drops,
-                    sib_generation,
-                    sib_claimed,
-                ) in sibling_meta:
-                    if any(scid in rem_ids for scid in sib_cids):
-                        _finish_sibling_job(sib_jid, requeue=True)
-                        unsettled_siblings.pop(str(sib_jid), None)
+                for sib in siblings:
+                    if any(scid in rem_ids for scid in sib.chunk_ids):
+                        _settle_sibling(unsettled_siblings, sib.job_id, requeue=True)
                         continue
                     _record_drop_reasons(
-                        sib_sid,
-                        sib_drops,
-                        resuming=sib_resuming,
-                        generation=sib_generation,
+                        sib.source_id,
+                        sib.drops,
+                        resuming=sib.resuming,
+                        generation=sib.generation,
                     )
-                    sib_state = finish_source(sib_sid, generation=sib_generation)
+                    sib_state = finish_source(sib.source_id, generation=sib.generation)
                     if sib_state is None:
-                        note_skipped(sib_jid, SKIPPED_SUPERSEDED)
-                        _finish_sibling_job(sib_jid, requeue=False)
-                        unsettled_siblings.pop(str(sib_jid), None)
+                        note_skipped(sib.job_id, SKIPPED_SUPERSEDED)
+                        _settle_sibling(unsettled_siblings, sib.job_id, requeue=False)
                         continue
                     if sib_state == "read":
-                        _drop_stale(sib_claimed)
+                        _drop_stale(sib.claimed)
                     source_chain_ended(
-                        sib_sid,
+                        sib.source_id,
                         failed=(sib_state == "failed"),
-                        resolve=_resolve_interview_answer(sib_sid),
-                        generation=sib_generation,
+                        resolve=_resolve_interview_answer(sib.source_id),
+                        generation=sib.generation,
                     )
                     if sib_state != "failed":
                         any_sibling_succeeded = True
-                        after_source_relations(sib_sid)
-                        _after_decisions(sib_sid)
-                    _finish_sibling_job(sib_jid, requeue=False)
-                    unsettled_siblings.pop(str(sib_jid), None)
+                        after_source_relations(sib.source_id)
+                        _after_decisions(sib.source_id)
+                    _settle_sibling(unsettled_siblings, sib.job_id, requeue=False)
             except Exception:
                 # Tokens already spent are recorded even when a refusal ends the job.
                 record_job_usage(job.get("id"), counters.usage)
