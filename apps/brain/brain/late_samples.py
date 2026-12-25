@@ -36,8 +36,9 @@ from psycopg.types.json import Json
 from brain.config import Settings, get_settings
 from brain.db import get_pool
 from brain.extract.designflow_licensing import parse_event_date
-from brain.llm import message_content, parse_json_reply, post_chat_json_body
+from brain.llm import message_content, parse_json_reply
 from brain.seats import stage_model
+from brain.stage_chat import stage_chat
 from brain.visibility import source_visible_sql
 
 logger = logging.getLogger(__name__)
@@ -419,19 +420,15 @@ def _parse(content: str) -> dict[str, Any]:
 
 
 def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, Any]:
-    return post_chat_json_body(
-        {
-            "model": stage_model(settings, SEAT),
-            "messages": messages,
-            "temperature": 0,
-            "max_tokens": 2000,
-            "response_format": {"type": "json_object"},
-        },
-        settings=settings,
+    return stage_chat(
+        SEAT,
+        messages,
+        settings,
+        max_tokens=2000,
+        response_format={"type": "json_object"},
         timeout=120.0,
         error_cls=LateSampleError,
         label="late sample",
-        stage=SEAT,
         parse=_parse,
     )
 
