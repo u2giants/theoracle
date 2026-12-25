@@ -102,6 +102,28 @@ def test_a_bold_claim_is_not_a_heading() -> None:
     assert answer_mod._is_heading("**Observed practice:**" + tag)
 
 
+def test_numbered_headings_stay_whole_and_every_sentence_is_checked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A citation against the stop joined the sentences, and only the last was checked."""
+    draft = (
+        "**1. Sample timing and open decisions**\nFinance bills after delivery.[1]\n"
+        "The robot signs it.[1]\nThe invoice follows.[1]\n"
+        "**2. Incomplete inputs**\nThe proof arrives first.[1]\n\n"
+        "## 3. Late papers\nThe proof can be late.[1]"
+    )
+    result = _check(monkeypatch, draft)
+    assert result["answer_md"] == (
+        "**1. Sample timing and open decisions**\nFinance bills after delivery. [1]\n"
+        "The invoice follows. [1]\n"
+        "**2. Incomplete inputs**\nThe proof arrives first. [1]\n\n"
+        "## 3. Late papers\nThe proof can be late. [1]"
+    )
+    assert result["unknowns"] == ["Could not verify: The robot signs it."]
+    assert result["supported_share"] == 1.0
+    assert answer_mod._is_heading("**1. Incomplete inputs** " + answer_mod.UNCITED_TAG)
+
+
 def test_the_log_calls_a_removed_calculation_left_out(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

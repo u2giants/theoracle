@@ -668,8 +668,11 @@ def _rewrite_sentence(
 
 _LIST_MARKER = r"[ \t]*(?:[-+*]|[0-9]{1,9}[.)])(?:[ \t]+|(?=\r?$))"
 _LIST_PREFIX = re.compile(_LIST_MARKER, re.MULTILINE)
+# "**1. Title**" and "## 1. Title": the stop after the number ends no sentence.
+_HEADING_NUMBER = r"[ \t]*(?:#{1,6}[ \t]+(?:\*\*)?|\*\*)[0-9]{1,9}[.)][ \t]+"
+_BLOCK_PREFIX = re.compile(rf"{_HEADING_NUMBER}|{_LIST_MARKER}", re.MULTILINE)
 _MARKDOWN_BOUNDARY = re.compile(
-    rf"(\r?\n(?:[ \t]*\r?\n)+|\r?\n(?={_LIST_MARKER}))",
+    rf"(\r?\n(?:[ \t]*\r?\n)+|\r?\n(?={_HEADING_NUMBER}|{_LIST_MARKER}))",
     re.MULTILINE,
 )
 
@@ -690,7 +693,9 @@ def _is_heading(text: str) -> bool:
     if not _has_factual_content(bare) or text.startswith("#") or bare.endswith((":", "：")):
         return True
     # Bold alone is ambiguous. Only treat short, nonnumeric labels as headings.
-    label = re.fullmatch(rf"(?:{_LIST_MARKER})?\*\*([^*\d.!?。！？]+)\*\*", text)
+    label = re.fullmatch(
+        rf"(?:{_LIST_MARKER})?\*\*(?:[0-9]{{1,9}}[.)][ \t]+)?([^*\d.!?。！？]+)\*\*", text
+    )
     if not label or len(label[1].split()) > 3:
         return False
     return not re.search(
@@ -1380,7 +1385,7 @@ def _sentence_slices(text: str) -> list[tuple[str, str]]:
     for index in range(0, len(blocks), 2):
         body = blocks[index]
         boundary = blocks[index + 1] if index + 1 < len(blocks) else ""
-        marker = _LIST_PREFIX.match(body)
+        marker = _BLOCK_PREFIX.match(body)
         prefix = marker[0] if marker else body[: len(body) - len(body.lstrip())]
         sentences = sentence_slices(body[len(prefix) :]) or [("", "")]
         first, first_separator = sentences[0]
@@ -1411,10 +1416,21 @@ def _support_slices(text: str) -> list[tuple[str, str]]:
         previous, previous_separator = out[-1]
         out[-1] = [previous + previous_separator + run, ""]
         if rest.strip():
-            out.append([rest, separator])
+            # The space or line break between them belongs to neither sentence.
+            out[-1][1] = rest[: len(rest) - len(rest.lstrip())]
+            out.append([rest.lstrip(), separator])
         elif rest or separator:
             out[-1][1] = rest + separator
     return [(sentence, separator) for sentence, separator in out]
+
+
+def _space_citations(text: str) -> str:
+    """Part "text.[1]" into "text. [1]".
+
+    Without the space the stop ends no sentence: the next sentences join this one,
+    their markers move to the end, and all but the last are kept unchecked.
+    """
+    return re.sub(r"(?<=[.!?])(?=\[\d+\])", " ", text)
 
 
 def _renumber(
@@ -1427,7 +1443,7 @@ def _renumber(
     through untouched.
     """
     pieces: list[str] = []
-    for sentence, separator in _support_slices(answer_md):
+    for sentence, separator in _support_slices(_space_citations(answer_md)):
         has_content = _has_factual_content(sentence)
         found = [int(value) for value in _MARKER.findall(sentence)]
         if not found:
@@ -1567,7 +1583,7 @@ def _finalize_citations(
                 continue
             marker = f"[{index}]"
             paragraph = answer_md
-            for sentence, _separator in _sentence_slices(answer_md):
+            for sentence, _separator in _support_slices(_space_citations(answer_md)):
                 if marker in sentence:
                     paragraph = sentence
                     break
