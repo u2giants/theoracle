@@ -10,8 +10,9 @@ from typing import Any
 import httpx
 import pytest
 
-from brain import llm, provider_registry, route_guard, seats, stage_chat
+from brain import glossary, llm, provider_registry, route_guard, seats, stage_chat
 from brain.config import Settings
+from brain.eval import draft
 from brain.eval import run as eval_run
 
 MESSAGES = [{"role": "user", "content": "synthetic question"}]
@@ -155,6 +156,31 @@ def test_refused_primary_uses_the_stage_backup(refused_primary: list[str]) -> No
     assert len(refused_primary) == 2
     assert refused_primary[0].endswith(PRIMARY)
     assert refused_primary[1].endswith("glm-5.3")
+
+
+def test_a_banned_model_is_not_used_as_the_backup(
+    monkeypatch: pytest.MonkeyPatch, refused_primary: list[str]
+) -> None:
+    """The glossary and question drafts never use the frontier model (#2101)."""
+    with pytest.raises(CallerError):
+        _send(model=PRIMARY, never_model="z-ai/glm-5.3")
+    assert refused_primary and all(model.endswith(PRIMARY) for model in refused_primary)
+
+    monkeypatch.setattr(
+        seats, "_shared_stage_fallbacks", {"intake_gate": STAGE_BACKUP, "process": STAGE_BACKUP}
+    )
+    for ask, error in (
+        (lambda s: glossary._ask("q", PRIMARY, s, stage="intake_gate"), glossary.GlossaryError),
+        (lambda s: draft._ask("q", PRIMARY, s), draft.DraftError),
+    ):
+        route_guard.clear_cache()
+        with pytest.raises(error):
+            ask(_settings().model_copy(update={"brain_frontier_model": STAGE_BACKUP}))
+    assert all(model.endswith(PRIMARY) for model in refused_primary)
+
+    # Any other backup still works.
+    route_guard.clear_cache()
+    assert _send(model=PRIMARY, never_model="some/other")["model"] == STAGE_BACKUP
 
 
 def test_grading_has_no_stage_backup(

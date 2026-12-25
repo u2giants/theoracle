@@ -39,6 +39,7 @@ from brain.extract.designflow_licensing import LICENSING_FUNCTION_KEY
 from brain.extract.designflow_licensing import ORIGIN as DESIGNFLOW_LICENSING_ORIGIN
 from brain.graph.project import bulk_read
 from brain.llm import message_content
+from brain.route_guard import _norm_model
 from brain.seats import message_relations_chosen, screen_only, stage_model
 from brain.stage_chat import stage_chat
 
@@ -386,7 +387,11 @@ def _classify_chunk_with_model(
     finally:
         _ACTIVE_FUNCTION_SEAT.reset(token)
     evidence = validate_response(_parse_response(body), known)
-    return merge_priors(evidence, priors), chosen_model
+    # A refused call is answered by the backup: credit the model that did the work.
+    answered_by = str(body.get("model") or chosen_model)
+    if _norm_model(answered_by) == _norm_model(chosen_model):
+        answered_by = chosen_model
+    return merge_priors(evidence, priors), answered_by
 
 
 def _speaker_priors(conn: Any, speaker: str | None) -> dict[str, float]:

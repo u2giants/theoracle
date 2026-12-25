@@ -1093,3 +1093,27 @@ def test_sorting_sends_the_stage_that_supplied_the_model(
         ("test/message", "message_function"),
         ("test/flat", "flat"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("reply_model", "recorded"),
+    [
+        ("meta-direct/muse-ember-1.1", "meta-direct/muse-ember-1.1"),
+        ("gpt-6-luna", "openai-direct/gpt-6-luna"),
+        (None, "openai-direct/gpt-6-luna"),
+    ],
+)
+def test_sorting_records_the_model_that_answered(
+    monkeypatch: pytest.MonkeyPatch, reply_model: str | None, recorded: str
+) -> None:
+    from brain import function_assign as fa_mod
+    from brain.config import Settings
+
+    reply: dict[str, Any] = {"choices": [{"message": {"content": '{"functions": []}'}}]}
+    if reply_model:
+        reply["model"] = reply_model
+    monkeypatch.setattr(fa_mod, "stage_model", lambda *_: "openai-direct/gpt-6-luna")
+    monkeypatch.setattr(fa_mod, "_call_decision_classify", lambda *_: None)
+    monkeypatch.setattr(fa_mod, "_post_chat", lambda *_: reply)
+    functions = [{"key": "k", "id": "1", "name": "K", "description": "d"}]
+    assert fa_mod._classify_chunk_with_model("text", functions, {}, Settings())[1] == recorded
