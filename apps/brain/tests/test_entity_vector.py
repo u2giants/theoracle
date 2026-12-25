@@ -1,0 +1,158 @@
+"""The narrow half-precision copy of entity vectors (brain/entity_vector.py, #1920)."""
+
+from __future__ import annotations
+
+import math
+import threading
+from typing import Any
+
+import psycopg
+import pytest
+from test_answer import _direction
+
+from brain import entity_vector
+from brain.answer import answer as answer_mod
+from brain.config import get_settings
+from brain.embed import vector_literal
+
+
+@pytest.fixture(autouse=True)
+def _empty_copy(db: Any) -> None:
+    db.execute("TRUNCATE cmap.entity_vector")
+    db.execute("DELETE FROM cmap.entity_vector_backfill")
+    db.execute("INSERT INTO cmap.entity_vector_backfill (id) VALUES (true)")
+    db.commit()
+
+
+def _entity(db: Any, name: str, theta: float | None) -> str:
+    row = db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name, embedding) "
+        "VALUES ('Concept', %s, %s::vector) RETURNING id::text",
+        (name, None if theta is None else vector_literal(_direction(theta))),
+    ).fetchone()
+    db.commit()
+    return str(row[0])
+
+
+def _copies(db: Any) -> dict[str, bool]:
+    """Each copy, and whether it matches its entity."""
+    rows = db.execute(
+        "SELECT v.entity_id::text, v.embedding = e.embedding::halfvec(1024) "
+        "FROM cmap.entity_vector v JOIN cmap.entity e ON e.id = v.entity_id"
+    ).fetchall()
+    db.commit()
+    return {str(key): bool(same) for key, same in rows}
+
+
+def _fill(db: Any, size: int = 2) -> int:
+    for batches in range(1, 40):
+        if entity_vector.backfill_batch(db, size=size):
+            return batches
+    raise AssertionError("the fill did not finish")
+
+
+def test_a_write_keeps_the_copy_of_that_entity(db: Any) -> None:
+    kept = _entity(db, "kept", 0.1)
+    cleared = _entity(db, "cleared", 0.2)
+    deleted = _entity(db, "deleted", 0.3)
+    none = _entity(db, "none", None)
+    assert _copies(db) == {kept: True, cleared: True, deleted: True}
+    db.execute(
+        "UPDATE cmap.entity SET embedding = %s::vector WHERE id = %s",
+        (vector_literal(_direction(0.9)), kept),
+    )
+    db.execute("UPDATE cmap.entity SET embedding = NULL WHERE id = %s", (cleared,))
+    db.execute("DELETE FROM cmap.entity WHERE id = %s", (deleted,))
+    db.commit()
+    assert _copies(db) == {kept: True}
+    db.execute(
+        "UPDATE cmap.entity SET embedding = %s::vector WHERE id = %s",
+        (vector_literal(_direction(0.4)), none),
+    )
+    db.commit()
+    assert _copies(db) == {kept: True, none: True}
+
+
+def test_the_fill_completes_only_with_nothing_missing_or_outdated(db: Any) -> None:
+    ids = [_entity(db, f"e{number}", number / 10) for number in range(5)]
+    none = _entity(db, "none", None)
+    db.execute("TRUNCATE cmap.entity_vector")
+    db.commit()
+    assert not entity_vector.ready(db)
+    # One copy is wrong and one is left over, as if written around the trigger.
+    other = vector_literal(_direction(1.2))
+    db.execute(
+        "INSERT INTO cmap.entity_vector (entity_id, embedding) "
+        "VALUES (%s, %s::halfvec(1024)), (%s, %s::halfvec(1024))",
+        (ids[0], other, none, other),
+    )
+    db.commit()
+    _fill(db)
+    assert entity_vector.ready(db)
+    assert _copies(db) == {key: True for key in ids}
+
+
+def test_a_row_a_writer_holds_is_passed_over_and_checked_again(db: Any) -> None:
+    ids = [_entity(db, f"e{number}", number / 10) for number in range(3)]
+    db.execute("TRUNCATE cmap.entity_vector")
+    db.commit()
+    with psycopg.connect(get_settings().database_url) as writer:
+        writer.execute(
+            "UPDATE cmap.entity SET mention_count = 1 WHERE id = %s", (ids[1],)
+        )
+        for _ in range(6):
+            db.execute("SET lock_timeout = '2s'")
+            assert not entity_vector.backfill_batch(db, size=10)  # never waits
+        writer.rollback()
+    _fill(db, size=10)
+    assert _copies(db) == {key: True for key in ids}
+
+
+def test_two_writers_in_opposite_order_wait_only_on_the_entity_rows(db: Any) -> None:
+    """The trigger adds no order of its own: whoever waits, waits on cmap.entity."""
+    first, second = _entity(db, "first", 0.1), _entity(db, "second", 0.2)
+    update = "UPDATE cmap.entity SET embedding = %s::vector WHERE id = %s"
+    one = vector_literal(_direction(0.5))
+    url = get_settings().database_url
+    with psycopg.connect(url) as a, psycopg.connect(url) as b:
+        a.execute(update, (one, first))
+        b.execute(update, (one, second))  # neither blocks the other
+        done = threading.Event()
+
+        def wait_for_first() -> None:
+            b.execute(update, (one, first))
+            done.set()
+
+        thread = threading.Thread(target=wait_for_first)
+        thread.start()
+        assert not done.wait(1.0)
+        waiting = db.execute(
+            "SELECT DISTINCT c.relname FROM pg_locks w "
+            "JOIN pg_stat_activity s ON s.pid = w.pid "
+            "LEFT JOIN pg_locks t ON t.pid = w.pid AND t.locktype = 'tuple' "
+            "LEFT JOIN pg_class c ON c.oid = t.relation "
+            "WHERE NOT w.granted"
+        ).fetchall()
+        db.commit()
+        assert waiting == [("entity",)]
+        a.commit()
+        thread.join(timeout=10)
+        assert done.is_set()
+        b.commit()
+    assert _copies(db) == {first: True, second: True}
+
+
+def test_readers_use_the_copy_only_once_complete(db: Any) -> None:
+    near, far = _entity(db, "near", 0.1), _entity(db, "far", math.pi / 2)
+    before = answer_mod._pool_distances_sql(db)
+    assert "cmap.entity e" in before
+    _fill(db)
+    after = answer_mod._pool_distances_sql(db)
+    assert "cmap.entity_vector" in after
+    question = vector_literal(_direction(0.0))
+    results = []
+    for sql in (before, after):
+        rows = db.execute(sql + " ORDER BY distance", (question, [near, far]))
+        results.append([(str(key), round(float(d), 3)) for key, d in rows.fetchall()])
+    db.commit()
+    assert results[0] == results[1]

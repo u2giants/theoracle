@@ -1,0 +1,130 @@
+"""A narrow half-precision copy of the entity vectors (#1920).
+
+``brain/sql/158`` keeps it current with a trigger; ``run_backfill`` fills it
+once for the entities that were already there. Readers use it only once
+``ready``: until then they score ``cmap.entity`` as before.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Callable
+from typing import Any
+
+import psycopg
+
+from brain.db import get_pool
+
+logger = logging.getLogger(__name__)
+
+# Small: a writer of one of these entities waits until the batch commits.
+BACKFILL_BATCH = 500
+BACKFILL_REST_S = 0.2
+BACKFILL_WAIT_S = 30.0  # after a failed batch, and while draining
+_START = "00000000-0000-0000-0000-000000000000"
+
+# Never waits for a row another transaction holds, so it cannot deadlock with a
+# writer; a row passed over here is found by the checking pass.
+_FILL_SQL = """
+WITH b AS MATERIALIZED (
+  SELECT id, embedding FROM cmap.entity WHERE id > %(after)s
+  ORDER BY id LIMIT %(size)s FOR SHARE SKIP LOCKED
+), gone AS (
+  DELETE FROM cmap.entity_vector v USING b
+  WHERE v.entity_id = b.id AND b.embedding IS NULL
+), kept AS (
+  INSERT INTO cmap.entity_vector AS v (entity_id, embedding)
+  SELECT id, embedding::halfvec(1024) FROM b WHERE embedding IS NOT NULL ORDER BY id
+  ON CONFLICT (entity_id) DO UPDATE SET embedding = excluded.embedding
+  WHERE v.embedding IS DISTINCT FROM excluded.embedding
+)
+SELECT count(*), (SELECT id FROM b ORDER BY id DESC LIMIT 1) FROM b
+"""
+
+# Missing, outdated and left-over copies in the next range, locking nothing.
+_CHECK_SQL = """
+WITH b AS MATERIALIZED (
+  SELECT id, embedding FROM cmap.entity WHERE id > %(after)s ORDER BY id LIMIT %(size)s
+)
+SELECT count(*), (SELECT id FROM b ORDER BY id DESC LIMIT 1),
+       count(*) FILTER (WHERE b.embedding::halfvec(1024) IS DISTINCT FROM v.embedding)
+FROM b LEFT JOIN cmap.entity_vector v ON v.entity_id = b.id
+"""
+
+
+def backfill_batch(conn: psycopg.Connection, size: int = BACKFILL_BATCH) -> bool:
+    """Fill or check the next ``size`` entities and commit; True once complete.
+
+    Complete means a whole checking pass found no missing or outdated copy.
+    """
+    conn.execute("SET LOCAL statement_timeout = '60s'")
+    after, checking, wrong, done_at = conn.execute(
+        "SELECT last_entity, checking, wrong, done_at "
+        "FROM cmap.entity_vector_backfill FOR UPDATE"
+    ).fetchone()
+    if done_at is not None:
+        conn.commit()
+        return True
+    params = {"after": after, "size": size}
+    if checking:
+        count, last, found = conn.execute(_CHECK_SQL, params).fetchone()
+        if found:
+            conn.execute(_FILL_SQL, params)
+        wrong += found
+    else:
+        count, last = conn.execute(_FILL_SQL, params).fetchone()
+    done = False
+    if count < size:  # the end of a pass
+        done = checking and wrong == 0
+        if checking and wrong:
+            logger.info("entity vector copy: %d rows to fix, checking again", wrong)
+        checking, wrong, last = True, 0, _START
+    conn.execute(
+        "UPDATE cmap.entity_vector_backfill SET last_entity = COALESCE(%s, last_entity), "
+        "checking = %s, wrong = %s, done_at = CASE WHEN %s THEN now() END",
+        (last, checking, wrong, done),
+    )
+    conn.commit()
+    return done
+
+
+def run_backfill(stop: threading.Event, should_pause: Callable[[], bool]) -> None:
+    """Fill the copy, then end; ``should_pause`` holds it during a drain.
+
+    It has its own thread, named ``brain-*`` so each batch also waits while a
+    question is answered. The position is saved, so it goes on after a restart.
+
+    One-time code: once ``done_at`` is set, delete this, ``backfill_batch``,
+    its thread in ``__main__`` and their tests.
+    """
+    while not stop.is_set():
+        try:
+            if should_pause():
+                stop.wait(BACKFILL_WAIT_S)
+                continue
+            with get_pool().connection() as conn:
+                if ready(conn):
+                    return
+                done = backfill_batch(conn)
+            if done:
+                with get_pool().connection() as conn:
+                    conn.execute("ANALYZE cmap.entity_vector")
+                    conn.commit()
+                logger.info("entity vector copy complete")
+                return
+        except Exception:  # noqa: BLE001 - the position is saved; try again
+            logger.warning("entity vector fill batch failed", exc_info=True)
+            stop.wait(BACKFILL_WAIT_S)
+            continue
+        stop.wait(BACKFILL_REST_S)
+
+
+def ready(conn: Any) -> bool:
+    """True once every entity with a vector has its copy."""
+    return (
+        conn.execute(
+            "SELECT 1 FROM cmap.entity_vector_backfill WHERE done_at IS NOT NULL"
+        ).fetchone()
+        is not None
+    )
