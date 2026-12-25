@@ -117,6 +117,9 @@ export function MapHome({ isAdmin }: { isAdmin: boolean }) {
           <Link className="underline" href="/map/flow" data-testid="company-flows-link">
             How the company runs
           </Link>
+          <Link className="underline" href="/map/playbook">
+            How each job works
+          </Link>
           <Link className="underline" href="/map/coverage">
             Still to learn
           </Link>
