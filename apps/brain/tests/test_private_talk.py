@@ -166,6 +166,20 @@ def _since(db: Any, when: str) -> None:
     db.execute("UPDATE cmap.worker_setting SET private_talk_since = %s WHERE id", (when,))
 
 
+def test_a_message_given_back_is_checked_however_old_it_is(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]]
+) -> None:
+    key, saved = chat
+    db.execute(
+        "UPDATE cmap.intake_item SET collected_at = '2000-01-01', "
+        "withdrawal_evidence = '{\"held_copy_released\": \"2026-12-25\"}' WHERE thread_key = %s",
+        (key,),
+    )
+    _since(db, "now()")
+    assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "created"
+    assert PRIVATE.encode() not in saved[0] and b"ships Friday" in saved[0]
+
+
 def test_a_stored_chat_gets_a_clean_version_and_the_old_one_is_withdrawn(
     db: Any, asked: list[str], chat: tuple[str, list[bytes]]
 ) -> None:

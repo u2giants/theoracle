@@ -473,12 +473,18 @@ def _withdraw_uncut(conn: Any, origin: str, key: str, keep: str | None) -> None:
 
 
 def _must_check(conn: Any, origin: str, key: str) -> bool:
-    """Whether an earlier version was cut or closed as private, so no new one goes in unchecked."""
+    """Whether the conversation is checked however old its messages are.
+
+    An earlier version was cut or closed as private, or a held email was given back
+    (``held_copies``): that one keeps its old collection date.
+    """
     return origin in PRIVATE_TALK_ORIGINS and bool(
         conn.execute(
             "SELECT EXISTS (SELECT 1 FROM cmap.source WHERE id = ANY(%s::uuid[]) "
-            "AND (private_checked OR quarantine_reason = 'private_paper'))",
-            (thread_source_ids(conn, origin, key),),
+            "AND (private_checked OR quarantine_reason = 'private_paper')) "
+            "OR EXISTS (SELECT 1 FROM cmap.intake_item WHERE origin = %s AND thread_key = %s "
+            "AND retracted_at IS NULL AND withdrawal_evidence ? 'held_copy_released')",
+            (thread_source_ids(conn, origin, key), origin, key),
         ).fetchone()[0]
     )
 
