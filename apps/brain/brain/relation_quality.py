@@ -10,17 +10,25 @@ and not expired or retracted (Step 3.3).
 Process, Step or Decision on the other. Step 3.1's ``cmap.person_role_map``
 links are not relations; they are reported separately as
 ``person_role_links``.
+
+What a relation joins comes from ``cmap.relation_fact`` (sql/113), as of the last
+status recompute: a relation written since then is counted after the next one.
+Reading ``cmap.mention`` instead ran past the statement timeout (#1920).
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+from brain.db import bulk_read
+
 CATCH_ALL = "APPLIES_TO"
 ACTOR_TYPES = ("Person", "Role")
 WORK_TYPES = ("Process", "Step", "Decision")
 STEP_TYPES = ("Step", "Process")
 COVERAGE_TYPES = ("Person", "Role", "Process", "Step")
+# The web page gives up after five minutes.
+MIX_TIMEOUT = "4min"
 
 _ACTIVE = "r.status = 'current' AND r.valid_to IS NULL AND r.retracted_at IS NULL"
 
@@ -30,37 +38,47 @@ _MIX = f"""
 WITH functions AS (
   SELECT id, key, name, sort FROM cmap.function
   WHERE CASE WHEN %(fid)s::uuid IS NULL THEN active ELSE id = %(fid)s::uuid END
-), active_edges AS (
-  SELECT r.chunk_id, r.rel_type, mf.entity_id AS from_id, mt.entity_id AS to_id,
-         ef.entity_type AS from_type, et.entity_type AS to_type
+), keyed AS (
+  -- A key is the entity's id, or "name|type" for a mention not linked to one.
+  SELECT r.chunk_id, r.rel_type,
+    CASE WHEN position('|' IN f.from_key) = 0 THEN f.from_key::uuid END AS from_id,
+    CASE WHEN position('|' IN f.to_key) = 0 THEN f.to_key::uuid END AS to_id
   FROM cmap.relation r
-  JOIN cmap.mention mf ON mf.id = r.from_mention_id
-  JOIN cmap.mention mt ON mt.id = r.to_mention_id
-  LEFT JOIN cmap.entity ef ON ef.id = mf.entity_id
-  LEFT JOIN cmap.entity et ON et.id = mt.entity_id
+  JOIN cmap.relation_fact f ON f.relation_id = r.id
   WHERE {_ACTIVE}
     AND (%(fid)s::uuid IS NULL OR EXISTS (
       SELECT 1 FROM cmap.chunk_function cf
       WHERE cf.chunk_id = r.chunk_id AND cf.function_id = %(fid)s::uuid))
+), active_edges AS (
+  SELECT k.chunk_id, k.rel_type,
+    CASE WHEN ef.entity_type = ANY(%(cov)s) THEN ef.id END AS from_id,
+    CASE WHEN et.entity_type = ANY(%(cov)s) THEN et.id END AS to_id,
+    (ef.entity_type = ANY(%(actor)s) AND et.entity_type = ANY(%(work)s))
+      OR (et.entity_type = ANY(%(actor)s) AND ef.entity_type = ANY(%(work)s)) AS who,
+    ef.entity_type = ANY(%(step)s) AND et.entity_type = ANY(%(step)s)
+      AND (ef.entity_type = 'Step' OR et.entity_type = 'Step') AS steps
+  FROM keyed k
+  LEFT JOIN cmap.entity ef ON ef.id = k.from_id
+  LEFT JOIN cmap.entity et ON et.id = k.to_id
 ), edges AS (
-  SELECT NULL::uuid AS fid, e.* FROM active_edges e WHERE %(fid)s::uuid IS NULL
+  SELECT NULL::uuid AS fid, rel_type, from_id, to_id, who, steps
+  FROM active_edges WHERE %(fid)s::uuid IS NULL
   UNION ALL
-  SELECT cf.function_id, e.* FROM active_edges e
+  SELECT cf.function_id, e.rel_type, e.from_id, e.to_id, e.who, e.steps
+  FROM active_edges e
   JOIN cmap.chunk_function cf ON cf.chunk_id = e.chunk_id
   JOIN functions f ON f.id = cf.function_id
 ), counts AS (
-  SELECT fid, rel_type, count(*) AS n,
-    count(*) FILTER (WHERE (from_type = ANY(%(actor)s) AND to_type = ANY(%(work)s))
-                        OR (to_type = ANY(%(actor)s) AND from_type = ANY(%(work)s))) AS who,
-    count(*) FILTER (WHERE from_type = ANY(%(step)s) AND to_type = ANY(%(step)s)
-                       AND (from_type = 'Step' OR to_type = 'Step')) AS steps
+  SELECT fid, rel_type, count(*) AS n, count(*) FILTER (WHERE who) AS who,
+         count(*) FILTER (WHERE steps) AS steps
   FROM edges GROUP BY fid, rel_type
 ), totals AS (
   SELECT fid, jsonb_object_agg(rel_type, n) AS by_type,
          sum(who) AS who, sum(steps) AS steps
   FROM counts GROUP BY fid
 ), linked AS (
-  SELECT fid, from_id AS id FROM edges UNION SELECT fid, to_id FROM edges
+  SELECT fid, from_id AS id FROM edges WHERE from_id IS NOT NULL
+  UNION SELECT fid, to_id FROM edges WHERE to_id IS NOT NULL
 ), entities AS (
   SELECT NULL::uuid AS fid, id, entity_type FROM cmap.entity
   WHERE %(fid)s::uuid IS NULL AND entity_type = ANY(%(cov)s)
@@ -71,7 +89,8 @@ WITH functions AS (
 ), coverage AS (
   SELECT e.fid, e.entity_type, count(*) AS n, count(l.id) AS with_relation
   FROM entities e
-  LEFT JOIN linked l ON l.id = e.id AND l.fid IS NOT DISTINCT FROM e.fid
+  LEFT JOIN linked l ON l.id = e.id
+    AND COALESCE(l.fid::text, '') = COALESCE(e.fid::text, '')
   GROUP BY e.fid, e.entity_type
 ), coverage_by_scope AS (
   SELECT fid, jsonb_object_agg(entity_type, jsonb_build_array(n, with_relation)) AS counts
@@ -115,16 +134,18 @@ def relation_mix(conn: Any, function_id: str | None = None) -> dict[str, Any]:
 
     A scoped person-role link counts once if either endpoint belongs to it.
     """
-    rows = conn.execute(
-        _MIX,
-        {
-            "fid": function_id,
-            "actor": list(ACTOR_TYPES),
-            "work": list(WORK_TYPES),
-            "step": list(STEP_TYPES),
-            "cov": list(COVERAGE_TYPES),
-        },
-    ).fetchall()
+    with bulk_read(conn):
+        conn.execute("SELECT set_config('statement_timeout', %s, true)", (MIX_TIMEOUT,))
+        rows = conn.execute(
+            _MIX,
+            {
+                "fid": function_id,
+                "actor": list(ACTOR_TYPES),
+                "work": list(WORK_TYPES),
+                "step": list(STEP_TYPES),
+                "cov": list(COVERAGE_TYPES),
+            },
+        ).fetchall()
     overall = _summary({}, 0, 0, {})
     functions = []
     for fid, key, name, by_type, who, steps, counts in rows:

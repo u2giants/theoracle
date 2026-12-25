@@ -53,10 +53,6 @@ MAX_LINES = 150
 MAX_LINE_CHARS = 600
 MAX_PASSAGES = 6
 MAX_PASSAGE_CHARS = 1500
-# The one setting for how long sending our files may take after the approval.
-# DesignFlow plans no days for it. Until the owner names a number, 1 to 4 days
-# are shown and not called late.
-FILES_ALLOWED_DAYS = 4
 MIN_BATCHES = 5  # fewer says nothing about how a step usually runs
 
 SUBMITTED = ("Concept Submitted", "Concept Resubmitted")
@@ -380,6 +376,16 @@ def _shown_date(
     passage = _quoted(entry, passages, sample.sku)
     if passage is None:
         return None
+    # A short quote can omit the exception elsewhere in the same message.
+    for clause in re.split(r"[.;!?](?=\s)|\bonly\b", passage["text"], flags=re.I):
+        if LEFT_OUT_RE.search(clause) and (
+            sample.sku in clause.upper()
+            or (not SKU_RE.search(clause.upper()) and (
+                re.search(r"\bthis (?:item|sku)\b", clause, re.I)
+                or _flat(str(entry["quote"])) in _flat(clause)
+            ))
+        ):
+            return None
     try:
         on = date.fromisoformat(str(entry.get("date")))
     except ValueError:
@@ -475,8 +481,8 @@ def judge(sample: Sample, reading: Reading, days: StageDays) -> Verdict:
     if order and files and ready < order <= files:
         ready = order
     wait = (ready - sample.approved).days
-    # Files sent, or photos taken, before the approval: sampling ran beside it, so the
-    # licensor's days held up nothing after our files went out.
+    # Early files do not establish whether sampling started or awaited approval.
+    # Leave the overlap unattributed.
     beside = sample.approved > min(files or sample.photos, sample.photos)
     held = (files or sample.submitted) if beside else sample.approved
     spans = {
@@ -484,33 +490,34 @@ def judge(sample: Sample, reading: Reading, days: StageDays) -> Verdict:
             "actual": _days(sample.reviews, sample.submitted, held), "allowed": review_allowed,
         },
         "our_revision": {
-            "actual": _days(sample.revisions, sample.submitted, sample.photos), "allowed": 0,
+            "actual": _days(sample.revisions, sample.submitted, sample.photos),
         },
     }
     if files:
         spans["files_sent"] = {
-            "actual": max(0, (files - ready).days), "allowed": FILES_ALLOWED_DAYS,
+            "actual": max(0, (files - ready).days),
         }
-        # Days we spent changing the design after the files went out are not the factory's.
-        changing = _days(sample.revisions, files, sample.photos)
+        start = max(files, sample.approved)
         spans["factory"] = {
-            "actual": (sample.photos - files).days - changing, "allowed": making_allowed,
+            "actual": max(0, (sample.photos - start).days), "allowed": making_allowed,
         }
     else:
         spans["cause_not_known"] = {
             "actual": (sample.photos - (sample.submitted if beside else ready)).days,
-            "allowed": FILES_ALLOWED_DAYS + making_allowed,
+            "allowed": making_allowed,
         }
-    allowed = review_allowed + FILES_ALLOWED_DAYS + making_allowed
+    # DesignFlow budgets only review and sampling. Show other elapsed time,
+    # but never rank it against an invented deadline.
+    allowed = review_allowed + making_allowed
     total = (sample.photos - sample.submitted).days
     if total <= allowed:
         return Verdict("on_time", total - allowed, spans)
     if total - wait <= allowed:
         return Verdict("waiting_for_order", total - wait - allowed, spans)
-    over = {step: s["actual"] - s["allowed"] for step, s in spans.items()}
+    over = {step: s["actual"] - s["allowed"] for step, s in spans.items() if "allowed" in s}
     worst = max(over, key=lambda step: over[step])
     # Days no recorded step covers, such as an approved design opened again.
-    unseen = total - wait - sum(s["actual"] for s in spans.values())
+    unseen = total - wait - sum(spans[step]["actual"] for step in over)
     step = worst if over[worst] > max(0, unseen) else "cause_not_known"
     return Verdict(step, total - wait - allowed, spans)
 
@@ -628,8 +635,6 @@ def refresh_late_samples(settings: Settings | None = None) -> dict[str, int]:
 
 STEP_WORDS = {
     "licensor_approval": "the licensor's approval",
-    "our_revision": "our revision after the licensor asked for changes",
-    "files_sent": "sending our design files to the factory",
     "factory": "making the sample at the factory",
 }
 
@@ -641,8 +646,6 @@ def _suggestion(step: str, by: str, name: str, spans: list[dict[str, int]]) -> s
     middle = statistics.median(actual)
     if middle <= allowed:
         return ""
-    if step in ("files_sent", "our_revision"):
-        return f"Shorten this step: it usually takes {middle:g} days, against {allowed}."
     if (step, by) not in (("factory", "product_type"), ("licensor_approval", "licensor")):
         return ""
     needed = actual[math.ceil(0.75 * len(actual)) - 1]
@@ -710,3 +713,38 @@ def load_record_gap(conn: Any, today: date | None = None) -> dict[str, int]:
         (since,),
     ).fetchone()
     return {"late": late, "not_recorded": unrecorded, "cause_hidden": hidden}
+
+
+def admin_report(conn: Any) -> dict[str, Any] | None:
+    """Show the latest review in the admin feed without exposing mail or item details."""
+    gap = load_record_gap(conn)
+    if not gap["late"]:
+        return None
+    counts = conn.execute(
+        "SELECT step, count(*), max(judged_at) FROM cmap.sample_delay "
+        "WHERE photos_on >= %s AND step NOT IN ('on_time', 'waiting_for_order', 'not_judged') "
+        "GROUP BY step ORDER BY count(*) DESC, step",
+        (date.today() - timedelta(days=WINDOW_DAYS),),
+    ).fetchall()
+    if not counts:
+        return None
+    judged = max(row[2] for row in counts)
+    lines = [
+        f"{gap['late']} late batches in the past year. Missing file dates hid the cause "
+        f"in {gap['cause_hidden']} batches.",
+        "Late items by main cause: " + ", ".join(
+            f"{STEP_WORDS.get(step, 'cause not known')} ({count})" for step, count, _ in counts
+        ),
+    ]
+    patterns = load_patterns(conn)[:10]
+    for pattern in patterns:
+        lines.append(
+            f"{pattern['name']} — {pattern['step_words']} exceeded the plan in "
+            f"{pattern['over']} of {pattern['batches']} batches by a median of "
+            f"{pattern['days_over']:g} days. {pattern['suggestion']}".rstrip()
+        )
+    return {
+        "id": "late_samples", "job_key": "late_samples", "name": "Late samples",
+        "status": "done", "started_at": judged.isoformat(), "error": None,
+        "summary_md": "\n".join(lines), "findings": patterns,
+    }
