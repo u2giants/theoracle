@@ -7,6 +7,7 @@ exists. No release of B1 while any of them fails.
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -183,6 +184,56 @@ def test_mandatory_erasure_beats_later_copy(db: Any) -> None:
     db.commit()
     assert again == item and not _active(db, item)
     assert mail_copies.usable_copies(db, item) == []
+
+
+@pytest.mark.parametrize("withdrawn_first", [False, True])
+def test_a_permanent_erasure_takes_the_answer_record(db: Any, withdrawn_first: bool) -> None:
+    """#2428: a withdrawal keeps who asked; an erasure leaves nothing, now or later."""
+    from brain.answer import answer as answer_mod
+
+    item = _copy(db, BOX_A, "pa", EMP_A)
+    origin, thread = db.execute(
+        "SELECT origin, thread_key FROM cmap.intake_item WHERE id = %s", (item,)
+    ).fetchone()
+    source = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, bytes, origin, external_ref, sha256) "
+        "VALUES ('text', 'Private title', 't.txt', 1, %s, %s, 'trace-2428') RETURNING id::text",
+        (origin, thread),
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, source_id) VALUES (%s, %s, %s) "
+        "ON CONFLICT (origin, thread_key) DO UPDATE SET source_id = EXCLUDED.source_id",
+        (origin, thread, source),
+    )
+    db.commit()
+
+    def write() -> None:
+        entry = {"id": "c1", "kind": "chunk", "source_id": source, "title": "Private title"}
+        answer_mod._write_trace({
+            "id": str(uuid.uuid4()), "surface": "web", "employee_id": None,
+            "question_hash": "h", "mode_used": "local", "lens": None,
+            "functions_consulted": [], "strategies_fired": [], "candidates_retrieved": [entry],
+            "items_kept_in_budget": [], "items_dropped_by_budget": [], "context_tokens": 1,
+            "supported_share": None, "latency_ms": 1, "source_ids": [source],
+            "constitution_version": None,
+        })
+
+    def cleared() -> list[Any]:
+        return db.execute("SELECT text_cleared_at IS NOT NULL FROM cmap.answer_trace").fetchall()
+
+    write()
+    assert cleared() == [(False,)]
+    if withdrawn_first:
+        mail_copies.remove_occurrence(db, TENANT, BOX_A, "pa", reason="folder_removal", evidence={})
+        db.commit()
+        write()
+        assert cleared() == [(True,), (True,)]
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "pa", reason="mandatory_erasure", evidence={}
+    )
+    db.commit()
+    write()
+    assert cleared() == []
 
 
 def test_mailbox_outage_preserves_authorized_history(db: Any) -> None:

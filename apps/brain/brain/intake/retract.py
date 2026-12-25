@@ -44,6 +44,79 @@ _WITHDRAWING_SQL = (
     "= hashtext('cmap.intake_source_changes')::bigint)"
 )
 
+# What a record of an answer keeps once a document it names is gone (#2428): who
+# asked, when, and which ids were used. Any other key, a title above all, may
+# hold the document's words.
+_TRACE_ITEM_KEYS = "{id,kind,source_id,source_ids,also_in,arms,rag_only,neighbor_of}"
+
+
+def _trace_ids_only(column: str) -> str:
+    return (
+        f"{column} = (SELECT COALESCE(jsonb_agg((SELECT jsonb_object_agg(k, v) "
+        f"FROM jsonb_each(item) AS pair(k, v) WHERE k = ANY('{_TRACE_ITEM_KEYS}'::text[])) "
+        f"ORDER BY n), '[]'::jsonb) "
+        f"FROM jsonb_array_elements({column}) WITH ORDINALITY AS items(item, n))"
+    )
+
+
+CLEAR_TRACE_SQL = (
+    "UPDATE cmap.answer_trace SET text_cleared_at = now(), "
+    + ", ".join(
+        _trace_ids_only(column)
+        for column in ("candidates_retrieved", "items_kept_in_budget", "items_dropped_by_budget")
+    )
+    + " WHERE text_cleared_at IS NULL AND source_ids && %(ids)s::uuid[]"
+)
+
+# A permanent erasure or an administrator's deletion leaves no record at all.
+DELETE_TRACE_SQL = "DELETE FROM cmap.answer_trace WHERE source_ids && %(ids)s::uuid[]"
+
+
+def permanently_gone(conn: Any, source_ids: Sequence[str]) -> bool:
+    """Whether one of these sources was deleted, or held a permanently erased message."""
+    ids = list(source_ids)
+    return bool(
+        conn.execute(
+            "SELECT (SELECT count(*) FROM cmap.source WHERE id = ANY(%(ids)s::uuid[])) < %(n)s "
+            "OR EXISTS (SELECT 1 FROM cmap.source s JOIN cmap.intake_item i "
+            "ON i.origin = s.origin AND i.thread_key = s.external_ref "
+            "WHERE s.id = ANY(%(ids)s::uuid[]) AND i.withdrawal_reason = 'mandatory_erasure') "
+            "OR EXISTS (SELECT 1 FROM cmap.intake_thread t JOIN cmap.intake_item i "
+            "ON i.origin = t.origin AND i.thread_key = t.thread_key "
+            "WHERE t.source_id = ANY(%(ids)s::uuid[]) "
+            "AND i.withdrawal_reason = 'mandatory_erasure') "
+            "OR EXISTS (SELECT 1 FROM cmap.message_file f JOIN cmap.intake_item i "
+            "ON i.origin = f.origin AND i.external_id = f.message_ref "
+            "WHERE f.source_id = ANY(%(ids)s::uuid[]) "
+            "AND i.withdrawal_reason = 'mandatory_erasure')",
+            {"ids": ids, "n": len(ids)},
+        ).fetchone()[0]
+    )
+
+
+def _forget_erased_answers(conn: Any, origin: str, external_id: str) -> None:
+    """Delete the answer records of a permanently erased message (#2428).
+
+    An earlier withdrawal of the same message only cleared their titles.
+    """
+    row = conn.execute(
+        "SELECT thread_key FROM cmap.intake_item WHERE origin = %s AND external_id = %s "
+        "AND withdrawal_reason = 'mandatory_erasure'",
+        (origin, external_id),
+    ).fetchone()
+    if row is None:
+        return
+    ids = [
+        str(found[0])
+        for found in conn.execute(
+            "SELECT id FROM cmap.source WHERE retracted_at IS NOT NULL AND (id = ANY(%s::uuid[]) "
+            "OR id IN (SELECT source_id FROM cmap.message_file "
+            "WHERE origin = %s AND message_ref = %s))",
+            (thread_source_ids(conn, origin, row[0]), origin, external_id),
+        ).fetchall()
+    ]
+    conn.execute(DELETE_TRACE_SQL, {"ids": ids})
+
 # Later-phase tables (047-053, #520 J1). Guarded with to_regclass so this
 # helper works before those migrations exist; each is invalidated when present.
 _LATER_INVALIDATIONS: tuple[tuple[str, str], ...] = (
@@ -112,7 +185,7 @@ _LATER_INVALIDATIONS: tuple[tuple[str, str], ...] = (
     ),
     (
         "cmap.answer_trace",
-        "DELETE FROM cmap.answer_trace WHERE source_ids && %(ids)s::uuid[]",
+        CLEAR_TRACE_SQL,
     ),
     (
         "cmap.business_term",
@@ -297,6 +370,9 @@ def retract_or_delete_source_data(
     forget_flow_words(conn, gone, live_threads)
     for regclass, sql in _LATER_INVALIDATIONS:
         if _exists(conn, regclass):
+            if hard_delete and sql is CLEAR_TRACE_SQL:
+                conn.execute(DELETE_TRACE_SQL, p)
+                continue
             conn.execute(sql, p)
     paths: list[str] = []
     if hard_delete:
@@ -372,6 +448,7 @@ def retract_intake_item(
         (origin, external_id),
     ).fetchone()
     if row is None:
+        _forget_erased_answers(conn, origin, external_id)
         return False
     thread_key, reason = row
     if origin in ("email", "teams_chat"):
@@ -397,6 +474,7 @@ def retract_intake_item(
     # Erased text must go at once, even where another message repeats it.
     others = () if reason == "mandatory_erasure" else ((origin, thread_key),)
     retract_or_delete_source_data(conn, source_ids, live_threads=others)
+    _forget_erased_answers(conn, origin, external_id)
     live = conn.execute(
         "SELECT count(*) FROM cmap.intake_item WHERE origin = %s AND thread_key = %s "
         "AND retracted_at IS NULL",
