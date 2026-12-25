@@ -478,6 +478,7 @@ def clickup_product_links(
 async def clickup_webhook(request: Request) -> dict[str, Any]:
     """ClickUp calls this on every task change; signed with the webhook's secret."""
     from brain.intake import clickup_path
+    from brain.intake.clickup_replies import queue_task
 
     body = await request.body()
     try:
@@ -496,6 +497,8 @@ async def clickup_webhook(request: Request) -> dict[str, Any]:
         ):
             raise HTTPException(status_code=401, detail="bad signature")
         n = clickup_path.insert_events(conn, clickup_path.webhook_events(payload))
+        if n and clickup_path.is_reply(payload):
+            queue_task(conn, str(payload["task_id"]))
         conn.commit()
     return {"recorded": n}
 

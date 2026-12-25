@@ -236,8 +236,6 @@ _MODEL_OVERRIDE: ContextVar[str | None] = ContextVar(
 # POP Admin already seats are used; this never seats a new model.
 FALLBACK_STAGES = ("reports", "recommend", "converse")
 _OUTAGE = re.compile(r"returned HTTP 5\d\d\b")
-# Relations that carry work across a function boundary (one hop only).
-HANDOFF_REL_TYPES = frozenset({"HANDS_OFF_TO", "PRECEDES"})
 # Alias seeding: word-boundary matches only, and never for short aliases.
 ALIAS_MIN_CHARS = 3
 _ALIAS_EDGE = r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])"
@@ -691,7 +689,13 @@ def _is_heading(text: str) -> bool:
     bare = text.strip("*_# \t")
     if not _has_factual_content(bare) or text.startswith("#") or bare.endswith((":", "：")):
         return True
-    return bool(re.fullmatch(rf"(?:{_LIST_MARKER})?\*\*[^*]*[^*.!?。！？]\*\*", text))
+    # Bold alone is ambiguous. Only treat short, nonnumeric labels as headings.
+    label = re.fullmatch(rf"(?:{_LIST_MARKER})?\*\*([^*\d.!?。！？]+)\*\*", text)
+    if not label or len(label[1].split()) > 3:
+        return False
+    return not re.search(
+        r"\b(?:is|are|was|were|has|have|must|will|can)\b", label[1], re.I
+    )
 
 
 def _needs_priority(sentence: str) -> bool:
@@ -1166,13 +1170,13 @@ def _verify_support_inner(
                 or _MARKER.search(sentence)
             )
         ):
+            heading = UNCITED_TAG in sentence and _is_heading(sentence)
             if UNCITED_TAG in sentence:
-                uncited += not _is_heading(sentence)
+                uncited += not heading
             else:
                 # One the check never reached says nothing about what is known.
                 lost += index not in sentence_by_index or verdicts.get(index) is not None
-            # Still listed when it looks like a heading: a bold claim can look like one.
-            if not calc_failed and _has_factual_content(
+            if not calc_failed and not heading and _has_factual_content(
                 sentence.removesuffix(UNCITED_TAG).strip().strip("*_# ")
             ):
                 topic = _MARKER.sub("", sentence.removesuffix(UNCITED_TAG)).strip()

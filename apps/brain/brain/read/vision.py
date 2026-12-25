@@ -227,11 +227,11 @@ def visual_read(
     """
     cfg = settings if settings is not None else get_settings()
     image_bytes, media_type = flatten_alpha(image_bytes, media_type)
+    image_bytes, media_type = fit_limits(image_bytes, media_type)
     try:
         check_picture(image_bytes)  # before any provider sees it (#2047)
     except PictureScreenError as exc:
         raise VisionError(str(exc)) from exc
-    image_bytes, media_type = fit_limits(image_bytes, media_type)
     encoded = base64.b64encode(image_bytes).decode("ascii")
     messages: list[dict[str, Any]] = [
         {

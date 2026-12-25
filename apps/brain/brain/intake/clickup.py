@@ -33,6 +33,7 @@ from brain.intake.screen import safe_title, screen
 from brain.intake.sizing import (
     CLICKUP,
     clickup_member,
+    comment_replies,
     involves,
     resolve_people,
     task_comments,
@@ -136,6 +137,61 @@ def task_items(task: dict, comments: list[dict]) -> list[dict]:
     return items
 
 
+def with_replies(
+    c: httpx.Client, comments: list[dict], counts: Counts | None = None
+) -> list[dict]:
+    """The comments plus the replies inside them, which ClickUp lists apart (#2596).
+
+    A reply carries ``parent_comment_id``. A comment whose replies ClickUp
+    refuses is counted in ``comment_errors``; any other failure raises.
+    """
+    out = list(comments)
+    for cm in comments:
+        if not int(cm.get("reply_count") or 0):
+            continue
+        cid = str(cm["id"])
+        try:
+            replies = comment_replies(c, cid)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in (403, 404):
+                raise
+            if counts is not None:
+                counts.comment_errors += 1
+            continue
+        out.extend({**reply, "parent_comment_id": cid} for reply in replies)
+    return out
+
+
+def gone_replies(conn: psycopg.Connection, items: list[dict]) -> list[str]:
+    """Stored replies that ClickUp no longer lists under a comment just read.
+
+    Only where the replies read match the comment's own ``reply_count``, so a
+    refused or partial read never removes one.
+    """
+    comments = [it for it in items if it["external_id"].startswith("comment:")]
+    gone: list[str] = []
+    for it in comments:
+        count = it["raw"].get("reply_count")
+        if count is None or it["raw"].get("parent_comment_id"):
+            continue
+        cid = it["external_id"].removeprefix("comment:")
+        live = [
+            r["external_id"]
+            for r in comments
+            if r["raw"].get("parent_comment_id") == cid
+        ]
+        if int(count) != len(live):
+            continue
+        rows = conn.execute(
+            "SELECT external_id FROM cmap.intake_item WHERE origin = 'clickup' "
+            "AND thread_key = %s AND raw->>'parent_comment_id' = %s "
+            "AND retracted_at IS NULL AND NOT (external_id = ANY(%s))",
+            (it["thread_key"], cid, live),
+        ).fetchall()
+        gone.extend(r[0] for r in rows)
+    return gone
+
+
 def collect(
     c: httpx.Client,
     people: list[tuple[str, str]],
@@ -194,7 +250,7 @@ def collect(
             if not involves(task, wanted, comments):
                 continue
             seen.add(tid)
-            yield task, task_items(task, comments)
+            yield task, task_items(task, with_replies(c, comments, counts))
 
 
 _UPSERT_ITEM = """
@@ -309,7 +365,7 @@ def collect_workspace(
                 if counts is not None:
                     counts.comment_errors += 1
                 comments = []
-            yield task, task_items(task, comments)
+            yield task, task_items(task, with_replies(c, comments, counts))
 
 
 @dataclass

@@ -329,14 +329,6 @@ def _queue_reply(conn: Any, conversation_id: str, payload: dict[str, Any]) -> bo
     return row is not None
 
 
-def queue_reply(conversation_id: str, **extra: Any) -> bool:
-    """Queue the reply composer for a conversation in the interview lane."""
-    with get_pool().connection() as conn:
-        return _queue_reply(
-            conn, conversation_id, {"conversation_id": conversation_id, **extra}
-        )
-
-
 def awaits_reply(source_id: str) -> bool:
     """True when this source is the answer of a conversation in processing."""
     with get_pool().connection() as conn:

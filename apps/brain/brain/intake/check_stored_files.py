@@ -5,7 +5,8 @@ Run inside the brain container:
     python -m brain.intake.check_stored_files --limit 1000            counts only
     python -m brain.intake.check_stored_files --limit 1000 --write    keeps the answers
 
-``--origin clickup`` takes the files of one place only.
+``--origin clickup`` takes the files of one place only. ``--again tables`` takes instead
+the workbooks and ZIPs that an older version of the check kept, ``--again all`` every file.
 
 ``--write`` marks a file ``passed`` or ``unreadable`` and closes a private one the
 reversible way (``visibility.close_private_paper``). It takes files not checked
@@ -26,10 +27,17 @@ THREADS = 4
 PENDING_SQL = """
 SELECT s.id::text FROM cmap.source s
 WHERE s.origin = ANY(%s) AND s.provider_item_type = 'attachment'
-AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace' AND s.file_check IS NULL
+AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace' AND {which}
 AND EXISTS (SELECT 1 FROM cmap.chunk c WHERE c.source_id = s.id)
 ORDER BY s.id LIMIT %s
 """
+UNCHECKED = "s.file_check IS NULL"
+OLDER = (
+    "s.file_check IS NOT NULL AND s.file_check_version IS NOT NULL "
+    f"AND s.file_check_version NOT IN ('{papers.VERSION}', '{papers.BY_HAND}')"
+)
+TABLES = r" AND s.original_filename ~* '\.(xlsx|xls|xlsm|xlsb|csv|ods|zip)$'"
+WHICH = {None: UNCHECKED, "all": OLDER, "tables": OLDER + TABLES}
 
 
 def _check(source_id: str, write: bool) -> str:
@@ -44,10 +52,13 @@ def _check(source_id: str, write: bool) -> str:
     return checked
 
 
-def run(limit: int, *, write: bool = False, origin: str | None = None) -> Counter[str]:
+def run(
+    limit: int, *, write: bool = False, origin: str | None = None, again: str | None = None
+) -> Counter[str]:
     origins = [origin] if origin else list(papers.CHECKED_ORIGINS)
     with get_pool().connection() as conn:
-        rows = conn.execute(PENDING_SQL, (origins, limit)).fetchall()
+        pending = PENDING_SQL.format(which=WHICH[again])
+        rows = conn.execute(pending, (origins, limit)).fetchall()
     with ThreadPoolExecutor(THREADS) as pool:
         return Counter(pool.map(lambda row: _check(row[0], write), rows))
 
@@ -57,8 +68,10 @@ def main() -> None:
     parser.add_argument("--limit", type=int, required=True)
     parser.add_argument("--origin", choices=papers.CHECKED_ORIGINS)
     parser.add_argument("--write", action="store_true")
+    parser.add_argument("--again", choices=("tables", "all"))
     args = parser.parse_args()
-    for name, count in run(args.limit, write=args.write, origin=args.origin).most_common():
+    found = run(args.limit, write=args.write, origin=args.origin, again=args.again)
+    for name, count in found.most_common():
         print(f"{count:6} {name}")
 
 

@@ -219,6 +219,52 @@ def test_private_words_deep_in_a_long_file_are_shown_to_the_model() -> None:
     assert "net pay of Jane Sample" in shown and len(shown) < 8000
 
 
+def test_every_sheet_and_every_stretch_is_judged_by_itself(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A sheet with everybody's pay stood unseen between business sheets (#2047)."""
+    asked: list[str] = []
+
+    def ask(text: str, criteria: dict[str, str], instructions: str = "") -> str:
+        asked.append(text)
+        return private_papers.PAY if "Jane Sample" in text else private_papers.BUSINESS
+
+    monkeypatch.setattr(private_papers, "_ask", ask)
+    business = "| Printed canvas | 12x16 | 400 |\n" * 100
+    pay = "| | Jane Sample | John Example |\n| 3/1 - 3/14 | 2,398.58 | 1,100.00 |"
+
+    def judged(*sheets: str, kind: str = "sheet") -> str:
+        parts = [(text, {kind: str(n)}) for n, text in enumerate(sheets)]
+        return private_papers.verdict_on(private_papers.split_papers(parts))
+
+    for kind in ("sheet", "page"):
+        assert judged(business, business, kind=kind) == private_papers.PASSED
+        assert judged(business, business, pay, business, kind=kind) == private_papers.PAY
+    # Rows in the middle of one long sheet are shown too, whatever their words.
+    asked.clear()
+    rows = [f"| Item {n} | {n} |" for n in range(5000)]
+    assert judged("\n".join(rows)) == private_papers.PASSED
+    assert "| Item 25" in asked[0] and len(asked[0]) < 8000
+    # Nearly empty sheets say nothing; one that cannot be read keeps the file from passing.
+    assert judged(business, "| 0 |") == private_papers.PASSED
+    assert judged(business, "~^ ¤¬ a§ " * 60) == private_papers.UNREADABLE
+    # Too many parts to look at all of them: the file does not pass by itself.
+    many = [business] * (private_papers.MAX_PARTS + 1)
+    assert judged(*many) == private_papers.TOO_LONG not in private_papers.KEPT
+    assert judged(*many, kind="range") == private_papers.PASSED  # a CSV is one sheet
+
+
+def test_the_place_of_a_removed_password_is_not_a_login(monkeypatch: pytest.MonkeyPatch) -> None:
+    shown: list[str] = []
+
+    def answer(text: str, *a: Any, **k: Any) -> dict[str, Any]:
+        shown.append(text)
+        return {"answers": {"paper": {"choice": private_papers.BUSINESS}}}
+
+    monkeypatch.setattr(decisions, "post_decision", answer)
+    text = "Policy notice. Access code: [password removed]"
+    assert private_papers.verdict([text]) == private_papers.PASSED
+    assert "password" not in shown[0]
+
+
 def test_the_end_of_a_long_form_is_shown_to_the_model() -> None:
     assert "Jane Sample" in private_papers.excerpt(["form text\n" * 5000 + "Jane Sample"])
 
@@ -327,6 +373,17 @@ def test_stored_files_are_counted_first_and_marked_only_when_asked(
     assert _scope(db, task_file)[3] == "passed"
     db.commit()
     assert check_stored(10, write=True) == {}
+    # After the check has changed, the workbooks it kept are judged again, once.
+    old = "UPDATE cmap.source SET file_check_version = '1', original_filename = %s WHERE id = %s"
+    db.execute(old, ("May.XLSX", sales))
+    db.execute(old, ("May.pdf", task_file))
+    db.commit()
+    assert check_stored(10, write=True, again="tables") == {"passed": 1}
+    assert _check_of(db, sales)[1] == private_papers.VERSION
+    assert _check_of(db, task_file)[1] == "1"
+    db.commit()
+    assert check_stored(10, write=True, again="tables") == {}
+    assert check_stored(10, again="all") == {"passed": 1}
 
 
 def test_a_new_check_keeps_the_mark_of_a_file_someone_looked_at(
@@ -467,6 +524,72 @@ def test_the_switch_hides_files_that_did_not_pass_and_brings_them_back(db: Any) 
     finally:
         db.rollback()
         _switch(db, False)
+
+
+def test_an_expense_form_with_a_salary_is_closed_without_asking(monkeypatch: Any) -> None:
+    """Owner ruling Q126: the form reads as a business paper, but shows one person's pay."""
+    asked: list[Any] = []
+
+    def ask(text: str, criteria: dict[str, str], instructions: str = "") -> str:
+        if criteria is private_papers.PAY_CRITERIA:
+            return private_papers.BUSINESS
+        asked.append(text)
+        return private_papers.BUSINESS
+
+    monkeypatch.setattr(private_papers, "_ask", ask)
+    form = (
+        "| From: Sampletown |  |  |  |\n|  | Month-Year | G/L Acct | USD amount |\n"
+        "| Salary-Licensed |  | 10000-000-SY00-00 | {} |\n"
+        "| Expenses-Licensed |  | 10000-000-TV00-00 | 120.5 |"
+    )
+    assert private_papers.verdict([form.format("1,234.5")]) == private_papers.PAY
+    assert not asked
+    # The empty form, and a company budget with one line for wages, are business papers.
+    budget = "| Budget | 2026 |\n| --- | --- |\n| Salary and burden | 500000 |\n| Rent | 90000 |"
+    for text in (form.format(""), budget):
+        assert private_papers.verdict([text]) == private_papers.PASSED
+    assert len(asked) == 2
+
+
+def test_one_persons_pay_inside_a_business_account_closes_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Q126: one line for all wages stays; a line with a named person's pay does not."""
+    asked: list[str] = []
+
+    def ask(text: str, criteria: dict[str, str], instructions: str = "") -> str:
+        if criteria is not private_papers.PAY_CRITERIA:
+            return private_papers.BUSINESS
+        asked.append(text)
+        return private_papers.PAY if "sample" in text.lower() else private_papers.BUSINESS
+
+    monkeypatch.setattr(private_papers, "_ask", ask)
+    rent = "\n".join(f"| Rent {n} | {n}000 |" for n in range(200))
+    company = f"{rent}\n| Total salary | 500000 |"
+    person = f"{rent}\n| WIRE TO JANE SAMPLE REF SALARY MAY | 4,120.55 |\n{rent}"
+    assert private_papers.verdict([company]) == private_papers.PASSED
+    assert private_papers.verdict([company, person]) == private_papers.PAY
+    # A word without any amount near it is not asked about, and no question is long.
+    before = len(asked)
+    assert private_papers.verdict(["Salary\nOffice rent"]) == private_papers.PASSED
+    assert len(asked) == before and max(map(len, asked)) < 8000
+    # Sometimes only the name of the file says what the amounts are.
+    sheet = "| Example Stores | 40,000.00 | 1,200.00 |"
+    assert private_papers.verdict([sheet]) == private_papers.PASSED
+    assert private_papers.verdict([sheet], "Sample_Commission_May.xlsx") == private_papers.PAY
+    # Or the name of the sheet, when it holds only names, dates and amounts.
+    rows = "| | Jane Sample | John Example |\n| 3/1 - 3/14 | 2,398.58 | 1,100.00 |"
+    papers = private_papers.split_papers([(company, {"sheet": "A"}), (rows, {"sheet": "Employees"})])
+    assert private_papers.verdict_on(papers) == private_papers.PAY
+    assert asked[-1].startswith("SHEET NAME: Employees")
+    # And a table is asked about even when no word in it or on it speaks of pay.
+    papers = private_papers.split_papers([(company, {"sheet": "A"}), (rows, {"sheet": "Sheet7"})])
+    assert private_papers.verdict_on(papers) == private_papers.PAY
+    # Or the name of one file inside a ZIP.
+    for name, found in (("Sample_Commission.xlsx", private_papers.PAY), ("a.xlsx", "passed")):
+        parts = [(company, {"sheet": "Year"}), (sheet, {"archive_member": name})]
+        papers = private_papers.split_papers(parts)
+        assert private_papers.verdict_on(papers, "May.zip") == found
 
 
 def test_a_refused_file_stays_out_until_an_email_allows_it(db: Any) -> None:

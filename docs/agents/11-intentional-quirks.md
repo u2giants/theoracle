@@ -380,7 +380,15 @@ Code: `apps/brain/brain/intake/private_papers.py`, `closed_as_private`, `checked
   picture, that has not passed is not shown and not used for answers. It changes no file, so off brings all back.
   `source_visible_sql` and `LIVE_SOURCE_SQL` carry it. Code that builds or keeps stored text passes
   `unchecked_files=True` or keeps its own filter, so the switch never clears or rewrites a report.
-- Each paper inside a ZIP is judged by itself, and one private paper refuses the whole ZIP.
+- A business paper is asked about once more when an amount stands near a pay word, also in its file name or the name of a sheet: one
+  line with a named person's pay closes the whole file (Q126). A total for a company or department does not. The
+  staff expense form with a salary filled in (`PAY_LINE`) is closed without asking, because the model passes it.
+- Each file inside a ZIP, each sheet and each 4,000-character stretch of a document without sheets is judged by
+  itself. One private part refuses the whole file, and it passes only when every readable part passes. A table is always asked
+  about pay as well, because a staff sheet can hold only names, dates and amounts under any sheet name. More than
+  `MAX_PARTS` parts is `too_long`: refused, never passed unseen. After the check changes, raise `VERSION`;
+  `check_stored_files --again tables` (or `all`) judges the stored files again.
+- Bills and payment slips for one person's own work are refused too, and so is a contract that states what one freelancer charges, also under a one-person company's name (owner ruling Q157). A supplier or factory that is not one person passes.
 - Email and chat conversations themselves are not covered. Of the ClickUp files,
   the switch above hides only `unreadable` ones that nobody looked at (`file_check_version = 'hand'`).
 - `cmap.worker_setting.hide_refused_files` is off by default. On, a file whose email did not allow it (owner
