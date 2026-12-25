@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -449,10 +450,11 @@ def test_run_project_creates_indexes_before_nodes_and_edges(monkeypatch: Any) ->
         project_mod, "_create_object_links", lambda graph, links: calls.append("links")
     )
     monkeypatch.setattr(project_mod, "_client", lambda cfg: object())
+    graph = SimpleNamespace(query=calls.append)
     monkeypatch.setattr(
         project_mod,
         "_drop",
-        lambda client: (calls.append("drop"), object())[1],
+        lambda client: (calls.append("drop"), graph)[1],
     )
     monkeypatch.setattr(
         project_mod,
@@ -473,7 +475,7 @@ def test_run_project_creates_indexes_before_nodes_and_edges(monkeypatch: Any) ->
 
     stats = run_project()
     assert stats == {"nodes": 1, "edges": 1, "object_links": 0, "version": 52}
-    assert calls == ["drop", "indexes", "nodes", "edges", "links"]
+    assert calls == ["drop", "indexes", "nodes", "edges", "links", "CREATE (:ProjectionReady)"]
 
 
 def test_map_eligible_false_excluded_from_projection(db: Any) -> None:

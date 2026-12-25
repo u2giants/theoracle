@@ -15,6 +15,7 @@ from redis.exceptions import RedisError
 
 from brain.flow_understanding import is_stale, load_main_flows
 from brain.gaps import load_gaps
+from brain.graph.project import ProjectionError
 from brain.graph.query import linked_things
 from brain.insights import _step_before, load_insights
 from brain.visibility import source_visible_sql
@@ -201,9 +202,9 @@ def build_playbook(
     try:
         links = linked_things([*me, *processes], list(LINKS), list(SECTIONS))
         links_missing = False
-    except (RedisError, OSError) as exc:
+    except (ProjectionError, RedisError, OSError) as exc:
         # The steps are what people open the page for; the page says what is missing.
-        logger.warning("job page without its links, the graph did not answer: %s", exc)
+        logger.warning("job page without its links, graph unavailable: %s", exc)
         links, links_missing = [], True
     names = {job["name"], *(r["name"] for r in job["linked"] if job["type"] == "Person")}
     return {
