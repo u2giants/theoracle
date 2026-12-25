@@ -6,8 +6,11 @@ checked after it is opened and before any passage is stored. A number shaped
 like a social security number refuses the file without asking a model. Anything
 else is one choice by the cheap Decisions seat, and an unsure answer refuses.
 Business reports pass (owner ruling Q111). A file that shows a password or other
-login details is refused the same way. Text nobody can read says nothing about
-the file, so it is ``UNREADABLE``: never refused, and never passed either.
+login details is refused the same way. Every sheet of a workbook and every stretch of a
+long document is judged by itself, and the file passes only when all of them do: a sheet
+with everybody's pay once stood unseen behind a dozen business sheets. Text nobody can
+read says nothing about the file, so it is ``UNREADABLE``: never refused, and never passed
+either.
 """
 
 from __future__ import annotations
@@ -21,18 +24,22 @@ HEAD_CHARS = 3000
 TAIL_CHARS = 1000  # a filled-in form often keeps the answers at its end
 WINDOW_CHARS = 400
 MAX_WINDOWS = 8
+MIDDLE_WINDOWS = 4  # rows between the start and the end of a long sheet
+PART_CHARS = HEAD_CHARS + TAIL_CHARS  # a stretch of a document, seen as a whole
+MAX_PARTS = 250  # about $0.05; a file with more does not pass by itself
 BUSINESS = "business"
 NOTHING_PERSONAL = "nothing_personal"
 KEEP = (BUSINESS, NOTHING_PERSONAL)
 IDENTITY = "person_identity"
 PAY = "person_pay"
 LOGIN = "login_details"
+TOO_LONG = "too_long"
 CHECKED_ORIGINS = ("email", "teams_chat", "clickup")
 PASSED = "passed"
 PRIVATE = "private"
 UNREADABLE = "unreadable"
 KEPT = (PASSED, UNREADABLE)  # every other answer closes the file
-VERSION = "3"  # stored with each verdict; raise it when the question changes
+VERSION = "4"  # stored with each verdict; raise it when the question changes
 BY_HAND = "hand"  # someone looked at the file; no later check replaces it
 MIN_LETTERS = 12  # fewer say nothing about the file
 MIN_LETTER_SHARE = 0.55  # broken scans are mostly signs
@@ -56,11 +63,14 @@ PAY_LINE = re.compile(
 # Words beside which a business paper may still state one person's pay (Q126).
 PAY_CUE = re.compile(
     r"\b(?:salary|salaries|payroll|bonus(?:es)?|wages?|commissions?|comm|hourly rate|gross pay|"
-    r"net pay|raise)\b|^SHEET NAME: |工资|奖金|薪|佣金|提成",
+    r"net pay|raise|base rate|wire to|services (?:from|for) (?:the )?(?:week|month|date))\b|"
+    r"^SHEET NAME: |工资|奖金|薪|佣金|提成",
     re.IGNORECASE | re.MULTILINE,
 )
 # A pay table can hold only names, dates and amounts; then the sheet's name says what it is.
-_PAY_SHEET = re.compile(r"employee|staff|payroll|salar|wage|commission|bonus|timesheet", re.IGNORECASE)
+_PAY_SHEET = re.compile(
+    r"employee|staff|payroll|salar|wage|commission|bonus|timesheet", re.IGNORECASE
+)
 _AMOUNT = re.compile(r"\d[.,]\d|[$¥€]\s?\d|\d{3}")
 PAY_WINDOW = 300
 PAY_BLOCK = 3500
@@ -92,14 +102,21 @@ PAY_CRITERIA = {
         "Yes: an amount of salary, wage, bonus, commission or hourly pay stands next to a "
         "person or belongs to one: a bank transfer to a person marked salary, a line with a "
         "person's name and a payroll cost, a salesperson's own commission report, a bill or "
-        "payment marked as one person's commission, a salary line on one person's expense form "
-        "or invoice, a sheet about employees with their names and an amount for each pay period."
+        "payment marked as one person's commission (also as COMM), a salary line on one "
+        "person's expense form or invoice, a bank wire to a private person or to a studio "
+        "named with that person, a line or bill for one person's services for a week, a month "
+        "or a number of hours, a sheet about employees with their names and an amount for "
+        "each pay period, a table of people's names with regular dates or periods and an "
+        "amount for each, whatever the table is called."
     ),
     BUSINESS: (
         "No: totals for a company or department, names of ledger accounts, a factory audit "
         "about wage rules or average wages, a handbook, policy or contract that explains how "
-        "pay works, a commission or fee for a company, broker or bank, a payroll provider's "
-        "invoice, or the word stands there without anybody's amount."
+        "pay works, a commission or fee for a company, broker or bank, a wire or bill for "
+        "goods, freight, royalties or guarantees, a wire to a company, factory, licensor or "
+        "brand, or between the company's own accounts, even when a contact's name follows, "
+        "sales, orders, items or quotes listed by salesperson, buyer or customer, a list of "
+        "contacts, a payroll provider's invoice, or the word stands there without anybody's amount."
     ),
 }
 CRITERIA: dict[str, str] = {
@@ -124,6 +141,15 @@ CRITERIA: dict[str, str] = {
         "bonus list, wage or hours sheet used to pay people, a commission or pay letter, a "
         "commission report of one salesperson, or one person's expense report that also "
         "lists that person's salary or bonus."
+    ),
+    # Stays out until the owner decides on freelancers (Q157).
+    "person_work_bill": (
+        "A bill for one person's own work, or proof that it was paid: an invoice, receipt, "
+        "bank wire, transfer or PayPal slip where the one who is paid is a private person, a "
+        "freelancer, or a business that carries that person's name, for design work, sales "
+        "work, services, hours or a month. Not a bill from or a payment to a factory, "
+        "supplier, licensor, shipper, agency, shop, public office or other company, even when a person is named "
+        "as its contact."
     ),
     "person_tax": (
         "A person's or a couple's own tax paper: a tax return, tax estimate, W-2, 1099, "
@@ -180,16 +206,23 @@ class PrivateCheckUnavailableError(RuntimeError):
 
 
 def excerpt(texts: list[str]) -> str:
-    """The start of the file, the places that use a private paper's words, and its end."""
+    """The start, the places that use a private paper's words, some of the middle, the end."""
     text = "\n".join(texts)
-    parts, end = [text[:HEAD_CHARS]], HEAD_CHARS
+    places: list[int] = []
     for match in _CUE.finditer(text, HEAD_CHARS):
-        if len(parts) > MAX_WINDOWS:
+        if len(places) == MAX_WINDOWS:
             break
-        if match.start() < end:
+        if not places or match.start() >= places[-1] + WINDOW_CHARS:
+            places.append(match.start() - WINDOW_CHARS // 2)
+    step = (len(text) - PART_CHARS) // (MIDDLE_WINDOWS + 1)
+    if step > WINDOW_CHARS:
+        places += [HEAD_CHARS + step * n for n in range(1, MIDDLE_WINDOWS + 1)]
+    parts, end = [text[:HEAD_CHARS]], HEAD_CHARS
+    for place in sorted(places):
+        if place + WINDOW_CHARS <= end:
             continue
-        start = max(end, match.start() - WINDOW_CHARS // 2)
-        end = start + WINDOW_CHARS
+        start = max(end, place)
+        end = place + WINDOW_CHARS
         parts.append(text[start:end])
     parts.append(text[max(end, len(text) - TAIL_CHARS) :])
     return "\n[...]\n".join(parts)
@@ -197,13 +230,19 @@ def excerpt(texts: list[str]) -> str:
 
 def without_broken_signs(text: str) -> str:
     """The text without the invisible signs a broken PDF font leaves for letters."""
-    return "".join(" " if unicodedata.category(c)[0] == "C" and c != "\n" else c for c in text)
+    return "".join(
+        " " if unicodedata.category(c)[0] == "C" and c != "\n" else c for c in text
+    )
+
+
+def _letters(texts: list[str]) -> int:
+    return sum(c.isalnum() for t in texts for c in t)
 
 
 def readable(texts: list[str]) -> bool:
     """Whether there is enough real text to judge the file by."""
     signs = [c for t in texts for c in t if not c.isspace() and c not in "|-_.*#"]
-    letters = sum(c.isalnum() for c in signs)
+    letters = _letters(texts)
     return letters >= MIN_LETTERS and letters >= MIN_LETTER_SHARE * len(signs)
 
 
@@ -242,18 +281,24 @@ def verdict(texts: list[str], name: str = "") -> str:
         return UNREADABLE
     if all(BARCODE.fullmatch(t) for t in texts):
         return PASSED
-    choice = _ask(excerpt(texts), CRITERIA)
+    shown = excerpt(texts)
+    choice = _ask(shown, CRITERIA)
     clean = [without_broken_signs(t) for t in texts]
     if choice == UNREADABLE and readable(clean):
         # Enough text to ask once more. Scrambled private papers come out as nothing
         # personal here, so that answer still says nothing about the file (#2047).
-        choice = _ask(excerpt(clean), {k: v for k, v in CRITERIA.items() if k != UNREADABLE})
+        choice = _ask(
+            excerpt(clean), {k: v for k, v in CRITERIA.items() if k != UNREADABLE}
+        )
         if choice == NOTHING_PERSONAL:
             return UNREADABLE
     if choice not in KEEP:
         return choice
     # A business paper as a whole can still have a line with one person's pay.
-    if any(_ask(b, PAY_CRITERIA, PAY_QUESTION) == PAY for b in pay_blocks(texts, name)):
+    # A table of names, dates and amounts can be pay without any word that says so.
+    tables = [shown] if re.search(r"^\|", shown, re.MULTILINE) else []
+    blocks = pay_blocks(texts, name) + tables
+    if any(_ask(b, PAY_CRITERIA, PAY_QUESTION) == PAY for b in blocks):
         return PAY
     return PASSED if readable(clean if choice == BUSINESS else texts) else UNREADABLE
 
@@ -263,7 +308,9 @@ def _ask(text: str, criteria: dict[str, str], instructions: str = QUESTION) -> s
     from brain.decisions import post_decision  # noqa: PLC0415
 
     question: dict[str, Any] = {
-        "type": "choice", "instructions": instructions, "criteria": criteria,
+        "type": "choice",
+        "instructions": instructions,
+        "criteria": criteria,
     }
     answer = post_decision(
         f"FILE TEXT:\n{text}",
@@ -274,13 +321,16 @@ def _ask(text: str, criteria: dict[str, str], instructions: str = QUESTION) -> s
     )
     choice = str(((answer.get("answers") or {}).get("paper") or {}).get("choice") or "")
     if choice not in criteria:
-        raise PrivateCheckUnavailableError("the private paper check gave no usable answer")
+        raise PrivateCheckUnavailableError(
+            "the private paper check gave no usable answer"
+        )
     return choice
 
 
 def split_papers(passages: Iterable[tuple[str, dict[str, Any]]]) -> list[list[str]]:
-    """The passages of each paper: a ZIP holds several, and one can hide among the others."""
-    papers: dict[str | None, list[str]] = {}
+    """The parts to judge: each file of a ZIP, each sheet, each stretch of a long text."""
+    papers: dict[tuple[Any, str, int], list[str]] = {}
+    stretch: dict[Any, tuple[int, int]] = {}  # its number and length so far, per file
     for text, locator in passages:
         sheet = str(locator.get("sheet") or "")
         if _PAY_SHEET.search(sheet):
@@ -289,20 +339,29 @@ def split_papers(passages: Iterable[tuple[str, dict[str, Any]]]) -> list[list[st
         title = str(member or "").replace("_", " ")
         if PAY_CUE.search(title):
             text = f"FILE NAME: {title}\n{text}"
-        papers.setdefault(member, []).append(text)
+        if not sheet and "range" in locator:
+            sheet = "table"  # a CSV file is one sheet without a name
+        number, length = stretch.get(member, (0, 0))
+        if not sheet and length + len(text) > PART_CHARS:
+            number, length = number + 1, 0
+        stretch[member] = number, length + len(text) + 1
+        papers.setdefault((member, sheet, 0 if sheet else number), []).append(text)
     return list(papers.values())
 
 
 def verdict_on(papers: list[list[str]], name: str = "") -> str:
-    """One verdict for the file; one private paper in a ZIP refuses all of it."""
-    checked = UNREADABLE
+    """One verdict for the file: a private part closes it, and it passes only as a whole."""
+    if len(papers) > MAX_PARTS:
+        return TOO_LONG
+    found: set[str] = set()
     for texts in papers:
-        found = verdict(texts, name)
-        if found not in KEPT:
-            return found
-        if found == PASSED:
-            checked = PASSED
-    return checked
+        checked = verdict(texts, name)
+        if checked not in KEPT:
+            return checked
+        # A page or sheet with almost no words says nothing against the others.
+        if checked == PASSED or _letters(texts) >= MIN_LETTERS:
+            found.add(checked)
+    return PASSED if found == {PASSED} else UNREADABLE
 
 
 def check_new_text(source_id: str, papers: list[list[str]]) -> str:
