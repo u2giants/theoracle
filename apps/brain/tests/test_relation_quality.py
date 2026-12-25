@@ -8,6 +8,7 @@ from test_flat import _seed_text
 from test_project import _chunk_of, _entity, _mention, _relation
 
 from brain.relation_quality import relation_mix
+from brain.versions import recompute_relation_status
 
 
 def _edge(
@@ -49,6 +50,7 @@ def _seed(db: Any) -> dict[str, str]:
     db.execute(
         "UPDATE cmap.relation SET retracted_at = now() WHERE description = 'gone'"
     )
+    recompute_relation_status(db)
     db.commit()
     return {"a": src_a, "b": src_b}
 
@@ -112,3 +114,25 @@ def test_scoped_links_count_either_endpoint_once(db: Any) -> None:
             )
     assert relation_mix(db, fid)["person_role_links"] == 2
     assert relation_mix(db)["person_role_links"] == 3
+
+
+def test_relation_mix_counts_an_unlinked_name_and_reads_no_mention(db: Any) -> None:
+    sources = _seed(db)
+    _relation(
+        db,
+        sources["b"],
+        _mention(db, sources["b"], "Step", "Unlinked step", None),
+        _mention(db, sources["b"], "Process", "Ordering", _entity(db, "Process", "Packing")),
+        "PRECEDES",
+        "unlinked",
+    )
+    recompute_relation_status(db)
+    db.commit()
+    scans = "SELECT seq_scan + idx_scan FROM pg_stat_xact_user_tables WHERE relid = 'cmap.mention'::regclass"
+    before = db.execute(scans).fetchone()
+    overall = relation_mix(db)["overall"]
+    assert db.execute(scans).fetchone() == before, "the mention table is far too large to read here"
+    assert (overall["total"], overall["by_type"]["PRECEDES"]) == (6, 2)
+    # Only a linked name has a type, so the new edge is no step-to-step edge.
+    assert overall["step_to_step"] == 1
+    assert overall["coverage"]["Process"]["with_relation"] == 2
