@@ -481,6 +481,11 @@ def stage_model(settings: Settings, stage: str) -> str | None:
     return model
 
 
+def seat_model(settings: Settings, stage: str) -> str | None:
+    """``stage_model`` without its error log, for listing every stage."""
+    return _resolve_stage(settings, stage, _effective_seats(settings))[0]
+
+
 # Runner-ups are drawn from the blind stage and image-reading evaluations in
 # evals/bakeoffs/muse-ember-1.1-2026-12.md,
 # evals/bakeoffs/image-reading-2026-12-10/results.md, and
