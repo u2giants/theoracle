@@ -182,8 +182,8 @@ def gone_comments(
         cid
         for it in comments
         if not it["raw"].get("parent_comment_id")
-        and int(it["raw"].get("reply_count") or 0)
-        != replies[cid := it["external_id"].removeprefix("comment:")]
+        and str(it["raw"].get("reply_count"))
+        != str(replies[cid := it["external_id"].removeprefix("comment:")])
     }
     rows = conn.execute(
         "SELECT external_id, raw->>'parent_comment_id' FROM cmap.intake_item "
@@ -251,10 +251,11 @@ def collect(
                     counts.comment_errors += 1
                     counts.unread.add(tid)
                 comments = []
+            comments = with_replies(c, comments, counts)
             if not involves(task, wanted, comments):
                 continue
             seen.add(tid)
-            yield task, task_items(task, with_replies(c, comments, counts))
+            yield task, task_items(task, comments)
 
 
 _UPSERT_ITEM = """

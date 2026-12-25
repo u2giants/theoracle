@@ -22,13 +22,14 @@ from brain.db import INTAKE_BACKFILL_LANE, get_pool
 PAUSE_SECONDS = 0.8
 
 _MISSING = (
-    "SELECT DISTINCT c.thread_key FROM cmap.intake_item c "
+    "SELECT c.thread_key FROM cmap.intake_item c "
     "WHERE c.origin = 'clickup' AND c.external_id LIKE 'comment:%' "
     "AND c.retracted_at IS NULL AND COALESCE((c.raw->>'reply_count')::int, 0) > ("
     "SELECT count(*) FROM cmap.intake_item r WHERE r.origin = 'clickup' "
     "AND r.thread_key = c.thread_key AND r.retracted_at IS NULL "
     "AND 'comment:' || (r.raw->>'parent_comment_id') = c.external_id) "
-    "ORDER BY c.thread_key"
+    # Those just read go to the back, so one that cannot be completed blocks none.
+    "GROUP BY c.thread_key ORDER BY min(c.collected_at), c.thread_key"
 )
 
 
@@ -101,9 +102,11 @@ def run(
     )
     try:
         with get_pool(settings).connection() as conn:
-            keys = task_ids or [r[0] for r in conn.execute(_MISSING).fetchall()][:limit]
+            keys = task_ids or [r[0] for r in conn.execute(_MISSING).fetchall()]
             conn.commit()
             for task_id in keys:
+                if limit is not None and report["tasks"] >= limit:
+                    break
                 time.sleep(PAUSE_SECONDS)
                 done = reread_task(conn, client, task_id, counts)
                 if done is None:
