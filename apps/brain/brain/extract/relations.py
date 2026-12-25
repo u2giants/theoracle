@@ -35,6 +35,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -1527,12 +1528,24 @@ def _skip_slow_window(
 
 
 @dataclass
+class _PreparedWindow:
+    """One message window as its three prompts need it."""
+
+    anchor_text: str
+    known: list[KnownMention]
+    pairs: list[tuple[str, str]]
+    by_key: dict[str, KnownMention]
+
+
+@dataclass
 class _BundleRun:
     """What the three rounds of one message bundle share."""
 
     model: str
     settings: Settings
     counters: _Counters
+    windows: dict[str, list[WindowEntry]]
+    prep: dict[str, _PreparedWindow] = field(default_factory=dict)
     failed_ids: set[str] = field(default_factory=set)
     cap_error: FrontierCapReached | None = None
     # The direct account refused for credit: later rounds go one by one.
@@ -1584,7 +1597,265 @@ def _accept_reply(
     return None
 
 
-def _run_message_batch(  # noqa: C901 - over the limit before the check existed
+def _start_bundle(run: _BundleRun) -> list[str]:
+    """Count the first call of every window that fits the limit; return their ids."""
+    active_ids: list[str] = []
+    for chunk_id in run.windows:
+        try:
+            run.counters.take_frontier_call()
+        except FrontierCapReached as exc:
+            run.cap_error = exc
+            break
+        active_ids.append(chunk_id)
+    for cid in active_ids:
+        win = run.windows[cid]
+        known = known_mentions(win)
+        run.prep[cid] = _PreparedWindow(
+            anchor_text="\n\n".join(text for _c, text, _m in win),
+            known=known,
+            pairs=[(c, text) for c, text, _m in win],
+            by_key={item.key: item for item in known},
+        )
+    return active_ids
+
+
+def _draft_round(
+    run: _BundleRun, active_ids: list[str]
+) -> dict[str, dict[str, Any]] | None:
+    """Pass 1: draft payloads per window, or None when the whole batch failed."""
+    counters = run.counters
+    prior = _prior_map_contexts(
+        {cid: item.known for cid, item in run.prep.items()}, run.settings
+    )
+    items = [
+        BatchItem(
+            custom_id=cid,
+            prompt=build_message_prompt(
+                run.prep[cid].anchor_text, run.prep[cid].known, "", prior.get(cid, "")
+            ),
+            max_output_tokens=TRUNCATION_RETRY_MAX_TOKENS,
+        )
+        for cid in active_ids
+    ]
+    try:
+        out = _message_model_call(run.model, items, settings=run.settings)
+        counters.bump("batch_rounds")
+        _bump_round_usage(out, counters)
+    except BatchError as exc:
+        logger.warning(
+            "message relations Pass 1 batch failed (%s); falling back to sync", exc
+        )
+        counters.bump("frontier_calls", -len(active_ids))
+        return None
+
+    drafts: dict[str, dict[str, Any]] = {}
+    for item in items:
+        cid = item.custom_id
+        reply = _accept_reply(
+            run,
+            out[cid],
+            cid,
+            1,
+            lambda item=item: _call_with_retries(item.prompt, item.custom_id, counters),
+        )
+        if reply is not None:
+            drafts[cid] = reply
+    return drafts
+
+
+def _audit_round(
+    run: _BundleRun, drafts: dict[str, dict[str, Any]]
+) -> dict[str, dict[str, Any]] | None:
+    """Pass 2: audited payloads per window, or None when the whole batch failed."""
+    counters = run.counters
+    items: list[BatchItem] = []
+    for cid, draft in drafts.items():
+        try:
+            counters.take_frontier_call()
+        except FrontierCapReached as exc:
+            run.cap_error = exc
+            break
+        items.append(
+            BatchItem(
+                custom_id=cid,
+                prompt=build_message_audit_prompt(run.prep[cid].anchor_text, "", draft),
+                max_output_tokens=TRUNCATION_RETRY_MAX_TOKENS,
+            )
+        )
+    if not items:
+        return {}
+    out: dict[str, BatchResult] | None = None
+    if run.credit_out:
+        counters.bump("frontier_calls", -len(items))
+    else:
+        try:
+            out = _message_model_call(run.model, items, settings=run.settings)
+            counters.bump("batch_rounds")
+            _bump_round_usage(out, counters)
+        except BatchError as exc:
+            logger.warning(
+                "message relations Pass 2 batch failed (%s); falling back to sync", exc
+            )
+            counters.bump("frontier_calls", -len(items))
+            return None
+
+    audits: dict[str, dict[str, Any]] = {}
+    for item in items:
+        cid = item.custom_id
+        reply = _accept_reply(
+            run,
+            out[cid] if out is not None else None,
+            cid,
+            2,
+            lambda item=item: _call_with_retries(item.prompt, item.custom_id, counters),
+        )
+        if reply is not None:
+            audits[cid] = reply
+    return audits
+
+
+def _gate_items(
+    run: _BundleRun, cid: str, audited: dict[str, Any], base_nms: list[dict[str, Any]]
+) -> list[BatchItem] | None:
+    """One window's Pass 3 slices of 25 relations, or None at the spending limit."""
+    rels = list(audited.get("relations") or [])
+    items: list[BatchItem] = []
+    for s_idx, start in enumerate(range(0, len(rels), 25)):
+        try:
+            run.counters.take_frontier_call()
+        except FrontierCapReached as exc:
+            run.cap_error = exc
+            run.counters.bump("frontier_calls", -len(items))
+            return None
+        sub_aud = {"relations": rels[start : start + 25], "new_mentions": base_nms}
+        items.append(
+            BatchItem(
+                custom_id=f"{cid}__s{s_idx:02d}",
+                prompt=build_message_gate_prompt(
+                    run.prep[cid].anchor_text, "", sub_aud
+                ),
+                max_output_tokens=TRUNCATION_RETRY_MAX_TOKENS,
+            )
+        )
+    return items
+
+
+def _gate_round(
+    run: _BundleRun,
+    drafts: dict[str, dict[str, Any]],
+    audits: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]] | None:
+    """Pass 3: final payloads per window, or None when the whole batch failed."""
+    counters = run.counters
+    new_mentions: dict[str, list[dict[str, Any]]] = {}
+    slices: dict[str, list[BatchItem]] = {}
+    for cid, audited in audits.items():
+        base_nms = _merge_message_new_mentions(
+            drafts[cid].get("new_mentions"), audited.get("new_mentions")
+        )
+        window_items = _gate_items(run, cid, audited, base_nms)
+        if window_items is None:
+            break
+        new_mentions[cid] = base_nms
+        slices[cid] = window_items
+    items = [item for window_items in slices.values() for item in window_items]
+
+    out: dict[str, BatchResult] | None = None
+    if run.credit_out:
+        counters.bump("frontier_calls", -len(items))
+    elif items:
+        try:
+            out = _message_model_call(run.model, items, settings=run.settings)
+            counters.bump("batch_rounds")
+            _bump_round_usage(out, counters)
+        except BatchError as exc:
+            logger.warning(
+                "message relations Pass 3 batch failed (%s); falling back to sync", exc
+            )
+            counters.bump("frontier_calls", -len(items))
+            return None
+
+    replies: dict[str, dict[str, Any]] = {}
+    for item in items:
+        scid = item.custom_id
+        parent_cid = scid.split("__s", 1)[0]
+        reply = _accept_reply(
+            run,
+            out[scid] if out is not None else None,
+            parent_cid,
+            3,
+            lambda item=item, parent_cid=parent_cid: _call_with_retries(
+                item.prompt, parent_cid, counters
+            ),
+        )
+        if reply is not None:
+            replies[scid] = reply
+
+    gated: dict[str, dict[str, Any]] = {}
+    for cid, window_items in slices.items():
+        if cid in run.failed_ids or any(
+            item.custom_id not in replies for item in window_items
+        ):
+            continue
+        parts = [replies[item.custom_id] for item in window_items]
+        gated[cid] = {
+            "relations": [r for part in parts for r in part.get("relations") or []],
+            "new_mentions": _merge_message_new_mentions(
+                new_mentions[cid],
+                [m for part in parts for m in part.get("new_mentions") or []],
+            ),
+        }
+    return gated
+
+
+def _write_bundle(
+    run: _BundleRun,
+    gated: dict[str, dict[str, Any]],
+    prompt_hash: str,
+    claimed: _IdentityIndex | dict[str, _IdentityIndex],
+    drops_by_chunk: dict[str, dict[str, int]] | None,
+) -> tuple[int, int]:
+    """Validate and save one window at a time; return ``(written, relations)``."""
+    counters = run.counters
+    written = 0
+    relation_count = 0
+    for cid, payload in gated.items():
+        prep = run.prep[cid]
+        sanitized = _sanitize_message_payload(prep.pairs, prep.by_key, payload)
+        rels, nms, drops = validate_response(prep.pairs, prep.by_key, sanitized)
+        for reason, amount in drops.items():
+            counters.drop(reason, amount)
+            if drops_by_chunk is not None and cid in drops_by_chunk:
+                drops_by_chunk[cid][reason] = (
+                    drops_by_chunk[cid].get(reason, 0) + amount
+                )
+        result = ChunkResult(
+            chunk_id=cid,
+            known=prep.by_key,
+            payload=sanitized,
+            relations=rels,
+            new_mentions=nms,
+            covered_chunk_ids=tuple(c for c, _t, _m in run.windows[cid]),
+        )
+        target_claimed = claimed[cid] if isinstance(claimed, dict) else claimed
+        try:
+            with_retries(
+                partial(_embed_new_mentions, result, counters),
+                f"embedding new mentions of chunk {cid}",
+            )
+            _write_result(result, prompt_hash, run.model, target_claimed)
+        except Exception as exc:  # noqa: BLE001
+            _raise_if_billing_error(exc)
+            run.failed_ids.add(cid)
+            logger.warning("relations chunk %s failed on write: %s", cid, exc)
+            record_chunk_failure(cid, "relations", str(exc))
+            continue
+        written += 1
+        relation_count += len(result.relations)
+    return written, relation_count
+
+
+def _run_message_batch(
     pending: list[tuple[str, list[WindowEntry]]],
     model: str,
     prompt_hash: str,
@@ -1602,297 +1873,24 @@ def _run_message_batch(  # noqa: C901 - over the limit before the check existed
     back cleanly to synchronous ``_process_window``; any per-item error inside a
     completed batch retries synchronously on that window alone.
     """
-    settings = counters.settings
-    window_map = dict(pending)
-    active_ids: list[str] = []
-    run = _BundleRun(model, settings, counters)
-
-    for chunk_id, _win in pending:
-        try:
-            counters.take_frontier_call()
-        except FrontierCapReached as exc:
-            run.cap_error = exc
-            break
-        active_ids.append(chunk_id)
-
+    run = _BundleRun(model, counters.settings, counters, dict(pending))
+    active_ids = _start_bundle(run)
     if not active_ids:
         return [], 0, 0, 0, run.cap_error
 
-    prep: dict[
-        str,
-        tuple[str, list[KnownMention], list[tuple[str, str]], dict[str, KnownMention]],
-    ] = {}
-    for cid in active_ids:
-        win = window_map[cid]
-        anchor_text = "\n\n".join(text for _c, text, _m in win)
-        known = known_mentions(win)
-        pairs = [(c, text) for c, text, _m in win]
-        prep[cid] = (anchor_text, known, pairs, {item.key: item for item in known})
-    prep_prior = _prior_map_contexts(
-        {cid: item[1] for cid, item in prep.items()}, settings
-    )
-
     token = _ACTIVE_RELATIONS_STAGE.set("relations_messages")
-    written = 0
-    relation_count = 0
     try:
-        p1_items = [
-            BatchItem(
-                custom_id=cid,
-                prompt=build_message_prompt(
-                    prep[cid][0], prep[cid][1], "", prep_prior.get(cid, "")
-                ),
-                max_output_tokens=TRUNCATION_RETRY_MAX_TOKENS,
-            )
-            for cid in active_ids
-        ]
-        try:
-            p1_out = _message_model_call(
-                model,
-                p1_items,
-                settings=settings,
-            )
-            counters.bump("batch_rounds")
-            _bump_round_usage(p1_out, counters)
-        except BatchError as exc:
-            logger.warning(
-                "message relations Pass 1 batch failed (%s); falling back to sync",
-                exc,
-            )
-            counters.bump("frontier_calls", -len(active_ids))
+        drafts = _draft_round(run, active_ids)
+        if drafts is None:
             return pending, 0, 0, 0, None
-
-        p1_payloads: dict[str, dict[str, Any]] = {}
-        for cid in active_ids:
-            reply = _accept_reply(
-                run,
-                p1_out[cid],
-                cid,
-                1,
-                lambda cid=cid: _call_with_retries(
-                    build_message_prompt(
-                        prep[cid][0], prep[cid][1], "", prep_prior.get(cid, "")
-                    ),
-                    cid,
-                    counters,
-                ),
-            )
-            if reply is not None:
-                p1_payloads[cid] = reply
-
-        p2_ids: list[str] = []
-        for cid in active_ids:
-            if cid not in p1_payloads or cid in run.failed_ids:
-                continue
-            try:
-                counters.take_frontier_call()
-            except FrontierCapReached as exc:
-                run.cap_error = exc
-                break
-            p2_ids.append(cid)
-
-        p2_payloads: dict[str, dict[str, Any]] = {}
-        if p2_ids:
-            p2_items = [
-                BatchItem(
-                    custom_id=cid,
-                    prompt=build_message_audit_prompt(
-                        prep[cid][0], "", p1_payloads[cid]
-                    ),
-                    max_output_tokens=TRUNCATION_RETRY_MAX_TOKENS,
-                )
-                for cid in p2_ids
-            ]
-            try:
-                p2_out = (
-                    None
-                    if run.credit_out
-                    else _message_model_call(
-                        model,
-                        p2_items,
-                        settings=settings,
-                    )
-                )
-                if p2_out is not None:
-                    counters.bump("batch_rounds")
-                    _bump_round_usage(p2_out, counters)
-                else:
-                    counters.bump("frontier_calls", -len(p2_ids))
-                for cid in p2_ids:
-                    reply = _accept_reply(
-                        run,
-                        p2_out[cid] if p2_out is not None else None,
-                        cid,
-                        2,
-                        lambda cid=cid: _call_with_retries(
-                            build_message_audit_prompt(
-                                prep[cid][0], "", p1_payloads[cid]
-                            ),
-                            cid,
-                            counters,
-                        ),
-                    )
-                    if reply is not None:
-                        p2_payloads[cid] = reply
-            except BatchError as exc:
-                logger.warning(
-                    "message relations Pass 2 batch failed (%s); falling back to sync",
-                    exc,
-                )
-                counters.bump("frontier_calls", -len(p2_ids))
-                unfinished = [
-                    (cid, window_map[cid])
-                    for cid, _w in pending
-                    if cid not in run.failed_ids
-                ]
-                return unfinished, 0, len(run.failed_ids), 0, run.cap_error
-
-        p3_items: list[BatchItem] = []
-        p3_slices: dict[str, list[tuple[str, dict[str, Any]]]] = {}
-        p3_ready_ids: list[str] = []
-        for cid in p2_ids:
-            if cid not in p2_payloads or cid in run.failed_ids:
-                continue
-            aud = p2_payloads[cid]
-            aud_rels = list(aud.get("relations") or [])
-            base_nms = _merge_message_new_mentions(
-                p1_payloads[cid].get("new_mentions"),
-                aud.get("new_mentions"),
-            )
-            if not aud_rels:
-                p3_ready_ids.append(cid)
-                continue
-            slices_for_cid: list[tuple[str, dict[str, Any]]] = []
-            slice_batch_items: list[BatchItem] = []
-            cap_hit = False
-            for s_idx, start in enumerate(range(0, len(aud_rels), 25)):
-                try:
-                    counters.take_frontier_call()
-                except FrontierCapReached as exc:
-                    run.cap_error = exc
-                    cap_hit = True
-                    break
-                scid = f"{cid}__s{s_idx:02d}"
-                sub_aud = {
-                    "relations": aud_rels[start : start + 25],
-                    "new_mentions": base_nms,
-                }
-                slices_for_cid.append((scid, sub_aud))
-                slice_batch_items.append(
-                    BatchItem(
-                        custom_id=scid,
-                        prompt=build_message_gate_prompt(prep[cid][0], "", sub_aud),
-                        max_output_tokens=TRUNCATION_RETRY_MAX_TOKENS,
-                    )
-                )
-            if cap_hit:
-                counters.bump("frontier_calls", -len(slice_batch_items))
-                break
-            p3_slices[cid] = slices_for_cid
-            p3_items.extend(slice_batch_items)
-            p3_ready_ids.append(cid)
-
-        p3_out_map: dict[str, dict[str, Any]] = {}
-        if p3_items:
-            try:
-                p3_out = (
-                    None
-                    if run.credit_out
-                    else _message_model_call(
-                        model,
-                        p3_items,
-                        settings=settings,
-                    )
-                )
-                if p3_out is not None:
-                    counters.bump("batch_rounds")
-                    _bump_round_usage(p3_out, counters)
-                else:
-                    counters.bump("frontier_calls", -len(p3_items))
-                for item in p3_items:
-                    scid = item.custom_id
-                    parent_cid = scid.split("__s", 1)[0]
-                    reply = _accept_reply(
-                        run,
-                        p3_out[scid] if p3_out is not None else None,
-                        parent_cid,
-                        3,
-                        lambda item=item, parent_cid=parent_cid: _call_with_retries(
-                            item.prompt, parent_cid, counters
-                        ),
-                    )
-                    if reply is not None:
-                        p3_out_map[scid] = reply
-            except BatchError as exc:
-                logger.warning(
-                    "message relations Pass 3 batch failed (%s); falling back to sync",
-                    exc,
-                )
-                counters.bump("frontier_calls", -len(p3_items))
-                unfinished = [
-                    (cid, window_map[cid])
-                    for cid, _w in pending
-                    if cid not in run.failed_ids
-                ]
-                return unfinished, 0, len(run.failed_ids), 0, run.cap_error
-
-        for cid in p3_ready_ids:
-            if cid in run.failed_ids:
-                continue
-            aud = p2_payloads[cid]
-            base_nms = _merge_message_new_mentions(
-                p1_payloads[cid].get("new_mentions"),
-                aud.get("new_mentions"),
-            )
-            slices = p3_slices.get(cid, [])
-            if slices:
-                if any(scid not in p3_out_map for scid, _sub in slices):
-                    continue
-                gated_rels: list[Any] = []
-                slice_nms: list[Any] = []
-                for scid, _sub in slices:
-                    sub_gated = p3_out_map[scid]
-                    gated_rels.extend(sub_gated.get("relations") or [])
-                    slice_nms.extend(sub_gated.get("new_mentions") or [])
-                gated = {
-                    "relations": gated_rels,
-                    "new_mentions": _merge_message_new_mentions(base_nms, slice_nms),
-                }
-            else:
-                gated = {"relations": [], "new_mentions": base_nms}
-
-            _anchor, _known, pairs, by_key = prep[cid]
-            sanitized = _sanitize_message_payload(pairs, by_key, gated)
-            rels, nms, drops = validate_response(pairs, by_key, sanitized)
-            for reason, amount in drops.items():
-                counters.drop(reason, amount)
-                if drops_by_chunk is not None and cid in drops_by_chunk:
-                    drops_by_chunk[cid][reason] = (
-                        drops_by_chunk[cid].get(reason, 0) + amount
-                    )
-            result = ChunkResult(
-                chunk_id=cid,
-                known=by_key,
-                payload=sanitized,
-                relations=rels,
-                new_mentions=nms,
-                covered_chunk_ids=tuple(c for c, _t, _m in window_map[cid]),
-            )
-            target_claimed = claimed[cid] if isinstance(claimed, dict) else claimed
-            try:
-                with_retries(
-                    lambda r=result: _embed_new_mentions(r, counters),
-                    f"embedding new mentions of chunk {cid}",
-                )
-                _write_result(result, prompt_hash, model, target_claimed)
-            except Exception as exc:  # noqa: BLE001
-                _raise_if_billing_error(exc)
-                run.failed_ids.add(cid)
-                logger.warning("relations chunk %s failed on write: %s", cid, exc)
-                record_chunk_failure(cid, "relations", str(exc))
-                continue
-            written += 1
-            relation_count += len(result.relations)
+        audits = _audit_round(run, drafts)
+        gated = _gate_round(run, drafts, audits) if audits is not None else None
+        if gated is None:
+            unfinished = [item for item in pending if item[0] not in run.failed_ids]
+            return unfinished, 0, len(run.failed_ids), 0, run.cap_error
+        written, relation_count = _write_bundle(
+            run, gated, prompt_hash, claimed, drops_by_chunk
+        )
     finally:
         _ACTIVE_RELATIONS_STAGE.reset(token)
 
