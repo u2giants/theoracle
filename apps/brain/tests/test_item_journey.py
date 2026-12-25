@@ -244,6 +244,7 @@ def test_uncited_designflow_stage_records_are_added(monkeypatch):
         return {planned[0][0]: "supported", planned[1][0]: None}, 0
 
     monkeypatch.setattr(answer_mod, "_run_checks", check_support)
+    monkeypatch.setattr(answer_mod, "withheld_ids", lambda *_: ({}, {}))
     result = answer_mod._verify_support({"answer_md": md, "citations": cites}, None, {})
     assert result["answer_md"] == "Design. [1]"
     assert [item["source_id"] for item in result["citations"]] == [design]
