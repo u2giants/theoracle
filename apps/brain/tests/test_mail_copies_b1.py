@@ -1512,6 +1512,25 @@ def test_erasure_takes_only_the_same_message_from_a_twin(
     assert _usable_texts(db, storage, "c") == ["own reply"]
 
 
+def test_erasure_reaches_an_imported_twin(db: Any, storage: Any) -> None:
+    """#2371: imported mail has no sender address and no mailbox copy."""
+    from brain.intake import ingest
+
+    _ingested(db, "b1", "b", "same plan")
+    _ingested(db, "c1", "c", "same plan")
+    db.execute("UPDATE cmap.intake_item SET author_ref = NULL WHERE thread_key = 'c'")
+    db.execute(
+        "DELETE FROM cmap.mail_occurrence WHERE intake_item_id IN "
+        "(SELECT id FROM cmap.intake_item WHERE thread_key = 'c')"
+    )
+    _ingested(db, "c2", "c", "own reply")
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "b1", reason="mandatory_erasure", evidence={}
+    )
+    ingest.ingest_thread(db, "email", "c", "t", T0)
+    assert _usable_texts(db, storage, "c") == ["own reply"]
+
+
 def test_erasure_spares_a_former_twin_without_the_text(db: Any, storage: Any) -> None:
     """#2371: its other mail stays usable, untouched."""
     from brain.intake import ingest

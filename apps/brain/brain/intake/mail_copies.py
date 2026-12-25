@@ -410,7 +410,8 @@ def _erase_identical(conn: Any, item_id: str, origin: str, evidence: dict[str, A
     twins = conn.execute(
         "SELECT i.id::text FROM cmap.intake_item e JOIN cmap.intake_item i "
         "ON i.origin = e.origin AND i.thread_key <> e.thread_key "
-        "AND i.author_ref IS NOT DISTINCT FROM e.author_ref AND (i.body_text = e.body_text "
+        # Imported mail has no sender address.
+        "AND COALESCE(i.author_ref = e.author_ref, true) AND (i.body_text = e.body_text "
         "OR i.raw->'uniqueBody'->>'content' = e.raw->'uniqueBody'->>'content') "
         "WHERE e.id = %(e)s AND e.body_text <> '' "
         "AND i.withdrawal_reason IS DISTINCT FROM 'mandatory_erasure' AND i.thread_key IN ("
