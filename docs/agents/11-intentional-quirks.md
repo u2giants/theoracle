@@ -28,6 +28,12 @@ a complete answer" line and drops the model's own abstention text, and local/hyb
 searches map-wide when confidence is low or only `executive-company-wide`
 matched.
 
+Since #1920 each sentence goes check, rewrite and re-check on its own, in the same
+`SUPPORT_PARALLEL` workers, so one slow sentence does not hold the others' next
+step. The verdict rules and text order are unchanged. Above
+`SUPPORT_PARALLEL_MAX` sentences the three separate waves remain, because that
+path stages the first checks by elapsed time.
+
 Oracle 2 and the old workers were removed in #398 (2026-11-04). The quirks that described them are kept in [retired quirks](../history/retired-quirks-2026-12.md).
 
 ### One employee can have many auth identities

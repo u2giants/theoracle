@@ -711,6 +711,23 @@ def supported_share_of(answer_md: str, citations: list[dict[str, Any]]) -> float
     return round(supported / len(sentences), 4)
 
 
+# What to do with a sentence as soon as its first check is in (#1920); run by the
+# worker that checked it, so no more calls run at once than before.
+_AFTER_CHECK: contextvars.ContextVar[Callable[[int, str | None, int], None] | None] = (
+    contextvars.ContextVar("after_check", default=None)
+)
+
+
+def _checked_then_followed(
+    index: int, sentence: str, quotes: list[str], settings: Settings
+) -> tuple[str | None, int]:
+    verdict, tokens = _support_verdict(sentence, quotes, settings)
+    follow = _AFTER_CHECK.get()
+    if follow is not None:
+        follow(index, verdict, tokens)
+    return verdict, tokens
+
+
 def _check_wave(
     items: list[tuple[int, str, list[str]]], settings: Settings, *, rewrite: bool = False
 ) -> tuple[dict[int, str | None], int]:
@@ -722,12 +739,16 @@ def _check_wave(
     if _time_left() <= 0:
         _note_budget_stop("answer_budget_verify")
         return verdicts, tokens
-    check = _rewrite_sentence if rewrite else _support_verdict
     pool = ThreadPoolExecutor(max_workers=min(SUPPORT_PARALLEL, len(items)))
     try:
         futures = {
             pool.submit(
-                contextvars.copy_context().run, check, sentence, quotes, settings
+                contextvars.copy_context().run,
+                *(
+                    (_rewrite_sentence, sentence, quotes, settings)
+                    if rewrite
+                    else (_checked_then_followed, index, sentence, quotes, settings)
+                ),
             ): index
             for index, sentence, quotes in items
         }
@@ -943,47 +964,98 @@ def _verify_support_inner(
         if not quotes:
             continue
         planned.append((index, sentence, quotes))
+    quotes_by_index = {index: quotes for index, _sentence, quotes in planned}
+    sentence_by_index = {index: sentence for index, sentence, _quotes in planned}
+
+    def needs_rewrite(index: int, verdict: str | None) -> bool:
+        return (verdict in ("partly", "not") or index in copied) and index not in calc_ok
+
+    def worth_rechecking(index: int, verdict: str | None, rewritten: str | None) -> bool:
+        original = sentence_by_index[index]
+        if rewritten is None:
+            return False
+        if sorted(_MARKER.findall(rewritten)) != sorted(_MARKER.findall(original)):
+            return False
+        if _copied(rewritten, withheld, shown):
+            return False
+        # Only its wording was wrong, so every number and code must survive.
+        return not (verdict == "supported" and not _codes(original) <= _codes(rewritten))
+
+    # #1920: each sentence goes check, rewrite, re-check on its own, so the step
+    # lasts as long as its slowest sentence and not as long as three waves. What
+    # is rewritten and adopted is decided by the same two rules either way.
+    firsts: dict[int, tuple[str | None, int]] = {}
+    early_rewrites: dict[int, tuple[str | None, int]] = {}
+    early_rechecks: dict[int, tuple[str | None, int]] = {}
+
+    def follow(index: int, verdict: str | None, used: int) -> None:
+        firsts[index] = (verdict, used)
+        if not needs_rewrite(index, verdict):
+            return
+        quotes = quotes_by_index[index]
+        answer = _rewrite_sentence(sentence_by_index[index], quotes, settings)
+        # A call the deadline stopped is left to its wave below, which records that.
+        if answer[0] is None and _time_left() <= 0:
+            return
+        early_rewrites[index] = answer
+        if worth_rechecking(index, verdict, answer[0]):
+            again = _support_verdict(answer[0], quotes, settings)
+            if again[0] is not None or _time_left() > 0:
+                early_rechecks[index] = again
+
     verdicts: dict[int, str | None] = {}
     tokens = 0
     rewrite_calls = 0
     if planned:
-        verdicts, tokens = _run_checks(planned, settings)
-    quotes_by_index = {index: quotes for index, _sentence, quotes in planned}
-    sentence_by_index = {index: sentence for index, sentence, _quotes in planned}
+        # Above the cap the checks are staged by time, which a follow-up in the
+        # same worker would stretch; that path keeps its waves.
+        token = _AFTER_CHECK.set(follow if len(planned) <= SUPPORT_PARALLEL_MAX else None)
+        try:
+            verdicts, tokens = _run_checks(planned, settings)
+        finally:
+            _AFTER_CHECK.reset(token)
+        # A deadline during a follow-up does not take back a finished check.
+        for index, (verdict, used) in list(firsts.items()):
+            if index not in verdicts:
+                verdicts[index] = verdict
+                tokens += used
     failed = [
         index
         for index, _sentence, _quotes in planned
-        if (verdicts.get(index) in ("partly", "not") or index in copied)
-        and index not in calc_ok
+        if needs_rewrite(index, verdicts.get(index))
     ]
     adopted: dict[int, str] = {}
     rechecks: list[tuple[int, str, list[str]]] = []
     if failed:
-        rewrites, rewrite_tokens = _check_wave(
-            [(i, sentence_by_index[i], quotes_by_index[i]) for i in failed],
+        rewrites = {i: early_rewrites[i][0] for i in failed if i in early_rewrites}
+        tokens += sum(early_rewrites[i][1] for i in rewrites)
+        more, more_tokens = _check_wave(
+            [
+                (i, sentence_by_index[i], quotes_by_index[i])
+                for i in failed
+                if i not in rewrites
+            ],
             settings,
             rewrite=True,
         )
-        tokens += rewrite_tokens
+        rewrites.update(more)
+        tokens += more_tokens
         rewrite_calls = len(failed)
-        for index in failed:
-            rewritten = rewrites.get(index)
-            original = sentence_by_index[index]
-            if rewritten is None:
-                continue
-            if sorted(_MARKER.findall(rewritten)) != sorted(_MARKER.findall(original)):
-                continue
-            if _copied(rewritten, withheld, shown):
-                continue
-            # Only its wording was wrong, so every number and code must survive.
-            if verdicts.get(index) == "supported" and not (
-                _codes(original) <= _codes(rewritten)
-            ):
-                continue
-            rechecks.append((index, rewritten, quotes_by_index[index]))
+        rechecks = [
+            (index, rewrites[index], quotes_by_index[index])
+            for index in failed
+            if worth_rechecking(index, verdicts.get(index), rewrites.get(index))
+        ]
         if rechecks:
-            recheck_verdicts, recheck_tokens = _check_wave(rechecks, settings)
-            tokens += recheck_tokens
+            recheck_verdicts = {
+                i: early_rechecks[i][0] for i, *_ in rechecks if i in early_rechecks
+            }
+            tokens += sum(early_rechecks[i][1] for i in recheck_verdicts)
+            more, more_tokens = _check_wave(
+                [item for item in rechecks if item[0] not in recheck_verdicts], settings
+            )
+            recheck_verdicts.update(more)
+            tokens += more_tokens
             for index, rewritten, _quotes in rechecks:
                 if recheck_verdicts.get(index) == "supported":
                     adopted[index] = rewritten
