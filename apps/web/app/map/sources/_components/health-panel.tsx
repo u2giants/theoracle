@@ -46,7 +46,7 @@ type Health = {
     map_version: number | null;
   } | null;
   connectors?: Connector[];
-  backlog?: { stage: string; queued: number; running: number; oldest_queued_minutes: number | null }[];
+  backlog?: { stage: string; queued: number; running: number; oldest_queued_minutes: number | null; waits_for_midnight?: boolean }[];
   steps_without_success?: { stage: string; last_success_at: string | null }[];
   names_waiting?: number | null;
   spend_today: {
@@ -416,6 +416,8 @@ export function HealthPanel() {
                       <li key={b.stage}>
                         {b.stage}: {b.queued.toLocaleString()} queued · {b.running} running
                         {b.oldest_queued_minutes != null && ` · oldest ${b.oldest_queued_minutes} min`}
+                        {b.waits_for_midnight &&
+                          ' · waiting on purpose until midnight New York time: the rest of today’s AI money is kept for new messages'}
                       </li>
                     ))}
                   </ul>

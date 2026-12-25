@@ -46,7 +46,12 @@ def test_headings_are_never_lost(monkeypatch: pytest.MonkeyPatch) -> None:
     result = _check(monkeypatch, draft)
     assert result["answered"] is True
     assert result["answer_md"] == FACT
-    assert result["unknowns"] == []
+    # A bold claim can look like a heading, so all but the bare number stay listed.
+    assert result["unknowns"] == [
+        "Could not verify: **Intended rule**",
+        "Could not verify: ## Practice",
+        "Could not verify: What the sources state:",
+    ]
 
 
 def test_a_few_remarks_and_one_real_no_leave_the_answer_standing(
@@ -90,6 +95,14 @@ def test_a_bold_claim_is_not_a_heading() -> None:
     assert not answer_mod._is_heading("- Invoices go out on Monday" + tag)
     assert answer_mod._is_heading("- **Burlington**" + tag)
     assert answer_mod._is_heading("**Observed practice:**" + tag)
+
+
+def test_the_log_calls_a_removed_calculation_left_out(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger=answer_mod.logger.name)
+    answer_mod._log_checks([(0, "x [calc:1a2b3c4d] [1]", [QUOTE])], {0: "not"}, set(), {}, {})
+    assert caplog.records[-1].getMessage().endswith("outcome=left_out")
 
 
 def test_the_log_holds_outcomes_and_no_text(

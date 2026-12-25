@@ -246,6 +246,35 @@ class DecisionsHelpersTest(unittest.TestCase):
                 self.assertTrue(all("relations" in k for k in kinds))
 
 
+class DecisionsReserveTest(unittest.TestCase):
+    def test_waiting_decisions_are_not_claimed_and_all_else_is(self):
+        """#520: the job stays queued untouched; the other kinds go on."""
+        for kinds in (None, worker.DECISIONS_HELPER_KINDS, worker.READER_KINDS):
+            for waits in (True, False):
+                stop = threading.Event()
+                skipped = []
+
+                def claim(lane, *, respect_drain, kinds, prefer_priority, exclude_kinds=(),
+                          stop=stop, skipped=skipped):
+                    skipped.append(exclude_kinds)
+                    stop.set()
+
+                with (
+                    self.subTest(kinds=kinds, waits=waits),
+                    patch.object(worker, "is_draining", return_value=False),
+                    patch.object(worker, "jobs_should_wait", return_value=False),
+                    patch.object(worker, "boot_time", return_value=0),
+                    patch.object(worker, "claim_next_job", side_effect=claim),
+                    patch.object(worker, "decisions_wait_for_midnight", return_value=waits),
+                ):
+                    worker.run_worker(stop, kinds=kinds)
+                    self.assertTrue(skipped)
+                    expected = waits and kinds != worker.READER_KINDS
+                    for names in skipped:
+                        self.assertEqual(expected, "decisions" in names)
+                        self.assertNotIn("relations", names if kinds else ())
+
+
 class ClassifyNeverStarvesTest(unittest.TestCase):
     def test_something_takes_classify_extract_before_new_reads(self):
         """#1921: an endless read backlog must not starve classification."""

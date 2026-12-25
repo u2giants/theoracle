@@ -49,6 +49,28 @@ The right cuts were a login code, an account activation link and a person's own 
 
 Muse Ember left one chat about family holidays that GLM cut. The number of private Teams chats is not known, so the share it finds is not measured. The ClickUp set had no private talk, so it shows only that business stays.
 
+**Commission, outside job changes and company taxes (Muse Ember 1.1 only, one run each):** two live counts read by hand showed that a sales rep's commission stayed, and that a customer's staff change and a company tax return were cut. The rule now names all three.
+
+| Set | Rule before | Rule now |
+|---|---:|---:|
+| 53 pay conversations, marked | 48 | 50 |
+| 18 private emails, cut | 18 | 18 |
+| 4 emails chosen as business, cut | not rerun | 0 |
+| 95 random emails, cut | not rerun | 3 |
+
+The 3 pay conversations still missed state a commission to a rep's company. Earlier wordings of the same change marked 51 to 53 of the 53. One customer team's staff change is still cut. The 3 random emails lost 38 of 76,362 words; they were not read again.
+
+**Asking twice (Muse Ember 1.1, the new rule, six runs):** one answer against cutting what either of two answers marks. Two answers are the 15 pairs of the six runs.
+
+| Set | One answer | Either of two |
+|---|---:|---:|
+| 53 pay conversations, marked | 51 to 53, average 51.8 | 52 to 53, average 52.6 |
+| 18 private emails, cut | 18 | 18 |
+| 95 random emails, words cut of 76,362 | 15 | 27 |
+| 150 Teams passages, words cut of 15,040 | 285 | 372 |
+
+Asking twice narrows the gap and does not close it: two conversations were marked in only 3 of 6 runs. It doubles the price. Not adopted; measured only. In the one-run test above, 34 of the 38 words lost in random emails were business: a request for system access for a new designer.
+
 ## Method and limits
 
 - **Truth:** read by hand. The 63 passages were found by a word search and by an earlier version of the judge, so talk that neither finds is not measured.
@@ -61,3 +83,5 @@ Muse Ember left one chat about family holidays that GLM cut. The number of priva
 `Dropbox/ai/bake-offs/theoracle/2026-12-25-private-messages.zip`: 11 files, SHA-256 starts `bee5d78f4a36b6c5`.
 
 `Dropbox/ai/bake-offs/theoracle/2026-12-25-private-messages-teams.zip`: 3 files, SHA-256 starts `8ff613ab67717fbd`.
+
+`Dropbox/ai/bake-offs/theoracle/2026-12-25-private-messages-twice.zip`: 10 files, SHA-256 starts `c6d53b48d4f91e75`.

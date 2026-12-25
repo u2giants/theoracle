@@ -176,6 +176,9 @@ def _heal_sources(conn: Any, stats: dict[str, int]) -> None:
         "  AND j.payload->>'source_id' = s.id::text "
         "  ORDER BY j.created_at DESC LIMIT 1) "
         "FROM cmap.source s WHERE s.read_state = 'extracting' "
+        # A withdrawn source's job does nothing, so it came back every hour
+        # (148 emails, 2026-12-25). Once restored it is healed here.
+        "AND s.retracted_at IS NULL "
         "AND NOT EXISTS (SELECT 1 FROM cmap.job j "
         "  WHERE j.kind IN ('classify_extract', 'relations') "
         f"  AND j.payload->>'source_id' = s.id::text AND j.{_ACTIVE})"

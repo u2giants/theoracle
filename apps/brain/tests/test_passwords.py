@@ -400,3 +400,27 @@ def test_a_code_like_a_year_goes_only_from_its_own_message(
 def test_api_keys_in_a_sentence_are_asked_about(asked: list[str]) -> None:
     text = f"API keys in the code: the system key ({PW} for the ERP) must be changed"
     assert clean_passages([text]) == [text.replace(PW, PASSWORD_REMOVED)]
+
+
+def test_a_long_token_goes_and_a_long_sentence_stays(
+    asked: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = "ab1." * 100 + "z"
+    _answers(monkeypatch, {"line": 0, "value": token})
+    assert clean_passages([f"access token {token} end"]) == [f"access token {PASSWORD_REMOVED} end"]
+    passwords._ask.cache_clear()
+    sentence = "the password was sent " + "to them again " * 20 + "today"
+    _answers(monkeypatch, {"line": 0, "value": sentence})
+    assert clean_passages([sentence]) == [sentence]
+
+
+@pytest.mark.parametrize("label", ["Password: ", "the wifi password is ", "密码："])
+def test_without_an_answer_a_labelled_word_goes_too(
+    monkeypatch: pytest.MonkeyPatch, label: str
+) -> None:
+    passwords._ask.cache_clear()
+    monkeypatch.setattr(passwords, "stage_model", lambda *_a: "test-model")
+    monkeypatch.setattr(
+        passwords, "stage_chat", lambda *_a, **_k: {"choices": [{"message": {"content": "?"}}]}
+    )
+    assert clean_passages([f"{label}tulip-garden"]) == [f"{label}{PASSWORD_REMOVED}"]
