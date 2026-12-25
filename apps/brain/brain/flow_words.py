@@ -302,7 +302,9 @@ def follow_rebuilt_conversations(limit: int = REPOINT_LIMIT) -> int:
             "SELECT said.flow_id::text, said.id::text, said.quote, o.origin, o.external_ref "
             "FROM said JOIN cmap.chunk c ON c.id = said.chunk_id "
             "JOIN cmap.source o ON o.id = c.source_id "
-            "WHERE o.retracted_at IS NOT NULL AND o.visibility_scope = 'workspace' "
+            "WHERE o.retracted_at IS NOT NULL AND (o.visibility_scope = 'workspace' "
+            # Closed only because no mailbox copy was on record (#768 B1).
+            "  OR o.quarantine_reason LIKE 'b1\\_no\\_mailbox\\_copy%') "
             "AND o.origin IN ('email', 'teams_chat') AND o.external_ref IS NOT NULL "
             "ORDER BY 1, 2"
         ).fetchall()
