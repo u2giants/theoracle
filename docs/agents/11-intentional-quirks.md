@@ -401,10 +401,10 @@ Code: `strip_passwords`, `contains_secret`, `apps/brain/brain/intake/passwords.p
 
 ## Private talk is cut from a conversation, not from the stored message (Q126, 2026-12-25)
 
-Code: `drop_private`, `check_stored`, `apps/brain/brain/intake/private_talk.py`, `_withdraw_uncut`, `153_private_check.sql`
+Code: `drop_private`, `check_stored`, `apps/brain/brain/intake/private_talk.py`, `_withdraw_uncut`, `apps/brain/brain/sql/153_private_check.sql`
 
 - The cut happens when a conversation becomes a source, for email, Teams chats and ClickUp notes. `cmap.intake_item` keeps the full message, so a wrong cut can be undone. Nobody can open these messages (`mail_privacy`).
 - `cmap.private_check` keeps each answer by the hash of its question: line numbers and kinds, never text. This saves money, and it keeps an unchanged conversation at the same version. A change to the prompt asks everything again, at the full price.
-- The older versions still hold the private lines, so they are withdrawn without `replaced_by`. Facts, descriptions and reports built on them go too, until the clean version has been read.
+- The versions from before the check (`cmap.source.private_checked` is false) still hold the private lines, so they are withdrawn without `replaced_by`. Facts, descriptions and reports built on them go too, until the clean version has been read.
 - `cmap.worker_setting.private_talk_since` decides which conversations are checked: those with a message collected after it. Moving it back reaches the stored ones. Run `check_private_messages` first: it asks the questions with a money limit and changes no source.
 - A stretch the model gives no usable answer for is removed whole and asked about again next time. When $30 of a month is spent, intake stops: unchecked messages are never stored as sources.

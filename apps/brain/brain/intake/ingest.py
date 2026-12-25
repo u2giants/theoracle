@@ -406,13 +406,14 @@ def stored_turns(conn: Any, origin: str, key: str, now: datetime) -> list[dict[s
 
 
 def _withdraw_uncut(conn: Any, origin: str, key: str, keep: str | None) -> None:
-    """Withdraw every other version: they still hold the private lines.
+    """Withdraw the versions from before the check: they still hold the private lines.
 
     No ``replaced_by``: descriptions and reports written from those lines go now.
     """
     ids = [i for i in thread_source_ids(conn, origin, key) if i != keep]
     live = conn.execute(
-        "SELECT id::text FROM cmap.source WHERE id = ANY(%s::uuid[]) AND retracted_at IS NULL",
+        "SELECT id::text FROM cmap.source WHERE id = ANY(%s::uuid[]) AND retracted_at IS NULL "
+        "AND NOT private_checked",
         (ids,),
     ).fetchall()
     if live:
@@ -656,6 +657,12 @@ def ingest_thread(
             "WHERE origin = %s AND thread_key = %s",
             (existing_id, origin, key),
         )
+        if check_private:
+            conn.execute(
+                "UPDATE cmap.source SET private_checked = true "
+                "WHERE id = %s AND NOT private_checked",
+                (existing_id,),
+            )
         if cut_lines:
             _withdraw_uncut(conn, origin, key, existing_id)
         return "unchanged", passages
@@ -670,9 +677,9 @@ def ingest_thread(
     conn.execute(
         "INSERT INTO cmap.source (id, kind, title, original_filename, storage_path, sha256, "
         "bytes, effective_date, date_origin, origin, external_ref, read_state, ingest_tier, map_eligible, "
-        "visibility_scope, allowed_employee_ids, quarantine_reason) "
+        "visibility_scope, allowed_employee_ids, quarantine_reason, private_checked) "
         "VALUES (%s, 'transcript', %s, 'thread.json', %s, %s, %s, %s, 'message_record', "
-        "%s, %s, 'queued', %s, %s, %s, %s::uuid[], %s)",
+        "%s, %s, 'queued', %s, %s, %s, %s::uuid[], %s, %s)",
         (
             source_id,
             (safe_title(title) or f"{origin} thread")[:300],
@@ -687,6 +694,7 @@ def ingest_thread(
             scope,
             allowed,
             qreason,
+            check_private,
         ),
     )
     outcome = "created"

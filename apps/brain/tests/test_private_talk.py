@@ -172,6 +172,16 @@ def test_a_stored_chat_gets_a_clean_version_and_the_old_one_is_withdrawn(
 
     assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "unchanged"
     assert len(asked) == 1 and len(saved) == 2
+
+    # The next message replaces the clean version in the usual way, without withdrawing it.
+    db.execute(
+        "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, body_text, raw, "
+        "content_hash) VALUES ('teams_chat', %s, %s, %s, 'It shipped', '{}', 'h')",
+        (f"{key}-2", key, T0),
+    )
+    assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "versioned"
+    live = "SELECT count(*) FROM cmap.source WHERE external_ref = %s AND retracted_at IS NULL"
+    assert db.execute(live, (key,)).fetchone()[0] == 2
     db.rollback()
 
 
