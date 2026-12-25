@@ -124,16 +124,44 @@ def simple_queries(question: str) -> list[tuple[str, list[Any]]]:
     return queries
 
 
-# Entities whose name is written in the question (one parameter each). Two
-# parts so each matches one partial index (sql/097, 098): names short enough for
-# a B-tree entry are read from the index alone, the rest from the table.
-NAMED_IN_QUESTION_SQL = (
+# Entities whose name is written in the question (one parameter per part; each
+# part matches one partial index).
+# #1920: testing every name is slow, so the question is turned round: each of
+# its pieces is looked up as a name (sql/143). Names over 200 characters, about
+# a hundred, are tested directly (sql/144). Both give what the test gives.
+NAME_PIECE_CHARS = 200
+# Pieces grow with the question: 1,000 characters take about 2 s, 2,000 about
+# 6 s. A longer question uses the test over every name instead.
+NAME_LOOKUP_MAX_QUESTION = 1000
+NAME_LOOKUP_INDEXES = ("entity_name_pieces_idx", "entity_name_over_200_idx")
+NAME_LOOKUP_SQL = (
+    "SELECT id FROM cmap.entity WHERE canonical_name <> '' "
+    f"AND length(lower(canonical_name)) <= {NAME_PIECE_CHARS} "
+    "AND lower(canonical_name) = ANY(ARRAY("
+    "SELECT DISTINCT substr(x.q, i, n) FROM (SELECT lower(%s::text) AS q) x, "
+    "generate_series(1, length(x.q)) i, "
+    f"generate_series(1, least({NAME_PIECE_CHARS}, length(x.q) - i + 1)) n))",
+    "SELECT id FROM cmap.entity "
+    f"WHERE length(lower(canonical_name)) > {NAME_PIECE_CHARS} "
+    "AND strpos(lower(%s), lower(canonical_name)) > 0",
+)
+# The test over every name, used until the indexes above are built and for very
+# long questions. Two parts so each matches one partial index (sql/097, 098):
+# names short enough for a B-tree entry are read from the index alone.
+NAME_SCAN_SQL = (
     "SELECT id FROM cmap.entity WHERE canonical_name <> '' "
     "AND octet_length(canonical_name) <= 2000 "
     "AND strpos(lower(%s), lower(canonical_name)) > 0",
     "SELECT id FROM cmap.entity WHERE octet_length(canonical_name) > 2000 "
     "AND strpos(lower(%s), lower(canonical_name)) > 0",
 )
+
+
+def named_in_question_sql(question: str, indexed: bool) -> tuple[str, str]:
+    """The two parts that find the names written in ``question``."""
+    if indexed and len(question) <= NAME_LOOKUP_MAX_QUESTION:
+        return NAME_LOOKUP_SQL
+    return NAME_SCAN_SQL
 
 
 def entity_query_sql(question: str) -> tuple[str, list[Any]] | None:
