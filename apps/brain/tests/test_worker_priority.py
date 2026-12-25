@@ -266,7 +266,7 @@ class DecisionsReserveTest(unittest.TestCase):
                     patch.object(worker, "boot_time", return_value=0),
                     patch.object(worker, "claim_next_job", side_effect=claim),
                     patch.object(worker, "kinds_waiting_for_money",
-                                 return_value=("decisions",) if waits else ()),
+                                 return_value=(("decisions",) if waits else (), None)),
                 ):
                     worker.run_worker(stop, kinds=kinds)
                     self.assertTrue(skipped)

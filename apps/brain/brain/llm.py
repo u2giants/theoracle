@@ -51,9 +51,11 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import UTC, datetime, timedelta
 from threading import BoundedSemaphore
 from typing import Any
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -930,13 +932,17 @@ def decisions_wait_for_midnight(settings: Settings) -> bool:
         return False
 
 
-# Jobs that spend on the OpenRouter key in bulk. Answers and interviews are no jobs
-# of these kinds, and the report build (communities) runs on another account.
-OPENROUTER_BULK_KINDS = (
-    "decisions", "read_source", "classify_extract", "relations", "resolve", "reembed",
-    "intake_ingest", "meeting_sweep", "function_assign", "process_pass", "contradictions",
+# Jobs that spend on the OpenRouter key in bulk: first the ones that work on what is
+# already read, then the ones that read new messages. Answers and interviews are no
+# jobs of these kinds, and the report build (communities) runs on another account.
+OLD_WORK_KINDS = (
+    "decisions", "resolve", "reembed", "function_assign", "process_pass", "contradictions",
     "glossary_drift", "structured_backfill", "count_private_descriptions",
-    "check_private_messages", "cut_private_messages",
+    "check_private_messages",
+)
+NEW_MESSAGE_KINDS = (
+    "read_source", "classify_extract", "relations", "intake_ingest", "meeting_sweep",
+    "cut_private_messages",
 )
 KEY_LEFT_SECONDS = 60.0
 _key_left_lock = threading.Lock()
@@ -970,14 +976,23 @@ def openrouter_key_left(settings: Settings) -> float | None:
         return left
 
 
-def kinds_waiting_for_money(settings: Settings) -> tuple[str, ...]:
-    """Job kinds that stay queued now, so that the money left serves what matters more."""
+def kinds_waiting_for_money(settings: Settings) -> tuple[tuple[str, ...], datetime | None]:
+    """Job kinds that stay queued now, and when their money starts again.
+
+    What is left serves answers first, then new messages, then old work.
+    """
     left = openrouter_key_left(settings)
-    if left is not None and left < settings.brain_openrouter_key_answers_usd:
-        return OPENROUTER_BULK_KINDS
-    if left is not None and left < settings.brain_openrouter_key_decisions_usd:
-        return ("decisions",)
-    return ("decisions",) if decisions_wait_for_midnight(settings) else ()
+    if left is not None and left < settings.brain_openrouter_key_backlog_usd:
+        tomorrow = datetime.now(UTC).date() + timedelta(days=1)
+        reset = datetime.combine(tomorrow, datetime.min.time(), UTC)  # the key's day is a UTC day
+        if left < settings.brain_openrouter_key_answers_usd:
+            return (*OLD_WORK_KINDS, *NEW_MESSAGE_KINDS), reset
+        return OLD_WORK_KINDS, reset
+    if decisions_wait_for_midnight(settings):
+        new_york = ZoneInfo("America/New_York")
+        tomorrow = datetime.now(new_york).date() + timedelta(days=1)
+        return ("decisions",), datetime.combine(tomorrow, datetime.min.time(), new_york)
+    return (), None
 
 
 def credit_calls_blocked(base_url: str) -> bool:

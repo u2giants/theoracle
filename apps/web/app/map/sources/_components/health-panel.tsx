@@ -46,7 +46,7 @@ type Health = {
     map_version: number | null;
   } | null;
   connectors?: Connector[];
-  backlog?: { stage: string; queued: number; running: number; oldest_queued_minutes: number | null; waits_for_midnight?: boolean }[];
+  backlog?: { stage: string; queued: number; running: number; oldest_queued_minutes: number | null; waits_until?: string | null }[];
   steps_without_success?: { stage: string; last_success_at: string | null }[];
   names_waiting?: number | null;
   spend_today: {
@@ -416,8 +416,8 @@ export function HealthPanel() {
                       <li key={b.stage}>
                         {b.stage}: {b.queued.toLocaleString()} queued · {b.running} running
                         {b.oldest_queued_minutes != null && ` · oldest ${b.oldest_queued_minutes} min`}
-                        {b.waits_for_midnight &&
-                          ' · waiting on purpose until the daily AI money starts again: what is left is kept for answers and new messages'}
+                        {b.waits_until &&
+                          ` · waiting on purpose until ${new Date(b.waits_until).toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' })}: the AI spending limit for the day is near, and what is left is kept for answers and new messages`}
                       </li>
                     ))}
                   </ul>

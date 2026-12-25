@@ -1034,7 +1034,7 @@ def run_worker(
                 continue
             # The day's last dollars are for answers, then new messages (#520, #1922):
             # the jobs stay queued, untouched, instead of being refused in turn.
-            skip = (*exclude, *kinds_waiting_for_money(get_settings()))
+            skip = (*exclude, *kinds_waiting_for_money(get_settings())[0])
             # A queued priority job (one linking pass, a scheduled sync) goes
             # before any non-priority work (#768, 2026-12-08).
             job: dict[str, Any] | None = None
