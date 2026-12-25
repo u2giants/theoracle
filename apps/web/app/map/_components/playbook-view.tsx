@@ -28,6 +28,7 @@ type Playbook = {
     may_be_out_of_date: boolean;
     steps: Step[];
   }[];
+  links_missing?: boolean;
   systems: Item[];
   documents: Item[];
   rules: Item[];
@@ -145,6 +146,12 @@ export function PlaybookView({ entityId }: { entityId: string }) {
               </div>
             ))}
           </section>
+          {data.links_missing && (
+            <p className="text-sm">
+              Rules, systems, documents and known problems could not be loaded just now. Try again in a
+              few minutes.
+            </p>
+          )}
           <Items title="Rules" items={data.rules} />
           <Items title="Exceptions" items={data.exceptions} />
           <Items title="Systems" items={data.systems} />
