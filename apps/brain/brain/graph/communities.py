@@ -3059,6 +3059,21 @@ def _decision_children(
     ]
 
 
+def _without_private_decisions(children: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The recorded decisions the private-talk check lets a stand-in repeat (#1921).
+
+    None when it cannot be asked: the stand-in then waits for the next build.
+    """
+    if not children:
+        return []
+    bad = report_check.private_texts(
+        [text for child in children for text in (child["title"], child["summary"])]
+    )
+    if bad is None:
+        return []
+    return [c for n, c in enumerate(children) if not {2 * n, 2 * n + 1} & bad]
+
+
 def _compose_report(
     conn: psycopg.Connection,
     *,
@@ -3094,7 +3109,9 @@ def _compose_report(
     used = [c for c in children if c["source_ids"] <= live][:FALLBACK_CHILDREN]
     note = FALLBACK_NOTE
     if child_level is None:
-        used = _decision_children(conn, function_id, exclude)
+        # The only text here that no check has read: every other stand-in is made
+        # of stored report text.
+        used = _without_private_decisions(_decision_children(conn, function_id, exclude))
         note = DECISION_NOTE
     if not used:
         return False
@@ -4494,7 +4511,9 @@ def prune_old_versions(
     that this build did not choose (two builds of one projection) is first
     moved back one version, so "current" stays exactly this build's choice.
     Reports older than the newest ``KEEP_VERSIONS`` versions are deleted
-    unless a recommendation or a review flag still points at them.
+    unless a recommendation or a review flag still points at them, or it is the
+    newest text a department or the company has (#1921). A withdrawal and the
+    private checks reach such a row like any other.
     """
     conn.execute(
         "UPDATE cmap.community SET graph_version = %s "
@@ -4517,7 +4536,14 @@ def prune_old_versions(
             "AND NOT EXISTS (SELECT 1 FROM cmap.recommendation r "
             "                WHERE r.community_id = c.id) "
             "AND NOT EXISTS (SELECT 1 FROM cmap.review_flag f "
-            "                WHERE f.item_type = 'community' AND f.item_id = c.id::text)",
+            "                WHERE f.item_type = 'community' AND f.item_id = c.id::text) "
+            "AND NOT (c.report_md IS NOT NULL "
+            "  AND (c.level = 2 OR (c.level = 1 AND c.function_id IS NOT NULL)) "
+            "  AND NOT EXISTS (SELECT 1 FROM cmap.community n WHERE n.level = c.level "
+            "    AND n.function_id IS NOT DISTINCT FROM c.function_id "
+            "    AND n.report_md IS NOT NULL "
+            "    AND (n.graph_version, n.created_at, n.id) "
+            "      > (c.graph_version, c.created_at, c.id)))",
             (graph_version - KEEP_VERSIONS,),
         ).fetchall()
     ]
