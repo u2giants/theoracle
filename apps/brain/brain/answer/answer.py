@@ -2984,12 +2984,17 @@ def _select_chunks(
     queries.append(
         (
             "passages_rules",
-            columns
+            # #1920: rules are a few thousand passages in over a million. The
+            # vector index walk read 144,000 pages to return four, so they are
+            # read by their sources and each one is compared.
+            "WITH mine AS MATERIALIZED ("
+            + columns
             + "WHERE c.embedding IS NOT NULL AND s.origin = 'business_rules'"
+            " AND c.source_id = ANY(ARRAY(SELECT r.id FROM cmap.source r"
+            " WHERE r.origin = 'business_rules'))"
             + where
-            + floor_sql
-            + tail,
-            [vec] + function_params + [vec, SIMILARITY_FLOOR, vec, POLICY_CHUNKS],
+            + ") SELECT * FROM mine WHERE 1 - distance >= %s ORDER BY distance LIMIT %s",
+            [vec] + function_params + [SIMILARITY_FLOOR, POLICY_CHUNKS],
         )
     )
     open_tier = " AND s.ingest_tier != 'rag_only'" if question else ""

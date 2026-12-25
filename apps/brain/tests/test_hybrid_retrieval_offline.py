@@ -268,7 +268,10 @@ def test_targeted_sales_order_record_outranks_primary_emails(
 
     def execute(sql: str, params: list | None = None) -> Mock:
         if "c.embedding <=>" in sql and "ts_rank_cd" not in sql:
-            assert "ORDER BY c.embedding <=> %s::vector LIMIT %s" in sql
+            # #1920: rules are read by their sources and compared one by one.
+            by_key = "s.origin = 'business_rules'" in sql
+            order_by = "distance" if by_key else "c.embedding <=> %s::vector"
+            assert f"ORDER BY {order_by} LIMIT %s" in sql
             assert sql.count("%s") == len(params)
             # The order is already present in the primary vector arm.
             rows = [(*order, 0.0)] if "s.ingest_tier = 'rag_only'" not in sql else []
